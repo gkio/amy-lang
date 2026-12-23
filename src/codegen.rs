@@ -32,6 +32,30 @@ define internal ptr @amy_argument(i64 %i) nounwind {
   %argument = load ptr, ptr %place
   ret ptr %argument
 }
+define internal i64 @amy_matches(ptr %one, ptr %two, i8 %a, i8 %b) alwaysinline nounwind {
+  %x = load <64 x i8>, ptr %one, align 1
+  %y = load <64 x i8>, ptr %two, align 1
+  %as.0 = insertelement <64 x i8> poison, i8 %a, i64 0
+  %as = shufflevector <64 x i8> %as.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %bs.0 = insertelement <64 x i8> poison, i8 %b, i64 0
+  %bs = shufflevector <64 x i8> %bs.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %x.different = xor <64 x i8> %x, %as
+  %y.different = xor <64 x i8> %y, %bs
+  %different = or <64 x i8> %x.different, %y.different
+  ; Finding out that there is none is cheaper than the mask. LLVM would make the mask first without the weights, or if
+  ; both were written the same way.
+  %least = call i8 @llvm.vector.reduce.umin.v64i8(<64 x i8> %different)
+  %any = icmp eq i8 %least, 0
+  br i1 %any, label %marked, label %end, !prof !5
+marked:
+  %same = icmp eq <64 x i8> %different, zeroinitializer
+  %mask = bitcast <64 x i1> %same to i64
+  br label %end
+end:
+  %result = phi i64 [ 0, %0 ], [ %mask, %marked ]
+  ret i64 %result
+}
+declare i8 @llvm.vector.reduce.umin.v64i8(<64 x i8>)
 define internal i16 @amy.special(<16 x i8> %bytes) alwaysinline nounwind {
   %quote = icmp eq <16 x i8> %bytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
   %backslash = icmp eq <16 x i8> %bytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
@@ -155,7 +179,7 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
     let attributes = if mode == Mode::Sanitized { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
+    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();

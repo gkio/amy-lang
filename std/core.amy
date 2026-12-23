@@ -740,10 +740,13 @@ function searchByte(text: string, byte: u8): i64 | null {
   }
 }
 
+/// Which of 64 places have the byte `a` at `one` and `b` at `two`, the first in the lowest bit.
+extern function amy_matches(one: Ptr<u8>, two: Ptr<u8>, a: u8, b: u8): u64;
+
 /// Finds the first place where `part`, of at least two bytes, starts in `text`.
 ///
-/// Looks for its first and last byte at 64 places at once, without leaving the block early, so that
-/// LLVM turns the loop into vector instructions. This idea is from the Rust crate `memchr`.
+/// Looks for its first and last byte at 64 places at once, and compares the rest only where both are. This idea is
+/// from the Rust crate `memchr`.
 function search(text: string, part: string): i64 | null {
   const gap = part.length - 1;
   const first = part[0];
@@ -752,27 +755,26 @@ function search(text: string, part: string): i64 | null {
   let compared = 0;
   let at = 0;
   while (at < places) {
-    const end = at + 64 <= places ? at + 64 : places;
-    if (end - at == 64) {
-      let found: u8 = 0;
-      unsafe {
-        const bytes = text._bytes._items;
-        for (let i = 0; i < 64; i++) {
-          const different = (bytes[at + i] ^ first) | (bytes[at + i + gap] ^ last);
-          found |= different == 0 ? 1 : 0;
-        }
-      }
-      if (found == 0) { at = end; continue; }
+    let found: u64 = 0;
+    // The last block ends with the text, so it can start with places that were looked at before.
+    const start = at + 64 <= places || places < 64 ? at : places - 64;
+    if (places >= 64) unsafe {
+      const bytes = text._bytes._items;
+      found = amy_matches(__address(bytes[start]), __address(bytes[start + gap]), first, last);
+    } else {
+      for (let i = places - 1; i >= 0; i--) found = found << 1 | (text[i] == first && text[i + gap] == last ? 1 : 0);
     }
-    for (; at < end; at++) {
-      if (text[at] != first || text[at + gap] != last) continue;
-      if (text.slice(at, at + part.length) == part) return at;
+    for (; found != 0; found &= found - 1) {
+      const place = start + trailingZeros(found);
+      if (place < at) continue;
+      if (text.slice(place, place + part.length) == part) return place;
       compared += part.length;
     }
+    at = start + 64;
     // Too many near misses, as when looking for `aba` in `aaaaaa`.
-    if (compared > at * 4 + 4096) {
-      const found = searchSteadily(text.slice(at, text.length), part);
-      return found == null ? null : at + found;
+    if (compared > at * 4 + 4096 && at < places) {
+      const rest = searchSteadily(text.slice(at, text.length), part);
+      return rest == null ? null : at + rest;
     }
   }
   return null;
