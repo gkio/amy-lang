@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How fast is Amy?</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f5f5f4; --surface: #ffffff; --line: #e4e4e2; --text: #191919; --quiet: #666666;
+    --amy: #257de0; --other: #b9b9b5; --slower: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #101010; --surface: #191919; --line: #2e2e2e; --text: #efefef; --quiet: #9c9c9c;
+      --amy: #338ced; --other: #5c5c5a; --slower: #eb6263;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { background: var(--page); color: var(--text); font: 15px/1.5 system-ui, sans-serif; padding: 40px 24px 80px; }
+  main { max-width: 1040px; margin: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 48px; }
+  h1 { font-size: 32px; line-height: 1.2; letter-spacing: -0.02em; text-wrap: balance; }
+  h2 { font-size: 20px; line-height: 1.3; }
+  h3 { font-size: 15px; }
+  p, .quiet { color: var(--quiet); max-width: 72ch; }
+  section > p { margin: 4px 0 16px; }
+  .verdict { color: var(--text); font-size: 18px; margin-top: 12px; }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .choices span { color: var(--quiet); margin-right: 6px; }
+  button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 5px 12px; cursor: pointer; }
+  button:hover { border-color: var(--quiet); }
+  button[aria-pressed=true] { background: var(--text); color: var(--page); border-color: var(--text); }
+  :focus-visible { outline: 2px solid var(--amy); outline-offset: 2px; }
+  .picker { position: sticky; top: 0; z-index: 1; background: var(--page); padding: 12px 0; margin: -24px 0; }
+  .cards { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
+  .tiles { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; min-width: 0; }
+  .card > .quiet { font-size: 13px; margin-bottom: 10px; }
+  .tile strong { display: block; font-size: 28px; line-height: 1.3; font-weight: 600; letter-spacing: -0.01em; }
+  .tile .quiet { font-size: 13px; margin: 0; }
+  .row { display: grid; align-items: center; gap: 12px; min-height: 24px; border-radius: 4px; }
+  .row:hover, .row:focus-visible { background: var(--page); }
+  .bars .row { grid-template-columns: 118px 1fr 74px; font-size: 13px; }
+  .bars .row.amy { font-weight: 600; }
+  .bars .number { text-align: right; font-variant-numeric: tabular-nums; }
+  .bar { height: 12px; min-width: 2px; background: var(--other); border-radius: 0 4px 4px 0; }
+  .amy .bar { background: var(--amy); }
+  .duel .row { grid-template-columns: minmax(130px, 190px) 120px 1fr; min-height: 34px; }
+  .duel .plot { position: relative; height: 16px; }
+  .duel .plot::before { content: ""; position: absolute; left: var(--zero); top: -9px; bottom: -9px; width: 1px; background: var(--quiet); }
+  .duel .bar { position: absolute; height: 16px; background: var(--amy); }
+  .duel .slower .bar { background: var(--slower); border-radius: 4px 0 0 4px; }
+  .duel .same .bar { background: var(--other); border-radius: 0; }
+  .duel .ends { position: relative; height: 22px; font-size: 13px; color: var(--quiet); }
+  .duel .ends span { position: absolute; white-space: nowrap; }
+  @media (max-width: 640px) {
+    body { padding: 24px 16px 48px; }
+    .picker { position: static; }
+    .duel .row { grid-template-columns: 1fr auto; row-gap: 2px; padding-bottom: 8px; }
+    .duel .plot { grid-column: 1 / -1; }
+    .duel .plot::before { top: 0; bottom: 0; }
+    .duel .row:has(.ends) { display: none; }
+  }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--quiet); font-weight: 500; }
+  summary { cursor: pointer; font-weight: 600; }
+  details[open] summary { margin-bottom: 12px; }
+  dt { font-weight: 600; margin-top: 12px; }
+  dd { margin: 0; color: var(--quiet); max-width: 72ch; }
+  #tip { position: fixed; z-index: 2; pointer-events: none; background: var(--text); color: var(--page); border-radius: 8px; padding: 8px 12px; font-size: 13px; white-space: pre-line; max-width: 300px; }
+  #tip::first-line { font-weight: 600; }
+</style>
+<main id="page"></main>
+<div id="tip" hidden></div>
+<script type="application/json" id="data">DATA</script>
+<script>
+const data = JSON.parse(document.getElementById("data").textContent)
+
+// The other files call some languages by other names.
+const LANGUAGES = {
+  rust: { name: "Rust", start: "Rust", http: "Rust, hyper" },
+  "rust-tuned": { name: "Rust, tuned", start: "Rust", http: "Rust, hyper" },
+  cpp: { name: "C++", start: "C++" },
+  zig: { name: "Zig, unchecked", start: "Zig" },
+  "zig-safe": { name: "Zig, checked" },
+  go: { name: "Go", start: "Go", http: "Go" },
+  swift: { name: "Swift", start: "Swift" },
+  mojo: { name: "Mojo", start: "Mojo" },
+  java: { name: "Java", start: "Java" },
+  bun: { name: "Bun", start: "Bun", http: "Bun" },
+  node: { name: "Node", start: "Node", http: "Node" },
+}
+const milliseconds = n => n < 10 ? `${n.toFixed(2)} ms` : `${Math.round(n).toLocaleString("en")} ms`
+const megabytes = n => `${(n / 2 ** 20).toFixed(n < 100 * 2 ** 20 ? 1 : 0)} MB`
+const MEASURES = {
+  cycles: { name: "Work for the processor", short: "Shorter bar = less work = faster", show: n => `${Math.round(n / 1e6).toLocaleString("en")} M` },
+  p50: { name: "Typical time (P50)", short: "Shorter bar = faster", show: milliseconds },
+  worst: { name: "Slowest run", short: "Shorter bar = faster", show: milliseconds },
+  memory: { name: "Memory", short: "Shorter bar = less memory", show: megabytes },
+}
+// Amy's own results differ from one measurement to the next: cycles and memory by up to 4 %, times by more.
+const SAME = 1.04, SAME_TIME = 1.1
+
+const [language, measure] = location.hash.slice(1).split(",")
+const chosen = { language: language in LANGUAGES ? language : "rust", measure: measure in MEASURES ? measure : "cycles" }
+
+/** Creates an element. Text stays text, whatever is in it. */
+function el(tag, attributes = {}, ...children) {
+  const element = document.createElement(tag)
+  for (const [name, value] of Object.entries(attributes)) {
+    if (name.startsWith("on")) element.addEventListener(name.slice(2), value)
+    else if (name === "tip") explain(element, value)
+    else element.setAttribute(name, value)
+  }
+  element.append(...children)
+  return element
+}
+
+function explain(element, text) {
+  const tip = document.getElementById("tip")
+  const show = (x, y) => {
+    tip.textContent = text
+    tip.hidden = false
+    tip.style.left = `${Math.min(x + 14, innerWidth - tip.offsetWidth - 8)}px`
+    tip.style.top = `${Math.min(y + 14, innerHeight - tip.offsetHeight - 8)}px`
+  }
+  element.tabIndex = 0
+  element.addEventListener("pointermove", event => show(event.clientX, event.clientY))
+  element.addEventListener("focus", () => { const box = element.getBoundingClientRect(); show(box.left, box.bottom) })
+  for (const end of ["pointerleave", "blur"]) element.addEventListener(end, () => { tip.hidden = true })
+}
+
+/** Says what a ratio means. Above 1, Amy is better. */
+function compare(ratio, better, worse, { same = "The same", limit = SAME } = {}) {
+  const factor = Math.max(ratio, 1 / ratio)
+  if (factor < limit) return same
+  const size = factor < 1.1 ? `${Math.round(factor * 100 - 100)}%` : `${factor < 10 ? factor.toFixed(1) : Math.round(factor)}×`
+  return `${size} ${ratio > 1 ? better : worse}`
+}
+
+const average = ratios => Math.exp(ratios.reduce((sum, ratio) => sum + Math.log(ratio), 0) / ratios.length)
+
+/** How the chosen language does in a program. Where nothing was left to tune, tuned Rust is Rust. */
+function opponent({ languages }) {
+  return languages[chosen.language] ?? (chosen.language === "rust-tuned" ? languages.rust : undefined)
+}
+
+/** How a language compares with Amy in every program it has. Above 1, Amy is better. */
+function ratios(key) {
+  return data.programs.filter(opponent).map(program => ({ program, ratio: opponent(program)[key] / program.languages.amy[key] }))
+}
+
+function tile(label, value, note) {
+  return el("div", { class: "card tile" }, el("span", {}, label), el("strong", {}, value), el("p", { class: "quiet" }, note))
+}
+
+function tiles() {
+  const { name, start, http } = LANGUAGES[chosen.language]
+  const speeds = ratios("cycles").map(({ ratio }) => ratio)
+  const withoutBest = speeds.toSorted((a, b) => a - b).slice(0, -1)
+  const server = http && data.http[http]
+  const started = start && data.start[start]
+  return el("div", { class: "cards tiles" },
+    tile("Speed", compare(average(speeds), "faster", "slower"),
+      `Average of ${speeds.length} programs. Without Amy's best one: ${compare(average(withoutBest), "faster", "slower", { same: "the same" })}.`),
+    tile("Memory", compare(average(ratios("memory").map(({ ratio }) => ratio)), "less", "more"), `Average of ${speeds.length} programs.`),
+    server ? tile("Web server", compare(data.http.Amy.rate / server.rate, "more", "fewer", { limit: SAME_TIME }),
+      `Requests a second on one thread: Amy ${Math.round(data.http.Amy.rate).toLocaleString("en")}, ${name} ${Math.round(server.rate).toLocaleString("en")}.`)
+      : tile("Web server", "Not measured", `There is no server in ${name} here.`),
+    started ? tile("Starting", compare(started.p50 / data.start.Amy.p50, "faster", "slower", { limit: SAME_TIME }),
+      `${milliseconds(data.start.Amy.p50)} for a small program, ${name} ${milliseconds(started.p50)}.`)
+      : tile("Starting", "Not measured", "Measured only without checks."))
+}
+
+function duel() {
+  const { name } = LANGUAGES[chosen.language]
+  const rows = ratios("cycles").sort((a, b) => b.ratio - a.ratio)
+  const reach = sign => Math.max(0, ...rows.map(({ ratio }) => sign * Math.log2(ratio)))
+  // One step for both sides, so that twice as slow is as long as twice as fast.
+  const left = Math.max(reach(-1), 0.35), right = Math.max(reach(1), 1)
+  const step = 98 / (left + right), zero = left * step
+  return el("div", { class: "card duel", style: `--zero: ${zero}%` },
+    el("div", { class: "row", style: "background: none" }, el("span"), el("span"), el("div", { class: "ends" },
+      el("span", { style: `left: calc(${zero}% + 8px)` }, "Amy is faster →"),
+      el("span", { style: `right: calc(${100 - zero}% + 8px)` }, "← slower"))),
+    ...rows.map(({ program, ratio }) => {
+      const length = Math.abs(Math.log2(ratio)) * step
+      const [amy, other] = [program.languages.amy, opponent(program)]
+      const both = (title, key) => `${title}: Amy ${MEASURES[key].show(amy[key])}, ${name} ${MEASURES[key].show(other[key])}`
+      const side = compare(ratio, "faster", "slower", { same: "same" }).split(" ").at(-1)
+      return el("div", { class: `row ${side}`, tip: [program.title, both("Work", "cycles"), both("Typical time", "p50"), both("Memory", "memory")].join("\n") },
+        el("span", {}, program.title),
+        el("strong", {}, compare(ratio, "faster", "slower")),
+        el("div", { class: "plot" }, el("div", { class: "bar", style: `width: ${length}%; left: ${ratio < 1 ? zero - length : zero}%` })))
+    }))
+}
+
+/** A card with a bar for each row, the best first. */
+function bars(title, note, rows, show, longer = false) {
+  const most = Math.max(...rows.map(row => row.value))
+  rows.sort((a, b) => longer ? b.value - a.value : a.value - b.value)
+  return el("div", { class: "card bars" }, el("h3", {}, title), el("p", { class: "quiet" }, note),
+    ...rows.map(({ name, value, tip }) => el("div", { class: `row ${name.startsWith("Amy") ? "amy" : ""}`, tip: tip ?? `${name}\n${show(value)}` },
+      el("span", {}, name), el("div", {}, el("div", { class: "bar", style: `width: ${value / most * 100}%` })), el("span", { class: "number" }, show(value)))))
+}
+
+function programs() {
+  const { short, show } = MEASURES[chosen.measure]
+  return el("div", { class: "cards" }, ...data.programs.map(program => bars(program.title, short,
+    Object.entries(program.languages).map(([key, result]) => ({
+      name: key === "amy" ? "Amy" : LANGUAGES[key].name,
+      value: result[chosen.measure],
+      tip: [key === "amy" ? "Amy" : LANGUAGES[key].name, ...Object.entries(MEASURES).map(([key, { name, show }]) => `${name}: ${show(result[key])}`)].join("\n"),
+    })), show)))
+}
+
+function servers() {
+  const rows = key => Object.entries(data.http).map(([name, server]) => ({ name, value: server[key] }))
+  const waited = n => milliseconds(n / 1000)
+  return el("div", { class: "cards" },
+    bars("Requests per second", "Longer bar = more requests = better", rows("rate"), n => Math.round(n).toLocaleString("en"), true),
+    bars("Work per request", "Shorter bar = less work = better", rows("cycles"), n => Math.round(n).toLocaleString("en")),
+    bars("Typical answer (P50)", "Shorter bar = faster. Half of the answers were at least this fast.", rows("p50"), waited),
+    bars("Slow answers (P99)", "Shorter bar = faster. 99 of 100 answers were at least this fast.", rows("p99"), waited),
+    bars("Memory", "Shorter bar = less memory", rows("memory"), megabytes),
+    bars("First answer after starting", "Shorter bar = faster", rows("first"), milliseconds))
+}
+
+function calls() {
+  const rows = key => Object.entries(data.calls).map(([name, tool]) => ({ name, value: tool[key] }))
+  return el("div", { class: "cards" },
+    bars("Time", "Shorter bar = faster. Amy uses one core, the others several.", rows("seconds"), n => `${n.toFixed(2)} s`),
+    bars("Processor time", "Shorter bar = less work, all cores together", rows("processor seconds"), n => `${n.toFixed(2)} s`),
+    bars("Memory", "Shorter bar = less memory", rows("MiB"), n => megabytes(n * 2 ** 20)))
+}
+
+function starts() {
+  const rows = key => Object.entries(data.start).map(([name, runs]) => ({ name: name.replaceAll("`", ""), value: runs[key] }))
+  return el("div", { class: "cards" },
+    bars("Typical start (P50)", "Shorter bar = faster", rows("p50"), milliseconds),
+    bars("Slow starts (P99)", "Shorter bar = faster. 99 of 100 starts were at least this fast.", rows("p99"), milliseconds))
+}
+
+function progress() {
+  const shown = data.history.slice(-7)
+  const when = time => new Date(time * 1000).toLocaleString("en", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false })
+  return el("div", { class: "card scroll" }, el("table", {},
+    el("tr", {}, el("th", {}, "Program"), ...shown.map(({ time }) => el("th", {}, when(time)))),
+    ...data.programs.map(({ name, title }) => el("tr", {}, el("td", {}, title),
+      ...shown.map(({ rust }) => el("td", {}, name in rust ? compare(rust[name], "faster", "slower", { same: "same" }) : "–"))))))
+}
+
+function numbers() {
+  const keys = ["amy", ...Object.keys(LANGUAGES)]
+  return el("details", { class: "card" }, el("summary", {}, "All numbers as a table"), ...Object.entries(MEASURES).map(([key, { name, show }]) =>
+    el("div", { class: "scroll", style: "margin-bottom: 24px" }, el("h3", {}, name), el("table", {},
+      el("tr", {}, el("th", {}, ""), ...data.programs.map(({ title }) => el("th", {}, title))),
+      ...keys.map(language => el("tr", {}, el("td", {}, LANGUAGES[language]?.name ?? "Amy"),
+        ...data.programs.map(({ languages }) => el("td", {}, language in languages ? show(languages[language][key]) : "–"))))))))
+}
+
+function choices(label, options, key) {
+  return el("div", { class: "choices", role: "group", "aria-label": label }, el("span", {}, label), ...Object.entries(options).map(([value, { name }]) =>
+    el("button", { "aria-pressed": chosen[key] === value, onclick: () => {
+      chosen[key] = value
+      location.replace(`#${chosen.language},${chosen.measure}`)
+      render()
+    } }, name)))
+}
+
+function verdict() {
+  const speeds = ratios("cycles").map(({ ratio }) => ratio)
+  const faster = speeds.filter(ratio => ratio >= SAME).length, slower = speeds.filter(ratio => ratio <= 1 / SAME).length
+  const { name } = LANGUAGES[chosen.language]
+  return `Compared with ${name}, Amy is faster in ${faster} of ${speeds.length} programs, the same in ${speeds.length - faster - slower}, and slower in ${slower}.`
+}
+
+function section(title, text, ...children) {
+  return el("section", {}, el("h2", {}, title), el("p", {}, text), ...children)
+}
+
+function render() {
+  const { name } = LANGUAGES[chosen.language]
+  const runs = Math.min(...data.programs.map(program => program.languages.amy.runs))
+  const facts = [
+    ["Work for the processor", "The number of processor cycles, in millions (M). Other programs running at the same time make a program take longer, but it hardly needs more cycles. So this is the fairest number on a computer that is in use, and the one behind every “faster” on this page."],
+    ["P50 and P99", "P50 is the typical case: half were at least that fast. P99 shows the slow ones: 99 of 100 were at least that fast. Users notice P99, because a page needs many requests."],
+    ["Slowest run", `A P99 needs at least 100 measurements. Each program ran ${runs} times or more, so for programs this page shows the slowest run instead. It says more about this computer than about the language.`],
+    ["The same", "Two measurements of the same program differ: work and memory by up to 4%, times and requests by up to 10%. Smaller differences are not called faster or slower."],
+    ["Rust, tuned", "The other programs are written the way most people would write them. For this one, an expert's tricks were added by hand where they help. It shows how far Amy still has to go."],
+    ["Same work for everyone", "Every language uses the same algorithm and has to print the same result before anything is measured. Amy, Rust, Go, Java, Bun and Node check that a program stays inside its lists. C++ and unchecked Zig do not."],
+    ["Who wrote the programs", "The authors of Amy wrote all of them, and know Amy best. The programs are in the folder benchmarks."],
+    ["Computer", data.machine.join(" · ")],
+  ]
+  document.getElementById("page").replaceChildren(
+    el("header", {}, el("h1", {}, "How fast is Amy?"),
+      el("p", { class: "verdict" }, verdict()),
+      el("p", {}, `Measured ${new Date(data.time * 1000).toLocaleString("en", { dateStyle: "long", timeStyle: "short", hour12: false })}. This page loads itself again every 30 seconds, so new results appear by themselves.`)),
+    el("div", { class: "picker" }, choices("Compare Amy with", LANGUAGES, "language")),
+    tiles(),
+    section(`Amy and ${name}, program by program`, "The longer the blue bar, the further ahead Amy is. Red bars are programs where Amy is behind.", duel()),
+    section("All languages", "The best one is on top.", el("div", { style: "margin-bottom: 16px" }, choices("Show", MEASURES, "measure")), programs()),
+    section("Web servers", "All answer the same request on one thread. The waiting times are for 5,000 requests a second, which all of them can handle. Differences below 10% are chance.", servers()),
+    section("A real program", "Reading the 4,821 files of VS Code. The program in Amy finds out which function uses which. The other two only read and parse the files here, but build a complete syntax tree, so this is not the same work.", calls()),
+    section("Starting a program", `How long a program that prints one line takes from start to end, measured ${data.start.Amy.runs} times.`, starts()),
+    section("Progress", "Amy compared with Rust, each time the results were published.", progress()),
+    numbers(),
+    el("section", {}, el("h2", {}, "How to read this"), el("dl", {}, ...facts.flatMap(([title, text]) => [el("dt", {}, title), el("dd", {}, text)]))))
+}
+
+render()
+setTimeout(() => location.reload(), 30000)
+</script>
+</html>

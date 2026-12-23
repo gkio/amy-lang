@@ -1,0 +1,2 @@
+/// Prints many lines with the usual function for that.
+for (let i = 0; i < 2000000; i++) print(`${i} ${i * i}`)

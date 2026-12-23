@@ -9,7 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
-STARTS = 40
+# A P99 needs at least a hundred.
+STARTS = 200
 root = Path(__file__).resolve().parents[2]
 out = root / "target/bench/start"
 out.mkdir(parents=True, exist_ok=True)
@@ -61,3 +62,4 @@ for name, runs in sorted(times.items(), key=lambda item: min(item[1])):
     program = Path(programs[name][0])
     size = f"{program.stat().st_size / 1024:,.0f} KiB" if program.parent == out else "–"
     print(f"| {name} | {statistics.median(runs):.1f} ms | {min(runs):.1f} ms | {size} |")
+subprocess.run(["python3", str(root / "benchmarks/report.py")], stdout=subprocess.DEVNULL, check=True)

@@ -4,7 +4,8 @@
 #   benchmarks/run.sh [name...]
 #
 # Needs hyperfine 2 and rustc, and measures the other languages whose compilers it finds. `MOJO` can
-# name a Mojo compiler that is not in the path. Raw results go to benchmarks/results.
+# name a Mojo compiler that is not in the path. Raw results go to benchmarks/results, and after each program
+# benchmarks/report.html shows them.
 set -eu
 cd "$(dirname "$0")/.."
 out=target/bench
@@ -12,7 +13,7 @@ results=benchmarks/results
 mojo=${MOJO:-mojo}
 mkdir -p $out/java $results
 cargo build --release --quiet
-[ $# -gt 0 ] || set -- fib collatz sieve sort matrix strings text wc
+[ $# -gt 0 ] || set -- fib collatz sieve sort matrix strings lines text wc
 
 has() { command -v "$1" > /dev/null; }
 
@@ -38,6 +39,9 @@ build() {
   program=$out/$1
   ./target/release/amy build $source.amy -o $program-amy && echo "amy $program-amy"
   rustc -C opt-level=3 -C panic=abort -o $program-rust $source.rs && echo "rust $program-rust"
+  if [ -f benchmarks/$1/tuned.rs ]; then
+    rustc -C opt-level=3 -C panic=abort -o $program-rust-tuned benchmarks/$1/tuned.rs && echo "rust-tuned $program-rust-tuned"
+  fi
   clang++ -std=c++20 -O3 -o $program-cpp $source.cpp && echo "cpp $program-cpp"
   if has zig; then
     zig build-exe -O ReleaseFast -femit-bin=$program-zig $source.zig && echo "zig $program-zig"
@@ -67,6 +71,7 @@ for name; do
     [ "$($command $input)" = "$expected" ] || { echo "$command prints something else"; exit 1; }
     set -- "$@" --command-name "$language" "$command $input"
   done < $out/$name.versions
-  hyperfine --shell=none --warmup 1 --runs "${RUNS:-6}" --export-json $results/$name.json "$@" > /dev/null 2>&1
+  hyperfine --shell=none --output pipe --warmup 1 --runs "${RUNS:-10}" --export-json $results/$name.json "$@" > /dev/null 2>&1
+  python3 benchmarks/report.py > /dev/null
 done
 python3 benchmarks/report.py
