@@ -70,7 +70,7 @@ built and measured: one with threads in one process, equally fast, but gone with
 checked files, which saved almost nothing, since what an edit changes has to be checked anyway.
 
 **No cache.** Every answer comes from the complete program. So there is nothing that could be out of date, and nothing to
-compare with a fresh check. This is fast enough for some 40,000 lines; [the measurements](../benchmarks/lsp/README.md) have the numbers.
+compare with a fresh check. A file of 45,000 lines takes about 120 ms; [the measurements](../benchmarks/lsp/README.md) have the numbers.
 
 **Errors come from the strict compiler, answers from a tolerant one.** It is the same code. When a question is asked, the
 parser ends a statement at a mistake and goes on with the next, and the checker gives whatever is wrong the type `never`,

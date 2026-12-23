@@ -9,9 +9,9 @@ Every measured value is in [`results/`](results). These are about waiting in an 
 [BENCHMARKS.md](../../BENCHMARKS.md).
 
 **In short.** `amy lsp` is ready first and uses the least memory by far. Once warm, gopls and rust-analyzer answer sooner, because
-they keep what they know about a project, and `amy lsp` reads all of it again for each answer. In a small file that is 2.5 ms against 0.1 ms,
-which nobody notices. With 100 files it is 10 ms, and it grows with the program: a file of 45,000 lines takes 83 ms.
-The goals for the small project were 50 ms for an answer and 150 ms for an error, for 95 of 100. It takes 8 and 5 ms.
+they keep what they know about a project, and `amy lsp` reads all of it again for each answer. In a small file that is 5.5 ms against 0.1 ms,
+which nobody notices. With 100 files it is 16 ms, and it grows with the program: a file of 45,000 lines takes about 120 ms.
+The goals for the small project were 50 ms for an answer and 150 ms for an error, for 95 of 100. It takes 10 and 6 ms.
 
 ## In the editor
 
@@ -29,25 +29,25 @@ the same way, written as someone would write them in each language.
 
 | Small, median / p95 in ms | Amy | rust-analyzer | gopls | TypeScript on Bun |
 | --- | ---: | ---: | ---: | ---: |
-| Start to first right hover | 10.1 / 11.4 | 600 / 616 | 163 / 191 | 322 / 376 |
+| Start to first right hover | 12.0 / 13.8 | 600 / 616 | 163 / 191 | 322 / 376 |
 | …with an empty cache | – | – | 325 / 424 | – |
-| Hover | 2.46 / 3.84 | 0.08 / 0.14 | 0.11 / 0.18 | 0.27 / 1.25 |
-| Definition | 2.41 / 3.46 | 0.08 / 0.13 | 0.10 / 0.14 | 0.15 / 1.27 |
-| Type and complete | 5.45 / 7.73 | 3.55 / 4.71 | 0.83 / 1.16 | 6.04 / 19.9 |
-| Edit to error | 2.66 / 4.86 | 1.61 / 2.35 | 0.36 / 0.66 | 357 / 365 |
-| Fix to no error | 2.53 / 4.59 | 1.56 / 2.20 | 0.35 / 0.54 | 357 / 364 |
-| Typing burst to error | 2.89 / 5.74 | 2.22 / 4.56 | 0.74 / 1.03 | 356 / 359 |
+| Hover | 5.48 / 5.91 | 0.08 / 0.14 | 0.11 / 0.18 | 0.27 / 1.25 |
+| Definition | 5.53 / 6.54 | 0.08 / 0.13 | 0.10 / 0.14 | 0.15 / 1.27 |
+| Type and complete | 8.48 / 10.0 | 3.55 / 4.71 | 0.83 / 1.16 | 6.04 / 19.9 |
+| Edit to error | 5.68 / 5.99 | 1.61 / 2.35 | 0.36 / 0.66 | 357 / 365 |
+| Fix to no error | 5.57 / 5.84 | 1.56 / 2.20 | 0.35 / 0.54 | 357 / 364 |
+| Typing burst to error | 5.93 / 6.75 | 2.22 / 4.56 | 0.74 / 1.03 | 356 / 359 |
 
 | Large, median / p95 in ms | Amy | rust-analyzer | gopls | TypeScript on Bun |
 | --- | ---: | ---: | ---: | ---: |
-| Start to first right hover | 22.1 / 27.3 | 617 / 671 | 223 / 266 | 411 / 498 |
+| Start to first right hover | 25.4 / 28.6 | 617 / 671 | 223 / 266 | 411 / 498 |
 | …with an empty cache | – | – | 373 / 402 | – |
-| Hover | 9.72 / 10.6 | 0.09 / 0.14 | 0.12 / 0.21 | 0.27 / 1.53 |
-| Definition | 9.72 / 10.7 | 0.07 / 0.12 | 0.11 / 0.14 | 0.17 / 0.32 |
-| Type and complete | 16.1 / 18.1 | 4.04 / 4.89 | 1.14 / 1.40 | 6.20 / 8.78 |
-| Edit to error | 10.3 / 12.5 | 1.89 / 2.26 | 0.50 / 0.62 | 358 / 364 |
-| Fix to no error | 10.2 / 12.7 | 1.88 / 2.23 | 0.48 / 0.62 | 357 / 365 |
-| Typing burst to error | 10.5 / 12.2 | 2.52 / 5.75 | 1.12 / 3.71 | 358 / 367 |
+| Hover | 16.3 / 24.8 | 0.09 / 0.14 | 0.12 / 0.21 | 0.27 / 1.53 |
+| Definition | 16.9 / 24.2 | 0.07 / 0.12 | 0.11 / 0.14 | 0.17 / 0.32 |
+| Type and complete | 23.7 / 30.7 | 4.04 / 4.89 | 1.14 / 1.40 | 6.20 / 8.78 |
+| Edit to error | 16.7 / 22.4 | 1.89 / 2.26 | 0.50 / 0.62 | 358 / 364 |
+| Fix to no error | 16.6 / 21.1 | 1.88 / 2.23 | 0.48 / 0.62 | 357 / 365 |
+| Typing burst to error | 16.9 / 19.8 | 2.52 / 5.75 | 1.12 / 3.71 | 358 / 367 |
 
 - **Small** is one file; Go needs a `go.mod` and Rust a `Cargo.toml` as well. **Large** is 100 files.
 - *Edit to error* is the time from the edit until the editor has the right message. *Type and complete* sends three letters and
@@ -58,8 +58,8 @@ the same way, written as someone would write them in each language.
 
 | Resident MB | files | idle | busy | file closed |
 | --- | ---: | ---: | ---: | ---: |
-| Amy | 1 | 6.7 | 10.7 | 6.8 |
-| Amy | 100 | 6.8 | 15.2 | 7.0 |
+| Amy | 1 | 6.6 | 12.3 | 6.7 |
+| Amy | 100 | 6.7 | 16.6 | 7.0 |
 | rust-analyzer | 1 | 604 | 605 | 605 |
 | rust-analyzer | 100 | 604 | 605 | 605 |
 | gopls | 1 | 198 | 290 | 290 |
@@ -69,7 +69,7 @@ the same way, written as someone would write them in each language.
 
 - Memory is what `ps` says is resident, for the server and all processes it started, every 25 ms during 5 seconds of edits without a pause.
   Pages that processes share count for each of them, so the sums are too high rather than too low. Amy's workers are often gone
-  before a sample is taken. The largest needed 4.4 MB in the small project and 8.2 MB in the large one, according to the system.
+  before a sample is taken. The largest needed 5.9 MB in the small project and 9.9 MB in the large one, according to the system.
 - gopls needed less with 100 files than with one. That is one run each; when it last collected garbage probably matters more than the project.
 - Amy runs the compiler on a stack of 256 MB. That is address space; only what is touched is resident.
 
@@ -89,11 +89,11 @@ the same way, written as someone would write them in each language.
 
 | Edits | server MB | with waiting workers MB | live objects | live KB |
 | ---: | ---: | ---: | ---: | ---: |
-| 0 | 2.89 | 6.64 | 230 | 37.1 |
-| 500 | 3.11 | 6.86 | 230 | 37.1 |
-| 1,000 | 3.12 | 6.88 | 230 | 37.1 |
-| 5,000 | 3.12 | 6.88 | 230 | 37.1 |
-| 10,000 | 3.12 | 6.88 | 230 | 37.1 |
+| 0 | 2.83 | 6.64 | 230 | 37.2 |
+| 500 | 3.02 | 6.83 | 230 | 37.2 |
+| 1,000 | 3.03 | 6.84 | 230 | 37.2 |
+| 5,000 | 3.03 | 6.84 | 230 | 37.2 |
+| 10,000 | 3.03 | 6.84 | 230 | 37.2 |
 
 Each batch is 500 edits with names that no text had before, invalid text, undone changes, and ten files that are opened and closed.
 Memory is what is left when the server has nothing to do. `heap` counts what the allocator gave out and did not get back.
@@ -127,26 +127,25 @@ that are not in the code):
 
 | | small | large |
 | --- | ---: | ---: |
-| Read and parse all files, with the standard library | 0.7 | 5.7 |
-| Check | 1.0 | 3.3 |
-| Everything else: JSON, the way there and back, the end of the process | 0.8 | 1.0 |
+| Read and parse all files, with the standard library | 1.3 | 7.3 |
+| Check | 3.4 | 6.2 |
+| Everything else: JSON, the way there and back, the end of the process | 0.7 | 0.9 |
 
-One file with as many lines is read in 1.9 ms, so in the large project about 4 ms go to asking the system for 100 files. It used to be worse: every import
-asked again for the real path of its file. Asking once per file made this check go from 24.5 to 14.1 ms, and not asking again for the list of files from 11.3 to 9.2 ms. The next step would be to
-keep the parsed files. That needs a process that lives longer and can free them, for a gain of a few milliseconds, so it is not done.
+The small project has three lines, so nearly all of its 5 ms go to the standard library, which is read and checked again for
+each answer. The next step is to do that before the job arrives, while a process waits for work.
 
 ## The tests
 
-The same 13 tests with 114 programs, once by calling the code and once through `amy lsp`, with the same expectations:
+The same 14 tests with 140 programs, once by calling the code and once through `amy lsp`, with the same expectations:
 
 | Seconds, median | |
 | --- | ---: |
-| In process | 0.24 |
-| Through standard input and output, one server per program | 0.62 |
-| All tests of answers again, `cargo test lsp::tests` | 0.23 |
-| The same after changing one of them | 1.2 |
-| All conversations again, `cargo test --test lsp` | 0.91 |
-| First build of the tests, from nothing | 5.4 |
+| In process | 0.87 |
+| Through standard input and output, one server per program | 1.6 |
+| All tests of answers again, `cargo test lsp::tests` | 0.91 |
+| The same after changing one of them | 1.9 |
+| All conversations again, `cargo test --test lsp` | 1.1 |
+| First build of the tests, from nothing | 5.3 |
 
 So new cases belong into [`src/lsp/tests.rs`](../../src/lsp/tests.rs), where most are one line, and conversations are for what only they can show.
 `AMY_SERVER=$PWD/target/debug/amy cargo test lsp::tests` sends the first kind through a server.
@@ -154,5 +153,6 @@ So new cases belong into [`src/lsp/tests.rs`](../../src/lsp/tests.rs), where mos
 ## Where this was measured
 
 Apple M1 Max with 10 cores and 64 GB, macOS 27.0, on power, on 23 December 2026. rustc and rust-analyzer 1.100.0, Go 1.26.4, gopls 0.25.0,
-Bun 1.5.0, TypeScript 6.0.3, typescript-language-server 6.1.0, Amy with uncommitted changes on `10fcc9d`. One server ran at a time and in changing order. A browser and other
-programs were open. `results/editor.json` has the exact state, the load before and after, and all values.
+Bun 1.5.0, TypeScript 6.0.3, typescript-language-server 6.1.0, Amy at `5be01e0`. The other servers ran from 21:10 to 21:26, one at a time and in
+changing order, and Amy alone from 21:57 to 22:01, with the same projects and requests. A browser and other
+programs were open. `results/editor.json` has the versions, the load before and after, and all values.
