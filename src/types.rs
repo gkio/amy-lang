@@ -305,6 +305,7 @@ impl Types {
             (T::Int { bits: a, signed: s }, T::Int { bits: b, signed: t }) => a < b && (s == t || *t),
             (T::Int { bits, .. }, T::Float(f)) => *bits < if *f == 64 { 33 } else { 17 },
             (T::Float(a), T::Float(b)) => a < b,
+            (T::Enum(_), T::Int { bits, signed }) => *bits > 8 || !signed,
             _ => false,
         }
     }

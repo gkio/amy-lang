@@ -287,8 +287,8 @@ print(favorite as i64)           // 2
 ```
 
 The members count from 0, and one with a lower number is `<` one with a higher. As in JavaScript, a member is printed as
-its number. A number is not a member, though: `const c: Color = 2` is an error. An enum takes one byte, so it can have up
-to 256 members.
+its number, and can be used where a number is expected. A number is not a member, though: `const c: Color = 2` is an
+error. An enum takes one byte, so it can have up to 256 members.
 
 ## Printing
 

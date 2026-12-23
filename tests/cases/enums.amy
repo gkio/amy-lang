@@ -33,3 +33,16 @@ let texts = 0
 for (const token of tokens) if (token.kind == Kind.Text) texts += 1
 print(texts)
 //= 1
+
+// Where a number is expected, a member is one.
+const index: i64 = 1
+const wideOne: i64 = Color.Green
+print(`${index == Color.Green} ${Color.Blue > index} ${wideOne} ${["r", "g", "b"][Color.Blue]}`)
+//= true true 1 b
+
+// A constant can go over several lines.
+const lines = `one
+two`
+function second(): string { return lines.split("\n")[1] }
+print(second())
+//= two

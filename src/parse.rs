@@ -965,7 +965,14 @@ impl Parser<'_> {
                     }
                     self.bump();
                 }
-                _ => return Ok(ExprKind::Template(self.ast.exprs.add_list(parts))),
+                _ => {
+                    // Without `${...}` it is an ordinary text.
+                    return Ok(match parts[..] {
+                        [] => ExprKind::Str(Name::new("")),
+                        [Expr { kind: text @ ExprKind::Str(_), .. }] => text,
+                        _ => ExprKind::Template(self.ast.exprs.add_list(parts)),
+                    });
+                }
             }
         }
     }
@@ -1051,7 +1058,8 @@ mod tests {
     #[test]
     fn templates() {
         check("`a${b + `${c}`}d`", &["`\"a\",(b Add `c`),\"d\"`"]);
-        check("``", &["``"]);
+        check("`a`", &["\"a\""]);
+        check("``", &["\"\""]);
     }
 
     #[test]
