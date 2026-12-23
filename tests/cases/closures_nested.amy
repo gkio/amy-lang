@@ -1,0 +1,24 @@
+// Functions passed as arguments in the places where the order of steps matters: conditions, places, branches.
+function ask(f: () => bool): bool { return f() }
+let xs = [1, 2, 3]
+let i = 0
+while (xs.some(x => x > i)) i++
+print(i)
+//= 3
+let grid = [[1, 2], [3, 4]]
+grid[xs.findIndex(x => x == 2) ?? 0][grid.map(r => r.length).reduce((a, b) => a + b, 0) - 3] += xs.reduce((a, b) => a + b, 10)
+print(grid.map(r => r.join(" ")).join("|"))
+//= 1 2|3 20
+let name: string | null = "a" + 1
+if (name != null && ask(() => name.length == 2) && xs.every(x => x < name.length + 2)) print(name)
+//= a1
+const label = xs.length > 2 ? xs.map(x => `<${x}>`).join("") : "none"
+print(label)
+//= <1><2><3>
+let log = ""
+for (const row of grid) row.forEach(x => { for (const y of xs) { if (y == 2) continue; if (y > x) break; log += y } })
+print(log)
+//= 111313
+xs.forEach(x => { if (x == 2) xs2() })
+function xs2() { print([3, 1].map(a => [a].map(b => [b].map(c => c + a + b)[0])[0]).join()) }
+//= 9,3

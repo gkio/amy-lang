@@ -594,6 +594,7 @@ impl<'a> Checker<'a> {
         let mut locals = std::mem::take(&mut self.f.locals);
         for local in &mut locals {
             local.ty = self.types.resolve(local.ty);
+            self.can_be_stored(local.ty, local.span)?;
             self.complete(local.ty, local.span)?;
         }
         let ret = self.types.resolve(self.f.ret);
@@ -726,9 +727,12 @@ impl<'a> Checker<'a> {
             }
             if matches!(self.types.kind(t), T::Struct(..)) {
                 let fields = self.fields(t)?;
-                found.extend(fields.iter().map(|(_, field)| *field));
-                self.shapes.fields.insert(t, fields);
                 let T::Struct(id, targs) = self.types.kind(t).clone() else { unreachable!() };
+                for part in fields.iter().map(|(_, field)| field).chain(&targs) {
+                    self.can_be_stored(*part, span)?;
+                    found.push(*part);
+                }
+                self.shapes.fields.insert(t, fields);
                 if let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop")) {
                     let function = self.instance(drop, targs);
                     self.shapes.drops.insert(t, function);
@@ -745,6 +749,15 @@ impl<'a> Checker<'a> {
         }
         for t in found {
             self.shapes.settle(t);
+        }
+        Ok(())
+    }
+
+    /// Checks that a variable, a field or an array item can have this type.
+    fn can_be_stored(&self, t: Ty, span: Span) -> Res<()> {
+        // `never` is also what a function returns that failed to check, which is reported already.
+        if t == VOID || (t == NEVER && self.errors.is_empty()) {
+            return err(span, format!("nothing can hold a value of type `{}`, because there is none", self.show(t)));
         }
         Ok(())
     }

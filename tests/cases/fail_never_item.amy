@@ -1,0 +1,5 @@
+// `map` would make an array of values that do not exist.
+function stop(): never { panic("stopped") }
+print([1].map(x => stop() + x).length)
+//! 3: nothing can hold a value of type `never`, because there is none
+//? one report

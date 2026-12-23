@@ -1,0 +1,12 @@
+struct Empty { nothing: void }
+
+function item() { let xs: void[] = [] }
+function field() { let e: Empty | null = null }
+function show<X>(x: X) { print(1) }
+function parameter() { show(print(2)) }
+item()
+field()
+parameter()
+//! 3: nothing can hold a value of type `void`
+//! 4: nothing can hold a value of type `void`
+//! 5: nothing can hold a value of type `void`
