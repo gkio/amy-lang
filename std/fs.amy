@@ -78,6 +78,7 @@ function readAll(file: i32, mut out: u8[]): bool {
     const size = lseek(file, 0, 2);
     lseek(file, 0, 0);
     const known = size > 0 && size < 1 << 40;
+    if (!known) flush();
     // One byte more than there should be, so that the end shows without another call.
     out.reserve(known ? size + 1 : 65536);
     while (true) {

@@ -49,6 +49,9 @@ pub struct Program {
     pub main: Function,
     /// The function that prints an error nothing handled.
     pub report: usize,
+    /// Writes what was printed, and the same for the end of the program.
+    pub flush: usize,
+    pub finish: usize,
 }
 
 /// What the struct types in use are made of.
@@ -87,6 +90,8 @@ pub struct Extern {
     pub name: Name,
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// Whether it could wait or print. What the program printed has to be written before that.
+    pub noticeable: bool,
 }
 
 /// Checks a program whose first module is the core library and whose last is the entry file.
@@ -128,7 +133,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         links: Vec::new(),
     };
     c.declare_items();
-    let report = c.core("reportError");
+    let [report, flush, finish] = ["reportError", "flush", "finish"].map(|name| c.core(name));
     c.module = modules.len() - 1;
     let main = c.main();
     // Checking an instance can add more; the list doubles as the queue.
@@ -158,7 +163,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report }))
+    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report, flush, finish }))
 }
 
 struct Checker<'a> {
@@ -386,8 +391,13 @@ impl<'a> Checker<'a> {
 
     /// The instance of a function of the core library that is not generic.
     fn core(&mut self, name: &'static str) -> usize {
+        self.instance(self.core_function(name), Vec::new())
+    }
+
+    /// The declaration of a function of the core library.
+    fn core_function(&self, name: &'static str) -> usize {
         let Item::Func(decl) = self.scopes[0][&Name::new(name)].item else { unreachable!("`{name}` is a function") };
-        self.instance(decl, Vec::new())
+        decl
     }
 
     // ---- declarations ----
@@ -702,13 +712,16 @@ impl<'a> Checker<'a> {
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
         let by_value = signature.params.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
-        if by_value.chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..))) {
+        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..))) {
             // Fields are reordered, and C has its own rules for passing structs in registers.
             return err(func.span, "extern functions cannot take or return structs");
         }
-        let params = func.params.iter().zip(signature.params).map(|(p, t)| self.passed(t, p.mode)).collect();
+        let params = func.params.iter().zip(&signature.params).map(|(p, t)| self.passed(*t, p.mode)).collect();
         self.extern_ids.insert(decl, self.externs.len());
-        self.externs.push(Extern { name: func.name, params, ret });
+        // The standard library knows when it waits, and what only takes and returns fractions is mathematics.
+        let standard = self.modules[self.decls[decl].module].standard;
+        let noticeable = !standard && !by_value.chain([ret]).all(|t| self.types.is_float(t));
+        self.externs.push(Extern { name: func.name, params, ret, noticeable });
         Ok(())
     }
 

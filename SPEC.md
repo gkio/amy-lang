@@ -264,6 +264,10 @@ print([1, 2, 3].last())
 
 A type can be printed and used in templates if it has a method `format(mut out: string)`.
 
+A terminal shows every printed line at once. A file or another program gets them together: when there are 64 KiB, when
+the program waits for input or a request, and when it ends, however it does. The same happens before every call of a C function, except for those that only take and
+return `f32` and `f64`.
+
 ## Arrays
 
 `[a, b]` makes an array; an empty one needs a type. `xs[i]` stops the program with a panic if there is

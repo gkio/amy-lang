@@ -2,7 +2,7 @@
 use super::body::chooses;
 use super::{node, Checker, Item};
 use crate::ast::*;
-use crate::hir::{Callee, Intrinsic, E, K};
+use crate::hir::{Binding, Callee, Intrinsic, E, K};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
@@ -38,7 +38,15 @@ impl Checker<'_> {
         }
         let target = match kind {
             ExprKind::Ident(name) => match self.lookup(name) {
-                Some(Item::Func(decl)) => Target { decl, targs: Vec::new(), receiver: None },
+                Some(Item::Func(decl)) => {
+                    if let [only] = args.ids().collect::<Vec<_>>()[..]
+                        && let ExprKind::Template(parts) = self.ast().exprs[only].kind
+                        && decl == self.core_function("print")
+                    {
+                        return self.print_template(parts, span);
+                    }
+                    Target { decl, targs: Vec::new(), receiver: None }
+                }
                 None if name.text().starts_with("__") => return self.intrinsic(name, explicit, args, span),
                 _ => return err(at, format!("`{name}` is not a function")),
             },
@@ -70,9 +78,20 @@ impl Checker<'_> {
 
     /// Calls a function of the core library.
     pub(super) fn call_core(&mut self, name: &'static str, args: Vec<E>, span: Span) -> Res<E> {
-        let Item::Func(decl) = self.scopes[0][&Name::new(name)].item else { unreachable!("`{name}` is a function") };
-        let target = Target { decl, targs: Vec::new(), receiver: None };
+        let target = Target { decl: self.core_function(name), targs: Vec::new(), receiver: None };
         self.apply(target, List::default(), args.into_iter().map(Arg::Made).collect(), None, span)
+    }
+
+    /// Prints a template without making a text of it first.
+    fn print_template(&mut self, parts: List<Expr>, span: Span) -> Res<E> {
+        let mut code = Vec::new();
+        let line = self.call_core("takeLine", Vec::new(), span)?;
+        let line = self.keep(line, Binding::Let, &mut code);
+        let line = self.template(node(K::Seq(code, line.into()), STR, span), parts, span)?;
+        let K::Seq(mut code, line) = line.k else { unreachable!("it started as one") };
+        let printed = self.call_core("printLine", vec![*line], span)?;
+        code.push(printed);
+        Ok(node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span))
     }
 
     fn intrinsic(&mut self, name: Name, targs: List<TyExpr>, args: List<Expr>, span: Span) -> Res<E> {

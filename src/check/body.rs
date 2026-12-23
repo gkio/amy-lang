@@ -202,7 +202,7 @@ impl Checker<'_> {
     }
 
     /// Adds a statement storing `e` in a local the program cannot name, and returns that local.
-    fn keep(&mut self, e: E, binding: Binding, code: &mut Vec<E>) -> E {
+    pub(super) fn keep(&mut self, e: E, binding: Binding, code: &mut Vec<E>) -> E {
         let (ty, span) = (e.ty, e.span);
         let l = self.declare(Name::new("(hidden)"), ty, binding, span);
         code.push(node(K::Let(l, Some(e.into())), VOID, span));
@@ -401,6 +401,14 @@ impl Checker<'_> {
         Ok(node(K::Seq(code, text.into()), STR, span))
     }
 
+    /// Appends the parts of a template to a text.
+    pub(super) fn template(&mut self, start: E, parts: List<Expr>, span: Span) -> Res<E> {
+        parts.ids().try_fold(start, |text, part| {
+            let part = self.expr(part, None)?;
+            self.concat(text, part, span)
+        })
+    }
+
     fn append(&mut self, text: &E, part: E, code: &mut Vec<E>) -> Res<()> {
         let K::Local(l) = text.k else { unreachable!("text is built in a local") };
         let span = part.span;
@@ -464,10 +472,7 @@ impl Checker<'_> {
             ExprKind::Str(text) => node(K::Str(text), STR, span),
             ExprKind::Template(parts) => {
                 let start = node(K::Str(Name::new("")), STR, span);
-                parts.ids().try_fold(start, |text, part| {
-                    let part = self.expr(part, None)?;
-                    self.concat(text, part, span)
-                })?
+                self.template(start, parts, span)?
             }
             ExprKind::Array(items) => self.array(items, part, span)?,
             ExprKind::Ident(_) | ExprKind::This => match (self.named(id), kind) {

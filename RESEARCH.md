@@ -20,7 +20,8 @@ only reported by others.
   overflow made a sum about eight times slower, so integers wrap.
 - **The length and address of an array travel in registers.** If a loop reads them from memory again
   in every round, LLVM often cannot vectorise it.
-- **Arrays grow like Rust's `Vec`**: they double, starting at 4 items, or 8 for bytes.
+- **Arrays grow like Rust's `Vec`**: they double, starting at 4 items, or 16 for bytes, which is the least that
+  allocators give out anyway.
 - **Files are read with plain `read`**, asking for one byte more than the file has. That saves the
   second call that normally finds the end. Memory mapping is unsafe if another program shortens the
   file. Reading in parallel helped only from about 16 MB.

@@ -10,9 +10,11 @@ extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
 extern function memchr(text: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function write(file: i32, bytes: Ptr<u8>, size: i64): i64;
 extern function _exit(code: i32): never;
+extern function isatty(file: i32): i32;
 extern function strtod(text: Ptr<u8>, end: Ptr<Ptr<u8>>): f64;
 extern function amy_highHalf(a: u64, b: u64): u64;
 extern function amy_powersOfTen(): Ptr<u64>;
+extern function amy_output(): Ptr<Output>;
 
 /// Items stored one after another. A string literal has a length but no room: its bytes are part
 /// of the program, so they are copied before the first change and never freed.
@@ -212,7 +214,7 @@ function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
   // Doubling keeps the total work of many pushes proportional to their number.
   let more = room * 2;
   if (more < least) more = least;
-  const smallest = size == 1 ? 8 : size <= 1024 ? 4 : 1;
+  const smallest = size == 1 ? 16 : size <= 1024 ? 4 : 1;
   if (more < smallest) more = smallest;
   // `least` is negative if adding to the length overflowed.
   if (least < 0 || more > 9223372036854775807 / size) panic("array too large");
@@ -372,10 +374,15 @@ extend<T> T[] {
 
 // ---- turning values into text ----
 
+function pairsOfDigits(): ref string {
+  return "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+}
+
 function countDigits(n: u64): i64 {
   let count = 1;
-  for (let rest = n / 10; rest > 0; rest /= 10) count++;
-  return count;
+  let rest = n;
+  for (; rest >= 10000; rest /= 10000) count += 4;
+  return count + (rest >= 10 ? 1 : 0) + (rest >= 100 ? 1 : 0) + (rest >= 1000 ? 1 : 0);
 }
 
 /// Writes the last `count` digits of `n`, with zeros in front if it has fewer.
@@ -383,11 +390,18 @@ function digits(mut out: string, n: u64, count: i64) {
   mut bytes = out._bytes;
   bytes.reserve(count);
   unsafe {
+    const to = __address(bytes._items[bytes.length]);
+    // Two digits at a time take half the divisions.
+    const pairs = pairsOfDigits()._bytes._items;
     let rest = n;
-    for (let at = bytes.length + count - 1; at >= bytes.length; at--) {
-      bytes._items[at] = (rest % 10) as u8 + 48;
-      rest /= 10;
+    let at = count;
+    for (; at >= 2; at -= 2) {
+      const pair = (rest % 100 * 2) as i64;
+      to[at - 2] = pairs[pair];
+      to[at - 1] = pairs[pair + 1];
+      rest /= 100;
     }
+    if (at == 1) to[0] = (rest % 10) as u8 + 48;
   }
   bytes.length += count;
 }
@@ -612,12 +626,67 @@ function writeAll(file: i32, bytes: u8[]): bool {
   return true;
 }
 
+/// What was printed. It is collected, since every call of the system takes as long as making many lines. A terminal
+/// gets each line at once. Anything else gets them when there are 64 KiB, when the program waits for something, and
+/// when it ends.
+struct Output {
+  text: string
+  /// Memory for the next line.
+  line: string
+  /// Whether it goes to a terminal: 1 or -1, and 0 before the first line.
+  terminal: i64
+}
+
 /// Writes a value and a line break to standard output.
 export function print<T>(value: T) {
-  let line = "";
+  let line = takeLine();
   value.format(mut line);
+  printLine(line);
+}
+
+/// An empty text with the memory of the last line. It is taken out of `Output`, because a `format` of the program can
+/// print something itself.
+function takeLine(): string {
+  unsafe {
+    mut output = amy_output()[0];
+    let line = __read(output.line);
+    __write(output.line, "");
+    return line;
+  }
+}
+
+function printLine(own line: string) {
   line.push("\n");
-  writeAll(1, line._bytes);
+  unsafe {
+    mut output = amy_output()[0];
+    if (output.terminal == 0) output.terminal = isatty(1) == 0 ? -1 : 1;
+    if (output.text.length + line.length > 65536) flush();
+    if (line.length > 65536) { writeAll(1, line._bytes); return; }
+    output.text.push(line);
+    if (output.terminal == 1) flush();
+    line._bytes.clear();
+    output.line = line;
+  }
+}
+
+/// Writes what was printed. Has to be called before the program waits for anything.
+function flush() {
+  unsafe {
+    mut text = amy_output()[0].text;
+    if (text.length == 0) return;
+    writeAll(1, text._bytes);
+    text._bytes.clear();
+  }
+}
+
+/// Called when the program ends, in whatever way.
+function finish() {
+  flush();
+  unsafe {
+    mut output = amy_output()[0];
+    output.text = "";
+    output.line = "";
+  }
 }
 
 /// What can be thrown.
@@ -653,12 +722,14 @@ function unboxError(box: Ptr<Error>): Error {
 /// Prints an error that nothing handled, and the line it came from.
 function reportError(box: Ptr<Error>, line: string) {
   const text = `error: ${unboxError(box)}\n --> ${line}\n`;
+  flush();
   writeAll(2, text._bytes);
 }
 
 /// Stops the program with a message on standard error.
 export function panic(message: string): never {
   const line = `panic: ${message}\n`;
+  finish();
   writeAll(2, line._bytes);
   unsafe { _exit(101); }
 }

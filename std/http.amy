@@ -281,6 +281,7 @@ export struct Server {
 
   /// Waits until some socket is ready.
   mut _wait() {
+    flush();
     this._watcher.wait(this._paused ? 100 : -1);
     this._at = 0;
     if (this._paused) this._watcher.change(this._listener.number, true, false);

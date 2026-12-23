@@ -12,6 +12,7 @@ use std::fmt::Write;
 /// Everything a program needs besides its own code: a way to stop with a message.
 const PRELUDE: &str = "
 define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn nounwind {
+  call void @amy.finish()
   %n = call i64 @write(i32 2, ptr %text, i64 %len)
   call void @_exit(i32 101)
   unreachable
@@ -22,8 +23,10 @@ define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn noun
 const VIEW: &str = "{ ptr, i64 }";
 
 /// What the standard library declares as `extern` but gets from here: an argument of the program as
-/// C text, or null after the last, and the upper half of a 128-bit product.
+/// C text, or null after the last, the upper half of a 128-bit product, and the `Output` of the program.
 const HELPERS: &str = "
+@amy.output = internal global [7 x i64] zeroinitializer
+define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 @amy.arguments = internal global ptr null
 define internal ptr @amy_argument(i64 %i) nounwind {
   %arguments = load ptr, ptr @amy.arguments
@@ -49,6 +52,7 @@ const MAIN: &str = "
 define i32 @main(i32 %count, ptr %arguments) nounwind {
   store ptr %arguments, ptr @amy.arguments
   %status = call i32 @amy.main()
+  call void @amy.finish()
   ret i32 %status
 }
 ";
@@ -61,6 +65,7 @@ define i32 @main(i32 %count, ptr %arguments) nounwind {
   store ptr %arguments, ptr @amy.arguments
   %before = call i64 @__sanitizer_get_current_allocated_bytes()
   %status = call i32 @amy.main()
+  call void @amy.finish()
   %after = call i64 @__sanitizer_get_current_allocated_bytes()
   %leaks = icmp ne i64 %before, %after
   br i1 %leaks, label %leak, label %clean
@@ -76,7 +81,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_highHalf", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output",  "amy_highHalf", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -84,6 +89,9 @@ pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String 
         g.external(external);
     }
     g.function("@amy.main", &program.main, Exit::Status);
+    let finish = g.symbol(program.finish);
+    g.want(Wanted::Function(program.finish));
+    g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{ call void {finish}() ret void }}\n"));
     // Only what the program can reach. Generating one function can ask for more.
     while let Some(id) = g.wanted.pop() {
         match id {
@@ -839,7 +847,15 @@ impl Gen<'_> {
                 self.want(Wanted::Function(*id));
                 (self.symbol(*id), false, self.p.functions[*id].fails)
             }
-            Callee::Extern(id) => (format!("@{}", self.p.externs[*id].name), true, false),
+            Callee::Extern(id) => {
+                let external = &self.p.externs[*id];
+                if external.noticeable {
+                    let flush = self.symbol(self.p.flush);
+                    self.want(Wanted::Function(self.p.flush));
+                    emit!(self, "call void {flush}()");
+                }
+                (format!("@{}", external.name), true, false)
+            }
             Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };
         let mut list: Vec<_> = into.map(|to| format!("ptr {to}")).into_iter().collect();

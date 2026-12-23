@@ -18,4 +18,4 @@ export function args(): string[] {
 }
 
 /// Ends the program at once. Nothing is dropped first.
-export function quit(code: i32): never { unsafe { exit(code); } }
+export function quit(code: i32): never { finish(); unsafe { exit(code); } }

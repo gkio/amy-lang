@@ -1,0 +1,63 @@
+//! What a program prints is collected before it is written. None of it may get lost or come too late.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn amy(name: &str, code: &str) -> Command {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("print_{name}.amy"));
+    std::fs::write(&path, code).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+    command.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).arg("run").arg(path);
+    command
+}
+
+/// However a program ends, everything comes out, in order. Some of it is longer than what is collected at a time.
+#[test]
+fn writes_everything_before_the_end() {
+    let print = "const long = \"x\".repeat(100000)
+        for (let i = 0; i < 20000; i++) { print(`line ${i}`); if (i % 7000 == 0) print(long) }\n";
+    let mut expected = String::new();
+    for i in 0..20000 {
+        expected += &format!("line {i}\n");
+        if i % 7000 == 0 {
+            expected += &("x".repeat(100000) + "\n");
+        }
+    }
+    let ends = [
+        ("return", "", 0),
+        ("quit", "import { quit } from \"process\"\nquit(3)", 3),
+        ("throw", "throw new Error(\"stop\")", 1),
+        ("panic", "panic(\"stop\")", 101),
+        ("bounds", "const xs = [1]\nprint(xs[long.length])", 101),
+    ];
+    std::thread::scope(|scope| {
+        for (name, end, status) in ends {
+            let expected = &expected;
+            scope.spawn(move || {
+                let (import, end) = end.split_once('\n').filter(|(first, _)| first.starts_with("import")).unwrap_or(("", end));
+                let output = amy(name, &format!("{import}\n{print}{end}\n")).output().unwrap();
+                assert_eq!(output.status.code(), Some(status), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+                assert!(output.stdout == expected.as_bytes(), "{name}: wrong output");
+            });
+        }
+    });
+}
+
+/// Another program may only go on after it has read what was printed.
+#[test]
+fn writes_before_it_waits() {
+    let code = "import { readFile } from \"fs\"
+        print(\"your name?\")
+        const name = try readFile(\"/dev/stdin\")
+        print(`hello ${name}`)\n";
+    let mut child = amy("waits", code).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut question = String::new();
+    out.read_line(&mut question).unwrap();
+    assert_eq!(question, "your name?\n");
+    child.stdin.take().unwrap().write_all(b"Ann").unwrap();
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "hello Ann\n");
+    assert!(child.wait().unwrap().success());
+}
