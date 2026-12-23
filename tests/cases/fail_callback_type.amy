@@ -1,0 +1,6 @@
+extern function qsort(items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): void
+let xs = [2, 1]
+function less(a: Ptr<i64>, b: Ptr<i64>): bool { return true }
+unsafe { qsort(__address(xs[0]), 2, 8, less) }
+//! 4: expected (Ptr<i64>, Ptr<i64>) => i32, but `less` is (Ptr<i64>, Ptr<i64>) => bool
+//? one report

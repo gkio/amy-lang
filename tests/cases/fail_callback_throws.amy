@@ -1,0 +1,6 @@
+extern function qsort(items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): void
+let xs = [2, 1]
+function bad(a: Ptr<i64>, b: Ptr<i64>): i32 throws { throw new Error("x") }
+unsafe { qsort(__address(xs[0]), 2, 8, bad) }
+//! 4: an error cannot leave a function that C calls
+//? one report

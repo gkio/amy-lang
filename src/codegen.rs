@@ -1,5 +1,5 @@
 //! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
-use crate::ast::{BinOp, UnOp};
+use crate::ast::{BinOp, Library, UnOp};
 use crate::build::Mode;
 use crate::check::{Extern, Program};
 use crate::hir::{Callee, Function, Intrinsic, E, K, L};
@@ -10,6 +10,21 @@ use crate::source::{Sources, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+/// What the library calls before the program ends because of a panic. This does what is still to be done, once there
+/// was anything. `cleanup/registry.amy` keeps the function for it, in the first field of its `Registry`.
+const CLEAN_UP: &str = "define internal void @amy_cleanUp(ptr %text, i64 %length) nounwind {
+  %function = load atomic ptr, ptr @amy.cleanups acquire, align 8
+  %none = icmp eq ptr %function, null
+  br i1 %none, label %done, label %some
+some:
+  call void %function(ptr %text, i64 %length)
+  br label %done
+done:
+  ret void
+}
+";
+const NO_CLEAN_UP: &str = "define internal void @amy_cleanUp(ptr %text, i64 %length) alwaysinline nounwind { ret void }\n";
+
 
 /// The LLVM type of a borrowed array or string.
 const VIEW: &str = "{ ptr, i64 }";
@@ -19,7 +34,7 @@ const VIEW: &str = "{ ptr, i64 }";
 /// of a number, the places where new boxes come from, how many of the next 16 bytes can be copied into or out of JSON text as they are, the
 /// `Output` of the program, and the random numbers for hashes.
 const HELPERS: &str = "
-@amy.output = internal global [7 x i64] zeroinitializer
+@amy.output = internal global [9 x i64] zeroinitializer
 define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 @amy.secrets = internal global [2 x i64] zeroinitializer
 define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
@@ -110,7 +125,7 @@ define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
 }
 ";
 
-/// What the standard library declares as `extern` for failures and logs. Each is left out of programs that do not call it.
+/// What the standard library declares as `extern` for some of what it does. Each is left out of programs that do not call it.
 const OPTIONAL: &[(&str, &str)] = &[
     ("amy_failure", "@amy.failure = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_failure() alwaysinline ATTRIBUTES { ret ptr @amy.failure }\n"),
     ("amy_program", "@amy.program = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_program() alwaysinline ATTRIBUTES { ret ptr @amy.program }\n"),
@@ -118,6 +133,15 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
     ("amy_calls", CALLS),
     ("amy_window", WINDOW),
+    ("amy_minimum", "declare double @llvm.minimum.f64(double, double)\ndefine internal double @amy_minimum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.minimum.f64(double %a, double %b)\n  ret double %n\n}\n"),
+    ("amy_maximum", "declare double @llvm.maximum.f64(double, double)\ndefine internal double @amy_maximum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.maximum.f64(double %a, double %b)\n  ret double %n\n}\n"),
+    ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
+    ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    // For what C may do on another thread. Those that change something order everything around them.
+    ("amy_load", "define internal i64 @amy_load(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p acquire, align 8\n  ret i64 %n\n}\n"),
+    ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
+    ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
+    ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
 ];
 
 /// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
@@ -132,9 +156,8 @@ define internal ptr @amy_calls() noinline ATTRIBUTES {
 }
 ";
 
-/// Asks for the size of a terminal. Functions like `ioctl` cannot be declared in Amy.
+/// Asks for the size of a terminal. Needs a declaration of `ioctl`, which the program can have as well.
 const WINDOW: &str = "
-declare i32 @ioctl(i32, i64, ...)
 define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
   %result = call i32 (i32, i64, ...) @ioctl(i32 %file, i64 REQUEST, ptr %size)
   ret i32 %result
@@ -174,12 +197,19 @@ clean:
 }
 ";
 
-pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
+/// LLVM IR, and the libraries that the functions it calls are in.
+pub struct Generated {
+    pub ir: String,
+    /// By name, such as "z" for libz.
+    pub libraries: Vec<String>,
+}
+
+pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
     let layouts = layouts(&program.types, &program.shapes);
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
     let attributes = if mode == Mode::Sanitized { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
+    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), asked: HashSet::new(), stored: HashMap::new(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -199,6 +229,8 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
             Wanted::Function(id) => g.function(Some(id), &program.functions[id]),
             Wanted::Drop(ty) => g.drop_function(ty, false),
             Wanted::DropBox(ty) => g.drop_function(ty, true),
+            Wanted::ForC(id) => g.function_for_c(id),
+            Wanted::Table(id) => g.table(id),
         }
     }
     if g.module.contains(&format!("@{POWERS}(")) {
@@ -207,10 +239,16 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     if g.module.contains("@amy_places(") {
         g.texts();
     }
+    if g.module.contains("@amy_cleanUp(") {
+        g.module.push_str(if g.module.contains("@amy_cleanups(") { CLEAN_UP } else { NO_CLEAN_UP });
+    }
     // What a terminal is asked for its size with.
     let request = if cfg!(target_os = "linux") { "21523" } else { "1074295912" };
     for (name, definition) in OPTIONAL {
         if g.module.contains(&format!("@{name}(")) {
+            if *name == "amy_window" {
+                g.declare("ioctl", "i32 @ioctl(i32, i64, ...)");
+            }
             g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request));
         }
     }
@@ -223,7 +261,8 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     for id in FIRST_LOOP..FIRST_LOOP + g.loops {
         writeln!(g.module, "!{id} = distinct !{{!{id}, !6}}").unwrap();
     }
-    g.module
+    let libraries = g.libraries();
+    Generated { ir: g.module, libraries }
 }
 
 struct Gen<'a> {
@@ -243,7 +282,11 @@ struct Gen<'a> {
     sources: &'a Sources,
     module: String,
     strings: u32,
+    /// The names of the types that values in tables have.
+    stored: HashMap<String, String>,
     declared: HashSet<String>,
+    /// The files whose `extern` functions are called.
+    asked: HashSet<usize>,
     /// Functions called so far, and those among them still to be generated.
     known: HashSet<Wanted>,
     wanted: Vec<Wanted>,
@@ -260,6 +303,10 @@ enum Wanted {
     Drop(Ty),
     /// The same for a value in a box, which it frees as well.
     DropBox(Ty),
+    /// What C calls to call a function.
+    ForC(usize),
+    /// Index into `Program::tables`.
+    Table(usize),
 }
 
 /// What a function returns.
@@ -308,6 +355,14 @@ struct Code {
     roomy: Vec<*const E>,
     /// The addresses of local variables that are not in a slot of their own.
     homes: HashMap<usize, String>,
+}
+
+/// The size of a part of a table, its LLVM type and its value.
+type Part = (u64, (String, String));
+
+/// Nothing but zeros.
+fn gap(size: u64) -> Part {
+    (size, (format!("[{size} x i8]"), "zeroinitializer".into()))
 }
 
 /// Changing a number, in an array or in a struct, changes neither the address nor the length of any array.
@@ -359,7 +414,8 @@ fn stops(program: &Program, mode: Mode) -> (HashSet<Wanted>, HashMap<Wanted, Vec
                 stops.insert(id);
             }
             match &e.k {
-                K::Call(Callee::Fn(id), _) => called.push(Wanted::Function(*id)),
+                // Whoever gets the address of a function calls it at some time.
+                K::Call(Callee::Fn(id), _) | K::Code(id) | K::ForC(id, _) => called.push(Wanted::Function(*id)),
                 K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
                 _ => {}
             }
@@ -382,7 +438,7 @@ fn stops(program: &Program, mode: Mode) -> (HashSet<Wanted>, HashMap<Wanted, Vec
     }
     let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
     visit(&program.main.code, &mut |e| {
-        if let K::Call(Callee::Fn(id), _) = e.k {
+        if let K::Call(Callee::Fn(id), _) | K::Code(id) | K::ForC(id, _) = e.k {
             next.push(Wanted::Function(id));
         }
     });
@@ -725,7 +781,7 @@ impl Gen<'_> {
 {give_back}  ret void
 }}").unwrap();
         let threads = self.p.externs.iter().any(|e| e.name.text() == "pthread_create");
-        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !threads && self.mode != Mode::Sanitized).unwrap();
+        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !threads && !self.p.calls_back && self.mode != Mode::Sanitized).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
     }
 
@@ -753,9 +809,55 @@ impl Gen<'_> {
     }
 
     fn external(&mut self, e: &Extern) {
-        let params: Vec<_> = e.params.iter().map(|t| format!("{}{}", self.ll(*t), self.extension(*t))).collect();
+        let mut params: Vec<_> = e.params.iter().map(|t| format!("{}{}", self.ll(*t), self.extension(*t))).collect();
+        if e.variadic {
+            params.push("...".into());
+        }
         let (ext, ret) = (self.extension(e.ret), self.ll(e.ret));
-        self.declare(e.name.text(), &format!("{ext} {ret} @{}({})", e.name, params.join(", ")));
+        // So LLVM can use an instruction instead, and leaves out what it knows already.
+        let pure = if e.pure { " nounwind willreturn memory(none)" } else { "" };
+        self.declare(e.name.text(), &format!("{ext} {ret} @{}({}){pure}", e.name, params.join(", ")));
+    }
+
+    /// The names of the libraries of the files that use theirs, each once, and what has the linker of macOS look for them
+    /// without being told by whoever starts it. One that needs another has to come before it.
+    fn libraries(&mut self) -> Vec<String> {
+        let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
+        let all: Vec<Library> = asked.flat_map(|(_, libraries)| libraries).copied().collect();
+        let once: Vec<Library> = all.iter().enumerate().filter(|(i, library)| !all[i + 1..].contains(library)).map(|(_, library)| *library).collect();
+        if cfg!(target_os = "macos") && !once.is_empty() {
+            let first = FIRST_LOOP + self.loops;
+            let numbers: Vec<_> = (0..once.len()).map(|i| format!("!{}", first + i)).collect();
+            writeln!(self.module, "!llvm.linker.options = !{{{}}}", numbers.join(", ")).unwrap();
+            for (i, library) in once.iter().enumerate() {
+                let option = if library.framework { "-framework\", !\"" } else { "-l" };
+                writeln!(self.module, "!{} = !{{!\"{option}{}\"}}", first + i, library.name).unwrap();
+            }
+        }
+        once.iter().map(|library| library.name.to_string()).collect()
+    }
+
+    /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
+    /// expects nothing of what it gets and says what it returns. An arrow function also wants the variables around it,
+    /// of which there are none.
+    fn function_for_c(&mut self, id: usize) {
+        self.want(Wanted::Function(id));
+        let function = self.symbol(id);
+        let f = &self.p.functions[id];
+        let (mut params, mut args) = (Vec::new(), Vec::new());
+        for (i, l) in f.params.iter().enumerate() {
+            let ty = f.locals[*l].ty;
+            if self.p.types.is_borrow(ty) {
+                args.push("ptr %none".into());
+                continue;
+            }
+            params.push(format!("{} %{i}", self.ll(ty)));
+            args.push(format!("{} %{i}", self.ll(ty)));
+        }
+        let (ext, ret) = (self.extension(f.ret), self.ll(f.ret));
+        let (params, args) = (params.join(", "), args.join(", "));
+        let (result, returned) = if ret == "void" { ("", "") } else { ("%result = ", " %result") };
+        writeln!(self.module, "define internal{ext} {ret} @forC.{id}({params}) {}{FRAME} {{\n  %none = alloca i64\n  {result}call {ret} {function}({args})\n  ret {ret}{returned}\n}}", self.attributes).unwrap();
     }
 
     /// The texts from which a failure learns where it is, in the form of a struct with four strings.
@@ -913,10 +1015,14 @@ impl Gen<'_> {
         }
     }
 
+    fn constant_name(&mut self) -> String {
+        self.strings += 1;
+        format!("@text.{}", self.strings - 1)
+    }
+
     /// A private constant holding `text`.
     fn string(&mut self, text: &str) -> String {
-        let name = format!("@text.{}", self.strings);
-        self.strings += 1;
+        let name = self.constant_name();
         let mut bytes = String::new();
         for b in text.bytes() {
             match b {
@@ -926,6 +1032,85 @@ impl Gen<'_> {
         }
         writeln!(self.module, "{name} = private unnamed_addr constant [{} x i8] c\"{bytes}\"", text.len()).unwrap();
         name
+    }
+
+    /// The global that holds a table, whose types and values say everything about it.
+    fn table(&mut self, id: usize) {
+        let table = &self.p.tables[id];
+        let (ty, value) = self.constant(table);
+        writeln!(self.module, "@table.{id} = internal unnamed_addr constant {ty} {value}, align {}", self.align(table.ty)).unwrap();
+    }
+
+    /// The LLVM type and the value of a part of a table, as it is in memory. Two values of one type can have different
+    /// ones here, since a choice looks like the member that it is.
+    fn constant(&mut self, e: &E) -> (String, String) {
+        // Without room, an array is never freed.
+        let array = |items: &str, length: usize| ("<{ ptr, i64, i64 }>".into(), format!("<{{ ptr {items}, i64 {length}, i64 0 }}>"));
+        match &e.k {
+            K::Str(text) => array(&self.string(text.text()), text.text().len()),
+            K::Items(items) if items.is_empty() => array("null", 0),
+            K::Items(items) => {
+                let parts: Vec<_> = items.iter().map(|item| self.constant(item)).collect();
+                let (ty, value) = if parts.iter().all(|(ty, _)| *ty == parts[0].0) {
+                    let values: Vec<_> = parts.iter().map(|(ty, value)| format!("{ty} {value}")).collect();
+                    (format!("[{} x {}]", parts.len(), parts[0].0), format!("[{}]", values.join(", ")))
+                } else {
+                    self.packed(parts)
+                };
+                array(&self.constant_at(&ty, &value, self.align(items[0].ty)), items.len())
+            }
+            K::Struct(values) => {
+                let offsets = &self.layouts[&e.ty].offsets;
+                let mut order: Vec<_> = values.iter().map(|(i, value)| (offsets[*i], value)).collect();
+                order.sort_by_key(|(offset, _)| *offset);
+                let parts = order.into_iter().map(|(_, value)| (self.size(value.ty), self.constant(value))).collect();
+                self.filled(parts, self.size(e.ty))
+            }
+            K::Null if self.layout(e.ty).is_some() => self.filled(Vec::new(), self.size(e.ty)),
+            K::Choice(i, value) => {
+                let inside = if self.is_boxed(e.ty, *i) {
+                    let (ty, inside) = self.constant(value);
+                    (8, ("ptr".into(), self.constant_at(&ty, &inside, self.align(value.ty))))
+                } else {
+                    (self.size(value.ty), self.constant(value))
+                };
+                let Some(tag) = self.layouts[&e.ty].tag.filter(|_| self.nullable_union(e.ty).is_none()) else { return inside.1 };
+                let parts = [inside.clone(), gap(tag - inside.0), (1, ("i8".into(), (i + 1).to_string()))];
+                self.filled(parts.into(), self.size(e.ty))
+            }
+            _ => (self.ll(e.ty).into(), self.value(e)),
+        }
+    }
+
+    /// Parts one after another, each with its size, and zeros up to the size of the whole.
+    fn filled(&mut self, mut parts: Vec<Part>, size: u64) -> (String, String) {
+        parts.push(gap(size - parts.iter().map(|(size, _)| size).sum::<u64>()));
+        self.packed(parts.into_iter().filter(|(size, _)| *size > 0).map(|(_, part)| part).collect())
+    }
+
+    /// A struct of these parts without gaps. Its type gets a name, so that a long table does not repeat it.
+    fn packed(&mut self, parts: Vec<(String, String)>) -> (String, String) {
+        let types: Vec<_> = parts.iter().map(|(ty, _)| ty.as_str()).collect();
+        let values: Vec<_> = parts.iter().map(|(ty, value)| format!("{ty} {value}")).collect();
+        let (ty, value) = (format!("<{{ {} }}>", types.join(", ")), format!("<{{ {} }}>", values.join(", ")));
+        let count = self.stored.len();
+        let name = self.stored.entry(ty).or_insert_with_key(|ty| {
+            let name = format!("%stored.{count}");
+            writeln!(self.module, "{name} = type {ty}").unwrap();
+            name
+        });
+        (name.clone(), value)
+    }
+
+    /// The address of a private constant.
+    fn constant_at(&mut self, ty: &str, value: &str, align: u64) -> String {
+        let name = self.constant_name();
+        writeln!(self.module, "{name} = private unnamed_addr constant {ty} {value}, align {align}").unwrap();
+        name
+    }
+
+    fn align(&self, ty: Ty) -> u64 {
+        self.layout(ty).map_or_else(|| scalar(&self.p.types, ty).unwrap().1, |l| l.align)
     }
 
     // ---- types ----
@@ -960,7 +1145,7 @@ impl Gen<'_> {
             T::Float(32) => "float",
             T::Float(_) => "double",
             T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
-            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -1164,6 +1349,10 @@ impl Gen<'_> {
                 let (ty, tag, address) = (self.ll(e.ty), self.tag(e), self.address(e));
                 self.op(format_args!("load {ty}, ptr {address}{tag}"))
             }
+            K::Table(id) => {
+                self.want(Wanted::Table(*id));
+                if self.ll(e.ty) == VIEW { self.op(format_args!("load {VIEW}, ptr @table.{id}{HEADER}")) } else { format!("@table.{id}") }
+            }
             K::Borrow(a, _) if self.ll(e.ty) == VIEW => match &a.k {
                 K::Str(text) => {
                     let constant = self.string(text.text());
@@ -1187,6 +1376,15 @@ impl Gen<'_> {
             }
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
             K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
+            K::Intrinsic(Intrinsic::Threaded, ..) => self.p.calls_back.to_string(),
+            K::Code(id) => {
+                self.want(Wanted::Function(*id));
+                self.symbol(*id)
+            }
+            K::ForC(id, _) => {
+                self.want(Wanted::ForC(*id));
+                format!("@forC.{id}")
+            }
             K::Intrinsic(Intrinsic::NoInline, ..) => {
                 self.code.no_inline = true;
                 String::new()
@@ -1787,6 +1985,10 @@ impl Gen<'_> {
                 }
                 self.member(&address, base.ty, *i)
             }
+            K::Deref(borrow) if let K::Table(id) = borrow.k => {
+                self.want(Wanted::Table(id));
+                format!("@table.{id}")
+            }
             K::Deref(view) if self.ll(view.ty) == VIEW => {
                 // A stored view starts like the array it borrows from, so it can stand in for one.
                 if view.is_place() {
@@ -1897,12 +2099,14 @@ impl Gen<'_> {
             }
             Callee::Extern(id) => {
                 let external = &self.p.externs[*id];
+                self.asked.insert(external.module);
                 if external.noticeable {
                     let flush = self.symbol(self.p.flush);
                     self.want(Wanted::Function(self.p.flush));
                     emit!(self, "call void {flush}()");
                 }
-                (format!("@{}", external.name), true, false)
+                let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
+                (if external.variadic { format!("({}, ...) @{}", fixed.join(", "), external.name) } else { format!("@{}", external.name) }, true, false)
             }
             Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };
@@ -1938,6 +2142,10 @@ impl Gen<'_> {
 
     /// With `into`, each side writes its struct there instead of producing an operand.
     fn branch(&mut self, cond: &E, then: &E, other: &E, ty: Ty, into: Option<&str>) -> String {
+        // Programs without other threads do not even have what is only for them.
+        if let K::Intrinsic(Intrinsic::Threaded, ..) = cond.k {
+            return self.value_or_write(if self.p.calls_back { then } else { other }, into);
+        }
         let cond = self.value(cond);
         let [yes, no] = ["then", "else"].map(|l| self.name(l));
         emit!(self, "br i1 {cond}, label %{yes}, label %{no}");

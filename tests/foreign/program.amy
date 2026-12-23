@@ -1,0 +1,51 @@
+// Everything that goes between Amy and C: extra arguments, functions, and small numbers with whatever is in the rest
+// of a register.
+extern library "amytest"
+extern function sum(kinds: Ptr<u8>, ...): f64
+extern function sum_from_c(cell: Ptr<i64>): f64
+extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+extern function set_visit(visit: ((number: i64, data: Ptr<i64>) => void) | null, data: Ptr<i64>): void
+extern function has_visit(): bool
+extern function run_visits(count: i64): void
+extern function run_apart(count: i64): void
+extern function small(f: (a: i8, b: u8, c: bool) => i8, a: i32, b: i32, c: i32): i8
+extern function widened(f: (a: i8, b: u8, c: bool) => i8, a: i32, b: i32, c: i32): i32
+extern function flag(f: (a: u16) => bool, a: i32): bool
+extern function many(f: (a: f32, b: f64, c: i64, d: Ptr<u8>, e: i32, f: i32, g: i32, h: i32, i: i32, j: i32, k: i16, l: i16) => f32, p: Ptr<u8>): f32
+function add(number: i64, data: Ptr<i64>) { unsafe { data[0] = data[0] + number } }
+function mix(a: i8, b: u8, c: bool): i8 { return c ? a : b as i8 }
+function odd(a: u16): bool { return a % 2 == 1 }
+const max: i8 = 127
+const min: i8 = -128
+const top: u16 = 65535
+const low: i16 = -32768
+const half: f32 = 0.5
+unsafe {
+  const none = "\0".bytes()
+  const ints = "iiiiu\0".bytes()
+  const mixed = "idlidlidlidlidlidlpnu\0".bytes()
+  print(sum(__address(none[0])))
+  print(sum(__address(ints[0]), max, min, top, low, 4294967295 as u32))
+  let cell = [100000]
+  const here = sum(__address(mixed[0]), 1 as i32, half, 1 << 40, 2 as i32, 0.25, 2, true, 0.125, 3, false, half, 4, 5 as i32, half, 5, 6 as i32, half, 6, __address(cell[0]), null, 7 as u32)
+  print(`${here} ${here == sum_from_c(__address(cell[0]))}`)
+  const room = [7 as u8, 7, 7, 7, 7, 7]
+  const format = "%d,%s\0".bytes()
+  print(`${snprintf(__address(room[0]), 5, __address(format[0]), -12, __address(ints[0]))} ${room}`)
+  let total = [0]
+  set_visit(add, __address(total[0]))
+  run_visits(10)
+  run_visits(5)
+  print(total)
+  set_visit((n, data) => { unsafe { data[0] = n; if (n == 2) print(`last ${n}`) } }, __address(total[0]))
+  run_apart(3)
+  print(total)
+  set_visit(null, null)
+  print(has_visit())
+  run_visits(100)
+  print(total)
+  print(`${small(mix, -128, 7, 1)} ${small(mix, 300, 200, 0)} ${widened(mix, -5, 0, 1)} ${widened(mix, 1, 255, 0)}`)
+  print(`${flag(odd, 65535)} ${flag(odd, 65536)} ${flag(a => a == 7, 7)}`)
+  const byte = [9 as u8]
+  print(many((a, b, c, d, e, f, g, h, i, j, k, l) => { unsafe { return a + b as f32 + c as f32 + d[0] as f32 + e as f32 + f as f32 + g as f32 + h as f32 + i as f32 + j as f32 + k as f32 + l as f32 } }, __address(byte[0])))
+}

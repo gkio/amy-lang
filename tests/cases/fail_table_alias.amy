@@ -1,0 +1,5 @@
+struct M { hp: i64 }
+const ms: M[] = [{ hp: 1 }]
+function f() { const m = ms[0]; m.hp = 2 }
+//! 3: cannot change `ms`: it is a constant that functions share
+//? one report

@@ -1,0 +1,84 @@
+//! Plays sound on Linux, with ALSA. `system.macos.amy` has the same functions for macOS.
+//!
+//! Building a program that calls `Audio.open` takes the development files of ALSA: `libasound2-dev` on Debian,
+//! `alsa-lib-devel` on Fedora. Running it takes the library, which every desktop has.
+//!
+//! A thread mixes a block of 10.7 ms and waits until the device has room for it. The device keeps about 32 ms.
+import { Mixer, amy_load, amy_store, mixInto } from "audio/mixer";
+
+extern library "asound";
+extern function snd_pcm_open(pcm: Ptr<Ptr<u8>>, name: Ptr<u8>, direction: i32, mode: i32): i32;
+extern function snd_pcm_set_params(pcm: Ptr<u8>, format: i32, access: i32, channels: u32, rate: u32, resample: i32, microseconds: u32): i32;
+extern function snd_pcm_writei(pcm: Ptr<u8>, frames: Ptr<f32>, count: u64): i64;
+extern function snd_pcm_recover(pcm: Ptr<u8>, error: i32, silent: i32): i32;
+extern function snd_pcm_close(pcm: Ptr<u8>): i32;
+extern function snd_strerror(error: i32): Ptr<u8>;
+extern function strlen(text: Ptr<u8>): i64;
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: (player: Ptr<Player>) => Ptr<u8>, player: Ptr<Player>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+
+const FRAMES = 512;
+
+struct Player {
+  mixer: Ptr<Mixer>
+  pcm: Ptr<u8>
+  block: Ptr<f32>
+  thread: i64
+  /// 1 when the thread should end.
+  closing: i64
+}
+
+export function openDevice(mixer: Ptr<Mixer>): Ptr<u8> throws {
+  const name = "default\0";
+  unsafe {
+    const player = calloc(1, __size<Player>()) as Ptr<Player>;
+    const block = calloc(FRAMES * 2, 4) as Ptr<f32>;
+    if (player == null || block == null) panic("out of memory");
+    player[0].mixer = mixer;
+    player[0].block = block;
+    // SND_PCM_STREAM_PLAYBACK
+    let error = snd_pcm_open(__address(player[0].pcm), name._bytes._items, 0, 0);
+    // SND_PCM_FORMAT_FLOAT_LE, SND_PCM_ACCESS_RW_INTERLEAVED, and let ALSA convert if the device has another format.
+    if (error >= 0) error = snd_pcm_set_params(player[0].pcm, 14, 3, 2, 48000, 1, 32000);
+    if (error >= 0) error = -pthread_create(__address(player[0].thread), null, play, player);
+    if (error < 0) {
+      const reason = snd_strerror(error);
+      const failed = new Error(`cannot open the sound device: ${__text(reason, strlen(reason))}`, "ENODEV");
+      player[0].thread = 0;
+      closeDevice(player as Ptr<u8>, null);
+      throw failed;
+    }
+    return player as Ptr<u8>;
+  }
+}
+
+/// What the thread does. It ends early if the device is gone.
+function play(player: Ptr<Player>): Ptr<u8> {
+  unsafe {
+    const mixer = player[0].mixer;
+    while (amy_load(__address(player[0].closing)) == 0) {
+      mixInto(mixer, player[0].block, FRAMES);
+      let done = 0;
+      while (done < FRAMES) {
+        const count = snd_pcm_writei(player[0].pcm, __address(player[0].block[done * 2]), (FRAMES - done) as u64);
+        if (count >= 0) { done += count; continue; }
+        // Most likely, it ran out of sound.
+        amy_store(__address(mixer[0].late), mixer[0].late + 1);
+        if (snd_pcm_recover(player[0].pcm, count as i32, 1) < 0) return null;
+      }
+    }
+    return null;
+  }
+}
+
+/// Returns when the thread is over.
+export function closeDevice(device: Ptr<u8>, unused: Ptr<u8>) {
+  unsafe {
+    const player = device as Ptr<Player>;
+    amy_store(__address(player[0].closing), 1);
+    if (player[0].thread != 0) pthread_join(player[0].thread, null);
+    if (player[0].pcm != null) snd_pcm_close(player[0].pcm);
+    free(player[0].block as Ptr<u8>);
+    free(device);
+  }
+}

@@ -1,0 +1,134 @@
+//! Adds up sounds. Only the standard library can import this.
+//!
+//! The program and the device run at the same time, and the device must never wait for the program: it has a deadline
+//! every few milliseconds, and everyone hears if it misses one. So the program only sends commands through a ring that
+//! has one writer and one reader, and only the reader ever touches the voices. Mixing takes no lock and no memory, and
+//! calls nothing that could.
+
+export extern function amy_load(number: Ptr<i64>): i64;
+export extern function amy_store(number: Ptr<i64>, value: i64): void;
+
+/// How many commands can wait, and how many voices can play.
+const COMMANDS = 256;
+const VOICES = 32;
+
+export struct Mixer {
+  commands: Ptr<Command>
+  voices: Ptr<Voice>
+  /// How many commands were ever sent, and how many of them the reader has seen.
+  sent: i64
+  seen: i64
+  /// How many frames were mixed, and how often the device ran out of them.
+  mixed: i64
+  late: i64
+}
+
+/// A sound that begins, or with `items` null, one that ends.
+export struct Command { voice: i64, items: Ptr<f32>, frames: i64, channels: i64, left: f32, right: f32, again: bool }
+
+/// A sound that plays. The number is 0 if none does. A later sound has a larger one.
+struct Voice { number: i64, items: Ptr<f32>, frames: i64, channels: i64, position: i64, left: f32, right: f32, again: bool }
+
+export function newMixer(): Ptr<Mixer> {
+  unsafe {
+    const mixer = calloc(1, __size<Mixer>()) as Ptr<Mixer>;
+    const commands = calloc(COMMANDS, __size<Command>()) as Ptr<Command>;
+    const voices = calloc(VOICES, __size<Voice>()) as Ptr<Voice>;
+    if (mixer == null || commands == null || voices == null) panic("out of memory");
+    mixer[0].commands = commands;
+    mixer[0].voices = voices;
+    return mixer;
+  }
+}
+
+export function freeMixer(mixer: Ptr<Mixer>) {
+  unsafe {
+    free(mixer[0].commands as Ptr<u8>);
+    free(mixer[0].voices as Ptr<u8>);
+    free(mixer as Ptr<u8>);
+  }
+}
+
+/// Sends a command. Returns false if too many wait already.
+export function send(mixer: Ptr<Mixer>, command: Command): bool {
+  unsafe {
+    const sent = mixer[0].sent;
+    if (sent - amy_load(__address(mixer[0].seen)) >= COMMANDS) return false;
+    mixer[0].commands[sent % COMMANDS] = command;
+    // The reader looks at the command only after it sees this.
+    amy_store(__address(mixer[0].sent), sent + 1);
+    return true;
+  }
+}
+
+/// Mixes the next frames: a number for the left side and one for the right, in turn.
+export function mixInto(mixer: Ptr<Mixer>, out: Ptr<f32>, frames: i64) {
+  unsafe {
+    const sent = amy_load(__address(mixer[0].sent));
+    for (let i = mixer[0].seen; i < sent; i++) obey(mixer, __address(mixer[0].commands[i % COMMANDS]));
+    amy_store(__address(mixer[0].seen), sent);
+    for (let i = 0; i < frames * 2; i++) out[i] = 0.0;
+    for (let i = 0; i < VOICES; i++) if (mixer[0].voices[i].number != 0) add(__address(mixer[0].voices[i]), out, frames);
+    // Only the sum is limited. Two loud sounds can cancel each other out.
+    for (let i = 0; i < frames * 2; i++) out[i] = out[i] > 1.0 ? 1.0 : out[i] < -1.0 ? -1.0 : out[i];
+    amy_store(__address(mixer[0].mixed), mixer[0].mixed + frames);
+  }
+}
+
+function obey(mixer: Ptr<Mixer>, command: Ptr<Command>) {
+  unsafe {
+    const voices = mixer[0].voices;
+    if (command[0].items == null) {
+      for (let i = 0; i < VOICES; i++) if (voices[i].number == command[0].voice) voices[i].number = 0;
+      return;
+    }
+    // One that is free, or else the oldest. A sound that repeats is music, which effects should not end.
+    let best = -1;
+    for (let i = 0; i < VOICES; i++) {
+      if (voices[i].number == 0) { best = i; break; }
+      if (!voices[i].again && (best < 0 || voices[i].number < voices[best].number)) best = i;
+    }
+    if (best < 0) return;
+    const voice = __address(voices[best]);
+    voice[0].number = command[0].voice;
+    voice[0].items = command[0].items;
+    voice[0].frames = command[0].frames;
+    voice[0].channels = command[0].channels;
+    voice[0].position = 0;
+    voice[0].left = command[0].left;
+    voice[0].right = command[0].right;
+    voice[0].again = command[0].again;
+  }
+}
+
+/// Adds what comes next of one voice.
+function add(voice: Ptr<Voice>, out: Ptr<f32>, frames: i64) {
+  unsafe {
+    const left = voice[0].left;
+    const right = voice[0].right;
+    const channels = voice[0].channels;
+    let done = 0;
+    while (done < frames) {
+      const rest = voice[0].frames - voice[0].position;
+      const count = rest < frames - done ? rest : frames - done;
+      const from = __address(voice[0].items[voice[0].position * channels]);
+      const to = __address(out[done * 2]);
+      if (channels == 1) {
+        for (let i = 0; i < count; i++) {
+          to[i * 2] = to[i * 2] + from[i] * left;
+          to[i * 2 + 1] = to[i * 2 + 1] + from[i] * right;
+        }
+      } else {
+        for (let i = 0; i < count; i++) {
+          to[i * 2] = to[i * 2] + from[i * 2] * left;
+          to[i * 2 + 1] = to[i * 2 + 1] + from[i * 2 + 1] * right;
+        }
+      }
+      done += count;
+      voice[0].position += count;
+      if (voice[0].position < voice[0].frames) return;
+      if (!voice[0].again) { voice[0].number = 0; return; }
+      voice[0].position = 0;
+    }
+  }
+}

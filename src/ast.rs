@@ -29,6 +29,15 @@ pub struct Module {
     pub main: Vec<Stmt>,
     /// The constants among them that other files can use.
     pub exported: Vec<Name>,
+    /// `extern library "z"`: what the `extern` functions of this file are in, besides the C library.
+    pub libraries: Vec<Library>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Library {
+    pub name: Name,
+    /// Whether it is a framework of macOS.
+    pub framework: bool,
 }
 
 pub struct Import {
@@ -46,9 +55,12 @@ pub struct Struct {
     pub span: Span,
 }
 
+#[derive(Clone, Copy)]
 pub struct Field {
     pub name: Name,
     pub ty: TyExpr,
+    /// What a record has here that leaves the field out.
+    pub default: Option<Id<Expr>>,
     /// The name.
     pub span: Span,
 }
@@ -85,6 +97,8 @@ pub struct Func {
     pub ret: Option<TyExpr>,
     /// Absent for `extern` functions.
     pub body: Option<Block>,
+    /// Whether it takes any number of arguments after those, as `printf` does. Only `extern` functions can.
+    pub variadic: bool,
     /// Whether some `return` carries a value. If none does, no inference is needed.
     pub returns_value: bool,
     /// Whether an error can leave it: it says `throws`, or has a `throw` or `try` that no `catch` handles.
@@ -137,6 +151,9 @@ pub enum TyKind {
     Ref(Id<TyExpr>),
     /// `(x: T) => U`. Legal only as the type of a parameter.
     Fn(List<TyExpr>, Id<TyExpr>),
+    /// The type of a function that C calls, and whether it can be `null`. A parameter of an `extern` function has it
+    /// that is written like one that takes a function.
+    ForC(List<TyExpr>, Id<TyExpr>, bool),
 }
 
 pub type Block = List<Stmt>;

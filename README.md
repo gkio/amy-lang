@@ -94,8 +94,9 @@ code --install-extension ../../target/amy.vsix
 
 ### More
 
-There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server, and
-[`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses.
+There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server,
+`dungeon.amy` is a game for the terminal, and [`calls`](examples/calls/README.md) shows what a function in a TypeScript
+project uses.
 
 ## A tour
 
@@ -219,7 +220,40 @@ warn  Using cached scores
 error Could not save scores
 ```
 
-[SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions and calling C.
+**A game for the terminal**, with everything from the library. To build it, Linux needs the package `libasound2-dev`.
+[`dungeon.amy`](examples/dungeon.amy) is a larger one, with sprites and a replay:
+
+```ts
+import { Audio } from "audio"
+import { now, sleepUntil } from "clock"
+import { quit } from "process"
+import { Key, Terminal } from "terminal"
+
+struct Weapon { name: string, damage: i64, cooldown: i64 = 12 }
+const weapons: Weapon[] = [{ name: "knife", damage: 9, cooldown: 7 }, { name: "pistol", damage: 8 }]
+function describe(i: i64): string { return `${weapons[i].name} ${weapons[i].damage}` }
+
+let terminal = try Terminal.open()         // given back however the program ends, also by a panic
+let audio = try Audio.open() catch Audio.offline()
+const click = try audio.add([0.5, -0.5, 0.25, -0.25])
+let next = now()
+let x = 0
+while (true) {
+  for (let press = terminal.readKey(); press != null; press = terminal.readKey()) {
+    if (press.key == Key.Right) { x += 1; audio.play(click) }
+    if (press.key == Key.Closed || press.text == "q") quit(0)
+  }
+  terminal.clear()
+  terminal.moveTo(x, 5)
+  terminal.write(`@ ${describe(1)}`)
+  terminal.flush()
+  next += 16666667
+  sleepUntil(next)
+}
+```
+
+[SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions, and what goes
+to C and back.
 
 ## Speed
 
@@ -320,12 +354,16 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
 | **Functions** | generics, methods, `extend`, arrow functions as arguments | storing and returning functions |
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave an arrow function |
-| **Memory** | owners and borrows, checked when compiling | borrows stored in structs |
+| **Memory** | owners and borrows, checked when compiling; constant tables; `atEnd` for what has to be undone also after a panic | borrows stored in structs |
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
 | **Collections** | arrays, `Map`, sorting | sets; changing in place what `map.get` returns |
 | **JSON** | into and out of known types | reading enums; `A \| B` |
 | **Messages** | levels, any value as text, where a failure was and what called it | levels other than `debug` cannot be turned off; the cause of an error |
 | **Files** | whole files, folders | reading and writing in parts |
+| **Numbers** | mathematics, a clock that only goes forward | date and time of day, random numbers |
+| **Terminal** | keys, drawing, size | mouse, pasted text, being told of a new size |
+| **Sound** | up to 32 at once, from memory | reading sound files, recording |
+| **C libraries** | functions with any number of arguments, functions for C, linking | passing structs, making bindings from headers |
 | **Network** | a server for HTTP/1.1 | HTTPS, time limits, sockets, requests to others |
 | **Concurrency** | | threads, async |
 | **Tools** | `run`, `watch`, `build`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
@@ -352,8 +390,8 @@ server. Checking takes a few milliseconds, and almost all the rest is `clang`.
 - [BENCHMARKS.md](BENCHMARKS.md): measurements
 
 `cargo test` compiles and runs the programs in `tests/cases`, most of them a second time with memory checks. It sends a web
-server split, malformed, oversized and randomly damaged requests, runs hundreds of random programs that move, borrow and
-free values, and compiles the code blocks in this file and the spec.
+server split, malformed, oversized and randomly damaged requests, runs programs on
+pseudo-terminals and hundreds of random programs that move, borrow and free values, and compiles the code blocks in this file and the spec.
 
 MIT licensed. The function that finds the digits of a float follows code under the
 [Boost Software License](LICENSES/Drachennest.txt).

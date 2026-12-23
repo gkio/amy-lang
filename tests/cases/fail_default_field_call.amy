@@ -1,0 +1,4 @@
+function f(): i64 { return 1 }
+struct M { hp: i64 = f() }
+//! 2: a default has to be made of numbers, text and constants
+//? one report

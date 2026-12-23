@@ -22,6 +22,7 @@ mod types;
 mod watch;
 
 use build::{Loads, Mode};
+use codegen::Generated;
 use std::convert::Infallible;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -67,8 +68,8 @@ fn main() -> ExitCode {
         ["lsp"] | ["lsp", "--stdio"] => Ok(lsp::serve()),
         // Not for people: one of the processes that work for the one above.
         ["lsp", "--worker"] => Ok(on_big_stack(lsp::work)),
-        ["ir", file] => compile(file, mode, &mut Vec::new()).map(|ir| {
-            print!("{ir}");
+        ["ir", file] => compile(file, mode, &mut Vec::new()).map(|program| {
+            print!("{}", program.ir);
             ExitCode::SUCCESS
         }),
         _ => {
@@ -82,18 +83,18 @@ fn main() -> ExitCode {
     })
 }
 
-fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<String, String> {
+fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     on_big_stack(|| build::compile(file, mode, loads))
 }
 
 fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
-    let ir = compile(file, mode, &mut Vec::new())?;
-    build::finish(build::start(&mut build::clang(mode), output)?, &ir)
+    let Generated { ir, libraries } = compile(file, mode, &mut Vec::new())?;
+    build::finish(build::start(&mut build::clang(mode), output, &libraries)?, &ir)
 }
 
 fn run(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
-    let ir = compile(file, mode, &mut Vec::new())?;
-    let mut program = cache::Programs::new(mode)?.program(&ir)?;
+    let compiled = compile(file, mode, &mut Vec::new())?;
+    let mut program = cache::Programs::new(mode)?.program(&compiled)?;
     // Returns only if the program cannot take the place of this process.
     let error = program.args(args).exec();
     Err(look::error(&format!("cannot run {}: {error}", program.get_program().display())))

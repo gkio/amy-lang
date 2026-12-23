@@ -1,0 +1,4 @@
+extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+unsafe { snprintf(null, 0) }
+//! 2: `snprintf` takes at least 3 arguments, but 2 were given
+//? one report

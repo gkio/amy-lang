@@ -1,0 +1,3 @@
+struct M { a: i64 = 1, hp: u8 = 256 }
+//! 1: 256 does not fit in u8
+//? one report

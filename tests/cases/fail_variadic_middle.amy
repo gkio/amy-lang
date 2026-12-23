@@ -1,0 +1,3 @@
+extern function sum(a: i32, ..., b: i32): i32
+//! 1: `...` has to come last
+//? one report

@@ -1,0 +1,5 @@
+// Only those of the library need no `unsafe`.
+extern function cbrt(x: f64): f64
+print(cbrt(27.0))
+//! 3: `cbrt` is an extern function; call it inside `unsafe { }`
+//? one report

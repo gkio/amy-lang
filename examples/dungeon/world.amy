@@ -1,0 +1,193 @@
+// The rules of the game. Nothing in here draws, plays a sound or knows what time it is.
+import { PI, abs, floor, hypot, round, sin } from "math"
+
+export enum Effect { Stab, Shot, Blast, Hurt, Death }
+
+export struct Weapon { name: string, damage: i64, cooldown: i64 = 12, spread: f64 = 0.12, range: f64 = 20.0, effect: Effect = Effect.Shot }
+export const weapons: Weapon[] = [
+  { name: "knife", damage: 9, cooldown: 7, spread: 0.5, range: 1.4, effect: Effect.Stab },
+  { name: "pistol", damage: 8 },
+  { name: "shotgun", damage: 24, cooldown: 27, spread: 0.3, effect: Effect.Blast },
+]
+
+export struct Kind {
+  name: string, sign: u8, health: i64 = 20, speed: f64 = 0.045, damage: i64 = 4, pause: i64 = 24, color: u8 = 160
+  /// Eight lines of eight characters. A space is where one sees through it.
+  art: string[]
+}
+export const kinds: Kind[] = [
+  { name: "bat", sign: "b", health: 8, speed: 0.09, damage: 2, pause: 15, color: 141, art: [
+    "#      #", "##    ##", "### ####", "########", " ##oo## ", "  ####  ", "   ##   ", "        ",
+  ] },
+  { name: "imp", sign: "i", art: [
+    " #    # ", " ###### ", " #o##o# ", " ###### ", "# #### #", "########", "  ####  ", " ##  ## ",
+  ] },
+  { name: "ogre", sign: "o", health: 60, speed: 0.03, damage: 11, pause: 36, color: 71, art: [
+    "  ####  ", " #o##o# ", " ###### ", "##=##=##", "########", "########", " ###### ", " ##  ## ",
+  ] },
+]
+
+/// `#` and `%` are walls, `@` is where the player starts, and letters are monsters.
+const level = [
+  "########################",
+  "#@....i#.......#...i...#",
+  "#......#..b....#.......#",
+  "#...%..#.......%.......#",
+  "#...%......%...........#",
+  "#...%.b#...%...%..o....#",
+  "#......#.......#.......#",
+  "####.###..i....####.####",
+  "#..............b.......#",
+  "#..b...%%%%............#",
+  "#......%..%.....%%.....#",
+  "#......%.......%%....i.#",
+  "#..i...%..%........b...#",
+  "#......%%%%...o........#",
+  "#......................#",
+  "########################",
+]
+
+export struct Monster { kind: i64, x: f64, y: f64, health: i64, wait: i64 = 0, hurt: i64 = 0 }
+
+/// What the player wants to do in one step.
+export struct Wish { ahead: i64 = 0, turn: i64 = 0, fire: bool = false, weapon: i64 = -1 }
+
+/// How many directions there are.
+const TURNS = 512
+/// Positions are multiples of this fraction, and sines of one billionth. So every system computes the same game, though
+/// the last digit of a sine can differ.
+const GRID = 65536.0
+
+export struct World {
+  x: f64 = 0.0, y: f64 = 0.0, facing: i64 = 0
+  health: i64 = 100, score: i64 = 0, weapon: i64 = 1, cooldown: i64 = 0
+  /// How many steps ago the player fired or was hit.
+  fired: i64 = 99, struck: i64 = 99
+  monsters: Monster[] = []
+  /// What happened in the last step, for whoever plays the sounds.
+  effects: Effect[] = []
+  _sines: f64[] = [], _random: u32 = 1
+
+  static new(seed: u32): World {
+    let world: World = { _random: seed * 2 + 1 }
+    for (let i = 0; i < TURNS; i++) world._sines.push(round(sin(i as f64 / TURNS as f64 * 2.0 * PI) * 1e9) / 1e9)
+    for (let row = 0; row < level.length; row++) {
+      for (let column = 0; column < level[row].length; column++) {
+        const x = column as f64 + 0.5
+        const y = row as f64 + 0.5
+        const sign = level[row][column]
+        if (sign == "@") { world.x = x; world.y = y }
+        const kind = kinds.findIndex(k => k.sign == sign)
+        if (kind != null) world.monsters.push({ kind: kind, x: x, y: y, health: kinds[kind].health })
+      }
+    }
+    return world
+  }
+
+  /// The direction the player looks in.
+  ahead(): f64 { return this._sines[(this.facing + TURNS / 4) % TURNS] }
+  aside(): f64 { return this._sines[this.facing] }
+
+  over(): bool { return this.health <= 0 || this.monsters.length == 0 }
+
+  mut step(wish: Wish) {
+    this.effects.clear()
+    if (this.cooldown > 0) this.cooldown -= 1
+    this.fired += 1
+    this.struck += 1
+    this.facing = (this.facing + wish.turn * 5 + TURNS) % TURNS
+    const pace = wish.ahead as f64 * 0.11
+    this._walk(pace * this.ahead(), pace * this.aside())
+    if (wish.weapon >= 0 && wish.weapon < weapons.length) this.weapon = wish.weapon
+    if (wish.fire && this.cooldown == 0) this._fire()
+    for (let i = 0; i < this.monsters.length; i++) this._move(i)
+  }
+
+  mut _walk(dx: f64, dy: f64) {
+    if (!isWall(this.x + dx * 2.5, this.y)) this.x = onGrid(this.x + dx)
+    if (!isWall(this.x, this.y + dy * 2.5)) this.y = onGrid(this.y + dy)
+  }
+
+  /// Hits the nearest monster in front of the weapon that no wall hides.
+  mut _fire() {
+    const weapon = weapons[this.weapon]
+    this.cooldown = weapon.cooldown
+    this.fired = 0
+    this.effects.push(weapon.effect)
+    let nearest = weapon.range
+    let target = -1
+    for (let i = 0; i < this.monsters.length; i++) {
+      const dx = this.monsters[i].x - this.x
+      const dy = this.monsters[i].y - this.y
+      const depth = dx * this.ahead() + dy * this.aside()
+      const side = abs(dy * this.ahead() - dx * this.aside())
+      if (depth > 0.0 && depth < nearest && side < 0.3 + depth * weapon.spread * 0.5 && this._sees(dx, dy)) {
+        nearest = depth
+        target = i
+      }
+    }
+    if (target < 0) return
+    const damage = weapon.damage + this._chance(5)
+    this.monsters[target].hurt = 4
+    this.monsters[target].health -= damage
+    if (this.monsters[target].health > 0) return
+    this.effects.push(Effect.Death)
+    this.score += kinds[this.monsters[target].kind].health
+    this.monsters.swap(target, this.monsters.length - 1)
+    this.monsters.pop()
+  }
+
+  mut _move(i: i64) {
+    const kind = kinds[this.monsters[i].kind]
+    if (this.monsters[i].wait > 0) this.monsters[i].wait -= 1
+    if (this.monsters[i].hurt > 0) this.monsters[i].hurt -= 1
+    const dx = this.x - this.monsters[i].x
+    const dy = this.y - this.monsters[i].y
+    const distance = hypot(dx, dy)
+    if (distance > 9.0 || !this._sees(-dx, -dy)) return
+    if (distance > 0.9) {
+      const x = onGrid(this.monsters[i].x + dx / distance * kind.speed)
+      const y = onGrid(this.monsters[i].y + dy / distance * kind.speed)
+      if (!isWall(x, this.monsters[i].y)) this.monsters[i].x = x
+      if (!isWall(this.monsters[i].x, y)) this.monsters[i].y = y
+    } else if (this.monsters[i].wait == 0) {
+      this.monsters[i].wait = kind.pause
+      this.health -= kind.damage + this._chance(3)
+      this.struck = 0
+      this.effects.push(Effect.Hurt)
+    }
+  }
+
+  /// Whether there is no wall between the player and what is that far away.
+  _sees(dx: f64, dy: f64): bool {
+    const steps = floor(hypot(dx, dy) * 4.0)
+    for (let i = 1.0; i < steps; i += 1.0) if (isWall(this.x + dx * i / steps, this.y + dy * i / steps)) return false
+    return true
+  }
+
+  /// A number from 0 up to `limit`. The same seed gives the same ones.
+  mut _chance(limit: i64): i64 {
+    this._random = scramble(this._random)
+    return (this._random >> 1) as i64 % limit
+  }
+}
+
+/// The next of a row of numbers that look like chance (xorshift by Marsaglia). Never 0, unless `x` is.
+export function scramble(x: u32): u32 {
+  const a = x ^ (x << 13)
+  const b = a ^ (a >> 17)
+  return b ^ (b << 5)
+}
+
+function onGrid(x: f64): f64 { return round(x * GRID) / GRID }
+
+/// What is at a place of the level. Outside of it is wall.
+export function tile(column: i64, row: i64): u8 {
+  if (row < 0 || row >= level.length || column < 0 || column >= level[0].length) return "#"
+  return level[row][column]
+}
+
+export function isWall(x: f64, y: f64): bool {
+  const sign = tile(floor(x) as i64, floor(y) as i64)
+  return sign == "#" || sign == "%"
+}

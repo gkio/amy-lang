@@ -1,0 +1,4 @@
+struct M { hp: i64 = 1 }
+const m: M = { hp: 2, hp: 3 }
+//! 2: `hp` is given twice
+//? one report

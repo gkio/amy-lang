@@ -1,0 +1,66 @@
+// All sounds are computed when the game starts. They play over each other, and over the music.
+import { Audio, RATE, Sound } from "audio"
+import { Effect, scramble } from "./world"
+import { PI, exp, sin } from "math"
+
+/// Fades from `volume` to nothing within so many seconds, while the tone goes from one pitch to another. `noise` is how
+/// much of it is a hiss.
+struct Recipe { seconds: f64, from: f64, to: f64, noise: f64 = 0.0, volume: f64 = 0.5 }
+
+/// In the order of the members of `Effect`.
+const recipes: Recipe[] = [
+  { seconds: 0.09, from: 900.0, to: 300.0, noise: 0.6, volume: 0.25 },
+  { seconds: 0.22, from: 420.0, to: 60.0, noise: 0.7 },
+  { seconds: 0.5, from: 180.0, to: 30.0, noise: 0.85, volume: 0.8 },
+  { seconds: 0.25, from: 200.0, to: 90.0, noise: 0.15 },
+  { seconds: 0.6, from: 500.0, to: 40.0, noise: 0.3, volume: 0.6 },
+]
+const notes = [55.0, 55.0, 65.406, 55.0, 73.416, 65.406, 49.0, 51.913]
+
+export struct Sounds {
+  _effects: Sound[] = []
+  _music: Sound
+
+  /// Adds them all to `audio`, which plays them.
+  static new(mut audio: Audio): Sounds throws {
+    let sounds: Sounds = { _music: try audio.add(music()) }
+    for (const recipe of recipes) sounds._effects.push(try audio.add(make(recipe)))
+    return sounds
+  }
+
+  start(mut audio: Audio) { audio.play(this._music, 0.35, 0.0, true) }
+
+  play(mut audio: Audio, effects: Effect[]) {
+    for (const effect of effects) audio.play(this._effects[effect as i64], 0.7, effect == Effect.Hurt ? -0.4 : 0.0)
+  }
+}
+
+function make(recipe: Recipe): f32[] {
+  const count = (recipe.seconds * RATE as f64) as i64
+  const samples: f32[] = Array.withRoom(count)
+  let turn = 0.0
+  let random: u32 = 2463534242
+  for (let i = 0; i < count; i++) {
+    const at = i as f64 / count as f64
+    turn += (recipe.from + (recipe.to - recipe.from) * at) / RATE as f64
+    random = scramble(random)
+    const hiss = (random >> 8) as f64 / 8388608.0 - 1.0
+    const tone = sin(turn * 2.0 * PI)
+    samples.push(((tone * (1.0 - recipe.noise) + hiss * recipe.noise) * exp(at * -5.0) * recipe.volume) as f32)
+  }
+  return samples
+}
+
+/// Low notes, each a third of a second, that start again when they are over.
+function music(): f32[] {
+  const length = RATE / 3
+  const samples: f32[] = Array.withRoom(length * notes.length)
+  for (const note of notes) {
+    for (let i = 0; i < length; i++) {
+      const time = i as f64 / RATE as f64
+      const wave = sin(time * note * 2.0 * PI) + 0.4 * sin(time * note * 4.0 * PI)
+      samples.push((wave * exp(time * -6.0) * 0.5) as f32)
+    }
+  }
+  return samples
+}

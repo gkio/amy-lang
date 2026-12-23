@@ -341,6 +341,11 @@ impl Parser<'_> {
             m.funcs.push(self.func(name, None, exported, false)?);
             return self.end_statement();
         }
+        if !exported && self.is_word("extern") && self.next_is_ident() {
+            self.bump();
+            m.libraries.extend(self.library()?);
+            return self.end_statement();
+        }
         if self.eat(Function) {
             let name = self.ident()?;
             m.funcs.push(self.func(name, None, exported, true)?);
@@ -370,6 +375,26 @@ impl Parser<'_> {
             m.main.push(stmt);
         }
         Ok(())
+    }
+
+    /// `library "z"` or `framework "AudioToolbox"`. The names become arguments of clang, so nothing else may.
+    fn library(&mut self) -> Res<Option<crate::ast::Library>> {
+        let lo = self.span();
+        let framework = self.eat_word("framework");
+        if !framework && !self.eat_word("library") {
+            return self.unexpected("`function`, `library` or `framework` after `extern`").map(|()| None);
+        }
+        if framework && !cfg!(target_os = "macos") {
+            self.mistake(lo, "only macOS has frameworks")?;
+        }
+        let (Tok::Str(name), span) = (self.peek(), self.span()) else { return self.unexpected("a name in quotes").map(|()| None) };
+        self.bump();
+        let text = name.text();
+        let part_of_name = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || (!framework && matches!(b, b'.' | b'+' | b'-'));
+        if !text.starts_with(|c: char| c.is_ascii_alphanumeric()) || !text.bytes().all(part_of_name) {
+            self.mistake(span, "this has to be only a name, such as \"z\" for libz, without a path or options")?;
+        }
+        Ok(Some(crate::ast::Library { name, framework }))
     }
 
     fn import(&mut self) -> Res<crate::ast::Import> {
@@ -403,7 +428,9 @@ impl Parser<'_> {
             }
             let (span, name) = (self.span(), self.field_name()?);
             self.expect(Colon)?;
-            fields.push(Field { name, ty: self.ty()?, span });
+            let ty = self.ty()?;
+            let default = if self.eat(Eq) { Some(self.expr_id()?) } else { None };
+            fields.push(Field { name, ty, default, span });
             if !self.eat(Comma) {
                 self.end_statement()?;
             }
@@ -475,7 +502,32 @@ impl Parser<'_> {
         self.expect(LParen)?;
         let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, replaced: false, span, at: span });
         let mut params: Vec<Param> = this.into_iter().collect();
-        params.extend(self.list(RParen, |p| p.param(true))?);
+        let mut dots = None;
+        params.extend(self.list(RParen, |p| {
+            if let Some(dots) = dots {
+                p.mistake(dots, "`...` has to come last")?;
+            }
+            if p.is(Ellipsis) {
+                dots = Some(p.span());
+                p.bump();
+                return Ok(None);
+            }
+            p.param(true).map(Some)
+        })?.into_iter().flatten());
+        match dots {
+            Some(dots) if has_body => self.mistake(dots, "only `extern` functions can take any number of arguments")?,
+            Some(dots) if params.is_empty() => self.mistake(dots, "C needs a parameter before `...`")?,
+            _ => {}
+        }
+        if !has_body {
+            for ty in params.iter_mut().filter_map(|p| p.ty.as_mut()) {
+                ty.kind = match ty.kind {
+                    TyKind::Fn(params, ret) => TyKind::ForC(params, ret, false),
+                    TyKind::Null(inner) if let TyKind::Fn(params, ret) = self.ast.types[inner].kind => TyKind::ForC(params, ret, true),
+                    other => other,
+                };
+            }
+        }
         if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
             self.mistake(late.span, "this parameter needs a default too, because the one before it has one")?;
         }
@@ -490,7 +542,7 @@ impl Parser<'_> {
         if self.fails && exported && !throws {
             self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;
         }
-        Ok(Func { name, tparams, params, ret, body, returns_value: self.returns_value, fails: self.fails || throws, exported, span })
+        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, exported, span })
     }
 
     fn param(&mut self, typed: bool) -> Res<Param> {

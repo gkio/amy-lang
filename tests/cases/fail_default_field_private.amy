@@ -1,0 +1,5 @@
+import { Purse } from "./lib/monsters"
+print(new Purse().coins())
+const purse: Purse = { name: "mine" }
+//! 3: `_coins` is private to the module that declares it
+//? one report

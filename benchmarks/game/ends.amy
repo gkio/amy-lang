@@ -1,0 +1,48 @@
+// What it costs to have something done when a block ends, and how long a program takes to end with a panic.
+import { atEnd } from "cleanup"
+import { now } from "clock"
+import { args } from "process"
+
+// An action can use nothing but its data, so the count is in C. That call is part of the times.
+extern library "gamebench"
+extern function bump(): void
+extern function bumped(): i64
+
+function measure(name: string, items: i64, work: () => i64) {
+  let check = 0
+  const warm = now() + 100000000
+  while (now() < warm) check = work()
+  let line = ""
+  for (let i = 0; i < 31; i++) {
+    const start = now()
+    check = work()
+    const time = now() - start
+    line.push(` ${time as f64 / items as f64}`)
+  }
+  print(`${name} ${check}${line}`)
+}
+
+const n = 100000
+if (args()[0] == "scopes") {
+  measure("ends.none", n, () => {
+    for (let i = 0; i < n; i++) { unsafe { bump() } }
+    unsafe { return bumped() }
+  })
+  measure("ends.one", n, () => {
+    for (let i = 0; i < n; i++) { const a = atEnd(i, i => { unsafe { bump() } }) }
+    unsafe { return bumped() }
+  })
+  measure("ends.four", n, () => {
+    for (let i = 0; i < n; i++) {
+      const a = atEnd(i, i => { unsafe { bump() } })
+      const b = atEnd(i, i => { unsafe { bump() } })
+      const c = atEnd(i, i => { unsafe { bump() } })
+      const d = atEnd(i, i => { unsafe { bump() } })
+    }
+    unsafe { return bumped() }
+  })
+} else {
+  const a = atEnd("cleaned up", text => { printError(text) })
+  printError("now")
+  panic("on purpose")
+}

@@ -1,0 +1,4 @@
+import { atEnd } from "cleanup"
+atEnd(1, n => { print(n) })
+//! 2: nothing keeps this, so it would run at once; use a variable, as in `const restore = atEnd(...)`
+//? one report

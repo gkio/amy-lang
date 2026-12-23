@@ -1,0 +1,3 @@
+extern function sum(...): i32
+//! 1: C needs a parameter before `...`
+//? one report

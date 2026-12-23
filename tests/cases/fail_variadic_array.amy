@@ -1,0 +1,4 @@
+extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+unsafe { snprintf(null, 0, null, [1]) }
+//! 2: C cannot take a value of type i64[] here, only numbers and pointers
+//? one report

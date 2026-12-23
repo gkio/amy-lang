@@ -1,0 +1,190 @@
+// Draws the world the way Wolfenstein 3D did: one ray for every column of the screen, and the further it goes, the
+// lower the wall. The arrays are made once and used again for every frame.
+import { World, kinds, tile, weapons } from "./world"
+import { abs, floor, max, min } from "math"
+
+/// How much one sees to the sides, and how high a wall is that is one step away, for each column of the screen.
+const WIDE = 0.66
+const HIGH = 0.38
+const SKY = 17
+const GROUND = 235
+/// A color that no cell has, so that the first one is always written.
+const NONE = 256
+
+const gun = ["  __  ", " |  | ", " |  | ", "/|  |\\"]
+
+export struct Screen {
+  columns: i64, rows: i64
+  /// For every cell a character, its color, and the color behind it.
+  _signs: u8[] = [], _inks: u8[] = [], _papers: u8[] = []
+  /// For every column, how far away the wall is.
+  _depth: f64[] = []
+
+  static new(columns: i64, rows: i64): Screen {
+    let screen: Screen = { columns: columns, rows: rows }
+    screen.resize(columns, rows)
+    return screen
+  }
+
+  /// Does nothing if the size is the same.
+  mut resize(columns: i64, rows: i64) {
+    if (this._signs.length == columns * rows && this.columns == columns) return
+    this.columns = columns
+    this.rows = rows
+    this._signs = blank(columns * rows)
+    this._inks = blank(columns * rows)
+    this._papers = blank(columns * rows)
+    this._depth = []
+    for (let i = 0; i < columns; i++) this._depth.push(0.0)
+  }
+
+  mut draw(world: World) {
+    this._signs.fill(" ")
+    this._inks.fill(15)
+    this._papers.fill(GROUND)
+    this._sky()
+    this._depth.fill(1000.0)
+    for (let column = 0; column < this.columns; column++) this._wall(world, column)
+    this._monsters(world)
+    this._status(world)
+  }
+
+  mut _sky() {
+    const sky = this.columns * (this.rows / 2)
+    for (let i = 0; i < sky; i++) this._papers[i] = SKY
+  }
+
+  /// Follows a ray from one line between tiles to the next, until there is a wall.
+  mut _wall(world: World, column: i64) {
+    const across = (2.0 * column as f64 / this.columns as f64 - 1.0) * WIDE
+    const dx = world.ahead() - world.aside() * across
+    const dy = world.aside() + world.ahead() * across
+    const stepX = dx == 0.0 ? 1e30 : abs(1.0 / dx)
+    const stepY = dy == 0.0 ? 1e30 : abs(1.0 / dy)
+    let x = floor(world.x) as i64
+    let y = floor(world.y) as i64
+    let nextX = (dx < 0.0 ? world.x - x as f64 : x as f64 + 1.0 - world.x) * stepX
+    let nextY = (dy < 0.0 ? world.y - y as f64 : y as f64 + 1.0 - world.y) * stepY
+    let distance = 0.0
+    let side = 0
+    let sign = tile(x, y)
+    while (sign != "#" && sign != "%") {
+      if (nextX < nextY) { distance = nextX; nextX += stepX; x += dx < 0.0 ? -1 : 1; side = 0 }
+      else { distance = nextY; nextY += stepY; y += dy < 0.0 ? -1 : 1; side = 2 }
+      sign = tile(x, y)
+    }
+    distance = max(distance, 0.05)
+    this._depth[column] = distance
+    const half = min(this.columns as f64 * HIGH / distance, this.rows as f64) / 2.0
+    const middle = this.rows as f64 / 2.0
+    const top = max(floor(middle - half), 0.0) as i64
+    const bottom = min(floor(middle + half), this.rows as f64) as i64
+    // Of the 24 shades of gray, or for the other walls, a few browns.
+    const dark = min(distance * 1.6, 14.0) as i64 + side
+    const paper = (sign == "#" ? 252 - dark : browns[min(distance / 2.5, 4.0) as i64 + side / 2]) as u8
+    for (let row = top; row < bottom; row++) this._papers[row * this.columns + column] = paper
+  }
+
+  /// The furthest first, so that the nearer ones cover them.
+  mut _monsters(world: World) {
+    let order: Seen[] = []
+    for (let i = 0; i < world.monsters.length; i++) {
+      const dx = world.monsters[i].x - world.x
+      const dy = world.monsters[i].y - world.y
+      const depth = dx * world.ahead() + dy * world.aside()
+      if (depth > 0.3) order.push({ monster: i, depth: depth, side: (dy * world.ahead() - dx * world.aside()) / depth })
+    }
+    order.sort((a, b) => a.depth < b.depth ? 1 : a.depth > b.depth ? -1 : 0)
+    for (const seen of order) {
+      const monster = world.monsters[seen.monster]
+      const kind = kinds[monster.kind]
+      const high = this.columns as f64 * HIGH / seen.depth * 0.8
+      const wide = high * 2.0
+      const left = (seen.side / WIDE + 1.0) * this.columns as f64 / 2.0 - wide / 2.0
+      // It stands on the ground.
+      const top = this.rows as f64 / 2.0 + this.columns as f64 * HIGH / seen.depth / 2.0 - high
+      for (let column = max(floor(left), 0.0) as i64; column < this.columns && (column as f64) < left + wide; column++) {
+        if (this._depth[column] <= seen.depth || (column as f64) < left) continue
+        const at = ((column as f64 - left) / wide * 8.0) as i64
+        for (let row = max(floor(top), 0.0) as i64; row < this.rows && (row as f64) < top + high; row++) {
+          if ((row as f64) < top) continue
+          const sign = kind.art[((row as f64 - top) / high * 8.0) as i64][at]
+          if (sign == " ") continue
+          this._papers[row * this.columns + column] = monster.hurt > 0 ? 231 : sign == "#" ? kind.color : 226
+        }
+      }
+    }
+  }
+
+  mut _status(world: World) {
+    const weapon = weapons[world.weapon]
+    const middle = this.columns / 2
+    const kick = world.fired < 3 ? 1 : 0
+    for (let i = 0; i < gun.length; i++) this.text(middle - 3, this.rows - 1 - gun.length + i + kick, gun[i], 250)
+    if (world.fired < 2 && world.weapon > 0) this.text(middle - 2, this.rows - 2 - gun.length, "\\**/", 226)
+    this.text(middle, this.rows / 2, "+", 15)
+    const last = (this.rows - 1) * this.columns
+    for (let i = last; i < last + this.columns; i++) { this._signs[i] = " "; this._papers[i] = world.struck < 4 ? 124 : 236 }
+    this.text(1, this.rows - 1, `health ${max(world.health as f64, 0.0)}   ${weapon.name}   score ${world.score}   ${world.monsters.length} left`, 15)
+  }
+
+  /// Writes over whatever is there. What does not fit is cut off.
+  mut text(column: i64, row: i64, text: string, ink: u8) {
+    if (row < 0 || row >= this.rows) return
+    for (let i = 0; i < text.length; i++) {
+      const at = column + i
+      if (at < 0 || at >= this.columns || text[i] == " ") continue
+      this._signs[row * this.columns + at] = text[i]
+      this._inks[row * this.columns + at] = ink
+    }
+  }
+
+  /// Appends all of it as text for a terminal with 256 colors.
+  show(mut out: string) {
+    let ink = NONE
+    let paper = NONE
+    for (let row = 0; row < this.rows; row++) {
+      // Unlike a template, this needs no memory of its own for every row.
+      out.push("\x1b[")
+      (row + 1).format(mut out)
+      out.push(";1H")
+      for (let i = row * this.columns; i < (row + 1) * this.columns; i++) {
+        if (this._papers[i] as i64 != paper) {
+          paper = this._papers[i] as i64
+          out.push("\x1b[48;5;")
+          paper.format(mut out)
+          out.push("m")
+        }
+        // The color of a space does not matter.
+        if (this._signs[i] != " " && this._inks[i] as i64 != ink) {
+          ink = this._inks[i] as i64
+          out.push("\x1b[38;5;")
+          ink.format(mut out)
+          out.push("m")
+        }
+        out.push(signs.slice(this._signs[i] as i64 - 32, this._signs[i] as i64 - 31))
+      }
+    }
+  }
+
+  /// A number that says whether two frames are the same.
+  checksum(before: u32): u32 {
+    let sum = before
+    for (const x of this._signs) sum = (sum ^ x as u32) * 16777619
+    for (const x of this._inks) sum = (sum ^ x as u32) * 16777619
+    for (const x of this._papers) sum = (sum ^ x as u32) * 16777619
+    return sum
+  }
+}
+
+struct Seen { monster: i64, depth: f64, side: f64 }
+
+const browns = [137, 131, 95, 94, 58, 52]
+/// All characters that can be on the screen, by their number.
+const signs = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+function blank(length: i64): u8[] {
+  const cells: u8[] = Array.withRoom(length)
+  for (let i = 0; i < length; i++) cells.push(32)
+  return cells
+}

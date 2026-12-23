@@ -18,6 +18,8 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
 | `check/fail.rs` | `throw`, `try` and `catch` |
 | `check/closure.rs` | arrow functions, and which outer variables they use |
+| `check/constant.rs` | tables that functions share, and defaults of fields |
+| `check/foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `check/inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
@@ -27,7 +29,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
 | `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `std/*.amy` | the standard library, written in Amy and built into the compiler |
-| `std/http/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
+| `std/*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 
 ## Decisions
 
@@ -126,6 +128,36 @@ again. Otherwise every `push` and every text would need a number.
 **`try` is written in front of calls that can fail.** The compiler knows which ones can, so it could do without. But then
 every call might leave the function, and nobody could see where.
 
+**A panic cleans up without unwinding.** `atEnd` puts a node into a list, and a panic goes through that list. Nothing else
+is dropped. So functions have no tables for unwinding and calls no second exit, and a program without `atEnd` has not a
+single instruction for it. The price is that only what is in the list gets put back. The list belongs to the program and
+not to a thread: C can call a function of the program on a thread of its own, and a panic there has to give the terminal
+back as well. The memory of a node is never freed while an action may still use it, since a panic frees nothing.
+
+**Only programs that C can call back have locks.** `__threaded()` is known when a program is compiled, and what is under it
+is left out of all others. There is one lock for the output and the secrets of maps, and one for the list of `atEnd`. That
+one is held for a few instructions at a time, and never while something can wait or panic. Boxes come from `malloc` in such
+programs, since the pages for them have no lock.
+
+**A constant table is data in the program.** A `const` of constants outside of functions becomes a read-only global, but
+only if a function uses it or it is exported. An array that only the statements around it use stays an ordinary variable,
+which can be changed. The code that uses a table sees a borrow of something that nobody owns, so the rules for borrows
+already refuse to change it, to move it and to free it. Every value brings its own LLVM type, since two
+members of a union look different.
+
+**C gets an address and nothing else.** An arrow function for Amy is a struct of borrows, which C has no place for. So a
+function for C may not use anything around it, and what C calls is a small function of its own with the calling
+convention of C. It reads a small number from the lower bits of its register only, since not every compiler fills in the
+rest.
+
+**Libraries are named in the source and reach the linker in the object file.** macOS has a place for that in every object,
+which both the linker and `load.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
+that the program can call are named, so `import` alone makes no program larger or slower to start.
+
+**The device never waits for the program.** Sounds reach the mixer through a ring with one writer and one reader, without a
+lock. The thread of the device takes no memory, frees none and prints nothing. The samples of a sound stay until the
+device is closed, so there is nothing to agree on about when they can go.
+
 **Arrays and strings are ordinary structs** in `std/core.amy`. The compiler knows how to
 write their types and literals, and little else: copying, moving and freeing them uses the same code
 as any other struct.
@@ -202,6 +234,10 @@ The ownership rules carry the promise of memory safety, so most of the testing i
 
 - **Failures.** `tests/failures.rs` runs one program that fails in many ways, optimised, sanitized and from memory, and
   compares what it says: a call too few, or one that never happened, is a mistake.
+- **Terminals, C and panics.** Terminals are tested on pseudo-terminals, which show what a program wrote and in what state it left them, after every way
+to end. The numbers for each system are compared with what its C headers say. Panics are tested in processes of their own.
+What goes between Amy and C is compared with the same calls made by C, in `tests/foreign`. `sin` and the like are
+compared with results that `tests/math/reference.py` computes with 420 digits. No test plays a sound.
 
 Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen
 around the borders of the algorithm and at random, and compares the digits with Rust's.
@@ -224,4 +260,8 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 - Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
 - A report of a failure lists 16 different calls, does not know why a caught error led to another one, and can miss calls
   that LLVM turned into a loop. Nothing is reported if the stack is full.
+- A `kill`, a crash and C code that calls `_exit` or `abort` skip what `atEnd` should do.
+- The check for leaks counts all memory, also what C libraries keep on purpose, such as those for sound. `leaks` on macOS and
+  Valgrind on Linux tell them apart.
+- Lists of an extern function's extra arguments and the format for them are not compared, as in C.
 - The compiler stops at 65,536 generic instances or 32 nested types, instead of running forever.

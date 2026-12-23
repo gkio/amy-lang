@@ -1,0 +1,4 @@
+const xs = [[1], [2]]
+function f() { const row = xs[0]; row.push(2) }
+//! 2: cannot change `xs`: it is a constant that functions share
+//? one report

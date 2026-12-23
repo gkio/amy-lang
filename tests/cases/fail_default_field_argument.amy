@@ -1,0 +1,4 @@
+struct Box<T> { item: T = 5 }
+const b: Box<string> = { item: "a" }
+//! 1: expected string, found integer
+//? one report

@@ -1,0 +1,5 @@
+const xs = [1, 2]
+function f(): i64 { return xs[0] }
+xs.fill(3)
+//! 3: cannot change `xs`: it is a constant that functions share
+//? one report

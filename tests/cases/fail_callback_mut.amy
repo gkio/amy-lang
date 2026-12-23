@@ -1,0 +1,5 @@
+extern function each(f: (n: i64) => void): void
+function change(mut n: i64) { n += 1 }
+unsafe { each(change) }
+//! 3: expected (i64) => void, but `change` is (mut i64) => void
+//? one report

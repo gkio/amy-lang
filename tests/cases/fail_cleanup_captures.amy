@@ -1,0 +1,5 @@
+import { atEnd } from "cleanup"
+const name = "x" + 1
+const restore = atEnd(1, n => { print(name) })
+//! 3: this function can run after `name` is gone; pass what it needs as the first argument
+//? one report

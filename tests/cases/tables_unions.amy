@@ -1,0 +1,22 @@
+// Members of a union, what can be null, and structs that contain themselves.
+type Shape = Circle | Square
+struct Circle { radius: f64 }
+struct Square { side: i64, name: string = "square" }
+struct Tree { left: Tree | null = null, name: string }
+const shapes: Shape[] = [{ radius: 1.5 }, { side: 3 }, { side: 4, name: "big" }]
+const tree: Tree = { name: "root", left: { name: "leaf" } }
+const maybe: (i64 | null)[] = [1, null, 3]
+function show(i: i64): string { const s = shapes[i]; switch (s) { case Circle: return `circle ${s.radius}`; case Square: return `${s.name} ${s.side}` } }
+function names(t: Tree): string { const left = t.left; if (left == null) return t.name; return `${names(left)} ${t.name}` }
+function all(): string { return names(tree) }
+function sum(): i64 { let n = 0; for (const m of maybe) n += m ?? 100; return n }
+print(show(0))
+print(show(1))
+print(show(2))
+//= circle 1.5
+//= square 3
+//= big 4
+print(all())
+//= leaf root
+print(sum())
+//= 104

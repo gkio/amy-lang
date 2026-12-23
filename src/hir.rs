@@ -42,8 +42,17 @@ pub enum K {
     View(B, B),
     Call(Callee, Vec<E>),
     Intrinsic(Intrinsic, Ty, Vec<E>),
+    /// The address of a function, an index into `Program::functions`.
+    Code(usize),
+    /// The address of a function that C can call, also an index. If that is an arrow function, it is in the list until
+    /// its types are settled.
+    ForC(usize, Vec<E>),
     /// Field index and value, in source order.
     Struct(Vec<(usize, E)>),
+    /// The items of an array in a table. Elsewhere, code fills the array.
+    Items(Vec<E>),
+    /// A borrow of an entry of `Program::tables`.
+    Table(usize),
     /// A choice that is this one of its members, and the value of that.
     Choice(usize, B),
     /// An arrow function: borrows of the outer variables it uses. Its type says which function it is.
@@ -98,6 +107,10 @@ pub enum Intrinsic {
     Address,
     /// Keeps the enclosing function out of its callers.
     NoInline,
+    /// The address of the function that a call would run. The arguments only say which one it is.
+    Code,
+    /// Whether C can call functions of the program, which it may do on other threads.
+    Threaded,
 }
 
 #[derive(Clone, Copy)]
@@ -135,7 +148,7 @@ pub struct Function {
 macro_rules! children {
     ($e:expr, $f:expr, $iter:ident) => {
         match $e {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Code(_) | K::Table(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Throw(_) => {}
             K::Field(a, _) | K::Member(a, _) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
             | K::IsMember(a, _) | K::Choice(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
@@ -149,7 +162,7 @@ macro_rules! children {
                 $f(b);
                 $f(c);
             }
-            K::Call(_, xs) | K::Intrinsic(_, _, xs) | K::Block(xs) | K::Closure(xs) => xs.$iter().for_each($f),
+            K::Call(_, xs) | K::Intrinsic(_, _, xs) | K::Block(xs) | K::Closure(xs) | K::Items(xs) | K::ForC(_, xs) => xs.$iter().for_each($f),
             K::Struct(xs) => xs.$iter().for_each(|(_, x)| $f(x)),
             K::Seq(xs, x) => {
                 xs.$iter().for_each(&mut *$f);

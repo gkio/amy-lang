@@ -1,0 +1,4 @@
+const xs = [1.5]
+xs.fill("a")
+//! 2: expected f64, found string
+//? one report

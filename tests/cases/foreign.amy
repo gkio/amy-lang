@@ -1,0 +1,33 @@
+// Functions of C that take any number of arguments, and functions that C calls. Not `qsort`: the one in AddressSanitizer
+// for macOS keeps some memory, which looks like a leak.
+extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+extern function bsearch(key: Ptr<i64>, items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): Ptr<i64>
+enum Color { Red, Green }
+
+/// What `snprintf` writes about a few numbers of different sizes.
+function shown(n: i8, big: i64, color: Color): string {
+  const format = "%d %lld %d %d %u\0".bytes()
+  const out: u8[] = Array.withRoom(64)
+  for (let i = 0; i < 64; i++) out.push(0)
+  const byte: u8 = 200
+  unsafe {
+    const length = snprintf(__address(out[0]), out.length, __address(format[0]), n, big, color, n < 0, byte)
+    return `${__text(__address(out[0]), length as i64)}`
+  }
+}
+print(shown(-128, 1 << 40, Color.Green))
+//= -128 1099511627776 1 1 200
+
+function compare(a: Ptr<i64>, b: Ptr<i64>): i32 {
+  unsafe { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0 }
+}
+const odd = [1, 3, 5, 7]
+const key = [5]
+unsafe {
+  const found = bsearch(__address(key[0]), __address(odd[0]), odd.length, 8, compare)
+  print(found != null && found[0] == 5)
+  //= true
+  const missing = bsearch(__address(key[0]), __address(odd[0]), 2, 8, (a, b) => compare(a, b))
+  print(missing == null)
+  //= true
+}

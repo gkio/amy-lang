@@ -1,0 +1,73 @@
+// What is still to be done when a block ends. Panics are in tests/cleanup.rs, since they end the program.
+import { Cleanup, atEnd } from "cleanup"
+
+function say(own text: string): Cleanup<string> { return atEnd(text, text => { print(text) }) }
+
+function newestFirst() {
+  const a = say("a")
+  const b = say("b" + 1)
+  { const inner = say("inner") }
+  print("body")
+}
+newestFirst()
+//= inner
+//= body
+//= b1
+//= a
+
+function early() {
+  const a = say("once")
+  a.run()
+  a.run()
+  const never = say("never")
+  never.disarm()
+  never.disarm()
+  never.run()
+  print("end")
+}
+early()
+//= once
+//= end
+
+// Whichever way a function is left. An error as well.
+function leaves(how: i64): i64 throws {
+  const a = say(`left ${how}`)
+  if (how == 0) return 1
+  if (how == 1) throw new Error("no")
+  for (let i = 0; i < 2; i++) {
+    const round = say(`round ${i}`)
+    if (i == 0) continue
+    break
+  }
+  return 2
+}
+for (let i = 0; i < 3; i++) print(try leaves(i) catch 0)
+//= left 0
+//= 1
+//= left 1
+//= 0
+//= round 0
+//= round 1
+//= left 2
+//= 2
+
+// The data moves along, so it can be made in a block that is over, and the result can be a part of something.
+struct Session { name: string, _end: Cleanup<Note> }
+struct Note { text: string, count: i64 = 1 }
+function open(name: string): Session {
+  const note: Note = { text: `closed ${name}`, count: name.length }
+  return { name: name + "!", _end: atEnd(note, note => { print(`${note.text} ${note.count}`) }) }
+}
+function use() {
+  const sessions = [open("one"), open("three")]
+  print(sessions[1].name)
+  sessions[0]._end.run()
+  if (sessions.length == 2) sessions[1]._end.disarm()
+}
+use()
+//= three!
+//= closed one 3
+const number = atEnd(7, n => { print(n) })
+print("last line")
+//= last line
+//= 7

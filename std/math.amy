@@ -1,0 +1,44 @@
+//! Functions on numbers with a fraction. Angles are in radians.
+//!
+//! What has no result, such as the square root of -1, is NaN, and whatever gets a NaN returns one, unless it says
+//! otherwise. Nothing here fails. These are the functions of the C library, or the instruction of the processor if it
+//! has one. So the last digit can differ between systems.
+extern library "m";
+
+export const PI = 3.141592653589793;
+export const E = 2.718281828459045;
+
+export extern function sin(x: f64): f64;
+export extern function cos(x: f64): f64;
+export extern function tan(x: f64): f64;
+export extern function asin(x: f64): f64;
+export extern function acos(x: f64): f64;
+export extern function atan(x: f64): f64;
+/// The angle of the point (x, y), from -PI to PI. Mind the order.
+export extern function atan2(y: f64, x: f64): f64;
+
+export extern function sqrt(x: f64): f64;
+/// `x` to the power of `y`. As in C, 1 to the power of anything is 1, even of NaN.
+export extern function pow(x: f64, y: f64): f64;
+/// E to the power of `x`.
+export extern function exp(x: f64): f64;
+/// The natural logarithm: the power of E that `x` is.
+export extern function log(x: f64): f64;
+/// The distance of the point (x, y) from (0, 0). Infinite if one of them is, even if the other is NaN.
+export extern function hypot(x: f64, y: f64): f64;
+
+/// The next whole number below, above, or on either side, whichever is closer. In the middle, `round` moves away from
+/// 0: 2.5 becomes 3 and -2.5 becomes -3.
+export extern function floor(x: f64): f64;
+export extern function ceil(x: f64): f64;
+export extern function round(x: f64): f64;
+
+extern function fabs(x: f64): f64;
+extern function amy_minimum(a: f64, b: f64): f64;
+extern function amy_maximum(a: f64, b: f64): f64;
+
+export function abs(x: f64): f64 { return fabs(x); }
+/// The smaller of two. -0 is smaller than 0.
+export function min(a: f64, b: f64): f64 { return amy_minimum(a, b); }
+/// The larger of two.
+export function max(a: f64, b: f64): f64 { return amy_maximum(a, b); }

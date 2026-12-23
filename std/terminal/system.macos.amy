@@ -1,0 +1,28 @@
+//! How macOS describes a terminal. `system.linux.amy` has the same functions for Linux. Both follow the `termios.h` of
+//! the system, which `tests/terminal.rs` compares them with.
+
+extern function tcflush(file: i32, what: i32): i32;
+
+/// How many bytes `struct termios` has.
+export function stateSize(): i64 { return 72; }
+
+/// Has every key come at once and as it is, without being shown, and without a meaning for Ctrl-C and the like. What
+/// is written still starts a new line at `\n`.
+export function makeRaw(state: Ptr<u8>) {
+  unsafe {
+    // 8 bytes each: input, output, control and local flags.
+    const flags = state as Ptr<u64>;
+    // IGNBRK, BRKINT, PARMRK, ISTRIP, INLCR, IGNCR, ICRNL and IXON.
+    flags[0] = flags[0] & ~0x3eb;
+    // PARENB off, and CS8.
+    flags[2] = flags[2] & ~0x1000 | 0x300;
+    // ECHO, ECHONL, ICANON, ISIG and IEXTEN.
+    flags[3] = flags[3] & ~0x598;
+    // VMIN and VTIME: one byte is enough, however long it takes.
+    state[48] = 1;
+    state[49] = 0;
+  }
+}
+
+/// Forgets what was typed but not read, so that whatever runs next does not get it.
+export function dropInput(file: i32) { unsafe { tcflush(file, 1); } }

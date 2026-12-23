@@ -29,6 +29,9 @@ pub enum T {
     /// One arrow function, and the type arguments of the function it is written in. Every arrow has a type of
     /// its own, so that code calling it is compiled for it.
     Closure(usize, Vec<Ty>),
+    /// The address of a function that C can call: the types of its parameters and its result, and whether it can be
+    /// `null`. Only parameters of `extern` functions have it.
+    ForC(Vec<Ty>, bool),
     Var(usize),
 }
 
@@ -37,7 +40,7 @@ impl T {
     pub fn parts(&self) -> &[Ty] {
         match self {
             T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) => std::slice::from_ref(a),
-            T::Struct(_, args) | T::Union(_, args) | T::Closure(_, args) => args,
+            T::Struct(_, args) | T::Union(_, args) | T::Closure(_, args) | T::ForC(args, _) => args,
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => &[],
         }
     }
@@ -172,7 +175,7 @@ impl Types {
         match self.kind(t) {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
             T::Option(inner) => self.is_borrow(*inner),
-            T::Struct(..) | T::Union(..) | T::Ptr(_) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
+            T::Struct(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
         }
     }
 
@@ -213,6 +216,7 @@ impl Types {
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Union(id, args) => T::Union(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
+            T::ForC(args, null) => T::ForC(args.into_iter().map(|a| f(self, a)).collect(), null),
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => return self.head(t),
         };
         self.add(kind)
@@ -362,6 +366,10 @@ impl Types {
             t @ (T::Struct(_, args) | T::Union(_, args)) => format!("{}<{}>", name(t), list(args)),
             t @ T::Enum(_) => name(t),
             T::Closure(..) => "a function".into(),
+            T::ForC(types, _) => {
+                let (ret, params) = types.split_last().expect("the result is always there");
+                format!("({}) => {}", list(params), show(ret))
+            }
             T::Var(v) if self.vars[*v].int => "integer".into(),
             T::Var(_) => "unknown".into(),
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) => NAMED[self.head(t).0 as usize].0.into(),

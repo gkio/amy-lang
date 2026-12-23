@@ -1,0 +1,4 @@
+print("a")
+print(`${1} \x4é`)
+//! 2: `\x` needs two hexadecimal digits
+//? one report

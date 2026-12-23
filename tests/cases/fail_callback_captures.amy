@@ -1,0 +1,6 @@
+extern function qsort(items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): void
+let xs = [2, 1]
+const sign = xs.length as i32
+unsafe { qsort(__address(xs[0]), 2, 8, (a, b) => sign) }
+//! 4: C only gets the address of this function, so it cannot use `sign` from around it; pass a pointer that C hands back
+//? one report

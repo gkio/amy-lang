@@ -1,0 +1,4 @@
+const xs = [1].map(x => x)
+function f(): i64 { return xs[0] }
+//! 2: `xs` is not defined here: it is no constant
+//? one report

@@ -1,0 +1,212 @@
+//! The list of what is to be done before the program ends. Only the standard library can import this.
+//!
+//! A lock protects it that is held for a few instructions at a time, and never while something can wait or panic. So
+//! any thread can take it at any time, also in the middle of a panic. A program that never has a second thread does
+//! without: `__threaded()` is known when it is compiled.
+
+extern function amy_cleanups(): Ptr<Registry>;
+extern function amy_store(number: Ptr<i64>, value: i64): void;
+extern function amy_swap(number: Ptr<i64>, value: i64): i64;
+extern function amy_call(code: Ptr<u8>, node: Ptr<Node>, unused: Ptr<Node>): void;
+extern function pthread_self(): i64;
+extern function sched_yield(): i32;
+extern function usleep(microseconds: u32): i32;
+extern function pause(): i32;
+extern function alarm(seconds: u32): u32;
+extern function signal(number: i32, action: Ptr<u8>): Ptr<u8>;
+
+/// How many seconds everything may take after a panic. A program that hangs with the terminal in some strange state is
+/// worse than one that leaves something undone.
+const PATIENCE: u32 = 2;
+
+/// There is one, in the memory of the program, and all zeros at first.
+struct Registry {
+  /// `cleanUp`, once there has been something to do. The compiler calls it and knows of nothing else in here.
+  code: Ptr<u8>
+  first: Ptr<Node>
+  lock: i64
+  /// The thread that ends the program, or 0.
+  ending: i64
+  messages: Ptr<Message>
+  /// 1 while the program has a `Terminal`.
+  terminal: i64
+}
+
+/// Something to do.
+export struct Node {
+  code: Ptr<u8>
+  next: Ptr<Node>
+  previous: Ptr<Node>
+  /// 0 as long as nobody has begun with it, then the thread that does it, and -1 when that is over.
+  by: i64
+}
+
+/// Why the program ends. An action can panic because of another panic, so there can be several.
+struct Message { text: Ptr<u8>, length: i64, previous: Ptr<Message> }
+
+function hold(): Ptr<Registry> {
+  unsafe {
+    const registry = amy_cleanups();
+    if (__threaded()) while (amy_swap(__address(registry[0].lock), 1) != 0) sched_yield();
+    return registry;
+  }
+}
+
+function release(registry: Ptr<Registry>) { unsafe { if (__threaded()) amy_store(__address(registry[0].lock), 0); } }
+
+/// A number for this thread that is neither 0 nor -1.
+function self(): i64 { unsafe { return __threaded() ? pthread_self() : 1; } }
+
+export function add(node: Ptr<Node>) {
+  unsafe {
+    const registry = hold();
+    amy_store(__address(registry[0].code) as Ptr<i64>, __codeHere(cleanUp(null, 0)) as i64);
+    const next = registry[0].first;
+    node[0].next = next;
+    if (next != null) next[0].previous = node;
+    registry[0].first = node;
+    release(registry);
+  }
+}
+
+/// Takes one off the list. The lock is held.
+function remove(registry: Ptr<Registry>, node: Ptr<Node>) {
+  unsafe {
+    const next = node[0].next;
+    const previous = node[0].previous;
+    if (next != null) next[0].previous = previous;
+    if (previous != null) previous[0].next = next; else registry[0].first = next;
+    node[0].by = -1;
+  }
+}
+
+export function disarm(node: Ptr<Node>) {
+  unsafe {
+    const registry = hold();
+    if (node[0].by == 0) remove(registry, node);
+    release(registry);
+  }
+}
+
+/// Takes the lock, but does not return if another thread ends the program. From then on, everything is up to that one.
+function holdBeforeEnd(): Ptr<Registry> {
+  unsafe {
+    const registry = hold();
+    if (registry[0].ending != 0 && registry[0].ending != self()) {
+      release(registry);
+      waitForEnd();
+    }
+    return registry;
+  }
+}
+
+export function checkEnd() { release(holdBeforeEnd()); }
+
+/// Does it, unless that is over.
+export function run(node: Ptr<Node>) {
+  unsafe {
+    const registry = holdBeforeEnd();
+    const me = self();
+    const open = node[0].by == 0;
+    if (open) node[0].by = me;
+    release(registry);
+    if (open) act(node);
+  }
+}
+
+function act(node: Ptr<Node>) {
+  unsafe {
+    amy_call(node[0].code, node, node);
+    const registry = hold();
+    remove(registry, node);
+    release(registry);
+  }
+}
+
+/// Whether nobody had the terminal, which the caller has now.
+export function takeTerminal(): bool { unsafe { return amy_swap(__address(amy_cleanups()[0].terminal), 1) == 0; } }
+
+export function giveTerminal() { unsafe { amy_store(__address(amy_cleanups()[0].terminal), 0); } }
+
+/// Does all that is left. After a panic, `text` is its message, and this returns when that can be printed. `quit` has
+/// none.
+function cleanUp(text: Ptr<u8>, length: i64) {
+  unsafe {
+    const me = self();
+    let message: Message = { text: text, length: length, previous: null };
+    const registry = hold();
+    if (registry[0].ending != 0 && registry[0].ending != me) {
+      // Two panics at once. The other thread should not wait for what this one was doing.
+      let node = registry[0].first;
+      while (node != null) {
+        const next = node[0].next;
+        if (node[0].by == me) remove(registry, node);
+        node = next;
+      }
+      release(registry);
+      waitForEnd();
+    }
+    registry[0].ending = me;
+    message.previous = registry[0].messages;
+    registry[0].messages = __address(message);
+    release(registry);
+    if (text != null) {
+      // 14 is SIGALRM.
+      signal(14, __codeHere(giveUp(0)));
+      alarm(PATIENCE);
+    }
+    while (doNext(me)) {}
+    if (text == null) return;
+    // Another thread may be in the middle of printing. What it takes to write everything does not count.
+    if (__threaded()) holdOutput();
+    alarm(0);
+    if (message.previous != null) {
+      flush();
+      writeMessages(message.previous);
+    }
+  }
+}
+
+/// Does the newest that is left. Returns whether there may be more.
+function doNext(me: i64): bool {
+  unsafe {
+    const registry = hold();
+    const node = registry[0].first;
+    if (node == null) { release(registry); return false; }
+    const by = node[0].by;
+    if (by == 0) node[0].by = me;
+    // This thread was at it when the panic came.
+    if (by == me) remove(registry, node);
+    release(registry);
+    if (by == 0) act(node);
+    // Another thread is at it. The older ones may only come after that.
+    else if (by != me) usleep(1000);
+    return true;
+  }
+}
+
+/// Another thread ends the program, and may need what this one holds.
+function waitForEnd(): never {
+  unsafe {
+    if (__threaded()) { if (amy_load(__address(amy_output()[0].holder)) == pthread_self()) releaseOutput(); }
+    while (true) pause();
+  }
+}
+
+/// Handles the signal that time is up. What was printed but not written is lost, as writing it may be what hangs.
+/// No `never` here: `__codeHere` would run it instead of taking its address.
+function giveUp(number: i32) {
+  unsafe {
+    writeMessages(amy_cleanups()[0].messages);
+    _exit(101);
+  }
+}
+
+/// Writes the messages, the oldest first.
+function writeMessages(last: Ptr<Message>) {
+  if (last == null) return;
+  unsafe {
+    writeMessages(last[0].previous);
+    if (last[0].text != null) writeFailure(last[0].text, last[0].length);
+  }
+}

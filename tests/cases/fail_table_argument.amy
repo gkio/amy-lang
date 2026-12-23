@@ -1,0 +1,5 @@
+const xs = [[1], [2]]
+function add(mut row: i64[]) { row.push(1) }
+function f() { add(mut xs[0]) }
+//! 3: cannot change `xs`: it is a constant that functions share
+//? one report

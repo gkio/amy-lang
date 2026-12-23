@@ -1,0 +1,97 @@
+// Uses the terminal in the way that its argument says. What it finds out goes to standard error, which the test keeps
+// apart from the terminal.
+import { Key, Press, Terminal, isTerminal } from "terminal"
+import { args, quit } from "process"
+import { now, sleep } from "clock"
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: (nothing: Ptr<u8>) => Ptr<u8>, nothing: Ptr<u8>): i32
+
+function named(press: Press | null): string {
+  if (press == null) return "nothing"
+  if (press.key == Key.Text) return `text ${press.text} ${press.text.length}`
+  if (press.key == Key.Up) return "up"
+  if (press.key == Key.Down) return "down"
+  if (press.key == Key.Left) return "left"
+  if (press.key == Key.Right) return "right"
+  if (press.key == Key.Enter) return "enter"
+  if (press.key == Key.Tab) return "tab"
+  if (press.key == Key.Backspace) return "backspace"
+  if (press.key == Key.Escape) return "escape"
+  if (press.key == Key.Interrupt) return "interrupt"
+  if (press.key == Key.Closed) return "closed"
+  return "unknown"
+}
+
+function opened(): string {
+  try { const terminal = Terminal.open(); return "opened" } catch (error) { return `${error.code}: ${error}` }
+}
+
+/// Every key, until there is a q or nothing more.
+function keys(mut terminal: Terminal) {
+  while (true) {
+    const press = terminal.readKey(-1)
+    printError(named(press))
+    if (press == null || press.key == Key.Closed || press.text == "q") return
+  }
+}
+
+function broken(mut terminal: Terminal) throws {
+  terminal.write("half a frame")
+  throw new Error("something failed")
+}
+
+function main(how: string) throws {
+  if (how == "refused") { printError(`${isTerminal()} ${opened()}`); print("a line"); return }
+  let terminal = try Terminal.open()
+  terminal.write("ready")
+  terminal.flush()
+  // The test looks at the state of the terminal, and then sends something.
+  if (how != "keys" && how != "waits") printError(named(terminal.readKey(-1)))
+  if (how == "keys") keys(mut terminal)
+  if (how == "waits") {
+    printError(named(terminal.readKey()))
+    const start = now()
+    const press = terminal.readKey(60)
+    printError(`${named(press)} ${now() - start >= 60000000}`)
+    printError(named(terminal.readKey(-1)))
+  }
+  if (how == "size") {
+    while (true) {
+      const size = terminal.size()
+      printError(`${size.columns} ${size.rows}`)
+      const press = terminal.readKey(-1)
+      if (press == null || press.text == "q") return
+    }
+  }
+  if (how == "draws") {
+    print("printed first")
+    terminal.clear()
+    terminal.moveTo(2, 1)
+    terminal.write("a\nb")
+    terminal.showCursor(true)
+    for (let i = 0; i < 20000; i++) terminal.write("0123456789")
+    terminal.write("<end>")
+    printError("nothing yet")
+    terminal.readKey(-1)
+    terminal.flush()
+    print("printed last")
+  }
+  if (how == "nested") {
+    printError(opened())
+    terminal.close()
+    terminal.close()
+    terminal.write("not to be seen")
+    terminal.flush()
+    printError(named(terminal.readKey(-1)))
+    printError(opened())
+  }
+  if (how == "panic") panic("on purpose")
+  if (how == "bounds") { const items = [1]; print(items[how.length]) }
+  if (how == "thread") {
+    let thread = 0
+    unsafe { pthread_create(__address(thread), null, nothing => { panic("on a thread"); return null }, null) }
+    sleep(60000)
+  }
+  if (how == "quit") quit(3)
+  if (how == "error") try broken(mut terminal)
+}
+try main(args()[0])

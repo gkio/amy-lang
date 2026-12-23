@@ -1,0 +1,57 @@
+// Draws frames of 160 times 50 cells, or answers keys. The terminal is one that run.py made.
+import { now } from "clock"
+import { args } from "process"
+import { Key, Terminal } from "terminal"
+
+const COLUMNS = 160
+const ROWS = 50
+const signs = " .:-=+*#%@"
+
+/// Every fourth cell has another color.
+function draw(step: i64, mut frame: string) {
+  frame.clear()
+  for (let row = 0; row < ROWS; row++) {
+    frame.push("\x1b[")
+    (row + 1).format(mut frame)
+    frame.push(";1H")
+    for (let column = 0; column < COLUMNS; column++) {
+      if (column % 4 == 0) {
+        frame.push("\x1b[48;5;")
+        (16 + (column + row * 3 + step) % 200).format(mut frame)
+        frame.push("m")
+      }
+      const at = (column * 7 + row + step) % 10
+      frame.push(signs.slice(at, at + 1))
+    }
+  }
+}
+
+const count = parseInt(args()[1]) ?? 0
+let terminal = try Terminal.open()
+if (args()[0] == "keys") {
+  while (true) {
+    const press = terminal.readKey(-1)
+    if (press == null || press.key != Key.Text) break
+    terminal.write(press.text)
+    terminal.flush()
+  }
+} else {
+  let frame = ""
+  let formatting = ""
+  let writing = ""
+  let bytes = 0
+  for (let i = 0; i < count; i++) {
+    const start = now()
+    draw(i, mut frame)
+    const between = now()
+    terminal.write(frame)
+    terminal.flush()
+    const end = now()
+    bytes += frame.length
+    formatting.push(` ${between - start}`)
+    writing.push(` ${end - between}`)
+  }
+  terminal.close()
+  printError(`terminal.format ${bytes}${formatting}`)
+  printError(`terminal.write ${bytes}${writing}`)
+}

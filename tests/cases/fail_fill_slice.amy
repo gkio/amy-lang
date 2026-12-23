@@ -1,0 +1,4 @@
+const xs = [1, 2, 3]
+xs.slice(0, 2).fill(5)
+//! 2: cannot change a borrowed value
+//? one report

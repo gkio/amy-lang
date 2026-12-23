@@ -10,7 +10,7 @@ pub enum Sym {
     While,
     // Punctuation.
     Bang, NotEq, Percent, PercentEq, Amp, AmpEq, AndAnd, LParen, RParen, Star, StarEq, Plus,
-    PlusEq, PlusPlus, Comma, Minus, MinusEq, MinusMinus, Dot, Slash, SlashEq, Colon, Semi, Lt, Le,
+    PlusEq, PlusPlus, Comma, Minus, MinusEq, MinusMinus, Dot, Ellipsis, Slash, SlashEq, Colon, Semi, Lt, Le,
     Shl, ShlEq, Eq, EqEq, Arrow, Gt, Ge, Question, Coalesce, LBracket, RBracket, Caret, CaretEq,
     LBrace, RBrace, Pipe, PipeEq, OrOr, Tilde,
 }
@@ -37,7 +37,7 @@ const PUNCT: &[(&str, Sym)] = &[
     ("++", PlusPlus), ("+=", PlusEq), ("+", Plus),
     (",", Comma),
     ("--", MinusMinus), ("-=", MinusEq), ("-", Minus),
-    (".", Dot),
+    ("...", Ellipsis), (".", Dot),
     ("/=", SlashEq), ("/", Slash),
     (":", Colon), (";", Semi),
     ("<<=", ShlEq), ("<<", Shl), ("<=", Le), ("<", Lt),
@@ -405,6 +405,16 @@ impl Lexer {
             b'r' => '\r',
             b'0' => '\0',
             b'\\' | b'"' | b'\'' | b'`' | b'$' => code as char,
+            // The number of a character, as in JavaScript, and not a byte of the text.
+            b'x' => {
+                let digits = (0..2).take_while(|&i| self.peek(i).is_ascii_hexdigit()).count();
+                let code = u8::from_str_radix(&self.source.text[self.pos..self.pos + digits], 16);
+                self.pos += digits;
+                if digits < 2 {
+                    self.mistake(self.span(lo), "`\\x` needs two hexadecimal digits")?;
+                }
+                code.map_or(char::REPLACEMENT_CHARACTER, char::from)
+            }
             b'u' if self.peek(0) == b'{' => {
                 let hex = self.source.text[self.pos + 1..].split('}').next().unwrap();
                 let decoded = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
@@ -477,6 +487,34 @@ mod tests {
     fn escapes() {
         assert_eq!(toks(r#""a\n\u{e9}b""#)[0], Tok::Str(Name::new("a\néb")));
         assert_eq!(toks(r#"'é"x'"#)[0], Tok::Str(Name::new("é\"x")));
+    }
+
+    #[test]
+    fn hexadecimal_escapes() {
+        let text = |src: &str| match toks(src)[..] {
+            [Tok::Str(text), Tok::Eof] | [Tok::TemplateOpen, Tok::Str(text), Tok::TemplateClose, Tok::Eof] => text.text(),
+            ref other => panic!("{src}: {other:?}"),
+        };
+        for quote in ['"', '\'', '`'] {
+            let decoded = |inside: &str| text(&format!("{quote}{inside}{quote}"));
+            assert_eq!(decoded(r"\x1b[0m\x1B"), "\u{1b}[0m\u{1b}");
+            assert_eq!(decoded(r"\x00\x7f\x7F\x80\xff\xFF"), "\0\u{7f}\u{7f}\u{80}\u{ff}\u{ff}");
+            // Only two digits belong to it, and a backslash of its own does not start one.
+            assert_eq!(decoded(r"\x411\x4a\u{1b}"), "A1J\u{1b}");
+            assert_eq!(decoded(r"\\x41"), r"\x41");
+        }
+    }
+
+    #[test]
+    fn short_hexadecimal_escapes_are_marked_exactly() {
+        for (src, marked) in [
+            (r#""a\x""#, r"\x"), (r#""\x4""#, r"\x4"), (r#""\xg1""#, r"\x"), (r"'\x4é'", r"\x4"), (r"`\xé`", r"\x"),
+            (r"`\x4${1}`", r"\x4"), (r#""\x"#, r"\x"), (r#""\x4"#, r"\x4"), (r#""\x+1""#, r"\x"), (r#""\x 1""#, r"\x"),
+        ] {
+            let Err(error) = lex_str(src) else { panic!("{src} should be rejected") };
+            assert_eq!(&src[error.span.lo as usize..error.span.hi as usize], marked, "{src}");
+            assert_eq!(error.msg, "`\\x` needs two hexadecimal digits");
+        }
     }
 
     #[test]

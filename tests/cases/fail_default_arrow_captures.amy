@@ -1,4 +1,4 @@
 function apply(change: (x: i64) => i64 = x => x + y): i64 { return change(1) }
-const y = [1]
+let y = 1
 print(apply())
 //! 1: `y` is not defined

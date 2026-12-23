@@ -17,6 +17,9 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: clang --version
+      # For `Audio.open`. Without it, its tests do nothing.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        if: runner.os == 'Linux'
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked --no-fail-fast
       - run: cargo run --release --locked -- run examples/wc.amy README.md SPEC.md

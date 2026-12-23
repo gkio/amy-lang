@@ -1,0 +1,4 @@
+import { sin } from "math"
+print(sin([1].length))
+//! 2: expected f64, found i64
+//? one report

@@ -1,0 +1,6 @@
+extern function qsort(items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): void
+let xs = [2, 1]
+function sorted(f: (a: Ptr<i64>, b: Ptr<i64>) => i32) { unsafe { qsort(null, 0, 8, f) } }
+sorted((a, b) => 0)
+//! 3: C can only call a function that is written here or named here
+//? one report

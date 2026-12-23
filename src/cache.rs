@@ -1,5 +1,6 @@
 //! Keeps the programs `amy run` has built, so that running one again does not build it again.
-use crate::build::{self, Mode};
+use crate::build::{self, Mode, Stamp};
+use crate::codegen::Generated;
 use crate::look;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -21,13 +22,15 @@ pub struct Programs {
     unfinished: PathBuf,
     /// A clang that has started and waits for IR.
     waiting: Option<Child>,
+    /// The libraries of the last program. The clang that waits was told about them.
+    libraries: Vec<String>,
 }
 
 impl Programs {
     pub fn new(mode: Mode) -> Result<Programs, String> {
         let folder = folder().ok_or_else(|| look::error("there is no home directory to keep programs in, set XDG_CACHE_HOME"))?;
         let unfinished = folder.join(format!("unfinished.{}", std::process::id()));
-        Ok(Programs { mode, folder, unfinished, waiting: None })
+        Ok(Programs { mode, folder, unfinished, waiting: None, libraries: Vec::new() })
     }
 
     fn in_memory(&self) -> bool {
@@ -45,7 +48,7 @@ impl Programs {
     /// Starts clang before there is anything to compile. For most programs, starting it takes as long as its work.
     pub fn prepare(&mut self) -> Result<(), String> {
         if self.waiting.is_none() {
-            self.waiting = Some(build::start(&mut self.clang(), &self.unfinished)?);
+            self.waiting = Some(build::start(&mut self.clang(), &self.unfinished, &self.libraries)?);
         }
         Ok(())
     }
@@ -58,10 +61,15 @@ impl Programs {
         let _ = fs::remove_file(&self.unfinished);
     }
 
-    /// Returns the command that runs `ir`, compiling it only if that was not done yet.
-    pub fn program(&mut self, ir: &str) -> Result<Command, String> {
+    /// Returns the command that runs a program, compiling it only if that was not done yet.
+    pub fn program(&mut self, Generated { ir, libraries }: &Generated) -> Result<Command, String> {
+        let told = build::link_arguments(libraries);
+        if told != build::link_arguments(&self.libraries) {
+            self.close();
+        }
+        self.libraries.clone_from(libraries);
         let mut hasher = DefaultHasher::new();
-        (ir, format!("{:?}", self.clang())).hash(&mut hasher);
+        (ir, format!("{:?}", self.clang()), told, own_libraries(libraries)).hash(&mut hasher);
         let program = self.folder.join(format!("{:016x}", hasher.finish()));
         // The sanitizer's library belongs to one version of clang, which may have been replaced since.
         if self.mode == Mode::Sanitized || !mark_used(&program) {
@@ -69,7 +77,7 @@ impl Programs {
             delete_unused(&self.folder);
             // Someone may have stopped the one that waited.
             let waiting = self.waiting.take().and_then(|mut clang| matches!(clang.try_wait(), Ok(None)).then_some(clang));
-            let clang = waiting.map_or_else(|| build::start(&mut self.clang(), &self.unfinished), Ok)?;
+            let clang = waiting.map_or_else(|| build::start(&mut self.clang(), &self.unfinished, libraries), Ok)?;
             build::finish(clang, ir)?;
             fs::rename(&self.unfinished, &program).map_err(|e| look::error(&format!("cannot write {}: {e}", program.display())))?;
         }
@@ -87,6 +95,21 @@ fn folder() -> Option<PathBuf> {
     let caches = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
     let usual = if cfg!(target_os = "macos") { "Library/Caches" } else { ".cache" };
     Some(caches.or_else(|| Some(std::env::home_dir()?.join(usual)))?.join("amy"))
+}
+
+/// What tells versions of these libraries apart that someone keeps outside of the system, since they can end up inside
+/// of a program. Those of the system are updated with it, and stay compatible.
+fn own_libraries(libraries: &[String]) -> Vec<(Stamp, PathBuf)> {
+    if libraries.is_empty() {
+        return Vec::new();
+    }
+    let paths = std::env::var_os("LIBRARY_PATH").unwrap_or_default();
+    let folders = std::env::split_paths(&paths).chain([PathBuf::from("/usr/local/lib")]);
+    let files = folders.flat_map(|folder| {
+        let names = libraries.iter().flat_map(|l| ["a", "so", "dylib", "tbd"].map(|kind| format!("lib{l}.{kind}")));
+        names.map(move |name| folder.join(name)).collect::<Vec<_>>()
+    });
+    files.map(|file| (Stamp::of(&file), file)).collect()
 }
 
 /// Returns whether `program` exists.

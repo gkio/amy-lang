@@ -28,6 +28,12 @@ extern function amy_failure(): Ptr<Failure>;
 extern function amy_window(file: i32, size: Ptr<u8>): i32;
 extern function getenv(name: Ptr<u8>): Ptr<u8>;
 extern function strlen(text: Ptr<u8>): i64;
+extern function amy_load(number: Ptr<i64>): i64;
+extern function amy_store(number: Ptr<i64>, value: i64): void;
+extern function amy_replace(number: Ptr<i64>, old: i64, value: i64): i64;
+extern function amy_cleanUp(message: Ptr<u8>, length: i64): void;
+extern function pthread_self(): i64;
+extern function sched_yield(): i32;
 
 /// Items stored one after another. A string literal has a length but no room: its bytes are part
 /// of the program, so they are copied before the first change and never freed.
@@ -184,6 +190,9 @@ export struct String {
       if (array._room < 0) array._room -= (this.length - length) << 56; else array.length = length;
     }
   }
+
+  /// Leaves nothing of it, but keeps the memory for what comes next.
+  mut clear() { this._clear(); }
 
   slice(from: i64, to: i64): ref string {
     const bytes = this._bytes.slice(from, to);
@@ -468,12 +477,16 @@ struct Entry<K, V> { key: K, value: V }
 /// send keys that all have the same place, and looking for one would take as long as reading them all.
 function findSecrets() {
   unsafe {
+    // Two threads must not find different ones.
+    if (__threaded()) holdOutput();
     const secrets = amy_secrets();
-    if (secrets[0] != 0) return;
-    if (getentropy(secrets as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
-    // Neither can be 0, and an odd factor keeps every bit.
-    secrets[0] |= 1;
-    secrets[1] |= 1;
+    if (secrets[0] == 0) {
+      if (getentropy(secrets as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
+      // Neither can be 0, and an odd factor keeps every bit.
+      secrets[0] |= 1;
+      secrets[1] |= 1;
+    }
+    if (__threaded()) releaseOutput();
   }
 }
 
@@ -849,6 +862,10 @@ extend<T> T[] {
     for (let i = 0; i < this.length; i++) if (test(this[i], i)) passed.push(this[i]);
     return passed;
   }
+
+  /// Puts copies of `value` in the place of all items. Neither the length nor the memory of the array changes. The
+  /// items have to be strings or plain data.
+  mut fill(value: T) { for (let i = 0; i < this.length; i++) this[i] = value; }
 
   /// Combines all items into one value, from the first to the last.
   reduce<U>(combine: (result: U, item: T, index: i64) => U, own start: U): U {
@@ -1515,7 +1532,25 @@ struct Output {
   line: string
   /// Whether it goes to a terminal: 1 or -1, and 0 before the first line.
   terminal: i64
+  /// 1 while `text` has something. Only for programs with more threads, which then need no lock to see that there is
+  /// nothing to write: `flush` comes before every call of a C function.
+  waiting: i64
+  /// The thread that uses all this right now, or 0. Also only for programs with more threads.
+  holder: i64
 }
+
+/// Waits until no other thread uses the output. C can call functions of the program on threads of its own, and those can
+/// print. `__threaded()` is known when a program is compiled, so all others do without this.
+function holdOutput() {
+  unsafe {
+    const holder = __address(amy_output()[0].holder);
+    const me = pthread_self();
+    // This thread has it already if a panic came in between.
+    if (amy_load(holder) != me) while (amy_replace(holder, 0, me) == 0) sched_yield();
+  }
+}
+
+function releaseOutput() { unsafe { amy_store(__address(amy_output()[0].holder), 0); } }
 
 /// Writes a value and a line break to standard output.
 export function print<T>(value: T) {
@@ -1537,48 +1572,73 @@ export function printError<T>(value: T) {
 /// print something itself.
 function takeLine(): string {
   unsafe {
+    if (__threaded()) holdOutput();
     mut output = amy_output()[0];
     let line = __read(output.line);
     __write(output.line, "");
+    if (__threaded()) releaseOutput();
     return line;
   }
 }
 
 /// Writes a part of a line. For values that the library writes itself, so that nothing else is printed meanwhile.
-function printPart<T>(value: T) { unsafe { value.format(mut amy_output()[0].text); } }
+/// `endLine` comes after the last part.
+function printPart<T>(value: T) {
+  if (__threaded()) holdOutput();
+  unsafe { value.format(mut amy_output()[0].text); }
+}
 
 function endLine() {
   unsafe {
+    if (__threaded()) holdOutput();
     mut output = amy_output()[0];
     output.text.push("\n");
     if (output.terminal == 0) output.terminal = isatty(1) == 0 ? -1 : 1;
-    if (output.terminal == 1 || output.text.length > 65536) flush();
+    if (__threaded()) amy_store(__address(output.waiting), 1);
+    if (output.terminal == 1 || output.text.length > 65536) writeOutput();
+    if (__threaded()) releaseOutput();
   }
 }
 
 function printLine(own line: string) {
   line.push("\n");
   unsafe {
+    if (__threaded()) holdOutput();
     mut output = amy_output()[0];
     if (output.terminal == 0) output.terminal = isatty(1) == 0 ? -1 : 1;
-    if (output.text.length + line.length > 65536) flush();
-    if (line.length > 65536) { writeAll(1, line._bytes); return; }
-    output.text.push(line);
-    if (output.terminal == 1) flush();
-    line._clear();
-    // Enough for most lines. It stays, so this happens once.
-    if ((__address(line) as Ptr<u8[]>)[0]._room <= 0) line._outside(100);
-    output.line = line;
+    if (output.text.length + line.length > 65536) writeOutput();
+    if (line.length > 65536) {
+      writeAll(1, line._bytes);
+    } else {
+      output.text.push(line);
+      if (__threaded()) amy_store(__address(output.waiting), 1);
+      if (output.terminal == 1) writeOutput();
+      line._clear();
+      // Enough for most lines. It stays, so this happens once.
+      if ((__address(line) as Ptr<u8[]>)[0]._room <= 0) line._outside(100);
+      output.line = line;
+    }
+    if (__threaded()) releaseOutput();
   }
 }
 
 /// Writes what was printed. Has to be called before the program waits for anything.
 function flush() {
+  unsafe { if (__threaded()) { if (amy_load(__address(amy_output()[0].waiting)) == 0) return; } }
+  if (__threaded()) holdOutput();
+  writeOutput();
+  if (__threaded()) releaseOutput();
+}
+
+function writeOutput() {
   unsafe {
     mut text = amy_output()[0].text;
-    if (text.length == 0) return;
-    writeAll(1, text._bytes);
-    text._clear();
+    if (text.length > 0) {
+      writeAll(1, text._bytes);
+      text._clear();
+      // Not before it is written. Whoever sees this may go on to write something itself.
+      if (__threaded()) amy_store(__address(amy_output()[0].waiting), 0);
+    }
   }
 }
 
@@ -1586,9 +1646,11 @@ function flush() {
 function finish() {
   flush();
   unsafe {
+    if (__threaded()) holdOutput();
     mut output = amy_output()[0];
     output.text = "";
     output.line = "";
+    if (__threaded()) releaseOutput();
   }
 }
 
@@ -1638,10 +1700,12 @@ function unboxError(box: Ptr<Error>): Error {
 function reportError(box: Ptr<Error>) {
   const error = unboxError(box);
   flush();
+  if (__threaded()) holdOutput();
   unsafe { amy_failure()[0] = { text: error.message._bytes._items, length: error.message.length }; }
   report(error.message, error._trace, error._made, error._again);
   // The message is gone after this, but something else can fail, such as the check for leaks.
   unsafe { amy_failure()[0] = { text: null, length: 0 }; }
+  if (__threaded()) releaseOutput();
 }
 
 // ---- failures ----
@@ -1662,7 +1726,11 @@ struct Failure { text: Ptr<u8>, length: i64 }
 /// `frame` belongs to the function that the program should not have called.
 function fail(message: string, frame: Ptr<Frame>): never {
   __noInline();
+  // The screen may not show anything before this.
+  unsafe { if (amy_failure()[0].text == null) amy_cleanUp(message._bytes._items, message.length); }
   finish();
+  // For ever, so if another thread fails now, it waits for the end.
+  if (__threaded()) holdOutput();
   unsafe {
     if (amy_failure()[0].text != null) stopNow(message);
     amy_failure()[0] = { text: message._bytes._items, length: message.length };
@@ -1677,18 +1745,27 @@ function fail(message: string, frame: Ptr<Frame>): never {
 /// is the message of the first one that counts.
 function stopNow(message: string): never {
   __noInline();
-  flush();
   unsafe {
+    if (amy_failure()[0].text == null) amy_cleanUp(message._bytes._items, message.length);
+    flush();
+    if (__threaded()) holdOutput();
     const first = amy_failure()[0];
     const text = first.text == null ? message._bytes._items : first.text;
     const length = first.text == null ? message.length : first.length;
+    writeFailure(text, length);
+    _exit(101);
+  }
+}
+
+/// Writes a message without asking for memory.
+function writeFailure(text: Ptr<u8>, length: i64) {
+  unsafe {
     writeAll(2, "error "._bytes);
     for (let i = 0; i < length; i++) {
       const plain = text[i] >= 32 && text[i] < 127;
       writeAll(2, __view(plain ? __address(text[i]) : "?"._bytes._items, 1));
     }
     writeAll(2, "\n"._bytes);
-    _exit(101);
   }
 }
 
@@ -1707,7 +1784,7 @@ function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
     let runs = 0;
     let leftOut = 0;
     let at = frame;
-    // Others than those of the program need not have such frames. Only they called `main`.
+    // Others than those of the program need not have such frames. They called `main`, or a function that was for C.
     while (at[0].address >= start && at[0].address <= end) {
       if (at[0].address == last) {
         trace._items[trace.length - 1] += 1;

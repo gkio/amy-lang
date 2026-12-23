@@ -2,7 +2,8 @@
 
 `benchmarks/run.sh` measures nine programs, `benchmarks/start/run.py` how long a program takes to start,
 `benchmarks/http/run.py` web servers, `benchmarks/json/run.py` reading and writing JSON, `benchmarks/log/run.py` messages
-and failures, and `benchmarks/calls/run.py` a [larger program](examples/calls/README.md). The first two use the languages
+and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), and `benchmarks/game/run.py`
+[what a game needs](#what-a-game-needs). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
 `benchmarks/report.html` shows them all in one page that can be opened without a server.
 
@@ -404,7 +405,209 @@ Zig 0.17.1, Bun 1.5.0, Node 26.10.0 and Python 3.15. [Consola](https://github.co
 | How should a value read? | [Rust](https://doc.rust-lang.org/std/fmt/trait.Debug.html) shows types and field names without limits. [Node](https://nodejs.org/api/util.html#utilinspectobject-options) stops at 2 levels, 100 items and 10,000 characters, `Bun.inspect` at 100 items. [Elixir](https://hexdocs.pm/elixir/Inspect.Opts.html) limits the items of the whole value | Names as in Rust; limits for levels, items, characters and in all; no code of the program is called | A type cannot choose how `inspect` shows it |
 | How cheap is a disabled message? | Go's [`slog`](https://pkg.go.dev/log/slog) checks the level before it formats, but the caller has built the arguments | The same: `debug(value)` reads one number, and does not look at the value | `debug(inspect(x))` still builds the text |
 
+## What a game needs
+
+`benchmarks/game/run.py` measures the parts a terminal game consists of, and such a game as a whole, in Amy, Rust, Go
+and Bun. Every part ran three times on an Apple M1 Max with macOS 27.0, on 23 December 2026 from 22:05 to 22:16, at a
+load of 4 to 7 on 10 cores: Apple clang 21.0.0, rustc 1.100.0 with `opt-level=3`, Go 1.26.4, Bun 1.5.0. The tables show
+medians, and the standard deviation after ±. All times are in [`benchmarks/results/game`](benchmarks/results/game).
+
+- The same algorithm on the same seeded input. All four have to compute the same checksum, or draw the same bytes,
+  before a time counts. They take turns, in a different order each round.
+- Rust, Go and Bun use what a program there normally would. Rust calls the C library for mathematics, like Amy. Go and
+  Bun bring their own. Bun's `Math` takes and returns `f64`, and its numbers in arrays are typed arrays.
+- Amy, Rust, Go and Bun check the bounds of arrays; Rust and Amy leave out checks that the compiler can prove. Go and
+  Bun collect garbage in between, which is in their times. Bun compiles while it runs; each part runs a while before it
+  is timed.
+- Go calls C through `cgo` and Bun through `bun:ffi`. Neither can call a variadic function directly.
+- Only Amy takes over the terminal itself. For the others, `run.py` prepares it, since they would need a package.
+- Sound is mixed into memory. Nothing here says how it sounds, or how late a device plays it.
+
+### The whole game
+
+[examples/dungeon.amy](examples/dungeon.amy) without a terminal, a device or a clock: 3,000 steps of a game with fixed
+input, each drawn and with its sound mixed. All four draw the same 8,781,064 bytes and mix the same 4,800,000 frames.
+
+| | Amy | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: |
+| whole process, ms | 63.2 ± 1.1 | 68.5 ± 1.6 | 85.6 ± 1.0 | 185.3 ± 1.8 |
+| whole process, million cycles | 194 ± 1 | 211 ± 1 | 265 ± 1 | 833 ± 7 |
+| frames per second | 47,459 | 43,765 | 35,067 | 16,186 |
+| a step: half / 99% / all are under, µs | 18 / 27 / 60 | 20 / 31 / 80 | 25 / 40 / 115 | 44 / 233 / 1,505 |
+| 600 steps, peak memory | 6.7 MiB | 2.8 MiB | 5.5 MiB | 42.3 MiB |
+| 3,000 steps, peak memory | 6.8 MiB | 2.9 MiB | 6.6 MiB | 44.9 MiB |
+| 60,000 steps, peak memory | 7.9 MiB | 3.9 MiB | 10.9 MiB | 64.5 MiB |
+| size, bytes | 91,656 | 515,624 | 2,564,994 | 138,704,976 |
+
+For Bun, the size is that of Bun itself. A step takes 4.95 allocations in Amy and 2.94 in Rust. In 60,000 steps, Amy's
+memory grows from 6.8 to 7.9 MiB and Rust's from 2.9 to 3.9.
+
+### Mathematics
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `sin` and `cos` of an angle, ns | 7.4 ± 0.28 | 7.28 ± 0.16 | 18.6 ± 0.74 | 10.4 ± 0.24 | 1.02 |
+| `atan2`, ns | 13.7 ± 1 | 12.2 ± 1.1 | 14.2 ± 0.43 | 26.9 ± 0.38 | 1.12 |
+| `sqrt` in a loop, ns | 0.96 ± 0.0069 | 0.975 ± 0.021 | 0.948 ± 0.0054 | 0.952 ± 0.0099 | 0.98 |
+| turning a point, ns | 5.98 ± 0.27 | 6.22 ± 0.22 | 18.4 ± 0.84 | 10.9 ± 0.13 | 0.96 |
+| `sin`, largest error | 0.66 | 0.66 | 19.68 | 0.66 | |
+| `cos`, largest error | 0.97 | 0.97 | 6.35 | 0.97 | |
+| `tan`, largest error | 0.87 | 0.87 | 19.68 | 0.87 | |
+| `acos`, largest error | 0.95 | 0.95 | 9926.78 | 0.95 | |
+| `pow`, largest error | 0.00 | 0.00 | 251349.23 | 2.70 | |
+| `exp`, largest error | 0.00 | 0.00 | 0.67 | 0.00 | |
+
+The errors are for 4,096 arguments, compared with 420 digits, in units of 2^-52 of the result. Amy and Rust call the C
+library of macOS. Go has its own functions and is far off where the result is close to 0 (`sin`, `tan`), for `acos`
+near 1 and for large powers.
+
+### Tables and defaults, in ns per item
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| a table in order | 0.683 ± 0.0061 | 0.688 ± 0.0043 | 0.726 ± 0.013 | 1.44 ± 0.027 | 0.99 |
+| a table in random order | 0.686 ± 0.0058 | 0.687 ± 0.0083 | 0.617 ± 0.006 | 1.58 ± 0.07 | 1.00 |
+| a struct that leaves fields out | 0.522 ± 0.011 | 0.487 ± 0.0072 | 0.468 ± 0.0083 | 4.21 ± 0.11 | 1.07 |
+| the same, all written out | 0.515 ± 0.0056 | 0.48 ± 0.0066 | 0.469 ± 0.0071 | 4.21 ± 0.14 | 1.07 |
+
+Leaving fields out costs nothing. Amy's table is read-only data in the program, as in Rust, so nothing happens at the
+start.
+
+### Filling an array, in GiB/s
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 15 KiB of `u8`, any value | 91.3 | 90.8 | 2.9 | 83.3 | 0.99 |
+| 15 KiB of `u32`, any value | 91.4 | 91.0 | 11.5 | 85.8 | 0.99 |
+| 15 KiB of `f64`, any value | 90.7 | 90.6 | 23.1 | 84.9 | 1.00 |
+| 1 MiB of `u8`, zeros | 117.8 | 103.7 | 104.2 | 103.7 | 0.88 |
+| 1 MiB of `u8`, any value | 58.4 | 58.2 | 2.9 | 58.2 | 1.00 |
+| 1 MiB of `u32`, zeros | 117.8 | 104.2 | 103.7 | 58.2 | 0.88 |
+| 1 MiB of `u32`, any value | 69.5 | 63.2 | 11.8 | 58.2 | 0.91 |
+| 1 MiB of `f64`, zeros | 122.1 | 108.5 | 104.6 | 58.2 | 0.89 |
+| 1 MiB of `f64`, any value | 65.3 | 65.7 | 23.5 | 57.9 | 1.01 |
+
+`xs.fill(value)` never allocates. Go has `clear` for zeros, and a loop for any other value.
+
+### Between the language and C, in ns per call
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| calling a C function | 1.26 ± 0.02 | 1.26 ± 0.00062 | 23.9 ± 0.24 | 17.3 ± 0.19 | 1.00 |
+| calling a variadic one | 2.22 ± 0.027 | 2.22 ± 0.019 | not possible | not possible | 1.00 |
+| the same through a function with fixed arguments | 2.84 ± 0.02 | 2.84 ± 0.017 | 26 ± 0.26 | 11.6 ± 0.12 | 1.00 |
+| C calls back | 2.08 ± 0.029 | 2.09 ± 0.021 | 39.5 ± 0.33 | 40.8 ± 0.32 | 0.99 |
+
+C counts, adds or calls a function that does. Go and Bun change to another stack or convert each value.
+
+### Drawing on a terminal, and keys, in ns
+
+Half, 95 % and 99 % of the times are under these:
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| putting a frame together | 14,959 / 15,542 / 20,000 | 54,833 / 57,500 / 67,334 | 25,125 / 26,916 / 39,917 | 82,541 / 305,042 / 757,791 | 0.27 |
+| writing it to the terminal | 133,958 / 185,417 / 239,416 | 134,375 / 198,209 / 267,750 | 138,604 / 208,917 / 270,208 | 140,333 / 209,250 / 300,916 | 1.00 |
+| from a key to the answer | 19,730 / 80,583 / 225,958 | 21,834 / 90,375 / 367,000 | 20,708 / 86,584 / 679,958 | 17,875 / 49,625 / 116,333 | 0.90 |
+
+A frame has 160 × 50 cells with colours, which is 29,501 bytes, and each language writes it with one call. Amy needs 2
+allocations a frame, Rust 4. Rust formats numbers with `write!`; code of one's own for that would be faster. The
+terminal is a pseudo-terminal that reads and shows nothing. For the time from a key to the answer, the order of the
+four changed from one run to the next, so take them as equal.
+
+### Waking up in time, in ns
+
+How long it takes to ask for the time, and how much later than asked for a program wakes up: after 1, 5 and 16 ms, and
+in a loop of 5 ms that works for a part of each. Half, 95 % and 99 % of the times are under these:
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| asking for the time | 10 / 11 / 15 | 18 / 19 / 24 | 35 / 36 / 36 | 29 / 30 / 31 | 0.54 |
+| after 1 ms | 36,292 / 64,500 / 135,584 | 258,167 / 294,125 / 1,210,083 | 134,375 / 165,750 / 364,708 | 259,125 / 272,208 / 285,000 | 0.14 |
+| after 5 ms | 58,167 / 2,124,292 / 4,687,417 | 1,262,354 / 2,701,458 / 6,632,291 | 652,854 / 1,996,791 / 4,560,042 | 1,265,375 / 3,283,875 / 6,746,375 | 0.05 |
+| after 16 ms | 64,916 / 1,878,750 / 4,507,791 | 3,575,666 / 5,046,000 / 7,445,084 | 1,027,604 / 3,612,250 / 6,040,875 | 3,503,980 / 5,115,708 / 7,781,958 | 0.02 |
+| a loop of 5 ms | 55,978 / 2,125,542 / 4,587,208 | 1,009,562 / 2,606,750 / 4,906,458 | 574,812 / 2,857,500 / 4,808,083 | 423,021 / 2,501,834 / 5,272,000 | 0.06 |
+
+To save power, macOS lets a program wait up to a fifth longer than it asked for. Amy asks for a timer that is exempt
+from that, so a game with 60 frames a second does not begin half of them 3.5 ms late. It costs three system calls
+instead of one. The highest values are other programs that had the processor. On Linux, Amy waits as the others do.
+
+### Mixing sound, in ns per block
+
+Half, 95 % and 99 % of the times are under these:
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 voice, 128 frames | 83 / 84 / 125 | 42 / 84 / 84 | 375 / 417 / 500 | 375 / 1,000 / 1,083 | 1.98 |
+| 1 voice, 512 frames | 292 / 292 / 375 | 250 / 250 / 292 | 1,458 / 1,542 / 1,625 | 1,375 / 1,459 / 1,583 | 1.17 |
+| 8 voices, 128 frames | 292 / 334 / 375 | 250 / 292 / 292 | 1,167 / 1,250 / 1,334 | 1,583 / 1,666 / 1,750 | 1.17 |
+| 8 voices, 512 frames | 1,167 / 1,209 / 1,292 | 959 / 1,042 / 1,125 | 4,500 / 4,750 / 5,125 | 5,959 / 6,291 / 6,583 | 1.22 |
+| 32 voices, 128 frames | 1,083 / 1,209 / 1,375 | 917 / 1,000 / 1,375 | 3,917 / 4,375 / 8,250 | 5,708 / 6,208 / 9,709 | 1.18 |
+| 32 voices, 512 frames | 4,125 / 4,416 / 4,875 | 3,500 / 4,125 / 5,250 | 15,000 / 16,084 / 19,291 | 21,833 / 24,000 / 29,416 | 1.18 |
+
+A block of 512 frames lasts 10,666,667 ns, of which 32 voices take 4,125 in Amy. **Rust is about 18 % faster here.**
+Nothing is allocated in any of them.
+
+### Things to do at the end
+
+A counter in C goes up when a block ends, in ns per block, and then the time from a panic to the end of the process:
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| a block that has nothing to do | 2.01 ± 0.031 | 2 ± 0.038 | 2.05 ± 0.039 | 3.43 ± 0.052 | 1.01 |
+| one thing at its end | 14 ± 0.12 | 2.09 ± 0.044 | 2.25 ± 0.035 | 3.44 ± 0.052 | 6.71 |
+| four | 55.1 ± 0.33 | 8.1 ± 0.084 | 8.23 ± 0.052 | 6.29 ± 0.11 | 6.80 |
+
+| | Amy | Rust | Go | Bun | Amy / Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| panic to end, µs | 308 / 369 / 504 | 354 / 393 / 447 | 3,006 / 3,123 / 3,171 | 836 / 1,044 / 1,137 | 0.87 |
+
+**Amy takes about seven times as long as Rust and Go for one `atEnd`.** Its list is what a panic and
+`quit` go through, so each needs memory and a place in it. `Drop` in Rust, `defer` in Go and `finally` in JavaScript
+only unwind their own thread. In a program that C calls back, Amy also takes a lock, and it is 23 ns.
+
+### What a feature adds to a program
+
+| | bytes | start to end, ms | million cycles | `amy build`, ms |
+| --- | ---: | ---: | ---: | ---: |
+| one line | 33,832 | 2.12 ± 0.45 | 4.19 ± 0.54 | 72 ± 2 |
+| all modules imported, none used | 35,224 | 2.35 ± 0.19 | 4.71 ± 0.45 | 94 ± 4 |
+| `sin` | 33,864 | 2.34 ± 0.51 | 4.41 ± 0.52 | 94 ± 4 |
+| `now` | 33,944 | 2.44 ± 0.47 | 4.47 ± 0.48 | 73 ± 3 |
+| `atEnd` | 34,232 | 2.24 ± 0.42 | 4.30 ± 0.49 | 85 ± 5 |
+| `Terminal` | 35,080 | 2.26 ± 0.40 | 4.47 ± 0.48 | 136 ± 3 |
+| `Audio`, offline | 35,336 | 2.37 ± 0.33 | 4.59 ± 0.58 | 96 ± 3 |
+| `Audio` | 36,056 | 4.20 ± 0.52 | 9.73 ± 0.88 | 167 ± 5 |
+
+Imports alone change nothing that matters. `Audio` starts two milliseconds later because macOS loads its sound library.
+
+### The compiler before and after all of this
+
+| | before, ms | now, ms | now / before | before, million cycles | now, million cycles | now / before |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| matrix | 57.64 ± 0.40 | 57.81 ± 1.30 | 1.003 | 176.62 ± 0.67 | 176.81 ± 1.02 | 1.001 |
+| sieve | 228.12 ± 3.28 | 229.15 ± 4.20 | 1.004 | 708.11 ± 2.88 | 711.21 ± 2.59 | 1.004 |
+| strings | 92.69 ± 1.51 | 92.32 ± 1.30 | 0.996 | 281.32 ± 3.13 | 279.70 ± 3.38 | 0.994 |
+| a program that prints one line | 2.26 ± 0.37 | 2.22 ± 0.86 | 0.982 | 4.32 ± 0.43 | 4.28 ± 0.49 | 0.991 |
+| `amy run` of it, again | 8.19 ± 0.35 | 8.35 ± 0.33 | 1.019 | 20.54 ± 0.73 | 20.72 ± 0.71 | 1.009 |
+| `amy build` of it | 74.40 ± 1.32 | 73.87 ± 2.75 | 0.993 | 17.12 ± 0.46 | 17.23 ± 0.63 | 1.007 |
+| `amy ir` of it | 5.44 ± 0.43 | 5.40 ± 0.46 | 0.993 | 13.47 ± 0.62 | 13.66 ± 0.57 | 1.014 |
+| `amy ir` of 8,000 lines | 47.03 ± 1.04 | 49.03 ± 0.96 | 1.043 | 141.85 ± 2.18 | 147.46 ± 2.12 | 1.039 |
+
+| | before | now | now / before |
+| --- | ---: | ---: | ---: |
+| plain | 0.459 | 0.436 | 0.951 |
+| with `\u{…}` | 0.272 | 0.266 | 0.977 |
+| with `\xNN` | not possible | 0.257 |  |
+
+The last table is the speed of the lexer alone, in GB/s. It is 5 % slower on plain texts and 2 % on those with escapes,
+and the whole compiler 4 % on a file of 8,000 lines. The compiler itself went from 1,151,344 to 1,274,576 bytes, 11 %
+more.
+
+All of this was measured on commit 10fcc9d with only these features added. In this version, which also has JSON, `log`
+and unions, it was not measured again.
+
 ## Not measured yet
 
 Hash maps and sorting functions in all languages; many small objects; several threads;
-other processors than Apple's.
+other processors than Apple's; how a game looks in a real terminal and how late a real loudspeaker is.

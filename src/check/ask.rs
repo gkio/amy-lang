@@ -574,7 +574,7 @@ impl Checker<'_> {
             let default = p.default.map_or(String::new(), |id| format!(" = {}", literal(ast, id)));
             Some(format!("{}{}: {}{default}", mode(p.mode), p.name, written(ast, p.ty?)))
         });
-        let params = params.collect::<Vec<_>>().join(", ");
+        let params = params.chain(func.variadic.then(|| "...".into())).collect::<Vec<_>>().join(", ");
         let ret = func.ret.map(|t| written(ast, t)).or_else(|| if func.returns_value { self.found_return(decl) } else { Some("void".into()) });
         let ret = ret.map_or(String::new(), |ret| format!(": {ret}"));
         let throws = if func.fails { " throws" } else { "" };
@@ -605,7 +605,8 @@ fn written(ast: &Ast, t: TyExpr) -> String {
         TyKind::Array(item) => format!("{}[]", inner(item)),
         TyKind::Null(value) => format!("{} | null", inner(value)),
         TyKind::Ref(target) => format!("ref {}", inner(target)),
-        TyKind::Fn(params, ret) => format!("({}) => {}", list(params), inner(ret)),
+        TyKind::Fn(params, ret) | TyKind::ForC(params, ret, false) => format!("({}) => {}", list(params), inner(ret)),
+        TyKind::ForC(params, ret, true) => format!("(({}) => {}) | null", list(params), inner(ret)),
     }
 }
 

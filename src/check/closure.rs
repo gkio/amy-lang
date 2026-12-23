@@ -15,10 +15,12 @@ use crate::types::{Ty, NEVER, T, VOID};
 /// An arrow function that has been checked.
 pub(super) struct Closure {
     /// Index into `Checker::instances`.
-    function: usize,
+    pub function: usize,
     signature: FnType,
     /// Whether it changes an outer variable. Then only one borrow of it can exist at a time.
     pub exclusive: bool,
+    /// The first outer variable that it uses.
+    pub captured: Option<Name>,
     /// What is left to finish: the parameters, the state of the checker, and the code.
     unfinished: Option<(Vec<L>, Frame, E)>,
 }
@@ -78,7 +80,7 @@ impl Checker<'_> {
         format!("({}) => {}", params.join(", "), self.show(*ret))
     }
 
-    fn arrow(&mut self, id: Id<Arrow>, signature: FnType, span: Span) -> Res<E> {
+    pub(super) fn arrow(&mut self, id: Id<Arrow>, signature: FnType, span: Span) -> Res<E> {
         let mut frame = Frame::new(signature.ret);
         std::mem::swap(&mut self.f, &mut frame);
         self.f.outer = Some(Box::new(Outer { frame, captures: Vec::new(), span }));
@@ -102,6 +104,7 @@ impl Checker<'_> {
             function: self.instances.len(),
             signature,
             exclusive: captures.iter().any(|c| c.changed),
+            captured: captures.first().map(|c| self.f.locals[c.outer].name),
             unfinished: None,
         });
         self.instances.push(Instance { name: "arrow function".into(), user: self.user, state: State::InProgress });

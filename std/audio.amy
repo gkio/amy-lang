@@ -1,0 +1,115 @@
+//! Sounds that play at the same time, for games.
+//!
+//!     let audio = try Audio.open()
+//!     const shot = try audio.add(samples)
+//!     audio.play(shot)
+//!     audio.play(shot, 0.5, -1.0)
+//!
+//! There is one format: 48,000 frames a second, each with a number for the left and one for the right side. Numbers go
+//! from -1 to 1. `Audio.offline()` is the same without a device, for tests and for writing sound to a file.
+import { Command, Mixer, amy_load, freeMixer, mixInto, newMixer, send } from "audio/mixer";
+import { closeDevice, openDevice } from "audio/system";
+
+extern function amy_call(code: Ptr<u8>, device: Ptr<u8>, unused: Ptr<u8>): void;
+
+/// How many frames there are per second.
+export const RATE = 48000;
+
+/// A sound that was added, and one that plays.
+export struct Sound { _number: i64 }
+export struct Voice { _number: i64 }
+
+/// The samples of a sound. The mixer reads them whenever it wants to, so they stay until there is no device any more.
+struct Samples { items: f32[], channels: i64 }
+
+export struct Audio {
+  _mixer: Ptr<Mixer>
+  _sounds: Samples[] = []
+  /// The number of the last voice.
+  _voices: i64 = 0
+  _device: Ptr<u8> = null
+  /// The function that closes it, or null if there is none. Programs that never open one do without its libraries.
+  _close: Ptr<u8> = null
+
+  /// Opens the device that the system plays sounds on. Fails with the code "ENODEV" if there is none.
+  static open(): Audio throws {
+    let audio = Audio.offline();
+    audio._device = try openDevice(audio._mixer);
+    unsafe { audio._close = __codeHere(closeDevice(null, null)); }
+    return audio;
+  }
+
+  /// Plays to nobody. Every call of `mix` returns what comes next.
+  static offline(): Audio { return { _mixer: newMixer() }; }
+
+  /// Takes the samples of a sound, for as long as this exists. With 2 channels, those of the left and the right side
+  /// come in turn. Fails with the code "EINVAL" if there are none, if half a frame is missing, if one of them is no
+  /// finite number, or if the sound has another rate or more channels. Nothing here converts those.
+  mut add(own samples: f32[], channels: i64 = 1, rate: i64 = 48000): Sound throws {
+    if (rate != RATE) throw invalid(`a sound needs ${RATE} frames per second, not ${rate}`);
+    if (channels != 1 && channels != 2) throw invalid(`a sound has 1 or 2 channels, not ${channels}`);
+    if (samples.length == 0) throw invalid("a sound needs samples");
+    if (samples.length % channels != 0) throw invalid("the last frame of the sound is incomplete");
+    for (const sample of samples) if (!isFinite(sample as f64)) throw invalid("a sample is not a finite number");
+    this._sounds.push({ items: samples, channels: channels });
+    return { _number: this._sounds.length - 1 };
+  }
+
+  /// Plays a sound from its start, next to all others. A `volume` of 1 leaves it as it is. `pan` goes from -1, only
+  /// left, to 1, only right. With `again` it repeats until it is stopped.
+  ///
+  /// 32 sounds can play. One more ends the oldest of those that do not repeat, and is not heard if all of them do.
+  /// Returns `null` and does nothing if the device has 256 calls to catch up with.
+  mut play(sound: Sound, volume: f64 = 1.0, pan: f64 = 0.0, again: bool = false): Voice | null {
+    if (!isFinite(volume) || !isFinite(pan)) panic("a volume and a pan have to be finite numbers");
+    const samples = this._sounds[sound._number];
+    const left = pan <= 0.0 ? 1.0 : pan >= 1.0 ? 0.0 : 1.0 - pan;
+    const right = pan >= 0.0 ? 1.0 : pan <= -1.0 ? 0.0 : 1.0 + pan;
+    unsafe {
+      const command: Command = {
+        voice: this._voices + 1, items: samples.items._items, frames: samples.items.length / samples.channels,
+        channels: samples.channels, left: (volume * left) as f32, right: (volume * right) as f32, again: again,
+      };
+      if (!send(this._mixer, command)) return null;
+    }
+    this._voices += 1;
+    return { _number: this._voices };
+  }
+
+  /// Ends a sound. If it is over, nothing happens. Returns false if the device has too much to catch up with.
+  mut stop(voice: Voice): bool {
+    return send(this._mixer, { voice: voice._number, items: null, frames: 0, channels: 0, left: 0.0, right: 0.0, again: false });
+  }
+
+  /// Fills `block` with the next frames, so it has to have room for whole ones. Only for `offline`.
+  mut mix(mut block: f32[]) {
+    unsafe {
+      if (this._close != null) panic("the device does the mixing");
+      if (block.length % 2 != 0) panic("a block needs two numbers for every frame");
+      mixInto(this._mixer, block._items, block.length / 2);
+    }
+  }
+
+  /// How many frames were mixed so far.
+  mixed(): i64 { unsafe { return amy_load(__address(this._mixer[0].mixed)); } }
+
+  /// How often the device had nothing to play, because it or the processor was busy.
+  late(): i64 { unsafe { return amy_load(__address(this._mixer[0].late)); } }
+
+  /// Closes the device in the middle of whatever plays. Doing so again changes nothing.
+  mut close() {
+    unsafe {
+      if (this._close != null) amy_call(this._close, this._device, null);
+      this._close = null;
+    }
+  }
+
+  mut drop() {
+    this.close();
+    freeMixer(this._mixer);
+  }
+}
+
+function invalid(own message: string): Error { return new Error(message, "EINVAL"); }
+
+function isFinite(x: f64): bool { return x - x == 0.0; }

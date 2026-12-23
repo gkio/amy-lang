@@ -1,0 +1,42 @@
+import { Monster, Mood, Place } from "./lib/monsters"
+const usual = 1
+struct Flags { on: bool = true, level: u8 = 255, ratio: f32 = 0.5, small: i8 = -128, name: string = "none", items: i64[] = [1, 2] }
+struct Box<T> { items: T[] = [], count: i64 = 0, first: T | null = null
+  mut add(own item: T) { this.items.push(item); this.count++ }
+}
+struct Counter { count: i64 = 5
+  static new(): Counter { return {} }
+}
+
+// Whatever is written wins, also zero, false and empty text.
+const plain: Flags = {}
+print(`${plain.on} ${plain.level} ${plain.ratio} ${plain.small} ${plain.name} ${plain.items}`)
+//= true 255 0.5 -128 none [1, 2]
+const other: Flags = { name: "", level: 0, on: false, items: [] }
+print(`${other.on} ${other.level} ${other.ratio} ${other.name}| ${other.items}`)
+//= false 0 0.5 | []
+
+// Every one has an array of its own.
+const again: Flags = {}
+again.items.push(3)
+again.name.push("!")
+print(`${again.items} ${plain.items} ${again.name} ${plain.name}`)
+//= [1, 2, 3] [1, 2] none! none
+
+let box: Box<string> = {}
+box.add("x" + 1)
+print(`${box.items} ${box.count} ${box.first ?? "null"}`)
+//= [x1] 1 null
+const numbers: Box<f64> = { count: 7 }
+print(numbers.items.length + numbers.count + new Counter().count)
+//= 12
+
+// Names in a default belong to the module of the struct.
+const monster: Monster = { hp: 1, name: "rat", home: { y: 4 } }
+print(`${monster.hp + usual} ${monster.speed} ${monster.mood == Mood.Calm} ${monster.home.x} ${monster.home.y}`)
+//= 2 1.5 true 1 4
+const all: Place[] = [{}, { y: 0 }]
+print([1, 2].map(n => { const place: Place = { x: n }; return place.x + place.y }))
+//= [0, 1]
+print(all[0].y + all[1].y)
+//= -1

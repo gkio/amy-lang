@@ -1,0 +1,135 @@
+// A small game for the terminal: walk with the arrows, fire with the space bar, choose a weapon with 1, 2 and 3, and
+// leave with q, Escape or Ctrl-C.
+//
+//     amy run examples/dungeon.amy
+//     amy run examples/dungeon.amy replay    plays a fixed game without a terminal, a device or a clock, and prints
+//                                            checksums of all that would be seen and heard
+import { Audio, RATE } from "audio"
+import { now } from "clock"
+import { args } from "process"
+import { Key, Terminal } from "terminal"
+import { Screen } from "./dungeon/screen"
+import { Sounds } from "./dungeon/sounds"
+import { Wish, World } from "./dungeon/world"
+
+const STEPS_PER_SECOND = 30
+/// Terminals do not say when a key is released, only that it is pressed again and again. So it counts as held for so
+/// many steps.
+const HELD = 4
+
+/// What the keys say about the next steps.
+struct Held { ahead: i64 = 0, turn: i64 = 0, walking: i64 = 0, turning: i64 = 0, fire: bool = false, weapon: i64 = -1
+  mut wish(): Wish {
+    if (this.walking > 0) this.walking -= 1; else this.ahead = 0
+    if (this.turning > 0) this.turning -= 1; else this.turn = 0
+    const wish: Wish = { ahead: this.ahead, turn: this.turn, fire: this.fire, weapon: this.weapon }
+    this.fire = false
+    this.weapon = -1
+    return wish
+  }
+}
+
+function play() throws {
+  let terminal = try Terminal.open()
+  // Without a device, it is a silent game.
+  let audio = try Audio.open() catch Audio.offline()
+  const sounds = try new Sounds(mut audio)
+  sounds.start(mut audio)
+  let world = new World(now() as u32)
+  let screen = new Screen(80, 24)
+  let held: Held = {}
+  let frame = ""
+  let next = now()
+  while (true) {
+    // Whatever time is left until the next step is time to wait for keys.
+    next += 1000000000 / STEPS_PER_SECOND
+    for (let left = next - now(); left > 0; left = next - now()) {
+      const press = terminal.readKey((left + 999999) / 1000000)
+      if (press == null) continue
+      if (press.key == Key.Escape || press.key == Key.Interrupt || press.key == Key.Closed || press.text == "q") return
+      if (press.key == Key.Up || press.key == Key.Down) { held.ahead = press.key == Key.Up ? 1 : -1; held.walking = HELD }
+      if (press.key == Key.Left || press.key == Key.Right) { held.turn = press.key == Key.Right ? 1 : -1; held.turning = HELD }
+      if (press.text == " ") held.fire = true
+      if (press.text >= "1" && press.text <= "3") held.weapon = (parseInt(press.text) ?? 1) - 1
+    }
+    if (!world.over()) world.step(held.wish())
+    sounds.play(mut audio, world.effects)
+    if (world.over()) world.effects.clear()
+
+    const size = terminal.size()
+    screen.resize(size.columns, size.rows)
+    screen.draw(world)
+    if (world.over()) screen.text(size.columns / 2 - 12, size.rows / 3, world.health > 0 ? "You cleared the dungeon!" : "    You are dead.", 226)
+    frame.clear()
+    screen.show(mut frame)
+    terminal.write(frame)
+    terminal.flush()
+  }
+}
+
+/// From a step on, what somebody could have pressed.
+struct Move { from: i64, ahead: i64 = 0, turn: i64 = 0, fire: bool = false, weapon: i64 = -1 }
+const script: Move[] = [
+  { from: 0, weapon: 2 }, { from: 1, fire: true }, { from: 75, ahead: 1 },
+  { from: 133, turn: 1, fire: true }, { from: 148, ahead: 1 }, { from: 186, ahead: 1, fire: true },
+  { from: 243, ahead: -1, fire: true, weapon: 0 }, { from: 285, fire: true }, { from: 322, fire: true, weapon: 1 },
+  { from: 370, fire: true }, { from: 419, ahead: 1, turn: 1, fire: true }, { from: 439, ahead: 1, fire: true },
+  { from: 464, ahead: -1, turn: -1, fire: true }, { from: 470, turn: 1 }, { from: 483, ahead: -1, fire: true },
+  { from: 491, ahead: 1, turn: -1 }, { from: 501, ahead: 1, turn: 1 }, { from: 513, ahead: 1, turn: -1, fire: true, weapon: 2 },
+  { from: 531, ahead: -1, fire: true }, { from: 554, fire: true },
+]
+
+/// Starts over with another game after so many steps, or when one is over.
+const LOOP = 600
+
+function replay(steps: i64) throws {
+  let audio = Audio.offline()
+  const sounds = try new Sounds(mut audio)
+  sounds.start(mut audio)
+  let world = new World(1)
+  let screen = new Screen(80, 24)
+  let frame = ""
+  let block: f32[] = []
+  for (let i = 0; i < RATE / STEPS_PER_SECOND * 2; i++) block.push(0.0)
+  let seen: u32 = 2166136261
+  let heard = seen
+  let bytes = 0
+  let games = 1
+  let score = 0
+  let at = 0
+  const times: i64[] = Array.withRoom(steps)
+  for (let step = 0; step < steps; step++) {
+    const start = now()
+    if (step % LOOP == 0) at = 0
+    if (world.over() || step > 0 && step % LOOP == 0) {
+      games += 1
+      score += world.score
+      world = new World(games as u32)
+    }
+    if (at + 1 < script.length && script[at + 1].from <= step % LOOP) at += 1
+    const move = script[at]
+    world.step({ ahead: move.ahead, turn: move.turn, fire: move.fire, weapon: move.weapon })
+    sounds.play(mut audio, world.effects)
+    audio.mix(mut block)
+    screen.draw(world)
+    frame.clear()
+    screen.show(mut frame)
+    bytes += frame.length
+    seen = screen.checksum(seen)
+    // As a device with 16 bits would have it.
+    for (const sample of block) heard = (heard ^ (sample * 32767.0) as i16 as u32) * 16777619
+    times.push(now() - start)
+  }
+  score += world.score
+  print(`${steps} steps, ${games} games, ${audio.mixed()} frames of sound, ${bytes} bytes drawn`)
+  print(`score ${score}, health ${world.health}, ${world.monsters.length} monsters left`)
+  print(`seen ${seen}, heard ${heard}`)
+  // This is another every time, so it goes where it does not get between the rest.
+  times.sort((a, b) => a - b)
+  printError(`half of the steps took under ${times[steps / 2] / 1000} µs, 99% under ${times[steps * 99 / 100] / 1000} µs, all under ${times[steps - 1] / 1000 + 1} µs`)
+}
+
+const given = args()
+const steps = parseInt(given.at(1) ?? "") ?? 0
+if ((given.at(0) ?? "") == "replay") try replay(steps > 0 ? steps : 3000)
+else try play()

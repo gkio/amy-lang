@@ -5,7 +5,7 @@ use crate::hir::{Binding, Callee, Intrinsic, E, K};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, BOOL, I64, STR, T, VOID};
+use crate::types::{Ty, BOOL, I64, STR, T, U8, VOID};
 
 /// What a call expression turned out to name.
 pub(super) struct Target {
@@ -123,9 +123,11 @@ impl Checker<'_> {
             "__address" => (Address, false, 1),
             "__view" | "__text" => (Address, false, 2),
             "__noInline" => (NoInline, false, 0),
+            "__threaded" => (Threaded, false, 0),
+            "__codeHere" => (Code, false, 1),
             _ => return err(span, format!("`{name}` is not a function")),
         };
-        if !matches!(kind, Size | NeedsDrop | NoInline) && !self.in_unsafe() {
+        if !matches!(kind, Size | NeedsDrop | NoInline | Threaded) && !self.in_unsafe() {
             return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));
         }
         if let ("__view" | "__text", [items, length]) = (name.text(), &args.ids().collect::<Vec<_>>()[..]) {
@@ -148,7 +150,18 @@ impl Checker<'_> {
             let ty = if kind == Zero { hint.unwrap_or(VOID) } else { VOID };
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), ty, span));
         }
+        if kind == Threaded {
+            return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
+        }
         let mut args = args.ids();
+        if kind == Code {
+            let call = self.expr(args.next().unwrap(), None)?;
+            if !matches!(call.k, K::Call(Callee::Pending { .. }, _)) {
+                return err(call.span, format!("`{name}` needs a call of a function that cannot fail"));
+            }
+            let ty = self.types.add(T::Ptr(U8));
+            return Ok(node(K::Intrinsic(kind, ty, vec![call]), ty, span));
+        }
         let place = self.expr(args.next().unwrap(), None)?;
         if !place.is_place() {
             return err(place.span, format!("`{name}` needs a place in memory"));
@@ -290,7 +303,9 @@ impl Checker<'_> {
     fn apply(&mut self, target: Target, explicit: List<TyExpr>, args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
         let Target { decl: id, mut targs, receiver } = target;
         let func = self.decls[id].func;
-        if func.body.is_none() && !self.in_unsafe() {
+        // The mathematics of the standard library cannot do any harm.
+        let checked_by_hand = |c: &Self| c.extern_ids.get(&id).is_some_and(|at| c.externs[*at].pure);
+        if func.body.is_none() && !self.in_unsafe() && !checked_by_hand(self) {
             return err(span, format!("`{}` is an extern function; call it inside `unsafe {{ }}`", func.name));
         }
         let explicit = explicit.ids().map(|t| self.ty(self.ast().types[t])).collect::<Res<Vec<_>>>()?;
@@ -323,11 +338,13 @@ impl Checker<'_> {
         let (most, given) = (params.len(), args.len());
         let defaults = func.params.iter().filter_map(|p| p.default);
         let least = most - defaults.clone().count();
-        if given < least || given > most {
-            let want = if least == most { most.to_string() } else { format!("{least} to {most}") };
+        if given < least || given > most && !func.variadic {
+            let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
         }
-        let args = args.into_iter().chain(defaults.skip(given - least).map(Arg::Default));
+        let mut args = args;
+        let rest = args.split_off(given.min(most));
+        let args = args.into_iter().chain(defaults.skip(given.min(most) - least).map(Arg::Default));
         let mut functions = Vec::new();
         for (arg, (param, ty)) in args.zip(params) {
             if functions.len() < signature.functions.len() && func.params[checked.len()].takes_function() {
@@ -356,6 +373,10 @@ impl Checker<'_> {
             targs[hidden + i] = function.ty;
             checked[at] = self.pass(function, Mode::Borrow)?;
         }
+        for arg in rest {
+            let Arg::Written(arg) = arg else { unreachable!("the compiler makes no such calls") };
+            checked.push(self.extra_argument(arg)?);
+        }
         let ret = match signature.ret {
             Some(ret) => self.without_borrowed_number(ret),
             None => self.inferred_return(id, &targs, span)?,
@@ -383,6 +404,9 @@ impl Checker<'_> {
         };
         if marked {
             self.require_variable(id)?;
+        }
+        if let T::ForC(types, null) = self.types.kind(want).clone() {
+            return self.pass_to_c(id, want, types, null);
         }
         let span = self.ast().exprs[id].span;
         let e = self.expr(id, Some(want))?;

@@ -1,0 +1,8 @@
+// `\x` and two digits are a character, as in JavaScript, and not a byte.
+const text = "\x1b[0m\x41\x4a\x4A\u{1b}"
+print(`${text.length} ${text == "\u{1b}[0mAJJ\u{1b}"} ${'\x41' == `\x41`}`)
+//= 8 true true
+print(`${"\xe9" == "é"} ${"\xff".length} ${"\x7f\x80\x00".bytes()} \x41${1}\x42`)
+//= true 2 [127, 194, 128, 0] A1B
+print("\\x41 \x411")
+//= \x41 A1

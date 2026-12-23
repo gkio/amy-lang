@@ -17,5 +17,11 @@ export function args(): string[] {
   return all;
 }
 
-/// Ends the program at once. Nothing is dropped first.
-export function quit(code: i32): never { finish(); unsafe { exit(code); } }
+/// Ends the program at once. Nothing is dropped first, but what `atEnd` was told to do is done.
+export function quit(code: i32): never {
+  unsafe {
+    amy_cleanUp(null, 0);
+    finish();
+    exit(code);
+  }
+}

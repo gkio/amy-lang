@@ -1,0 +1,4 @@
+extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+unsafe { snprintf(null, "0", null) }
+//! 2: expected i64, found string
+//? one report

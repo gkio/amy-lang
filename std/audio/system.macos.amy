@@ -1,0 +1,83 @@
+//! Plays sound on macOS. `system.linux.amy` has the same functions for Linux.
+//!
+//! An audio queue asks for the next buffer whenever it has played one, on a thread of its own. There are three buffers
+//! of 10.7 ms, so a sound is heard about 32 ms after `play`, and later if the device itself needs time.
+import { Mixer, amy_store, mixInto } from "audio/mixer";
+import { nanoseconds } from "clock/system";
+
+extern framework "AudioToolbox";
+extern function AudioQueueNewOutput(format: Ptr<Format>, fill: (player: Ptr<Player>, queue: Ptr<u8>, buffer: Ptr<u8>) => void, player: Ptr<Player>, loop: Ptr<u8>, mode: Ptr<u8>, flags: u32, queue: Ptr<Ptr<u8>>): i32;
+extern function AudioQueueAllocateBuffer(queue: Ptr<u8>, size: u32, buffer: Ptr<Ptr<u8>>): i32;
+extern function AudioQueueEnqueueBuffer(queue: Ptr<u8>, buffer: Ptr<u8>, count: u32, descriptions: Ptr<u8>): i32;
+extern function AudioQueueStart(queue: Ptr<u8>, time: Ptr<u8>): i32;
+extern function AudioQueueStop(queue: Ptr<u8>, now: bool): i32;
+extern function AudioQueueDispose(queue: Ptr<u8>, now: bool): i32;
+
+const BUFFERS = 3;
+const FRAMES = 512;
+/// How long all buffers last, in nanoseconds.
+const DEPTH = 32000000;
+
+/// AudioStreamBasicDescription
+struct Format { rate: f64, kind: u32, flags: u32, packetSize: u32, packetFrames: u32, frameSize: u32, channels: u32, bits: u32, reserved: u32 }
+
+struct Player {
+  mixer: Ptr<Mixer>
+  queue: Ptr<u8>
+  /// When the last buffer was filled, and how many were.
+  filled: i64
+  count: i64
+}
+
+export function openDevice(mixer: Ptr<Mixer>): Ptr<u8> throws {
+  // "lpcm", with the flags for floating point and for no gaps.
+  const format: Format = { rate: 48000.0, kind: 0x6c70636d, flags: 9, packetSize: 8, packetFrames: 1, frameSize: 8, channels: 2, bits: 32, reserved: 0 };
+  unsafe {
+    const player = malloc(__size<Player>()) as Ptr<Player>;
+    if (player == null) panic("out of memory");
+    player[0].mixer = mixer;
+    player[0].queue = null;
+    player[0].filled = 0;
+    player[0].count = 0;
+    let status = AudioQueueNewOutput(__address(format), fill, player, null, null, 0, __address(player[0].queue));
+    for (let i = 0; i < BUFFERS && status == 0; i++) {
+      let buffer: Ptr<u8> = null;
+      status = AudioQueueAllocateBuffer(player[0].queue, FRAMES as u32 * 8, __address(buffer));
+      if (status == 0) fill(player, player[0].queue, buffer);
+    }
+    if (status == 0) status = AudioQueueStart(player[0].queue, null);
+    if (status != 0) {
+      closeDevice(player as Ptr<u8>, null);
+      throw new Error(`cannot open the sound device: error ${status}`, "ENODEV");
+    }
+    return player as Ptr<u8>;
+  }
+}
+
+/// Fills a buffer and gives it back to the queue.
+function fill(player: Ptr<Player>, queue: Ptr<u8>, buffer: Ptr<u8>) {
+  unsafe {
+    const mixer = player[0].mixer;
+    const time = nanoseconds();
+    // Before the first time that the device asks, it takes a while to start.
+    if (player[0].count > BUFFERS && time - player[0].filled > DEPTH) amy_store(__address(mixer[0].late), mixer[0].late + 1);
+    player[0].filled = time;
+    player[0].count += 1;
+    // AudioQueueBuffer has the address of the data at 8, and the size of it at 16.
+    mixInto(mixer, (__address(buffer[8]) as Ptr<Ptr<f32>>)[0], FRAMES);
+    (__address(buffer[16]) as Ptr<u32>)[0] = FRAMES as u32 * 8;
+    AudioQueueEnqueueBuffer(queue, buffer, 0, null);
+  }
+}
+
+/// Returns when nothing can call `fill` any more.
+export function closeDevice(device: Ptr<u8>, unused: Ptr<u8>) {
+  unsafe {
+    const player = device as Ptr<Player>;
+    if (player[0].queue != null) {
+      AudioQueueStop(player[0].queue, true);
+      AudioQueueDispose(player[0].queue, true);
+    }
+    free(device);
+  }
+}

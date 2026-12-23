@@ -1,0 +1,3 @@
+struct M { hp: i64 = "a" }
+//! 1: expected i64, found string
+//? one report

@@ -1,0 +1,4 @@
+import { atEnd } from "cleanup"
+const restore = atEnd(1, n => { throw new Error("no") })
+//! 2: an error cannot leave a function that is passed on; handle it in there
+//? one report

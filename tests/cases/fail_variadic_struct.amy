@@ -1,0 +1,6 @@
+extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+struct P { x: i64 }
+const p: P = { x: 1 }
+unsafe { snprintf(null, 0, null, p) }
+//! 4: C cannot take a value of type P here, only numbers and pointers
+//? one report

@@ -1,0 +1,4 @@
+struct M { hp: i64 = 1, speed: f64 }
+const m: M = { hp: 2 }
+//! 2: `speed` is missing
+//? one report

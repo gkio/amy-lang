@@ -102,14 +102,23 @@ mod memory {
         }
     }
 
-    /// The address of a C function of the system.
-    pub fn function(name: &CStr) -> Option<u64> {
-        // SAFETY: both texts end with a zero, and every process has this library already.
-        let address = unsafe { dlsym(dlopen(c"/usr/lib/libSystem.B.dylib".as_ptr(), RTLD_NOW), name.as_ptr()) };
+    pub struct Library(*mut c_void);
+
+    /// The address of a C function in it.
+    pub fn function(library: &Library, name: &CStr) -> Option<u64> {
+        // SAFETY: the text ends with a zero, and nothing closes a library.
+        let address = unsafe { dlsym(library.0, name.as_ptr()) };
         (!address.is_null()).then_some(address as u64)
     }
+
+    /// Opens a library for as long as the process lasts.
+    pub fn open(path: &CStr) -> Option<Library> {
+        // SAFETY: the text ends with a zero. Only libraries that came with the system are opened.
+        let library = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+        (!library.is_null()).then_some(Library(library))
+    }
 }
-use memory::Memory;
+use memory::{Library, Memory};
 
 /// A part of the object file that the program needs in memory.
 struct Section {
@@ -147,12 +156,14 @@ fn load(object: &[u8]) -> Option<(Memory, usize, usize)> {
         return None;
     }
     let (mut headers, mut table) = (Vec::new(), None);
+    let mut libraries = Vec::new();
     let mut at = 32;
     for _ in 0..size_at(object, 16)? {
         let command = part(object, at, size_at(object, at + 4)?.max(8))?;
         match u32_at(command, 0)? {
             0x19 => headers.extend(part(command, 72, size_at(command, 64)?.checked_mul(80)?)?.as_chunks::<80>().0),
             2 => table = Some((size_at(command, 8)?, size_at(command, 12)?, size_at(command, 16)?)),
+            0x2d => libraries.push(library(command)?),
             _ => {}
         }
         at += command.len();
@@ -209,6 +220,25 @@ fn load(object: &[u8]) -> Option<(Memory, usize, usize)> {
     }
     let main = main.filter(|main| *main < code_size && main % 4 == 0)?;
     Some((memory, code, main))
+}
+
+/// Opens the library that a linker option is about, if it is one of the system.
+fn library(command: &[u8]) -> Option<Library> {
+    // Here, clang would look for it in other folders first.
+    if std::env::var_os("LIBRARY_PATH").is_some() {
+        return None;
+    }
+    let mut texts = command.get(12..)?.split(|byte| *byte == 0);
+    let first = std::str::from_utf8(texts.next()?).ok()?;
+    let path = match (size_at(command, 8)?, first) {
+        (1, option) => format!("/usr/lib/lib{}.dylib", option.strip_prefix("-l")?),
+        (2, "-framework") => {
+            let name = std::str::from_utf8(texts.next()?).ok()?;
+            format!("/System/Library/Frameworks/{name}.framework/{name}")
+        }
+        _ => return None,
+    };
+    memory::open(&CString::new(path).ok()?)
 }
 
 /// Finds places for the sections of a segment, the first at `size` or after it. Returns where they end.
@@ -309,11 +339,12 @@ mod tests {
     fn damaged_objects_are_no_reason_to_crash() {
         let source = "define internal i32 @f(i32 %x) noinline nounwind { ret i32 %x }
             @g = internal global [9 x i64] zeroinitializer
+            @table = private constant [2 x ptr] [ptr @g, ptr getelementptr (i8, ptr @g, i64 8)]
             declare i64 @write(i32, ptr, i64)
-            define i32 @main() nounwind { %n = call i64 @write(i32 1, ptr @g, i64 0) %r = call i32 @f(i32 0) ret i32 %r }";
+            define i32 @main() nounwind { %i = call i64 @write(i32 1, ptr @g, i64 0) %p = getelementptr ptr, ptr @table, i64 %i %q = load ptr, ptr %p %n = call i64 @write(i32 1, ptr %q, i64 0) %r = call i32 @f(i32 0) ret i32 %r }";
         let object = std::env::temp_dir().join(format!("amy-load-{}.o", std::process::id()));
         let mut clang = crate::build::clang(crate::build::Mode::Quick);
-        crate::build::finish(crate::build::start(clang.arg("-c"), &object).unwrap(), source).unwrap();
+        crate::build::finish(crate::build::start(clang.arg("-c"), &object, &[]).unwrap(), source).unwrap();
         let whole = std::fs::read(&object).unwrap();
         std::fs::remove_file(&object).unwrap();
         assert!(super::load(&whole).is_some());

@@ -1,0 +1,270 @@
+// Compares "math" with results that have 420 digits before they are rounded. Made by tests/math/reference.py.
+import { abs, sin, cos, tan, asin, acos, atan, atan2, sqrt, pow, exp, log, hypot } from "math"
+import { args } from "process"
+
+enum F { sin, cos, tan, asin, acos, atan, atan2, sqrt, pow, exp, log, hypot }
+struct Case { f: F, x: f64, y: f64 = 0.0, want: f64 }
+const names = ["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sqrt", "pow", "exp", "log", "hypot"]
+/// How far off a result may be, in units of 2^-52 of its size.
+const most: f64[] = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.5, 2.0, 2.0, 2.0, 2.0]
+const cases: Case[] = [
+  { f: F.sin, x: 1e-300, want: 1e-300 },
+  { f: F.sin, x: 1e-09, want: 1e-09 },
+  { f: F.sin, x: 0.1, want: 0.09983341664682815 },
+  { f: F.sin, x: 0.5, want: 0.479425538604203 },
+  { f: F.sin, x: 1.0, want: 0.8414709848078965 },
+  { f: F.sin, x: 0.5235987755982988, want: 0.49999999999999994 },
+  { f: F.sin, x: 0.7853981633974483, want: 0.7071067811865475 },
+  { f: F.sin, x: 1.5707963267948966, want: 1.0 },
+  { f: F.sin, x: 2.0, want: 0.9092974268256817 },
+  { f: F.sin, x: 3.0, want: 0.1411200080598672 },
+  { f: F.sin, x: 3.141592653589793, want: 1.2246467991473532e-16 },
+  { f: F.sin, x: 4.0, want: -0.7568024953079282 },
+  { f: F.sin, x: 5.5, want: -0.7055403255703919 },
+  { f: F.sin, x: 6.283185307179586, want: -2.4492935982947064e-16 },
+  { f: F.sin, x: 100.0, want: -0.5063656411097588 },
+  { f: F.sin, x: 12345.678, want: -0.7040813137533816 },
+  { f: F.sin, x: 1000000.0, want: -0.34999350217129294 },
+  { f: F.sin, x: 1000000000000000.0, want: 0.8582727931702359 },
+  { f: F.sin, x: 1e+22, want: -0.8522008497671888 },
+  { f: F.sin, x: 1.7976931348623157e+308, want: 0.004961954789184062 },
+  { f: F.sin, x: -0.1, want: -0.09983341664682815 },
+  { f: F.sin, x: -0.5, want: -0.479425538604203 },
+  { f: F.sin, x: -1.0, want: -0.8414709848078965 },
+  { f: F.sin, x: -0.5235987755982988, want: -0.49999999999999994 },
+  { f: F.sin, x: -0.7853981633974483, want: -0.7071067811865475 },
+  { f: F.sin, x: -1.5707963267948966, want: -1.0 },
+  { f: F.cos, x: 1e-300, want: 1.0 },
+  { f: F.cos, x: 1e-09, want: 1.0 },
+  { f: F.cos, x: 0.1, want: 0.9950041652780258 },
+  { f: F.cos, x: 0.5, want: 0.8775825618903728 },
+  { f: F.cos, x: 1.0, want: 0.5403023058681398 },
+  { f: F.cos, x: 0.5235987755982988, want: 0.8660254037844387 },
+  { f: F.cos, x: 0.7853981633974483, want: 0.7071067811865476 },
+  { f: F.cos, x: 1.5707963267948966, want: 6.123233995736766e-17 },
+  { f: F.cos, x: 2.0, want: -0.4161468365471424 },
+  { f: F.cos, x: 3.0, want: -0.9899924966004454 },
+  { f: F.cos, x: 3.141592653589793, want: -1.0 },
+  { f: F.cos, x: 4.0, want: -0.6536436208636119 },
+  { f: F.cos, x: 5.5, want: 0.70866977429126 },
+  { f: F.cos, x: 6.283185307179586, want: 1.0 },
+  { f: F.cos, x: 100.0, want: 0.8623188722876839 },
+  { f: F.cos, x: 12345.678, want: 0.7101193587160628 },
+  { f: F.cos, x: 1000000.0, want: 0.9367521275331447 },
+  { f: F.cos, x: 1000000000000000.0, want: -0.5131937377869703 },
+  { f: F.cos, x: 1e+22, want: 0.523214785395139 },
+  { f: F.cos, x: 1.7976931348623157e+308, want: -0.9999876894265599 },
+  { f: F.cos, x: -0.1, want: 0.9950041652780258 },
+  { f: F.cos, x: -0.5, want: 0.8775825618903728 },
+  { f: F.cos, x: -1.0, want: 0.5403023058681398 },
+  { f: F.cos, x: -0.5235987755982988, want: 0.8660254037844387 },
+  { f: F.cos, x: -0.7853981633974483, want: 0.7071067811865476 },
+  { f: F.cos, x: -1.5707963267948966, want: 6.123233995736766e-17 },
+  { f: F.tan, x: 1e-300, want: 1e-300 },
+  { f: F.tan, x: 1e-09, want: 1e-09 },
+  { f: F.tan, x: 0.1, want: 0.10033467208545055 },
+  { f: F.tan, x: 0.5, want: 0.5463024898437905 },
+  { f: F.tan, x: 1.0, want: 1.5574077246549023 },
+  { f: F.tan, x: 0.5235987755982988, want: 0.5773502691896257 },
+  { f: F.tan, x: 0.7853981633974483, want: 0.9999999999999999 },
+  { f: F.tan, x: 1.5707963267948966, want: 1.633123935319537e+16 },
+  { f: F.tan, x: 2.0, want: -2.185039863261519 },
+  { f: F.tan, x: 3.0, want: -0.1425465430742778 },
+  { f: F.tan, x: 3.141592653589793, want: -1.2246467991473532e-16 },
+  { f: F.tan, x: 4.0, want: 1.1578212823495775 },
+  { f: F.tan, x: 5.5, want: -0.995584052213885 },
+  { f: F.tan, x: 6.283185307179586, want: -2.4492935982947064e-16 },
+  { f: F.tan, x: 100.0, want: -0.5872139151569291 },
+  { f: F.tan, x: 12345.678, want: -0.9914971407432149 },
+  { f: F.tan, x: 1000000.0, want: -0.373624453987599 },
+  { f: F.tan, x: 1000000000000000.0, want: -1.672414782127583 },
+  { f: F.tan, x: 1e+22, want: -1.6287782256068988 },
+  { f: F.tan, x: 1.7976931348623157e+308, want: -0.004962015874444895 },
+  { f: F.tan, x: -0.1, want: -0.10033467208545055 },
+  { f: F.tan, x: -0.5, want: -0.5463024898437905 },
+  { f: F.tan, x: -1.0, want: -1.5574077246549023 },
+  { f: F.tan, x: -0.5235987755982988, want: -0.5773502691896257 },
+  { f: F.tan, x: -0.7853981633974483, want: -0.9999999999999999 },
+  { f: F.tan, x: -1.5707963267948966, want: -1.633123935319537e+16 },
+  { f: F.asin, x: 0.0, want: 0.0 },
+  { f: F.asin, x: 1e-300, want: 1e-300 },
+  { f: F.asin, x: 1e-09, want: 1e-09 },
+  { f: F.asin, x: 0.1, want: 0.1001674211615598 },
+  { f: F.asin, x: 0.3, want: 0.3046926540153975 },
+  { f: F.asin, x: 0.5, want: 0.5235987755982989 },
+  { f: F.asin, x: 0.7071067811865476, want: 0.7853981633974484 },
+  { f: F.asin, x: 0.9, want: 1.1197695149986342 },
+  { f: F.asin, x: 0.999999999, want: 1.5707516054359754 },
+  { f: F.asin, x: 1.0, want: 1.5707963267948966 },
+  { f: F.asin, x: -1e-300, want: -1e-300 },
+  { f: F.asin, x: -1e-09, want: -1e-09 },
+  { f: F.asin, x: -0.1, want: -0.1001674211615598 },
+  { f: F.asin, x: -0.3, want: -0.3046926540153975 },
+  { f: F.asin, x: -0.5, want: -0.5235987755982989 },
+  { f: F.asin, x: -0.7071067811865476, want: -0.7853981633974484 },
+  { f: F.asin, x: -0.9, want: -1.1197695149986342 },
+  { f: F.asin, x: -0.999999999, want: -1.5707516054359754 },
+  { f: F.asin, x: -1.0, want: -1.5707963267948966 },
+  { f: F.acos, x: 0.0, want: 1.5707963267948966 },
+  { f: F.acos, x: 1e-300, want: 1.5707963267948966 },
+  { f: F.acos, x: 1e-09, want: 1.5707963257948967 },
+  { f: F.acos, x: 0.1, want: 1.4706289056333368 },
+  { f: F.acos, x: 0.3, want: 1.2661036727794992 },
+  { f: F.acos, x: 0.5, want: 1.0471975511965979 },
+  { f: F.acos, x: 0.7071067811865476, want: 0.7853981633974483 },
+  { f: F.acos, x: 0.9, want: 0.45102681179626236 },
+  { f: F.acos, x: 0.999999999, want: 4.4721358921319356e-05 },
+  { f: F.acos, x: 1.0, want: 0.0 },
+  { f: F.acos, x: -1e-300, want: 1.5707963267948966 },
+  { f: F.acos, x: -1e-09, want: 1.5707963277948966 },
+  { f: F.acos, x: -0.1, want: 1.6709637479564565 },
+  { f: F.acos, x: -0.3, want: 1.8754889808102941 },
+  { f: F.acos, x: -0.5, want: 2.0943951023931957 },
+  { f: F.acos, x: -0.7071067811865476, want: 2.356194490192345 },
+  { f: F.acos, x: -0.9, want: 2.6905658417935308 },
+  { f: F.acos, x: -0.999999999, want: 3.1415479322308717 },
+  { f: F.acos, x: -1.0, want: 3.141592653589793 },
+  { f: F.atan, x: 0.0, want: 0.0 },
+  { f: F.atan, x: 5e-324, want: 5e-324 },
+  { f: F.atan, x: 1e-300, want: 1e-300 },
+  { f: F.atan, x: 1e-09, want: 1e-09 },
+  { f: F.atan, x: 0.1, want: 0.09966865249116204 },
+  { f: F.atan, x: 0.5, want: 0.4636476090008061 },
+  { f: F.atan, x: 1.0, want: 0.7853981633974483 },
+  { f: F.atan, x: 2.0, want: 1.1071487177940904 },
+  { f: F.atan, x: 2.718281828459045, want: 1.2182829050172777 },
+  { f: F.atan, x: 10.0, want: 1.4711276743037347 },
+  { f: F.atan, x: 123456.789, want: 1.570788226794823 },
+  { f: F.atan, x: 1e+100, want: 1.5707963267948966 },
+  { f: F.atan, x: 1.7976931348623157e+308, want: 1.5707963267948966 },
+  { f: F.atan, x: -5e-324, want: -5e-324 },
+  { f: F.atan, x: -1e-300, want: -1e-300 },
+  { f: F.atan, x: -1e-09, want: -1e-09 },
+  { f: F.atan, x: -0.1, want: -0.09966865249116204 },
+  { f: F.atan, x: -0.5, want: -0.4636476090008061 },
+  { f: F.atan, x: -1.0, want: -0.7853981633974483 },
+  { f: F.atan, x: -2.0, want: -1.1071487177940904 },
+  { f: F.atan, x: -2.718281828459045, want: -1.2182829050172777 },
+  { f: F.atan, x: -10.0, want: -1.4711276743037347 },
+  { f: F.atan, x: -123456.789, want: -1.570788226794823 },
+  { f: F.atan, x: -1e+100, want: -1.5707963267948966 },
+  { f: F.atan, x: -1.7976931348623157e+308, want: -1.5707963267948966 },
+  { f: F.atan2, x: 1.0, y: 1.0, want: 0.7853981633974483 },
+  { f: F.atan2, x: 1.0, y: -1.0, want: 2.356194490192345 },
+  { f: F.atan2, x: -1.0, y: -1.0, want: -2.356194490192345 },
+  { f: F.atan2, x: -1.0, y: 1.0, want: -0.7853981633974483 },
+  { f: F.atan2, x: 0.1, y: 5.0, want: 0.019997333973150535 },
+  { f: F.atan2, x: 5.0, y: 0.1, want: 1.550798992821746 },
+  { f: F.atan2, x: 3.0, y: -4.0, want: 2.498091544796509 },
+  { f: F.atan2, x: 1e-300, y: 1.0, want: 1e-300 },
+  { f: F.atan2, x: 1.0, y: 0.0, want: 1.5707963267948966 },
+  { f: F.atan2, x: -1.0, y: 0.0, want: -1.5707963267948966 },
+  { f: F.atan2, x: 0.0, y: -1.0, want: 3.141592653589793 },
+  { f: F.atan2, x: 1e+300, y: 1e-300, want: 1.5707963267948966 },
+  { f: F.sqrt, x: 0.0, want: 0.0 },
+  { f: F.sqrt, x: 4.0, want: 2.0 },
+  { f: F.sqrt, x: 5e-324, want: 2.2227587494850775e-162 },
+  { f: F.sqrt, x: 1e-300, want: 1e-150 },
+  { f: F.sqrt, x: 1e-09, want: 3.1622776601683795e-05 },
+  { f: F.sqrt, x: 0.1, want: 0.31622776601683794 },
+  { f: F.sqrt, x: 0.5, want: 0.7071067811865476 },
+  { f: F.sqrt, x: 1.0, want: 1.0 },
+  { f: F.sqrt, x: 2.0, want: 1.4142135623730951 },
+  { f: F.sqrt, x: 2.718281828459045, want: 1.6487212707001282 },
+  { f: F.sqrt, x: 10.0, want: 3.1622776601683795 },
+  { f: F.sqrt, x: 123456.789, want: 351.3641828644462 },
+  { f: F.sqrt, x: 1e+100, want: 1e+50 },
+  { f: F.sqrt, x: 1.7976931348623157e+308, want: 1.3407807929942596e+154 },
+  { f: F.pow, x: 2.0, y: 10.0, want: 1024.0 },
+  { f: F.pow, x: 2.0, y: 0.5, want: 1.4142135623730951 },
+  { f: F.pow, x: 2.0, y: -1074.0, want: 5e-324 },
+  { f: F.pow, x: 10.0, y: 308.0, want: 1e+308 },
+  { f: F.pow, x: 0.1, y: 3.0, want: 0.0010000000000000002 },
+  { f: F.pow, x: 1.0000001, y: 10000000.0, want: 2.7182816941320818 },
+  { f: F.pow, x: 0.5, y: 1000.0, want: 9.332636185032189e-302 },
+  { f: F.pow, x: 123.456, y: -7.89, want: 3.1475216724926214e-17 },
+  { f: F.pow, x: 9.0, y: 0.5, want: 3.0 },
+  { f: F.pow, x: 7.0, y: 0.0, want: 1.0 },
+  { f: F.exp, x: 0.0, want: 1.0 },
+  { f: F.exp, x: 1e-300, want: 1.0 },
+  { f: F.exp, x: 1e-09, want: 1.000000001 },
+  { f: F.exp, x: 0.1, want: 1.1051709180756477 },
+  { f: F.exp, x: 1.0, want: 2.718281828459045 },
+  { f: F.exp, x: 10.0, want: 22026.465794806718 },
+  { f: F.exp, x: 100.0, want: 2.6881171418161356e+43 },
+  { f: F.exp, x: 709.7, want: 1.6549840276802644e+308 },
+  { f: F.exp, x: -1.0, want: 0.36787944117144233 },
+  { f: F.exp, x: -10.0, want: 4.5399929762484854e-05 },
+  { f: F.exp, x: -700.0, want: 9.85967654375977e-305 },
+  { f: F.log, x: 5e-324, want: -744.4400719213812 },
+  { f: F.log, x: 1e-300, want: -690.7755278982137 },
+  { f: F.log, x: 1e-09, want: -20.72326583694641 },
+  { f: F.log, x: 0.1, want: -2.3025850929940455 },
+  { f: F.log, x: 0.5, want: -0.6931471805599453 },
+  { f: F.log, x: 1.0, want: 0.0 },
+  { f: F.log, x: 2.0, want: 0.6931471805599453 },
+  { f: F.log, x: 2.718281828459045, want: 1.0 },
+  { f: F.log, x: 10.0, want: 2.302585092994046 },
+  { f: F.log, x: 123456.789, want: 11.723646487185881 },
+  { f: F.log, x: 1e+100, want: 230.25850929940458 },
+  { f: F.log, x: 1.7976931348623157e+308, want: 709.782712893384 },
+  { f: F.hypot, x: 3.0, y: 4.0, want: 5.0 },
+  { f: F.hypot, x: 1e+200, y: 1e+200, want: 1.414213562373095e+200 },
+  { f: F.hypot, x: 1e-200, y: 1e-200, want: 1.414213562373095e-200 },
+  { f: F.hypot, x: 1.0, y: 1e-09, want: 1.0 },
+  { f: F.hypot, x: 0.1, y: 0.2, want: 0.223606797749979 },
+  { f: F.hypot, x: 5e-324, y: 0.0, want: 5e-324 },
+  { f: F.hypot, x: 1e+308, y: 1e+308, want: 1.4142135623730951e+308 },
+]
+
+function call(f: F, x: f64, y: f64): f64 {
+  if (f == F.sin) return sin(x)
+  if (f == F.cos) return cos(x)
+  if (f == F.tan) return tan(x)
+  if (f == F.asin) return asin(x)
+  if (f == F.acos) return acos(x)
+  if (f == F.atan) return atan(x)
+  if (f == F.atan2) return atan2(x, y)
+  if (f == F.sqrt) return sqrt(x)
+  if (f == F.pow) return pow(x, y)
+  if (f == F.exp) return exp(x)
+  if (f == F.log) return log(x)
+  if (f == F.hypot) return hypot(x, y)
+  return 0.0
+}
+
+/// The error in such units. Below the smallest number that has all of its digits, the unit no longer shrinks.
+function off(got: f64, want: f64): f64 {
+  if (got == want) return 0.0
+  const size = abs(want) < 2.2250738585072014e-308 ? 2.2250738585072014e-308 : abs(want)
+  return abs(got - want) / size * 4503599627370496.0
+}
+
+// With an argument, it also says how far off the worst result is.
+const wordy = args().length > 0
+for (let i = 0; i < names.length; i++) {
+  let count = 0
+  let right = 0
+  let worst = 0.0
+  for (const c of cases) {
+    if (c.f as i64 != i) continue
+    const error = off(call(c.f, c.x, c.y), c.want)
+    count++
+    if (error <= most[i]) right++
+    else print(`${names[i]}(${c.x}, ${c.y}) is ${call(c.f, c.x, c.y)} and not ${c.want}`)
+    if (error > worst) worst = error
+  }
+  print(`${names[i]} ${count} ${right == count ? "right" : "WRONG"}${wordy ? ", at most " + worst.toString() + " units off" : ""}`)
+}
+//= sin 26 right
+//= cos 26 right
+//= tan 26 right
+//= asin 19 right
+//= acos 19 right
+//= atan 25 right
+//= atan2 12 right
+//= sqrt 14 right
+//= pow 10 right
+//= exp 11 right
+//= log 12 right
+//= hypot 7 right

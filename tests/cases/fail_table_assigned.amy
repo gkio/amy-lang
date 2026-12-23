@@ -1,0 +1,4 @@
+const xs = [1]
+function f() { xs = [2] }
+//! 2: cannot change `xs`; declare it with `let`
+//? one report

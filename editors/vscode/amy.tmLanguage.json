@@ -48,7 +48,7 @@
     },
     "escapes": {
       "patterns": [
-        { "name": "constant.character.escape.amy", "match": "\\\\(?:[ntr0\\\\\"'`$]|u\\{[0-9A-Fa-f]+\\})" },
+        { "name": "constant.character.escape.amy", "match": "\\\\(?:[ntr0\\\\\"'`$]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})" },
         { "name": "invalid.illegal.escape.amy", "match": "\\\\." }
       ]
     },

@@ -1,0 +1,44 @@
+//! What has to be put back before the program ends, such as the settings of a terminal. A block that ends drops its
+//! variables. A panic does not, and neither does `quit`, but both do what `atEnd` was told to do.
+import { Node, add, disarm, run } from "cleanup/registry";
+
+/// Something that is still to be done, once.
+export struct Cleanup<T> {
+  /// Followed by the data.
+  _node: Ptr<Node>
+
+  /// Does it now, and not again later.
+  run() { run(this._node); }
+
+  /// Leaves it undone for good.
+  disarm() { disarm(this._node); }
+
+  mut drop() {
+    run(this._node);
+    unsafe {
+      __drop(dataOf<T>(this._node)[0]);
+      free(this._node as Ptr<u8>);
+    }
+  }
+}
+
+/// Runs `action` with `data` when the variable that holds the result is dropped, or when the program ends because of a
+/// panic on any thread or `quit`, whatever comes first. The newest is done first. Call this before the change that has
+/// to be undone, so that nothing can come in between.
+///
+/// `action` can use nothing but `data`, as everything else may be gone by then. It must not wait for another thread.
+/// After a panic it has two seconds, and one that panics itself does not keep the others from running.
+export function atEnd<T>(own data: T, action: (data: T) => void): Cleanup<T> {
+  unsafe {
+    const node = malloc(__size<Node>() + __size<T>()) as Ptr<Node>;
+    if (node == null) { action(data); panic("out of memory"); }
+    __write(dataOf<T>(node)[0], data);
+    __write(node[0], { code: __codeHere(act(node, action)), next: null, previous: null, by: 0 });
+    add(node);
+    return { _node: node };
+  }
+}
+
+function act<T>(node: Ptr<Node>, action: (data: T) => void) { unsafe { action(dataOf<T>(node)[0]); } }
+
+function dataOf<T>(node: Ptr<Node>): Ptr<T> { unsafe { return __address(node[1]) as Ptr<T>; } }

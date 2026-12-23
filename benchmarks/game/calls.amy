@@ -1,0 +1,44 @@
+// How long it takes to go from the language to C and back.
+import { now } from "clock"
+
+extern library "gamebench"
+extern function add(a: i64, b: i64): i64
+extern function sum(count: i32, ...): i64
+extern function sum_fixed(a: i64, b: f64, c: i64, d: f64): i64
+extern function visit(count: i64, f: (i: i64, data: Ptr<i64>) => void, data: Ptr<i64>): void
+
+function measure(name: string, items: i64, work: () => i64) {
+  let check = 0
+  const warm = now() + 100000000
+  while (now() < warm) check = work()
+  let line = ""
+  for (let i = 0; i < 31; i++) {
+    const start = now()
+    check = work()
+    const time = now() - start
+    line.push(` ${time as f64 / items as f64}`)
+  }
+  print(`${name} ${check}${line}`)
+}
+
+const n = 100000
+measure("calls.fixed", n, () => {
+  let total = 0
+  for (let i = 0; i < n; i++) unsafe { total = add(total, i) }
+  return total
+})
+measure("calls.variadic", n, () => {
+  let total = 0
+  for (let i = 0; i < n; i++) unsafe { total += sum(2, i, 2.0, 3, 4.0) }
+  return total
+})
+measure("calls.shim", n, () => {
+  let total = 0
+  for (let i = 0; i < n; i++) unsafe { total += sum_fixed(i, 2.0, 3, 4.0) }
+  return total
+})
+measure("calls.callback", n, () => {
+  let total = [0]
+  unsafe { visit(n, (i, data) => { unsafe { data[0] += i } }, __address(total[0])) }
+  return total[0]
+})

@@ -1,0 +1,60 @@
+struct Cell { a: i64, b: u8 = 3 }
+let depth: f64[] = [1.0, 2.0, 3.0]
+depth.fill(1000.5)
+print(depth)
+//= [1000.5, 1000.5, 1000.5]
+depth.fill(-0.0)
+print(1.0 / depth[2])
+//= -Infinity
+depth.fill(0.0 / 0.0)
+print(depth)
+//= [NaN, NaN, NaN]
+
+// Only what is there is written, whatever the size of the items.
+for (let length = 0; length < 70; length++) {
+  const bytes: u8[] = Array.withRoom(100)
+  const pixels: u32[] = Array.withRoom(100)
+  for (let i = 0; i < length; i++) { bytes.push(1); pixels.push(1) }
+  bytes.fill(200)
+  pixels.fill(0x01020304)
+  for (let i = 0; i < 30; i++) { bytes.push(7); pixels.push(7) }
+  if ((bytes.indexOf(7) ?? -1) != length || (pixels.indexOf(7) ?? -1) != length) print(`wrong at ${length}`)
+  if (bytes.some((b, i) => b != (i < length ? 200 : 7)) || pixels.some((p, i) => p != (i < length ? 0x01020304 : 7))) print(`wrong in ${length}`)
+}
+const none: i64[] = []
+none.fill(4)
+print(none)
+//= []
+const one = [1]
+one.fill(one[0] + 1)
+print(one)
+//= [2]
+
+// Texts are copies, also of one that is replaced.
+const words = ["a", "b" + 1]
+words.fill("same" + 2)
+words.fill(words[1])
+words[0].push("!")
+print(words)
+//= [same2!, same2]
+const cells: Cell[] = [{ a: 1 }, { a: 2 }]
+cells.fill({ a: 7 })
+print(cells[1].a + cells[0].b as i64)
+//= 10
+const maybe: (i64 | null)[] = [1, null]
+maybe.fill(5)
+print(maybe)
+//= [5, 5]
+
+// The value is worked out once, before anything is written.
+let calls = [0]
+function next(mut calls: i64[]): i64 { calls[0] += 1; return calls[0] }
+const three = [7, 8, 9]
+three.fill(next(mut calls) + three[1])
+print(`${three} ${calls}`)
+//= [9, 9, 9] [1]
+// Part of an array of arrays.
+const rows = [[1, 2], [3]]
+rows[0].fill(0)
+print(rows)
+//= [[0, 0], [3]]

@@ -1,0 +1,232 @@
+// The parts of a game that take time, each alone. `run.py` explains what they print.
+import { Audio } from "audio"
+import { now, sleep, sleepUntil } from "clock"
+import { acos, asin, atan, atan2, cos, exp, hypot, log, pow, sin, sqrt, tan } from "math"
+import { readFile } from "fs"
+import { args } from "process"
+
+const SAMPLES = 31
+
+/// Runs `work` until it is warm and then `SAMPLES` times, and prints the nanoseconds per item of each time.
+function measure(name: string, items: i64, work: () => f64) {
+  let check = 0.0
+  const warm = now() + 100000000
+  while (now() < warm) check = work()
+  let line = ""
+  for (let i = 0; i < SAMPLES; i++) {
+    const start = now()
+    check = work()
+    const time = now() - start
+    line.push(` ${time as f64 / items as f64}`)
+  }
+  print(`${name} ${check}${line}`)
+}
+
+/// The same numbers in every language, from 0 up to 1.
+struct Random { state: u64
+  next(): f64 {
+    this.state ^= this.state << 13
+    this.state ^= this.state >> 7
+    this.state ^= this.state << 17
+    return (this.state >> 11) as f64 / 9007199254740992.0
+  }
+}
+
+function math(random: Random) {
+  const n = 4096
+  const rounds = 50
+  const angles: f64[] = []
+  const xs: f64[] = []
+  const ys: f64[] = []
+  for (let i = 0; i < n; i++) {
+    angles.push(random.next() * 12.0 - 6.0)
+    xs.push(random.next() * 100.0 + 0.5)
+    ys.push(random.next() * 100.0 - 50.0)
+  }
+  measure("math.sin-cos", n * rounds, () => {
+    let sum = 0.0
+    for (let r = 0; r < rounds; r++) for (const a of angles) sum += sin(a) + cos(a)
+    return sum
+  })
+  measure("math.atan2", n * rounds, () => {
+    let sum = 0.0
+    for (let r = 0; r < rounds; r++) for (let i = 0; i < n; i++) sum += atan2(ys[i], xs[i])
+    return sum
+  })
+  measure("math.sqrt", n * rounds, () => {
+    let sum = 0.0
+    for (let r = 0; r < rounds; r++) for (const x of xs) sum += sqrt(x)
+    return sum
+  })
+  measure("math.rotate", n * rounds, () => {
+    let sum = 0.0
+    for (let r = 0; r < rounds; r++) {
+      for (let i = 0; i < n; i++) {
+        const s = sin(angles[i])
+        const c = cos(angles[i])
+        sum += (xs[i] * c - ys[i] * s) * (xs[i] * s + ys[i] * c)
+      }
+    }
+    return sum
+  })
+}
+
+function fillAll<T>(name: string, items: T[], size: i64, make: (n: i64) => T, read: (x: T) => f64) {
+  const total = items.length * size
+  const rounds = total > 1000000 ? 1 : 20000000 / total
+  // A name says how many bytes there are, and a sample is the time for one.
+  measure(`fill.${name}.${total}.zero`, total * rounds, () => {
+    let sum = 0.0
+    for (let r = 0; r < rounds; r++) { items.fill(make(0)); sum += read(items[r % items.length]) }
+    return sum
+  })
+  measure(`fill.${name}.${total}.changing`, total * rounds, () => {
+    let sum = 0.0
+    for (let r = 0; r < rounds; r++) { items.fill(make(r % 100 + 1)); sum += read(items[r % items.length]) }
+    return sum
+  })
+}
+
+function fill() {
+  for (const total of [15360, 1048576, 134217728]) {
+    const bytes: u8[] = Array.withRoom(total)
+    for (let i = 0; i < total; i++) bytes.push(1)
+    fillAll("u8", bytes, 1, n => n as u8, x => x as f64)
+    const pixels: u32[] = Array.withRoom(total / 4)
+    for (let i = 0; i < total / 4; i++) pixels.push(1)
+    fillAll("u32", pixels, 4, n => n as u32 * 0x010203, x => x as f64)
+    const depths: f64[] = Array.withRoom(total / 8)
+    for (let i = 0; i < total / 8; i++) depths.push(1.0)
+    fillAll("f64", depths, 8, n => n as f64 * 1.5, x => x)
+  }
+}
+
+struct Weapon { damage: i64, cooldown: i64 = 12, spread: f64 = 0.25, range: f64 = 20.0 }
+const weapons: Weapon[] = [
+  { damage: 9, cooldown: 7, spread: 0.5, range: 1.5 }, { damage: 8 }, { damage: 24, cooldown: 27, spread: 0.75 }, { damage: 3, cooldown: 2 },
+  { damage: 11 }, { damage: 40, cooldown: 60, range: 9.0 }, { damage: 5, spread: 1.5 }, { damage: 100, cooldown: 200 },
+]
+function damage(i: i64): i64 { return weapons[i].damage + weapons[i].cooldown }
+
+function tables(random: Random) {
+  const n = 4096
+  const rounds = 200
+  const picks: i64[] = []
+  for (let i = 0; i < n; i++) picks.push((random.next() * 8.0) as i64)
+  measure("tables.in-order", n * rounds, () => {
+    let sum = 0
+    for (let r = 0; r < rounds; r++) for (let i = 0; i < n; i++) sum += damage(i + r & 7)
+    return sum as f64
+  })
+  measure("tables.random", n * rounds, () => {
+    let sum = 0
+    for (let r = 0; r < rounds; r++) for (const pick of picks) sum += damage(pick)
+    return sum as f64
+  })
+  const made: Weapon[] = []
+  for (let i = 0; i < n; i++) made.push({ damage: 0 })
+  measure("tables.defaults", n * rounds, () => {
+    for (let r = 0; r < rounds; r++) for (let i = 0; i < n; i++) made[i] = { damage: i + r }
+    return (made[picks[0]].damage + made[n - 1].cooldown) as f64
+  })
+  measure("tables.explicit", n * rounds, () => {
+    for (let r = 0; r < rounds; r++) for (let i = 0; i < n; i++) made[i] = { damage: i + r, cooldown: 12, spread: 0.25, range: 20.0 }
+    return (made[picks[0]].damage + made[n - 1].cooldown) as f64
+  })
+}
+
+function clock() {
+  measure("clock.read", 100000, () => {
+    let last = 0
+    for (let i = 0; i < 100000; i++) last = now()
+    return last > 0 ? 1.0 : 0.0
+  })
+  for (const wait of [1, 5, 16]) {
+    let line = `clock.sleep-${wait} ${wait}`
+    for (let i = 0; i < 1600 / wait && i < 300; i++) {
+      const start = now()
+      sleep(wait)
+      line.push(` ${now() - start - wait * 1000000}`)
+    }
+    print(line)
+  }
+  // How late each of 300 frames of 5 ms begins. The last one shows whether that adds up.
+  let line = "clock.pace-5 5"
+  let next = now()
+  for (let i = 0; i < 300; i++) {
+    next += 5000000
+    sleepUntil(next)
+    line.push(` ${now() - next}`)
+  }
+  print(line)
+}
+
+function audio() {
+  for (const voices of [1, 8, 32]) {
+    for (const frames of [128, 512]) {
+      let audio = Audio.offline()
+      for (let v = 0; v < voices; v++) {
+        const samples: f32[] = []
+        for (let i = 0; i < 48000 + v * 100; i++) samples.push(((i * (v + 3)) % 200 - 100) as f32 / 1600.0)
+        const sound = try audio.add(samples) catch panic("a bad sound")
+        audio.play(sound, 0.5 + v as f64 / 64.0, v as f64 / 32.0 - 0.5, true)
+      }
+      let block: f32[] = []
+      for (let i = 0; i < frames * 2; i++) block.push(0.0)
+      let line = ""
+      let sum = 0
+      for (let i = 0; i < 6000; i++) {
+        const start = now()
+        audio.mix(mut block)
+        const time = now() - start
+        for (const x of block) sum += (x * 32767.0) as i64
+        if (i >= 1000) line.push(` ${time}`)
+      }
+      print(`audio.${voices}.${frames} ${sum}${line}`)
+    }
+  }
+}
+
+/// How far off the worst result of each function is, in units of 2^-52, for the cases in a file.
+function errors(path: string) throws {
+  const lines = try readFile(path).split("\n")
+  const names: string[] = []
+  const worst: f64[] = []
+  for (const line of lines) {
+    const parts = line.split(" ")
+    if (parts.length < 4) continue
+    const x = parseFloat(parts[1]) ?? 0.0
+    const y = parseFloat(parts[2]) ?? 0.0
+    const want = parseFloat(parts[3]) ?? 0.0
+    const got = call(parts[0], x, y)
+    const size = want < 0.0 ? -want : want
+    const off = got == want ? 0.0 : (got > want ? got - want : want - got) / (size < 2.2250738585072014e-308 ? 2.2250738585072014e-308 : size) * 4503599627370496.0
+    if (names.length == 0 || names[names.length - 1] != parts[0]) { names.push(parts[0].clone()); worst.push(0.0) }
+    if (off > worst[worst.length - 1]) worst[worst.length - 1] = off
+  }
+  for (let i = 0; i < names.length; i++) print(`errors.${names[i]} 0 ${worst[i]}`)
+}
+
+function call(name: string, x: f64, y: f64): f64 {
+  if (name == "sin") return sin(x)
+  if (name == "cos") return cos(x)
+  if (name == "tan") return tan(x)
+  if (name == "asin") return asin(x)
+  if (name == "acos") return acos(x)
+  if (name == "atan") return atan(x)
+  if (name == "atan2") return atan2(x, y)
+  if (name == "sqrt") return sqrt(x)
+  if (name == "pow") return pow(x, y)
+  if (name == "exp") return exp(x)
+  if (name == "log") return log(x)
+  return hypot(x, y)
+}
+
+const which = args()[0]
+const random: Random = { state: (parseInt(args()[1]) ?? 1) as u64 }
+if (which == "math") math(random)
+if (which == "fill") fill()
+if (which == "tables") tables(random)
+if (which == "clock") clock()
+if (which == "audio") audio()
+if (which == "errors") try errors(args()[2])

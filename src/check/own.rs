@@ -247,7 +247,7 @@ impl Pass<'_, '_> {
                 }
                 self.value(result)?;
             }
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void => {}
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Code(_) | K::ForC(..) | K::Table(_) => {}
             K::Struct(fields) => {
                 let last = fields.iter().rposition(|(_, e)| e.can_fail());
                 let mut saved = Vec::new();
@@ -268,6 +268,7 @@ impl Pass<'_, '_> {
                 });
                 result?;
             }
+            K::Items(_) => unreachable!("only in tables, which nothing owns"),
             K::Let(..) => unreachable!("declarations are statements"),
             K::Drop(_) | K::Free(_) | K::Replace(..) => unreachable!("added after the walk"),
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => unreachable!("handled as places"),
@@ -396,6 +397,9 @@ impl Pass<'_, '_> {
                 let boxed = self.c.shapes.is_boxed(whole.ty, *i);
                 let free = boxed.then(|| node(K::Free(again(e).into()), VOID, e.span));
                 Ok(free.into_iter().chain(outer).collect())
+            }
+            K::Deref(b) if let K::Table(table) = b.k => {
+                err(e.span, format!("`{}` is a constant that functions share, so nothing can take it over; make a copy instead", self.c.table_name(table)))
             }
             K::Deref(b) => {
                 let K::Local(l) = b.k else { return err(e.span, "this value is borrowed and cannot be moved") };
@@ -579,9 +583,9 @@ impl Pass<'_, '_> {
             }
             // The same goes for a borrow made from one.
             K::View(..) | K::Intrinsic(..) => {}
-            // Text in the program itself is never freed.
-            K::Str(_) => {}
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
+            // What is in the program itself is never freed.
+            K::Str(_) | K::Table(_) | K::Items(_) => {}
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(_) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
             | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}
         }
@@ -592,6 +596,15 @@ impl Pass<'_, '_> {
     fn intrinsic(&mut self, e: &mut E) -> Res<()> {
         let K::Intrinsic(kind, ty, args) = &mut e.k else { unreachable!() };
         let (kind, ty, mut args) = (*kind, *ty, std::mem::take(args));
+        if kind == Intrinsic::Code {
+            let K::Call(Callee::Fn(function), unused) = &args[0].k else { unreachable!("the checker made sure of it") };
+            // Nothing evaluates these, so they are no uses.
+            for arg in unused {
+                locals_in(arg, &mut |l| *self.uses.get_mut(&l).expect("counted before the walk") -= 1);
+            }
+            e.k = K::Code(*function);
+            return Ok(());
+        }
         if let Some(place) = args.first_mut() {
             self.place(place)?;
         }
@@ -601,7 +614,8 @@ impl Pass<'_, '_> {
         let mut args = args.into_iter().map(Box::new);
         let mut next = || args.next().expect("the checker counts arguments");
         e.k = match kind {
-            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Zero => K::Intrinsic(kind, ty, Vec::new()),
+            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Zero | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
+            Intrinsic::Code => unreachable!("handled above"),
             Intrinsic::NeedsDrop => K::Bool(self.needs_drop(ty)),
             Intrinsic::Read => next().k,
             Intrinsic::Write => K::Assign(next(), next()),

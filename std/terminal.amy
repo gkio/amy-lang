@@ -1,0 +1,292 @@
+//! The terminal that the program runs in, for games and other programs that draw their screen themselves.
+//!
+//!     const terminal = try Terminal.open()
+//!     while (true) {
+//!       const press = terminal.readKey(16)
+//!       if (press != null && (press.key == Key.Escape || press.text == "q")) break
+//!       terminal.moveTo(0, 0)
+//!       terminal.write("Press q to leave")
+//!       terminal.flush()
+//!     }
+//!
+//! While a `Terminal` is open, keys come one by one and do not appear on the screen, Ctrl-C is a key like any other,
+//! and there is an empty screen instead of what was there before. All of that is undone when it is closed or dropped,
+//! by `quit`, and by a panic on any thread. Nothing undoes it if the system ends the program, as `kill` does. The
+//! command `reset` helps then.
+import { Cleanup, atEnd } from "cleanup";
+import { checkEnd, giveTerminal, takeTerminal } from "cleanup/registry";
+import { sleep } from "clock";
+import { nanoseconds, startTimer } from "clock/system";
+import { systemError } from "system";
+import { codeHere, lastError } from "system/errors";
+import { dropInput, makeRaw, stateSize } from "terminal/system";
+
+extern function dup(file: i32): i32;
+extern function close(file: i32): i32;
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64;
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64;
+extern function tcgetattr(file: i32, state: Ptr<u8>): i32;
+extern function tcsetattr(file: i32, when: i32, state: Ptr<u8>): i32;
+extern function amy_window(file: i32, size: Ptr<u8>): i32;
+extern function poll(files: Ptr<Watched>, count: u64, milliseconds: i32): i32;
+extern function getenv(name: Ptr<u8>): Ptr<u8>;
+extern function strlen(text: Ptr<u8>): i64;
+
+struct Watched { file: i32, wanted: i16, found: i16 }
+struct Watching { file: Watched, timer: Watched }
+struct Shape { rows: u16, columns: u16, width: u16, height: u16 }
+
+/// How many milliseconds an Escape waits for the rest of a sequence that starts with one, such as that of an arrow. A
+/// terminal sends all of it at once, but over a network the parts can come separately.
+const REST = 25;
+/// Nobody presses a key that sends more bytes than this.
+const LONGEST = 64;
+
+/// What a key does. `Interrupt` is Ctrl-C. `Closed` is no key: nothing can be typed any more, since the terminal is
+/// gone. `Unknown` stands for all others, and for bytes that mean nothing.
+export enum Key { Text, Up, Down, Left, Right, Enter, Tab, Backspace, Escape, Interrupt, Closed, Unknown }
+
+/// A key that was pressed. One that types something has a `text`, which is one character. All others have none.
+export struct Press { key: Key, text: string = "" }
+
+/// How large the screen is, in characters.
+export struct Size { columns: i64, rows: i64 }
+
+/// Whether both the input and the output of the program are a terminal, so that `Terminal.open` can work.
+export function isTerminal(): bool { unsafe { return isatty(0) != 0 && isatty(1) != 0; } }
+
+export struct Terminal {
+  /// These undo the changes, the last one first.
+  _modes: Cleanup<Before>
+  _screen: Cleanup<i32>
+  _input: i32
+  _output: i32
+  _open: bool = true
+  /// What was drawn since the last `flush`.
+  _frame: string = ""
+  /// What was typed and not asked for yet.
+  _typed: u8[] = []
+
+  /// Takes over the terminal. Fails with the code "ENOTTY" if the input or the output is something else, with
+  /// "ENOTSUP" if the terminal can only print lines, and with "EBUSY" if it is open already.
+  static open(): Terminal throws {
+    if (!isTerminal()) throw new Error("the input and the output have to be a terminal", "ENOTTY");
+    if (onlyPrintsLines()) throw new Error("this terminal can only print lines", "ENOTSUP");
+    const before = try current();
+    const input = before.input;
+    const output = before.output;
+    let raw = before.state.map(byte => byte);
+    if (!takeTerminal()) throw new Error("the terminal is open already", "EBUSY");
+    const modes = atEnd(before, before => {
+      dropInput(before.input);
+      setState(before.input, before.state);
+      giveTerminal();
+    });
+    unsafe { makeRaw(raw._items); }
+    if (!setState(input, raw)) throw systemError("cannot change", "the terminal");
+    const screen = atEnd(output, output => { send(output, "\x1b[0m\x1b[?25h\x1b[?1049l"); });
+    flush();
+    send(output, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+    return { _modes: modes, _screen: screen, _input: input, _output: output };
+  }
+
+  /// Gives the terminal back. Afterwards, nothing here does anything any more.
+  mut close() {
+    if (this._open) this.flush();
+    this._open = false;
+    this._screen.run();
+    this._modes.run();
+  }
+
+  mut drop() { this.close(); }
+
+  /// How large the screen is right now. People change their windows, so ask before every frame. If the terminal does
+  /// not know, this says 80 columns and 24 rows.
+  size(): Size {
+    let shape: Shape = { rows: 0, columns: 0, width: 0, height: 0 };
+    if (this._open) unsafe { amy_window(this._output, __address(shape) as Ptr<u8>); }
+    if (shape.columns == 0 || shape.rows == 0) return { columns: 80, rows: 24 };
+    return { columns: shape.columns as i64, rows: shape.rows as i64 };
+  }
+
+  /// Draws text where the cursor is, and leaves the cursor behind it. `\n` goes to the start of the next line. Control
+  /// sequences, as those for colors, go through as they are. Nothing is visible before the next `flush`.
+  mut write(text: string) { this._frame.push(text); }
+
+  /// Moves the cursor. The top left corner is 0, 0.
+  mut moveTo(column: i64, row: i64) { this._frame.push(`\x1b[${row + 1};${column + 1}H`); }
+
+  mut showCursor(visible: bool) { this._frame.push(visible ? "\x1b[?25h" : "\x1b[?25l"); }
+
+  /// Empties the screen and moves the cursor to the top left corner. It can flicker if every frame does this. One that
+  /// draws all of the screen does not need it.
+  mut clear() { this._frame.push("\x1b[2J\x1b[H"); }
+
+  /// Shows what was drawn, all at once. What was printed comes before it.
+  mut flush() {
+    flush();
+    if (this._open && this._frame.length > 0) {
+      checkEnd();
+      send(this._output, this._frame);
+    }
+    this._frame.clear();
+  }
+
+  /// The next key, or `null` if none is pressed for that many milliseconds. 0 does not wait, and a negative number
+  /// waits for as long as it takes.
+  mut readKey(milliseconds: i64 = 0): Press | null {
+    if (!this._open) return null;
+    flush();
+    while (true) {
+      let found = decode(this._typed, false);
+      // The start of something longer. If the rest does not come, this is all there is.
+      if (found == null && this._typed.length > 0 && this._receive(REST) != Input.Some) found = decode(this._typed, true);
+      if (found != null) {
+        this._forget(found.length);
+        return { key: found.key, text: found.text };
+      }
+      if (this._typed.length > 0) continue;
+      const input = this._receive(milliseconds);
+      if (input == Input.None) return null;
+      if (input == Input.Closed) {
+        // Whoever goes on asking should not keep a processor busy with that.
+        sleep(milliseconds);
+        return { key: Key.Closed };
+      }
+    }
+  }
+
+  /// Waits for input, and adds it to what was typed.
+  mut _receive(milliseconds: i64): Input {
+    const start = nanoseconds();
+    let left = milliseconds;
+    while (true) {
+      const wait = left < 0 ? -1 : left < 1000000000 ? left : 1000000000;
+      if (canUse(this._input, 1, wait as i32)) {
+        this._typed.reserve(LONGEST);
+        unsafe {
+          const count = read(this._input, __address(this._typed._items[this._typed.length]), LONGEST);
+          if (count > 0) { this._typed.length += count; return Input.Some; }
+          if (count == 0 || !isTemporary(lastError())) return Input.Closed;
+        }
+      }
+      if (milliseconds < 0) continue;
+      left = milliseconds - (nanoseconds() - start) / 1000000;
+      if (left <= 0) return Input.None;
+    }
+  }
+
+  mut _forget(count: i64) {
+    const left = this._typed.length - count;
+    for (let i = 0; i < left; i++) this._typed[i] = this._typed[count + i];
+    this._typed.length = left;
+  }
+}
+
+/// What came of waiting for input.
+enum Input { None, Some, Closed }
+
+// ---- the terminal ----
+
+/// How the terminal was before, and two files that lead to it whatever becomes of the standard ones.
+struct Before {
+  input: i32
+  output: i32
+  state: u8[]
+  mut drop() { unsafe { close(this.input); close(this.output); } }
+}
+
+function current(): Before throws {
+  let state: u8[] = [];
+  for (let i = 0; i < stateSize(); i++) state.push(0);
+  unsafe {
+    const before: Before = { input: dup(0), output: dup(1), state: state };
+    if (before.input < 0 || before.output < 0 || tcgetattr(before.input, before.state._items) != 0) {
+      throw systemError("cannot use", "the terminal");
+    }
+    return before;
+  }
+}
+
+/// 0 is TCSANOW. The others first wait until everything is on the screen, which takes for ever if someone stopped it.
+function setState(file: i32, state: u8[]): bool { unsafe { return tcsetattr(file, 0, state._items) == 0; } }
+
+function onlyPrintsLines(): bool {
+  const name = "TERM\0";
+  unsafe {
+    const kind = getenv(name._bytes._items);
+    return kind == null || strlen(kind) == 0 || __text(kind, strlen(kind)) == "dumb";
+  }
+}
+
+/// Whether a file can be read, for `wanted` 1, or written, for 4, within some time. -1 is no limit. An error counts as
+/// well, since reading or writing then says which.
+function canUse(file: i32, wanted: i16, milliseconds: i32): bool {
+  const timer = milliseconds > 0 ? startTimer(milliseconds as i64 * 1000000) : -1;
+  // `poll` ignores a file that is negative.
+  let watching: Watching = { file: { file: file, wanted: wanted, found: 0 }, timer: { file: timer, wanted: 1, found: 0 } };
+  unsafe {
+    poll(__address(watching.file), 2, milliseconds);
+    if (timer >= 0) close(timer);
+  }
+  return watching.file.found != 0;
+}
+
+/// Whether reading or writing works if one tries again. 4 is EINTR. The other one is for files that never wait, which
+/// the terminal can be if another program made it so.
+function isTemporary(error: i32): bool { return error == 4 || codeHere(error) == "EAGAIN"; }
+
+/// Writes everything. If that fails, the terminal is gone, which `readKey` tells.
+function send(file: i32, text: string) {
+  let done = 0;
+  while (done < text.length) {
+    unsafe {
+      const count = write(file, __address(text._bytes._items[done]), text.length - done);
+      if (count > 0) done += count;
+      else if (!isTemporary(lastError())) return;
+      else canUse(file, 4, -1);
+    }
+  }
+}
+
+// ---- keys ----
+
+/// A key, and how many bytes of the input it is.
+struct Found { key: Key, length: i64, text: string = "" }
+
+/// What the input starts with, or `null` if it takes more to say that. With `complete`, there is no more.
+function decode(typed: u8[], complete: bool): Found | null {
+  if (typed.length == 0) return null;
+  const first = typed[0];
+  if (first == 27) return decodeEscape(typed, complete);
+  if (first == 3) return { key: Key.Interrupt, length: 1 };
+  if (first == 9) return { key: Key.Tab, length: 1 };
+  if (first == 10 || first == 13) return { key: Key.Enter, length: 1 };
+  if (first == 8 || first == 127) return { key: Key.Backspace, length: 1 };
+  if (first < 32) return { key: Key.Unknown, length: 1 };
+  const length = first < 0x80 ? 1 : first < 0xc2 ? 0 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : first < 0xf5 ? 4 : 0;
+  if (length == 0) return { key: Key.Unknown, length: 1 };
+  for (let i = 1; i < length; i++) {
+    if (i == typed.length) return complete ? { key: Key.Unknown, length: i } : null;
+    // Some characters could be written in several ways, of which only the shortest is allowed, and some are none.
+    const least: u8 = i > 1 ? 0x80 : first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80;
+    const most: u8 = i > 1 ? 0xbf : first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf;
+    if (typed[i] < least || typed[i] > most) return { key: Key.Unknown, length: i };
+  }
+  unsafe { return { key: Key.Text, length: length, text: __text(typed._items, length).clone() }; }
+}
+
+/// The key Escape, or a sequence such as `ESC [ A` or `ESC [ 1 ; 5 A`.
+function decodeEscape(typed: u8[], complete: bool): Found | null {
+  if (typed.length == 1) return complete ? { key: Key.Escape, length: 1 } : null;
+  // Before anything else, it is a key of its own.
+  if (typed[1] != "[" && typed[1] != "O") return { key: Key.Escape, length: 1 };
+  let end = 2;
+  while (end < typed.length && typed[end] >= 0x20 && typed[end] < 0x40) end += 1;
+  if (end >= LONGEST) return { key: Key.Unknown, length: end };
+  if (end == typed.length) return complete ? { key: end == 2 ? Key.Escape : Key.Unknown, length: end == 2 ? 1 : end } : null;
+  const last = typed[end];
+  if (last < 0x40 || last > 0x7e) return { key: Key.Unknown, length: end };
+  const key = last == "A" ? Key.Up : last == "B" ? Key.Down : last == "C" ? Key.Right : last == "D" ? Key.Left : Key.Unknown;
+  return { key: key, length: end + 1 };
+}

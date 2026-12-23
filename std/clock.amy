@@ -1,0 +1,31 @@
+//! Time that passes. This clock has nothing to do with the time of day: it only ever goes forward, one second per
+//! second, and begins at some moment that means nothing.
+import { nanoseconds, waitUntil } from "clock/system";
+
+/// The time in nanoseconds, of which a second has 1,000,000,000. Only the difference of two such times says anything.
+export function now(): i64 { return nanoseconds(); }
+
+/// Waits for at least that many milliseconds, of which a second has 1,000. Zero and less is no wait at all.
+///
+/// A loop that waits like this in every round gets later and later, by the time its own work takes. Use `sleepUntil`.
+export function sleep(milliseconds: i64) {
+  if (milliseconds <= 0) return;
+  const start = nanoseconds();
+  // Whatever does not fit is centuries away.
+  const most = (9223372036854775807 - start) / 1000000;
+  sleepUntil(milliseconds > most ? 9223372036854775807 : start + milliseconds * 1000000);
+}
+
+/// Waits until `now()` is at least `time`. If it is already, this returns at once.
+///
+///     let next = now()
+///     while (playing) {
+///       drawFrame()
+///       next += 16666667
+///       sleepUntil(next)
+///     }
+export function sleepUntil(time: i64) {
+  if (nanoseconds() >= time) return;
+  flush();
+  waitUntil(time);
+}

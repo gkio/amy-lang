@@ -1,0 +1,22 @@
+// Opens the sound device twice, and plays silence.
+import { Audio } from "audio"
+import { sleep } from "clock"
+
+function use(): bool throws {
+  let audio = try Audio.open()
+  const silence: f32[] = []
+  for (let i = 0; i < 480; i++) silence.push(0.0)
+  const sound = try audio.add(silence)
+  for (let i = 0; i < 40; i++) audio.play(sound, 1.0, 0.0, i % 2 == 0)
+  // The device asks for more on its own. A busy computer can take a while.
+  for (let i = 0; i < 1000 && audio.mixed() < 4096; i++) sleep(5)
+  const mixed = audio.mixed()
+  audio.close()
+  const after = audio.mixed()
+  audio.close()
+  sleep(30)
+  return mixed >= 4096 && audio.mixed() == after
+}
+try {
+  print(`${use()} ${use()}`)
+} catch (error) { print(error.code) }

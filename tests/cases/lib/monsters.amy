@@ -1,0 +1,13 @@
+export enum Mood { Calm, Angry }
+const usual = 20
+/// The default of a field sees what its own module declares, also further down.
+export struct Monster { name: string, hp: i64 = usual * 2, speed: f64 = 1.5, mood: Mood = Mood.Calm, loot: string[] = [], home: Place = { x: far }, next: i64 | null = null }
+export struct Place { x: i64 = 1, y: i64 = -1 }
+const far = 9
+export const monsters: Monster[] = [{ name: "bat" }, { name: "imp", hp: 0, mood: Mood.Angry, loot: ["coin", "key"], next: 0 }]
+export const levels = [[1, 2], [3]]
+export function find(name: string): ref Monster | null { return monsters.find(m => m.name == name) }
+export struct Purse { _coins: i64 = 3, name: string = "purse"
+  static new(): Purse { return {} }
+  coins(): i64 { return this._coins }
+}

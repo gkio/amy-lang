@@ -1,0 +1,50 @@
+import { E, PI, abs, acos, asin, atan, atan2, ceil, cos, exp, floor, hypot, log, max, min, pow, round, sin, sqrt, tan } from "math"
+
+const nan = 0.0 / 0.0
+const inf = 1.0 / 0.0
+/// Shows the sign of a zero, which printing does not.
+function signed(x: f64): string { return x == 0.0 && 1.0 / x < 0.0 ? "-0" : x.toString() }
+function all(xs: f64[]): string { return xs.map(x => signed(x)).join(" ") }
+
+print(`${PI} ${E}`)
+//= 3.141592653589793 2.718281828459045
+print(all([sin(0.0), sin(-0.0), cos(0.0), tan(-0.0), atan(-0.0), asin(1.0) * 2.0, acos(1.0)]))
+//= 0 -0 1 -0 -0 3.141592653589793 0
+// Without a result, it is NaN.
+print(all([sin(inf), cos(-inf), tan(inf), asin(1.1), acos(-1.1), sqrt(-1.0), log(-1.0), pow(-8.0, 1.0 / 3.0)]))
+//= NaN NaN NaN NaN NaN NaN NaN NaN
+print(all([sin(nan), cos(nan), tan(nan), asin(nan), acos(nan), atan(nan), atan2(nan, 1.0), sqrt(nan), exp(nan), log(nan), pow(nan, 1.0), hypot(nan, 1.0), abs(nan), floor(nan), ceil(nan), round(nan)]))
+//= NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN
+print(all([sqrt(inf), sqrt(-0.0), exp(inf), exp(-inf), exp(1000.0), log(0.0), log(inf), log(1.0), hypot(inf, nan)]))
+//= Infinity -0 Infinity 0 Infinity -Infinity Infinity 0 Infinity
+print(all([pow(0.0, 0.0), pow(nan, 0.0), pow(1.0, nan), pow(1.0, inf), pow(-2.0, 3.0), pow(0.0, -1.0), pow(-0.0, -1.0), pow(0.5, inf)]))
+//= 1 1 1 1 -8 Infinity -Infinity 0
+
+// The four quarters of the circle, and what separates them.
+print(all([atan2(1.0, 1.0), atan2(1.0, -1.0), atan2(-1.0, -1.0), atan2(-1.0, 1.0)].map(x => x / PI)))
+//= 0.25 0.75 -0.75 -0.25
+print(all([atan2(0.0, 1.0), atan2(-0.0, 1.0), atan2(0.0, -1.0), atan2(-0.0, -1.0), atan2(1.0, 0.0), atan2(inf, -inf)].map(x => x / PI)))
+//= 0 -0 1 -1 0.5 0.75
+
+print(all([floor(1.5), floor(-1.5), floor(-0.0), floor(0.9), floor(-0.1), floor(inf), floor(4503599627370497.5)]))
+//= 1 -2 -0 0 -1 Infinity 4503599627370498
+print(all([ceil(1.5), ceil(-1.5), ceil(-0.5), ceil(0.1), ceil(-inf)]))
+//= 2 -1 -0 1 -Infinity
+// The middle goes away from 0, in both directions.
+print(all([round(0.5), round(1.5), round(2.5), round(-0.5), round(-1.5), round(-2.5), round(-0.4), round(0.49999999999999994), round(4503599627370497.0)]))
+//= 1 2 3 -1 -2 -3 -0 0 4503599627370497
+print(all([abs(-1.5), abs(-0.0), abs(-inf), min(1.0, 2.0), min(2.0, -inf), max(1.0, 2.0), max(-inf, inf)]))
+//= 1.5 0 Infinity 1 -Infinity 2 Infinity
+print(all([min(0.0, -0.0), min(-0.0, 0.0), max(0.0, -0.0), max(-0.0, 0.0), min(nan, 1.0), min(1.0, nan), max(nan, 1.0), max(1.0, nan)]))
+//= -0 -0 0 0 NaN NaN NaN NaN
+
+// They can be passed on like any other function, in one of its own.
+print([1.0, 4.0, 9.0].map(x => sqrt(x)))
+//= [1, 2, 3]
+let worst = 0.0
+for (let i = -1000; i <= 1000; i++) {
+  const x = i as f64 * 0.37
+  worst = max(worst, abs(sin(x) * sin(x) + cos(x) * cos(x) - 1.0))
+}
+print(worst < 1e-15)
+//= true

@@ -1,0 +1,6 @@
+import { atEnd } from "cleanup"
+const xs = [1]
+const restore = atEnd(xs, xs => { print(xs) })
+print(xs)
+//! 4: `xs` no longer has a value here
+//? one report

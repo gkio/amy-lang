@@ -66,7 +66,13 @@ impl Checker<'_> {
                 }
                 self.binding(bind, name, ty, init.unwrap(), span)?
             }
-            StmtKind::Expr(e) => self.expr(e, None)?,
+            StmtKind::Expr(e) => {
+                let e = self.expr(e, None)?;
+                if self.is_cleanup(e.ty) && !e.is_place() {
+                    return err(span, "nothing keeps this, so it would run at once; use a variable, as in `const restore = atEnd(...)`");
+                }
+                e
+            }
             StmtKind::Block(b) => self.block(b, span)?,
             StmtKind::Unsafe(b) => {
                 let outer = std::mem::replace(&mut self.f.in_unsafe, true);
@@ -807,6 +813,9 @@ impl Checker<'_> {
             values.push(self.coerce(value, item)?);
         }
         let ty = self.types.array(item);
+        if self.f.constant {
+            return Ok(node(K::Items(values), ty, span));
+        }
         let mut code = Vec::new();
         let room = node(K::Int(values.len() as i128), I64, span);
         let start = self.call_static(ARRAY, vec![item], "withRoom", vec![room], span)?;
@@ -858,12 +867,17 @@ impl Checker<'_> {
             ExprKind::Ident(_) | ExprKind::This => match (self.named(id), kind) {
                 (Some(l), _) => self.known_place(l, hint, span)?,
                 (None, ExprKind::Ident(name)) if let Some(Item::Const(constant)) = self.lookup(name) => {
-                    let value = self.constant(constant)?;
-                    node(value.k, value.ty, span)
+                    self.use_constant(constant, span)?
                 }
                 (None, ExprKind::Ident(name)) => {
-                    let declared = matches!(self.lookup(name), Some(Item::Func(_)));
-                    let msg = if declared { "can only be called; to pass it on, call it in a new function: `x => ...`" } else { "is not defined" };
+                    let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: other, .. } if self.declared(other).0 == name);
+                    let msg = if matches!(self.lookup(name), Some(Item::Func(_))) {
+                        "can only be called; to pass it on, call it in a new function: `x => ...`"
+                    } else if self.modules[self.module].module.main.iter().any(variable) {
+                        "is not defined here: it is no constant, so only the statements after it can use it"
+                    } else {
+                        "is not defined"
+                    };
                     return err(span, format!("`{name}` {msg}"));
                 }
                 _ => return err(span, "`this` exists only inside methods"),
@@ -1022,32 +1036,40 @@ impl Checker<'_> {
             }
             values.push((i, self.value(*value, expected[i].1)?));
         }
-        if ty == self.error_ty() {
-            // Those of an error are about its past, which nobody else has to know of.
-            let missing = |(i, (name, _)): &(usize, &(Name, Ty))| name.text().starts_with('_') && !values.iter().any(|(j, _)| j == i);
-            for (i, (_, ty)) in expected.iter().enumerate().filter(missing).collect::<Vec<_>>() {
-                let empty = if *ty == I64 { node(K::Int(0), I64, span) } else { self.array(List::default(), Some(*ty), span)? };
-                values.push((i, empty));
+        let error = ty == self.error_ty();
+        for (i, (name, field)) in expected.iter().enumerate() {
+            if values.iter().any(|(j, _)| *j == i) {
+                continue;
             }
-        }
-        let given = |i| values.iter().any(|(j, _)| *j == i);
-        if let Some((_, (name, _))) = expected.iter().enumerate().find(|(i, _)| !given(*i)) {
+            // Those of an error are about its past, which nobody else has to know of.
+            if error && name.text().starts_with('_') {
+                let empty = if *field == I64 { node(K::Int(0), I64, span) } else { self.array(List::default(), Some(*field), span)? };
+                values.push((i, empty));
+                continue;
+            }
             self.require_visible(*name, self.home(ty).expect("an object is a struct"), span)?;
-            return err(span, format!("`{name}` is missing"));
+            values.push((i, self.default(ty, i, span)?));
         }
         Ok(node(K::Struct(values), ty, span))
     }
 
-    /// The struct in a union that has exactly the given fields.
+    /// The struct in a union that has exactly the given fields, or else the one with defaults for all others.
     fn object_member(&mut self, union: Ty, given: List<(Name, Id<Expr>)>, span: Span) -> Res<Ty> {
         let given = &self.ast().fields[given];
         let mut fitting = Vec::new();
         for leaf in self.leaves(union)? {
-            let fields = self.fields(leaf)?;
-            if fields.len() == given.len() && given.iter().all(|(name, _)| fields.iter().any(|(field, _)| field == name)) {
-                fitting.push(leaf);
+            let T::Struct(id, _) = *self.types.kind(leaf) else { continue };
+            let fields = &self.structs[id].decl.fields;
+            let is_given = |name: Name| given.iter().any(|(other, _)| *other == name);
+            let left_out = fields.iter().filter(|field| !is_given(field.name));
+            if given.iter().all(|(name, _)| fields.iter().any(|field| field.name == *name)) && left_out.clone().all(|field| field.default.is_some()) {
+                fitting.push((leaf, left_out.count()));
             }
         }
+        if fitting.iter().any(|(_, left_out)| *left_out == 0) {
+            fitting.retain(|(_, left_out)| *left_out == 0);
+        }
+        let fitting: Vec<Ty> = fitting.into_iter().map(|(leaf, _)| leaf).collect();
         match fitting[..] {
             [one] => Ok(one),
             // If there is just one struct, the mistake is in its fields.
@@ -1100,6 +1122,10 @@ impl Checker<'_> {
                 }
                 (K::Local(l), _) => {
                     err(e.span, format!("`{}` is borrowed; declare it as `mut` to change it", self.f.locals[*l].name))
+                }
+                (K::Table(table), _) => {
+                    let name = self.table_name(*table);
+                    err(e.span, format!("cannot change `{name}`: it is a constant that functions share; pass them a variable instead"))
                 }
                 _ => err(e.span, "cannot change a borrowed value"),
             },

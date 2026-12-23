@@ -1,0 +1,45 @@
+import { now, sleep, sleepUntil } from "clock"
+extern function signal(number: i32, action: (number: i32) => void): Ptr<u8>
+extern function ualarm(first: u32, then: u32): u32
+
+let last = now()
+let backwards = 0
+for (let i = 0; i < 10000; i++) {
+  const time = now()
+  if (time < last) backwards++
+  last = time
+}
+print(backwards)
+//= 0
+/// Whether something took at least so many milliseconds. There is no upper limit, since the computer may be busy.
+function takes(milliseconds: i64, start: i64): bool { return now() - start >= milliseconds * 1000000 }
+const start = now()
+sleep(20)
+print(takes(20, start))
+//= true
+// None of these is a wait.
+sleep(0)
+sleep(-1)
+sleep(-9223372036854775807 - 1)
+sleepUntil(start)
+sleepUntil(-5)
+sleepUntil(-9223372036854775807 - 1)
+
+// Every round is late by a little, but the last one is not late by the sum of that.
+let next = now()
+for (let i = 0; i < 10; i++) {
+  next += 2000000
+  sleepUntil(next)
+  if (now() < next) print("too early")
+}
+
+// Signals end what the system calls a sleep, but not this one.
+const interrupted = now()
+unsafe {
+  signal(14, number => {})
+  ualarm(1000, 1000)
+  sleep(30)
+  ualarm(0, 0)
+}
+print(takes(30, interrupted))
+//= true

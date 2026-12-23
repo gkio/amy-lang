@@ -1,6 +1,7 @@
 //! Runs the pipeline from source file to native binary.
 use crate::ast::{Import, Module};
 use crate::check::Loaded;
+use crate::codegen::Generated;
 use crate::source::{Diag, Source, Sources, Span};
 use crate::{check, codegen, lex, look, parse};
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::time::SystemTime;
 pub type Loads = Vec<(PathBuf, Stamp)>;
 
 /// Tells versions of a file apart: when it was changed, its size and its number. `None` if there is no file.
-#[derive(PartialEq)]
+#[derive(PartialEq, Hash)]
 pub struct Stamp(Option<(SystemTime, u64, u64)>);
 
 impl Stamp {
@@ -27,7 +28,7 @@ impl Stamp {
 pub type Open = HashMap<PathBuf, &'static str>;
 
 /// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
-pub fn compile(path: &str, mode: Mode, loads: &mut Loads) -> Result<String, String> {
+pub fn compile(path: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     let mut loader = Loader::default();
     let loaded = loader.read(Path::new(path));
     loads.append(&mut loader.loads);
@@ -43,6 +44,19 @@ pub fn compile(path: &str, mode: Mode, loads: &mut Loads) -> Result<String, Stri
 /// The standard library, part of the compiler.
 const STANDARD: &[(&str, &str)] = &[
     ("core", include_str!("../std/core.amy")),
+    ("audio", include_str!("../std/audio.amy")),
+    ("audio/mixer", include_str!("../std/audio/mixer.amy")),
+    #[cfg(target_os = "linux")]
+    ("audio/system", include_str!("../std/audio/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("audio/system", include_str!("../std/audio/system.macos.amy")),
+    ("cleanup", include_str!("../std/cleanup.amy")),
+    ("cleanup/registry", include_str!("../std/cleanup/registry.amy")),
+    ("clock", include_str!("../std/clock.amy")),
+    #[cfg(target_os = "linux")]
+    ("clock/system", include_str!("../std/clock/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("clock/system", include_str!("../std/clock/system.macos.amy")),
     ("fs", include_str!("../std/fs.amy")),
     #[cfg(target_os = "linux")]
     ("fs/system", include_str!("../std/fs/system.linux.amy")),
@@ -55,8 +69,14 @@ const STANDARD: &[(&str, &str)] = &[
     ("http/system", include_str!("../std/http/system.macos.amy")),
     ("json", include_str!("../std/json.amy")),
     ("log", include_str!("../std/log.amy")),
+    ("math", include_str!("../std/math.amy")),
     ("process", include_str!("../std/process.amy")),
     ("system", include_str!("../std/system.amy")),
+    ("terminal", include_str!("../std/terminal.amy")),
+    #[cfg(target_os = "linux")]
+    ("terminal/system", include_str!("../std/terminal/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("terminal/system", include_str!("../std/terminal/system.macos.amy")),
     #[cfg(target_os = "linux")]
     ("system/errors", include_str!("../std/system/errors.linux.amy")),
     #[cfg(not(target_os = "linux"))]
@@ -222,9 +242,16 @@ pub fn clang(mode: Mode) -> Command {
     clang
 }
 
+/// What the linker has to be told about them. On macOS, the program itself says it.
+pub fn link_arguments(libraries: &[String]) -> Vec<String> {
+    let told = if cfg!(target_os = "macos") { &[] } else { libraries };
+    told.iter().map(|library| format!("-l{library}")).collect()
+}
+
 /// Starts `clang`, which then waits for the IR to make `output` from.
-pub fn start(clang: &mut Command, output: &Path) -> Result<Child, String> {
-    let command = clang.args(["-x", "ir", "-", "-o"]).arg(output).stdin(Stdio::piped()).stderr(Stdio::piped());
+pub fn start(clang: &mut Command, output: &Path, libraries: &[String]) -> Result<Child, String> {
+    // The linker takes from a library what it knows by then to be missing, so they come last.
+    let command = clang.args(["-x", "ir", "-", "-o"]).arg(output).args(link_arguments(libraries)).stdin(Stdio::piped()).stderr(Stdio::piped());
     command.spawn().map_err(|e| look::error(&format!("cannot run `{}`: {e}", command.get_program().display())))
 }
 

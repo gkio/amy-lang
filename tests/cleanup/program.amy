@@ -1,0 +1,81 @@
+// Ends in the way that its argument says, with things still to be done. Every action prints to standard error at once,
+// so that it shows when it ran.
+import { Cleanup, atEnd } from "cleanup"
+import { args, quit } from "process"
+import { sleep } from "clock"
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: (number: Ptr<i64>) => Ptr<u8>, number: Ptr<i64>): i32
+
+function say(own text: string): Cleanup<string> { return atEnd(text, text => { printError(text) }) }
+
+struct Trap { items: i64[] }
+function bounds(at: i64): i64 { const items = [1, 2, 3]; return items[at] }
+function divide(by: i64): i64 { return 10 / by }
+
+/// Has an action that panics between two that do not.
+function second() {
+  const last = say("last")
+  const bad = atEnd([1, 2], items => { printError("bad"); print(items[items.length]) })
+  const newest = say("newest")
+  panic("main")
+}
+
+/// Many threads panic at once. All of them have something to do. C started them, since nothing else can.
+function crowd() {
+  const shared = say("shared")
+  const numbers = range(16)
+  let thread = 0
+  for (let i = 0; i < 16; i++) unsafe { pthread_create(__address(thread), null, one, __address(numbers[i])) }
+  sleep(60000)
+}
+function one(number: Ptr<i64>): Ptr<u8> {
+  const own_ = atEnd(1, n => { printError("own") })
+  unsafe { if (number[0] >= 0) panic("crowd") }
+  return null
+}
+function range(n: i64): i64[] { const xs: i64[] = []; for (let i = 0; i < n; i++) xs.push(i); return xs }
+
+/// One thread panics while another is in the middle of an action, which has to be complete.
+function busy() {
+  const outer = say("outer")
+  const slow = atEnd(1, n => { printError("slow begins"); sleep(150); printError("slow ends") })
+  const number = [50]
+  let thread = 0
+  unsafe { pthread_create(__address(thread), null, later, __address(number[0])) }
+  slow.run()
+  sleep(60000)
+}
+function later(number: Ptr<i64>): Ptr<u8> { unsafe { sleep(number[0]) } panic("on a thread"); return null }
+
+function fails() throws {
+  const a = say("a")
+  throw new Error("failed")
+}
+
+const how = args()[0]
+print("printed")
+const outer = say("outermost")
+if (how == "end") print("end")
+{
+  const gone = say("gone")
+  const never = say("never")
+  never.disarm()
+}
+if (how == "panic") { const inner = say("inner"); panic("on purpose") }
+if (how == "bounds") { const inner = say("inner"); print(bounds(how.length)) }
+if (how == "division") { const inner = say("inner"); print(divide(how.length - 8)) }
+if (how == "arrow") [1].map(n => { const inner = say("inner"); panic(`in ${n}`); return n })
+if (how == "quit") { const inner = say("inner"); quit(7) }
+if (how == "error") try fails()
+if (how == "second") second()
+if (how == "crowd") crowd()
+if (how == "thread") {
+  const inner = say("inner")
+  const number = [0]
+  let thread = 0
+  unsafe { pthread_create(__address(thread), null, later, __address(number[0])) }
+  sleep(60000)
+}
+if (how == "busy") busy()
+if (how == "hangs") { const older = say("never seen"); const stuck = atEnd(1, n => { printError("stuck"); sleep(60000) }); panic("hangs") }
+if (how == "quit-panics") { const bad = atEnd(1, n => { panic("while quitting") }); quit(0) }
+if (how == "memory") { const inner = say("inner"); const huge: i64[] = Array.withRoom(1 << 58); print(huge.length) }

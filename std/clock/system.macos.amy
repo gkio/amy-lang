@@ -1,0 +1,50 @@
+//! The clock of macOS. `system.linux.amy` has the same functions for Linux.
+import { lastError } from "system/errors";
+
+struct Time { seconds: i64, nanoseconds: i64 }
+/// As C lays it out, where `what` is three fields: the kind of event in the lowest 16 bits, 16 flags, and 32 more.
+struct Event { name: i64, what: i64, amount: i64, data: i64 }
+
+extern function clock_gettime_nsec_np(clock: i32): i64;
+extern function nanosleep(time: Ptr<Time>, left: Ptr<Time>): i32;
+extern function kqueue(): i32;
+extern function kevent(queue: i32, changes: Ptr<Event>, changed: i32, events: Ptr<Event>, room: i32, time: Ptr<Time>): i32;
+extern function close(file: i32): i32;
+
+/// 8 is CLOCK_UPTIME_RAW. It stands still while the computer sleeps, and so does what waits for it.
+export function nanoseconds(): i64 { unsafe { return clock_gettime_nsec_np(8); } }
+
+/// Returns a file that can be read once so much time is over, or a negative number if there is none to be had. Whoever
+/// calls this closes it.
+///
+/// To save power, macOS ends any other wait up to a fifth later, so that several fall together. That is 3 ms of the 16
+/// that a game waits for its next picture. A critical timer comes 0.05 ms late.
+export function startTimer(nanoseconds: i64): i32 {
+  unsafe {
+    const queue = kqueue();
+    // EVFILT_TIMER, which is -7; EV_ADD and EV_ONESHOT; NOTE_NSECONDS and NOTE_CRITICAL.
+    const timer: Event = { name: 1, what: 0xfff9 | 0x11 << 16 | 0x24 << 32, amount: nanoseconds, data: 0 };
+    if (queue < 0 || kevent(queue, __address(timer), 1, null, 0, null) == 0) return queue;
+    close(queue);
+    return -1;
+  }
+}
+
+export function waitUntil(time: i64) {
+  // A signal ends the wait early. Then only what is left is waited for.
+  for (let left = time - nanoseconds(); left > 0; left = time - nanoseconds()) {
+    const timer = startTimer(left);
+    if (timer >= 0) {
+      let event: Event = { name: 0, what: 0, amount: 0, data: 0 };
+      unsafe {
+        kevent(timer, null, 0, __address(event), 1, null);
+        close(timer);
+      }
+      continue;
+    }
+    // Too many files are open.
+    const wait: Time = { seconds: left / 1000000000, nanoseconds: left % 1000000000 };
+    // 4 is EINTR.
+    unsafe { if (nanosleep(__address(wait), null) != 0 && lastError() != 4) panic("cannot sleep"); }
+  }
+}

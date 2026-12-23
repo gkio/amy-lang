@@ -1,0 +1,26 @@
+//! The clock of Linux. `system.macos.amy` has the same functions for macOS.
+
+struct Time { seconds: i64, nanoseconds: i64 }
+
+extern function clock_gettime(clock: i32, time: Ptr<Time>): i32;
+extern function clock_nanosleep(clock: i32, flags: i32, time: Ptr<Time>, left: Ptr<Time>): i32;
+
+/// 1 is CLOCK_MONOTONIC. It stands still while the computer sleeps, and so does what waits for it.
+export function nanoseconds(): i64 {
+  let time: Time = { seconds: 0, nanoseconds: 0 };
+  unsafe { clock_gettime(1, __address(time)); }
+  return time.seconds * 1000000000 + time.nanoseconds;
+}
+
+/// On macOS, a file that says when time is over. Here, `poll` does so exactly enough, so there is none.
+export function startTimer(nanoseconds: i64): i32 { return -1; }
+
+export function waitUntil(time: i64) {
+  const end: Time = { seconds: time / 1000000000, nanoseconds: time % 1000000000 };
+  // 1 is TIMER_ABSTIME: the end does not change when a signal, 4 for EINTR, makes this start again.
+  unsafe {
+    let error = 4 as i32;
+    while (error == 4) error = clock_nanosleep(1, 1, __address(end), null);
+    if (error != 0) panic("cannot sleep");
+  }
+}

@@ -6,7 +6,9 @@ mod ask;
 mod body;
 mod call;
 mod closure;
+mod constant;
 mod fail;
+mod foreign;
 mod inspect;
 mod own;
 
@@ -54,9 +56,15 @@ pub struct Loaded {
 pub struct Program {
     pub types: Types,
     pub functions: Vec<Function>,
+    /// The arrays and structs that exist once and never change, worked out.
+    pub tables: Vec<E>,
     /// `f`, or `Point.f` for a method. Instances of one generic function share a name.
     pub names: Vec<String>,
     pub externs: Vec<Extern>,
+    /// For each file, the libraries that its `extern` functions are in. A file comes after those it imports.
+    pub libraries: Vec<Vec<Library>>,
+    /// Whether C can call functions of the program, which it may do on any thread.
+    pub calls_back: bool,
     pub shapes: Shapes,
     pub main: Function,
     /// The function that prints an error nothing handled.
@@ -117,8 +125,13 @@ pub struct Extern {
     pub name: Name,
     pub params: Vec<Ty>,
     pub ret: Ty,
+    pub variadic: bool,
     /// Whether it could wait or print. What the program printed has to be written before that.
     pub noticeable: bool,
+    /// Whether it belongs to the mathematics of the standard library: the result depends on the arguments and nothing else.
+    pub pure: bool,
+    /// The file that declares it.
+    pub module: usize,
 }
 
 /// Checks a program whose first modules are those in `EVERYWHERE` and whose last is the entry file.
@@ -154,11 +167,13 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
             return Ok(Err(c.errors));
         }
     };
+    let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
+    let calls_back = c.calls_back;
     let (names, functions) = c.instances.into_iter().map(|i| match i.state {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report, flush, finish, take_box, free_box, panic, outside }))
+    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, externs: c.externs, libraries, calls_back, shapes: c.shapes, main, report, flush, finish, take_box, free_box, panic, outside }))
 }
 
 struct Checker<'a> {
@@ -174,6 +189,10 @@ struct Checker<'a> {
     /// With the module that declares each.
     unions: Vec<(&'a Union, usize)>,
     constants: Vec<Constant>,
+    tables: Vec<E>,
+    /// Where the defaults are written that are being filled in, to notice one that needs itself.
+    filling: Vec<Span>,
+    calls_back: bool,
     extends: Vec<Group<&'a Extend>>,
     shapes: Shapes,
     externs: Vec<Extern>,
@@ -204,18 +223,24 @@ enum Implied {
     Changed(Span),
     /// The text used here, or held by the variable declared here, has to be a copy.
     Copied(Span),
+    /// A function uses the array or struct declared here, so it is a table.
+    Table(Span),
 }
 
-/// `const limit = 100` outside of functions. Every use checks the value again.
+/// `const limit = 100` outside of functions.
 #[derive(Clone, Copy)]
 struct Constant {
     module: usize,
+    /// The whole statement.
+    span: Span,
     name: Name,
     /// Where the name is.
     at: Span,
     ty: Option<Id<TyExpr>>,
     value: Id<Expr>,
-    text: bool,
+    kind: constant::Kind,
+    /// Its type and its index into `tables`, if it has a place there.
+    table: Option<(Ty, usize)>,
 }
 
 struct Named {
@@ -300,6 +325,8 @@ struct Frame {
     /// The local that receives errors, once there is one, and how many places so far an error can come from.
     error: Option<L>,
     failing: usize,
+    /// Whether this is not a function but the value of a table.
+    constant: bool,
     /// Only in an arrow function.
     outer: Option<Box<Outer>>,
     /// While a question is answered, the expressions the check got to.
@@ -312,7 +339,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, error: None, failing: 0, outer: None, seen: HashSet::new() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, error: None, failing: 0, constant: false, outer: None, seen: HashSet::new() }
     }
 }
 
@@ -356,6 +383,9 @@ impl<'a> Checker<'a> {
             enums: Vec::new(),
             unions: Vec::new(),
             constants: Vec::new(),
+            tables: Vec::new(),
+            filling: Vec::new(),
+            calls_back: false,
             extends: Vec::new(),
             shapes: Shapes::default(),
             externs: Vec::new(),
@@ -539,6 +569,7 @@ impl<'a> Checker<'a> {
             }
             self.declare_constants(id + 1 == self.modules.len());
         }
+        self.check_constants();
         let builtin = |id: usize| self.structs[id].decl.name.text();
         let first = ["Array", "String", "Map"];
         assert_eq!([ARRAY, STRING, MAP].map(builtin), first, "std/core.amy declares these first");
@@ -547,6 +578,9 @@ impl<'a> Checker<'a> {
             if self.structs[id].decl.tparams.is_empty() {
                 let ty = self.types.add(T::Struct(id, Vec::new()));
                 let result = self.complete(ty, self.structs[id].decl.span);
+                self.errors.extend(result.err());
+            } else {
+                let result = self.check_defaults(id, &[]);
                 self.errors.extend(result.err());
             }
         }
@@ -566,66 +600,6 @@ impl<'a> Checker<'a> {
                 self.instance(id, Vec::new(), Span::default());
             }
         }
-    }
-
-    /// Finds the constants among the statements of the current module, which is or is not the file to run.
-    fn declare_constants(&mut self, runs: bool) {
-        let m = &self.modules[self.module].module;
-        for stmt in &m.main {
-            match stmt.kind {
-                StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } if let Some(text) = self.constant_text(value) => {
-                    let (name, at) = self.declared(name);
-                    self.define(name, Item::Const(self.constants.len()), m.exported.contains(&name), stmt.span);
-                    self.constants.push(Constant { module: self.module, name, at, ty, value, text });
-                    self.f = Frame::new(VOID);
-                    let checked = self.constant(self.constants.len() - 1).and_then(|value| self.finish(Vec::new(), value));
-                    self.errors.extend(checked.err());
-                }
-                StmtKind::Let { name, .. } if let (name, _) = self.declared(name) && m.exported.contains(&name) => {
-                    let msg = format!("`{name}` can only be exported if it is made of numbers, text and other constants");
-                    self.errors.push(Diag::new(stmt.span, msg));
-                }
-                _ if !runs => {
-                    let msg = "only the file being run can have top-level statements, except for constants";
-                    self.errors.push(Diag::new(stmt.span, msg));
-                    return;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Whether `id` is a text, if it always has the same value and that needs no memory of its own.
-    fn constant_text(&self, id: Id<Expr>) -> Option<bool> {
-        let number = |id| self.constant_text(id).filter(|text| !text);
-        match self.ast().exprs[id].kind {
-            ExprKind::Str(_) => Some(true),
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => Some(false),
-            ExprKind::Unary(_, a) | ExprKind::Cast(a, _) => number(a),
-            ExprKind::Binary(_, a, b) => number(a).and(number(b)),
-            ExprKind::Ident(name) => match self.lookup(name) {
-                Some(Item::Const(id)) => Some(self.constants[id].text),
-                _ => None,
-            },
-            ExprKind::Member(base, _) => {
-                let ExprKind::Ident(name) = self.ast().exprs[base].kind else { return None };
-                matches!(self.lookup(name), Some(Item::Enum(_))).then_some(false)
-            }
-            _ => None,
-        }
-    }
-
-    /// The value of a constant, which has the same types as if it stood there itself. It does not see the variables of
-    /// the function that uses it.
-    fn constant(&mut self, id: usize) -> Res<E> {
-        let Constant { module, ty, value, .. } = self.constants[id];
-        self.apart(module, |c| {
-            let ty = ty.map(|ty| c.ty(c.ast().types[ty])).transpose()?;
-            match ty {
-                Some(ty) => c.value(value, ty),
-                None => c.expr(value, None),
-            }
-        })
     }
 
     /// Checks something of another module that does not see the variables around its use.
@@ -705,7 +679,14 @@ impl<'a> Checker<'a> {
         self.f = Frame::new(VOID);
         let mut code = Vec::new();
         for stmt in &self.modules[self.module].module.main {
-            if !matches!(stmt.kind, StmtKind::Let { name, .. } if matches!(self.lookup(self.declared(name).0), Some(Item::Const(_)))) {
+            let constant = match stmt.kind {
+                StmtKind::Let { name, .. } => match self.lookup(self.declared(name).0) {
+                    Some(Item::Const(id)) => self.constants[id].kind != constant::Kind::Table || self.constants[id].table.is_some(),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !constant {
                 code.push(self.statement(stmt.span, |c| c.stmt_node(*stmt))?);
             }
         }
@@ -900,8 +881,16 @@ impl<'a> Checker<'a> {
         self.extern_ids.insert(decl, self.externs.len());
         // The standard library knows when it waits, and what only takes and returns fractions is mathematics.
         let standard = self.modules[self.decls[decl].module].standard;
-        let noticeable = !standard && !by_value.chain([ret]).all(|t| self.types.is_float(t));
-        self.externs.push(Extern { name: func.name, params, ret, noticeable });
+        let mathematics = by_value.chain([ret]).all(|t| self.types.is_float(t));
+        self.externs.push(Extern {
+            name: func.name,
+            params,
+            ret,
+            variadic: func.variadic,
+            noticeable: !standard && !mathematics,
+            pure: standard && mathematics,
+            module: self.decls[decl].module,
+        });
         Ok(())
     }
 
@@ -943,6 +932,9 @@ impl<'a> Checker<'a> {
         if let K::Closure(captures) = &e.k {
             self.finish_closure(e.ty, captures)?;
         }
+        if let K::ForC(_, arrow) = &mut e.k {
+            arrow.clear();
+        }
         if let K::Intrinsic(_, ty, _) = &mut e.k {
             *ty = self.types.resolve(*ty);
             self.complete(*ty, e.span)?;
@@ -951,6 +943,7 @@ impl<'a> Checker<'a> {
             && let Callee::Pending { decl, targs } = callee
         {
             let targs = self.solved(targs, *decl, e.span)?;
+            self.check_cleanup(*decl, &targs, e.span)?;
             *callee = Callee::Fn(self.instance(*decl, targs, e.span));
             if self.instances.len() > MAX_INSTANCES {
                 self.endless.get_or_insert(self.errors.len());
@@ -1019,6 +1012,7 @@ impl<'a> Checker<'a> {
                 return Ok(self.types.option(inner));
             }
             TyKind::Ref(_) => return err(t.span, "`ref` describes what a function returns and nothing else"),
+            TyKind::ForC(params, ret, null) => return self.function_for_c(params, ret, null),
             TyKind::Fn(..) => return err(t.span, "only a parameter without `mut` and `own` can be a function"),
         };
         let args = args.ids().map(|a| self.ty(self.ast().types[a])).collect::<Res<Vec<_>>>()?;
@@ -1074,7 +1068,7 @@ impl<'a> Checker<'a> {
 
     /// Records what every type reachable from a solved one is made of.
     fn complete(&mut self, t: Ty, span: Span) -> Res<()> {
-        let (mut found, mut next) = (vec![t], 0);
+        let (mut found, mut next, mut new) = (vec![t], 0, Vec::new());
         while let Some(&t) = found.get(next) {
             next += 1;
             if self.shapes.fields.contains_key(&t) {
@@ -1110,6 +1104,7 @@ impl<'a> Checker<'a> {
                 let function = self.instance(drop, targs, span);
                 self.shapes.drops.insert(t, function);
             }
+            new.push(t);
         }
         // A lone type is either plain or was checked when it was first recorded.
         if found.len() == 1 {
@@ -1125,6 +1120,11 @@ impl<'a> Checker<'a> {
         }
         for t in found {
             self.shapes.settle(t, &self.types);
+        }
+        for t in new {
+            if let T::Struct(id, targs) = self.types.kind(t).clone() {
+                self.check_defaults(id, &targs)?;
+            }
         }
         Ok(())
     }

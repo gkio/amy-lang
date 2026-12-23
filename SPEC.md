@@ -80,14 +80,23 @@ xs = []                          // error: cannot change `xs`; declare it with `
 ```
 
 Outside of functions, a `const` whose value is known when the program is compiled is a **constant**, which all functions
-can use and which can be exported. That is a number, `true` or `false`, a text or a member of an enum, or an operation on
-such values that needs no memory:
+can use and which can be exported. That is a number, `true` or `false`, a text or a member of an enum, an operation on
+such values that needs no memory, or an array or a struct made of constants:
 
 ```ts
 export const kilobyte = 1024
 const largest = 64 * kilobyte
 function fits(size: i64): bool { return size <= largest }
+
+struct Weapon { name: string, damage: i64 }
+const weapons: Weapon[] = [{ name: "knife", damage: 8 }, { name: "bow", damage: 20 }]
+function strongest(): i64 { return weapons.reduce((most, w) => w.damage > most ? w.damage : most, 0) }
+function sharpen() { weapons[0].damage = 9 }   // error: cannot change `weapons`: it is a constant that functions share
 ```
+
+There is one copy of such a table, inside the program. Using it takes no memory and no time to prepare, and nothing can
+change it or take it over. That is unlike JavaScript, where a function can change what is in a `const`. An array that no
+function uses and that is not exported is a variable like any other.
 
 Any other variable outside of functions belongs to the statements around it, and functions cannot see it.
 
@@ -278,6 +287,18 @@ function insert(mut tree: Tree | null, name: string) {
 A tree owns its parts: one that goes away frees them, and `tree.left = null` frees that half. Nothing can be part of two
 trees, or of itself. A list can have any length. A tree that is more than some hundred thousand levels deep other than
 by the last of its fields runs out of stack when it is freed.
+- A field can have a default, which stands in wherever the field is left out:
+
+```ts
+struct Monster { name: string, health: i64 = 20, loot: string[] = [] }
+const bat: Monster = { name: "bat" }
+const ogre: Monster = { name: "ogre", health: 90, loot: ["club"] }
+bat.loot.push("wing")            // its own, not the array of all monsters
+const nobody: Monster = {}       // error: `name` is missing
+```
+
+A default is made of constants and is filled in when the program is compiled, so it costs no more than writing it out.
+It can use the constants of the file that has the struct, but no other field.
 
 `extend` adds methods to any type:
 
@@ -325,6 +346,7 @@ no such item.
 | `xs.slice(from, to)` | borrows a part, without copying |
 | `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`; whether there is one |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
+| `xs.fill(x)` | gives every item the value `x`, for numbers and other plain data as fast as memory can be written; strings are copied |
 | `xs.join(separator = ",")` | a string of all items |
 | `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it |
 | `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
@@ -381,9 +403,14 @@ print(line.slice(0, 2) == "ab")
 
 A literal of one byte can stand for a `u8`, as in `s[0] == "a"`.
 
+`\n`, `\r`, `\t`, `\0`, `\\` and the quotes are written as in JavaScript, and any character by its number: `\x1b` with
+exactly two hexadecimal digits, or `\u{1f600}`. As in JavaScript, both name a character and not a byte, so `"\xe9"` is `é`
+and has two bytes.
+
 | | |
 | --- | --- |
 | `s.slice(from, to)`, `s.bytes()` | borrows a part, or the bytes |
+| `s.clear()` | empties it, and keeps the memory for new text |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
 | `s.indexOf(part, from = 0)` | the first place of `part`, or `null` |
 | `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
@@ -451,7 +478,8 @@ print(shapes[0].radius)                       // error: this can be Circle or Sq
 - Any types can be members: `type Id = i64 | string`. They can be generic, as in `type Result<T> = T | Failure`, and
   contain the type itself, which makes a tree of different nodes. `null` is not one of them; write `Shape | null` where
   it is needed.
-- A value of a member becomes a `Shape` where one is wanted. An object becomes the struct with exactly its fields. If
+- A value of a member becomes a `Shape` where one is wanted. An object becomes the struct with exactly its fields, or else
+  the one with a default for all others. If
   there are two, `{ side: 2.0 } as Square` says which.
 - Only a `type` can have members that are not null: `function show(id: i64 | string)` is an error.
 - What is known about a variable ends when it gets another value or is passed as `mut`, as with `null`.
@@ -548,7 +576,34 @@ const failed = readPort("port.txt")            // error: `readPort` can fail; wr
 
 Mistakes that cannot be found before running stop the program with a [report](#reports) and exit
 code 101: an index out of bounds, dividing an integer by zero, or running out of memory. Your own
-code can call `panic(message)`. Nothing is freed first, but everything printed before is written.
+code can call `panic(message)`. Nothing is freed first and no `drop` runs, but everything printed
+before is written.
+
+What has to be put back in any case, such as the settings of a terminal, goes into `atEnd` from `"cleanup"`:
+
+```ts
+import { atEnd } from "cleanup"
+
+function work(folder: string) {
+  // Before the change that has to be undone. The function gets the first argument, and can use nothing else.
+  const restore = atEnd(folder, folder => { print(`leaving ${folder}`) })
+  print(`entering ${folder}`)
+  if (folder == "") return       // runs it here,
+  if (folder == "/") panic("no") // here, before the message is printed,
+  restore.run()                  // here, and then never again,
+}                                // or else here
+work("notes")
+atEnd(1, n => {})                // error: nothing keeps this, so it would run at once
+```
+
+- It runs once: when the variable is dropped, or if the program panics or calls `quit`. The newest comes
+  first. `restore.disarm()` has it never run.
+- A panic in one of them does not keep the others from running, and all messages are printed at the end.
+- After a panic, all of them together have two seconds. Then the program ends, and what was printed last may be lost.
+- They do not run if the system ends the program, as `kill` and an invalid memory
+  access do, or if C code calls `_exit` or `abort`.
+
+This is less than unwinding, which Rust and Go do: other variables are not dropped, and a panic cannot be caught.
 
 ## Reports
 
@@ -595,9 +650,81 @@ extern function getpid(): i32
 unsafe { print(getpid() > 0) }
 ```
 
-C functions can take and return numbers and pointers, but not structs, and cannot be variadic.
+C functions can take and return numbers and pointers, but not structs.
 Amy stores the largest fields of a struct first, whatever their order in the source. C keeps the order in
 the source, so a struct that C reads through a pointer needs its fields sorted from large to small.
+
+### Any number of arguments
+
+A declaration that ends in `...` is for a C function such as `printf`:
+
+```ts
+extern function snprintf(to: Ptr<u8>, size: i64, format: Ptr<u8>, ...): i32
+
+const format = "%d%% of %.1f\0".bytes()
+const out: u8[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+unsafe {
+  const length = snprintf(__address(out[0]), out.length, __address(format[0]), 25 as i32, 1.5)
+  print(__text(__address(out[0]), length as i64))              // 25% of 1.5
+  snprintf(null, 0, __address(format[0]), "25")                // error: C cannot take a value of type string here
+}
+```
+
+The compiler checks what comes before the `...`. After it, there can be numbers, `bool`, members of an enum and pointers.
+As in C, those smaller than an `i32` arrive as one, and an `f32` arrives as an `f64`. Whether they are what the format
+asks for is up to you: `%d` takes an `i32` and `%lld` an `i64`, and a mistake reads memory that means nothing.
+
+Text for C has to end with `\0`, and has to exist for as long as C uses it. So keep it in a variable, as above. What C
+prints itself does not go through `print`; call its `fflush(null)` to have it in order.
+
+### Functions for C
+
+If a parameter of an `extern` function is a function, C gets its address:
+
+```ts
+extern function qsort(items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): void
+extern function atexit(action: (() => void) | null): i32
+
+function descending(a: Ptr<i64>, b: Ptr<i64>): i32 {
+  unsafe { return a[0] > b[0] ? -1 : a[0] < b[0] ? 1 : 0 }
+}
+const xs = [3, 1, 2]
+let sign = -1 as i32
+unsafe {
+  qsort(__address(xs[0]), xs.length, 8, descending)            // a function by its name
+  qsort(__address(xs[0]), xs.length, 8, (a, b) => 0)           // or one that is written here
+  qsort(__address(xs[0]), xs.length, 8, (a, b) => sign)        // error: it cannot use `sign` from around it; pass a pointer that C hands back
+}
+```
+
+- Its types have to be exactly those of the parameter: numbers, `bool`, members of an enum, pointers, and `void` for the
+  result. An error cannot leave it. `null` is for parameters that say `| null`.
+- C gets an address and nothing else, so the function cannot use variables around it. C libraries have a parameter for
+  that, often called `data`, which they hand back. Whatever it points to has to stay where it is until C no longer uses
+  it: not in an array that grows, or in a variable of a function that returns.
+- If C keeps the address, tell it to forget it before the program ends.
+- C may call it on a thread of its own. `print` and maps work there, and a panic ends the program, as anywhere. Nothing
+  checks that both threads do not use the same data at the same time. Whether the function may wait or allocate is up to
+  the library: one that fills a sound buffer must do neither.
+
+### Libraries
+
+A file says which library its `extern` functions are in, besides the C library:
+
+```ts
+extern library "z"
+extern function crc32(old: u64, bytes: Ptr<u8>, length: u32): u64
+
+export function checksum(text: string): u64 {
+  const bytes = text.bytes()
+  if (bytes.length == 0) return 0
+  unsafe { return crc32(0, __address(bytes[0]), bytes.length as u32) }
+}
+```
+
+Whoever imports `checksum` does not have to know. `extern framework "AudioToolbox"` is the same for the frameworks of
+macOS. Only the name counts, without `lib`, a path or options. A library is part of the program only if the program can
+call something in it. The linker looks for it where it always does, and in the folders of `LIBRARY_PATH`.
 
 ## Standard library
 
@@ -665,6 +792,125 @@ value, but `debug(inspect(scores))` makes a text that nobody sees.
 20 items of each array or map, 256 characters of each text (or 1,024 bytes that are none) and 8 KiB in all, and says
 what it left out: `… 80 more`, `"aaa"… 744 more bytes`, `Node {…}`, `… cut off`. Fields that start with `_` are private
 and only shown as `…`. It never calls a `format` of the program.
+
+`"cleanup"`: `atEnd(data, action)`, see [panics](#panics).
+
+### Math
+
+`"math"` has functions for `f64`, with angles in radians:
+
+| | |
+| --- | --- |
+| `PI`, `E` | |
+| `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)` | |
+| `atan2(y, x)` | the angle of a point, from `-PI` to `PI` |
+| `sqrt(x)`, `pow(x, y)`, `hypot(x, y)` | |
+| `exp(x)`, `log(x)` | the natural logarithm |
+| `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)` | |
+| `min(a, b)`, `max(a, b)` | |
+
+- They are the functions of the C library of the system, so the last digit can differ between systems. `sqrt`, `floor`,
+  `ceil`, `round`, `abs`, `min` and `max` are exact everywhere.
+- `round` moves away from 0 in the middle, as in C, Rust and Go: `round(-2.5)` is -3. In JavaScript it is -2.
+- What has no result is NaN, as in `sqrt(-1.0)`. NaN goes in, NaN comes out, with these exceptions: `pow(x, 0.0)` and
+  `pow(1.0, y)` are 1, and `hypot` is infinite if either side is. In JavaScript, `Math.pow(1, NaN)` is NaN.
+- `min` and `max` take 0 to be larger than -0, and return NaN if either is.
+
+### Time
+
+`"clock"` has a clock that only goes forward, for measuring and waiting. It does not know the time of day.
+
+| | |
+| --- | --- |
+| `now()` | nanoseconds since some moment; a millisecond has 1,000,000 of them |
+| `sleep(ms)` | waits for at least that many **milliseconds**; not at all for 0 and less |
+| `sleepUntil(time)` | waits until `now()` is at least `time`, in nanoseconds; not at all if it is |
+
+```ts
+import { now, sleepUntil } from "clock"
+
+let next = now()
+for (let frame = 0; frame < 3; frame++) {
+  print(frame)
+  next += 16666667                     // 60 frames per second, however long each takes
+  sleepUntil(next)
+}
+```
+
+The system can wake a program up later than it asked for, and does so by up to a few milliseconds if the computer is busy.
+Neither uses the processor while it waits.
+
+### Terminal
+
+`"terminal"` is for programs that draw their screen themselves:
+
+```ts
+import { Key, Terminal } from "terminal"
+
+let terminal = try Terminal.open()
+let x = 0
+while (true) {
+  const press = terminal.readKey(16)
+  if (press != null) {
+    if (press.key == Key.Escape || press.key == Key.Closed || press.text == "q") break
+    if (press.key == Key.Right) x += 1
+  }
+  terminal.moveTo(x, 0)
+  terminal.write("@")
+  terminal.flush()
+}
+```
+
+| | |
+| --- | --- |
+| `Terminal.open()` | takes over the terminal; fails with `ENOTTY` if input or output is something else, `ENOTSUP` if it can only print lines, and `EBUSY` if it is open already |
+| `terminal.readKey(ms = 0)` | the next key, or `null` if none comes in that many milliseconds; -1 waits for ever |
+| `terminal.size()` | `columns` and `rows`, as they are now |
+| `terminal.write(text)`, `.moveTo(column, row)`, `.clear()`, `.showCursor(visible)` | draw; the top left corner is 0, 0 |
+| `terminal.flush()` | shows what was drawn, in one piece |
+| `terminal.close()` | gives the terminal back |
+| `isTerminal()` | whether `open` can work |
+
+While it is open, keys come one by one and are not shown, Ctrl-C is `Key.Interrupt` and does not end the program, and an
+empty screen covers what was there. `close`, dropping it, `quit` and a panic undo all of that. If the system ends the
+program, as `kill` does, nothing can; the command `reset` helps then. `amy watch` does it for the programs it stops.
+
+A `Press` has a `key`: `Text`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Tab`, `Backspace`, `Escape`, `Interrupt`,
+`Closed` if the terminal is gone, or `Unknown`. With `Text`, its `text` is one character. The key Escape is told apart from
+the sequences that begin with one by waiting 25 ms for the rest.
+
+### Sound
+
+`"audio"` plays sounds next to each other:
+
+```ts
+import { Audio, RATE } from "audio"
+import { PI, sin } from "math"
+
+const beep: f32[] = []
+for (let i = 0; i < RATE / 10; i++) beep.push(sin(i as f64 / RATE as f64 * 440.0 * 2.0 * PI) as f32)
+
+let audio = try Audio.open() catch Audio.offline()
+const sound = try audio.add(beep)
+audio.play(sound)
+audio.play(sound, 0.5, -1.0)
+```
+
+| | |
+| --- | --- |
+| `Audio.open()` | opens the device; fails with `ENODEV` if there is none |
+| `Audio.offline()` | the same without a device, where `audio.mix(mut block)` returns what would be played |
+| `audio.add(samples, channels = 1, rate = RATE)` | takes over the `f32[]` of a sound; fails with `EINVAL` if it does not have 48,000 frames a second, 1 or 2 channels and finite numbers |
+| `audio.play(sound, volume = 1.0, pan = 0.0, again = false)` | starts it and returns a voice; `pan` goes from -1, left, to 1, right |
+| `audio.stop(voice)` | ends it |
+| `audio.close()` | closes the device; dropping the `Audio` does so as well |
+| `audio.mixed()`, `audio.late()` | how many frames were mixed, and how often the device ran out of them |
+
+There is one format: 48,000 frames a second, with an `f32` from -1 to 1 for the left and one for the right side. The sum
+of all sounds is cut off there. 32 can play; one more ends the oldest that does not repeat. `play` returns `null` if the
+device has 256 calls to catch up with. A sound is heard about 32 ms after `play`, and later if the device takes time.
+
+On Linux, building a program that calls `Audio.open` needs the package `libasound2-dev`, or `alsa-lib-devel` on Fedora.
 
 `"http"`: a server for HTTP/1.1.
 

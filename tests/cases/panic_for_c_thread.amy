@@ -1,0 +1,30 @@
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: (data: Ptr<i64>) => Ptr<u8>, data: Ptr<i64>): i32
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32
+// Both threads print and make maps at the same time.
+function work(count: i64): i64 {
+  let seen: Map<string, i64> = new Map()
+  for (let i = 0; i < count; i++) { print(`line ${seen.size > 9} ${"end"}`); seen.set(`${i % 100}`, i) }
+  return seen.size
+}
+function item(xs: i64[], i: i64): i64 { return xs[i] }
+let thread = 0
+let count = 2
+unsafe {
+  pthread_create(__address(thread), null, data => { unsafe { data[0] = work(2) } return null }, __address(count))
+  const here = work(3)
+  pthread_join(thread, null)
+  print(here)
+  print(count)
+  // All of these fail at the same time, but only one of them says so.
+  for (let i = 0; i < 8; i++) pthread_create(__address(thread), null, data => { print(item([1, 2], 2)); return null }, null)
+  pthread_join(thread, null)
+}
+//= line false end
+//= line false end
+//= line false end
+//= line false end
+//= line false end
+//= 3
+//= 2
+//? one report
+//! 9: Index 2 is outside an array of length 2
