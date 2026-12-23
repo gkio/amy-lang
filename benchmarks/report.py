@@ -1,14 +1,18 @@
-"""Prints a hyperfine 2 JSON file as one line per command: median, spread and peak memory."""
+"""Turns hyperfine 2 results into a Markdown table."""
 import json
 import statistics
 import sys
+from pathlib import Path
 
-for path in sys.argv[1:]:
-    for result in json.load(open(path))["results"]:
-        runs = result["measurements"]
-        of = lambda key: [run[key]["value"] for run in runs]
-        times = [t * 1000 for t in of("time_wall_clock")]
-        print(f"{result['command'].split('/')[-1]:16} {statistics.median(times):8.1f} ms"
-              f"  ({min(times):.1f} to {max(times):.1f}, {len(runs)} runs)"
-              f"  {max(of('memory_peak_resident')) / 2**20:7.1f} MiB"
-              f"  {statistics.median(of('instructions')) / 1e6:9.0f} M instructions")
+print("| Benchmark | Language | Median | Fastest | CPU cycles | Peak memory |")
+print("| --- | --- | ---: | ---: | ---: | ---: |")
+for path in map(Path, sys.argv[1:]):
+    for result in json.loads(path.read_text())["results"]:
+        def values(key):
+            return [run[key]["value"] for run in result["measurements"]]
+
+        times = [seconds * 1000 for seconds in values("time_wall_clock")]
+        print(
+            f"| {path.stem} | {result['name']} | {statistics.median(times):.1f} ms | {min(times):.1f} ms"
+            f" | {min(values('cpu_cycles')) / 1e6:.0f} M | {max(values('memory_peak_resident')) / 2**20:.1f} MiB |"
+        )

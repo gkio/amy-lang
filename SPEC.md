@@ -1,0 +1,298 @@
+# The Amy language
+
+This describes what the compiler does today. Every code block here is compiled by the test suite;
+where a comment says `error:`, the compiler has to reject that line with that message. What is
+missing is listed [at the end](#not-implemented).
+
+## Programs
+
+A program is one file with the extension `.amy` and whatever it imports. The statements at the top
+level run from top to bottom; there is no `main` function. A `;` at the end of a line is optional.
+
+```ts
+import { readFile } from "fs"        // the standard library
+// import { area } from "./shapes"   // ./shapes.amy, next to this file
+
+const text = readFile("notes.txt") ?? ""
+print(`${text.length} bytes`)
+```
+
+`export` makes a function or struct available to other files. Files cannot import each other in a
+circle. Only the entry file's top-level statements run.
+
+## Types
+
+| Type | Values |
+| --- | --- |
+| `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64` | integers; `i64` unless something else is expected |
+| `f32` `f64` | IEEE 754 numbers |
+| `bool` | `true`, `false` |
+| `string` | UTF-8 text |
+| `T[]` | an array |
+| `T \| null` | a `T`, or nothing |
+| a struct | see below |
+| `Ptr<T>` | an unchecked address, for `unsafe` code |
+
+Types are written after a colon and usually inferred. Every expression has one type, known when the
+program is compiled.
+
+```ts
+const count = 3            // i64
+const small: u8 = 200
+const ratio = 0.5          // f64
+const wide: i64 = small    // every u8 is an i64
+const back: u8 = wide      // error: expected u8, found i64; convert it with `as`
+```
+
+A number converts by itself only where every value survives. `as` converts anything numeric: integers
+keep the low bits, a float that does not fit becomes the nearest integer that does, and NaN becomes 0.
+
+## Operators
+
+`+ - * / %`, `& | ^ ~ << >>`, `< <= > >=`, `=== !==` (`==` and `!=` mean the same), `&& || !`, `?:`,
+`??`, and assignments such as `+=` and `++`. They bind as in JavaScript.
+
+- Both operands need the same type. A literal takes the type of the other side.
+- Integers wrap around on overflow. `/` rounds towards zero, and dividing by zero is a
+  [panic](#panics).
+- Shifts use the amount modulo the width of the type.
+- Conditions have to be `bool`; there are no truthy values.
+- `===` compares numbers, booleans and the text of strings.
+
+```ts
+print(7 / 2)                     // 3
+print(7.0 / 2.0 > 3.0)           // true
+print((255 as u8) + 1)           // 0
+if (1) print("one")              // error: expected bool, found integer
+```
+
+## Variables
+
+`const` cannot be changed, not even inside. `let` can.
+
+```ts
+let total = 0
+total += 5
+const xs = [1, 2]
+xs.push(3)                       // error: cannot change `xs`; declare it with `let`
+```
+
+## Functions
+
+```ts
+function clamp(x: i64, low: i64, high: i64): i64 {
+  return x < low ? low : x > high ? high : x
+}
+function largest<T>(a: T, b: T): T { return a > b ? a : b }
+
+print(clamp(12, 0, 10))
+print(largest(2.5, 1.5))
+```
+
+Parameters need types. The return type may be left out unless the function calls itself. A generic
+function is compiled again for every type it is used with, and checked then.
+
+How an argument is passed depends on the parameter:
+
+| Parameter | The function | The caller |
+| --- | --- | --- |
+| `x: T` | may read it | keeps it |
+| `mut x: T` | may change it | writes `f(mut a)`, and sees the changes |
+| `own x: T` | takes it over | no longer has it, if it owns memory |
+
+```ts
+function add(mut list: string[], own word: string) { list.push(word) }
+
+let words: string[] = []
+let word = "a" + 1
+add(mut words, word)
+print(word)                      // error: `word` no longer has a value here
+```
+
+## Ownership
+
+Memory is managed without a garbage collector or reference counts. Arrays, strings and structs with a
+`drop` method, and everything that contains one of them, have exactly one owner. When the owner goes
+out of scope, the value is freed. All other values, such as numbers and plain structs, are copied.
+
+- `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.
+- `const b = a` borrows it instead.
+- A value cannot be moved out of a field, an array item or something borrowed.
+
+```ts
+let a = [1, 2, 3]
+const view = a                   // borrows
+let b = a                        // moves
+print(b.length)
+print(a.length)                  // error: `a` no longer has a value here
+```
+
+A **borrow** lasts from where it is made to the last use of the variable holding it. During that time:
+
+- the source of a `const` borrow cannot be changed, moved or freed;
+- the source of a `mut` borrow cannot be used at all.
+
+```ts
+let names = ["ann", "bo"]
+const first = names[0]
+names.push("cy")                 // error: cannot change `names` here
+print(first)
+```
+
+`mut` also declares a variable that changes something in place:
+
+```ts
+let grid = [[1, 2], [3, 4]]
+mut row = grid[1]
+row[0] = 30
+print(grid)                      // [[1, 2], [30, 4]]
+```
+
+A function that returns a borrow says so with `ref`. The result counts as borrowed from every argument
+the function borrowed.
+
+```ts
+function longer(a: string, b: string): ref string { return a.length > b.length ? a : b }
+print(longer("one", "three"))
+```
+
+Borrows are kept in variables and never stored in fields or arrays.
+
+## Structs
+
+```ts
+struct Point {
+  x: f64
+  y: f64
+
+  static origin(): Point { return { x: 0.0, y: 0.0 } }
+  lengthSquared(): f64 { return this.x * this.x + this.y * this.y }
+  mut move(dx: f64) { this.x += dx }
+}
+
+let p = Point.origin()
+p.move(3.0)
+const q: Point = { x: 1.0, y: 2.0 }
+print(p.lengthSquared() > q.lengthSquared())
+```
+
+- A method reads `this`, unless it is declared `mut` to change it or `own` to take it over.
+- `new Point(...)` calls a static method called `new`.
+- `mut drop()` runs when a value is freed. The fields are freed after it.
+- Structs can be generic: `struct Pair<A, B> { first: A, second: B }`.
+- Fields and methods whose names start with `_` are private to the file.
+- A struct cannot contain itself, except through an array.
+
+`extend` adds methods to any type:
+
+```ts
+extend i64 { isEven(): bool { return this % 2 == 0 } }
+extend<T> T[] { last(): ref T { return this[this.length - 1] } }
+
+print(4.isEven())
+print([1, 2, 3].last())
+```
+
+A type can be printed and used in templates if it has a method `format(mut out: string)`.
+
+## Arrays
+
+`[a, b]` makes an array; an empty one needs a type. `xs[i]` stops the program with a panic if there is
+no such item.
+
+| | |
+| --- | --- |
+| `xs.length` | number of items |
+| `xs.push(x)`, `xs.pop()` | add or remove at the end; `pop` returns `T \| null` |
+| `xs.at(i)` | the item, or `null`; negative positions count from the end |
+| `xs.slice(from, to)` | borrows a part, without copying |
+| `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
+| `Array.withRoom(n)` | an empty array with memory for `n` items |
+
+```ts
+for (const x of [1, 2, 3]) print(x)
+let xs = [1, 2, 3]
+for (mut x of xs) x *= 10        // changes the items
+for (const x of xs) xs.push(x)   // error: cannot change `xs` here
+```
+
+## Strings
+
+Strings hold UTF-8 text. Lengths and positions count bytes, and `s[i]` is a `u8`. A string is changed
+by appending to it; `+` and templates make a new one.
+
+```ts
+let line = "a"
+line += "b"
+line.push("c")
+print(`${line} has ${line.length} bytes`)
+print(line.slice(0, 2) == "ab")
+```
+
+`s.slice(from, to)` borrows a part, `s.bytes()` borrows the bytes and `s.clone()` copies. A literal of
+one byte can stand for a `u8`, as in `s[0] == "a"`.
+
+## Null
+
+Only a `T | null` can be null, and its value can be used where the compiler knows it is there.
+Comparing a variable with `null` is what tells it:
+
+```ts
+function parity(n: i64 | null): string {
+  if (n == null) return "nothing"
+  return n % 2 == 0 ? "even" : "odd"          // n is an i64 from here on
+}
+
+let next: i64 | null = [4, 5].length
+print(parity(next))
+next = null
+print(next ?? 0)
+print(next + 1)                  // error: this may be null; compare it with `null` first
+```
+
+This follows `if`, `else`, `&&`, `||`, `!`, `?:`, loops and early exits. Assigning a value makes the
+variable usable as well; assigning `null`, or passing it as `mut`, ends that. It works for variables,
+not for fields: put `node.next` in a `const` first.
+
+## Control flow
+
+`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in
+JavaScript. `switch` does not exist.
+
+## Panics
+
+Mistakes that cannot be found before running stop the program with a message, the line and exit
+code 101: an index out of bounds, dividing an integer by zero, or running out of memory. Your own
+code can call `panic(message)`. Nothing is freed first.
+
+## Unsafe code
+
+`unsafe { }` allows calling C functions and reading through `Ptr<T>`. It is how the standard library is
+written. The compiler checks neither, so a mistake there can break everything promised above.
+
+```ts
+extern function getpid(): i32
+unsafe { print(getpid() > 0) }
+```
+
+C functions can take and return numbers and pointers, but not structs, and cannot be variadic.
+
+## Standard library
+
+Available everywhere: `print(value)`, `panic(message)` and `value.toString()`.
+
+`"fs"`: `readFile(path): string | null`, `writeFile(path, text): bool`, `exists(path): bool`,
+`remove(path): bool`.
+
+`"process"`: `args(): string[]`, `quit(code)`.
+
+## Not implemented
+
+These are parsed and then rejected: arrow functions and function types, `throw`, `try`, `for...in`.
+
+These do not exist yet: closures, maps and sets, printing `f64`, comparing whole structs or arrays,
+destructuring, `T | null` for a struct containing itself, errors that say why something failed,
+threads, async, networking, JSON, regular expressions, a formatter, a language server and a package
+manager.
+
+Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

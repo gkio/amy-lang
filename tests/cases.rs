@@ -3,7 +3,8 @@
 //! failure the expected result), and `//! 12: text` also pins the reported line. `//? one report`
 //! means a single mistake must not surface twice. Programs that compile also run sanitized, which
 //! fails on invalid memory accesses and leaks. Those named `sanitize_*` have such a mistake on
-//! purpose and run only that way.
+//! purpose and run only that way. `//? C keeps memory` is for programs calling C functions that
+//! never free a cache of theirs.
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,7 +60,8 @@ fn check_with(path: &Path, flags: &[&str]) -> Result<(), String> {
             return Err(format!("expected `{text}` {line} in stderr:\n{stderr}"));
         }
     }
-    if output.status.success() == fails {
+    let kept = source.contains("//? C keeps memory") && stderr == "error: some memory was not freed\n";
+    if output.status.success() == fails && !kept {
         return Err(format!("exit status was {}\n{stderr}", output.status));
     }
     let reports = stderr.matches("error: ").count();
@@ -94,4 +96,33 @@ fn cases() {
     });
     let failures = failures.into_inner().unwrap();
     assert!(failures.is_empty(), "{} of {} failed\n\n{}", failures.len(), paths.len(), failures.join("\n"));
+}
+
+/// The code blocks in the documentation are programs too. A line marked `// error: text` has to be
+/// rejected with that text, and nothing else may be.
+#[test]
+fn documentation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("documentation");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut failures = Vec::new();
+    for document in ["README.md", "SPEC.md"] {
+        let text = std::fs::read_to_string(root.join(document)).unwrap();
+        for (i, block) in text.split("```ts\n").skip(1).enumerate() {
+            let source = block.split("```").next().unwrap();
+            let file = folder.join(format!("{document}-{i}.amy"));
+            std::fs::write(&file, source).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("ir").arg(&file).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let expected = source.lines().enumerate().find_map(|(at, line)| Some((at + 1, line.split_once("// error: ")?.1)));
+            let right = match expected {
+                None => output.status.success(),
+                Some((line, text)) => stderr.lines().filter(|l| l.starts_with("error: ")).count() == 1 && stderr.contains(text) && stderr.contains(&format!(".amy:{line}:")),
+            };
+            if !right {
+                failures.push(format!("{document}, block {}:\n{source}\n{stderr}", i + 1));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

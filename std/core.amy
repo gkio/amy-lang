@@ -9,6 +9,9 @@ extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
 extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
 extern function write(file: i32, bytes: Ptr<u8>, size: i64): i64;
 extern function _exit(code: i32): never;
+extern function strlen(text: Ptr<u8>): i64;
+extern function strtod(text: Ptr<u8>, end: Ptr<Ptr<u8>>): f64;
+extern function ecvt(value: f64, digits: i32, mut point: i32, mut negative: i32): Ptr<u8>;
 
 /// Items stored one after another. A string literal has a length but no room: its bytes are part
 /// of the program, so they are copied before the first change and never freed.
@@ -173,6 +176,66 @@ function digits(mut out: string, n: u64) {
   bytes.length += width;
 }
 
+/// Writes a number as JavaScript does, with the fewest digits that read back as the same number.
+/// `single` says that it came from an `f32`.
+// ponytail: formats and parses again for each length tried, about a microsecond in all. An
+// algorithm with tables, such as Ryu, is the way out if that ever matters.
+function decimal(mut out: string, value: f64, single: bool) {
+  if (value != value) { out.push("NaN"); return; }
+  if (value < 0.0) out.push("-");
+  const size = value < 0.0 ? -value : value;
+  if (size == 0.0) { out.push("0"); return; }
+  if (size > 1.7976931348623157e308) { out.push("Infinity"); return; }
+  // Any number of up to 15 digits survives being an f64, and of up to 6 an f32. Below the
+  // smallest normal number, precision runs out earlier.
+  const most: i32 = single ? 9 : 17;
+  const normal = size >= (single ? 1.1754943508222875e-38 : 2.2250738585072014e-308);
+  for (let count: i32 = !normal ? 1 : single ? 6 : 15; true; count++) {
+    let point: i32 = 0;
+    let negative: i32 = 0;
+    let text = "";
+    unsafe {
+      const digits = ecvt(size, count, mut point, mut negative);
+      let length = strlen(digits);
+      while (length > 1 && digits[length - 1] == "0") length--;
+      placePoint(mut text, __text(digits, length), point);
+      text.push("\0");
+      const back = strtod(text._bytes._items, null);
+      const same = single ? (back as f32) == (size as f32) : back == size;
+      if (!same && count < most) continue;
+    }
+    out.push(text.slice(0, text.length - 1));
+    return;
+  }
+}
+
+/// Writes 0.`digits` times ten to the power of `point`.
+function placePoint(mut out: string, digits: string, point: i64) {
+  if (point > 21 || point < -5) {
+    out.push(digits.slice(0, 1));
+    if (digits.length > 1) { out.push("."); out.push(digits.slice(1, digits.length)); }
+    out.push(point > 0 ? "e+" : "e");
+    (point - 1).format(mut out);
+    return;
+  }
+  if (point <= 0) {
+    out.push("0.");
+    for (let i = point; i < 0; i++) out.push("0");
+    out.push(digits);
+    return;
+  }
+  if (point < digits.length) {
+    out.push(digits.slice(0, point));
+    out.push(".");
+    out.push(digits.slice(point, digits.length));
+    return;
+  }
+  out.push(digits);
+  for (let i = digits.length; i < point; i++) out.push("0");
+}
+
+extend f64 { format(mut out: string) { decimal(mut out, this, false); } }
+extend f32 { format(mut out: string) { decimal(mut out, this, true); } }
 extend i64 {
   format(mut out: string) {
     if (this < 0) out.push("-");

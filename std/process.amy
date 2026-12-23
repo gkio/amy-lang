@@ -2,7 +2,6 @@
 
 /// Defined by the compiler, next to the entry point.
 extern function amy_argument(i: i64): Ptr<u8>;
-extern function strlen(text: Ptr<u8>): i64;
 extern function exit(code: i32): never;
 
 /// What the program was started with, without its own name.

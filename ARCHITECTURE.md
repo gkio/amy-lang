@@ -1,0 +1,80 @@
+# Architecture
+
+The compiler is written in Rust and has no dependencies. It turns a program into LLVM IR as text and
+hands that to `clang`, which optimises and links it.
+
+```
+source → tokens → syntax tree → typed tree → typed tree with explicit drops → LLVM IR → clang → binary
+         lex.rs    parse.rs      check/       check/own.rs                     codegen.rs
+```
+
+| File | Job |
+| --- | --- |
+| `build.rs` | loads files and their imports, runs the steps, calls `clang` |
+| `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
+| `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
+| `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
+| `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
+| `codegen.rs` | typed tree to LLVM IR |
+| `std/*.amy` | the standard library, written in Amy and built into the compiler |
+
+## Decisions
+
+**LLVM through `clang`.** The goal is code as fast as Rust's, and LLVM is how Rust gets there.
+Writing text means no bindings, no matching LLVM version to install and output that can be read.
+Starting `clang` costs about 50 ms per build. In exchange the compiler itself takes about 3 ms for a
+small program.
+
+**One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
+reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided
+at compile time and costs nothing extra.
+
+**No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
+borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
+annotations. It keeps the rules short, and every function can be checked on its own.
+
+**No drop flags.** If a value is moved in one branch, the compiler drops it at the end of the other. So
+at every point it is known whether a variable holds a value, and nothing has to be remembered while
+the program runs.
+
+**Generics are compiled per type**, as in Rust and C++. Generic code is as fast as if written by hand.
+Its body is checked once for each type it is used with. An error in it therefore shows up only where
+it is used, and the message names the type.
+
+**Arrays, strings and `T | null` are ordinary structs** in `std/core.amy`. The compiler knows how to
+write their types and literals, and little else: copying, moving and freeing them uses the same code
+as any other struct.
+
+**A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals
+and parts of strings need no copy.
+
+**Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline
+anything.
+
+## What keeps it correct
+
+The ownership rules carry the promise of memory safety, so most of the testing is aimed at them.
+
+- **The rewrite is explicit.** `own.rs` turns every drop into a visible operation, and the code
+  generator adds none of its own.
+- **Cases.** `tests/cases` has a program for each rule, including one that has to be rejected for each
+  way to break it. Accepted programs also run with AddressSanitizer and a leak check, unoptimised,
+  because LLVM deletes some invalid accesses before the sanitizer can see them.
+- **Random programs.** `tests/ownership_fuzz.rs` writes functions that move, borrow, replace and free
+  values at random. Whatever the compiler accepts has to run without an invalid access or a leak, and
+  has to print the same when optimised. This matters because the rules are also passed to LLVM as
+  `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
+- **Planted bugs.** To check that the random programs can find mistakes at all, 21 bugs were put into
+  the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
+  each of them. It has also found a real one: a borrow that was lost when taking an item of a returned
+  slice.
+
+This is testing and not a proof. Code in `unsafe` blocks, including the standard library, is trusted.
+
+## Known limits
+
+- A `T | null` always takes extra space for a flag, even where a spare value such as a null address
+  would do.
+- Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
+- Printing an `f64` takes about a microsecond, because it tries several lengths.
+- The compiler stops at 65,536 generic instances or 32 nested types, instead of running forever.
