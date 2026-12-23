@@ -19,13 +19,12 @@ function count(text: string): Counts {
 
 let failed = false;
 for (const path of args()) {
-  const text = readFile(path);
-  if (text == null) {
-    print(`${path}: cannot be read`);
+  try {
+    const counts = count(readFile(path));
+    print(`${counts.lines} ${counts.words} ${counts.bytes} ${path}`);
+  } catch (e) {
+    print(e);
     failed = true;
-    continue;
   }
-  const counts = count(text);
-  print(`${counts.lines} ${counts.words} ${counts.bytes} ${path}`);
 }
 if (failed) quit(1);

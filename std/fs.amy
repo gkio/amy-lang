@@ -1,4 +1,5 @@
-//! Files. Each function reports whether it worked, but not yet why it did not.
+//! Files.
+import { systemError } from "system";
 
 extern function open(path: Ptr<u8>, flags: i32): i32;
 extern function creat(path: Ptr<u8>, mode: i32): i32;
@@ -9,53 +10,59 @@ extern function close(file: i32): i32;
 extern function access(path: Ptr<u8>, mode: i32): i32;
 extern function unlink(path: Ptr<u8>): i32;
 
-/// The content of a file, or `null` if it cannot be read. Text is expected to be UTF-8, but this
-/// is not checked.
-export function readFile(path: string): string | null {
-  const name = cText(path);
-  if (name == null) return null;
+/// The content of a file. Text is expected to be UTF-8, but this is not checked.
+export function readFile(path: string): string throws {
+  const name = try cText(path);
   let text = "";
   unsafe {
     // 0 is O_RDONLY.
-    const file = open(name._bytes._items, 0);
-    if (file < 0) return null;
-    const complete = readAll(file, mut text._bytes);
-    close(file);
-    return complete ? text : null;
+    const file: File = { number: open(name._bytes._items, 0) };
+    if (file.number < 0) throw systemError("cannot open", path);
+    if (!readAll(file.number, mut text._bytes)) throw systemError("cannot read", path);
   }
+  return text;
 }
 
-/// Replaces the content of a file, or creates it. Returns whether all of it was written.
-export function writeFile(path: string, text: string): bool {
-  const name = cText(path);
-  if (name == null) return false;
+/// Replaces the content of a file, or creates it.
+export function writeFile(path: string, text: string) throws {
+  const name = try cText(path);
   unsafe {
-    const file = creat(name._bytes._items, 0o666);
-    if (file < 0) return false;
-    const complete = writeAll(file, text._bytes);
+    let file: File = { number: creat(name._bytes._items, 0o666) };
+    if (file.number < 0) throw systemError("cannot create", path);
+    if (!writeAll(file.number, text._bytes)) throw systemError("cannot write", path);
     // A full disk may only show here.
-    return close(file) == 0 && complete;
+    if (file.close() != 0) throw systemError("cannot write", path);
   }
 }
 
 export function exists(path: string): bool {
-  const name = cText(path);
-  if (name == null) return false;
   // 0 is F_OK.
-  unsafe { return access(name._bytes._items, 0) == 0; }
+  try { const name = cText(path); unsafe { return access(name._bytes._items, 0) == 0; } } catch { return false; }
 }
 
-/// Deletes a file. Returns whether it did.
-export function remove(path: string): bool {
-  const name = cText(path);
-  if (name == null) return false;
-  unsafe { return unlink(name._bytes._items) == 0; }
+/// Deletes a file.
+export function remove(path: string) throws {
+  const name = try cText(path);
+  unsafe { if (unlink(name._bytes._items) != 0) throw systemError("cannot delete", path); }
 }
 
-/// `text` followed by the zero byte that ends C text; `null` if it contains one itself, since C
-/// would take only the part before it.
-function cText(text: string): string | null {
-  for (const byte of text._bytes) if (byte == 0) return null;
+/// An open file, or -1. It is closed when it is dropped, if nobody did that before.
+struct File {
+  number: i32
+
+  mut close(): i32 {
+    const number = this.number;
+    this.number = -1;
+    unsafe { return close(number); }
+  }
+
+  mut drop() { if (this.number >= 0) this.close(); }
+}
+
+/// `text` followed by the zero byte that ends C text. It cannot contain one itself, since C would take only the
+/// part before it.
+function cText(text: string): string {
+  for (const byte of text._bytes) if (byte == 0) throw new Error("a path cannot contain a zero byte", "EINVAL");
   let copy = "";
   copy._bytes.reserve(text.length + 1);
   copy.push(text);

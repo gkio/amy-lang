@@ -9,8 +9,7 @@ use std::time::Duration;
 const PROGRAM: &str = r#"
 import { serve } from "http";
 
-let server = serve(0);
-if (server == null) panic("no port");
+let server = try serve(0);
 print(server.port);
 let running = true;
 while (running) {

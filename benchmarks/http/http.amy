@@ -1,7 +1,6 @@
 import { serve } from "http";
 
-let server = serve(8101);
-if (server == null) panic("port 8101 is taken");
+let server = try serve(8101);
 while (true) {
   const request = server.next();
   if (request.path() == "/hello") server.respond(request, "Hello, World!");

@@ -15,6 +15,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `watch.rs` | runs a program again whenever one of its files changes |
 | `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
+| `check/fail.rs` | `throw`, `try` and `catch` |
 | `check/closure.rs` | arrow functions, and which outer variables they use |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
@@ -61,6 +62,16 @@ its own type, and a parameter that is a function is a hidden type parameter. So 
 compiled for that one arrow, and LLVM builds it in. The price is more code: each `map` in a program is compiled
 separately.
 
+**An error is a second result.** A function that can fail returns the address of an error in a register next to its
+value, or null, and every call of it is followed by one branch. The alternative, unwinding the stack as C++ does, costs
+nothing until something fails and then over 100 times more ([sources](docs/research/errors.md)). It also needs tables
+and a runtime. Here a parser needs as
+many cycles as the same one that ends the program instead (577 and 578 million; Rust 593 for both). In the worst case, a
+function that does nothing but call itself, the branches take 40 % more, and Rust's `Result` 30 %.
+
+**`try` is written in front of calls that can fail.** The compiler knows which ones can, so it could do without. But then
+every call might leave the function, and nobody could see where.
+
 **Arrays, strings and `T | null` are ordinary structs** in `std/core.amy`. The compiler knows how to
 write their types and literals, and little else: copying, moving and freeing them uses the same code
 as any other struct.
@@ -81,12 +92,12 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   way to break it. Accepted programs also run with AddressSanitizer and a leak check, unoptimised,
   because LLVM deletes some invalid accesses before the sanitizer can see them.
 - **Random programs.** `tests/ownership_fuzz.rs` writes functions that move, borrow, replace and free
-  values at random. Whatever the compiler accepts has to run without an invalid access or a leak, and
+  values at random, and call others that fail at times. Whatever the compiler accepts has to run without an invalid access or a leak, and
   has to print the same when optimised. This matters because the rules are also passed to LLVM as
   `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
 - **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
-  each of them. Four more were planted when closures were added, and each was noticed. It has also found a real
+  each of them. Four more were planted when closures were added and six with errors, and each was noticed. It has also found a real
   one: a borrow that was lost when taking an item of a returned slice.
 
 Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen

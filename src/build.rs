@@ -46,6 +46,11 @@ const STANDARD: &[(&str, &str)] = &[
     #[cfg(not(target_os = "linux"))]
     ("http/system", include_str!("../std/http/system.macos.amy")),
     ("process", include_str!("../std/process.amy")),
+    ("system", include_str!("../std/system.amy")),
+    #[cfg(target_os = "linux")]
+    ("system/errors", include_str!("../std/system/errors.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("system/errors", include_str!("../std/system/errors.macos.amy")),
 ];
 
 /// Loads a file and everything it imports, each file once.

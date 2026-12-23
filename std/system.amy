@@ -1,0 +1,36 @@
+//! Errors of the operating system, for functions that call C.
+import { lastError, codeHere } from "system/errors";
+
+extern function strerror(number: i32): Ptr<u8>;
+extern function strlen(text: Ptr<u8>): i64;
+
+/// Why the last call of a C function failed, as in `cannot open notes.txt: No such file or directory`. The code
+/// of the error is the name C has for the reason, here "ENOENT". Nothing may be called in between.
+export function systemError(what: string, name: string): Error {
+  const number = lastError();
+  unsafe {
+    const reason = strerror(number);
+    return new Error(`${what} ${name}: ${__text(reason, strlen(reason))}`, code(number).clone());
+  }
+}
+
+/// The reasons a program may want to tell apart. The others have no name here.
+function code(number: i32): ref string {
+  if (number == 1) return "EPERM";
+  if (number == 2) return "ENOENT";
+  if (number == 5) return "EIO";
+  if (number == 12) return "ENOMEM";
+  if (number == 13) return "EACCES";
+  if (number == 16) return "EBUSY";
+  if (number == 17) return "EEXIST";
+  if (number == 20) return "ENOTDIR";
+  if (number == 21) return "EISDIR";
+  if (number == 22) return "EINVAL";
+  if (number == 23) return "ENFILE";
+  if (number == 24) return "EMFILE";
+  if (number == 27) return "EFBIG";
+  if (number == 28) return "ENOSPC";
+  if (number == 30) return "EROFS";
+  if (number == 32) return "EPIPE";
+  return codeHere(number);
+}

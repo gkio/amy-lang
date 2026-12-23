@@ -1,6 +1,8 @@
 # Errors: how to compile `throw`, `try`, `catch` and `finally`
 
-Snapshot 2026-12-23. Source links are pinned to the commit read. Marks: **[M]** measured by the source named, under its conditions; **[A]** claimed by the authors, no numbers; **[S]** seen by compiling small files for these notes (instruction counts and bytes, never times); **[I]** our inference. No benchmark was run, and none of this exists in Amy yet. Amy's code is cited by function name.
+Snapshot 2026-12-23. Source links are pinned to the commit read. Marks: **[M]** measured by the source named, under its conditions; **[A]** claimed by the authors, no numbers; **[S]** seen by compiling small files for these notes (instruction counts and bytes, never times); **[I]** our inference. No benchmark was run for these notes. Amy's code is cited by function name.
+
+**Built since then:** everything under "The design" except `finally` and errors that leave an arrow function, and `fs` and `http` with it. What it costs is in [ARCHITECTURE.md](../../ARCHITECTURE.md). One thing turned out differently: a function that can fail returns from a single block. With several, LLVM rebuilt the pair of value and error after the last call, which made recursive `fib` 12 % slower.
 
 | Project | Commit | What was read |
 |---|---|---|

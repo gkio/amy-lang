@@ -28,10 +28,10 @@ function longest(text: string): Longest {
 }
 
 for (const path of args()) {
-  const text = readFile(path)
-  if (text == null) { print(`${path}: cannot be read`); continue }
-  const best = longest(text)          // text is a string here, not `string | null`
-  print(`${path}:${best.number}: ${best.line}`)
+  try {
+    const best = longest(readFile(path))
+    print(`${path}:${best.number}: ${best.line}`)
+  } catch (e) { print(e) }             // cannot open notes.txt: No such file or directory
 }
 ```
 
@@ -52,8 +52,7 @@ A web server:
 ```ts
 import { serve } from "http"
 
-let server = serve(8080)
-if (server == null) panic("port 8080 is taken")
+let server = try serve(8080)
 while (true) {
   const request = server.next()
   server.respond(request, `You asked for ${request.path()}`)
@@ -114,12 +113,11 @@ Bun after 18 ms, Hono after 23 ms, Elysia after 52 ms and Node after 63 ms.
 
 | Works | Partly | Not yet |
 | --- | --- | --- |
-| numbers, strings, arrays, structs | `fs`: whole files, no reasons for errors | storing and returning functions |
-| functions, arrow functions as arguments, generics, methods, `extend` | strings: bytes, no Unicode rules such as upper case | `throw` and `try` |
-| ownership, borrows, automatic freeing | | maps, sets, sorting, JSON |
-| `T \| null` with narrowing, `??` | | sockets, HTTP requests |
-| modules, C functions | `http`: a server, without HTTPS or time limits | threads and async |
-| `print`, `fs`, `process` | | formatter, language server, packages |
+| numbers, strings, arrays, structs | `fs`: whole files | storing and returning functions |
+| functions, arrow functions as arguments, generics, methods, `extend` | strings: bytes, no Unicode rules such as upper case | maps, sets, sorting, JSON |
+| ownership, borrows, automatic freeing | `throw`, `try`, `catch`: no `finally` yet, and not out of arrow functions | sockets, HTTP requests |
+| `T \| null` with narrowing, `??` | `http`: a server, without HTTPS or time limits | threads and async |
+| modules, C functions, `print`, `process` | | formatter, language server, packages |
 
 ## Documentation
 

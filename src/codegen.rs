@@ -276,6 +276,9 @@ impl Gen<'_> {
         } else {
             self.leave(VOID, "");
         }
+        if exit == Exit::Error {
+            self.exit(f.ret);
+        }
         let params = params.join(", ");
         let Code { returned, slots, body, no_inline, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
@@ -417,10 +420,12 @@ impl Gen<'_> {
         match self.code.exit {
             Exit::Status => emit!(self, "ret i32 0"),
             Exit::Value => emit!(self, "ret {ty} {value}"),
-            Exit::Error if ty == "void" => emit!(self, "ret ptr null"),
             Exit::Error => {
-                let both = self.op(format_args!("insertvalue {{ {ty}, ptr }} {{ {ty} poison, ptr null }}, {ty} {value}, 0"));
-                emit!(self, "ret {{ {ty}, ptr }} {both}");
+                if ty != "void" {
+                    emit!(self, "store {ty} {value}, ptr %value");
+                }
+                emit!(self, "store ptr null, ptr %error");
+                emit!(self, "br label %exit");
             }
         }
     }
@@ -429,11 +434,9 @@ impl Gen<'_> {
     fn throw(&mut self, error: &str, span: Span) {
         match self.code.exit {
             Exit::Value => unreachable!("the checker marks functions that can fail"),
-            Exit::Error if self.code.returned == "ptr" => emit!(self, "ret ptr {error}"),
             Exit::Error => {
-                let ty = self.code.returned.clone();
-                let both = self.op(format_args!("insertvalue {ty} poison, ptr {error}, 1"));
-                emit!(self, "ret {ty} {both}");
+                emit!(self, "store ptr {error}, ptr %error");
+                emit!(self, "br label %exit");
             }
             Exit::Status => {
                 let line = self.sources.line(span);
@@ -443,6 +446,24 @@ impl Gen<'_> {
                 emit!(self, "ret i32 1");
             }
         }
+    }
+
+    /// The one place where a function that can fail returns. This way LLVM sees that there is no value after an
+    /// error, and passes on what a call returned without looking at it again.
+    fn exit(&mut self, ty: Ty) {
+        let returned = self.code.returned.clone();
+        self.code.slots.push_str("  %error = alloca ptr\n");
+        self.label("exit".into());
+        let error = self.op(format_args!("load ptr, ptr %error"));
+        if returned == "ptr" {
+            return emit!(self, "ret ptr {error}");
+        }
+        self.slot("%value", ty);
+        let ty = self.ll(ty);
+        let value = self.op(format_args!("load {ty}, ptr %value"));
+        let half = self.op(format_args!("insertvalue {returned} poison, {ty} {value}, 0"));
+        let both = self.op(format_args!("insertvalue {returned} {half}, ptr {error}, 1"));
+        emit!(self, "ret {returned} {both}");
     }
 
     /// A call that can fail, and what happens then.

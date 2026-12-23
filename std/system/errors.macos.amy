@@ -1,0 +1,25 @@
+//! The errors of macOS. `errors.linux.amy` has the same functions for Linux.
+
+extern function __error(): Ptr<i32>;
+
+/// The number of the reason why a C function failed. Only valid right after that.
+export function lastError(): i32 { unsafe { return __error()[0]; } }
+
+/// The names of the numbers that differ between systems.
+export function codeHere(number: i32): ref string {
+  if (number == 35) return "EAGAIN";
+  if (number == 48) return "EADDRINUSE";
+  if (number == 49) return "EADDRNOTAVAIL";
+  if (number == 50) return "ENETDOWN";
+  if (number == 51) return "ENETUNREACH";
+  if (number == 53) return "ECONNABORTED";
+  if (number == 54) return "ECONNRESET";
+  if (number == 60) return "ETIMEDOUT";
+  if (number == 61) return "ECONNREFUSED";
+  if (number == 62) return "ELOOP";
+  if (number == 63) return "ENAMETOOLONG";
+  if (number == 65) return "EHOSTUNREACH";
+  if (number == 66) return "ENOTEMPTY";
+  if (number == 69) return "EDQUOT";
+  return "";
+}

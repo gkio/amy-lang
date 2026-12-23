@@ -1,4 +1,5 @@
 //! What the server needs from Linux. `system.macos.amy` has the same functions for macOS, and says why.
+import { systemError } from "system";
 
 extern function epoll_create1(flags: i32): i32;
 extern function epoll_ctl(queue: i32, action: i32, file: i32, event: Ptr<i32>): i32;
@@ -53,10 +54,10 @@ export struct Watcher {
   mut drop() { unsafe { close(this._queue); } }
 }
 
-export function watcher(): Watcher | null {
+export function watcher(): Watcher throws {
   unsafe {
     const queue = epoll_create1(0x80000);
-    if (queue < 0) return null;
+    if (queue < 0) throw systemError("cannot watch", "sockets");
     let events: i32[] = [];
     for (let i = 0; i < 1024; i++) events.push(0);
     return { length: 0, _queue: queue, _events: events };

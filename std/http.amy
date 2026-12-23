@@ -5,6 +5,7 @@
 //! connection only keeps what was cut off: the start of a request, or the rest of an answer.
 
 import { Watcher, watcher, familyAt, socketOptions, reuseAddress } from "http/system";
+import { systemError } from "system";
 
 extern function socket(family: i32, kind: i32, protocol: i32): i32;
 extern function setsockopt(file: i32, level: i32, option: i32, mut value: i32, size: i32): i32;
@@ -188,10 +189,16 @@ function unused(): Connection {
   return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, finished: false };
 }
 
+/// The socket that new connections arrive at.
+struct Listener {
+  number: i64
+  mut drop() { unsafe { close(this.number as i32); } }
+}
+
 export struct Server {
   /// The port it listens on, which is useful after asking for port 0, meaning any that is free.
   port: i64
-  _listener: i64
+  _listener: Listener
   /// Whether it is ignored for a moment, because there are too many open files.
   _paused: bool
   /// Every connection is at the number of its socket. The system always gives out the lowest free one.
@@ -267,7 +274,7 @@ export struct Server {
   /// Goes on to the next socket that has something to do.
   mut _find() {
     if (this._at == this._watcher.length) { this._wait(); return; }
-    if (this._socket() != this._listener) { this._enter(); return; }
+    if (this._socket() != this._listener.number) { this._enter(); return; }
     this._accept();
     this._at++;
   }
@@ -276,7 +283,7 @@ export struct Server {
   mut _wait() {
     this._watcher.wait(this._paused ? 100 : -1);
     this._at = 0;
-    if (this._paused) this._watcher.change(this._listener, true, false);
+    if (this._paused) this._watcher.change(this._listener.number, true, false);
     this._paused = false;
     unsafe { this._tellTime(time(null)); }
   }
@@ -292,7 +299,7 @@ export struct Server {
     let accepted = 0;
     unsafe {
       while (true) {
-        const file = accept(this._listener as i32, null, null);
+        const file = accept(this._listener.number as i32, null, null);
         if (file < 0) break;
         amy_neverWait(file);
         while (this._connections.length <= file) this._connections.push(unused());
@@ -304,7 +311,7 @@ export struct Server {
     // Somebody was there, but there are too many open files. The system would report that without
     // end, so new connections have to wait a moment.
     if (accepted == 0) {
-      this._watcher.change(this._listener, false, false);
+      this._watcher.change(this._listener.number, false, false);
       this._paused = true;
     }
   }
@@ -403,10 +410,7 @@ export struct Server {
   mut drop() {
     // The last answer, if the program ends without asking for another request.
     if (this._busy) this._send();
-    unsafe {
-      for (let i = 0; i < this._connections.length; i++) if (this._connections[i].open) close(i as i32);
-      close(this._listener as i32);
-    }
+    unsafe { for (let i = 0; i < this._connections.length; i++) if (this._connections[i].open) close(i as i32); }
   }
 }
 
@@ -443,34 +447,37 @@ function exchange(mut a: string, mut b: string) {
   }
 }
 
-/// Starts a server, or returns `null` if the port is taken or the address is not one of this
-/// computer. Only programs on this computer can connect, unless `address` is `"0.0.0.0"`.
-export function serve(port: i64, address: string = "127.0.0.1"): Server | null {
-  if (port < 0 || port > 65535) return null;
+/// Starts a server. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of
+/// this computer. Only programs on this computer can connect, unless `address` is `"0.0.0.0"`.
+export function serve(port: i64, address: string = "127.0.0.1"): Server throws {
+  if (port < 0 || port > 65535) throw new Error(`${port} is not a port`, "EINVAL");
   const host = address + "\0";
+  const name = `${address}:${port}`;
   let size: i32 = 16;
   // The family, the port and the address.
   let place: u8[] = [0, 0, (port >> 8) as u8, port as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   unsafe {
     // IPv4.
     place[familyAt()] = 2;
-    if (inet_pton(2, host._bytes._items, __address(place._items[4])) != 1) return null;
+    if (inet_pton(2, host._bytes._items, __address(place._items[4])) != 1) {
+      throw new Error(`${address} is not an IPv4 address`, "EINVAL");
+    }
     const file = socket(2, 1, 0);
-    if (file < 0) return null;
+    if (file < 0) throw systemError("cannot listen on", name);
+    const listener: Listener = { number: file };
     // Otherwise the port stays taken for a while after the program ends.
     let yes: i32 = 1;
     setsockopt(file, socketOptions(), reuseAddress(), mut yes, 4);
     // Send small answers at once. Connections inherit this.
     setsockopt(file, 6, 1, mut yes, 4);
     const ready = bind(file, place._items, size) == 0 && listen(file, 1024) == 0 && amy_neverWait(file) == 0;
-    if (!ready || getsockname(file, place._items, mut size) != 0) { close(file); return null; }
+    if (!ready || getsockname(file, place._items, mut size) != 0) throw systemError("cannot listen on", name);
     // Sending to a client that is gone should be an error, not the end of the program.
     signal(13, 1);
-    let ears = watcher();
-    if (ears == null) { close(file); return null; }
+    let ears = try watcher();
     ears.add(file);
     return {
-      port: place[2] as i64 * 256 + place[3], _listener: file, _paused: false, _connections: [], _watcher: ears,
+      port: place[2] as i64 * 256 + place[3], _listener: listener, _paused: false, _connections: [], _watcher: ears,
       _at: 0, _busy: false, _received: "", _answers: "", _done: 0, _sent: 0,
       _number: 0, _waiting: false, _second: 0, _date: "",
     };

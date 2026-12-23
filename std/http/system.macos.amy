@@ -2,6 +2,7 @@
 //!
 //! The system keeps the list of sockets to watch and returns only those that are ready. With `poll`, a
 //! program hands over the whole list each time, so idle connections make every request slower.
+import { systemError } from "system";
 
 extern function kqueue(): i32;
 extern function kevent(queue: i32, changes: Ptr<Event>, changed: i32, events: Ptr<Event>, room: i32, time: Ptr<Time>): i32;
@@ -56,10 +57,10 @@ export struct Watcher {
   mut drop() { unsafe { close(this._queue); } }
 }
 
-export function watcher(): Watcher | null {
+export function watcher(): Watcher throws {
   unsafe {
     const queue = kqueue();
-    if (queue < 0) return null;
+    if (queue < 0) throw systemError("cannot watch", "sockets");
     let events: Event[] = [];
     for (let i = 0; i < 256; i++) events.push({ socket: 0, what: 0, size: 0, data: 0 });
     return { length: 0, _queue: queue, _events: events };

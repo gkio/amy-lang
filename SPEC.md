@@ -13,7 +13,7 @@ level run from top to bottom; there is no `main` function. A `;` at the end of a
 import { readFile } from "fs"        // the standard library
 // import { area } from "./shapes"   // ./shapes.amy, next to this file
 
-const text = readFile("notes.txt") ?? ""
+const text = try readFile("notes.txt") catch ""
 print(`${text.length} bytes`)
 ```
 
@@ -325,6 +325,40 @@ not for fields: put `node.next` in a `const` first.
 `if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in
 JavaScript. `switch` does not exist.
 
+## Errors
+
+`throw` leaves a function because something did not work. Whoever calls such a function has to say what happens then.
+
+```ts
+import { readFile } from "fs"
+
+export function readPort(path: string): i64 throws {
+  const text = try readFile(path)              // `try`: if this fails, so does `readPort`
+  const port = parseInt(text.trim())
+  if (port == null) throw new Error(`${path} contains no port`, "BAD_PORT")
+  return port
+}
+
+try {
+  print(readPort("port.txt"))                  // no other `try` is needed in a block
+} catch (e) {
+  if (e.code == "ENOENT") print("there is no such file")
+  else print(e)                                // the message
+}
+
+const port = try readPort("port.txt") catch 8080
+const failed = readPort("port.txt")            // error: `readPort` can fail; write `try` before the expression
+```
+
+- Only an `Error` can be thrown. It has a `message` for people and a `code` for programs, which may be empty.
+- `try` covers everything to its right, so it goes before the whole expression: `try a() + b()`.
+- A function can fail if an error can leave it. An exported one has to say so, with `throws` after the type of its result.
+- `T | null` means that there is none, as in `xs.indexOf(x)`. An error means that something did not work, and why.
+- An error that leaves the top level ends the program with its message, the line and status 1.
+- Everything a function owns is freed when an error leaves it, as with `return`. A variable that some errors find moved
+  has no value in `catch`.
+- `drop` and `format` cannot fail. An error cannot leave an arrow function yet, so handle it in there.
+
 ## Panics
 
 Mistakes that cannot be found before running stop the program with a message, the line and exit
@@ -351,8 +385,11 @@ the source, so a struct that C reads through a pointer needs its fields sorted f
 Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
 `value.toString()`.
 
-`"fs"`: `readFile(path): string | null`, `writeFile(path, text): bool`, `exists(path): bool`,
-`remove(path): bool`.
+`"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`.
+
+Errors from the operating system say what failed and why, as in `cannot open notes.txt: No such file or directory`. Their
+code is the name C has for the reason, here `ENOENT`. `systemError(what, name)` from `"system"` makes such an error after a
+C function has failed.
 
 `"process"`: `args(): string[]`, `quit(code)`.
 
@@ -361,8 +398,7 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 ```ts
 import { serve } from "http"
 
-let server = serve(8080)
-if (server == null) panic("port 8080 is taken")
+let server = try serve(8080)
 while (true) {
   const request = server.next()
   const name = request.header("x-name") ?? "you"
@@ -373,7 +409,7 @@ while (true) {
 
 | | |
 | --- | --- |
-| `serve(port, address = "127.0.0.1")` | a server, or `null` if it cannot listen there; `"0.0.0.0"` lets other computers connect |
+| `serve(port, address = "127.0.0.1")` | a server; fails if it cannot listen there, with `EADDRINUSE` if the port is taken; `"0.0.0.0"` lets other computers connect |
 | `server.next()` | waits for the next request from any connection |
 | `server.respond(request, body, status = 200, type = "text/plain; charset=utf-8")` | answers it |
 | `request.method()`, `.path()`, `.query()`, `.body()` | borrow parts of the request, as they were sent |
@@ -386,10 +422,10 @@ headers in answers or HTTPS yet, so do not put it on the internet without anothe
 
 ## Not implemented
 
-These are parsed and then rejected: `throw`, `try`, `for...in`.
+`for...in` is parsed and then rejected.
 
 These do not exist yet: storing and returning functions, sorting, maps and sets, comparing whole structs or arrays,
-destructuring, `T | null` for a struct containing itself, errors that say why something failed,
+destructuring, `T | null` for a struct containing itself, `finally`, errors that leave an arrow function,
 threads, async, sockets, HTTP requests to others, JSON, regular expressions, a formatter, a language server and a package
 manager.
 

@@ -1,7 +1,6 @@
 import { serve } from "http"
 
-let server = serve(8080)
-if (server == null) panic("port 8080 is taken")
+let server = try serve(8080)
 print(`http://127.0.0.1:${server.port}`)
 
 while (true) {

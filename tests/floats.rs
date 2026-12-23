@@ -10,7 +10,7 @@ const PRINT: &str = r#"
 import { readFile } from "fs";
 import { args } from "process";
 
-const text = readFile(args()[0]) ?? "";
+const text = try readFile(args()[0]);
 for (let at = 0; at < text.length; at += 8) {
   let bits: u64 = 0;
   for (let i = 7; i >= 0; i--) bits = (bits << 8) | text[at + i];
@@ -24,7 +24,7 @@ const READ: &str = r#"
 import { readFile } from "fs";
 import { args } from "process";
 
-for (const line of (readFile(args()[0]) ?? "").split("\n")) {
+for (const line of (try readFile(args()[0])).split("\n")) {
   const x = parseFloat(line);
   if (x == null) { print("null"); continue; }
   let number = x;

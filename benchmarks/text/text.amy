@@ -1,7 +1,7 @@
 import { readFile } from "fs";
 import { args } from "process";
 
-const text = readFile(args()[0]) ?? "";
+const text = try readFile(args()[0]);
 
 let found = 0;
 let at = text.indexOf("the");
