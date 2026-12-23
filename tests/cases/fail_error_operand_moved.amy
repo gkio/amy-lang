@@ -1,0 +1,6 @@
+function count(): i64 throws { return 1 }
+function use(own xs: i64[], n: i64, m: i64) {}
+let xs = [1]
+try use(xs, try count(), xs.length)
+//! 4: `xs` no longer has a value here
+//? one report

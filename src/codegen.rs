@@ -153,6 +153,8 @@ struct Code {
     block: String,
     /// Targets of `break` and `continue` for each enclosing loop.
     loops: Vec<(String, String)>,
+    /// Where an error goes, for each enclosing `catch`.
+    handlers: Vec<String>,
 }
 
 /// Changing a number, in an array or in a struct, changes neither the address nor the length of any array.
@@ -583,10 +585,16 @@ impl Gen<'_> {
             }
             K::Check(call, error, failed) => self.check(call, *error, failed, None),
             K::Throw(error) => {
-                let error = self.op(format_args!("load ptr, ptr %s{error}"));
-                self.throw(&error, e.span);
+                match self.code.handlers.last().cloned() {
+                    Some(handler) => emit!(self, "br label %{handler}"),
+                    None => {
+                        let error = self.op(format_args!("load ptr, ptr %s{error}"));
+                        self.throw(&error, e.span);
+                    }
+                }
                 self.unreachable()
             }
+            K::Catch(body, handler) => self.catch(body, handler, e.ty, None),
             K::Break | K::Continue => {
                 let (end, next) = self.code.loops.last().unwrap().clone();
                 let target = if matches!(e.k, K::Break) { end } else { next };
@@ -712,6 +720,7 @@ impl Gen<'_> {
                 }
                 K::Call(callee, args) => return self.call(callee, args, e.ty, Some(to)),
                 K::Check(call, error, failed) => return self.check(call, *error, failed, Some(to)),
+                K::Catch(body, handler) => return self.catch(body, handler, e.ty, Some(to)),
                 K::If(cond, then, other) => return self.branch(cond, then, other, e.ty, Some(to)),
                 K::Seq(code, value) => {
                     self.run(code);
@@ -845,10 +854,24 @@ impl Gen<'_> {
     /// With `into`, each side writes its struct there instead of producing an operand.
     fn branch(&mut self, cond: &E, then: &E, other: &E, ty: Ty, into: Option<&str>) -> String {
         let cond = self.value(cond);
-        let [yes, no, end] = ["then", "else", "end"].map(|l| self.name(l));
+        let [yes, no] = ["then", "else"].map(|l| self.name(l));
         emit!(self, "br i1 {cond}, label %{yes}, label %{no}");
         self.label(yes);
         let a = self.value_or_write(then, into);
+        self.meet(a, no, other, ty, into)
+    }
+
+    fn catch(&mut self, body: &E, handler: &E, ty: Ty, into: Option<&str>) -> String {
+        let label = self.name("catch");
+        self.code.handlers.push(label.clone());
+        let a = self.value_or_write(body, into);
+        self.code.handlers.pop();
+        self.meet(a, label, handler, ty, into)
+    }
+
+    /// Ends one of two ways to a value, whose operand is `a`, and generates the other one at the label `no`.
+    fn meet(&mut self, a: String, no: String, other: &E, ty: Ty, into: Option<&str>) -> String {
+        let end = self.name("end");
         let after_yes = self.code.block.clone();
         emit!(self, "br label %{end}");
         self.label(no);

@@ -1,0 +1,6 @@
+function longest(names: string[]): ref string throws { if (names.length == 0) throw new Error("none"); return names[0] }
+let names = ["ann"]
+const first = names[0]
+try { names.push("bo"); print(longest(names)) } catch { print(first) }
+//! 4: cannot change `names` here
+//? one report

@@ -1,0 +1,166 @@
+// What owns a value when something fails: every "drop" line has to come exactly once.
+struct Noisy {
+  name: string
+  static new(name: string): Noisy { return { name: name.clone() } }
+  mut drop() { print(`drop ${this.name}`) }
+}
+function fail(when: bool, code: string = ""): i64 { if (when) throw new Error("failed", code.clone()); return 1 }
+function make(name: string, when: bool): Noisy { if (when) throw new Error(`no ${name}`); return new Noisy(name) }
+function use(own a: Noisy, n: i64): string { return `${a.name} ${n}` }
+function both(own a: Noisy, own b: Noisy): string { return `${a.name} and ${b.name}` }
+
+// The statement and the expression.
+try { print(fail(false)); print(fail(true)); print("not reached") } catch (e) { print(`caught: ${e}`) }
+//= 1
+//= caught: failed
+try { fail(true, "CODE") } catch (e) { print(e.code) }
+//= CODE
+try { throw new Error("here") } catch { print("no name needed") }
+//= no name needed
+print(try fail(true) catch 7)
+//= 7
+print(try fail(false) + fail(false) catch 7)
+//= 2
+const text = try make("a", true).name.clone() catch "other"
+print(text)
+//= other
+
+// A finished operand is dropped if a later one fails: a new value, a variable, and both.
+print(try use(new Noisy("new"), fail(true)) catch "failed")
+//= drop new
+//= failed
+let given = new Noisy("given")
+print(try use(given, fail(true)) catch "failed")
+//= drop given
+//= failed
+print(try both(new Noisy("first"), make("second", true)) catch "failed")
+//= drop first
+//= failed
+print(try both(new Noisy("first"), make("second", false)) catch "failed")
+//= drop second
+//= drop first
+//= first and second
+
+// The same for fields, arrays and templates.
+struct Pair { a: Noisy, b: Noisy }
+function pair(when: bool): Pair { return try { a: make("left", false), b: make("right", when) } }
+try { const p = pair(true); print(p.a.name) } catch (e) { print(e) }
+//= drop left
+//= no right
+try { const p = pair(false); print(p.a.name) } catch (e) { print(e) }
+//= left
+//= drop left
+//= drop right
+try { const all = [make("1", false), make("2", false), make("3", true)]; print(all.length) } catch (e) { print(e) }
+//= drop 1
+//= drop 2
+//= no 3
+try { print(`${make("in text", false).name} ${fail(true)}`) } catch (e) { print(e) }
+//= drop in text
+//= failed
+
+// A variable keeps its old value if the new one fails.
+let kept = new Noisy("old")
+try { kept = make("new", true) } catch { print(kept.name) }
+//= old
+
+// Moved on some ways to the handler only: the others drop it, and it can be given a new value.
+function lose(own n: Noisy) { print(`lose ${n.name}`) }
+for (let i = 0; i < 3; i++) {
+  let x = new Noisy(`x${i}`)
+  try {
+    fail(i == 0)
+    lose(x)
+    fail(i == 1)
+    x = new Noisy("again")
+    fail(i == 2)
+  } catch { x = new Noisy(`from handler ${i}`) }
+  print(x.name)
+}
+//= drop x0
+//= from handler 0
+//= drop from handler 0
+//= lose x1
+//= drop x1
+//= from handler 1
+//= drop from handler 1
+//= lose x2
+//= drop x2
+//= drop again
+//= from handler 2
+//= drop from handler 2
+
+// Leaving a block with `return`, `break` and `continue`, from the body and from the handler.
+function find(stop: i64): string {
+  for (let i = 0; i < 5; i++) {
+    const here = new Noisy(`round ${i}`)
+    try {
+      if (i == 1) continue
+      fail(i == stop)
+      if (i == 3) break
+    } catch (e) {
+      if (stop == 0) continue
+      return `${here.name}: ${e}`
+    }
+  }
+  return "none"
+}
+print(find(2))
+//= drop round 0
+//= drop round 1
+//= drop round 2
+//= round 2: failed
+print(find(0))
+//= drop round 0
+//= drop round 1
+//= drop round 2
+//= drop round 3
+//= none
+
+// Handlers inside of handlers, and throwing the same error again.
+function again(code: string): string {
+  try {
+    try { fail(true, code) } catch (e) { if (e.code == "INNER") return "inner"; throw e }
+  } catch (e) { return try outer(e.code) catch "last" }
+  return "nothing failed"
+}
+function outer(code: string): string { try fail(code == "LAST"); return `outer ${code}` }
+print(again("INNER"))
+//= inner
+print(again("OTHER"))
+//= outer OTHER
+print(again("LAST"))
+//= last
+
+// A borrowed result, and what is known about null.
+function first(names: string[]): ref string throws { if (names.length == 0) throw new Error("empty"); return names[0] }
+let names = ["ann", "bo"]
+try { const name = first(names); print(name); names.clear(); print(first(names)) } catch (e) { print(e) }
+//= ann
+//= empty
+let size: i64 | null = 4
+if (size != null) {
+  try { fail(true); size = null } catch { }
+  if (size != null) print(size + 1)
+}
+//= 5
+function sure(n: i64 | null): i64 {
+  try { if (n == null) throw new Error("null") } catch { return 0 }
+  return n + 1
+}
+print(sure(null) + sure(2))
+//= 3
+// Leaves with the error of the handler, from a loop, after dropping what is left.
+function count(limit: i64): i64 {
+  let tries = 0
+  while (true) {
+    const n = new Noisy(`try ${tries}`)
+    try { return fail(true) } catch (e) { if (tries == limit) throw e }
+    tries++
+  }
+}
+print(try count(1) catch -1)
+//= drop try 0
+//= drop try 1
+//= -1
+//= drop old

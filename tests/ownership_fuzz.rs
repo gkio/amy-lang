@@ -1,5 +1,5 @@
 //! Generates random functions that create, move, replace and drop heap values under random
-//! control flow. Functions the compiler rejects are left out; the rest must run without an
+//! control flow, with calls that fail at times. Functions the compiler rejects are left out; the rest must run without an
 //! invalid access or a leak, whichever paths they take.
 //!
 //! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops.
@@ -37,6 +37,8 @@ struct Gen {
     left: Vec<String>,
     /// How many boxes are outside of the arrow function being generated, which cannot move those.
     outside: usize,
+    /// Whether calls that can fail need no `try` here.
+    can_fail: bool,
 }
 
 #[derive(Clone)]
@@ -84,6 +86,7 @@ impl Gen {
     /// An expression to look at, and what it borrows if that is a place.
     fn look(&mut self) -> (String, Option<String>) {
         match self.rng.below(5) {
+            4 if self.can_fail => ("certain(n, list[0])".into(), Some("list".into())),
             0 | 1 if !self.refs.is_empty() => {
                 let r = &self.refs[self.rng.below(self.refs.len())];
                 (r.name.clone(), Some(r.from.clone()))
@@ -99,7 +102,9 @@ impl Gen {
 
     /// An expression that hands over a box.
     fn owned(&mut self, depth: usize) -> String {
-        match self.rng.below(if depth > 2 { 4 } else { 8 }) {
+        match self.rng.below(if depth > 2 { 4 } else { 9 }) {
+            8 if self.can_fail && self.rng.below(2) == 0 => format!("risky(n, {})", self.owned(depth + 1)),
+            8 => self.attempt(depth),
             0 => "Box.new(n)".into(),
             1 | 2 => match self.pick(true) {
                 Some(i) => {
@@ -118,6 +123,38 @@ impl Gen {
             4 | 5 => format!("same({})", self.owned(depth + 1)),
             6 => format!("either({}, {})", self.owned(depth + 1), self.owned(depth + 1)),
             _ => format!("({} ? {} : {})", self.condition(), self.owned(depth + 1), self.owned(depth + 1)),
+        }
+    }
+
+    /// An expression that can fail. The error leaves the function or the block, unless there is another value.
+    fn attempt(&mut self, depth: usize) -> String {
+        let outer = std::mem::replace(&mut self.can_fail, true);
+        let value = self.owned(depth + 1);
+        self.can_fail = outer;
+        if self.rng.below(2) == 0 || self.outside > 0 && !self.can_fail {
+            return format!("(try risky(n, {value}) catch {})", self.owned(depth + 1));
+        }
+        format!("(try risky(n, {value}))")
+    }
+
+    /// A block that can fail at many places, and what happens then.
+    fn try_catch(&mut self, depth: usize) {
+        let outer = std::mem::replace(&mut self.can_fail, true);
+        self.code.push_str("try ");
+        let start = self.code.len();
+        self.block(depth);
+        for b in &mut self.boxes {
+            // What gets a new value in there may be null again after it, as far as the compiler can tell.
+            b.1 &= !(b.0.starts_with('o') && self.code[start..].contains(&format!("{} = ", b.0)));
+        }
+        assert_eq!(self.code.split_off(self.code.len() - 2), "}\n");
+        self.code.push_str("check(n); } catch (e) ");
+        self.can_fail = outer;
+        self.block(depth);
+        if self.can_fail && self.rng.below(3) == 0 {
+            self.code.truncate(self.code.len() - 2);
+            let condition = self.condition();
+            writeln!(self.code, "if ({condition}) throw e; }}").unwrap();
         }
     }
 
@@ -259,10 +296,11 @@ impl Gen {
         if self.rng.below(5) == 0 && (self.list_users == 0 || self.wild()) {
             self.changes("list");
             let (item, outside) = (self.name("c"), std::mem::replace(&mut self.outside, self.boxes.len()));
+            let can_fail = std::mem::take(&mut self.can_fail);
             self.list_users += 1;
             let value = self.owned(1);
             self.list_users -= 1;
-            self.outside = outside;
+            (self.outside, self.can_fail) = (outside, can_fail);
             return writeln!(self.code, "remake(mut list, {item} => look({item}) % 2 == 0 ? {value} : Box.new(look({item})));").unwrap();
         }
         let item = (self.rng.below(3) == 0).then(|| self.name("c"));
@@ -282,8 +320,9 @@ impl Gen {
         self.list_users += reads as usize;
         let (loops, left) = (std::mem::take(&mut self.loops), std::mem::take(&mut self.left));
         let outside = std::mem::replace(&mut self.outside, self.boxes.len());
+        let can_fail = std::mem::take(&mut self.can_fail);
         self.block(depth);
-        (self.loops, self.left, self.outside) = (loops, left, outside);
+        (self.loops, self.left, self.outside, self.can_fail) = (loops, left, outside, can_fail);
         self.list_users -= reads as usize;
         self.refs = if reads { refs.into_iter().filter(|r| self.refs.iter().any(|l| l.name == r.name)).collect() } else { Vec::new() };
         // Every function here returns a number.
@@ -295,12 +334,13 @@ impl Gen {
         if self.rng.below(60) == 0 {
             return self.trap();
         }
-        match self.rng.below(18) {
+        match self.rng.below(20) {
             0 | 1 => return self.nullable(),
             2 => return self.empty(),
             3 => return writeln!(self.code, "n += touch(mut cell, other) + cell.value;").unwrap(),
             4 | 5 => return self.choice(),
             6 | 7 if depth <= 4 => return self.arrow(depth),
+            8 | 9 if depth <= 4 => return self.try_catch(depth),
             _ => {}
         }
         let mut kind = self.rng.below(if depth > 4 { 12 } else { 17 });
@@ -408,6 +448,9 @@ impl Gen {
 }
 
 const PRELUDE: &str = r#"import { Box } from "./memory";
+function check(n: i64) { if (n % 5 == 3) throw new Error(`check ${n}`); }
+function risky(n: i64, own b: Box<i64>): Box<i64> { if ((n + b.get()) % 5 == 3) throw new Error(`risky ${n}`); return b; }
+function certain(n: i64, b: Box<i64>): ref Box<i64> { try check(n + 1); return b; }
 function same(own b: Box<i64>): Box<i64> { return b; }
 function either(own a: Box<i64>, own b: Box<i64>): Box<i64> { return a.get() > b.get() ? a : b; }
 function take(own b: Box<i64>): bool { return b.get() % 2 == 0; }
@@ -449,12 +492,13 @@ fn function(id: usize, rng: &mut Rng) -> String {
         list_users: 0,
         left: Vec::new(),
         outside: 0,
+        can_fail: false,
     };
     write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }
-    g.code + "return n;\n}\n"
+    g.code + "try check(n);\nreturn n;\n}\n"
 }
 
 /// Whether it succeeded, what it printed and what it complained about.
@@ -482,7 +526,7 @@ fn check(seed: u64) {
             ends.push(source.lines().count());
         }
         for (id, _) in &functions {
-            writeln!(source, "let r{id} = 0;\nfor (let i = 0; i < 12; i++) r{id} = r{id} * 31 + f{id}(i, Box.new(i));").unwrap();
+            writeln!(source, "let r{id} = 0;\nfor (let i = 0; i < 12; i++) r{id} = r{id} * 31 + (try f{id}(i, Box.new(i)) catch -7);").unwrap();
             writeln!(source, "print(`f{id} ${{r{id}}}`);").unwrap();
         }
         std::fs::write(&file, source).unwrap();
@@ -500,7 +544,7 @@ fn check(seed: u64) {
         functions.retain(|_| (!bad.contains(&i), i += 1).0);
     };
     assert_eq!(errors, "");
-    assert!(functions.len() > FUNCTIONS / 5, "seed {seed}: only {} functions were accepted", functions.len());
+    assert!(functions.len() > FUNCTIONS / 8, "seed {seed}: only {} functions were accepted", functions.len());
     compare(seed, &file);
     println!("seed {seed}: ran {} of {FUNCTIONS} functions", functions.len());
 }

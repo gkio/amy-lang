@@ -27,6 +27,7 @@ impl Checker<'_> {
             owned: Vec::new(),
             flow: Flow::default(),
             loops: Vec::new(),
+            catches: Vec::new(),
             loans: Vec::new(),
             borrows: HashMap::new(),
             uses: HashMap::new(),
@@ -52,6 +53,7 @@ struct Pass<'c, 'a> {
     owned: Vec<L>,
     flow: Flow,
     loops: Vec<Loop>,
+    catches: Vec<Catch>,
     /// Places borrowed by locals in scope and by calls whose arguments are being evaluated.
     loans: Vec<Loan>,
     /// For each local holding a borrow, what it borrows. Empty for parameters, whose borrows
@@ -82,6 +84,14 @@ struct Loop {
     entry: Moved,
     /// For each `break` so far, the outer locals moved by then.
     breaks: Vec<Moved>,
+}
+
+/// Code whose errors are handled right after it.
+struct Catch {
+    /// How many owned locals were in scope outside of it.
+    outer: usize,
+    /// For each place so far that an error comes from, the outer locals moved by then.
+    throws: Vec<Moved>,
 }
 
 #[derive(Clone)]
@@ -179,7 +189,8 @@ impl Pass<'_, '_> {
             }
             K::Return(..) => self.return_(e)?,
             K::Break | K::Continue => self.jump(e)?,
-            K::Throw(_) => before(e, self.drops(0)),
+            K::Throw(_) => self.throw(e),
+            K::Catch(..) => self.catch(e)?,
             K::Check(call, _, failed) => {
                 self.value(call)?;
                 let worked = self.flow.clone();
@@ -199,7 +210,18 @@ impl Pass<'_, '_> {
                 self.value(result)?;
             }
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void => {}
-            K::Un(..) | K::Bin(..) | K::Cast(_) | K::View(..) | K::Struct(_) => {
+            K::Struct(fields) => {
+                let last = fields.iter().rposition(|(_, e)| can_fail(e));
+                let mut saved = Vec::new();
+                for (i, (_, field)) in fields.iter_mut().enumerate() {
+                    self.value(field)?;
+                    if last > Some(i) {
+                        saved.extend(self.keep(field));
+                    }
+                }
+                self.flow.moved.extend(saved);
+            }
+            K::Un(..) | K::Bin(..) | K::Cast(_) | K::View(..) => {
                 let mut result = Ok(());
                 e.each_mut(&mut |child| {
                     if result.is_ok() {
@@ -376,8 +398,13 @@ impl Pass<'_, '_> {
 
     fn call(&mut self, args: &mut [E]) -> Res<()> {
         let (outer, busy) = (self.loans.len(), self.busy.len());
-        for arg in args {
+        let last = args.iter().rposition(can_fail);
+        let mut saved = Vec::new();
+        for (i, arg) in args.iter_mut().enumerate() {
             self.value(arg)?;
+            if last > Some(i) {
+                saved.extend(self.keep(arg));
+            }
             if self.is_borrow(arg.ty) {
                 let first = self.loans.len();
                 self.sources(arg, None);
@@ -394,7 +421,22 @@ impl Pass<'_, '_> {
         }
         self.loans.truncate(outer);
         self.busy.truncate(busy);
+        self.flow.moved.extend(saved);
         Ok(())
+    }
+
+    /// Gives an owner to a value that waits for others of which one can fail: then it has to be dropped. Returns
+    /// what is moved once all of them are there.
+    fn keep(&mut self, value: &mut E) -> Option<(L, Span)> {
+        if !self.needs_drop(value.ty) || value.ty == NEVER {
+            return None;
+        }
+        let (ty, span) = (value.ty, value.span);
+        let (save, local) = self.save(value);
+        let K::Local(l) = local.k else { unreachable!() };
+        self.owned.push(l);
+        *value = node(K::Seq(vec![save], local.into()), ty, span);
+        Some((l, span))
     }
 
     /// Records what an evaluated borrow comes from as loans.
@@ -409,7 +451,7 @@ impl Pass<'_, '_> {
                 }
                 None => self.sources(place, holder),
             },
-            K::If(_, a, b) => {
+            K::If(_, a, b) | K::Catch(a, b) => {
                 self.sources(a, holder);
                 self.sources(b, holder);
             }
@@ -649,18 +691,50 @@ impl Pass<'_, '_> {
         self.scope(then, Self::value)?;
         let a = std::mem::replace(&mut self.flow, before);
         self.scope(other, Self::value)?;
+        self.meet(then, a, other);
+        Ok(())
+    }
+
+    /// Two ways meet: `first`, which ended with the flow `a`, and `second`, which was just walked.
+    fn meet(&mut self, first: &mut E, a: Flow, second: &mut E) {
         let b = std::mem::take(&mut self.flow);
         self.flow = match (a.dead, b.dead) {
             (true, _) => b,
             (_, true) => a,
             _ => {
                 let all = union(&a.moved, &b.moved);
-                self.then(then, self.missing(&all, &a.moved));
-                self.then(other, self.missing(&all, &b.moved));
+                self.then(first, self.missing(&all, &a.moved));
+                self.then(second, self.missing(&all, &b.moved));
                 Flow { moved: all, dead: false }
             }
         };
+    }
+
+    fn catch(&mut self, e: &mut E) -> Res<()> {
+        let K::Catch(body, handler) = &mut e.k else { unreachable!() };
+        let unreachable = self.flow.dead;
+        self.catches.push(Catch { outer: self.owned.len(), throws: Vec::new() });
+        self.scope(body, Self::value)?;
+        let worked = std::mem::take(&mut self.flow);
+        // Every error must leave the same locals behind. As for a `break`, what one lacks is only known now.
+        let throws = self.catches.pop().unwrap().throws;
+        let all = throws.iter().fold(Moved::new(), |all, moved| union(&all, moved));
+        before_throws(body, &mut throws.iter().map(|moved| self.missing(&all, moved)));
+        self.flow = Flow { moved: all, dead: unreachable };
+        self.scope(handler, Self::value)?;
+        self.meet(body, worked, handler);
         Ok(())
+    }
+
+    fn throw(&mut self, e: &mut E) {
+        let outer = self.catches.last().map_or(0, |c| c.outer);
+        let code = self.drops(outer);
+        let mut moved = self.flow.moved.clone();
+        moved.retain(|(l, _)| !self.owned[outer..].contains(l));
+        if let Some(catch) = self.catches.last_mut() {
+            catch.throws.push(moved);
+        }
+        before(e, code);
     }
 
     /// Drops for the locals that are in `all` but not in `moved`.
@@ -822,4 +896,21 @@ fn before_breaks(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
         K::Loop { .. } => {}
         _ => e.each_mut(&mut |child| before_breaks(child, drops)),
     }
+}
+
+/// Puts the next of `drops` before each place an error leaves `e` from.
+fn before_throws(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
+    match &mut e.k {
+        K::Throw(_) => before(e, drops.next().expect("one per error")),
+        // What leaves the first part of this arrives in the second.
+        K::Catch(_, handler) => before_throws(handler, drops),
+        _ => e.each_mut(&mut |child| before_throws(child, drops)),
+    }
+}
+
+/// Whether an error can come out of `e`, or be handled in it.
+fn can_fail(e: &E) -> bool {
+    let mut found = matches!(e.k, K::Throw(_));
+    e.each(&mut |child| found |= can_fail(child));
+    found
 }

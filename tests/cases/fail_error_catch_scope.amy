@@ -1,0 +1,5 @@
+function count(): i64 throws { return 1 }
+try { count() } catch (e) { print(e) }
+print(e)
+//! 3: `e` is not defined
+//? one report

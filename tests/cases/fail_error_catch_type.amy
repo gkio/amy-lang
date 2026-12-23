@@ -1,0 +1,4 @@
+function count(): i64 throws { return 1 }
+const n = try count() catch "none"
+//! 2: expected i64, found string
+//? one report

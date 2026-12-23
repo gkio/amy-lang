@@ -14,7 +14,7 @@ impl Checker<'_> {
         self.f.locals.len() - 1
     }
 
-    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+    pub(super) fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
         let outer = self.f.visible.len();
         let r = f(self);
         self.f.visible.truncate(outer);
@@ -99,11 +99,7 @@ impl Checker<'_> {
                 let then = self.block(then, span)?;
                 let after = std::mem::replace(&mut self.f.known, no);
                 let other = self.block(other, span)?;
-                if other.ty == NEVER {
-                    self.f.known = after;
-                } else if then.ty != NEVER {
-                    self.f.known.retain(|l| after.contains(l));
-                }
+                self.meet(then.ty, after, other.ty);
                 let ty = if then.ty == NEVER && other.ty == NEVER { NEVER } else { VOID };
                 node(K::If(cond.into(), then.into(), other.into()), ty, span)
             }
@@ -143,6 +139,7 @@ impl Checker<'_> {
             }
             StmtKind::Continue => node(K::Continue, NEVER, span),
             StmtKind::Throw(value) => self.throw(value, span)?,
+            StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
             _ => return err(span, "this statement is not supported yet"),
         })
@@ -276,6 +273,16 @@ impl Checker<'_> {
         let mut known = std::mem::take(&mut self.f.known);
         known.retain(|l| self.changed(span).iter().all(|(_, name)| *name != self.f.locals[*l].name));
         self.f.known = known;
+    }
+
+    /// Leaves what is known where two ways meet: one of type `a`, at the end of which `known` held, and one of
+    /// type `b`, which was just checked.
+    pub(super) fn meet(&mut self, a: Ty, known: Known, b: Ty) {
+        if b == NEVER {
+            self.f.known = known;
+        } else if a != NEVER {
+            self.f.known.retain(|l| known.contains(l));
+        }
     }
 
     /// Whether `e` was just made a `T | null` from a value that is not null.
@@ -534,7 +541,8 @@ impl Checker<'_> {
             ExprKind::Assign(op, place, value) => self.assign(op, place, value, span)?,
             ExprKind::Call(callee, args) => self.call(callee, args, hint, span)?,
             ExprKind::New(ty, args) => self.construct(ty, args, span)?,
-            ExprKind::Try(value) => self.attempt(value, hint, span)?,
+            ExprKind::Try(a, None) => self.attempt(a, hint, span)?,
+            ExprKind::Try(a, Some(b)) => self.attempt_or(a, b, hint, span)?,
             ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),
             ExprKind::Arrow(_) => return err(span, "a function can only be passed to a parameter that is a function"),
             ExprKind::Generic(..) => return err(span, "type arguments are only for calls"),

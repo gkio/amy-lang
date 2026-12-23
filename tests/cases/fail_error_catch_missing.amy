@@ -1,0 +1,5 @@
+function count(): i64 throws { return 1 }
+try { count() }
+print(1)
+//! 3: expected `catch`
+//? one report

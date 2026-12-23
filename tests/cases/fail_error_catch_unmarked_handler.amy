@@ -1,0 +1,4 @@
+function count(): i64 throws { return 1 }
+try { count() } catch { print(count()) }
+//! 2: `count` can fail; write `try` before the expression
+//? one report

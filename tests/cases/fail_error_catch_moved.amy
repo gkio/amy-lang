@@ -1,0 +1,6 @@
+function fail() { throw new Error("no") }
+function take(own xs: i64[]) {}
+let xs = [1]
+try { take(xs); fail() } catch { print(xs.length) }
+//! 4: `xs` no longer has a value here
+//? one report

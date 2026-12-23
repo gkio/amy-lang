@@ -1,0 +1,3 @@
+try { print(1) } catch (e) { print(e) }
+//! 1: nothing here can fail; remove `try`
+//? one report

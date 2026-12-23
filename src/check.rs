@@ -233,8 +233,9 @@ struct Frame {
     in_unsafe: bool,
     /// Locals of type `T | null` that cannot be null at this point.
     known: Known,
-    /// Whether a `try` around this point allows calls that can fail.
+    /// Whether a `try` around this point allows calls that can fail, and whether something handles their errors.
     marked: bool,
+    caught: bool,
     /// The local that receives errors, once there is one, and how many places so far an error can come from.
     error: Option<L>,
     failing: usize,
@@ -246,7 +247,7 @@ type Known = Vec<L>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), marked: false, error: None, failing: 0, outer: None }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), marked: false, caught: false, error: None, failing: 0, outer: None }
     }
 }
 
@@ -259,7 +260,8 @@ fn node(k: K, ty: Ty, span: Span) -> E {
 fn stop_early(e: &mut E) {
     // How many parts run in any case.
     let certain = match e.k {
-        K::Block(_) => return,
+        // What handles an error runs even if the rest never finishes.
+        K::Block(_) | K::Catch(..) => return,
         K::If(..) | K::Loop { .. } | K::Check(..) => 1,
         _ => usize::MAX,
     };

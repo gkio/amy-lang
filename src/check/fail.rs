@@ -1,7 +1,7 @@
 //! Errors. A function that can fail returns one next to its value, or null: there is no unwinding. So every call of
 //! such a function is followed by a test, and leaving with the error is an ordinary way out of the function.
 use super::{node, Checker, Item};
-use crate::ast::Expr;
+use crate::ast::{Block, Expr};
 use crate::hir::{Binding, Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::Id;
@@ -20,20 +20,20 @@ impl Checker<'_> {
 
     /// The local for an error that arises here, and the code that leaves with it.
     fn leave(&mut self, span: Span) -> Res<(L, E)> {
-        if self.f.outer.is_some() {
-            return err(span, "an error cannot leave a function that is passed on");
+        if self.f.outer.is_some() && !self.f.caught {
+            return err(span, "an error cannot leave a function that is passed on; handle it in there");
         }
         self.f.failing += 1;
-        let l = match self.f.error {
-            Some(l) => l,
-            None => {
-                let error = self.error_ty();
-                let ty = self.types.add(T::Ptr(error));
-                self.f.locals.push(Local { name: Name::new("(error)"), ty, binding: Binding::Temporary, span });
-                *self.f.error.insert(self.f.locals.len() - 1)
-            }
-        };
+        let l = self.f.error.unwrap_or_else(|| self.error_local(span));
+        self.f.error = Some(l);
         Ok((l, node(K::Throw(l), NEVER, span)))
+    }
+
+    fn error_local(&mut self, span: Span) -> L {
+        let error = self.error_ty();
+        let ty = self.types.add(T::Ptr(error));
+        self.f.locals.push(Local { name: Name::new("(error)"), ty, binding: Binding::Temporary, span });
+        self.f.locals.len() - 1
     }
 
     pub(super) fn throw(&mut self, value: Id<Expr>, span: Span) -> Res<E> {
@@ -54,6 +54,64 @@ impl Checker<'_> {
             return err(span, "nothing here can fail; remove `try`");
         }
         Ok(e)
+    }
+
+    /// Checks code whose errors something handles. Also returns the local they arrive in.
+    fn guarded(&mut self, span: Span, check: impl FnOnce(&mut Self) -> Res<E>) -> Res<(E, L)> {
+        let outer = (self.f.marked, self.f.caught, self.f.error.take());
+        (self.f.marked, self.f.caught) = (true, true);
+        let e = check(self)?;
+        let error = self.f.error.take();
+        (self.f.marked, self.f.caught, self.f.error) = outer;
+        match error {
+            Some(l) => Ok((e, l)),
+            // Generic code may still need it for other types.
+            None if !self.targs.is_empty() => Ok((e, self.error_local(span))),
+            None => err(span, "nothing here can fail; remove `try`"),
+        }
+    }
+
+    /// `try a catch b`
+    pub(super) fn attempt_or(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+        let before = self.f.known.clone();
+        let (a, error) = self.guarded(span, |c| c.expr(a, hint))?;
+        self.f.known = before.clone();
+        self.forget_changed(a.span);
+        let b = self.expr(b, hint.or(Some(a.ty)))?;
+        self.f.known = before;
+        self.forget_changed(span);
+        let (a, b) = self.join(a, b)?;
+        let ty = if a.ty == NEVER { b.ty } else { a.ty };
+        let unused = self.unbox(error, span)?;
+        let handler = node(K::Seq(vec![unused], b.into()), ty, span);
+        Ok(node(K::Catch(a.into(), handler.into()), ty, span))
+    }
+
+    /// `try { ... } catch (name) { ... }`
+    pub(super) fn try_catch(&mut self, body: Block, name: Option<Name>, handler: Block, span: Span) -> Res<E> {
+        let stmts = &self.ast().stmts[body];
+        let within = Span { lo: stmts.first().map_or(span.lo, |s| s.span.lo), hi: stmts.last().map_or(span.lo, |s| s.span.hi) };
+        let before = self.f.known.clone();
+        let (body, error) = self.guarded(span, |c| c.block(body, span))?;
+        let after = std::mem::replace(&mut self.f.known, before);
+        self.forget_changed(within);
+        let handler = self.scoped(|c| {
+            let value = c.unbox(error, span)?;
+            let l = c.declare(name.unwrap_or(Name::new("(error)")), value.ty, Binding::Let, span);
+            let start = node(K::Let(l, Some(value.into())), VOID, span);
+            let block = c.block(handler, span)?;
+            let ty = block.ty;
+            Ok(node(K::Block(vec![start, block]), ty, span))
+        })?;
+        self.meet(body.ty, after, handler.ty);
+        let ty = if body.ty == NEVER && handler.ty == NEVER { NEVER } else { VOID };
+        Ok(node(K::Catch(body.into(), handler.into()), ty, span))
+    }
+
+    /// Takes the error out of the local it arrived in.
+    fn unbox(&mut self, l: L, span: Span) -> Res<E> {
+        let boxed = node(K::Local(l), self.f.locals[l].ty, span);
+        self.call_core("unboxError", vec![boxed], span)
     }
 
     /// A call of a function that can fail.

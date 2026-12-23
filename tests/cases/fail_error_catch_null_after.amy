@@ -1,0 +1,8 @@
+function fail() { throw new Error("no") }
+function f(n: i64 | null): i64 {
+  try { if (n == null) return 0; fail() } catch { }
+  return n + 1
+}
+print(f(1))
+//! 4: this may be null; compare it with `null` first
+//? one report

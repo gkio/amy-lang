@@ -1,0 +1,8 @@
+function fail() { throw new Error("no") }
+function take(own xs: i64[]) {}
+let xs = [1]
+for (let i = 0; i < 2; i++) {
+  try { fail() } catch { take(xs) }
+}
+//! 5: `xs` is moved inside a loop
+//? one report

@@ -63,6 +63,8 @@ pub enum K {
     /// The value of a call that can fail. If it did, the error is in the local, and the last part runs, which
     /// never finishes.
     Check(B, L, B),
+    /// The first part, or the second if an error leaves the first.
+    Catch(B, B),
 }
 
 pub enum Callee {
@@ -129,7 +131,7 @@ macro_rules! children {
             K::Field(a, _) | K::Unwrap(a) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
             | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
             K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
-            | K::Check(a, _, b) => {
+            | K::Check(a, _, b) | K::Catch(a, b) => {
                 $f(a);
                 $f(b);
             }

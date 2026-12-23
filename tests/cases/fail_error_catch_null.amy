@@ -1,0 +1,7 @@
+function fail() { throw new Error("no") }
+let size: i64 | null = 1
+if (size != null) {
+  try { size = null; fail() } catch { print(size + 1) }
+}
+//! 4: this may be null; compare it with `null` first
+//? one report

@@ -548,11 +548,15 @@ impl Parser<'_> {
             }
             Try if self.next_is(LBrace) => {
                 self.bump();
+                let outer = self.fails;
                 let body = self.block()?;
                 self.expect(Catch)?;
-                self.expect(LParen)?;
-                let name = self.ident()?;
-                self.expect(RParen)?;
+                self.fails = outer;
+                let mut name = None;
+                if self.eat(LParen) {
+                    name = Some(self.ident()?);
+                    self.expect(RParen)?;
+                }
                 Ok(StmtKind::Try { body, name, handler: self.block()? })
             }
             _ => self.simple_stmt(),
@@ -669,9 +673,12 @@ impl Parser<'_> {
             return self.arrow();
         }
         if self.eat(Try) {
-            self.fails = true;
+            let outer = self.fails;
             let value = self.expr_id()?;
-            return Ok(self.node(lo, ExprKind::Try(value)));
+            let caught = self.eat(Catch);
+            self.fails = outer || !caught;
+            let other = if caught { Some(self.expr_id()?) } else { None };
+            return Ok(self.node(lo, ExprKind::Try(value, other)));
         }
         let left = self.ternary()?;
         let op = match self.peek() {
@@ -958,7 +965,8 @@ mod tests {
             ExprKind::Generic(f, types) => format!("{}<{}>", s(f), ast.types[types].len()),
             ExprKind::Call(f, args) => format!("{}({})", s(f), list(args)),
             ExprKind::Mut(a) => format!("mut {}", s(a)),
-            ExprKind::Try(a) => format!("try {}", s(a)),
+            ExprKind::Try(a, None) => format!("try {}", s(a)),
+            ExprKind::Try(a, Some(b)) => format!("(try {} catch {})", s(a), s(b)),
             ExprKind::Template(parts) => format!("`{}`", list(parts)),
             _ => "?".into(),
         }
@@ -1017,9 +1025,11 @@ mod tests {
     fn try_covers_the_whole_expression() {
         check("x = try a() + b()", &["(x = try (a() Add b()))"]);
         check("f(try a(), b)", &["f(try a(),b)"]);
+        check("x = try a() + 1 catch b", &["(x = (try (a() Add 1) catch b))"]);
         let fails = |src| module(src).map(|m| m.funcs.iter().map(|f| f.fails).collect::<Vec<_>>());
-        let functions = "function a() { throw e } function b() { try a() } function c() throws {} function d() { f(() => { throw e }) }";
-        assert_eq!(fails(functions).unwrap(), [true, true, true, false]);
+        let functions = "function a() { throw e } function b() { try a() } function c() throws {} function d() { f(() => { throw e }) }
+            function e() { try { throw e } catch { a() } return try a() catch 1 } function f() { try { a() } catch (e) { throw e } }";
+        assert_eq!(fails(functions).unwrap(), [true, true, true, false, false, true]);
         assert!(fails("export function a() { throw e }").is_err());
     }
 

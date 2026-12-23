@@ -137,8 +137,8 @@ pub enum StmtKind {
     Break,
     Continue,
     Throw(Id<Expr>),
-    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
-    Try { body: Block, name: Name, handler: Block },
+    /// The name is that of the error, if the handler uses it.
+    Try { body: Block, name: Option<Name>, handler: Block },
     Block(Block),
     Unsafe(Block),
 }
@@ -204,8 +204,8 @@ pub enum ExprKind {
     New(Id<TyExpr>, List<Expr>),
     /// `mut x`; only ever an argument.
     Mut(Id<Expr>),
-    /// `try a`: if something in `a` fails, the error leaves the function.
-    Try(Id<Expr>),
+    /// `try a`: if something in `a` fails, the error leaves the function. `try a catch b` is `b` then.
+    Try(Id<Expr>, Option<Id<Expr>>),
 }
 
 // Every node counts: a large program has millions.
