@@ -1,0 +1,7 @@
+struct P { x: i64 }
+const p: P = { x: 1 }
+while (true) {
+  for (const key in p) break
+}
+//! 4: `for...in` is none
+//? one report

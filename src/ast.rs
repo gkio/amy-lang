@@ -146,7 +146,6 @@ pub enum StmtKind {
     /// `for (const [key, value] of map)`. Both names are stored as expressions, which know their place.
     ForEntries { key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block },
     /// `for (const k in x)`: unrolled over the fields of a struct at compile time.
-    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
     ForIn { name: Name, object: Id<Expr>, body: Block },
     Return(Option<Id<Expr>>),
     Break,

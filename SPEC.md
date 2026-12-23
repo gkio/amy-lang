@@ -411,6 +411,20 @@ not for fields: put `node.next` in a `const` first.
 `if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in
 JavaScript. `switch` does not exist.
 
+`for (const key in object)` goes through the fields of a struct. `key` is the name of the field and `object[key]` the
+field itself. In a generic function, that works for every struct.
+
+```ts
+function describe<T>(value: T): string {
+  let out = ""
+  for (const key in value) out += `${key} = ${value[key]}; `
+  return out
+}
+```
+
+The compiler repeats the body for every field, so each can have another type, and nothing is looked up while the program
+runs. For now, `break` and `continue` do not work directly in such a loop.
+
 ## Errors
 
 `throw` leaves a function because something did not work. Whoever calls such a function has to say what happens then.
@@ -508,8 +522,6 @@ over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. It does not 
 headers in answers or HTTPS yet, so do not put it on the internet without another server in front.
 
 ## Not implemented
-
-`for...in` is parsed and then rejected.
 
 These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
 destructuring, `T | null` for a struct containing itself, `finally`, errors that leave an arrow function,

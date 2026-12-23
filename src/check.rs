@@ -294,6 +294,8 @@ struct Frame {
     in_unsafe: bool,
     /// Locals of type `T | null` that cannot be null at this point.
     known: Known,
+    /// Variables of a `for...in`, with the field that each is the name of.
+    keys: Vec<(L, Name)>,
     /// Whether a `try` around this point allows calls that can fail, and whether something handles their errors.
     marked: bool,
     caught: bool,
@@ -308,7 +310,7 @@ type Known = Vec<L>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), marked: false, caught: false, error: None, failing: 0, outer: None }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, error: None, failing: 0, outer: None }
     }
 }
 

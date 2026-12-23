@@ -1,0 +1,33 @@
+// `for...in` goes through the fields of a struct, each with its own type.
+struct Point { x: i64, y: f64, name: string }
+let p: Point = { x: 1, y: 2.5, name: "p" }
+for (const key in p) print(key + " = " + p[key])
+//= x = 1
+//= y = 2.5
+//= name = p
+
+// In generic code it works for any struct.
+function describe<T>(value: T): string {
+  let out = ""
+  for (const key in value) out += `${key}:${value[key]};`
+  return out
+}
+print(describe(p))
+//= x:1;y:2.5;name:p;
+
+function same<T>(a: T, b: T): bool {
+  for (const key in a) if (a[key] != b[key]) return false
+  return true
+}
+print(same(p, { x: 1, y: 2.5, name: "p" }))
+//= true
+print(same(p, { x: 1, y: 2.5, name: "q" }))
+//= false
+
+struct Inner { items: string[] }
+struct Outer { a: Inner, b: Inner }
+let o: Outer = { a: { items: ["1"] }, b: { items: [] } }
+for (const key in o) o[key].items.push(key)
+for (const key in o) for (const inner in o[key]) for (const item of o[key][inner]) { if (item == "a") continue; print(item) }
+//= 1
+//= b

@@ -105,7 +105,7 @@ impl Checker<'_> {
                 node(K::Return(value), NEVER, span)
             }
             StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() => {
-                return err(span, "not inside a loop");
+                return err(span, "not inside a loop that can be left early; `for...in` is none");
             }
             StmtKind::Break => {
                 *self.f.loops.last_mut().unwrap() = true;
@@ -116,7 +116,7 @@ impl Checker<'_> {
             StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
             StmtKind::ForEntries { key, value, map, body } => self.scoped(|c| c.for_entries(key, value, map, body, span))?,
-            _ => return err(span, "this statement is not supported yet"),
+            StmtKind::ForIn { name, object, body } => self.for_in(name, object, body, span)?,
         })
     }
 
@@ -216,6 +216,41 @@ impl Checker<'_> {
     fn of_map(&mut self, map: L, method: &'static str, at: E, span: Span) -> Res<E> {
         let map = self.place_of(map, span);
         self.within(0, Vec::new(), |c| c.call_method(map, method, vec![at], span))
+    }
+
+    /// Checks the body once for every field, because each can have another type. In there, `key` is the name of that
+    /// field, which makes `object[key]` the field itself.
+    fn for_in(&mut self, key: Name, object: Id<Expr>, body: Block, span: Span) -> Res<E> {
+        let object = self.expr(object, None)?;
+        let fields = self.fields(object.ty)?;
+        let Some(home) = self.home(object.ty).filter(|_| object.is_place()) else {
+            return err(object.span, format!("`for...in` needs a variable that is a struct, and this is {}", self.show(object.ty)));
+        };
+        let loops = std::mem::take(&mut self.f.loops);
+        let mut code = Vec::new();
+        for (field, _) in fields.iter() {
+            let round = self.require_visible(*field, home, object.span).and_then(|()| self.scoped(|c| {
+                let l = c.declare(key, STR, Binding::Const, span);
+                c.f.keys.push((l, *field));
+                let name = node(K::Let(l, Some(node(K::Str(*field), STR, span).into())), VOID, span);
+                let body = c.block(body, span)?;
+                let ty = body.ty;
+                Ok(node(K::Block(vec![name, body]), ty, span))
+            }));
+            code.push(round.map_err(|mut e| {
+                e.msg += &format!(" (for the field `{field}`)");
+                e
+            })?);
+        }
+        self.f.loops = loops;
+        let ty = if code.iter().any(|round| round.ty == NEVER) { NEVER } else { VOID };
+        Ok(node(K::Block(code), ty, span))
+    }
+
+    /// The field that a `for...in` is at, if `id` is the variable of that loop.
+    fn key(&mut self, id: Id<Expr>) -> Option<Name> {
+        let l = self.named(id)?;
+        self.f.keys.iter().find(|(key, _)| *key == l).map(|(_, field)| *field)
     }
 
     /// Counts through the items. The array stays borrowed, so the body cannot resize it.
@@ -449,6 +484,9 @@ impl Checker<'_> {
 
     /// Appends `b` to the text of `a`. A longer chain keeps appending to the same string.
     fn concat(&mut self, a: E, b: E, span: Span) -> Res<E> {
+        if let (K::Str(a), K::Str(b)) = (&a.k, &b.k) {
+            return Ok(node(K::Str(Name::new((a.text().to_string() + b.text()).leak())), STR, span));
+        }
         let (mut code, text) = match a.k {
             K::Seq(code, text) if matches!(text.k, K::Local(_)) => (code, *text),
             _ => {
@@ -541,6 +579,7 @@ impl Checker<'_> {
                 self.template(start, parts, span)?
             }
             ExprKind::Array(items) => self.array(items, part, span)?,
+            ExprKind::Ident(_) if let Some(field) = self.key(id) => node(K::Str(field), STR, span),
             ExprKind::Ident(_) | ExprKind::This => match (self.named(id), kind) {
                 (Some(l), _) => {
                     let place = self.place_of(l, span);
@@ -576,15 +615,11 @@ impl Checker<'_> {
                     let bytes = self.types.array(U8);
                     base = node(K::Field(base.into(), 0), bytes, span);
                 }
-                self.require_present(&base)?;
-                let fields = self.fields(base.ty)?;
-                let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
-                    return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
-                };
-                if let Some(home) = self.home(base.ty) {
-                    self.require_visible(name, home, span)?;
-                }
-                node(K::Field(base.into(), i), fields[i].1, span)
+                self.field(base, name, span)?
+            }
+            ExprKind::Index(base, i) if let Some(field) = self.key(i) => {
+                let base = self.expr(base, None)?;
+                self.field(base, field, span)?
             }
             ExprKind::Index(base, i) => {
                 let (base, i) = (self.expr(base, None)?, self.value(i, I64)?);
@@ -644,6 +679,18 @@ impl Checker<'_> {
             ExprKind::Arrow(_) => return err(span, "a function can only be passed to a parameter that is a function"),
             ExprKind::Generic(..) => return err(span, "type arguments are only for calls"),
         })
+    }
+
+    fn field(&mut self, base: E, name: Name, span: Span) -> Res<E> {
+        self.require_present(&base)?;
+        let fields = self.fields(base.ty)?;
+        let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
+            return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
+        };
+        if let Some(home) = self.home(base.ty) {
+            self.require_visible(name, home, span)?;
+        }
+        Ok(node(K::Field(base.into(), i), fields[i].1, span))
     }
 
     /// The place a local names. A borrowed parameter names what it borrows.

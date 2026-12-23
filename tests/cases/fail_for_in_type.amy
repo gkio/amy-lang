@@ -1,0 +1,6 @@
+struct P { x: i64 }
+const p: P = { x: 1 }
+const q: P = { x: 2 }
+for (const key in p) print(q[key] + "a" - 1)
+//! 4: (for the field `x`)
+//? one report
