@@ -73,6 +73,7 @@ cargo build --release
 | Command | |
 | --- | --- |
 | `amy run file.amy [args]` | compile if anything changed, and run |
+| `amy watch file.amy [args]` | the same, and again whenever a file of the program changes |
 | `amy build file.amy -o out` | make a native binary |
 | `amy ir file.amy` | show the generated LLVM IR |
 

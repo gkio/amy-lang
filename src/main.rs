@@ -12,7 +12,9 @@ mod pool;
 mod powers;
 mod source;
 mod types;
+mod watch;
 
+use build::Loads;
 use std::convert::Infallible;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,7 @@ use std::process::{Command, ExitCode};
 
 const USAGE: &str = "usage:
   amy run <file.amy> [args...]     compile if anything changed, and run
+  amy watch <file.amy> [args...]   the same, and again whenever a file of the program changes
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
 
@@ -45,9 +48,10 @@ fn main() -> ExitCode {
     }
     let result = match args[..] {
         ["run", file, ref rest @ ..] => run(file, sanitize, rest).map(|never| match never {}),
+        ["watch", file, ref rest @ ..] => watch::watch(file, sanitize, rest).map(|never| match never {}),
         ["build", file] => build(file, sanitize, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, sanitize, Path::new(output)).map(|()| ExitCode::SUCCESS),
-        ["ir", file] => on_big_stack(|| build::compile(file, sanitize)).map(|ir| {
+        ["ir", file] => compile(file, sanitize, &mut Vec::new()).map(|ir| {
             print!("{ir}");
             ExitCode::SUCCESS
         }),
@@ -62,13 +66,17 @@ fn main() -> ExitCode {
     })
 }
 
+fn compile(file: &str, sanitize: bool, loads: &mut Loads) -> Result<String, String> {
+    on_big_stack(|| build::compile(file, sanitize, loads))
+}
+
 fn build(file: &str, sanitize: bool, output: &Path) -> Result<(), String> {
-    let ir = on_big_stack(|| build::compile(file, sanitize))?;
+    let ir = compile(file, sanitize, &mut Vec::new())?;
     build::link(&ir, output, sanitize)
 }
 
 fn run(file: &str, sanitize: bool, args: &[&str]) -> Result<Infallible, String> {
-    let ir = on_big_stack(|| build::compile(file, sanitize))?;
+    let ir = compile(file, sanitize, &mut Vec::new())?;
     let program = cache::program(&ir, sanitize)?;
     // Returns only if the program cannot take the place of this process.
     let error = Command::new(&program).args(args).exec();

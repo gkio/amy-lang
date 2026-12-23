@@ -12,6 +12,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | --- | --- |
 | `build.rs` | loads files and their imports, runs the steps, calls `clang` |
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
+| `watch.rs` | runs a program again whenever one of its files changes |
 | `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
 | `check/closure.rs` | arrow functions, and which outer variables they use |

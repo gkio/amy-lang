@@ -4,12 +4,27 @@ use crate::source::{Diag, Source, Sources, Span};
 use crate::{check, codegen, lex, parse};
 use std::collections::HashMap;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+/// The files a program was read from, or should have been, each as it was right before that.
+pub type Loads = Vec<(PathBuf, Stamp)>;
+
+/// Tells versions of a file apart: when it was changed, its size and its number. `None` if there is no file.
+#[derive(PartialEq)]
+pub struct Stamp(Option<(SystemTime, u64, u64)>);
+
+impl Stamp {
+    pub fn of(path: &Path) -> Stamp {
+        Stamp(path.metadata().ok().and_then(|data| Some((data.modified().ok()?, data.len(), data.ino()))))
+    }
+}
 
 /// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
-pub fn compile(path: &str, sanitize: bool) -> Result<String, String> {
-    let mut loader = Loader { sources: Sources::default(), modules: Vec::new(), loaded: HashMap::new() };
+pub fn compile(path: &str, sanitize: bool, loads: &mut Loads) -> Result<String, String> {
+    let mut loader = Loader { sources: Sources::default(), modules: Vec::new(), loaded: HashMap::new(), loads };
     let loaded = loader.standard("core", Span::default()).and_then(|_| loader.file(Path::new(path), None));
     let result = match loaded {
         Ok(_) => check::check(&loader.modules),
@@ -34,18 +49,20 @@ const STANDARD: &[(&str, &str)] = &[
 ];
 
 /// Loads a file and everything it imports, each file once.
-struct Loader {
+struct Loader<'a> {
     sources: Sources,
     /// The core library, then dependencies first, so the entry file ends up last.
     modules: Vec<Loaded>,
     /// `None` while a file's own imports are still loading.
     loaded: HashMap<PathBuf, Option<usize>>,
+    loads: &'a mut Loads,
 }
 
-impl Loader {
+impl Loader<'_> {
     /// `from` is where the import was written; the entry file has none.
     fn file(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
         let unreadable = |e| Diag::new(from.unwrap_or_default(), format!("cannot read {}: {e}", path.display()));
+        self.loads.push((path.into(), Stamp::of(path)));
         let canonical = path.canonicalize().map_err(unreadable)?;
         match self.loaded.get(&canonical) {
             Some(Some(id)) => return Ok(*id),
