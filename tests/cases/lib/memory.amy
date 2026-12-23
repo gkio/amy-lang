@@ -53,3 +53,5 @@ export struct List<T> {
     }
   }
 }
+
+extend Box<i64> { get(): i64 { unsafe { return this._item[0]; } } }
