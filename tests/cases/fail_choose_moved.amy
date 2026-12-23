@@ -1,0 +1,6 @@
+function made(): string | null { return "a" + 1; }
+let a = made();
+const b = a ?? "-";
+let c = b;
+//! 4: `b` only borrows its value
+print(c);

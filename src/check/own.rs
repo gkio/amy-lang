@@ -15,7 +15,7 @@ use super::{node, Checker};
 use crate::hir::{Binding, Intrinsic, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, BOOL, NEVER, T, VOID};
+use crate::types::{Ty, BOOL, NEVER, ROOM, T, VOID};
 use std::collections::HashMap;
 
 impl Checker<'_> {
@@ -227,7 +227,14 @@ impl Pass<'_, '_> {
                 }
                 None => Ok(()),
             },
-            K::Field(base, _) | K::Unwrap(base) | K::Deref(base) => self.inside(base),
+            K::Field(base, i) => {
+                self.inside(base)?;
+                if *i == ROOM && self.is_view(base) {
+                    return err(e.span, "a borrowed array does not know its room; borrow it as `mut`");
+                }
+                Ok(())
+            }
+            K::Unwrap(base) | K::Deref(base) => self.inside(base),
             K::Index(base, i) => {
                 self.inside(base)?;
                 let outer = self.busy.len();
@@ -237,6 +244,16 @@ impl Pass<'_, '_> {
                 Ok(())
             }
             _ => unreachable!("not a place"),
+        }
+    }
+
+    /// Whether `e` is an array behind a borrow that consists of only an address and a length. The
+    /// array inside a string starts where the string does.
+    fn is_view(&self, e: &E) -> bool {
+        self.c.types.is_slice(e.ty) && match &e.k {
+            K::Deref(borrow) => matches!(self.c.types.kind(borrow.ty), T::Ref(_)),
+            K::Field(base, _) => self.is_view(base),
+            _ => false,
         }
     }
 
@@ -320,6 +337,13 @@ impl Pass<'_, '_> {
             });
             e.k = K::If(cond, a, b);
             return self.branch(e);
+        }
+        if matches!(&place.k, K::Seq(_, result) if !result.is_place() && lasts(result)) {
+            // Likewise for `a ?? b`, which first evaluates `a`.
+            let K::Seq(code, result) = std::mem::replace(&mut place.k, K::Void) else { unreachable!() };
+            let span = result.span;
+            e.k = K::Seq(code, node(K::Borrow(result, exclusive), ty, span).into());
+            return self.value(e);
         }
         self.base(place)?;
         if exclusive { self.writable(place, "change") } else { Ok(()) }
@@ -450,7 +474,7 @@ impl Pass<'_, '_> {
         if let K::Let(l, Some(init)) = &mut e.k {
             let l = *l;
             let Local { ty, binding, .. } = self.locals[l];
-            if binding == Binding::Const && names_places(init) && self.needs_drop(ty) {
+            if binding == Binding::Const && self.names_places(init) && self.needs_drop(ty) {
                 let span = init.span;
                 let place = std::mem::replace(&mut **init, node(K::Void, VOID, span));
                 self.locals[l].ty = self.c.types.add(T::Ref(ty));
@@ -514,6 +538,19 @@ impl Pass<'_, '_> {
             return err(span, "this value would be freed before it is used; store it in a variable first");
         }
         Ok(())
+    }
+
+    /// Whether `e` is a place, or a choice between places and literals, so that it can be borrowed
+    /// without keeping a new value alive.
+    fn names_places(&self, e: &E) -> bool {
+        match &e.k {
+            K::If(_, a, b) => lasts(e) && (self.names_places(a) || self.names_places(b)),
+            // `a ?? b`, unless `a` is a new value.
+            K::Seq(code, result) => !result.is_place() && self.names_places(result) && code.iter().all(|stmt| {
+                matches!(&stmt.k, K::Let(l, Some(init)) if !self.needs_drop(self.locals[*l].ty) || self.names_places(init))
+            }),
+            _ => e.is_place(),
+        }
     }
 
     /// Drops for the locals after the first `outer` that still have a value, latest first.
@@ -708,17 +745,22 @@ impl Pass<'_, '_> {
     }
 }
 
+/// Whether `e` is a place, a literal or a choice between them: nothing that would have to be kept
+/// somewhere to be borrowed.
+fn lasts(e: &E) -> bool {
+    match &e.k {
+        K::If(_, a, b) => lasts(a) && lasts(b),
+        K::Str(_) => true,
+        _ => e.is_place(),
+    }
+}
+
 /// Calls `f` for every use of a local in `e`.
 fn locals_in(e: &E, f: &mut dyn FnMut(L)) {
     if let K::Local(l) = e.k {
         f(l);
     }
     e.each(&mut |child| locals_in(child, f));
-}
-
-/// Whether `e` is a place, or a choice between places.
-fn names_places(e: &E) -> bool {
-    e.is_place() || matches!(&e.k, K::If(_, a, b) if names_places(a) && names_places(b))
 }
 
 fn union(a: &Moved, b: &Moved) -> Moved {

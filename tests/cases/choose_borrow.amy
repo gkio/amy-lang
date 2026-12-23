@@ -1,0 +1,49 @@
+// Choosing between two texts to look at does not move or copy either of them.
+struct Person {
+  name: string
+  nick: string | null
+  shown(): ref string { return this.nick ?? this.name; }
+  find(name: string): ref string | null {
+    if (name == "name") return this.name;
+    return null;
+  }
+}
+function show(text: string): string { return `<${text}>`; }
+function made(there: bool): string | null { return there ? "made" + 1 : null; }
+
+let ann: Person = { name: "Ann" + 1, nick: null };
+let bob: Person = { name: "Bob" + 2, nick: "B" + 3 };
+print(ann.shown() + bob.shown());
+//= Ann1B3
+
+print(ann.find("name") ?? "-");
+print(show(bob.find("nick") ?? "-") + show(bob.nick ?? "-") + show(ann.nick ?? "none"));
+const name = bob.find("name") ?? "nobody";
+const nick = ann.nick ?? ann.name;
+print(`${name} ${nick} ${name.length}`);
+//= Ann1
+//= <-><B3><none>
+//= Bob2 Ann1 4
+
+// The left side can be a new value, which is dropped as usual.
+print(made(true) ?? "-");
+print(show(made(false) ?? "-") + show(made(true) ?? ann.name));
+const kept = made(true) ?? "-";
+let own = made(false) ?? "own" + 4;
+own += "!";
+print(kept + own);
+//= made1
+//= <-><made1>
+//= made1own4!
+
+const long = ann.name.length > 10 ? ann.name : "short";
+print(long + (true ? bob.name : "x"));
+print(ann.name + bob.name);
+//= shortBob2
+//= Ann1Bob2
+
+for (let i = 0; i < 3; i++) {
+  if (i != 1 && show(bob.nick ?? "-") == "<B3>") print(i);
+}
+//= 0
+//= 2

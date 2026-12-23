@@ -47,6 +47,8 @@ pub const STR: Ty = Ty(7);
 pub const ARRAY: usize = 0;
 pub const STRING: usize = 1;
 pub const OPTION: usize = 2;
+/// The field of an array that borrows of it leave out.
+pub const ROOM: usize = 2;
 
 const NAMED: &[(&str, T)] = &[
     ("void", T::Void),
