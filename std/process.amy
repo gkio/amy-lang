@@ -3,6 +3,7 @@
 /// Defined by the compiler, next to the entry point.
 extern function amy_argument(i: i64): Ptr<u8>;
 extern function exit(code: i32): never;
+extern function strlen(text: Ptr<u8>): i64;
 
 /// What the program was started with, without its own name.
 export function args(): string[] {

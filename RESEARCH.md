@@ -23,12 +23,21 @@ only reported by others.
   second call that normally finds the end. Memory mapping is unsafe if another program shortens the
   file. Reading in parallel helped only from about 16 MB.
 
+- **Floats are printed with Schubfach**, written from
+  [Raffaello Giulietti's paper](https://drive.google.com/file/d/1IEeATSVnEE6TkrHlCYNY2GjaraBjOT4f). A newer
+  method, used by `yyjson` and `zmij`, needs 6 ns where Schubfach needs 13, but laying out the text takes
+  longer than either, and Schubfach handles `f32` and `f64` with the same 40 lines.
+
 ## Found along the way
 
+- **`ecvt` is not exact on Linux.** The first version printed floats with it. On macOS every test
+  passed, and Linux printed the largest `f64` as a number that reads back as infinity.
+- **Rust and JavaScript round ties differently.** 1125899906842624.25 lies exactly between two decimals of
+  the shortest length. Rust prints the one ending in 3, JavaScript the even one, and so does Amy.
 - **`cold` spreads.** Marking the function that grows an array as rarely used made LLVM treat every
   function that always calls it the same way, and optimise those for size. Filling an array took twice
   as long. `noinline` was the right word.
 - **Unoptimised is better for the sanitizer.** At `-O3`, LLVM removes some invalid accesses before
   AddressSanitizer is added, and a test that should fail passes.
 
-The notes describe other projects in our own words. No code was copied from them.
+The notes describe other projects in our own words. No code was copied from them into Amy.

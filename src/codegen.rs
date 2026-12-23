@@ -3,6 +3,7 @@ use crate::ast::{BinOp, UnOp};
 use crate::check::{Extern, Program};
 use crate::hir::{Callee, Function, Intrinsic, E, K};
 use crate::layout::{layouts, scalar, Layout};
+use crate::powers::powers_of_ten;
 use crate::source::{Sources, Span};
 use crate::types::{Ty, BOOL, NEVER, T, VOID};
 use std::collections::{HashMap, HashSet};
@@ -20,9 +21,9 @@ define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn noun
 /// The LLVM type of a borrowed array or string.
 const VIEW: &str = "{ ptr, i64 }";
 
-/// How the standard library gets at the arguments of the program: the C text of one, or null
-/// after the last.
-const ARGUMENTS: &str = "
+/// What the standard library declares as `extern` but gets from here: an argument of the program as
+/// C text, or null after the last, and the upper half of a 128-bit product.
+const HELPERS: &str = "
 @amy.arguments = internal global ptr null
 define internal ptr @amy_argument(i64 %i) nounwind {
   %arguments = load ptr, ptr @amy.arguments
@@ -30,7 +31,18 @@ define internal ptr @amy_argument(i64 %i) nounwind {
   %argument = load ptr, ptr %place
   ret ptr %argument
 }
+define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
+  %x = zext i64 %a to i128
+  %y = zext i64 %b to i128
+  %product = mul nuw i128 %x, %y
+  %shifted = lshr i128 %product, 64
+  %half = trunc nuw i128 %shifted to i64
+  ret i64 %half
+}
 ";
+
+/// The function returning the table that `powers_of_ten` makes. Few programs need it.
+const POWERS: &str = "amy_powersOfTen";
 
 /// The entry point.
 const MAIN: &str = "
@@ -64,7 +76,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + ARGUMENTS, strings: 0, declared: HashSet::from(["amy_argument".into()]), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_highHalf", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     for external in &program.externs {
@@ -77,6 +89,9 @@ pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String 
             Wanted::Function(id) => g.function(&g.symbol(id), &program.functions[id]),
             Wanted::Drop(ty) => g.drop_function(ty),
         }
+    }
+    if g.module.contains(&format!("@{POWERS}(")) {
+        g.powers();
     }
     g.module.push_str(if sanitize { SANITIZED_MAIN } else { MAIN });
     g.module
@@ -130,6 +145,13 @@ macro_rules! emit {
 
 impl Gen<'_> {
     // ---- module level ----
+
+    /// Each power is stored as its upper and then its lower half.
+    fn powers(&mut self) {
+        let halves: Vec<String> = powers_of_ten().iter().flat_map(|p| [(p >> 64) as u64, *p as u64]).map(|half| format!("i64 {half}")).collect();
+        writeln!(self.module, "@amy.powers = private unnamed_addr constant [{} x i64] [{}]", halves.len(), halves.join(", ")).unwrap();
+        writeln!(self.module, "define internal ptr @{POWERS}() alwaysinline nounwind {{\n  ret ptr @amy.powers\n}}").unwrap();
+    }
 
     fn symbol(&self, id: usize) -> String {
         format!("@\"{}.{id}\"", self.p.names[id])

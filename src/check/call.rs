@@ -143,6 +143,10 @@ impl Checker<'_> {
     }
 
     fn method(&mut self, base: E, name: Name, at: Span) -> Res<Target> {
+        // Otherwise the first `extend` of any integer type would decide what a literal is.
+        if self.types.is_int_var(base.ty) {
+            self.types.unify(base.ty, I64);
+        }
         let mut found = None;
         if let T::Struct(id, targs) = self.types.kind(base.ty).clone() {
             found = self.find_method(self.structs[id].methods.clone(), name).map(|decl| (decl, targs));

@@ -8,6 +8,7 @@ mod layout;
 mod lex;
 mod parse;
 mod pool;
+mod powers;
 mod source;
 mod types;
 

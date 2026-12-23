@@ -1,0 +1,11 @@
+// A number without a type is an i64, whichever `extend` comes first.
+extend u8 { kind(): string { return "u8"; } }
+extend i64 { kind(): string { return "i64"; } }
+print(3.kind());
+print((-3).kind());
+print((3 as u8).kind());
+print("" + -2);
+//= i64
+//= i64
+//= u8
+//= -2

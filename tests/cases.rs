@@ -3,8 +3,7 @@
 //! failure the expected result), and `//! 12: text` also pins the reported line. `//? one report`
 //! means a single mistake must not surface twice. Programs that compile also run sanitized, which
 //! fails on invalid memory accesses and leaks. Those named `sanitize_*` have such a mistake on
-//! purpose and run only that way. `//? C keeps memory` is for programs calling C functions that
-//! never free a cache of theirs.
+//! purpose and run only that way.
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,8 +59,7 @@ fn check_with(path: &Path, flags: &[&str]) -> Result<(), String> {
             return Err(format!("expected `{text}` {line} in stderr:\n{stderr}"));
         }
     }
-    let kept = source.contains("//? C keeps memory") && stderr == "error: some memory was not freed\n";
-    if output.status.success() == fails && !kept {
+    if output.status.success() == fails {
         return Err(format!("exit status was {}\n{stderr}", output.status));
     }
     let reports = stderr.matches("error: ").count();

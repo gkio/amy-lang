@@ -15,7 +15,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
-| `codegen.rs` | typed tree to LLVM IR |
+| `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `std/*.amy` | the standard library, written in Amy and built into the compiler |
 
 ## Decisions
@@ -69,6 +69,9 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   each of them. It has also found a real one: a borrow that was lost when taking an item of a returned
   slice.
 
+Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen
+around the borders of the algorithm and at random, and compares the digits with Rust's.
+
 This is testing and not a proof. Code in `unsafe` blocks, including the standard library, is trusted.
 
 ## Known limits
@@ -76,5 +79,4 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 - A `T | null` always takes extra space for a flag, even where a spare value such as a null address
   would do.
 - Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
-- Printing an `f64` takes about a microsecond, because it tries several lengths.
 - The compiler stops at 65,536 generic instances or 32 nested types, instead of running forever.
