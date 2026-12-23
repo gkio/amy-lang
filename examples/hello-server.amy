@@ -1,0 +1,11 @@
+import { serve } from "http"
+
+let server = serve(8080)
+if (server == null) panic("port 8080 is taken")
+print(`http://127.0.0.1:${server.port}`)
+
+while (true) {
+  const request = server.next()
+  if (request.path() == "/") server.respond(request, "Hello from Amy\n")
+  else server.respond(request, `There is no ${request.path()}\n`, 404)
+}

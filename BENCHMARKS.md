@@ -81,6 +81,22 @@ that they vectorise too.
 **Memory.** Bun's higher use is its engine, about 24 MB before the program does anything, and in
 `strings` a larger object for every string.
 
+## HTTP server
+
+`benchmarks/http/run.py`: 64 connections kept open, one request at a time on each, 4 rounds of 3 seconds.
+Every server uses one thread and answers with the same body and the same headers. The load comes from the
+same busy computer, so the processor time per request is the more reliable number.
+
+| Server | Requests per second, median | Best | Processor time per request | Memory |
+| --- | ---: | ---: | ---: | ---: |
+| Amy | 75,736 | 76,938 | 11.50 µs | 1.7 MiB |
+| Bun 1.4.5 | 64,965 | 74,634 | 13.13 µs | 43.7 MiB |
+| Rust, hyper 1 with tokio | 70,752 | 90,810 | 10.31 µs | 3.6 MiB |
+
+**Rust needs 10 % less processor time.** In a profile of the Amy server, 38 % is spent in `send`, 36 % in
+`recv` and 25 % in `poll`, which looks at all 64 sockets each time. `hyper` uses `kqueue`, which returns
+only those that are ready. Amy's own code takes about 5 %.
+
 ## Not measured yet
 
-Go, Zig, C++ and Mojo; hash maps, JSON and HTTP, which Amy does not have; many small files.
+Go, Zig, C++ and Mojo; hash maps and JSON, which Amy does not have; many small files.

@@ -1,0 +1,487 @@
+//! An HTTP/1.1 server. One thread serves all connections: it waits until some have sent something,
+//! hands their requests to the program one by one, and sends what the program answers.
+//!
+//! Idle connections have no buffers. The server has one for reading and one for writing, and a
+//! connection only keeps what was cut off: the start of a request, or the rest of an answer.
+
+extern function socket(family: i32, kind: i32, protocol: i32): i32;
+extern function setsockopt(file: i32, level: i32, option: i32, mut value: i32, size: i32): i32;
+extern function inet_pton(family: i32, text: Ptr<u8>, address: Ptr<u8>): i32;
+extern function bind(file: i32, address: Ptr<u8>, size: i32): i32;
+extern function getsockname(file: i32, address: Ptr<u8>, mut size: i32): i32;
+extern function listen(file: i32, waiting: i32): i32;
+extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
+extern function poll(files: Ptr<Watched>, count: i64, milliseconds: i32): i32;
+extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
+extern function send(file: i32, from: Ptr<u8>, size: i64, flags: i32): i64;
+extern function shutdown(file: i32, how: i32): i32;
+extern function close(file: i32): i32;
+extern function signal(number: i32, handler: i64): i64;
+extern function time(result: Ptr<i64>): i64;
+/// Defined by the compiler.
+extern function amy_onLinux(): bool;
+extern function amy_neverWait(file: i32): i32;
+
+/// One socket for `poll`, as C lays it out.
+struct Watched { file: i32, wanted: i16, ready: i16 }
+
+function canRead(): i16 { return 1; }
+function canWrite(): i16 { return 4; }
+
+function largestHead(): i64 { return 1 << 16; }
+function largestBody(): i64 { return 1 << 24; }
+
+// ---- requests ----
+
+/// Where the parts of a request are, counted from its start.
+struct Head {
+  /// 200 if the request is complete, 0 if there is more to come, or the status to refuse it with.
+  status: i64
+  methodEnd: i64
+  targetEnd: i64
+  fields: i64
+  body: i64
+  end: i64
+  /// Whether the connection stays open afterwards.
+  keep: bool
+}
+
+export struct Request {
+  _text: string
+  _head: Head
+  _number: i64
+
+  method(): ref string { return this._text.slice(0, this._head.methodEnd); }
+
+  /// The path as it was sent, without the query and with escapes such as `%20`.
+  path(): ref string {
+    const target = this._target();
+    return target.slice(0, target.indexOf("?") ?? target.length);
+  }
+
+  /// What follows the `?`, or an empty string.
+  query(): ref string {
+    const target = this._target();
+    const mark = target.indexOf("?") ?? target.length - 1;
+    return target.slice(mark + 1, target.length);
+  }
+
+  /// The value of a header, whatever the case of its name. The first one if there are several.
+  header(name: string): ref string | null {
+    let at = this._head.fields;
+    while (at < this._head.body - 2) {
+      const end = this._text.indexOf("\r\n", at) ?? this._head.body;
+      const colon = this._text.indexOf(":", at) ?? end;
+      if (sameName(this._text.slice(at, colon), name)) return this._text.slice(colon + 1, end).trim();
+      at = end + 2;
+    }
+    return null;
+  }
+
+  body(): ref string { return this._text.slice(this._head.body, this._head.end); }
+
+  _target(): ref string { return this._text.slice(this._head.methodEnd + 1, this._head.targetEnd); }
+}
+
+function refuse(status: i64): Head {
+  return { status: status, methodEnd: 0, targetEnd: 0, fields: 0, body: 0, end: 0, keep: false };
+}
+
+/// Reads the head of the request that `text` starts with.
+///
+/// Refuses whatever another server in front of this one could understand differently: that is how
+/// one request gets smuggled into another.
+function readHead(text: string): Head {
+  const end = text.slice(0, text.length < largestHead() ? text.length : largestHead()).indexOf("\r\n\r\n");
+  if (end == null) return refuse(text.length < largestHead() ? 0 : 431);
+
+  const lineEnd = text.indexOf("\r\n") ?? end;
+  const line = text.slice(0, lineEnd);
+  const methodEnd = line.indexOf(" ");
+  if (methodEnd == null || !isName(line.slice(0, methodEnd))) return refuse(400);
+  const targetEnd = line.indexOf(" ", methodEnd + 1);
+  if (targetEnd == null || !isTarget(line.slice(methodEnd + 1, targetEnd))) return refuse(400);
+  const version = line.slice(targetEnd + 1, line.length);
+  const old = version == "HTTP/1.0";
+  if (!old && version != "HTTP/1.1") return refuse(version.startsWith("HTTP/") ? 505 : 400);
+
+  let keep = !old;
+  let hosts = 0;
+  let size: i64 | null = null;
+  let at = lineEnd + 2;
+  while (at < end) {
+    const fieldEnd = text.indexOf("\r\n", at) ?? end;
+    const field = text.slice(at, fieldEnd);
+    const colon = field.indexOf(":") ?? 0;
+    const name = field.slice(0, colon);
+    const value = field.slice(colon + (colon < field.length ? 1 : 0), field.length).trim();
+    if (!isName(name) || !isText(value)) return refuse(400);
+    if (sameName(name, "host")) hosts++;
+    if (sameName(name, "transfer-encoding")) return refuse(501);
+    if (sameName(name, "content-length")) {
+      const number = parseInt(value);
+      if (size != null || number == null || value[0] < "0") return refuse(400);
+      if (number > largestBody()) return refuse(413);
+      size = number;
+    }
+    if (sameName(name, "connection")) {
+      for (const option of value.split(",")) {
+        if (sameName(option.trim(), "close")) keep = false;
+        if (sameName(option.trim(), "keep-alive") && old) keep = true;
+      }
+    }
+    at = fieldEnd + 2;
+  }
+  if (hosts > 1 || hosts == 0 && !old) return refuse(400);
+
+  const body = end + 4;
+  const last = body + (size ?? 0);
+  return {
+    status: last <= text.length ? 200 : 0, methodEnd: methodEnd, targetEnd: targetEnd,
+    fields: lineEnd + 2, body: body, end: last, keep: keep,
+  };
+}
+
+/// Whether `text` can be the name of a header or a method.
+function isName(text: string): bool {
+  for (const byte of text.bytes()) {
+    const letter = (byte | 32) >= "a" && (byte | 32) <= "z";
+    if (!letter && !(byte >= "0" && byte <= "9") && !"!#$%&'*+-.^_`|~".bytes().includes(byte)) return false;
+  }
+  return text.length > 0;
+}
+
+function isTarget(text: string): bool {
+  for (const byte of text.bytes()) if (byte <= " " || byte == 127) return false;
+  return text.length > 0;
+}
+
+/// Whether `text` can be the value of a header. With a line break in it, it would start another.
+function isText(text: string): bool {
+  for (const byte of text.bytes()) if (byte < " " && byte != "\t" || byte == 127) return false;
+  return true;
+}
+
+/// Compares names of headers, which ignore case.
+function sameName(a: string, b: string): bool {
+  if (a.length != b.length) return false;
+  for (let i = 0; i < a.length; i++) if (lower(a[i]) != lower(b[i])) return false;
+  return true;
+}
+
+function lower(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte; }
+
+// ---- the server ----
+
+struct Connection {
+  /// The start of a request whose rest has not arrived.
+  received: string
+  /// The end of an answer that the client was too slow to take.
+  unsent: string
+  /// Whether to close it once everything is sent.
+  closing: bool
+  /// Whether everything is sent and the client knows. Closing at once would make the system throw
+  /// away answers that are still on their way if the client goes on sending.
+  finished: bool
+}
+
+export struct Server {
+  /// The port it listens on, which is useful after asking for port 0, meaning any that is free.
+  port: i64
+  /// The listening socket and then those of the connections, which have the same positions in
+  /// `_connections`.
+  _sockets: Watched[]
+  _connections: Connection[]
+  /// The socket being looked at, and whether its connection is using the buffers below.
+  _at: i64
+  _busy: bool
+  _received: string
+  _answers: string
+  /// How much of `_received` is dealt with.
+  _done: i64
+  /// Number of the last request handed out, and whether it still needs an answer.
+  _number: i64
+  _waiting: bool
+  _second: i64
+  _date: string
+
+  /// Waits for a request from any connection. The one before gets the status 500 if the program has
+  /// not answered it.
+  mut next(): Request {
+    if (this._waiting) this._answer("", 500, "text/plain", false);
+    while (true) {
+      if (!this._busy) { this._find(); continue; }
+      if (this._connections[this._at].closing) { this._leave(); continue; }
+      const head = readHead(this._received.slice(this._done, this._received.length));
+      if (head.status == 0) { this._leave(); continue; }
+      this._connections[this._at].closing = !head.keep;
+      if (head.status != 200) { this._answer(reason(head.status), head.status, "text/plain", false); continue; }
+
+      const text = this._received.slice(this._done, this._done + head.end).clone();
+      this._done += head.end;
+      this._number++;
+      this._waiting = true;
+      return { _text: text, _head: head, _number: this._number };
+    }
+  }
+
+  /// Answers the request that `next` returned last.
+  mut respond(request: Request, body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8") {
+    if (!this._waiting || request._number != this._number) panic("this request has been answered already");
+    if (status < 200 || status > 999) panic("not the status of an answer");
+    if (!isText(type)) panic("a content type cannot contain line breaks");
+    this._answer(body, status, type, request.method() == "HEAD");
+  }
+
+  /// `headOnly` leaves out the body, but not its length.
+  mut _answer(body: string, status: i64, type: string, headOnly: bool) {
+    this._waiting = false;
+    const closing = this._connections[this._at].closing;
+    mut out = this._answers;
+    out.push("HTTP/1.1 ");
+    status.format(mut out);
+    out.push(" ");
+    out.push(reason(status));
+    out.push("\r\nDate: ");
+    out.push(this._date);
+    // These two never have a body, and saying otherwise confuses clients.
+    const empty = status == 204 || status == 304;
+    if (!empty) {
+      out.push("\r\nContent-Type: ");
+      out.push(type);
+      out.push("\r\nContent-Length: ");
+      body.length.format(mut out);
+    }
+    out.push(closing ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
+    if (!empty && !headOnly) out.push(body);
+  }
+
+  /// Goes on to the next socket that has something to do.
+  mut _find() {
+    if (this._at == this._sockets.length) { this._wait(); return; }
+    if (this._sockets[this._at].ready == 0) { this._at++; return; }
+    if (this._at > 0) { this._enter(); return; }
+    this._accept();
+    this._at++;
+  }
+
+  /// Waits until some socket is ready.
+  // ponytail: `poll` looks at every socket each time, which is a quarter of the time per request
+  // with 64 connections, and more with many idle ones. `kqueue` and `epoll` only return the ready
+  // ones, but each exists on one system only, and Amy cannot leave out code for the other yet.
+  mut _wait() {
+    const paused = this._sockets[0].wanted == 0;
+    unsafe {
+      const count = poll(this._sockets._items, this._sockets.length, paused ? 100 : -1);
+      // Interrupted by a signal, which leaves the old results in place.
+      if (count < 0) for (mut each of this._sockets) each.ready = 0;
+      this._tellTime(time(null));
+    }
+    this._sockets[0].wanted = canRead();
+    this._at = 0;
+  }
+
+  /// Writes the date that every answer has to carry, once a second.
+  mut _tellTime(second: i64) {
+    if (second == this._second) return;
+    this._second = second;
+    this._date = dateText(second);
+  }
+
+  mut _accept() {
+    unsafe {
+      while (true) {
+        const file = accept(this._sockets[0].file, null, null);
+        if (file < 0) {
+          // Nobody is left, or there are too many open files. `poll` would report the second
+          // without end, so new connections have to wait a moment.
+          if (this._sockets[0].ready != 0) this._sockets[0].wanted = 0;
+          return;
+        }
+        this._sockets[0].ready = 0;
+        amy_neverWait(file);
+        // It has probably sent something already.
+        this._sockets.push({ file: file, wanted: canRead(), ready: canRead() });
+        this._connections.push({ received: "", unsent: "", closing: false, finished: false });
+      }
+    }
+  }
+
+  /// Starts with a connection: sends what was left over, or receives.
+  mut _enter() {
+    const at = this._at;
+    if (this._connections[at].received.length > 0) exchange(mut this._received, mut this._connections[at].received);
+    this._busy = true;
+    if (this._connections[at].unsent.length > 0) {
+      exchange(mut this._answers, mut this._connections[at].unsent);
+      // Requests may be waiting in `_received` that were not looked at while the client was slow.
+      if (this._send()) return;
+      // If the client is gone, `poll` reports more than was asked for, again and again.
+      if (this._sockets[at].ready != canWrite()) this._close(); else this._leave();
+      return;
+    }
+    const count = this._receive();
+    // Closed by the client, or broken: then `poll` reports more than was asked for.
+    if (count == 0 || count < 0 && this._sockets[at].ready != canRead()) { this._close(); return; }
+    if (this._connections[at].finished) this._done = this._received.length;
+    if (count < 0 || this._connections[at].finished) this._leave();
+  }
+
+  /// Receives what fits into the buffer. Returns 0 at the end, and less if there is nothing yet.
+  mut _receive(): i64 {
+    mut bytes = this._received._bytes;
+    bytes.reserve(largestHead());
+    unsafe {
+      const count = recv(this._sockets[this._at].file, __address(bytes._items[bytes.length]), bytes._room - bytes.length, 0);
+      if (count > 0) bytes.length += count;
+      return count;
+    }
+  }
+
+  /// Finishes with a connection for now: sends the answers and keeps what is incomplete.
+  mut _leave() {
+    const at = this._at;
+    const sent = this._send();
+    if (sent && this._connections[at].closing && !this._connections[at].finished) {
+      this._connections[at].finished = true;
+      this._done = this._received.length;
+      unsafe { shutdown(this._sockets[at].file, 1); }
+    }
+    this._sockets[at].wanted = sent ? canRead() : canWrite();
+    if (!sent) exchange(mut this._answers, mut this._connections[at].unsent);
+    this._answers._bytes.clear();
+
+    const kept = this._received.length - this._done;
+    if (kept > 0 && this._done > 0) this._received = this._received.slice(this._done, this._received.length).clone();
+    if (kept > 0) exchange(mut this._received, mut this._connections[at].received);
+    else this._connections[at].received = "";
+    this._received._bytes.clear();
+    this._done = 0;
+    this._busy = false;
+    this._at++;
+  }
+
+  /// Sends the answers. Returns whether the client took all of them.
+  mut _send(): bool {
+    let sent = 0;
+    unsafe {
+      const bytes = this._answers._bytes;
+      while (sent < bytes.length) {
+        const count = send(this._sockets[this._at].file, __address(bytes._items[sent]), bytes.length - sent, 0);
+        if (count <= 0) break;
+        sent += count;
+      }
+    }
+    if (sent == this._answers.length) { this._answers._bytes.clear(); return true; }
+    if (sent > 0) this._answers = this._answers.slice(sent, this._answers.length).clone();
+    return false;
+  }
+
+  /// Closes the connection being looked at. The last one takes its place.
+  mut _close() {
+    unsafe { close(this._sockets[this._at].file); }
+    const last = this._sockets.length - 1;
+    this._sockets.swap(this._at, last);
+    this._connections.swap(this._at, last);
+    this._sockets.pop();
+    this._connections.pop();
+    this._received._bytes.clear();
+    this._answers._bytes.clear();
+    this._done = 0;
+    this._busy = false;
+  }
+
+  mut drop() {
+    // The last answer, if the program ends without asking for another request.
+    if (this._busy) this._send();
+    unsafe { for (const each of this._sockets) close(each.file); }
+  }
+}
+
+/// A time in seconds since 1970 as HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
+///
+/// The calendar repeats every 400 years, which are 146097 days. Years are counted from March, so that
+/// the leap day comes last. From "chrono-Compatible Low-Level Date Algorithms" by Howard Hinnant.
+function dateText(time: i64): string {
+  const days = time / 86400;
+  const sinceMarch = days + 719468;
+  const day = sinceMarch % 146097;
+  const year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+  const dayOfYear = day - (365 * year + year / 4 - year / 100);
+  const month = (5 * dayOfYear + 2) / 153;
+  const dayOfMonth = dayOfYear - (153 * month + 2) / 5 + 1;
+  const nextYear = month >= 10 ? 1 : 0;
+
+  const weekday = (days + 4) % 7 * 3;
+  const name = month * 3;
+  let text = `${"SunMonTueWedThuFriSat".slice(weekday, weekday + 3)}, ${twoDigits(dayOfMonth)} `;
+  text += `${"MarAprMayJunJulAugSepOctNovDecJanFeb".slice(name, name + 3)} `;
+  text += `${sinceMarch / 146097 * 400 + year + nextYear} ${twoDigits(time % 86400 / 3600)}:`;
+  return text + `${twoDigits(time % 3600 / 60)}:${twoDigits(time % 60)} GMT`;
+}
+
+function twoDigits(n: i64): string { return n < 10 ? `0${n}` : `${n}`; }
+
+/// Exchanges two texts without copying them.
+function exchange(mut a: string, mut b: string) {
+  unsafe {
+    let kept = __read(a);
+    __write(a, __read(b));
+    __write(b, kept);
+  }
+}
+
+/// Starts a server, or returns `null` if the port is taken or the address is not one of this
+/// computer. Only programs on this computer can connect, unless `address` is `"0.0.0.0"`.
+export function serve(port: i64, address: string = "127.0.0.1"): Server | null {
+  if (port < 0 || port > 65535) return null;
+  const host = address + "\0";
+  let size: i32 = 16;
+  // The family, which is 2 for IPv4 and has the size before it on macOS, the port and the address.
+  let place: u8[] = [0, 2, (port >> 8) as u8, port as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  unsafe {
+    if (amy_onLinux()) place.swap(0, 1);
+    if (inet_pton(2, host._bytes._items, __address(place._items[4])) != 1) return null;
+    const file = socket(2, 1, 0);
+    if (file < 0) return null;
+    // Otherwise the port stays taken for a while after the program ends.
+    let yes: i32 = 1;
+    setsockopt(file, amy_onLinux() ? 1 : 0xffff, amy_onLinux() ? 2 : 4, mut yes, 4);
+    // Send small answers at once. Connections inherit this.
+    setsockopt(file, 6, 1, mut yes, 4);
+    const ready = bind(file, place._items, size) == 0 && listen(file, 1024) == 0 && amy_neverWait(file) == 0;
+    if (!ready || getsockname(file, place._items, mut size) != 0) { close(file); return null; }
+    // Sending to a client that is gone should be an error, not the end of the program.
+    signal(13, 1);
+    const chosen = place[2] as i64 * 256 + place[3];
+    return {
+      port: chosen, _sockets: [{ file: file, wanted: canRead(), ready: 0 }],
+      _connections: [{ received: "", unsent: "", closing: false, finished: false }],
+      _at: 1, _busy: false, _received: "", _answers: "", _done: 0,
+      _number: 0, _waiting: false, _second: 0, _date: "",
+    };
+  }
+}
+
+/// The words that go with a status.
+function reason(status: i64): ref string {
+  if (status == 200) return "OK";
+  if (status == 201) return "Created";
+  if (status == 204) return "No Content";
+  if (status == 301) return "Moved Permanently";
+  if (status == 302) return "Found";
+  if (status == 304) return "Not Modified";
+  if (status == 400) return "Bad Request";
+  if (status == 401) return "Unauthorized";
+  if (status == 403) return "Forbidden";
+  if (status == 404) return "Not Found";
+  if (status == 405) return "Method Not Allowed";
+  if (status == 413) return "Content Too Large";
+  if (status == 429) return "Too Many Requests";
+  if (status == 431) return "Request Header Fields Too Large";
+  if (status == 500) return "Internal Server Error";
+  if (status == 501) return "Not Implemented";
+  if (status == 503) return "Service Unavailable";
+  if (status == 505) return "HTTP Version Not Supported";
+  return "";
+}

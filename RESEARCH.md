@@ -34,6 +34,11 @@ only reported by others.
   passed, and Linux printed the largest `f64` as a number that reads back as infinity.
 - **Rust and JavaScript round ties differently.** 1125899906842624.25 lies exactly between two decimals of
   the shortest length. Rust prints the one ending in 3, JavaScript the even one, and so does Amy.
+- **Closing a connection can destroy an answer.** If the client is still sending when the server closes, the
+  system discards what the client has not read yet. The server now says that it is done, and reads until
+  the client closes.
+- **A client that leaves can cost a whole processor.** `poll` reports its socket as broken every time, so a
+  server that keeps waiting to send the rest of an answer never sleeps again.
 - **`cold` spreads.** Marking the function that grows an array as rarely used made LLVM treat every
   function that always calls it the same way, and optimise those for size. Filling an array took twice
   as long. `noinline` was the right word.

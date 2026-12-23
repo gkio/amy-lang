@@ -156,6 +156,8 @@ row[0] = 30
 print(grid)                      // [[1, 2], [30, 4]]
 ```
 
+Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither.
+
 A function that returns a borrow says so with `ref`. The result counts as borrowed from every argument
 the function borrowed.
 
@@ -313,13 +315,41 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 
 `"process"`: `args(): string[]`, `quit(code)`.
 
+`"http"`: a server for HTTP/1.1.
+
+```ts
+import { serve } from "http"
+
+let server = serve(8080)
+if (server == null) panic("port 8080 is taken")
+while (true) {
+  const request = server.next()
+  const name = request.header("x-name") ?? "you"
+  if (request.path() == "/hello") server.respond(request, `Hello ${name}`)
+  else server.respond(request, "Not found", 404)
+}
+```
+
+| | |
+| --- | --- |
+| `serve(port, address = "127.0.0.1")` | a server, or `null` if it cannot listen there; `"0.0.0.0"` lets other computers connect |
+| `server.next()` | waits for the next request from any connection |
+| `server.respond(request, body, status = 200, type = "text/plain; charset=utf-8")` | answers it |
+| `request.method()`, `.path()`, `.query()`, `.body()` | borrow parts of the request, as they were sent |
+| `request.header(name)` | the value of a header, or `null` |
+
+One thread serves all connections and keeps them open between requests. A request that gets no answer
+before the next call of `next` is answered with status 500. The server refuses malformed requests, bodies
+over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. It does not have time limits, other
+headers in answers or HTTPS yet, so do not put it on the internet without another server in front.
+
 ## Not implemented
 
 These are parsed and then rejected: arrow functions and function types, `throw`, `try`, `for...in`.
 
 These do not exist yet: closures, maps and sets, comparing whole structs or arrays,
 destructuring, `T | null` for a struct containing itself, errors that say why something failed,
-threads, async, networking, JSON, regular expressions, a formatter, a language server and a package
+threads, async, sockets, HTTP requests to others, JSON, regular expressions, a formatter, a language server and a package
 manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

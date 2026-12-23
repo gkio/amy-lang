@@ -25,6 +25,7 @@ pub fn compile(path: &str, sanitize: bool) -> Result<String, String> {
 const STANDARD: &[(&str, &str)] = &[
     ("core", include_str!("../std/core.amy")),
     ("fs", include_str!("../std/fs.amy")),
+    ("http", include_str!("../std/http.amy")),
     ("process", include_str!("../std/process.amy")),
 ];
 
