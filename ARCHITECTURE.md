@@ -31,6 +31,8 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `places.rs` | what a program knows about its source, for reports of failures |
 | `check/ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `lsp.rs`, `lsp/` | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
+| `profile.rs`, `profile/` | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
+| `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
 | `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `std/*.amy` | the standard library, written in Amy and built into the compiler |

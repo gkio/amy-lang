@@ -17,6 +17,7 @@ use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::{Map, Name, Set};
 use crate::pool::Id;
+use crate::profile::phases::{recording, timed};
 use crate::source::{err, Diag, Res, Source, Sources, Span};
 use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
 pub use ask::{meanings, offers, Kind};
@@ -62,6 +63,10 @@ pub struct Program {
     pub tables: Vec<E>,
     /// The name of each function, as in `f` and `Point.f`.
     pub names: Vec<String>,
+    /// The names of struct types, unions and enums, by their numbers.
+    pub structs: Vec<Name>,
+    pub unions: Vec<Name>,
+    pub enums: Vec<Name>,
     pub externs: Vec<Extern>,
     /// For each file, the libraries that its `extern` functions are in. A file comes after those it imports.
     pub libraries: Vec<Vec<Library>>,
@@ -173,7 +178,7 @@ impl Entry {
 pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
     let mut implied = Set::default();
     loop {
-        match attempt(modules, sources, entries, tests, &implied) {
+        match timed("round of checking*", |_| format!("with {} things implied", implied.len()), || attempt(modules, sources, entries, tests, &implied)) {
             Err(found) => implied.extend(found),
             Ok(result) => return result,
         }
@@ -197,11 +202,13 @@ fn attempt(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Opti
     }
     let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
     let calls_back = c.calls_back;
+    let structs = c.structs.iter().map(|s| s.decl.name).collect();
+    let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
     let (names, functions) = c.instances.into_iter().map(|i| match i.state {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, externs: c.externs, libraries, calls_back, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside }))
+    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, calls_back, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside }))
 }
 
 struct Checker<'a> {
@@ -790,7 +797,8 @@ impl<'a> Checker<'a> {
         let env: Vec<_> = self.tparams(decl).into_iter().zip(targs).collect();
         let user = self.instances[id].user;
         let caller = (std::mem::replace(&mut self.f, Frame::new(VOID)), std::mem::replace(&mut self.user, user));
-        let checked = self.within(self.decls[decl].module, env.clone(), |c| c.function_body(decl));
+        let name = if recording() { self.instances[id].name.clone() } else { String::new() };
+        let checked = timed("check a function", |_| name, || self.within(self.decls[decl].module, env.clone(), |c| c.function_body(decl)));
         (self.f, self.user) = caller;
         self.instances[id].state = match checked {
             Ok(function) => State::Done(Box::new(function)),
@@ -999,7 +1007,7 @@ impl<'a> Checker<'a> {
         let checked = self.complete(ret, code.span).and_then(|()| self.resolve(&mut code));
         self.go_on(checked, ())?;
         // Who owns what does not change what anything is.
-        let locals = if self.question.is_some() { locals } else { self.own(&params, locals, &mut code)? };
+        let locals = if self.question.is_some() { locals } else { timed("own", |_| String::new(), || self.own(&params, locals, &mut code))? };
         Ok(Function { params, ret, locals, code, fails: false })
     }
 

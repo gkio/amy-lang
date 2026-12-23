@@ -13,6 +13,7 @@
 <p align="center">
   <a href="#try-it">Try it</a> &nbsp;·&nbsp;
   <a href="#a-tour">A tour</a> &nbsp;·&nbsp;
+  <a href="#profiler">Profiler</a> &nbsp;·&nbsp;
   <a href="#speed">Speed</a> &nbsp;·&nbsp;
   <a href="#what-is-missing">What is missing</a> &nbsp;·&nbsp;
   <a href="SPEC.md">The language</a>
@@ -77,6 +78,7 @@ amy run hello.amy
 | `amy test [file or folder]` | [run tests](#tests-in-amy): a file, or every `*.test.amy` in a folder and those inside it |
 | `amy build file.amy -o out` | make an executable that needs nothing else |
 | `amy ir file.amy` | show the generated LLVM IR |
+| `amy profile run file.amy` | [say what is slow](#profiler) and which line causes it, as JSON for coding agents |
 | `amy lsp` | answer an editor while you type |
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks.
@@ -328,6 +330,66 @@ no more than that line. Nothing is kept on the disk, and there is nothing to con
 [SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions, and what goes
 to C and back.
 
+## Profiler
+
+`amy profile` says what a program spends time and memory on, and which line causes it. It is made for coding agents: every
+command prints one JSON object, small enough to read whole, and says what to ask next. For people, `| jq` makes it readable.
+
+```ts
+struct Person { name: string, age: i64 }
+
+function people(name: string, count: i64): Person[] {
+  const all: Person[] = []
+  for (let i = 0; i < count; i++) all.push({ name: name, age: i })
+  return all
+}
+
+for (let i = 0; i < 500; i++) print(people("x".repeat(100), 10000).length)
+```
+
+```sh
+amy profile run people.amy                       # runs it once: the most expensive places, and what to do next
+amy profile show latest --focus F1               # lines, callers and possible causes of the first one, without a new run
+```
+
+Every person owns their name, so the compiler copies the text 10,000 times in each round. No line says so, but the profiler
+does. This is the first finding on a Linux server, shortened:
+
+```json
+{
+  "id": "F1", "kind": "cpu", "operation": "implicit-copy", "value": 118.649, "of": "cpu_ms", "share": 0.797,
+  "requested_by": { "function": "people", "at": "people.amy:5:52" }, "via": "copyText",
+  "hypothesis": "a borrowed text is stored or returned, so each time it is copied",
+  "or": "the copy is needed, and the cost is only that of many allocations",
+  "check": "`--collect memory` counts copies and their bytes at this line"
+}
+```
+
+| To find out | |
+| --- | --- |
+| what takes the time | `amy profile run app.amy -- its arguments` |
+| what allocates and copies, and what is still held | `amy profile run --collect memory app.amy` |
+| exactly how often each function and loop runs | `amy profile run --collect counts app.amy` |
+| why only some runs are slow | `amy profile run --repeat 20 app.amy` |
+| whether a change made it faster | `amy profile compare old.amy new.amy` |
+| what changed between two runs | `amy profile diff app-1 app-2` |
+| why compiling takes long, or the executable is large | `amy profile build app.amy` |
+| what a word, a unit or an exit status means | `amy profile help` |
+
+**`run` says where to look, only `compare` says whether it helped.** Watching a program costs time: a few percent where it
+computes, up to half more where it allocates a lot. `compare` runs ordinary builds in turns, without watching them, and says so
+if the difference is too small to know.
+
+**For an agent**, one line in `AGENTS.md` or `CLAUDE.md` is enough:
+
+```text
+To find out why an Amy program is slow or needs much memory, start with `amy profile help`.
+```
+
+Ordinary builds have nothing of this in them, and nothing leaves your computer. It works on macOS and Linux; on Linux it knows
+no numbers of instructions and energy. [docs/profiler.md](docs/profiler.md) explains the findings, how it works and what it
+cannot see.
+
 ## Speed
 
 Every program uses the same algorithm in all languages and has to print the same result before it is measured. The bars
@@ -440,7 +502,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **C libraries** | functions with any number of arguments, functions for C, linking | passing structs, making bindings from headers |
 | **Network** | a server for HTTP/1.1 | HTTPS, time limits, sockets, requests to others |
 | **Concurrency** | | threads, async |
-| **Tools** | `run`, `watch`, `test`, `build`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
+| **Tools** | `run`, `watch`, `test`, `build`, `profile`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |
 
 Not planned: classes with inheritance, prototypes, `any`, `undefined` and `eval`.

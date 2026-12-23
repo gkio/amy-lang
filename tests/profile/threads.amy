@@ -1,0 +1,24 @@
+// Eight threads that do the same amount of work, and make texts.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (sum: Ptr<i64>) => Ptr<u8>, sum: Ptr<i64>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+function spin(seed: i64): i64 {
+  let x = seed;
+  for (let i = 0; i < 2000000; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function work(sum: Ptr<i64>): Ptr<u8> {
+  unsafe {
+    const first = sum[0];
+    for (let seed = first; seed < first + 8; seed++) sum[0] += spin(seed) + "abc".repeat(seed + 8).length;
+  }
+  return null;
+}
+const threads: i64[] = [];
+const sums: i64[] = [];
+for (let i = 0; i < 8; i++) { threads.push(0); sums.push(i * 8); }
+let sum = 0;
+unsafe {
+  for (let i = 0; i < 8; i++) sum += pthread_create(__address(threads[i]), null, work, __address(sums[i])) as i64;
+  for (let i = 0; i < 8; i++) { sum += pthread_join(threads[i], null) as i64; sum += sums[i]; }
+}
+print(`${sum}`);

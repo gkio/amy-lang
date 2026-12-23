@@ -189,6 +189,16 @@ impl E {
         found
     }
 
+    /// Where the first part of it is that somebody wrote.
+    pub fn first_span(&self) -> Option<Span> {
+        if self.span != Span::default() {
+            return Some(self.span);
+        }
+        let mut found = None;
+        self.each(&mut |child| found = found.or_else(|| child.first_span()));
+        found
+    }
+
     pub fn is_place(&self) -> bool {
         matches!(self.k, K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_))
     }

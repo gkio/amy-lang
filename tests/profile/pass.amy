@@ -1,0 +1,15 @@
+// Prints its input, whatever that is.
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function malloc(size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+unsafe {
+  const bytes = malloc(65536);
+  while (true) {
+    const got = read(0, bytes, 65536);
+    if (got <= 0) break;
+    let at = 0;
+    while (at < got) at += write(1, __address(bytes[at]), got - at);
+  }
+  free(bytes);
+}

@@ -1,0 +1,36 @@
+// Sleeps often for a short time while others work. No sleep may end early, whoever watches.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+import { now } from "clock";
+extern function poll(files: Ptr<u8>, count: i64, milliseconds: i32): i32;
+extern function usleep(microseconds: u32): i32;
+function spin(rounds: i64): i64 {
+  let x = 1;
+  for (let i = 0; i < rounds; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function early(sum: Ptr<u8>): Ptr<u8> {
+  let early = 0;
+  for (let i = 0; i < 200; i++) {
+    spin(20000);
+    const slept = now();
+    unsafe {
+      const failed = i % 2 == 0 ? poll(null, 0, 1) : usleep(1000);
+      if (failed != 0 || now() - slept < 1000000) early++;
+    }
+  }
+  unsafe { (sum as Ptr<i64>)[0] = early; }
+  return sum;
+}
+function busy(sum: Ptr<u8>): Ptr<u8> {
+  unsafe { (sum as Ptr<i64>)[0] = spin(40000000) < 0 ? 1 : 0; }
+  return sum;
+}
+unsafe {
+  const threads = [0, 0, 0];
+  const sums = [0, 0, 0];
+  let failed = pthread_create(__address(threads[2]), null, busy, __address(sums[2]) as Ptr<u8>);
+  for (let i = 0; i < 2; i++) failed += pthread_create(__address(threads[i]), null, early, __address(sums[i]) as Ptr<u8>);
+  for (let i = 0; i < 3; i++) failed += pthread_join(threads[i], null);
+  print(`${failed as i64 + sums[0] + sums[1] + sums[2]}`);
+}

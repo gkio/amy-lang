@@ -3,6 +3,7 @@ mod build;
 mod cache;
 mod check;
 mod codegen;
+mod debug;
 mod events;
 mod excerpt;
 mod heap;
@@ -20,6 +21,7 @@ mod parse;
 mod places;
 mod pool;
 mod powers;
+mod profile;
 mod source;
 mod test;
 mod types;
@@ -42,6 +44,7 @@ const USAGE: &str = "usage:
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
+  amy profile help                 say what a program spends time and memory on, as JSON for coding agents
   amy lsp                          answer an editor on standard input and output
 
   --sanitize, right after the command, makes the program report invalid memory accesses and
@@ -79,6 +82,7 @@ fn main() -> ExitCode {
         ["test", path] if !path.starts_with('-') => test::test(Some(path), soon),
         ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["profile", ref rest @ ..] => Ok(profile::main(rest)),
         ["lsp"] | ["lsp", "--stdio"] => Ok(lsp::serve()),
         // Not for people: one of the processes that work for the one above.
         ["lsp", "--worker"] => Ok(on_big_stack(lsp::work)),

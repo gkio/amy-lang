@@ -1,0 +1,9 @@
+// Ends in the way that its argument says.
+import { args, quit } from "process";
+extern function abort(): void
+const how = args().length > 0 ? args()[0].clone() : "";
+print(`before ${"x".repeat(2000).length}`);
+if (how == "quit") quit(3);
+if (how == "panic") { const none: i64[] = []; print(`${none[args().length]}`); }
+if (how == "abort") unsafe { abort(); }
+if (how == "forever") { let x = 1; while (x != 0) x = (x * 31 + 7) % 1000003 + 1; }

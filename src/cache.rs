@@ -64,16 +64,25 @@ impl Programs {
         let _ = fs::remove_file(&self.unfinished);
     }
 
+    /// Whether a program was compiled before.
+    pub fn has(&self, generated: &Generated) -> bool {
+        self.place(generated).exists()
+    }
+
+    fn place(&self, Generated { ir, libraries, .. }: &Generated) -> PathBuf {
+        let what = (ir, format!("{:?}", self.clang()), build::link_arguments(libraries), own_libraries(libraries));
+        self.folder.join(format!("{:016x}", hash(&what)))
+    }
+
     /// Returns the command that runs a program, compiling it only if that was not done yet.
-    pub fn program(&mut self, Generated { ir, libraries, .. }: &Generated) -> Result<Command, String> {
+    pub fn program(&mut self, generated: &Generated) -> Result<Command, String> {
+        let Generated { ir, libraries, .. } = generated;
         let told = build::link_arguments(libraries);
         if told != build::link_arguments(&self.libraries) {
             self.close();
         }
         self.libraries.clone_from(libraries);
-        let mut hasher = DefaultHasher::new();
-        (ir, format!("{:?}", self.clang()), told, own_libraries(libraries)).hash(&mut hasher);
-        let program = self.folder.join(format!("{:016x}", hasher.finish()));
+        let program = self.place(generated);
         // The sanitizer's library belongs to one version of clang, which may have been replaced since.
         if self.mode == Mode::Sanitized || !mark_used(&program) {
             fs::create_dir_all(&self.folder).map_err(|e| look::error(&format!("cannot create {}: {e}", self.folder.display())))?;
@@ -94,7 +103,13 @@ impl Programs {
     }
 }
 
-fn folder() -> Option<PathBuf> {
+pub fn hash(what: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn folder() -> Option<PathBuf> {
     let caches = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
     let usual = if cfg!(target_os = "macos") { "Library/Caches" } else { ".cache" };
     Some(caches.or_else(|| Some(std::env::home_dir()?.join(usual)))?.join("amy"))
@@ -102,7 +117,7 @@ fn folder() -> Option<PathBuf> {
 
 /// What tells versions of these libraries apart that someone keeps outside of the system, since they can end up inside
 /// of a program. Those of the system are updated with it, and stay compatible.
-fn own_libraries(libraries: &[String]) -> Vec<(Stamp, PathBuf)> {
+pub fn own_libraries(libraries: &[String]) -> Vec<(Stamp, PathBuf)> {
     if libraries.is_empty() {
         return Vec::new();
     }
@@ -116,12 +131,12 @@ fn own_libraries(libraries: &[String]) -> Vec<(Stamp, PathBuf)> {
 }
 
 /// Returns whether `program` exists.
-fn mark_used(program: &Path) -> bool {
+pub fn mark_used(program: &Path) -> bool {
     File::open(program).and_then(|file| file.set_modified(SystemTime::now())).is_ok()
 }
 
 /// Failing to delete is no reason not to run a program, and the next build tries again.
-fn delete_unused(folder: &Path) {
+pub fn delete_unused(folder: &Path) {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let used = entry.metadata().and_then(|data| data.modified());
         if used.is_ok_and(|used| used.elapsed().is_ok_and(|ago| ago > KEPT)) {

@@ -1,0 +1,3 @@
+// Prints what it was given: arguments, then its input.
+import { args } from "process";
+for (const arg of args()) print(`[${arg}]`);

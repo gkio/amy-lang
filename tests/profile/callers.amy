@@ -1,0 +1,9 @@
+// `spin` gets nine tenths of its work from `heavy`.
+function spin(rounds: i64): i64 {
+  let x = 1;
+  for (let i = 0; i < rounds; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function heavy(): i64 { return spin(27000000); }
+function light(): i64 { return spin(3000000); }
+print(`${heavy() + light()}`);

@@ -1,0 +1,25 @@
+// Becomes two processes. What the second one does is not this one's.
+extern function fork(): i32;
+extern function waitpid(process: i32, status: Ptr<i32>, options: i32): i32;
+extern function _exit(status: i32): void;
+extern function poll(files: Ptr<u8>, count: i64, milliseconds: i32): i32;
+extern function malloc(size: i64): Ptr<u8>;
+extern function free(memory: Ptr<u8>): void;
+function allocate(count: i64): void {
+  for (let i = 0; i < count; i++) unsafe {
+    const memory = malloc(100);
+    poll(memory, 0, 0);
+    free(memory);
+  }
+}
+unsafe {
+  allocate(10);
+  const child = fork();
+  if (child == 0) {
+    allocate(50000);
+    _exit(0);
+  }
+  let status: i32 = 1;
+  waitpid(child, __address(status), 0);
+  print(`${status}`);
+}

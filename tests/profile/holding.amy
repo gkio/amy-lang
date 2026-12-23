@@ -1,0 +1,48 @@
+// Threads that need the same lock. One function holds it for long, and another one often, but never for long.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+extern function malloc(size: i64): Ptr<u8>;
+extern function pthread_mutex_init(lock: Ptr<u8>, attributes: Ptr<u8>): i32;
+extern function pthread_mutex_lock(lock: Ptr<u8>): i32;
+extern function pthread_mutex_unlock(lock: Ptr<u8>): i32;
+function spin(rounds: i64): i64 {
+  let x = 1;
+  for (let i = 0; i < rounds; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function careless(lock: Ptr<u8>): Ptr<u8> {
+  unsafe {
+    let sum = 0;
+    for (let i = 0; i < 40; i++) {
+      pthread_mutex_lock(lock);
+      sum += spin(300000);
+      pthread_mutex_unlock(lock);
+      // The others need it more often than they would get it otherwise.
+      sum += spin(100000);
+    }
+    if (sum < 0) panic("impossible");
+    return lock;
+  }
+}
+function brief(lock: Ptr<u8>): Ptr<u8> {
+  unsafe {
+    let sum = 0;
+    for (let i = 0; i < 4000; i++) {
+      pthread_mutex_lock(lock);
+      sum += spin(10);
+      pthread_mutex_unlock(lock);
+      sum += spin(1000);
+    }
+    if (sum < 0) panic("impossible");
+    return lock;
+  }
+}
+unsafe {
+  const lock = malloc(256);
+  pthread_mutex_init(lock, null);
+  const threads = [0, 0, 0];
+  let failed = pthread_create(__address(threads[0]), null, careless, lock);
+  for (let i = 1; i < 3; i++) failed += pthread_create(__address(threads[i]), null, brief, lock);
+  for (let i = 0; i < 3; i++) failed += pthread_join(threads[i], null);
+  print(`${failed == 0}`);
+}

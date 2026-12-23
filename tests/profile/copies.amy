@@ -1,0 +1,8 @@
+// Each `Person` needs a text of its own, so the compiler copies `name` 5000 times. Nobody wrote that.
+struct Person { name: string, age: i64 }
+function people(name: string, count: i64): Person[] {
+  const all: Person[] = [];
+  for (let i = 0; i < count; i++) all.push({ name: name, age: i });
+  return all;
+}
+print(`${people("x".repeat(1000), 5000).length}`);

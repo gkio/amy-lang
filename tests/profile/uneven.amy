@@ -1,0 +1,20 @@
+// Three threads, of which one has nearly all the work.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+function spin(rounds: i64): i64 {
+  let x = 1;
+  for (let i = 0; i < rounds; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function work(rounds: Ptr<u8>): Ptr<u8> {
+  if (spin(rounds as i64) < 0) panic("impossible");
+  return rounds;
+}
+unsafe {
+  const threads = [0, 0, 0];
+  const rounds = [60000000, 1000000, 1000000];
+  let failed = 0;
+  for (let i = 0; i < 3; i++) failed += pthread_create(__address(threads[i]), null, work, rounds[i] as Ptr<u8>) as i64;
+  for (let i = 0; i < 3; i++) failed += pthread_join(threads[i], null) as i64;
+  print(`${failed == 0}`);
+}

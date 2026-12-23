@@ -1,0 +1,37 @@
+// Works on a stack that the thread did not begin with. A handler of signals can have one.
+extern function sigaltstack(stack: Ptr<i64>, old: Ptr<i64>): i32;
+extern function signal(number: i32, action: (number: i32) => void): Ptr<u8>;
+extern function sigaction(signal: i32, action: Ptr<i64>, old: Ptr<i64>): i32;
+extern function raise(signal: i32): i32;
+extern function malloc(size: i64): Ptr<u8>;
+import { args } from "process";
+
+function spin(rounds: i64): i64 {
+  let x = 1;
+  for (let i = 0; i < rounds; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function elsewhere(): i64 { return spin(60000000); }
+function handle(signal: i32) {
+  const texts: string[] = [];
+  for (let i = 0; i < 3000; i++) texts.push("x".repeat(100 + i % 2));
+  print(`${elsewhere() > 0} ${texts.length}`);
+}
+
+const isMac = args()[0] == "macos";
+unsafe {
+  const size = 1 << 18;
+  const memory = malloc(size) as i64;
+  // The order of size and flags is another one on Linux.
+  const stack = isMac ? [memory, size, 0] : [memory, 0, size];
+  const number = isMac ? 30 as i32 : 10 as i32;
+  signal(number, handle);
+  // The one before, which is the address of `handle`.
+  const code = signal(number, handle) as i64;
+  const action: i64[] = [code];
+  if (isMac) action.push(1 << 32);
+  else { for (let i = 0; i < 16; i++) action.push(0); action.push(1 << 27); action.push(0); }
+  if (sigaltstack(__address(stack[0]), null) != 0) panic("no stack");
+  if (sigaction(number, __address(action[0]), null) != 0) panic("no handler");
+  raise(number);
+}

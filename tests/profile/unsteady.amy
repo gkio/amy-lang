@@ -1,0 +1,16 @@
+// Is slow the third time of six. Counts its runs in the file that its argument names.
+import { readFile, writeFile } from "fs";
+import { args } from "process";
+function spin(rounds: i64): i64 {
+  let x = 1;
+  for (let i = 0; i < rounds; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function usual(): i64 { return spin(6000000); }
+function rare(): i64 { return spin(60000000); }
+const path = args()[0];
+const before = try readFile(path) catch "";
+try writeFile(path, before + "x");
+let sum = usual();
+if (before.length % 6 == 2) sum += rare();
+print(`${sum > 0}`);

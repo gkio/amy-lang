@@ -1,0 +1,22 @@
+// More threads at once than there are places for.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+extern function poll(files: Ptr<u8>, count: i64, milliseconds: i32): i32;
+extern function malloc(size: i64): Ptr<u8>;
+extern function free(memory: Ptr<u8>): void;
+function wait(argument: Ptr<u8>): Ptr<u8> {
+  unsafe {
+    const memory = malloc(100);
+    poll(memory, 0, 300);
+    free(memory);
+  }
+  return argument;
+}
+let failed = 0;
+const threads: i64[] = [];
+for (let i = 0; i < 300; i++) threads.push(0);
+unsafe {
+  for (let i = 0; i < 300; i++) failed += pthread_create(__address(threads[i]), null, wait, null) as i64;
+  for (let i = 0; i < 300; i++) failed += pthread_join(threads[i], null) as i64;
+}
+print(`${failed}`);

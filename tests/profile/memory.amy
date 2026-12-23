@@ -1,0 +1,21 @@
+// `turnover` makes 20000 texts of 100 bytes and keeps none. `keep` makes 100 arrays of 80000 bytes and keeps all.
+function turnover(): i64 {
+  let sum = 0;
+  for (let i = 0; i < 20000; i++) {
+    const text = "0123456789".repeat(10);
+    sum += text.length;
+  }
+  return sum;
+}
+function keep(): i64[][] {
+  const all: i64[][] = [];
+  for (let i = 0; i < 100; i++) {
+    const one: i64[] = [];
+    one.reserve(10000);
+    one.push(i);
+    all.push(one);
+  }
+  return all;
+}
+const kept = keep();
+print(`${turnover()} ${kept.length}`);

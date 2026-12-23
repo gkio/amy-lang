@@ -1,0 +1,4 @@
+import { sleep } from "clock";
+function pause() { sleep(300); }
+pause();
+print("done");

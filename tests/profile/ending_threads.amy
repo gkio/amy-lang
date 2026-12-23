@@ -1,0 +1,21 @@
+// Threads that begin and end all the time, so that some are seen while their stack is already gone.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+function spin(rounds: i64): i64 {
+  let x = 1;
+  for (let i = 0; i < rounds; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+function short(argument: Ptr<u8>): Ptr<u8> {
+  if (spin(3000) < 0) panic("impossible");
+  return argument;
+}
+let failed = 0;
+for (let i = 0; i < 3000; i++) {
+  unsafe {
+    const threads = [0, 0, 0, 0];
+    for (let j = 0; j < 4; j++) failed += pthread_create(__address(threads[j]), null, short, null) as i64;
+    for (let j = 0; j < 4; j++) failed += pthread_join(threads[j], null) as i64;
+  }
+}
+print(`${failed}`);

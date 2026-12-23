@@ -1,0 +1,30 @@
+// Texts that are gone at once, texts that stay for a while, and texts that another thread gives back.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+function short(count: i64): i64 {
+  let sum = 0;
+  for (let i = 0; i < count; i++) { const text = "s".repeat(200 + i % 2); sum += text.length; }
+  return sum;
+}
+function long(count: i64): i64 {
+  const texts: string[] = [];
+  for (let i = 0; i < count; i++) texts.push("l".repeat(200 + i % 2));
+  return texts.length;
+}
+function made(argument: Ptr<u8>): Ptr<u8> {
+  unsafe {
+    const texts = argument as Ptr<string[]>;
+    for (let i = 0; i < 3000; i++) texts[0].push("m".repeat(200 + i % 2));
+  }
+  return argument;
+}
+function handed(): i64 {
+  const texts: string[] = [];
+  let thread = 0;
+  unsafe {
+    if (pthread_create(__address(thread), null, made, __address(texts) as Ptr<u8>) != 0) panic("no thread");
+    pthread_join(thread, null);
+  }
+  return texts.length;
+}
+print(`${short(5000)} ${long(4000)} ${handed()}`);

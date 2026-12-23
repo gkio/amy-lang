@@ -2,6 +2,7 @@
 use crate::ast::{Import, Module};
 use crate::check::{Entry, Loaded, Program};
 use crate::codegen::Generated;
+use crate::profile::phases::timed;
 use crate::source::{Diag, Source, Sources, Span};
 use crate::{check, codegen, intern, lex, look, parse};
 use std::collections::{BTreeSet, HashMap};
@@ -56,10 +57,20 @@ pub struct Files<'a> {
 impl Files<'_> {
     /// Finds out what everything in them means, or makes the full error report.
     pub fn check(&self) -> Result<Program, String> {
-        check::check(&self.modules, self.sources, &self.entries, self.tests).map_err(|errors| {
+        timed("check*", |_| String::new(), || check::check(&self.modules, self.sources, &self.entries, self.tests)).map_err(|errors| {
             let columns = look::columns();
             errors.iter().map(|d| self.sources.report(d, columns)).collect::<Vec<_>>().join("\n")
         })
+    }
+
+    /// The path and text of every file, with those of the standard library.
+    pub fn texts(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.modules.iter().map(|loaded| (self.sources.path(loaded.source), loaded.source.text))
+    }
+
+    /// Makes LLVM IR, or the full error report. `generate` is one of the functions of `codegen.rs`.
+    pub fn compile<G>(&self, mode: Mode, generate: impl FnOnce(&Program, &Sources, Mode) -> G) -> Result<G, String> {
+        self.check().map(|program| timed("generate*", |_| String::new(), || generate(&program, self.sources, mode)))
     }
 }
 
@@ -215,6 +226,12 @@ impl Loader {
         !self.modules[file].module.extends.is_empty()
     }
 
+    /// The program that starts at `path`.
+    pub fn whole(&mut self, path: &Path) -> Result<Files<'_>, String> {
+        let entry = self.load(path)?;
+        self.files(&[Entry::whole(entry)], false)
+    }
+
     /// The program that runs `entries` one after another. With `tests`, it reports to `amy test`.
     pub fn files(&mut self, entries: &[Entry], tests: bool) -> Result<Files<'_>, String> {
         // Nothing in the standard library is missing.
@@ -253,7 +270,7 @@ impl Loader {
         }
         let source = match self.open.as_ref().and_then(|open| open.get(&key.0)) {
             Some(text) => self.sources.open(path, text),
-            None => self.sources.load(path),
+            None => timed("read", |_| path.display().to_string(), || self.sources.load(path)),
         };
         self.module(key, path.parent().unwrap_or(Path::new("")), source.map_err(unreadable)?, false)
     }
@@ -306,7 +323,8 @@ impl Loader {
             let cursor = if standard { None } else { self.cursor.take() };
             parse::parse_partly(&lex::lex_partly(source, cursor))
         } else {
-            lex::lex(source).and_then(|tokens| parse::parse(&tokens))?
+            let tokens = timed("lex", |_| self.sources.path(source).to_string(), || lex::lex(source))?;
+            timed("parse", |_| self.sources.path(source).to_string(), || parse::parse(&tokens))?
         };
         let id = self.add(module, folder, source, standard)?;
         self.loaded.insert(key, Some(id));
@@ -358,13 +376,30 @@ pub enum Mode {
     Quick,
     /// Reports invalid memory accesses and leaks.
     Sanitized,
+    /// For `amy profile`: as fast as `Fast`, and says of its code where it comes from.
+    Profiled,
+    /// The same, but each copy that the library asks for is a call that can be watched, even of a known size.
+    Traced,
+    /// Like `Profiled`, and counts how often each function and loop runs, which costs some of the speed.
+    Counted,
+}
+
+impl Mode {
+    pub fn is_observed(self) -> bool {
+        matches!(self, Mode::Profiled | Mode::Traced | Mode::Counted)
+    }
+
+    /// Whether the program should run as fast as it can.
+    pub fn is_fast(self) -> bool {
+        self == Mode::Fast || self.is_observed()
+    }
 }
 
 /// The command that makes an executable from LLVM IR, without the files.
 pub fn clang(mode: Mode) -> Command {
     let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
     clang.args(match mode {
-        Mode::Fast => &["-O3"][..],
+        Mode::Fast | Mode::Profiled | Mode::Traced | Mode::Counted => &["-O3"][..],
         Mode::Quick => &["-O0", "-mllvm", "-global-isel=0"],
         // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
         Mode::Sanitized => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=address"],

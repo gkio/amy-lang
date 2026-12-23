@@ -584,7 +584,7 @@ const LARGEST_BOX = 1024;
 const LARGE_BLOCK = 4194304;
 
 /// Whether boxes come from pages. Not in programs with several threads, since a page belongs to one, nor in those that
-/// check their own use of memory.
+/// check their own use of memory or tell `amy profile` about it.
 extern function amy_hasPages(): bool;
 /// The `Shelf` of every size, in steps of 8 bytes. In place of the first are the `Spares`.
 extern function amy_shelves(): Ptr<Shelf>;
