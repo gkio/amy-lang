@@ -190,7 +190,7 @@ impl Checker<'_> {
         }
         let mut checked = Vec::new();
         for (arg, ty) in args.ids().zip(params) {
-            checked.push(self.argument(arg, Mode::Borrow, ty)?);
+            checked.push(self.argument(arg, None, ty)?);
         }
         // The function itself comes last. So in `f(f(x))`, the inner call is over before the outer one borrows `f`.
         checked.push(self.pass(place, Mode::Borrow)?);
@@ -236,13 +236,13 @@ impl Checker<'_> {
         self.f.known.contains(&l) || self.captures().iter().any(|c| c.local == l && c.present)
     }
 
-    /// Checks that the outer variable `l` stands for may be changed, and notes that it is.
-    pub(super) fn change_captured(&mut self, l: L, span: Span) -> Res<()> {
+    /// Checks that the outer variable `l` stands for may be changed, as in `require_mutable`, and notes that it is.
+    pub(super) fn change_captured(&mut self, l: L, within: bool, span: Span) -> Res<()> {
         let i = self.captures().iter().position(|c| c.local == l).expect("every such local has an entry");
         let outer = self.captures()[i].outer;
         self.outside(|c| {
             let place = c.place_of(outer, span);
-            c.require_mutable(&place)
+            c.require_mutable(&place, within)
         })?;
         self.f.outer.as_mut().unwrap().captures[i].changed = true;
         Ok(())

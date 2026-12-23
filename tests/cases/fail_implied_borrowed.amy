@@ -1,0 +1,7 @@
+struct Book { title: string }
+function add(books: Book[]) { books.push({ title: "b" }) }
+let books: Book[] = [{ title: "a" }]
+const first = books[0]
+add(books)
+print(first.title)
+//! 5: cannot change `books` here

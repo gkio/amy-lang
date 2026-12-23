@@ -1,0 +1,5 @@
+const xs = [1]
+xs.push(2)
+xs = [3]
+//! 3: cannot change `xs`; declare it with `let`
+//? one report

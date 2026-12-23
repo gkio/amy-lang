@@ -337,7 +337,7 @@ impl Parser<'_> {
         let span = self.tokens.list[self.pos - 1].span;
         let tparams = self.type_params()?;
         self.expect(LParen)?;
-        let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, span });
+        let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, replaced: false, span });
         let mut params: Vec<Param> = this.into_iter().collect();
         params.extend(self.list(RParen, |p| p.param(true))?);
         if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
@@ -346,7 +346,11 @@ impl Parser<'_> {
         let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
         let throws = has_body && self.eat_word("throws");
         (self.returns_value, self.fails) = (false, false);
+        let before = self.ast.changed.len();
         let body = if has_body { Some(self.block()?) } else { None };
+        for p in &mut params {
+            p.replaced = !has_body || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
+        }
         if self.fails && exported && !throws {
             return err(span, format!("`{name}` can fail, so it needs `throws` after its return type"));
         }
@@ -371,7 +375,7 @@ impl Parser<'_> {
             None
         };
         let default = if self.eat(Eq) { Some(self.default(mode)?) } else { None };
-        Ok(Param { name, mode, ty, default, span })
+        Ok(Param { name, mode, ty, default, replaced: false, span })
     }
 
     /// Only literals: a call that leaves an argument out should not run hidden code.

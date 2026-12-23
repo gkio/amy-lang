@@ -1,4 +1,4 @@
-let xs = ["a" + 1, "b"];
+let xs = [["a" + 1], ["b"]];
 const first = xs.slice(0, 1)[0];
 xs = [];
 print(first);

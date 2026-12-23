@@ -1,4 +1,5 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
+use super::body::chooses;
 use super::{node, Checker, Item};
 use crate::ast::*;
 use crate::hir::{Callee, Intrinsic, E, K};
@@ -242,7 +243,7 @@ impl Checker<'_> {
         let mut checked = Vec::new();
         if let Some(receiver) = receiver {
             let (this, _) = params.next().unwrap();
-            checked.push(self.pass(receiver, this.mode)?);
+            checked.push(self.pass_to(this, receiver)?);
         }
         let (most, given) = (params.len(), args.len());
         let defaults = func.params.iter().filter_map(|p| p.default);
@@ -253,22 +254,21 @@ impl Checker<'_> {
         }
         let args = args.into_iter().chain(defaults.skip(given - least).map(Arg::Default));
         let mut functions = Vec::new();
-        for (arg, (Param { mode, .. }, ty)) in args.zip(params) {
+        for (arg, (param, ty)) in args.zip(params) {
             if functions.len() < signature.functions.len() && func.params[checked.len()].takes_function() {
                 functions.push((checked.len(), arg));
                 checked.push(node(K::Void, VOID, span));
                 continue;
             }
-            let mode = *mode;
             checked.push(match arg {
-                Arg::Written(arg) => self.argument(arg, mode, ty)?,
+                Arg::Written(arg) => self.argument(arg, Some(param), ty)?,
                 Arg::Made(arg) => {
                     let arg = self.coerce(arg, ty)?;
-                    self.pass(arg, mode)?
+                    self.pass_to(param, arg)?
                 }
                 Arg::Default(value) => {
                     let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty))?;
-                    self.pass(value, mode)?
+                    self.pass_to(param, value)?
                 }
             });
         }
@@ -297,21 +297,29 @@ impl Checker<'_> {
         })
     }
 
-    pub(super) fn argument(&mut self, id: Id<Expr>, mode: Mode, want: Ty) -> Res<E> {
+    /// Checks a written argument for `param`, or for a function that was passed in.
+    pub(super) fn argument(&mut self, id: Id<Expr>, param: Option<&Param>, want: Ty) -> Res<E> {
         let (id, marked) = match self.ast().exprs[id].kind {
             ExprKind::Mut(place) => (place, true),
             _ => (id, false),
         };
         let span = self.ast().exprs[id].span;
-        if marked != (mode == Mode::Mut) {
-            let msg = if marked { "this parameter is not `mut`" } else { "the function changes this argument; pass it as `mut`" };
-            return err(span, msg);
-        }
-        if !marked {
-            let e = self.value(id, want)?;
-            return self.pass(e, mode);
-        }
         let e = self.expr(id, Some(want))?;
+        if param.is_none_or(|p| self.mode(p, e.ty) != Mode::Mut) {
+            if marked {
+                return err(span, "this parameter is not `mut`");
+            }
+            let e = self.coerce(e, want)?;
+            return match param {
+                Some(p) => self.pass_to(p, e),
+                None => self.pass(e, Mode::Borrow),
+            };
+        }
+        // In JavaScript, a function can change what is in an object, but nothing else its caller would notice.
+        let unlike = |p: &Param| p.mode == Mode::Mut && (p.replaced || !self.is_object(e.ty));
+        if !marked && param.is_some_and(unlike) {
+            return err(span, "the function changes this argument; pass it as `mut`");
+        }
         if self.types.nullable(e.ty).is_some() {
             // The callee may put `null` there.
             let named = self.named(id);
@@ -321,15 +329,27 @@ impl Checker<'_> {
         if !self.types.unify(e.ty, want) {
             return err(span, format!("expected {}, found {}", self.show(want), self.show(e.ty)));
         }
+        // What was made for this call is nobody else's.
+        if marked || e.is_place() || chooses(&e) {
+            self.require_mutable(&e, !marked)?;
+        }
+        Ok(self.borrow(e, true))
+    }
+
+    fn pass_to(&mut self, param: &Param, e: E) -> Res<E> {
+        self.link(param.span, &e);
+        let mode = self.mode(param, e.ty);
         self.pass(e, mode)
     }
 
     pub(super) fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
         let ty = self.passed(e.ty, mode);
         let exclusive = matches!(self.types.kind(ty), T::Mut(_));
-        // A closure made for this call is nobody else's.
-        if exclusive && !matches!(e.k, K::Closure(_)) {
-            self.require_mutable(&e)?;
+        // Both can change without being replaced, and one made for this call is nobody else's.
+        let within = self.is_object(e.ty) || matches!(self.types.kind(e.ty), T::Closure(..));
+        let new = within && !e.is_place() && !chooses(&e);
+        if exclusive && !new {
+            self.require_mutable(&e, within)?;
         }
         Ok(if ty == e.ty { e } else { self.borrow(e, exclusive) })
     }

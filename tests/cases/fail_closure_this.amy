@@ -1,9 +1,0 @@
-function call(run: () => void) { run() }
-struct P {
-  x: i64
-  f() { call(() => { this.x = 1 }) }
-}
-const p: P = { x: 1 }
-p.f()
-//! 4: this method must be declared `mut` to change `this`
-//? one report

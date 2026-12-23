@@ -6,4 +6,4 @@ struct S { b: Box<i64> }
 function g(mut s: S, b: Box<i64>) {}
 let s: S = { b: Box.new(1) };
 g(mut s, s.b);
-//! 8: `s` is passed twice, once as `mut`
+//! 8: `s` is passed twice, and the function changes it

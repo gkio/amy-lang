@@ -1,5 +1,5 @@
-function get(f: () => string): string { return f() }
-let s = "a" + 1
+function get(f: () => string[]): string[] { return f() }
+let s = ["a" + 1]
 print(get(() => s))
 //! 3: `s` belongs to the function around this one
 //? one report

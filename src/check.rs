@@ -15,7 +15,7 @@ use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, NEVER, NULL, OPTION, STRING, T, U8, VOID};
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -90,7 +90,21 @@ pub struct Extern {
 }
 
 /// Checks a program whose first module is the core library and whose last is the entry file.
+///
+/// What it leaves unsaid only shows on the way: that a function changes a parameter, or that a text needs a
+/// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
 pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
+    let mut implied = HashSet::new();
+    loop {
+        match attempt(modules, &implied) {
+            Err(found) => implied.extend(found),
+            Ok(result) => return result,
+        }
+    }
+}
+
+/// Checks a program once. Fails with what it found to be implied and did not know before.
+fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Program, Vec<Diag>>, HashSet<Implied>> {
     let mut c = Checker {
         modules,
         module: 0,
@@ -109,10 +123,12 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         f: Frame::new(VOID),
         errors: Vec::new(),
         endless: None,
+        implied,
+        found: HashSet::new(),
+        links: Vec::new(),
     };
     c.declare_items();
-    let Item::Func(report) = c.scopes[0][&Name::new("reportError")].item else { unreachable!("it is a function") };
-    let report = c.instance(report, Vec::new());
+    let report = c.core("reportError");
     c.module = modules.len() - 1;
     let main = c.main();
     // Checking an instance can add more; the list doubles as the queue.
@@ -123,6 +139,10 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         }
         next += 1;
     }
+    if !c.found.is_empty() && c.endless.is_none() {
+        c.follow_links();
+        return Err(c.found);
+    }
     let main = match main {
         Ok(main) if c.errors.is_empty() => main,
         result => {
@@ -131,14 +151,14 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
             // Several callers can run into the same mistake in a callee's declaration.
             c.errors.sort_by_key(|d| d.span.lo);
             c.errors.dedup_by_key(|d| d.span);
-            return Err(c.errors);
+            return Ok(Err(c.errors));
         }
     };
     let (names, functions) = c.instances.into_iter().map(|i| match i.state {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report })
+    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report }))
 }
 
 struct Checker<'a> {
@@ -162,6 +182,20 @@ struct Checker<'a> {
     /// Set when generic code creates types without end, to the number of errors before that one. Checking
     /// more would never finish, and what else is found on the way out only follows from it.
     endless: Option<usize>,
+    implied: &'a HashSet<Implied>,
+    /// What this attempt adds to that.
+    found: HashSet<Implied>,
+    /// Where something is changed through the first, it is also changed through the second.
+    links: Vec<(Span, Span)>,
+}
+
+/// Something that the program leaves unsaid.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Implied {
+    /// Something in the value of the parameter or variable declared here is changed through it.
+    Changed(Span),
+    /// The text used here, or held by the variable declared here, has to be a copy.
+    Copied(Span),
 }
 
 struct Named {
@@ -283,6 +317,61 @@ impl<'a> Checker<'a> {
         &self.modules[self.module].module.ast
     }
 
+    /// Notes something implied, so that the next attempt knows. If this one already did, it was no help.
+    fn imply(&mut self, implied: Implied) -> bool {
+        let new = !self.implied.contains(&implied);
+        if new {
+            self.found.insert(implied);
+        }
+        new
+    }
+
+    /// Notes that what `through` stands for is in `place`.
+    fn link(&mut self, through: Span, place: &E) {
+        let mut root = place;
+        while let K::Field(base, _) | K::Index(base, _) | K::Unwrap(base) | K::Deref(base) = &root.k {
+            root = base;
+        }
+        if let K::Local(l) = root.k && self.may_change(place.ty) && self.unsaid(l) {
+            self.links.push((through, self.f.locals[l].span));
+        }
+    }
+
+    /// Adds what follows from the links. The next attempts would find it as well, but only one step each, so a
+    /// long chain of calls would take as many.
+    fn follow_links(&mut self) {
+        let mut before = 0;
+        while before < self.found.len() {
+            before = self.found.len();
+            // Callers are usually checked before what they call.
+            for (through, place) in self.links.iter().rev() {
+                let place = Implied::Changed(*place);
+                if self.found.contains(&Implied::Changed(*through)) && !self.implied.contains(&place) {
+                    self.found.insert(place);
+                }
+            }
+        }
+    }
+
+    /// How a parameter of type `ty` is passed. One that its function changes something in is `mut`, said or not.
+    fn mode(&self, p: &Param, ty: Ty) -> Mode {
+        let changed = Implied::Changed(p.span);
+        let changed = self.implied.contains(&changed) || self.found.contains(&changed);
+        // Another instance of a generic function may have a number here.
+        if changed && p.mode == Mode::Borrow && self.may_change(ty) { Mode::Mut } else { p.mode }
+    }
+
+    /// Whether something in a value of type `t` can change while it stays the same value.
+    fn may_change(&self, t: Ty) -> bool {
+        let t = self.types.payload(t);
+        self.is_object(t) || matches!(self.types.kind(t), T::Closure(..))
+    }
+
+    /// Whether `t` is an array or a struct of the program: something that two names can stand for in JavaScript.
+    fn is_object(&self, t: Ty) -> bool {
+        matches!(self.types.kind(t), T::Struct(id, _) if ![STRING, OPTION].contains(id))
+    }
+
     fn in_unsafe(&self) -> bool {
         self.f.in_unsafe
     }
@@ -293,6 +382,12 @@ impl<'a> Checker<'a> {
         let r = f(self);
         (self.module, self.targs) = outer;
         r
+    }
+
+    /// The instance of a function of the core library that is not generic.
+    fn core(&mut self, name: &'static str) -> usize {
+        let Item::Func(decl) = self.scopes[0][&Name::new(name)].item else { unreachable!("`{name}` is a function") };
+        self.instance(decl, Vec::new())
     }
 
     // ---- declarations ----
@@ -483,8 +578,17 @@ impl<'a> Checker<'a> {
         }
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(types) {
-            let (wanted, ty) = (ty, self.passed(ty, p.mode));
-            let binding = if p.mode == Mode::Own { Binding::Let } else { Binding::Fixed };
+            let mode = self.mode(p, ty);
+            let (wanted, ty) = (ty, self.passed(ty, mode));
+            let binding = match p.mode {
+                Mode::Own => Binding::Let,
+                Mode::Mut => Binding::Fixed,
+                Mode::Borrow => Binding::Const,
+            };
+            if mode != p.mode && func.exported {
+                let how = if p.ty.is_none() { format!("`mut {}(...)`", func.name) } else { format!("`mut {}`", p.name) };
+                self.errors.push(Diag::new(p.span, format!("`{}` changes `{}`, and others can call it, so it has to say so: {how}", func.name, p.name)));
+            }
             params.push(self.declare(p.name, ty, binding, p.span));
             if let Some(default) = p.default {
                 // Each call checks it again, but a mistake should show without one.

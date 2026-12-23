@@ -43,6 +43,20 @@ only these two kinds of access have one, and a test compares random programs wit
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided
 at compile time and costs nothing extra.
 
+**What can be worked out need not be written.** That a function changes an array it is given, or that a text needs
+a copy, only shows in the middle of checking, when code depending on it may be done. So the checker notes it and
+carries on, and if there are any notes at the end, everything is checked again with them, until there is nothing
+new. A note is only made where the program would otherwise be refused. So whoever writes `mut` and `clone` gets the
+same code as before, and hidden work can only appear where there was an error. The checker also notes which name stands
+for part of which other, so a change at the end of a long chain of calls is known everywhere after the first round.
+One repetition is usual: a program of 45,000 lines takes 0.2 s up to the LLVM IR with every `mut` and `clone` written,
+and 0.4 s with none.
+
+The rule for what may be hidden: the program has to do what it does in JavaScript. A function can change what is in an
+array, and its caller sees that in both languages. It can also give its parameter another value, which the caller sees
+only in Amy; so there, `mut` has to be written on both sides. A copy of a text cannot be told from the text. A copy of
+an array can, so arrays are never copied without being asked.
+
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
 annotations. It keeps the rules short, and every function can be checked on its own.
@@ -97,7 +111,8 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
 - **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
-  each of them. Four more were planted when closures were added and six with errors, and each was noticed. It has also found a real
+  each of them. Four more were planted when closures were added and six with errors, and each was noticed. Of nine
+  planted when `mut` became optional, the cases missed one at first. It has also found a real
   one: a borrow that was lost when taking an item of a returned slice.
 
 Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen
@@ -112,5 +127,9 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 - A closure borrows whole variables. `this.items.forEach(x => { this.sum += x })` is refused, although the two
   fields have nothing to do with each other.
 - Functions that take functions are only checked when they are used, like generic ones.
+- Plain structs, which own no memory, are copied by `const p = points[0]` and `let p = points[0]`. A later change to
+  one is not seen in the other, unlike in JavaScript. Only a `const` that is itself changed stands for the original.
+- What one instance of a generic function changes counts as changed in the others whose types could be. That can refuse
+  a correct program, which then has to be split.
 - Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
 - The compiler stops at 65,536 generic instances or 32 nested types, instead of running forever.

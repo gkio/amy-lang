@@ -20,7 +20,7 @@ function longest(text: string): Longest {
   for (let i = 0; i < text.length; i++) {
     if (text[i] != "\n") continue
     const line = text.slice(start, i)
-    if (line.length > best.line.length) best = { line: line.clone(), number: number }
+    if (line.length > best.line.length) best = { line: line, number: number }
     start = i + 1
     number++
   }
@@ -35,17 +35,18 @@ for (const path of args()) {
 }
 ```
 
-Memory is freed when its owner goes out of scope, and the compiler stops you from using it later:
+Memory is freed when its owner goes out of scope, without a garbage collector. Text can be used wherever you
+like. For arrays and structs, the compiler stops you from using what may be gone:
 
 ```ts
-let names = ["ann", "bo"]
-const first = names[0]
-names.push("cy")       // error: cannot change `names` here
+const rows = [["ann"], ["bo"]]
+const first = rows[0]
+rows.push(["cy"])      // error: cannot change `rows` here
 print(first)
 ```
 
 Without that check, `push` could move the array and leave `first` pointing at freed memory. Unlike in
-Rust, there are no lifetimes or `&` to write. The price is that borrows cannot be stored in structs.
+Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
 
 A web server:
 

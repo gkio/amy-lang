@@ -1,0 +1,8 @@
+// In JavaScript, giving a parameter another value changes nothing for the caller.
+struct Point { x: i64 }
+function f(p: Point) {
+  p.x = 1
+  p = { x: 5 }
+}
+//! 5: cannot replace `p`, only change what is in it
+//? one report

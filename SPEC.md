@@ -75,7 +75,8 @@ if it starts with a whole number and says nothing else, that is `i64`.
 let total = 0
 total += 5
 const xs = [1, 2]
-xs.push(3)                       // error: cannot change `xs`; declare it with `let`
+xs.push(3)                       // fine: `xs` is still the same array
+xs = []                          // error: cannot change `xs`; declare it with `let`
 ```
 
 ## Functions
@@ -100,21 +101,40 @@ function price(amount: i64, currency: string = "EUR"): string { return `${amount
 print(price(5))
 ```
 
-How an argument is passed depends on the parameter:
+As in JavaScript, a function sees the caller's arrays and structs, and can change what is in them:
+
+```ts
+function add(list: string[], word: string) { list.push(word) }
+
+const words: string[] = []
+add(words, "one")
+print(words)                     // [one]
+```
+
+It cannot give a parameter another value. An `export`ed function, a method of an `export`ed struct and a method in
+`extend` have to say `mut` where they change something, since their callers may be in another file:
+
+```ts
+export function addTwice(mut list: string[], word: string) { list.push(word); list.push(word) }
+```
+
+Two words before a parameter ask for something that JavaScript does not have:
 
 | Parameter | The function | The caller |
 | --- | --- | --- |
-| `x: T` | may read it | keeps it |
-| `mut x: T` | may change it | writes `f(mut a)`, and sees the changes |
-| `own x: T` | takes it over | no longer has it, if it owns memory |
+| `mut x: T` | may also give `x` another value | sees that, and writes `f(mut a)` |
+| `own x: T` | takes `x` over | no longer has it, if it owns memory |
+
+The caller has to write `mut` if the function gives `x` another value, or if `x` is a number, a `bool`, a `string` or
+a `T | null`. Otherwise it may leave it out.
 
 ```ts
-function add(mut list: string[], own word: string) { list.push(word) }
+function count(mut n: i64) { n += 1 }
 
-let words: string[] = []
-let word = "a" + 1
-add(mut words, word)
-print(word)                      // error: `word` no longer has a value here
+let n = 1
+count(mut n)
+print(n)                         // 2
+count(n)                         // error: the function changes this argument; pass it as `mut`
 ```
 
 ### Functions as arguments
@@ -136,7 +156,7 @@ print([1, 2, 3].map(x => x * step).join())
 - The types of its parameters and of its result come from the function that is called. It may leave out the
   last parameters.
 - It uses the variables around it directly; nothing is copied and no memory is allocated. While the call runs,
-  they count as borrowed, or as borrowed with `mut` if the function changes them. It cannot move them.
+  they count as borrowed, and those it changes cannot be used by anything else. It cannot move them.
 - `return` leaves the arrow function, and `break` cannot leave it.
 
 ```ts
@@ -156,6 +176,9 @@ Memory is managed without a garbage collector or reference counts. Arrays, strin
 `drop` method, and everything that contains one of them, have exactly one owner. When the owner goes
 out of scope, the value is freed. All other values, such as numbers and plain structs, are copied.
 
+**None of this concerns text.** A string can be used as often and wherever you like. Where the rules below would
+not allow it, the compiler makes a copy, and nobody can tell a copy of a text from the text. For everything else:
+
 - `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.
 - `const b = a` borrows it instead.
 - A value cannot be moved out of a field, an array item or something borrowed.
@@ -174,20 +197,23 @@ A **borrow** lasts from where it is made to the last use of the variable holding
 - the source of a `mut` borrow cannot be used at all.
 
 ```ts
-let names = ["ann", "bo"]
-const first = names[0]
-names.push("cy")                 // error: cannot change `names` here
+let grid = [[1, 2], [3, 4]]
+const first = grid[0]
+grid.push([5, 6])                // error: cannot change `grid` here
 print(first)
 ```
 
-`mut` also declares a variable that changes something in place:
+A `const` can be used to change what it stands for. It then counts as a `mut` borrow:
 
 ```ts
 let grid = [[1, 2], [3, 4]]
-mut row = grid[1]
+const row = grid[1]
 row[0] = 30
 print(grid)                      // [[1, 2], [30, 4]]
 ```
+
+Declared with `mut` instead of `const`, it can also give that place another value: `mut row = grid[1]`, then
+`row = [7]`.
 
 Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither.
 
@@ -210,16 +236,16 @@ struct Point {
 
   static origin(): Point { return { x: 0.0, y: 0.0 } }
   lengthSquared(): f64 { return this.x * this.x + this.y * this.y }
-  mut move(dx: f64) { this.x += dx }
+  move(dx: f64) { this.x += dx }
 }
 
-let p = Point.origin()
+const p = Point.origin()
 p.move(3.0)
 const q: Point = { x: 1.0, y: 2.0 }
 print(p.lengthSquared() > q.lengthSquared())
 ```
 
-- A method reads `this`, unless it is declared `mut` to change it or `own` to take it over.
+- A method can read and change `this`. Declared `own`, it takes it over.
 - `new Point(...)` calls a static method called `new`.
 - `mut drop()` runs when a value is freed. The fields are freed after it.
 - Structs can be generic: `struct Pair<A, B> { first: A, second: B }`.
@@ -262,7 +288,7 @@ no such item.
 ```ts
 for (const x of [1, 2, 3]) print(x)
 let xs = [1, 2, 3]
-for (mut x of xs) x *= 10        // changes the items
+for (mut x of xs) x *= 10        // gives the items other values
 for (const x of xs) xs.push(x)   // error: cannot change `xs` here
 ```
 

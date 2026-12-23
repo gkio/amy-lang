@@ -1,0 +1,7 @@
+const rows = [[1], [2]]
+const row = rows[0]
+row.push(2)
+print(rows[0].length)
+row.push(3)
+//! 4: cannot use `rows` here
+//? one report

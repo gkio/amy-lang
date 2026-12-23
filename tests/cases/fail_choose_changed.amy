@@ -1,6 +1,7 @@
-function made(): string | null { return "a" + 1; }
+function made(): string[] | null { return ["a" + 1]; }
 let a = made();
-const b = a ?? "-";
+let none: string[] = [];
+const b = a ?? none;
 a = null;
-//! 4: cannot change `a` here
+//! 5: cannot change `a` here
 print(b);

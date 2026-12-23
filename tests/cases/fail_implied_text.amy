@@ -1,0 +1,3 @@
+// JavaScript cannot change a string that others hold, so this has to be announced.
+function f(s: string) { s.push("x") }
+//! 2: `s` is borrowed; declare it as `mut` to change it

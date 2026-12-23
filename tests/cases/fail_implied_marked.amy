@@ -1,0 +1,3 @@
+function f(xs: i64[]) { g(mut xs) }
+function g(mut xs: i64[]) { xs = [] }
+//! 1: `xs` is borrowed; declare it as `mut` to change it

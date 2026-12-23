@@ -1,6 +1,7 @@
-function made(): string | null { return "a" + 1; }
+function made(): string[] | null { return ["a" + 1]; }
 let a = made();
-const b = a ?? "-";
+let none: string[] = [];
+const b = a ?? none;
 let c = b;
-//! 4: `b` only borrows its value
+//! 5: `b` only borrows its value
 print(c);

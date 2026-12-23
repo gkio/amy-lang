@@ -71,6 +71,8 @@ pub struct Param {
     pub ty: Option<TyExpr>,
     /// A literal to use when the caller leaves the argument out.
     pub default: Option<Id<Expr>>,
+    /// Whether the function may put another value in its place, rather than just change something in it.
+    pub replaced: bool,
     pub span: Span,
 }
 

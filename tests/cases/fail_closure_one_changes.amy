@@ -1,5 +1,5 @@
 function both(a: () => void, b: () => void) { a(); b() }
 let n = 1
 both(() => { n += 1 }, () => print(n))
-//! 3: `n` is passed twice, once as `mut`
+//! 3: `n` is passed twice, and the function changes it
 //? one report

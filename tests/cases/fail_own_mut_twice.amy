@@ -4,4 +4,4 @@ function see<T>(x: T): i64 { return 1; }
 function two<T>(mut x: T, y: T) {}
 let a = Box.new(1);
 two(mut a, a);
-//! 6: `a` is passed twice, once as `mut`
+//! 6: `a` is passed twice, and the function changes it

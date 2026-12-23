@@ -1,0 +1,4 @@
+function f(xs: i64[]) { xs.push(1) }
+let xs = [1]
+for (const x of xs) f(xs)
+//! 3: cannot change `xs` here

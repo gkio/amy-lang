@@ -1,7 +1,7 @@
 //! Loaded files. All of them share one position space, so a `Span` needs no file number.
 use std::io;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
     pub lo: u32,
     pub hi: u32,

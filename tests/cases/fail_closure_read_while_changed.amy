@@ -1,5 +1,5 @@
 function change(mut xs: i64[], by: (x: i64) => i64) { for (mut x of xs) x = by(x) }
 let xs = [1, 2]
 change(mut xs, x => x + xs.length)
-//! 3: `xs` is passed twice, once as `mut`
+//! 3: `xs` is passed twice, and the function changes it
 //? one report

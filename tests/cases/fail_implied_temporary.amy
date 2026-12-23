@@ -1,0 +1,4 @@
+struct P { x: i64 }
+function make(): P { return { x: 1 } }
+make().x = 2
+//! 3: this is a temporary value, so changing it has no effect

@@ -117,7 +117,7 @@ impl Gen {
             },
             3 if self.list_users == 0 || self.wild() => {
                 self.changes("list");
-                "renew(mut list, n)".into()
+                ["renew(mut list, n)", "refill(list, n)"][self.rng.below(2)].into()
             }
             3 => "Box.new(n)".into(),
             4 | 5 => format!("same({})", self.owned(depth + 1)),
@@ -206,7 +206,11 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(20) {
+        let code = match self.rng.below(24) {
+            20 => format!("const {r} = list[0]; {r}.set(1); renew(mut list, n); {r}.set(2);"),
+            21 => format!("const {r} = list[0]; {r}.set(1); n += look(list[0]); {r}.set(2);"),
+            22 => format!("const {r} = cells[0]; n += touch({r}, cells[0]);"),
+            23 => format!("for (const {r} of cells) n += touch({r}, cells[0]);"),
             14 => format!("const {r} = list[0]; n += once(() => {{ renew(mut list, n); return look({r}); }});"),
             15 => format!("const {r} = list[0]; n += once(() => {{ list = []; return 0; }}); n += look({r});"),
             16 => format!("n += each(list, {r} => {{ list.push(Box.new(n)); renew(mut list, n); return look({r}); }});"),
@@ -217,7 +221,7 @@ impl Gen {
             11 => format!("{chosen} {r} = null; n += look({r}b);"),
             12 => format!("{chosen} renew(mut list, n); n += look({r}b);"),
             13 => "n += keep(maybe(n, Box.new(n)) ?? list[0], renew(mut list, n));".into(),
-            5 => "n += touch(mut cell, cell);".into(),
+            5 => ["n += touch(mut cell, cell);", "n += touch(cell, cell);", "n += raise(cell, cell);"][self.rng.below(3)].into(),
             6 => format!("{maybe} {{ for (let i = 0; i < 2; i++) {{ n += look({r}); {r} = null; }} }}"),
             7 => format!("{maybe} {{ empty(mut {r}); n += look({r}); }}"),
             8 => format!("{maybe} {{ {r} = null; n += look({r}); }}"),
@@ -228,6 +232,8 @@ impl Gen {
             3 => format!("const {r} = list.slice(0, 1); n += look({r}[renewed(mut list)]);"),
             _ => format!("const {r} = list[0]; const {r}b = ref_({r}); renew(mut list, n); n += look({r}b);"),
         };
+        // Neither the function that does the same without saying so, nor its caller, makes it any better.
+        let code = if self.rng.below(2) == 0 { code.replace("renew(mut list, n)", "refill(list, n)") } else { code };
         writeln!(self.code, "{code}").unwrap();
     }
 
@@ -330,6 +336,25 @@ impl Gen {
         self.code.push_str("return n; });\n");
     }
 
+    /// Uses text without a thought for who owns it. All of this has to be accepted.
+    fn text(&mut self) {
+        let any = |g: &mut Self| ["text", "note", "words[0]", "words[words.length - 1]", "words[0].slice(0, 1)", "`${n}`"][g.rng.below(6)];
+        let (a, b, name) = (any(self), any(self), self.name("w"));
+        let code = match self.rng.below(9) {
+            0 => format!("text = {a};"),
+            1 => format!("words.push({a}); words.push({b});"),
+            2 => format!("words[0] = {a};"),
+            3 => format!("const {name} = {a}; words[0] = {b}; text = {b}; n += {name}.length;"),
+            4 => format!("let {name} = {a}; {name} += {b}; note = {name}; n += {name}.length;"),
+            5 => format!("n += store(words, {a}, {b});"),
+            6 => format!("for (let {name} = 0; {name} < 2; {name}++) {{ words.push({a}); n += once(() => {{ words.push({b}); return words.length; }}); }}"),
+            7 => format!("const {name} = {} ? {a} : {b}; text = \"new\"; words = [note]; n += {name}.length;", self.condition()),
+            _ => format!("n += words.map({name} => {name}).join({a}).length;"),
+        };
+        // Words grow with every round, so they start anew once there are many.
+        writeln!(self.code, "{code}\nif (words.length > 20 || text.length + note.length > 200) {{ words = [`${{n}}`]; text = words[0]; note = text; }}").unwrap();
+    }
+
     fn statement(&mut self, depth: usize) {
         if self.rng.below(60) == 0 {
             return self.trap();
@@ -337,7 +362,18 @@ impl Gen {
         match self.rng.below(20) {
             0 | 1 => return self.nullable(),
             2 => return self.empty(),
-            3 => return writeln!(self.code, "n += touch(mut cell, other) + cell.value;").unwrap(),
+            3 => {
+                let call = ["touch(mut cell, other)", "touch(cell, other)", "raise(cell, other)"][self.rng.below(3)];
+                return writeln!(self.code, "n += {call} + cell.value;").unwrap();
+            }
+            10 if self.list_users == 0 => {
+                // Changed through a name that does not say so, which ends the borrows of the list.
+                self.changes("list");
+                let name = self.name("a");
+                let how = [format!("const {name} = list[0];\n"), format!("for (const {name} of list) ")][self.rng.below(2)].clone();
+                return writeln!(self.code, "{how}{name}.set({name}.get() + n);").unwrap();
+            }
+            11 | 12 => return self.text(),
             4 | 5 => return self.choice(),
             6 | 7 if depth <= 4 => return self.arrow(depth),
             8 | 9 if depth <= 4 => return self.try_catch(depth),
@@ -461,6 +497,16 @@ function put(mut to: Box<i64>, own b: Box<i64>) { to = b; }
 function keep(a: Box<i64>, own b: Box<i64>): i64 { return a.get() + b.get(); }
 // Both free every item and the memory they were in, so that no stale borrow gets away with it.
 function renew(mut list: Box<i64>[], n: i64): Box<i64> { list = [Box.new(n)]; return Box.new(n); }
+// Does as much without saying so, and by way of another function.
+function refill(list: Box<i64>[], n: i64): Box<i64> { return refilled(list, n); }
+function refilled(list: Box<i64>[], n: i64): Box<i64> {
+  list.clear();
+  for (let i = 0; i < 9; i++) list.push(Box.new(n));
+  while (list.length > 1) list.pop();
+  return Box.new(n);
+}
+function raise(a: Cell, b: Cell): i64 { return touch(a, b); }
+function store(words: string[], a: string, own b: string): i64 { words.push(a); words.push(b); return words.length; }
 function renewed(mut list: Box<i64>[]): i64 { list = [Box.new(1)]; return 0; }
 function maybe(n: i64, own b: Box<i64>): Box<i64> | null { return n % 3 == 0 ? null : b; }
 function popped(mut list: Box<i64>[]): Box<i64> | null { return list.length > 1 ? list.pop() : null; }
@@ -494,7 +540,7 @@ fn function(id: usize, rng: &mut Rng) -> String {
         outside: 0,
         can_fail: false,
     };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\n").unwrap();
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }

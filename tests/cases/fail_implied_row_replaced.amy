@@ -1,0 +1,7 @@
+let rows = [[1], [2]]
+for (const row of rows) {
+  row.push(5)
+  row = [9]
+}
+//! 4: cannot replace `row`, only change what is in it
+//? one report

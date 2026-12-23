@@ -291,6 +291,10 @@ function searchSteadily(text: string, part: string): i64 | null {
 
 function isSpace(byte: u8): bool { return byte == " " || byte >= 9 && byte <= 13; }
 
+function copyText(text: string): string { return text.clone(); }
+
+function copyTextOrNull(text: string | null): string | null { return text == null ? null : text.clone(); }
+
 function sameText(a: string, b: string): bool {
   unsafe { return a.length == b.length && memcmp(a._bytes._items, b._bytes._items, a.length) == 0; }
 }

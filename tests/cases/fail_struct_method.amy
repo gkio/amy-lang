@@ -1,3 +1,0 @@
-struct P { x: i64
- get(): i64 { this.x = 2; return 1; } }
-//! 2: this method must be declared `mut` to change `this`

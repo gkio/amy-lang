@@ -1,0 +1,87 @@
+// Text can be used as often as needed, wherever it is.
+struct Book { title: string, note: string | null, tags: string[] }
+function add(books: Book[], title: string) {
+  books.push({ title: title, note: null, tags: [title] })
+}
+function longest(books: Book[]): string {
+  let best = ""
+  for (const book of books) if (book.title.length > best.length) best = book.title
+  return best
+}
+function keep(list: string[], own text: string) { list.push(text) }
+function join(list: string[], a: string, b: string): i64 { list.push(a); list.push(b); return list.length }
+
+let books: Book[] = []
+const dune = "Dune"
+add(books, dune)
+add(books, `${dune} Messiah`)
+print(longest(books))
+//= Dune Messiah
+
+// Moved, then used again.
+let name = `a${books.length}`
+let same = name
+same += "!"
+print(`${name} ${same}`)
+//= a2 a2!
+
+// Moved in every round of a loop.
+let all: string[] = []
+for (let i = 0; i < 3; i++) keep(all, name)
+print(all.join(","))
+//= a2,a2,a2
+
+// Moved on one way only.
+let other = `b${all.length}`
+if (all.length == 3) all.push(other)
+print(other)
+//= b3
+
+// What it came from changes.
+const first = books[0].title
+const word = longest(books).slice(5, 9)
+books[0].title = "Emma"
+print(`${first} ${word} ${books[0].title}`)
+//= Dune Mess Emma
+
+// Out of a field, an item, a function, and both ways of a choice.
+let title = books[1].title
+title += "?"
+const either = all.length > 9 ? title : books[0].title
+let taken = all.length > 9 ? title : books[0].title
+books[0].title = "none"
+print(`${books[1].title} ${title} ${either} ${taken}`)
+//= Dune Messiah Dune Messiah? Emma Emma
+
+// Next to a change of the same thing.
+print(join(all, all[0], all[3]))
+//= 6
+all[0] = all[3]
+name += name
+print(`${all.join(",")} ${name}`)
+//= b3,a2,a2,b3,a2,b3 a2a2
+
+// Text that may be missing.
+books[0].note = "read"
+let note = books[0].note
+const kept = books[0].note
+books[0].note = null
+print(`${note ?? "-"} ${kept ?? "-"} ${books[0].note ?? "-"} ${books[1].note ?? "+"}`)
+//= read read - +
+let maybe: string | null = "x"
+const list: (string | null)[] = [maybe, maybe, null]
+if (maybe != null) print(`${maybe}${list.length}`)
+//= x3
+
+// In arrow functions.
+const titles = books.map(book => book.title)
+let seen: string[] = []
+titles.forEach(title => { seen.push(title); seen.push(dune) })
+print(seen.join(","))
+//= none,Dune,Dune Messiah,Dune
+
+// Chosen between a new text and one that is there already.
+function shout(text: string): string { return text + "!" }
+const missing: string | null = null
+print((missing ?? dune) + "?" + shout(all.length > 3 ? all[0] : shout(dune)))
+//= Dune?b3!

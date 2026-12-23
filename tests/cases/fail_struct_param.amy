@@ -1,3 +1,0 @@
-struct P { x: i64 }
-function f(p: P) { p.x = 1; }
-//! 2: `p` is borrowed; declare it as `mut`

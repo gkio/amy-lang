@@ -1,7 +1,7 @@
-function first(xs: string[]): ref string throws { if (xs.length == 0) throw new Error("empty"); return xs[0] }
-let names = ["ann", "bo"]
-const name = try first(names)
-names.clear()
-print(name)
-//! 4: cannot change `names` here
+function first(xs: string[][]): ref string[] throws { if (xs.length == 0) throw new Error("empty"); return xs[0] }
+let rows = [["ann"], ["bo"]]
+const row = try first(rows)
+rows.clear()
+print(row)
+//! 4: cannot change `rows` here
 //? one report

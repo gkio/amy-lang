@@ -1,0 +1,8 @@
+const ys = [1]
+for (const x of [2]) ys.push(x)
+[1].forEach(x => {
+  ys.push(x)
+  ys = [3]
+})
+//! 5: cannot change `ys`; declare it with `let`
+//? one report

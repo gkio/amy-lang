@@ -1,5 +1,0 @@
-struct P { x: i64
- mut set() { this.x = 1; } }
-function make(): P { return { x: 1 }; }
-make().set();
-//! 4: this is a temporary value

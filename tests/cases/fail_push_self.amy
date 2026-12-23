@@ -1,3 +1,4 @@
-let s = "abc";
-s.push(s);
-//! 2: `s` is passed twice, once as `mut`
+function addAll(to: i64[], from: i64[]) { for (const x of from) to.push(x) }
+let s = [1];
+addAll(s, s);
+//! 3: `s` is passed twice, and the function changes it

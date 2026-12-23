@@ -1,0 +1,4 @@
+function f(a: i64[], b: i64[]) { a.push(b[0]) }
+let a = [1]
+f(a, a)
+//! 3: `a` is passed twice, and the function changes it

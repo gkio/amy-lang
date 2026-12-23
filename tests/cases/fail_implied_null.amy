@@ -1,0 +1,10 @@
+// The check would hold in the first round only.
+function f(mut xs: i64[] | null) { xs = null }
+let xs: i64[] | null = [1]
+if (xs != null) {
+  for (let i = 0; i < 2; i++) {
+    print(xs.length)
+    f(xs)
+  }
+}
+//! 7: the function changes this argument; pass it as `mut`

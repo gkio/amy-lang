@@ -1,0 +1,6 @@
+// The caller gets another array, which cannot happen in JavaScript.
+function g(mut xs: i64[]) { xs = [] }
+function f(mut xs: i64[]) { g(mut xs) }
+let xs = [1]
+f(xs)
+//! 5: the function changes this argument; pass it as `mut`

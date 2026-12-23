@@ -1,0 +1,5 @@
+// The item may be the very row that is read.
+const rows = [[1], [2]]
+for (const row of rows) row.push(rows[0].length)
+//! 3: cannot use `rows` here
+//? one report

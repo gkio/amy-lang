@@ -1,4 +1,4 @@
-struct Person { name: string | null }
-let p: Person = { name: "Ada" + 1 }
-let b = p.name ?? "nobody"
+struct Person { names: string[] | null }
+let p: Person = { names: ["Ada" + 1] }
+let b = p.names ?? ["nobody"]
 //! 3: this value is part of a larger one and cannot be moved out of it

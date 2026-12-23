@@ -1,0 +1,4 @@
+function f(mut s: string) { s.push("x") }
+let s = "a"
+f(s)
+//! 3: the function changes this argument; pass it as `mut`

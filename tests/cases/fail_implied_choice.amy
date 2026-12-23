@@ -1,0 +1,5 @@
+let a = [1]
+let b = [2]
+const x = a.length == b.length ? a : b
+x.push(3)
+//! 3: `x` is one of several values, and later changed; change the one you mean directly

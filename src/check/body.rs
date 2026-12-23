@@ -1,5 +1,5 @@
 //! Statements and expressions.
-use super::{node, Checker, Item, Known};
+use super::{node, Checker, Implied, Item, Known};
 use crate::ast::*;
 use crate::hir::{Binding, Local, E, K, L};
 use crate::intern::Name;
@@ -62,19 +62,27 @@ impl Checker<'_> {
                     return err(span, format!("`{name}` would hold no value"));
                 }
                 let mut init = init.unwrap();
+                let changed = bind == Bind::Const && self.implied.contains(&Implied::Changed(span));
+                if changed && chooses(&init) {
+                    return err(span, format!("`{name}` is one of several values, and later changed; change the one you mean directly"));
+                }
+                let borrows = bind == Bind::Mut || changed && init.is_place();
+                if bind == Bind::Const {
+                    self.link(span, &init);
+                }
+                if borrows {
+                    self.require_mutable(&init, changed)?;
+                    init = self.borrow(init, true);
+                }
                 let binding = match bind {
                     Bind::Const => Binding::Const,
                     Bind::Let => Binding::Let,
-                    Bind::Mut => {
-                        self.require_mutable(&init)?;
-                        init = self.borrow(init, true);
-                        Binding::Fixed
-                    }
+                    Bind::Mut => Binding::Fixed,
                 };
                 if matches!(self.types.kind(ty), T::Closure(..)) {
                     return err(span, "a function that was passed in can only be called or passed on");
                 }
-                let ty = if bind == Bind::Mut { init.ty } else { ty };
+                let ty = if borrows { init.ty } else { ty };
                 if bind == Bind::Let && self.types.is_borrow(ty) {
                     return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
                 }
@@ -158,10 +166,14 @@ impl Checker<'_> {
             // The loop is the only user of this array, and keeps it until it is done.
             array = self.keep(array, Binding::Let, &mut code);
         }
-        if bind == Bind::Mut {
-            self.require_mutable(&array)?;
+        if bind == Bind::Const {
+            self.link(span, &array);
         }
-        let view = self.borrow(array, bind == Bind::Mut);
+        let changes = bind == Bind::Mut || bind == Bind::Const && self.implied.contains(&Implied::Changed(span));
+        if changes {
+            self.require_mutable(&array, true)?;
+        }
+        let view = self.borrow(array, changes);
         let K::Local(view) = self.keep(view, Binding::Fixed, &mut code).k else { unreachable!() };
         let start = node(K::Int(0), I64, span);
         let K::Local(at) = self.keep(start, Binding::Let, &mut code).k else { unreachable!() };
@@ -173,10 +185,11 @@ impl Checker<'_> {
         let step = node(K::OpAssign(BinOp::Add, counter(), one.into()), VOID, span);
         self.f.loops.push(false);
         let item = node(K::Index(self.place_of(view, span).into(), counter()), args[0], span);
-        let (item, binding) = match bind {
-            Bind::Const => (item, Binding::Const),
-            Bind::Let => (item, Binding::Let),
-            Bind::Mut => (self.borrow(item, true), Binding::Fixed),
+        let item = if changes { self.borrow(item, true) } else { item };
+        let binding = match bind {
+            Bind::Const => Binding::Const,
+            Bind::Let => Binding::Let,
+            Bind::Mut => Binding::Fixed,
         };
         let local = self.declare(name, item.ty, binding, span);
         let item = node(K::Let(local, Some(item.into())), VOID, span);
@@ -371,7 +384,7 @@ impl Checker<'_> {
     /// Appends `b` to the text of `a`. A longer chain keeps appending to the same string.
     fn concat(&mut self, a: E, b: E, span: Span) -> Res<E> {
         let (mut code, text) = match a.k {
-            K::Seq(code, text) => (code, *text),
+            K::Seq(code, text) if matches!(text.k, K::Local(_)) => (code, *text),
             _ => {
                 let mut code = Vec::new();
                 let start = node(K::Str(Name::new("")), STR, span);
@@ -590,7 +603,9 @@ impl Checker<'_> {
         Ok(node(K::Struct(values), ty, span))
     }
 
-    pub(super) fn require_mutable(&mut self, e: &E) -> Res<()> {
+    /// Checks that `e` may be replaced or, if `within`, that something in it may be changed. The second is what
+    /// any name of an object allows in JavaScript, so a parameter or `const` need not announce it.
+    pub(super) fn require_mutable(&mut self, e: &E, within: bool) -> Res<()> {
         match &e.k {
             K::Field(base, _) => {
                 // Safe code relies on these, such as on the length of an array.
@@ -599,19 +614,25 @@ impl Checker<'_> {
                     let ty = self.show(base.ty);
                     return err(e.span, format!("only the methods of {ty} can change this"));
                 }
-                self.require_mutable(base)
+                self.require_mutable(base, true)
             }
-            K::Unwrap(base) => self.require_mutable(base),
+            K::Unwrap(base) => self.require_mutable(base, within),
             K::Index(base, _) if matches!(self.types.kind(base.ty), T::Ptr(_)) => Ok(()),
             K::Index(base, _) if base.ty == STR => err(e.span, "the bytes of a string cannot be changed one by one"),
-            K::Index(base, _) => self.require_mutable(base),
+            K::Index(base, _) => self.require_mutable(base, true),
             K::Local(l) if self.f.locals[*l].binding == Binding::Let => Ok(()),
-            K::Local(l) if self.f.locals[*l].binding == Binding::Captured => self.change_captured(*l, e.span),
+            K::Local(l) if self.f.locals[*l].binding == Binding::Captured => self.change_captured(*l, within, e.span),
+            // Known already, it holds a value of its own; otherwise the next attempt finds out.
+            K::Local(l) if within && (self.implied.contains(&Implied::Changed(self.f.locals[*l].span)) || self.may_imply(*l)) => Ok(()),
             K::Local(l) => {
                 err(e.span, format!("cannot change `{}`; declare it with `let`", self.f.locals[*l].name))
             }
-            K::Deref(b) => match (&b.k, self.types.kind(b.ty)) {
+            K::Deref(b) => match (&b.k, self.types.kind(b.ty).clone()) {
+                (K::Local(l), T::Mut(_)) if !within && self.f.locals[*l].binding == Binding::Const => {
+                    err(e.span, format!("cannot replace `{}`, only change what is in it", self.f.locals[*l].name))
+                }
                 (_, T::Mut(_)) => Ok(()),
+                (K::Local(l), _) if within && self.may_imply(*l) => Ok(()),
                 (K::Local(l), _) if self.f.locals[*l].name.text() == "this" => {
                     err(e.span, "this method must be declared `mut` to change `this`")
                 }
@@ -622,6 +643,16 @@ impl Checker<'_> {
             },
             _ => err(e.span, "this is a temporary value, so changing it has no effect"),
         }
+    }
+
+    /// Notes that something in the value of a local is changed, if the program could have said so.
+    fn may_imply(&mut self, l: L) -> bool {
+        self.unsaid(l) && self.imply(Implied::Changed(self.f.locals[l].span))
+    }
+
+    /// Whether a local could have been declared `mut`, but was not.
+    pub(super) fn unsaid(&self, l: L) -> bool {
+        self.f.locals[l].binding == Binding::Const && !self.modules[self.module].standard
     }
 
     pub(super) fn require_present(&self, e: &E) -> Res<()> {
@@ -726,7 +757,7 @@ impl Checker<'_> {
                 Some(l) => self.place_of(l, self.ast().exprs[place].span),
                 None => self.expr(place, None)?,
             };
-            self.require_mutable(&target)?;
+            self.require_mutable(&target, false)?;
             let value = self.value(value, target.ty)?;
             self.f.known.retain(|l| Some(*l) != named);
             if self.is_present(&value) {
@@ -735,7 +766,7 @@ impl Checker<'_> {
             return Ok(node(K::Assign(target.into(), value.into()), VOID, span));
         };
         let target = self.expr(place, None)?;
-        self.require_mutable(&target)?;
+        self.require_mutable(&target, false)?;
         if op == BinOp::Add && target.ty == STR {
             let value = self.expr(value, None)?;
             return self.call_method(value, "format", vec![target], span);
@@ -750,6 +781,14 @@ impl Checker<'_> {
             return err(span, format!("cannot store {} in {}; convert it with `as`", self.show(b.ty), self.show(ty)));
         }
         Ok(node(K::OpAssign(op, a, b), VOID, span))
+    }
+}
+
+/// Whether `e` is one of several values, which of them only being known when it runs.
+pub(super) fn chooses(e: &E) -> bool {
+    match &e.k {
+        K::Seq(_, result) => chooses(result),
+        _ => matches!(e.k, K::If(..)),
     }
 }
 

@@ -1,6 +1,6 @@
 function call(run: () => void) { run() }
-function take(own s: string) {}
-let s = "a" + 1
+function take(own s: string[]) {}
+let s = ["a" + 1]
 take(s)
 call(() => print(s))
 //! 5: `s` no longer has a value here
