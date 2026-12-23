@@ -120,6 +120,21 @@ impl Checker<'_> {
         })
     }
 
+    /// Whether `e` is one of several values that have names already, which of them only being known when it runs.
+    pub(super) fn chooses(&self, e: &E) -> bool {
+        let named = |side: &E| side.is_place() || self.chooses(side);
+        let is_new = |value: &E| !named(value) && !self.types.is_borrow(value.ty);
+        match &e.k {
+            K::If(_, a, b) => named(a) || named(b),
+            K::Seq(code, result) => match &result.k {
+                // `a ?? b`, which first keeps `a`.
+                K::If(_, _, b) if code.iter().all(|s| matches!(&s.k, K::Let(_, Some(a)) if is_new(a))) => named(b),
+                _ => self.chooses(result),
+            },
+            _ => false,
+        }
+    }
+
     /// Declares `name` and gives it the value `init`.
     fn binding(&mut self, bind: Bind, name: Name, ty: Ty, mut init: E, span: Span) -> Res<E> {
         // `never` is also what a function has that failed to check, which is reported already.
@@ -127,7 +142,7 @@ impl Checker<'_> {
             return err(span, format!("`{name}` would hold no value"));
         }
         let changed = bind == Bind::Const && self.implied.contains(&Implied::Changed(span));
-        if changed && chooses(&init) {
+        if changed && self.chooses(&init) {
             return err(span, format!("`{name}` is one of several values, and later changed; change the one you mean directly"));
         }
         let borrows = bind == Bind::Mut || changed && init.is_place();
@@ -863,14 +878,6 @@ impl Checker<'_> {
             return err(span, format!("cannot store {} in {}; convert it with `as`", self.show(b.ty), self.show(ty)));
         }
         Ok(node(K::OpAssign(op, a, b), VOID, span))
-    }
-}
-
-/// Whether `e` is one of several values, which of them only being known when it runs.
-pub(super) fn chooses(e: &E) -> bool {
-    match &e.k {
-        K::Seq(_, result) => chooses(result),
-        _ => matches!(e.k, K::If(..)),
     }
 }
 

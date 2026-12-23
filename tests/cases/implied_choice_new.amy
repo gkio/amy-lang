@@ -1,0 +1,40 @@
+// One of several values can be changed if all of them are new.
+struct Box { items: i64[]; spare: i64[] | null }
+function made(n: i64): i64[] | null { return n > 0 ? [n] : null }
+function add(xs: i64[]): i64 { xs.push(9); return xs.length }
+const a = made(1) ?? [7]
+a.push(2)
+const b = made(0) ?? [7]
+b.push(2)
+const c = a.length > 1 ? [1, 2] : [3]
+c.push(4)
+const d = made(0) ?? made(0) ?? [5, 5]
+d.push(6)
+print(`${a} ${b} ${c} ${d}`)
+print(add(made(3) ?? [1, 1, 1]))
+print(add(made(0) ?? [1, 1, 1]))
+print(add(a.length > 5 ? [1] : [1, 2]))
+for (let i = 0; i < 3; i++) { const e = made(i) ?? [0, 0]; e.push(i); print(e) }
+function total(xs: i64[]): i64 { return xs.reduce((sum, x) => sum + x, 0) }
+function name(n: i64): string { return `n${n}` }
+function size(text: string): i64 { return text.length }
+print(total(a.length > 1 ? [1, 2] : [3]))
+print(size(a.length > 1 ? name(100) : name(1)))
+print(size(a.length > 1 ? name(100) : "one"))
+print(size(a.length > 9 ? name(100) : a.length > 8 ? "four" : name(1)))
+print((a.length > 1 ? [1, 2] : [3]).length)
+for (const x of a.length > 1 ? [1, 2] : [3]) print(x)
+//= [1, 2] [7, 2] [1, 2, 4] [5, 5, 6]
+//= 2
+//= 4
+//= 3
+//= [0, 0, 0]
+//= [1, 1]
+//= [2, 2]
+//= 3
+//= 4
+//= 4
+//= 2
+//= 2
+//= 1
+//= 2

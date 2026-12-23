@@ -199,12 +199,12 @@ impl Pass<'_, '_> {
                 self.copy(e);
                 return Ok(());
             }
-            let taken = self.take(e);
-            if text && taken.is_err() {
-                self.copy(e);
-                return Ok(());
+            match self.take(e) {
+                Ok(rest) => self.then(e, rest),
+                Err(_) if text => self.copy(e),
+                Err(failed) => return Err(failed),
             }
-            return taken;
+            return Ok(());
         }
         match &mut e.k {
             K::Borrow(..) => self.borrow(e)?,
@@ -299,13 +299,7 @@ impl Pass<'_, '_> {
                 e.k = K::Deref(borrow.into());
                 Ok(())
             }
-            K::Local(l) => match self.flow.moved.iter().find(|(m, _)| m == l).copied() {
-                Some((_, at)) if !(self.is_text(e.ty) && self.c.imply(Implied::Copied(at))) => {
-                    let msg = format!("`{}` no longer has a value here", self.locals[*l].name);
-                    Err(Diag { span: e.span, msg, note: Some((at, "it was moved here")) })
-                }
-                _ => Ok(()),
-            },
+            K::Local(l) => self.has_value(*l, e.span),
             K::Field(base, i) => {
                 self.inside(base)?;
                 if *i == ROOM && self.is_view(base) {
@@ -323,6 +317,16 @@ impl Pass<'_, '_> {
                 Ok(())
             }
             _ => unreachable!("not a place"),
+        }
+    }
+
+    fn has_value(&mut self, l: L, span: Span) -> Res<()> {
+        match self.flow.moved.iter().find(|(m, _)| *m == l).copied() {
+            Some((_, at)) if !(self.is_text(self.locals[l].ty) && self.c.imply(Implied::Copied(at))) => {
+                let msg = format!("`{}` no longer has a value here", self.locals[l].name);
+                Err(Diag { span, msg, note: Some((at, "it was moved here")) })
+            }
+            _ => Ok(()),
         }
     }
 
@@ -363,13 +367,22 @@ impl Pass<'_, '_> {
         l
     }
 
-    /// Moves the value out of a place.
-    fn take(&mut self, e: &E) -> Res<()> {
+    /// Moves the value out of a place. Returns what drops the rest of a larger value that it was a part of.
+    fn take(&mut self, e: &E) -> Res<Vec<E>> {
         match &e.k {
             K::Local(l) => {
                 self.writable(e, "move")?;
                 self.flow.moved.push((*l, e.span));
-                Ok(())
+                Ok(Vec::new())
+            }
+            K::Field(whole, i) if !self.is_text(e.ty) && !self.c.shapes.drops.contains_key(&whole.ty) => {
+                let mut rest = self.take(whole)?;
+                for (j, (_, ty)) in self.c.shapes.fields[&whole.ty].iter().enumerate() {
+                    if j != *i && self.needs_drop(*ty) {
+                        rest.push(self.drop_(node(K::Field(again(whole).into(), j), *ty, e.span)));
+                    }
+                }
+                Ok(rest)
             }
             // Without the value, nothing is left of the whole.
             K::Unwrap(whole) => self.take(whole),
@@ -426,7 +439,7 @@ impl Pass<'_, '_> {
             self.keep(place);
             return Ok(());
         }
-        if let K::If(..) = place.k {
+        if matches!(place.k, K::If(..)) && !is_new(place) {
             // Borrow whichever side is chosen, rather than move it out to borrow the copy.
             let K::If(cond, a, b) = std::mem::replace(&mut place.k, K::Void) else { unreachable!() };
             let [a, b] = [a, b].map(|side| {
@@ -457,6 +470,8 @@ impl Pass<'_, '_> {
         let (outer, busy) = (self.loans.len(), self.busy.len());
         let last = args.iter().rposition(can_fail);
         let mut saved = Vec::new();
+        // In `xs.push(xs.pop())`, nothing uses the first `xs` before the call, so the second may change it.
+        let mut waiting = Vec::new();
         for (i, arg) in args.iter_mut().enumerate() {
             self.value(arg)?;
             if last > Some(i) {
@@ -466,8 +481,16 @@ impl Pass<'_, '_> {
                 let first = self.loans.len();
                 self.sources(arg, None);
                 self.busy.extend(self.loans[first..].iter().map(|loan| loan.path.root));
+                if matches!(&arg.k, K::Borrow(place, true) if stays(place)) {
+                    waiting.extend(self.loans.drain(first..));
+                }
             }
         }
+        for loan in &waiting {
+            // Something after it may have moved it.
+            self.has_value(loan.path.root, loan.span)?;
+        }
+        self.loans.splice(outer..outer, waiting);
         // An exclusive borrow after another borrow was refused above; this is the other order.
         for i in outer..self.loans.len() {
             let a = &self.loans[i];
@@ -915,6 +938,35 @@ impl Pass<'_, '_> {
         }
         before(e, code);
         Ok(())
+    }
+}
+
+/// Whether `e` makes a value on every way through it, so that one variable can own it.
+fn is_new(e: &E) -> bool {
+    match &e.k {
+        K::If(_, a, b) => is_new(a) && is_new(b),
+        K::Str(_) => false,
+        _ => !e.is_place(),
+    }
+}
+
+/// The same part of a variable once more.
+fn again(place: &E) -> E {
+    let k = match &place.k {
+        K::Local(l) => K::Local(*l),
+        K::Field(whole, i) => K::Field(again(whole).into(), *i),
+        K::Unwrap(whole) => K::Unwrap(again(whole).into()),
+        _ => unreachable!("not a part of a variable"),
+    };
+    node(k, place.ty, place.span)
+}
+
+/// Whether the address of a place cannot change as long as its variable has a value.
+fn stays(place: &E) -> bool {
+    match &place.k {
+        K::Local(_) => true,
+        K::Field(base, _) | K::Deref(base) => stays(base),
+        _ => false,
     }
 }
 

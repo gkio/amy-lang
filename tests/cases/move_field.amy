@@ -1,0 +1,42 @@
+// Taking a field out of an object uses up the object.
+struct Tags { list: string[], other: i64[][], note: string }
+struct Page { tags: Tags, title: string, lines: string[], count: i64 }
+function make(n: i64): Page {
+  return { tags: { list: [`t${n}`], other: [[n]], note: `note ${n}` }, title: `title ${n}`, lines: [`l${n}`], count: n }
+}
+function tagsOf(own page: Page): Tags { return page.tags }
+function listOf(n: i64): string[] {
+  const page = make(n)
+  print(page.title)
+  return page.tags.list
+}
+function either(n: i64): string[] {
+  const page = make(n)
+  if (n > 1) return page.lines
+  return [page.title]
+}
+print(tagsOf(make(1)).list)
+print(listOf(2))
+print(either(1))
+print(either(2))
+let kept = make(3)
+let lines = kept.lines
+lines.push("more")
+kept = make(4)
+print(`${lines} ${kept.lines}`)
+const all: string[][] = []
+for (let i = 0; i < 3; i++) { const page = make(i); all.push(page.lines) }
+print(all)
+struct Person { names: string[] | null, age: i64 }
+const ada: Person = { names: ["Ada" + 1], age: 3 }
+let names = ada.names ?? ["nobody"]
+names.push("b")
+print(names)
+//= [t1]
+//= title 2
+//= [t2]
+//= [title 1]
+//= [l2]
+//= [l3, more] [l4]
+//= [[l0], [l1], [l2]]
+//= [Ada1, b]

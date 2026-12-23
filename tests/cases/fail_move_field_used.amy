@@ -1,0 +1,5 @@
+struct Page { title: string, lines: string[] }
+const page: Page = { title: "a", lines: ["b"] }
+let lines = page.lines
+print(page.title)
+//! 4: `page` no longer has a value here

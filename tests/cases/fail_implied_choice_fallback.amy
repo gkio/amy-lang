@@ -1,0 +1,5 @@
+const own = [7]
+function made(n: i64): i64[] | null { return n > 0 ? [n] : null }
+const a = made(1) ?? own
+a.push(2)
+//! 3: `a` is one of several values, and later changed

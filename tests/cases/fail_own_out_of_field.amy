@@ -3,5 +3,5 @@ function eat<T>(own x: T) {}
 function see<T>(x: T): i64 { return 1; }
 function two<T>(mut x: T, y: T) {}
 struct S { b: Box<i64> }
-function f(own s: S) { eat(s.b); }
-//! 6: cannot be moved out of it
+function f(own s: S) { eat(s.b); see(s.b); }
+//! 6: `s` no longer has a value here

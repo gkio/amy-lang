@@ -1,0 +1,28 @@
+// An argument can change what the call itself changes afterwards.
+struct Counter {
+  n: i64
+  list: i64[]
+  next(): i64 { this.n += 1; return this.n }
+  add(by: i64): i64 { this.n += by; this.list.push(by); return this.n }
+  addAll(a: i64, b: i64) { this.add(a); this.add(b) }
+}
+const c: Counter = { n: 0, list: [] }
+print(c.add(c.add(c.next())))
+c.addAll(c.next(), c.add(10))
+print(c.list)
+const xs = [1, 2, 3]
+xs.push(xs.pop() ?? 0)
+xs.push(xs.length)
+print(xs)
+const none = -1
+const small: i8 = none
+const wide: f64 = none
+print(`${small} ${wide} ${none}`)
+let grid = [[1], [2]]
+grid[0].push(grid[1][0])
+print(grid)
+//= 4
+//= [1, 2, 10, 5, 15]
+//= [1, 2, 3, 3]
+//= -1 -1 -1
+//= [[1, 2], [2]]

@@ -2,5 +2,5 @@ function both(a: () => void, b: () => void) { a(); b() }
 function f(run: () => void) { both(run, run) }
 let n = 1
 f(() => { n += 1 })
-//! 2: cannot change `run` here
+//! 2: `run` is passed twice, and the function changes it
 //? one report

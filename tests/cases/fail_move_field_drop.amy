@@ -1,0 +1,4 @@
+struct File { lines: string[]; mut drop() { print("closed") } }
+const file: File = { lines: ["b"] }
+let lines = file.lines
+//! 3: part of a larger one

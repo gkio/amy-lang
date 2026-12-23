@@ -1,5 +1,4 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
-use super::body::chooses;
 use super::{node, Checker, Item};
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Intrinsic, E, K};
@@ -373,7 +372,7 @@ impl Checker<'_> {
             return err(span, format!("expected {}, found {}", self.show(want), self.show(e.ty)));
         }
         // What was made for this call is nobody else's.
-        if marked || e.is_place() || chooses(&e) {
+        if marked || e.is_place() || self.chooses(&e) {
             self.require_mutable(&e, !marked)?;
         }
         Ok(self.borrow(e, true))
@@ -390,7 +389,7 @@ impl Checker<'_> {
         let exclusive = matches!(self.types.kind(ty), T::Mut(_));
         // Both can change without being replaced, and one made for this call is nobody else's.
         let within = self.is_object(e.ty) || matches!(self.types.kind(e.ty), T::Closure(..));
-        let new = within && !e.is_place() && !chooses(&e);
+        let new = within && !e.is_place() && !self.chooses(&e);
         if exclusive && !new {
             self.require_mutable(&e, within)?;
         }

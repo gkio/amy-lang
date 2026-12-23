@@ -1,4 +1,5 @@
 struct Person { names: string[] | null }
 let p: Person = { names: ["Ada" + 1] }
 let b = p.names ?? ["nobody"]
-//! 3: this value is part of a larger one and cannot be moved out of it
+print(p.names)
+//! 4: `p` no longer has a value here

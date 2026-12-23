@@ -193,7 +193,8 @@ not allow it, the compiler makes a copy, and nobody can tell a copy of a text fr
 
 - `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.
 - `const b = a` borrows it instead.
-- A value cannot be moved out of a field, an array item or something borrowed.
+- `let b = a.items` moves a field out of `a`, and drops the rest of `a`, which cannot be used any more either.
+- A value cannot be moved out of an array item, something borrowed, or a value with a `drop` method.
 
 ```ts
 let a = [1, 2, 3]

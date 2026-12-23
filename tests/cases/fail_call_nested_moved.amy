@@ -1,0 +1,4 @@
+function take(own xs: i64[]): i64 { return xs.length }
+let xs = [1]
+xs.push(take(xs))
+//! 3: `xs` no longer has a value here

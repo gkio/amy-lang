@@ -1,0 +1,5 @@
+struct Page { title: string, lines: string[] }
+const page: Page = { title: "a", lines: ["b"] }
+const all: string[][] = []
+for (let i = 0; i < 3; i++) all.push(page.lines)
+//! 4: `page` is moved inside a loop
