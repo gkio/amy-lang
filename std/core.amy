@@ -1062,9 +1062,39 @@ function decimal(mut out: string, value: f64, bits: u64, precision: u64, least: 
     ? shortest(fraction, least, false)
     : shortest(fraction | leading, least + exponent - 1, fraction == 0 && exponent > 1);
 
+  add(mut out, 40, (to) => writeDecimal(to, found));
+}
+
+/// Adds what `write` puts at the address it is given, and returns the length of. It may use `most` bytes there.
+///
+/// Digits are written eight at a time, over the end of the number. Where a text has no room for that, they are written
+/// next to it first, so that it never gets more memory than the number needs.
+function add(mut out: string, most: i64, write: (to: Ptr<u8>) => i64) {
+  mut bytes = out._bytes;
+  // The first memory of a text has 16 bytes, which is enough for most.
+  if (bytes._room == 0) bytes.reserve(8);
+  unsafe {
+    let aside: FortyBytes = __zero();
+    const fits = bytes._room - bytes.length >= most;
+    const to = fits ? __address(bytes._items[bytes.length]) : __address(aside) as Ptr<u8>;
+    const length = write(to);
+    if (!fits) {
+      bytes.reserve(length);
+      const end = __address(bytes._items[bytes.length]);
+      // Copying a fixed length is faster.
+      if (length <= 16 && bytes._room - bytes.length >= 16) memcpy(end, to, 16); else memcpy(end, to, length);
+    }
+    bytes.length += length;
+  }
+}
+
+struct FortyBytes { a: u64, b: u64, c: u64, d: u64, e: u64 }
+
+/// Writes a number with a fraction or an exponent and returns its length. Uses up to 33 bytes.
+function writeDecimal(start: Ptr<u8>, decimal: Decimal): i64 {
   // Seventeen digits, the last of which may be zeros.
-  let n = found.digits;
-  let point = found.exponent + 17;
+  let n = decimal.digits;
+  let point = decimal.exponent + 17;
   // Most have sixteen or seventeen, and nothing tells which, so this does not make the processor guess.
   const sixteen = n < 10000000000000000;
   n = sixteen ? n * 10 : n;
@@ -1074,10 +1104,7 @@ function decimal(mut out: string, value: f64, bits: u64, precision: u64, least: 
   const high = eightDigits(rest / 100000000);
   const low = eightDigits(rest % 100000000);
   const count = low != 0 ? 17 - leadingZeros(low) / 8 : 9 - leadingZeros(high) / 8;
-  mut bytes = out._bytes;
-  bytes.reserve(32);
   unsafe {
-    const start = __address(bytes._items[bytes.length]);
     const small = point <= 0 && point >= -5;
     if (small) putEight(start, characters(0));
     const to = __address(start[small ? 2 - point : 0]);
@@ -1086,18 +1113,20 @@ function decimal(mut out: string, value: f64, bits: u64, precision: u64, least: 
     putEight(__address(to[9]), characters(low));
     if (small) {
       start[1] = ".";
-      bytes.length += 2 - point + count;
-    } else if (point > 0 && point <= 21) {
+      return 2 - point + count;
+    }
+    if (point > 0 && point <= 21) {
       // More zeros, in case the point comes after all digits.
       putEight(__address(to[17]), characters(0));
-      if (point < count) insertPoint(to, point);
-      bytes.length += point < count ? count + 1 : point;
-    } else {
-      if (count > 1) insertPoint(to, 1);
-      bytes.length += count > 1 ? count + 1 : 1;
-      out.push(point > 0 ? "e+" : "e");
-      (point - 1).format(mut out);
+      if (point >= count) return point;
+      insertPoint(to, point);
+      return count + 1;
     }
+    if (count > 1) insertPoint(to, 1);
+    const end = count > 1 ? count + 1 : 1;
+    to[end] = "e";
+    if (point > 0) to[end + 1] = "+"; else to[end + 1] = "-";
+    return end + 2 + writeFirst(__address(to[end + 2]), (point > 0 ? point - 1 : 1 - point) as u64);
   }
 }
 
@@ -1123,30 +1152,27 @@ extend f32 {
 }
 extend u64 {
   format(mut out: string) {
-    if (this < 10) { out._bytes.push(this as u8 + 48); return; }
-    // The largest has twenty digits.
-    out._bytes.reserve(24);
-    if (this >= 10000000000000000) {
-      firstDigits(mut out, this / 10000000000000000);
-      nextDigits(mut out, this / 100000000 % 100000000);
-    } else if (this >= 100000000) firstDigits(mut out, this / 100000000);
-    if (this < 100000000) firstDigits(mut out, this); else nextDigits(mut out, this % 100000000);
+    if (this < 10) out._bytes.push(this as u8 + 48);
+    else if (this < 100000000) add(mut out, 8, (to) => writeFirst(to, this));
+    else add(mut out, 24, (to) => writeLong(to, this));
   }
 }
 
-/// Writes `n`, which has up to eight digits. There has to be room for all of them.
-function firstDigits(mut out: string, n: u64) {
+/// Writes `n`, which has up to eight digits, and returns how many. Uses eight bytes.
+function writeFirst(to: Ptr<u8>, n: u64): i64 {
   const digits = eightDigits(n);
   // At least one is written, even if it is a zero.
   const zeros = trailingZeros(digits | 1 << 56) / 8;
-  unsafe { putEight(__address(out._bytes._items[out.length]), characters(digits) >> (zeros * 8) as u64); }
-  out._bytes.length += 8 - zeros;
+  putEight(to, characters(digits) >> (zeros * 8) as u64);
+  return 8 - zeros;
 }
 
-/// The same with zeros in front.
-function nextDigits(mut out: string, n: u64) {
-  unsafe { putEight(__address(out._bytes._items[out.length]), characters(eightDigits(n))); }
-  out._bytes.length += 8;
+/// The same for more than eight. The largest number has twenty, and uses 24 bytes.
+function writeLong(to: Ptr<u8>, n: u64): i64 {
+  const front = n / 100000000;
+  const length = front < 100000000 ? writeFirst(to, front) : writeLong(to, front);
+  unsafe { putEight(__address(to[length]), characters(eightDigits(n % 100000000))); }
+  return length + 8;
 }
 
 extend i64 {
