@@ -1,0 +1,8 @@
+// Nobody knows who else has the address.
+import { Channel } from "channels";
+import { Group } from "tasks";
+struct Raw { at: Ptr<i64> }
+const raws = new Channel<Raw>(1);
+const group = new Group();
+group.task(out => { const kept = out; }, raws.sender());
+//! 7: cannot go to another thread

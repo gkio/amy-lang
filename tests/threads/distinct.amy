@@ -1,0 +1,29 @@
+// How many threads of the system take part.
+import { Group } from "tasks";
+extern function pthread_self(): i64;
+extern function usleep(time: i32): i32;
+function slow(n: i64): i64 {
+  let x = n as u64 + 1;
+  for (let i = 0; i < 50000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
+  return x == 1 ? 1 : 0;
+}
+const xs: i64[] = [];
+for (let i = 0; i < 2000; i++) xs.push(i);
+const ids = xs.parallelMap(x => { unsafe { return pthread_self() + slow(x); } });
+const seen = new Map<i64, bool>();
+for (const id of ids) seen.set(id, true);
+print(seen.size);
+
+// The same for tasks that want a thread for themselves. They take long enough to be there at the same time.
+const apart = new Map<i64, bool>();
+{
+  const group = new Group();
+  let tasks = [group.thread(() => { unsafe { usleep(100000); return pthread_self(); } })];
+  for (let i = 1; i < 4; i++) tasks.push(group.thread(() => { unsafe { usleep(100000); return pthread_self(); } }));
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) break;
+    apart.set(task.join(), true);
+  }
+}
+print(apart.size);

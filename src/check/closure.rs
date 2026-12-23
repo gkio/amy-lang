@@ -19,10 +19,8 @@ pub(super) struct Closure {
     signature: FnType,
     /// Whether an error can leave it.
     fails: bool,
-    /// Whether it changes an outer variable. Then only one borrow of it can exist at a time.
-    pub exclusive: bool,
-    /// The first outer variable that it uses.
-    pub captured: Option<Name>,
+    /// The outer variables it uses, and where it changes them.
+    pub captured: Vec<(Name, Option<Span>)>,
     /// What is left to finish: the parameters, the state of the checker, and the code.
     unfinished: Option<(Vec<L>, Frame, E)>,
 }
@@ -30,10 +28,13 @@ pub(super) struct Closure {
 /// A function type as written, `(x: T) => U`.
 #[derive(Clone)]
 pub(super) struct FnType {
-    pub params: Vec<Ty>,
+    /// How each is passed: as the function's own, or borrowed.
+    pub params: Vec<(Ty, Mode)>,
     pub ret: Ty,
-    /// Whether an error may leave it.
-    pub fails: bool,
+    /// What becomes `Error` if the function can fail, and `never` if not. Without it, it must not fail.
+    pub error: Option<Ty>,
+    /// Whether a task runs it. Then it uses the numbers around it as they are when it starts, and may return nothing.
+    pub task: bool,
 }
 
 /// The function an arrow function is written in.
@@ -55,9 +56,17 @@ struct Capture {
     /// The local standing for it inside, and the variable itself.
     local: L,
     outer: L,
-    changed: bool,
+    /// Where it is changed first, if it is.
+    changed: Option<Span>,
     /// What it is known not to be whenever the function runs.
     known: Vec<usize>,
+}
+
+impl Closure {
+    /// Whether it changes an outer variable. Then only one borrow of it can exist at a time.
+    pub fn exclusive(&self) -> bool {
+        self.captured.iter().any(|(_, changed)| changed.is_some())
+    }
 }
 
 impl Checker<'_> {
@@ -68,19 +77,34 @@ impl Checker<'_> {
             return self.arrow(arrow, wanted, span);
         }
         let e = self.expr(id, None)?;
-        let given = match self.types.kind(e.ty) {
-            T::Closure(closure, _) if e.is_place() => self.closures[*closure].signature.clone(),
+        let (given, fails) = match self.types.kind(e.ty) {
+            T::Closure(closure, _) if e.is_place() => (self.closures[*closure].signature.clone(), self.closures[*closure].fails),
             _ => return err(span, format!("expected {}, found {}", self.show_fn(&wanted), self.show(e.ty))),
         };
-        let pairs = given.params.iter().zip(&wanted.params).chain([(&given.ret, &wanted.ret)]);
-        if given.params.len() != wanted.params.len() || !pairs.into_iter().all(|(a, b)| self.types.unify(*a, *b)) {
+        let same = given.params.len() == wanted.params.len()
+            && given.params.iter().zip(&wanted.params).all(|((a, how), (b, wanted))| how == wanted && self.types.unify(*a, *b))
+            && self.types.unify(given.ret, wanted.ret);
+        if !same {
             return err(span, format!("expected {}, found {}", self.show_fn(&wanted), self.show_fn(&given)));
         }
+        self.settle_error(wanted.error, fails, span)?;
         Ok(e)
     }
 
+    /// Notes in the type that stands for its errors whether a function that is passed on can fail.
+    fn settle_error(&mut self, error: Option<Ty>, fails: bool, span: Span) -> Res<()> {
+        let found = if fails { self.error_ty() } else { NEVER };
+        match error {
+            Some(wanted) if !self.types.unify(wanted, found) => {
+                err(span, format!("expected a function that throws {}, but this one throws {}", self.show(wanted), self.show(found)))
+            }
+            None if fails => err(span, "an error cannot leave a function that is passed on; handle it in there"),
+            _ => Ok(()),
+        }
+    }
+
     fn show_fn(&self, FnType { params, ret, .. }: &FnType) -> String {
-        let params: Vec<_> = params.iter().map(|t| self.show(*t)).collect();
+        let params: Vec<_> = params.iter().map(|(t, how)| format!("{}{}", if *how == Mode::Own { "own " } else { "" }, self.show(*t))).collect();
         format!("({}) => {}", params.join(", "), self.show(*ret))
     }
 
@@ -88,7 +112,7 @@ impl Checker<'_> {
         let mut frame = Frame::new(signature.ret);
         std::mem::swap(&mut self.f, &mut frame);
         self.f.outer = Some(Box::new(Outer { frame, captures: Vec::new(), span }));
-        self.f.fails = signature.fails;
+        self.f.fails = signature.error.is_some();
         let body = self.arrow_body(&self.ast().arrows[id], &signature, span);
         let Outer { frame, captures, .. } = *self.f.outer.take().expect("set above");
         let mut inner = std::mem::replace(&mut self.f, frame);
@@ -98,19 +122,20 @@ impl Checker<'_> {
         let mut borrows = Vec::new();
         for c in &captures {
             let place = self.place_of(c.outer, span);
-            let borrow = self.borrow(place, c.changed);
+            let borrow = self.borrow(place, c.changed.is_some());
             inner.locals[c.local].ty = borrow.ty;
             borrows.push(borrow);
         }
 
+        let (error, fails) = (signature.error, inner.failed);
+        self.settle_error(error, fails, span)?;
         let types_around = self.targs.iter().map(|(_, t)| *t).collect();
         let ty = self.types.add(T::Closure(self.closures.len(), types_around));
         self.closures.push(Closure {
             function: self.instances.len(),
             signature,
-            fails: inner.failed,
-            exclusive: captures.iter().any(|c| c.changed),
-            captured: captures.first().map(|c| self.f.locals[c.outer].name),
+            fails,
+            captured: captures.iter().map(|c| (inner.locals[c.local].name, c.changed)).collect(),
             unfinished: None,
         });
         self.instances.push(Instance { name: "arrow function".into(), user: self.user, state: State::InProgress });
@@ -140,9 +165,9 @@ impl Checker<'_> {
         if let Some(t) = arrow.ret {
             self.same_type(t, signature.ret)?;
         }
-        let gives_value = self.types.head(signature.ret) != VOID;
+        let is_open = self.types.head(signature.ret) != VOID;
         let mut params = Vec::new();
-        for (i, ty) in signature.params.iter().enumerate() {
+        for (i, (ty, mode)) in signature.params.iter().enumerate() {
             // As in JavaScript, a function may ignore the last arguments.
             let (name, at) = match arrow.params.get(i) {
                 Some(p) if p.mode != Mode::Borrow || p.default.is_some() => {
@@ -159,15 +184,19 @@ impl Checker<'_> {
             if matches!(self.types.kind(*ty), T::Var(_)) && !self.types.is_int_var(*ty) {
                 return err(at, "cannot tell the type of this parameter; write it, as in `(x: i64) => ...`");
             }
-            let ty = self.passed(*ty, Mode::Borrow);
-            let local = self.declare(name, ty, Binding::Fixed, at);
+            let ty = self.passed(*ty, *mode);
+            let local = self.declare(name, ty, if *mode == Mode::Own { Binding::Let } else { Binding::Fixed }, at);
             if let Some(p) = arrow.params.get(i) {
                 self.introduce(local, p.at);
             }
             params.push(local);
         }
         let code = self.block(arrow.body, span)?;
-        if gives_value && (code.ty != NEVER || self.types.head(signature.ret) == VOID) {
+        if signature.task && code.ty != NEVER {
+            self.types.unify(signature.ret, VOID);
+        }
+        let gives_value = self.types.head(signature.ret) != VOID;
+        if gives_value && code.ty != NEVER || is_open && !gives_value && !signature.task {
             self.mistake(span, "this function has to return a value on every path")?;
         }
         Ok((params, code))
@@ -183,15 +212,28 @@ impl Checker<'_> {
     }
 
     /// Finishes the function of a closure, once the types of what it captured are known.
-    pub(super) fn finish_closure(&mut self, ty: Ty, captures: &[E]) -> Res<()> {
+    pub(super) fn finish_closure(&mut self, ty: Ty, captures: &mut [E]) -> Res<()> {
         let T::Closure(id, _) = *self.types.kind(ty) else { unreachable!("a closure has a type of its own") };
+        let (params, mut frame, mut code) = self.closures[id].unfinished.take().expect("every closure is resolved once");
+        let K::Block(start) = &mut code.k else { unreachable!("it takes the captured variables apart first") };
+        let task = self.closures[id].signature.task;
+        for (capture, let_) in captures.iter_mut().zip(start) {
+            if task
+                && let K::Borrow(place, false) = &mut capture.k
+                && let K::Let(l, Some(field)) = &mut let_.k
+                && self.passed(place.ty, Mode::Borrow) == place.ty
+            {
+                *capture = std::mem::replace(&mut **place, node(K::Void, VOID, capture.span));
+                (frame.locals[*l].ty, field.ty) = (capture.ty, capture.ty);
+            }
+        }
         let fields = captures.iter().map(|c| (Name::new("(captured)"), c.ty)).collect();
         self.shapes.fields.insert(ty, fields);
-        let (params, frame, code) = self.closures[id].unfinished.take().expect("every closure is resolved once");
         let outer = std::mem::replace(&mut self.f, frame);
         let function = self.finish(params, code);
         self.f = outer;
-        self.instances[self.closures[id].function].state = State::Done(Box::new(Function { fails: self.closures[id].fails, ..function? }));
+        let function = Function { fails: self.closures[id].fails, ..function? };
+        self.instances[self.closures[id].function].state = State::Done(Box::new(function));
         Ok(())
     }
 
@@ -201,7 +243,7 @@ impl Checker<'_> {
         let T::Closure(id, _) = *self.types.kind(ty) else { unreachable!("`test` takes a function") };
         let Closure { function, fails, .. } = self.closures[id];
         let code = self.types.add(T::Ptr(U8));
-        [node(K::Code(function), code, span), node(K::Bool(fails), BOOL, span)]
+        [node(K::Code(function, false), code, span), node(K::Bool(fails), BOOL, span)]
     }
 
     /// Calls the function that a parameter holds.
@@ -210,19 +252,21 @@ impl Checker<'_> {
         let T::Closure(id, _) = *self.types.kind(place.ty) else {
             return err(span, format!("`{}` is not a function", self.f.locals[l].name));
         };
-        let (function, FnType { params, ret, .. }) = (self.closures[id].function, self.closures[id].signature.clone());
+        let Closure { function, fails, ref signature, .. } = self.closures[id];
+        let FnType { params, ret, .. } = signature.clone();
         let given = args.ids().len();
         if given != params.len() {
             let name = self.f.locals[l].name;
             return err(span, format!("`{name}` takes {} arguments, but {given} were given", params.len()));
         }
         let mut checked = Vec::new();
-        for (arg, ty) in args.ids().zip(params) {
-            checked.push(self.argument(arg, None, ty)?);
+        for (arg, (ty, mode)) in args.ids().zip(params) {
+            checked.push(if mode == Mode::Own { self.value(arg, ty)? } else { self.argument(arg, None, ty)? });
         }
         // The function itself comes last. So in `f(f(x))`, the inner call is over before the outer one borrows `f`.
         checked.push(self.pass(place, Mode::Borrow)?);
-        Ok(node(K::Call(Callee::Fn(function), checked), ret, span))
+        let call = node(K::Call(Callee::Fn(function), checked), ret, span);
+        if fails { self.check_call(call, self.f.locals[l].name) } else { Ok(call) }
     }
 
     // ---- outer variables ----
@@ -260,7 +304,7 @@ impl Checker<'_> {
         known.retain(|tag| self.lasts(variable, *tag, span));
         let local = self.f.locals.len();
         self.f.locals.push(Local { binding: Binding::Captured, ..variable });
-        self.f.outer.as_mut()?.captures.push(Capture { local, outer, changed: false, known });
+        self.f.outer.as_mut()?.captures.push(Capture { local, outer, changed: None, known });
         Some(local)
     }
 
@@ -279,7 +323,7 @@ impl Checker<'_> {
             let place = c.place_of(outer, span);
             c.require_mutable(&place, within)
         })?;
-        self.f.outer.as_mut().unwrap().captures[i].changed = true;
+        self.f.outer.as_mut().unwrap().captures[i].changed.get_or_insert(span);
         Ok(())
     }
 }

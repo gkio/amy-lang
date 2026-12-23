@@ -1,0 +1,153 @@
+//! Connections to other programs, over TCP. Whoever waits here only waits alone: in a light task, its thread goes on with
+//! others. A program with thousands of connections needs no more than a task for each:
+//!
+//!     let ear = try listen(8080)
+//!     const group = new Group()
+//!     while (true) try group.task(own => try answer(own), try ear.accept())
+import { File, newSocket, openEar, placeOf } from "net/sockets";
+import { systemError } from "system";
+import { lastError, mustWait } from "system/errors";
+import { cancellation, usePool } from "threads/pool";
+import { CLOSED, DONE, Side, Source, freeSource, isOver, newSource, signalsOf, takeTurn, waitForSide } from "threads/light";
+
+extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
+extern function connect(file: i32, address: Ptr<u8>, size: i32): i32;
+extern function getpeername(file: i32, address: Ptr<u8>, mut size: i32): i32;
+extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
+extern function send(file: i32, from: Ptr<u8>, size: i64, flags: i32): i64;
+extern function shutdown(file: i32, how: i32): i32;
+/// Defined by the compiler.
+extern function amy_neverWait(file: i32): i32;
+
+/// Waits for connections on a port. Port 0 means any that is free. Only programs on this computer can connect, unless
+/// `address` is `"0.0.0.0"`.
+export function listen(port: i64, address: string = "127.0.0.1"): Listener throws {
+  const ear = try openEar(port, address);
+  return { port: ear.port, _socket: watched(ear.file) };
+}
+
+/// Connects to a program that listens. `address` has to be one of IPv4: looking up a name keeps its thread waiting.
+export function connectTo(port: i64, address: string = "127.0.0.1"): Socket throws {
+  const place = try placeOf(port, address);
+  const name = `${address}:${port}`;
+  let socket = watched(try newSocket("cannot connect to", name));
+  unsafe {
+    const file = socket._file.number as i32;
+    if (connect(file, place._items, 16) != 0) {
+      if (!connects(lastError())) throw systemError("cannot connect to", name);
+      const source = socket._source;
+      try waitFor(mut socket, __address(source[0].write), signalsOf(__address(source[0].write)));
+      // Only a connection has another end. Without one, sending says why not.
+      let size: i32 = 16;
+      let other: u8[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+      if (getpeername(file, other._items, mut size) != 0) {
+        send(file, other._items, 0, 0);
+        recv(file, other._items, 1, 0);
+        throw systemError("cannot connect to", name);
+      }
+    }
+  }
+  return socket;
+}
+
+/// Whether an error of `connect` only says that it takes time: EINPROGRESS, of Linux and macOS.
+function connects(number: i32): bool { return number == 115 || number == 36; }
+
+export struct Listener {
+  /// The port it listens on.
+  port: i64
+  _socket: Socket
+
+  /// Waits for the next connection. Fails if the group of the task is cancelled, or if there are too many open files.
+  mut accept(): Socket throws {
+    unsafe {
+      const me = usePool();
+      takeTurn(me);
+      const side = __address(this._socket._source[0].read);
+      while (true) {
+        const seen = signalsOf(side);
+        const file = accept(this._socket._file.number as i32, null, null);
+        if (file >= 0) {
+          amy_neverWait(file);
+          return watched({ number: file });
+        }
+        const why = lastError();
+        if (mustWait(why)) try waitFor(mut this._socket, side, seen);
+        else if (!passes(why)) throw systemError("cannot accept", "a connection");
+      }
+    }
+  }
+}
+
+/// Whether an error of `accept` is only about a connection that is gone again: EINTR, and ECONNABORTED of Linux and macOS.
+function passes(number: i32): bool { return number == 4 || number == 103 || number == 53; }
+
+/// One end of a connection. It is closed when its owner goes away.
+export struct Socket {
+  _file: File
+  _source: Ptr<Source>
+  /// How often it could be read when the last `read` took all there was. It is no use to try again before the next time.
+  _empty: i64
+
+  /// Adds what has arrived to the end of `text`, and waits if that is nothing. Returns how many bytes, or 0 once the
+  /// other side sends no more.
+  mut read(mut text: string): i64 throws {
+    unsafe {
+      const me = usePool();
+      takeTurn(me);
+      const side = __address(this._source[0].read);
+      mut bytes = text._bytes;
+      bytes.reserve(16384);
+      const room = bytes._room - bytes.length;
+      while (true) {
+        const seen = signalsOf(side);
+        if (seen != this._empty || isOver(this._source)) {
+          const count = recv(this._file.number as i32, __address(bytes._items[bytes.length]), room, 0);
+          if (count >= 0) {
+            if (count < room) this._empty = seen;
+            bytes.length += count;
+            return count;
+          }
+          const why = lastError();
+          if (why == 4) continue;
+          if (!mustWait(why)) throw systemError("cannot read from", "a connection");
+        }
+        try waitFor(mut this, side, seen);
+      }
+    }
+  }
+
+  /// Sends all of `text`, and waits while the other side is too slow to take it.
+  mut write(text: string) throws {
+    unsafe {
+      takeTurn(usePool());
+      const side = __address(this._source[0].write);
+      const bytes = text._bytes;
+      let sent = 0;
+      while (sent < bytes.length) {
+        const seen = signalsOf(side);
+        const count = send(this._file.number as i32, __address(bytes._items[sent]), bytes.length - sent, 0);
+        if (count >= 0) { sent += count; continue; }
+        const why = lastError();
+        if (why == 4) continue;
+        if (!mustWait(why)) throw systemError("cannot write to", "a connection");
+        try waitFor(mut this, side, seen);
+      }
+    }
+  }
+
+  /// Tells the other side that nothing more comes. This one can still read.
+  mut finish() { unsafe { shutdown(this._file.number as i32, 1); } }
+
+  // The file is closed after this. News that are still on their way then wake nobody, or somebody who looks again.
+  mut drop() { unsafe { freeSource(usePool(), this._source); } }
+}
+
+function watched(own file: File): Socket { return { _file: file, _source: newSource(usePool()), _empty: -1 }; }
+
+function waitFor(mut socket: Socket, side: Ptr<Side>, seen: i64) throws {
+  flush();
+  const reason = waitForSide(usePool(), socket._file.number as i32, socket._source, side, seen);
+  if (reason == CLOSED) throw systemError("cannot watch", "a connection");
+  if (reason != DONE) throw cancellation();
+}

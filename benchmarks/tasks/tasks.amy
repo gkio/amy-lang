@@ -1,0 +1,92 @@
+// What `run.py` times. Every program prints its result and how many nanoseconds that took.
+import { args } from "process";
+import { Group } from "tasks";
+struct Time { seconds: i64, nanos: i64 }
+extern function clock_gettime(clock: i32, time: Ptr<Time>): i32;
+
+function now(): i64 {
+  let time: Time = { seconds: 0, nanos: 0 };
+  unsafe { clock_gettime(0, __address(time)); }
+  return time.seconds * 1000000000 + time.nanos;
+}
+
+/// Forks at every level, although the work is only an addition.
+function fib(n: i64): i64 {
+  if (n < 2) return n;
+  const group = new Group();
+  const other = group.run(() => fib(n - 2));
+  return fib(n - 1) + other.join();
+}
+
+/// The seed of a child of a node, as in the UTS benchmark: nobody knows how large a part is before it is counted.
+function child(seed: u32, i: i64): u32 {
+  let x = seed ^ (i as u32 + 1) * 2654435769;
+  x ^= x >> 16; x *= 2246822507; x ^= x >> 13; x *= 3266489909;
+  return x ^ x >> 16;
+}
+
+/// Counts the nodes of a tree. A node has `most` children or none, and takes `rounds` of work.
+function nodes(seed: u32, depth: i64, rounds: i64): i64 {
+  let x = seed;
+  for (let i = 0; i < rounds; i++) x = child(x, i);
+  if (depth > 0 && x % 1000 >= 248) return 1;
+  const group = new Group();
+  let all = 1;
+  let tasks = [group.run(() => nodes(child(seed, 0), depth + 1, rounds))];
+  for (let i = 1; i < (depth == 0 ? 400 : 4); i++) tasks.push(group.run(() => nodes(child(seed, i), depth + 1, rounds)));
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return all;
+    all += task.join();
+  }
+}
+
+/// The Skynet benchmark: ten tasks at every level, which makes 1,111,111 for a million leaves.
+function skynet(from: i64, size: i64): i64 {
+  if (size == 1) return from;
+  const group = new Group();
+  const part = size / 10;
+  let all = 0;
+  let tasks = [group.run(() => skynet(from, part))];
+  for (let i = 1; i < 10; i++) tasks.push(group.run(() => skynet(from + i * part, part)));
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return all;
+    all += task.join();
+  }
+}
+
+/// The same two with `parallelMap`. `ten` and `four` are the numbers from 0 to 9 and to 3.
+function skynetMap(from: i64, size: i64, ten: i64[]): i64 {
+  if (size == 1) return from;
+  return ten.parallelMap(i => skynetMap(from + i * (size / 10), size / 10, ten)).reduce((sum, x) => sum + x, 0);
+}
+function nodesMap(seed: u32, depth: i64, rounds: i64, four: i64[]): i64 {
+  let x = seed;
+  for (let i = 0; i < rounds; i++) x = child(x, i);
+  if (depth > 0 && x % 1000 >= 248) return 1;
+  const first: i64[] = [];
+  if (depth == 0) for (let i = 0; i < 400; i++) first.push(i);
+  return 1 + (depth == 0 ? first : four).parallelMap(i => nodesMap(child(seed, i), depth + 1, rounds, four)).reduce((sum, x) => sum + x, 0);
+}
+
+const start = now();
+const what = args()[0].clone();
+const n = parseInt(args()[1]) ?? 1;
+let sum = 0;
+if (what == "run") {
+  for (let i = 0; i < n; i++) { const group = new Group(); sum += group.run(() => i).join(); }
+} else if (what == "thread") {
+  for (let i = 0; i < n; i++) { const group = new Group(); sum += group.thread(() => i).join(); }
+} else if (what == "fib") {
+  sum = fib(n);
+} else if (what == "skynet") {
+  sum = skynet(0, n);
+} else if (what == "skynet-map") {
+  sum = skynetMap(0, n, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+} else if (what == "nodes-map") {
+  sum = nodesMap(n as u32, 0, 100, [0, 1, 2, 3]);
+} else {
+  sum = nodes(n as u32, 0, 100);
+}
+print(`${sum} ${now() - start}`);

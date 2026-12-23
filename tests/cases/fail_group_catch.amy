@@ -1,0 +1,6 @@
+// The error does not come out here.
+import { Group } from "tasks";
+function check(): i64 throws { throw new Error("no"); }
+const group = new Group();
+const task = try group.run(() => try check()) catch null;
+//! 5: it makes the whole group fail where its block ends, not here

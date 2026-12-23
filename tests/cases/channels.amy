@@ -1,0 +1,75 @@
+// What one task sends, another receives. The value changes hands.
+import { Channel } from "channels";
+import { connectTo, listen } from "net";
+import { Group, sleep } from "tasks";
+
+{
+  let lines = new Channel<string>(2);
+  const group = new Group();
+  try group.task(out => { for (let i = 0; i < 4; i++) try out.send(`line ${i}`); }, lines.sender());
+  while (true) {
+    const line = try lines.receive();
+    if (line == null) break;
+    print(line);
+  }
+}
+// Nobody receives any more: that is an error, not a wait without end.
+{
+  const lines = new Channel<string>(1);
+  const out = lines.sender();
+  const group = new Group();
+  const task = group.task(lines => { try { return try lines.receive() ?? "nothing"; } catch (error) { return error.message.clone(); } }, lines);
+  try out.send("first");
+  print(task.join());
+  try { try out.send("second"); } catch (error) { print(error.code); }
+}
+// An end that nobody uses any more goes before the block waits for its tasks, so this ends.
+{
+  let lines = new Channel<string>(0);
+  const group = new Group();
+  group.task(out => { try { while (true) try out.send("again"); } catch (error) { print(error.code); } }, lines.sender());
+  print(try lines.receive() ?? "nothing");
+}
+// A failure ends every wait in the group, also that of the block itself.
+try {
+  let never = new Channel<i64>(1);
+  const kept = never.sender();
+  const group = new Group();
+  try group.task(() => try sleep(100000));
+  try group.task(() => try fail());
+  print(try never.receive() ?? 0);
+  try kept.send(1);
+} catch (error) { print(error.message); }
+
+function fail(): i64 throws { try sleep(1); throw new Error("this one failed"); }
+
+// A connection of this program with itself.
+{
+  let ear = try listen(0);
+  const port = ear.port;
+  const group = new Group();
+  const said = try group.task(() => {
+    let socket = try connectTo(port);
+    try socket.write("ping");
+    socket.finish();
+    let text = "";
+    while (try socket.read(mut text) > 0) {}
+    return text;
+  });
+  let socket = try ear.accept();
+  let text = "";
+  while (try socket.read(mut text) > 0) {}
+  try socket.write(`${text} pong`);
+  socket.finish();
+  print(try said.join());
+}
+//= line 0
+//= line 1
+//= line 2
+//= line 3
+//= first
+//= CLOSED
+//= again
+//= CLOSED
+//= this one failed
+//= ping pong

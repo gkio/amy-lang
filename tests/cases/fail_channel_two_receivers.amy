@@ -1,0 +1,9 @@
+// Only one can receive.
+import { Channel } from "channels";
+import { Group } from "tasks";
+let lines = new Channel<string>(1);
+const group = new Group();
+try group.task(() => { try lines.receive(); });
+try lines.receive();
+//! 7: cannot use `lines` here
+//! 6: this task can still change it

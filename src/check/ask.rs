@@ -65,10 +65,11 @@ struct Context {
     visible: usize,
     loops: Vec<bool>,
     keys: usize,
+    groups: usize,
     known: Known,
     in_unsafe: bool,
     marked: bool,
-    caught: bool,
+    catches: usize,
     error: Option<L>,
 }
 
@@ -136,10 +137,11 @@ impl Checker<'_> {
             visible: frame.visible.len(),
             loops: frame.loops.clone(),
             keys: frame.keys.len(),
+            groups: frame.groups.len(),
             known: frame.known.clone(),
             in_unsafe: frame.in_unsafe,
             marked: frame.marked,
-            caught: frame.caught,
+            catches: frame.catches,
             error: frame.error,
         };
         match f(self) {
@@ -148,9 +150,10 @@ impl Checker<'_> {
                 self.errors.push(d);
                 self.f.visible.truncate(before.visible);
                 self.f.keys.truncate(before.keys);
+                self.f.groups.truncate(before.groups);
                 (self.f.loops, self.f.known) = (before.loops, before.known);
                 (self.f.in_unsafe, self.f.marked) = (before.in_unsafe, before.marked);
-                (self.f.caught, self.f.error) = (before.caught, before.error);
+                (self.f.catches, self.f.error) = (before.catches, before.error);
                 None
             }
         }
@@ -577,7 +580,11 @@ impl Checker<'_> {
         let params = params.chain(func.variadic.then(|| "...".into())).collect::<Vec<_>>().join(", ");
         let ret = func.ret.map(|t| written(ast, t)).or_else(|| if func.returns_value { self.found_return(decl) } else { Some("void".into()) });
         let ret = ret.map_or(String::new(), |ret| format!(": {ret}"));
-        let throws = if func.fails { " throws" } else { "" };
+        let throws = match func.error {
+            Some(error) => format!(" throws {error}"),
+            None if func.fails => " throws".into(),
+            None => String::new(),
+        };
         format!("{how}{place}{}{}({params}){ret}{throws}", func.name, params_as_written(&func.tparams))
     }
 
@@ -605,8 +612,13 @@ fn written(ast: &Ast, t: TyExpr) -> String {
         TyKind::Array(item) => format!("{}[]", inner(item)),
         TyKind::Null(value) => format!("{} | null", inner(value)),
         TyKind::Ref(target) => format!("ref {}", inner(target)),
-        TyKind::Fn(params, ret) | TyKind::ForC(params, ret, false) => format!("({}) => {}", list(params), inner(ret)),
-        TyKind::ForC(params, ret, true) => format!("(({}) => {}) | null", list(params), inner(ret)),
+        TyKind::Own(value) => format!("own {}", inner(value)),
+        TyKind::ForC(id, true) => format!("({}) | null", written(ast, TyExpr { kind: TyKind::Fn(id), ..t })),
+        TyKind::Fn(id) | TyKind::ForC(id, false) => {
+            let Signature { params, ret, error } = ast.signatures[id];
+            let throws = error.map_or(String::new(), |error| format!(" throws {error}"));
+            format!("({}) => {}{throws}", list(params), inner(ret))
+        }
     }
 }
 

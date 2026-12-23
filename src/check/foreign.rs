@@ -5,10 +5,10 @@
 //! goes through a pointer that C hands back, as C programs do it.
 use super::closure::FnType;
 use super::{node, Checker, Decl, Item};
-use crate::ast::{Expr, ExprKind, Mode, TyExpr, TyKind};
-use crate::hir::{E, K};
+use crate::ast::{Expr, ExprKind, Mode, Signature, TyExpr, TyKind};
 use crate::intern::Name;
-use crate::pool::{Id, List};
+use crate::hir::{E, K};
+use crate::pool::Id;
 use crate::source::{err, Res, Span};
 use crate::types::{Ty, NULL, T, U8, VOID};
 
@@ -19,13 +19,14 @@ impl Checker<'_> {
     }
 
     /// The type of a parameter of an `extern` function that takes a function.
-    pub(super) fn function_for_c(&mut self, params: List<TyExpr>, ret: Id<TyExpr>, null: bool) -> Res<Ty> {
+    pub(super) fn function_for_c(&mut self, signature: Id<Signature>, null: bool) -> Res<Ty> {
+        let Signature { params, ret, error } = self.ast().signatures[signature];
         let written: Vec<TyExpr> = params.ids().chain([ret]).map(|t| self.ast().types[t]).collect();
         let mut types = Vec::new();
         for (i, t) in written.iter().enumerate() {
             let result = i + 1 == written.len();
-            if matches!(t.kind, TyKind::Ref(_) | TyKind::Fn(..)) {
-                return err(t.span, "a function that C calls takes and returns only numbers and pointers");
+            if matches!(t.kind, TyKind::Own(_) | TyKind::Ref(_) | TyKind::Fn(_)) || result && error.is_some() {
+                return err(t.span, "a function that C calls takes and returns only numbers and pointers, and cannot fail");
             }
             let ty = self.ty(*t)?;
             if !self.fits_c(ty) && !(result && ty == VOID) {
@@ -40,15 +41,21 @@ impl Checker<'_> {
     pub(super) fn pass_to_c(&mut self, id: Id<Expr>, want: Ty, mut types: Vec<Ty>, null: bool) -> Res<E> {
         let Expr { kind, span } = self.ast().exprs[id];
         let ret = types.pop().expect("the result is always there");
-        self.calls_back = true;
+        // C may call it on a thread of its own.
+        if self.prepare.is_none() {
+            let pool = self.scopes.iter().zip(self.modules).find_map(|(scope, m)| scope.get(&Name::new("usePool")).filter(|_| m.standard));
+            let Item::Func(use_pool) = pool.expect("loaded with every file that declares such a function").item else { unreachable!() };
+            self.prepare = Some(self.instance(use_pool, Vec::new(), Span::default()));
+            self.starts_threads = true;
+        }
         match kind {
             ExprKind::Null if null => Ok(node(K::Null, want, span)),
             ExprKind::Null => err(span, "this function cannot be left out; if C allows that, declare the parameter as `(...) | null`"),
             ExprKind::Arrow(arrow) => {
-                let wanted = FnType { params: types, ret, fails: false };
+                let wanted = FnType { params: types.into_iter().map(|t| (t, Mode::Borrow)).collect(), ret, error: None, task: false };
                 let closure = self.arrow(arrow, wanted, span)?;
                 let T::Closure(made, _) = *self.types.kind(closure.ty) else { unreachable!("an arrow function has a type of its own") };
-                if let Some(name) = self.closures[made].captured {
+                if let Some((name, _)) = self.closures[made].captured.first() {
                     return err(span, format!("C only gets the address of this function, so it cannot use `{name}` from around it; pass a pointer that C hands back"));
                 }
                 Ok(node(K::ForC(self.closures[made].function, vec![closure]), want, span))
@@ -67,8 +74,8 @@ impl Checker<'_> {
                     None => self.inferred_return(decl, &[], span)?,
                 };
                 let plain = func.params.iter().all(|p| p.mode != Mode::Mut);
-                if !plain || signature.params != types || found != ret {
-                    let given: Vec<_> = func.params.iter().zip(&signature.params).map(|(p, t)| format!("{}{}", if p.mode == Mode::Mut { "mut " } else { "" }, self.show(*t))).collect();
+                if !plain || signature.types != types || found != ret {
+                    let given: Vec<_> = func.params.iter().zip(&signature.types).map(|(p, t)| format!("{}{}", if p.mode == Mode::Mut { "mut " } else { "" }, self.show(*t))).collect();
                     return err(span, format!("expected {}, but `{name}` is ({}) => {}", self.show(want), given.join(", "), self.show(found)));
                 }
                 Ok(node(K::ForC(self.instance(decl, Vec::new(), span), Vec::new()), want, span))
@@ -108,7 +115,7 @@ impl Checker<'_> {
     /// Checks a call of `atEnd`, which keeps a function longer than the variables around that may exist.
     pub(super) fn check_cleanup(&self, decl: usize, targs: &[Ty], span: Span) -> Res<()> {
         let Decl { func, module, .. } = self.decls[decl];
-        let captured = |t: &Ty| if let T::Closure(id, _) = self.types.kind(*t) { self.closures[*id].captured } else { None };
+        let captured = |t: &Ty| if let T::Closure(id, _) = self.types.kind(*t) { self.closures[*id].captured.first().map(|(name, _)| *name) } else { None };
         match targs.iter().find_map(captured) {
             Some(name) if func.name.text() == "atEnd" && self.modules[module].standard => {
                 err(span, format!("this function can run after `{name}` is gone; pass what it needs as the first argument"))

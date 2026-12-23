@@ -25,6 +25,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check/closure.rs` | arrow functions, and which outer variables they use |
 | `check/constant.rs` | tables that functions share, and defaults of fields |
 | `check/foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
+| `check/group.rs`, `check/send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `check/inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
@@ -36,6 +37,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
 | `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `std/*.amy` | the standard library, written in Amy and built into the compiler |
+| `std/threads/pool.amy`, `std/threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels and `net` are built on them |
 | `std/*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 
 ## Decisions
@@ -180,13 +182,82 @@ every call might leave the function, and nobody could see where.
 **A panic cleans up without unwinding.** `atEnd` puts a node into a list, and a panic goes through that list. Nothing else
 is dropped. So functions have no tables for unwinding and calls no second exit, and a program without `atEnd` has not a
 single instruction for it. The price is that only what is in the list gets put back. The list belongs to the program and
-not to a thread: C can call a function of the program on a thread of its own, and a panic there has to give the terminal
-back as well. The memory of a node is never freed while an action may still use it, since a panic frees nothing.
+not to a thread, since a panic on any thread has to give the terminal back, also on one of a C library. The memory of a node is never freed while an action may still use it, since a panic frees nothing.
 
-**Only programs that C can call back have locks.** `__threaded()` is known when a program is compiled, and what is under it
+**Only programs with more threads have locks.** `__threaded()` is known when a program is compiled, and what is under it
 is left out of all others. There is one lock for the output and the secrets of maps, and one for the list of `atEnd`. That
 one is held for a few instructions at a time, and never while something can wait or panic. Boxes come from `malloc` in such
 programs, since the pages for them have no lock.
+
+**Tasks belong to a block.** A task that could outlive its caller could not borrow anything, which is why Go needs a garbage
+collector there and `tokio::spawn` asks for `'static`. Here the block that made a group cannot end before the group does.
+The compiler puts that on every way out of the block, so there is nothing to forget. For the ownership pass, an arrow
+that a task runs is a borrow as always. It only lasts longer: to `join`, or to the end of the group.
+
+**Sharing the work costs almost nothing if nobody takes it.** Each thread has a queue of its own. It adds tasks at the end
+and takes them back from there. Threads without work take from the front of other queues, where the largest tasks are. So a
+task that nobody takes is a function call with 24 cycles around it, without a lock and without `malloc`: what the
+threads need to know of it is in a variable of the function that starts it. The first version had one queue behind one lock
+and two `malloc` for each task. With 8 threads, 92 % of the time went to waiting for that lock, and the program got
+slower with each thread. `std/threads/pool.amy` explains the details. What they rest on:
+
+- *Who runs a task.* A place in the queue holds the address of a task or 0. Whoever changes it from the address to 0,
+  in one atomic step, runs the task, so it runs once, also if it is the last one. Nothing else decides this. The two
+  numbers that say where the queue begins and ends are hints for others. If they are wrong, a task is found late, and
+  at the latest by the thread that joins it.
+- *What the other thread sees.* The owner writes the task first and its place after a release fence. A thief reads the
+  place, and claims it with an acquire. The other way round, the thief writes the result and then the state of the task,
+  and `join` reads the state first.
+- *When memory can be used again.* A task is freed by `join` or the end of its group, when its state says that it is over,
+  so never while someone runs it. A thief can still look at a place, or at a list of places that has been replaced by a
+  larger one. So the old lists stay until the threads stop.
+- *Waiting.* A thread that waits for a task runs others meanwhile, but only from the thread that took it. Those belong to what it
+  waits for, so the wait cannot get longer through something unrelated. It works with one thread as well, since a
+  task that nobody took is run by whoever joins it.
+- *Sleeping.* A thread looks for work for 0.1 to 0.2 ms before it sleeps. It says that it is going to and looks once more
+  before it does, and who adds a task looks at that after adding it, so one of the two sees the other.
+
+**`parallelMap` splits when someone asks.** It is a loop. After each block of items it looks whether its queue is empty, and only
+then gives away half of what is left, first from the outermost of the arrays it is in the middle of. Splitting everything
+beforehand would need a guess at how long an item takes. The first thread works alone for 5 µs before it calls the
+others, because waking one takes about as long.
+
+**A light task is a stack.** A function that waits needs its variables afterwards, and other tasks may have borrowed them, so they
+must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
+`async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
+below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
+stacks for the next tasks.
+
+- *Who wakes a task.* Each wait has a number. A sender, the clock, the system and whoever cancels can all try to end it.
+  They exchange the number for a reason in one atomic step, which only one can do, and only that one makes the task ready.
+  What comes late, such as news about a socket that is closed by now, finds another number and changes nothing.
+- *Where it goes on.* On the thread that woke it, next after the task that runs there. Both use the same data, and often
+  the one that woke it waits right after that. If there are more, idle threads take them. So a task can change its thread.
+  Its stack may still be in use on the old one for a few instructions, and `away` says when it is not.
+- *Which one comes first.* A thread begins with the newest of the tasks it started, and others take its oldest. That is
+  the order in which a program without tasks would do the work, so a tree of tasks needs as many stacks as it is deep, not
+  as it is wide. After 61 changes a thread looks at the clock and the sockets, and after 16 such rounds it begins with its
+  oldest task, so nothing waits for ever.
+- *Sleeping.* A thread without tasks looks 40 times, says that it sleeps, looks once more, and then waits in `epoll` or
+  `kqueue`. If another one looks as well, it looks twice, unless new tasks keep coming. Otherwise idle threads take tasks that were
+  just woken, which would have gone on sooner where they were. Whoever starts a task first puts it where others look, and then asks whether somebody sleeps. So one of the two
+  sees the other. An earlier version looked before it said so. With one thread and sanitizers, that hung.
+- *Locks.* Channels and lists of tasks have locks of one number. They are held for a few instructions, and never while
+  a task changes. With those of the system, eight tasks on one thread that send to one took 1.4 times as long. Whoever waits for
+  one asks after twice as long each time. When they asked without a break, the lock went to another processor for almost every
+  value, and with four threads each took 440 ns instead of 50.
+- *`kqueue` without waiting.* `kevent` with a time of 0 sleeps for about 50 µs on macOS. `kevent64` has a flag that means now, and
+  takes 0.2 µs.
+- *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself
+  orders nothing. A race between two tasks on one thread would be hidden otherwise.
+
+**The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
+block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to
+outlive the tasks.
+
+**No threads, no cost.** The runtime is compiled only into programs that reach it. There is no generated thread-local storage on
+macOS, because programs that are run from memory cannot have any; there, each thread finds its own data with
+`pthread_getspecific`.
 
 **A constant table is data in the program.** A `const` of constants outside of functions becomes a read-only global, but
 only if a function uses it or it is exported. An array that only the statements around it use stays an ordinary variable,
@@ -281,6 +352,9 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   planted when `mut` became optional, the cases missed one at first, and of fourteen with unions, four. It has also found a real
   one: a borrow that was lost when taking an item of a returned slice.
 
+- **Schedules.** `tests/threads.rs` runs programs with 1, 2, 4 and more threads than processors, and with random pauses at each
+  step where threads could get in each other's way. A seed decides the pauses, so a failure can be repeated. They run with
+  AddressSanitizer, ThreadSanitizer and optimised, and programs with a race have to be reported.
 - **Failures.** `tests/failures.rs` runs one program that fails in many ways, optimised, sanitized and from memory, and
   compares what it says: a call too few, or one that never happened, is a mistake.
 - **Terminals, C and panics.** Terminals are tested on pseudo-terminals, which show what a program wrote and in what state it left them, after every way
@@ -309,6 +383,8 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 - Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
 - A report of a failure lists 16 different calls, does not know why a caught error led to another one, and can miss calls
   that LLVM turned into a loop. Nothing is reported if the stack is full.
+- A stack of a light task has a fixed size. Nothing says in advance that a function needs more.
+- Tasks that wait for each other hang without a message.
 - A `kill`, a crash and C code that calls `_exit` or `abort` skip what `atEnd` should do.
 - The check for leaks counts all memory, also what C libraries keep on purpose, such as those for sound. `leaks` on macOS and
   Valgrind on Linux tell them apart.

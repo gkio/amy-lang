@@ -1,0 +1,8 @@
+// A task may still change what it borrowed.
+import { Group } from "tasks";
+let count = 0;
+const group = new Group();
+group.run(() => { count += 1; });
+print(count);
+//! 6: cannot use `count` here
+//! 5: this task can still change it

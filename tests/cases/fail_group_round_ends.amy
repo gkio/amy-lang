@@ -1,0 +1,11 @@
+// A task that is joined in its round can borrow from there, and others cannot.
+import { Group } from "tasks";
+const group = new Group();
+for (let i = 0; i < 4; i++) {
+  const names = [`${i}`];
+  const joined = group.run(() => names.length);
+  joined.join();
+  group.run(() => names.length);
+}
+//! 8: this task can go on after the end of `names`
+//! 5: it lasts until the end of the block

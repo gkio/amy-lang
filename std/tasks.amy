@@ -1,0 +1,164 @@
+//! Work that goes on next to the rest of a block. The block ends when all of its tasks have, so they can use its
+//! variables. The compiler makes sure of the rest: nothing else uses what a task changes, and nothing changes what a
+//! task uses, until the task is joined or its group is over.
+import {
+  Block, Child, State, Worker, cancelGroup, cancellation, endGroup, failGroup, finishTask, finishTasks, giveBlock, isCancelled, keepError, leaveTask,
+  newBlock, noteError, offer, openGroup, shouldStop, startApart, takeBlock, thisWorker, waitFor, wasTaken,
+} from "threads/pool";
+import { sleepLightly, startLight } from "threads/light";
+import { now } from "threads/system";
+
+extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
+
+/// Tasks that are over when the block of the variable that holds this is. If one fails, the others are cancelled, and
+/// its error comes out where the block ends. Leaving the block early, with `return`, `break`, `continue` or an error,
+/// cancels them as well.
+///
+/// A task that is cancelled goes on until it asks: when it starts or joins other tasks that can fail, or calls
+/// `checkCancelled`. One that can fail does not even begin.
+export struct Group {
+  _state: Ptr<State>
+
+  /// The compiler passes a place in the function that makes the group.
+  static new(place: Ptr<State>): Group { openGroup(place); return { _state: place }; }
+
+  /// Runs a function on one of the threads that share the processors. The last argument becomes the function's own. The
+  /// compiler passes a variable for the task as `_place` if this call cannot be in progress twice.
+  run<I, R, E>(work: (own input: I) => R throws E, own input: I = 0, _place: Ptr<Block> = null): Task<R, E> throws E {
+    return try start(this._state, work, input, _place, null);
+  }
+
+  /// Runs a function on a thread that it has for itself. This is for work that waits outside of the program, or takes
+  /// so long that `run` would keep a processor from other tasks.
+  thread<I, R, E>(work: (own input: I) => R throws E, own input: I = 0): Task<R, E> throws E {
+    unsafe { return try start(this._state, work, input, null, __code(startApart(null, null))); }
+  }
+
+  /// Runs a function as a light task. A few threads share any number of those, and while one waits, for a socket, a
+  /// channel or the clock, its thread goes on with others. It has less stack than a thread, and keeps its thread for as
+  /// long as it computes: that is what `run` is for.
+  task<I, R, E>(work: (own input: I) => R throws E, own input: I = 0): Task<R, E> throws E {
+    unsafe { return try start(this._state, work, input, null, __code(startLight(null, null))); }
+  }
+
+  /// Tells all tasks to stop. Unless one has failed for another reason, the block ends with an error that says so.
+  cancel() throws { cancelGroup(this._state); }
+
+  // The compiler calls one of these three on every way out of the block.
+
+  /// Waits for all tasks. `early` is for leaving the block before its end.
+  _end(early: bool) throws {
+    const error = endGroup(this._state, early);
+    unsafe { if (error != null) throw unboxError(error); }
+  }
+
+  /// The same, if none of them can fail.
+  _join(early: bool) { finishTasks(this._state, early); }
+
+  /// Waits for all tasks because of an error in the block, and returns the one that comes out.
+  _fail(error: Ptr<Error>): Ptr<Error> { return failGroup(this._state, error); }
+}
+
+/// What becomes of a function that a group runs. Nothing has to be done with it.
+struct Task<R, E> {
+  /// Followed by the result. Null once the task was joined.
+  _child: Ptr<Child>
+
+  /// Waits until the task is over, and returns its result.
+  own join(): R throws E {
+    unsafe {
+      const child = this._child;
+      this._child = null;
+      const memory: Memory<R> = { worker: child[0].group[0].worker, child: child };
+      waitFor(memory.worker, child);
+      if (canFail<E>() && child[0].error != null) throw unboxError(child[0].error);
+      return __read(resultOf<R>(child)[0]);
+    }
+  }
+
+  mut drop() { if (this._child != null && leaveTask(this._child)) dispose<R, E>(this._child, true); }
+}
+
+/// The memory of a task that is over. This thread started it, and keeps the memory for the next one.
+struct Memory<R> {
+  worker: Ptr<Worker>
+  child: Ptr<Child>
+
+  mut drop() {
+    unsafe {
+      if (this.child[0].inFrame == 1) return;
+      if (withResult<R>() > __size<Block>()) free(this.child as Ptr<u8>); else giveBlock(this.worker, this.child as Ptr<u8>);
+    }
+  }
+}
+
+/// Only errors need dropping, so this says whether a function that throws `E` can fail.
+function canFail<E>(): bool { return __needsDrop<E>(); }
+
+/// Stops a task that was cancelled, with an error. Work that takes long can call this from time to time.
+export function checkCancelled() throws { if (shouldStop()) throw cancellation(); }
+
+/// Waits for at least that many milliseconds. A light task lets others go on meanwhile. Fails if its group is cancelled.
+export function sleep(milliseconds: i64) throws {
+  const start = now();
+  // Whatever does not fit is centuries away.
+  const most = (9223372036854775807 - start) / 1000000;
+  if (!sleepLightly(milliseconds > most ? 9223372036854775807 : start + (milliseconds > 0 ? milliseconds : 0) * 1000000)) throw cancellation();
+}
+
+function start<I, R, E>(group: Ptr<State>, work: (own input: I) => R throws E, own input: I, place: Ptr<Block>, elsewhere: Ptr<u8>): Task<R, E> throws E {
+  unsafe {
+    if (canFail<E>() && isCancelled(group)) throw cancellation();
+    const fits = withResult<R>() <= __size<Block>();
+    const inFrame = fits && place != null;
+    const child = (inFrame ? place as Ptr<u8> : fits ? takeBlock(group[0].worker) : newBlock(withResult<R>())) as Ptr<Child>;
+    // What the function uses from around it, and then the input, are in the same block if they fit.
+    const length = padded(__size(work)) + __size<I>();
+    const captured = withResult<R>() + length > __size<Block>() ? newBlock(length) : __address((child as Ptr<u8>)[withResult<R>()]);
+    child[0].taker = 0;
+    child[0].group = group;
+    child[0].state = 0;
+    child[0].code = __code(begin(child, work));
+    child[0].captured = captured;
+    child[0].inFrame = inFrame ? 1 : 0;
+    if (canFail<E>()) child[0].error = null;
+    // The function may outlive the call that it is an argument of.
+    memcpy(captured, __address(work) as Ptr<u8>, __size(work));
+    __write((__address(captured[padded(__size(work))]) as Ptr<I>)[0], input);
+    group[0].open += 1;
+    if (elsewhere != null) amy_call(elsewhere, child as Ptr<u8>, null); else offer(group[0].worker, child);
+    return { _child: child };
+  }
+}
+
+/// What a thread does for a task.
+function begin<I, R, E>(child: Ptr<Child>, work: (own input: I) => R throws E) {
+  unsafe {
+    const captured = child[0].captured;
+    const input = __address(captured[padded(__size(work))]) as Ptr<I>;
+    // A task that can fail does not have to begin once its group is cancelled.
+    if (canFail<E>() && shouldStop()) {
+      __drop(input[0]);
+      noteError(child, keepError(cancellation()));
+    } else {
+      try { __write(resultOf<R>(child)[0], work(__read(input[0]))); } catch (failed) { noteError(child, keepError(failed)); }
+    }
+    if (withResult<R>() + padded(__size(work)) + __size<I>() > __size<Block>()) free(captured);
+    if (finishTask(child)) dispose<R, E>(child, !wasTaken(child));
+  }
+}
+
+/// Frees a task that is over and that nobody asks about. `mine` if this thread started it. Its group may be gone.
+function dispose<R, E>(child: Ptr<Child>, mine: bool) {
+  unsafe {
+    if (canFail<E>() && child[0].error != null) unboxError(child[0].error); else __drop(resultOf<R>(child)[0]);
+    if (!mine) { if (child[0].inFrame == 0) free(child as Ptr<u8>); return; }
+    const memory: Memory<R> = { worker: thisWorker(), child: child };
+  }
+}
+
+function resultOf<R>(child: Ptr<Child>): Ptr<R> { unsafe { return __address(child[1]) as Ptr<R>; } }
+/// How much memory a task needs with its result.
+function withResult<R>(): i64 { return padded(__size<Child>() + __size<R>()); }
+/// Where something can be that comes after `size` bytes.
+function padded(size: i64): i64 { return size + 7 & -8; }

@@ -1,0 +1,22 @@
+// Six threads print at the same time, some lines longer than what is collected before writing. The argument says how the
+// program ends: after all of them, or while the others still print.
+import { args, quit } from "process";
+import { Group } from "tasks";
+
+function printAll(thread: i64, end: string) {
+  for (let i = 0; i < 400; i++) {
+    print(`${thread} ${i} ${"x".repeat(i % 199 == 0 ? 70000 : i % 40)}`);
+    if (thread == 3 && i == 200) {
+      if (end == "quit") quit(3);
+      if (end == "panic") panic("stop");
+    }
+  }
+}
+
+const end = args()[0].clone();
+{
+  const group = new Group();
+  for (let i = 0; i < 3; i++) group.thread(() => printAll(i, end));
+  for (let i = 3; i < 6; i++) group.run(() => printAll(i, end));
+}
+print("done");

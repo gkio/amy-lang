@@ -1,0 +1,6 @@
+let count = 0;
+[1, 2, 3].parallelMap(x => {
+  [x].forEach(y => { count += y; });
+  return x;
+});
+//! 3: `count` cannot change here, because several threads run this function at once; return a value and combine the results

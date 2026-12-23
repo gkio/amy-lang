@@ -206,6 +206,11 @@ impl Types {
         self.infos[t.0 as usize].depth
     }
 
+    /// Whether `part` occurs anywhere in `t`.
+    pub fn mentions(&self, t: Ty, part: Ty) -> bool {
+        t == part || self.kind(t).parts().iter().any(|p| self.mentions(*p, part))
+    }
+
     fn is_open(&self, t: Ty) -> bool {
         self.infos[t.0 as usize].open
     }

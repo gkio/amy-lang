@@ -1,0 +1,6 @@
+// The same for a map, also if it only borrows the end.
+import { Channel } from "channels";
+const lines = new Channel<i64>(1);
+const out = lines.sender();
+try [1, 2, 3].parallelMap(n => { try out.send(n); return n; });
+//! 5: `parallelMap` is for work that never waits

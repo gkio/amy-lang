@@ -1,0 +1,7 @@
+const xs = [1, 2, 3];
+let count = 0;
+xs.parallelMap(x => {
+  count += x;
+  return x;
+});
+//! 4: `count` cannot change here, because several threads run this function at once; return a value and combine the results

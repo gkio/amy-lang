@@ -1,0 +1,3 @@
+const all: string[] = [];
+[1, 2, 3].parallelMap(x => { all.push(`${x}`); return x; });
+//! 2: `all` cannot change here, because several threads run this function at once; return a value and combine the results

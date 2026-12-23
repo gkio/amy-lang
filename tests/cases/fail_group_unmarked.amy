@@ -1,0 +1,5 @@
+import { Group } from "tasks";
+function check(): i64 throws { throw new Error("no"); }
+const group = new Group();
+group.run(() => try check());
+//! 4: `run` can fail; write `try`

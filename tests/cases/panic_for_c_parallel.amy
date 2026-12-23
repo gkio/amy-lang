@@ -1,0 +1,18 @@
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: (data: Ptr<i64>) => Ptr<u8>, data: Ptr<i64>): i32
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32
+function work(data: Ptr<i64>): Ptr<u8> {
+  let xs: i64[] = []
+  for (let i = 0; i < 100000; i++) xs.push(i)
+  const ys = xs.parallelMap(x => x * 2)
+  let sum = 0
+  for (const y of ys) sum += y
+  unsafe { data[0] = sum }
+  return null
+}
+let thread = 0
+let sum = 0
+unsafe {
+  pthread_create(__address(thread), null, data => work(data), __address(sum))
+  pthread_join(thread, null)
+}
+//! a thread that C started cannot use `parallelMap` or groups

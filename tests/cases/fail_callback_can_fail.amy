@@ -1,0 +1,4 @@
+extern function each(f: (n: i64) => void throws Error): void
+unsafe { each(n => {}) }
+//! 1: a function that C calls takes and returns only numbers and pointers, and cannot fail
+//? one report

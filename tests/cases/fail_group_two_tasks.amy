@@ -1,0 +1,9 @@
+// Two tasks can read the same thing, but not if a third changes it.
+import { Group } from "tasks";
+const names = ["a"];
+const group = new Group();
+group.run(() => names.length);
+group.run(() => names[0].length);
+group.run(() => { names.push("b"); });
+//! 7: cannot change `names` here
+//! 5: this task can still use it

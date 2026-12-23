@@ -1,0 +1,94 @@
+//! How a thread waits for many sockets at once on Linux. `poller.macos.amy` has the same functions for macOS.
+//!
+//! Each socket is registered once, for both directions, and the system reports only when something changes.
+import { Space, noSpace } from "threads/pool";
+
+extern function epoll_create1(flags: i32): i32;
+extern function epoll_ctl(poller: i32, action: i32, file: i32, event: Ptr<i32>): i32;
+extern function epoll_wait(poller: i32, events: Ptr<i64>, room: i32, milliseconds: i32): i32;
+extern function eventfd(start: i32, flags: i32): i32;
+extern function write(file: i32, from: Ptr<i64>, size: i64): i64;
+extern function close(file: i32): i32;
+extern function calloc(count: i64, size: i64): Ptr<u8>;
+/// Defined by the compiler.
+extern function amy_onX86(): bool;
+extern function amy_pointer(number: i64): Ptr<u8>;
+
+/// How many events one call of `poll` returns at most.
+const ROOM = 256;
+
+/// The flags of epoll: readable, writable, closed by the other side, and only when that changes.
+const WATCHED = 0x80002005 as i32;
+
+/// Returns less than 0 if there are too many open files.
+export function newPoller(): i32 { unsafe { return epoll_create1(0x80000); } }
+
+/// Room for events. In the first word is the file that wakes the thread.
+export function newEvents(poller: i32): Ptr<i64> {
+  unsafe {
+    const events = calloc(ROOM + 1, 16) as Ptr<i64>;
+    if (events == null) panic("out of memory");
+    const file = eventfd(0, 0x80800);
+    if (file < 0 || !watch(poller, file, null)) panic("too many open files for light tasks");
+    events[0] = file;
+    return events;
+  }
+}
+
+export function closePoller(poller: i32, events: Ptr<i64>) {
+  unsafe {
+    close(events[0] as i32);
+    close(poller);
+    free(events as Ptr<u8>);
+  }
+}
+
+/// An event is what happened and then 8 bytes for the program. Only on x86-64, there is no gap between the two.
+function words(): i64 { unsafe { return amy_onX86() ? 3 : 4; } }
+
+/// Has `poll` report when a socket becomes ready, with `source`. Returns false if the system refuses.
+export function watch(poller: i32, socket: i32, source: Ptr<u8>): bool {
+  unsafe {
+    let event: Space = noSpace();
+    const parts = __address(event) as Ptr<i32>;
+    parts[0] = WATCHED;
+    parts[words() - 2] = source as i64 as i32;
+    parts[words() - 1] = (source as i64 >> 32) as i32;
+    return epoll_ctl(poller, 1, socket, parts) == 0;
+  }
+}
+
+/// Waits until some sockets are ready, for that many nanoseconds, or without end if that is less than 0. Returns how many.
+export function poll(poller: i32, events: Ptr<i64>, nanoseconds: i64): i64 {
+  unsafe {
+    const milliseconds = nanoseconds <= 0 ? nanoseconds : (nanoseconds + 999999) / 1000000;
+    const count = epoll_wait(poller, __address(events[2]), ROOM as i32, (milliseconds > 1000000000 ? 1000000000 : milliseconds) as i32);
+    // Less than 0 if a signal came in between.
+    return count < 0 ? 0 : count;
+  }
+}
+
+function partsOf(events: Ptr<i64>, at: i64): Ptr<i32> { unsafe { return __address((__address(events[2]) as Ptr<i32>)[at * words()]); } }
+
+/// What `watch` was given for the event `at`. Null if somebody only woke the thread.
+export function sourceOf(events: Ptr<i64>, at: i64): Ptr<u8> {
+  unsafe {
+    const parts = partsOf(events, at);
+    return amy_pointer((parts[words() - 1] as i64) << 32 | (parts[words() - 2] as u32 as i64));
+  }
+}
+
+/// Whether reading or writing can go on. If the connection has failed, both can, and then they say so.
+export function readable(events: Ptr<i64>, at: i64): bool { unsafe { return (partsOf(events, at)[0] & 0x2019) != 0; } }
+export function writable(events: Ptr<i64>, at: i64): bool { unsafe { return (partsOf(events, at)[0] & 0x1c) != 0; } }
+
+/// Whether the other side sends no more, or the connection failed.
+export function ended(events: Ptr<i64>, at: i64): bool { unsafe { return (partsOf(events, at)[0] & 0x2018) != 0; } }
+
+/// Ends the `poll` of another thread, or its next one. Nobody reads the number, since every change of it is news.
+export function wakePoller(events: Ptr<i64>, poller: i32) {
+  unsafe {
+    let one = 1;
+    write(events[0] as i32, __address(one), 8);
+  }
+}

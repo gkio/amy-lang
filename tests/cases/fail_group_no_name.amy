@@ -1,0 +1,4 @@
+import { Group } from "tasks";
+function use<T>(own x: T) {}
+use(new Group());
+//! 3: a group needs a block to end with

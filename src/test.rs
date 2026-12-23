@@ -331,8 +331,8 @@ fn run_all(found: &[Found], mode: Mode, start: Instant) -> std::io::Result<ExitC
     let paths: Vec<CString> = found.iter().map(|file| CString::new(file.path.as_os_str().as_bytes()).expect("a path has no zeros")).collect();
     // Each thread would start a clang for its part, and that takes longer than all else.
     let processors = processors(found);
-    let pieces = pieces::divide(found, if mode == Mode::Sanitized { 1 } else { processors });
-    let orders = if mode == Mode::Sanitized { None } else { Orders::new(pieces.len()) };
+    let pieces = pieces::divide(found, if mode.checks() { 1 } else { processors });
+    let orders = if mode.checks() { None } else { Orders::new(pieces.len()) };
     let (mut early, mut wake) = (None, None);
     if let Some(orders) = &orders {
         let (news, waker) = std::io::pipe()?;

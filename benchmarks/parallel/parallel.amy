@@ -1,0 +1,46 @@
+// `parallel <work> <items> <rounds> <serial|parallel>`: prints the nanoseconds that one map takes, and a sum to compare.
+import { args, quit } from "process";
+
+struct Time { seconds: i64, micros: i64 }
+extern function gettimeofday(time: Ptr<Time>, zone: Ptr<u8>): i32;
+
+function now(): i64 {
+  let time: Time = { seconds: 0, micros: 0 };
+  unsafe { gettimeofday(__address(time), null); }
+  // macOS fills only half of the second number.
+  return time.seconds * 1000000 + time.micros % 1000000;
+}
+
+/// About 0.7 nanoseconds for each round, which no compiler can shorten.
+function spin(n: i64, rounds: i64): i64 {
+  let x = n as u64 + 1;
+  for (let i = 0; i < rounds; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
+  return x as i64;
+}
+
+/// How much work an item is: the same for all, more and more, or a lot for the last hundredth.
+function weight(work: string, i: i64, items: i64): i64 {
+  if (work == "even") return 1000;
+  if (work == "rising") return i * 2000 / items;
+  return i < items - items / 100 ? 100 : 100000;
+}
+
+const given = args();
+const work = given[0];
+const items = parseInt(given[1]) ?? 0;
+const rounds = parseInt(given[2]) ?? 0;
+const serial = given[3] == "serial";
+const xs: i64[] = [];
+for (let i = 0; i < items; i++) xs.push(i);
+let sum = 0;
+const start = now();
+for (let round = 0; round < rounds; round++) {
+  if (work == "cheap") {
+    const ys = serial ? xs.map(x => x * 3 + round) : xs.parallelMap(x => x * 3 + round);
+    sum += ys[items / 2];
+  } else {
+    const ys = serial ? xs.map((x, i) => spin(x, weight(work, i, items))) : xs.parallelMap((x, i) => spin(x, weight(work, i, items)));
+    sum += ys[items / 2] % 1000;
+  }
+}
+print(`${(now() - start) * 1000 / rounds} ${sum}`);

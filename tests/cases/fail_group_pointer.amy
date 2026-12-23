@@ -1,0 +1,6 @@
+import { Group } from "tasks";
+struct Raw { at: Ptr<u8> }
+const raw: Raw = { at: null };
+const group = new Group();
+group.run(() => { const other = raw.at; });
+//! 5: this function uses `raw`, which cannot go to another thread

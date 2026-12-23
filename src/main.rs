@@ -49,6 +49,7 @@ const USAGE: &str = "usage:
 
   --sanitize, right after the command, makes the program report invalid memory accesses and
   memory it never freed. It runs slower and is meant for testing `unsafe` code.
+  --sanitize=thread makes it report memory that several threads use at once while one changes it.
 ";
 
 /// The compiler recurses over syntax trees, whose depth the parser bounds. This is enough stack
@@ -65,11 +66,14 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-    let sanitize = args.get(1) == Some(&"--sanitize");
-    if sanitize {
+    let mode = match args.get(1) {
+        Some(&"--sanitize") => Mode::Sanitized,
+        Some(&"--sanitize=thread") => Mode::Races,
+        _ => Mode::Fast,
+    };
+    if mode != Mode::Fast {
         args.remove(1);
     }
-    let mode = if sanitize { Mode::Sanitized } else { Mode::Fast };
     // For programs that are compiled more often than they run for long.
     let soon = if mode == Mode::Fast { Mode::Quick } else { mode };
     let result = match args[..] {

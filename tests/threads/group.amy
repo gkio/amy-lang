@@ -1,0 +1,81 @@
+// Many small groups, for schedules that differ. Inputs and results own memory, and tasks fail in several places at
+// once, or before others have begun.
+import { args } from "process";
+import { Group, checkCancelled } from "tasks";
+
+function slow(n: i64, rounds: i64): i64 {
+  let x = n as u64 + 1;
+  for (let i = 0; i < rounds; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
+  return x == 1 ? -1 : n;
+}
+
+/// Every level waits for the next, so this hangs if a worker that waits is lost for others.
+function count(depth: i64): i64 {
+  if (depth == 0) return slow(1, 20);
+  const group = new Group();
+  const left = group.run(() => count(depth - 1));
+  const right = group.run(() => count(depth - 1));
+  return left.join() + right.join();
+}
+
+function make(n: i64, bad: i64): string throws {
+  slow(n, n % 3 * 100);
+  try checkCancelled();
+  if (n == bad || n == bad + 1) throw new Error(`bad ${n}`);
+  return `the text of number ${n}`;
+}
+
+/// Returns how long the texts are, or what went wrong. Some tasks are joined, and others left to the group.
+function texts(length: i64, bad: i64, way: i64): i64 throws {
+  const group = new Group();
+  let tasks = [try group.run(own => try make(own.length, -2), "")];
+  for (let i = 0; i < length; i++) {
+    const task = try group.run(name => `${name}: ${try make(i, bad)}`, `task ${i}`);
+    if (i % 2 == 0) tasks.push(task);
+  }
+  if (way == 1) return -1;
+  if (way == 2) try group.cancel();
+  if (way == 3) throw new Error("bad block");
+  let all = 0;
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return all;
+    all += (try task.join()).length;
+  }
+}
+
+/// Two tasks at a time change what only one of them uses, and a third reads what nobody changes.
+function changes(rounds: i64): i64 {
+  const names = ["a", "b"];
+  const lengths: i64[] = [];
+  let sum = 0;
+  for (let i = 0; i < rounds; i++) {
+    const group = new Group();
+    const first = group.run(() => { lengths.push(names.length); });
+    const second = group.thread(() => { sum += names[0].length; });
+    const third = group.run(more => { more.push("d"); return more; }, ["c"]);
+    if (i % 5 == 1) continue;
+    if (i % 5 == 2) { first.join(); lengths.push(1); }
+    if (i % 5 == 3 && third.join().length != 2) print("wrong input");
+  }
+  return lengths.length + sum;
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+for (let round = 0; round < rounds; round++) {
+  if (round % 8 == 0 && count(6) != 64) print("wrong count");
+  const length = round * 7 % 23;
+  const bad = round * 5 % 31;
+  const way = round % 6;
+  let found = "none";
+  try {
+    const all = try texts(length, bad, way);
+    if (way != 1 && all < 20) print(`wrong length ${all}`);
+  } catch (error) { found = error.message.clone(); }
+  // Leaving early can come before the errors, and the block may be the first to fail.
+  const failed = bad < length && (found == `bad ${bad}` || found == `bad ${bad + 1}`);
+  const right = failed || found == (way == 2 ? "cancelled" : way == 3 ? "bad block" : "none") && (way > 0 && way < 4 || bad >= length);
+  if (!right) print(`wrong error: ${found}, with ${length} tasks of which ${bad} is bad, and way ${way}`);
+  if (round % 4 == 0 && changes(6) != 13) print("wrong changes");
+}
+print("done");

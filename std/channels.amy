@@ -1,0 +1,255 @@
+//! Values that go from one task to another. Whoever receives a value owns it, so nothing is shared and nothing is copied.
+//!
+//! A channel holds a limited number of values. A task that sends more than that waits until the other end has taken one,
+//! so a fast sender never fills the memory with what a slow receiver has not looked at.
+import { cancellation, usePool, Worker } from "threads/pool";
+import { CLOSED, DONE, claim, finishWait, holdShortly, releaseShortly, resume, startWait, takeTurn } from "threads/light";
+
+/// The end that receives. The other ends come from `sender()`:
+///
+///     const lines = new Channel<string>(16);
+///     group.task(out => { try out.send("hello"); }, lines.sender());
+///     print(try lines.receive());
+export struct Channel<T> {
+  _shared: Ptr<Shared<T>>
+
+  /// `room` is how many values can wait here. With 0, `send` returns once somebody has the value.
+  static new(room: i64): Channel<T> {
+    unsafe {
+      const shared = malloc(__size<Shared<T>>()) as Ptr<Shared<T>>;
+      const items = room < 0 || room > 1 << 40 ? null : malloc((room + 1) * __size<T>() + 1) as Ptr<T>;
+      if (shared == null || items == null) panic("no memory for a channel with so much room");
+      __write(shared[0], {
+        lock: 0, items: items, room: room, first: 0, count: 0, senders: 0, ends: 1, open: true, receiver: null, wait: 0, next: null, last: null,
+      });
+      return { _shared: shared };
+    }
+  }
+
+  /// Another end that sends. The channel is over when all of these are gone.
+  sender(): Sender<T> {
+    unsafe {
+      const shared = this._shared;
+      lock(shared);
+      shared[0].senders += 1;
+      shared[0].ends += 1;
+      unlock(shared);
+      return { _shared: shared };
+    }
+  }
+
+  /// The next value, or null once there is no sender left and nothing more to come. Waits if there is none yet. Fails if
+  /// the group of the task that waits is cancelled.
+  mut receive(): T | null throws {
+    unsafe {
+      const me = usePool();
+      takeTurn(me);
+      const shared = this._shared;
+      const items = shared[0].items;
+      lock(shared);
+      if (shared[0].count > 0) {
+        const item = __read(items[shared[0].first]);
+        shared[0].first = shared[0].first + 1 == shared[0].room ? 0 : shared[0].first + 1;
+        shared[0].count -= 1;
+        const sending = takeSending(shared, DONE);
+        if (sending == null) { unlock(shared); return item; }
+        // There is room for the value of the first that waits.
+        moveValue(sending, __address(items[placeAfter(shared)]));
+        shared[0].count += 1;
+        unlock(shared);
+        resume(sending[0].worker);
+        return item;
+      }
+      const sending = takeSending(shared, DONE);
+      if (sending != null) {
+        unlock(shared);
+        moveValue(sending, __address(items[shared[0].room]));
+        resume(sending[0].worker);
+        return __read(items[shared[0].room]);
+      }
+      if (shared[0].senders == 0) { unlock(shared); return null; }
+      const wait = startWait(me);
+      shared[0].receiver = me;
+      shared[0].wait = wait;
+      unlock(shared);
+      const reason = finishWait(me, wait);
+      // Only for this end: the last place is for the one that waits.
+      if (reason == DONE) return __read(items[shared[0].room]);
+      if (reason == CLOSED) return null;
+      lock(shared);
+      shared[0].receiver = null;
+      unlock(shared);
+      throw cancellation();
+    }
+  }
+
+  mut drop() {
+    unsafe {
+      const shared = this._shared;
+      lock(shared);
+      shared[0].open = false;
+      unlock(shared);
+      // Nobody begins to wait from now on.
+      while (true) {
+        lock(shared);
+        const sending = takeSending(shared, CLOSED);
+        unlock(shared);
+        if (sending == null) break;
+        resume(sending[0].worker);
+      }
+      for (let i = 0; i < shared[0].count; i++) __drop(shared[0].items[(shared[0].first + i) % shared[0].room]);
+      leave(shared);
+    }
+  }
+}
+
+/// An end that sends.
+export struct Sender<T> {
+  _shared: Ptr<Shared<T>>
+
+  /// Hands a value over. Waits while there is no room. Fails with the code "CLOSED" if nobody can receive it any more,
+  /// and if the group of the task that waits is cancelled. The value is dropped then.
+  send(own value: T) throws {
+    unsafe {
+      const me = usePool();
+      takeTurn(me);
+      const shared = this._shared;
+      lock(shared);
+      if (!shared[0].open) { unlock(shared); throw closed(); }
+      const receiver = shared[0].receiver;
+      if (receiver != null) {
+        shared[0].receiver = null;
+        if (claim(receiver, shared[0].wait, DONE)) {
+          unlock(shared);
+          __write(shared[0].items[shared[0].room], value);
+          resume(receiver);
+          return;
+        }
+      }
+      if (shared[0].count < shared[0].room) {
+        __write(shared[0].items[placeAfter(shared)], value);
+        shared[0].count += 1;
+        unlock(shared);
+        return;
+      }
+      const wait = startWait(me);
+      let own: Sending<T> = { value: value, worker: me, wait: wait, before: shared[0].last, next: null, queued: true };
+      const sending = __address(own);
+      if (shared[0].last == null) shared[0].next = sending; else shared[0].last[0].next = sending;
+      shared[0].last = sending;
+      unlock(shared);
+      const reason = finishWait(me, wait);
+      if (reason == DONE) return;
+      lock(shared);
+      if (sending[0].queued) unqueue(shared, sending);
+      unlock(shared);
+      throw reason == CLOSED ? closed() : cancellation();
+    }
+  }
+
+  mut drop() {
+    unsafe {
+      const shared = this._shared;
+      lock(shared);
+      shared[0].senders -= 1;
+      let receiver = shared[0].senders == 0 ? shared[0].receiver : null;
+      if (receiver != null) {
+        shared[0].receiver = null;
+        if (!claim(receiver, shared[0].wait, CLOSED)) receiver = null;
+      }
+      unlock(shared);
+      if (receiver != null) resume(receiver);
+      leave(shared);
+    }
+  }
+}
+
+/// What the ends of a channel have in common. The lock protects it.
+struct Shared<T> {
+  lock: i64
+  /// As many places as `room` says, which are used in a circle, and one more: a value for a receiver that waits goes there.
+  items: Ptr<T>
+  room: i64
+  first: i64
+  count: i64
+  senders: i64
+  /// How many ends exist. The last one frees this.
+  ends: i64
+  /// Whether somebody can still receive.
+  open: bool
+  /// Who waits for a value, and the number of that wait.
+  receiver: Ptr<Worker>
+  wait: i64
+  /// Those that wait for room, the first one first.
+  next: Ptr<Sending<T>>
+  last: Ptr<Sending<T>>
+}
+
+/// A value that waits for room, on the stack of the one that sends it.
+struct Sending<T> {
+  /// Null once somebody has taken it.
+  value: T | null
+  worker: Ptr<Worker>
+  wait: i64
+  before: Ptr<Sending<T>>
+  next: Ptr<Sending<T>>
+  queued: bool
+}
+
+function lock<T>(shared: Ptr<Shared<T>>) { unsafe { holdShortly(__address(shared[0].lock)); } }
+function unlock<T>(shared: Ptr<Shared<T>>) { unsafe { releaseShortly(__address(shared[0].lock)); } }
+
+/// The first free place.
+function placeAfter<T>(shared: Ptr<Shared<T>>): i64 {
+  unsafe {
+    const at = shared[0].first + shared[0].count;
+    return at >= shared[0].room ? at - shared[0].room : at;
+  }
+}
+
+/// Ends the wait of the first one that sends, and takes it out of the queue. It stays where it is until `resume`. Null if
+/// nobody waits. The lock is held.
+function takeSending<T>(shared: Ptr<Shared<T>>, reason: i64): Ptr<Sending<T>> {
+  unsafe {
+    while (shared[0].next != null) {
+      const sending = shared[0].next;
+      unqueue(shared, sending);
+      // If it was cancelled, it goes on by itself.
+      if (claim(sending[0].worker, sending[0].wait, reason)) return sending;
+    }
+    return null;
+  }
+}
+
+function unqueue<T>(shared: Ptr<Shared<T>>, sending: Ptr<Sending<T>>) {
+  unsafe {
+    const before = sending[0].before;
+    const next = sending[0].next;
+    if (before == null) shared[0].next = next; else before[0].next = next;
+    if (next == null) shared[0].last = before; else next[0].before = before;
+    sending[0].queued = false;
+  }
+}
+
+function moveValue<T>(sending: Ptr<Sending<T>>, to: Ptr<T>) {
+  unsafe {
+    const value = __read(sending[0].value);
+    __write(sending[0].value, null);
+    if (value != null) __write(to[0], value);
+  }
+}
+
+/// One end less.
+function leave<T>(shared: Ptr<Shared<T>>) {
+  unsafe {
+    lock(shared);
+    shared[0].ends -= 1;
+    const last = shared[0].ends == 0;
+    unlock(shared);
+    if (!last) return;
+    free(shared[0].items as Ptr<u8>);
+    free(shared as Ptr<u8>);
+  }
+}
+
+function closed(): Error { return new Error("nobody receives what this channel sends", "CLOSED"); }

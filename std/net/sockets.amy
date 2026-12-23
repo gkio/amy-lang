@@ -1,0 +1,69 @@
+//! Sockets that wait for connections, for `net` and `http`.
+import { familyAt, socketOptions, reuseAddress } from "http/system";
+import { systemError } from "system";
+
+extern function socket(family: i32, kind: i32, protocol: i32): i32;
+extern function setsockopt(file: i32, level: i32, option: i32, mut value: i32, size: i32): i32;
+extern function inet_pton(family: i32, text: Ptr<u8>, address: Ptr<u8>): i32;
+extern function bind(file: i32, address: Ptr<u8>, size: i32): i32;
+extern function getsockname(file: i32, address: Ptr<u8>, mut size: i32): i32;
+extern function listen(file: i32, waiting: i32): i32;
+extern function close(file: i32): i32;
+extern function signal(number: i32, handler: i64): i64;
+/// Defined by the compiler.
+extern function amy_neverWait(file: i32): i32;
+
+/// A file of the system that is closed with its owner.
+export struct File {
+  number: i64
+  mut drop() { unsafe { close(this.number as i32); } }
+}
+
+/// An address as the system wants it: the family, the port, and the four numbers of IPv4.
+export function placeOf(port: i64, address: string): u8[] throws {
+  if (port < 0 || port > 65535) throw new Error(`${port} is not a port`, "EINVAL");
+  const host = address + "\0";
+  let place: u8[] = [0, 0, (port >> 8) as u8, port as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  place[familyAt()] = 2;
+  unsafe {
+    if (inet_pton(2, host._bytes._items, __address(place._items[4])) != 1) {
+      throw new Error(`${address} is not an IPv4 address`, "EINVAL");
+    }
+  }
+  return place;
+}
+
+/// A socket for TCP that never lets a thread wait. Sending to somebody who is gone is an error from now on, and not the
+/// end of the program.
+export function newSocket(what: string, name: string): File throws {
+  unsafe {
+    const file = socket(2, 1, 0);
+    if (file < 0) throw systemError(what, name);
+    const socket: File = { number: file };
+    // Send small answers at once. Connections that arrive here inherit this.
+    let yes: i32 = 1;
+    setsockopt(file, 6, 1, mut yes, 4);
+    if (amy_neverWait(file) != 0) throw systemError(what, name);
+    signal(13, 1);
+    return socket;
+  }
+}
+
+/// A socket that connections can arrive at, and its port.
+export struct Ear { file: File, port: i64 }
+
+export function openEar(port: i64, address: string): Ear throws {
+  let place = try placeOf(port, address);
+  const name = `${address}:${port}`;
+  const file = try newSocket("cannot listen on", name);
+  let size: i32 = 16;
+  // Otherwise the port stays taken for a while after the program ends.
+  let yes: i32 = 1;
+  unsafe {
+    const number = file.number as i32;
+    setsockopt(number, socketOptions(), reuseAddress(), mut yes, 4);
+    const ready = bind(number, place._items, size) == 0 && listen(number, 1024) == 0;
+    if (!ready || getsockname(number, place._items, mut size) != 0) throw systemError("cannot listen on", name);
+  }
+  return { file, port: place[2] as i64 * 256 + place[3] };
+}

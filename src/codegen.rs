@@ -149,11 +149,177 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
     ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
     ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
+    // The rest is for threads and light tasks.
+    ("amy_runtime", "@amy.runtime = internal global ptr null\ndefine internal ptr @amy_runtime() alwaysinline ATTRIBUTES { ret ptr @amy.runtime }\n"),
+    ("amy_add", "define internal i64 @amy_add(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw add ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
+    ("amy_peek", "define internal i64 @amy_peek(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p monotonic, align 8\n  ret i64 %n\n}\n"),
+    ("amy_set", "define internal void @amy_set(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p monotonic, align 8\n  ret void\n}\n"),
+    ("amy_take", "define internal i64 @amy_take(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %n, i64 0 monotonic monotonic, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %one = zext i1 %done to i64\n  ret i64 %one\n}\n"),
+    ("amy_pointer", "define internal ptr @amy_pointer(i64 %n) alwaysinline ATTRIBUTES {\n  %p = inttoptr i64 %n to ptr\n  ret ptr %p\n}\n"),
+    ("amy_publish", PUBLISH),
+    ("amy_checks", "define internal i64 @amy_checks() alwaysinline ATTRIBUTES { ret i64 CHECKS }\n"),
+    ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    ("amy_relax", RELAX),
+    ("amy_mine", MINE),
+    ("amy_setMine", SET_MINE),
 ];
 
 /// Those of them that are instructions for `native.rs`.
 const IN_MEMORY: [&str; 2] = ["amy_frame", "amy_calls"];
 const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @amy_places() nounwind {\n  %places = call ptr @amy_unpack(ptr @amy.places)\n  ret ptr %places\n}\n";
+
+/// Goes on where another stack was left, and leaves this one the same way, until somebody comes back to it. Both are
+/// described by a `Stack` of `threads/light`, whose first field says how far the stack is in use. What the calling
+/// convention lets a function keep in registers goes on the stack, in the order that `newFrame` there knows.
+#[cfg(target_arch = "aarch64")]
+macro_rules! change {
+    () => {
+        concat!(
+            "sub sp, sp, #160\nstp x19, x20, [sp]\nstp x21, x22, [sp, #16]\nstp x23, x24, [sp, #32]\n",
+            "stp x25, x26, [sp, #48]\nstp x27, x28, [sp, #64]\nstp x29, x30, [sp, #80]\nstp d8, d9, [sp, #96]\n",
+            "stp d10, d11, [sp, #112]\nstp d12, d13, [sp, #128]\nstp d14, d15, [sp, #144]\nmov x9, sp\nstr x9, [x0]\n",
+            "ldr x9, [x1]\nmov sp, x9\nldp x19, x20, [sp]\nldp x21, x22, [sp, #16]\nldp x23, x24, [sp, #32]\n",
+            "ldp x25, x26, [sp, #48]\nldp x27, x28, [sp, #64]\nldp x29, x30, [sp, #80]\nldp d8, d9, [sp, #96]\n",
+            "ldp d10, d11, [sp, #112]\nldp d12, d13, [sp, #128]\nldp d14, d15, [sp, #144]\nadd sp, sp, #160\nret\n",
+        )
+    };
+}
+#[cfg(target_arch = "x86_64")]
+macro_rules! change {
+    () => {
+        concat!(
+            "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\nsubq $8, %rsp\nstmxcsr (%rsp)\n",
+            "fnstcw 4(%rsp)\nmovq %rsp, (%rdi)\nmovq (%rsi), %rsp\nldmxcsr (%rsp)\nfldcw 4(%rsp)\naddq $8, %rsp\n",
+            "popq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp\nretq\n",
+        )
+    };
+}
+/// For `native.rs`, which reads no assembler.
+pub(crate) use change;
+
+/// `change` as a function with this name.
+fn change_stacks(name: &str) -> String {
+    let code = change!().trim_end().replace('\n', "\\0A").replace('$', "$$");
+    format!("define internal void @{name}(ptr %from, ptr %to) naked noinline nounwind {{\n  call void asm sideeffect \"{code}\", \"\"()\n  unreachable\n}}\n")
+}
+
+/// What tells the library of clang that watches the program which stack is in use: `amy_change` around the real one,
+/// `amy_arrive` for the first moment on a new stack, and `amy_watch` and `amy_forget` for a stack that comes and goes.
+/// Without such a library, only the change itself is left.
+const NOT_WATCHED: &str = "define internal void @amy_arrive() alwaysinline nounwind { ret void }
+define internal ptr @amy_watch(i64 %new) alwaysinline nounwind { ret ptr null }
+define internal void @amy_forget(ptr %known) alwaysinline nounwind { ret void }
+";
+const WATCHED_MEMORY: &str = "declare void @__sanitizer_start_switch_fiber(ptr, ptr, i64)
+declare void @__sanitizer_finish_switch_fiber(ptr, ptr, ptr)
+define internal void @amy_change(ptr %from, ptr %to) noinline nounwind {
+  %kept = alloca ptr
+  %last.at = getelementptr i64, ptr %from, i64 3
+  %last = load i64, ptr %last.at
+  %stays = icmp eq i64 %last, 0
+  %keep = select i1 %stays, ptr %kept, ptr null
+  %bottom.at = getelementptr i64, ptr %to, i64 1
+  %bottom = load ptr, ptr %bottom.at
+  %size.at = getelementptr i64, ptr %to, i64 2
+  %size = load i64, ptr %size.at
+  call void @__sanitizer_start_switch_fiber(ptr %keep, ptr %bottom, i64 %size)
+  call void @amy.change(ptr %from, ptr %to)
+  %back = load ptr, ptr %kept
+  call void @__sanitizer_finish_switch_fiber(ptr %back, ptr null, ptr null)
+  ret void
+}
+define internal void @amy_arrive() nounwind {
+  call void @__sanitizer_finish_switch_fiber(ptr null, ptr null, ptr null)
+  ret void
+}
+define internal ptr @amy_watch(i64 %new) alwaysinline nounwind { ret ptr null }
+define internal void @amy_forget(ptr %known) alwaysinline nounwind { ret void }
+";
+const WATCHED_RACES: &str = "declare ptr @__tsan_get_current_fiber()
+declare ptr @__tsan_create_fiber(i32)
+declare void @__tsan_destroy_fiber(ptr)
+declare void @__tsan_switch_to_fiber(ptr, i32)
+define internal void @amy_change(ptr %from, ptr %to) noinline nounwind {
+  %known.at = getelementptr i64, ptr %to, i64 4
+  %known = load ptr, ptr %known.at
+  call void @__tsan_switch_to_fiber(ptr %known, i32 0)
+  call void @amy.change(ptr %from, ptr %to)
+  ret void
+}
+define internal void @amy_arrive() alwaysinline nounwind { ret void }
+define internal ptr @amy_watch(i64 %new) nounwind {
+  %own = icmp eq i64 %new, 0
+  br i1 %own, label %this, label %other
+this:
+  %here = call ptr @__tsan_get_current_fiber()
+  ret ptr %here
+other:
+  %made = call ptr @__tsan_create_fiber(i32 0)
+  ret ptr %made
+}
+define internal void @amy_forget(ptr %known) nounwind {
+  call void @__tsan_destroy_fiber(ptr %known)
+  ret void
+}
+";
+
+const RELAX: &str = if cfg!(target_arch = "aarch64") {
+    "declare void @llvm.aarch64.isb(i32)\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.aarch64.isb(i32 15)\n  ret void\n}\n"
+} else {
+    "declare void @llvm.x86.sse2.pause()\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.x86.sse2.pause()\n  ret void\n}\n"
+};
+
+/// The pointer that each thread has for itself.
+const MINE: &str = "declare ptr @pthread_getspecific(i64)\ndefine internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = call ptr @pthread_getspecific(i64 %key)\n  ret ptr %p\n}\n";
+const SET_MINE: &str = "declare i32 @pthread_setspecific(i64, ptr)\ndefine internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  call i32 @pthread_setspecific(i64 %key, ptr %p)\n  ret void\n}\n";
+/// Linux finds it with one instruction, without the key. On macOS that takes a call too, and programs that start from
+/// memory cannot have such variables.
+const OWN: &str = "@amy.mine = internal thread_local(localexec) global ptr null\n";
+const OWN_MINE: &str = "define internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = load ptr, ptr @amy.mine\n  ret ptr %p\n}\n";
+const OWN_SET_MINE: &str = "define internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  store ptr %p, ptr @amy.mine\n  ret void\n}\n";
+
+/// Like `amy_store`. An ARM processor has to finish a releasing store before it can take the number back, which costs
+/// three times as much as this fence. The race detector does not know fences.
+const PUBLISH: &str = "define internal void @amy_publish(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  fence release\n  store atomic i64 %n, ptr %p monotonic, align 8\n  ret void\n}\n";
+const PUBLISH_CHECKED: &str = "define internal void @amy_publish(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n";
+
+/// The library calls this where two threads can meet in more than one order. Programs that check themselves then
+/// sometimes let another thread go first. When they do so depends on where they got to and on `AMY_SCHEDULE`.
+const PAUSE: &str = "
+@amy.schedule = internal global i64 0
+@amy.schedule.name = private unnamed_addr constant [13 x i8] c\"AMY_SCHEDULE\\00\"
+define internal void @amy_pause() nounwind {
+  %seen = load atomic i64, ptr @amy.schedule monotonic, align 8
+  %first = icmp eq i64 %seen, 0
+  br i1 %first, label %start, label %next
+start:
+  %text = call ptr @getenv(ptr @amy.schedule.name)
+  %none = icmp eq ptr %text, null
+  br i1 %none, label %next, label %read
+read:
+  %seed = call i64 @atol(ptr %text)
+  %mixed = mul i64 %seed, -4658895280553007687
+  %some = or i64 %mixed, 1
+  %ignored = cmpxchg ptr @amy.schedule, i64 0, i64 %some monotonic monotonic, align 8
+  br label %next
+next:
+  %step = atomicrmw add ptr @amy.schedule, i64 -7046029254386353131 monotonic, align 8
+  %high = lshr i64 %step, 29
+  %folded = xor i64 %step, %high
+  %spread = mul i64 %folded, -4658895280553007687
+  %choice = lshr i64 %spread, 60
+  switch i64 %choice, label %done [ i64 0, label %sleep i64 1, label %yield i64 2, label %yield i64 3, label %yield i64 4, label %yield ]
+yield:
+  %yielded = call i32 @sched_yield()
+  ret void
+sleep:
+  %slept = call i32 @usleep(i32 30)
+  ret void
+done:
+  ret void
+}
+";
+const NO_PAUSE: &str = "define internal void @amy_pause() alwaysinline nounwind { ret void }\n";
 
 /// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
 /// Where a function becomes part of its caller, the list of that call is put in front of those in the function. So each
@@ -186,6 +352,17 @@ define i32 @mainNUMBER(i32 %count, ptr %arguments) nounwind {
   call void @amy.finish()
   ret i32 %status
 }
+";
+
+/// Ends the threads there are. The function that does so is the first field of what `@amy.runtime` points to.
+const STOP_THREADS: &str = "  %runtime = load ptr, ptr @amy.runtime
+  %started = icmp ne ptr %runtime, null
+  br i1 %started, label %stop, label %finish
+stop:
+  %function = load ptr, ptr %runtime
+  call void %function(ptr %runtime, ptr null)
+  br label %finish
+finish:
 ";
 
 /// The entry point of a sanitized program, which also checks that everything was freed.
@@ -254,12 +431,14 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
     let attributes = match mode {
         Mode::Fast | Mode::Quick => "nounwind",
         Mode::Sanitized => "nounwind sanitize_address",
+        Mode::Races => "nounwind sanitize_thread",
         // Who called whom is read from the chain of frames.
         Mode::Profiled | Mode::Traced | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
     };
-    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", POWERS];
+    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
     let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
     let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
+    let change = ["amy_change"].iter().filter(|_| !in_memory);
     let mut g = Gen {
         p: program,
         mode,
@@ -267,13 +446,14 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
         stops,
         calls,
         ordinary,
+        hands_over: hands_over(program),
         places: Places::default(),
         layouts,
         sharing,
         sources,
         module: HELPERS.to_string(),
         strings: 0,
-        declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).map(|name| name.to_string()).collect(),
+        declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).chain(change).map(|name| name.to_string()).collect(),
         asked: Set::default(),
         called: Set::default(),
         stored: Map::default(),
@@ -305,21 +485,28 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
     g.want(Wanted::Function(program.finish));
     g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{\n  call void {finish}()\n  ret void\n}}\n"));
     // Only what the program can reach. Generating one function can ask for more.
-    while let Some(id) = g.wanted.pop() {
-        let name = |_: &()| match id {
-            Wanted::Function(id) => format!("{}.{id}", program.names[id]),
-            Wanted::Drop(ty) => format!("drop.{}", ty.0),
-            Wanted::DropBox(ty) => format!("dropBox.{}", ty.0),
-            Wanted::ForC(id) => format!("forC.{id}"),
-            Wanted::Table(id) => format!("table.{id}"),
-        };
-        timed("generate a function", name, || match id {
-            Wanted::Function(id) => g.function(Some(id), &program.functions[id], &g.symbol(id)),
-            Wanted::Drop(ty) => g.drop_function(ty, false),
-            Wanted::DropBox(ty) => g.drop_function(ty, true),
-            Wanted::ForC(id) => g.function_for_c(id),
-            Wanted::Table(id) => g.table(id),
-        });
+    let mut prepare = None;
+    loop {
+        while let Some(id) = g.wanted.pop() {
+            let name = |_: &()| match id {
+                Wanted::Function(id) => format!("{}.{id}", program.names[id]),
+                Wanted::Drop(ty) => format!("drop.{}", ty.0),
+                Wanted::DropBox(ty) => format!("dropBox.{}", ty.0),
+                Wanted::ForC(id) => format!("forC.{id}"),
+                Wanted::Table(id) => format!("table.{id}"),
+            };
+            timed("generate a function", name, || match id {
+                Wanted::Function(id) => g.function(Some(id), &program.functions[id], &g.symbol(id)),
+                Wanted::Drop(ty) => g.drop_function(ty, false),
+                Wanted::DropBox(ty) => g.drop_function(ty, true),
+                Wanted::ForC(id) => g.function_for_c(id),
+                Wanted::Table(id) => g.table(id),
+            });
+        }
+        // A thread that C started could be the first to use the library for threads, which is not made for that.
+        let Some(id) = program.prepare.filter(|_| prepare.is_none() && g.called.contains("amy_runtime")) else { break };
+        g.want(Wanted::Function(id));
+        prepare = Some(id);
     }
     if g.called.contains(POWERS) {
         g.powers();
@@ -333,6 +520,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
             g.texts();
         }
     }
+    g.for_threads(in_memory);
     if g.called.contains("amy_cleanUp") {
         g.module.push_str(if g.called.contains("amy_cleanups") { CLEAN_UP } else { NO_CLEAN_UP });
     }
@@ -343,13 +531,28 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
             if *name == "amy_window" {
                 g.declare("ioctl", "i32 @ioctl(i32, i64, ...)");
             }
-            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request));
+            let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
+            let own = cfg!(target_os = "linux") && !in_memory;
+            let definition = match *name {
+                "amy_mine" if own => OWN_MINE,
+                "amy_setMine" if own => OWN_SET_MINE,
+                _ => definition,
+            };
+            // LLVM may use the address of such a variable again after a call. A light task can be on another thread by then.
+            let moves = g.called.contains("amy_change") && ["amy_mine", "amy_setMine"].contains(name);
+            let definition = if moves { definition.replace("alwaysinline", "noinline") } else { definition.to_string() };
+            let checks = if mode.checks() { "1" } else { "0" };
+            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks));
         }
     }
     let main = if mode == Mode::Sanitized { SANITIZED_MAIN } else { MAIN };
     let main = main.replace("PANIC", &g.symbol(program.panic));
     // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
-    let mut main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
+    let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
+    let stop = if g.called.contains("amy_runtime") { STOP_THREADS } else { "" };
+    let main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
+    let prepare = prepare.map(|id| format!("  call ptr {}()\n", g.symbol(id))).unwrap_or_default();
+    let mut main = main.replacen("  %status = ", &format!("{prepare}  %status = "), 1);
     if mode.is_observed() {
         // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
         const PAGE: usize = 16 << 10;
@@ -375,6 +578,8 @@ struct Gen<'a> {
     mode: Mode,
     /// Attributes of every generated function.
     attributes: &'static str,
+    /// Functions that can give another thread something they were passed. Empty if the program has no other threads.
+    hands_over: Set<usize>,
     /// Functions in or below which the program can fail, and what each function calls.
     stops: Set<Wanted>,
     calls: Map<Wanted, Vec<Wanted>>,
@@ -534,7 +739,7 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
             }
             match &e.k {
                 // Whoever gets the address of a function calls it at some time.
-                K::Call(Callee::Fn(id), _) | K::Code(id) | K::ForC(id, _) => called.push(Wanted::Function(*id)),
+                K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => called.push(Wanted::Function(*id)),
                 K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
                 _ => {}
             }
@@ -558,7 +763,7 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
     let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
     for main in &program.mains {
         visit(&main.code, &mut |e| {
-            if let K::Call(Callee::Fn(id), _) | K::Code(id) | K::ForC(id, _) = e.k {
+            if let K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) = e.k {
                 next.push(Wanted::Function(id));
             }
         });
@@ -570,6 +775,43 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
         }
     }
     (stops, calls, ordinary)
+}
+
+/// The functions that lead to one whose address is taken, which is how the standard library starts work on other
+/// threads. LLVM counts an address that another thread gets to see as kept, even if that thread is done before the
+/// function returns. Empty if nothing the program can reach does so.
+fn hands_over(program: &Program) -> Set<usize> {
+    fn visit(e: &E, takes: &mut bool, calls: &mut Vec<usize>) {
+        match &e.k {
+            K::Code(_, true) | K::ForC(..) => *takes = true,
+            K::Call(Callee::Fn(id), _) => calls.push(*id),
+            // This only runs if there are threads, so it is no reason to have them.
+            K::If(cond, _, other) if matches!(cond.k, K::Intrinsic(Intrinsic::Threaded, ..)) => return visit(other, takes, calls),
+            _ => {}
+        }
+        e.each(&mut |child| visit(child, takes, calls));
+    }
+    let look = |f: &Function| {
+        let (mut takes, mut calls) = (false, Vec::new());
+        visit(&f.code, &mut takes, &mut calls);
+        (takes, calls)
+    };
+    let mains = program.mains.iter().flat_map(|main| look(main).1);
+    let functions: Vec<_> = program.functions.iter().map(look).collect();
+    // What drops a value is not in the code yet, so all of it counts.
+    let mut reached: Vec<usize> = mains.chain(program.shapes.drops.values().copied()).collect();
+    let mut known: Set<usize> = reached.iter().copied().collect();
+    while let Some(id) = reached.pop() {
+        reached.extend(functions[id].1.iter().filter(|called| known.insert(**called)));
+    }
+    let mut found: Set<usize> = known.iter().copied().filter(|id| functions[*id].0).collect();
+    loop {
+        let more: Vec<_> = known.iter().copied().filter(|id| !found.contains(id) && functions[*id].1.iter().any(|f| found.contains(f))).collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
 }
 
 /// Whether `unsafe` code in a function can give away where one of its variables is.
@@ -911,7 +1153,7 @@ impl Gen<'_> {
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
         // Tells macOS that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE`.
-        let give_back = if cfg!(target_os = "macos") && self.mode != Mode::Sanitized {
+        let give_back = if cfg!(target_os = "macos") && !self.mode.checks() {
             self.declare("madvise", "i32 @madvise(ptr, i64, i32)");
             "  %address = ptrtoint ptr %memory to i64
   %over = add i64 %address, 16383
@@ -929,8 +1171,40 @@ impl Gen<'_> {
         writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
 {give_back}  ret void
 }}").unwrap();
-        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && ![Mode::Sanitized, Mode::Traced].contains(&self.mode)).unwrap();
+        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && !self.mode.checks() && self.mode != Mode::Traced).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
+    }
+
+    /// Whether the program can have more than one thread.
+    fn threaded(&self) -> bool {
+        self.p.prepare.is_some() || !self.hands_over.is_empty()
+    }
+
+    /// What the library for threads needs that depends on the mode, if the program uses it.
+    fn for_threads(&mut self, in_memory: bool) {
+        let checks = self.mode.checks();
+        if checks && self.called.contains("amy_pause") {
+            // A program can declare these as well.
+            for (name, prototype) in [("getenv", "ptr @getenv(ptr)"), ("atol", "i64 @atol(ptr)"), ("sched_yield", "i32 @sched_yield()"), ("usleep", "i32 @usleep(i32)")] {
+                self.declare(name, prototype);
+            }
+        }
+        if cfg!(target_os = "linux") && !in_memory && (self.called.contains("amy_mine") || self.called.contains("amy_setMine")) {
+            self.module.push_str(OWN);
+        }
+        if self.called.contains("amy_pause") {
+            self.module.push_str(if checks { PAUSE } else { NO_PAUSE });
+        }
+        if self.called.contains("amy_change") {
+            if !in_memory {
+                self.module.push_str(&change_stacks(if checks { "amy.change" } else { "amy_change" }));
+            }
+            self.module.push_str(match self.mode {
+                Mode::Sanitized => WATCHED_MEMORY,
+                Mode::Races => WATCHED_RACES,
+                _ => NOT_WATCHED,
+            });
+        }
     }
 
     /// Each power is stored as its upper and then its lower half.
@@ -1052,7 +1326,9 @@ impl Gen<'_> {
         }
         // A returned borrow is the one way a borrowed address can outlive the call, or in std a plain address.
         let returns_borrow = self.p.types.is_borrow(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
-        let captures = if returns_borrow { "" } else { self.hint(" nocapture") };
+        // Another thread may get to see what these were passed.
+        let shares = id.is_some_and(|id| self.hands_over.contains(&id));
+        let captures = if returns_borrow || shares { "" } else { self.hint(" nocapture") };
         for l in &f.params {
             let (ty, slot) = (f.locals[*l].ty, numbered("%s", *l));
             if self.ll(ty) == VIEW {
@@ -1163,7 +1439,7 @@ impl Gen<'_> {
 
     /// Whether code of the program can run on several threads.
     fn has_threads(&self) -> bool {
-        self.p.calls_back || self.p.externs.iter().any(|e| e.name.text() == "pthread_create")
+        self.p.starts_threads || self.p.externs.iter().any(|e| e.name.text() == "pthread_create")
     }
 
     /// The attribute of functions that can be on the way to a failure.
@@ -1615,6 +1891,8 @@ impl Gen<'_> {
             return copy;
         }
         match &e.k {
+            // The result of a task that has none.
+            K::Index(..) if e.ty == VOID => String::new(),
             K::Int(n) if u64::try_from(*n).is_ok() => numbered("", *n),
             K::Int(n) => n.to_string(),
             K::Float(n) if self.ll(e.ty) == "float" => format!("0x{:016X}", (*n as f32 as f64).to_bits()),
@@ -1657,8 +1935,8 @@ impl Gen<'_> {
             }
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
             K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
-            K::Intrinsic(Intrinsic::Threaded, ..) => self.p.calls_back.to_string(),
-            K::Code(id) => {
+            K::Intrinsic(Intrinsic::Threaded, ..) => self.threaded().to_string(),
+            K::Code(id, _) => {
                 self.want(Wanted::Function(*id));
                 self.symbol(*id)
             }
@@ -2099,6 +2377,9 @@ impl Gen<'_> {
 
     /// Copies an operand, which for a struct is an address, into memory.
     fn store(&mut self, ty: Ty, value: &str, address: &str, tag: &str) -> String {
+        if ty == VOID {
+            return String::new();
+        }
         if let Some(Layout { size, align, .. }) = self.layout(ty) {
             let (size, align) = (*size, *align);
             self.declare("llvm.memcpy.p0.p0.i64", "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
@@ -2489,7 +2770,7 @@ impl Gen<'_> {
     fn branch(&mut self, cond: &E, then: &E, other: &E, ty: Ty, into: Option<&str>) -> String {
         // Programs without other threads do not even have what is only for them.
         if let K::Intrinsic(Intrinsic::Threaded, ..) = cond.k {
-            return self.value_or_write(if self.p.calls_back { then } else { other }, into);
+            return self.value_or_write(if self.threaded() { then } else { other }, into);
         }
         let cond = self.value(cond);
         let [yes, no] = ["then", "else"].map(|l| self.name(l));

@@ -1,0 +1,91 @@
+// Connections of this program with itself, in many schedules and also with one thread for all light tasks: a connection
+// where nothing comes keeps nobody else waiting.
+import { args } from "process";
+import { Socket, connectTo, listen } from "net";
+import { now } from "clock";
+import { Group, sleep } from "tasks";
+
+/// Sends back whatever comes, until the other side sends no more.
+function echo(own socket: Socket) throws {
+  let text = "";
+  while (try socket.read(mut text) > 0) { try socket.write(text); text = ""; }
+}
+
+/// Sends a text in parts and reads it back. Returns how many bytes came.
+function ask(port: i64, name: i64, parts: i64) throws {
+  let socket = try connectTo(port);
+  let back = "";
+  for (let i = 0; i < parts; i++) {
+    const part = `${name} says ${i}. `;
+    try socket.write(part);
+    const wanted = back.length + part.length;
+    while (back.length < wanted) if (try socket.read(mut back) == 0) { print("the connection ended early"); return; }
+    if (!back.endsWith(part)) print(`${back} does not end with ${part}`);
+  }
+  socket.finish();
+  if (try socket.read(mut back) != 0) print("more came than was sent");
+}
+
+function manyClients(clients: i64) throws {
+  let ear = try listen(0);
+  const port = ear.port;
+  const group = new Group();
+  // These never send anything, and nobody answers them.
+  for (let i = 0; i < 3; i++) try group.task(() => { let silent = try connectTo(port); let text = ""; try silent.read(mut text); });
+  let held: Socket[] = [];
+  for (let i = 0; i < 3; i++) held.push(try ear.accept());
+  for (let i = 0; i < clients; i++) {
+    if (i % 5 == 4) try group.thread(() => try ask(port, i, 10)); else try group.task(() => try ask(port, i, 10));
+  }
+  for (let i = 0; i < clients; i++) try group.task(socket => try echo(socket), try ear.accept());
+}
+
+/// A text that is larger than all buffers of the system together: the one that sends has to wait for the one that reads.
+function large(size: i64) throws {
+  let ear = try listen(0);
+  const port = ear.port;
+  const group = new Group();
+  const length = try group.task(() => {
+    let socket = try connectTo(port);
+    let all = "";
+    let count = 0;
+    while (true) {
+      const more = try socket.read(mut all);
+      if (more == 0) return count;
+      for (const byte of all.bytes()) if (byte != "x") print("not what was sent");
+      all = "";
+      count += more;
+    }
+  });
+  let socket = try ear.accept();
+  try socket.write("x".repeat(size));
+  socket.finish();
+  if (try length.join() != size) print("some of the text is missing");
+}
+
+function failures() throws {
+  let ear = try listen(0);
+  const port = ear.port;
+  try { try listen(port); print("two listen on one port"); } catch (error) { if (error.code != "EADDRINUSE") print(error.message); }
+  try { try connectTo(port, "nowhere"); } catch (error) { if (error.code != "EINVAL") print(error.message); }
+  {
+    const start = now();
+    const group = new Group();
+    group.task(ear => { try { try ear.accept(); print("who was that?"); } catch (error) { if (error.code != "CANCELLED") print(error.message); } }, ear);
+    try sleep(2);
+    try group.cancel();
+    try { try sleep(100000); } catch (error) { if (error.code != "CANCELLED") print(error.message); }
+    if (now() - start > 50000000000) print("waited until the end");
+  }
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+for (let i = 0; i < rounds; i++) {
+  try manyClients(1 + i * 7 % 30);
+  try large(3000000);
+  try { try failures(); } catch (error) { if (error.code != "CANCELLED") print(error.message); }
+}
+// The port is free again, and nobody is there.
+const port = (try listen(0)).port;
+try { try connectTo(port); print("somebody is there"); } catch (error) { if (error.code != "ECONNREFUSED") print(error.message); }
+print("done");

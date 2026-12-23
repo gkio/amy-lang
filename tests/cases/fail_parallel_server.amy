@@ -1,0 +1,4 @@
+import { serve } from "http";
+const server = try serve(0);
+[1, 2, 3].parallelMap(x => server.next().path().length + x);
+//! 3: `server` cannot change here

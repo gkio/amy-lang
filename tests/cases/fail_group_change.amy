@@ -1,0 +1,10 @@
+// Reading next to a task that only reads is fine; changing is not.
+import { Group } from "tasks";
+const names = ["a"];
+const group = new Group();
+const task = group.run(() => names.length);
+print(names);
+names.push("b");
+task.join();
+//! 7: cannot change `names` here
+//! 5: this task can still use it

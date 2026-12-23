@@ -525,8 +525,8 @@ impl Parser<'_> {
         if !has_body {
             for ty in params.iter_mut().filter_map(|p| p.ty.as_mut()) {
                 ty.kind = match ty.kind {
-                    TyKind::Fn(params, ret) => TyKind::ForC(params, ret, false),
-                    TyKind::Null(inner) if let TyKind::Fn(params, ret) = self.ast.types[inner].kind => TyKind::ForC(params, ret, true),
+                    TyKind::Fn(signature) => TyKind::ForC(signature, false),
+                    TyKind::Null(inner) if let TyKind::Fn(signature) = self.ast.types[inner].kind => TyKind::ForC(signature, true),
                     other => other,
                 };
             }
@@ -536,6 +536,7 @@ impl Parser<'_> {
         }
         let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
         let throws = has_body && self.eat_word("throws");
+        let error = if throws && !self.is(LBrace) { Some(self.ident()?) } else { None };
         (self.returns_value, self.fails) = (false, false);
         let before = self.ast.changed.len();
         let body = if has_body { Some(self.block()?) } else { None };
@@ -545,7 +546,7 @@ impl Parser<'_> {
         if self.fails && exported && !throws {
             self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;
         }
-        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, exported, span })
+        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, exported, span })
     }
 
     fn param(&mut self, typed: bool) -> Res<Param> {
@@ -646,16 +647,21 @@ impl Parser<'_> {
         let lo = self.span();
         self.expect(LParen)?;
         let params = self.list(RParen, |p| {
+            let lo = p.span();
+            let own = p.next_is_ident() && p.eat_word("own");
             if p.next_is(Colon) {
                 p.ident()?;
                 p.expect(Colon)?;
             }
-            p.ty()
+            let ty = p.ty()?;
+            Ok(if own { p.wrap_ty(lo, ty, TyKind::Own) } else { ty })
         })?;
         self.expect(Arrow)?;
         let params = self.ast.types.add_list(params);
         let ret = self.ty_id()?;
-        Ok(TyExpr { kind: TyKind::Fn(params, ret), span: self.since(lo) })
+        let error = if self.eat_word("throws") { Some(self.ident()?) } else { None };
+        let signature = self.ast.signatures.add(crate::ast::Signature { params, ret, error });
+        Ok(TyExpr { kind: TyKind::Fn(signature), span: self.since(lo) })
     }
 
     /// Type arguments, after the opening `<`.

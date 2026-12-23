@@ -1,0 +1,3 @@
+function run<E>(f: () => void throws E) throws E { try f(); throw new Error("mine"); }
+run(() => {});
+//! 1: this function fails only if the one it was given does; write `throws` without a type to throw errors of its own

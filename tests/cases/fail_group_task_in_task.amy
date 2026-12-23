@@ -1,0 +1,5 @@
+import { Group } from "tasks";
+const group = new Group();
+const first = group.run(() => 1);
+group.run(task => task.join(), first);
+//! 4: Task<i64, never> cannot go to another thread: a task stays in the block that made it

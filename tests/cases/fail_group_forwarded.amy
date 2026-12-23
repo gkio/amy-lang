@@ -1,0 +1,10 @@
+import { Group } from "tasks";
+function twice(work: () => void) {
+  const group = new Group();
+  group.run(() => work());
+  work();
+}
+let count = 0;
+twice(() => { count += 1; });
+//! 5: cannot use `work` here
+//! 4: this task can still change it

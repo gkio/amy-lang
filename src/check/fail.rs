@@ -20,14 +20,25 @@ impl Checker<'_> {
 
     /// The local for an error that arises here, and the code that leaves with it.
     fn leave(&mut self, span: Span) -> Res<(L, E)> {
-        if self.f.outer.is_some() && !self.f.caught && !self.f.fails {
-            self.mistake(span, "an error cannot leave a function that is passed on; handle it in there")?;
+        if !self.f.fails && self.f.catches == 0 {
+            let msg = match self.f.outer {
+                Some(_) => "an error cannot leave a function that is passed on; handle it in there",
+                None => "this function fails only if the one it was given does; write `throws` without a type to throw errors of its own",
+            };
+            self.mistake(span, msg)?;
         }
+        self.f.failed |= self.f.catches == 0;
         self.f.failing += 1;
-        self.f.failed |= !self.f.caught;
+        self.f.failed |= self.f.catches == 0;
         let l = self.f.error.unwrap_or_else(|| self.error_local(span));
         self.f.error = Some(l);
-        Ok((l, node(K::Throw(l), NEVER, span)))
+        let throw = node(K::Throw(l), NEVER, span);
+        let mut code = self.fail_groups(l, span)?;
+        if code.is_empty() {
+            return Ok((l, throw));
+        }
+        code.push(throw);
+        Ok((l, node(K::Block(code), NEVER, span)))
     }
 
     fn error_local(&mut self, span: Span) -> L {
@@ -40,6 +51,10 @@ impl Checker<'_> {
     pub(super) fn throw(&mut self, value: Id<Expr>, span: Span) -> Res<E> {
         let error = self.error_ty();
         let value = self.value(value, error)?;
+        // The standard library passes on what it kept of an error like this. Without one, it does not get here.
+        if !self.f.fails && self.f.catches == 0 && self.f.outer.is_none() && self.modules[self.module].standard {
+            return self.call_core("impossible", vec![value], span);
+        }
         let boxed = self.call_core("boxError", vec![value], span)?;
         let (l, leave) = self.leave(span)?;
         Ok(node(K::Block(vec![node(K::Let(l, Some(boxed.into())), VOID, span), leave]), NEVER, span))
@@ -59,11 +74,11 @@ impl Checker<'_> {
 
     /// Checks code whose errors something handles. Also returns the local they arrive in.
     fn guarded(&mut self, span: Span, check: impl FnOnce(&mut Self) -> Res<E>) -> Res<(E, L)> {
-        let outer = (self.f.marked, self.f.caught, self.f.error.take());
-        (self.f.marked, self.f.caught) = (true, true);
+        let outer = (self.f.marked, self.f.catches, self.f.error.take());
+        (self.f.marked, self.f.catches) = (true, self.f.catches + 1);
         let e = check(self)?;
         let error = self.f.error.take();
-        (self.f.marked, self.f.caught, self.f.error) = outer;
+        (self.f.marked, self.f.catches, self.f.error) = outer;
         match error {
             Some(l) => Ok((e, l)),
             // Generic code may still need it for other types.

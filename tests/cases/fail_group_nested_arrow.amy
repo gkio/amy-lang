@@ -1,0 +1,9 @@
+// What a function in the task uses, the task uses.
+import { Group } from "tasks";
+const names = ["a"];
+let count = 0;
+const group = new Group();
+group.run(() => { ["b"].map(name => { count += 1; return names.length; }); });
+names.sort((a, b) => 1);
+//! 7: cannot change `names` here
+//! 6: this task can still use it

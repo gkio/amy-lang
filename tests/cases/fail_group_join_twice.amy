@@ -1,0 +1,6 @@
+import { Group } from "tasks";
+const group = new Group();
+const task = group.run(() => 1);
+print(task.join());
+print(task.join());
+//! 5: `task` no longer has a value here

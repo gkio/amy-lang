@@ -1,0 +1,6 @@
+import { Group } from "tasks";
+const names = ["a"];
+const group = new Group();
+group.run(more => names.length + more.length, names);
+//! 4: cannot move `names` here
+//! 4: this still borrows it

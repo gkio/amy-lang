@@ -1,0 +1,8 @@
+import { Group } from "tasks";
+function add(mut names: string[]) {
+  const group = new Group();
+  const task = group.run(() => { names.push("b"); });
+  print(names.length);
+}
+//! 5: cannot use `names` here
+//! 4: this task can still change it

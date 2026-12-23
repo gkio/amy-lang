@@ -1,6 +1,6 @@
 //! Generates random functions that create, move, replace and drop heap values under random
-//! control flow, with calls that fail at times. Functions the compiler rejects are left out; the rest must run without an
-//! invalid access or a leak, whichever paths they take.
+//! control flow, with calls that fail at times and tasks on other threads. Functions the compiler rejects are left out;
+//! the rest must run without an invalid access, a leak or a data race, whichever paths they take.
 //!
 //! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops.
 use std::fmt::Write;
@@ -43,6 +43,14 @@ struct Gen {
     in_case: bool,
     /// Whether the function asked what `any` is since it changed. Asking again is mostly an error.
     asked: bool,
+    /// Whether to use other threads.
+    threads: bool,
+    /// Whether every run has to do the same. An error cancels other tasks sooner or later, so then only one task in a
+    /// group, or in the groups in it, can fail.
+    certain: bool,
+    /// How many groups are open, and whether something in them can fail.
+    groups: usize,
+    failing: bool,
 }
 
 #[derive(Clone)]
@@ -83,7 +91,9 @@ impl Gen {
             return Some(self.rng.below(self.boxes.len()));
         }
         let first = if moves { self.loops.last().copied().unwrap_or(0).max(self.outside) } else { 0 };
-        let good: Vec<_> = (first..self.boxes.len()).filter(|i| self.boxes[*i].1).collect();
+        // An arrow function cannot know that something around it is still not null.
+        let known = |i: usize| i >= self.outside || !self.boxes[i].0.starts_with('o');
+        let good: Vec<_> = (first..self.boxes.len()).filter(|i| self.boxes[*i].1 && known(*i)).collect();
         if good.is_empty() { None } else { Some(good[self.rng.below(good.len())]) }
     }
 
@@ -402,6 +412,95 @@ impl Gen {
         self.code.push_str("return n; });\n");
     }
 
+    /// Starts tasks and joins them at once, later or not at all. What they do depends on nothing but the copy of `n` they
+    /// begin with, so the result is the same in every order. Of tasks that can fail, some may never begin after another
+    /// failed, so those change nothing.
+    fn tasks(&mut self, depth: usize) {
+        let (boxes, refs, group) = (self.boxes.len(), self.refs.clone(), self.name("g"));
+        writeln!(self.code, "{{\nconst {group} = new Group();").unwrap();
+        // Tasks borrow what they use, so nothing from outside moves meanwhile.
+        let outside = std::mem::replace(&mut self.outside, boxes);
+        let may_fail = outside == 0 || self.can_fail;
+        self.list_users += 1;
+        self.groups += 1;
+        let mut open = Vec::new();
+        for _ in 0..1 + self.rng.below(3) {
+            let (copy, task) = (self.name("m"), self.name("t"));
+            writeln!(self.code, "const {copy} = n;").unwrap();
+            let can_fail = std::mem::take(&mut self.can_fail);
+            let join = match self.rng.below(5) {
+                0 if may_fail && self.may_fail() => {
+                    let (a, _) = self.look();
+                    writeln!(self.code, "const {task} = try {group}.run(() => {{ try check({copy}); return look({a}); }});").unwrap();
+                    format!("n += try {task}.join();\n")
+                }
+                1 => {
+                    let (value, (a, _), how) = (self.owned(1), self.look(), ["run", "task", "thread"][self.rng.below(3)]);
+                    writeln!(self.code, "const {task} = {group}.{how}(own => look(own) + look({a}), {value});").unwrap();
+                    format!("n += {task}.join();\n")
+                }
+                2 => {
+                    // The result owns memory, whether anyone asks for it or not.
+                    let (a, _) = self.look();
+                    writeln!(self.code, "const {task} = {group}.run(() => Box.new(look({a}) + {copy}));").unwrap();
+                    format!("n += take({task}.join()) ? 1 : 2;\n")
+                }
+                _ => {
+                    let how = ["run", "task"][self.rng.below(2)];
+                    writeln!(self.code, "const {task} = {group}.{how}(() => {{ let n = {copy};").unwrap();
+                    let (loops, left) = (std::mem::take(&mut self.loops), std::mem::take(&mut self.left));
+                    let (outside, refs) = (std::mem::replace(&mut self.outside, self.boxes.len()), self.refs.clone());
+                    self.block(depth);
+                    (self.loops, self.left, self.outside, self.refs) = (loops, left, outside, refs);
+                    self.code.push_str("return n; });\n");
+                    format!("n += {task}.join();\n")
+                }
+            };
+            self.can_fail = can_fail;
+            if self.rng.below(3) == 0 {
+                self.statement(depth + 1);
+            }
+            if self.rng.below(2) == 0 { self.code.push_str(&join) } else { open.push(join) }
+        }
+        while !open.is_empty() {
+            let join = open.swap_remove(self.rng.below(open.len()));
+            if self.rng.below(3) > 0 {
+                self.code.push_str(&join);
+            }
+        }
+        self.code.push_str("}\n");
+        self.list_users -= 1;
+        self.groups -= 1;
+        self.failing &= self.groups > 0;
+        self.outside = outside;
+        self.boxes.truncate(boxes);
+        self.refs = refs.into_iter().filter(|r| self.refs.iter().any(|l| l.name == r.name)).collect();
+    }
+
+    /// Whether another task can fail, which this one does then.
+    fn may_fail(&mut self) -> bool {
+        let may = !(self.certain && self.failing);
+        self.failing |= self.groups > 0;
+        may
+    }
+
+    /// Maps the list on several threads.
+    fn parallel(&mut self) {
+        let (item, copy, can_fail) = (self.name("c"), self.name("m"), std::mem::take(&mut self.can_fail));
+        let (a, _) = self.look();
+        self.can_fail = can_fail;
+        writeln!(self.code, "const {copy} = n;").unwrap();
+        let code = match self.rng.below(3) {
+            0 if self.list_users == 0 => {
+                self.changes("list");
+                format!("list = list.parallelMap({item} => same(Box.new(look({item}) + look({a}) + {copy})));")
+            }
+            1 if self.may_fail() => format!("n += (try list.parallelMap({item} => {{ try check(look({item}) + {copy}); return Box.new(look({a})); }}) catch []).length;"),
+            _ => format!("n += list.parallelMap(({item}, i) => look({item}) * i + look({a}) + n).reduce((sum, x) => sum + x, 0);"),
+        };
+        writeln!(self.code, "{code}").unwrap();
+    }
+
     /// Uses text without a thought for who owns it. All of this has to be accepted.
     fn text(&mut self) {
         let any = |g: &mut Self| ["text", "note", "words[0]", "words[words.length - 1]", "words[0].slice(0, 1)", "`${n}`"][g.rng.below(6)];
@@ -444,6 +543,8 @@ impl Gen {
             4 | 5 => return self.choice(),
             6 | 7 if depth <= 4 => return self.arrow(depth),
             8 | 9 if depth <= 4 => return self.try_catch(depth),
+            15 | 16 if self.threads && depth <= 3 => return self.tasks(depth),
+            17 if self.threads => return self.parallel(),
             _ => {}
         }
         let mut kind = self.rng.below(if depth > 4 { 12 } else { 17 });
@@ -553,7 +654,20 @@ impl Gen {
     }
 }
 
-const PRELUDE: &str = r#"import { Box } from "./memory";
+/// One value on the heap, behind a pointer that has to stay on its thread, or in an array that does not.
+const BOX: &str = "import { Box } from \"./memory\";\n";
+const BOX_FOR_THREADS: &str = r#"import { Group } from "tasks";
+struct Box<T> {
+  items: T[]
+  static new(own value: T): Box<T> { return { items: [value] }; }
+  item(): ref T { return this.items[0]; }
+  mut set(own value: T) { this.items = [value]; }
+  own again(): Box<T> { return this; }
+}
+extend Box<i64> { get(): i64 { return this.item(); } }
+"#;
+
+const PRELUDE: &str = r#"
 function check(n: i64) { if (n % 5 == 3) throw new Error(`check ${n}`); }
 function risky(n: i64, own b: Box<i64>): Box<i64> { if ((n + b.get()) % 5 == 3) throw new Error(`risky ${n}`); return b; }
 function certain(n: i64, b: Box<i64>): ref Box<i64> { try check(n + 1); return b; }
@@ -639,7 +753,7 @@ export struct Box<T> {
 extend Box<i64> { get(): i64 { return this.item(); } }
 "#;
 
-fn function(id: usize, rng: &mut Rng) -> String {
+fn function(id: usize, rng: &mut Rng, threads: bool, certain: bool) -> String {
     let mut g = Gen {
         rng: Rng(rng.below(usize::MAX) as u64),
         code: String::new(),
@@ -653,6 +767,10 @@ fn function(id: usize, rng: &mut Rng) -> String {
         can_fail: false,
         in_case: false,
         asked: false,
+        threads,
+        certain,
+        groups: 0,
+        failing: false,
     };
     write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
@@ -669,17 +787,18 @@ fn amy(args: &[&str], file: &Path) -> (bool, String, String) {
     (output.status.success(), text(&output.stdout), text(&output.stderr))
 }
 
-fn check(seed: u64) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fuzz-{seed}"));
+fn check(seed: u64, threads: bool) {
+    let certain = !threads || seed.is_multiple_of(2);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fuzz-{seed}{}", if threads { "-threads" } else { "" }));
     std::fs::create_dir_all(&dir).unwrap();
     let library = if seed.is_multiple_of(2) { CHAIN } else { include_str!("cases/lib/memory.amy") };
     std::fs::write(dir.join("memory.amy"), library).unwrap();
     let file = dir.join("main.amy");
     let mut rng = Rng(seed);
-    let mut functions: Vec<_> = (0..FUNCTIONS).map(|id| (id, function(id, &mut rng))).collect();
+    let mut functions: Vec<_> = (0..FUNCTIONS).map(|id| (id, function(id, &mut rng, threads, certain))).collect();
     // The compiler reports every function it rejects, by line.
     let errors = loop {
-        let mut source = PRELUDE.to_string();
+        let mut source = [if threads { BOX_FOR_THREADS } else { BOX }, PRELUDE].concat();
         let mut ends = Vec::new();
         for (_, code) in &functions {
             source += code;
@@ -694,6 +813,10 @@ fn check(seed: u64) {
         if ok {
             break errors;
         }
+        if functions.len() == FUNCTIONS {
+            // Why the generator writes too much that is refused, for whoever changes it.
+            std::fs::write(dir.join("refused.txt"), &errors).unwrap();
+        }
         let bad: Vec<usize> = errors
             .split("error ")
             .filter_map(|e| e.split("main.amy:").nth(1)?.split(':').next()?.parse().ok())
@@ -706,21 +829,35 @@ fn check(seed: u64) {
     };
     assert_eq!(errors, "");
     assert!(functions.len() > FUNCTIONS / 8, "seed {seed}: only {} functions were accepted", functions.len());
-    compare(seed, &file);
-    println!("seed {seed}: ran {} of {FUNCTIONS} functions", functions.len());
+    compare(seed, &file, certain);
+    if threads {
+        race_check(seed, &file);
+    }
+    println!("seed {seed}{}: ran {} of {FUNCTIONS} functions", if threads { ", threads" } else { "" }, functions.len());
 }
 
 /// Optimising relies on what the ownership rules promise, so a broken promise shows up as a difference.
-fn compare(seed: u64, file: &Path) {
+fn compare(seed: u64, file: &Path, certain: bool) {
     let (ok, checked, errors) = amy(&["run", "--sanitize"], file);
     assert!(ok, "seed {seed}, program {}:\n{errors}", file.display());
     let (_, optimised, _) = amy(&["run"], file);
     let differs = checked.lines().zip(optimised.lines()).find(|(a, b)| a != b);
-    assert!(checked == optimised, "seed {seed}, program {}: optimising changes {differs:?}", file.display());
+    assert!(!certain || checked == optimised, "seed {seed}, program {}: optimising changes {differs:?}", file.display());
     // For tests, Amy makes the machine code. There are none here, which it says after what the program printed.
     let (_, own, errors) = amy(&["test"], file);
     let differs = checked.lines().zip(own.lines()).find(|(a, b)| a != b);
-    assert!(own.starts_with(&checked), "seed {seed}, program {}: without clang, it differs {differs:?}\n{errors}", file.display());
+    assert!(!certain || own.starts_with(&checked), "seed {seed}, program {}: without clang, it differs {differs:?}\n{errors}", file.display());
+}
+
+/// No two threads may use the same memory at the same time if one of them changes it.
+fn race_check(seed: u64, file: &Path) {
+    loop {
+        let (ok, _, errors) = amy(&["run", "--sanitize=thread"], file);
+        // See `run` in `threads.rs`.
+        if !errors.contains("incompatible memory layout") {
+            return assert!(ok, "seed {seed}, program {}:\n{errors}", file.display());
+        }
+    }
 }
 
 /// A function with one loop, in which everything that decides about an access can change.
@@ -768,7 +905,7 @@ function grid(): Grid { return { rows: [[1, 2, 3], [4, 5, 6, 7, 8], []], count: 
     }
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rows-{seed}.amy"));
     std::fs::write(&file, source).unwrap();
-    compare(seed, &file);
+    compare(seed, &file, true);
 }
 
 #[test]
@@ -786,7 +923,8 @@ fn accepted_programs_neither_leak_nor_touch_freed_memory() {
     let first = std::env::var("AMY_FUZZ_SEED").map_or(1, |s| s.parse().unwrap());
     std::thread::scope(|s| {
         for seed in first..first + PROGRAMS {
-            s.spawn(move || check(seed));
+            s.spawn(move || check(seed, false));
+            s.spawn(move || check(seed, true));
         }
     });
 }

@@ -9,6 +9,7 @@ pub struct Ast {
     pub fields: Pool<(Name, Id<Expr>)>,
     pub arrows: Pool<Arrow>,
     pub arms: Pool<Arm>,
+    pub signatures: Pool<Signature>,
     pub stmts: Pool<Stmt>,
     pub types: Pool<TyExpr>,
     /// Every name that is given a new value, passed as `mut` or has another `mut` name, with the
@@ -103,6 +104,8 @@ pub struct Func {
     pub returns_value: bool,
     /// Whether an error can leave it: it says `throws`, or has a `throw` or `try` that no `catch` handles.
     pub fails: bool,
+    /// The type parameter that says whether it really does, as in `throws E`: not if that is `never`.
+    pub error: Option<Name>,
     pub exported: bool,
     pub span: Span,
 }
@@ -150,10 +153,21 @@ pub enum TyKind {
     /// `ref T`: a borrow. Legal only in return types and local annotations.
     Ref(Id<TyExpr>),
     /// `(x: T) => U`. Legal only as the type of a parameter.
-    Fn(List<TyExpr>, Id<TyExpr>),
+    Fn(Id<Signature>),
+    /// `own T`: what the function gets becomes its own. Legal only in the type of a function.
+    Own(Id<TyExpr>),
     /// The type of a function that C calls, and whether it can be `null`. A parameter of an `extern` function has it
     /// that is written like one that takes a function.
-    ForC(List<TyExpr>, Id<TyExpr>, bool),
+    ForC(Id<Signature>, bool),
+}
+
+/// The type of a function, `(x: T) => U throws E`.
+pub struct Signature {
+    pub params: List<TyExpr>,
+    pub ret: Id<TyExpr>,
+    /// The type parameter that becomes `Error` if the function that is passed can fail, and `never` if not.
+    /// Without one, it must not fail.
+    pub error: Option<Name>,
 }
 
 pub type Block = List<Stmt>;

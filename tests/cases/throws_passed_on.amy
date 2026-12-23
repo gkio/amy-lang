@@ -1,0 +1,29 @@
+// `throws E`: whether a function fails depends on the function it is given.
+function twice<U, E>(make: (n: i64) => U throws E): U[] throws E { return [try make(1), try make(2)]; }
+function passOn<U, E>(make: (n: i64) => U throws E): U[] throws E { return try twice(n => try make(n + 10)); }
+struct Later<T, E> {
+  value: T
+  own take(): T throws E { return this.value; }
+}
+
+function half(n: i64): i64 {
+  if (n % 2 == 1) throw new Error(`${n} is odd`);
+  return n / 2;
+}
+
+const base = 5;
+print(twice(n => n * base));
+//= [5, 10]
+print(passOn(n => `${n}`));
+//= [11, 12]
+print(try twice(n => try half(n * 2)));
+//= [1, 2]
+print(try passOn(n => `${try half(n)}`) catch ["none"]);
+//= [none]
+print(twice(n => try half(n) catch -1));
+//= [-1, 1]
+const later: Later<string, never> = { value: "now" };
+print(later.take());
+//= now
+try twice(n => { if (n == 2) throw new Error("the second one"); return "a text that has to be dropped"; });
+//! 28: error the second one

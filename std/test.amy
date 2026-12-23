@@ -10,7 +10,7 @@ extern function amy_try(code: Ptr<u8>, t: Ptr<Test>, captured: Ptr<u8>): Ptr<Err
 
 /// Runs a test at once. It fails if one of its checks does, if an error leaves it, and if it checks nothing.
 /// For `amy test`, the compiler makes this a call of `run`.
-export function test(name: string, body: (t: Test) => void, place: string = __caller) {
+export function test<E>(name: string, body: (t: Test) => void throws E, place: string = __caller) {
   panic("this program has tests; run them with `amy test`");
 }
 

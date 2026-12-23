@@ -1,0 +1,133 @@
+// Light tasks and channels. Prints a number to check, and how many nanoseconds it took.
+import { args } from "process";
+import { Channel, Sender } from "channels";
+import { now } from "clock";
+import { Socket, connectTo, listen } from "net";
+import { Group, sleep } from "tasks";
+
+/// Tasks that end at once.
+function start(n: i64): i64 {
+  const group = new Group();
+  let tasks = [group.task(() => 0)];
+  for (let i = 1; i < n; i++) tasks.push(group.task(() => i));
+  let sum = 0;
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return sum;
+    sum += task.join();
+  }
+}
+
+struct Player { balls: Channel<i64>, back: Sender<i64> }
+
+/// Computes until a moment that is the same for all, so that every task has a thread to itself by then.
+function compute(until: i64) { while (now() < until) {} }
+
+/// Two tasks that wait for each other all the time. They begin at `begin`, or as soon as they can.
+function ping(n: i64, begin: i64): i64 throws {
+  let there = new Channel<i64>(1);
+  let back = new Channel<i64>(1);
+  const second: Player = { balls: there, back: back.sender() };
+  const first: Player = { balls: back, back: second.balls.sender() };
+  const group = new Group();
+  try group.task(own => { compute(begin); while (true) { const ball = try own.balls.receive(); if (ball == null) return; try own.back.send(ball); } }, second);
+  const sum = try group.task(own => {
+    compute(begin);
+    let sum = 0;
+    for (let i = 0; i < n; i++) { try own.back.send(i); sum += try own.balls.receive() ?? 0; }
+    return sum;
+  }, first);
+  return try sum.join();
+}
+
+/// Eight tasks send to one.
+function many(n: i64): i64 throws {
+  let numbers = new Channel<i64>(128);
+  const group = new Group();
+  for (let from = 0; from < 8; from++) try group.task(out => { for (let i = from; i < n; i += 8) try out.send(i); }, numbers.sender());
+  const sum = try group.task(own => {
+    let sum = 0;
+    while (true) { const number = try own.receive(); if (number == null) return sum; sum += number; }
+  }, numbers);
+  return try sum.join();
+}
+
+/// https://github.com/atemerev/skynet: every task starts ten more, and gets their sums through a channel.
+function skynet(own out: Sender<i64>, number: i64, size: i64) throws {
+  if (size == 1) { try out.send(number); return; }
+  let sums = new Channel<i64>(10);
+  let sum = 0;
+  const group = new Group();
+  for (let i = 0; i < 10; i++) try group.task(out => try skynet(out, number + i * (size / 10), size / 10), sums.sender());
+  for (let i = 0; i < 10; i++) sum += try sums.receive() ?? 0;
+  try out.send(sum);
+}
+
+function runSkynet(n: i64): i64 throws {
+  let sum = new Channel<i64>(1);
+  const group = new Group();
+  try group.task(out => try skynet(out, 0, n), sum.sender());
+  return try sum.receive() ?? 0;
+}
+
+/// Tasks that all wait at the same time.
+function wait(n: i64): i64 throws {
+  const group = new Group();
+  let tasks = [try group.task(() => { try sleep(1000); return 0; })];
+  for (let i = 1; i < n; i++) tasks.push(try group.task(() => { try sleep(1000); return i; }));
+  let sum = 0;
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return sum;
+    sum += try task.join();
+  }
+}
+
+function echo(own socket: Socket) throws {
+  let text = "";
+  while (try socket.read(mut text) > 0) { try socket.write(text); text = ""; }
+}
+
+/// 64 connections with a task at each end, which send 64 bytes there and back.
+function connections(n: i64): i64 throws {
+  let ear = try listen(0);
+  const port = ear.port;
+  const group = new Group();
+  let clients = [try group.task(() => try ask(port, n / 64))];
+  for (let i = 1; i < 64; i++) clients.push(try group.task(() => try ask(port, n / 64)));
+  for (let i = 0; i < 64; i++) try group.task(own => try echo(own), try ear.accept());
+  let sum = 0;
+  while (true) {
+    const client = clients.pop();
+    if (client == null) return sum;
+    sum += try client.join();
+  }
+}
+
+function ask(port: i64, rounds: i64): i64 throws {
+  let socket = try connectTo(port);
+  const said = "x".repeat(64);
+  let heard = "";
+  let bytes = 0;
+  for (let i = 0; i < rounds; i++) {
+    try socket.write(said);
+    heard = "";
+    while (heard.length < 64) try socket.read(mut heard);
+    bytes += heard.length;
+  }
+  return bytes;
+}
+
+const what = args()[0];
+const n = parseInt(args()[1]) ?? 1;
+const begin = now();
+let result = 0;
+if (what == "start") result = start(n);
+if (what == "ping") result = try ping(n, 0);
+if (what == "apart") result = try ping(n, begin + 20000000);
+if (what == "many") result = try many(n);
+if (what == "skynet") result = try runSkynet(n);
+if (what == "wait") result = try wait(n);
+if (what == "echo") result = try connections(n);
+// What the tasks of `apart` do before they begin is not part of it.
+print(`${result} ${now() - begin - (what == "apart" ? 20000000 : 0)}`);

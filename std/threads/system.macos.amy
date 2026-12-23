@@ -1,0 +1,17 @@
+//! What threads need from macOS. `system.linux.amy` has the same functions for Linux.
+import { nanoseconds } from "clock/system";
+
+extern function sysconf(name: i32): i64;
+extern function pthread_main_np(): i32;
+
+/// Nanoseconds since some moment in the past.
+export function now(): i64 { return nanoseconds(); }
+
+/// How many processors there are.
+export function processors(): i64 { unsafe { return sysconf(58); } }
+
+/// How to ask for memory that is not a file and belongs to this program alone.
+export function ownMemory(): i32 { return 0x1002; }
+
+/// Whether this is the thread that the program started with.
+export function isFirstThread(): bool { unsafe { return pthread_main_np() != 0; } }

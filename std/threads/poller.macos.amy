@@ -1,0 +1,88 @@
+//! How a thread waits for many sockets at once on macOS. `poller.linux.amy` has the same functions for Linux.
+//!
+//! Each socket is registered once, for both directions, and the system reports only when something changes.
+
+extern function kqueue(): i32;
+extern function kevent64(poller: i32, changes: Ptr<Event>, changed: i32, events: Ptr<Event>, room: i32, flags: u32, time: Ptr<Time>): i32;
+extern function close(file: i32): i32;
+extern function fcntl(file: i32, action: i32, ...): i32;
+extern function calloc(count: i64, size: i64): Ptr<u8>;
+
+/// As C lays it out, where `what` is three fields: the kind of event in the lowest 16 bits, then 16 flags, then 32 more
+/// that depend on the kind.
+struct Event { file: i64, what: i64, data: i64, source: Ptr<u8>, more: i64, most: i64 }
+struct Time { seconds: i64, nanoseconds: i64 }
+
+const ROOM = 256;
+
+/// Kinds of events: readable, writable, and woken by `wakePoller`.
+const READ = 0xffff;
+const WRITE = 0xfffe;
+const WOKEN = 0xfff6;
+/// Added, and reported only when it changes: EV_ADD and EV_CLEAR.
+const WATCHED = 0x210000;
+
+/// Returns less than 0 if there are too many open files.
+export function newPoller(): i32 { unsafe { return kqueue(); } }
+
+export function newEvents(poller: i32): Ptr<i64> {
+  unsafe {
+    const events = calloc(ROOM, 48) as Ptr<i64>;
+    if (events == null) panic("out of memory");
+    // No program that this one starts should have it: F_SETFD and FD_CLOEXEC.
+    fcntl(poller, 2, 1);
+    let own: Event = { file: 0, what: WOKEN | WATCHED, data: 0, source: null, more: 0, most: 0 };
+    if (kevent64(poller, __address(own), 1, null, 0, 0, null) != 0) panic("cannot wait for sockets");
+    return events;
+  }
+}
+
+export function closePoller(poller: i32, events: Ptr<i64>) {
+  unsafe {
+    close(poller);
+    free(events as Ptr<u8>);
+  }
+}
+
+/// Has `poll` report when a socket becomes ready, with `source`. Returns false if the system refuses.
+export function watch(poller: i32, socket: i32, source: Ptr<u8>): bool {
+  unsafe {
+    let both: Event[] = [
+      { file: socket, what: READ | WATCHED, data: 0, source: source, more: 0, most: 0 },
+      { file: socket, what: WRITE | WATCHED, data: 0, source: source, more: 0, most: 0 },
+    ];
+    return kevent64(poller, both._items, 2, null, 0, 0, null) == 0;
+  }
+}
+
+/// Waits until some sockets are ready, for that many nanoseconds, or without end if that is less than 0. Returns how many.
+export function poll(poller: i32, events: Ptr<i64>, nanoseconds: i64): i64 {
+  unsafe {
+    let time: Time = { seconds: nanoseconds / 1000000000, nanoseconds: nanoseconds % 1000000000 };
+    if (time.seconds > 1000000) time.seconds = 1000000;
+    // With a time of 0, the system still lets the thread sleep for about 50 microseconds, unless KEVENT_FLAG_IMMEDIATE says
+    // not to. Only `kevent64` takes that.
+    const count = kevent64(poller, null, 0, events as Ptr<Event>, ROOM as i32, nanoseconds == 0 ? 1 : 0, nanoseconds < 0 ? null : __address(time));
+    // Less than 0 if a signal came in between.
+    return count < 0 ? 0 : count;
+  }
+}
+
+/// What `watch` was given for the event `at`. Null if somebody only woke the thread.
+export function sourceOf(events: Ptr<i64>, at: i64): Ptr<u8> { unsafe { return (events as Ptr<Event>)[at].source; } }
+
+/// Whether reading or writing can go on. If the connection has failed, both kinds of events come, and then they say so.
+export function readable(events: Ptr<i64>, at: i64): bool { unsafe { return ((events as Ptr<Event>)[at].what & 0xffff) == READ; } }
+export function writable(events: Ptr<i64>, at: i64): bool { unsafe { return ((events as Ptr<Event>)[at].what & 0xffff) == WRITE; } }
+
+/// Whether the other side sends no more, or the connection failed: EV_EOF.
+export function ended(events: Ptr<i64>, at: i64): bool { unsafe { return ((events as Ptr<Event>)[at].what & 0x80000000) != 0; } }
+
+/// Ends the `poll` of another thread, or its next one.
+export function wakePoller(events: Ptr<i64>, poller: i32) {
+  unsafe {
+    // NOTE_TRIGGER.
+    let own: Event = { file: 0, what: WOKEN | 0x1000000 << 32, data: 0, source: null, more: 0, most: 0 };
+    kevent64(poller, __address(own), 1, null, 0, 0, null);
+  }
+}

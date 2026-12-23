@@ -1,0 +1,7 @@
+import { Group } from "tasks";
+const names = ["a"];
+const group = new Group();
+group.run(() => names.length);
+const lists = [names];
+//! 5: cannot move `names` here
+//! 4: this task can still use it

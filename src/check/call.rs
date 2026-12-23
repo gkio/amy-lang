@@ -56,6 +56,12 @@ impl Checker<'_> {
                     self.static_method(id, targs, name, at)?
                 }
                 None => {
+                    if let Some(l) = self.group_named(base)? {
+                        let target = self.method(self.place_of(l, at), name, at)?;
+                        let mut call = self.apply(target, explicit, written(args), hint, span)?;
+                        self.group_called(l, &mut call, name)?;
+                        return Ok(call);
+                    }
                     let base = self.expr(base, None)?;
                     self.method(base, name, at)?
                 }
@@ -124,7 +130,8 @@ impl Checker<'_> {
             "__view" | "__text" => (Address, false, 2),
             "__noInline" => (NoInline, false, 0),
             "__threaded" => (Threaded, false, 0),
-            "__codeHere" => (Code, false, 1),
+            "__code" => (Code, false, 1),
+            "__codeHere" => (CodeHere, false, 1),
             _ => return err(span, format!("`{name}` is not a function")),
         };
         if !matches!(kind, Size | NeedsDrop | NoInline | Threaded) && !self.in_unsafe() {
@@ -138,6 +145,11 @@ impl Checker<'_> {
             let ty = if name.text() == "__text" { STR } else { self.types.array(item) };
             let view = node(K::View(items.into(), length.into()), self.types.add(T::Ref(ty)), span);
             return Ok(node(K::Deref(view.into()), ty, span));
+        }
+        if let (Size, None, [place]) = (kind, targs.ids().next(), &args.ids().collect::<Vec<_>>()[..]) {
+            // The type of a function has no name.
+            let ty = self.expr(*place, None)?.ty;
+            return Ok(node(K::Intrinsic(Size, ty, Vec::new()), I64, span));
         }
         if targs.ids().len() != wants_type as usize || args.ids().len() != wants {
             return err(span, format!("`{name}` takes {} type arguments and {wants} arguments", wants_type as usize));
@@ -153,8 +165,11 @@ impl Checker<'_> {
         if kind == Threaded {
             return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
         }
+        if kind == Threaded {
+            return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
+        }
         let mut args = args.ids();
-        if kind == Code {
+        if let Code | CodeHere = kind {
             let call = self.expr(args.next().unwrap(), None)?;
             if !matches!(call.k, K::Call(Callee::Pending { .. }, _)) {
                 return err(call.span, format!("`{name}` needs a call of a function that cannot fail"));
@@ -180,7 +195,11 @@ impl Checker<'_> {
     }
 
     /// `new Point(1, 2)` calls the static method `new` of `Point`.
-    pub(super) fn construct(&mut self, ty: Id<TyExpr>, args: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+    pub(super) fn construct(&mut self, id: Id<Expr>, hint: Option<Ty>) -> Res<E> {
+        if self.makes_group(id) {
+            return err(self.ast().exprs[id].span, "a group needs a block to end with; give it a name there: `const group = new Group()`");
+        }
+        let Expr { kind: ExprKind::New(ty, args), span } = self.ast().exprs[id] else { unreachable!("only called for `new`") };
         let named = self.ast().types[ty];
         let ty = match (named.kind, hint.map(|t| (t, self.types.kind(t)))) {
             // `new Map()` where a `Map<string, i64>` is wanted.
@@ -330,7 +349,7 @@ impl Checker<'_> {
                 self.types.rollback(before);
             }
         }
-        let mut params = func.params.iter().zip(signature.params.iter().copied());
+        let mut params = func.params.iter().zip(signature.types.iter().copied());
         let mut checked = Vec::new();
         if let Some(receiver) = receiver {
             let (this, _) = params.next().unwrap();
@@ -388,12 +407,13 @@ impl Checker<'_> {
             Some(ret) => self.without_borrowed_number(ret),
             None => self.inferred_return(id, &targs, span)?,
         };
+        let fails = self.can_fail(id, &targs);
         let callee = match func.body {
             None => Callee::Extern(self.extern_ids[&id]),
             Some(_) => Callee::Pending { decl: id, targs },
         };
         let mut call = node(K::Call(callee, checked), ret, span);
-        if func.fails {
+        if fails {
             call = self.check_call(call, func.name)?;
         }
         // A returned borrow stands for the place it borrows.

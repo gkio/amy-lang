@@ -1,0 +1,10 @@
+// The error of the task would arrive in a `catch` where the group is over already.
+import { Group } from "tasks";
+function check(): i64 throws { throw new Error("no"); }
+function first(): i64 throws {
+  const group = new Group();
+  try group.run(() => try check());
+  try { try check(); return 1; } catch (error) { print(error); }
+  return 2;
+}
+//! 7: this would end the group inside of a `try`

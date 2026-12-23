@@ -1,0 +1,12 @@
+// What was sent belongs to whoever receives it. Text is copied if it is still needed.
+import { Channel } from "channels";
+const lines = new Channel<string>(1);
+const out = lines.sender();
+const line = "hello";
+try out.send(line);
+const words = ["one"];
+const all = new Channel<string[]>(1);
+const send = all.sender();
+try send.send(words);
+print(words.length);
+//! 11: `words` no longer has a value here

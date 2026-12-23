@@ -1,0 +1,8 @@
+// A light task borrows like any other.
+import { Group } from "tasks";
+let names = ["a"];
+const group = new Group();
+group.task(() => { names.push("b"); });
+print(names.length);
+//! 6: cannot use `names` here
+//! 5: this task can still change it

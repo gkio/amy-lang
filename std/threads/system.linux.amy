@@ -1,0 +1,31 @@
+//! What threads need from Linux. `system.macos.amy` has the same functions for macOS.
+import { nanoseconds } from "clock/system";
+
+extern function sched_getaffinity(process: i32, size: i64, processors: Ptr<u64>): i32;
+extern function gettid(): i32;
+extern function getpid(): i32;
+extern function calloc(count: i64, size: i64): Ptr<u8>;
+extern function free(memory: Ptr<u8>): void;
+
+/// Nanoseconds since some moment in the past.
+export function now(): i64 { return nanoseconds(); }
+
+/// How many processors this program may use.
+export function processors(): i64 {
+  unsafe {
+    const bits = calloc(128, 8) as Ptr<u64>;
+    if (bits == null) return 1;
+    let count = 0;
+    if (sched_getaffinity(0, 1024, bits) > 0 || bits[0] != 0) {
+      for (let i = 0; i < 8192; i++) if ((bits[i / 64] >> (i % 64) as u64 & 1) == 1) count += 1;
+    }
+    free(bits as Ptr<u8>);
+    return count > 0 ? count : 1;
+  }
+}
+
+/// How to ask for memory that is not a file and belongs to this program alone, and that is only there once used.
+export function ownMemory(): i32 { return 0x4022; }
+
+/// Whether this is the thread that the program started with. That one has the number of the process.
+export function isFirstThread(): bool { unsafe { return gettid() == getpid(); } }

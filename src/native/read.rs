@@ -1341,6 +1341,10 @@ impl<'a> Reader<'a> {
                 f.arguments.truncate(start);
                 let helper: &[u8] = if called == b"llvm.minimum.f64" { b"native.minimum" } else { b"native.maximum" };
                 Some(self.helper(f, name, helper, &[a, b], Scalar::F64))
+            } else if let b"llvm.aarch64.isb" | b"llvm.x86.sse2.pause" = called {
+                // It only saves the processor some work.
+                f.arguments.truncate(start);
+                return Some(());
             } else if called == FRAME {
                 Some(Instruction::Frame { to: self.make(f, name, ty) })
             } else if called == CALLS {
@@ -1451,6 +1455,8 @@ impl<'a> Reader<'a> {
                 Instruction::Return(values)
             }
             b"unreachable" => Instruction::Unreachable,
+            // For the atomic store after it. Every one of those here comes after all that is before it anyway.
+            b"fence" => return self.word(b"release").then_some(()),
             b"call" => return self.call(f, b""),
             b"tail" => {
                 self.word(b"call").then_some(())?;

@@ -1,0 +1,6 @@
+function each<T>(items: T[], visit: (item: T) => void) {
+  items.parallelMap(item => { visit(item); return 0; });
+}
+let count = 0;
+each([1, 2, 3], x => { count += x; });
+//! 2: `visit` changes a variable, which it cannot do here, because several threads run this function at once; return a value and combine the results

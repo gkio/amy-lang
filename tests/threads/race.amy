@@ -1,0 +1,11 @@
+// Deliberately wrong: `unsafe` code that changes one number from several threads. The race detector has to say so.
+function slow(n: i64): i64 {
+  let x = n as u64 + 1;
+  for (let i = 0; i < 1000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
+  return x == 1 ? -1 : n;
+}
+const xs: i64[] = [];
+for (let i = 0; i < 5000; i++) xs.push(i);
+let count = 0;
+xs.parallelMap(x => { unsafe { __address(count)[0] += slow(x); } return x; });
+print("done");

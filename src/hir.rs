@@ -8,6 +8,7 @@ use crate::types::Ty;
 pub type L = usize;
 pub type B = Box<E>;
 
+#[derive(Clone)]
 pub struct E {
     pub k: K,
     pub ty: Ty,
@@ -16,6 +17,7 @@ pub struct E {
 
 /// `Local`, `Field`, `Index`, `Member` and `Deref` are places. Using a place as a value copies
 /// it, or moves it when its type owns memory; `Borrow` takes its address instead.
+#[derive(Clone)]
 pub enum K {
     Int(i128),
     Float(f64),
@@ -42,8 +44,8 @@ pub enum K {
     View(B, B),
     Call(Callee, Vec<E>),
     Intrinsic(Intrinsic, Ty, Vec<E>),
-    /// The address of a function, an index into `Program::functions`.
-    Code(usize),
+    /// The address of a function, an index into `Program::functions`, and whether another thread will call it.
+    Code(usize, bool),
     /// The address of a function that C can call, also an index. If that is an arrow function, it is in the list until
     /// its types are settled.
     ForC(usize, Vec<E>),
@@ -55,7 +57,8 @@ pub enum K {
     Table(usize),
     /// A choice that is this one of its members, and the value of that.
     Choice(usize, B),
-    /// An arrow function: borrows of the outer variables it uses. Its type says which function it is.
+    /// An arrow function: borrows of the outer variables it uses, or copies of numbers. Its type says which function
+    /// it is.
     Closure(Vec<E>),
     Assign(B, B),
     /// Drops what the place holds, then assigns.
@@ -82,6 +85,7 @@ pub enum K {
     Catch(B, B),
 }
 
+#[derive(Clone)]
 pub enum Callee {
     /// A generic call whose type arguments may still contain variables.
     Pending { decl: usize, targs: Vec<Ty> },
@@ -107,9 +111,11 @@ pub enum Intrinsic {
     Address,
     /// Keeps the enclosing function out of its callers.
     NoInline,
-    /// The address of the function that a call would run. The arguments only say which one it is.
+    /// The address of the function that a call would run, for another thread. The arguments only say which one it is.
     Code,
-    /// Whether C can call functions of the program, which it may do on other threads.
+    /// The same, if having the address is no reason to expect other threads.
+    CodeHere,
+    /// Whether the program can start threads. What it asks for is left out of all others.
     Threaded,
 }
 
@@ -148,7 +154,7 @@ pub struct Function {
 macro_rules! children {
     ($e:expr, $f:expr, $iter:ident) => {
         match $e {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Code(_) | K::Table(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Code(..) | K::Table(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Throw(_) => {}
             K::Field(a, _) | K::Member(a, _) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
             | K::IsMember(a, _) | K::Choice(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),

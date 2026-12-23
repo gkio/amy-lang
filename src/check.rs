@@ -9,14 +9,16 @@ mod closure;
 mod constant;
 mod fail;
 mod foreign;
+mod group;
 mod inspect;
 mod own;
 mod part;
+mod send;
 
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::{Map, Name, Set};
-use crate::pool::Id;
+use crate::pool::{Id, List};
 use crate::profile::phases::{recording, timed};
 use crate::source::{err, Diag, Res, Source, Sources, Span};
 use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
@@ -24,6 +26,7 @@ pub use ask::{meanings, offers, Kind};
 use ask::Question;
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
+use group::Work;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -70,8 +73,8 @@ pub struct Program {
     pub externs: Vec<Extern>,
     /// For each file, the libraries that its `extern` functions are in. A file comes after those it imports.
     pub libraries: Vec<Vec<Library>>,
-    /// Whether C can call functions of the program, which it may do on any thread.
-    pub calls_back: bool,
+    /// What has to run before `main`, if C can call functions of the program: that may happen on any thread.
+    pub prepare: Option<usize>,
     pub shapes: Shapes,
     /// What each file does by itself that runs.
     pub mains: Vec<Function>,
@@ -86,6 +89,9 @@ pub struct Program {
     /// The functions that end the program with a message, the second one if an index is wrong.
     pub panic: usize,
     pub outside: usize,
+    /// Whether the program can have more than one thread: anything takes the address of a function for another thread,
+    /// which is how the standard library starts them, or C can call its functions.
+    pub starts_threads: bool,
 }
 
 /// What the types in use are made of.
@@ -201,14 +207,13 @@ fn attempt(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Opti
         return Ok(Err(c.errors));
     }
     let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
-    let calls_back = c.calls_back;
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
     let (names, functions) = c.instances.into_iter().map(|i| match i.state {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, calls_back, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside }))
+    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads: c.starts_threads }))
 }
 
 struct Checker<'a> {
@@ -227,12 +232,12 @@ struct Checker<'a> {
     /// With the module that declares each.
     unions: Vec<(&'a Union, usize)>,
     /// Of functions without type parameters.
-    signatures: Map<usize, Rc<Signature>>,
+    signatures: Map<usize, Rc<Parameters>>,
     constants: Vec<Constant>,
     tables: Vec<E>,
     /// Where the defaults are written that are being filled in, to notice one that needs itself.
     filling: Vec<Span>,
-    calls_back: bool,
+    prepare: Option<usize>,
     extends: Vec<Group<&'a Extend>>,
     shapes: Shapes,
     externs: Vec<Extern>,
@@ -240,6 +245,8 @@ struct Checker<'a> {
     instances: Vec<Instance>,
     instance_ids: Map<(usize, Vec<Ty>), usize>,
     closures: Vec<Closure>,
+    /// The instances that start or end tasks.
+    works: Map<usize, Work>,
     f: Frame,
     /// The `user` of the function being checked.
     user: Span,
@@ -252,6 +259,7 @@ struct Checker<'a> {
     found: Set<Implied>,
     /// Types that `complete` is done with.
     completed: Vec<bool>,
+    starts_threads: bool,
     /// Where something is changed through the first, it is also changed through the second.
     links: Vec<(Span, Span)>,
     /// The functions `test` and `run` of the standard module for tests.
@@ -267,6 +275,8 @@ enum Implied {
     Changed(Span),
     /// The text used here, or held by the variable declared here, has to be a copy.
     Copied(Span),
+    /// A task of the group made here can fail.
+    Fails(Span),
     /// A function uses the array or struct declared here, so it is a table.
     Table(Span),
 }
@@ -342,9 +352,9 @@ enum State {
 }
 
 /// Parameter types as declared, before the passing mode applies.
-struct Signature {
+struct Parameters {
     /// For one that is a function, the type of what is passed.
-    params: Vec<Ty>,
+    types: Vec<Ty>,
     /// The declared types of those that are functions.
     functions: Vec<FnType>,
     /// `None` when only the body can tell.
@@ -363,10 +373,12 @@ struct Frame {
     known: Known,
     /// Variables of a `for...in`, with the field that each is the name of.
     keys: Vec<(L, Name)>,
-    /// Whether a `try` around this point allows calls that can fail, and whether something handles their errors.
+    /// Whether a `try` around this point allows calls that can fail, and how many of those around it handle errors.
     marked: bool,
-    caught: bool,
-    /// Whether an error may leave this arrow function, and whether one can.
+    catches: usize,
+    /// The groups of tasks whose blocks are not over yet, innermost last.
+    groups: Vec<group::Group>,
+    /// Whether an error may leave the function, and whether one does.
     fails: bool,
     failed: bool,
     /// The local that receives errors, once there is one, and how many places so far an error can come from.
@@ -386,7 +398,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, fails: false, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default() }
     }
 }
 
@@ -440,7 +452,7 @@ impl<'a> Checker<'a> {
             constants: Vec::new(),
             tables: Vec::new(),
             filling: Vec::new(),
-            calls_back: false,
+            prepare: None,
             extends: Vec::new(),
             shapes: Shapes::default(),
             externs: Vec::new(),
@@ -448,6 +460,7 @@ impl<'a> Checker<'a> {
             instances: Vec::new(),
             instance_ids: Map::default(),
             closures: Vec::new(),
+            works: Map::default(),
             f: Frame::new(VOID),
             user: Span::default(),
             errors: Vec::new(),
@@ -455,6 +468,7 @@ impl<'a> Checker<'a> {
             implied,
             found: Set::default(),
             completed: Vec::new(),
+            starts_threads: false,
             links: Vec::new(),
             test: None,
             question: None,
@@ -768,6 +782,10 @@ impl<'a> Checker<'a> {
             _ => statements.into_iter().map(|stmt| self.statement(stmt.span, |c| c.stmt_node(*stmt))).collect::<Res<_>>()?,
         };
         let ty = if code.iter().any(|e| e.ty == NEVER) { NEVER } else { VOID };
+        if ty != NEVER {
+            let ends = self.end_groups(0, 0, Span::default());
+            code.extend(self.go_on(ends, Vec::new())?);
+        }
         if let (Some(tests), VOID, true) = (tests, ty, entry.to == entry.of) {
             code.push(self.tell(tests, "complete", Vec::new(), Vec::new(), VOID));
         }
@@ -821,13 +839,16 @@ impl<'a> Checker<'a> {
 
     fn function_body(&mut self, decl: usize) -> Res<Function> {
         let func = self.decls[decl].func;
+        let targs: Vec<_> = self.targs.iter().map(|(_, t)| *t).collect();
+        self.f.fails = self.can_fail(decl, &targs);
+        let fails = self.f.fails;
         let types = self.declared_params(decl)?;
         self.f.ret = match func.ret {
             Some(t) => self.returned_ty(t)?,
             None if !func.returns_value => VOID,
             None => self.types.var(false),
         };
-        if func.fails && self.f.ret == NEVER {
+        if fails && self.f.ret == NEVER {
             self.mistake(func.span, "a function that can fail may return, so its result cannot be `never`")?;
         }
         let mut params = Vec::new();
@@ -848,7 +869,9 @@ impl<'a> Checker<'a> {
                 self.introduce(local, p.at);
             }
             params.push(local);
-            if let Some(default) = p.default.filter(|_| !p.takes_function()) {
+            // One for any type at all, as `own input: I = 0`, says what the type is if nothing else does.
+            let open = matches!(p.ty, Some(TyExpr { kind: TyKind::Name(name, _), .. }) if func.tparams.contains(&name));
+            if let Some(default) = p.default.filter(|_| !p.takes_function() && !open) {
                 // Each call checks it again, but a mistake should show without one.
                 self.value(default, wanted)?;
             }
@@ -858,7 +881,7 @@ impl<'a> Checker<'a> {
             let ret = self.show(self.f.ret);
             self.mistake(func.span, format!("`{}` must return {ret} on every path", func.name))?;
         }
-        Ok(Function { fails: func.fails, ..self.finish(params, code)? })
+        Ok(Function { fails, ..self.finish(params, code)? })
     }
 
     fn declared_params(&mut self, decl: usize) -> Res<Vec<Ty>> {
@@ -891,14 +914,24 @@ impl<'a> Checker<'a> {
             Mode::Mut => self.types.add(T::Mut(ty)),
             Mode::Own => ty,
             Mode::Borrow => match *self.types.kind(ty) {
-                T::Closure(id, _) if self.closures[id].exclusive => self.types.add(T::Mut(ty)),
+                T::Closure(id, _) if self.closures[id].exclusive() => self.types.add(T::Mut(ty)),
                 T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => self.types.add(T::Ref(ty)),
                 _ => ty,
             },
         }
     }
 
-    fn signature(&mut self, id: usize, targs: &[Ty]) -> Res<Rc<Signature>> {
+    /// Whether a function can fail with these type arguments. With `throws E`, that depends on what is passed to it.
+    fn can_fail(&self, decl: usize, targs: &[Ty]) -> bool {
+        let func = self.decls[decl].func;
+        let never = |name| {
+            let at = self.tparams(decl).iter().position(|n| *n == name);
+            at.is_some_and(|at| self.types.head(targs[at]) == NEVER)
+        };
+        func.fails && !func.error.is_some_and(never)
+    }
+
+    fn signature(&mut self, id: usize, targs: &[Ty]) -> Res<Rc<Parameters>> {
         if let Some(known) = self.signatures.get(&id) {
             return Ok(known.clone());
         }
@@ -910,7 +943,7 @@ impl<'a> Checker<'a> {
         Ok(signature)
     }
 
-    fn new_signature(&mut self, id: usize, targs: &[Ty]) -> Res<Signature> {
+    fn new_signature(&mut self, id: usize, targs: &[Ty]) -> Res<Parameters> {
         let Decl { func, module, .. } = self.decls[id];
         let env = self.tparams(id).into_iter().zip(targs.iter().copied()).collect();
         self.within(module, env, |c| {
@@ -921,14 +954,17 @@ impl<'a> Checker<'a> {
             };
             let mut functions = Vec::new();
             for p in &func.params {
-                if let (true, Some(TyKind::Fn(params, ret))) = (p.takes_function(), p.ty.map(|t| t.kind)) {
-                    let params = params.ids().map(|t| c.ty(c.ast().types[t])).collect::<Res<_>>()?;
-                    // Only the body of a test can fail so far.
-                    let fails = c.sources.path(c.modules[module].source) == "std/test.amy";
-                    functions.push(FnType { params, ret: c.ty(c.ast().types[ret])?, fails });
+                if let (true, Some(TyExpr { kind: TyKind::Fn(signature), span })) = (p.takes_function(), p.ty) {
+                    let Signature { params, ret, error } = c.ast().signatures[signature];
+                    let params = params.ids().map(|t| match c.ast().types[t] {
+                        TyExpr { kind: TyKind::Own(inner), .. } => Ok((c.ty(c.ast().types[inner])?, Mode::Own)),
+                        plain => Ok((c.ty(plain)?, Mode::Borrow)),
+                    }).collect::<Res<_>>()?;
+                    let error = error.map(|name| c.ty(TyExpr { kind: TyKind::Name(name, List::default()), span })).transpose()?;
+                    functions.push(FnType { params, ret: c.ty(c.ast().types[ret])?, error, task: c.work(id) == Some(Work::Starts) });
                 }
             }
-            Ok(Signature { params: c.declared_params(id)?, functions, ret })
+            Ok(Parameters { types: c.declared_params(id)?, functions, ret })
         })
     }
 
@@ -973,12 +1009,12 @@ impl<'a> Checker<'a> {
         let signature = self.signature(decl, &[])?;
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
-        let by_value = signature.params.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
+        let by_value = signature.types.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
         if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..))) {
             // Fields are reordered, and C has its own rules for passing structs in registers.
             return err(func.span, "extern functions cannot take or return structs");
         }
-        let params = func.params.iter().zip(&signature.params).map(|(p, t)| self.passed(*t, p.mode)).collect();
+        let params = func.params.iter().zip(&signature.types).map(|(p, t)| self.passed(*t, p.mode)).collect();
         self.extern_ids.insert(decl, self.externs.len());
         // The standard library knows when it waits, and what only takes and returns fractions is mathematics.
         let standard = self.modules[self.decls[decl].module].standard;
@@ -1030,7 +1066,7 @@ impl<'a> Checker<'a> {
                 return err(e.span, format!("{n} does not fit in {}", self.show(e.ty)));
             }
         }
-        if let K::Closure(captures) = &e.k {
+        if let K::Closure(captures) = &mut e.k {
             self.finish_closure(e.ty, captures)?;
         }
         if let K::ForC(_, arrow) = &mut e.k {
@@ -1050,7 +1086,12 @@ impl<'a> Checker<'a> {
             }
             let targs = self.solved(targs, *decl, e.span)?;
             self.check_cleanup(*decl, &targs, e.span)?;
-            *callee = Callee::Fn(self.instance(*decl, targs, e.span));
+            self.check_start(*decl, &targs, e.span)?;
+            let instance = self.instance(*decl, targs, e.span);
+            if let Some(work) = self.work(*decl) {
+                self.works.insert(instance, work);
+            }
+            *callee = Callee::Fn(instance);
             if self.instances.len() > MAX_INSTANCES {
                 self.endless.get_or_insert(self.errors.len());
                 return err(e.span, "this generic call keeps creating new types without end");
@@ -1118,7 +1159,8 @@ impl<'a> Checker<'a> {
                 return Ok(self.types.option(inner));
             }
             TyKind::Ref(_) => return err(t.span, "`ref` describes what a function returns and nothing else"),
-            TyKind::ForC(params, ret, null) => return self.function_for_c(params, ret, null),
+            TyKind::Own(_) => unreachable!("only parsed in the type of a function"),
+            TyKind::ForC(signature, null) => return self.function_for_c(signature, null),
             TyKind::Fn(..) => return err(t.span, "only a parameter without `mut` and `own` can be a function"),
         };
         let args = args.ids().map(|a| self.ty(self.ast().types[a])).collect::<Res<Vec<_>>>()?;
@@ -1143,7 +1185,10 @@ impl<'a> Checker<'a> {
         }
         match (plain, self.lookup(name)) {
             (Some(ty), _) => Ok(ty),
-            (None, Some(Item::Struct(id))) => Ok(self.types.add(T::Struct(id, args))),
+            (None, Some(Item::Struct(id))) => {
+                self.require_writable(id, t.span)?;
+                Ok(self.types.add(T::Struct(id, args)))
+            }
             (None, Some(Item::Union(id))) => Ok(self.types.add(T::Union(id, args))),
             (None, Some(Item::Enum(id))) => Ok(self.types.add(T::Enum(id))),
             _ => unreachable!("handled above"),
@@ -1201,7 +1246,10 @@ impl<'a> Checker<'a> {
             }
             let fields = self.fields(t)?;
             for part in fields.iter().map(|(_, field)| field).chain(self.types.kind(t).parts()) {
-                self.can_be_stored(*part, span)?;
+                // Without a field for it, as for the error of a task that cannot fail, nothing is stored.
+                if ![NEVER, VOID].contains(part) || fields.iter().any(|(_, field)| self.types.mentions(*field, *part)) {
+                    self.can_be_stored(*part, span)?;
+                }
                 found.push(*part);
             }
             if self.types.is_union(t)

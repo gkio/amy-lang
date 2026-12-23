@@ -1,12 +1,19 @@
 //! The errors of Linux. `errors.macos.amy` has the same functions for macOS.
 
 extern function __errno_location(): Ptr<i32>;
+extern function strerror_r(number: i32, to: Ptr<u8>, size: i64): Ptr<u8>;
 
 /// The number of the reason why a C function failed. Only valid right after that.
 export function lastError(): i32 { unsafe { return __errno_location()[0]; } }
 
+/// Whether an error only says that the file has nothing now, or no room: EAGAIN.
+export function mustWait(number: i32): bool { return number == 11; }
+
 /// Some functions only set the number if they fail, and return the same if there is nothing left.
 export function forgetError() { unsafe { __errno_location()[0] = 0; } }
+
+/// What an error means, written to `to` or kept somewhere for good.
+export function describe(number: i32, to: Ptr<u8>, size: i64): Ptr<u8> { unsafe { return strerror_r(number, to, size); } }
 
 /// The names of the numbers that differ between systems.
 export function codeHere(number: i32): ref string {

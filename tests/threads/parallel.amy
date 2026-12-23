@@ -1,0 +1,34 @@
+// Many short jobs, for schedules that differ. Every result owns memory, and some jobs fail in several places at once.
+import { args } from "process";
+
+function slow(n: i64, rounds: i64): i64 {
+  let x = n as u64 + 1;
+  for (let i = 0; i < rounds; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
+  return x == 1 ? -1 : n;
+}
+function make(n: i64, bad: i64): string {
+  slow(n, n % 5 == 0 ? 400 : 100);
+  if (n == bad || n > bad && n % 3 == 0) throw new Error(`${n}`);
+  return `the text of number ${n}`;
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+for (let round = 0; round < rounds; round++) {
+  const length = round * 37 % 200;
+  const xs: i64[] = [];
+  for (let i = 0; i < length; i++) xs.push(i);
+  const runs = xs.parallelMap(x => slow(x, 100));
+  for (let i = 0; i < length; i++) if (runs[i] != i) print(`wrong: ${runs[i]} at ${i}`);
+  const bad = round * 13 % 250;
+  let found = "none";
+  try {
+    const texts = xs.parallelMap(x => try make(x, bad));
+    if (texts.length != length) print("wrong length");
+  } catch (e) { found = e.message.clone(); }
+  if (found != (bad < length ? `${bad}` : "none")) print(`wrong error: ${found} and not ${bad}`);
+  if (round % 4 == 0) {
+    const sums = xs.parallelMap(x => xs.parallelMap(y => slow(x + y, 10)).length);
+    for (const sum of sums) if (sum != length) print("wrong inside");
+  }
+}
+print("done");

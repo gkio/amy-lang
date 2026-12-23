@@ -1,0 +1,5 @@
+import { atEnd } from "cleanup"
+let xs = [1]
+unsafe { const restore = atEnd(__address(xs[0]), p => {}) }
+//! 3: Ptr<i64> cannot go to another thread
+//? one report

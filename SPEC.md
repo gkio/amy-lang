@@ -189,7 +189,8 @@ The function that is called is compiled again for every arrow function, so that 
 other. A loop with `map` or `reduce` is as fast as the same loop written by hand.
 
 For now, functions can only be called and passed on. They cannot be stored in a variable, a field or an array, or
-be returned, and their parameters cannot be `mut` or `own`. To pass a declared function, write `x => f(x)`.
+be returned, and their parameters cannot be `mut`. They can be `own`, as in `use: (own text: Text) => void`. To pass a
+declared function, write `x => f(x)`.
 
 ## Ownership
 
@@ -570,7 +571,27 @@ const failed = readPort("port.txt")            // error: `readPort` can fail; wr
   is handled prints nothing. An error has no field for another error that caused it.
 - Everything a function owns is freed when an error leaves it, as with `return`. A variable that some errors find moved
   has no value in `catch`.
-- `drop` and `format` cannot fail. An error cannot leave an arrow function yet, so handle it in there.
+- `drop` and `format` cannot fail.
+
+An error can leave an arrow function if the function that is called allows it, with `throws` and a name after the type.
+It then fails with whatever the arrow fails with, and cannot fail if the arrow cannot:
+
+```ts
+import { args } from "process"
+
+function twice<R, E>(run: () => R throws E): R throws E {
+  try run()
+  return try run()
+}
+
+print(twice(() => 1))                          // no `try`: this arrow cannot fail
+print(try twice(() => {
+  if (args().length == 0) throw new Error("too few arguments")
+  return args().length
+}))
+```
+
+Of the standard library, `parallelMap` and tasks allow it. Elsewhere, as in `map`, handle the error in the arrow.
 
 ## Panics
 
@@ -596,7 +617,7 @@ work("notes")
 atEnd(1, n => {})                // error: nothing keeps this, so it would run at once
 ```
 
-- It runs once: when the variable is dropped, or if the program panics or calls `quit`. The newest comes
+- It runs once: when the variable is dropped, or if the program panics on any thread or calls `quit`. The newest comes
   first. `restore.disarm()` has it never run.
 - A panic in one of them does not keep the others from running, and all messages are printed at the end.
 - After a panic, all of them together have two seconds. Then the program ends, and what was printed last may be lost.
@@ -638,6 +659,168 @@ error Index 3 is outside an array of length 3
 - Colours are used if standard error is a terminal, unless `NO_COLOR` is set and not empty, or `TERM` is `dumb` or
   missing.
 - Characters that could give a terminal orders are written as in `\u{1b}`, and further lines of a message are indented.
+
+## Threads
+
+`parallelMap` is `map` on all processors:
+
+```ts
+function slow(n: i64): i64 {
+  let x = n
+  for (let i = 0; i < 1000000; i++) x = x * 7 % 1000003
+  return x
+}
+
+print([1, 2, 3, 4].parallelMap(n => slow(n)))
+```
+
+The function runs for several items at once, in any order, and the results are in the order of the items. If it can
+fail, `parallelMap` can too, with the error that `map` would have met first; it may have run for later items as well.
+How the items are shared out follows from how long they take, and for little work no other thread is woken. Arrays can
+be mapped inside of each other.
+
+A `Group` runs different things at the same time:
+
+```ts
+import { readFile } from "fs"
+import { Group } from "tasks"
+
+function words(path: string): i64 throws { return try readFile(path).split(" ").length }
+
+function wordsOfBoth(left: string, right: string): i64 throws {
+  const group = new Group()
+  const a = try group.run(() => try words(left))
+  const b = try words(right)                   // meanwhile, on this thread
+  return try a.join() + b
+}                                              // the group ends here at the latest
+```
+
+| | |
+| --- | --- |
+| `group.run(work)` | a task for the threads that share the work, for calculating; if none is free, `join` runs it |
+| `group.thread(work)` | a thread of its own, for what waits long outside of Amy, such as reading a file or calling C |
+| `group.task(work)` | a [light task](#light-tasks), for what waits for a connection, another task or the clock |
+| `task.join()` | waits for the task and returns its result; each can be joined once, or not at all |
+| `group.cancel()` | asks all tasks of the group to stop, and theirs |
+| `checkCancelled()` | fails with the code `CANCELLED` if this task should stop |
+
+`run` is for calculating, `thread` for calls that keep a thread waiting, and `task` for thousands of things that mostly
+wait. All three follow the same rules.
+
+**A block does not end before its groups do.** So tasks can use the variables around them, and nothing outlives what it
+uses. This is why a group is a `const` that cannot be passed on, and why there are no tasks without a group.
+
+- A group ends where its block does, and waits for its tasks there. After that, or after `join` for a task in a `const`,
+  what the task used is free again.
+- If a `return`, `break`, `continue` or error leaves the block earlier, the group is cancelled first.
+- If a task fails, its group is cancelled. The first error comes out of `join`, or out of the end of the block. That is
+  why starting such a task needs a `try`.
+- Cancelling stops nothing by force. A task ends at the next `checkCancelled()`, start of a task or item of a
+  `parallelMap` that can fail, and wherever it waits in Amy. A loop without any of these, or a C function, runs to its end. A task that cannot fail
+  always runs.
+- A panic ends the program at once, without waiting for anyone.
+
+**Data races do not compile.** Tasks that run at the same time can all read a value, or one of them can change it and
+nobody else may use it. The function of a `parallelMap` runs for several items at once, so it can change nothing outside.
+
+```ts
+let total = 0
+[1, 2, 3].parallelMap(x => { total += x; return x })     // error: `total` cannot change here, because several threads run
+```
+
+Numbers that a task only reads are copied when it starts, so the `i` of a loop is the one from its round. A task that is
+to own something gets it as an argument: `group.run(own => use(own), text)`. Values with an address in them that Amy knows
+nothing about, such as `Ptr<T>` or a server, cannot go to another thread.
+
+### Light tasks
+
+A light task is what Go calls a goroutine, except that it belongs to a group. A few threads share any number of them.
+While one waits, its thread goes on with others:
+
+```ts
+import { listen, Socket } from "net"
+import { Group } from "tasks"
+
+function echo(own socket: Socket) {
+  let text = ""
+  try {
+    while (try socket.read(mut text) > 0) { try socket.write(text); text.clear() }
+  } catch (e) {}                               // this connection is gone, which is no reason to end the others
+}
+
+let ear = try listen(8080)
+const group = new Group()
+while (true) {
+  const socket = try ear.accept()
+  group.task(own => echo(own), socket)
+}
+```
+
+There is no `async` or `await`: a function that waits looks like any other, and may be called from a task, from a thread
+or from the top level, where it keeps the thread waiting. These let others go on:
+
+- `read`, `write` and `accept` of a connection
+- `send` and `receive` of a channel
+- `join`, and the end of a group
+- `sleep(milliseconds)` from `"tasks"`
+
+Everything else keeps the thread: calculating, `readFile`, C functions, and `print` if nobody reads what was printed. Nothing interrupts a task that calculates, so use `run` or `thread` for that.
+
+A light task has a stack of 256 KiB, of which only what it used takes memory. One that needs more ends the program, as
+with any other thread. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library
+that keeps something for each thread does.
+
+### Channels
+
+What one task sends, another receives, and then owns:
+
+```ts
+import { Channel } from "channels"
+import { Group } from "tasks"
+
+let lines = new Channel<string>(16)            // up to 16 can wait here
+const group = new Group()
+try group.task(out => { for (let i = 0; i < 100; i++) try out.send(`line ${i}`) }, lines.sender())
+while (true) {
+  const line = try lines.receive()
+  if (line == null) break                      // no sender is left
+  print(line)
+}
+```
+
+| | |
+| --- | --- |
+| `new Channel<T>(room)` | the end that receives; `room` values can wait, and with 0 `send` returns once somebody has the value |
+| `channel.sender()` | another end that sends; there can be any number |
+| `sender.send(value)` | waits while there is no room; fails with the code `CLOSED` if nobody can receive any more, and drops the value |
+| `channel.receive()` | the next value, or `null` once no sender is left and everything was received |
+
+- Values of one sender arrive in the order in which they were sent.
+- An end is closed when its owner goes away. At the end of a block, the ends and connections that nobody can use any more
+  go before the block waits for its tasks. So a task that waits for them does not wait for ever.
+- `run` and `parallelMap` refuse functions that use a channel or a connection. The threads they share are for
+  calculating, and all of them could end up waiting.
+- If all tasks wait for each other, the program hangs. Nothing finds that out.
+
+### Connections
+
+`"net"` has connections over TCP, to and from IPv4 addresses:
+
+| | |
+| --- | --- |
+| `listen(port, address = "127.0.0.1")` | waits for connections; port 0 is any that is free, and `listener.port` says which |
+| `listener.accept()` | the next connection, a `Socket` |
+| `connectTo(port, address = "127.0.0.1")` | connects to another program |
+| `socket.read(mut text)` | adds what arrived to `text` and returns how many bytes, or 0 once the other side sends no more |
+| `socket.write(text)` | sends all of it, and waits if the other side is slow |
+| `socket.finish()` | tells the other side that nothing more comes |
+
+There are no time limits yet. To end waiting, cancel the group, for example from a task that sleeps first.
+
+### How many threads
+
+There are as many threads as processors, or as many as the environment variable `AMY_WORKERS` says. A program without any
+of this contains no code for threads. `amy run --sanitize=thread` looks for races in `unsafe` code.
 
 ## Unsafe code
 
@@ -793,7 +976,7 @@ value, but `debug(inspect(scores))` makes a text that nobody sees.
 what it left out: `… 80 more`, `"aaa"… 744 more bytes`, `Node {…}`, `… cut off`. Fields that start with `_` are private
 and only shown as `…`. It never calls a `format` of the program.
 
-`"cleanup"`: `atEnd(data, action)`, see [panics](#panics).
+`"cleanup"`: `atEnd(data, action)`, see [panics](#panics). `"tasks"`, `"channels"` and `"net"`: see [threads](#threads).
 
 ### Math
 
@@ -1006,7 +1189,7 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 ## Not implemented
 
 These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
-destructuring, `finally`, errors that leave an arrow function,
-threads, async, sockets, HTTP requests to others, regular expressions, a formatter and a package manager.
+destructuring, `finally`, tasks without a group, waiting for one of several channels, an HTTP server with several
+threads, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

@@ -37,7 +37,7 @@ impl Programs {
     }
 
     fn in_memory(&self) -> bool {
-        IN_MEMORY && self.mode != Mode::Sanitized
+        IN_MEMORY && !self.mode.checks()
     }
 
     fn clang(&self) -> Command {
@@ -83,8 +83,8 @@ impl Programs {
         }
         self.libraries.clone_from(libraries);
         let program = self.place(generated);
-        // The sanitizer's library belongs to one version of clang, which may have been replaced since.
-        if self.mode == Mode::Sanitized || !mark_used(&program) {
+        // A sanitizer's library belongs to one version of clang, which may have been replaced since.
+        if self.mode.checks() || !mark_used(&program) {
             fs::create_dir_all(&self.folder).map_err(|e| look::error(&format!("cannot create {}: {e}", self.folder.display())))?;
             delete_unused(&self.folder);
             // Someone may have stopped the one that waited.

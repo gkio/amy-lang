@@ -1,0 +1,18 @@
+// Fails in a task, in a way that the first argument says, and at a place that the report has to name.
+import { args } from "process";
+import { Group, sleep } from "tasks";
+
+function wrong(n: i64): i64 { const xs = [1, 2, 3]; return xs[n + args().length + 4]; }
+function fails(n: i64): i64 throws { try sleep(1); if (n == 3) throw new Error("no luck"); return n; }
+
+const way = args()[0];
+const group = new Group();
+if (way == "end") for (let i = 0; i < 6; i++) try group.task(() => try fails(i));
+if (way == "join") {
+  const group = new Group();
+  const task = try group.run(() => try fails(3));
+  print(try task.join());
+}
+if (way == "map") print(try [1, 2, 3].parallelMap(n => try fails(n)));
+if (way == "task") group.task(() => wrong(1));
+if (way == "thread") group.thread(() => wrong(2));

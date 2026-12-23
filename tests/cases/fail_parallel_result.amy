@@ -1,0 +1,3 @@
+struct Window { handle: Ptr<u8>, width: i64 }
+[1, 2, 3].parallelMap(x => { const made: Window = { handle: null, width: x }; return made; });
+//! 2: Window cannot go to another thread: Window has the field `handle`, and nothing checks who else uses the memory behind a `Ptr`

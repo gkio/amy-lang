@@ -26,13 +26,23 @@ impl Checker<'_> {
         self.scoped(|c| {
             let mut ty = VOID;
             let mut code = Vec::new();
-            for stmt in block.ids() {
-                let e = c.stmt(stmt)?;
+            let groups = c.f.groups.len();
+            for (i, stmt) in block.ids().enumerate() {
+                let stmt = c.ast().stmts[stmt];
+                let e = c.statement(stmt.span, |c| match stmt.kind {
+                    StmtKind::Return(value) if i + 1 == block.ids().len() => c.return_(value, groups, stmt.span),
+                    _ => c.stmt_node(stmt),
+                })?;
                 if e.ty == NEVER {
                     ty = NEVER;
                 }
                 code.push(e);
             }
+            if ty != NEVER {
+                let ends = c.end_groups(groups, groups, span);
+                code.extend(c.go_on(ends, Vec::new())?);
+            }
+            c.f.groups.truncate(groups);
             Ok(node(K::Block(code), ty, span))
         })
     }
@@ -50,6 +60,7 @@ impl Checker<'_> {
 
     pub(super) fn stmt_node(&mut self, Stmt { kind, span }: Stmt) -> Res<E> {
         Ok(match kind {
+            StmtKind::Let { bind: Bind::Const, name, ty: None, init: Some(init) } if self.makes_group(init) => self.open_group(name, init, span)?,
             StmtKind::Let { bind, name, ty, init } => {
                 let declared = ty.map(|t| self.ty(self.ast().types[t])).transpose()?;
                 let init = match (init, declared) {
@@ -105,34 +116,50 @@ impl Checker<'_> {
                 code.push(looped);
                 Ok(node(K::Block(code), ty, span))
             })?,
-            StmtKind::Return(value) => {
-                let ret = self.f.ret;
-                if let (Some(value), true, true) = (value, self.f.outer.is_some(), self.types.head(ret) == VOID) {
-                    // `x => count(x)` can be passed where nothing uses what it returns.
-                    let value = self.expr(value, None)?;
-                    return Ok(node(K::Block(vec![value, node(K::Return(None), NEVER, span)]), NEVER, span));
-                }
-                let value = match value {
-                    Some(value) => Some(self.returned(value, ret)?.into()),
-                    None if self.types.unify(ret, VOID) => None,
-                    None => return err(span, format!("expected a return value of type {}", self.show(ret))),
-                };
-                node(K::Return(value), NEVER, span)
-            }
+            StmtKind::Return(value) => self.return_(value, usize::MAX, span)?,
             StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() => {
                 return err(span, "not inside a loop that can be left early; `for...in` is none");
             }
-            StmtKind::Break => {
-                *self.f.loops.last_mut().unwrap() = true;
-                node(K::Break, NEVER, span)
+            StmtKind::Break | StmtKind::Continue => {
+                let k = if let StmtKind::Break = kind { K::Break } else { K::Continue };
+                *self.f.loops.last_mut().unwrap() |= matches!(k, K::Break);
+                let outer = self.f.groups.iter().filter(|g| g.loops < self.f.loops.len()).count();
+                let mut code = self.end_groups(outer, usize::MAX, span)?;
+                let jump = node(k, NEVER, span);
+                if code.is_empty() {
+                    return Ok(jump);
+                }
+                code.push(jump);
+                node(K::Block(code), NEVER, span)
             }
-            StmtKind::Continue => node(K::Continue, NEVER, span),
             StmtKind::Throw(value) => self.throw(value, span)?,
             StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
             StmtKind::ForEntries { key, value, map, body } => self.scoped(|c| c.for_entries(key, value, map, body, span))?,
             StmtKind::ForIn { name, object, body } => self.for_in(name, object, body, span)?,
         })
+    }
+
+    /// `return value`. The groups of tasks after the first `done` have come to the end of their blocks.
+    fn return_(&mut self, value: Option<Id<Expr>>, done: usize, span: Span) -> Res<E> {
+        let ret = self.f.ret;
+        let value = match value {
+            // `x => count(x)` can be passed where nothing uses what it returns.
+            Some(value) if self.f.outer.is_some() && self.types.head(ret) == VOID => {
+                let value = self.expr(value, None)?;
+                let mut code = vec![value];
+                code.extend(self.end_groups(0, done, span)?);
+                code.push(node(K::Return(None), NEVER, span));
+                return Ok(node(K::Block(code), NEVER, span));
+            }
+            Some(value) => Some(self.returned(value, ret)?),
+            None if self.types.unify(ret, VOID) => None,
+            None => return err(span, format!("expected a return value of type {}", self.show(ret))),
+        };
+        if self.f.groups.is_empty() {
+            return Ok(node(K::Return(value.map(Box::new)), NEVER, span));
+        }
+        self.return_from_groups(value, done, span)
     }
 
     /// Whether `e` is one of several values that have names already, which of them only being known when it runs.
@@ -338,6 +365,7 @@ impl Checker<'_> {
         // Whatever is still known now holds in every round, and also after a `break`.
         self.forget_changed(span);
         let always = self.f.known.clone();
+        self.f.loops.push(false);
         let (cond, yes, no) = match cond {
             Some(cond) => self.test(cond)?,
             None => (node(K::Bool(true), BOOL, span), always.clone(), always.clone()),
@@ -347,7 +375,6 @@ impl Checker<'_> {
             Some(step) => self.expr(step, None)?,
             None => node(K::Void, VOID, span),
         };
-        self.f.loops.push(false);
         self.f.known = yes;
         let body = self.block(body, span)?;
         let breaks = self.f.loops.pop().unwrap();
@@ -866,7 +893,10 @@ impl Checker<'_> {
             }
             ExprKind::Ident(_) if let Some(field) = self.key(id) => node(K::Str(field), STR, span),
             ExprKind::Ident(_) | ExprKind::This => match (self.named(id), kind) {
-                (Some(l), _) => self.known_place(l, hint, span)?,
+                (Some(l), _) => {
+                    self.require_no_group(l, span)?;
+                    self.known_place(l, hint, span)?
+                }
                 (None, ExprKind::Ident(name)) if let Some(Item::Const(constant)) = self.lookup(name) => {
                     self.use_constant(constant, span)?
                 }
@@ -968,7 +998,7 @@ impl Checker<'_> {
             }
             ExprKind::Assign(op, place, value) => self.assign(op, place, value, span)?,
             ExprKind::Call(callee, args) => self.call(callee, args, hint, span)?,
-            ExprKind::New(ty, args) => self.construct(ty, args, hint, span)?,
+            ExprKind::New(..) => self.construct(id, hint)?,
             ExprKind::Try(a, None) => self.attempt(a, hint, span)?,
             ExprKind::Try(a, Some(b)) => self.attempt_or(a, b, hint, span)?,
             ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),

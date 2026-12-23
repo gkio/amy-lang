@@ -1,0 +1,11 @@
+// What comes first in a round comes after the task of the round before.
+import { Group } from "tasks";
+const names = ["a"];
+const group = new Group();
+for (let i = 0; i < 4; i++) {
+  names.push("b");
+  if (i > 1) continue;
+  group.run(() => names.length);
+}
+//! 6: cannot change `names` here
+//! 8: this task can still use it

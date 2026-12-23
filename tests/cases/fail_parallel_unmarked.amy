@@ -1,0 +1,3 @@
+function half(n: i64): i64 { if (n % 2 == 1) throw new Error("odd"); return n / 2; }
+[1, 2, 3].parallelMap(x => try half(x));
+//! 2: `parallelMap` can fail; write `try` before the expression

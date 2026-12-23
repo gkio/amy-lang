@@ -1,0 +1,4 @@
+function twice<U, E>(make: (n: i64) => U throws E): U[] throws E { return [try make(1), try make(2)]; }
+function half(n: i64): i64 { if (n == 1) throw new Error("odd"); return n; }
+print(twice(n => try half(n)));
+//! 3: `twice` can fail; write `try` before the expression

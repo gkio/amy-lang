@@ -1,0 +1,9 @@
+// Leaving for the `catch` does not end the group.
+import { Group } from "tasks";
+const group = new Group();
+try {
+  const names = ["a"];
+  group.run(() => names.length);
+  throw new Error("no");
+} catch (error) { print(error); }
+//! 6: this task can go on after the end of `names`

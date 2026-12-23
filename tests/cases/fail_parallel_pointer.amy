@@ -1,0 +1,4 @@
+struct Window { handle: Ptr<u8>, width: i64 }
+const window: Window = { handle: null, width: 80 };
+[1, 2, 3].parallelMap(x => x * window.width);
+//! 3: this function uses `window`, which cannot go to another thread: Window has the field `handle`, and nothing checks who else uses the memory behind a `Ptr`

@@ -1,0 +1,5 @@
+// The group would not wait before `x` goes away.
+import { Group } from "tasks";
+const group = new Group();
+[1, 2].map(x => { group.run(() => x); return x; });
+//! 4: only the function that makes `group` can use it

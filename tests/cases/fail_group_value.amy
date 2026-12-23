@@ -1,0 +1,4 @@
+import { Group } from "tasks";
+const group = new Group();
+const other = group;
+//! 3: `group` stays in its block

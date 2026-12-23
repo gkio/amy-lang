@@ -234,8 +234,23 @@ impl Numbered {
 
 /// The address of a function that is not part of the program.
 fn system(name: &str) -> Option<u64> {
+    if name == "amy_change" {
+        return Some(change as *const () as u64);
+    }
     let helper = HELPERS.iter().find(|(helper, _)| *helper == name).map(|(_, function)| *function as u64);
     helper.or_else(|| memory::function(&CString::new(name).ok()?))
+}
+
+/// Goes on with another stack. The arguments are in registers, where the code looks for them.
+///
+/// # Safety
+/// Both have to be what `threads/light` calls a `Stack`, and nobody else may be on the second one.
+#[unsafe(naked)]
+unsafe extern "C" fn change(_from: *mut u8, _to: *mut u8) {
+    #[cfg(target_arch = "aarch64")]
+    std::arch::naked_asm!(crate::codegen::change!());
+    #[cfg(target_arch = "x86_64")]
+    std::arch::naked_asm!(crate::codegen::change!(), options(att_syntax));
 }
 
 /// Bytes that the program has at an address.

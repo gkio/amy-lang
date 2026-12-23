@@ -1,0 +1,17 @@
+// Deliberately wrong, like `race.amy`, but with light tasks: several change one number, and wait in between. That they
+// change stacks must not hide it.
+import { Group, sleep } from "tasks";
+
+function slow(n: i64): i64 {
+  let x = n as u64 + 1;
+  for (let i = 0; i < 1000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
+  return x == 1 ? -1 : n;
+}
+const counts = [0];
+{
+  const group = new Group();
+  for (let i = 0; i < 8; i++) try group.task(() => {
+    for (let k = 1; k < 400; k++) { unsafe { __address(counts[0])[0] += slow(k); } if (k % 100 == 0) try sleep(1); }
+  });
+}
+print("done");

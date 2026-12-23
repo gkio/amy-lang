@@ -1,5 +1,5 @@
 //! Errors of the operating system, for functions that call C.
-import { lastError, codeHere } from "system/errors";
+import { lastError, codeHere, describe } from "system/errors";
 
 extern function strerror(number: i32): Ptr<u8>;
 extern function strlen(text: Ptr<u8>): i64;
@@ -9,8 +9,13 @@ extern function strlen(text: Ptr<u8>): i64;
 export function systemError(what: string, name: string): Error {
   const number = lastError();
   unsafe {
-    const reason = strerror(number);
-    return new Error(`${what} ${name}: ${__text(reason, strlen(reason))}`, code(number).clone());
+    // What `strerror` returns can change when another thread calls it.
+    const room = __threaded() ? malloc(256) : null;
+    if (__threaded() && room == null) panic("out of memory");
+    const reason = __threaded() ? describe(number, room, 256) : strerror(number);
+    let error = new Error(`${what} ${name}: ${__text(reason, strlen(reason))}`, code(number).clone());
+    if (__threaded()) free(room);
+    return error;
   }
 }
 

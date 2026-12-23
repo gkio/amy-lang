@@ -1,0 +1,75 @@
+// Random trees, by loops and by `parallelMap`. Both have to give the same text or the same error. Every text owns memory,
+// so an item that runs twice, or whose result is lost, leaks or is freed twice.
+import { args } from "process";
+import { Group } from "tasks";
+
+function next(seed: u32, i: i64): u32 {
+  let x = seed ^ (i as u32 + 1) * 2654435769;
+  x ^= x >> 16; x *= 2246822507; x ^= x >> 13; x *= 3266489909;
+  return x ^ x >> 16;
+}
+function numbers(count: i64): i64[] {
+  const all: i64[] = [];
+  for (let i = 0; i < count; i++) all.push(i);
+  return all;
+}
+/// What a node is, after work that takes very different times. One in `bad` fails.
+function work(seed: u32, bad: u32): string {
+  let x = seed;
+  for (let i = 0; i < (seed % 7 == 0 ? 2000 : 20); i++) x = next(x, i);
+  if (bad > 0 && x % bad == 0) throw new Error(`${seed}`);
+  return `${x % 1000}`;
+}
+/// The first levels are wide or empty, and those below narrow, so that some branches get much deeper than others.
+function width(seed: u32, depth: i64): i64 { return depth > 6 ? 0 : depth < 2 ? (seed >> 8) as i64 % 40 : (seed >> 8) as i64 % 4; }
+
+function serial(seed: u32, depth: i64, bad: u32): string {
+  const own = try work(seed, bad);
+  const parts: string[] = [];
+  for (let i = 0; i < width(seed, depth); i++) parts.push(try serial(next(seed, i), depth + 1, bad));
+  return `${own}(${parts.join(" ")})`;
+}
+function parallel(seed: u32, depth: i64, bad: u32): string {
+  const own = try work(seed, bad);
+  const parts = try numbers(width(seed, depth)).parallelMap(i => try parallel(next(seed, i), depth + 1, bad));
+  return `${own}(${parts.join(" ")})`;
+}
+/// Half of the levels are tasks. If several fail at once, any of them can be first.
+function mixed(seed: u32, depth: i64, bad: u32): string {
+  const own = try work(seed, bad);
+  const count = width(seed, depth);
+  if (seed % 2 == 0) {
+    const parts = try numbers(count).parallelMap(i => try mixed(next(seed, i), depth + 1, bad));
+    return `${own}(${parts.join(" ")})`;
+  }
+  const group = new Group();
+  // The first one only says what the array holds.
+  let tasks = [try group.run(() => try work(1, 0))];
+  for (let i = 0; i < count; i++) tasks.push(try group.run(() => try mixed(next(seed, i), depth + 1, bad)));
+  let text = "";
+  for (let i = 0; i <= count; i++) {
+    const task = tasks.pop();
+    if (task == null) panic("a task is gone");
+    const part = try task.join();
+    if (i < count) text = i == 0 ? part : `${part} ${text}`;
+  }
+  return `${own}(${text})`;
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+let failed = 0;
+for (let round = 0; round < rounds; round++) {
+  const seed = next(round as u32, 7);
+  const bad = round % 3 == 0 ? 0 : round % 3 == 1 ? 400 : 40;
+  let wanted = "";
+  let error = "";
+  try { wanted = serial(seed, 0, bad as u32); } catch (e) { error = e.message.clone(); failed++; }
+  try {
+    if (parallel(seed, 0, bad as u32) != wanted) print(`wrong result in round ${round}`);
+  } catch (e) { if (e.message != error) print(`wrong error in round ${round}: ${e.message} and not ${error}`); }
+  try {
+    if (mixed(seed, 0, bad as u32) != wanted) print(`wrong mixed result in round ${round}`);
+  } catch (e) { if (error == "") print(`unexpected error in round ${round}: ${e.message}`); }
+}
+if (rounds >= 12 && (failed == 0 || failed == rounds)) print("the trees do not test errors");
+print("done");

@@ -1,0 +1,11 @@
+// Another name for a part. The rest stays usable for others.
+import { Group } from "tasks";
+struct Team { names: string[], size: i64 }
+const team: Team = { names: ["a"], size: 1 };
+const group = new Group();
+const names = team.names;
+group.run(() => { names.push("b"); });
+print(team.size);
+print(team.names.length);
+//! 9: cannot use `team` here
+//! 6: this task can still change it

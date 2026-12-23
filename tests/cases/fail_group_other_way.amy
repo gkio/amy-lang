@@ -1,0 +1,8 @@
+// Where one way gives something away, it ends on the other as well.
+import { Group } from "tasks";
+function keep(own names: string[]): i64 { return names.length; }
+const names = ["a"];
+const group = new Group();
+if (names.length > 1) keep(names); else group.run(() => names.length);
+//! 6: `names` is moved here, so it has to end on the other ways
+//! 6: this task can still use it

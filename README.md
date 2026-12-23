@@ -81,7 +81,7 @@ amy run hello.amy
 | `amy profile run file.amy` | [say what is slow](#profiler) and which line causes it, as JSON for coding agents |
 | `amy lsp` | answer an editor while you type |
 
-`--sanitize` after the command makes the program report invalid memory accesses and leaks.
+`--sanitize` after the command makes the program report invalid memory accesses and leaks, and `--sanitize=thread` data races.
 
 ### In VS Code
 
@@ -164,6 +164,47 @@ try {
 } catch (e) { print(e) }                     // cannot open port.txt: No such file or directory
 
 const port = try readPort("port.txt") catch 8080
+```
+
+**Work runs on all processors** with `parallelMap`, and different things at the same time with a `Group`. The block waits for
+its tasks, so they can use the variables around them. A program with a data race does not compile:
+
+```ts
+import { readFile } from "fs"
+import { Group } from "tasks"
+
+function words(path: string): i64 throws { return try readFile(path).split(" ").length }
+
+function wordsOf(paths: string[]): i64 throws {
+  let total = 0
+  for (const count of try paths.parallelMap(path => try words(path))) total += count
+  return total
+}
+
+{
+  const group = new Group()
+  const spec = try group.run(() => try words("SPEC.md"))
+  print(try wordsOf(["README.md", "BENCHMARKS.md"]))   // meanwhile
+  print(try spec.join())
+}
+
+let total = 0
+[1, 2, 3].parallelMap(x => { total += x; return x })   // error: `total` cannot change here
+```
+
+**Thousands of tasks can wait at once**, like goroutines, and without `async` or `await`. A task that waits for a connection, a
+channel or the clock leaves its thread to others:
+
+```ts
+import { Channel } from "channels"
+import { Group, sleep } from "tasks"
+
+let results = new Channel<string>(16)                  // up to 16 can wait here
+const group = new Group()
+for (let i = 0; i < 1000; i++) {
+  try group.task(out => { try sleep(100); try out.send(`task ${i}`) }, results.sender())
+}
+for (let i = 0; i < 1000; i++) print(try results.receive() ?? "")
 ```
 
 **JSON is read into types**, so what comes out is known to have the right shape:
@@ -489,7 +530,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | --- | --- | --- |
 | **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
 | **Functions** | generics, methods, `extend`, arrow functions as arguments | storing and returning functions |
-| **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave an arrow function |
+| **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
 | **Memory** | owners and borrows, checked when compiling; constant tables; `atEnd` for what has to be undone also after a panic | borrows stored in structs |
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
 | **Collections** | arrays, `Map`, sorting | sets; changing in place what `map.get` returns |
@@ -500,8 +541,8 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Terminal** | keys, drawing, size | mouse, pasted text, being told of a new size |
 | **Sound** | up to 32 at once, from memory | reading sound files, recording |
 | **C libraries** | functions with any number of arguments, functions for C, linking | passing structs, making bindings from headers |
-| **Network** | a server for HTTP/1.1 | HTTPS, time limits, sockets, requests to others |
-| **Concurrency** | | threads, async |
+| **Network** | a server for HTTP/1.1, connections over TCP | HTTPS, time limits, requests to others, IPv6 |
+| **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels; no data races | an HTTP server on several threads, waiting for one of several channels |
 | **Tools** | `run`, `watch`, `test`, `build`, `profile`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |
 
@@ -527,7 +568,7 @@ server. Checking takes a few milliseconds, and almost all the rest is `clang`.
 
 `cargo test` compiles and runs the programs in `tests/cases`, most of them a second time with memory checks. It sends a web
 server split, malformed, oversized and randomly damaged requests, runs programs on
-pseudo-terminals and hundreds of random programs that move, borrow and free values, and compiles the code blocks in this file and the spec.
+pseudo-terminals and hundreds of random programs that move, borrow and free values, on several threads too, and compiles the code blocks in this file and the spec.
 
 MIT licensed. The function that finds the digits of a float follows code under the
 [Boost Software License](LICENSES/Drachennest.txt).

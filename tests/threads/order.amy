@@ -1,0 +1,167 @@
+// What is hard for the queues of the threads: tasks that are joined in any order or not at all, more of them than there
+// are places, several groups at once, and a group with many tasks one after the other. Each task has to run once.
+import { args } from "process";
+import { Group } from "tasks";
+extern function amy_add(number: Ptr<i64>, more: i64): i64;
+extern function amy_pointer(number: i64): Ptr<i64>;
+
+/// Notes that a task has run. `ran` is the address of the number, since tasks cannot share a number that changes.
+function note(ran: i64) { unsafe { amy_add(amy_pointer(ran), 1); } }
+
+function next(seed: u32, i: i64): u32 {
+  let x = seed ^ (i as u32 + 1) * 2654435769;
+  x ^= x >> 16; x *= 2246822507; x ^= x >> 13; x *= 3266489909;
+  return x ^ x >> 16;
+}
+
+/// Joins the oldest task first, although the newest is the one that waits in front.
+function oldestFirst(from: i64, size: i64): i64 {
+  if (size == 1) return from;
+  const group = new Group();
+  const part = size / 10;
+  let tasks = [group.run(() => oldestFirst(from, part))];
+  for (let i = 1; i < 10; i++) tasks.push(group.run(() => oldestFirst(from + i * part, part)));
+  for (let i = 0; i < 5; i++) tasks.swap(i, 9 - i);
+  let all = 0;
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return all;
+    all += task.join();
+  }
+}
+
+/// Starts tasks in two groups by turns, joins some in between, and leaves others to the end. Returns how many it
+/// started, with those that its tasks started.
+function mixed(start: u32, depth: i64, ran: i64): i64 {
+  let seed = start;
+  let started = 0;
+  const outer = new Group();
+  const inner = new Group();
+  let tasks = [outer.run(() => 0)];
+  const length = seed % 23 == 0 ? 300 : seed as i64 % 12;
+  for (let i = 0; i < length; i++) {
+    seed = next(seed, i);
+    const own = seed;
+    started += 1;
+    const task = (seed & 1) == 0 ? outer.run(() => part(own, depth, ran)) : inner.run(() => part(own, depth, ran));
+    // Nobody can count what the others start, so these start none.
+    if ((seed & 2) == 0) { started += 1; outer.run(() => note(ran)); }
+    tasks.push(task);
+    if ((seed & 12) == 12) {
+      tasks.swap((seed >> 8) as i64 % tasks.length, tasks.length - 1);
+      const joined = tasks.pop();
+      if (joined != null) started += joined.join();
+    }
+  }
+  while (true) {
+    seed = next(seed, 1);
+    if (tasks.length > 0) tasks.swap((seed >> 8) as i64 % tasks.length, tasks.length - 1);
+    const task = tasks.pop();
+    if (task == null) return started;
+    started += task.join();
+  }
+}
+
+function part(seed: u32, depth: i64, ran: i64): i64 {
+  note(ran);
+  return depth > 1 ? mixed(seed, depth - 1, ran) : 0;
+}
+
+struct Four { a: i64, b: i64, c: i64, d: i64 }
+struct Large { a: Four, b: Four, c: Four, d: Four, e: Four, f: Four, g: Four, h: Four }
+function four(n: i64): Four { return { a: n, b: n + 1, c: n + 2, d: n + 3 }; }
+function large(n: i64): Large {
+  return { a: four(n), b: four(n), c: four(n), d: four(n), e: four(n), f: four(n), g: four(n), h: four(n) };
+}
+
+/// Tasks whose results or variables do not fit where small ones go, once and in a loop, joined or not.
+function largeOnes(n: i64, ran: i64): i64 {
+  const a = n + 0; const b = n + 1; const c = n + 2; const d = n + 3; const e = n + 4; const f = n + 5; const g = n + 6; const h = n + 7;
+  const i = n + 8; const j = n + 9; const k = n + 10; const l = n + 11; const m = n + 12; const o = n + 13; const p = n + 14; const q = n + 15;
+  const r = n + 16; const s = n + 17; const t = n + 18; const u = n + 19; const v = n + 20; const w = n + 21; const x = n + 22; const y = n + 23;
+  const group = new Group();
+  group.run(() => { note(ran); large(n); });
+  const result = group.run(() => large(n));
+  const sum = group.run(() => a + b + c + d + e + f + g + h + i + j + k + l + m + o + p + q + r + s + t + u + v + w + x + y);
+  group.run(() => note(a + b + c + d + e + f + g + h + i + j + k + l + m + o + p + q + r + s + t + u + v + w + x + y - 24 * n - 276 + ran));
+  let tasks = [group.run(() => large(n))];
+  for (let z = 1; z < 5; z++) tasks.push(group.run(() => large(n + z)));
+  let all = sum.join() - 24 * n - 276 + result.join().h.d - n - 3;
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return all;
+    all += task.join().h.d - n - 3;
+  }
+}
+
+/// The step of a loop starts one task each time, so they cannot all be in the same place.
+function inStep(count: i64, ran: i64): i64 {
+  const group = new Group();
+  let i = 0;
+  let tasks = [group.run(() => 0)];
+  for (; i < count; tasks.push(group.run(() => { note(ran); return i; }))) i++;
+  for (i = 0; i < count; group.run(() => note(ran))) i++;
+  let sum = 0;
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return sum;
+    sum += task.join();
+  }
+}
+
+/// Takes back the newest tasks while others take the oldest, and then starts more than there are places for. Whoever
+/// takes one says late where the next is, so what it says must not decide which tasks there are.
+function grown(rounds: i64): i64 {
+  const group = new Group();
+  let tasks = [group.run(() => 0)];
+  let sum = 0;
+  for (let i = 0; i < rounds; i++) {
+    for (let k = 0; k < 4; k++) tasks.push(group.run(() => k));
+    for (let k = 0; k < 3; k++) { const task = tasks.pop(); if (task != null) sum += task.join(); }
+  }
+  for (let i = 0; i < 270; i++) tasks.push(group.run(() => i));
+  while (true) {
+    const task = tasks.pop();
+    if (task == null) return sum;
+    sum += task.join();
+  }
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+let ran = 0;
+let address = 0;
+unsafe { address = __address(ran) as i64; }
+for (let round = 0; round < rounds; round++) {
+  if (oldestFirst(0, 1000) != 499500) print("wrong sum");
+
+  ran = 0;
+  const started = mixed((round * 7919 + 23) as u32, 2, address);
+  if (ran != started) print(`${ran} of ${started} tasks ran`);
+
+  // Nobody joins these, and there are more than fit.
+  ran = 0;
+  {
+    const group = new Group();
+    for (let i = 0; i < 3000; i++) group.run(() => note(address));
+  }
+  if (ran != 3000) print(`${ran} of 3000 tasks ran`);
+
+  ran = 0;
+  if (largeOnes(round, address) != 10 || ran != 2) print("wrong large results");
+  ran = 0;
+  if (inStep(50, address) != 1275 || ran != 100) print("wrong tasks in the step of a loop");
+
+  for (let i = 0; i < 10; i++) if (grown(i % 7 + 1) != 36315 + (i % 7 + 1) * 6) print("wrong sum of more tasks than places");
+
+  // Two at a time in one group, the older one first.
+  const group = new Group();
+  let sum = 0;
+  for (let i = 0; i < 1000; i++) {
+    const first = group.run(() => i);
+    const second = group.run(() => i + 1);
+    sum += first.join();
+    sum += second.join();
+  }
+  if (sum != 1000000) print(`wrong sum ${sum}`);
+}
+print("done");

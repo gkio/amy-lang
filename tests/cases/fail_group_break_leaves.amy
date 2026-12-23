@@ -1,0 +1,11 @@
+// The loop is over, the group is not.
+import { Group } from "tasks";
+let names = ["a"];
+const group = new Group();
+while (true) {
+  group.run(() => names.length);
+  if (names.length > 0) break;
+}
+names = [];
+//! 9: cannot change `names` here
+//! 6: this task can still use it

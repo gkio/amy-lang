@@ -1,0 +1,9 @@
+// The task of one round still runs in the next.
+import { Group } from "tasks";
+let count = 0;
+const group = new Group();
+for (let i = 0; i < 4; i++) {
+  group.run(() => { count += i; });
+}
+//! 6: cannot use `count` here
+//! 6: a task from an earlier round may still run here

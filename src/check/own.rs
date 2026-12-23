@@ -12,13 +12,32 @@
 //! of that local. A returned borrow is assumed to come from every borrowed argument, so no
 //! function has to spell out which.
 //!
+//! What a task borrows, it borrows until it is joined or its group ends. Unlike a local, it goes on using that by
+//! itself. So `Flow` knows at each point which tasks may be running, and only a call that waits for them ends that.
+//!
+//! A block waits for its tasks before its locals go. The ends of channels and connections are different: a task can wait
+//! until one of them is gone. So those that nobody can use any more are dropped before the block waits.
+//!
 //! Text is copied where these rules would refuse the program: nobody can tell a copy of a text from the text.
 //! If that only shows later, as when a moved text is used again, the next attempt copies it.
+use super::group::Work;
 use super::{node, Checker, Implied};
 use crate::hir::{Binding, Callee, Intrinsic, Local, E, K, L};
 use crate::intern::{Map, Name};
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, BOOL, NEVER, ROOM, STR, T, VOID};
+
+/// Why something cannot be used or changed at `span` that a task borrows.
+fn still(loan: &Loan, span: Span) -> Option<(Span, &'static str)> {
+    let how = if loan.span == span {
+        "a task from an earlier round may still run here; join it in its round, or return a value and combine the results"
+    } else if loan.exclusive {
+        "this task can still change it; join it before that, or end the block of its group"
+    } else {
+        "this task can still use it; join it before that, or end the block of its group"
+    };
+    Some((loan.span, how))
+}
 
 impl Checker<'_> {
     /// Makes the drops in a function body explicit. Returns the locals, with those it added.
@@ -34,6 +53,7 @@ impl Checker<'_> {
             borrows: Map::default(),
             uses: Map::default(),
             busy: Vec::new(),
+            groups: Vec::new(),
         };
         locals_in(code, &mut |l| *pass.uses.entry(l).or_default() += 1);
         for l in params {
@@ -51,7 +71,7 @@ impl Checker<'_> {
 struct Pass<'c, 'a> {
     c: &'c mut Checker<'a>,
     locals: Vec<Local>,
-    /// Locals in scope whose values need dropping, innermost last.
+    /// Locals in scope, innermost last.
     owned: Vec<L>,
     flow: Flow,
     loops: Vec<Loop>,
@@ -66,6 +86,8 @@ struct Pass<'c, 'a> {
     /// Locals whose borrow the enclosing expressions and loops still need, even if no use of the
     /// local is ahead.
     busy: Vec<L>,
+    /// The groups so far, and how many locals were in scope outside of the block of each.
+    groups: Vec<(L, usize)>,
 }
 
 /// What is known at one point of the function.
@@ -73,30 +95,64 @@ struct Pass<'c, 'a> {
 struct Flow {
     /// Locals whose value is gone, and where it went.
     moved: Moved,
+    /// What tasks borrow that may not be over.
+    lent: Vec<Lent>,
     /// Whether this point cannot be reached.
     dead: bool,
 }
 
 type Moved = Vec<(L, Span)>;
 
-struct Loop {
-    /// How many owned locals were in scope outside the loop.
-    outer: usize,
-    /// The locals already moved when the loop starts.
-    entry: Moved,
-    /// For each `break` so far, the outer locals moved by then.
-    breaks: Vec<Moved>,
+impl Flow {
+    /// What is known where this way and another one meet.
+    fn union(&self, other: &Flow) -> Flow {
+        let mut all = self.clone();
+        all.moved.extend(other.moved.iter().filter(|(l, _)| !self.moved.iter().any(|(m, _)| m == l)));
+        all.lend(&other.lent);
+        all
+    }
+
+    fn lend(&mut self, more: &[Lent]) {
+        for lent in more {
+            if !self.lent.contains(lent) {
+                self.lent.push(lent.clone());
+            }
+        }
+    }
 }
 
-/// Code whose errors are handled right after it.
-struct Catch {
-    /// How many owned locals were in scope outside of it.
-    outer: usize,
-    /// For each place so far that an error comes from, the outer locals moved by then.
-    throws: Vec<Moved>,
+/// A borrow that a task holds. The holder in the loan is the group.
+#[derive(Clone, PartialEq)]
+struct Lent {
+    loan: Loan,
+    /// The call that started the task.
+    start: Span,
+    /// The `const` that holds the task, if one does.
+    task: Option<L>,
 }
 
 #[derive(Clone)]
+struct Loop {
+    /// How many locals were in scope outside the loop.
+    outer: usize,
+    /// How things are when the loop starts.
+    entry: Flow,
+    /// The same for each `break` so far, without the locals of the loop.
+    breaks: Vec<Flow>,
+    /// What tasks still borrow when the next round starts.
+    lent: Vec<Lent>,
+}
+
+/// Code whose errors are handled right after it.
+#[derive(Clone)]
+struct Catch {
+    /// How many locals were in scope outside of it.
+    outer: usize,
+    /// For each place so far that an error comes from, how things are there, without the locals of this code.
+    throws: Vec<Flow>,
+}
+
+#[derive(Clone, PartialEq)]
 struct Loan {
     path: Path,
     exclusive: bool,
@@ -181,9 +237,7 @@ impl Pass<'_, '_> {
     }
 
     fn declare(&mut self, l: L) {
-        if self.needs_drop(self.locals[l].ty) {
-            self.owned.push(l);
-        }
+        self.owned.push(l);
     }
 
     // ---- values and places ----
@@ -210,7 +264,8 @@ impl Pass<'_, '_> {
         match &mut e.k {
             K::Borrow(..) => self.borrow(e)?,
             // A closure holds all its borrows at once, like a call.
-            K::Call(_, args) | K::Closure(args) => self.call(args)?,
+            K::Closure(args) => self.call(args)?,
+            K::Call(..) => self.function_call(e)?,
             K::Intrinsic(..) => self.intrinsic(e)?,
             K::Assign(..) | K::OpAssign(..) => self.assign(e)?,
             K::If(..) => self.branch(e)?,
@@ -218,14 +273,21 @@ impl Pass<'_, '_> {
             K::Block(code) => {
                 let (outer, loans) = (self.owned.len(), self.loans.len());
                 for stmt in code {
+                    if let K::Let(l, _) = stmt.k
+                        && self.c.is_group(self.locals[l].ty)
+                    {
+                        self.groups.push((l, outer));
+                    }
+                    let unused = self.before_join(stmt);
                     self.statement(stmt)?;
+                    before(stmt, unused);
                 }
                 self.loans.truncate(loans);
                 self.close(e, outer)?;
             }
             K::Return(..) => self.return_(e)?,
             K::Break | K::Continue => self.jump(e)?,
-            K::Throw(_) => self.throw(e),
+            K::Throw(_) => self.throw(e)?,
             K::Catch(..) => self.catch(e)?,
             K::Check(call, _, failed) => {
                 self.value(call)?;
@@ -246,7 +308,7 @@ impl Pass<'_, '_> {
                 }
                 self.value(result)?;
             }
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Code(_) | K::ForC(..) | K::Table(_) => {}
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) => {}
             K::Struct(fields) => {
                 let last = fields.iter().rposition(|(_, e)| e.can_fail());
                 let mut saved = Vec::new();
@@ -280,11 +342,12 @@ impl Pass<'_, '_> {
     fn place(&mut self, e: &mut E) -> Res<()> {
         self.steps(e)?;
         let Some(path) = Path::of(e, self.c) else { return Ok(()) };
+        let msg = format!("cannot use `{}` here", self.locals[path.root].name);
+        if let Some(loan) = self.lent(&path, |loan| loan.exclusive) {
+            return Err(Diag { span: e.span, msg, note: still(loan, e.span) });
+        }
         match self.conflict(&path, |loan| loan.holder.is_some() && loan.exclusive) {
-            Some(loan) => {
-                let msg = format!("cannot use `{}` here", self.locals[path.root].name);
-                Err(Diag { span: e.span, msg, note: Some((loan.span, "this can still change it")) })
-            }
+            Some(loan) => Err(Diag { span: e.span, msg, note: Some((loan.span, "this can still change it")) }),
             None => Ok(()),
         }
     }
@@ -423,6 +486,11 @@ impl Pass<'_, '_> {
         self.loans.iter().find(|loan| sort(loan) && loan.path.overlaps(path) && loan.holder.is_none_or(in_use))
     }
 
+    /// Something that a task may still use.
+    fn lent(&self, path: &Path, sort: fn(&Loan) -> bool) -> Option<&Loan> {
+        self.flow.lent.iter().map(|lent| &lent.loan).find(|loan| sort(loan) && loan.path.overlaps(path))
+    }
+
     /// Keeps the address of a place valid until `loans` and `busy` are truncated: the borrow it goes through stays in
     /// use, and nothing may move the memory it is in.
     fn hold(&mut self, place: &E) {
@@ -436,6 +504,10 @@ impl Pass<'_, '_> {
     /// Checks that no borrow is in the way of changing or moving `e`.
     fn writable(&mut self, e: &E, action: &str) -> Res<()> {
         let Some(path) = Path::of(e, self.c) else { return Ok(()) };
+        if let Some(loan) = self.lent(&path, |_| true) {
+            let msg = format!("cannot {action} `{}` here", self.locals[path.root].name);
+            return Err(Diag { span: e.span, msg, note: still(loan, e.span) });
+        }
         let Some(Loan { holder, span, .. }) = self.conflict(&path, |_| true).cloned() else { return Ok(()) };
         // If what borrows is a text, it can have a copy instead.
         let copied = match holder {
@@ -484,6 +556,41 @@ impl Pass<'_, '_> {
         }
         self.base(place)?;
         if exclusive { self.writable(place, "change") } else { Ok(()) }
+    }
+
+    fn function_call(&mut self, e: &mut E) -> Res<()> {
+        let K::Call(callee, args) = &mut e.k else { unreachable!() };
+        let work = if let Callee::Fn(function) = callee { self.c.works.get(function).copied() } else { None };
+        let Some(work) = work else { return self.call(args) };
+        // A task is joined through its `const`, or right where it is started.
+        let task = if let K::Local(l) = args[0].k { Some(l) } else { None };
+        let start = self.started(&args[0]);
+        self.call(args)?;
+        if work == Work::Joins {
+            self.flow.lent.retain(|lent| !(task.is_some() && lent.task == task || start == Some(lent.start)));
+            return Ok(());
+        }
+        let K::Borrow(group, _) = &args[0].k else { unreachable!("a group is a struct") };
+        let K::Local(group) = group.k else { unreachable!("a group is only used by its name") };
+        if work == Work::Ends {
+            self.flow.lent.retain(|lent| lent.loan.holder != Some(group));
+            return Ok(());
+        }
+        let first = self.loans.len();
+        self.sources(&args[1], Some(group));
+        let loans = self.loans.split_off(first);
+        let lent: Vec<_> = loans.into_iter().map(|loan| Lent { loan, start: e.span, task: None }).collect();
+        self.flow.lend(&lent);
+        Ok(())
+    }
+
+    /// The call in `e` that starts a task, if that is what `e` is.
+    fn started(&self, e: &E) -> Option<Span> {
+        match &e.k {
+            K::Check(call, ..) => self.started(call),
+            K::Call(Callee::Fn(function), _) if self.c.works.get(function) == Some(&Work::Starts) => Some(e.span),
+            _ => None,
+        }
     }
 
     fn call(&mut self, args: &mut [E]) -> Res<()> {
@@ -561,8 +668,8 @@ impl Pass<'_, '_> {
                     self.sources(arg, holder);
                 }
             }
-            K::Closure(borrows) => {
-                for borrow in borrows {
+            K::Closure(captures) => {
+                for borrow in captures.iter().filter(|c| self.is_borrow(c.ty)).collect::<Vec<_>>() {
                     self.sources(borrow, holder);
                 }
             }
@@ -585,7 +692,7 @@ impl Pass<'_, '_> {
             K::View(..) | K::Intrinsic(..) => {}
             // What is in the program itself is never freed.
             K::Str(_) | K::Table(_) | K::Items(_) => {}
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(_) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
             | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}
         }
@@ -596,13 +703,14 @@ impl Pass<'_, '_> {
     fn intrinsic(&mut self, e: &mut E) -> Res<()> {
         let K::Intrinsic(kind, ty, args) = &mut e.k else { unreachable!() };
         let (kind, ty, mut args) = (*kind, *ty, std::mem::take(args));
-        if kind == Intrinsic::Code {
+        if let Intrinsic::Code | Intrinsic::CodeHere = kind {
             let K::Call(Callee::Fn(function), unused) = &args[0].k else { unreachable!("the checker made sure of it") };
             // Nothing evaluates these, so they are no uses.
             for arg in unused {
                 locals_in(arg, &mut |l| *self.uses.get_mut(&l).expect("counted before the walk") -= 1);
             }
-            e.k = K::Code(*function);
+            e.k = K::Code(*function, kind == Intrinsic::Code);
+            self.c.starts_threads |= kind == Intrinsic::Code;
             return Ok(());
         }
         if let Some(place) = args.first_mut() {
@@ -615,7 +723,7 @@ impl Pass<'_, '_> {
         let mut next = || args.next().expect("the checker counts arguments");
         e.k = match kind {
             Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Zero | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
-            Intrinsic::Code => unreachable!("handled above"),
+            Intrinsic::Code | Intrinsic::CodeHere => unreachable!("handled above"),
             Intrinsic::NeedsDrop => K::Bool(self.needs_drop(ty)),
             Intrinsic::Read => next().k,
             Intrinsic::Write => K::Assign(next(), next()),
@@ -666,7 +774,13 @@ impl Pass<'_, '_> {
                 self.locals[l].ty = self.c.types.add(T::Ref(ty));
                 **init = node(K::Borrow(place.into(), false), self.locals[l].ty, span);
             }
+            let start = self.started(init);
             self.value(init)?;
+            if binding == Binding::Const {
+                for lent in self.flow.lent.iter_mut().filter(|lent| start == Some(lent.start)) {
+                    lent.task = Some(l);
+                }
+            }
             if self.is_borrow(self.locals[l].ty) {
                 let first = self.loans.len();
                 self.sources(init, Some(l));
@@ -699,8 +813,9 @@ impl Pass<'_, '_> {
         self.close(e, outer)
     }
 
-    /// Ends the scope of every owned local after the first `outer`, dropping them once `e` ran.
+    /// Ends the scope of every local after the first `outer`, dropping them once `e` ran.
     fn close(&mut self, e: &mut E, outer: usize) -> Res<()> {
+        self.leave(outer)?;
         let drops = self.drops(outer);
         if !drops.is_empty() && self.is_borrow(e.ty) {
             let loans = self.borrowed(e);
@@ -709,6 +824,30 @@ impl Pass<'_, '_> {
         let closed = self.owned.split_off(outer);
         self.flow.moved.retain(|(l, _)| !closed.contains(l));
         self.then(e, drops);
+        Ok(())
+    }
+
+    /// Checks that no task still uses one of the locals after the first `outer`, which are about to go away.
+    fn leave(&mut self, outer: usize) -> Res<()> {
+        if self.flow.dead {
+            return Ok(());
+        }
+        let gone = &self.owned[outer..];
+        for Lent { loan, task, .. } in &mut self.flow.lent {
+            let Local { name, ty, span, .. } = self.locals[loan.path.root];
+            // Whoever borrows through a borrow has a copy of that.
+            if gone.contains(&loan.path.root) && !matches!(self.c.types.kind(ty), T::Ref(_) | T::Mut(_)) {
+                if name.text().starts_with('(') {
+                    return err(loan.span, "this task would use a value that ends with this statement; store it in a variable first");
+                }
+                let msg = format!("this task can go on after the end of `{name}`; give it the value as its input, or join it before that");
+                return Err(Diag { span: loan.span, msg, note: Some((span, "it lasts until the end of the block around this")) });
+            }
+            // From here on, nobody can join it.
+            if task.is_some_and(|task| gone.contains(&task)) {
+                *task = None;
+            }
+        }
         Ok(())
     }
 
@@ -721,7 +860,7 @@ impl Pass<'_, '_> {
     /// Checks that a borrow survives the end of the scope of every owned local after the first
     /// `outer`. If `of` is a borrowed text, a copy made at that place will.
     fn outlives(&mut self, loans: &[Loan], outer: usize, span: Span, of: (Ty, Span)) -> Res<()> {
-        let ends = loans.iter().any(|loan| self.owned[outer..].contains(&loan.path.root));
+        let ends = loans.iter().any(|loan| self.owned[outer..].contains(&loan.path.root) && self.needs_drop(self.locals[loan.path.root].ty));
         if ends && !(self.borrows_text(of.0) && self.c.imply(Implied::Copied(of.1))) {
             return err(span, "this value would be freed before it is used; store it in a variable first");
         }
@@ -741,12 +880,35 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// Drops for the ends of channels and connections that nobody can use any more, if `stmt` waits for the tasks of a
+    /// group where its block ends.
+    fn before_join(&mut self, stmt: &E) -> Vec<E> {
+        let call = if let K::Check(call, ..) = &stmt.k { call } else { stmt };
+        let K::Call(Callee::Fn(function), args) = &call.k else { return Vec::new() };
+        let [E { k: K::Borrow(group, _), .. }, E { k: K::Bool(false), .. }] = &args[..] else { return Vec::new() };
+        if self.flow.dead || self.c.works.get(function) != Some(&Work::Ends) {
+            return Vec::new();
+        }
+        let (_, outer) = *self.groups.iter().find(|(l, _)| matches!(group.k, K::Local(group) if group == *l)).expect("its block has begun");
+        let unused: Vec<L> = self.owned[outer..].iter().rev().copied().filter(|l| {
+            let path = Path { root: *l, steps: Vec::new() };
+            self.c.has_end(self.locals[*l].ty)
+                && !self.flow.moved.iter().any(|(m, _)| m == l)
+                && self.uses.get(l).is_none_or(|n| *n == 0)
+                && self.lent(&path, |_| true).is_none()
+                && self.conflict(&path, |_| true).is_none()
+        }).collect();
+        self.flow.moved.extend(unused.iter().map(|l| (*l, stmt.span)));
+        unused.into_iter().map(|l| self.drop_local(l)).collect()
+    }
+
     /// Drops for the locals after the first `outer` that still have a value, latest first.
     fn drops(&self, outer: usize) -> Vec<E> {
         if self.flow.dead {
             return Vec::new();
         }
-        let live = self.owned[outer..].iter().rev().filter(|l| !self.flow.moved.iter().any(|(m, _)| m == *l));
+        let owns = |l: &&L| self.needs_drop(self.locals[**l].ty) && !self.flow.moved.iter().any(|(m, _)| m == *l);
+        let live = self.owned[outer..].iter().rev().filter(owns);
         live.map(|l| self.drop_local(*l)).collect()
     }
 
@@ -801,23 +963,25 @@ impl Pass<'_, '_> {
         self.scope(then, Self::value)?;
         let a = std::mem::replace(&mut self.flow, before);
         self.scope(other, Self::value)?;
-        self.meet(then, a, other);
-        Ok(())
+        self.meet(then, a, other)
     }
 
     /// Two ways meet: `first`, which ended with the flow `a`, and `second`, which was just walked.
-    fn meet(&mut self, first: &mut E, a: Flow, second: &mut E) {
+    fn meet(&mut self, first: &mut E, a: Flow, second: &mut E) -> Res<()> {
         let b = std::mem::take(&mut self.flow);
         self.flow = match (a.dead, b.dead) {
             (true, _) => b,
             (_, true) => a,
             _ => {
-                let all = union(&a.moved, &b.moved);
-                self.then(first, self.missing(&all, &a.moved));
-                self.then(second, self.missing(&all, &b.moved));
-                Flow { moved: all, dead: false }
+                let all = a.union(&b);
+                let drops = self.missing(&all, &a)?;
+                self.then(first, drops);
+                let drops = self.missing(&all, &b)?;
+                self.then(second, drops);
+                all
             }
         };
+        Ok(())
     }
 
     fn catch(&mut self, e: &mut E) -> Res<()> {
@@ -828,32 +992,77 @@ impl Pass<'_, '_> {
         let worked = std::mem::take(&mut self.flow);
         // Every error must leave the same locals behind. As for a `break`, what one lacks is only known now.
         let throws = self.catches.pop().unwrap().throws;
-        let all = throws.iter().fold(Moved::new(), |all, moved| union(&all, moved));
-        before_throws(body, &mut throws.iter().map(|moved| self.missing(&all, moved)));
-        self.flow = Flow { moved: all, dead: unreachable };
+        let all = throws.iter().fold(Flow::default(), |all, flow| all.union(flow));
+        let missing: Vec<_> = throws.iter().map(|flow| self.missing(&all, flow)).collect::<Res<_>>()?;
+        before_throws(body, &mut missing.into_iter());
+        self.flow = Flow { dead: unreachable, ..all };
         self.scope(handler, Self::value)?;
-        self.meet(body, worked, handler);
+        self.meet(body, worked, handler)
+    }
+
+    fn throw(&mut self, e: &mut E) -> Res<()> {
+        let outer = self.catches.last().map_or(0, |c| c.outer);
+        self.leave(outer)?;
+        let code = self.drops(outer);
+        let flow = self.outside(outer);
+        if let Some(catch) = self.catches.last_mut() {
+            catch.throws.push(flow);
+        }
+        before(e, code);
         Ok(())
     }
 
-    fn throw(&mut self, e: &mut E) {
-        let outer = self.catches.last().map_or(0, |c| c.outer);
-        let code = self.drops(outer);
-        let mut moved = self.flow.moved.clone();
-        moved.retain(|(l, _)| !self.owned[outer..].contains(l));
-        if let Some(catch) = self.catches.last_mut() {
-            catch.throws.push(moved);
-        }
-        before(e, code);
+    /// How things are here, without the locals after the first `outer`.
+    fn outside(&self, outer: usize) -> Flow {
+        let mut flow = Flow { dead: false, ..self.flow.clone() };
+        flow.moved.retain(|(l, _)| !self.owned[outer..].contains(l));
+        flow
     }
 
-    /// Drops for the locals that are in `all` but not in `moved`.
-    fn missing(&self, all: &Moved, moved: &Moved) -> Vec<E> {
-        let missing = all.iter().filter(|(l, _)| !moved.iter().any(|(m, _)| m == l));
-        missing.map(|(l, _)| self.drop_local(*l)).collect()
+    /// Drops for the locals that are moved in `all` but not in `flow`, at the end of the way that `flow` is about.
+    fn missing(&self, all: &Flow, flow: &Flow) -> Res<Vec<E>> {
+        let missing = all.moved.iter().filter(|(l, _)| !flow.moved.iter().any(|(m, _)| m == l));
+        missing.map(|(l, at)| {
+            if let Some(Lent { loan, .. }) = flow.lent.iter().find(|lent| lent.loan.path.root == *l) {
+                let msg = format!("`{}` is moved here, so it has to end on the other ways as well, but a task can still use it there", self.locals[*l].name);
+                return Err(Diag { span: *at, msg, note: still(loan, *at) });
+            }
+            Ok(self.drop_local(*l))
+        }).collect()
     }
 
     fn repeat(&mut self, e: &mut E) -> Res<()> {
+        if self.starts_tasks(e) {
+            // What a round leaves running, the next one meets. A first walk finds out what that is.
+            // ponytail: this doubles the work for every loop around another; give up the copy if deep ones get slow.
+            let mut first = Pass {
+                c: &mut *self.c,
+                locals: self.locals.clone(),
+                owned: self.owned.clone(),
+                flow: self.flow.clone(),
+                loops: self.loops.clone(),
+                catches: self.catches.clone(),
+                loans: self.loans.clone(),
+                borrows: self.borrows.clone(),
+                uses: self.uses.clone(),
+                busy: self.busy.clone(),
+                groups: self.groups.clone(),
+            };
+            let lent = first.rounds(&mut e.clone())?;
+            self.flow.lend(&lent);
+        }
+        self.rounds(e)?;
+        Ok(())
+    }
+
+    fn starts_tasks(&self, e: &E) -> bool {
+        let mut found = !self.c.works.is_empty() && self.started(e).is_some();
+        e.each(&mut |child| found = found || self.starts_tasks(child));
+        found
+    }
+
+    /// Walks a loop. Returns what tasks can still borrow when a round is over.
+    fn rounds(&mut self, e: &mut E) -> Res<Vec<Lent>> {
         let busy = self.busy.len();
         // A use anywhere in the loop comes up again in the next round.
         let (borrows, held) = (&self.borrows, &mut self.busy);
@@ -861,26 +1070,26 @@ impl Pass<'_, '_> {
         let K::Loop { cond, step, body } = &mut e.k else { unreachable!() };
         let unreachable = std::mem::take(&mut self.flow.dead);
         let endless = matches!(cond.k, K::Bool(true));
-        let entry = self.flow.moved.clone();
-        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new() });
+        let entry = self.flow.clone();
+        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new(), lent: Vec::new() });
 
         self.scope(cond, Self::value)?;
-        let tested = self.flow.moved.clone();
+        let tested = self.flow.clone();
         self.scope(body, Self::value)?;
         let again = self.again()?;
         self.then(body, again);
-        self.flow = Flow { moved: entry, dead: false };
+        self.flow = Flow { lent: self.loops.last().unwrap().lent.clone(), ..entry };
         self.scope(step, Self::statement)?;
         let again = self.again()?;
         self.then(step, again);
 
         // Every way out must leave the same locals behind. A `break` is only known to lack a
         // drop once the whole loop has been seen.
-        let breaks = self.loops.pop().unwrap().breaks;
+        let Loop { breaks, lent, .. } = self.loops.pop().unwrap();
         let ends = if endless { &[][..] } else { std::slice::from_ref(&tested) };
-        let all = breaks.iter().chain(ends).fold(Moved::new(), |all, moved| union(&all, moved));
+        let all = breaks.iter().chain(ends).fold(Flow::default(), |all, flow| all.union(flow));
         if !endless {
-            let drops = self.missing(&all, &tested);
+            let drops = self.missing(&all, &tested)?;
             if !drops.is_empty() {
                 let span = cond.span;
                 let test = std::mem::replace(&mut **cond, node(K::Void, BOOL, span));
@@ -889,13 +1098,13 @@ impl Pass<'_, '_> {
                 cond.k = K::If(test.into(), yes.into(), no.into());
             }
         }
-        let missing: Vec<_> = breaks.iter().map(|moved| self.missing(&all, moved)).collect();
+        let missing: Vec<_> = breaks.iter().map(|flow| self.missing(&all, flow)).collect::<Res<_>>()?;
         if missing.iter().any(|drops| !drops.is_empty()) {
             before_breaks(body, &mut missing.into_iter());
         }
-        self.flow = Flow { moved: all, dead: unreachable || (endless && breaks.is_empty()) };
+        self.flow = Flow { dead: unreachable || (endless && breaks.is_empty()), ..all };
         self.busy.truncate(busy);
-        Ok(())
+        Ok(lent)
     }
 
     /// Checks a jump back to the start of the innermost loop, where everything must be as it was
@@ -906,24 +1115,31 @@ impl Pass<'_, '_> {
         }
         let entry = &self.loops.last().unwrap().entry;
         for (l, at) in &self.flow.moved {
-            if !entry.iter().any(|(m, _)| m == l) && !(self.is_text(self.locals[*l].ty) && self.c.imply(Implied::Copied(*at))) {
+            if !entry.moved.iter().any(|(m, _)| m == l) && !(self.is_text(self.locals[*l].ty) && self.c.imply(Implied::Copied(*at))) {
                 let msg = format!("`{}` is moved inside a loop, so the next round would not have it", self.locals[*l].name);
                 return err(*at, msg);
             }
         }
-        Ok(self.missing(entry, &self.flow.moved))
+        let drops = self.missing(entry, &self.flow)?;
+        let innermost = self.loops.last_mut().unwrap();
+        for lent in &self.flow.lent {
+            if !innermost.lent.contains(lent) {
+                innermost.lent.push(lent.clone());
+            }
+        }
+        Ok(drops)
     }
 
     fn jump(&mut self, e: &mut E) -> Res<()> {
         let outer = self.loops.last().unwrap().outer;
+        self.leave(outer)?;
         let mut code = self.drops(outer);
-        let inner = self.owned[outer..].to_vec();
-        self.flow.moved.retain(|(l, _)| !inner.contains(l));
+        self.flow = Flow { dead: self.flow.dead, ..self.outside(outer) };
         if let K::Continue = e.k {
             code.extend(self.again()?);
         } else {
-            let moved = self.flow.moved.clone();
-            self.loops.last_mut().unwrap().breaks.push(moved);
+            let flow = self.flow.clone();
+            self.loops.last_mut().unwrap().breaks.push(flow);
         }
         before(e, code);
         Ok(())
@@ -932,6 +1148,15 @@ impl Pass<'_, '_> {
     fn return_(&mut self, e: &mut E) -> Res<()> {
         let K::Return(value) = &mut e.k else { unreachable!() };
         match value {
+            Some(nothing) if nothing.ty == VOID => {
+                self.value(nothing)?;
+                let run = std::mem::replace(&mut **nothing, node(K::Void, VOID, e.span));
+                *value = None;
+                let mut code = vec![run];
+                code.extend(self.drops(0));
+                before(e, code);
+                return Ok(());
+            }
             // Nothing after this can use what still borrows the local.
             Some(value) if matches!(value.k, K::Local(l) if self.needs_drop(value.ty) && self.locals[l].ty == value.ty) => {
                 let loans = std::mem::take(&mut self.loans);
@@ -1014,11 +1239,6 @@ fn locals_in(e: &E, f: &mut dyn FnMut(L)) {
         f(l);
     }
     e.each(&mut |child| locals_in(child, f));
-}
-
-fn union(a: &Moved, b: &Moved) -> Moved {
-    let new = b.iter().filter(|(l, _)| !a.iter().any(|(m, _)| m == l));
-    a.iter().chain(new).copied().collect()
 }
 
 /// Runs `code` before `e`, which produces no value.

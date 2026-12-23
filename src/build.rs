@@ -1,5 +1,5 @@
 //! Runs the pipeline from source file to native binary.
-use crate::ast::{Import, Module};
+use crate::ast::{Import, Module, TyKind};
 use crate::check::{Entry, Loaded, Program};
 use crate::codegen::Generated;
 use crate::profile::phases::timed;
@@ -105,6 +105,7 @@ const STANDARD: &[(&str, &str)] = &[
     ("math", include_str!("../std/math.amy")),
     ("process", include_str!("../std/process.amy")),
     ("system", include_str!("../std/system.amy")),
+    ("tasks", include_str!("../std/tasks.amy")),
     ("terminal", include_str!("../std/terminal.amy")),
     #[cfg(target_os = "linux")]
     ("terminal/system", include_str!("../std/terminal/system.linux.amy")),
@@ -115,6 +116,20 @@ const STANDARD: &[(&str, &str)] = &[
     #[cfg(not(target_os = "linux"))]
     ("system/errors", include_str!("../std/system/errors.macos.amy")),
     ("test", include_str!("../std/test.amy")),
+    ("channels", include_str!("../std/channels.amy")),
+    ("net", include_str!("../std/net.amy")),
+    ("net/sockets", include_str!("../std/net/sockets.amy")),
+    ("threads", include_str!("../std/threads.amy")),
+    ("threads/light", include_str!("../std/threads/light.amy")),
+    ("threads/pool", include_str!("../std/threads/pool.amy")),
+    #[cfg(target_os = "linux")]
+    ("threads/poller", include_str!("../std/threads/poller.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("threads/poller", include_str!("../std/threads/poller.macos.amy")),
+    #[cfg(target_os = "linux")]
+    ("threads/system", include_str!("../std/threads/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("threads/system", include_str!("../std/threads/system.macos.amy")),
 ];
 
 /// What is in a file of the standard library, by the name that messages give it.
@@ -335,7 +350,7 @@ impl Loader {
     fn add(&mut self, module: Module, folder: &Path, source: Source, standard: bool) -> Result<usize, Diag> {
         let mut imports = Vec::new();
         for import in &module.imports {
-            let imported = self.import(import, folder);
+            let imported = self.import(import, folder, standard);
             imports.push(match imported {
                 // Then nothing is known of it.
                 Err(_) if self.partly => {
@@ -345,15 +360,27 @@ impl Loader {
                 imported => imported?,
             });
         }
+        // A method has no name to import.
+        if !standard && source.text.contains(".parallelMap") {
+            imports.push(self.standard("threads", Span::default())?);
+        }
+        // C may call a function on any thread.
+        let for_c = |p: &crate::ast::Param| p.ty.is_some_and(|t| matches!(t.kind, TyKind::ForC(..)));
+        if module.funcs.iter().any(|f| f.params.iter().any(for_c)) {
+            imports.push(self.standard("threads/pool", Span::default())?);
+        }
         self.modules.push(Loaded { module: module.into(), imports, source, standard });
         Ok(self.modules.len() - 1)
     }
 
     /// The module that an import in a file of `folder` names.
-    fn import(&mut self, import: &Import, folder: &Path) -> Result<usize, Diag> {
+    fn import(&mut self, import: &Import, folder: &Path, standard: bool) -> Result<usize, Diag> {
         let name = import.path.text();
         if name.starts_with("./") || name.starts_with("../") {
             self.file(&folder.join(format!("{name}.amy")), Some(import.span))
+        } else if !standard && name.contains('/') {
+            // Parts of the others, which nothing checks the use of.
+            Err(Diag::new(import.span, format!("there is no standard module \"{name}\"")))
         } else {
             self.standard(name, import.span)
         }
@@ -376,6 +403,8 @@ pub enum Mode {
     Quick,
     /// Reports invalid memory accesses and leaks.
     Sanitized,
+    /// Reports memory that two threads use at the same time although one of them changes it.
+    Races,
     /// For `amy profile`: as fast as `Fast`, and says of its code where it comes from.
     Profiled,
     /// The same, but each copy that the library asks for is a call that can be watched, even of a known size.
@@ -385,6 +414,11 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Whether the program checks itself while it runs, with a library of clang.
+    pub fn checks(self) -> bool {
+        matches!(self, Mode::Sanitized | Mode::Races)
+    }
+
     pub fn is_observed(self) -> bool {
         matches!(self, Mode::Profiled | Mode::Traced | Mode::Counted)
     }
@@ -403,6 +437,7 @@ pub fn clang(mode: Mode) -> Command {
         Mode::Quick => &["-O0", "-mllvm", "-global-isel=0"],
         // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
         Mode::Sanitized => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=address"],
+        Mode::Races => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=thread"],
     });
     if cfg!(target_os = "macos") {
         // Of its own, the table of calls would take at least 16 KB.

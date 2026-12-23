@@ -1,0 +1,5 @@
+struct Window { handle: Ptr<u8>, width: i64 }
+struct Screen { windows: Window[] }
+const screens: Screen[] = [];
+screens.parallelMap(s => s.windows.length);
+//! 4: Screen cannot go to another thread: Window has the field `handle`, and nothing checks who else uses the memory behind a `Ptr`

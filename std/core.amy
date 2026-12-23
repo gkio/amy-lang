@@ -1720,6 +1720,9 @@ function outside(index: i64, length: i64, text: bool): never {
   unsafe { fail(`Index ${index} is outside ${text ? "a text" : "an array"} of length ${length}`, amy_frame()); }
 }
 
+/// Stands where an error is passed on that cannot exist, since the function that would cause it cannot fail.
+function impossible(own error: Error): never { panic(`impossible error: ${error}`); }
+
 /// The message of the failure that is being reported, in case that fails as well.
 struct Failure { text: Ptr<u8>, length: i64 }
 

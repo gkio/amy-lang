@@ -1,0 +1,12 @@
+// The second round does not join its task.
+import { Group } from "tasks";
+const names = ["a"];
+const group = new Group();
+for (let i = 0; i < 4; i++) {
+  if (i == 3) names.push("b");
+  const task = group.run(() => names.length);
+  if (i == 1) continue;
+  task.join();
+}
+//! 6: cannot change `names` here
+//! 7: this task can still use it

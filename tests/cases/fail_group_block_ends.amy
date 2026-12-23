@@ -1,0 +1,9 @@
+// The same for something that needs no memory of its own.
+import { Group } from "tasks";
+struct Point { x: i64 }
+const group = new Group();
+{
+  const point: Point = { x: 1 };
+  group.run(() => point.x);
+}
+//! 7: this task can go on after the end of `point`
