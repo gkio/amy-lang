@@ -150,7 +150,7 @@ impl Checker<'_> {
             None => self.inferred_return(id, &targs, span)?,
         };
         let callee = match func.body {
-            None => Callee::Extern(self.external(id)?),
+            None => Callee::Extern(self.extern_ids[&id]),
             Some(_) => Callee::Pending { decl: id, targs },
         };
         Ok(node(K::Call(callee, checked), ret, span))

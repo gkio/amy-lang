@@ -1,0 +1,1 @@
+function longest(limit){let best=0,at=0;for(let i=1;i<limit;i++){let n=i,steps=0;while(n!==1){n=n%2===0?n/2:3*n+1;steps++}if(steps>best){best=steps;at=i}}return at} process.stdout.write(String(longest(1000000)))

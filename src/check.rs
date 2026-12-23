@@ -18,6 +18,9 @@ use std::rc::Rc;
 /// a few levels deep.
 const MAX_TYPE_DEPTH: u32 = 32;
 
+/// Depth alone does not stop code that branches into two larger types at every level.
+const MAX_INSTANCES: usize = 1 << 16;
+
 pub type Fields = Rc<[(Name, Ty)]>;
 
 pub struct Loaded {
@@ -61,13 +64,14 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         instance_ids: HashMap::new(),
         f: Frame::new(VOID),
         errors: Vec::new(),
+        endless: false,
     };
     c.declare_items();
     c.module = modules.len() - 1;
     let main = c.main();
     // Checking an instance can add more; the list doubles as the queue.
     let mut next = 0;
-    while next < c.instances.len() {
+    while next < c.instances.len() && !c.endless {
         if matches!(c.instances[next].state, State::Unchecked) {
             c.function(next);
         }
@@ -108,6 +112,8 @@ struct Checker<'a> {
     instance_ids: HashMap<(usize, Vec<Ty>), usize>,
     f: Frame,
     errors: Vec<Diag>,
+    /// Set when generic code creates types without end; checking more would never finish.
+    endless: bool,
 }
 
 struct Named {
@@ -254,7 +260,10 @@ impl<'a> Checker<'a> {
             }
         }
         for id in 0..self.decls.len() {
-            if self.decls[id].func.body.is_some() && self.tparams(id).is_empty() {
+            if self.decls[id].func.body.is_none() {
+                let result = self.within(self.decls[id].module, Vec::new(), |c| c.external(id));
+                self.errors.extend(result.err());
+            } else if self.tparams(id).is_empty() {
                 self.instance(id, Vec::new());
             }
         }
@@ -428,17 +437,20 @@ impl<'a> Checker<'a> {
         Ok(targs)
     }
 
-    fn external(&mut self, decl: usize) -> Res<usize> {
-        if let Some(id) = self.extern_ids.get(&decl) {
-            return Ok(*id);
-        }
+    /// Registers an extern function.
+    fn external(&mut self, decl: usize) -> Res<()> {
         let signature = self.signature(decl, &[])?;
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
+        let by_value = signature.params.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
+        if by_value.chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..))) {
+            // Fields are reordered, and C has its own rules for passing structs in registers.
+            return err(func.span, "extern functions cannot take or return structs");
+        }
         let params = func.params.iter().zip(signature.params).map(|(p, t)| self.passed(t, p.mode)).collect();
+        self.extern_ids.insert(decl, self.externs.len());
         self.externs.push(Extern { name: func.name, params, ret });
-        self.extern_ids.insert(decl, self.externs.len() - 1);
-        Ok(self.externs.len() - 1)
+        Ok(())
     }
 
     /// Solves the remaining type variables and validates what depended on them.
@@ -475,6 +487,10 @@ impl<'a> Checker<'a> {
             if let Callee::Pending { decl, targs } = callee {
                 let targs = self.solved(targs, *decl, e.span)?;
                 *callee = Callee::Fn(self.instance(*decl, targs));
+                if self.instances.len() > MAX_INSTANCES {
+                    self.endless = true;
+                    return err(e.span, "this generic call keeps creating new types without end");
+                }
             }
         }
         Ok(())
@@ -528,7 +544,8 @@ impl<'a> Checker<'a> {
             if self.fields.contains_key(&t) {
                 continue;
             }
-            if self.types.depth(t) > MAX_TYPE_DEPTH {
+            if self.types.depth(t) > MAX_TYPE_DEPTH || self.fields.len() > MAX_INSTANCES {
+                self.endless = true;
                 return err(span, format!("this keeps creating larger types without end, such as {}", self.show(t)));
             }
             if matches!(self.types.kind(t), T::Struct(..)) {

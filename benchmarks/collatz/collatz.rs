@@ -1,0 +1,1 @@
+fn longest(limit: i64) -> i64 { let (mut best, mut at) = (0i64, 0i64); let mut i = 1i64; while i < limit { let mut n = i; let mut steps = 0i64; while n != 1 { n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }; steps += 1; } if steps > best { best = steps; at = i; } i += 1; } at } fn main() { print!("{}", longest(1000000)); }

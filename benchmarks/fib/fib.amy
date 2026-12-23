@@ -1,0 +1,4 @@
+extern function putchar(c: i32): i32;
+function digits(n: i64) { if (n >= 10) digits(n / 10); unsafe { putchar((n % 10) as i32 + 48); } }
+function fib(n: i64): i64 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+digits(fib(38));

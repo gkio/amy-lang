@@ -1,0 +1,10 @@
+struct A<T> { v: T }
+struct B<T> { v: T }
+function grow<T>(x: T): i64 {
+  const a: A<T> = { v: x };
+  const b: B<T> = { v: x };
+  return grow(a) + grow(b);
+}
+const n = grow(1);
+//! without end
+//? one report

@@ -1,0 +1,3 @@
+struct P { x: i64 }
+extern function f(p: P): void;
+//! 2: extern functions cannot take or return structs

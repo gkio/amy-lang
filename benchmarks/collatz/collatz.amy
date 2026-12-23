@@ -1,0 +1,12 @@
+extern function putchar(c: i32): i32;
+function digits(n: i64) { if (n >= 10) digits(n / 10); unsafe { putchar((n % 10) as i32 + 48); } }
+function longest(limit: i64): i64 {
+  let best: i64 = 0; let at: i64 = 0;
+  for (let i: i64 = 1; i < limit; i++) {
+    let n = i; let steps: i64 = 0;
+    while (n != 1) { n = n % 2 == 0 ? n / 2 : 3 * n + 1; steps++; }
+    if (steps > best) { best = steps; at = i; }
+  }
+  return at;
+}
+digits(longest(1000000));
