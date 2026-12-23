@@ -1,7 +1,7 @@
 //! The conversation with the editor. It only decides what has to be done; other processes do it. So it always listens.
 use super::analysis::{Job, Task};
 use super::documents::{position, Documents};
-use super::workers::Workers;
+use super::workers::{Said, Workers};
 use super::{wire, Event};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -49,9 +49,10 @@ struct Client {
 }
 
 /// What a process works for.
+#[derive(Clone)]
 pub enum Purpose {
-    /// Finding the mistakes in the program that starts at this file.
-    Check(PathBuf),
+    /// Finding the mistakes in this revision of the program that starts at this file.
+    Check(PathBuf, u64),
     /// Answering the request with this id.
     Answer(Value, Task),
 }
@@ -66,7 +67,8 @@ impl<W: Write> Server<W> {
         self.workers.deadline()
     }
 
-    /// Takes one event. Returns the exit code when the conversation is over.
+    /// Takes one event. Returns the exit code when the conversation is over. After the last event for now comes
+    /// `tick`, so that only the last of many edits is checked.
     pub fn handle(&mut self, event: Event) -> io::Result<Option<u8>> {
         match event {
             Event::Message(Ok(message)) => {
@@ -82,13 +84,14 @@ impl<W: Write> Server<W> {
                 }
                 return Ok(Some(1));
             }
-            Event::Done(id, answer) => {
-                if let Some((purpose, answer)) = self.workers.finish(id, answer) {
-                    self.done(purpose, answer.map_err(|status| format!("the compiler stopped unexpectedly ({status})")))?;
-                }
-            }
+            Event::Said(id, said) => match self.workers.hear(id, said) {
+                Some((purpose, Ok(Said::Answer(answer)))) => self.done(purpose, Ok(answer))?,
+                Some((Purpose::Check(root, _), Ok(Said::Names(names, _)))) => self.documents.learn(&root, names),
+                Some((Purpose::Answer(..), Ok(Said::Names(..)))) | None => {}
+                Some((purpose, Err(status))) => self.done(purpose, Err(format!("the compiler stopped unexpectedly ({status})")))?,
+            },
         }
-        self.tick()?;
+        self.start_answers()?;
         Ok(None)
     }
 
@@ -97,28 +100,38 @@ impl<W: Write> Server<W> {
         for purpose in self.workers.stop_overdue() {
             self.done(purpose, Err("the compiler took too long and was stopped".into()))?;
         }
-        while !self.workers.is_full() {
-            let (job, purpose) = if let Some((id, job)) = self.waiting.pop_front() {
-                let task = job.task;
-                (job, Purpose::Answer(id, task))
-            } else if let Some((root, job)) = self.documents.next() {
-                (job, Purpose::Check(root))
-            } else {
-                break;
-            };
-            if let Err((purpose, error)) = self.workers.start(job, purpose) {
-                self.done(purpose, Err(format!("cannot start the compiler: {error}")))?;
-            }
+        self.start_answers()?;
+        while let Some((root, revision, job)) = self.documents.next(|root| !self.workers.is_busy(root)) {
+            self.start(job, Purpose::Check(root, revision))?;
         }
-        if self.phase == Phase::Running {
+        if self.phase != Phase::Ending {
             self.workers.prepare();
         }
         Ok(())
     }
 
+    fn start_answers(&mut self) -> io::Result<()> {
+        while let Some(i) = self.waiting.iter().position(|(_, job)| !self.workers.is_busy(&job.root)) {
+            let (id, job) = self.waiting.remove(i).expect("just found");
+            let purpose = Purpose::Answer(id, job.task);
+            match self.documents.known(&job) {
+                Some(answer) => self.done(purpose, Ok(answer))?,
+                None => self.start(job, purpose)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, job: Job, purpose: Purpose) -> io::Result<()> {
+        match self.workers.start(job, purpose) {
+            Ok(()) => Ok(()),
+            Err((purpose, error)) => self.done(purpose, Err(format!("cannot start the compiler: {error}"))),
+        }
+    }
+
     fn done(&mut self, purpose: Purpose, answer: Result<Value, String>) -> io::Result<()> {
         match purpose {
-            Purpose::Check(root) => {
+            Purpose::Check(root, _) => {
                 self.documents.checked(&root, answer);
                 self.publish()
             }
@@ -163,7 +176,7 @@ impl<W: Write> Server<W> {
             (Phase::Ending, _) | (_, "initialize") => self.fail(id, INVALID_REQUEST, &format!("`{method}` cannot come now")),
             (_, "shutdown") => {
                 self.phase = Phase::Ending;
-                self.workers.stop(|_| true).into_iter().try_for_each(|purpose| self.done(purpose, Err("the server is shutting down".into())))?;
+                self.workers.forget(|_| true).into_iter().try_for_each(|purpose| self.done(purpose, Err("the server is shutting down".into())))?;
                 for (id, _) in std::mem::take(&mut self.waiting) {
                     self.fail(id, REQUEST_FAILED, "the server is shutting down")?;
                 }
@@ -184,6 +197,7 @@ impl<W: Write> Server<W> {
             related: of("/textDocument/publishDiagnostics/relatedInformation") == true,
             watches: of("/workspace/didChangeWatchedFiles/dynamicRegistration") == true,
         };
+        self.documents.disk = self.client.watches.then_some(0);
         self.phase = Phase::Running;
     }
 
@@ -194,6 +208,9 @@ impl<W: Write> Server<W> {
         let Some(job) = self.documents.question(uri, at, task) else {
             return self.fail(id, REQUEST_FAILED, &format!("{uri} is not open, or an edit of it got lost"));
         };
+        if let Some(answer) = self.documents.known(&job) {
+            return self.done(Purpose::Answer(id, job.task), Ok(answer));
+        }
         self.waiting.push_back((id, job));
         if self.waiting.len() > MAX_WAITING
             && let Some((id, _)) = self.waiting.pop_front()
@@ -232,7 +249,7 @@ impl<W: Write> Server<W> {
             _ => return Ok(()),
         };
         // Whoever starts again takes the new texts.
-        self.workers.stop(|purpose| matches!(purpose, Purpose::Check(root) if self.documents.is_outdated(root)));
+        self.workers.forget(|purpose| matches!(purpose, Purpose::Check(root, revision) if self.documents.is_outdated(root, *revision)));
         if let Err(why) = result {
             self.notify("window/logMessage", json!({ "type": 1, "message": why }))?;
         }
@@ -251,7 +268,7 @@ impl<W: Write> Server<W> {
     fn cancel(&mut self, id: &Value) -> io::Result<()> {
         let before = self.waiting.len();
         self.waiting.retain(|(waiting, _)| waiting != id);
-        let stopped = self.workers.stop(|purpose| matches!(purpose, Purpose::Answer(running, _) if running == id));
+        let stopped = self.workers.forget(|purpose| matches!(purpose, Purpose::Answer(running, _) if running == id));
         // What is not here has its answer already.
         if self.waiting.len() < before || !stopped.is_empty() {
             self.fail(id.clone(), CANCELLED, "cancelled")?;

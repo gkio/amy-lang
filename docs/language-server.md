@@ -53,31 +53,48 @@ There is no renaming, formatting or search for uses.
 
 ## How it works
 
-One process listens. It holds the open texts, and starts another `amy` for each check and each question. That one gets
-all open texts, reads the other files from the disk, answers and ends.
+One process listens. It holds the open texts and what is known about them, and never compiles. Others do that: usually
+two, and up to four when there is a lot to do. They get one job after another, each with all open texts, and read the
+other files from the disk.
 
 ```
 editor ⇄ server.rs ⇄ documents.rs        one process, as long as the editor is open
               ⇅
-          workers.rs ⇄ analysis.rs → the compiler up to the checker        one process per answer
+          workers.rs ⇄ analysis.rs → the compiler up to the checker        two processes, now and then replaced
 ```
 
-**Why a process per answer?** The compiler never frees text and names, since it normally ends soon. Each edit would leave
-the old revision behind. It also works recursively, and a program with 9,000 functions that call each other in long
-expressions overflows its stack, which nothing in Rust can catch. A process solves both, and one that is no longer needed can be
-stopped at any point. The price is about 1 ms per answer, because two processes always wait for work. Two other designs were
-built and measured: one with threads in one process, equally fast, but gone with the first overflow; and one that keeps
-checked files, which saved almost nothing, since what an edit changes has to be checked anyway.
+**Nothing is done twice, or without need.** That is how the servers for other languages are fast, and there are four parts to it here:
 
-**No cache.** Every answer comes from the complete program. So there is nothing that could be out of date, and nothing to
-compare with a fresh check. A file of 45,000 lines takes about 120 ms; [the measurements](../benchmarks/lsp/README.md) have the numbers.
+- *What a program imports stays checked.* All that the checker knows only grows: what a file adds comes after what was there
+  before. So a process checks the imports once, then the file that is being edited, answers, and goes back to where
+  only the imports were checked ([`check/keep.rs`](../src/check/keep.rs)). The next version of the file costs only itself.
+- *The standard library is taken to be right.* Only what it declares is read, not what its functions do, until a program
+  uses generic code of it with types of its own. A test checks all of it. That halves the time to the first answer.
+- *Questions about names are answered in advance.* After each check, the process sends what every name in the file means.
+  Hover and definition only look it up. Any change to a file of the program throws that away.
+- *Only the last text counts.* While someone types, a check starts when all edits that have arrived are made.
+
+**What if that is not enough?** Then the job is done from nothing, as `amy run` does it: when a file that is imported has a mistake
+itself, or when the program uses something of it in a way that changes how that has to be checked. The answer is the
+same, only later. A test asks about every program in `tests/cases`, whole and damaged, and compares all three ways.
+
+**Why other processes?** The compiler never frees text and names, since it normally ends soon. It also works
+recursively, and a program with 9,000 functions that call each other in long expressions overflows its stack, which
+nothing in Rust can catch. A process solves both: after 2 MB of text another one takes its place, and one that crashes or
+takes too long costs one answer. Threads in one process would be as fast, but gone with the first overflow.
+
+**Is an answer ever old?** Files that are open count as they are in the editor. Of other files, editors such as VS Code tell when they change
+on the disk, and then the server looks at them again. For an editor that does not, it looks at them for each answer.
+
+**What takes long?** One very large file, since all of the edited file is checked again. [The measurements](../benchmarks/lsp/README.md)
+have the numbers.
 
 **Errors come from the strict compiler, answers from a tolerant one.** It is the same code. When a question is asked, the
 parser ends a statement at a mistake and goes on with the next, and the checker gives whatever is wrong the type `never`,
 which fits everywhere.
 
 **Which files are checked again?** Each open file is the start of a program. The check reports every file it read, and those it missed.
-When one of them changes, the check starts over, and the old one is stopped. Errors are shown once all programs that read a file are done.
+When one of them changes, the check starts over, and nobody waits for the old one. Errors are shown once all programs that read a file are done.
 
 **Limits.** Four jobs run at once and 64 requests wait; the oldest beyond that gets an error. A job may take 10 seconds and
 a message may have 64 MB.
@@ -99,7 +116,7 @@ mistake("print($[x$])", "`x` is not defined");
 | Command | |
 | --- | --- |
 | `cargo test lsp::tests` | those cases, without starting a process |
-| `cargo test lsp::cases` | questions about all programs in `tests/cases`, whole and damaged; `AMY_QUESTIONS=100` asks more |
+| `cargo test lsp::cases` | questions about all programs in `tests/cases`, whole and damaged, and whether every way to an answer leads to the same; `AMY_QUESTIONS=10` asks more |
 | `cargo test --test lsp` | whole conversations with `amy lsp` |
 | `cd editors/vscode && npm run check && npm test` | the extension |
 | `npm run package && npm run smoke -- $PWD/../../target/release/amy` | the packaged extension in a real VS Code with its own settings |

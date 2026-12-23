@@ -1,5 +1,5 @@
 //! Runs the pipeline from source file to native binary.
-use crate::ast::{Import, Module, TyKind};
+use crate::ast::{Import, Module, Param, TyKind};
 use crate::check::{Entry, Loaded, Program};
 use crate::codegen::Generated;
 use crate::profile::phases::timed;
@@ -75,7 +75,7 @@ impl Files<'_> {
 }
 
 /// The standard library, part of the compiler.
-const STANDARD: &[(&str, &str)] = &[
+pub const STANDARD: &[(&str, &str)] = &[
     ("core", include_str!("../std/core.amy")),
     ("audio", include_str!("../std/audio.amy")),
     ("audio/mixer", include_str!("../std/audio/mixer.amy")),
@@ -264,6 +264,61 @@ impl Loader {
         Ok(Files { sources: &self.sources, modules, entries, tests: tests.as_ref().map(place) })
     }
 
+    /// Reads what every program can use.
+    pub fn library(&mut self) -> Vec<Loaded> {
+        self.everywhere().expect("the library is right");
+        self.modules.clone()
+    }
+
+    /// Reads all that a file imports, after `library`. `file` is its identity. Fails if something cannot be read or parsed,
+    /// but not because of a mistake in the file itself.
+    pub fn imports(&mut self, path: &Path, file: &Path, text: &'static str, open: Open) -> Result<Vec<Loaded>, Diag> {
+        let library = self.everywhere()?.into_iter().max().map_or(0, |last| last + 1);
+        self.modules.truncate(library);
+        self.sources.truncate(library);
+        self.loaded.retain(|_, id| id.is_some_and(|id| id < library));
+        self.loaded.insert((file.into(), 0, 0), None);
+        self.keys.clear();
+        self.loads.clear();
+        self.open = Some(open);
+        // Only for the names of what it imports, so nothing after the last of them matters, except functions of C.
+        let last = text.rfind("import").map_or(0, |last| text[last..].match_indices('"').nth(1).map_or(text.len(), |(quote, _)| last + quote + 1));
+        let end = if text.contains("extern") { text.len() } else { last };
+        let module = parse::parse_partly(&lex::lex_partly(Source { text: &text[..end], base: 0, standard: false }, None));
+        for import in &module.imports {
+            self.import(import, path.parent().unwrap_or(Path::new("")), false)?;
+        }
+        for name in unnamed(&module, text, false) {
+            self.standard(name, Span::default())?;
+        }
+        Ok(self.modules[library..].to_vec())
+    }
+
+    /// A version of the file whose imports were read last. `None` if it imports something else by now. If its text is
+    /// taken `partly`, there can be a place where a name is missing.
+    pub fn entry(&mut self, path: &Path, text: &'static str, partly: Option<Option<usize>>) -> Option<Result<Loaded, Diag>> {
+        // Each module so far has one source, and this one comes after them.
+        self.sources.truncate(self.modules.len());
+        let source = self.sources.open(path, text).ok()?;
+        let module = match partly {
+            Some(cursor) => Ok(parse::parse_partly(&lex::lex_partly(source, cursor))),
+            None => lex::lex(source).and_then(|tokens| parse::parse(&tokens)),
+        };
+        let module = match module {
+            Ok(module) => module,
+            Err(d) => return Some(Err(d)),
+        };
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let named = module.imports.iter().map(|import| match (file_of(import, folder), import.path.text()) {
+            (Some(path), _) => *self.loaded.get(self.keys.get(&path)?)?,
+            (None, name) if name.contains('/') => None,
+            (None, name) => *self.loaded.get(&standard_key(name))?,
+        });
+        let unnamed = unnamed(&module, text, false).map(|name| *self.loaded.get(&standard_key(name))?);
+        let imports = named.chain(unnamed).collect::<Option<_>>()?;
+        Some(Ok(Loaded { module: module.into(), imports, source, standard: false }))
+    }
+
     /// `from` is where the import was written; the entry file has none.
     fn file(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
         let unreadable = |e| Diag::new(from.unwrap_or_default(), format!("cannot read {}: {e}", path.display()));
@@ -321,13 +376,11 @@ impl Loader {
         let Some((_, text)) = STANDARD.iter().find(|(n, _)| *n == name) else {
             return Err(Diag::new(from, format!("there is no standard module \"{name}\"")));
         };
-        // Not absolute, unlike the paths of files.
-        let path = format!("std/{name}.amy");
-        let key = (PathBuf::from(&path), 0, 0);
+        let key = standard_key(name);
         if let Some(id) = self.loaded.get(&key) {
             return Ok(id.expect("standard modules do not import each other in circles"));
         }
-        let source = self.sources.standard(Path::new(&path), text).map_err(|e| Diag::new(from, e.to_string()))?;
+        let source = self.sources.standard(&key.0, text).map_err(|e| Diag::new(from, e.to_string()))?;
         self.module(key, Path::new(""), source, true)
     }
 
@@ -360,14 +413,8 @@ impl Loader {
                 imported => imported?,
             });
         }
-        // A method has no name to import.
-        if !standard && source.text.contains(".parallelMap") {
-            imports.push(self.standard("threads", Span::default())?);
-        }
-        // C may call a function on any thread.
-        let for_c = |p: &crate::ast::Param| p.ty.is_some_and(|t| matches!(t.kind, TyKind::ForC(..)));
-        if module.funcs.iter().any(|f| f.params.iter().any(for_c)) {
-            imports.push(self.standard("threads/pool", Span::default())?);
+        for name in unnamed(&module, source.text, standard) {
+            imports.push(self.standard(name, Span::default())?);
         }
         self.modules.push(Loaded { module: module.into(), imports, source, standard });
         Ok(self.modules.len() - 1)
@@ -376,8 +423,8 @@ impl Loader {
     /// The module that an import in a file of `folder` names.
     fn import(&mut self, import: &Import, folder: &Path, standard: bool) -> Result<usize, Diag> {
         let name = import.path.text();
-        if name.starts_with("./") || name.starts_with("../") {
-            self.file(&folder.join(format!("{name}.amy")), Some(import.span))
+        if let Some(path) = file_of(import, folder) {
+            self.file(&path, Some(import.span))
         } else if !standard && name.contains('/') {
             // Parts of the others, which nothing checks the use of.
             Err(Diag::new(import.span, format!("there is no standard module \"{name}\"")))
@@ -385,6 +432,27 @@ impl Loader {
             self.standard(name, import.span)
         }
     }
+}
+
+/// The standard modules that a file needs without naming them.
+fn unnamed(module: &Module, text: &str, standard: bool) -> impl Iterator<Item = &'static str> {
+    // A method has no name to import.
+    let maps = !standard && text.contains(".parallelMap");
+    // C may call a function on any thread.
+    let for_c = |p: &Param| p.ty.is_some_and(|t| matches!(t.kind, TyKind::ForC(..)));
+    let calls_back = module.funcs.iter().any(|f| f.params.iter().any(for_c));
+    maps.then_some("threads").into_iter().chain(calls_back.then_some("threads/pool"))
+}
+
+/// The file that an import in a file of `folder` names, unless that is a module of the standard library.
+fn file_of(import: &Import, folder: &Path) -> Option<PathBuf> {
+    let name = import.path.text();
+    (name.starts_with("./") || name.starts_with("../")).then(|| folder.join(format!("{name}.amy")))
+}
+
+/// Not absolute, unlike the paths of files.
+fn standard_key(name: &str) -> Key {
+    (format!("std/{name}.amy").into(), 0, 0)
 }
 
 /// The one name of a file, whichever way leads to it. The file itself need not exist.

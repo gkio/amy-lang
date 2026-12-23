@@ -110,6 +110,13 @@ pub struct Types {
     trail: Vec<usize>,
 }
 
+/// What there was at some point.
+pub struct Mark {
+    infos: usize,
+    vars: usize,
+    trail: usize,
+}
+
 impl Types {
     pub fn new() -> Self {
         let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new() };
@@ -291,6 +298,20 @@ impl Types {
         for v in self.trail.drain(snapshot..) {
             self.vars[v].bound = None;
         }
+    }
+
+    /// How much there is now, for `rewind`.
+    pub fn mark(&self) -> Mark {
+        Mark { infos: self.infos.len(), vars: self.vars.len(), trail: self.trail.len() }
+    }
+
+    /// Forgets all types and variables since `mark`, and what was solved since then.
+    pub fn rewind(&mut self, mark: &Mark) {
+        self.rollback(mark.trail);
+        for info in self.infos.drain(mark.infos..) {
+            self.index.remove(&info.kind);
+        }
+        self.vars.truncate(mark.vars);
     }
 
     fn occurs(&self, var: Ty, t: Ty) -> bool {

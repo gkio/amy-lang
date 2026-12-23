@@ -49,11 +49,11 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Checks all constants, once every name is known.
-    pub(super) fn check_constants(&mut self, entries: &[Entry]) {
+    /// Checks the constants from `first` on, once every name is known.
+    pub(super) fn check_constants(&mut self, first: usize, entries: &[Entry]) {
         // In a part of a file, all of them are tables: what the other parts do with them does not show there.
         let variables: Set<usize> = entries.iter().filter(|entry| entry.is_whole()).map(|entry| entry.file).collect();
-        for id in 0..self.constants.len() {
+        for id in first..self.constants.len() {
             let Constant { module, span, kind, name, .. } = self.constants[id];
             let checked = if kind != Kind::Table {
                 self.f = Frame::new(VOID);

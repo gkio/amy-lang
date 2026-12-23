@@ -11,6 +11,7 @@ mod fail;
 mod foreign;
 mod group;
 mod inspect;
+mod keep;
 mod own;
 mod part;
 mod send;
@@ -22,7 +23,8 @@ use crate::pool::{Id, List};
 use crate::profile::phases::{recording, timed};
 use crate::source::{err, Diag, Res, Source, Sources, Span};
 use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
-pub use ask::{meanings, offers, Kind};
+pub use ask::{meanings, offers, Kind, Meaning, Offer};
+pub use keep::Kept;
 use ask::Question;
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
@@ -95,7 +97,7 @@ pub struct Program {
 }
 
 /// What the types in use are made of.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Shapes {
     /// The fields of structs, and the members of choices.
     pub fields: Map<Ty, Fields>,
@@ -183,29 +185,19 @@ impl Entry {
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
 pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
     let mut implied = Set::default();
-    loop {
-        match timed("round of checking*", |_| format!("with {} things implied", implied.len()), || attempt(modules, sources, entries, tests, &implied)) {
+    let (c, [report, flush, finish, take_box, free_box, panic, outside], mains) = loop {
+        let round = |_: &_| format!("with {} things implied", implied.len());
+        let (mut c, needed, mains) = timed("round of checking*", round, || {
+            let mut c = Checker::new(modules.iter().collect(), sources, implied.clone());
+            let (needed, mains) = c.run(entries, tests);
+            (c, needed, mains)
+        });
+        match c.outcome() {
+            Ok(errors) if errors.is_empty() => break (c, needed, mains),
+            Ok(errors) => return Err(errors),
             Err(found) => implied.extend(found),
-            Ok(result) => return result,
         }
-    }
-}
-
-/// Checks a program once. Fails with what it found to be implied and did not know before.
-fn attempt(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>, implied: &Set<Implied>) -> Result<Result<Program, Vec<Diag>>, Set<Implied>> {
-    let mut c = Checker::new(modules, sources, implied);
-    let ([report, flush, finish, take_box, free_box, panic, outside], mains) = c.run(entries, tests);
-    if !c.found.is_empty() && c.endless.is_none() {
-        c.follow_links();
-        return Err(c.found);
-    }
-    if !c.errors.is_empty() {
-        c.errors.truncate(c.endless.map_or(usize::MAX, |before| before + 1));
-        // Several callers can run into the same mistake in a callee's declaration.
-        c.errors.sort_by_key(|d| d.span.lo);
-        c.errors.dedup_by_key(|d| d.span);
-        return Ok(Err(c.errors));
-    }
+    };
     let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
@@ -213,11 +205,11 @@ fn attempt(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Opti
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads: c.starts_threads }))
+    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads: c.starts_threads })
 }
 
 struct Checker<'a> {
-    modules: &'a [Loaded],
+    modules: Vec<&'a Loaded>,
     sources: &'a Sources,
     /// The module whose names are in scope, and the type arguments in effect.
     module: usize,
@@ -254,7 +246,7 @@ struct Checker<'a> {
     /// Set when generic code creates types without end, to the number of errors before that one. Checking
     /// more would never finish, and what else is found on the way out only follows from it.
     endless: Option<usize>,
-    implied: &'a Set<Implied>,
+    implied: Set<Implied>,
     /// What this attempt adds to that.
     found: Set<Implied>,
     /// Types that `complete` is done with.
@@ -390,6 +382,8 @@ struct Frame {
     outer: Option<Box<Outer>>,
     /// While a question is answered, the expressions the check got to.
     seen: Set<Span>,
+    /// And the members that it looked up for the answer.
+    looked: Set<Span>,
 }
 
 /// What locals are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
@@ -398,7 +392,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default(), looked: Set::default() }
     }
 }
 
@@ -435,7 +429,7 @@ fn stop_early(e: &mut E) {
 }
 
 impl<'a> Checker<'a> {
-    fn new(modules: &'a [Loaded], sources: &'a Sources, implied: &'a Set<Implied>) -> Self {
+    fn new(modules: Vec<&'a Loaded>, sources: &'a Sources, implied: Set<Implied>) -> Self {
         Checker {
             modules,
             sources,
@@ -477,12 +471,22 @@ impl<'a> Checker<'a> {
 
     /// Checks everything. Returns the functions that every program needs, and those that run.
     fn run(&mut self, entries: &[Entry], tests: Option<usize>) -> ([usize; 7], Vec<Function>) {
-        self.declare_items(entries);
-        let needed = ["reportError", "flush", "finish", "takeBox", "freeBox", "panic", "outside"].map(|name| self.core(name));
+        self.declare_items(0, entries);
+        let needed = self.needed();
         self.test = tests.map(|tests| {
             let [test, run] = ["test", "run"].map(|name| self.function_of(tests, name));
             (test, self.instance(run, Vec::new(), Span::default()))
         });
+        (needed, self.entries(entries, tests, 0))
+    }
+
+    /// The functions that every program needs.
+    fn needed(&mut self) -> [usize; 7] {
+        ["reportError", "flush", "finish", "takeBox", "freeBox", "panic", "outside"].map(|name| self.core(name))
+    }
+
+    /// Checks the statements that run, and then the instances from `next` on.
+    fn entries(&mut self, entries: &[Entry], tests: Option<usize>, mut next: usize) -> Vec<Function> {
         self.module = self.modules.len() - 1;
         self.look_at_declarations();
         let mut mains = Vec::new();
@@ -492,14 +496,27 @@ impl<'a> Checker<'a> {
                 Err(e) => self.errors.push(e),
             }
         }
-        // Checking an instance can add more; the list doubles as the queue.
-        let mut next = 0;
         self.functions(&mut next);
         self.look_at_unused();
         self.functions(&mut next);
-        (needed, mains)
+        mains
     }
 
+    /// What the check came to: all mistakes. Fails with what turned out to be implied and was not known before.
+    fn outcome(&mut self) -> Result<Vec<Diag>, Set<Implied>> {
+        if !self.found.is_empty() && self.endless.is_none() {
+            self.follow_links();
+            return Err(std::mem::take(&mut self.found));
+        }
+        let mut errors = std::mem::take(&mut self.errors);
+        errors.truncate(self.endless.map_or(usize::MAX, |before| before + 1));
+        // Several callers can run into the same mistake in a callee's declaration.
+        errors.sort_by_key(|d| d.span.lo);
+        errors.dedup_by_key(|d| d.span);
+        Ok(errors)
+    }
+
+    /// Checks the instances from `next` on. Checking one can add more; the list doubles as the queue.
     fn functions(&mut self, next: &mut usize) {
         while *next < self.instances.len() && self.endless.is_none() {
             if matches!(self.instances[*next].state, State::Unchecked(..)) {
@@ -510,7 +527,8 @@ impl<'a> Checker<'a> {
     }
 
     fn ast(&self) -> &'a Ast {
-        &self.modules[self.module].module.ast
+        let module: &'a Loaded = self.modules[self.module];
+        &module.module.ast
     }
 
     /// Notes something implied, so that the next attempt knows. If this one already did, it was no help.
@@ -599,10 +617,14 @@ impl<'a> Checker<'a> {
 
     // ---- declarations ----
 
+    /// Declares what is in the modules from `first` on. `entries` are those of them that run.
+    ///
     /// Registers every name before resolving any, so order in and between files does not matter.
-    fn declare_items(&mut self, entries: &[Entry]) {
+    fn declare_items(&mut self, first: usize, entries: &[Entry]) {
         let run: Set<usize> = entries.iter().map(|entry| entry.file).collect();
-        for (id, loaded) in self.modules.iter().enumerate() {
+        let (structs, unions, constants, decls) = (self.structs.len(), self.unions.len(), self.constants.len(), self.decls.len());
+        for id in first..self.modules.len() {
+            let loaded: &'a Loaded = self.modules[id];
             self.module = id;
             self.scopes.push(Map::default());
             let m = &loaded.module;
@@ -656,12 +678,12 @@ impl<'a> Checker<'a> {
             }
             self.declare_constants(run.contains(&id));
         }
-        self.check_constants(entries);
+        self.check_constants(constants, entries);
         let builtin = |id: usize| self.structs[id].decl.name.text();
         let first = ["Array", "String", "Map"];
         assert_eq!([ARRAY, STRING, MAP].map(builtin), first, "std/core.amy declares these first");
         // Code without type parameters is checked even if nothing uses it.
-        for id in 0..self.structs.len() {
+        for id in structs..self.structs.len() {
             if self.structs[id].decl.tparams.is_empty() {
                 let ty = self.types.add(T::Struct(id, Vec::new()));
                 let result = self.complete(ty, self.structs[id].decl.span);
@@ -671,7 +693,7 @@ impl<'a> Checker<'a> {
                 self.errors.extend(result.err());
             }
         }
-        for id in 0..self.unions.len() {
+        for id in unions..self.unions.len() {
             let union = self.unions[id].0;
             if union.tparams.is_empty() {
                 let ty = self.types.add(T::Union(id, Vec::new()));
@@ -679,7 +701,7 @@ impl<'a> Checker<'a> {
                 self.errors.extend(result.err());
             }
         }
-        for id in 0..self.decls.len() {
+        for id in decls..self.decls.len() {
             if self.decls[id].func.body.is_none() {
                 let result = self.within(self.decls[id].module, Vec::new(), |c| c.external(id));
                 self.errors.extend(result.err());

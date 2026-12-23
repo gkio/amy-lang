@@ -112,6 +112,13 @@ impl Sources {
         &self.files[self.file(Span { lo: source.base, hi: source.base })].0
     }
 
+    /// Forgets all but the first `count` files.
+    pub fn truncate(&mut self, count: usize) {
+        self.files.truncate(count);
+        self.paths.truncate(count);
+        self.lines.truncate(count);
+    }
+
     /// The file that `span` is in, and where that was read from.
     pub fn source(&self, span: Span) -> (&Path, Source) {
         let file = self.file(span);

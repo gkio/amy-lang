@@ -43,7 +43,7 @@ impl Checker<'_> {
         let ret = types.pop().expect("the result is always there");
         // C may call it on a thread of its own.
         if self.prepare.is_none() {
-            let pool = self.scopes.iter().zip(self.modules).find_map(|(scope, m)| scope.get(&Name::new("usePool")).filter(|_| m.standard));
+            let pool = self.scopes.iter().zip(&self.modules).find_map(|(scope, m)| scope.get(&Name::new("usePool")).filter(|_| m.standard));
             let Item::Func(use_pool) = pool.expect("loaded with every file that declares such a function").item else { unreachable!() };
             self.prepare = Some(self.instance(use_pool, Vec::new(), Span::default()));
             self.starts_threads = true;

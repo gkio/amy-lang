@@ -11,7 +11,7 @@ impl Checker<'_> {
     pub(super) fn part_of_file(&mut self, entry: &Entry, statements: &[&Stmt], tests: usize) -> Res<Vec<E>> {
         // What has to be done before the program ends would only be done for the part that a test ends.
         let cleans_up = |loaded: &&Loaded| self.sources.path(loaded.source) == "std/cleanup/registry.amy";
-        if let (Some(_), Some(first)) = (self.modules.iter().find(cleans_up), statements.first()) {
+        if let (Some(_), Some(first)) = (self.modules.iter().copied().find(cleans_up), statements.first()) {
             return self.in_one_piece(first.span);
         }
         let is_let = |stmt: &&Stmt| matches!(stmt.kind, StmtKind::Let { .. });

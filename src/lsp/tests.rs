@@ -1,6 +1,6 @@
 //! What the editor gets for a piece of Amy. To add a case, write the program with `$0` where the cursor is, and with
 //! `$[` and `$]` around the place that the answer has to point to. `//- name.amy` starts another file.
-use super::analysis::{Job, Task};
+use super::analysis::{Desk, Job, Task};
 use super::text::{Position, Text};
 use super::{uri, wire};
 use serde_json::{json, Value};
@@ -69,8 +69,22 @@ fn run(fixture: &Fixture, task: Task) -> Value {
         return run_through(Command::new(amy).arg("lsp"), fixture, task);
     }
     let open = fixture.files.iter().map(|(name, text)| (address(name), text.as_str().into())).collect();
-    let job = Job { root: address(&fixture.files[0].0), open, task };
-    crate::on_big_stack(|| Job::from_json(&job.to_json()).expect("the same job").run())
+    let job = Job { root: address(&fixture.files[0].0), open, disk: None, task };
+    crate::on_big_stack(|| {
+        let answer = Job::from_json(&job.to_json()).expect("the same job").run();
+        // There are two faster ways to the same answer.
+        let mut desk = Desk::new();
+        let quick = desk.answer(&job);
+        if let Task::Check = task {
+            assert_eq!(quick["problems"], answer["problems"]);
+        } else {
+            assert_eq!(quick, answer);
+        }
+        if let Task::Hover(_) | Task::Definition(_) = task && let Some(names) = desk.names(&job) {
+            assert_eq!(names.answer(task, &Text::new(fixture.files[0].1.as_str())).as_ref(), Some(&answer));
+        }
+        answer
+    })
 }
 
 /// Does the same with a real server, over its standard input and output.
@@ -491,6 +505,13 @@ fn conversation(command: &[&str], limit: Duration, messages: &[Value], answers: 
     received
 }
 
+/// Nothing calls these functions, but what they return is known anyway.
+#[test]
+fn hover_shows_what_unused_functions_return() {
+    hover("function fi$0rst<T>(xs: T[], n: i64) { return n }", "function first<T>(xs: T[], n: i64): i64");
+    hover("function tw$0o<T>(x: T) { return two(x) }", "function two<T>(x: T)");
+}
+
 fn opened_and_asked(questions: usize) -> Vec<Value> {
     let file = json!({ "uri": address("main.amy"), "languageId": "amy", "version": 1, "text": "print(1)" });
     let place = json!({ "textDocument": file, "position": { "line": 0, "character": 0 } });
@@ -523,6 +544,6 @@ fn every_question_gets_one_answer() {
     ids.sort();
     assert_eq!(ids, (0..100).collect::<Vec<_>>());
     let refused = received.iter().filter(|m| m["error"]["message"] == "too many requests wait for an answer").count();
-    // The check of the open file takes one of the four places.
-    assert_eq!(refused, 100 - 64 - 3);
+    // The check of the open file can take one of the four places.
+    assert!([100 - 64 - 3, 100 - 64 - 4].contains(&refused), "{refused}");
 }

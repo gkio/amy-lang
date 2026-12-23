@@ -1,6 +1,6 @@
 //! The files that are open, and what is known to be wrong with them. Each open file is the start of a program, which is
 //! checked again whenever a file changes that it read, or would have read if it had existed.
-use super::analysis::{Job, Task};
+use super::analysis::{Job, Names, Task};
 use super::text::{Position, Text};
 use super::uri;
 use crate::build::identity;
@@ -15,6 +15,10 @@ pub struct Documents {
     open: BTreeMap<PathBuf, Document>,
     /// What the editor shows now.
     published: HashMap<PathBuf, Published>,
+    /// How many changes there were so far.
+    changes: u64,
+    /// How many of them were on the disk, if the editor tells of those.
+    pub disk: Option<u64>,
 }
 
 struct Document {
@@ -24,8 +28,14 @@ struct Document {
     /// `false` after an edit that makes no sense. Until the editor sends the whole text, nobody knows what it shows.
     in_sync: bool,
     state: State,
+    /// The number of the last change, here or in a file that the program reads.
+    revision: u64,
+    /// The answers about its names, if they are known.
+    names: Option<Names>,
     /// The files that the last check read or missed.
     read: HashSet<PathBuf>,
+    /// The same as it came.
+    addresses: Value,
     /// What it found, by file.
     problems: Vec<Problems>,
 }
@@ -55,11 +65,17 @@ fn key(uri: &str) -> Option<PathBuf> {
     identity(&uri::path(uri)?).ok()
 }
 
+impl Document {
+    fn change(&mut self, revision: u64) {
+        (self.state, self.revision, self.names) = (State::Waiting, revision, None);
+    }
+}
+
 impl Documents {
     pub fn open(&mut self, uri: &str, version: i64, text: &str) -> Result<(), String> {
         let file = key(uri).ok_or_else(|| format!("{uri} is not a file"))?;
         let (read, problems) = (HashSet::new(), Vec::new());
-        self.open.insert(file.clone(), Document { uri: uri.into(), version, text: Text::new(text), in_sync: true, state: State::Waiting, read, problems });
+        self.open.insert(file.clone(), Document { uri: uri.into(), version, text: Text::new(text), in_sync: true, state: State::Waiting, revision: 0, names: None, read, addresses: Value::Null, problems });
         self.changed(&file);
         Ok(())
     }
@@ -96,6 +112,7 @@ impl Documents {
 
     /// A file changed on the disk.
     pub fn changed_on_disk(&mut self, uri: &str) {
+        self.disk = self.disk.map(|changes| changes + 1);
         if let Some(file) = key(uri)
             && !self.open.contains_key(&file)
         {
@@ -105,14 +122,16 @@ impl Documents {
 
     /// Any file may have changed on the disk.
     pub fn all_changed(&mut self) {
-        self.open.values_mut().for_each(|document| document.state = State::Waiting);
+        self.changes += 1;
+        self.open.values_mut().for_each(|document| document.change(self.changes));
     }
 
     fn changed(&mut self, file: &Path) {
+        self.changes += 1;
         for (root, document) in &mut self.open {
             // Nobody knows yet what a check that is still running reads.
             if root == file || document.state == State::Checking || document.read.contains(file) {
-                document.state = State::Waiting;
+                document.change(self.changes);
             }
         }
     }
@@ -123,22 +142,38 @@ impl Documents {
         Some(self.job(document, task(document.text.offset(at))))
     }
 
-    fn job(&self, root: &Document, task: Task) -> Job {
-        let open = self.open.values().map(|document| (document.uri.clone(), Arc::clone(&document.text.content)));
-        Job { root: root.uri.clone(), open: open.collect(), task }
+    /// The answer to such a question, if it is known by now and nothing has changed since it was asked.
+    pub fn known(&self, job: &Job) -> Option<Value> {
+        let document = self.open.get(&key(&job.root)?)?;
+        let same = job.open.len() == self.open.len() && job.open.iter().zip(self.open.values()).all(|((_, then), now)| Arc::ptr_eq(then, &now.text.content));
+        // Without news of files that change on the disk, nobody can say whether an answer is still right.
+        let current = same && job.disk.is_some() && job.disk == self.disk;
+        document.names.as_ref().filter(|_| current)?.answer(job.task, &document.text)
     }
 
-    /// The next program to check, if one changed.
-    pub fn next(&mut self) -> Option<(PathBuf, Job)> {
-        let (file, document) = self.open.iter().find(|(_, document)| document.state == State::Waiting && document.in_sync)?;
-        let next = (file.clone(), self.job(document, Task::Check));
+    fn job(&self, root: &Document, task: Task) -> Job {
+        let open = self.open.values().map(|document| (document.uri.clone(), Arc::clone(&document.text.content)));
+        Job { root: root.uri.clone(), open: open.collect(), disk: self.disk, task }
+    }
+
+    /// The next program to check, if one changed that is `ready`, and its revision.
+    pub fn next(&mut self, ready: impl Fn(&str) -> bool) -> Option<(PathBuf, u64, Job)> {
+        let (file, document) = self.open.iter().find(|(_, document)| document.state == State::Waiting && document.in_sync && ready(&document.uri))?;
+        let next = (file.clone(), document.revision, self.job(document, Task::Check));
         self.open.get_mut(&next.0).expect("just found").state = State::Checking;
         Some(next)
     }
 
-    /// Whether the check of a program is no longer of use, because something changed since it began.
-    pub fn is_outdated(&self, root: &Path) -> bool {
-        self.open.get(root).is_none_or(|document| document.state != State::Checking)
+    /// Whether something changed since that revision of a program.
+    pub fn is_outdated(&self, root: &Path, revision: u64) -> bool {
+        self.open.get(root).is_none_or(|document| document.revision != revision)
+    }
+
+    /// Takes the answers about all names of a program that was just checked.
+    pub fn learn(&mut self, root: &Path, names: Option<Names>) {
+        if let Some(document) = self.open.get_mut(root) {
+            document.names = names;
+        }
     }
 
     /// Takes the answer of a check, or why there is none.
@@ -146,9 +181,11 @@ impl Documents {
         let Some(document) = self.open.get_mut(root) else { return };
         document.state = State::Checked;
         match answer {
-            Ok(answer) => {
-                let read = answer["read"].as_array().into_iter().flatten();
-                document.read = read.filter_map(|uri| uri::path(uri.as_str()?)).collect();
+            Ok(mut answer) => {
+                if answer["read"] != document.addresses {
+                    document.addresses = answer["read"].take();
+                    document.read = document.addresses.as_array().into_iter().flatten().filter_map(|uri| uri::path(uri.as_str()?)).collect();
+                }
                 let problems = answer["problems"].as_array().into_iter().flatten();
                 document.problems = problems.filter_map(|of| {
                     let uri = of[0].as_str()?;

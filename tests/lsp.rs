@@ -307,6 +307,58 @@ fn never_runs_the_program() {
 
 // ---- texts that change ----
 
+/// With news of files that change on the disk, the server can answer about names from what it knows.
+#[test]
+fn what_is_known_about_names_is_never_old() {
+    let watches = json!({ "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } } });
+    let mut session = Session::start_with("known", watches);
+    write(&session.folder.join("twice.amy"), &format!("export {TWICE}"));
+    let text = "import { twice } from \"./twice\"\nconst n = twice(1)\nprint(n)\n";
+    session.open("main.amy", text);
+    assert_eq!(session.diagnostics("main.amy", 1), json!([]));
+    let about_n = |session: &mut Session, expected: &str| {
+        // Once before the list of names can be there, and often enough that it is in the end.
+        for _ in 0..100 {
+            assert_eq!(session.hover("main.amy", 2, 6), expected);
+        }
+        // The list has nothing about names that could stand somewhere.
+        let offers = session.ask_at("completion", "main.amy", 2, 7);
+        assert!(offers.as_array().is_some_and(|offers| offers.iter().any(|offer| offer["label"] == "n")), "{offers}");
+    };
+    about_n(&mut session, "n: i64");
+    // Another text that says the same in another place.
+    session.edit("main.amy", 2, 0, (0, 0), "\n");
+    assert_eq!(session.hover("main.amy", 2, 6), "n: i64");
+    assert_eq!(session.hover("main.amy", 3, 6), "n: i64");
+    session.edit("main.amy", 3, 0, (0, 0), "// ");
+    session.change("main.amy", 4, json!([{ "text": text.replace("(1)", "(1) as f64") }]));
+    about_n(&mut session, "n: f64");
+    session.change("main.amy", 5, json!([{ "text": text }]));
+    write(&session.folder.join("twice.amy"), "export function twice(n: i64): string { return `${n}${n}` }\n");
+    let changed = json!({ "changes": [{ "uri": session.uri("twice.amy"), "type": 2 }] });
+    session.tell("workspace/didChangeWatchedFiles", changed);
+    about_n(&mut session, "n: string");
+    session.close("main.amy");
+    session.open("main.amy", &text.replace("twice(1)", "true"));
+    about_n(&mut session, "n: bool");
+    assert_eq!(session.end().0, Some(0));
+}
+
+/// Each process reads only so much. Nobody notices when another one takes its place.
+#[test]
+fn goes_on_after_a_lot_of_text() {
+    let mut session = Session::start("much");
+    let functions: String = (0..3000).map(|i| format!("function f{i}(n: i64): i64 {{ return n + {i} }}\n")).collect();
+    session.open("main.amy", &functions);
+    for version in 2..40 {
+        session.change("main.amy", version, json!([{ "text": format!("{functions}const n = {version} + true\n") }]));
+        assert_eq!(session.diagnostics("main.amy", version)[0]["range"]["start"]["line"], 3000, "{version}");
+        assert_eq!(session.hover("main.amy", 3000, 7), "", "{version}");
+        assert_eq!(session.hover("main.amy", 2999, 11), "function f2999(n: i64): i64", "{version}");
+    }
+    assert_eq!(session.end().0, Some(0));
+}
+
 #[test]
 fn only_the_last_of_many_edits_counts() {
     let mut session = Session::start("rapid");

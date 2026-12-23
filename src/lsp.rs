@@ -1,7 +1,8 @@
 //! The language server: answers an editor on standard input and output, in the Language Server Protocol 3.17.
 //!
 //! This process holds the open texts and the conversation, and never compiles. For everything that needs the compiler
-//! it starts itself once more, with one job and all open texts, and that process ends with its answer.
+//! it starts itself once more. Such a process gets one job after another, each with all open texts, and keeps what it
+//! knows about the files that a program imports. When it has read a lot, another one takes its place.
 mod analysis;
 #[cfg(test)]
 mod cases;
@@ -14,15 +15,15 @@ mod uri;
 mod wire;
 mod workers;
 
-use analysis::Job;
+use analysis::{Desk, Job, Task};
 use serde_json::Value;
 use server::Server;
 use std::ffi::OsString;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
-use workers::Workers;
+use workers::{Said, Workers};
 
 /// How long one job can take.
 const LIMIT: Duration = Duration::from_secs(10);
@@ -34,8 +35,8 @@ pub enum Event {
     Message(serde_json::Result<Value>),
     /// Nothing more can be read, and why, if that is a mistake.
     End(Option<String>),
-    /// The answer to a job, if there is one.
-    Done(u64, Option<Value>),
+    /// What a process said, or that there will be no more.
+    Said(u64, Option<Said>),
 }
 
 pub fn serve() -> ExitCode {
@@ -56,14 +57,20 @@ fn converse(input: impl Read + Send + 'static, output: impl Write, command: Vec<
     let mut server = Server::new(output, Workers::new(command, limit, events.clone()));
     std::thread::spawn(move || listen(input, events));
     loop {
-        let next = match server.deadline() {
-            Some(deadline) => queue.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-            None => queue.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        let handled = match next {
+        // First all that is there: while someone types, only the last text matters.
+        let handled = match queue.try_recv() {
             Ok(event) => server.handle(event),
-            Err(RecvTimeoutError::Timeout) => server.tick().map(|()| None),
-            Err(RecvTimeoutError::Disconnected) => unreachable!("the workers keep a sender"),
+            Err(_) => server.tick().and_then(|()| {
+                let next = match server.deadline() {
+                    Some(deadline) => queue.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    None => queue.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match next {
+                    Ok(event) => server.handle(event),
+                    Err(RecvTimeoutError::Timeout) => Ok(None),
+                    Err(RecvTimeoutError::Disconnected) => unreachable!("the workers keep a sender"),
+                }
+            }),
         };
         match handled {
             Ok(None) => {}
@@ -89,20 +96,28 @@ fn listen(input: impl Read, events: SyncSender<Event>) {
     }
 }
 
-/// Does one job from standard input.
+/// Does the jobs from standard input.
 pub fn work() -> ExitCode {
-    let mut job = Vec::new();
-    // Without a job, the server has ended.
-    if io::stdin().read_to_end(&mut job).is_err() || job.is_empty() {
-        return ExitCode::SUCCESS;
+    let (sender, jobs) = channel();
+    // The server never waits for a process to read.
+    std::thread::spawn(move || io::stdin().lock().lines().map_while(Result::ok).try_for_each(|job| sender.send(job)));
+    let mut desk = Desk::new();
+    let mut out = io::stdout().lock();
+    for job in jobs {
+        let Some(job) = serde_json::from_str(&job).ok().and_then(|job| Job::from_json(&job)) else {
+            eprintln!("error: this is no job for `amy lsp --worker`");
+            return ExitCode::FAILURE;
+        };
+        let answered = writeln!(out, "{}", desk.answer(&job)).and_then(|()| {
+            let names = if let Task::Check = job.task { desk.names(&job) } else { None };
+            writeln!(out, "{}", serde_json::to_string(&(names.map(|names| names.0), !desk.is_full()))?)
+        });
+        if answered.is_err() {
+            return ExitCode::FAILURE;
+        }
+        if desk.is_full() {
+            break;
+        }
     }
-    let Some(job) = serde_json::from_slice(&job).ok().and_then(|job| Job::from_json(&job)) else {
-        eprintln!("error: this is no job for `amy lsp --worker`");
-        return ExitCode::FAILURE;
-    };
-    let answer = job.run().to_string();
-    match io::stdout().write_all(answer.as_bytes()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
+    ExitCode::SUCCESS
 }

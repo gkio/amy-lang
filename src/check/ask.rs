@@ -39,10 +39,19 @@ pub enum Kind {
     Type,
 }
 
+/// What a question is about. All places count from the start of the first module.
+#[derive(Clone, Copy)]
+pub(super) enum About {
+    /// What stands at this place.
+    Name(u32),
+    /// What could stand at this place.
+    Gap(u32),
+    /// Every name between these two.
+    All(u32, u32),
+}
+
 pub(super) struct Question<'a> {
-    cursor: u32,
-    /// Whether it is about what could stand there. Otherwise it is about what stands there.
-    open: bool,
+    about: About,
     found: Vec<(Span, Found)>,
     offers: Vec<Offer>,
     /// Where the names of variables are, by where they were declared.
@@ -51,6 +60,7 @@ pub(super) struct Question<'a> {
     parameters: &'a [Enum],
 }
 
+#[derive(PartialEq)]
 enum Found {
     /// A variable and where it was declared.
     Local(Name, Ty, Span),
@@ -76,42 +86,64 @@ struct Context {
 /// What stands at `cursor`, a place in the text of the last module. Generic code can have several answers, one for each set of
 /// types that it is used with.
 pub fn meanings(modules: &[Loaded], sources: &Sources, cursor: usize) -> Vec<Meaning> {
-    asked(modules, sources, cursor, false, |c, question| {
-        let mut meanings = Vec::<Meaning>::new();
-        for (at, found) in question.found {
-            if let Some((text, declared)) = c.describe(found)
-                && !meanings.iter().any(|m| m.text == text)
-            {
-                let declared = declared.map(|span| question.places.get(&span).copied().unwrap_or(span));
-                meanings.push(Meaning { at, text, declared });
-            }
-        }
-        meanings
-    })
+    asked(modules, sources, About::Name, cursor, |c| c.meanings())
 }
 
 /// What could stand at `cursor`, a place in the text of the last module.
 pub fn offers(modules: &[Loaded], sources: &Sources, cursor: usize) -> Vec<Offer> {
-    asked(modules, sources, cursor, true, |_, question| question.offers)
+    asked(modules, sources, About::Gap, cursor, |c| c.offers())
 }
 
-fn asked<R>(modules: &[Loaded], sources: &Sources, cursor: usize, open: bool, then: impl FnOnce(&mut Checker, Question) -> R) -> R {
-    let Loaded { module, source, .. } = modules.last().expect("the program itself");
-    let Module { funcs, structs, extends, .. } = &**module;
+fn asked<R>(modules: &[Loaded], sources: &Sources, about: fn(u32) -> About, cursor: usize, answer: impl FnOnce(&mut Checker) -> R) -> R {
+    let entry = modules.last().expect("the program itself");
+    let parameters = parameters(&entry.module);
+    let mut c = Checker::new(modules.iter().collect(), sources, Set::default());
+    c.question = Some(Question::new(about(entry.source.base + cursor as u32), &parameters));
+    // Whether the program is right, and what it would run as, is not the question.
+    let _ = c.run(&[Entry::whole(modules.len() - 1)], None);
+    answer(&mut c)
+}
+
+/// The names of all type parameters in a module, each as a type of its own.
+pub(super) fn parameters(module: &Module) -> Vec<Enum> {
+    let Module { funcs, structs, extends, .. } = module;
     let methods = structs.iter().flat_map(|s| &s.methods).chain(extends.iter().flat_map(|e| &e.methods));
     let names = funcs.iter().chain(methods).flat_map(|f| &f.tparams).chain(structs.iter().flat_map(|s| &s.tparams)).chain(extends.iter().flat_map(|e| &e.tparams));
     let names: Set<_> = names.collect();
-    let parameters: Vec<_> = names.into_iter().map(|name| Enum { name: *name, members: Vec::new(), exported: false, span: Span::default() }).collect();
-    let implied = Set::default();
-    let mut c = Checker::new(modules, sources, &implied);
-    c.question = Some(Question { cursor: source.base + cursor as u32, open, found: Vec::new(), offers: Vec::new(), places: Map::default(), parameters: &parameters });
-    // Whether the program is right, and what it would run as, is not the question.
-    let _ = c.run(&[Entry::whole(modules.len() - 1)], None);
-    let question = c.question.take().expect("set above");
-    then(&mut c, question)
+    names.into_iter().map(|name| Enum { name: *name, members: Vec::new(), exported: false, span: Span::default() }).collect()
+}
+
+impl<'a> Question<'a> {
+    pub fn new(about: About, parameters: &'a [Enum]) -> Self {
+        Question { about, found: Vec::new(), offers: Vec::new(), places: Map::default(), parameters }
+    }
 }
 
 impl Checker<'_> {
+    // ---- the answer ----
+
+    /// What was found, in the order of the places. One place can have several meanings.
+    pub(super) fn meanings(&mut self) -> Vec<Meaning> {
+        let Question { mut found, places, .. } = self.question.take().expect("only called with one");
+        found.sort_by_key(|(at, _)| (at.lo, at.hi));
+        // Many expressions are checked more than once.
+        found.dedup();
+        let mut meanings = Vec::<Meaning>::new();
+        for (at, found) in found {
+            if let Some((text, declared)) = self.describe(found)
+                && !meanings.iter().rev().take_while(|m| m.at == at).any(|m| m.text == text)
+            {
+                let declared = declared.map(|span| places.get(&span).copied().unwrap_or(span));
+                meanings.push(Meaning { at, text, declared });
+            }
+        }
+        meanings
+    }
+
+    pub(super) fn offers(&mut self) -> Vec<Offer> {
+        self.question.take().expect("only called with one").offers
+    }
+
     // ---- going on after a mistake ----
 
     /// While a question is answered, a mistake only counts as reported, and `instead` takes the place of what is wrong.
@@ -223,11 +255,18 @@ impl Checker<'_> {
     // ---- finding the name in question ----
 
     fn is_about(&self, at: Span) -> bool {
-        self.question.as_ref().is_some_and(|q| (at.lo..=at.hi).contains(&q.cursor))
+        self.question.as_ref().is_some_and(|q| match q.about {
+            About::Name(cursor) | About::Gap(cursor) => (at.lo..=at.hi).contains(&cursor),
+            About::All(from, to) => from <= at.lo && at.lo < at.hi && at.hi <= to,
+        })
     }
 
     fn is_open(&self) -> bool {
-        self.question.as_ref().is_some_and(|q| q.open)
+        self.question.as_ref().is_some_and(|q| matches!(q.about, About::Gap(_)))
+    }
+
+    fn is_about_all(&self) -> bool {
+        self.question.as_ref().is_some_and(|q| matches!(q.about, About::All(..)))
     }
 
     fn answer(&mut self, at: Span, found: Found) {
@@ -254,11 +293,17 @@ impl Checker<'_> {
             ExprKind::This => self.look_at(Name::new("this"), span),
             ExprKind::Member(base, name) => {
                 let at = Span { lo: span.hi - name.text().len() as u32, ..span };
-                match self.is_about(at) {
-                    true if self.is_open() => self.offer_members(base),
-                    true => self.look_at_member(base, name, at),
-                    // The name of a type or a group is no value, so nothing else would look at it.
-                    false => self.look(base),
+                if self.is_about(at) {
+                    if self.is_open() {
+                        self.offer_members(base);
+                    // That checks `base`, which can be long and have members itself.
+                    } else if self.f.looked.insert(at) {
+                        self.look_at_member(base, name, at);
+                    }
+                }
+                // The name of a type or a group is no value, so nothing else would look at it.
+                if self.is_about_all() || !self.is_about(at) {
+                    self.look(base);
                 }
             }
             _ => {}
@@ -331,10 +376,10 @@ impl Checker<'_> {
         }
     }
 
-    /// Generic code that nothing uses has no types yet. If the question could be about that, each type parameter becomes
-    /// a type of its own, of which nothing is known but the name.
+    /// Generic code that nothing uses has no types yet. For a question, each type parameter becomes a type of its own, of
+    /// which nothing is known but the name.
     pub(super) fn look_at_unused(&mut self) {
-        let Some(question) = self.question.as_ref().filter(|q| q.found.is_empty() && q.offers.is_empty()) else { return };
+        let Some(question) = &self.question else { return };
         let (first, parameters) = (self.enums.len(), question.parameters);
         self.enums.extend(parameters);
         let used: Set<_> = self.instance_ids.keys().map(|(decl, _)| *decl).collect();
@@ -358,61 +403,59 @@ impl Checker<'_> {
         let Local { name, span, .. } = self.f.locals[l];
         let Some(question) = &mut self.question else { return };
         question.places.insert(span, at);
-        if !question.open {
+        if !matches!(question.about, About::Gap(_)) {
             self.look_at(name, at);
         }
     }
 
     /// Answers the question if it is about a name in a declaration outside of functions.
     pub(super) fn look_at_declarations(&mut self) {
-        let Some(question) = &self.question else { return };
-        let module = &self.modules[self.module];
+        if self.question.is_none() {
+            return;
+        }
+        let module: &Loaded = self.modules[self.module];
         for (import, from) in module.module.imports.iter().zip(&module.imports) {
-            if let Some((name, at)) = import.names.iter().find(|(_, at)| self.is_about(*at)) {
-                if question.open {
-                    let names: Vec<_> = self.scopes[*from].iter().filter(|(_, named)| named.exported).map(|(name, named)| (*name, named.item)).collect();
+            for (name, at) in &import.names {
+                if !self.is_about(*at) {
+                    continue;
+                }
+                if self.is_open() {
+                    let mut names: Vec<_> = self.scopes[*from].iter().filter(|(_, named)| named.exported).map(|(name, named)| (*name, named.item)).collect();
+                    names.sort_by_key(|(name, _)| name.text());
                     let offers = names.into_iter().map(|(name, item)| self.offer_item(name, item)).collect();
                     return self.offer(offers);
                 }
-                return self.look_at(*name, *at);
+                self.look_at(*name, *at);
             }
         }
-        if question.open {
+        if self.is_open() {
             return;
         }
+        let mut found = Vec::new();
         for (id, constant) in self.constants.iter().enumerate() {
-            if self.is_about(constant.at) {
-                return self.answer(constant.at, Found::Item(Item::Const(id)));
-            }
+            found.push((constant.at, Found::Item(Item::Const(id))));
         }
         for (id, decl) in self.decls.iter().enumerate() {
-            if self.is_about(decl.func.span) {
-                return self.answer(decl.func.span, Found::Method(id));
-            }
+            found.push((decl.func.span, Found::Method(id)));
         }
         for (id, Group { decl, module, .. }) in self.structs.iter().enumerate() {
-            if self.is_about(decl.span) {
-                return self.answer(decl.span, Found::Item(Item::Struct(id)));
-            }
-            if let Some(field) = decl.fields.iter().find(|field| self.is_about(field.span)) {
+            found.push((decl.span, Found::Item(Item::Struct(id))));
+            for field in decl.fields.iter().filter(|field| self.is_about(field.span)) {
                 let text = format!("{}.{}: {}", self.struct_as_written(id), field.name, written(&self.modules[*module].module.ast, field.ty));
-                return self.answer(field.span, Found::Known(text, Some(field.span)));
+                found.push((field.span, Found::Known(text, Some(field.span))));
             }
         }
         for (id, (decl, _)) in self.unions.iter().enumerate() {
-            if self.is_about(decl.span) {
-                return self.answer(decl.span, Found::Item(Item::Union(id)));
-            }
+            found.push((decl.span, Found::Item(Item::Union(id))));
         }
         for (id, decl) in self.enums.iter().enumerate() {
-            if self.is_about(decl.span) {
-                return self.answer(decl.span, Found::Item(Item::Enum(id)));
-            }
-            if let Some(i) = decl.members.iter().position(|(_, at)| self.is_about(*at)) {
-                let (name, at) = decl.members[i];
-                return self.answer(at, Found::Known(format!("{}.{name} = {i}", decl.name), Some(at)));
+            found.push((decl.span, Found::Item(Item::Enum(id))));
+            for (i, (name, at)) in decl.members.iter().enumerate().filter(|(_, (_, at))| self.is_about(*at)) {
+                found.push((*at, Found::Known(format!("{}.{name} = {i}", decl.name), Some(*at))));
             }
         }
+        found.retain(|(at, _)| self.is_about(*at));
+        self.question.as_mut().expect("there is one").found.extend(found);
     }
 
     // ---- names that could stand there ----
@@ -590,9 +633,13 @@ impl Checker<'_> {
 
     /// What a function returns that does not say it, if that was found out.
     fn found_return(&self, decl: usize) -> Option<String> {
-        let first = self.instance_ids.iter().filter(|((of, _), _)| *of == decl).map(|(_, id)| *id).min()?;
+        let first = if self.tparams(decl).is_empty() {
+            *self.instance_ids.get(&(decl, Vec::new()))?
+        } else {
+            self.instance_ids.iter().filter(|((of, _), _)| *of == decl).map(|(_, id)| *id).min()?
+        };
         let State::Done(function) = &self.instances[first].state else { return None };
-        (function.ret != NEVER).then(|| self.show(function.ret))
+        (function.ret != NEVER && !self.types.has_vars(function.ret)).then(|| self.show(function.ret))
     }
 }
 

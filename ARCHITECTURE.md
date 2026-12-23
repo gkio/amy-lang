@@ -31,6 +31,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
 | `places.rs` | what a program knows about its source, for reports of failures |
 | `check/ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
+| `check/keep.rs` | keeps imports checked while someone edits the file that uses them |
 | `lsp.rs`, `lsp/` | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | `profile.rs`, `profile/` | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
