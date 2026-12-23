@@ -379,7 +379,8 @@ which calls led there.
 | --- | --- | --- | --- |
 | macOS, arm64 | all, also those that LLVM made part of others | yes | the whole suite |
 | Linux, arm64 | the same | yes | in a container, with clang 19 |
-| macOS and Linux, x86-64 | the same | yes | only by hand with an earlier version, under emulation |
+| Linux, x86-64 | the same | yes | the whole suite, on GitHub |
+| macOS, x86-64 | the same | yes | only by hand with an earlier version, under emulation |
 
 In all of them, functions that call themselves or each other can run as a loop, and the report says that calls may be
 missing. A full stack ends the program without a report.
