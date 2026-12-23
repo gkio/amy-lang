@@ -129,18 +129,21 @@ fn cases() {
 }
 
 /// The code blocks in the documentation are programs too. A line marked `// error: text` has to be
-/// rejected with that text, and nothing else may be.
+/// rejected with that text, and nothing else may be. After "In `shop/cart.amy`:", the next one is in that file, so that
+/// others can import it.
 #[test]
 fn documentation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("documentation");
-    std::fs::create_dir_all(&folder).unwrap();
     let mut failures = Vec::new();
     for document in ["README.md", "SPEC.md"] {
         let text = std::fs::read_to_string(root.join(document)).unwrap();
-        for (i, block) in text.split("```ts\n").skip(1).enumerate() {
-            let source = block.split("```").next().unwrap();
-            let file = folder.join(format!("{document}-{i}.amy"));
+        let parts: Vec<_> = text.split("```ts\n").collect();
+        for (i, pair) in parts.windows(2).enumerate() {
+            let source = pair[1].split("```").next().unwrap();
+            let name = pair[0].trim_end().strip_suffix(".amy`:").and_then(|before| before.rsplit('`').next());
+            let file = folder.join(name.map_or(format!("{document}-{i}.amy"), |name| format!("{name}.amy")));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, source).unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("ir").arg(&file).output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
