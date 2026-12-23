@@ -1,0 +1,5 @@
+struct Wrap<T> { v: T }
+function grow<T>(x: T): i64 { const w: Wrap<T> = { v: x }; return grow(w); }
+const a = grow(1);
+//! 2: this keeps creating larger types without end
+//? one report

@@ -238,11 +238,13 @@ impl Parser<'_> {
         if self.is_word("extern") && self.next_is(Function) {
             self.bump();
             self.bump();
-            m.funcs.push(self.func(None, exported, false)?);
+            let name = self.ident()?;
+            m.funcs.push(self.func(name, None, exported, false)?);
             return self.end_statement();
         }
         if self.eat(Function) {
-            m.funcs.push(self.func(None, exported, true)?);
+            let name = self.ident()?;
+            m.funcs.push(self.func(name, None, exported, true)?);
         } else if self.eat(Struct) {
             m.structs.push(self.structure(exported)?);
         } else if exported {
@@ -311,8 +313,9 @@ impl Parser<'_> {
 
     /// `name()`, `mut name()`, `own name()` or `static name()`.
     fn method(&mut self) -> Res<Func> {
-        if !self.next_is_ident() {
-            return self.func(Some(Mode::Borrow), true, true);
+        if !self.next_is_ident() && !self.next_is(New) {
+            let name = self.field_name()?;
+            return self.func(name, Some(Mode::Borrow), true, true);
         }
         let this = if self.eat_word("mut") {
             Some(Mode::Mut)
@@ -323,12 +326,13 @@ impl Parser<'_> {
         } else {
             return self.unexpected("`mut`, `own`, `static` or a method name");
         };
-        self.func(this, true, true)
+        let name = self.field_name()?;
+        self.func(name, this, true, true)
     }
 
-    fn func(&mut self, this: Option<Mode>, exported: bool, has_body: bool) -> Res<Func> {
-        let span = self.span();
-        let name = self.ident()?;
+    /// The rest of a function whose name was just read.
+    fn func(&mut self, name: Name, this: Option<Mode>, exported: bool, has_body: bool) -> Res<Func> {
+        let span = self.tokens.list[self.pos - 1].span;
         let tparams = self.type_params()?;
         self.expect(LParen)?;
         let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, span });

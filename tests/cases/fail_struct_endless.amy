@@ -1,0 +1,4 @@
+struct Endless<T> { inner: Endless<Endless<T>> }
+function f(e: Endless<i64>) {}
+//! 2: this keeps creating larger types without end
+//? one report

@@ -1,3 +1,4 @@
 struct A { b: B }
 struct B { a: A }
 //! 1: `A` contains itself
+//? one report

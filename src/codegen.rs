@@ -1,11 +1,11 @@
 //! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
 use crate::ast::{BinOp, UnOp};
-use crate::check::Program;
+use crate::check::{Extern, Program};
 use crate::hir::{Callee, Function, E, K};
-use crate::layout::{Layout, Layouts};
+use crate::layout::{layouts, Layout};
 use crate::source::{Sources, Span};
 use crate::types::{Ty, BOOL, NEVER, T, VOID};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Everything a program needs besides its own code: a way to stop with a message.
@@ -18,15 +18,15 @@ define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn noun
 ";
 
 pub fn generate(program: &Program, sources: &Sources) -> String {
-    let layouts = Layouts::new(&program.types, &program.structs);
+    let layouts = layouts(&program.types, &program.fields);
     let mut g = Gen { p: program, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
+    for external in &program.externs {
+        g.external(external);
+    }
     for (id, function) in program.functions.iter().enumerate() {
-        match function {
-            Some(f) => g.function(&g.symbol(id), f),
-            None => g.external(id),
-        }
+        g.function(&g.symbol(id), function);
     }
     g.function("@amy.main", &program.main);
     g.module.push_str("\ndefine i32 @main() nounwind {\n  call void @amy.main()\n  ret i32 0\n}\n");
@@ -35,7 +35,7 @@ pub fn generate(program: &Program, sources: &Sources) -> String {
 
 struct Gen<'a> {
     p: &'a Program,
-    layouts: Layouts,
+    layouts: HashMap<Ty, Layout>,
     sources: &'a Sources,
     module: String,
     strings: u32,
@@ -76,13 +76,10 @@ impl Gen<'_> {
         }
     }
 
-    fn external(&mut self, id: usize) {
-        let program = self.p;
-        let signature = &program.signatures[id];
-        let params: Vec<_> = signature.params.iter().map(|t| format!("{}{}", self.ll(*t), self.extension(*t))).collect();
-        let name = &program.names[id];
-        let (ext, ret) = (self.extension(signature.ret), self.ll(signature.ret));
-        self.declare(name, &format!("{ext} {ret} @{name}({})", params.join(", ")));
+    fn external(&mut self, e: &Extern) {
+        let params: Vec<_> = e.params.iter().map(|t| format!("{}{}", self.ll(*t), self.extension(*t))).collect();
+        let (ext, ret) = (self.extension(e.ret), self.ll(e.ret));
+        self.declare(e.name.text(), &format!("{ext} {ret} @{}({})", e.name, params.join(", ")));
     }
 
     fn function(&mut self, symbol: &str, f: &Function) {
@@ -130,10 +127,7 @@ impl Gen<'_> {
     /// The layout of a struct type. Struct values are handled by address; everything else fits
     /// in a register.
     fn layout(&self, t: Ty) -> Option<&Layout> {
-        match self.p.types.kind(t) {
-            T::Struct(id, _) => Some(self.layouts.of_struct(*id)),
-            _ => None,
-        }
+        self.layouts.get(&t)
     }
 
     /// The LLVM return type. Structs are written through a pointer the caller passes first.
@@ -375,7 +369,7 @@ impl Gen<'_> {
         let args: Vec<_> = args.iter().map(|a| (a.ty, self.value(a))).collect();
         let (symbol, external) = match callee {
             Callee::Fn(id) => (self.symbol(*id), false),
-            Callee::Extern(id) => (format!("@{}", self.p.names[*id]), true),
+            Callee::Extern(id) => (format!("@{}", self.p.externs[*id].name), true),
             _ => unreachable!("closures are not supported yet"),
         };
         let extension = |t| if external { self.extension(t) } else { "" };

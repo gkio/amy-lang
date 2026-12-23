@@ -1,18 +1,64 @@
 //! Runs the pipeline from source file to native binary.
-use crate::source::Sources;
+use crate::check::Loaded;
+use crate::source::{Diag, Sources, Span};
 use crate::{check, codegen, lex, parse};
+use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Compiles `path` to LLVM IR, or returns the full error report.
+/// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
 pub fn compile(path: &str) -> Result<String, String> {
-    let mut sources = Sources::default();
-    let source = sources.load(path).map_err(|e| format!("error: {path}: {e}\n"))?;
-    let report = |errors: Vec<_>| errors.iter().map(|d| sources.report(d)).collect::<String>();
-    let module = lex::lex(source).and_then(|tokens| parse::parse(&tokens)).map_err(|d| report(vec![d]))?;
-    let program = check::check(&module).map_err(report)?;
-    Ok(codegen::generate(&program, &sources))
+    let mut loader = Loader { sources: Sources::default(), modules: Vec::new(), loaded: HashMap::new() };
+    let result = match loader.load(Path::new(path), None) {
+        Ok(_) => check::check(&loader.modules),
+        Err(d) => Err(vec![d]),
+    };
+    match result {
+        Ok(program) => Ok(codegen::generate(&program, &loader.sources)),
+        Err(errors) => Err(errors.iter().map(|d| loader.sources.report(d)).collect()),
+    }
+}
+
+/// Loads a file and everything it imports, each file once.
+struct Loader {
+    sources: Sources,
+    /// Dependencies first, so the entry file ends up last.
+    modules: Vec<Loaded>,
+    /// `None` while a file's own imports are still loading.
+    loaded: HashMap<PathBuf, Option<usize>>,
+}
+
+impl Loader {
+    /// `from` is where the import was written; the entry file has none.
+    fn load(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
+        let fail = |msg| Diag { span: from.unwrap_or_default(), msg };
+        let unreadable = |e| fail(format!("cannot read {}: {e}", path.display()));
+        let canonical = path.canonicalize().map_err(unreadable)?;
+        match self.loaded.insert(canonical.clone(), None) {
+            Some(Some(id)) => {
+                self.loaded.insert(canonical, Some(id));
+                return Ok(id);
+            }
+            Some(None) => return Err(fail(format!("{} imports itself through its imports", path.display()))),
+            None => {}
+        }
+        let source = self.sources.load(&path.to_string_lossy()).map_err(unreadable)?;
+        let module = lex::lex(source).and_then(|tokens| parse::parse(&tokens))?;
+        let mut imports = Vec::new();
+        for import in &module.imports {
+            let name = import.path.text();
+            if !name.starts_with("./") && !name.starts_with("../") {
+                return Err(Diag { span: import.span, msg: format!("there is no standard module \"{name}\"") });
+            }
+            let file = path.parent().unwrap_or(Path::new("")).join(format!("{name}.amy"));
+            imports.push(self.load(&file, Some(import.span))?);
+        }
+        self.modules.push(Loaded { module, imports });
+        let id = self.modules.len() - 1;
+        self.loaded.insert(canonical, Some(id));
+        Ok(id)
+    }
 }
 
 /// Optimizes and links `ir` into an executable at `output`.

@@ -1,0 +1,191 @@
+//! Calls: finding the callee, solving its type arguments, passing its arguments.
+use super::{node, Checker, Item};
+use crate::ast::*;
+use crate::hir::{Callee, E, K};
+use crate::intern::Name;
+use crate::pool::{Id, List};
+use crate::source::{err, Res, Span};
+use crate::types::{Ty, T};
+
+/// What a call expression turned out to name.
+struct Target {
+    decl: usize,
+    /// Type arguments known so far: those of the struct or `extend` the function belongs to.
+    targs: Vec<Ty>,
+    receiver: Option<E>,
+}
+
+impl Checker<'_> {
+    pub(super) fn call(&mut self, callee: Id<Expr>, args: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+        let (callee, explicit) = match self.ast().exprs[callee].kind {
+            ExprKind::Generic(inner, types) => (inner, types),
+            _ => (callee, List::default()),
+        };
+        let Expr { kind, span: at } = self.ast().exprs[callee];
+        let target = match kind {
+            ExprKind::Ident(name) => match self.lookup(name) {
+                Some(Item::Func(decl)) => Target { decl, targs: Vec::new(), receiver: None },
+                _ => return err(at, format!("`{name}` is not a function")),
+            },
+            ExprKind::Member(base, name) => match self.struct_name(base) {
+                Some(id) => {
+                    let targs = self.fresh(self.structs[id].decl.tparams.len());
+                    self.static_method(id, targs, name, at)?
+                }
+                None => {
+                    let base = self.expr(base, None)?;
+                    self.method(base, name, at)?
+                }
+            },
+            _ => return err(at, "this is not a function"),
+        };
+        self.finish_call(target, explicit, args, hint, span)
+    }
+
+    /// `new Point(1, 2)` calls the static method `new` of `Point`.
+    pub(super) fn construct(&mut self, ty: Id<TyExpr>, args: List<Expr>, span: Span) -> Res<E> {
+        let ty = self.ty(self.ast().types[ty])?;
+        let T::Struct(id, targs) = self.types.kind(ty).clone() else {
+            return err(span, format!("`new` needs a struct, not {}", self.show(ty)));
+        };
+        let target = self.static_method(id, targs, Name::new("new"), span)?;
+        self.finish_call(target, List::default(), args, None, span)
+    }
+
+    fn static_method(&self, id: usize, targs: Vec<Ty>, name: Name, at: Span) -> Res<Target> {
+        let owner = self.structs[id].decl.name;
+        match self.find_method(self.structs[id].methods.clone(), name) {
+            Some(decl) if self.is_static(decl) => Ok(Target { decl, targs, receiver: None }),
+            Some(_) => err(at, format!("`{name}` needs a {owner} value to act on")),
+            None => err(at, format!("{owner} has no static method `{name}`")),
+        }
+    }
+
+    fn method(&mut self, base: E, name: Name, at: Span) -> Res<Target> {
+        let mut found = None;
+        if let T::Struct(id, targs) = self.types.kind(base.ty).clone() {
+            found = self.find_method(self.structs[id].methods.clone(), name).map(|decl| (decl, targs));
+        }
+        for i in 0..self.extends.len() {
+            if found.is_some() {
+                break;
+            }
+            let (extend, module) = (self.extends[i].decl, self.extends[i].module);
+            let Some(decl) = self.find_method(self.extends[i].methods.clone(), name) else { continue };
+            let before = self.types.snapshot();
+            let targs = self.fresh(extend.tparams.len());
+            let env = extend.tparams.iter().copied().zip(targs.iter().copied()).collect();
+            let target = self.within(module, env, |c| c.ty(extend.target))?;
+            if self.types.unify(target, base.ty) {
+                found = Some((decl, targs));
+            } else {
+                self.types.rollback(before);
+            }
+        }
+        match found {
+            Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
+            Some((decl, targs)) => Ok(Target { decl, targs, receiver: Some(base) }),
+            None => err(at, format!("{} has no method `{name}`", self.show(base.ty))),
+        }
+    }
+
+    fn find_method(&self, mut methods: std::ops::Range<usize>, name: Name) -> Option<usize> {
+        methods.find(|m| self.decls[*m].func.name == name)
+    }
+
+    fn is_static(&self, decl: usize) -> bool {
+        self.decls[decl].func.params.first().is_none_or(|p| p.ty.is_some())
+    }
+
+    fn fresh(&mut self, n: usize) -> Vec<Ty> {
+        (0..n).map(|_| self.types.var(false)).collect()
+    }
+
+    /// The struct named by `id`, as in `Point.origin()`, unless a local hides it.
+    fn struct_name(&self, id: Id<Expr>) -> Option<usize> {
+        match self.ast().exprs[id].kind {
+            ExprKind::Ident(name) if self.local(name).is_none() => match self.lookup(name) {
+                Some(Item::Struct(id)) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn finish_call(&mut self, target: Target, explicit: List<TyExpr>, args: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+        let Target { decl: id, mut targs, receiver } = target;
+        let func = self.decls[id].func;
+        if func.body.is_none() && !self.in_unsafe() {
+            return err(span, format!("`{}` is an extern function; call it inside `unsafe {{ }}`", func.name));
+        }
+        let explicit = explicit.ids().map(|t| self.ty(self.ast().types[t])).collect::<Res<Vec<_>>>()?;
+        match (explicit.len(), func.tparams.len()) {
+            (0, n) => targs.extend(self.fresh(n)),
+            (given, n) if given == n => targs.extend(explicit),
+            (given, n) => return err(span, format!("`{}` takes {n} type arguments, but {given} were given", func.name)),
+        }
+        let signature = self.signature(id, &targs)?;
+        if let (Some(ret), Some(hint)) = (signature.ret, hint) {
+            // The context may settle type arguments that no parameter mentions.
+            let before = self.types.snapshot();
+            if !self.types.unify(ret, hint) {
+                self.types.rollback(before);
+            }
+        }
+        let mut params = func.params.iter().map(|p| p.mode).zip(signature.params);
+        let mut checked = Vec::new();
+        if let Some(receiver) = receiver {
+            let (mode, _) = params.next().unwrap();
+            checked.push(self.pass(receiver, mode)?);
+        }
+        if params.len() != args.ids().len() {
+            let (want, got) = (params.len(), args.ids().len());
+            return err(span, format!("`{}` takes {want} arguments, but {got} were given", func.name));
+        }
+        for (arg, (mode, ty)) in args.ids().zip(params) {
+            checked.push(self.argument(arg, mode, ty)?);
+        }
+        let ret = match signature.ret {
+            Some(ret) => ret,
+            None => self.inferred_return(id, &targs, span)?,
+        };
+        let callee = match func.body {
+            None => Callee::Extern(self.external(id)?),
+            Some(_) => Callee::Pending { decl: id, targs },
+        };
+        Ok(node(K::Call(callee, checked), ret, span))
+    }
+
+    fn argument(&mut self, id: Id<Expr>, mode: Mode, want: Ty) -> Res<E> {
+        let (id, marked) = match self.ast().exprs[id].kind {
+            ExprKind::Mut(place) => (place, true),
+            _ => (id, false),
+        };
+        let span = self.ast().exprs[id].span;
+        if marked != (mode == Mode::Mut) {
+            let msg = if marked { "this parameter is not `mut`" } else { "the function changes this argument; pass it as `mut`" };
+            return err(span, msg);
+        }
+        if !marked {
+            let e = self.value(id, want)?;
+            return self.pass(e, mode);
+        }
+        let e = self.expr(id, None)?;
+        // Writes go through to the caller, so the type must match exactly, without widening.
+        if !self.types.unify(e.ty, want) {
+            return err(span, format!("expected {}, found {}", self.show(want), self.show(e.ty)));
+        }
+        self.pass(e, mode)
+    }
+
+    fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
+        if mode == Mode::Mut {
+            self.require_mutable(&e)?;
+        }
+        let (ty, span) = (self.passed(e.ty, mode), e.span);
+        if ty == e.ty {
+            return Ok(e);
+        }
+        Ok(node(K::Borrow(e.into(), mode == Mode::Mut), ty, span))
+    }
+}

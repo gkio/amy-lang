@@ -1,15 +1,35 @@
 //! Compiles and runs every program in `tests/cases`. A file states what it expects:
 //! `//= text` is a line of standard output, `//! text` must appear in standard error (and makes
-//! failure the expected result), and `//! 12: text` also pins the reported line.
+//! failure the expected result), and `//! 12: text` also pins the reported line. `//? one report`
+//! means a single mistake must not surface twice.
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Far above any healthy case, so a hang fails quickly and by name.
+const TIME_LIMIT: Duration = Duration::from_secs(10);
+
+fn run(path: &Path) -> Result<Output, String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+    let mut child = command.arg("run").arg(path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > TIME_LIMIT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return Err(format!("still running after {TIME_LIMIT:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(child.wait_with_output().unwrap())
+}
 
 fn check(path: &Path) -> Result<(), String> {
     let source = std::fs::read_to_string(path).unwrap();
     let expected = |tag| source.lines().filter_map(move |l| l.trim_start().strip_prefix(tag));
-    let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("run").arg(path).output().unwrap();
+    let output = run(path)?;
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let wanted: String = expected("//= ").map(|l| format!("{l}\n")).collect();
     if stdout != wanted {
@@ -30,7 +50,7 @@ fn check(path: &Path) -> Result<(), String> {
         return Err(format!("exit status was {}\n{stderr}", output.status));
     }
     let reports = stderr.matches("error: ").count();
-    if path.ends_with("fail_reported_once.amy") && reports != 1 {
+    if source.contains("//? one report") && reports != 1 {
         return Err(format!("{reports} errors for one mistake:\n{stderr}"));
     }
     Ok(())
@@ -39,7 +59,7 @@ fn check(path: &Path) -> Result<(), String> {
 #[test]
 fn cases() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
-    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
     paths.sort();
     let (next, failures) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     // Each case starts a clang, so leave half the cores free.

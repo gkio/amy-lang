@@ -61,9 +61,11 @@ pub enum K {
 
 pub enum Callee {
     /// A generic call whose type arguments may still contain variables.
-    Pending { func: usize, targs: Vec<Ty>, closures: Vec<Ty> },
+    Pending { decl: usize, targs: Vec<Ty> },
+    /// Index into `Program::functions`.
     Fn(usize),
     Closure(usize),
+    /// Index into `Program::externs`.
     Extern(usize),
 }
 

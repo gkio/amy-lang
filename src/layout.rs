@@ -1,6 +1,7 @@
 //! Size, alignment and field offsets of every type.
-use crate::check::StructDef;
+use crate::check::Fields;
 use crate::types::{Ty, Types, T};
+use std::collections::HashMap;
 
 pub struct Layout {
     pub size: u64,
@@ -9,28 +10,26 @@ pub struct Layout {
     pub offsets: Vec<u64>,
 }
 
-pub struct Layouts(Vec<Layout>);
-
-impl Layouts {
-    /// `structs` must not contain themselves; the checker guarantees it.
-    pub fn new(types: &Types, structs: &[StructDef]) -> Self {
-        let mut done: Vec<Option<Layout>> = structs.iter().map(|_| None).collect();
-        for id in 0..structs.len() {
-            place_fields(types, structs, &mut done, id);
-        }
-        Layouts(done.into_iter().flatten().collect())
+/// Lays out every struct type. None contains itself; the checker guarantees it.
+pub fn layouts(types: &Types, fields: &HashMap<Ty, Fields>) -> HashMap<Ty, Layout> {
+    let mut done = HashMap::new();
+    for ty in fields.keys() {
+        size_align(types, fields, &mut done, *ty);
     }
-
-    pub fn of_struct(&self, id: usize) -> &Layout {
-        &self.0[id]
-    }
+    done
 }
 
-fn place_fields(types: &Types, structs: &[StructDef], done: &mut Vec<Option<Layout>>, id: usize) -> (u64, u64) {
-    if let Some(layout) = &done[id] {
+fn size_align(types: &Types, fields: &HashMap<Ty, Fields>, done: &mut HashMap<Ty, Layout>, t: Ty) -> (u64, u64) {
+    match types.kind(t) {
+        T::Bool => return (1, 1),
+        T::Int { bits, .. } | T::Float(bits) => return (*bits as u64 / 8, *bits as u64 / 8),
+        T::Struct(..) => {}
+        t => unreachable!("{t:?} cannot be stored in a struct"),
+    }
+    if let Some(layout) = done.get(&t) {
         return (layout.size, layout.align);
     }
-    let sizes: Vec<_> = structs[id].fields.iter().map(|(_, t)| size_align(types, structs, done, *t)).collect();
+    let sizes: Vec<_> = fields[&t].iter().map(|(_, f)| size_align(types, fields, done, *f)).collect();
     // Widest alignment first leaves no gaps between fields. The sort is stable, so fields of
     // equal alignment stay in the order they were written.
     let mut order: Vec<_> = (0..sizes.len()).collect();
@@ -42,16 +41,6 @@ fn place_fields(types: &Types, structs: &[StructDef], done: &mut Vec<Option<Layo
     }
     let align = sizes.iter().map(|s| s.1).max().unwrap_or(1);
     let size = end.next_multiple_of(align);
-    done[id] = Some(Layout { size, align, offsets });
+    done.insert(t, Layout { size, align, offsets });
     (size, align)
-}
-
-fn size_align(types: &Types, structs: &[StructDef], done: &mut Vec<Option<Layout>>, t: Ty) -> (u64, u64) {
-    let size = match types.kind(t) {
-        T::Bool => 1,
-        T::Int { bits, .. } | T::Float(bits) => *bits as u64 / 8,
-        T::Struct(id, _) => return place_fields(types, structs, done, *id),
-        t => unreachable!("{t:?} cannot be stored in a struct"),
-    };
-    (size, size)
 }

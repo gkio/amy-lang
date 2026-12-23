@@ -1,0 +1,11 @@
+import { double } from "./math";
+
+export struct Square {
+  side: i64
+  static new(side: i64): Square { return { side }; }
+  area(): i64 { return this.side * this.side; }
+}
+
+export function doubled(s: Square): Square { return new Square(double(s.side)); }
+
+function hidden() {}

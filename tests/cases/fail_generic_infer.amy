@@ -1,0 +1,3 @@
+function make<T>(): i64 { return 1; }
+const a = make();
+//! 2: cannot infer `T`

@@ -1,61 +1,79 @@
 //! Name resolution, type inference and lowering of the syntax tree to typed IR.
+//!
+//! Generic code is checked once per set of type arguments, with those types known. That keeps
+//! one pass for generic and plain code, and every type in the output is concrete.
+mod body;
+mod call;
+
 use crate::ast::*;
 use crate::hir::{Body, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
-use crate::pool::{Id, List};
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, BOOL, F64, NEVER, T, VOID};
+use crate::types::{Ty, Types, NEVER, T, VOID};
 use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// Stops generic code that instantiates itself with ever larger types. Hand-written types nest
+/// a few levels deep.
+const MAX_TYPE_DEPTH: u32 = 32;
+
+pub type Fields = Rc<[(Name, Ty)]>;
+
+pub struct Loaded {
+    pub module: Module,
+    /// For each import, the index of the module it names.
+    pub imports: Vec<usize>,
+}
 
 pub struct Program {
     pub types: Types,
-    /// `None` for `extern` declarations.
-    pub functions: Vec<Option<Function>>,
-    pub signatures: Vec<Signature>,
-    /// `f`, or `Point.f` for a method.
+    pub functions: Vec<Function>,
+    /// `f`, or `Point.f` for a method. Instances of one generic function share a name.
     pub names: Vec<String>,
-    pub structs: Vec<StructDef>,
+    pub externs: Vec<Extern>,
+    /// Fields of every struct type in use.
+    pub fields: HashMap<Ty, Fields>,
     pub main: Function,
 }
 
-pub struct StructDef {
+pub struct Extern {
     pub name: Name,
-    pub fields: Vec<(Name, Ty)>,
-}
-
-#[derive(Clone)]
-pub struct Signature {
     pub params: Vec<Ty>,
     pub ret: Ty,
 }
 
-enum State {
-    Unchecked,
-    InProgress,
-    Failed,
-    Done(Option<Function>, Signature),
-}
-
-pub fn check(module: &Module) -> Result<Program, Vec<Diag>> {
+/// Checks a program whose entry file is the last module.
+pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
     let mut c = Checker {
-        module,
-        ast: &module.ast,
+        modules,
+        module: 0,
+        targs: Vec::new(),
         types: Types::new(),
-        scope: HashMap::new(),
+        scopes: Vec::new(),
         decls: Vec::new(),
-        methods: Vec::new(),
         structs: Vec::new(),
-        states: Vec::new(),
+        extends: Vec::new(),
+        fields: HashMap::new(),
+        externs: Vec::new(),
+        extern_ids: HashMap::new(),
+        instances: Vec::new(),
+        instance_ids: HashMap::new(),
         f: Frame::new(VOID),
         errors: Vec::new(),
     };
-    c.items();
-    for id in 0..c.decls.len() {
-        if matches!(c.states[id], State::Unchecked) {
-            c.function(id);
+    c.declare_items();
+    c.module = modules.len() - 1;
+    let main = c.main();
+    // Checking an instance can add more; the list doubles as the queue.
+    let mut next = 0;
+    while next < c.instances.len() {
+        if matches!(c.instances[next].state, State::Unchecked) {
+            c.function(next);
         }
+        next += 1;
     }
-    let main = match c.main() {
+    let main = match main {
         Ok(main) if c.errors.is_empty() => main,
         result => {
             c.errors.extend(result.err());
@@ -65,46 +83,86 @@ pub fn check(module: &Module) -> Result<Program, Vec<Diag>> {
             return Err(c.errors);
         }
     };
-    let name = |d: &Decl| match d.owner {
-        Some(id) => format!("{}.{}", c.structs[id].name, d.func.name),
-        None => d.func.name.to_string(),
-    };
-    let names = c.decls.iter().map(name).collect();
-    let (mut functions, mut signatures) = (Vec::new(), Vec::new());
-    for state in c.states {
-        let State::Done(function, signature) = state else { unreachable!("unchecked function without an error") };
-        functions.push(function);
-        signatures.push(signature);
-    }
-    Ok(Program { types: c.types, functions, signatures, names, structs: c.structs, main })
+    let names = c.instances.iter().map(|i| c.name(i.decl)).collect();
+    let functions = c.instances.into_iter().map(|i| match i.state {
+        State::Done(function) => *function,
+        _ => unreachable!("unchecked function without an error"),
+    });
+    Ok(Program { functions: functions.collect(), types: c.types, names, externs: c.externs, fields: c.fields, main })
 }
 
 struct Checker<'a> {
-    module: &'a Module,
-    ast: &'a Ast,
+    modules: &'a [Loaded],
+    /// The module whose names are in scope, and the type arguments in effect.
+    module: usize,
+    targs: Vec<(Name, Ty)>,
     types: Types,
-    scope: HashMap<Name, Item>,
-    /// Every function and method; an index here identifies it everywhere.
+    scopes: Vec<HashMap<Name, Named>>,
     decls: Vec<Decl<'a>>,
-    /// For each struct, the ids of its methods.
-    methods: Vec<std::ops::Range<usize>>,
-    structs: Vec<StructDef>,
-    states: Vec<State>,
+    structs: Vec<Group<&'a Struct>>,
+    extends: Vec<Group<&'a Extend>>,
+    fields: HashMap<Ty, Fields>,
+    externs: Vec<Extern>,
+    extern_ids: HashMap<usize, usize>,
+    instances: Vec<Instance>,
+    instance_ids: HashMap<(usize, Vec<Ty>), usize>,
     f: Frame,
     errors: Vec<Diag>,
 }
 
+struct Named {
+    item: Item,
+    exported: bool,
+}
+
 #[derive(Clone, Copy)]
 enum Item {
+    /// Index into `decls`.
     Func(usize),
     Struct(usize),
 }
 
+/// A function or method as written.
 #[derive(Clone, Copy)]
 struct Decl<'a> {
     func: &'a Func,
-    /// The struct this is a method of.
-    owner: Option<usize>,
+    module: usize,
+    owner: Owner<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Owner<'a> {
+    None,
+    Struct(usize),
+    Extend(&'a Extend),
+}
+
+/// A struct or `extend` block, with the ids of its methods.
+struct Group<D> {
+    decl: D,
+    module: usize,
+    methods: Range<usize>,
+}
+
+/// A function with its type arguments filled in.
+struct Instance {
+    decl: usize,
+    targs: Vec<Ty>,
+    state: State,
+}
+
+enum State {
+    Unchecked,
+    InProgress,
+    Failed,
+    Done(Box<Function>),
+}
+
+/// Parameter types as declared, before the passing mode applies.
+struct Signature {
+    params: Vec<Ty>,
+    /// `None` when only the body can tell.
+    ret: Option<Ty>,
 }
 
 /// The function being checked.
@@ -128,53 +186,115 @@ fn node(k: K, ty: Ty, span: Span) -> E {
     E { k, ty, span }
 }
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
+    fn ast(&self) -> &'a Ast {
+        &self.modules[self.module].module.ast
+    }
+
+    fn in_unsafe(&self) -> bool {
+        self.f.in_unsafe
+    }
+
+    /// Runs `f` with another module's names and other type arguments in effect.
+    fn within<R>(&mut self, module: usize, targs: Vec<(Name, Ty)>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = (std::mem::replace(&mut self.module, module), std::mem::replace(&mut self.targs, targs));
+        let r = f(self);
+        (self.module, self.targs) = outer;
+        r
+    }
+
     // ---- declarations ----
 
-    /// Registers every name first, so order in the file does not matter.
-    fn items(&mut self) {
-        let module = self.module;
-        for func in &module.funcs {
-            self.define(func.name, Item::Func(self.decls.len()), func.span);
-            self.decls.push(Decl { func, owner: None });
+    /// Registers every name before resolving any, so order in and between files does not matter.
+    fn declare_items(&mut self) {
+        for (id, loaded) in self.modules.iter().enumerate() {
+            self.module = id;
+            self.scopes.push(HashMap::new());
+            let m = &loaded.module;
+            for func in &m.funcs {
+                self.define(func.name, Item::Func(self.decls.len()), func.exported, func.span);
+                self.decls.push(Decl { func, module: id, owner: Owner::None });
+            }
+            for s in &m.structs {
+                let index = self.structs.len();
+                self.define(s.name, Item::Struct(index), s.exported, s.span);
+                let methods = self.declare_methods(&s.methods, Owner::Struct(index));
+                self.structs.push(Group { decl: s, module: id, methods });
+            }
+            for e in &m.extends {
+                let methods = self.declare_methods(&e.methods, Owner::Extend(e));
+                self.extends.push(Group { decl: e, module: id, methods });
+            }
+            if let (Some(stmt), true) = (m.main.first(), id + 1 < self.modules.len()) {
+                let msg = "only the file being run can have top-level statements".into();
+                self.errors.push(Diag { span: stmt.span, msg });
+            }
         }
-        for (id, s) in module.structs.iter().enumerate() {
-            self.define(s.name, Item::Struct(id), s.span);
-            let first = self.decls.len();
-            self.decls.extend(s.methods.iter().map(|func| Decl { func, owner: Some(id) }));
-            self.methods.push(first..self.decls.len());
-            self.structs.push(StructDef { name: s.name, fields: Vec::new() });
-        }
-        self.states.extend(self.decls.iter().map(|_| State::Unchecked));
-        for (id, s) in module.structs.iter().enumerate() {
-            for (name, ty) in &s.fields {
-                match self.ty(*ty) {
-                    Ok(ty) => self.structs[id].fields.push((*name, ty)),
-                    Err(e) => self.errors.push(e),
+        for (id, loaded) in self.modules.iter().enumerate() {
+            self.module = id;
+            for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {
+                for (name, span) in &import.names {
+                    match self.scopes[*from].get(name) {
+                        Some(Named { item, exported: true }) => self.define(*name, *item, false, *span),
+                        found => {
+                            let problem = if found.is_some() { "does not export" } else { "has no" };
+                            let msg = format!("\"{}\" {problem} `{name}`", import.path);
+                            self.errors.push(Diag { span: *span, msg });
+                        }
+                    }
                 }
             }
         }
-        for (id, s) in module.structs.iter().enumerate() {
-            if self.contains(id, id, &mut vec![false; module.structs.len()]) {
-                let msg = format!("`{}` contains itself, so it would have infinite size", s.name);
-                self.errors.push(Diag { span: s.span, msg });
+        // Code without type parameters is checked even if nothing uses it.
+        for id in 0..self.structs.len() {
+            if self.structs[id].decl.tparams.is_empty() {
+                let ty = self.types.add(T::Struct(id, Vec::new()));
+                let result = self.complete(ty, self.structs[id].decl.span);
+                self.errors.extend(result.err());
+            }
+        }
+        for id in 0..self.decls.len() {
+            if self.decls[id].func.body.is_some() && self.tparams(id).is_empty() {
+                self.instance(id, Vec::new());
             }
         }
     }
 
-    fn define(&mut self, name: Name, item: Item, span: Span) {
-        if self.scope.insert(name, item).is_some() {
+    fn declare_methods(&mut self, methods: &'a [Func], owner: Owner<'a>) -> Range<usize> {
+        let first = self.decls.len();
+        let module = self.module;
+        self.decls.extend(methods.iter().map(|func| Decl { func, module, owner }));
+        first..self.decls.len()
+    }
+
+    fn define(&mut self, name: Name, item: Item, exported: bool, span: Span) {
+        let scope = &mut self.scopes[self.module];
+        if scope.insert(name, Named { item, exported }).is_some() {
             self.errors.push(Diag { span, msg: format!("`{name}` is already defined") });
         }
     }
 
-    /// Whether a value of struct `outer` stores a value of struct `inner`.
-    fn contains(&self, outer: usize, inner: usize, seen: &mut Vec<bool>) -> bool {
-        self.structs[outer].fields.iter().any(|(_, t)| match self.types.kind(*t) {
-            T::Struct(id, _) if *id == inner => true,
-            T::Struct(id, _) if !std::mem::replace(&mut seen[*id], true) => self.contains(*id, inner, seen),
-            _ => false,
-        })
+    fn lookup(&self, name: Name) -> Option<Item> {
+        self.scopes[self.module].get(&name).map(|n| n.item)
+    }
+
+    /// Type parameters of a function, those of its struct or `extend` block first.
+    fn tparams(&self, decl: usize) -> Vec<Name> {
+        let Decl { func, owner, .. } = self.decls[decl];
+        let outer: &[Name] = match owner {
+            Owner::None => &[],
+            Owner::Struct(id) => &self.structs[id].decl.tparams,
+            Owner::Extend(e) => &e.tparams,
+        };
+        [outer, &func.tparams].concat()
+    }
+
+    fn name(&self, decl: usize) -> String {
+        let Decl { func, owner, .. } = self.decls[decl];
+        match owner {
+            Owner::Struct(id) => format!("{}.{}", self.structs[id].decl.name, func.name),
+            _ => func.name.to_string(),
+        }
     }
 
     // ---- functions ----
@@ -182,101 +302,143 @@ impl Checker<'_> {
     fn main(&mut self) -> Res<Function> {
         self.f = Frame::new(VOID);
         let mut code = Vec::new();
-        let module = self.module;
-        for stmt in &module.main {
+        for stmt in &self.modules[self.module].module.main {
             code.push(self.stmt_node(*stmt)?);
         }
         let ty = if code.iter().any(|e| e.ty == NEVER) { NEVER } else { VOID };
         self.finish(Vec::new(), node(K::Block(code), ty, Span::default()))
     }
 
+    fn instance(&mut self, decl: usize, targs: Vec<Ty>) -> usize {
+        *self.instance_ids.entry((decl, targs)).or_insert_with_key(|(decl, targs)| {
+            self.instances.push(Instance { decl: *decl, targs: targs.clone(), state: State::Unchecked });
+            self.instances.len() - 1
+        })
+    }
+
     fn function(&mut self, id: usize) {
-        self.states[id] = State::InProgress;
+        self.instances[id].state = State::InProgress;
+        let (decl, targs) = (self.instances[id].decl, self.instances[id].targs.clone());
+        let env: Vec<_> = self.tparams(decl).into_iter().zip(targs).collect();
         let caller = std::mem::replace(&mut self.f, Frame::new(VOID));
-        let checked = self.function_body(self.decls[id]);
+        let checked = self.within(self.decls[decl].module, env.clone(), |c| c.function_body(decl));
         self.f = caller;
-        self.states[id] = match checked {
-            Ok((function, signature)) => State::Done(function, signature),
-            Err(e) => {
+        self.instances[id].state = match checked {
+            Ok(function) => State::Done(Box::new(function)),
+            Err(mut e) => {
+                if !env.is_empty() {
+                    let with: Vec<_> = env.iter().map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
+                    e.msg += &format!(" (in `{}` with {})", self.name(decl), with.join(", "));
+                }
                 self.errors.push(e);
                 State::Failed
             }
         };
     }
 
-    fn function_body(&mut self, decl: Decl) -> Res<(Option<Function>, Signature)> {
-        let func = decl.func;
-        if !func.tparams.is_empty() {
-            return err(func.span, "generic functions are not supported yet");
-        }
-        let signature = self.declared_params(decl)?;
-        let Some(body) = func.body else {
-            let ret = func.ret.map_or(Ok(VOID), |t| self.ty(t))?;
-            return Ok((None, Signature { params: signature, ret }));
-        };
+    fn function_body(&mut self, decl: usize) -> Res<Function> {
+        let func = self.decls[decl].func;
+        let types = self.declared_params(decl)?;
         self.f.ret = match func.ret {
             Some(t) => self.ty(t)?,
             None if !func.returns_value => VOID,
             None => self.types.var(false),
         };
         let mut params = Vec::new();
-        for (p, ty) in func.params.iter().zip(&signature) {
-            params.push(self.declare(p.name, *ty, p.mode == Mode::Own, p.span));
+        for (p, ty) in func.params.iter().zip(types) {
+            let ty = self.passed(ty, p.mode);
+            params.push(self.declare(p.name, ty, p.mode == Mode::Own, p.span));
         }
-        let code = self.block(body, func.span)?;
-        let returns = code.ty == NEVER || self.types.unify(self.f.ret, VOID);
-        if !returns {
+        let code = self.block(func.body.expect("extern functions have no instances"), func.span)?;
+        if code.ty != NEVER && !self.types.unify(self.f.ret, VOID) {
             let ret = self.show(self.f.ret);
             return err(func.span, format!("`{}` must return {ret} on every path", func.name));
         }
-        let function = self.finish(params, code)?;
-        let ret = function.body.ret;
-        Ok((Some(function), Signature { params: signature, ret }))
+        self.finish(params, code)
     }
 
-    /// Parameter types as passed. Borrowing a scalar copies it, which is cheaper than pointing.
-    fn declared_params(&mut self, decl: Decl) -> Res<Vec<Ty>> {
-        let mut params = Vec::new();
-        for p in &decl.func.params {
-            let ty = match (p.ty, decl.owner) {
+    fn declared_params(&mut self, decl: usize) -> Res<Vec<Ty>> {
+        let Decl { func, owner, .. } = self.decls[decl];
+        let mut types = Vec::new();
+        for p in &func.params {
+            types.push(match (p.ty, owner) {
                 (Some(t), _) => self.ty(t)?,
-                (None, Some(id)) => self.types.add(T::Struct(id, Vec::new())),
-                (None, None) => unreachable!("only `this` may omit its type"),
-            };
-            params.push(match p.mode {
-                Mode::Mut => self.types.add(T::Mut(ty)),
-                Mode::Borrow if self.is_struct(ty) => self.types.add(T::Ref(ty)),
-                _ => ty,
+                (None, Owner::Extend(e)) => self.ty(e.target)?,
+                (None, Owner::Struct(id)) => {
+                    let n = self.structs[id].decl.tparams.len();
+                    let args = self.targs[..n].iter().map(|(_, t)| *t).collect();
+                    self.types.add(T::Struct(id, args))
+                }
+                (None, Owner::None) => unreachable!("only `this` may omit its type"),
             });
         }
-        Ok(params)
+        Ok(types)
     }
 
-    fn is_struct(&self, t: Ty) -> bool {
-        matches!(self.types.kind(t), T::Struct(..))
+    /// The type an argument travels as. Borrowing a scalar copies it, which is cheaper than
+    /// pointing to it.
+    fn passed(&mut self, ty: Ty, mode: Mode) -> Ty {
+        match mode {
+            Mode::Mut => self.types.add(T::Mut(ty)),
+            Mode::Borrow if matches!(self.types.kind(ty), T::Struct(..)) => self.types.add(T::Ref(ty)),
+            _ => ty,
+        }
     }
 
-    /// The signature of a callee, checking its body first if the return type is inferred.
-    fn signature(&mut self, id: usize, span: Span) -> Res<Signature> {
-        let decl = self.decls[id];
-        let func = decl.func;
-        let inferred = func.ret.is_none() && func.returns_value;
-        if inferred && matches!(self.states[id], State::Unchecked) {
-            self.function(id);
+    fn signature(&mut self, id: usize, targs: &[Ty]) -> Res<Signature> {
+        let Decl { func, module, .. } = self.decls[id];
+        let env = self.tparams(id).into_iter().zip(targs.iter().copied()).collect();
+        self.within(module, env, |c| {
+            let ret = match func.ret {
+                Some(t) => Some(c.ty(t)?),
+                None if func.returns_value => None,
+                None => Some(VOID),
+            };
+            Ok(Signature { params: c.declared_params(id)?, ret })
+        })
+    }
+
+    /// The return type of a function that does not declare one, found by checking its body.
+    fn inferred_return(&mut self, id: usize, targs: &[Ty], span: Span) -> Res<Ty> {
+        let targs = self.solved(targs, id, span)?;
+        let instance = self.instance(id, targs);
+        if matches!(self.instances[instance].state, State::Unchecked) {
+            self.function(instance);
         }
-        if let State::Done(_, signature) = &self.states[id] {
-            return Ok(signature.clone());
-        }
-        let ret = match func.ret {
-            Some(t) => self.ty(t)?,
-            None if !inferred => VOID,
-            None if matches!(self.states[id], State::InProgress) => {
-                return err(span, format!("`{}` calls itself, so it needs an explicit return type", func.name));
+        match &self.instances[instance].state {
+            State::Done(function) => Ok(function.body.ret),
+            State::InProgress => {
+                let name = self.decls[id].func.name;
+                err(span, format!("`{name}` calls itself, so it needs an explicit return type"))
             }
             // It has been reported already. `never` fits anywhere, so callers add no noise.
-            None => NEVER,
-        };
-        Ok(Signature { params: self.declared_params(decl)?, ret })
+            _ => Ok(NEVER),
+        }
+    }
+
+    /// Type arguments with nothing left to infer.
+    fn solved(&mut self, targs: &[Ty], decl: usize, span: Span) -> Res<Vec<Ty>> {
+        let targs: Vec<_> = targs.iter().map(|t| self.types.resolve(*t)).collect();
+        for (i, t) in targs.iter().enumerate() {
+            if self.types.has_vars(*t) {
+                let (param, name) = (self.tparams(decl)[i], self.decls[decl].func.name);
+                return err(span, format!("cannot infer `{param}`; write it out, as in `{name}<...>(...)`"));
+            }
+        }
+        Ok(targs)
+    }
+
+    fn external(&mut self, decl: usize) -> Res<usize> {
+        if let Some(id) = self.extern_ids.get(&decl) {
+            return Ok(*id);
+        }
+        let signature = self.signature(decl, &[])?;
+        let ret = signature.ret.expect("extern functions have no body to return from");
+        let func = self.decls[decl].func;
+        let params = func.params.iter().zip(signature.params).map(|(p, t)| self.passed(t, p.mode)).collect();
+        self.externs.push(Extern { name: func.name, params, ret });
+        self.extern_ids.insert(decl, self.externs.len() - 1);
+        Ok(self.externs.len() - 1)
     }
 
     /// Solves the remaining type variables and validates what depended on them.
@@ -284,44 +446,117 @@ impl Checker<'_> {
         let mut locals = std::mem::take(&mut self.f.locals);
         for local in &mut locals {
             local.ty = self.types.resolve(local.ty);
+            self.complete(local.ty, local.span)?;
         }
         let ret = self.types.resolve(self.f.ret);
+        self.complete(ret, code.span)?;
         self.resolve(&mut code)?;
         Ok(Function { body: Body { params, ret, code }, locals, closures: Vec::new() })
     }
 
     fn resolve(&mut self, e: &mut E) -> Res<()> {
-        e.ty = self.types.resolve(e.ty);
-        if let K::Int(n) = e.k {
-            let (min, max) = self.types.int_range(e.ty);
-            if n < min || n > max {
-                return err(e.span, format!("{n} does not fit in {}", self.show(e.ty)));
-            }
-        }
+        // Arguments before the call: one with a bad type must not instantiate the callee.
         let mut result = Ok(());
         e.each_mut(&mut |child| {
             if result.is_ok() {
                 result = self.resolve(child);
             }
         });
-        result
+        result?;
+        e.ty = self.types.resolve(e.ty);
+        self.complete(e.ty, e.span)?;
+        if let K::Int(n) = e.k {
+            let (min, max) = self.types.int_range(e.ty);
+            if n < min || n > max {
+                return err(e.span, format!("{n} does not fit in {}", self.show(e.ty)));
+            }
+        }
+        if let K::Call(callee, _) = &mut e.k {
+            if let Callee::Pending { decl, targs } = callee {
+                let targs = self.solved(targs, *decl, e.span)?;
+                *callee = Callee::Fn(self.instance(*decl, targs));
+            }
+        }
+        Ok(())
     }
 
     // ---- types ----
 
     fn show(&self, t: Ty) -> String {
-        self.types.show(t, &|id| self.structs[id].name.to_string())
+        self.types.show(t, &|id| self.structs[id].decl.name.to_string())
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
-        match t.kind {
-            TyKind::Name(name, args) if args.is_empty() => match (Types::named(name.text()), self.scope.get(&name)) {
-                (Some(ty), _) => Ok(ty),
-                (None, Some(Item::Struct(id))) => Ok(self.types.add(T::Struct(*id, Vec::new()))),
-                _ => err(t.span, format!("unknown type `{name}`")),
-            },
-            _ => err(t.span, "this type is not supported yet"),
+        let TyKind::Name(name, args) = t.kind else { return err(t.span, "this type is not supported yet") };
+        let args = args.ids().map(|a| self.ty(self.ast().types[a])).collect::<Res<Vec<_>>>()?;
+        let param = self.targs.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
+        let plain = param.or(Types::named(name.text()));
+        let wanted = match (plain, self.lookup(name)) {
+            (Some(_), _) => 0,
+            (None, Some(Item::Struct(id))) => self.structs[id].decl.tparams.len(),
+            _ => return err(t.span, format!("unknown type `{name}`")),
+        };
+        if args.len() != wanted {
+            return err(t.span, format!("`{name}` takes {wanted} type arguments, but {} were given", args.len()));
         }
+        match (plain, self.lookup(name)) {
+            (Some(ty), _) => Ok(ty),
+            (None, Some(Item::Struct(id))) => Ok(self.types.add(T::Struct(id, args))),
+            _ => unreachable!("handled above"),
+        }
+    }
+
+    /// Field names and types of a struct type; none for other types.
+    fn fields(&mut self, t: Ty) -> Res<Fields> {
+        let T::Struct(id, args) = self.types.kind(t).clone() else { return Ok(Rc::new([])) };
+        if let Some(fields) = self.fields.get(&t) {
+            return Ok(fields.clone());
+        }
+        let Group { decl, module, .. } = self.structs[id];
+        let env = decl.tparams.iter().copied().zip(args).collect();
+        let fields = self.within(module, env, |c| {
+            decl.fields.iter().map(|(name, t)| Ok((*name, c.ty(*t)?))).collect::<Res<Vec<_>>>()
+        })?;
+        Ok(fields.into())
+    }
+
+    /// Records the fields of every struct reachable from a solved type.
+    fn complete(&mut self, t: Ty, span: Span) -> Res<()> {
+        let (mut found, mut next) = (vec![t], 0);
+        while let Some(&t) = found.get(next) {
+            next += 1;
+            if self.fields.contains_key(&t) {
+                continue;
+            }
+            if self.types.depth(t) > MAX_TYPE_DEPTH {
+                return err(span, format!("this keeps creating larger types without end, such as {}", self.show(t)));
+            }
+            if matches!(self.types.kind(t), T::Struct(..)) {
+                let fields = self.fields(t)?;
+                found.extend(fields.iter().map(|(_, field)| *field));
+                self.fields.insert(t, fields);
+            } else {
+                found.extend(self.types.kind(t).parts());
+            }
+        }
+        // In the order found, so a cycle is reported on the type that led into it. A lone type
+        // is either plain or was checked when it was first recorded.
+        let infinite = found.iter().find(|t| found.len() > 1 && self.contains(**t, **t, &mut Vec::new()));
+        match infinite {
+            Some(t) => err(span, format!("`{}` contains itself, so it would have infinite size", self.show(*t))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a value of type `outer` stores a value of type `inner`.
+    fn contains(&self, outer: Ty, inner: Ty, seen: &mut Vec<Ty>) -> bool {
+        let Some(fields) = self.fields.get(&outer) else { return false };
+        fields.iter().any(|(_, t)| {
+            *t == inner || (!seen.contains(t) && {
+                seen.push(*t);
+                self.contains(*t, inner, seen)
+            })
+        })
     }
 
     /// Converts `e` to `want`, allowing only conversions that keep the exact value.
@@ -351,438 +586,5 @@ impl Checker<'_> {
         }
         let want = a.ty;
         Ok((a, self.coerce(b, want)?))
-    }
-
-    // ---- statements ----
-
-    fn declare(&mut self, name: Name, ty: Ty, mutable: bool, span: Span) -> L {
-        self.f.locals.push(Local { name, ty, mutable, span, level: 0 });
-        self.f.visible.push(self.f.locals.len() - 1);
-        self.f.locals.len() - 1
-    }
-
-    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
-        let outer = self.f.visible.len();
-        let r = f(self);
-        self.f.visible.truncate(outer);
-        r
-    }
-
-    fn block(&mut self, block: Block, span: Span) -> Res<E> {
-        self.scoped(|c| {
-            let mut ty = VOID;
-            let mut code = Vec::new();
-            for stmt in block.ids() {
-                let e = c.stmt(stmt)?;
-                if e.ty == NEVER {
-                    ty = NEVER;
-                }
-                code.push(e);
-            }
-            Ok(node(K::Block(code), ty, span))
-        })
-    }
-
-    fn condition(&mut self, id: Id<Expr>) -> Res<E> {
-        self.value(id, BOOL)
-    }
-
-    fn stmt(&mut self, id: Id<Stmt>) -> Res<E> {
-        self.stmt_node(self.ast.stmts[id])
-    }
-
-    fn stmt_node(&mut self, Stmt { kind, span }: Stmt) -> Res<E> {
-        Ok(match kind {
-            StmtKind::Let { bind, name, ty, init } => {
-                let declared = ty.map(|t| self.ty(self.ast.types[t])).transpose()?;
-                let init = match (init, declared) {
-                    (Some(init), Some(ty)) => Some(self.value(init, ty)?),
-                    (Some(init), None) => Some(self.expr(init, None)?),
-                    // Reading it before assignment must be ruled out by flow analysis first.
-                    (None, _) => return err(span, "a variable needs an initial value"),
-                };
-                let ty = declared.or(init.as_ref().map(|e| e.ty)).unwrap();
-                if ty == VOID {
-                    return err(span, format!("`{name}` would hold no value"));
-                }
-                if bind == Bind::Mut {
-                    return err(span, "`mut` bindings are not supported yet");
-                }
-                let local = self.declare(name, ty, bind == Bind::Let, span);
-                node(K::Let(local, init.map(Box::new)), VOID, span)
-            }
-            StmtKind::Expr(e) => self.expr(e, None)?,
-            StmtKind::Block(b) => self.block(b, span)?,
-            StmtKind::Unsafe(b) => {
-                let outer = std::mem::replace(&mut self.f.in_unsafe, true);
-                let block = self.block(b, span);
-                self.f.in_unsafe = outer;
-                block?
-            }
-            StmtKind::If(cond, then, other) => {
-                let cond = self.condition(cond)?;
-                let (then, other) = (self.block(then, span)?, self.block(other, span)?);
-                let ty = if then.ty == NEVER && other.ty == NEVER { NEVER } else { VOID };
-                node(K::If(cond.into(), then.into(), other.into()), ty, span)
-            }
-            StmtKind::While(cond, body) => {
-                let cond = self.condition(cond)?;
-                self.loop_(cond, node(K::Void, VOID, span), body, span)?
-            }
-            StmtKind::For { init, cond, step, body } => self.scoped(|c| {
-                let mut code = Vec::new();
-                if let Some(init) = init {
-                    code.push(c.stmt(init)?);
-                }
-                let cond = match cond {
-                    Some(cond) => c.condition(cond)?,
-                    None => node(K::Bool(true), BOOL, span),
-                };
-                let step = match step {
-                    Some(step) => c.expr(step, None)?,
-                    None => node(K::Void, VOID, span),
-                };
-                let looped = c.loop_(cond, step, body, span)?;
-                let ty = looped.ty;
-                code.push(looped);
-                Ok(node(K::Block(code), ty, span))
-            })?,
-            StmtKind::Return(value) => {
-                let ret = self.f.ret;
-                let value = match value {
-                    Some(value) => Some(Box::new(self.value(value, ret)?)),
-                    None if self.types.unify(ret, VOID) => None,
-                    None => return err(span, format!("expected a return value of type {}", self.show(ret))),
-                };
-                node(K::Return(value), NEVER, span)
-            }
-            StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() => {
-                return err(span, "not inside a loop");
-            }
-            StmtKind::Break => {
-                *self.f.loops.last_mut().unwrap() = true;
-                node(K::Break, NEVER, span)
-            }
-            StmtKind::Continue => node(K::Continue, NEVER, span),
-            _ => return err(span, "this statement is not supported yet"),
-        })
-    }
-
-    fn loop_(&mut self, cond: E, step: E, body: Block, span: Span) -> Res<E> {
-        self.f.loops.push(false);
-        let body = self.block(body, span)?;
-        let breaks = self.f.loops.pop().unwrap();
-        let ty = if matches!(cond.k, K::Bool(true)) && !breaks { NEVER } else { VOID };
-        Ok(node(K::Loop { cond: cond.into(), step: step.into(), body: body.into() }, ty, span))
-    }
-
-    // ---- expressions ----
-
-    fn value(&mut self, id: Id<Expr>, want: Ty) -> Res<E> {
-        let e = self.expr(id, Some(want))?;
-        self.coerce(e, want)
-    }
-
-    fn is_literal(&self, id: Id<Expr>) -> bool {
-        match self.ast.exprs[id].kind {
-            ExprKind::Int(_) | ExprKind::Float(_) => true,
-            ExprKind::Unary(_, a) => self.is_literal(a),
-            _ => false,
-        }
-    }
-
-    /// Checks two operands, letting a literal on either side take the other's type.
-    fn operands(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>) -> Res<(E, E)> {
-        if self.is_literal(a) && !self.is_literal(b) {
-            let b = self.expr(b, hint)?;
-            let a = self.expr(a, Some(b.ty))?;
-            return self.join(a, b);
-        }
-        let a = self.expr(a, hint)?;
-        let b = self.expr(b, Some(a.ty))?;
-        self.join(a, b)
-    }
-
-    /// `hint` is the type the context would like; it guides literals and is not enforced.
-    fn expr(&mut self, id: Id<Expr>, hint: Option<Ty>) -> Res<E> {
-        let Expr { kind, span } = self.ast.exprs[id];
-        Ok(match kind {
-            ExprKind::Int(n) => match hint {
-                Some(t) if self.types.is_float(t) => node(K::Float(n as f64), t, span),
-                _ => {
-                    let ty = self.types.var(true);
-                    node(K::Int(n as i128), ty, span)
-                }
-            },
-            ExprKind::Float(n) => {
-                let ty = hint.filter(|t| self.types.is_float(*t)).unwrap_or(F64);
-                node(K::Float(n), ty, span)
-            }
-            ExprKind::Bool(b) => node(K::Bool(b), BOOL, span),
-            ExprKind::Ident(name) => match self.local(name) {
-                Some(l) => self.place_of(l, span),
-                None => return err(span, format!("`{name}` is not defined")),
-            },
-            ExprKind::This => match self.local(Name::new("this")) {
-                Some(l) => self.place_of(l, span),
-                None => return err(span, "`this` exists only inside methods"),
-            },
-            ExprKind::Member(base, name) => {
-                let base = self.expr(base, None)?;
-                let T::Struct(id, _) = *self.types.kind(base.ty) else {
-                    return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
-                };
-                let Some(i) = self.structs[id].fields.iter().position(|(n, _)| *n == name) else {
-                    return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
-                };
-                node(K::Field(base.into(), i), self.structs[id].fields[i].1, span)
-            }
-            ExprKind::Object(fields) => self.object(fields, hint, span)?,
-            ExprKind::Unary(op, a) => self.unary(op, a, hint, span)?,
-            ExprKind::Binary(op, a, b) => self.binary(op, a, b, hint, span)?,
-            ExprKind::Logic(op, a, b) => {
-                let make = match op {
-                    Logic::And => K::And,
-                    Logic::Or => K::Or,
-                    Logic::Coalesce => return err(span, "`??` is not supported yet"),
-                };
-                let (a, b) = (self.condition(a)?, self.condition(b)?);
-                node(make(a.into(), b.into()), BOOL, span)
-            }
-            ExprKind::Cond(cond, a, b) => {
-                let cond = self.condition(cond)?;
-                let (a, b) = self.operands(a, b, hint)?;
-                let ty = if a.ty == NEVER { b.ty } else { a.ty };
-                node(K::If(cond.into(), a.into(), b.into()), ty, span)
-            }
-            ExprKind::Cast(a, ty) => {
-                let ty = self.ty(self.ast.types[ty])?;
-                let a = self.expr(a, None)?;
-                let numeric = |t| self.types.is_int(t) || self.types.is_float(t);
-                if !numeric(ty) || !(numeric(a.ty) || a.ty == BOOL) {
-                    return err(span, format!("cannot convert {} to {}", self.show(a.ty), self.show(ty)));
-                }
-                node(K::Cast(a.into()), ty, span)
-            }
-            ExprKind::Assign(op, place, value) => self.assign(op, place, value, span)?,
-            ExprKind::Call(callee, args) => self.call(callee, args, span)?,
-            ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),
-            _ => return err(span, "this expression is not supported yet"),
-        })
-    }
-
-    /// The place a local names. A borrowed parameter names what it borrows.
-    fn place_of(&self, l: L, span: Span) -> E {
-        let ty = self.f.locals[l].ty;
-        let local = node(K::Local(l), ty, span);
-        match *self.types.kind(ty) {
-            T::Ref(inner) | T::Mut(inner) => node(K::Deref(local.into()), inner, span),
-            _ => local,
-        }
-    }
-
-    fn object(&mut self, fields: List<(Name, Id<Expr>)>, hint: Option<Ty>, span: Span) -> Res<E> {
-        let Some((ty, id)) = hint.and_then(|t| match self.types.kind(t) {
-            T::Struct(id, _) => Some((t, *id)),
-            _ => None,
-        }) else {
-            return err(span, "cannot tell which struct this is; add a type annotation");
-        };
-        let mut values: Vec<(usize, E)> = Vec::new();
-        for (name, value) in &self.ast.fields[fields] {
-            let at = self.ast.exprs[*value].span;
-            let Some(i) = self.structs[id].fields.iter().position(|(n, _)| n == name) else {
-                return err(at, format!("{} has no field `{name}`", self.show(ty)));
-            };
-            if values.iter().any(|(j, _)| *j == i) {
-                return err(at, format!("`{name}` is given twice"));
-            }
-            values.push((i, self.value(*value, self.structs[id].fields[i].1)?));
-        }
-        let given = |i| values.iter().any(|(j, _)| *j == i);
-        if let Some((_, (name, _))) = self.structs[id].fields.iter().enumerate().find(|(i, _)| !given(*i)) {
-            return err(span, format!("`{name}` is missing"));
-        }
-        Ok(node(K::Struct(values), ty, span))
-    }
-
-    // ---- calls ----
-
-    fn call(&mut self, callee: Id<Expr>, args: List<Expr>, span: Span) -> Res<E> {
-        let Expr { kind, span: at } = self.ast.exprs[callee];
-        let (id, receiver) = match kind {
-            ExprKind::Ident(name) => match self.scope.get(&name) {
-                Some(Item::Func(id)) => (*id, None),
-                _ => return err(at, format!("`{name}` is not a function")),
-            },
-            ExprKind::Member(base, name) => {
-                let (owner, receiver) = match self.struct_name(base) {
-                    Some(id) => (id, None),
-                    None => {
-                        let base = self.expr(base, None)?;
-                        let T::Struct(id, _) = *self.types.kind(base.ty) else {
-                            return err(at, format!("{} has no method `{name}`", self.show(base.ty)));
-                        };
-                        (id, Some(base))
-                    }
-                };
-                let Some(id) = self.methods[owner].clone().find(|m| self.decls[*m].func.name == name) else {
-                    return err(at, format!("{} has no method `{name}`", self.structs[owner].name));
-                };
-                let is_static = self.decls[id].func.params.first().is_none_or(|p| p.ty.is_some());
-                if is_static != receiver.is_none() {
-                    let kind = if is_static { "is static; call it on the type" } else { "needs a value to act on" };
-                    return err(at, format!("`{name}` {kind}"));
-                }
-                (id, receiver)
-            }
-            _ => return err(at, "this is not a function"),
-        };
-        let func = self.decls[id].func;
-        if func.body.is_none() && !self.f.in_unsafe {
-            return err(span, format!("`{}` is an extern function; call it inside `unsafe {{ }}`", func.name));
-        }
-        let signature = self.signature(id, span)?;
-        let mut params = func.params.iter().map(|p| p.mode).zip(signature.params);
-        let mut checked = Vec::new();
-        if let Some(receiver) = receiver {
-            let (mode, _) = params.next().unwrap();
-            checked.push(self.pass(receiver, mode)?);
-        }
-        if params.len() != args.ids().len() {
-            let (want, got) = (params.len(), args.ids().len());
-            return err(span, format!("`{}` takes {want} arguments, but {got} were given", func.name));
-        }
-        for (arg, (mode, ty)) in args.ids().zip(params) {
-            checked.push(self.argument(arg, mode, ty)?);
-        }
-        let callee = if func.body.is_none() { Callee::Extern(id) } else { Callee::Fn(id) };
-        Ok(node(K::Call(callee, checked), signature.ret, span))
-    }
-
-    /// The struct named by `id`, as in `Point.origin()`, unless a local hides it.
-    fn struct_name(&self, id: Id<Expr>) -> Option<usize> {
-        match self.ast.exprs[id].kind {
-            ExprKind::Ident(name) if self.local(name).is_none() => match self.scope.get(&name) {
-                Some(Item::Struct(id)) => Some(*id),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn argument(&mut self, id: Id<Expr>, mode: Mode, param: Ty) -> Res<E> {
-        let (id, marked) = match self.ast.exprs[id].kind {
-            ExprKind::Mut(place) => (place, true),
-            _ => (id, false),
-        };
-        let span = self.ast.exprs[id].span;
-        if marked != (mode == Mode::Mut) {
-            let msg = if marked { "this parameter is not `mut`" } else { "the function changes this argument; pass it as `mut`" };
-            return err(span, msg);
-        }
-        let want = match *self.types.kind(param) {
-            T::Ref(t) | T::Mut(t) => t,
-            _ => param,
-        };
-        if !marked {
-            let e = self.value(id, want)?;
-            return self.pass(e, mode);
-        }
-        let e = self.expr(id, None)?;
-        // Writes go through to the caller, so the type must match exactly, without widening.
-        if !self.types.unify(e.ty, want) {
-            return err(span, format!("expected {}, found {}", self.show(want), self.show(e.ty)));
-        }
-        self.pass(e, mode)
-    }
-
-    fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
-        let (ty, span) = (e.ty, e.span);
-        let wrap = match mode {
-            Mode::Mut => {
-                self.require_mutable(&e)?;
-                T::Mut(ty)
-            }
-            Mode::Borrow if self.is_struct(ty) => T::Ref(ty),
-            _ => return Ok(e),
-        };
-        Ok(node(K::Borrow(e.into(), mode == Mode::Mut), self.types.add(wrap), span))
-    }
-
-    fn require_mutable(&self, e: &E) -> Res<()> {
-        match &e.k {
-            K::Field(base, _) => self.require_mutable(base),
-            K::Local(l) if self.f.locals[*l].mutable => Ok(()),
-            K::Local(l) => {
-                err(e.span, format!("cannot change `{}`; declare it with `let`", self.f.locals[*l].name))
-            }
-            K::Deref(b) => match (&b.k, self.types.kind(b.ty)) {
-                (_, T::Mut(_)) => Ok(()),
-                (K::Local(l), _) if self.f.locals[*l].name.text() == "this" => {
-                    err(e.span, "this method must be declared `mut` to change `this`")
-                }
-                (K::Local(l), _) => {
-                    err(e.span, format!("`{}` is borrowed; declare the parameter as `mut`", self.f.locals[*l].name))
-                }
-                _ => err(e.span, "cannot change a borrowed value"),
-            },
-            _ => err(e.span, "this is a temporary value, so changing it has no effect"),
-        }
-    }
-
-    fn local(&self, name: Name) -> Option<L> {
-        self.f.visible.iter().rev().copied().find(|l| self.f.locals[*l].name == name)
-    }
-
-    fn unary(&mut self, op: UnOp, a: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
-        let a = self.expr(a, hint)?;
-        let ok = match op {
-            UnOp::Not => a.ty == BOOL,
-            UnOp::Neg => self.types.is_signed(a.ty),
-            UnOp::BitNot => self.types.is_int(a.ty),
-        };
-        if !ok {
-            return err(span, format!("this operator does not apply to {}", self.show(a.ty)));
-        }
-        let ty = a.ty;
-        Ok(match (op, a.k) {
-            // Folded so that `-128` is range-checked as one literal.
-            (UnOp::Neg, K::Int(n)) => node(K::Int(-n), ty, span),
-            (UnOp::Neg, K::Float(n)) => node(K::Float(-n), ty, span),
-            (_, k) => node(K::Un(op, node(k, ty, a.span).into()), ty, span),
-        })
-    }
-
-    fn binary(&mut self, op: BinOp, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
-        use BinOp::*;
-        let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
-        let (a, b) = self.operands(a, b, if compares { None } else { hint })?;
-        let ty = a.ty;
-        let ok = match op {
-            Eq | Ne => ty == BOOL || self.types.is_int(ty) || self.types.is_float(ty),
-            And | Or | Xor | Shl | Shr => self.types.is_int(ty),
-            _ => self.types.is_int(ty) || self.types.is_float(ty),
-        };
-        if !ok {
-            return err(span, format!("this operator does not apply to {}", self.show(ty)));
-        }
-        Ok(node(K::Bin(op, a.into(), b.into()), if compares { BOOL } else { ty }, span))
-    }
-
-    fn assign(&mut self, op: Option<BinOp>, place: Id<Expr>, value: Id<Expr>, span: Span) -> Res<E> {
-        let target = self.expr(place, None)?;
-        self.require_mutable(&target)?;
-        let Some(op) = op else {
-            let value = self.value(value, target.ty)?;
-            return Ok(node(K::Assign(target.into(), value.into()), VOID, span));
-        };
-        let combined = self.binary(op, place, value, Some(target.ty), span)?;
-        let K::Bin(_, a, b) = combined.k else { unreachable!("arithmetic lowers to Bin") };
-        if !a.is_place() {
-            // The left side had to widen, so the result would not fit back into it.
-            return err(span, format!("cannot store {} in {}; convert it with `as`", self.show(b.ty), self.show(target.ty)));
-        }
-        Ok(node(K::OpAssign(op, a, b), VOID, span))
     }
 }

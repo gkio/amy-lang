@@ -29,6 +29,19 @@ pub enum T {
     Var(usize),
 }
 
+impl T {
+    /// The types this one is built from.
+    pub fn parts(&self) -> impl Iterator<Item = Ty> {
+        let (list, last): (&[Ty], _) = match self {
+            T::Array(a) | T::Option(a) | T::Ptr(a) | T::Ref(a) | T::Mut(a) => (&[], Some(*a)),
+            T::Struct(_, args) => (args, None),
+            T::Fn(params, ret) => (params, Some(*ret)),
+            _ => (&[], None),
+        };
+        list.iter().copied().chain(last)
+    }
+}
+
 pub const VOID: Ty = Ty(0);
 pub const NEVER: Ty = Ty(1);
 pub const NULL: Ty = Ty(2);
@@ -62,15 +75,26 @@ struct Var {
     int: bool,
 }
 
+struct Info {
+    kind: T,
+    /// How deeply type constructors nest; plain types are 0.
+    depth: u32,
+    /// Whether a variable occurs anywhere inside. Types without one never change, so most
+    /// operations can return at once.
+    open: bool,
+}
+
 pub struct Types {
-    kinds: Vec<T>,
+    infos: Vec<Info>,
     index: HashMap<T, Ty>,
     vars: Vec<Var>,
+    /// Variables in the order they were solved, so a failed attempt can be undone.
+    trail: Vec<usize>,
 }
 
 impl Types {
     pub fn new() -> Self {
-        let mut t = Types { kinds: Vec::new(), index: HashMap::new(), vars: Vec::new() };
+        let mut t = Types { infos: Vec::new(), index: HashMap::new(), vars: Vec::new(), trail: Vec::new() };
         for (_, kind) in NAMED {
             t.add(kind.clone());
         }
@@ -85,8 +109,14 @@ impl Types {
         if let Some(t) = self.index.get(&kind) {
             return *t;
         }
-        let t = Ty(self.kinds.len() as u32);
-        self.kinds.push(kind.clone());
+        let t = Ty(self.infos.len() as u32);
+        let (mut depth, mut open) = (0, matches!(kind, T::Var(_)));
+        for part in kind.parts() {
+            let part = &self.infos[part.0 as usize];
+            depth = depth.max(part.depth + 1);
+            open |= part.open;
+        }
+        self.infos.push(Info { kind: kind.clone(), depth, open });
         self.index.insert(kind, t);
         t
     }
@@ -98,17 +128,25 @@ impl Types {
 
     /// The outermost shape of `t`, looking through solved variables.
     pub fn kind(&self, t: Ty) -> &T {
-        &self.kinds[self.head(t).0 as usize]
+        &self.infos[self.head(t).0 as usize].kind
     }
 
     pub fn head(&self, mut t: Ty) -> Ty {
-        while let T::Var(v) = self.kinds[t.0 as usize] {
+        while let T::Var(v) = self.infos[t.0 as usize].kind {
             match self.vars[v].bound {
                 Some(next) => t = next,
                 None => break,
             }
         }
         t
+    }
+
+    pub fn depth(&self, t: Ty) -> u32 {
+        self.infos[t.0 as usize].depth
+    }
+
+    fn is_open(&self, t: Ty) -> bool {
+        self.infos[t.0 as usize].open
     }
 
     fn map(&mut self, t: Ty, f: &mut dyn FnMut(&mut Self, Ty) -> Ty) -> Ty {
@@ -130,6 +168,9 @@ impl Types {
 
     /// Replaces solved variables throughout `t`; unsolved integers become `i64`.
     pub fn resolve(&mut self, t: Ty) -> Ty {
+        if !self.is_open(t) {
+            return t;
+        }
         if self.is_int_var(t) {
             let h = self.head(t);
             self.bind(h, I64);
@@ -138,16 +179,11 @@ impl Types {
         self.map(t, &mut |s, a| s.resolve(a))
     }
 
-    pub fn has_vars(&mut self, t: Ty) -> bool {
-        if matches!(self.kind(t), T::Var(_)) {
-            return true;
+    pub fn has_vars(&self, t: Ty) -> bool {
+        self.is_open(t) && match self.kind(t) {
+            T::Var(_) => true,
+            kind => kind.parts().any(|part| self.has_vars(part)),
         }
-        let mut found = false;
-        self.map(t, &mut |s, a| {
-            found |= s.has_vars(a);
-            a
-        });
-        found
     }
 
     pub fn is_int_var(&self, t: Ty) -> bool {
@@ -176,20 +212,24 @@ impl Types {
     }
 
     fn bind(&mut self, var: Ty, to: Ty) {
-        let T::Var(v) = self.kinds[var.0 as usize] else { unreachable!("binding a solved type") };
+        let T::Var(v) = self.infos[var.0 as usize].kind else { unreachable!("binding a solved type") };
         self.vars[v].bound = Some(to);
+        self.trail.push(v);
     }
 
-    fn occurs(&mut self, var: Ty, t: Ty) -> bool {
-        if self.head(t) == var {
-            return true;
+    pub fn snapshot(&self) -> usize {
+        self.trail.len()
+    }
+
+    /// Forgets everything solved since `snapshot`.
+    pub fn rollback(&mut self, snapshot: usize) {
+        for v in self.trail.drain(snapshot..) {
+            self.vars[v].bound = None;
         }
-        let mut found = false;
-        self.map(t, &mut |s, a| {
-            found |= s.occurs(var, a);
-            a
-        });
-        found
+    }
+
+    fn occurs(&self, var: Ty, t: Ty) -> bool {
+        self.is_open(t) && (self.head(t) == var || self.kind(t).parts().any(|part| self.occurs(var, part)))
     }
 
     /// Makes `a` and `b` equal by solving variables; false if they cannot be.
@@ -197,6 +237,9 @@ impl Types {
         let (a, b) = (self.head(a), self.head(b));
         if a == b {
             return true;
+        }
+        if !self.is_open(a) && !self.is_open(b) {
+            return false;
         }
         match (self.kind(a).clone(), self.kind(b).clone()) {
             (T::Var(v), _) => {
@@ -236,17 +279,26 @@ impl Types {
     }
 
     pub fn show(&self, t: Ty, structs: &dyn Fn(usize) -> String) -> String {
-        let list = |ts: &[Ty]| ts.iter().map(|t| self.show(*t, structs)).collect::<Vec<_>>().join(", ");
+        self.show_nested(t, structs, 0)
+    }
+
+    /// Cuts off deep types: an error message is no place for a page of brackets.
+    fn show_nested(&self, t: Ty, structs: &dyn Fn(usize) -> String, level: u32) -> String {
+        if level > 4 {
+            return "...".into();
+        }
+        let show = |t: &Ty| self.show_nested(*t, structs, level + 1);
+        let list = |ts: &[Ty]| ts.iter().map(show).collect::<Vec<_>>().join(", ");
         match self.kind(t) {
-            T::Array(a) if matches!(self.kind(*a), T::Option(_) | T::Fn(..)) => format!("({})[]", self.show(*a, structs)),
-            T::Array(a) => format!("{}[]", self.show(*a, structs)),
-            T::Option(a) => format!("{} | null", self.show(*a, structs)),
-            T::Ptr(a) => format!("Ptr<{}>", self.show(*a, structs)),
-            T::Ref(a) => format!("ref {}", self.show(*a, structs)),
-            T::Mut(a) => format!("mut {}", self.show(*a, structs)),
+            T::Array(a) if matches!(self.kind(*a), T::Option(_) | T::Fn(..)) => format!("({})[]", show(a)),
+            T::Array(a) => format!("{}[]", show(a)),
+            T::Option(a) => format!("{} | null", show(a)),
+            T::Ptr(a) => format!("Ptr<{}>", show(a)),
+            T::Ref(a) => format!("ref {}", show(a)),
+            T::Mut(a) => format!("mut {}", show(a)),
             T::Struct(id, args) if args.is_empty() => structs(*id),
             T::Struct(id, args) => format!("{}<{}>", structs(*id), list(args)),
-            T::Fn(params, ret) => format!("({}) => {}", list(params), self.show(*ret, structs)),
+            T::Fn(params, ret) => format!("({}) => {}", list(params), show(ret)),
             T::Closure(_) => "function".into(),
             T::Var(v) if self.vars[*v].int => "integer".into(),
             T::Var(_) => "unknown".into(),

@@ -1,0 +1,3 @@
+struct Box<T> { v: T }
+function f(b: Box) {}
+//! 2: `Box` takes 1 type arguments, but 0 were given
