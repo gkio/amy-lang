@@ -1,0 +1,73 @@
+// Does the same to a map and to two lists, and compares them after every step.
+struct Lists<K> {
+  keys: K[]
+  values: i64[]
+
+  set(key: K, value: i64) {
+    const at = this.keys.indexOf(key)
+    if (at == null) { this.keys.push(key); this.values.push(value) }
+    else this.values[at] = value
+  }
+
+  delete(key: K): bool {
+    const at = this.keys.indexOf(key)
+    if (at == null) return false
+    for (let i = at; i + 1 < this.keys.length; i++) {
+      this.keys.swap(i, i + 1)
+      this.values.swap(i, i + 1)
+    }
+    this.keys.pop()
+    this.values.pop()
+    return true
+  }
+}
+
+let seed: u64 = 12345
+function random(mut seed: u64, below: i64): i64 {
+  seed = seed * 6364136223846793005 + 1442695040888963407
+  return (seed >> 33) as i64 % below
+}
+
+function same<K>(map: Map<K, i64>, lists: Lists<K>): bool {
+  if (map.size != lists.keys.length) return false
+  let i = 0
+  for (const [key, value] of map) {
+    if (key != lists.keys[i] || value != lists.values[i]) return false
+    i += 1
+  }
+  return i == map.size
+}
+
+// Few different keys with many deletions, so that maps grow, shrink and are cleaned up often. The numbers only differ
+// in their upper bits, and the texts have every length that is hashed in another way.
+for (let round = 0; round < 60; round++) {
+  const numbers = new Map<i64, i64>()
+  const numberLists: Lists<i64> = { keys: [], values: [] }
+  const texts = new Map<string, i64>()
+  const textLists: Lists<string> = { keys: [], values: [] }
+  const different = 1 + random(mut seed, 150)
+  const deletions = random(mut seed, 100)
+  for (let step = 0; step < 400; step++) {
+    const pick = random(mut seed, different)
+    const number = pick << 52
+    const text = "0123456789".repeat(5).slice(0, pick % 50) + `${pick}`
+    if (random(mut seed, 100) < deletions) {
+      if (numbers.delete(number) != numberLists.delete(number)) panic("delete")
+      if (texts.delete(text) != textLists.delete(text)) panic("delete")
+    } else {
+      numbers.set(number, step)
+      numberLists.set(number, step)
+      texts.set(text, step)
+      textLists.set(text, step)
+    }
+    const other = random(mut seed, different)
+    if (numbers.has(other << 52) != numberLists.keys.includes(other << 52)) panic("has")
+    const known = texts.get(text)
+    if (known != null && known != textLists.values[textLists.keys.indexOf(text) ?? -1]) panic("get")
+    if (known == null && textLists.keys.includes(text)) panic("get")
+    if (step % 10 == 0 && !(same(numbers, numberLists) && same(texts, textLists))) panic("order")
+  }
+  if (!(same(numbers, numberLists) && same(texts, textLists))) panic("order")
+}
+print("same")
+//= same

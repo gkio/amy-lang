@@ -163,6 +163,12 @@ impl Parser<'_> {
         err(self.span(), format!("expected {wanted}, found {}", describe(self.peek())))
     }
 
+    fn name_id(&mut self) -> Res<Id<Expr>> {
+        let span = self.span();
+        let kind = ExprKind::Ident(self.ident()?);
+        Ok(self.ast.exprs.add(Expr { kind, span }))
+    }
+
     fn ident(&mut self) -> Res<Name> {
         let Tok::Ident(name) = self.peek() else { return self.unexpected("a name") };
         self.bump();
@@ -619,6 +625,19 @@ impl Parser<'_> {
                 "of" => StmtKind::ForOf { bind, name, iter: subject, body },
                 _ => StmtKind::ForIn { name, object: subject, body },
             });
+        }
+        if bind == Some(Bind::Const) && self.eat(LBracket) {
+            let key = self.name_id()?;
+            self.expect(Comma)?;
+            let value = self.name_id()?;
+            self.expect(RBracket)?;
+            if !self.eat_word("of") {
+                return self.unexpected("`of` and a map");
+            }
+            let map = self.expr_id()?;
+            self.expect(RParen)?;
+            let body = self.body()?;
+            return Ok(StmtKind::ForEntries { key, value, map, body });
         }
         let init = match bind {
             Some(bind) => Some(self.binding(bind)?),

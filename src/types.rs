@@ -46,10 +46,11 @@ pub const U8: Ty = Ty(5);
 pub const F64: Ty = Ty(6);
 pub const STR: Ty = Ty(7);
 
-/// The structs behind `T[]`, `string` and `T | null`, the first the core library declares.
+/// The structs behind `T[]`, `string` and `T | null`, and `Map`. The core library declares them first.
 pub const ARRAY: usize = 0;
 pub const STRING: usize = 1;
 pub const OPTION: usize = 2;
+pub const MAP: usize = 3;
 /// The field of an array that borrows of it leave out.
 pub const ROOM: usize = 2;
 

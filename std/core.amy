@@ -4,6 +4,7 @@
 
 extern function malloc(size: i64): Ptr<u8>;
 extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>;
+extern function calloc(count: i64, size: i64): Ptr<u8>;
 extern function free(memory: Ptr<u8>): void;
 extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
 extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
@@ -15,6 +16,8 @@ extern function strtod(text: Ptr<u8>, end: Ptr<Ptr<u8>>): f64;
 extern function amy_highHalf(a: u64, b: u64): u64;
 extern function amy_powersOfTen(): Ptr<u64>;
 extern function amy_output(): Ptr<Output>;
+extern function amy_secrets(): Ptr<u64>;
+extern function getentropy(to: Ptr<u8>, size: i64): i32;
 
 /// Items stored one after another. A string literal has a length but no room: its bytes are part
 /// of the program, so they are copied before the first change and never freed.
@@ -201,6 +204,255 @@ export struct String {
 
 /// `T | null`. The compiler reads and writes these fields itself.
 struct Option<T> { _value: T, _some: bool }
+
+// ---- maps ----
+
+/// Values that are found by a key, which is text or a whole number. Keeps the keys in the order they were added.
+///
+/// The entries are stored one after another. `_places` says where: the lower bits of each number are a position in
+/// `_entries`, counted from 1, and the others are part of the hash of the key. 0 is a free place, and a number with a
+/// position of 0 belonged to a deleted entry. The hash also says at which place to start looking for a key, and at
+/// least half of the places are free, so the first or second one is usually right. Dictionaries in Python are built
+/// like this as well; that the numbers contain a part of the hash saves looking at most entries with another key.
+export struct Map<K, V> {
+  size: i64
+  _entries: Ptr<Entry<K, V>>
+  /// How many entries there are, with the deleted ones.
+  _used: i64
+  _places: Ptr<u32>
+  /// The number of places, which is a power of two, less one. 0 if there is no memory yet.
+  _mask: i64
+  /// Which entries were deleted, as far as any were.
+  _deleted: bool[]
+
+  static new(): Map<K, V> {
+    return { size: 0, _entries: null, _used: 0, _places: null, _mask: 0, _deleted: [] };
+  }
+
+  /// The value for `key`, or `null` if there is none.
+  get(key: K): ref V | null {
+    const at = this._find(key);
+    if (at < 0) return null;
+    unsafe { return this._entries[this._position(at)].value; }
+  }
+
+  has(key: K): bool { return this._find(key) >= 0; }
+
+  /// Adds a value, or replaces the one that `key` had.
+  mut set(key: K, own value: V) {
+    if (this._used * 2 >= this._mask) this._rebuild();
+    const hash = key._hash();
+    unsafe {
+      let at = this._first(hash);
+      while (this._places[at] != 0) {
+        if (this._isAt(at, hash, key)) { this._entries[this._position(at)].value = value; return; }
+        at = (at + 1) & this._mask;
+      }
+      __write(this._entries[this._used], { key: key._keep(), value: value });
+      this._used += 1;
+      this.size += 1;
+      this._places[at] = (hash as i64 & ~this._mask | this._used) as u32;
+    }
+  }
+
+  /// Returns whether there was something to delete.
+  mut delete(key: K): bool {
+    const at = this._find(key);
+    if (at < 0) return false;
+    unsafe {
+      const position = this._position(at);
+      __drop(this._entries[position]);
+      this._places[at] = (~this._mask) as u32;
+      while (this._deleted.length < this._used) this._deleted.push(false);
+      this._deleted[position] = true;
+    }
+    this.size -= 1;
+    // Otherwise a loop over few entries would have to pass many deleted ones.
+    if (this.size * 4 < this._used) this._rebuild();
+    return true;
+  }
+
+  mut clear() {
+    this._dropEntries();
+    this.size = 0;
+    this._used = 0;
+    this._deleted.clear();
+    if (this._mask > 0) this._rebuild();
+  }
+
+  forEach(visit: (value: V, key: K) => void) {
+    unsafe {
+      for (let i = this._next(0); i < this._used; i = this._next(i + 1)) visit(this._entries[i].value, this._entries[i].key);
+    }
+  }
+
+  format(mut out: string) {
+    out.push("{");
+    unsafe {
+      for (let i = this._next(0); i < this._used; i = this._next(i + 1)) {
+        if (out[out.length - 1] != "{") out.push(", ");
+        this._entries[i].key.format(mut out);
+        out.push(": ");
+        this._entries[i].value.format(mut out);
+      }
+    }
+    out.push("}");
+  }
+
+  /// Whether there is an entry `i`, for loops, which count with `_next`.
+  _holds(i: i64): bool { return i < this._used; }
+  _keyAt(i: i64): ref K { unsafe { return this._entries[i].key; } }
+  _valueAt(i: i64): ref V { unsafe { return this._entries[i].value; } }
+
+  /// The place that leads to the entry of `key`, or -1.
+  _find(key: K): i64 {
+    if (this.size == 0) return -1;
+    const hash = key._hash();
+    unsafe {
+      let at = this._first(hash);
+      while (this._places[at] != 0) {
+        if (this._isAt(at, hash, key)) return at;
+        at = (at + 1) & this._mask;
+      }
+    }
+    return -1;
+  }
+
+  /// Where to start looking. The bits kept in `_places` are others, so that they still tell something new.
+  _first(hash: u64): i64 { return (hash >> 32) as i64 & this._mask; }
+
+  _position(at: i64): i64 { unsafe { return (this._places[at] as i64 & this._mask) - 1; } }
+
+  _isAt(at: i64, hash: u64, key: K): bool {
+    unsafe {
+      const different = (this._places[at] ^ hash as u32) as i64 & ~this._mask;
+      const position = this._position(at);
+      return different == 0 && position >= 0 && this._entries[position].key == key;
+    }
+  }
+
+  /// The first entry from `i` on that was not deleted.
+  _next(i: i64): i64 {
+    let at = i;
+    while (at < this._deleted.length && this._deleted[at]) at++;
+    return at;
+  }
+
+  /// Makes room for more entries than there are, and forgets the deleted ones.
+  mut _rebuild() {
+    __noInline();
+    let places = 8;
+    // A fifth has to be free, or a map that always gets as many keys as it loses would do this all the time.
+    while (places / 2 <= this.size + this.size / 4) places *= 2;
+    if (places > 1 << 31) panic("map too large");
+    unsafe {
+      if (this._deleted.length > 0) {
+        let kept = 0;
+        for (let i = this._next(0); i < this._used; i = this._next(i + 1)) {
+          if (i != kept) __write(this._entries[kept], __read(this._entries[i]));
+          kept++;
+        }
+        this._used = kept;
+        this._deleted = [];
+      }
+      const memory = realloc(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
+      free(this._places as Ptr<u8>);
+      const empty = calloc(places, 4);
+      if (memory == null || empty == null) panic("out of memory");
+      this._entries = memory as Ptr<Entry<K, V>>;
+      this._places = empty as Ptr<u32>;
+      this._mask = places - 1;
+      findSecrets();
+      for (let i = 0; i < this._used; i++) {
+        const hash = this._entries[i].key._hash();
+        let at = this._first(hash);
+        while (this._places[at] != 0) at = (at + 1) & this._mask;
+        this._places[at] = (hash as i64 & ~this._mask | (i + 1)) as u32;
+      }
+    }
+  }
+
+  mut _dropEntries() {
+    unsafe {
+      if (__needsDrop<Entry<K, V>>()) for (let i = this._next(0); i < this._used; i = this._next(i + 1)) __drop(this._entries[i]);
+    }
+  }
+
+  mut drop() {
+    if (this._mask == 0) return;
+    this._dropEntries();
+    unsafe {
+      free(this._entries as Ptr<u8>);
+      free(this._places as Ptr<u8>);
+    }
+  }
+}
+
+struct Entry<K, V> { key: K, value: V }
+
+/// Fills in the random numbers that hashes depend on, once for each run of a program. Somebody who knew them could
+/// send keys that all have the same place, and looking for one would take as long as reading them all.
+function findSecrets() {
+  unsafe {
+    const secrets = amy_secrets();
+    if (secrets[0] != 0) return;
+    if (getentropy(secrets as Ptr<u8>, 16) != 0) panic("no random numbers");
+    // Neither can be 0, and an odd factor keeps every bit.
+    secrets[0] |= 1;
+    secrets[1] |= 1;
+  }
+}
+
+/// Multiplies two numbers and mixes the halves of the result, so that every bit depends on every other. From wyhash
+/// by Wang Yi and foldhash by Orson Peters.
+function mix(a: u64, b: u64): u64 { unsafe { return a * b ^ amy_highHalf(a, b); } }
+
+extend string {
+  _hash(): u64 {
+    unsafe {
+      const secrets = amy_secrets();
+      const bytes = this._bytes._items;
+      const length = this.length;
+      let start = secrets[0] ^ length as u64;
+      let a: u64 = 0;
+      let b: u64 = 0;
+      if (length >= 8) {
+        for (let at = 0; at + 16 < length; at += 16) start = mix(eightBytes(bytes, at) ^ secrets[1], eightBytes(bytes, at + 8) ^ start);
+        // The last 16 bytes, some of which may have been read already.
+        a = eightBytes(bytes, length >= 16 ? length - 16 : 0);
+        b = eightBytes(bytes, length - 8);
+      } else if (length >= 4) {
+        a = fourBytes(bytes, 0);
+        b = fourBytes(bytes, length - 4);
+      } else if (length > 0) {
+        a = (bytes[0] as u64) << 16 | (bytes[length / 2] as u64) << 8 | bytes[length - 1];
+      }
+      return mix(a ^ secrets[1], b ^ start);
+    }
+  }
+  _keep(): string { return this.clone(); }
+}
+
+extend<T> T {
+  _hash(): u64 { unsafe { return mix(this as u64 ^ amy_secrets()[0], amy_secrets()[1]); } }
+  /// A key for a map to keep.
+  _keep(): T { return this; }
+}
+
+/// Bytes from any address, and not only from one that a number could have.
+function eightBytes(bytes: Ptr<u8>, at: i64): u64 {
+  let number: u64 = 0;
+  unsafe { memcpy(__address(number) as Ptr<u8>, __address(bytes[at]), 8); }
+  return number;
+}
+
+function fourBytes(bytes: Ptr<u8>, at: i64): u64 {
+  let number: u32 = 0;
+  unsafe { memcpy(__address(number) as Ptr<u8>, __address(bytes[at]), 4); }
+  return number;
+}
+
+// ---- memory ----
 
 struct Memory<T> { items: Ptr<T>, room: i64 }
 

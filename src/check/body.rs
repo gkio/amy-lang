@@ -5,7 +5,7 @@ use crate::hir::{Binding, Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, ARRAY, BOOL, F64, I64, NEVER, NULL, STR, STRING, T, U8, VOID};
+use crate::types::{Ty, ARRAY, BOOL, F64, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
 
 impl Checker<'_> {
     pub(super) fn declare(&mut self, name: Name, ty: Ty, binding: Binding, span: Span) -> L {
@@ -57,41 +57,7 @@ impl Checker<'_> {
                 if ty == NULL {
                     return err(span, format!("`{name}` needs a type; `null` alone does not say which"));
                 }
-                // `never` is also what a function has that failed to check, which is reported already.
-                if ty == VOID || (ty == NEVER && self.errors.is_empty()) {
-                    return err(span, format!("`{name}` would hold no value"));
-                }
-                let mut init = init.unwrap();
-                let changed = bind == Bind::Const && self.implied.contains(&Implied::Changed(span));
-                if changed && chooses(&init) {
-                    return err(span, format!("`{name}` is one of several values, and later changed; change the one you mean directly"));
-                }
-                let borrows = bind == Bind::Mut || changed && init.is_place();
-                if bind == Bind::Const {
-                    self.link(span, &init);
-                }
-                if borrows {
-                    self.require_mutable(&init, changed)?;
-                    init = self.borrow(init, true);
-                }
-                let binding = match bind {
-                    Bind::Const => Binding::Const,
-                    Bind::Let => Binding::Let,
-                    Bind::Mut => Binding::Fixed,
-                };
-                if matches!(self.types.kind(ty), T::Closure(..)) {
-                    return err(span, "a function that was passed in can only be called or passed on");
-                }
-                let ty = if borrows { init.ty } else { ty };
-                if bind == Bind::Let && self.types.is_borrow(ty) {
-                    return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
-                }
-                let present = self.is_present(&init);
-                let local = self.declare(name, ty, binding, span);
-                if present {
-                    self.f.known.push(local);
-                }
-                node(K::Let(local, Some(init.into())), VOID, span)
+                self.binding(bind, name, ty, init.unwrap(), span)?
             }
             StmtKind::Expr(e) => self.expr(e, None)?,
             StmtKind::Block(b) => self.block(b, span)?,
@@ -149,8 +115,92 @@ impl Checker<'_> {
             StmtKind::Throw(value) => self.throw(value, span)?,
             StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
+            StmtKind::ForEntries { key, value, map, body } => self.scoped(|c| c.for_entries(key, value, map, body, span))?,
             _ => return err(span, "this statement is not supported yet"),
         })
+    }
+
+    /// Declares `name` and gives it the value `init`.
+    fn binding(&mut self, bind: Bind, name: Name, ty: Ty, mut init: E, span: Span) -> Res<E> {
+        // `never` is also what a function has that failed to check, which is reported already.
+        if ty == VOID || (ty == NEVER && self.errors.is_empty()) {
+            return err(span, format!("`{name}` would hold no value"));
+        }
+        let changed = bind == Bind::Const && self.implied.contains(&Implied::Changed(span));
+        if changed && chooses(&init) {
+            return err(span, format!("`{name}` is one of several values, and later changed; change the one you mean directly"));
+        }
+        let borrows = bind == Bind::Mut || changed && init.is_place();
+        if bind == Bind::Const {
+            self.link(span, &init);
+        }
+        if borrows {
+            self.require_mutable(&init, changed)?;
+            init = self.borrow(init, true);
+        }
+        let binding = match bind {
+            Bind::Const => Binding::Const,
+            Bind::Let => Binding::Let,
+            Bind::Mut => Binding::Fixed,
+        };
+        if matches!(self.types.kind(ty), T::Closure(..)) {
+            return err(span, "a function that was passed in can only be called or passed on");
+        }
+        let ty = if borrows { init.ty } else { ty };
+        if bind == Bind::Let && self.types.is_borrow(ty) {
+            return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
+        }
+        let present = self.is_present(&init);
+        let local = self.declare(name, ty, binding, span);
+        if present {
+            self.f.known.push(local);
+        }
+        Ok(node(K::Let(local, Some(init.into())), VOID, span))
+    }
+
+    /// Goes through the entries. The map stays borrowed, so the body cannot change it.
+    fn for_entries(&mut self, key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block, span: Span) -> Res<E> {
+        let mut code = Vec::new();
+        let mut map = self.expr(map, None)?;
+        self.forget_changed(span);
+        let before = self.f.known.clone();
+        if !matches!(self.types.kind(map.ty), T::Struct(MAP, _)) {
+            return err(map.span, format!("{} has no keys and values to loop over", self.show(map.ty)));
+        }
+        if !map.is_place() {
+            // The loop is the only user of this map, and keeps it until it is done.
+            map = self.keep(map, Binding::Let, &mut code);
+        }
+        let map = self.borrow(map, false);
+        let K::Local(map) = self.keep(map, Binding::Fixed, &mut code).k else { unreachable!() };
+        let int = |n| node(K::Int(n), I64, span);
+        let first = self.of_map(map, "_next", int(0), span)?;
+        let K::Local(at) = self.keep(first, Binding::Let, &mut code).k else { unreachable!() };
+        let position = || node(K::Local(at), I64, span);
+
+        let test = self.of_map(map, "_holds", position(), span)?;
+        let after = node(K::Bin(BinOp::Add, position().into(), int(1).into()), I64, span);
+        let next = self.of_map(map, "_next", after, span)?;
+        let step = node(K::Assign(position().into(), next.into()), VOID, span);
+        self.f.loops.push(false);
+        let mut round = Vec::new();
+        for (name, part) in [(key, "_keyAt"), (value, "_valueAt")] {
+            let Expr { kind: ExprKind::Ident(name), span } = self.ast().exprs[name] else { unreachable!("parsed as a name") };
+            let part = self.of_map(map, part, position(), span)?;
+            round.push(self.binding(Bind::Const, name, part.ty, part, span)?);
+        }
+        round.push(self.block(body, span)?);
+        self.f.loops.pop();
+        self.f.known = before;
+        let body = node(K::Block(round), VOID, span);
+        code.push(node(K::Loop { cond: test.into(), step: step.into(), body: body.into() }, VOID, span));
+        Ok(node(K::Block(code), VOID, span))
+    }
+
+    /// Calls a private method of the map that `map` borrows.
+    fn of_map(&mut self, map: L, method: &'static str, at: E, span: Span) -> Res<E> {
+        let map = self.place_of(map, span);
+        self.within(0, Vec::new(), |c| c.call_method(map, method, vec![at], span))
     }
 
     /// Counts through the items. The array stays borrowed, so the body cannot resize it.
@@ -160,7 +210,8 @@ impl Checker<'_> {
         self.forget_changed(span);
         let before = self.f.known.clone();
         let T::Struct(ARRAY, args) = self.types.kind(array.ty).clone() else {
-            return err(array.span, format!("cannot loop over {}", self.show(array.ty)));
+            let instead = if matches!(self.types.kind(array.ty), T::Struct(MAP, _)) { "; write `const [key, value]`" } else { "" };
+            return err(array.span, format!("cannot loop over {}{instead}", self.show(array.ty)));
         };
         if !array.is_place() {
             // The loop is the only user of this array, and keeps it until it is done.
@@ -558,7 +609,7 @@ impl Checker<'_> {
             }
             ExprKind::Assign(op, place, value) => self.assign(op, place, value, span)?,
             ExprKind::Call(callee, args) => self.call(callee, args, hint, span)?,
-            ExprKind::New(ty, args) => self.construct(ty, args, span)?,
+            ExprKind::New(ty, args) => self.construct(ty, args, hint, span)?,
             ExprKind::Try(a, None) => self.attempt(a, hint, span)?,
             ExprKind::Try(a, Some(b)) => self.attempt_or(a, b, hint, span)?,
             ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),

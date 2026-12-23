@@ -12,7 +12,7 @@ use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, ARRAY, BOOL, NEVER, NULL, OPTION, STRING, T, U8, VOID};
+use crate::types::{Ty, Types, ARRAY, BOOL, MAP, NEVER, NULL, OPTION, STR, STRING, T, U8, VOID};
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
 use std::collections::{HashMap, HashSet};
@@ -208,7 +208,7 @@ struct Named {
     exported: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Item {
     /// Index into `decls`.
     Func(usize),
@@ -793,10 +793,21 @@ impl<'a> Checker<'a> {
             }
             TyKind::Null(inner) if matches!(types[inner].kind, TyKind::Ref(_)) => {
                 let inner = self.returned_ty(types[inner])?;
-                Ok(self.types.option(inner))
+                let returned = self.types.option(inner);
+                Ok(self.without_borrowed_number(returned))
             }
             _ => self.ty(t),
         }
+    }
+
+    /// `ref T | null` is `i64 | null` if `T` is `i64`: a number is copied, and nobody can tell.
+    fn without_borrowed_number(&mut self, t: Ty) -> Ty {
+        let Some(T::Ref(inner)) = self.types.nullable(t).map(|t| self.types.kind(t).clone()) else { return t };
+        if self.types.is_int_var(inner) {
+            self.types.resolve(inner);
+        }
+        let inner = self.types.head(inner);
+        if matches!(self.types.kind(inner), T::Struct(..) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -860,6 +871,11 @@ impl<'a> Checker<'a> {
             if self.types.depth(t) > MAX_TYPE_DEPTH || self.shapes.fields.len() > MAX_INSTANCES {
                 self.endless.get_or_insert(self.errors.len());
                 return err(span, format!("this keeps creating larger types without end, such as {}", self.show(t)));
+            }
+            if let T::Struct(MAP, args) = self.types.kind(t)
+                && !(args[0] == STR || self.types.is_int(args[0]))
+            {
+                return err(span, format!("the keys of a map are text or whole numbers, and not {}", self.show(args[0])));
             }
             if matches!(self.types.kind(t), T::Struct(..)) {
                 let fields = self.fields(t)?;

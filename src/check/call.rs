@@ -148,8 +148,14 @@ impl Checker<'_> {
     }
 
     /// `new Point(1, 2)` calls the static method `new` of `Point`.
-    pub(super) fn construct(&mut self, ty: Id<TyExpr>, args: List<Expr>, span: Span) -> Res<E> {
-        let ty = self.ty(self.ast().types[ty])?;
+    pub(super) fn construct(&mut self, ty: Id<TyExpr>, args: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+        let named = self.ast().types[ty];
+        let ty = match (named.kind, hint.map(|t| (t, self.types.kind(t)))) {
+            // `new Map()` where a `Map<string, i64>` is wanted.
+            (TyKind::Name(name, args), Some((wanted, T::Struct(id, _))))
+                if args.ids().next().is_none() && self.lookup(name) == Some(Item::Struct(*id)) => wanted,
+            _ => self.ty(named)?,
+        };
         let T::Struct(id, targs) = self.types.kind(ty).clone() else {
             return err(span, format!("`new` needs a struct, not {}", self.show(ty)));
         };
@@ -298,7 +304,7 @@ impl Checker<'_> {
             checked[at] = self.pass(function, Mode::Borrow)?;
         }
         let ret = match signature.ret {
-            Some(ret) => ret,
+            Some(ret) => self.without_borrowed_number(ret),
             None => self.inferred_return(id, &targs, span)?,
         };
         let callee = match func.body {

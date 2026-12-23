@@ -265,8 +265,8 @@ print([1, 2, 3].last())
 A type can be printed and used in templates if it has a method `format(mut out: string)`.
 
 A terminal shows every printed line at once. A file or another program gets them together: when there are 64 KiB, when
-the program waits for input or a request, and when it ends, however it does. The same happens before every call of a C function, except for those that only take and
-return `f32` and `f64`.
+the program waits for input or a request, and when it ends, however it does. The same happens before every call of a C
+function, except for those that only take and return `f32` and `f64`.
 
 ## Arrays
 
@@ -295,6 +295,31 @@ let xs = [1, 2, 3]
 for (mut x of xs) x *= 10        // gives the items other values
 for (const x of xs) xs.push(x)   // error: cannot change `xs` here
 ```
+
+## Maps
+
+A `Map<K, V>` finds values by a key, which is text or a whole number. It keeps the keys in the order in which they were
+added.
+
+```ts
+const ages = new Map<string, i64>()
+ages.set("Ann", 31)
+ages.set("Bo", 25)
+print(ages.get("Bo") ?? 0)       // 25
+for (const [name, age] of ages) print(`${name} is ${age}`)
+for (const [name, age] of ages) ages.delete(name)   // error: cannot change `ages` here
+```
+
+| | |
+| --- | --- |
+| `map.size` | number of keys |
+| `map.set(key, value)` | adds the key, or replaces its value |
+| `map.get(key)` | borrows the value, or `null` |
+| `map.has(key)`, `map.delete(key)` | whether the key is there; `delete` removes it |
+| `map.forEach(f)`, `map.clear()` | call `f(value, key)` for every key; remove all |
+
+`new Map()` is enough where the type is known, as in `const ages: Map<string, i64> = new Map()`. What `get` returns, and
+the names in a loop, cannot be used to change a value yet: call `set`.
 
 ## Strings
 
@@ -454,7 +479,7 @@ headers in answers or HTTPS yet, so do not put it on the internet without anothe
 
 `for...in` is parsed and then rejected.
 
-These do not exist yet: storing and returning functions, sorting, maps and sets, comparing whole structs or arrays,
+These do not exist yet: storing and returning functions, sorting, sets, comparing whole structs or arrays,
 destructuring, `T | null` for a struct containing itself, `finally`, errors that leave an arrow function,
 threads, async, sockets, HTTP requests to others, JSON, regular expressions, a formatter, a language server and a package
 manager.

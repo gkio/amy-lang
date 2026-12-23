@@ -1,0 +1,66 @@
+// Values by key, in the order in which the keys were added.
+const ages = new Map<string, i64>()
+for (const [name, age] of ages) print(`${name} ${age}`)
+ages.set("ann", 31)
+ages.set("bo", 25)
+ages.set("cy", 7)
+ages.set("ann", 32)
+print(ages)
+//= {ann: 32, bo: 25, cy: 7}
+print(ages.get("ann"))
+//= 32
+print(ages.get("dan") ?? -1)
+//= -1
+print(`${ages.has("bo")} ${ages.has("")} ${ages.size}`)
+//= true false 3
+
+// A deleted key goes to the end when it comes back.
+print(`${ages.delete("bo")} ${ages.delete("bo")}`)
+//= true false
+print(ages)
+//= {ann: 32, cy: 7}
+ages.set("bo", 26)
+for (const [name, age] of ages) {
+  if (name == "cy") continue
+  print(`${name} ${age}`)
+}
+//= ann 32
+//= bo 26
+ages.forEach((age, name) => print(`${age} ${name}`))
+//= 32 ann
+//= 7 cy
+//= 26 bo
+
+// The key and the value of a loop borrow from the map.
+function youngest(of: Map<string, i64>): ref string {
+  for (const [name, age] of of) if (age < 10) return name
+  return "nobody"
+}
+print(youngest(ages))
+//= cy
+
+// Values that own memory are freed when they are replaced, deleted or cleared, and with the map.
+const lists: Map<i64, string[]> = new Map()
+lists.set(-5, ["a", "b"])
+lists.set(-5, ["c"])
+lists.set(7, ["d"])
+lists.set(8, ["e", "f"])
+lists.delete(7)
+for (const [number, list] of lists) for (const [other, _] of lists) print(`${number} ${other} ${list}`)
+//= -5 -5 [c]
+//= -5 8 [c]
+//= 8 -5 [e, f]
+//= 8 8 [e, f]
+lists.clear()
+print(`${lists} ${lists.size}`)
+//= {} 0
+lists.set(1, [])
+print(lists)
+//= {1: []}
+
+// A map belongs to one owner, like an array.
+struct Shelf { books: Map<string, u8> }
+const shelf: Shelf = { books: new Map() }
+shelf.books.set("Emma", 3)
+print(shelf.books)
+//= {Emma: 3}

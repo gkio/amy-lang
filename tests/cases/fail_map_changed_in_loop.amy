@@ -1,0 +1,3 @@
+const m = new Map<string, i64>()
+for (const [key, value] of m) m.set("a", value)
+//! 2: cannot change `m` here

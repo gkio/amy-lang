@@ -1,0 +1,5 @@
+const m = new Map<string, i64[]>()
+const list = m.get("a")
+m.set("b", [])
+if (list != null) print(list)
+//! 3: cannot change `m` here

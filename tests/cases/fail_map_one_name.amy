@@ -1,0 +1,3 @@
+const m = new Map<string, i64>()
+for (const entry of m) print(entry)
+//! 2: cannot loop over Map<string, i64>; write `const [key, value]`

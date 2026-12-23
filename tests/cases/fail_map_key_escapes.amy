@@ -1,0 +1,7 @@
+function first(): ref string {
+  const m = new Map<string, i64>()
+  for (const [key, value] of m) return key
+  return ""
+}
+print(first())
+//! 3: `m` ends with this function, so a borrow of it cannot be returned
