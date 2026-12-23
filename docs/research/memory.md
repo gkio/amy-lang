@@ -2,6 +2,11 @@
 
 Snapshot 2026-12-23. Every link is pinned to the commit read. No benchmarks were run: "fast"/"slow" below are structural claims read off code; measured numbers are attributed to their paper. **UNVERIFIED** = not confirmed in source. Everything under Adopt / Reject / Improve, the mechanism column in the verdict table, and anything marked "Rec" is our recommendation, not a finding. LOC figures are `wc -l`, comments included.
 
+**Corrections, 23 December 2026.** A second round of research found these. The text below is unchanged.
+
+- **"Arenas first" is only shown for trees that are built and then dropped at once.** In the linker mold, an allocator that never frees was 12 % slower than mimalloc ([mold, 5.3](https://arxiv.org/pdf/2608.23228)).
+- **mimalloc should be an option, not the default.** On macOS 26, the system's allocator is within 2 % of it in 4 of 8 real programs ([mimalloc](https://github.com/microsoft/mimalloc/blob/main3/performance.md), by its authors).
+
 | Project | Commit | What was read |
 |---|---|---|
 | koka-lang/koka | `d370c014` | compiler passes + kklib |

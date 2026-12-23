@@ -2,6 +2,13 @@
 
 Focus: Rust implementations, speed **and** memory. Go and Erlang only for scheduling and message passing.
 
+**Corrections, 23 December 2026.** A second round of research found these. The text below is unchanged.
+
+- **A random seed does not protect a hash map (section 4).** With public constants, sets of 256 texts collide for all 1,020 seeds tried in the hashes wyhash and rapidhash ([Ahle and Knudsen](https://arxiv.org/abs/2609.06022)). The constants have to be random too. Node was attacked this way ([Node](https://nodejs.org/en/blog/vulnerability/march-2026-hashdos)).
+- **`poll` on macOS builds a temporary `kqueue` for every call** and registers every socket with it. The server uses a permanent one since then.
+- **`io_uring` is not two to three times faster for small requests.** Servers by the same authors differ by about 1 % in processor time ([HttpArena](https://github.com/http-arena/HttpArena/tree/9d5f33d1a3648fb3050158f9ca5affd5a589796b/site/data/results)). TechEmpower's comparison [ended in March 2026](https://github.com/TechEmpower/FrameworkBenchmarks/issues/10932).
+- **Rejecting two-stage JSON parsing (section 6)** is right for building a tree, not for [simdjson On-Demand](https://github.com/simdjson/simdjson), which fills structs from the index.
+
 **How to check a citation.** `tokio:tokio/src/task/coop/mod.rs#L116` = base URL of `tokio` in the table + path + line. All clones were read at these commits.
 
 | key | base URL |

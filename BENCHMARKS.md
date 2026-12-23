@@ -108,8 +108,9 @@ unrolling and said that every way to stop it makes other loops slower. It is a s
 it has a setting of its own. With it, `sieve` takes 708 million cycles; of ten small loops written to look
 for a price, the worst took 3 % longer.
 
-**`strings`: Mojo needs 22 % fewer cycles than Amy.** Probably because it keeps short strings inside the
-string value, without allocating memory; that has not been tested.
+**`strings`: Mojo needs 22 % fewer cycles than Amy.** The cause is not known. It keeps short strings inside the
+string value, without allocating memory, but judging by its peak memory so does C++, which is slower than
+Amy here.
 
 About half of the difference to Rust is Rust's `write!`, which
 goes through its general formatting code. With digits written by hand, Rust needs 567 million cycles

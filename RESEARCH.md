@@ -29,6 +29,34 @@ only reported by others.
   method, used by `yyjson` and `zmij`, needs 6 ns where Schubfach needs 13, but laying out the text takes
   longer than either, and Schubfach handles `f32` and `f64` with the same 40 lines.
 
+## What makes the fastest languages fast
+
+24 languages were compared, from C and Fortran to Java and LuaJIT, by published measurements and by
+[our own](BENCHMARKS.md).
+
+- **Native languages tie in plain loops.** With the same algorithm, C, C++, Rust, Zig, D and Nim are mostly
+  within 10 % of each other. Making overflow undefined, as C does, brings about nothing
+  ([Lopes et al.](https://web.ist.utl.pt/nuno.lopes/pubs/ub-pldi25.pdf)).
+- **Bounds checks cost little**: 0.3 % across [Google's servers](https://security.googleblog.com/2024/11/retrofitting-spatial-safety-to-hundreds.html).
+  Single loops can lose much more, when a check stops LLVM from vectorising.
+- **How memory is grouped matters more than the language.** Building trees takes C 4.2 seconds of processor time
+  with a pool and 21.2 with one `malloc` per node
+  ([Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/performance/binarytrees.html)).
+- **Libraries decide the rest**: searching, hashing, sorting and JSON.
+
+What follows from it, in this order. None of the gains has been measured in Amy.
+
+1. Tell LLVM that storing an item cannot change the length or address of an array: up to 1.3x on arrays of arrays.
+2. Fewer allocations for each string.
+3. Closures that are always compiled into the function that gets them.
+4. A map that keeps the order of insertion, with random constants in its hash.
+5. Pools of nodes, linked by small indices.
+6. JSON read straight into structs.
+7. A vector type, then parallel loops without data races.
+
+Not worth it: undefined overflow, leaving out bounds checks, a garbage collector or reference counts,
+`io_uring`, and reordering float operations by default.
+
 ## Found along the way
 
 - **`ecvt` is not exact on Linux.** The first version printed floats with it. On macOS every test

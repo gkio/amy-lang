@@ -4,6 +4,16 @@ Hypothesis tested: emit textual LLVM IR, whole program in one module, compile wi
 Measured on Apple M1 Max, macOS 27.0 (26A428). **The machine was shared: load average was 5 to 27 during runs.** Tables show medians; minima are in the raw outputs (`exp/c/homebrew22.txt`, `exp/c/apple.txt`, `exp/a/json/`). Compare numbers within a table, not across tables.
 Anything marked UNVERIFIED was not checked in source or measured.
 
+## Corrections, 23 December 2026
+
+A second round of research found these. The text below is unchanged.
+
+- **Loops that stop early (section 1).** LLVM's main branch vectorises more of them than 22.1.8: with stores ([#205109](https://github.com/llvm/llvm-project/pull/205109)) and with reductions ([#232959](https://github.com/llvm/llvm-project/pull/232959), [#233139](https://github.com/llvm/llvm-project/pull/233139)). Loads that may fault are [still open](https://github.com/llvm/llvm-project/pull/180039).
+- **Zig not vectorising (section 2).** Its IR does vectorise when `zig cc -O3` compiles it, so the cause is how Zig sets up the passes ([lunebit, finding 4](https://github.com/lunebit/mojo-rust-zig-bench), one author).
+- **"Any form of panic works" (verdict 6)** holds for the loops tested here, not in general. In a merge sort, checks with different panic locations could not be merged, which blocked conditional moves ([Davis et al., 6.2.3](https://arxiv.org/pdf/2611.33490)).
+- **Two versions of a loop, one without checks (verdict 2).** The same paper has a design with exact panics: selection sort from 2.95x to 1.00x of C, a merge sort from 1.43x to 0.91x. Try it by hand before building it.
+- **Alias tags matter most for arrays of arrays**, where the header of an inner row cannot be read once before the loop. Restructuring a matrix multiplication by hand gave 1.30x (same paper). Tags have not been measured there.
+
 ## 0. Pinned sources and versions
 
 | Project | Version | Commit | Base URL |
