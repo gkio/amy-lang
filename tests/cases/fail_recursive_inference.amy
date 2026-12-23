@@ -1,0 +1,2 @@
+function f(n: i32) { return n == 0 ? 0 : f(n - 1); }
+//! 1: `f` calls itself, so it needs an explicit return type

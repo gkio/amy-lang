@@ -44,9 +44,19 @@ impl Sources {
         Ok(source)
     }
 
-    pub fn report(&self, d: &Diag) {
-        let file = self.files.partition_point(|(_, s)| s.base <= d.span.lo) - 1;
-        let (path, Source { text, base }) = &self.files[file];
+    fn file(&self, span: Span) -> &(String, Source) {
+        &self.files[self.files.partition_point(|(_, s)| s.base <= span.lo) - 1]
+    }
+
+    /// `path:line`, for messages the compiled program prints.
+    pub fn line(&self, span: Span) -> String {
+        let (path, Source { text, base }) = self.file(span);
+        let before = &text.as_bytes()[..(span.lo - base) as usize];
+        format!("{path}:{}", before.iter().filter(|b| **b == b'\n').count() + 1)
+    }
+
+    pub fn report(&self, d: &Diag) -> String {
+        let (path, Source { text, base }) = self.file(d.span);
         let lo = (d.span.lo - base) as usize;
         let start = text[..lo].rfind('\n').map_or(0, |i| i + 1);
         let line = text[start..].lines().next().unwrap_or("");
@@ -55,6 +65,6 @@ impl Sources {
         let end = (d.span.hi - base) as usize;
         let marked = text.get(lo..end.min(start + line.len())).unwrap_or("");
         let marks = "^".repeat(marked.chars().count().max(1));
-        eprintln!("error: {}\n --> {path}:{row}:{}\n  | {line}\n  | {}{marks}", d.msg, col + 1, " ".repeat(col));
+        format!("error: {}\n --> {path}:{row}:{}\n  | {line}\n  | {}{marks}\n", d.msg, col + 1, " ".repeat(col))
     }
 }

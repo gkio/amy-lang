@@ -1,0 +1,94 @@
+extern function putchar(c: i32): i32;
+
+function put(c: i32) { unsafe { putchar(c); } }
+
+function digits(n: u64) {
+  if (n >= 10) digits(n / 10);
+  put((n % 10) as i32 + 48);
+}
+
+function show(n: i64) {
+  if (n < 0) { put(45); digits(0 - n as u64); } else { digits(n as u64); }
+  put(10);
+}
+
+function fib(n: i64): i64 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+show(fib(20));
+//= 6765
+
+// The return type is inferred, and `i32` widens to the `i64` that `show` takes.
+function twice(x: i32) { return x * 2; }
+show(twice(21));
+//= 42
+
+// A literal takes the type its variable is used at.
+const small = 7;
+const exact: u8 = small;
+show(exact);
+//= 7
+
+// Overflow wraps.
+let big: i32 = 2147483647;
+big += 1;
+show(big);
+//= -2147483648
+const lowest: i64 = -9223372036854775808;
+let minusOne: i64 = -1;
+show(lowest / minusOne);
+//= -9223372036854775808
+show(lowest % minusOne);
+//= 0
+show(-7 / 2);
+//= -3
+show(-7 % 3);
+//= -1
+
+// Shift amounts wrap at the width of the type.
+let one: i32 = 1;
+let by: i32 = 33;
+show(one << by);
+//= 2
+show(-16 >> 2);
+//= -4
+let wide: u32 = 4294967295;
+show(wide >> 28);
+//= 15
+
+// Float to integer truncates, saturates, and maps NaN to zero.
+let zero = 0.0;
+show(7.9 as i64);
+//= 7
+show(1e300 as i32);
+//= 2147483647
+show((zero / zero) as i64);
+//= 0
+show(zero / zero != zero / zero ? 1 : 0);
+//= 1
+show(300 as u8);
+//= 44
+show(true as i64);
+//= 1
+
+function loops(): i64 {
+  let sum: i64 = 0;
+  for (let i = 0; i < 100; i++) {
+    if (i % 2 == 0) continue;
+    if (i > 10) break;
+    sum += i;
+  }
+  let n = 0;
+  while (true) {
+    n++;
+    if (n == 5) return sum * 100 + n;
+  }
+}
+show(loops());
+//= 2505
+
+// The right side of `&&` and `||` runs only when it matters.
+function crash(): bool { return 1 / (minusOneLocal() + 1) == 0; }
+function minusOneLocal(): i64 { return -1; }
+show(false && crash() ? 1 : 2);
+//= 2
+show(true || crash() ? 3 : 4);
+//= 3

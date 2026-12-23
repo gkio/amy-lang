@@ -1,0 +1,3 @@
+let a: i64 = 1;
+let b: i32 = a;
+//! 2: expected i32, found i64; convert it with `as`

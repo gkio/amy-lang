@@ -1,0 +1,4 @@
+function broken(n: i64) { return n + missing; }
+const a = broken(1);
+const b: string = broken(a);
+//! 1: `missing` is not defined

@@ -1,0 +1,3 @@
+extern function abort();
+abort();
+//! 2: call it inside `unsafe { }`

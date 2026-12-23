@@ -158,6 +158,19 @@ impl Types {
         matches!(self.kind(t), T::Int { .. }) || self.is_int_var(t)
     }
 
+    pub fn is_signed(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Int { signed: true, .. } | T::Float(_)) || self.is_int_var(t)
+    }
+
+    /// The smallest and largest values of a solved integer type.
+    pub fn int_range(&self, t: Ty) -> (i128, i128) {
+        match *self.kind(t) {
+            T::Int { bits, signed: true } => (-1 << (bits - 1), (1 << (bits - 1)) - 1),
+            T::Int { bits, signed: false } => (0, (1 << bits) - 1),
+            _ => unreachable!("not a solved integer type"),
+        }
+    }
+
     pub fn is_float(&self, t: Ty) -> bool {
         matches!(self.kind(t), T::Float(_))
     }

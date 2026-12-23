@@ -7,6 +7,12 @@ use std::ops::Index;
 /// Index plus one, so `Option<Id<T>>` is also 4 bytes.
 pub struct Id<T>(NonZeroU32, PhantomData<fn() -> T>);
 
+impl<T> Id<T> {
+    fn at(index: usize) -> Self {
+        Id(NonZeroU32::new(index as u32 + 1).unwrap(), PhantomData)
+    }
+}
+
 pub struct List<T> {
     start: u32,
     len: u32,
@@ -37,6 +43,10 @@ impl<T> List<T> {
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
+
+    pub fn ids(self) -> impl ExactSizeIterator<Item = Id<T>> {
+        (self.start as usize..(self.start + self.len) as usize).map(Id::at)
+    }
 }
 
 pub struct Pool<T>(Vec<T>);
@@ -50,7 +60,7 @@ impl<T> Default for Pool<T> {
 impl<T> Pool<T> {
     pub fn add(&mut self, node: T) -> Id<T> {
         self.0.push(node);
-        Id(NonZeroU32::new(self.0.len() as u32).unwrap(), PhantomData)
+        Id::at(self.0.len() - 1)
     }
 
     pub fn add_list(&mut self, nodes: Vec<T>) -> List<T> {

@@ -92,7 +92,6 @@ pub struct Local {
 
 /// A function instance, or a closure within one.
 pub struct Body {
-    pub name: String,
     pub params: Vec<L>,
     pub ret: Ty,
     pub code: E,

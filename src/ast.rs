@@ -53,6 +53,8 @@ pub struct Func {
     pub ret: Option<TyExpr>,
     /// Absent for `extern` functions.
     pub body: Option<Block>,
+    /// Whether some `return` carries a value. If none does, no inference is needed.
+    pub returns_value: bool,
     pub exported: bool,
     pub span: Span,
 }

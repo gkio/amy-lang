@@ -9,7 +9,7 @@ use crate::source::{err, Res, Span};
 const MAX_DEPTH: u32 = 200;
 
 pub fn parse(tokens: &Tokens) -> Res<Module> {
-    let mut p = Parser { tokens, pos: 0, depth: 0, ast: Ast::default() };
+    let mut p = Parser { tokens, pos: 0, depth: 0, returns_value: false, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.item(&mut m)?;
@@ -22,6 +22,8 @@ struct Parser<'a> {
     tokens: &'a Tokens,
     pos: usize,
     depth: u32,
+    /// Set by a `return` with a value in the function being parsed.
+    returns_value: bool,
     ast: Ast,
 }
 
@@ -333,8 +335,9 @@ impl Parser<'_> {
         let mut params: Vec<Param> = this.into_iter().collect();
         params.extend(self.list(RParen, |p| p.param(true))?);
         let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
+        self.returns_value = false;
         let body = if has_body { Some(self.block()?) } else { None };
-        Ok(Func { name, tparams, params, ret, body, exported, span })
+        Ok(Func { name, tparams, params, ret, body, returns_value: self.returns_value, exported, span })
     }
 
     fn param(&mut self, typed: bool) -> Res<Param> {
@@ -533,8 +536,13 @@ impl Parser<'_> {
         let kind = if let Some(bind) = self.bind() {
             self.binding(bind)?
         } else if self.eat(Return) {
-            let bare = self.is(Semi) || self.at_boundary();
-            StmtKind::Return(if bare { None } else { Some(self.expr_id()?) })
+            if self.is(Semi) || self.at_boundary() {
+                StmtKind::Return(None)
+            } else {
+                let value = self.expr_id()?;
+                self.returns_value = true;
+                StmtKind::Return(Some(value))
+            }
         } else if self.eat(Break) {
             StmtKind::Break
         } else if self.eat(Continue) {
@@ -667,7 +675,11 @@ impl Parser<'_> {
         };
         self.expect(Arrow)?;
         let body = if self.is(LBrace) {
-            self.block()?
+            // The returns in here belong to the arrow, not to the function around it.
+            let outer = self.returns_value;
+            let body = self.block()?;
+            self.returns_value = outer;
+            body
         } else {
             let value = self.expr()?;
             let kind = StmtKind::Return(Some(self.add(value)));
