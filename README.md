@@ -48,7 +48,7 @@ words.sort((a, b) => b.count - a.count)
 for (let i = 0; i < words.length && i < 3; i++) print(`${words[i].count} ${words[i].text}`)
 ```
 
-That is a whole program. It compiles to an executable of about 35 KB, and all its memory is freed without a line about it.
+That is a whole program. It compiles to an executable of about 70 KB, and all its memory is freed without a line about it.
 
 > [!NOTE]
 > **Amy is an early experiment.** It runs real programs, but [a lot is missing](#what-is-missing) and anything may change.

@@ -84,10 +84,24 @@ impl Checker<'_> {
 
     /// Prints a template without making a text of it first.
     fn print_template(&mut self, parts: List<Expr>, span: Span) -> Res<E> {
+        let parts = parts.ids().map(|part| self.expr(part, None)).collect::<Res<Vec<_>>>()?;
         let mut code = Vec::new();
+        // The library writes these itself. That can neither fail nor print anything else, so once all have their values,
+        // they can go right behind the lines before.
+        if parts.iter().all(|part| matches!(self.types.kind(part.ty), T::Bool | T::Int { .. } | T::Float(_)) || part.ty == STR || self.types.is_int_var(part.ty)) {
+            let mut writes = Vec::new();
+            for part in parts {
+                let part = if let K::Str(_) = part.k { part } else { self.keep(part, Binding::Const, &mut code) };
+                writes.push(self.call_core("printPart", vec![part], span)?);
+            }
+            code.extend(writes);
+            code.push(self.call_core("endLine", Vec::new(), span)?);
+            return Ok(node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span));
+        }
         let line = self.call_core("takeLine", Vec::new(), span)?;
         let line = self.keep(line, Binding::Let, &mut code);
-        let line = self.template(node(K::Seq(code, line.into()), STR, span), parts, span)?;
+        let line = node(K::Seq(code, line.into()), STR, span);
+        let line = parts.into_iter().try_fold(line, |line, part| self.concat(line, part, span))?;
         let K::Seq(mut code, line) = line.k else { unreachable!("it started as one") };
         let printed = self.call_core("printLine", vec![*line], span)?;
         code.push(printed);

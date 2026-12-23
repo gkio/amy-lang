@@ -1,0 +1,27 @@
+// The parts of a printed template go right into the output, but only after all of them have their values.
+function loud(n: i64): i64 { print(`inside ${n}`); return n * 2; }
+function rename(mut s: string): string { s = "new"; return "x"; }
+let name = "old";
+print(`${name} ${loud(4)} ${1.5} ${true} é`);
+//= inside 4
+//= old 8 1.5 true é
+print(`${name} ${rename(mut name)} ${name}`);
+//= old x new
+const small: u8 = 7;
+print(`${small}${-3}${name.length}`);
+//= 7-33
+print(`${[1, 2]} ${name}`);
+//= [1, 2] new
+
+// Fails while the parts get their values, so nothing of the line is printed.
+function half(n: i64): i64 throws { if (n % 2 == 1) throw new Error("odd"); return n / 2; }
+for (const n of [4, 5]) {
+  try { print(`half of ${n} is ${try half(n)}`); } catch (error) { print(error.message); }
+}
+//= half of 4 is 2
+//= odd
+
+// More than the output keeps before it writes.
+const long = "y".repeat(70000);
+print(`${long.length}${long.slice(0, 3)}`);
+//= 70000yyy

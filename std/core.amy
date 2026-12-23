@@ -1544,6 +1544,18 @@ function takeLine(): string {
   }
 }
 
+/// Writes a part of a line. For values that the library writes itself, so that nothing else is printed meanwhile.
+function printPart<T>(value: T) { unsafe { value.format(mut amy_output()[0].text); } }
+
+function endLine() {
+  unsafe {
+    mut output = amy_output()[0];
+    output.text.push("\n");
+    if (output.terminal == 0) output.terminal = isatty(1) == 0 ? -1 : 1;
+    if (output.terminal == 1 || output.text.length > 65536) flush();
+  }
+}
+
 function printLine(own line: string) {
   line.push("\n");
   unsafe {

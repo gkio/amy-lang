@@ -754,7 +754,7 @@ impl Checker<'_> {
     }
 
     /// Appends `b` to the text of `a`. A longer chain keeps appending to the same string.
-    fn concat(&mut self, a: E, b: E, span: Span) -> Res<E> {
+    pub(super) fn concat(&mut self, a: E, b: E, span: Span) -> Res<E> {
         if let (K::Str(a), K::Str(b)) = (&a.k, &b.k) {
             return Ok(node(K::Str(Name::new((a.text().to_string() + b.text()).leak())), STR, span));
         }
