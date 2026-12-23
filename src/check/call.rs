@@ -164,7 +164,10 @@ impl Checker<'_> {
             Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
             Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
             Some((decl, targs)) => Ok(Target { decl, targs, receiver: Some(base) }),
-            None => err(at, format!("{} has no method `{name}`", self.show(base.ty))),
+            None => {
+                self.require_present(&base)?;
+                err(at, format!("{} has no method `{name}`", self.show(base.ty)))
+            }
         }
     }
 
@@ -208,7 +211,10 @@ impl Checker<'_> {
             // The context may settle type arguments that no parameter mentions.
             let before = self.types.snapshot();
             let ret = if let T::Ref(inner) = *self.types.kind(ret) { inner } else { ret };
-            if !self.types.unify(ret, hint) {
+            let part = if self.types.nullable(ret).is_some() { hint } else { self.types.payload(hint) };
+            // A plain `T` where `U | null` is wanted could be either `U` or all of it.
+            let unclear = part != hint && matches!(self.types.kind(ret), T::Var(_));
+            if unclear || !self.types.unify(ret, part) {
                 self.types.rollback(before);
             }
         }
@@ -261,7 +267,12 @@ impl Checker<'_> {
             let e = self.value(id, want)?;
             return self.pass(e, mode);
         }
-        let e = self.expr(id, None)?;
+        let e = self.expr(id, Some(want))?;
+        if self.types.nullable(e.ty).is_some() {
+            // The callee may put `null` there.
+            let named = self.named(id);
+            self.f.known.retain(|l| Some(*l) != named);
+        }
         // Writes go through to the caller, so the type must match exactly, without widening.
         if !self.types.unify(e.ty, want) {
             return err(span, format!("expected {}, found {}", self.show(want), self.show(e.ty)));

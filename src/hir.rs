@@ -26,7 +26,7 @@ pub enum K {
     Local(L),
     Field(B, usize),
     Index(B, B),
-    /// The payload of a `T | null` already known not to be null.
+    /// The value in a `T | null` that is known not to be null.
     Unwrap(B),
     Deref(B),
     /// The flag is true for an exclusive borrow.
@@ -34,8 +34,8 @@ pub enum K {
     Un(UnOp, B),
     Bin(BinOp, B, B),
     Cast(B),
+    /// Whether a raw pointer is null.
     IsNull(B),
-    Some(B),
     /// A borrow made from an address and a length.
     View(B, B),
     Call(Callee, Vec<E>),
@@ -127,7 +127,7 @@ macro_rules! children {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Closure(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue => {}
             K::Field(a, _) | K::Unwrap(a) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
-            | K::Some(a) | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) | K::Throw(a) => $f(a),
+            | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) | K::Throw(a) => $f(a),
             K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
             | K::Try(a, _, b) => {
                 $f(a);

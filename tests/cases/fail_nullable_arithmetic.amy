@@ -1,0 +1,3 @@
+let all = [1]; const n: i64 | null = all.pop();
+print(n + 1);
+//! 2: this may be null; compare it with `null` first

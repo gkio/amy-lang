@@ -1,0 +1,4 @@
+const xs = [[1]];
+const last = xs.at(0);
+last.at(0);
+//! 3: this may be null; compare it with `null` first

@@ -74,6 +74,10 @@ fn cases() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
     let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    // `AMY_CASES=borrow cargo test` runs only the cases with that in their name.
+    if let Ok(part) = std::env::var("AMY_CASES") {
+        paths.retain(|p| p.file_name().unwrap().to_string_lossy().contains(&part));
+    }
     let (next, failures) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     // Each case starts a clang, so leave half the cores free.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));

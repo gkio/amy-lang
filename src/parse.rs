@@ -606,6 +606,16 @@ impl Parser<'_> {
 
     // ---- expressions ----
 
+    fn changes(&mut self, place: Id<Expr>) {
+        let name = match self.ast.exprs[place].kind {
+            ExprKind::Ident(name) => name,
+            ExprKind::This => Name::new("this"),
+            _ => return,
+        };
+        let end = self.ast.exprs[place].span.hi;
+        self.ast.changed.push((end, name));
+    }
+
     fn node(&self, lo: Span, kind: ExprKind) -> Expr {
         Expr { kind, span: self.since(lo) }
     }
@@ -648,6 +658,9 @@ impl Parser<'_> {
         };
         self.bump();
         let left = self.add(left);
+        if op.is_none() {
+            self.changes(left);
+        }
         let right = self.expr_id()?;
         Ok(self.node(lo, ExprKind::Assign(op, left, right)))
     }
@@ -771,6 +784,7 @@ impl Parser<'_> {
                 return p.expr();
             }
             let place = p.expr_id()?;
+            p.changes(place);
             Ok(p.node(lo, ExprKind::Mut(place)))
         })?;
         Ok(self.ast.exprs.add_list(args))

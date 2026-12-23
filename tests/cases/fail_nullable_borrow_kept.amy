@@ -1,0 +1,5 @@
+let words = ["a", "b"];
+const first = words.at(0);
+words = [];
+if (first != null) print(first);
+//! 3: cannot change `words` here

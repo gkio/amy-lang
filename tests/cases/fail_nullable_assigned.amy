@@ -1,0 +1,6 @@
+let all = [1]; let n = all.pop();
+if (n != null) {
+  n = null;
+  print(n + 1);
+}
+//! 4: this may be null; compare it with `null` first

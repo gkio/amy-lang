@@ -1,0 +1,8 @@
+// The loop can also end by `break`, which says nothing about `text`.
+let all = ["a"]; let text = all.pop();
+while (text == null) {
+  if (1 < 2) break;
+  text = "b";
+}
+print(text.length);
+//! 7: this may be null; compare it with `null` first

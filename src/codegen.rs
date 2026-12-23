@@ -50,7 +50,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, attributes, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     for external in &program.externs {
@@ -70,6 +70,7 @@ pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String 
 
 struct Gen<'a> {
     p: &'a Program,
+    sanitize: bool,
     /// Attributes of every generated function.
     attributes: &'static str,
     layouts: HashMap<Ty, Layout>,
@@ -148,7 +149,7 @@ impl Gen<'_> {
             params.push(format!("ptr noalias captures(none) align {align} dereferenceable({size}) %ret"));
         }
         // A returned borrow is the one way a borrowed address can outlive the call.
-        let returns_borrow = matches!(self.p.types.kind(f.body.ret), T::Ref(_));
+        let returns_borrow = self.p.types.is_borrow(f.body.ret);
         let captures = if returns_borrow { "" } else { " captures(none)" };
         for l in &f.body.params {
             let (ty, slot) = (f.locals[*l].ty, format!("%s{l}"));
@@ -321,7 +322,7 @@ impl Gen<'_> {
             K::Bool(b) => b.to_string(),
             K::Void => String::new(),
             K::Null => "null".into(),
-            K::Local(_) | K::Field(..) | K::Index(..) | K::Deref(_) => {
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Unwrap(_) | K::Deref(_) => {
                 let (ty, address) = (self.ll(e.ty), self.address(e));
                 self.op(format_args!("load {ty}, ptr {address}"))
             }
@@ -455,6 +456,12 @@ impl Gen<'_> {
     fn drop_function(&mut self, ty: Ty) {
         self.code = Code::default();
         let program = self.p;
+        let nullable = program.types.nullable(ty).is_some();
+        if nullable {
+            let absent = self.absent("%p", ty);
+            emit!(self, "br i1 {absent}, label %none, label %some");
+            self.label("some".into());
+        }
         if let Some(id) = program.shapes.drops.get(&ty) {
             self.want(Wanted::Function(*id));
             emit!(self, "call void {}(ptr %p)", self.symbol(*id));
@@ -464,6 +471,10 @@ impl Gen<'_> {
                 let address = self.field("%p", ty, i);
                 self.drop_at(*field, &address);
             }
+        }
+        if nullable {
+            emit!(self, "br label %none");
+            self.label("none".into());
         }
         let body = &self.code.body;
         write!(self.module, "\ndefine internal void @drop.{}(ptr noalias captures(none) %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
@@ -521,6 +532,13 @@ impl Gen<'_> {
         self.offset(base, self.layout(of).unwrap().offsets[index])
     }
 
+    /// Whether the `T | null` at `address` is null.
+    fn absent(&mut self, address: &str, ty: Ty) -> String {
+        let present = self.field(address, ty, 1);
+        let present = self.op(format_args!("load i1, ptr {present}"));
+        self.op(format_args!("xor i1 {present}, true"))
+    }
+
     fn offset(&mut self, base: &str, bytes: u64) -> String {
         if bytes == 0 {
             return base.to_string();
@@ -535,6 +553,15 @@ impl Gen<'_> {
             K::Field(base, i) => {
                 let address = self.address(base);
                 self.field(&address, base.ty, *i)
+            }
+            K::Unwrap(base) => {
+                let address = self.address(base);
+                if self.sanitize {
+                    // The checker made sure of this; see that it did.
+                    let absent = self.absent(&address, base.ty);
+                    self.panic_if(&absent, "a value known not to be null is null", e.span);
+                }
+                self.field(&address, base.ty, 0)
             }
             K::Deref(view) if self.ll(view.ty) == VIEW => {
                 // A stored view starts like the array it borrows from, so it can stand in for one.

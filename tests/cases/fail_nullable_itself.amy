@@ -1,0 +1,4 @@
+struct Node { value: i64, next: Node | null }
+function f(n: Node): i64 { return n.value; }
+print(f({ value: 1, next: null }));
+//! 2: `Node` contains itself

@@ -1,0 +1,7 @@
+let all = ["a"]; let text = all.pop();
+mut same = text;
+if (text != null) {
+  same = null;
+  print(text.length);
+}
+//! 3: cannot use `text` here

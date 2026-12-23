@@ -10,7 +10,7 @@ use crate::ast::*;
 use crate::hir::{Binding, Body, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, ARRAY, NEVER, STRING, T, U8, VOID};
+use crate::types::{Ty, Types, ARRAY, BOOL, NEVER, NULL, OPTION, STRING, T, U8, VOID};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -212,11 +212,15 @@ struct Frame {
     /// For each enclosing loop, whether a `break` leaves it.
     loops: Vec<bool>,
     in_unsafe: bool,
+    /// Locals of type `T | null` that cannot be null at this point.
+    known: Known,
 }
+
+type Known = Vec<L>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new() }
     }
 }
 
@@ -276,7 +280,7 @@ impl<'a> Checker<'a> {
             }
         }
         let builtin = |id: usize| self.structs[id].decl.name.text();
-        assert_eq!((builtin(ARRAY), builtin(STRING)), ("Array", "String"), "std/core.amy declares these first");
+        assert_eq!([ARRAY, STRING, OPTION].map(builtin), ["Array", "String", "Option"], "std/core.amy declares these first");
         for (id, loaded) in self.modules.iter().enumerate() {
             self.module = id;
             for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {
@@ -551,9 +555,18 @@ impl<'a> Checker<'a> {
     }
 
     fn returned_ty(&mut self, t: TyExpr) -> Res<Ty> {
-        let TyKind::Ref(inner) = t.kind else { return self.ty(t) };
-        let inner = self.ty(self.ast().types[inner])?;
-        Ok(self.types.add(T::Ref(inner)))
+        let types = &self.ast().types;
+        match t.kind {
+            TyKind::Ref(inner) => {
+                let inner = self.ty(types[inner])?;
+                Ok(self.types.add(T::Ref(inner)))
+            }
+            TyKind::Null(inner) if matches!(types[inner].kind, TyKind::Ref(_)) => {
+                let inner = self.returned_ty(types[inner])?;
+                Ok(self.types.option(inner))
+            }
+            _ => self.ty(t),
+        }
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -562,6 +575,10 @@ impl<'a> Checker<'a> {
             TyKind::Array(item) => {
                 let item = self.ty(self.ast().types[item])?;
                 return Ok(self.types.array(item));
+            }
+            TyKind::Null(inner) => {
+                let inner = self.ty(self.ast().types[inner])?;
+                return Ok(self.types.option(inner));
             }
             TyKind::Ref(_) => return err(t.span, "`ref` describes what a function returns and nothing else"),
             _ => return err(t.span, "this type is not supported yet"),
@@ -659,6 +676,16 @@ impl<'a> Checker<'a> {
             e.ty = want;
             return Ok(e);
         }
+        if let Some(inner) = self.types.nullable(want) {
+            let span = e.span;
+            let mut fields = Vec::new();
+            if e.ty != NULL {
+                fields.push((0, self.coerce(e, inner)?));
+            }
+            let present = !fields.is_empty();
+            fields.push((1, node(K::Bool(present), BOOL, span)));
+            return Ok(node(K::Struct(fields), want, span));
+        }
         if let (K::Str(text), true) = (&e.k, self.types.head(want) == U8) {
             if let [byte] = text.text().as_bytes() {
                 return Ok(node(K::Int(*byte as i128), U8, e.span));
@@ -681,11 +708,13 @@ impl<'a> Checker<'a> {
 
     /// Brings two operands to a common type.
     fn join(&mut self, a: E, b: E) -> Res<(E, E)> {
-        if a.ty == NEVER || self.types.widens(a.ty, b.ty) {
-            let want = b.ty;
-            return Ok((self.coerce(a, want)?, b));
-        }
-        let want = a.ty;
-        Ok((a, self.coerce(b, want)?))
+        let nullable = |t| self.types.nullable(t).is_some() || matches!(self.types.kind(t), T::Ptr(_));
+        let want = match (a.ty, b.ty) {
+            (NULL, t) | (t, NULL) if t != NULL && t != NEVER && !nullable(t) => self.types.option(t),
+            (t, NEVER) | (NULL | NEVER, t) => t,
+            (t, u) if self.types.widens(t, u) || (nullable(u) && !nullable(t)) => u,
+            (t, _) => t,
+        };
+        Ok((self.coerce(a, want)?, self.coerce(b, want)?))
     }
 }

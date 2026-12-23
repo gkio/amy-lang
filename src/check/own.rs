@@ -139,7 +139,7 @@ impl Pass<'_, '_> {
     }
 
     fn is_borrow(&self, t: Ty) -> bool {
-        matches!(self.c.types.kind(t), T::Ref(_) | T::Mut(_))
+        self.c.types.is_borrow(t)
     }
 
     fn declare(&mut self, l: L) {
@@ -269,6 +269,8 @@ impl Pass<'_, '_> {
                 self.flow.moved.push((*l, e.span));
                 Ok(())
             }
+            // Without the value, nothing is left of the whole.
+            K::Unwrap(whole) => self.take(whole),
             K::Deref(b) => {
                 let K::Local(l) = b.k else { return err(e.span, "this value is borrowed and cannot be moved") };
                 let name = self.locals[l].name;
@@ -370,6 +372,11 @@ impl Pass<'_, '_> {
             K::Local(l) => {
                 let loans = self.borrows.get(l).into_iter().flatten();
                 self.loans.extend(loans.map(|loan| Loan { holder, ..loan.clone() }));
+            }
+            K::Struct(fields) => {
+                for (_, value) in fields {
+                    self.sources(value, holder);
+                }
             }
             // Memory behind a raw pointer is the business of the unsafe code using it.
             K::Index(base, _) if matches!(self.c.types.kind(base.ty), T::Ptr(_)) => {}

@@ -1,0 +1,3 @@
+function f(text: string | null): i64 { return text.length; }
+print(f(null));
+//! 1: this may be null; compare it with `null` first

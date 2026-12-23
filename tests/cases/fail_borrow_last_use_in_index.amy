@@ -1,8 +1,8 @@
 import { Box, List } from "./lib/memory";
 function see<T>(x: T): i64 { return 1; }
 function same<T>(x: T): ref T { return x; }
-function both(mut a: i64[], b: i64[]) {}
+function popped(mut xs: i64[]): i64 { xs.pop(); return 1; }
 let xs = [1, 2, 3];
 const part = xs.slice(0, 2);
-print(part[xs.pop()]);
+print(part[popped(mut xs)]);
 //! 7: cannot change `xs` here

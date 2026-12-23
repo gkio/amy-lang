@@ -1,5 +1,5 @@
 //! Statements and expressions.
-use super::{node, Checker};
+use super::{node, Checker, Known};
 use crate::ast::*;
 use crate::hir::{Binding, Local, E, K, L};
 use crate::intern::Name;
@@ -72,7 +72,14 @@ impl Checker<'_> {
                     }
                 };
                 let ty = if bind == Bind::Mut { init.ty } else { ty };
+                if bind == Bind::Let && self.types.is_borrow(ty) {
+                    return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
+                }
+                let present = self.is_present(&init);
                 let local = self.declare(name, ty, binding, span);
+                if present {
+                    self.f.known.push(local);
+                }
                 node(K::Let(local, Some(init.into())), VOID, span)
             }
             StmtKind::Expr(e) => self.expr(e, None)?,
@@ -84,28 +91,27 @@ impl Checker<'_> {
                 block?
             }
             StmtKind::If(cond, then, other) => {
-                let cond = self.condition(cond)?;
-                let (then, other) = (self.block(then, span)?, self.block(other, span)?);
+                let (cond, yes, no) = self.test(cond)?;
+                self.f.known = yes;
+                let then = self.block(then, span)?;
+                let after = std::mem::replace(&mut self.f.known, no);
+                let other = self.block(other, span)?;
+                if other.ty == NEVER {
+                    self.f.known = after;
+                } else if then.ty != NEVER {
+                    self.f.known.retain(|l| after.contains(l));
+                }
                 let ty = if then.ty == NEVER && other.ty == NEVER { NEVER } else { VOID };
                 node(K::If(cond.into(), then.into(), other.into()), ty, span)
             }
             StmtKind::While(cond, body) => {
-                let cond = self.condition(cond)?;
-                self.loop_(cond, node(K::Void, VOID, span), body, span)?
+                self.loop_(Some(cond), None, body, span)?
             }
             StmtKind::For { init, cond, step, body } => self.scoped(|c| {
                 let mut code = Vec::new();
                 if let Some(init) = init {
                     code.push(c.stmt(init)?);
                 }
-                let cond = match cond {
-                    Some(cond) => c.condition(cond)?,
-                    None => node(K::Bool(true), BOOL, span),
-                };
-                let step = match step {
-                    Some(step) => c.expr(step, None)?,
-                    None => node(K::Void, VOID, span),
-                };
                 let looped = c.loop_(cond, step, body, span)?;
                 let ty = looped.ty;
                 code.push(looped);
@@ -113,15 +119,8 @@ impl Checker<'_> {
             })?,
             StmtKind::Return(value) => {
                 let ret = self.f.ret;
-                let value = match (value, self.types.kind(ret)) {
-                    (Some(value), T::Ref(inner)) => {
-                        let e = self.value(value, *inner)?;
-                        Some(self.borrow(e, false).into())
-                    }
-                    (value, _) => value.map(|v| self.value(v, ret)).transpose()?.map(Box::new),
-                };
                 let value = match value {
-                    Some(value) => Some(value),
+                    Some(value) => Some(self.returned(value, ret)?.into()),
                     None if self.types.unify(ret, VOID) => None,
                     None => return err(span, format!("expected a return value of type {}", self.show(ret))),
                 };
@@ -144,6 +143,8 @@ impl Checker<'_> {
     fn for_of(&mut self, bind: Bind, name: Name, iter: Id<Expr>, body: Block, span: Span) -> Res<E> {
         let mut code = Vec::new();
         let mut array = self.expr(iter, None)?;
+        self.forget_changed(span);
+        let before = self.f.known.clone();
         let T::Struct(ARRAY, args) = self.types.kind(array.ty).clone() else {
             return err(array.span, format!("cannot loop over {}", self.show(array.ty)));
         };
@@ -175,6 +176,7 @@ impl Checker<'_> {
         let item = node(K::Let(local, Some(item.into())), VOID, span);
         let body = self.block(body, span)?;
         self.f.loops.pop();
+        self.f.known = before;
         let body = node(K::Block(vec![item, body]), VOID, span);
         code.push(node(K::Loop { cond: test.into(), step: step.into(), body: body.into() }, VOID, span));
         Ok(node(K::Block(code), VOID, span))
@@ -188,15 +190,115 @@ impl Checker<'_> {
         node(K::Local(l), ty, span)
     }
 
-    fn loop_(&mut self, cond: E, step: E, body: Block, span: Span) -> Res<E> {
+    fn loop_(&mut self, cond: Option<Id<Expr>>, step: Option<Id<Expr>>, body: Block, span: Span) -> Res<E> {
+        // Whatever is still known now holds in every round, and also after a `break`.
+        self.forget_changed(span);
+        let always = self.f.known.clone();
+        let (cond, yes, no) = match cond {
+            Some(cond) => self.test(cond)?,
+            None => (node(K::Bool(true), BOOL, span), always.clone(), always.clone()),
+        };
+        self.f.known = always.clone();
+        let step = match step {
+            Some(step) => self.expr(step, None)?,
+            None => node(K::Void, VOID, span),
+        };
         self.f.loops.push(false);
+        self.f.known = yes;
         let body = self.block(body, span)?;
         let breaks = self.f.loops.pop().unwrap();
+        self.f.known = if breaks { always } else { no };
         let ty = if matches!(cond.k, K::Bool(true)) && !breaks { NEVER } else { VOID };
         Ok(node(K::Loop { cond: cond.into(), step: step.into(), body: body.into() }, ty, span))
     }
 
+    // ---- what is known not to be null ----
+
+    /// Checks a condition. Also returns what is known where it holds, and where it does not.
+    fn test(&mut self, id: Id<Expr>) -> Res<(E, Known, Known)> {
+        let Expr { kind, span } = self.ast().exprs[id];
+        match kind {
+            ExprKind::Unary(UnOp::Not, a) => {
+                let (a, yes, no) = self.test(a)?;
+                return Ok((node(K::Un(UnOp::Not, a.into()), BOOL, span), no, yes));
+            }
+            ExprKind::Logic(op @ (Logic::And | Logic::Or), a, b) => {
+                let (a, yes, no) = self.test(a)?;
+                self.f.known = if op == Logic::And { yes.clone() } else { no.clone() };
+                let (b, b_yes, b_no) = self.test(b)?;
+                let constant = |b| node(K::Bool(b), BOOL, span);
+                let (then, other, yes, no) = match op {
+                    Logic::And => (b, constant(false), b_yes, both(&no, &b_no)),
+                    _ => (constant(true), b, both(&yes, &b_yes), b_no),
+                };
+                return Ok((node(K::If(a.into(), then.into(), other.into()), BOOL, span), yes, no));
+            }
+            _ => {}
+        }
+        let e = self.value(id, BOOL)?;
+        let (mut yes, mut no) = (self.f.known.clone(), self.f.known.clone());
+        if let ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) = kind {
+            if let Some(l) = self.against_null(a, b).and_then(|operand| self.named(operand)) {
+                if op == BinOp::Eq { &mut no } else { &mut yes }.push(l);
+            }
+        }
+        Ok((e, yes, no))
+    }
+
+    /// The local an expression consists of.
+    pub(super) fn named(&self, id: Id<Expr>) -> Option<L> {
+        match self.ast().exprs[id].kind {
+            ExprKind::Ident(name) => self.local(name),
+            ExprKind::This => self.local(Name::new("this")),
+            _ => None,
+        }
+    }
+
+    /// Forgets what is known about locals that something within `span` changes.
+    fn forget_changed(&mut self, span: Span) {
+        let changed = &self.ast().changed;
+        let from = changed.partition_point(|(end, _)| *end <= span.lo);
+        let to = changed.partition_point(|(end, _)| *end <= span.hi);
+        let locals = &self.f.locals;
+        self.f.known.retain(|l| changed[from..to].iter().all(|(_, name)| *name != locals[*l].name));
+    }
+
+    /// Whether `e` was just made a `T | null` from a value that is not null.
+    fn is_present(&self, e: &E) -> bool {
+        self.types.nullable(e.ty).is_some() && matches!(&e.k, K::Struct(fields) if fields.len() == 2)
+    }
+
+    /// The value in a `T | null` known not to be null.
+    fn unwrap(&self, e: E) -> E {
+        let (inner, span) = (self.types.nullable(e.ty).expect("only for `T | null`"), e.span);
+        let inner = self.types.head(inner);
+        let value = node(K::Unwrap(e.into()), inner, span);
+        match *self.types.kind(inner) {
+            T::Ref(target) => node(K::Deref(value.into()), target, span),
+            _ => value,
+        }
+    }
+
     // ---- expressions ----
+
+    /// A returned value. For a function that returns a borrow, borrows the place given.
+    fn returned(&mut self, id: Id<Expr>, ret: Ty) -> Res<E> {
+        let borrowed = |c: &Self, t| if let T::Ref(inner) = *c.types.kind(t) { Some(inner) } else { None };
+        if let Some(inner) = borrowed(self, ret) {
+            let e = self.value(id, inner)?;
+            return Ok(self.borrow(e, false));
+        }
+        if let Some(inner) = self.types.nullable(ret).and_then(|t| borrowed(self, t)) {
+            let e = self.expr(id, Some(inner))?;
+            if e.ty == NULL || e.ty == NEVER || self.types.is_borrow(e.ty) {
+                return self.coerce(e, ret);
+            }
+            let e = self.coerce(e, inner)?;
+            let e = self.borrow(e, false);
+            return self.coerce(e, ret);
+        }
+        self.value(id, ret)
+    }
 
     pub(super) fn value(&mut self, id: Id<Expr>, want: Ty) -> Res<E> {
         let e = self.expr(id, Some(want))?;
@@ -211,27 +313,48 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks two expressions that need one type, letting a literal on either side take the
-    /// other's.
-    fn arms(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>) -> Res<(E, E)> {
-        let (a, b) = self.pair(a, b, hint)?;
+    fn operands(&mut self, op: BinOp, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>) -> Res<(E, E)> {
+        let (a, b) = self.pair(a, b, hint, None)?;
+        // `+` with a string on one side takes anything on the other.
+        if op == BinOp::Add && (a.ty == STR || b.ty == STR) {
+            return Ok((a, b));
+        }
+        self.require_present(&a)?;
+        self.require_present(&b)?;
         self.join(a, b)
     }
 
-    fn operands(&mut self, op: BinOp, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>) -> Res<(E, E)> {
-        let (a, b) = self.pair(a, b, hint)?;
-        // `+` with a string on one side takes anything on the other.
-        if op == BinOp::Add && (a.ty == STR || b.ty == STR) { Ok((a, b)) } else { self.join(a, b) }
-    }
-
-    fn pair(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>) -> Res<(E, E)> {
+    /// Checks two expressions, letting a literal on either side take the type of the other.
+    /// `known` is what is known in `b`, if that is not simply what is known after `a`.
+    fn pair(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, known: Option<Known>) -> Res<(E, E)> {
         if self.is_literal(a) && !self.is_literal(b) {
+            self.f.known = known.unwrap_or_else(|| self.f.known.clone());
             let b = self.expr(b, hint)?;
             return Ok((self.expr(a, Some(b.ty))?, b));
         }
         let a = self.expr(a, hint)?;
+        self.f.known = known.unwrap_or_else(|| self.f.known.clone());
         let b = self.expr(b, Some(a.ty))?;
         Ok((a, b))
+    }
+
+    /// `a ?? b`: the value of `a`, or `b` where that is null.
+    fn coalesce(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+        let a = self.expr(a, None)?;
+        if self.types.nullable(a.ty).is_none() {
+            return err(a.span, format!("{} is never null", self.show(a.ty)));
+        }
+        let mut code = Vec::new();
+        let K::Local(l) = self.keep(a, Binding::Const, &mut code).k else { unreachable!() };
+        let present = node(K::Field(self.place_of(l, span).into(), 1), BOOL, span);
+        let value = self.unwrap(self.place_of(l, span));
+        let before = self.f.known.clone();
+        let b = self.expr(b, hint.or(Some(value.ty)))?;
+        self.f.known = before;
+        self.forget_changed(span);
+        let (value, b) = self.join(value, b)?;
+        let ty = value.ty;
+        Ok(node(K::Seq(code, node(K::If(present.into(), value.into(), b.into()), ty, span).into()), ty, span))
     }
 
     /// Appends `b` to the text of `a`. A longer chain keeps appending to the same string.
@@ -270,7 +393,8 @@ impl Checker<'_> {
         let mut values = Vec::new();
         for id in items.ids() {
             let value = self.expr(id, Some(item))?;
-            if values.is_empty() && self.types.has_vars(item) && !self.types.is_int_var(value.ty) {
+            let settles = value.ty != NULL && !self.types.is_int_var(value.ty) && !self.types.is_borrow(value.ty);
+            if values.is_empty() && self.types.has_vars(item) && settles {
                 item = value.ty;
             }
             values.push(self.coerce(value, item)?);
@@ -297,8 +421,10 @@ impl Checker<'_> {
 
     fn expr_kind(&mut self, id: Id<Expr>, hint: Option<Ty>) -> Res<E> {
         let Expr { kind, span } = self.ast().exprs[id];
+        // Where `T | null` is wanted, a new value is a `T`.
+        let part = hint.map(|t| self.types.payload(t));
         Ok(match kind {
-            ExprKind::Int(n) => match hint {
+            ExprKind::Int(n) => match part {
                 Some(t) if self.types.is_float(t) => node(K::Float(n as f64), t, span),
                 _ => {
                     let ty = self.types.var(true);
@@ -306,7 +432,7 @@ impl Checker<'_> {
                 }
             },
             ExprKind::Float(n) => {
-                let ty = hint.filter(|t| self.types.is_float(*t)).unwrap_or(F64);
+                let ty = part.filter(|t| self.types.is_float(*t)).unwrap_or(F64);
                 node(K::Float(n), ty, span)
             }
             ExprKind::Bool(b) => node(K::Bool(b), BOOL, span),
@@ -319,14 +445,19 @@ impl Checker<'_> {
                     self.concat(text, part, span)
                 })?
             }
-            ExprKind::Array(items) => self.array(items, hint, span)?,
-            ExprKind::Ident(name) => match self.local(name) {
-                Some(l) => self.place_of(l, span),
-                None => return err(span, format!("`{name}` is not defined")),
-            },
-            ExprKind::This => match self.local(Name::new("this")) {
-                Some(l) => self.place_of(l, span),
-                None => return err(span, "`this` exists only inside methods"),
+            ExprKind::Array(items) => self.array(items, part, span)?,
+            ExprKind::Ident(_) | ExprKind::This => match (self.named(id), kind) {
+                (Some(l), _) => {
+                    let place = self.place_of(l, span);
+                    let whole = hint.is_some_and(|t| self.types.nullable(t).is_some());
+                    if whole || !self.f.known.contains(&l) || self.types.nullable(place.ty).is_none() {
+                        place
+                    } else {
+                        self.unwrap(place)
+                    }
+                }
+                (None, ExprKind::Ident(name)) => return err(span, format!("`{name}` is not defined")),
+                _ => return err(span, "`this` exists only inside methods"),
             },
             ExprKind::Member(base, name) => {
                 let mut base = self.expr(base, None)?;
@@ -334,6 +465,7 @@ impl Checker<'_> {
                     let bytes = self.types.array(U8);
                     base = node(K::Field(base.into(), 0), bytes, span);
                 }
+                self.require_present(&base)?;
                 let fields = self.fields(base.ty)?;
                 let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
                     return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
@@ -342,6 +474,7 @@ impl Checker<'_> {
             }
             ExprKind::Index(base, i) => {
                 let (base, i) = (self.expr(base, None)?, self.value(i, I64)?);
+                self.require_present(&base)?;
                 let item = match self.types.kind(base.ty) {
                     T::Struct(ARRAY, args) => args[0],
                     T::Struct(STRING, _) => U8,
@@ -353,22 +486,24 @@ impl Checker<'_> {
                 };
                 node(K::Index(base.into(), i.into()), item, span)
             }
-            ExprKind::Object(fields) => self.object(fields, hint, span)?,
-            ExprKind::Unary(op, a) => self.unary(op, a, hint, span)?,
-            ExprKind::Binary(op, a, b) => self.binary(op, a, b, hint, span)?,
-            ExprKind::Logic(op, a, b) => {
-                let (a, b) = (self.condition(a)?, self.condition(b)?);
-                let known = |b| node(K::Bool(b), BOOL, span);
-                let (then, other) = match op {
-                    Logic::And => (b, known(false)),
-                    Logic::Or => (known(true), b),
-                    Logic::Coalesce => return err(span, "`??` is not supported yet"),
-                };
-                node(K::If(a.into(), then.into(), other.into()), BOOL, span)
+            ExprKind::Object(fields) => self.object(fields, part, span)?,
+            ExprKind::Logic(Logic::Coalesce, a, b) => self.coalesce(a, b, hint, span)?,
+            ExprKind::Unary(UnOp::Not, _) | ExprKind::Logic(..) => {
+                let (e, yes, no) = self.test(id)?;
+                self.f.known = both(&yes, &no);
+                e
             }
+            ExprKind::Unary(op, a) => self.unary(op, a, part, span)?,
+            ExprKind::Binary(op, a, b) => self.binary(op, a, b, part, span)?,
             ExprKind::Cond(cond, a, b) => {
-                let cond = self.condition(cond)?;
-                let (a, b) = self.arms(a, b, hint)?;
+                let before = self.f.known.clone();
+                let (cond, yes, no) = self.test(cond)?;
+                // A literal is checked last, but nothing in one depends on what is known.
+                self.f.known = yes;
+                let (a, b) = self.pair(a, b, hint, Some(no))?;
+                let (a, b) = self.join(a, b)?;
+                self.f.known = before;
+                self.forget_changed(span);
                 let ty = if a.ty == NEVER { b.ty } else { a.ty };
                 node(K::If(cond.into(), a.into(), b.into()), ty, span)
             }
@@ -434,7 +569,7 @@ impl Checker<'_> {
 
     pub(super) fn require_mutable(&self, e: &E) -> Res<()> {
         match &e.k {
-            K::Field(base, _) => self.require_mutable(base),
+            K::Field(base, _) | K::Unwrap(base) => self.require_mutable(base),
             K::Index(base, _) if matches!(self.types.kind(base.ty), T::Ptr(_)) => Ok(()),
             K::Index(base, _) if base.ty == STR => err(e.span, "the bytes of a string cannot be changed one by one"),
             K::Index(base, _) => self.require_mutable(base),
@@ -453,6 +588,13 @@ impl Checker<'_> {
                 _ => err(e.span, "cannot change a borrowed value"),
             },
             _ => err(e.span, "this is a temporary value, so changing it has no effect"),
+        }
+    }
+
+    pub(super) fn require_present(&self, e: &E) -> Res<()> {
+        match self.types.nullable(e.ty) {
+            Some(_) => err(e.span, "this may be null; compare it with `null` first"),
+            None => Ok(()),
         }
     }
 
@@ -482,12 +624,22 @@ impl Checker<'_> {
     fn binary(&mut self, op: BinOp, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
         use BinOp::*;
         if let (Eq | Ne, Some(operand)) = (op, self.against_null(a, b)) {
-            let operand = self.expr(operand, None)?;
+            let named = self.named(operand).filter(|l| self.f.known.contains(l));
+            let mut operand = self.expr(operand, None)?;
+            if let (Some(l), None) = (named, self.types.nullable(operand.ty)) {
+                // Known already, but asking again is no mistake.
+                operand = self.place_of(l, span);
+            }
+            let not = |e: E| node(K::Un(UnOp::Not, e.into()), BOOL, span);
+            if self.types.nullable(operand.ty).is_some() {
+                let present = node(K::Field(operand.into(), 1), BOOL, span);
+                return Ok(if op == Eq { not(present) } else { present });
+            }
             if !matches!(self.types.kind(operand.ty), T::Ptr(_)) {
                 return err(span, format!("{} is never null", self.show(operand.ty)));
             }
-            let test = node(K::IsNull(operand.into()), BOOL, span);
-            return Ok(if op == Eq { test } else { node(K::Un(UnOp::Not, test.into()), BOOL, span) });
+            let null = node(K::IsNull(operand.into()), BOOL, span);
+            return Ok(if op == Eq { null } else { not(null) });
         }
         let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
         let (a, b) = self.operands(op, a, b, if compares { None } else { hint })?;
@@ -517,12 +669,22 @@ impl Checker<'_> {
     }
 
     fn assign(&mut self, op: Option<BinOp>, place: Id<Expr>, value: Id<Expr>, span: Span) -> Res<E> {
-        let target = self.expr(place, None)?;
-        self.require_mutable(&target)?;
         let Some(op) = op else {
+            let named = self.named(place);
+            let target = match named {
+                Some(l) => self.place_of(l, self.ast().exprs[place].span),
+                None => self.expr(place, None)?,
+            };
+            self.require_mutable(&target)?;
             let value = self.value(value, target.ty)?;
+            self.f.known.retain(|l| Some(*l) != named);
+            if self.is_present(&value) {
+                self.f.known.extend(named);
+            }
             return Ok(node(K::Assign(target.into(), value.into()), VOID, span));
         };
+        let target = self.expr(place, None)?;
+        self.require_mutable(&target)?;
         if op == BinOp::Add && target.ty == STR {
             let value = self.expr(value, None)?;
             return self.call_method(value, "format", vec![target], span);
@@ -535,4 +697,9 @@ impl Checker<'_> {
         }
         Ok(node(K::OpAssign(op, a, b), VOID, span))
     }
+}
+
+/// What is known on two ways that meet.
+fn both(a: &Known, b: &Known) -> Known {
+    a.iter().copied().filter(|l| b.contains(l)).collect()
 }

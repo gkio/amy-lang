@@ -31,11 +31,18 @@ export struct Array<T> {
     this.length += 1;
   }
 
-  /// Removes and returns the last item. The array must not be empty.
-  mut pop(): T {
-    if (this.length == 0) panic("pop from an empty array");
+  /// Removes and returns the last item, or `null` if there is none.
+  mut pop(): T | null {
+    if (this.length == 0) return null;
     this.length -= 1;
     unsafe { return __read(this._items[this.length]); }
+  }
+
+  /// The item at `i`, or `null` if there is none. Negative positions count from the end.
+  at(i: i64): ref T | null {
+    const at = i < 0 ? this.length + i : i;
+    if (at < 0 || at >= this.length) return null;
+    return this[at];
   }
 
   /// The items from `from` up to but not including `to`.
@@ -117,6 +124,9 @@ export struct String {
   }
 }
 
+/// `T | null`. The compiler reads and writes these fields itself.
+struct Option<T> { _value: T, _some: bool }
+
 struct Memory<T> { items: Ptr<T>, room: i64 }
 
 /// Moves `length` items to memory with room for at least `least`.
@@ -187,6 +197,9 @@ extend<T> T[] {
     }
     out.push("]");
   }
+}
+extend<T> T | null {
+  format(mut out: string) { if (this == null) out.push("null"); else this.format(mut out); }
 }
 extend<T> T {
   toString(): string {

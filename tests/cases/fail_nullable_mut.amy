@@ -1,0 +1,7 @@
+function clear(mut text: string | null) { text = null; }
+let all = ["a"]; let text = all.pop();
+if (text != null) {
+  clear(mut text);
+  print(text.length);
+}
+//! 5: this may be null; compare it with `null` first

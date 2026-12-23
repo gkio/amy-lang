@@ -1,0 +1,135 @@
+import { Box } from "./lib/memory"
+
+// A copy, an owner and a borrow can each be missing.
+function half(n: i64): i64 | null { return n % 2 == 0 ? n / 2 : null; }
+function boxed(n: i64): Box<i64> | null {
+  if (n < 0) return null;
+  return Box.new(n);
+}
+function longest(words: string[]): ref string | null {
+  if (words.length == 0) return null;
+  let best = 0;
+  for (let i = 1; i < words.length; i++) if (words[i].length > words[best].length) best = i;
+  return words[best];
+}
+function describe(n: i64 | null): string {
+  if (n == null) return "nothing";
+  return `${n + 1}`;
+}
+function size(text: string | null): i64 { return text != null ? text.length : -1; }
+
+print(half(10));
+print(half(3));
+print(describe(null) + " " + describe(41));
+print(size("four") + size(null));
+
+// Early exit, `&&`, `||`, `!` and `?:` all narrow.
+const six = half(12);
+if (six != null && six > 5) print(six * 2);
+if (six == null || six < 5) print("small"); else print(six - 1);
+if (!(six == null)) print(six);
+print(six == null ? 0 : six);
+
+// Assigning narrows and widens again.
+let n: i64 | null = null;
+if (n == null) n = 5;
+n += 2;
+print(n);
+n = null;
+print(n == null);
+print(n);
+
+// A loop that ends by finding nothing.
+let stack = [1, 2, 3];
+let sum = 0;
+for (let top = stack.pop(); top != null; top = stack.pop()) sum = sum * 10 + top;
+print(sum);
+let left = half(48);
+while (left != null) left = half(left);
+print(left);
+
+// Owners move out as a whole.
+let box = boxed(7);
+if (box != null) {
+  const inside = box;
+  print(inside.get());
+}
+const kept = boxed(8);
+if (kept != null) print(kept.get());
+let boxes = [Box.new(1), Box.new(2)];
+while (true) {
+  const last = boxes.pop();
+  if (last == null) break;
+  print(last.get());
+}
+
+// Borrows of items, from both ends.
+const words = ["a", "abc", "ab"];
+const most = longest(words);
+if (most != null) print(most);
+const end = words.at(-1);
+if (end != null) print(end.length);
+print(words.at(3) == null);
+
+// `??` runs the right side only when it is needed.
+print(half(8) ?? 100);
+print(half(7) ?? 100);
+print(half(7) ?? half(6) ?? 100);
+print((boxed(-1) ?? Box.new(9)).get());
+
+// One layer at a time: an empty array is not an array holding `null`.
+let maybe: (i64 | null)[] = [4, null];
+const first = maybe.pop();
+print(first == null);
+if (first != null) print(first == null);
+print(maybe);
+
+// Changing the value inside, and through a `mut` parameter.
+function bump(mut n: i64) { n += 1; }
+function clear(mut n: i64 | null) { n = null; }
+let count: i64 | null = 1;
+if (count != null) bump(mut count);
+print(count);
+clear(mut count);
+print(count);
+
+struct Session { name: string | null, visits: i64 | null }
+let session: Session = { name: "ann", visits: null };
+print(session.name);
+session.name = null;
+session.visits = 3;
+const visits = session.visits;
+if (visits != null) print(visits);
+print(session.name);
+//= 5
+//= null
+//= nothing 42
+//= 3
+//= 12
+//= 5
+//= 6
+//= 6
+//= 7
+//= true
+//= null
+//= 321
+//= null
+//= 7
+//= 8
+//= 2
+//= 1
+//= abc
+//= 2
+//= true
+//= 4
+//= 100
+//= 3
+//= 9
+//= false
+//= true
+//= [4]
+//= 2
+//= null
+//= ann
+//= 3
+//= null

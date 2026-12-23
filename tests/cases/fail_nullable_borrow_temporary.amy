@@ -1,0 +1,3 @@
+const first = ["a" + 1].at(0);
+if (first != null) print(first);
+//! 1: this value would be freed before it is used

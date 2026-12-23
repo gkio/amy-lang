@@ -10,6 +10,9 @@ pub struct Ast {
     pub arrows: Pool<Arrow>,
     pub stmts: Pool<Stmt>,
     pub types: Pool<TyExpr>,
+    /// Every name that is given a new value or passed as `mut`, with the offset where the name
+    /// ends. In source order.
+    pub changed: Vec<(u32, Name)>,
 }
 
 #[derive(Default)]

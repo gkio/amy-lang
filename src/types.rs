@@ -14,7 +14,6 @@ pub enum T {
     Bool,
     Int { bits: u8, signed: bool },
     Float(u8),
-    Option(Ty),
     /// Unchecked pointer; usable only in `unsafe` code.
     Ptr(Ty),
     Ref(Ty),
@@ -31,7 +30,7 @@ impl T {
     /// The types this one is built from.
     pub fn parts(&self) -> impl Iterator<Item = Ty> {
         let (list, last): (&[Ty], _) = match self {
-            T::Option(a) | T::Ptr(a) | T::Ref(a) | T::Mut(a) => (&[], Some(*a)),
+            T::Ptr(a) | T::Ref(a) | T::Mut(a) => (&[], Some(*a)),
             T::Struct(_, args) => (args, None),
             T::Fn(params, ret) => (params, Some(*ret)),
             _ => (&[], None),
@@ -49,9 +48,10 @@ pub const U8: Ty = Ty(5);
 pub const F64: Ty = Ty(6);
 pub const STR: Ty = Ty(7);
 
-/// The structs behind `T[]` and `string`, the first two the core library declares.
+/// The structs behind `T[]`, `string` and `T | null`, the first the core library declares.
 pub const ARRAY: usize = 0;
 pub const STRING: usize = 1;
+pub const OPTION: usize = 2;
 
 const NAMED: &[(&str, T)] = &[
     ("void", T::Void),
@@ -133,6 +133,28 @@ impl Types {
         matches!(self.kind(t), T::Struct(ARRAY | STRING, _))
     }
 
+    pub fn option(&mut self, value: Ty) -> Ty {
+        self.add(T::Struct(OPTION, vec![value]))
+    }
+
+    /// The `T` of a `T | null`.
+    pub fn nullable(&self, t: Ty) -> Option<Ty> {
+        if let T::Struct(OPTION, args) = self.kind(t) { Some(args[0]) } else { None }
+    }
+
+    /// What `t` accepts besides `null`.
+    pub fn payload(&self, t: Ty) -> Ty {
+        self.nullable(t).map_or(t, |inner| self.payload(inner))
+    }
+
+    /// Whether a value of type `t` is or may be a borrow.
+    pub fn is_borrow(&self, t: Ty) -> bool {
+        match self.kind(t) {
+            T::Ref(_) | T::Mut(_) => true,
+            _ => self.nullable(t).is_some_and(|inner| self.is_borrow(inner)),
+        }
+    }
+
     pub fn var(&mut self, int: bool) -> Ty {
         self.vars.push(Var { bound: None, int });
         self.add(T::Var(self.vars.len() - 1))
@@ -163,7 +185,6 @@ impl Types {
 
     fn map(&mut self, t: Ty, f: &mut dyn FnMut(&mut Self, Ty) -> Ty) -> Ty {
         let kind = match self.kind(t).clone() {
-            T::Option(a) => T::Option(f(self, a)),
             T::Ptr(a) => T::Ptr(f(self, a)),
             T::Ref(a) => T::Ref(f(self, a)),
             T::Mut(a) => T::Mut(f(self, a)),
@@ -257,15 +278,16 @@ impl Types {
                 if self.vars[v].int && !self.is_int(b) {
                     return matches!(self.kind(b), T::Var(_)) && self.unify(b, a);
                 }
-                if self.occurs(a, b) {
+                // A borrow must not end up in an array or a field, where nothing tracks it, and
+                // `null` alone is no type to store.
+                if b == NULL || self.is_borrow(b) || self.occurs(a, b) {
                     return false;
                 }
                 self.bind(a, b);
                 true
             }
             (_, T::Var(_)) => self.unify(b, a),
-            (T::Option(x), T::Option(y))
-            | (T::Ptr(x), T::Ptr(y))
+            (T::Ptr(x), T::Ptr(y))
             | (T::Ref(x), T::Ref(y))
             | (T::Mut(x), T::Mut(y)) => self.unify(x, y),
             (T::Struct(i, xs), T::Struct(j, ys)) => {
@@ -300,11 +322,11 @@ impl Types {
         let show = |t: &Ty| self.show_nested(*t, structs, level + 1);
         let list = |ts: &[Ty]| ts.iter().map(show).collect::<Vec<_>>().join(", ");
         match self.kind(t) {
-            T::Option(a) => format!("{} | null", show(a)),
             T::Ptr(a) => format!("Ptr<{}>", show(a)),
             T::Ref(a) => format!("ref {}", show(a)),
             T::Mut(a) => format!("mut {}", show(a)),
-            T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Option(_) | T::Fn(..)) => format!("({})[]", show(&args[0])),
+            T::Struct(OPTION, args) => format!("{} | null", show(&args[0])),
+            T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Struct(OPTION, _) | T::Fn(..)) => format!("({})[]", show(&args[0])),
             T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
             T::Struct(STRING, _) => "string".into(),
             T::Struct(id, args) if args.is_empty() => structs(*id),

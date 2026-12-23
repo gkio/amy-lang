@@ -159,7 +159,13 @@ impl Gen {
     /// to reject every one of these.
     fn trap(&mut self) {
         let r = self.name("t");
-        let code = match self.rng.below(5) {
+        let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
+        let code = match self.rng.below(10) {
+            5 => "n += touch(mut cell, cell);".into(),
+            6 => format!("{maybe} {{ for (let i = 0; i < 2; i++) {{ n += look({r}); {r} = null; }} }}"),
+            7 => format!("{maybe} {{ empty(mut {r}); n += look({r}); }}"),
+            8 => format!("{maybe} {{ {r} = null; n += look({r}); }}"),
+            9 => format!("const {r} = list.at(0); renewed(mut list); if ({r} != null) n += look({r});"),
             0 => format!("const {r} = list[0]; n += keep({r}, renew(mut list, n));"),
             1 => format!("mut {r} = list[0]; put(mut {r}, renew(mut list, n));"),
             2 => format!("mut {r} = list[0]; {r} = renew(mut list, n);"),
@@ -169,9 +175,47 @@ impl Gen {
         writeln!(self.code, "{code}").unwrap();
     }
 
+    /// Something that can be missing. Once it is known not to be, it is a box like any other.
+    fn nullable(&mut self) {
+        let name = self.name("o");
+        if self.rng.below(3) == 0 {
+            writeln!(self.code, "const {name} = list.at({});\nif ({name} == null) return n;", self.rng.below(2) as i64 - 1).unwrap();
+            return self.refs.push(Ref { name, from: "list".into(), mutable: false });
+        }
+        let value = match self.rng.below(4) {
+            0 => "null".into(),
+            1 if self.list_users == 0 => {
+                self.changes("list");
+                "popped(mut list)".into()
+            }
+            _ => format!("maybe(n, {})", self.owned(0)),
+        };
+        let otherwise = ["return n;".into(), format!("{name} = Box.new(n);")][self.rng.below(2)].clone();
+        writeln!(self.code, "let {name}: Box<i64> | null = {value};\nif ({name} == null) {otherwise}").unwrap();
+        self.boxes.push((name, true));
+    }
+
+    /// Takes the value out of something that can be missing, in one of two ways.
+    fn empty(&mut self) {
+        let Some(i) = (0..self.boxes.len()).rev().find(|i| self.boxes[*i].0.starts_with('o') && self.boxes[*i].1) else {
+            return self.nullable();
+        };
+        self.boxes[i].1 = false;
+        let name = self.boxes[i].0.clone();
+        self.changes(&name);
+        let code = [format!("{name} = null;"), format!("empty(mut {name});")][self.rng.below(2)].clone();
+        writeln!(self.code, "{code}\nif ({name} != null) n += look({name});").unwrap();
+    }
+
     fn statement(&mut self, depth: usize) {
         if self.rng.below(60) == 0 {
             return self.trap();
+        }
+        match self.rng.below(16) {
+            0 | 1 => return self.nullable(),
+            2 => return self.empty(),
+            3 => return writeln!(self.code, "n += touch(mut cell, other) + cell.value;").unwrap(),
+            _ => {}
         }
         let mut kind = self.rng.below(if depth > 4 { 12 } else { 17 });
         if matches!(kind, 3 | 4) && self.list_users > 0 && !self.wild() {
@@ -289,6 +333,12 @@ function keep(a: Box<i64>, own b: Box<i64>): i64 { return a.get() + b.get(); }
 // Both free every item and the memory they were in, so that no stale borrow gets away with it.
 function renew(mut list: Box<i64>[], n: i64): Box<i64> { list = [Box.new(n)]; return Box.new(n); }
 function renewed(mut list: Box<i64>[]): i64 { list = [Box.new(1)]; return 0; }
+function maybe(n: i64, own b: Box<i64>): Box<i64> | null { return n % 3 == 0 ? null : b; }
+function popped(mut list: Box<i64>[]): Box<i64> | null { return list.length > 1 ? list.pop() : null; }
+function empty(mut b: Box<i64> | null) { b = null; }
+struct Cell { value: i64 }
+// 0 unless both are the same cell, which is what the optimizer is told cannot be.
+function touch(mut a: Cell, b: Cell): i64 { __noInline(); const before = b.value; a.value += 1; return b.value - before; }
 "#;
 
 fn function(id: usize, rng: &mut Rng) -> String {
@@ -302,7 +352,7 @@ fn function(id: usize, rng: &mut Rng) -> String {
         list_users: 0,
         left: Vec::new(),
     };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\n").unwrap();
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }

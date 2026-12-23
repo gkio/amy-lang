@@ -14,7 +14,7 @@ xs[1] += 10;
 xs.swap(0, 3);
 print(xs);
 //= [1, 13, 8, 5]
-print(xs.pop() + xs.length);
+print((xs.pop() ?? 0) + xs.length);
 //= 8
 
 // A part of an array is borrowed, not copied.
@@ -45,7 +45,8 @@ grid[2][2] = 40;
 print(grid);
 //= [[0, 0, 0], [0, 1, 2], [0, 2, 40]]
 grid[1] = [];
-print(grid.pop()[2] + grid[1].length);
+const bottom = grid.pop();
+if (bottom != null) print(bottom[2] + grid[1].length);
 //= 40
 
 // The loop owns an array nothing else does, and leaving early frees it.

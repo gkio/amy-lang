@@ -1,0 +1,8 @@
+// A borrow of the value inside keeps the whole from becoming null.
+let all = ["a"]; let text = all.pop();
+if (text != null) {
+  mut inside = text;
+  text = null;
+  inside += "b";
+}
+//! 5: cannot change `text` here

@@ -1,0 +1,6 @@
+function first(): ref string | null {
+  let words = ["a" + 1];
+  return words.at(0);
+}
+print(first() == null);
+//! 3: `words` ends with this function, so a borrow of it cannot be returned

@@ -1,0 +1,3 @@
+let words = ["a", "b"];
+let first = words.at(0);
+//! 2: `first` would hold a borrow, so it must be `const`

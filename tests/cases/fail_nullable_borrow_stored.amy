@@ -1,0 +1,3 @@
+let words = ["a", "b"];
+let kept = [words.at(0)];
+//! 2: expected unknown, found ref string | null

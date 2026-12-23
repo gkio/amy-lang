@@ -1,0 +1,8 @@
+import { Box } from "./lib/memory"
+let all = [Box.new(1)]; let box = all.pop();
+if (box != null) {
+  const inside = box;
+  let taken = box;
+  let again = box;
+}
+//! 6: `box` no longer has a value here

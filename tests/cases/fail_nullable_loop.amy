@@ -1,0 +1,9 @@
+// The second round would use the `null` the first one left.
+let all = ["a"]; let text = all.pop();
+if (text != null) {
+  for (let i = 0; i < 2; i++) {
+    print(text.length);
+    text = null;
+  }
+}
+//! 5: this may be null; compare it with `null` first
