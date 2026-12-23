@@ -1,15 +1,15 @@
 //! Statements and expressions.
 use super::{node, Checker};
 use crate::ast::*;
-use crate::hir::{Local, E, K, L};
+use crate::hir::{Binding, Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
 use crate::types::{Ty, BOOL, F64, I64, NEVER, NULL, T, VOID};
 
 impl Checker<'_> {
-    pub(super) fn declare(&mut self, name: Name, ty: Ty, mutable: bool, span: Span) -> L {
-        self.f.locals.push(Local { name, ty, mutable, span, level: 0 });
+    pub(super) fn declare(&mut self, name: Name, ty: Ty, binding: Binding, span: Span) -> L {
+        self.f.locals.push(Local { name, ty, binding, span });
         self.f.visible.push(self.f.locals.len() - 1);
         self.f.locals.len() - 1
     }
@@ -61,11 +61,19 @@ impl Checker<'_> {
                 if ty == VOID {
                     return err(span, format!("`{name}` would hold no value"));
                 }
-                if bind == Bind::Mut {
-                    return err(span, "`mut` bindings are not supported yet");
-                }
-                let local = self.declare(name, ty, bind == Bind::Let, span);
-                node(K::Let(local, init.map(Box::new)), VOID, span)
+                let mut init = init.unwrap();
+                let binding = match bind {
+                    Bind::Const => Binding::Const,
+                    Bind::Let => Binding::Let,
+                    Bind::Mut => {
+                        self.require_mutable(&init)?;
+                        init = self.borrow(init, true);
+                        Binding::Fixed
+                    }
+                };
+                let ty = if bind == Bind::Mut { init.ty } else { ty };
+                let local = self.declare(name, ty, binding, span);
+                node(K::Let(local, Some(init.into())), VOID, span)
             }
             StmtKind::Expr(e) => self.expr(e, None)?,
             StmtKind::Block(b) => self.block(b, span)?,
@@ -105,8 +113,15 @@ impl Checker<'_> {
             })?,
             StmtKind::Return(value) => {
                 let ret = self.f.ret;
+                let value = match (value, self.types.kind(ret)) {
+                    (Some(value), T::Ref(inner)) => {
+                        let e = self.value(value, *inner)?;
+                        Some(self.borrow(e, false).into())
+                    }
+                    (value, _) => value.map(|v| self.value(v, ret)).transpose()?.map(Box::new),
+                };
                 let value = match value {
-                    Some(value) => Some(Box::new(self.value(value, ret)?)),
+                    Some(value) => Some(value),
                     None if self.types.unify(ret, VOID) => None,
                     None => return err(span, format!("expected a return value of type {}", self.show(ret))),
                 };
@@ -252,6 +267,12 @@ impl Checker<'_> {
         }
     }
 
+    pub(super) fn borrow(&mut self, e: E, exclusive: bool) -> E {
+        let (ty, span) = (e.ty, e.span);
+        let ty = self.types.add(if exclusive { T::Mut(ty) } else { T::Ref(ty) });
+        node(K::Borrow(e.into(), exclusive), ty, span)
+    }
+
     fn object(&mut self, fields: List<(Name, Id<Expr>)>, hint: Option<Ty>, span: Span) -> Res<E> {
         let Some(ty) = hint.filter(|t| matches!(self.types.kind(*t), T::Struct(..))) else {
             return err(span, "cannot tell which struct this is; add a type annotation");
@@ -279,7 +300,7 @@ impl Checker<'_> {
         match &e.k {
             K::Field(base, _) => self.require_mutable(base),
             K::Index(base, _) if matches!(self.types.kind(base.ty), T::Ptr(_)) => Ok(()),
-            K::Local(l) if self.f.locals[*l].mutable => Ok(()),
+            K::Local(l) if self.f.locals[*l].binding == Binding::Let => Ok(()),
             K::Local(l) => {
                 err(e.span, format!("cannot change `{}`; declare it with `let`", self.f.locals[*l].name))
             }
@@ -289,7 +310,7 @@ impl Checker<'_> {
                     err(e.span, "this method must be declared `mut` to change `this`")
                 }
                 (K::Local(l), _) => {
-                    err(e.span, format!("`{}` is borrowed; declare the parameter as `mut`", self.f.locals[*l].name))
+                    err(e.span, format!("`{}` is borrowed; declare it as `mut` to change it", self.f.locals[*l].name))
                 }
                 _ => err(e.span, "cannot change a borrowed value"),
             },

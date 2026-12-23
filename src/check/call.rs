@@ -169,6 +169,7 @@ impl Checker<'_> {
         if let (Some(ret), Some(hint)) = (signature.ret, hint) {
             // The context may settle type arguments that no parameter mentions.
             let before = self.types.snapshot();
+            let ret = if let T::Ref(inner) = *self.types.kind(ret) { inner } else { ret };
             if !self.types.unify(ret, hint) {
                 self.types.rollback(before);
             }
@@ -194,7 +195,12 @@ impl Checker<'_> {
             None => Callee::Extern(self.extern_ids[&id]),
             Some(_) => Callee::Pending { decl: id, targs },
         };
-        Ok(node(K::Call(callee, checked), ret, span))
+        let call = node(K::Call(callee, checked), ret, span);
+        // A returned borrow stands for the place it borrows.
+        Ok(match *self.types.kind(ret) {
+            T::Ref(inner) => node(K::Deref(call.into()), inner, span),
+            _ => call,
+        })
     }
 
     fn argument(&mut self, id: Id<Expr>, mode: Mode, want: Ty) -> Res<E> {
@@ -223,10 +229,7 @@ impl Checker<'_> {
         if mode == Mode::Mut {
             self.require_mutable(&e)?;
         }
-        let (ty, span) = (self.passed(e.ty, mode), e.span);
-        if ty == e.ty {
-            return Ok(e);
-        }
-        Ok(node(K::Borrow(e.into(), mode == Mode::Mut), ty, span))
+        let by_value = self.passed(e.ty, mode) == e.ty;
+        Ok(if by_value { e } else { self.borrow(e, mode == Mode::Mut) })
     }
 }

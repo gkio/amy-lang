@@ -13,6 +13,7 @@ export struct Box<T> {
       return { _item: item };
     }
   }
+  item(): ref T { unsafe { return this._item[0]; } }
   mut set(own value: T) { unsafe { this._item[0] = value; } }
   mut drop() {
     unsafe {
@@ -40,6 +41,8 @@ export struct List<T> {
     this.length += 1;
   }
 
+  at(i: i64): ref T { unsafe { return this._items[i]; } }
+
   /// The list must not be empty.
   mut pop(): T {
     this.length -= 1;
@@ -54,4 +57,4 @@ export struct List<T> {
   }
 }
 
-extend Box<i64> { get(): i64 { unsafe { return this._item[0]; } } }
+extend Box<i64> { get(): i64 { return this.item(); } }

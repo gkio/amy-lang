@@ -7,7 +7,7 @@ mod call;
 mod own;
 
 use crate::ast::*;
-use crate::hir::{Body, Callee, Function, Local, E, K, L};
+use crate::hir::{Binding, Body, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, Types, NEVER, T, VOID};
@@ -388,14 +388,15 @@ impl<'a> Checker<'a> {
         let func = self.decls[decl].func;
         let types = self.declared_params(decl)?;
         self.f.ret = match func.ret {
-            Some(t) => self.ty(t)?,
+            Some(t) => self.returned_ty(t)?,
             None if !func.returns_value => VOID,
             None => self.types.var(false),
         };
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(types) {
             let ty = self.passed(ty, p.mode);
-            params.push(self.declare(p.name, ty, p.mode == Mode::Own, p.span));
+            let binding = if p.mode == Mode::Own { Binding::Let } else { Binding::Fixed };
+            params.push(self.declare(p.name, ty, binding, p.span));
         }
         let code = self.block(func.body.expect("extern functions have no instances"), func.span)?;
         if code.ty != NEVER && !self.types.unify(self.f.ret, VOID) {
@@ -438,7 +439,7 @@ impl<'a> Checker<'a> {
         let env = self.tparams(id).into_iter().zip(targs.iter().copied()).collect();
         self.within(module, env, |c| {
             let ret = match func.ret {
-                Some(t) => Some(c.ty(t)?),
+                Some(t) => Some(c.returned_ty(t)?),
                 None if func.returns_value => None,
                 None => Some(VOID),
             };
@@ -546,8 +547,18 @@ impl<'a> Checker<'a> {
         self.types.show(t, &|id| self.structs[id].decl.name.to_string())
     }
 
+    fn returned_ty(&mut self, t: TyExpr) -> Res<Ty> {
+        let TyKind::Ref(inner) = t.kind else { return self.ty(t) };
+        let inner = self.ty(self.ast().types[inner])?;
+        Ok(self.types.add(T::Ref(inner)))
+    }
+
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
-        let TyKind::Name(name, args) = t.kind else { return err(t.span, "this type is not supported yet") };
+        let (name, args) = match t.kind {
+            TyKind::Name(name, args) => (name, args),
+            TyKind::Ref(_) => return err(t.span, "`ref` describes what a function returns and nothing else"),
+            _ => return err(t.span, "this type is not supported yet"),
+        };
         let args = args.ids().map(|a| self.ty(self.ast().types[a])).collect::<Res<Vec<_>>>()?;
         let param = self.targs.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
         let plain = param.or(Types::named(name.text()));

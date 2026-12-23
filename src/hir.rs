@@ -83,13 +83,24 @@ pub enum Intrinsic {
     Address,
 }
 
+#[derive(Clone, Copy)]
 pub struct Local {
     pub name: Name,
     pub ty: Ty,
-    pub mutable: bool,
+    pub binding: Binding,
     pub span: Span,
-    /// Closure nesting depth at the declaration; captures are locals from a lower level.
-    pub level: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Binding {
+    /// Cannot be changed. Borrows when initialized with a place whose value has an owner.
+    Const,
+    /// A `let`, or a parameter that is `own`.
+    Let,
+    /// Holds an argument or a borrow, neither of which can be replaced.
+    Fixed,
+    /// Added by the compiler.
+    Temporary,
 }
 
 /// A function instance, or a closure within one.

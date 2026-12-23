@@ -78,7 +78,7 @@ impl Gen {
     }
 
     fn statement(&mut self, depth: usize) {
-        let kind = self.rng.below(if depth > 4 { 7 } else { 11 });
+        let kind = self.rng.below(if depth > 4 { 8 } else { 12 });
         match kind {
             0 | 1 => {
                 let value = self.owned(0);
@@ -119,7 +119,32 @@ impl Gen {
                 }
                 writeln!(self.code, "if ({condition}) {{ n += 1; {last} {jump} }}").unwrap();
             }
-            7 | 8 => {
+            7 => {
+                // Used a little later, when what it borrows may be gone.
+                let (value, keyword) = (self.look(), ["const", "mut"][self.rng.below(2)]);
+                let through = ["", "ref_", "pick_"][self.rng.below(3)];
+                let (name, other) = (format!("r{}", self.names), self.look());
+                self.names += 1;
+                // Mostly in a block of its own, since its source is locked until the scope ends.
+                let (enclosed, outer) = (self.rng.below(4) > 0, self.boxes.len());
+                self.code.push_str(if enclosed { "{\n" } else { "" });
+                match (keyword, through) {
+                    ("mut", _) => writeln!(self.code, "mut {name} = {value};"),
+                    (_, "") => writeln!(self.code, "const {name} = {value};"),
+                    (_, "ref_") => writeln!(self.code, "const {name} = ref_({value});"),
+                    _ => writeln!(self.code, "const {name} = pick_({value}, {other});"),
+                }
+                .unwrap();
+                if self.rng.below(3) == 0 {
+                    self.statement(5);
+                }
+                writeln!(self.code, "n += look({name});").unwrap();
+                if enclosed {
+                    self.code.push_str("}\n");
+                    self.boxes.truncate(outer);
+                }
+            }
+            8 | 9 => {
                 let condition = self.condition();
                 write!(self.code, "if ({condition}) ").unwrap();
                 self.block(depth);
@@ -128,7 +153,7 @@ impl Gen {
                     self.block(depth);
                 }
             }
-            9 => {
+            10 => {
                 write!(self.code, "for (let i = 0; i < 3; i++) ").unwrap();
                 self.loops.push(self.boxes.len());
                 self.block(depth);
@@ -147,6 +172,8 @@ function same(own b: Box<i64>): Box<i64> { return b; }
 function either(own a: Box<i64>, own b: Box<i64>): Box<i64> { return a.get() > b.get() ? a : b; }
 function take(own b: Box<i64>): bool { return b.get() % 2 == 0; }
 function look(b: Box<i64>): i64 { return b.get(); }
+function ref_(b: Box<i64>): ref Box<i64> { return b; }
+function pick_(a: Box<i64>, b: Box<i64>): ref Box<i64> { return a.get() > b.get() ? a : b; }
 "#;
 
 fn function(id: usize, rng: &mut Rng) -> String {

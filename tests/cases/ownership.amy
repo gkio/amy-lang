@@ -136,7 +136,7 @@ show(both(false) ? 1 : 0);
   const a = noisy(60);
   const b = noisy(61);
   show(look(a.id > b.id ? a : b));
-  const c = a.id > b.id ? a : b;
+  let c = a.id > b.id ? a : b;
   show(c.id);
 }
 //= 61

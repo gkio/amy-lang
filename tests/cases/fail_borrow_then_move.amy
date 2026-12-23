@@ -1,0 +1,9 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function same<T>(x: T): ref T { return x; }
+const a = Box.new(1);
+const b = a;
+eat(a);
+//! 7: cannot move `a` here
+//! still borrows it

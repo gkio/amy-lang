@@ -1,0 +1,8 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function same<T>(x: T): ref T { return x; }
+let a = Box.new(Box.new(1));
+const b = a.item();
+a = Box.new(Box.new(2));
+//! 7: cannot change `a` here

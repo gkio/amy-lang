@@ -1,0 +1,6 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function same<T>(x: T): ref T { return x; }
+function f(own a: Box<i64>): ref Box<i64> { const b = a; return same(b); }
+//! 5: `a` ends with this function

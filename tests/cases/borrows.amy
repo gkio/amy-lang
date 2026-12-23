@@ -1,0 +1,82 @@
+import { show } from "./lib/show";
+import { Box, List } from "./lib/memory";
+
+struct Noisy { id: i64, mut drop() { show(-this.id); } }
+struct Two { a: Noisy, b: Noisy }
+function noisy(id: i64): Noisy { return { id }; }
+function same(n: Noisy): ref Noisy { return n; }
+function larger(a: Noisy, b: Noisy): ref Noisy { return a.id > b.id ? a : b; }
+function bump(mut n: Noisy) { n.id += 1; }
+
+// `const` borrows a place, so nothing is dropped twice.
+{
+  let two: Two = { a: noisy(1), b: noisy(2) };
+  const a = two.a;
+  const again = a;
+  show(again.id);
+  const most = a.id > two.b.id ? a : two.b;
+  show(most.id);
+}
+//= 1
+//= 2
+//= -1
+//= -2
+
+// `mut` borrows and can change; its neighbour stays usable.
+{
+  let two: Two = { a: noisy(3), b: noisy(4) };
+  {
+    mut b = two.b;
+    bump(mut b);
+    b.id += two.a.id;
+    show(b.id);
+  }
+  show(two.b.id);
+}
+//= 8
+//= 8
+//= -3
+//= -8
+
+// A returned borrow leads back to the argument it came from.
+{
+  const x = noisy(5);
+  const y = noisy(6);
+  const z = larger(x, same(y));
+  show(z.id);
+  show(larger(same(x), noisy(4)).id);
+}
+//= 6
+//= 5
+//= -4
+//= -6
+//= -5
+
+{
+  let list = new List<Box<Noisy>>();
+  list.push(Box.new(noisy(7)));
+  list.push(Box.new(noisy(8)));
+  for (let i = 0; i < list.length; i++) {
+    const n = list.at(i).item();
+    show(n.id);
+  }
+  list.at(0);
+  list.push(Box.new(noisy(9)));
+}
+//= 7
+//= 8
+//= -7
+//= -8
+//= -9
+
+// Returning a local ends every borrow of it.
+function build(): List<i64> {
+  let list = new List<i64>();
+  list.push(10);
+  const view = list;
+  show(view.at(0));
+  return list;
+}
+show(build().length);
+//= 10
+//= 1
