@@ -169,11 +169,11 @@ impl Parser<'_> {
 
     /// A name after `.` or in an object literal, where keywords are allowed.
     fn field_name(&mut self) -> Res<Name> {
-        if let Tok::Sym(sym) = self.peek() {
-            if sym.is_keyword() {
-                self.bump();
-                return Ok(Name::new(sym.text()));
-            }
+        if let Tok::Sym(sym) = self.peek()
+            && sym.is_keyword()
+        {
+            self.bump();
+            return Ok(Name::new(sym.text()));
         }
         self.ident()
     }
@@ -574,18 +574,18 @@ impl Parser<'_> {
         self.expect(LParen)?;
         let lo = self.span();
         let bind = self.bind();
-        if let (Some(bind), Tok::Ident(word)) = (bind, self.at(1).tok) {
-            if matches!(word.text(), "of" | "in") {
-                let name = self.ident()?;
-                self.bump();
-                let subject = self.expr_id()?;
-                self.expect(RParen)?;
-                let body = self.body()?;
-                return Ok(match word.text() {
-                    "of" => StmtKind::ForOf { bind, name, iter: subject, body },
-                    _ => StmtKind::ForIn { name, object: subject, body },
-                });
-            }
+        if let (Some(bind), Tok::Ident(word)) = (bind, self.at(1).tok)
+            && matches!(word.text(), "of" | "in")
+        {
+            let name = self.ident()?;
+            self.bump();
+            let subject = self.expr_id()?;
+            self.expect(RParen)?;
+            let body = self.body()?;
+            return Ok(match word.text() {
+                "of" => StmtKind::ForOf { bind, name, iter: subject, body },
+                _ => StmtKind::ForIn { name, object: subject, body },
+            });
         }
         let init = match bind {
             Some(bind) => Some(self.binding(bind)?),

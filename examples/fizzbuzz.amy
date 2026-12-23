@@ -1,0 +1,26 @@
+function isDivisibleBy(lhs: i64, rhs: i64): bool {
+  if (rhs === 0) {
+    return false;
+  }
+  return lhs % rhs === 0;
+}
+
+function fizzbuzz(n: i64) {
+  if (isDivisibleBy(n, 15)) {
+    print("fizzbuzz");
+  } else if (isDivisibleBy(n, 3)) {
+    print("fizz");
+  } else if (isDivisibleBy(n, 5)) {
+    print("buzz");
+  } else {
+    print(n);
+  }
+}
+
+function fizzbuzzTo(n: i64) {
+  for (let i = 1; i <= n; i++) {
+    fizzbuzz(i);
+  }
+}
+
+fizzbuzzTo(100);

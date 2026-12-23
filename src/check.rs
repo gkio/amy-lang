@@ -7,7 +7,7 @@ mod call;
 mod own;
 
 use crate::ast::*;
-use crate::hir::{Binding, Body, Callee, Function, Local, E, K, L};
+use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, NEVER, NULL, OPTION, STRING, T, U8, VOID};
@@ -483,7 +483,7 @@ impl<'a> Checker<'a> {
             self.function(instance);
         }
         match &self.instances[instance].state {
-            State::Done(function) => Ok(function.body.ret),
+            State::Done(function) => Ok(function.ret),
             State::InProgress => {
                 let name = self.decls[id].func.name;
                 err(span, format!("`{name}` calls itself, so it needs an explicit return type"))
@@ -532,7 +532,7 @@ impl<'a> Checker<'a> {
         self.complete(ret, code.span)?;
         self.resolve(&mut code)?;
         let locals = self.own(&params, locals, &mut code)?;
-        Ok(Function { body: Body { params, ret, code }, locals, closures: Vec::new() })
+        Ok(Function { params, ret, locals, code })
     }
 
     fn resolve(&mut self, e: &mut E) -> Res<()> {
@@ -556,14 +556,14 @@ impl<'a> Checker<'a> {
             *ty = self.types.resolve(*ty);
             self.complete(*ty, e.span)?;
         }
-        if let K::Call(callee, _) = &mut e.k {
-            if let Callee::Pending { decl, targs } = callee {
-                let targs = self.solved(targs, *decl, e.span)?;
-                *callee = Callee::Fn(self.instance(*decl, targs));
-                if self.instances.len() > MAX_INSTANCES {
-                    self.endless = true;
-                    return err(e.span, "this generic call keeps creating new types without end");
-                }
+        if let K::Call(callee, _) = &mut e.k
+            && let Callee::Pending { decl, targs } = callee
+        {
+            let targs = self.solved(targs, *decl, e.span)?;
+            *callee = Callee::Fn(self.instance(*decl, targs));
+            if self.instances.len() > MAX_INSTANCES {
+                self.endless = true;
+                return err(e.span, "this generic call keeps creating new types without end");
             }
         }
         Ok(())

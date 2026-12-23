@@ -35,7 +35,7 @@ Focus: Rust implementations, speed **and** memory. Go and Erlang only for schedu
 | ryurs | https://github.com/dtolnay/ryu/blob/75f9e707e77c89717ffb9c2a01fe2c28a016cc82/ |
 | plb | https://github.com/hanabi1224/Programming-Language-Benchmarks/blob/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/ |
 
-- **[M]** = measured here with our own C/C++/Rust test code; no code from the repos was run. Apple M1 Max, macOS 27.0, Apple clang 21, rustc 1.100, optimised builds, best of several runs. The machine was busy (load average 7-20): differences under about 10% are noise. Sources: `/private/tmp/claude-501/s/335362073524/scratchpad/bench-conc/`.
+- **[M]** = measured here with our own C/C++/Rust test code; no code from the repos was run. Apple M1 Max, macOS 27.0, Apple clang 21, rustc 1.100, optimised builds, best of several runs. The machine was busy (load average 7-20): differences under about 10% are noise.
 - Numbers without [M] come from the cited party's machine. **UNVERIFIED** = neither sourced nor measured. "Inference" = our reasoning.
 
 ## 0. Hypothesis verdicts

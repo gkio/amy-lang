@@ -159,13 +159,13 @@ impl Gen<'_> {
             self.slot(&format!("%s{l}"), local.ty);
         }
         let mut params = Vec::new();
-        if let Some(Layout { size, align, .. }) = self.layout(f.body.ret) {
-            params.push(format!("ptr noalias captures(none) align {align} dereferenceable({size}) %ret"));
+        if let Some(Layout { size, align, .. }) = self.layout(f.ret) {
+            params.push(format!("ptr noalias nocapture align {align} dereferenceable({size}) %ret"));
         }
         // A returned borrow is the one way a borrowed address can outlive the call.
-        let returns_borrow = self.p.types.is_borrow(f.body.ret);
-        let captures = if returns_borrow { "" } else { " captures(none)" };
-        for l in &f.body.params {
+        let returns_borrow = self.p.types.is_borrow(f.ret);
+        let captures = if returns_borrow { "" } else { " nocapture" };
+        for l in &f.params {
             let (ty, slot) = (f.locals[*l].ty, format!("%s{l}"));
             if self.ll(ty) == VIEW {
                 // Two parameters, since only a plain pointer can be promised not to alias.
@@ -179,17 +179,17 @@ impl Gen<'_> {
                 self.store(ty, &format!("%p{l}"), &slot);
             }
         }
-        self.value(&f.body.code);
-        if f.body.code.ty == NEVER {
+        self.value(&f.code);
+        if f.code.ty == NEVER {
             emit!(self, "unreachable");
         } else {
             emit!(self, "ret void");
         }
-        let (ret, params) = (self.returned(f.body.ret), params.join(", "));
+        let (ret, params) = (self.returned(f.ret), params.join(", "));
         let Code { slots, body, no_inline, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
         // optimises those for size. So only what ends the program may have it.
-        let inlining = match f.body.ret {
+        let inlining = match f.ret {
             NEVER => "cold noinline ",
             _ if *no_inline => "noinline ",
             _ => "",
@@ -491,7 +491,7 @@ impl Gen<'_> {
             self.label("none".into());
         }
         let body = &self.code.body;
-        write!(self.module, "\ndefine internal void @drop.{}(ptr noalias captures(none) %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
+        write!(self.module, "\ndefine internal void @drop.{}(ptr noalias nocapture %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
     }
 
     /// Copies an operand, which for a struct is an address, into memory.
@@ -625,7 +625,7 @@ impl Gen<'_> {
                 (self.symbol(*id), false)
             }
             Callee::Extern(id) => (format!("@{}", self.p.externs[*id].name), true),
-            _ => unreachable!("closures are not supported yet"),
+            Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };
         let mut list: Vec<_> = into.map(|to| format!("ptr {to}")).into_iter().collect();
         for (t, v) in &args {

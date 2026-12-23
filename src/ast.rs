@@ -91,6 +91,7 @@ pub enum TyKind {
     Null(Id<TyExpr>),
     /// `ref T`: a borrow. Legal only in return types and local annotations.
     Ref(Id<TyExpr>),
+    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
     Fn(List<TyExpr>, Id<TyExpr>),
 }
 
@@ -119,11 +120,14 @@ pub enum StmtKind {
     For { init: Option<Id<Stmt>>, cond: Option<Id<Expr>>, step: Option<Id<Expr>>, body: Block },
     ForOf { bind: Bind, name: Name, iter: Id<Expr>, body: Block },
     /// `for (const k in x)`: unrolled over the fields of a struct at compile time.
+    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
     ForIn { name: Name, object: Id<Expr>, body: Block },
     Return(Option<Id<Expr>>),
     Break,
     Continue,
+    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
     Throw(Id<Expr>),
+    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
     Try { body: Block, name: Name, handler: Block },
     Block(Block),
     Unsafe(Block),
@@ -157,6 +161,7 @@ pub struct Expr {
     pub span: Span,
 }
 
+#[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
 pub struct Arrow {
     pub params: Vec<Param>,
     pub ret: Option<TyExpr>,
@@ -175,6 +180,7 @@ pub enum ExprKind {
     Ident(Name),
     Array(List<Expr>),
     Object(List<(Name, Id<Expr>)>),
+    #[allow(dead_code, reason = "read by the parser's tests, but not by the checker yet")]
     Arrow(Id<Arrow>),
     Unary(UnOp, Id<Expr>),
     Binary(BinOp, Id<Expr>, Id<Expr>),

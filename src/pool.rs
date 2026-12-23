@@ -40,10 +40,6 @@ impl<T> Default for List<T> {
 }
 
 impl<T> List<T> {
-    pub fn is_empty(self) -> bool {
-        self.len == 0
-    }
-
     pub fn ids(self) -> impl ExactSizeIterator<Item = Id<T>> {
         (self.start as usize..(self.start + self.len) as usize).map(Id::at)
     }

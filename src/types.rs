@@ -20,22 +20,17 @@ pub enum T {
     Mut(Ty),
     /// A struct declaration applied to type arguments.
     Struct(usize, Vec<Ty>),
-    Fn(Vec<Ty>, Ty),
-    /// Every arrow function has its own type, so generic code specializes to it.
-    Closure(usize),
     Var(usize),
 }
 
 impl T {
     /// The types this one is built from.
-    pub fn parts(&self) -> impl Iterator<Item = Ty> {
-        let (list, last): (&[Ty], _) = match self {
-            T::Ptr(a) | T::Ref(a) | T::Mut(a) => (&[], Some(*a)),
-            T::Struct(_, args) => (args, None),
-            T::Fn(params, ret) => (params, Some(*ret)),
-            _ => (&[], None),
-        };
-        list.iter().copied().chain(last)
+    pub fn parts(&self) -> &[Ty] {
+        match self {
+            T::Ptr(a) | T::Ref(a) | T::Mut(a) => std::slice::from_ref(a),
+            T::Struct(_, args) => args,
+            _ => &[],
+        }
     }
 }
 
@@ -189,10 +184,6 @@ impl Types {
             T::Ref(a) => T::Ref(f(self, a)),
             T::Mut(a) => T::Mut(f(self, a)),
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
-            T::Fn(params, ret) => {
-                let params = params.into_iter().map(|a| f(self, a)).collect();
-                T::Fn(params, f(self, ret))
-            }
             _ => return self.head(t),
         };
         self.add(kind)
@@ -214,7 +205,7 @@ impl Types {
     pub fn has_vars(&self, t: Ty) -> bool {
         self.is_open(t) && match self.kind(t) {
             T::Var(_) => true,
-            kind => kind.parts().any(|part| self.has_vars(part)),
+            kind => kind.parts().iter().any(|part| self.has_vars(*part)),
         }
     }
 
@@ -261,7 +252,7 @@ impl Types {
     }
 
     fn occurs(&self, var: Ty, t: Ty) -> bool {
-        self.is_open(t) && (self.head(t) == var || self.kind(t).parts().any(|part| self.occurs(var, part)))
+        self.is_open(t) && (self.head(t) == var || self.kind(t).parts().iter().any(|part| self.occurs(var, *part)))
     }
 
     /// Makes `a` and `b` equal by solving variables; false if they cannot be.
@@ -293,9 +284,6 @@ impl Types {
             (T::Struct(i, xs), T::Struct(j, ys)) => {
                 i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
-            (T::Fn(xs, r), T::Fn(ys, s)) => {
-                xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)) && self.unify(r, s)
-            }
             _ => false,
         }
     }
@@ -326,13 +314,11 @@ impl Types {
             T::Ref(a) => format!("ref {}", show(a)),
             T::Mut(a) => format!("mut {}", show(a)),
             T::Struct(OPTION, args) => format!("{} | null", show(&args[0])),
-            T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Struct(OPTION, _) | T::Fn(..)) => format!("({})[]", show(&args[0])),
+            T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Struct(OPTION, _)) => format!("({})[]", show(&args[0])),
             T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
             T::Struct(STRING, _) => "string".into(),
             T::Struct(id, args) if args.is_empty() => structs(*id),
             T::Struct(id, args) => format!("{}<{}>", structs(*id), list(args)),
-            T::Fn(params, ret) => format!("({}) => {}", list(params), show(ret)),
-            T::Closure(_) => "function".into(),
             T::Var(v) if self.vars[*v].int => "integer".into(),
             T::Var(_) => "unknown".into(),
             _ => NAMED[self.head(t).0 as usize].0.into(),

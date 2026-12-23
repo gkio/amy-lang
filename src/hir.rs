@@ -42,8 +42,6 @@ pub enum K {
     Intrinsic(Intrinsic, Ty, Vec<E>),
     /// Field index and value, in source order.
     Struct(Vec<(usize, E)>),
-    Array(Vec<E>),
-    Closure(usize),
     Assign(B, B),
     /// Drops what the place holds, then assigns.
     Replace(B, B),
@@ -58,8 +56,6 @@ pub enum K {
     Return(Option<B>),
     Break,
     Continue,
-    Throw(B),
-    Try(B, L, B),
 }
 
 pub enum Callee {
@@ -67,7 +63,6 @@ pub enum Callee {
     Pending { decl: usize, targs: Vec<Ty> },
     /// Index into `Program::functions`.
     Fn(usize),
-    Closure(usize),
     /// Index into `Program::externs`.
     Extern(usize),
 }
@@ -107,29 +102,22 @@ pub enum Binding {
     Temporary,
 }
 
-/// A function instance, or a closure within one.
-pub struct Body {
+/// A function instance.
+pub struct Function {
     pub params: Vec<L>,
     pub ret: Ty,
-    pub code: E,
-}
-
-pub struct Function {
-    pub body: Body,
     pub locals: Vec<Local>,
-    /// Closure id and body for each arrow function inside.
-    pub closures: Vec<(usize, Body)>,
+    pub code: E,
 }
 
 macro_rules! children {
     ($e:expr, $f:expr, $iter:ident) => {
         match $e {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Closure(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue => {}
             K::Field(a, _) | K::Unwrap(a) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
-            | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) | K::Throw(a) => $f(a),
-            K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
-            | K::Try(a, _, b) => {
+            | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
+            K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b) => {
                 $f(a);
                 $f(b);
             }
@@ -138,7 +126,7 @@ macro_rules! children {
                 $f(b);
                 $f(c);
             }
-            K::Call(_, xs) | K::Intrinsic(_, _, xs) | K::Array(xs) | K::Block(xs) => xs.$iter().for_each($f),
+            K::Call(_, xs) | K::Intrinsic(_, _, xs) | K::Block(xs) => xs.$iter().for_each($f),
             K::Struct(xs) => xs.$iter().for_each(|(_, x)| $f(x)),
             K::Seq(xs, x) => {
                 xs.$iter().for_each(&mut *$f);

@@ -36,10 +36,6 @@ impl Checker<'_> {
         })
     }
 
-    fn condition(&mut self, id: Id<Expr>) -> Res<E> {
-        self.value(id, BOOL)
-    }
-
     fn stmt(&mut self, id: Id<Stmt>) -> Res<E> {
         self.stmt_node(self.ast().stmts[id])
     }
@@ -237,10 +233,10 @@ impl Checker<'_> {
         }
         let e = self.value(id, BOOL)?;
         let (mut yes, mut no) = (self.f.known.clone(), self.f.known.clone());
-        if let ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) = kind {
-            if let Some(l) = self.against_null(a, b).and_then(|operand| self.named(operand)) {
-                if op == BinOp::Eq { &mut no } else { &mut yes }.push(l);
-            }
+        if let ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) = kind
+            && let Some(l) = self.against_null(a, b).and_then(|operand| self.named(operand))
+        {
+            if op == BinOp::Eq { &mut no } else { &mut yes }.push(l);
         }
         Ok((e, yes, no))
     }
