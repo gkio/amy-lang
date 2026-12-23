@@ -24,13 +24,15 @@ const VIEW: &str = "{ ptr, i64 }";
 
 /// What the standard library declares as `extern` but gets from here: an argument of the program as
 /// C text, or null after the last, the upper half of a 128-bit product, the number of zeros at either end
-/// of a number, how many of the next 16 bytes can be copied into or out of JSON text as they are, the
+/// of a number, the places where new boxes come from, how many of the next 16 bytes can be copied into or out of JSON text as they are, the
 /// `Output` of the program, and the random numbers for hashes.
 const HELPERS: &str = "
 @amy.output = internal global [7 x i64] zeroinitializer
 define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 @amy.secrets = internal global [2 x i64] zeroinitializer
 define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
+@amy.shelves = internal global [129 x [2 x ptr]] zeroinitializer
+define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
 @amy.arguments = internal global ptr null
 define internal ptr @amy_argument(i64 %i) nounwind {
   %arguments = load ptr, ptr @amy.arguments
@@ -108,7 +110,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -249,6 +251,8 @@ impl Gen<'_> {
         let flag = if cfg!(target_os = "linux") { 0x800 } else { 4 };
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
+        let threads = self.p.externs.iter().any(|e| e.name.text() == "pthread_create");
+        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !threads && !self.sanitize).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
     }
 
@@ -586,7 +590,7 @@ impl Gen<'_> {
             }
             K::Free(place) => {
                 let address = self.address(place);
-                self.free_box(&address)
+                self.free_box(&address, place.ty)
             }
             K::Seq(code, value) => {
                 self.run(code);
@@ -691,9 +695,9 @@ impl Gen<'_> {
     /// fields need. If it is in a box, that is freed as well.
     fn drop_function(&mut self, ty: Ty, boxed: bool) {
         self.code = Code::default();
-        let program = self.p;
+        let (program, in_box) = (self.p, boxed.then_some(ty));
         if program.types.nullable(ty).is_some() {
-            self.drop_choice("%p", ty, boxed);
+            self.drop_choice("%p", ty, in_box);
         } else {
             if let Some(id) = program.shapes.drops.get(&ty) {
                 self.want(Wanted::Function(*id));
@@ -710,9 +714,9 @@ impl Gen<'_> {
             match last {
                 Some(i) => {
                     let address = self.field("%p", ty, i);
-                    self.drop_choice(&address, fields[i].1, boxed);
+                    self.drop_choice(&address, fields[i].1, in_box);
                 }
-                None => self.end_drop(boxed),
+                None => self.end_drop(in_box),
             }
         }
         let (name, promises) = if boxed { ("dropBox", "") } else { ("drop", " noalias nocapture") };
@@ -720,17 +724,17 @@ impl Gen<'_> {
         write!(self.module, "\ndefine internal void @{name}.{}(ptr{promises} %p) {} {{\n{body}}}\n", ty.0, self.attributes).unwrap();
     }
 
-    /// Ends a function that drops, after freeing the box at `%p` if there is one.
-    fn end_drop(&mut self, boxed: bool) {
-        if boxed {
-            self.free_box("%p");
+    /// Ends a function that drops, after freeing the box at `%p` if there is one, of a value of type `boxed`.
+    fn end_drop(&mut self, boxed: Option<Ty>) {
+        if let Some(ty) = boxed {
+            self.free_box("%p", ty);
         }
         emit!(self, "ret void");
     }
 
     /// Drops the `T | null` at `address` and ends the function. What is in a box is dropped by a jump to another
     /// function and not by a call, so that a list can be of any length without running out of stack.
-    fn drop_choice(&mut self, address: &str, ty: Ty, boxed: bool) {
+    fn drop_choice(&mut self, address: &str, ty: Ty, boxed: Option<Ty>) {
         let inner = self.p.types.nullable(ty).expect("the only choice");
         let present = self.is_member(address, ty, 0);
         let [some, none] = ["some", "none"].map(|l| self.name(l));
@@ -739,8 +743,8 @@ impl Gen<'_> {
         if self.is_boxed(ty) {
             self.want(Wanted::DropBox(inner));
             let value = self.member(address, ty);
-            if boxed {
-                self.free_box("%p");
+            if let Some(ty) = boxed {
+                self.free_box("%p", ty);
             }
             emit!(self, "musttail call void @dropBox.{}(ptr {value})", inner.0);
             emit!(self, "ret void");
@@ -752,9 +756,10 @@ impl Gen<'_> {
         self.end_drop(boxed);
     }
 
-    fn free_box(&mut self, address: &str) -> String {
+    /// Frees the box at `address`, of a value of type `ty`.
+    fn free_box(&mut self, address: &str, ty: Ty) -> String {
         self.want(Wanted::Function(self.p.free_box));
-        emit!(self, "call void {}(ptr {address})", self.symbol(self.p.free_box));
+        emit!(self, "call void {}(ptr {address}, i64 {})", self.symbol(self.p.free_box), self.size(ty));
         String::new()
     }
 

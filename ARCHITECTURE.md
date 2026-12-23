@@ -110,6 +110,14 @@ Swift cannot decide that by itself because its generic code is compiled once for
 ([notes](docs/research/unions.md)). A new value is written straight into its box, and freeing a list is a loop: the last
 field that can hold a box is freed by a jump, after the box around it.
 
+**Boxes come from pages.** `malloc` has to find a place for each value, and trees have millions of small ones. So
+`std/core.amy` divides pages of 64 KiB into boxes of one size, and each page has a list of its free ones, as in
+mimalloc. Building, counting and freeing twenty trees of half a million nodes took 604 million cycles with `malloc` and
+takes 226 (Rust's `Box`: 665). One list for all pages would be simpler. But after many values were freed in random order,
+it hands out places all over the memory, and building a tree in those was 15 times slower than with `malloc`. With a list
+for each page it stays faster than `malloc`: 400 million cycles instead of 929, and in the worst case 680 instead of 1,326.
+A page belongs to one thread, so programs that start threads use `malloc`.
+
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals
 and parts of strings need no copy.
 

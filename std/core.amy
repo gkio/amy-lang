@@ -455,6 +455,128 @@ function fourBytes(bytes: Ptr<u8>, at: i64): u64 {
   return number;
 }
 
+// ---- boxes ----
+
+/// Boxes hold the values that are stored apart from what they belong to, such as the nodes of a tree. They are small,
+/// and there can be millions, so `malloc` does not have to find a place for each. Memory is divided into pages, each for
+/// boxes of one size. A page keeps a list of its free boxes, and new ones come from one page as long as it has any.
+/// So what is made together is stored together, also after many others were freed in any order.
+///
+/// ponytail: a page is never used for another size or given back. Count its boxes once a program needs that.
+struct Page {
+  /// Another page with free boxes of this size.
+  next: Ptr<Page>
+  /// The first free box. Each holds the address of the next.
+  free: Ptr<Ptr<u8>>
+  /// Where the part begins that was never used.
+  unused: i64
+  /// Whether new boxes come from this page, or will once those before it are full.
+  offered: bool
+}
+
+/// Where new boxes of one size come from: this page, and then those.
+struct Shelf { page: Ptr<Page>, others: Ptr<Page> }
+
+/// Every page starts at a multiple of its size, so the address of a box says which page it is in.
+const PAGE = 65536;
+/// Pages are taken from the system this many at a time.
+const PAGES = 16;
+/// Of larger boxes, too few would fit in a page.
+const LARGEST_BOX = 1024;
+
+/// Whether boxes come from pages. Not in programs with several threads, since a page belongs to one, nor in those that
+/// check their own use of memory.
+extern function amy_hasPages(): bool;
+/// The `Shelf` of every size, in steps of 8 bytes. The first has pages without a size yet, from `page` up to `others`.
+extern function amy_shelves(): Ptr<Shelf>;
+extern function aligned_alloc(step: i64, size: i64): Ptr<u8>;
+
+function takeBox(size: i64): Ptr<u8> {
+  unsafe {
+    if (!amy_hasPages() || size > LARGEST_BOX) return present(malloc(size));
+    const page = amy_shelves()[(size + 7) / 8].page;
+    if (page == null || page[0].free == null) return firstBox(size);
+    const box = page[0].free;
+    page[0].free = box[0] as Ptr<Ptr<u8>>;
+    return box as Ptr<u8>;
+  }
+}
+
+function freeBox(box: Ptr<u8>, size: i64) {
+  unsafe {
+    if (!amy_hasPages() || size > LARGEST_BOX) { free(box); return; }
+    const page = __address(box[-((box as i64) & (PAGE - 1))]) as Ptr<Page>;
+    const slot = box as Ptr<Ptr<u8>>;
+    slot[0] = page[0].free as Ptr<u8>;
+    page[0].free = slot;
+    if (!page[0].offered) offer(page, size);
+  }
+}
+
+/// Finds a page with free boxes, and takes the first of them.
+function firstBox(size: i64): Ptr<u8> {
+  __noInline();
+  unsafe {
+    const room = (size + 7) / 8 * 8;
+    mut shelf = amy_shelves()[room / 8];
+    if (shelf.page == null || shelf.page[0].unused + room > PAGE) {
+      if (shelf.page != null) shelf.page[0].offered = false;
+      shelf.page = shelf.others == null ? newPage() : shelf.others;
+      shelf.others = shelf.page[0].next;
+    }
+    if (shelf.page[0].free == null) divide(shelf.page, room);
+    return takeBox(size);
+  }
+}
+
+/// Makes free boxes of some of what was never used.
+function divide(page: Ptr<Page>, room: i64) {
+  unsafe {
+    const bytes = page as Ptr<u8>;
+    const end = page[0].unused + 4096 < PAGE ? page[0].unused + 4096 : PAGE;
+    let last: Ptr<Ptr<u8>> = null;
+    for (let at = page[0].unused; at + room <= end; at += room) {
+      const box = __address(bytes[at]) as Ptr<Ptr<u8>>;
+      if (last == null) page[0].free = box;
+      else last[0] = box as Ptr<u8>;
+      last = box;
+      page[0].unused = at + room;
+    }
+    last[0] = null;
+  }
+}
+
+function newPage(): Ptr<Page> {
+  unsafe {
+    mut spare = amy_shelves()[0];
+    if (spare.page == spare.others) {
+      const memory = present(aligned_alloc(PAGE, PAGE * PAGES));
+      spare.page = memory as Ptr<Page>;
+      spare.others = __address(memory[PAGE * PAGES]) as Ptr<Page>;
+    }
+    const page = spare.page;
+    spare.page = __address((page as Ptr<u8>)[PAGE]) as Ptr<Page>;
+    page[0] = { next: null, free: null, unused: __size<Page>(), offered: true };
+    return page;
+  }
+}
+
+/// Notes that there are free boxes again in a page that was full.
+function offer(page: Ptr<Page>, size: i64) {
+  __noInline();
+  unsafe {
+    mut shelf = amy_shelves()[(size + 7) / 8];
+    page[0].next = shelf.others;
+    page[0].offered = true;
+    shelf.others = page;
+  }
+}
+
+function present(memory: Ptr<u8>): Ptr<u8> {
+  if (memory == null) panic("out of memory");
+  return memory;
+}
+
 // ---- memory ----
 
 struct Memory<T> { items: Ptr<T>, room: i64 }
@@ -1233,19 +1355,6 @@ export struct Error {
   format(mut out: string) { out.push(this.message); }
 }
 
-/// Memory for a value that is stored apart from what it belongs to, such as the nodes of a tree.
-function takeBox(size: i64): Ptr<u8> {
-  unsafe {
-    const box = malloc(size);
-    if (box == null) panic("out of memory");
-    return box;
-  }
-}
-
-function freeBox(box: Ptr<u8>) {
-  unsafe { free(box); }
-}
-
 /// Moves an error to memory of its own, so that a function returns nothing but its address.
 function boxError(own error: Error): Ptr<Error> {
   unsafe {
@@ -1258,7 +1367,7 @@ function boxError(own error: Error): Ptr<Error> {
 function unboxError(box: Ptr<Error>): Error {
   unsafe {
     let error = __read(box[0]);
-    freeBox(box as Ptr<u8>);
+    freeBox(box as Ptr<u8>, __size<Error>());
     return error;
   }
 }

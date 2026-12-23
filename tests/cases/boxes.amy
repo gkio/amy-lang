@@ -1,0 +1,78 @@
+// Values stored in boxes of several sizes, freed and made again in random order. Each must keep what is in it.
+struct Small { next: Small | null, id: i64 }
+struct Medium { next: Medium | null, id: i64, name: string, more: i64 }
+struct Large { next: Large | null, id: i64, a: Words, b: Words, c: Words, last: i64 }
+struct Words { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64 }
+struct Huge { next: Huge | null, id: i64, a: Large, b: Large, c: Large, d: Large, e: Large, last: i64 }
+
+function words(id: i64): Words { return { a: id, b: id, c: id, d: id, e: id, f: id, g: id, h: id } }
+function large(id: i64): Large { return { next: null, id, a: words(id), b: words(id), c: words(id), last: id } }
+
+function small(id: i64): Small | null { return { next: { next: null, id: id + 1 }, id } }
+function medium(id: i64): Medium | null {
+  return { next: { next: null, id: id + 1, name: `${id}`, more: id }, id, name: "", more: id }
+}
+function larger(id: i64): Large | null {
+  let first = large(id)
+  first.next = large(id + 1)
+  return first
+}
+function huge(id: i64): Huge | null {
+  const last: Huge = { next: null, id: id + 1, a: large(id), b: large(id), c: large(id), d: large(id), e: large(id), last: id }
+  return { next: last, id, a: large(id), b: large(id), c: large(id), d: large(id), e: large(id), last: id }
+}
+
+function wrong(a: Small | null, b: Medium | null, c: Large | null, d: Huge | null, id: i64): i64 {
+  let wrong = 0
+  if (a != null) {
+    const next = a.next
+    if (a.id != id || next == null || next.id != id + 1) wrong += 1
+  }
+  if (b != null) {
+    const next = b.next
+    if (b.id != id || b.more != id || next == null || next.id != id + 1 || next.name != `${id}`) wrong += 1
+  }
+  if (c != null) {
+    const next = c.next
+    if (c.id != id || c.b.h != id || c.last != id || next == null || next.last != id + 1) wrong += 1
+  }
+  if (d != null) {
+    const next = d.next
+    if (d.id != id || d.c.b.d != id || next == null || next.e.last != id || next.last != id) wrong += 1
+  }
+  return wrong
+}
+
+const PLACES = 3000
+let a: (Small | null)[] = []
+let b: (Medium | null)[] = []
+let c: (Large | null)[] = []
+let d: (Huge | null)[] = []
+let ids: i64[] = []
+for (let i = 0; i < PLACES; i++) {
+  a.push(null)
+  b.push(null)
+  c.push(null)
+  d.push(null)
+  ids.push(0)
+}
+let state = 1
+let bad = 0
+for (let round = 0; round < 60000; round++) {
+  state = (state * 1103515245 + 12345) % 2147483648
+  const i = state / 8 % PLACES
+  bad += wrong(a[i], b[i], c[i], d[i], ids[i])
+  a[i] = null
+  b[i] = null
+  c[i] = null
+  d[i] = null
+  ids[i] = round
+  const kind = state / 65536 % 8
+  if (kind < 3) a[i] = small(round)
+  else if (kind < 5) b[i] = medium(round)
+  else if (kind < 7) c[i] = larger(round)
+  else d[i] = huge(round)
+}
+for (let i = 0; i < PLACES; i++) bad += wrong(a[i], b[i], c[i], d[i], ids[i])
+print(bad)
+//= 0
