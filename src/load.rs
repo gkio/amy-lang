@@ -156,7 +156,7 @@ fn load(object: &[u8]) -> Option<(Memory, usize, usize)> {
         return None;
     }
     let (mut headers, mut table) = (Vec::new(), None);
-    let mut libraries = Vec::new();
+    let mut libraries = vec![memory::open(c"/usr/lib/libSystem.B.dylib")?];
     let mut at = 32;
     for _ in 0..size_at(object, 16)? {
         let command = part(object, at, size_at(object, at + 4)?.max(8))?;
@@ -208,7 +208,8 @@ fn load(object: &[u8]) -> Option<(Memory, usize, usize)> {
             let name = CStr::from_bytes_with_nul(name.to_bytes_with_nul().strip_prefix(b"_")?).ok()?;
             let jump = jumps + i * 16;
             bytes[jump..jump + 8].copy_from_slice(&0xd61f_0200_5800_0050_u64.to_le_bytes());
-            bytes[jump + 8..jump + 16].copy_from_slice(&memory::function(name)?.to_le_bytes());
+            let found = libraries.iter().find_map(|library| memory::function(library, name))?;
+            bytes[jump + 8..jump + 16].copy_from_slice(&found.to_le_bytes());
             Some(base + jump as u64)
         });
         if name == c"_main" {
