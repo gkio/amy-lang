@@ -5,7 +5,7 @@ from pathlib import Path
 
 NAMES = {"amy": "**Amy**", "rust": "Rust", "cpp": "C++", "zig": "Zig, unchecked", "zig-safe": "Zig, checked", "go": "Go",
          "swift": "Swift", "mojo": "Mojo", "java": "Java", "bun": "JavaScript, Bun", "node": "JavaScript, Node"}
-BENCHMARKS = ["fib", "collatz", "sieve", "sort", "strings", "text", "wc"]
+BENCHMARKS = ["fib", "collatz", "sieve", "sort", "matrix", "strings", "text", "wc"]
 
 results = {}
 for name in BENCHMARKS:

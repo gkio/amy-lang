@@ -296,7 +296,8 @@ code can call `panic(message)`. Nothing is freed first.
 ## Unsafe code
 
 `unsafe { }` allows calling C functions and reading through `Ptr<T>`. It is how the standard library is
-written. The compiler checks neither, so a mistake there can break everything promised above.
+written. The compiler checks neither, so a mistake there can break everything promised above. In particular,
+the compiler relies on numbers never being stored over the address or the length of an array.
 
 ```ts
 extern function getpid(): i32

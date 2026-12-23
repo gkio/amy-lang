@@ -90,13 +90,15 @@ method, the causes behind the differences, more languages and the raw data.
 | Integer loop | 1.00 | 1.00 | 1.44 | 2.67 | 3.61 | 15.11 |
 | Prime sieve | 0.98 | 1.18 | 1.07 | 1.07 | 1.36 | 1.71 |
 | Quicksort | 0.98 | 1.00 | 1.10 | 1.06 | 1.87 | 2.13 |
+| Matrix multiplication | 9.50 | **0.80** | 12.52 | 10.85 | 7.02 | 8.28 |
 | Building strings | 1.52 | 1.17 | 2.50 | **0.78** | 3.21 | 5.92 |
 | Searching, replacing, splitting | 1.72 | 1.64 | 1.91 | 1.27 | 1.59 | 3.22 |
 | Counting words in 100 MB | 2.86 | 2.99 | 3.77 | 2.18 | 4.52 | 5.55 |
 | Memory, prime sieve (Amy 6.4 MB) | 6.6 MB | 6.4 MB | 20 MB | 17 MB | 47 MB | 129 MB |
 
-In plain calculations Amy is as fast as Rust and C++, since LLVM compiles all three. Its lead
-is in working with text: a faster library, and one loop that LLVM vectorises only in Amy's version. It is not
+In most plain calculations Amy is as fast as Rust and C++, since LLVM compiles all three. Loops over arrays of
+arrays are fast as they are usually written, where Rust needs a different way of writing them, and then is as fast.
+In working with text, Amy has a faster library, and one loop that LLVM vectorises only in Amy's version. It is not
 a thousand times faster than Bun, and for code like this nothing can be, since Bun compiles hot loops to
 machine code too.
 

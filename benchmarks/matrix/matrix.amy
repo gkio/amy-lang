@@ -1,0 +1,27 @@
+// Multiplies arrays of arrays, with the loops as they are usually written.
+function matrix(n: i64, seed: i32): i32[][] {
+  let rows: i32[][] = [];
+  let x = seed;
+  for (let i = 0; i < n; i++) {
+    let row: i32[] = [];
+    for (let j = 0; j < n; j++) { x = x * 1103515245 + 12345; row.push(x >> 16 & 1023); }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function multiply(a: i32[][], b: i32[][], mut c: i32[][], n: i64) {
+  for (let i = 0; i < n; i++)
+    for (let k = 0; k < n; k++)
+      for (let j = 0; j < n; j++) c[i][j] += a[i][k] * b[k][j];
+}
+
+const n = 512;
+const a = matrix(n, 1);
+const b = matrix(n, 2);
+let c: i32[][] = [];
+for (let i = 0; i < n; i++) { let row: i32[] = []; for (let j = 0; j < n; j++) row.push(0); c.push(row); }
+for (let round = 0; round < 4; round++) multiply(a, b, mut c, n);
+let sum: i64 = 0;
+for (const row of c) for (const x of row) sum += x;
+print(sum);

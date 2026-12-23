@@ -29,6 +29,13 @@ The price is build time: of the 61 ms it takes to build a program that prints on
 the executable is a hash of the LLVM IR and of the `clang` command. Everything before `clang` runs every
 time, which takes a few milliseconds and leaves no question about which files a program depends on.
 
+**LLVM is told what it cannot see.** Every read of the address or length of an array carries a tag, and so does
+every access to a number in an array or a struct. LLVM then knows that changing a number cannot change a
+length. For the inner loops over arrays of arrays, the first round is generated separately, because LLVM may not
+look up a row before the loop if a check in front of it can end the program. Such a loop is generated twice.
+Together this makes a matrix multiplication ten times faster. A wrong tag would silently break programs, so
+only these two kinds of access have one, and a test compares random programs with and without optimisation.
+
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided
 at compile time and costs nothing extra.

@@ -12,7 +12,7 @@ results=benchmarks/results
 mojo=${MOJO:-mojo}
 mkdir -p $out/java $results
 cargo build --release --quiet
-[ $# -gt 0 ] || set -- fib collatz sieve sort strings text wc
+[ $# -gt 0 ] || set -- fib collatz sieve sort matrix strings text wc
 
 has() { command -v "$1" > /dev/null; }
 

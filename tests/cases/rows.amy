@@ -1,0 +1,105 @@
+// Loops over arrays of arrays. The compiler tells LLVM that numbers and the lengths of arrays are stored in
+// different places, and generates the first round of such a loop separately. Each of these would print
+// something else if it were wrong about either.
+
+struct Grid { rows: i64[][], count: i64, name: string }
+
+function grid(height: i64, width: i64): i64[][] {
+  let rows: i64[][] = [];
+  for (let y = 0; y < height; y++) {
+    let row: i64[] = [];
+    for (let x = 0; x < width; x++) row.push(y * 10 + x);
+    rows.push(row);
+  }
+  return rows;
+}
+
+// A row grows, shrinks or is replaced while the loop reads it.
+function grow(mut rows: i64[][], y: i64) {
+  for (let x = 0; x < rows[y].length && x < 6; x++) {
+    rows[y][x] += 100;
+    if (x % 2 == 0) rows[y].push(rows[y].length);
+  }
+}
+function shrink(mut rows: i64[][], y: i64): i64 {
+  let rounds = 0;
+  for (let x = 0; x < rows[y].length; x++) { rows[y][x] = rows[y].length; rows[y].pop(); rounds++; }
+  return rounds;
+}
+function replace(mut rows: i64[][], y: i64) {
+  for (let x = 0; x < rows[y].length; x++) {
+    rows[y][x] = 7;
+    if (x == 1) rows[y] = [1, 2, 3, 4, 5];
+  }
+}
+
+// Rows change places, which involves no call that would make LLVM read everything again. It cannot know
+// whether `y` is one of them.
+function rotate(mut rows: i64[][], y: i64): i64 {
+  let total = 0;
+  for (let x = 0; x < 3; x++) { total = total * 10 + rows[y][0]; rows[y][0] += 1; rows.swap(x, (x + 1) % 3); }
+  return total;
+}
+
+// The number that changes is a field beside the array, or decides about the length.
+function fill(mut g: Grid) {
+  for (let i = 0; i < 5; i++) { g.count++; g.rows[1].push(g.count); g.rows[1][0] = g.rows[1].length; }
+}
+
+// Loops that run never, once or twice, and leave in their first or second round.
+function sum(rows: i64[][], y: i64, from: i64, to: i64, skip: i64, stop: i64): i64 {
+  let total = 0;
+  for (let x = from; x < to; x++) {
+    if (x == skip) continue;
+    if (x == stop) break;
+    total += rows[y][x];
+  }
+  return total;
+}
+
+function first(rows: i64[][], y: i64, wanted: i64): i64 {
+  let x = 0;
+  while (true) { if (rows[y][x] >= wanted) return x; x++; }
+}
+
+let rows = grid(3, 3);
+grow(mut rows, 1);
+print(rows);
+//= [[0, 1, 2], [110, 111, 112, 103, 104, 105], [20, 21, 22]]
+print(shrink(mut rows, 1));
+//= 3
+print(rows);
+//= [[0, 1, 2], [6, 5, 4], [20, 21, 22]]
+replace(mut rows, 0);
+print(rows);
+//= [[1, 2, 7, 7, 7], [6, 5, 4], [20, 21, 22]]
+let g: Grid = { rows: grid(2, 2), count: 0, name: "g" };
+fill(mut g);
+print(g.rows);
+//= [[0, 1], [7, 11, 1, 2, 3, 4, 5]]
+print(g.count);
+//= 5
+rows = [[1], [2, 2], [3, 3, 3]];
+print(rotate(mut rows, 1));
+//= 213
+print(rows);
+//= [[2], [4, 3, 3], [3, 2]]
+rows = grid(3, 4);
+print(sum(rows, 2, 0, 4, -1, -1));
+//= 86
+print(sum(rows, 2, 1, 1, -1, -1));
+//= 0
+print(sum(rows, 2, 3, 4, -1, -1));
+//= 23
+print(sum(rows, 2, 0, 2, 0, -1));
+//= 21
+print(sum(rows, 2, 0, 4, 0, 1));
+//= 0
+print(sum(rows, 2, 0, 4, 1, 0));
+//= 0
+print(first(rows, 1, 0));
+//= 0
+print(first(rows, 1, 11));
+//= 1
+print(first(rows, 1, 13));
+//= 3

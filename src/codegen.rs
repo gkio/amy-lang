@@ -95,6 +95,7 @@ pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String 
         g.powers();
     }
     g.module.push_str(if sanitize { SANITIZED_MAIN } else { MAIN });
+    g.module.push_str(TAGS);
     g.module
 }
 
@@ -135,6 +136,39 @@ struct Code {
     block: String,
     /// Targets of `break` and `continue` for each enclosing loop.
     loops: Vec<(String, String)>,
+}
+
+/// Changing a number, in an array or in a struct, changes neither the address nor the length of any array.
+/// LLVM cannot see that by itself and would read both again after every change. Memory accesses without one
+/// of these tags may still touch anything.
+const HEADER: &str = ", !tbaa !3";
+const NUMBER: &str = ", !tbaa !4";
+const TAGS: &str = r#"
+!0 = !{!"memory"}
+!1 = !{!"address or length of an array", !0}
+!2 = !{!"number", !0}
+!3 = !{!1, !1, i64 0}
+!4 = !{!2, !2, i64 0}
+"#;
+
+/// Whether the body of a loop uses arrays inside of arrays. Not if it contains a loop itself: that one matters
+/// more, and generating both twice would double the code at every level.
+fn looks_up_rows(body: &E) -> bool {
+    fn in_array(place: &E) -> bool {
+        match &place.k {
+            K::Index(..) => true,
+            K::Field(base, _) | K::Unwrap(base) | K::Deref(base) | K::Borrow(base, _) => in_array(base),
+            _ => false,
+        }
+    }
+    fn visit(e: &E, found: &mut bool) -> bool {
+        *found |= matches!(&e.k, K::Index(array, _) if in_array(array));
+        let mut innermost = !matches!(e.k, K::Loop { .. });
+        e.each(&mut |child| innermost &= visit(child, found));
+        innermost
+    }
+    let mut found = false;
+    visit(body, &mut found) && found
 }
 
 macro_rules! emit {
@@ -210,7 +244,7 @@ impl Gen<'_> {
             } else {
                 let captures = if self.promises(ty).is_empty() { "" } else { captures };
                 params.push(format!("{}{}{captures} %p{l}", self.ll(ty), self.promises(ty)));
-                self.store(ty, &format!("%p{l}"), &slot);
+                self.store(ty, &format!("%p{l}"), &slot, "");
             }
         }
         self.value(&f.code);
@@ -371,8 +405,8 @@ impl Gen<'_> {
             K::Void => String::new(),
             K::Null => "null".into(),
             K::Local(_) | K::Field(..) | K::Index(..) | K::Unwrap(_) | K::Deref(_) => {
-                let (ty, address) = (self.ll(e.ty), self.address(e));
-                self.op(format_args!("load {ty}, ptr {address}"))
+                let (ty, tag, address) = (self.ll(e.ty), self.tag(e), self.address(e));
+                self.op(format_args!("load {ty}, ptr {address}{tag}"))
             }
             K::Borrow(a, _) if self.ll(e.ty) == VIEW => match &a.k {
                 K::Str(text) => {
@@ -383,7 +417,7 @@ impl Gen<'_> {
                 // The address and length an array starts with are all a borrow of it needs.
                 _ => {
                     let address = self.address(a);
-                    self.op(format_args!("load {VIEW}, ptr {address}"))
+                    self.op(format_args!("load {VIEW}, ptr {address}{HEADER}"))
                 }
             },
             K::Borrow(a, _) => self.address(a),
@@ -433,30 +467,24 @@ impl Gen<'_> {
                 if let K::Replace(..) = e.k {
                     self.drop_at(ty, &address);
                 }
-                self.store(ty, &value, &address)
+                self.store(ty, &value, &address, self.tag(place))
             }
             K::OpAssign(op, place, value) => {
-                let (ty, address) = (self.ll(place.ty), self.address(place));
-                let x = self.op(format_args!("load {ty}, ptr {address}"));
+                let (ty, tag, address) = (self.ll(place.ty), self.tag(place), self.address(place));
+                let x = self.op(format_args!("load {ty}, ptr {address}{tag}"));
                 let y = self.value(value);
                 let result = self.binary(*op, &x, &y, value, e.span);
-                self.store(place.ty, &result, &address)
+                self.store(place.ty, &result, &address, tag)
             }
             K::If(cond, then, other) => self.branch(cond, then, other, e.ty, None),
             K::Loop { cond, step, body } => {
-                let [test, run, next, end] = ["test", "run", "next", "end"].map(|l| self.name(l));
-                emit!(self, "br label %{test}");
-                self.label(test.clone());
-                let cond = self.value(cond);
-                emit!(self, "br i1 {cond}, label %{run}, label %{end}");
-                self.label(run);
-                self.code.loops.push((end.clone(), next.clone()));
-                self.value(body);
-                self.code.loops.pop();
-                emit!(self, "br label %{next}");
-                self.label(next);
-                self.value(step);
-                emit!(self, "br label %{test}");
+                let end = self.name("end");
+                // LLVM cannot look up `rows[i]` before the loop, because something in front of it may end the
+                // program first. After a separate first round, it knows the address and length of the row.
+                if looks_up_rows(body) {
+                    self.round([cond, body, step], &end, false);
+                }
+                self.round([cond, body, step], &end, true);
                 self.label(end);
                 String::new()
             }
@@ -528,14 +556,45 @@ impl Gen<'_> {
         write!(self.module, "\ndefine internal void @drop.{}(ptr noalias nocapture %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
     }
 
+    /// What LLVM may know about reading and writing the place `e`.
+    fn tag(&self, e: &E) -> &'static str {
+        let number = matches!(self.p.types.kind(e.ty), T::Int { .. } | T::Float { .. });
+        match &e.k {
+            K::Field(array, _) if matches!(self.p.types.kind(array.ty), T::Struct(crate::types::ARRAY, _)) => HEADER,
+            K::Field(..) if number => NUMBER,
+            // Not through a `Ptr`, which unsafe code can point anywhere.
+            K::Index(array, _) if number && self.p.types.is_slice(array.ty) => NUMBER,
+            _ => "",
+        }
+    }
+
+    /// One round of a loop, after which it goes on with what is generated next, or `again` from the start.
+    fn round(&mut self, [cond, body, step]: [&E; 3], end: &str, again: bool) {
+        let [test, run, next] = ["test", "run", "next"].map(|l| self.name(l));
+        emit!(self, "br label %{test}");
+        self.label(test.clone());
+        let cond = self.value(cond);
+        emit!(self, "br i1 {cond}, label %{run}, label %{end}");
+        self.label(run);
+        self.code.loops.push((end.to_string(), next.clone()));
+        self.value(body);
+        self.code.loops.pop();
+        emit!(self, "br label %{next}");
+        self.label(next);
+        self.value(step);
+        if again {
+            emit!(self, "br label %{test}");
+        }
+    }
+
     /// Copies an operand, which for a struct is an address, into memory.
-    fn store(&mut self, ty: Ty, value: &str, address: &str) -> String {
+    fn store(&mut self, ty: Ty, value: &str, address: &str, tag: &str) -> String {
         if let Some(Layout { size, align, .. }) = self.layout(ty) {
             let (size, align) = (*size, *align);
             self.declare("llvm.memcpy.p0.p0.i64", "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
             emit!(self, "call void @llvm.memcpy.p0.p0.i64(ptr align {align} {address}, ptr align {align} {value}, i64 {size}, i1 false)");
         } else {
-            emit!(self, "store {} {value}, ptr {address}", self.ll(ty));
+            emit!(self, "store {} {value}, ptr {address}{tag}", self.ll(ty));
         }
         String::new()
     }
@@ -568,12 +627,12 @@ impl Gen<'_> {
                 }
                 _ => {
                     let from = self.address(e);
-                    return self.store(e.ty, &from, to);
+                    return self.store(e.ty, &from, to, "");
                 }
             }
         }
         let value = self.value(e);
-        if e.ty == NEVER { String::new() } else { self.store(e.ty, &value, to) }
+        if e.ty == NEVER { String::new() } else { self.store(e.ty, &value, to, "") }
     }
 
     fn field(&mut self, base: &str, of: Ty, index: usize) -> String {
@@ -617,7 +676,7 @@ impl Gen<'_> {
                     return self.address(view);
                 }
                 let (value, slot) = (self.value(view), self.temporary(view.ty));
-                self.store(view.ty, &value, &slot);
+                self.store(view.ty, &value, &slot, "");
                 slot
             }
             K::Deref(pointer) => self.value(pointer),
@@ -642,9 +701,9 @@ impl Gen<'_> {
     fn checked_index(&mut self, array: &E, index: &E, span: Span) -> (String, String) {
         let array = self.address(array);
         let i = self.value(index);
-        let items = self.op(format_args!("load ptr, ptr {array}"));
+        let items = self.op(format_args!("load ptr, ptr {array}{HEADER}"));
         let length = self.offset(&array, 8);
-        let length = self.op(format_args!("load i64, ptr {length}"));
+        let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
         // Unsigned, so that a negative index is out of bounds as well.
         let outside = self.op(format_args!("icmp uge i64 {i}, {length}"));
         self.panic_if(&outside, "index out of bounds", span);

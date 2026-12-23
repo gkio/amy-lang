@@ -1,12 +1,16 @@
 //! Generates random functions that create, move, replace and drop heap values under random
 //! control flow. Functions the compiler rejects are left out; the rest must run without an
 //! invalid access or a leak, whichever paths they take.
+//!
+//! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops.
 use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
 
 const FUNCTIONS: usize = 400;
 const PROGRAMS: u64 = 4;
+/// Functions with a loop over rows in each program of the second kind.
+const LOOPS: usize = 100;
 
 struct Rng(u64);
 
@@ -439,13 +443,75 @@ fn check(seed: u64) {
     };
     assert_eq!(errors, "");
     assert!(functions.len() > FUNCTIONS / 5, "seed {seed}: only {} functions were accepted", functions.len());
-    let (ok, checked, errors) = amy(&["run", "--sanitize"], &file);
+    compare(seed, &file);
+    println!("seed {seed}: ran {} of {FUNCTIONS} functions", functions.len());
+}
+
+/// Optimising relies on what the ownership rules promise, so a broken promise shows up as a difference.
+fn compare(seed: u64, file: &Path) {
+    let (ok, checked, errors) = amy(&["run", "--sanitize"], file);
     assert!(ok, "seed {seed}, program {}:\n{errors}", file.display());
-    // Optimising relies on what the ownership rules promise, so a broken promise shows up here.
-    let (_, optimised, _) = amy(&["run"], &file);
+    let (_, optimised, _) = amy(&["run"], file);
     let differs = checked.lines().zip(optimised.lines()).find(|(a, b)| a != b);
     assert!(checked == optimised, "seed {seed}, program {}: optimising changes {differs:?}", file.display());
-    println!("seed {seed}: ran {} of {FUNCTIONS} functions", functions.len());
+}
+
+/// A function with one loop, in which everything that decides about an access can change.
+fn loop_over_rows(id: usize, rng: &mut Rng) -> String {
+    let array = |rng: &mut Rng| ["g.rows[y]", "g.rows[y]", "g.rows[x % 3]", "g.rows[0]", "g.last"][rng.below(5)];
+    let number = |rng: &mut Rng| match rng.below(7) {
+        0 => "x".to_string(),
+        1 => "n".to_string(),
+        2 => "g.count".to_string(),
+        3 => "total % 7".to_string(),
+        4 => rng.below(9).to_string(),
+        _ => format!("{}.length", array(rng)),
+    };
+    let mut code = format!("function f{id}(mut g: Grid, y: i64, n: i64): i64 {{\n  let total = 0;\n");
+    let end = if rng.below(2) == 0 { "n".to_string() } else { format!("{}.length", array(rng)) };
+    writeln!(code, "  for (let x = {}; x < {end}; x++) {{", rng.below(2)).unwrap();
+    for _ in 0..2 + rng.below(4) {
+        let (a, value) = (array(rng), number(rng));
+        let statement = match rng.below(10) {
+            0..3 => format!("if (x < {a}.length) {a}[x] {} {value};", ["=", "+=", "^="][rng.below(3)]),
+            3..5 => format!("total = total * 3 + (x < {a}.length ? {a}[x] : -1);"),
+            5 => format!("if ({a}.length < 9) {a}.push({value});"),
+            6 => format!("{a}.pop();"),
+            7 => format!("g.count += {value};"),
+            8 => "g.rows.swap(x % 3, n % 3);".to_string(),
+            _ if rng.below(2) == 0 => format!("{a} = [{value}, {}];", number(rng)),
+            _ => format!("if ({value} == {}) {};", rng.below(5), ["continue", "break"][rng.below(2)]),
+        };
+        writeln!(code, "    {statement}").unwrap();
+    }
+    code + "  }\n  return total;\n}\n"
+}
+
+fn check_rows(seed: u64) {
+    let mut rng = Rng(seed);
+    let mut source = "struct Grid { rows: i64[][], count: i64, last: i64[] }
+function grid(): Grid { return { rows: [[1, 2, 3], [4, 5, 6, 7, 8], []], count: 2, last: [9, 8, 7, 6] }; }\n"
+        .to_string();
+    for id in 0..LOOPS {
+        source += &loop_over_rows(id, &mut rng);
+    }
+    for id in 0..LOOPS {
+        writeln!(source, "let g{id} = grid();").unwrap();
+        writeln!(source, "for (let n = 0; n < 7; n++) print(`f{id} ${{f{id}(mut g{id}, n % 3, n)}} ${{g{id}.rows}} ${{g{id}.last}} ${{g{id}.count}}`);").unwrap();
+    }
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rows-{seed}.amy"));
+    std::fs::write(&file, source).unwrap();
+    compare(seed, &file);
+}
+
+#[test]
+fn optimising_loops_over_rows_changes_nothing() {
+    let first = std::env::var("AMY_FUZZ_SEED").map_or(1, |s| s.parse().unwrap());
+    std::thread::scope(|s| {
+        for seed in first..first + PROGRAMS {
+            s.spawn(move || check_rows(seed));
+        }
+    });
 }
 
 #[test]

@@ -1,0 +1,9 @@
+// The length of a row must be read again after it changed, even though the numbers in it change as well.
+function sum(mut rows: i64[][], y: i64): i64 {
+  let total = 0;
+  for (let round = 0; round < 3; round++) { total += rows[y][2]; rows[y][0] = total; rows[y].pop(); }
+  return total;
+}
+let rows = [[1, 2, 3], [4, 5, 6]];
+print(sum(mut rows, 1));
+//! 4: panic: index out of bounds
