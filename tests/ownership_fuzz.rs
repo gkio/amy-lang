@@ -206,7 +206,8 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(24) {
+        let code = match self.rng.below(25) {
+            24 => format!("let {r} = [[Box.new(n)]]; n += look({r}[0][remadeRows(mut {r})]);"),
             20 => format!("const {r} = list[0]; {r}.set(1); renew(mut list, n); {r}.set(2);"),
             21 => format!("const {r} = list[0]; {r}.set(1); n += look(list[0]); {r}.set(2);"),
             22 => format!("const {r} = cells[0]; n += touch({r}, cells[0]);"),
@@ -508,6 +509,7 @@ function refilled(list: Box<i64>[], n: i64): Box<i64> {
 function raise(a: Cell, b: Cell): i64 { return touch(a, b); }
 function store(words: string[], a: string, own b: string): i64 { words.push(a); words.push(b); return words.length; }
 function renewed(mut list: Box<i64>[]): i64 { list = [Box.new(1)]; return 0; }
+function remadeRows(mut rows: Box<i64>[][]): i64 { rows = [[Box.new(1)]]; return 0; }
 function maybe(n: i64, own b: Box<i64>): Box<i64> | null { return n % 3 == 0 ? null : b; }
 function popped(mut list: Box<i64>[]): Box<i64> | null { return list.length > 1 ? list.pop() : null; }
 function empty(mut b: Box<i64> | null) { b = null; }

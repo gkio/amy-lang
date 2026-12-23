@@ -1,0 +1,8 @@
+function shrink(mut rows: i64[][]): i64 {
+  while (rows.length > 1) rows.pop()
+  return 0
+}
+
+let rows = [[1, 2], [3, 4]]
+print(rows[0][shrink(mut rows)])
+//! 7: cannot change `rows` here

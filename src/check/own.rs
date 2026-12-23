@@ -310,10 +310,11 @@ impl Pass<'_, '_> {
             K::Unwrap(base) | K::Deref(base) => self.inside(base),
             K::Index(base, i) => {
                 self.inside(base)?;
-                let outer = self.busy.len();
+                let (outer, busy) = (self.loans.len(), self.busy.len());
                 self.hold(base);
                 self.value(i)?;
-                self.busy.truncate(outer);
+                self.loans.truncate(outer);
+                self.busy.truncate(busy);
                 Ok(())
             }
             _ => unreachable!("not a place"),
@@ -409,9 +410,14 @@ impl Pass<'_, '_> {
         self.loans.iter().find(|loan| sort(loan) && loan.path.overlaps(path) && loan.holder.is_none_or(in_use))
     }
 
-    /// Keeps the borrow a place goes through in use until `busy` is truncated.
+    /// Keeps the address of a place valid until `loans` and `busy` are truncated: the borrow it goes through stays in
+    /// use, and nothing may move the memory it is in.
     fn hold(&mut self, place: &E) {
-        self.busy.extend(Path::of(place, self.c).map(|path| path.root));
+        let Some(path) = Path::of(place, self.c) else { return };
+        self.busy.push(path.root);
+        if path.steps.contains(&Step::Element) {
+            self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });
+        }
     }
 
     /// Checks that no borrow is in the way of changing or moving `e`.
@@ -600,10 +606,6 @@ impl Pass<'_, '_> {
         if !matches!(place.k, K::Local(l) if self.locals[l].ty == place.ty) {
             self.place(place)?;
             self.hold(place);
-            // Its address is already known, so nothing may move the memory it is in.
-            if let Some(path) = Path::of(place, self.c).filter(|p| p.steps.contains(&Step::Element)) {
-                self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });
-            }
         }
         self.value(value)?;
         self.loans.truncate(outer);
