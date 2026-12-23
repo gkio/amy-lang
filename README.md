@@ -49,7 +49,8 @@ Rust, there are no lifetimes or `&` to write. The price is that borrows cannot b
 
 ## Try it
 
-You need [Rust](https://rustup.rs) 1.88 or later and `clang`. macOS and Linux are tested.
+You need [Rust](https://rustup.rs) 1.88 or later and `clang`. Amy is developed on macOS. On Linux, some
+`f64` values are printed with a wrong last digit; that is being fixed.
 
 ```sh
 git clone https://github.com/gkio/amy-lang && cd amy-lang

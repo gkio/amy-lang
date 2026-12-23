@@ -22,8 +22,8 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 
 **LLVM through `clang`.** The goal is code as fast as Rust's, and LLVM is how Rust gets there.
 Writing text means no bindings, no matching LLVM version to install and output that can be read.
-Starting `clang` costs about 50 ms per build. In exchange the compiler itself takes about 3 ms for a
-small program.
+The price is build time: of the 61 ms it takes to build a program that prints one word, 58 are spent in
+`clang`, and of the 109 ms for `examples/wc.amy`, 105.
 
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided

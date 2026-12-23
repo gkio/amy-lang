@@ -45,8 +45,8 @@ load averages: 18.26 39.64 56.98
 | wc | rust | 197.0 ms | 176.6 ms | 521 M | 97.2 MiB |
 | wc | bun | 331.4 ms | 308.7 ms | 834 M | 119.9 MiB |
 
-The machine was in use, which makes medians unreliable: they were up to 40 % higher than in another run
-an hour earlier. The number of CPU cycles differed by at most 3 %, so compare those, or the fastest
+The machine was in use, which makes medians unreliable: they differed by up to 46 % from those of a run
+shortly before. The number of CPU cycles differed by at most 5 %, so compare those, or the fastest
 times.
 
 ## What explains the differences

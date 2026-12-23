@@ -290,7 +290,7 @@ Available everywhere: `print(value)`, `panic(message)` and `value.toString()`.
 
 These are parsed and then rejected: arrow functions and function types, `throw`, `try`, `for...in`.
 
-These do not exist yet: closures, maps and sets, printing `f64`, comparing whole structs or arrays,
+These do not exist yet: closures, maps and sets, comparing whole structs or arrays,
 destructuring, `T | null` for a struct containing itself, errors that say why something failed,
 threads, async, networking, JSON, regular expressions, a formatter, a language server and a package
 manager.
