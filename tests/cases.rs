@@ -53,11 +53,13 @@ fn check_with(path: &Path, flags: &[&str]) -> Result<(), String> {
     for text in expected("//! ") {
         fails = true;
         let (line, text) = match text.split_once(": ") {
-            Some((line, text)) if line.parse::<u32>().is_ok() => (format!(".amy:{line}"), text),
-            _ => (String::new(), text),
+            Some((line, text)) if line.parse::<u32>().is_ok() => (Some(line), text),
+            _ => (None, text),
         };
-        if !stderr.contains(text) || !stderr.contains(&line) {
-            return Err(format!("expected `{text}` {line} in stderr:\n{stderr}"));
+        // The place follows the message, as in ` --> main.amy:3:14`.
+        let line_after = |at: usize| stderr[at..].split_once(" --> ")?.1.split_once(".amy:")?.1.split(|c: char| !c.is_ascii_digit()).next();
+        if !stderr.match_indices(text).any(|(at, _)| line.is_none() || line_after(at) == line) {
+            return Err(format!("expected `{text}` in line {line:?} of stderr:\n{stderr}"));
         }
     }
     if output.status.success() == fails {
