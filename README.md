@@ -1,42 +1,110 @@
-# Amy
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img alt="Amy" src="docs/images/logo-light.svg" width="192" height="88">
+  </picture>
+</h1>
 
-A small language with the syntax of JavaScript and TypeScript that compiles to native machine code.
-It has static types, no garbage collector and no runtime to install, and it catches memory mistakes
-when you compile.
+<p align="center">
+  The syntax of JavaScript and TypeScript, compiled to native machine code.<br>
+  Static types, no garbage collector, no runtime to install.
+</p>
 
-**Amy is an early experiment.** It runs real programs, but a lot is [still missing](#status) and
-anything may change.
+<p align="center">
+  <a href="#try-it">Try it</a> &nbsp;·&nbsp;
+  <a href="#a-tour">A tour</a> &nbsp;·&nbsp;
+  <a href="#speed">Speed</a> &nbsp;·&nbsp;
+  <a href="#what-is-missing">What is missing</a> &nbsp;·&nbsp;
+  <a href="SPEC.md">The language</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.svg">
+    <img alt="Bar charts. Starting a program: Amy 3.4 ms, Rust 3.6, Go 4.3, Bun 13.6, Node 36. Sorting 5 million numbers: Amy 399 ms, Rust 406, Go 423, Bun 739, Node 860. Memory of a web server: Amy 1.8 MiB, Rust 3.6, Go 15.7, Bun 31, Node 85.2." src="docs/images/overview-light.svg">
+  </picture>
+</p>
+
+<p align="center">
+  <i>Shorter is better. Measured on an Apple M1 Max, the Rust server with hyper; <a href="BENCHMARKS.md">how it was done</a>.</i>
+</p>
 
 ```ts
 import { readFile } from "fs"
 import { args } from "process"
 
-struct Longest { line: string, number: i64 }
+struct Word { text: string, count: i64 }
 
-function longest(text: string): Longest {
-  let best: Longest = { line: "", number: 0 }
-  let start = 0
-  let number = 1
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] != "\n") continue
-    const line = text.slice(start, i)
-    if (line.length > best.line.length) best = { line: line, number: number }
-    start = i + 1
-    number++
-  }
-  return best
-}
-
+const counts = new Map<string, i64>()
 for (const path of args()) {
-  try {
-    const best = longest(readFile(path))
-    print(`${path}:${best.number}: ${best.line}`)
-  } catch (e) { print(e) }             // cannot open notes.txt: No such file or directory
+  for (const text of try readFile(path).replaceAll("\n", " ").split(" ")) {
+    if (text != "") counts.set(text, (counts.get(text) ?? 0) + 1)
+  }
 }
+
+const words: Word[] = []
+for (const [text, count] of counts) words.push({ text, count })
+words.sort((a, b) => b.count - a.count)
+for (let i = 0; i < words.length && i < 3; i++) print(`${words[i].count} ${words[i].text}`)
 ```
 
-Memory is freed when its owner goes out of scope, without a garbage collector. Text can be used wherever you
-like. For arrays and structs, the compiler stops you from using what may be gone:
+That is a whole program. It compiles to an executable of about 35 KB, and all its memory is freed without a line about it.
+
+> [!NOTE]
+> **Amy is an early experiment.** It runs real programs, but [a lot is missing](#what-is-missing) and anything may change.
+
+## Try it
+
+You need [Rust](https://rustup.rs) 1.88 or later and `clang`, on macOS or Linux.
+
+```sh
+git clone https://github.com/gkio/amy-lang && cd amy-lang
+cargo build --release
+export PATH="$PWD/target/release:$PATH"
+```
+
+Write `hello.amy`, and run it:
+
+```sh
+echo 'print("Hello")' > hello.amy
+amy run hello.amy
+```
+
+| Command | |
+| --- | --- |
+| `amy run file.amy [args]` | compile if anything changed, and run: about 50 ms after a change, 8 ms without one |
+| `amy watch file.amy [args]` | run again whenever a file of the program changes; does not optimize, to start sooner |
+| `amy build file.amy -o out` | make an executable that needs nothing else |
+| `amy ir file.amy` | show the generated LLVM IR |
+
+`--sanitize` after the command makes the program report invalid memory accesses and leaks.
+
+There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server, and
+[`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses.
+
+## A tour
+
+**A value can be one of several types**, and `switch` has to handle all of them. Add a `Triangle` to `Shape`, and the
+compiler shows every place that does not know about it.
+
+```ts
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+
+function area(shape: Shape): f64 {
+  switch (shape) {
+    case Circle: return 3.14 * shape.radius * shape.radius
+    case Square: return shape.side * shape.side
+  }
+}
+
+const shapes: Shape[] = [{ radius: 1.0 }, { side: 2.0 }]
+print(shapes.map(shape => area(shape)).join(" and "))     // 3.14 and 4
+```
+
+**Memory is freed when its owner goes out of scope.** Text can be used wherever you like. For arrays and structs, the
+compiler stops you from using what may be gone:
 
 ```ts
 const rows = [["ann"], ["bo"]]
@@ -45,10 +113,50 @@ rows.push(["cy"])      // error: cannot change `rows` here
 print(first)
 ```
 
-Without that check, `push` could move the array and leave `first` pointing at freed memory. Unlike in
-Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
+Without that check, `push` could move the array and leave `first` pointing at freed memory. The message shows both places:
 
-A web server:
+```
+error: cannot change `rows` here
+ --> rows.amy:3:1
+  | rows.push(["cy"])
+  | ^^^^
+note: this still borrows it
+ --> rows.amy:2:15
+  | const first = rows[0]
+  |               ^^^^^^^
+```
+
+Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
+
+**Errors cannot be forgotten.** A call that can fail needs a `try`, in front of it or around it:
+
+```ts
+import { readFile } from "fs"
+
+function readPort(path: string): i64 {
+  const port = parseInt(try readFile(path).trim())
+  if (port == null) throw new Error(`${path} contains no port`)
+  return port
+}
+
+try {
+  print(readPort("port.txt"))
+} catch (e) { print(e) }                     // cannot open port.txt: No such file or directory
+
+const port = try readPort("port.txt") catch 8080
+```
+
+**JSON is read into types**, so what comes out is known to have the right shape:
+
+```ts
+struct User { name: string, age: i64 | null, tags: string[] }
+
+const user: User = try JSON.parse(`{ "name": "Ann", "tags": ["admin"] }`)
+print(user.age ?? 0)             // 0
+print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["admin"]}
+```
+
+**A web server** is in the library:
 
 ```ts
 import { serve } from "http"
@@ -60,88 +168,123 @@ while (true) {
 }
 ```
 
-## Try it
-
-You need [Rust](https://rustup.rs) 1.88 or later and `clang`. macOS and Linux are tested.
-
-```sh
-git clone https://github.com/gkio/amy-lang && cd amy-lang
-cargo build --release
-./target/release/amy run examples/wc.amy README.md
-```
-
-| Command | |
-| --- | --- |
-| `amy run file.amy [args]` | compile if anything changed, and run |
-| `amy watch file.amy [args]` | run, and again whenever a file of the program changes; compiled without optimizing, to start sooner |
-| `amy build file.amy -o out` | make a native binary |
-| `amy ir file.amy` | show the generated LLVM IR |
-
-`--sanitize` after the command makes the program report invalid memory accesses and leaks.
+[SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions and calling C.
 
 ## Speed
 
-Processor cycles compared with Amy on an Apple M1 Max: above 1, Amy is faster. Every program uses the same
-algorithm in all languages and has to print the same result. [BENCHMARKS.md](BENCHMARKS.md) has the
-method, the causes behind the differences, more languages and the raw data.
+Every program uses the same algorithm in all languages and has to print the same result before it is measured. The bars
+are processor cycles compared with Amy, and each picture has its own scale. **Shorter is better.**
 
-| | Rust | C++ | Go | Mojo | Bun | Node |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Recursive calls | 1.00 | 1.00 | 1.14 | 1.09 | 1.78 | 3.49 |
-| Integer loop | 1.00 | 1.00 | 1.44 | 2.67 | 3.67 | 15.13 |
-| Prime sieve | 0.98 | 1.18 | 1.07 | 1.07 | 1.35 | 1.72 |
-| Quicksort | 0.98 | 1.00 | 1.11 | 1.06 | 1.89 | 2.14 |
-| Matrix multiplication | 9.56 | **0.82** | 12.66 | 10.97 | 7.28 | 8.44 |
-| Building strings | 2.49 | 1.97 | 4.21 | 1.34 | 5.26 | 10.82 |
-| Printing 2 million lines | 27.97 | 13.60 | 28.10 | 26.68 | 33.05 | 48.61 |
-| Searching, replacing, splitting | 1.69 | 1.58 | 1.73 | 1.15 | 1.59 | 3.08 |
-| Counting words in 100 MB | 2.88 | 2.99 | 3.84 | 2.25 | 4.65 | 5.53 |
-| Memory, prime sieve (Amy 6.4 MB) | 6.6 MB | 6.4 MB | 20 MB | 17 MB | 37 MB | 129 MB |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/programs-dark.svg">
+    <img alt="Nine bar charts of processor cycles compared with Amy for Rust, C++, Go, Bun and Node. The table below has the same numbers." src="docs/images/programs-light.svg">
+  </picture>
+</p>
 
-In most plain calculations Amy is as fast as Rust and C++, since LLVM compiles all three. Loops over arrays of
-arrays and printing are fast as they are usually written. Rust needs a different way of writing them; tuned by hand, it
-is faster than Amy in matrix multiplication and counting words. In working with text, Amy has a faster library. It is
-not a thousand times faster than Bun, and for code like this nothing can be, since Bun compiles hot loops to machine code
-too.
+<details>
+<summary>The same numbers as a table</summary>
 
-**A larger program.** [What does a function use?](examples/calls/README.md) reads the 4,821 files of VS Code and
-connects their functions in 0.48 s with 72 MB, on one core. TypeScript 7 in Go takes as long only to read and parse
-them, on several cores and with 964 MB.
+| | Rust | Rust, tuned | C++ | Go | Mojo | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Calling functions | 1.00 | – | 1.00 | 1.14 | 1.09 | 1.78 | 3.49 |
+| Arithmetic | 1.00 | – | 1.00 | 1.44 | 2.67 | 3.67 | 15.13 |
+| Finding primes | 0.98 | – | 1.18 | 1.07 | 1.07 | 1.35 | 1.72 |
+| Sorting numbers | 0.98 | – | 1.00 | 1.11 | 1.06 | 1.89 | 2.14 |
+| Searching and replacing | 1.69 | – | 1.58 | 1.73 | 1.15 | 1.59 | 3.08 |
+| Multiplying matrices | 9.56 | 0.81 | 0.82 | 12.66 | 10.97 | 7.28 | 8.44 |
+| Building 3 million texts | 0.76 | 0.42 | 0.59 | 1.25 | 0.40 | 1.54 | 3.15 |
+| Printing 2 million lines | 27.97 | 1.94 | 13.60 | 28.10 | 26.68 | 33.05 | 48.61 |
+| Counting words in 100 MB | 2.88 | 0.78 | 2.99 | 3.84 | 2.25 | 4.65 | 5.53 |
 
-**Cold start.** A program that prints one line takes 3 ms, as in Rust and C++. From source, `amy run` takes 8 ms if
-nothing changed since the last run and about 50 ms after a change; Bun takes 14 ms and Node 36 ms.
+</details>
 
-**JSON.** Amy reads JSON straight into structs at 0.9 to 1.5 GB a second on one core. simdjson for
-C++ is up to 64 % faster on two of three files, and sonic-rs up to 9 %; on the one full of numbers, Amy is the fastest.
-Bun is 4 to 30 % slower than Amy, and Go's own library needs 9 to 10 times as long.
+- **Calculating is as fast as in Rust and C++**, since LLVM compiles all three.
+- **Large leads are about how code is usually written.** Rust looks up the rows of a matrix again in every round, and
+  `println!` calls the system for every line. "Rust, tuned" is what an expert would write instead. It beats Amy in three of
+  four programs.
+- **Amy loses at building texts.** Since a [recent change](https://github.com/gkio/amy-lang/commit/14a6379), putting numbers into short
+  texts takes more than three times the cycles and twice the memory. That is not fixed yet.
+- **It is not a thousand times faster than Bun**, and for code like this nothing can be: Bun compiles hot loops to machine
+  code too.
 
-**Web server.** On one thread, Amy answers 96,512 requests a second, `hyper` for Rust 89,424, Bun 75,872 and Node 54,064.
-It uses 1.8 MB of memory, Bun 31 MB, and gives its first answer 4 ms after it is started, Bun after 15 ms.
+### JSON
 
-## Status
+Reading three files that JSON libraries are often compared with, in cycles for each byte. **Shorter is better.**
 
-| Works | Partly | Not yet |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/json-dark.svg">
+    <img alt="Bar charts of cycles per byte. twitter: Amy 2.62, simdjson 1.80, sonic-rs 2.40, serde 2.81, Bun 2.72, Node 4.68. citm_catalog: Amy 2.15, simdjson 1.31, sonic-rs 2.11, serde 2.49, Bun 2.50, Node 3.55. canada: Amy 3.71, simdjson 6.39, sonic-rs 5.37, serde 8.03, Bun 4.81, Node 8.06." src="docs/images/json-light.svg">
+  </picture>
+</p>
+
+That is 0.9 to 1.5 GB a second on one core. simdjson is the fastest where there is much to skip, Amy where there are
+many numbers.
+
+### Web server
+
+One thread, 64 connections, one request at a time on each:
+
+| | Requests per second | Memory | First answer after |
+| --- | ---: | ---: | ---: |
+| **Amy** | **96,512** | **1.8 MiB** | **4.0 ms** |
+| Rust, hyper | 89,424 | 3.6 MiB | 4.1 ms |
+| Bun | 75,872 | 31.0 MiB | 15.1 ms |
+| Go | 67,744 | 15.7 MiB | 6.4 ms |
+| Node | 54,064 | 85.2 MiB | 56.2 ms |
+
+About 95 % of a request is the operating system, so do not read much into the first column: of three other tools for
+measuring, two put Amy first and one Bun.
+
+### A larger program
+
+[What does a function use?](examples/calls/README.md) is 2,400 lines of Amy. It reads the 4,821 files of VS Code and connects
+their functions in 0.48 s, on one core and with 72 MiB. TypeScript 7, in Go, takes as long only to read and parse them, on several
+cores and with 964 MiB. `tsrs`, in Rust, does that in 0.18 s with 513 MiB.
+
+[BENCHMARKS.md](BENCHMARKS.md) has the method, the causes behind the differences, more languages and the raw data. The authors of
+Amy wrote all programs: if one can be better in your language, please open an issue.
+
+## What is missing
+
+| | Works | Missing |
 | --- | --- | --- |
-| numbers, strings, arrays, structs, enums | `fs`: whole files, folders | storing and returning functions |
-| functions, arrow functions as arguments, generics, methods, `extend` | strings: bytes, no Unicode rules such as upper case | sets, regular expressions |
-| `Map`, sorting, constants | `Map`: what `get` returns cannot be changed in place | copying, comparing and printing whole structs |
-| ownership, borrows, automatic freeing | `throw`, `try`, `catch`: no `finally` yet, and not out of arrow functions | sockets, HTTP requests |
-| `T \| null` with narrowing, `??`, `type Shape = Circle \| Square`, `switch` | `http`: a server, without HTTPS or time limits | threads and async |
-| modules, C functions, `print`, `process` | `JSON`: into and out of known types, not enums or `A \| B` | formatter, language server, packages |
+| **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
+| **Functions** | generics, methods, `extend`, arrow functions as arguments | storing and returning functions |
+| **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave an arrow function |
+| **Memory** | owners and borrows, checked when compiling | borrows stored in structs |
+| **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
+| **Collections** | arrays, `Map`, sorting | sets; changing in place what `map.get` returns |
+| **JSON** | into and out of known types | reading enums; `A \| B` |
+| **Files** | whole files, folders | reading and writing in parts |
+| **Network** | a server for HTTP/1.1 | HTTPS, time limits, sockets, requests to others |
+| **Concurrency** | | threads, async |
+| **Tools** | `run`, `watch`, `build`, `--sanitize` | formatter, language server, packages |
+| **Systems** | macOS, Linux | Windows |
 
-## Documentation
+Not planned: classes with inheritance, prototypes, `any`, `undefined` and `eval`.
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/steps-dark.svg">
+    <img alt="hello.amy, then types are worked out, then ownership is checked, then LLVM IR with every free, then clang -O3, then machine code." src="docs/images/steps-light.svg">
+  </picture>
+</p>
+
+The compiler is written in Rust without dependencies, the standard library in Amy. Checking takes a few milliseconds, and
+almost all the rest is `clang`.
 
 - [SPEC.md](SPEC.md): the language
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the compiler works, and why
 - [RESEARCH.md](RESEARCH.md): what was learned from other compilers and libraries
 - [BENCHMARKS.md](BENCHMARKS.md): measurements
 
-## Tests
-
-`cargo test` compiles and runs the programs in `tests/cases`, most of them a second time with memory
-checks. It talks to a web server over plain sockets, with split, malformed, oversized and randomly damaged requests. It also
-runs hundreds of random programs that move, borrow and free values, compares the
-printing and reading of floats with Rust, and compiles the code blocks in this file and the spec.
+`cargo test` compiles and runs the programs in `tests/cases`, most of them a second time with memory checks. It sends a web
+server split, malformed, oversized and randomly damaged requests, runs hundreds of random programs that move, borrow and
+free values, and compiles the code blocks in this file and the spec.
 
 MIT licensed. The function that finds the digits of a float follows code under the
 [Boost Software License](LICENSES/Drachennest.txt).

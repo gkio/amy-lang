@@ -6,6 +6,8 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+import pictures
+
 NAMES = {"amy": "**Amy**", "rust": "Rust", "rust-tuned": "Rust, tuned by hand", "cpp": "C++", "zig": "Zig, unchecked", "zig-safe": "Zig, checked", "go": "Go",
          "swift": "Swift", "mojo": "Mojo", "java": "Java", "bun": "JavaScript, Bun", "node": "JavaScript, Node"}
 BENCHMARKS = {
@@ -142,6 +144,7 @@ page = {
              for kind, files in json.loads((here / "results/json.json").read_text()).items()},
     "history": history(),
 }
+pictures.draw(page)
 data = json.dumps(page).replace("</", "<\\/")
 (here / "report.html").write_text((here / "report.template.html").read_text().replace("DATA", data, 1))
 print(f"\nUpdated {here / 'report.html'} at {datetime.now():%H:%M}")
