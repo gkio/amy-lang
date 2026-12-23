@@ -1,6 +1,6 @@
 //! Runs the pipeline from source file to native binary.
 use crate::check::Loaded;
-use crate::source::{Diag, Sources, Span};
+use crate::source::{Diag, Source, Sources, Span};
 use crate::{check, codegen, lex, parse};
 use std::collections::HashMap;
 use std::io::Write;
@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 /// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
 pub fn compile(path: &str, sanitize: bool) -> Result<String, String> {
     let mut loader = Loader { sources: Sources::default(), modules: Vec::new(), loaded: HashMap::new() };
-    let loaded = loader.core().and_then(|()| loader.load(Path::new(path), None));
+    let loaded = loader.standard("core", Span::default()).and_then(|_| loader.file(Path::new(path), None));
     let result = match loaded {
         Ok(_) => check::check(&loader.modules),
         Err(d) => Err(vec![d]),
@@ -20,6 +20,13 @@ pub fn compile(path: &str, sanitize: bool) -> Result<String, String> {
         Err(errors) => Err(errors.iter().map(|d| loader.sources.report(d)).collect()),
     }
 }
+
+/// The standard library, part of the compiler. Every program can use `core` without importing it.
+const STANDARD: &[(&str, &str)] = &[
+    ("core", include_str!("../std/core.amy")),
+    ("fs", include_str!("../std/fs.amy")),
+    ("process", include_str!("../std/process.amy")),
+];
 
 /// Loads a file and everything it imports, each file once.
 struct Loader {
@@ -31,40 +38,50 @@ struct Loader {
 }
 
 impl Loader {
-    fn core(&mut self) -> Result<(), Diag> {
-        let source = self.sources.add("std/core.amy", include_str!("../std/core.amy")).expect("a small file");
-        let module = lex::lex(source).and_then(|tokens| parse::parse(&tokens))?;
-        self.modules.push(Loaded { module, imports: Vec::new() });
-        Ok(())
-    }
-
     /// `from` is where the import was written; the entry file has none.
-    fn load(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
-        let fail = |msg: String| Diag::new(from.unwrap_or_default(), msg);
-        let unreadable = |e| fail(format!("cannot read {}: {e}", path.display()));
+    fn file(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
+        let unreadable = |e| Diag::new(from.unwrap_or_default(), format!("cannot read {}: {e}", path.display()));
         let canonical = path.canonicalize().map_err(unreadable)?;
-        match self.loaded.insert(canonical.clone(), None) {
-            Some(Some(id)) => {
-                self.loaded.insert(canonical, Some(id));
-                return Ok(id);
+        match self.loaded.get(&canonical) {
+            Some(Some(id)) => return Ok(*id),
+            Some(None) => {
+                let msg = format!("{} imports itself through its imports", path.display());
+                return Err(Diag::new(from.unwrap_or_default(), msg));
             }
-            Some(None) => return Err(fail(format!("{} imports itself through its imports", path.display()))),
             None => {}
         }
         let source = self.sources.load(&path.to_string_lossy()).map_err(unreadable)?;
+        self.module(canonical, path.parent().unwrap_or(Path::new("")), source, false)
+    }
+
+    fn standard(&mut self, name: &str, from: Span) -> Result<usize, Diag> {
+        let Some((_, text)) = STANDARD.iter().find(|(n, _)| *n == name) else {
+            return Err(Diag::new(from, format!("there is no standard module \"{name}\"")));
+        };
+        // Not absolute, unlike the paths of files.
+        let path = PathBuf::from(format!("std/{name}.amy"));
+        if let Some(id) = self.loaded.get(&path) {
+            return Ok(id.expect("standard modules do not import each other in circles"));
+        }
+        let source = self.sources.add(&path.to_string_lossy(), text).map_err(|e| Diag::new(from, e.to_string()))?;
+        self.module(path, Path::new(""), source, true)
+    }
+
+    fn module(&mut self, key: PathBuf, folder: &Path, source: Source, standard: bool) -> Result<usize, Diag> {
+        self.loaded.insert(key.clone(), None);
         let module = lex::lex(source).and_then(|tokens| parse::parse(&tokens))?;
         let mut imports = Vec::new();
         for import in &module.imports {
             let name = import.path.text();
-            if !name.starts_with("./") && !name.starts_with("../") {
-                return Err(Diag::new(import.span, format!("there is no standard module \"{name}\"")));
-            }
-            let file = path.parent().unwrap_or(Path::new("")).join(format!("{name}.amy"));
-            imports.push(self.load(&file, Some(import.span))?);
+            imports.push(if name.starts_with("./") || name.starts_with("../") {
+                self.file(&folder.join(format!("{name}.amy")), Some(import.span))?
+            } else {
+                self.standard(name, import.span)?
+            });
         }
-        self.modules.push(Loaded { module, imports });
+        self.modules.push(Loaded { module, imports, standard });
         let id = self.modules.len() - 1;
-        self.loaded.insert(canonical, Some(id));
+        self.loaded.insert(key, Some(id));
         Ok(id)
     }
 }

@@ -1,0 +1,4 @@
+function grow(mut n: i64) { n += 1000; }
+let xs = [1, 2, 3];
+grow(mut xs.length);
+//! 3: only the methods of integer[] can change this

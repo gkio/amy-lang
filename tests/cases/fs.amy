@@ -1,0 +1,53 @@
+import { exists, readFile, remove, writeFile } from "fs"
+const path = "/tmp/amy-fs-case.txt";
+
+print(writeFile(path, "one\ntwo\n"));
+print(exists(path));
+print(`[${readFile(path)}]`);
+//= true
+//= true
+//= [one
+//= two
+//= ]
+
+// Writing again replaces everything, even with nothing.
+print(writeFile(path, ""));
+print(`[${readFile(path) ?? "missing"}]`);
+//= true
+//= []
+
+// More than one read's worth, and a size that is a power of two.
+let text = "0123456789abcdef";
+for (let i = 0; i < 14; i++) text = text + text;
+print(text.length);
+print(writeFile(path, text));
+const back = readFile(path);
+if (back != null) print(back == text);
+//= 262144
+//= true
+//= true
+
+print(remove(path));
+print(exists(path));
+print(remove(path));
+print(readFile(path) ?? "missing");
+//= true
+//= false
+//= false
+//= missing
+
+// Neither a directory nor a path C would cut short.
+print(readFile("/tmp") ?? "missing");
+print(writeFile("/tmp", "x"));
+print(exists("/tmp\0.txt"));
+print(writeFile("/tmp/amy-fs-case\0.txt", "x"));
+print(exists("/tmp/amy-fs-case"));
+//= missing
+//= false
+//= false
+//= false
+//= false
+
+// A device reports no size of its own, and still ends.
+print((readFile("/dev/null") ?? "missing").length);
+//= 0

@@ -470,6 +470,9 @@ impl Checker<'_> {
                 let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
                     return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
                 };
+                if let Some(home) = self.home(base.ty) {
+                    self.require_visible(name, home, span)?;
+                }
                 node(K::Field(base.into(), i), fields[i].1, span)
             }
             ExprKind::Index(base, i) => {
@@ -555,6 +558,7 @@ impl Checker<'_> {
             let Some(i) = expected.iter().position(|(n, _)| n == name) else {
                 return err(at, format!("{} has no field `{name}`", self.show(ty)));
             };
+            self.require_visible(*name, self.home(ty).expect("an object is a struct"), at)?;
             if values.iter().any(|(j, _)| *j == i) {
                 return err(at, format!("`{name}` is given twice"));
             }
@@ -562,6 +566,7 @@ impl Checker<'_> {
         }
         let given = |i| values.iter().any(|(j, _)| *j == i);
         if let Some((_, (name, _))) = expected.iter().enumerate().find(|(i, _)| !given(*i)) {
+            self.require_visible(*name, self.home(ty).expect("an object is a struct"), span)?;
             return err(span, format!("`{name}` is missing"));
         }
         Ok(node(K::Struct(values), ty, span))
@@ -569,7 +574,16 @@ impl Checker<'_> {
 
     pub(super) fn require_mutable(&self, e: &E) -> Res<()> {
         match &e.k {
-            K::Field(base, _) | K::Unwrap(base) => self.require_mutable(base),
+            K::Field(base, _) => {
+                // Safe code relies on these, such as on the length of an array.
+                let home = self.home(base.ty).expect("only structs have fields");
+                if self.modules[home].standard && !self.trusted_by(home) {
+                    let ty = self.show(base.ty);
+                    return err(e.span, format!("only the methods of {ty} can change this"));
+                }
+                self.require_mutable(base)
+            }
+            K::Unwrap(base) => self.require_mutable(base),
             K::Index(base, _) if matches!(self.types.kind(base.ty), T::Ptr(_)) => Ok(()),
             K::Index(base, _) if base.ty == STR => err(e.span, "the bytes of a string cannot be changed one by one"),
             K::Index(base, _) => self.require_mutable(base),

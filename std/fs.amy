@@ -1,0 +1,86 @@
+//! Files. Each function reports whether it worked, but not yet why it did not.
+
+extern function open(path: Ptr<u8>, flags: i32): i32;
+extern function creat(path: Ptr<u8>, mode: i32): i32;
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64;
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64;
+extern function lseek(file: i32, offset: i64, from: i32): i64;
+extern function close(file: i32): i32;
+extern function access(path: Ptr<u8>, mode: i32): i32;
+extern function unlink(path: Ptr<u8>): i32;
+
+/// The content of a file, or `null` if it cannot be read. Text is expected to be UTF-8, but this
+/// is not checked.
+export function readFile(path: string): string | null {
+  const name = cText(path);
+  if (name == null) return null;
+  let text = "";
+  unsafe {
+    // 0 is O_RDONLY.
+    const file = open(name._bytes._items, 0);
+    if (file < 0) return null;
+    const complete = readAll(file, mut text._bytes);
+    close(file);
+    return complete ? text : null;
+  }
+}
+
+/// Replaces the content of a file, or creates it. Returns whether all of it was written.
+export function writeFile(path: string, text: string): bool {
+  const name = cText(path);
+  if (name == null) return false;
+  unsafe {
+    const file = creat(name._bytes._items, 0o666);
+    if (file < 0) return false;
+    const complete = writeAll(file, text._bytes);
+    // A full disk may only show here.
+    return close(file) == 0 && complete;
+  }
+}
+
+export function exists(path: string): bool {
+  const name = cText(path);
+  if (name == null) return false;
+  // 0 is F_OK.
+  unsafe { return access(name._bytes._items, 0) == 0; }
+}
+
+/// Deletes a file. Returns whether it did.
+export function remove(path: string): bool {
+  const name = cText(path);
+  if (name == null) return false;
+  unsafe { return unlink(name._bytes._items) == 0; }
+}
+
+/// `text` followed by the zero byte that ends C text; `null` if it contains one itself, since C
+/// would take only the part before it.
+function cText(text: string): string | null {
+  for (const byte of text._bytes) if (byte == 0) return null;
+  let copy = "";
+  copy._bytes.reserve(text.length + 1);
+  copy.push(text);
+  copy.push("\0");
+  return copy;
+}
+
+/// Appends what is left of `file` to `out`. Returns false if reading fails.
+function readAll(file: i32, mut out: u8[]): bool {
+  unsafe {
+    // 2 is SEEK_END and 0 is SEEK_SET. What has no size, such as a pipe, reports -1, and a
+    // directory anything at all.
+    const size = lseek(file, 0, 2);
+    lseek(file, 0, 0);
+    const known = size > 0 && size < 1 << 40;
+    // One byte more than there should be, so that the end shows without another call.
+    out.reserve(known ? size + 1 : 65536);
+    while (true) {
+      out.reserve(1);
+      const room = out._room - out.length;
+      const wanted = room < transferLimit() ? room : transferLimit();
+      const count = read(file, __address(out._items[out.length]), wanted);
+      if (count < 0) return false;
+      out.length += count;
+      if (count == 0 || (count < wanted && out.length == size)) return true;
+    }
+  }
+}

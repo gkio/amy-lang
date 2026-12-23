@@ -28,6 +28,8 @@ pub struct Loaded {
     pub module: Module,
     /// For each import, the index of the module it names.
     pub imports: Vec<usize>,
+    /// Whether it belongs to the standard library.
+    pub standard: bool,
 }
 
 pub struct Program {
@@ -329,8 +331,27 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup(&self, name: Name) -> Option<Item> {
-        let core = || self.scopes[0].get(&name).filter(|n| n.exported);
+        let core = || self.scopes[0].get(&name).filter(|n| n.exported || self.modules[self.module].standard);
         self.scopes[self.module].get(&name).or_else(core).map(|n| n.item)
+    }
+
+    /// Whether code in the current module may use the private parts of `module`. The standard
+    /// library counts as one module.
+    fn trusted_by(&self, module: usize) -> bool {
+        module == self.module || (self.modules[module].standard && self.modules[self.module].standard)
+    }
+
+    /// Names that start with `_` are private to the module they are declared in.
+    fn require_visible(&self, name: Name, module: usize, span: Span) -> Res<()> {
+        if name.text().starts_with('_') && !self.trusted_by(module) {
+            return err(span, format!("`{name}` is private to the module that declares it"));
+        }
+        Ok(())
+    }
+
+    /// The module that declares the struct type `t`.
+    fn home(&self, t: Ty) -> Option<usize> {
+        if let T::Struct(id, _) = self.types.kind(t) { Some(self.structs[*id].module) } else { None }
     }
 
     /// Type parameters of a function, those of its struct or `extend` block first.

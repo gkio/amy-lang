@@ -1,0 +1,31 @@
+// Counts lines, words and bytes: `amy run examples/wc.amy README.md`
+import { readFile } from "fs";
+import { args, quit } from "process";
+
+struct Counts { lines: i64, words: i64, bytes: i64 }
+
+function count(text: string): Counts {
+  let counts: Counts = { lines: 0, words: 0, bytes: text.length };
+  let inWord = false;
+  for (const byte of text.bytes()) {
+    if (byte == "\n") counts.lines++;
+    const space = byte == " " || (byte >= 9 && byte <= 13);
+    if (inWord && space) counts.words++;
+    inWord = !space;
+  }
+  if (inWord) counts.words++;
+  return counts;
+}
+
+let failed = false;
+for (const path of args()) {
+  const text = readFile(path);
+  if (text == null) {
+    print(`${path}: cannot be read`);
+    failed = true;
+    continue;
+  }
+  const counts = count(text);
+  print(`${counts.lines} ${counts.words} ${counts.bytes} ${path}`);
+}
+if (failed) quit(1);

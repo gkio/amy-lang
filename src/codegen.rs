@@ -20,9 +20,22 @@ define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn noun
 /// The LLVM type of a borrowed array or string.
 const VIEW: &str = "{ ptr, i64 }";
 
+/// How the standard library gets at the arguments of the program: the C text of one, or null
+/// after the last.
+const ARGUMENTS: &str = "
+@amy.arguments = internal global ptr null
+define internal ptr @amy_argument(i64 %i) nounwind {
+  %arguments = load ptr, ptr @amy.arguments
+  %place = getelementptr ptr, ptr %arguments, i64 %i
+  %argument = load ptr, ptr %place
+  ret ptr %argument
+}
+";
+
 /// The entry point.
 const MAIN: &str = "
-define i32 @main() nounwind {
+define i32 @main(i32 %count, ptr %arguments) nounwind {
+  store ptr %arguments, ptr @amy.arguments
   call void @amy.main()
   ret i32 0
 }
@@ -32,7 +45,8 @@ define i32 @main() nounwind {
 const SANITIZED_MAIN: &str = "
 declare i64 @__sanitizer_get_current_allocated_bytes()
 @amy.leak = private unnamed_addr constant [33 x i8] c\"error: some memory was not freed\\0A\"
-define i32 @main() nounwind {
+define i32 @main(i32 %count, ptr %arguments) nounwind {
+  store ptr %arguments, ptr @amy.arguments
   %before = call i64 @__sanitizer_get_current_allocated_bytes()
   call void @amy.main()
   %after = call i64 @__sanitizer_get_current_allocated_bytes()
@@ -50,7 +64,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + ARGUMENTS, strings: 0, declared: HashSet::from(["amy_argument".into()]), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     for external in &program.externs {

@@ -1,5 +1,6 @@
-//! What every program can use without importing it. The compiler relies on `Array` and `String`
-//! being the first two structs here: they are the types written `T[]` and `string`.
+//! What every program can use without importing it. The compiler relies on the first three
+//! structs being `Array`, `String` and `Option`: they are the types written `T[]`, `string` and
+//! `T | null`.
 
 extern function malloc(size: i64): Ptr<u8>;
 extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>;
@@ -209,15 +210,21 @@ extend<T> T {
   }
 }
 
-function writeAll(file: i32, bytes: u8[]) {
+/// The most that is read or written at once. macOS refuses 2 GB and more.
+function transferLimit(): i64 { return 1 << 30; }
+
+/// Whether everything was written.
+function writeAll(file: i32, bytes: u8[]): bool {
   let done = 0;
   while (done < bytes.length) {
+    const left = bytes.length - done;
     unsafe {
-      const count = write(file, __address(bytes._items[done]), bytes.length - done);
-      if (count < 0) return;
+      const count = write(file, __address(bytes._items[done]), left < transferLimit() ? left : transferLimit());
+      if (count < 0) return false;
       done += count;
     }
   }
+  return true;
 }
 
 /// Writes a value and a line break to standard output.

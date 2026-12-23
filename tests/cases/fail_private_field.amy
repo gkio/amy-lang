@@ -1,0 +1,3 @@
+let xs = [1, 2, 3];
+print(xs._room);
+//! 2: `_room` is private to the module that declares it

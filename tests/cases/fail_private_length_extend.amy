@@ -1,0 +1,4 @@
+extend<T> T[] { mut stretch() { this.length = 1000; } }
+let xs = [1];
+xs.stretch();
+//! 1: only the methods of i64[] can change this

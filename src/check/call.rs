@@ -133,7 +133,10 @@ impl Checker<'_> {
     fn static_method(&self, id: usize, targs: Vec<Ty>, name: Name, at: Span) -> Res<Target> {
         let owner = self.structs[id].decl.name;
         match self.find_method(self.structs[id].methods.clone(), name) {
-            Some(decl) if self.is_static(decl) => Ok(Target { decl, targs, receiver: None }),
+            Some(decl) if self.is_static(decl) => {
+                self.require_visible(name, self.decls[decl].module, at)?;
+                Ok(Target { decl, targs, receiver: None })
+            }
             Some(_) => err(at, format!("`{name}` needs a {owner} value to act on")),
             None => err(at, format!("{owner} has no static method `{name}`")),
         }
@@ -163,7 +166,10 @@ impl Checker<'_> {
         match found {
             Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
             Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
-            Some((decl, targs)) => Ok(Target { decl, targs, receiver: Some(base) }),
+            Some((decl, targs)) => {
+                self.require_visible(name, self.decls[decl].module, at)?;
+                Ok(Target { decl, targs, receiver: Some(base) })
+            }
             None => {
                 self.require_present(&base)?;
                 err(at, format!("{} has no method `{name}`", self.show(base.ty)))
