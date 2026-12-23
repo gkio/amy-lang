@@ -67,18 +67,19 @@ cargo build --release
 
 ## Speed
 
-Fastest of 8 runs on an Apple M1 Max. Every program is written the same way in all three
+Fastest of 6 runs on an Apple M1 Max. Every program is written the same way in all three
 languages and has to print the same result. [BENCHMARKS.md](BENCHMARKS.md) has the method, the causes
 behind the differences and the raw data.
 
 | | Amy | Rust | Bun | Amy memory | Bun memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Recursive calls | 125 ms | 126 ms | 226 ms | 1.6 MB | 24 MB |
-| Integer loop | 140 ms | 139 ms | 508 ms | 1.6 MB | 25 MB |
-| Prime sieve | 287 ms | 231 ms | 313 ms | 6.4 MB | 47 MB |
-| Quicksort | 427 ms | 400 ms | 785 ms | 42 MB | 113 MB |
-| Building strings | 159 ms | 233 ms | 331 ms | 118 MB | 626 MB |
-| Counting words in 100 MB | 67 ms | 177 ms | 309 ms | 97 MB | 120 MB |
+| Recursive calls | 119 ms | 120 ms | 211 ms | 1.6 MB | 24 MB |
+| Integer loop | 135 ms | 135 ms | 482 ms | 1.6 MB | 25 MB |
+| Prime sieve | 273 ms | 221 ms | 309 ms | 6.4 MB | 47 MB |
+| Quicksort | 390 ms | 381 ms | 723 ms | 42 MB | 114 MB |
+| Building strings | 155 ms | 233 ms | 278 ms | 118 MB | 616 MB |
+| Searching, replacing, splitting | 151 ms | 252 ms | 212 ms | 297 MB | 319 MB |
+| Counting words in 100 MB | 58 ms | 175 ms | 285 ms | 97 MB | 120 MB |
 
 Amy is about as fast as Rust, which is the goal: both use LLVM. It is not a thousand times faster than
 Bun, and for code like this nothing can be, since Bun compiles hot loops to machine code too.
