@@ -2,8 +2,8 @@
 
 `benchmarks/run.sh` measures nine programs, `benchmarks/start/run.py` how long a program takes to start,
 `benchmarks/http/run.py` web servers, `benchmarks/json/run.py` reading and writing JSON, `benchmarks/log/run.py` messages
-and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), and `benchmarks/game/run.py`
-[what a game needs](#what-a-game-needs). The first two use the languages
+and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), `benchmarks/game/run.py`
+[what a game needs](#what-a-game-needs), and `benchmarks/test/run.py` [running tests](#running-tests). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
 `benchmarks/report.html` shows them all in one page that can be opened without a server.
 
@@ -618,6 +618,82 @@ more.
 
 All of this was measured on commit 10fcc9d with only these features added. In this version, which also has JSON, `log`
 and unions, it was not measured again.
+
+## Running tests
+
+`amy test` against `cargo test`, `go test`, `bun test` and `node --test`, with the same tests in each language. Every test
+calculates a number and makes a text of it, and checks both.
+
+```sh
+python3 benchmarks/test/run.py          # everything, about 20 minutes; the computer should have nothing else to do
+python3 benchmarks/test/run.py quick    # these tables, a little over two minutes
+python3 benchmarks/test/run.py try      # writes the tests to target/try, to run and change by hand
+```
+
+A new project, in milliseconds:
+
+| | Amy | Rust | Go | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 test | **13.1** (13–13) | 545 (536–545) | 402 (395–464) | 19.1 (18–21) | 126 (124–130) |
+| 1,000 tests, 1 file | **22.3** (21–24) | 1916 (1902–2075) | 818 (797–823) | 34.0 (33–39) | 314 (307–327) |
+| 1,000 tests, 100 files | **22.5** (22–24) | 1875 (1860–1898) | 765 (757–824) | 41.9 (40–46) | 1366 (1356–1507) |
+
+Nothing changed:
+
+| | Amy | Rust | Go | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 test | **12.5** (12–13) | 35.7 (33–45) | 286 (259–359) | 18.1 (17–36) | 125 (122–132) |
+| 1,000 tests, 1 file | **21.5** (21–23) | 53.3 (48–69) | 295 (280–367) | 27.6 (27–29) | 271 (264–315) |
+| 1,000 tests, 100 files | **23.5** (22–25) | 48.8 (46–54) | 286 (280–294) | 41.1 (39–45) | 1369 (1312–1449) |
+
+One test changed:
+
+| | Amy | Rust | Go | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 test | **12.4** (12–17) | 405 (375–430) | 412 (401–416) | 17.6 (17–19) | 135 (130–153) |
+| 1,000 tests, 1 file | **21.8** (21–23) | 991 (965–1032) | 746 (742–844) | 30.5 (29–31) | 273 (265–280) |
+| 1,000 tests, 100 files | **21.8** (21–23) | 881 (850–935) | 757 (736–825) | 41.3 (41–45) | 1377 (1339–1422) |
+
+A file changed that all others use:
+
+| | Amy | Rust | Go | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 tests, 100 files | **24.0** (22–24) | 851 (848–908) | 618 (605–628) | 41.3 (40–45) | 1337 (1316–1370) |
+
+**These numbers are from the short version**, on a laptop on battery that other programs also used (load 12 to 20 with 10 cores): 3 runs of new
+projects, 10 without a change and 5 after edits. They are medians, with the fastest and slowest run in brackets. The tools take turns in
+an order that changes each round, so all had the same conditions. In every row, Amy's slowest run was faster than the fastest of all
+others.
+
+**How it was measured.** From starting the command to its end, with everything that a person at the terminal waits for:
+finding files, checking, compiling, running and printing. Every run has to report the right number of passed and failed tests.
+Before anything is measured, the seed that all tests read is changed, which has to make all of them fail in every tool,
+without a change to a source file.
+
+- Each new project has other numbers in it, so nothing compiled before fits. Compiled standard libraries are there already, as
+  they are for everyone after the first day: Rust's comes with it, Go's was compiled once before.
+- `cargo test` does not optimize, nor does `amy test`; Go always does.
+- `go test` runs with `-count=1`, as it would otherwise repeat the last result without running anything.
+- Amy, Rust and Go check types. Bun and Node remove them without looking, and find such mistakes when a line runs, if at all.
+- Amy, Go and Bun run tests one after another here. Rust runs them on all cores, and Node a process for each file.
+
+**Where Amy is not the fastest.** Rust and Go keep executables. Run directly, without asking `cargo` or `go` whether they are up to
+date, 1,000 tests take 10 ms in Go and 23 in Rust. Amy keeps nothing and compiles all of it each time, which takes about 22.
+
+**Memory and disk**, for 1,000 tests in 1 file and in 100, in MiB:
+
+| | Amy | Rust | Go | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Memory, new project | 33 / 49 | 315 / 318 | 182 / 181 | **23** / **22** | 217 / 845 |
+| Memory, nothing changed | 33 / 49 | 25 / 25 | 123 / 123 | **21** / **22** | 215 / 835 |
+| Kept on the disk | **0** / **0** | 35 / 40 | 5 / 5 | 0.2 / 0 | **0** / **0** |
+| Added by 20 edits | **0** / **0** | 79 / 119 | 104 / 104 | 3.7 / 0 | **0** / **0** |
+
+Bun needs the least memory: it does all on one core, while Amy compiles on all of them, each with memory of its own.
+
+**What Amy's time goes to.** With a single test, about 1 ms to find it and to start the process that runs it, 1.5 for reading the standard
+library, 2 for checking, 2 for making machine code, and the rest for starting and ending processes. Most of that is for the standard library that
+a test needs, not for the test. Every thread does it again, which is why 1,000 tests do not take much longer in one file than in 100.
 
 ## Not measured yet
 

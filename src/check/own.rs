@@ -16,10 +16,9 @@
 //! If that only shows later, as when a moved text is used again, the next attempt copies it.
 use super::{node, Checker, Implied};
 use crate::hir::{Binding, Callee, Intrinsic, Local, E, K, L};
-use crate::intern::Name;
+use crate::intern::{Map, Name};
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, BOOL, NEVER, ROOM, STR, T, VOID};
-use std::collections::HashMap;
 
 impl Checker<'_> {
     /// Makes the drops in a function body explicit. Returns the locals, with those it added.
@@ -32,8 +31,8 @@ impl Checker<'_> {
             loops: Vec::new(),
             catches: Vec::new(),
             loans: Vec::new(),
-            borrows: HashMap::new(),
-            uses: HashMap::new(),
+            borrows: Map::default(),
+            uses: Map::default(),
             busy: Vec::new(),
         };
         locals_in(code, &mut |l| *pass.uses.entry(l).or_default() += 1);
@@ -61,9 +60,9 @@ struct Pass<'c, 'a> {
     loans: Vec<Loan>,
     /// For each local holding a borrow, what it borrows. Empty for parameters, whose borrows
     /// outlive the function.
-    borrows: HashMap<L, Vec<Loan>>,
+    borrows: Map<L, Vec<Loan>>,
     /// How many uses of each local are still ahead.
-    uses: HashMap<L, u32>,
+    uses: Map<L, u32>,
     /// Locals whose borrow the enclosing expressions and loops still need, even if no use of the
     /// local is ahead.
     busy: Vec<L>,
@@ -489,7 +488,8 @@ impl Pass<'_, '_> {
 
     fn call(&mut self, args: &mut [E]) -> Res<()> {
         let (outer, busy) = (self.loans.len(), self.busy.len());
-        let last = args.iter().rposition(E::can_fail);
+        // Looking for errors in every argument of every call takes long, and most functions have none.
+        let last = if self.c.f.failing > 0 { args.iter().rposition(E::can_fail) } else { None };
         let mut saved = Vec::new();
         // In `xs.push(xs.pop())`, nothing uses the first `xs` before the call, so the second may change it.
         let mut waiting = Vec::new();

@@ -20,10 +20,11 @@ impl Checker<'_> {
 
     /// The local for an error that arises here, and the code that leaves with it.
     fn leave(&mut self, span: Span) -> Res<(L, E)> {
-        if self.f.outer.is_some() && !self.f.caught {
+        if self.f.outer.is_some() && !self.f.caught && !self.f.fails {
             self.mistake(span, "an error cannot leave a function that is passed on; handle it in there")?;
         }
         self.f.failing += 1;
+        self.f.failed |= !self.f.caught;
         let l = self.f.error.unwrap_or_else(|| self.error_local(span));
         self.f.error = Some(l);
         Ok((l, node(K::Throw(l), NEVER, span)))

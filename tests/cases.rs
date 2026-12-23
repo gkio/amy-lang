@@ -2,8 +2,8 @@
 //! `//= text` is a line of standard output, `//! text` must appear in standard error (and makes
 //! failure the expected result), and `//! 12: text` also pins the reported line. `//? one report`
 //! means a single mistake must not surface twice. Programs that compile also run sanitized, which
-//! fails on invalid memory accesses and leaks. Those named `sanitize_*` have such a mistake on
-//! purpose and run only that way.
+//! fails on invalid memory accesses and leaks, and as a test file, for which Amy makes the machine code
+//! itself. Those named `sanitize_*` have such a mistake on purpose and run only sanitized.
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,10 +34,39 @@ fn check(path: &Path) -> Result<(), String> {
     if !name.starts_with("sanitize_") {
         check_with(path, &[])?;
     }
+    if !name.starts_with("sanitize_") && !name.starts_with("fail_") {
+        check_as_test(path).map_err(|e| format!("as a test file: {e}"))?;
+    }
     if name.starts_with("fail_") {
         return Ok(());
     }
     check_with(path, &["--sanitize"]).map_err(|e| format!("sanitized: {e}"))
+}
+
+/// Nothing in a case is a test, which is all that there is to report. Blank lines are not compared.
+fn check_as_test(path: &Path) -> Result<(), String> {
+    let source = std::fs::read_to_string(path).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+    // Without clang, so that anything which Amy cannot translate itself shows up here.
+    let output = command.env("AMY_CLANG", "/nonexistent").arg("test").arg(path).output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    let expected = |tag| source.lines().filter_map(move |l| l.trim_start().strip_prefix(tag)).filter(|l| !l.is_empty());
+    let fails = expected("//! ").next().is_some();
+    let report = if fails { "    The rest of the file did not run, exit status: " } else { "    It has no tests" };
+    let missing = [report].into_iter().chain(expected("//! ").map(|l| match l.split_once(": ") {
+        Some((line, text)) if line.parse::<u32>().is_ok() => text,
+        _ => l,
+    })).find(|text| !said.contains(text));
+    let name = format!("  ✖ {}", path.display());
+    let is_report = |l: &&str| l.is_empty() || *l == name || l.starts_with(report) || l.starts_with("  0 passed   1 file ");
+    let mut printed = said.lines().filter(|l| !is_report(l));
+    let differs = expected("//= ").find(|wanted| printed.next() != Some(wanted));
+    match (missing, differs, printed.next()) {
+        (None, None, None) => Ok(()),
+        // What comes after that is about the error.
+        (None, None, Some(_)) if fails => Ok(()),
+        problem => Err(format!("{problem:?} in:\n{said}")),
+    }
 }
 
 fn check_with(path: &Path, flags: &[&str]) -> Result<(), String> {

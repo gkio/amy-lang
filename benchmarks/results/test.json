@@ -1,0 +1,3763 @@
+{
+ "machine": {
+  "date": "2026-12-23T23:14:45+00:00",
+  "system": "Darwin 27.0.0 arm64",
+  "processor": "Apple M1 Max",
+  "cores": 10,
+  "memory in bytes": 68719476736,
+  "power": "Now drawing from 'Battery Power'",
+  "load": [
+   15.849609375,
+   14.32958984375,
+   12.4404296875
+  ],
+  "amy": "9405003ab53fa22cfb3cb01d6483aadb35ca999c",
+  "changed files": 53,
+  "sha256 of amy": "216e2418e3b520be3e959a3a2d7142368f8b53896e2c18b1118e047b936d6e68",
+  "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+  "go": "go version go1.26.4 darwin/arm64",
+  "bun": "1.5.0",
+  "node": "v26.10.0",
+  "commands": {
+   "Amy": "./target/release/amy test",
+   "Rust": "cargo test --lib",
+   "Go": "go test -count=1 .",
+   "Bun": "bun test",
+   "Node": "node --test"
+  },
+  "go cache": "target/bench/test/go-cache",
+  "order": 20261223,
+  "load around each suite": {
+   "1 test": [
+    15.849609375,
+    14.78759765625
+   ],
+   "1,000 tests, 1 file": [
+    14.78759765625,
+    11.77978515625
+   ],
+   "1,000 tests, 100 files": [
+    11.77978515625,
+    19.96533203125
+   ]
+  }
+ },
+ "suites": {
+  "1 test": {
+   "Amy": {
+    "fresh": [
+     {
+      "ms": 13.432,
+      "bytes": 46
+     },
+     {
+      "ms": 12.983,
+      "bytes": 46
+     },
+     {
+      "ms": 13.107,
+      "bytes": 46
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 12.524,
+      "bytes": 46
+     },
+     {
+      "ms": 11.951,
+      "bytes": 46
+     },
+     {
+      "ms": 12.262,
+      "bytes": 46
+     },
+     {
+      "ms": 13.161,
+      "bytes": 46
+     },
+     {
+      "ms": 12.394,
+      "bytes": 46
+     },
+     {
+      "ms": 12.749,
+      "bytes": 46
+     },
+     {
+      "ms": 12.644,
+      "bytes": 46
+     },
+     {
+      "ms": 12.548,
+      "bytes": 46
+     },
+     {
+      "ms": 12.474,
+      "bytes": 46
+     },
+     {
+      "ms": 12.647,
+      "bytes": 46
+     }
+    ],
+    "edit": [
+     {
+      "ms": 12.259,
+      "bytes": 46
+     },
+     {
+      "ms": 13.13,
+      "bytes": 46
+     },
+     {
+      "ms": 12.421,
+      "bytes": 46
+     },
+     {
+      "ms": 12.258,
+      "bytes": 46
+     },
+     {
+      "ms": 16.518,
+      "bytes": 47
+     }
+    ]
+   },
+   "Rust": {
+    "fresh": [
+     {
+      "ms": 544.573,
+      "bytes": 435
+     },
+     {
+      "ms": 545.074,
+      "bytes": 435
+     },
+     {
+      "ms": 536.178,
+      "bytes": 435
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 34.132,
+      "bytes": 319
+     },
+     {
+      "ms": 33.895,
+      "bytes": 319
+     },
+     {
+      "ms": 35.527,
+      "bytes": 319
+     },
+     {
+      "ms": 34.376,
+      "bytes": 319
+     },
+     {
+      "ms": 35.929,
+      "bytes": 319
+     },
+     {
+      "ms": 35.891,
+      "bytes": 319
+     },
+     {
+      "ms": 36.322,
+      "bytes": 319
+     },
+     {
+      "ms": 32.856,
+      "bytes": 319
+     },
+     {
+      "ms": 43.492,
+      "bytes": 319
+     },
+     {
+      "ms": 44.989,
+      "bytes": 319
+     }
+    ],
+    "built": [
+     {
+      "ms": 4.959,
+      "bytes": 141
+     },
+     {
+      "ms": 5.001,
+      "bytes": 141
+     },
+     {
+      "ms": 6.866,
+      "bytes": 141
+     },
+     {
+      "ms": 5.157,
+      "bytes": 141
+     },
+     {
+      "ms": 4.403,
+      "bytes": 141
+     },
+     {
+      "ms": 5.297,
+      "bytes": 141
+     },
+     {
+      "ms": 4.854,
+      "bytes": 141
+     },
+     {
+      "ms": 4.52,
+      "bytes": 141
+     },
+     {
+      "ms": 4.673,
+      "bytes": 141
+     },
+     {
+      "ms": 6.35,
+      "bytes": 141
+     }
+    ],
+    "edit": [
+     {
+      "ms": 374.767,
+      "bytes": 435
+     },
+     {
+      "ms": 385.811,
+      "bytes": 435
+     },
+     {
+      "ms": 430.329,
+      "bytes": 435
+     },
+     {
+      "ms": 417.559,
+      "bytes": 435
+     },
+     {
+      "ms": 404.68,
+      "bytes": 435
+     }
+    ]
+   },
+   "Go": {
+    "fresh": [
+     {
+      "ms": 463.917,
+      "bytes": 18
+     },
+     {
+      "ms": 395.281,
+      "bytes": 18
+     },
+     {
+      "ms": 401.777,
+      "bytes": 18
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 261.953,
+      "bytes": 18
+     },
+     {
+      "ms": 260.901,
+      "bytes": 18
+     },
+     {
+      "ms": 258.794,
+      "bytes": 18
+     },
+     {
+      "ms": 259.908,
+      "bytes": 18
+     },
+     {
+      "ms": 322.148,
+      "bytes": 18
+     },
+     {
+      "ms": 296.585,
+      "bytes": 18
+     },
+     {
+      "ms": 336.068,
+      "bytes": 18
+     },
+     {
+      "ms": 322.68,
+      "bytes": 18
+     },
+     {
+      "ms": 275.57,
+      "bytes": 18
+     },
+     {
+      "ms": 358.789,
+      "bytes": 18
+     }
+    ],
+    "built": [
+     {
+      "ms": 210.646,
+      "bytes": 5
+     },
+     {
+      "ms": 5.478,
+      "bytes": 5
+     },
+     {
+      "ms": 5.368,
+      "bytes": 5
+     },
+     {
+      "ms": 7.097,
+      "bytes": 5
+     },
+     {
+      "ms": 5.008,
+      "bytes": 5
+     },
+     {
+      "ms": 5.536,
+      "bytes": 5
+     },
+     {
+      "ms": 5.822,
+      "bytes": 5
+     },
+     {
+      "ms": 5.711,
+      "bytes": 5
+     },
+     {
+      "ms": 7.011,
+      "bytes": 5
+     },
+     {
+      "ms": 6.837,
+      "bytes": 5
+     }
+    ],
+    "edit": [
+     {
+      "ms": 403.243,
+      "bytes": 18
+     },
+     {
+      "ms": 401.311,
+      "bytes": 18
+     },
+     {
+      "ms": 412.576,
+      "bytes": 18
+     },
+     {
+      "ms": 416.24,
+      "bytes": 18
+     },
+     {
+      "ms": 412.177,
+      "bytes": 18
+     }
+    ]
+   },
+   "Bun": {
+    "fresh": [
+     {
+      "ms": 20.657,
+      "bytes": 140
+     },
+     {
+      "ms": 19.129,
+      "bytes": 140
+     },
+     {
+      "ms": 18.292,
+      "bytes": 140
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 17.317,
+      "bytes": 140
+     },
+     {
+      "ms": 17.46,
+      "bytes": 140
+     },
+     {
+      "ms": 18.081,
+      "bytes": 140
+     },
+     {
+      "ms": 17.479,
+      "bytes": 140
+     },
+     {
+      "ms": 17.822,
+      "bytes": 140
+     },
+     {
+      "ms": 18.699,
+      "bytes": 140
+     },
+     {
+      "ms": 18.848,
+      "bytes": 140
+     },
+     {
+      "ms": 36.198,
+      "bytes": 140
+     },
+     {
+      "ms": 18.165,
+      "bytes": 140
+     },
+     {
+      "ms": 18.492,
+      "bytes": 140
+     }
+    ],
+    "edit": [
+     {
+      "ms": 17.896,
+      "bytes": 140
+     },
+     {
+      "ms": 18.635,
+      "bytes": 140
+     },
+     {
+      "ms": 17.596,
+      "bytes": 140
+     },
+     {
+      "ms": 16.739,
+      "bytes": 140
+     },
+     {
+      "ms": 17.183,
+      "bytes": 140
+     }
+    ]
+   },
+   "Node": {
+    "fresh": [
+     {
+      "ms": 125.981,
+      "bytes": 139
+     },
+     {
+      "ms": 130.406,
+      "bytes": 140
+     },
+     {
+      "ms": 124.057,
+      "bytes": 142
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 124.395,
+      "bytes": 142
+     },
+     {
+      "ms": 121.808,
+      "bytes": 142
+     },
+     {
+      "ms": 123.597,
+      "bytes": 141
+     },
+     {
+      "ms": 123.933,
+      "bytes": 142
+     },
+     {
+      "ms": 124.708,
+      "bytes": 140
+     },
+     {
+      "ms": 125.557,
+      "bytes": 142
+     },
+     {
+      "ms": 126.584,
+      "bytes": 142
+     },
+     {
+      "ms": 124.858,
+      "bytes": 142
+     },
+     {
+      "ms": 131.569,
+      "bytes": 142
+     },
+     {
+      "ms": 130.018,
+      "bytes": 142
+     }
+    ],
+    "edit": [
+     {
+      "ms": 129.865,
+      "bytes": 140
+     },
+     {
+      "ms": 153.418,
+      "bytes": 140
+     },
+     {
+      "ms": 135.341,
+      "bytes": 142
+     },
+     {
+      "ms": 133.619,
+      "bytes": 141
+     },
+     {
+      "ms": 141.023,
+      "bytes": 142
+     }
+    ]
+   }
+  },
+  "1,000 tests, 1 file": {
+   "Amy": {
+    "fresh": [
+     {
+      "ms": 22.254,
+      "bytes": 35
+     },
+     {
+      "ms": 21.162,
+      "bytes": 35
+     },
+     {
+      "ms": 23.949,
+      "bytes": 35
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 22.956,
+      "bytes": 35
+     },
+     {
+      "ms": 20.642,
+      "bytes": 35
+     },
+     {
+      "ms": 22.048,
+      "bytes": 35
+     },
+     {
+      "ms": 21.616,
+      "bytes": 35
+     },
+     {
+      "ms": 21.97,
+      "bytes": 35
+     },
+     {
+      "ms": 21.402,
+      "bytes": 35
+     },
+     {
+      "ms": 21.348,
+      "bytes": 35
+     },
+     {
+      "ms": 21.901,
+      "bytes": 35
+     },
+     {
+      "ms": 20.993,
+      "bytes": 35
+     },
+     {
+      "ms": 21.113,
+      "bytes": 35
+     }
+    ],
+    "edit": [
+     {
+      "ms": 20.99,
+      "bytes": 35
+     },
+     {
+      "ms": 21.684,
+      "bytes": 35
+     },
+     {
+      "ms": 21.82,
+      "bytes": 35
+     },
+     {
+      "ms": 23.071,
+      "bytes": 35
+     },
+     {
+      "ms": 22.433,
+      "bytes": 35
+     }
+    ]
+   },
+   "Rust": {
+    "fresh": [
+     {
+      "ms": 1902.229,
+      "bytes": 29413
+     },
+     {
+      "ms": 1915.797,
+      "bytes": 29413
+     },
+     {
+      "ms": 2074.994,
+      "bytes": 29413
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 68.906,
+      "bytes": 29297
+     },
+     {
+      "ms": 52.548,
+      "bytes": 29297
+     },
+     {
+      "ms": 54.264,
+      "bytes": 29297
+     },
+     {
+      "ms": 55.475,
+      "bytes": 29297
+     },
+     {
+      "ms": 54.044,
+      "bytes": 29297
+     },
+     {
+      "ms": 53.123,
+      "bytes": 29297
+     },
+     {
+      "ms": 53.562,
+      "bytes": 29297
+     },
+     {
+      "ms": 50.658,
+      "bytes": 29297
+     },
+     {
+      "ms": 50.936,
+      "bytes": 29297
+     },
+     {
+      "ms": 48.344,
+      "bytes": 29297
+     }
+    ],
+    "built": [
+     {
+      "ms": 22.026,
+      "bytes": 29119
+     },
+     {
+      "ms": 24.173,
+      "bytes": 29119
+     },
+     {
+      "ms": 22.419,
+      "bytes": 29119
+     },
+     {
+      "ms": 22.177,
+      "bytes": 29119
+     },
+     {
+      "ms": 21.313,
+      "bytes": 29119
+     },
+     {
+      "ms": 23.88,
+      "bytes": 29119
+     },
+     {
+      "ms": 24.753,
+      "bytes": 29119
+     },
+     {
+      "ms": 23.448,
+      "bytes": 29119
+     },
+     {
+      "ms": 22.631,
+      "bytes": 29119
+     },
+     {
+      "ms": 24.081,
+      "bytes": 29119
+     }
+    ],
+    "edit": [
+     {
+      "ms": 991.456,
+      "bytes": 29413
+     },
+     {
+      "ms": 1032.296,
+      "bytes": 29413
+     },
+     {
+      "ms": 968.847,
+      "bytes": 29413
+     },
+     {
+      "ms": 965.327,
+      "bytes": 29413
+     },
+     {
+      "ms": 1008.168,
+      "bytes": 29413
+     }
+    ]
+   },
+   "Go": {
+    "fresh": [
+     {
+      "ms": 823.165,
+      "bytes": 18
+     },
+     {
+      "ms": 817.617,
+      "bytes": 18
+     },
+     {
+      "ms": 796.598,
+      "bytes": 18
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 293.469,
+      "bytes": 18
+     },
+     {
+      "ms": 279.844,
+      "bytes": 18
+     },
+     {
+      "ms": 311.414,
+      "bytes": 18
+     },
+     {
+      "ms": 366.642,
+      "bytes": 18
+     },
+     {
+      "ms": 296.979,
+      "bytes": 18
+     },
+     {
+      "ms": 320.296,
+      "bytes": 18
+     },
+     {
+      "ms": 289.732,
+      "bytes": 18
+     },
+     {
+      "ms": 286.128,
+      "bytes": 18
+     },
+     {
+      "ms": 350.478,
+      "bytes": 18
+     },
+     {
+      "ms": 282.737,
+      "bytes": 18
+     }
+    ],
+    "built": [
+     {
+      "ms": 217.236,
+      "bytes": 5
+     },
+     {
+      "ms": 10.646,
+      "bytes": 5
+     },
+     {
+      "ms": 10.092,
+      "bytes": 5
+     },
+     {
+      "ms": 9.669,
+      "bytes": 5
+     },
+     {
+      "ms": 9.868,
+      "bytes": 5
+     },
+     {
+      "ms": 10.029,
+      "bytes": 5
+     },
+     {
+      "ms": 9.995,
+      "bytes": 5
+     },
+     {
+      "ms": 10.058,
+      "bytes": 5
+     },
+     {
+      "ms": 9.467,
+      "bytes": 5
+     },
+     {
+      "ms": 10.227,
+      "bytes": 5
+     }
+    ],
+    "edit": [
+     {
+      "ms": 746.14,
+      "bytes": 18
+     },
+     {
+      "ms": 749.049,
+      "bytes": 18
+     },
+     {
+      "ms": 844.128,
+      "bytes": 18
+     },
+     {
+      "ms": 741.992,
+      "bytes": 18
+     },
+     {
+      "ms": 745.976,
+      "bytes": 18
+     }
+    ]
+   },
+   "Bun": {
+    "fresh": [
+     {
+      "ms": 38.876,
+      "bytes": 18241
+     },
+     {
+      "ms": 33.458,
+      "bytes": 18511
+     },
+     {
+      "ms": 34.027,
+      "bytes": 18268
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 26.539,
+      "bytes": 18250
+     },
+     {
+      "ms": 28.361,
+      "bytes": 18331
+     },
+     {
+      "ms": 27.751,
+      "bytes": 18367
+     },
+     {
+      "ms": 28.72,
+      "bytes": 18403
+     },
+     {
+      "ms": 28.215,
+      "bytes": 18394
+     },
+     {
+      "ms": 27.498,
+      "bytes": 18421
+     },
+     {
+      "ms": 26.62,
+      "bytes": 18241
+     },
+     {
+      "ms": 27.865,
+      "bytes": 18385
+     },
+     {
+      "ms": 26.671,
+      "bytes": 18286
+     },
+     {
+      "ms": 26.807,
+      "bytes": 18322
+     }
+    ],
+    "edit": [
+     {
+      "ms": 29.326,
+      "bytes": 18313
+     },
+     {
+      "ms": 31.359,
+      "bytes": 18277
+     },
+     {
+      "ms": 30.501,
+      "bytes": 18349
+     },
+     {
+      "ms": 29.949,
+      "bytes": 18223
+     },
+     {
+      "ms": 31.351,
+      "bytes": 18223
+     }
+    ]
+   },
+   "Node": {
+    "fresh": [
+     {
+      "ms": 327.111,
+      "bytes": 27804
+     },
+     {
+      "ms": 307.268,
+      "bytes": 27814
+     },
+     {
+      "ms": 314.174,
+      "bytes": 27841
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 315.118,
+      "bytes": 27808
+     },
+     {
+      "ms": 272.455,
+      "bytes": 27785
+     },
+     {
+      "ms": 299.861,
+      "bytes": 27816
+     },
+     {
+      "ms": 277.053,
+      "bytes": 27824
+     },
+     {
+      "ms": 274.985,
+      "bytes": 27828
+     },
+     {
+      "ms": 268.788,
+      "bytes": 27791
+     },
+     {
+      "ms": 265.568,
+      "bytes": 27830
+     },
+     {
+      "ms": 264.774,
+      "bytes": 27857
+     },
+     {
+      "ms": 263.557,
+      "bytes": 27836
+     },
+     {
+      "ms": 268.52,
+      "bytes": 27826
+     }
+    ],
+    "edit": [
+     {
+      "ms": 265.024,
+      "bytes": 27813
+     },
+     {
+      "ms": 280.251,
+      "bytes": 27806
+     },
+     {
+      "ms": 273.466,
+      "bytes": 27829
+     },
+     {
+      "ms": 275.433,
+      "bytes": 27820
+     },
+     {
+      "ms": 273.215,
+      "bytes": 27843
+     }
+    ]
+   }
+  },
+  "1,000 tests, 100 files": {
+   "Amy": {
+    "fresh": [
+     {
+      "ms": 22.49,
+      "bytes": 35
+     },
+     {
+      "ms": 23.877,
+      "bytes": 35
+     },
+     {
+      "ms": 22.535,
+      "bytes": 35
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 24.228,
+      "bytes": 35
+     },
+     {
+      "ms": 24.682,
+      "bytes": 35
+     },
+     {
+      "ms": 21.98,
+      "bytes": 35
+     },
+     {
+      "ms": 24.1,
+      "bytes": 35
+     },
+     {
+      "ms": 23.947,
+      "bytes": 35
+     },
+     {
+      "ms": 22.71,
+      "bytes": 35
+     },
+     {
+      "ms": 22.12,
+      "bytes": 35
+     },
+     {
+      "ms": 23.093,
+      "bytes": 35
+     },
+     {
+      "ms": 21.768,
+      "bytes": 35
+     },
+     {
+      "ms": 23.818,
+      "bytes": 35
+     }
+    ],
+    "edit": [
+     {
+      "ms": 21.802,
+      "bytes": 35
+     },
+     {
+      "ms": 21.463,
+      "bytes": 35
+     },
+     {
+      "ms": 22.897,
+      "bytes": 35
+     },
+     {
+      "ms": 23.38,
+      "bytes": 35
+     },
+     {
+      "ms": 21.653,
+      "bytes": 35
+     }
+    ],
+    "shared edit": [
+     {
+      "ms": 24.426,
+      "bytes": 35
+     },
+     {
+      "ms": 24.001,
+      "bytes": 35
+     },
+     {
+      "ms": 22.458,
+      "bytes": 35
+     },
+     {
+      "ms": 24.417,
+      "bytes": 35
+     },
+     {
+      "ms": 23.04,
+      "bytes": 35
+     }
+    ]
+   },
+   "Rust": {
+    "fresh": [
+     {
+      "ms": 1875.294,
+      "bytes": 29413
+     },
+     {
+      "ms": 1898.492,
+      "bytes": 29413
+     },
+     {
+      "ms": 1859.914,
+      "bytes": 29413
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 50.735,
+      "bytes": 29297
+     },
+     {
+      "ms": 50.655,
+      "bytes": 29297
+     },
+     {
+      "ms": 47.689,
+      "bytes": 29297
+     },
+     {
+      "ms": 53.84,
+      "bytes": 29297
+     },
+     {
+      "ms": 47.601,
+      "bytes": 29297
+     },
+     {
+      "ms": 48.72,
+      "bytes": 29297
+     },
+     {
+      "ms": 46.455,
+      "bytes": 29297
+     },
+     {
+      "ms": 49.371,
+      "bytes": 29297
+     },
+     {
+      "ms": 48.259,
+      "bytes": 29297
+     },
+     {
+      "ms": 48.826,
+      "bytes": 29297
+     }
+    ],
+    "built": [
+     {
+      "ms": 19.994,
+      "bytes": 29119
+     },
+     {
+      "ms": 18.075,
+      "bytes": 29119
+     },
+     {
+      "ms": 20.366,
+      "bytes": 29119
+     },
+     {
+      "ms": 22.474,
+      "bytes": 29119
+     },
+     {
+      "ms": 21.739,
+      "bytes": 29119
+     },
+     {
+      "ms": 22.916,
+      "bytes": 29119
+     },
+     {
+      "ms": 24.167,
+      "bytes": 29119
+     },
+     {
+      "ms": 22.353,
+      "bytes": 29119
+     },
+     {
+      "ms": 23.112,
+      "bytes": 29119
+     },
+     {
+      "ms": 22.255,
+      "bytes": 29119
+     }
+    ],
+    "edit": [
+     {
+      "ms": 877.194,
+      "bytes": 29413
+     },
+     {
+      "ms": 935.006,
+      "bytes": 29413
+     },
+     {
+      "ms": 880.524,
+      "bytes": 29413
+     },
+     {
+      "ms": 849.561,
+      "bytes": 29413
+     },
+     {
+      "ms": 911.185,
+      "bytes": 29413
+     }
+    ],
+    "shared edit": [
+     {
+      "ms": 848.365,
+      "bytes": 29413
+     },
+     {
+      "ms": 907.76,
+      "bytes": 29413
+     },
+     {
+      "ms": 850.719,
+      "bytes": 29413
+     },
+     {
+      "ms": 860.149,
+      "bytes": 29413
+     },
+     {
+      "ms": 850.181,
+      "bytes": 29413
+     }
+    ]
+   },
+   "Go": {
+    "fresh": [
+     {
+      "ms": 823.87,
+      "bytes": 18
+     },
+     {
+      "ms": 757.202,
+      "bytes": 18
+     },
+     {
+      "ms": 765.151,
+      "bytes": 18
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 291.894,
+      "bytes": 18
+     },
+     {
+      "ms": 286.455,
+      "bytes": 18
+     },
+     {
+      "ms": 287.949,
+      "bytes": 18
+     },
+     {
+      "ms": 283.466,
+      "bytes": 18
+     },
+     {
+      "ms": 287.702,
+      "bytes": 18
+     },
+     {
+      "ms": 284.984,
+      "bytes": 18
+     },
+     {
+      "ms": 285.421,
+      "bytes": 18
+     },
+     {
+      "ms": 279.926,
+      "bytes": 18
+     },
+     {
+      "ms": 283.035,
+      "bytes": 18
+     },
+     {
+      "ms": 294.07,
+      "bytes": 18
+     }
+    ],
+    "built": [
+     {
+      "ms": 216.579,
+      "bytes": 5
+     },
+     {
+      "ms": 9.602,
+      "bytes": 5
+     },
+     {
+      "ms": 9.544,
+      "bytes": 5
+     },
+     {
+      "ms": 8.979,
+      "bytes": 5
+     },
+     {
+      "ms": 10.68,
+      "bytes": 5
+     },
+     {
+      "ms": 10.167,
+      "bytes": 5
+     },
+     {
+      "ms": 9.657,
+      "bytes": 5
+     },
+     {
+      "ms": 10.073,
+      "bytes": 5
+     },
+     {
+      "ms": 9.287,
+      "bytes": 5
+     },
+     {
+      "ms": 9.406,
+      "bytes": 5
+     }
+    ],
+    "edit": [
+     {
+      "ms": 825.043,
+      "bytes": 18
+     },
+     {
+      "ms": 756.619,
+      "bytes": 18
+     },
+     {
+      "ms": 773.233,
+      "bytes": 18
+     },
+     {
+      "ms": 751.421,
+      "bytes": 18
+     },
+     {
+      "ms": 736.4,
+      "bytes": 18
+     }
+    ],
+    "shared edit": [
+     {
+      "ms": 618.705,
+      "bytes": 18
+     },
+     {
+      "ms": 618.24,
+      "bytes": 18
+     },
+     {
+      "ms": 604.583,
+      "bytes": 18
+     },
+     {
+      "ms": 609.042,
+      "bytes": 18
+     },
+     {
+      "ms": 627.868,
+      "bytes": 18
+     }
+    ]
+   },
+   "Bun": {
+    "fresh": [
+     {
+      "ms": 41.868,
+      "bytes": 19972
+     },
+     {
+      "ms": 45.927,
+      "bytes": 19981
+     },
+     {
+      "ms": 40.48,
+      "bytes": 19891
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 43.506,
+      "bytes": 20089
+     },
+     {
+      "ms": 43.355,
+      "bytes": 19819
+     },
+     {
+      "ms": 41.277,
+      "bytes": 19801
+     },
+     {
+      "ms": 44.522,
+      "bytes": 19855
+     },
+     {
+      "ms": 40.943,
+      "bytes": 19810
+     },
+     {
+      "ms": 38.942,
+      "bytes": 19846
+     },
+     {
+      "ms": 39.592,
+      "bytes": 19828
+     },
+     {
+      "ms": 40.299,
+      "bytes": 19792
+     },
+     {
+      "ms": 42.477,
+      "bytes": 19981
+     },
+     {
+      "ms": 40.019,
+      "bytes": 19864
+     }
+    ],
+    "edit": [
+     {
+      "ms": 40.609,
+      "bytes": 19855
+     },
+     {
+      "ms": 40.875,
+      "bytes": 19891
+     },
+     {
+      "ms": 45.427,
+      "bytes": 19972
+     },
+     {
+      "ms": 41.342,
+      "bytes": 19882
+     },
+     {
+      "ms": 41.344,
+      "bytes": 19927
+     }
+    ],
+    "shared edit": [
+     {
+      "ms": 44.533,
+      "bytes": 19918
+     },
+     {
+      "ms": 41.84,
+      "bytes": 19990
+     },
+     {
+      "ms": 40.133,
+      "bytes": 19801
+     },
+     {
+      "ms": 40.842,
+      "bytes": 19846
+     },
+     {
+      "ms": 41.349,
+      "bytes": 19891
+     }
+    ]
+   },
+   "Node": {
+    "fresh": [
+     {
+      "ms": 1506.86,
+      "bytes": 27785
+     },
+     {
+      "ms": 1365.821,
+      "bytes": 27816
+     },
+     {
+      "ms": 1356.204,
+      "bytes": 27801
+     }
+    ],
+    "unchanged": [
+     {
+      "ms": 1371.133,
+      "bytes": 27852
+     },
+     {
+      "ms": 1389.255,
+      "bytes": 27836
+     },
+     {
+      "ms": 1363.229,
+      "bytes": 27828
+     },
+     {
+      "ms": 1356.633,
+      "bytes": 27817
+     },
+     {
+      "ms": 1449.021,
+      "bytes": 27851
+     },
+     {
+      "ms": 1415.674,
+      "bytes": 27779
+     },
+     {
+      "ms": 1367.466,
+      "bytes": 27807
+     },
+     {
+      "ms": 1382.914,
+      "bytes": 27758
+     },
+     {
+      "ms": 1311.518,
+      "bytes": 27838
+     },
+     {
+      "ms": 1349.941,
+      "bytes": 27802
+     }
+    ],
+    "edit": [
+     {
+      "ms": 1376.745,
+      "bytes": 27839
+     },
+     {
+      "ms": 1369.357,
+      "bytes": 27853
+     },
+     {
+      "ms": 1399.476,
+      "bytes": 27817
+     },
+     {
+      "ms": 1339.027,
+      "bytes": 27862
+     },
+     {
+      "ms": 1422.466,
+      "bytes": 27832
+     }
+    ],
+    "shared edit": [
+     {
+      "ms": 1370.11,
+      "bytes": 27831
+     },
+     {
+      "ms": 1351.48,
+      "bytes": 27840
+     },
+     {
+      "ms": 1322.543,
+      "bytes": 27819
+     },
+     {
+      "ms": 1337.473,
+      "bytes": 27818
+     },
+     {
+      "ms": 1316.214,
+      "bytes": 27783
+     }
+    ]
+   }
+  }
+ },
+ "resources": {
+  "1,000 tests, 1 file": {
+   "Amy": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 34766848,
+       "memory of the largest process": 33259520,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34586624,
+       "memory of the largest process": 33275904,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34914304,
+       "memory of the largest process": 33275904,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 34979840,
+       "memory of the largest process": 33275904,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35094528,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34799616,
+       "memory of the largest process": 33308672,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34816000,
+       "memory of the largest process": 33259520,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34816000,
+       "memory of the largest process": 33308672,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 34832384,
+       "memory of the largest process": 33325056,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34832384,
+       "memory of the largest process": 33325056,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34766848,
+       "memory of the largest process": 33325056,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35094528,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35258368,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34766848,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35094528,
+       "memory of the largest process": 33259520,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35094528,
+       "memory of the largest process": 33275904,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34947072,
+       "memory of the largest process": 33325056,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35078144,
+       "memory of the largest process": 33374208,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35110912,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35094528,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34832384,
+       "memory of the largest process": 33325056,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35110912,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35438592,
+       "memory of the largest process": 33275904,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35274752,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35274752,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 35094528,
+       "memory of the largest process": 33325056,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34816000,
+       "memory of the largest process": 33259520,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 34799616,
+       "memory of the largest process": 33390592,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     0,
+     0
+    ],
+    "added by all edits": [
+     0,
+     0
+    ]
+   },
+   "Rust": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 329613312,
+       "memory of the largest process": 285999104,
+       "written to files, at least": 33361920,
+       "written to the disk, at least": 32464896,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 339378176,
+       "memory of the largest process": 283148288,
+       "written to files, at least": 31608832,
+       "written to the disk, at least": 29851648,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 330153984,
+       "memory of the largest process": 282624000,
+       "written to files, at least": 30568448,
+       "written to the disk, at least": 29851648,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 25952256,
+       "memory of the largest process": 21823488,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 25853952,
+       "memory of the largest process": 21725184,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 25985024,
+       "memory of the largest process": 21872640,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 26001408,
+       "memory of the largest process": 21839872,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 25903104,
+       "memory of the largest process": 21774336,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 298106880,
+       "memory of the largest process": 245088256,
+       "written to files, at least": 28086272,
+       "written to the disk, at least": 27844608,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305823744,
+       "memory of the largest process": 244645888,
+       "written to files, at least": 30679040,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 306380800,
+       "memory of the largest process": 244776960,
+       "written to files, at least": 30838784,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305987584,
+       "memory of the largest process": 244531200,
+       "written to files, at least": 29630464,
+       "written to the disk, at least": 27844608,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 303677440,
+       "memory of the largest process": 244547584,
+       "written to files, at least": 31002624,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 306003968,
+       "memory of the largest process": 244613120,
+       "written to files, at least": 30703616,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 304742400,
+       "memory of the largest process": 244547584,
+       "written to files, at least": 28438528,
+       "written to the disk, at least": 27844608,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305414144,
+       "memory of the largest process": 244613120,
+       "written to files, at least": 30711808,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305070080,
+       "memory of the largest process": 244301824,
+       "written to files, at least": 31309824,
+       "written to the disk, at least": 29933568,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 304939008,
+       "memory of the largest process": 244613120,
+       "written to files, at least": 28192768,
+       "written to the disk, at least": 27844608,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 306298880,
+       "memory of the largest process": 244776960,
+       "written to files, at least": 30695424,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305561600,
+       "memory of the largest process": 244563968,
+       "written to files, at least": 28061696,
+       "written to the disk, at least": 27844608,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305856512,
+       "memory of the largest process": 244563968,
+       "written to files, at least": 30699520,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305348608,
+       "memory of the largest process": 244891648,
+       "written to files, at least": 30707712,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305315840,
+       "memory of the largest process": 244465664,
+       "written to files, at least": 30691328,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305512448,
+       "memory of the largest process": 244383744,
+       "written to files, at least": 28061696,
+       "written to the disk, at least": 27844608,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305250304,
+       "memory of the largest process": 244695040,
+       "written to files, at least": 28057600,
+       "written to the disk, at least": 27844608,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 303480832,
+       "memory of the largest process": 244629504,
+       "written to files, at least": 30646272,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 305414144,
+       "memory of the largest process": 244449280,
+       "written to files, at least": 30670848,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 303349760,
+       "memory of the largest process": 244776960,
+       "written to files, at least": 30654464,
+       "written to the disk, at least": 30457856,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     36659200,
+     122
+    ],
+    "added by all edits": [
+     82747392,
+     1060
+    ]
+   },
+   "Go": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 182714368,
+       "memory of the largest process": 148848640,
+       "written to files, at least": 14733373,
+       "written to the disk, at least": 14299136,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 190267392,
+       "memory of the largest process": 155648000,
+       "written to files, at least": 14548993,
+       "written to the disk, at least": 14299136,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 193757184,
+       "memory of the largest process": 158662656,
+       "written to files, at least": 14893273,
+       "written to the disk, at least": 11079680,
+       "temporary files": 9125888
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 129417216,
+       "memory of the largest process": 96092160,
+       "written to files, at least": 3813172,
+       "written to the disk, at least": 3776512,
+       "temporary files": 3694592
+      },
+      {
+       "memory of all processes": 129384448,
+       "memory of the largest process": 95993856,
+       "written to files, at least": 3813172,
+       "written to the disk, at least": 3776512,
+       "temporary files": 3694592
+      },
+      {
+       "memory of all processes": 128532480,
+       "memory of the largest process": 96239616,
+       "written to files, at least": 3837748,
+       "written to the disk, at least": 3297280,
+       "temporary files": 3694592
+      },
+      {
+       "memory of all processes": 127041536,
+       "memory of the largest process": 96305152,
+       "written to files, at least": 3829556,
+       "written to the disk, at least": 3297280,
+       "temporary files": 3694592
+      },
+      {
+       "memory of all processes": 129843200,
+       "memory of the largest process": 96763904,
+       "written to files, at least": 3755828,
+       "written to the disk, at least": 143360,
+       "temporary files": 3694592
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 183975936,
+       "memory of the largest process": 150929408,
+       "written to files, at least": 14889177,
+       "written to the disk, at least": 14700544,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 187809792,
+       "memory of the largest process": 153632768,
+       "written to files, at least": 14880985,
+       "written to the disk, at least": 13824000,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 192495616,
+       "memory of the largest process": 158908416,
+       "written to files, at least": 14528513,
+       "written to the disk, at least": 13824000,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 188907520,
+       "memory of the largest process": 156909568,
+       "written to files, at least": 14540705,
+       "written to the disk, at least": 9285632,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 189546496,
+       "memory of the largest process": 157302784,
+       "written to files, at least": 14864601,
+       "written to the disk, at least": 14708736,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 187006976,
+       "memory of the largest process": 153681920,
+       "written to files, at least": 14876889,
+       "written to the disk, at least": 14700544,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 192512000,
+       "memory of the largest process": 158007296,
+       "written to files, at least": 14880985,
+       "written to the disk, at least": 14704640,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 192299008,
+       "memory of the largest process": 158547968,
+       "written to files, at least": 14868697,
+       "written to the disk, at least": 14700544,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 188481536,
+       "memory of the largest process": 156172288,
+       "written to files, at least": 14901465,
+       "written to the disk, at least": 14704640,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 192151552,
+       "memory of the largest process": 157908992,
+       "written to files, at least": 14901465,
+       "written to the disk, at least": 14704640,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 189300736,
+       "memory of the largest process": 154681344,
+       "written to files, at least": 14860505,
+       "written to the disk, at least": 9691136,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 186990592,
+       "memory of the largest process": 152666112,
+       "written to files, at least": 14684221,
+       "written to the disk, at least": 14303232,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 190955520,
+       "memory of the largest process": 157155328,
+       "written to files, at least": 14889177,
+       "written to the disk, at least": 14704640,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 192839680,
+       "memory of the largest process": 160006144,
+       "written to files, at least": 14622781,
+       "written to the disk, at least": 14299136,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 186875904,
+       "memory of the largest process": 153698304,
+       "written to files, at least": 14872793,
+       "written to the disk, at least": 14704640,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 189939712,
+       "memory of the largest process": 155664384,
+       "written to files, at least": 14577725,
+       "written to the disk, at least": 10649600,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 191479808,
+       "memory of the largest process": 158121984,
+       "written to files, at least": 14872637,
+       "written to the disk, at least": 14299136,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 191004672,
+       "memory of the largest process": 156745728,
+       "written to files, at least": 14926041,
+       "written to the disk, at least": 14704640,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 189825024,
+       "memory of the largest process": 157433856,
+       "written to files, at least": 14897369,
+       "written to the disk, at least": 13172736,
+       "temporary files": 9125888
+      },
+      {
+       "memory of all processes": 188940288,
+       "memory of the largest process": 155582464,
+       "written to files, at least": 14807101,
+       "written to the disk, at least": 14299136,
+       "temporary files": 9125888
+      }
+     ]
+    },
+    "kept after the first run": [
+     5451776,
+     11
+    ],
+    "added by all edits": [
+     109035520,
+     220
+    ]
+   },
+   "Bun": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 23494656,
+       "memory of the largest process": 24150016,
+       "written to files, at least": 217088,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24166400,
+       "memory of the largest process": 24166400,
+       "written to files, at least": 217088,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24068096,
+       "memory of the largest process": 24068096,
+       "written to files, at least": 212992,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 22462464,
+       "memory of the largest process": 22462464,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 21692416,
+       "memory of the largest process": 22478848,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 21528576,
+       "memory of the largest process": 22446080,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 22462464,
+       "memory of the largest process": 22462464,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 21528576,
+       "memory of the largest process": 22429696,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 24133632,
+       "memory of the largest process": 24133632,
+       "written to files, at least": 212992,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23904256,
+       "memory of the largest process": 24150016,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24166400,
+       "memory of the largest process": 24166400,
+       "written to files, at least": 208896,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23887872,
+       "memory of the largest process": 24150016,
+       "written to files, at least": 212992,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24150016,
+       "memory of the largest process": 24150016,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23805952,
+       "memory of the largest process": 24035328,
+       "written to files, at least": 212992,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24018944,
+       "memory of the largest process": 24018944,
+       "written to files, at least": 204800,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23887872,
+       "memory of the largest process": 24166400,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23232512,
+       "memory of the largest process": 24133632,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23183360,
+       "memory of the largest process": 24051712,
+       "written to files, at least": 200704,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23183360,
+       "memory of the largest process": 24051712,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24051712,
+       "memory of the largest process": 24051712,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23216128,
+       "memory of the largest process": 24068096,
+       "written to files, at least": 204800,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23789568,
+       "memory of the largest process": 24068096,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24002560,
+       "memory of the largest process": 24002560,
+       "written to files, at least": 200704,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24231936,
+       "memory of the largest process": 24231936,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24035328,
+       "memory of the largest process": 24035328,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24051712,
+       "memory of the largest process": 24051712,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 24035328,
+       "memory of the largest process": 24035328,
+       "written to files, at least": 196608,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23216128,
+       "memory of the largest process": 24051712,
+       "written to files, at least": 221184,
+       "written to the disk, at least": 192512,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     192512,
+     1
+    ],
+    "added by all edits": [
+     3850240,
+     20
+    ]
+   },
+   "Node": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 227655680,
+       "memory of the largest process": 156352512,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 229883904,
+       "memory of the largest process": 158121984,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 224149504,
+       "memory of the largest process": 156942336,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 223051776,
+       "memory of the largest process": 155222016,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 221151232,
+       "memory of the largest process": 154107904,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 228573184,
+       "memory of the largest process": 158072832,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 227409920,
+       "memory of the largest process": 156106752,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 225869824,
+       "memory of the largest process": 155336704,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 229326848,
+       "memory of the largest process": 157466624,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 227868672,
+       "memory of the largest process": 156368896,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 230277120,
+       "memory of the largest process": 158384128,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 229965824,
+       "memory of the largest process": 158220288,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 227786752,
+       "memory of the largest process": 156139520,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 223346688,
+       "memory of the largest process": 155959296,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 227966976,
+       "memory of the largest process": 156614656,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 226082816,
+       "memory of the largest process": 154501120,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 228802560,
+       "memory of the largest process": 157286400,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 228524032,
+       "memory of the largest process": 156680192,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 228278272,
+       "memory of the largest process": 156680192,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 228868096,
+       "memory of the largest process": 157335552,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 225574912,
+       "memory of the largest process": 154042368,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 226066432,
+       "memory of the largest process": 154566656,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 223805440,
+       "memory of the largest process": 156221440,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 227885056,
+       "memory of the largest process": 156172288,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 227590144,
+       "memory of the largest process": 155992064,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 229097472,
+       "memory of the largest process": 157204480,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 228687872,
+       "memory of the largest process": 157007872,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 229408768,
+       "memory of the largest process": 157532160,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     0,
+     0
+    ],
+    "added by all edits": [
+     0,
+     0
+    ]
+   }
+  },
+  "1,000 tests, 100 files": {
+   "Amy": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 51462144,
+       "memory of the largest process": 48660480,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51888128,
+       "memory of the largest process": 48889856,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51691520,
+       "memory of the largest process": 48971776,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 51396608,
+       "memory of the largest process": 49266688,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52084736,
+       "memory of the largest process": 48824320,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52084736,
+       "memory of the largest process": 48955392,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51101696,
+       "memory of the largest process": 48955392,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51544064,
+       "memory of the largest process": 48971776,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 52297728,
+       "memory of the largest process": 48726016,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51380224,
+       "memory of the largest process": 48939008,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52281344,
+       "memory of the largest process": 48889856,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51298304,
+       "memory of the largest process": 49086464,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52084736,
+       "memory of the largest process": 49070080,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52084736,
+       "memory of the largest process": 49135616,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51478528,
+       "memory of the largest process": 49201152,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52035584,
+       "memory of the largest process": 49086464,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52264960,
+       "memory of the largest process": 49086464,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51494912,
+       "memory of the largest process": 49070080,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51773440,
+       "memory of the largest process": 49119232,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52248576,
+       "memory of the largest process": 48857088,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51691520,
+       "memory of the largest process": 49086464,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52002816,
+       "memory of the largest process": 48070656,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51904512,
+       "memory of the largest process": 48726016,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52068352,
+       "memory of the largest process": 48349184,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 52084736,
+       "memory of the largest process": 49315840,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51478528,
+       "memory of the largest process": 48365568,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51544064,
+       "memory of the largest process": 48791552,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 51494912,
+       "memory of the largest process": 48906240,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     0,
+     0
+    ],
+    "added by all edits": [
+     0,
+     0
+    ]
+   },
+   "Rust": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 332955648,
+       "memory of the largest process": 261357568,
+       "written to files, at least": 38182912,
+       "written to the disk, at least": 35065856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 334069760,
+       "memory of the largest process": 260767744,
+       "written to files, at least": 37736448,
+       "written to the disk, at least": 35065856,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 333709312,
+       "memory of the largest process": 260521984,
+       "written to files, at least": 37654528,
+       "written to the disk, at least": 35065856,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 26083328,
+       "memory of the largest process": 22020096,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 25985024,
+       "memory of the largest process": 21839872,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 26001408,
+       "memory of the largest process": 21921792,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 25985024,
+       "memory of the largest process": 21921792,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 26099712,
+       "memory of the largest process": 21970944,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 286048256,
+       "memory of the largest process": 227655680,
+       "written to files, at least": 28893184,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 287703040,
+       "memory of the largest process": 227409920,
+       "written to files, at least": 29024256,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 287784960,
+       "memory of the largest process": 227475456,
+       "written to files, at least": 28971008,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 287965184,
+       "memory of the largest process": 227246080,
+       "written to files, at least": 29487104,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288178176,
+       "memory of the largest process": 227196928,
+       "written to files, at least": 29741056,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 287948800,
+       "memory of the largest process": 227213312,
+       "written to files, at least": 28979200,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288096256,
+       "memory of the largest process": 227246080,
+       "written to files, at least": 28987392,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 289259520,
+       "memory of the largest process": 227508224,
+       "written to files, at least": 28930048,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288161792,
+       "memory of the largest process": 227344384,
+       "written to files, at least": 28925952,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 287260672,
+       "memory of the largest process": 227590144,
+       "written to files, at least": 28991488,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288292864,
+       "memory of the largest process": 227442688,
+       "written to files, at least": 28925952,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288620544,
+       "memory of the largest process": 227557376,
+       "written to files, at least": 28966912,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288096256,
+       "memory of the largest process": 227311616,
+       "written to files, at least": 28983296,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288047104,
+       "memory of the largest process": 227164160,
+       "written to files, at least": 30859264,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288112640,
+       "memory of the largest process": 227262464,
+       "written to files, at least": 29130752,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288489472,
+       "memory of the largest process": 227524608,
+       "written to files, at least": 28971008,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288587776,
+       "memory of the largest process": 227459072,
+       "written to files, at least": 31260672,
+       "written to the disk, at least": 28614656,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 287145984,
+       "memory of the largest process": 227442688,
+       "written to files, at least": 30638080,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288194560,
+       "memory of the largest process": 227295232,
+       "written to files, at least": 30781440,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 288161792,
+       "memory of the largest process": 227475456,
+       "written to files, at least": 29147136,
+       "written to the disk, at least": 28618752,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     41967616,
+     518
+    ],
+    "added by all edits": [
+     124313600,
+     5020
+    ]
+   },
+   "Go": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 189972480,
+       "memory of the largest process": 156827648,
+       "written to files, at least": 14819261,
+       "written to the disk, at least": 14327808,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 188661760,
+       "memory of the largest process": 155664384,
+       "written to files, at least": 14925913,
+       "written to the disk, at least": 10719232,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 192167936,
+       "memory of the largest process": 159023104,
+       "written to files, at least": 14647229,
+       "written to the disk, at least": 14323712,
+       "temporary files": 9138176
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 128679936,
+       "memory of the largest process": 96239616,
+       "written to files, at least": 3813044,
+       "written to the disk, at least": 3760128,
+       "temporary files": 3678208
+      },
+      {
+       "memory of all processes": 128548864,
+       "memory of the largest process": 96157696,
+       "written to files, at least": 3817140,
+       "written to the disk, at least": 3760128,
+       "temporary files": 3678208
+      },
+      {
+       "memory of all processes": 129253376,
+       "memory of the largest process": 96862208,
+       "written to files, at least": 3796660,
+       "written to the disk, at least": 3760128,
+       "temporary files": 3678208
+      },
+      {
+       "memory of all processes": 127877120,
+       "memory of the largest process": 96223232,
+       "written to files, at least": 3808948,
+       "written to the disk, at least": 3297280,
+       "temporary files": 3678208
+      },
+      {
+       "memory of all processes": 128368640,
+       "memory of the largest process": 96894976,
+       "written to files, at least": 3849908,
+       "written to the disk, at least": 3792896,
+       "temporary files": 3678208
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 192266240,
+       "memory of the largest process": 158580736,
+       "written to files, at least": 14930009,
+       "written to the disk, at least": 9236480,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191545344,
+       "memory of the largest process": 158351360,
+       "written to files, at least": 14643133,
+       "written to the disk, at least": 12808192,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191660032,
+       "memory of the largest process": 158646272,
+       "written to files, at least": 14983257,
+       "written to the disk, at least": 13221888,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 188416000,
+       "memory of the largest process": 155254784,
+       "written to files, at least": 14930009,
+       "written to the disk, at least": 14733312,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 192741376,
+       "memory of the largest process": 160268288,
+       "written to files, at least": 14516097,
+       "written to the disk, at least": 14319616,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 185909248,
+       "memory of the largest process": 152764416,
+       "written to files, at least": 14901337,
+       "written to the disk, at least": 14729216,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191987712,
+       "memory of the largest process": 159268864,
+       "written to files, at least": 14368545,
+       "written to the disk, at least": 8835072,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191430656,
+       "memory of the largest process": 158433280,
+       "written to files, at least": 14889049,
+       "written to the disk, at least": 14729216,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 188006400,
+       "memory of the largest process": 154484736,
+       "written to files, at least": 14913625,
+       "written to the disk, at least": 14716928,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191512576,
+       "memory of the largest process": 158367744,
+       "written to files, at least": 14684093,
+       "written to the disk, at least": 14323712,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 187924480,
+       "memory of the largest process": 155074560,
+       "written to files, at least": 14917721,
+       "written to the disk, at least": 14729216,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 190267392,
+       "memory of the largest process": 156975104,
+       "written to files, at least": 14843837,
+       "written to the disk, at least": 14319616,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 189349888,
+       "memory of the largest process": 156319744,
+       "written to files, at least": 14520253,
+       "written to the disk, at least": 10690560,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 189628416,
+       "memory of the largest process": 157024256,
+       "written to files, at least": 14958525,
+       "written to the disk, at least": 6078464,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191152128,
+       "memory of the largest process": 158384128,
+       "written to files, at least": 14856125,
+       "written to the disk, at least": 14319616,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191954944,
+       "memory of the largest process": 159318016,
+       "written to files, at least": 15089753,
+       "written to the disk, at least": 9711616,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 185384960,
+       "memory of the largest process": 152059904,
+       "written to files, at least": 14643073,
+       "written to the disk, at least": 14319616,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 182943744,
+       "memory of the largest process": 150323200,
+       "written to files, at least": 15003737,
+       "written to the disk, at least": 14729216,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 191905792,
+       "memory of the largest process": 158531584,
+       "written to files, at least": 15052889,
+       "written to the disk, at least": 14733312,
+       "temporary files": 9138176
+      },
+      {
+       "memory of all processes": 190889984,
+       "memory of the largest process": 158433280,
+       "written to files, at least": 14958681,
+       "written to the disk, at least": 11096064,
+       "temporary files": 9138176
+      }
+     ]
+    },
+    "kept after the first run": [
+     5472256,
+     12
+    ],
+    "added by all edits": [
+     109363200,
+     220
+    ]
+   },
+   "Bun": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 23199744,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23298048,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23298048,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 23216128,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23298048,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23248896,
+       "memory of the largest process": 23314432,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23232512,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 23232512,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 22888448,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23265280,
+       "memory of the largest process": 23265280,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23265280,
+       "memory of the largest process": 23314432,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23298048,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23298048,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23216128,
+       "memory of the largest process": 23265280,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23232512,
+       "memory of the largest process": 23265280,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23265280,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23265280,
+       "memory of the largest process": 23265280,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23298048,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23281664,
+       "memory of the largest process": 23281664,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 23216128,
+       "memory of the largest process": 23265280,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 22839296,
+       "memory of the largest process": 23298048,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     0,
+     0
+    ],
+    "added by all edits": [
+     0,
+     0
+    ]
+   },
+   "Node": {
+    "states": {
+     "fresh": [
+      {
+       "memory of all processes": 879443968,
+       "memory of the largest process": 94797824,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 885981184,
+       "memory of the largest process": 94683136,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 892715008,
+       "memory of the largest process": 94371840,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "unchanged": [
+      {
+       "memory of all processes": 875593728,
+       "memory of the largest process": 94339072,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 886865920,
+       "memory of the largest process": 94912512,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 888651776,
+       "memory of the largest process": 94633984,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 859275264,
+       "memory of the largest process": 93831168,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 866418688,
+       "memory of the largest process": 94814208,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ],
+     "edit": [
+      {
+       "memory of all processes": 870760448,
+       "memory of the largest process": 94519296,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 836026368,
+       "memory of the largest process": 94289920,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 874135552,
+       "memory of the largest process": 94928896,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 862126080,
+       "memory of the largest process": 94535680,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 890683392,
+       "memory of the largest process": 94453760,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 878624768,
+       "memory of the largest process": 94420992,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 851738624,
+       "memory of the largest process": 95256576,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 843300864,
+       "memory of the largest process": 94781440,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 869793792,
+       "memory of the largest process": 95076352,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 870760448,
+       "memory of the largest process": 94650368,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 879706112,
+       "memory of the largest process": 94191616,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 895483904,
+       "memory of the largest process": 94093312,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 851886080,
+       "memory of the largest process": 94371840,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 866156544,
+       "memory of the largest process": 94912512,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 849379328,
+       "memory of the largest process": 94027776,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 856621056,
+       "memory of the largest process": 94371840,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 823033856,
+       "memory of the largest process": 94748672,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 866484224,
+       "memory of the largest process": 93929472,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 854589440,
+       "memory of the largest process": 93962240,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      },
+      {
+       "memory of all processes": 846135296,
+       "memory of the largest process": 93978624,
+       "written to files, at least": 0,
+       "written to the disk, at least": 0,
+       "temporary files": 0
+      }
+     ]
+    },
+    "kept after the first run": [
+     0,
+     0
+    ],
+    "added by all edits": [
+     0,
+     0
+    ]
+   }
+  }
+ }
+}

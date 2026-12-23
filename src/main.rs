@@ -5,6 +5,7 @@ mod check;
 mod codegen;
 mod events;
 mod excerpt;
+mod heap;
 mod hir;
 mod intern;
 mod layout;
@@ -13,11 +14,14 @@ mod lex;
 mod load;
 mod look;
 mod lsp;
+mod memory;
+mod native;
 mod parse;
 mod places;
 mod pool;
 mod powers;
 mod source;
+mod test;
 mod types;
 mod watch;
 
@@ -28,10 +32,14 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap;
+
 const USAGE: &str = "usage:
   amy run <file.amy> [args...]     compile if anything changed, and run
   amy watch <file.amy> [args...]   run, and again whenever a file of the program changes. It compiles
                                    without optimizing, to start sooner
+  amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
   amy lsp                          answer an editor on standard input and output
@@ -42,9 +50,11 @@ const USAGE: &str = "usage:
 
 /// The compiler recurses over syntax trees, whose depth the parser bounds. This is enough stack
 /// for that bound even in debug builds.
+const STACK: usize = 256 << 20;
+
 fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| {
-        let worker = std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, f);
+        let worker = std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, f);
         worker.expect("cannot start compiler thread").join().unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
 }
@@ -57,12 +67,16 @@ fn main() -> ExitCode {
         args.remove(1);
     }
     let mode = if sanitize { Mode::Sanitized } else { Mode::Fast };
+    // For programs that are compiled more often than they run for long.
+    let soon = if mode == Mode::Fast { Mode::Quick } else { mode };
     let result = match args[..] {
         // Not for people: how `run` and `watch` start what they compiled.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["load", ref program @ ..] if !program.is_empty() => load::run(program).map(|never| match never {}),
         ["run", file, ref rest @ ..] => run(file, mode, rest).map(|never| match never {}),
-        ["watch", file, ref rest @ ..] => watch::watch(file, if sanitize { Mode::Sanitized } else { Mode::Quick }, rest).map(|never| match never {}),
+        ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
+        ["test"] => test::test(None, soon),
+        ["test", path] if !path.starts_with('-') => test::test(Some(path), soon),
         ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
         ["lsp"] | ["lsp", "--stdio"] => Ok(lsp::serve()),
@@ -88,7 +102,7 @@ fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, Strin
 }
 
 fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
-    let Generated { ir, libraries } = compile(file, mode, &mut Vec::new())?;
+    let Generated { ir, libraries, .. } = compile(file, mode, &mut Vec::new())?;
     build::finish(build::start(&mut build::clang(mode), output, &libraries)?, &ir)
 }
 

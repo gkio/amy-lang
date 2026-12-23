@@ -7,9 +7,10 @@ use super::closure::FnType;
 use super::{node, Checker, Decl, Item};
 use crate::ast::{Expr, ExprKind, Mode, TyExpr, TyKind};
 use crate::hir::{E, K};
+use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, Types, NULL, T, U8, VOID};
+use crate::types::{Ty, NULL, T, U8, VOID};
 
 impl Checker<'_> {
     /// Whether C passes values of this type the way that Amy does.
@@ -44,7 +45,7 @@ impl Checker<'_> {
             ExprKind::Null if null => Ok(node(K::Null, want, span)),
             ExprKind::Null => err(span, "this function cannot be left out; if C allows that, declare the parameter as `(...) | null`"),
             ExprKind::Arrow(arrow) => {
-                let wanted = FnType { params: types, ret };
+                let wanted = FnType { params: types, ret, fails: false };
                 let closure = self.arrow(arrow, wanted, span)?;
                 let T::Closure(made, _) = *self.types.kind(closure.ty) else { unreachable!("an arrow function has a type of its own") };
                 if let Some(name) = self.closures[made].captured {
@@ -91,7 +92,7 @@ impl Checker<'_> {
             T::Int { .. } | T::Float(_) | T::Ptr(_) => return Ok(e),
             _ => return self.not_extra(e.ty, span),
         };
-        let wider = Types::named(wider).expect("a type of the language");
+        let wider = self.named[&Name::new(wider)];
         Ok(node(K::Cast(e.into()), wider, span))
     }
 

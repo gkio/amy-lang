@@ -3,12 +3,12 @@ use crate::ast::{BinOp, Library, UnOp};
 use crate::build::Mode;
 use crate::check::{Extern, Program};
 use crate::hir::{Callee, Function, Intrinsic, E, K, L};
+use crate::intern::{Map, Set};
 use crate::layout::{layouts, scalar, sharing, Layout};
 use crate::places::Places;
 use crate::powers::powers_of_ten;
 use crate::source::{Sources, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 /// What the library calls before the program ends because of a panic. This does what is still to be done, once there
 /// was anything. `cleanup/registry.amy` keeps the function for it, in the first field of its `Registry`.
@@ -30,8 +30,7 @@ const NO_CLEAN_UP: &str = "define internal void @amy_cleanUp(ptr %text, i64 %len
 const VIEW: &str = "{ ptr, i64 }";
 
 /// What the standard library declares as `extern` but gets from here: an argument of the program as
-/// C text, or null after the last, the upper half of a 128-bit product, the number of zeros at either end
-/// of a number, the places where new boxes come from, how many of the next 16 bytes can be copied into or out of JSON text as they are, the
+/// C text, or null after the last, the upper half of a 128-bit product, the places where new boxes come from, the
 /// `Output` of the program, and the random numbers for hashes.
 const HELPERS: &str = "
 @amy.output = internal global [9 x i64] zeroinitializer
@@ -47,6 +46,18 @@ define internal ptr @amy_argument(i64 %i) nounwind {
   %argument = load ptr, ptr %place
   ret ptr %argument
 }
+define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
+  %x = zext i64 %a to i128
+  %y = zext i64 %b to i128
+  %product = mul nuw i128 %x, %y
+  %shifted = lshr i128 %product, 64
+  %half = trunc nuw i128 %shifted to i64
+  ret i64 %half
+}
+";
+
+/// The same for what takes special instructions. A program that runs from memory gets it from `native.rs`.
+const SPECIAL: &str = "
 define internal i64 @amy_matches(ptr %one, ptr %two, i8 %a, i8 %b) alwaysinline nounwind {
   %x = load <64 x i8>, ptr %one, align 1
   %y = load <64 x i8>, ptr %two, align 1
@@ -105,14 +116,6 @@ define internal i1 @amy_arePlain(i64 %a, i64 %b) alwaysinline nounwind {
   %plain = icmp eq i16 %mask, 0
   ret i1 %plain
 }
-define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
-  %x = zext i64 %a to i128
-  %y = zext i64 %b to i128
-  %product = mul nuw i128 %x, %y
-  %shifted = lshr i128 %product, 64
-  %half = trunc nuw i128 %shifted to i64
-  ret i64 %half
-}
 declare i64 @llvm.ctlz.i64(i64, i1)
 declare i64 @llvm.cttz.i64(i64, i1)
 define internal i64 @amy_leadingZeros(i64 %n) alwaysinline nounwind {
@@ -124,6 +127,7 @@ define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
   ret i64 %count
 }
 ";
+const SPECIAL_NAMES: [&str; 6] = ["amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
 
 /// What the standard library declares as `extern` for some of what it does. Each is left out of programs that do not call it.
 const OPTIONAL: &[(&str, &str)] = &[
@@ -137,12 +141,17 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_maximum", "declare double @llvm.maximum.f64(double, double)\ndefine internal double @amy_maximum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.maximum.f64(double %a, double %b)\n  ret double %n\n}\n"),
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
     // For what C may do on another thread. Those that change something order everything around them.
     ("amy_load", "define internal i64 @amy_load(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p acquire, align 8\n  ret i64 %n\n}\n"),
     ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
     ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
     ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
 ];
+
+/// Those of them that are instructions for `native.rs`.
+const IN_MEMORY: [&str; 2] = ["amy_frame", "amy_calls"];
+const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @amy_places() nounwind {\n  %places = call ptr @amy_unpack(ptr @amy.places)\n  ret ptr %places\n}\n";
 
 /// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
 /// Where a function becomes part of its caller, the list of that call is put in front of those in the function. So each
@@ -167,11 +176,11 @@ define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
 /// The function returning the table that `powers_of_ten` makes. Few programs need it.
 const POWERS: &str = "amy_powersOfTen";
 
-/// The entry point.
+/// The entry point of the file with this number, instead of NUMBER.
 const MAIN: &str = "
-define i32 @main(i32 %count, ptr %arguments) nounwind {
+define i32 @mainNUMBER(i32 %count, ptr %arguments) nounwind {
   store ptr %arguments, ptr @amy.arguments
-  %status = call i32 @amy.main()
+  %status = call i32 @amy.mainNUMBER()
   call void @amy.finish()
   ret i32 %status
 }
@@ -202,14 +211,52 @@ pub struct Generated {
     pub ir: String,
     /// By name, such as "z" for libz.
     pub libraries: Vec<String>,
+    /// For a program in memory, the calls that a failure can come from.
+    pub places: Vec<u8>,
 }
 
 pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
+    module(program, sources, mode, false)
+}
+
+/// The same for `native.rs`, which has some functions of its own instead of what only LLVM knows.
+pub fn generate_for_memory(program: &Program, sources: &Sources, mode: Mode) -> Generated {
+    module(program, sources, mode, true)
+}
+
+fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> Generated {
     let layouts = layouts(&program.types, &program.shapes);
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
     let attributes = if mode == Mode::Sanitized { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), asked: HashSet::new(), stored: HashMap::new(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
+    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", POWERS];
+    let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
+    let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
+    let mut g = Gen {
+        p: program,
+        mode,
+        attributes,
+        stops,
+        calls,
+        ordinary,
+        places: Places::default(),
+        layouts,
+        sharing,
+        sources,
+        module: HELPERS.to_string(),
+        strings: 0,
+        declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).map(|name| name.to_string()).collect(),
+        asked: Set::default(),
+        called: Set::default(),
+        stored: Map::default(),
+        known: Set::default(),
+        wanted: Vec::new(),
+        loops: 0,
+        code: Code::default(),
+    };
+    if !in_memory {
+        g.module.push_str(SPECIAL);
+    }
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -219,33 +266,43 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
     if mode == Mode::Sanitized {
         g.want(Wanted::Function(program.panic));
     }
-    g.function(None, &program.main);
+    // What tells the files apart, if there are several.
+    let names = if let [_] = program.mains[..] { vec![String::new()] } else { (0..program.mains.len()).map(|n| format!(".{n}")).collect() };
+    for (main, name) in program.mains.iter().zip(&names) {
+        g.function(None, main, &format!("@amy.main{name}"));
+    }
     let finish = g.symbol(program.finish);
     g.want(Wanted::Function(program.finish));
     g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{ call void {finish}() ret void }}\n"));
     // Only what the program can reach. Generating one function can ask for more.
     while let Some(id) = g.wanted.pop() {
         match id {
-            Wanted::Function(id) => g.function(Some(id), &program.functions[id]),
+            Wanted::Function(id) => g.function(Some(id), &program.functions[id], &g.symbol(id)),
             Wanted::Drop(ty) => g.drop_function(ty, false),
             Wanted::DropBox(ty) => g.drop_function(ty, true),
             Wanted::ForC(id) => g.function_for_c(id),
             Wanted::Table(id) => g.table(id),
         }
     }
-    if g.module.contains(&format!("@{POWERS}(")) {
+    if g.called.contains(POWERS) {
         g.powers();
     }
-    if g.module.contains("@amy_places(") {
-        g.texts();
+    let mut places = Vec::new();
+    if g.called.contains("amy_places") {
+        if in_memory {
+            places = g.places.pack(sources);
+            g.module.push_str(PLACES_LATER);
+        } else {
+            g.texts();
+        }
     }
-    if g.module.contains("@amy_cleanUp(") {
-        g.module.push_str(if g.module.contains("@amy_cleanups(") { CLEAN_UP } else { NO_CLEAN_UP });
+    if g.called.contains("amy_cleanUp") {
+        g.module.push_str(if g.called.contains("amy_cleanups") { CLEAN_UP } else { NO_CLEAN_UP });
     }
     // What a terminal is asked for its size with.
     let request = if cfg!(target_os = "linux") { "21523" } else { "1074295912" };
-    for (name, definition) in OPTIONAL {
-        if g.module.contains(&format!("@{name}(")) {
+    for (name, definition) in optional {
+        if g.called.contains(name) {
             if *name == "amy_window" {
                 g.declare("ioctl", "i32 @ioctl(i32, i64, ...)");
             }
@@ -256,13 +313,15 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
     let main = main.replace("PANIC", &g.symbol(program.panic));
     // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
     let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
-    g.module.push_str(&main);
+    for name in names {
+        g.module.push_str(&main.replace("NUMBER", &name));
+    }
     g.module.push_str(TAGS);
     for id in FIRST_LOOP..FIRST_LOOP + g.loops {
         writeln!(g.module, "!{id} = distinct !{{!{id}, !6}}").unwrap();
     }
     let libraries = g.libraries();
-    Generated { ir: g.module, libraries }
+    Generated { ir: g.module, libraries, places }
 }
 
 struct Gen<'a> {
@@ -271,24 +330,25 @@ struct Gen<'a> {
     /// Attributes of every generated function.
     attributes: &'static str,
     /// Functions in or below which the program can fail, and what each function calls.
-    stops: HashSet<Wanted>,
-    calls: HashMap<Wanted, Vec<Wanted>>,
+    stops: Set<Wanted>,
+    calls: Map<Wanted, Vec<Wanted>>,
     /// Those that do more than report a failure.
-    ordinary: HashSet<Wanted>,
+    ordinary: Set<Wanted>,
     places: Places,
-    layouts: HashMap<Ty, Layout>,
+    layouts: Map<Ty, Layout>,
     /// Types whose values can be where one of another type was.
-    sharing: HashSet<Ty>,
+    sharing: Set<Ty>,
     sources: &'a Sources,
     module: String,
     strings: u32,
     /// The names of the types that values in tables have.
-    stored: HashMap<String, String>,
-    declared: HashSet<String>,
-    /// The files whose `extern` functions are called.
-    asked: HashSet<usize>,
+    stored: Map<String, String>,
+    declared: Set<String>,
+    /// The files whose `extern` functions are called, and the names of these functions.
+    asked: Set<usize>,
+    called: Set<&'static str>,
     /// Functions called so far, and those among them still to be generated.
-    known: HashSet<Wanted>,
+    known: Set<Wanted>,
     wanted: Vec<Wanted>,
     /// How many loops have a hint for LLVM.
     loops: usize,
@@ -327,7 +387,7 @@ struct Code {
     id: Option<usize>,
     params: Vec<L>,
     /// The calls after which it has nothing left to do.
-    last: HashSet<*const E>,
+    last: Set<*const E>,
     takes_address: bool,
     exit: Exit,
     /// Its LLVM return type.
@@ -354,7 +414,13 @@ struct Code {
     /// The arguments of calls to `push` that need not look for room.
     roomy: Vec<*const E>,
     /// The addresses of local variables that are not in a slot of their own.
-    homes: HashMap<usize, String>,
+    homes: Map<usize, String>,
+}
+
+/// An argument of a call. A view is passed as an address and a length.
+enum Passed {
+    Whole(String),
+    Halves(String, String),
 }
 
 /// The size of a part of a table, its LLVM type and its value.
@@ -390,12 +456,12 @@ const FIRST_LOOP: usize = 7;
 /// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
 /// out of memory is not a reason: nearly everything can. Also returns what each function calls, and which functions do
 /// more than report a failure. A report does not say where in itself it was.
-fn stops(program: &Program, mode: Mode) -> (HashSet<Wanted>, HashMap<Wanted, Vec<Wanted>>, HashSet<Wanted>) {
+fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>>, Set<Wanted>) {
     fn visit(e: &E, look: &mut impl FnMut(&E)) {
         look(e);
         e.each(&mut |child| visit(child, look));
     }
-    let (mut stops, mut calls) = (HashSet::new(), HashMap::new());
+    let (mut stops, mut calls) = (Set::default(), Map::default());
     for (id, f) in program.functions.iter().enumerate() {
         let id = Wanted::Function(id);
         let mut called = Vec::new();
@@ -426,7 +492,7 @@ fn stops(program: &Program, mode: Mode) -> (HashSet<Wanted>, HashMap<Wanted, Vec
         let parts = fields.iter().filter(|(_, field)| program.shapes.needs_drop(*field)).map(|(_, field)| Wanted::Drop(*field));
         calls.insert(Wanted::Drop(*ty), parts.chain(program.shapes.drops.get(ty).map(|id| Wanted::Function(*id))).collect());
     }
-    let mut callers: HashMap<Wanted, Vec<Wanted>> = HashMap::new();
+    let mut callers: Map<Wanted, Vec<Wanted>> = Map::default();
     for (caller, called) in &calls {
         for one in called {
             callers.entry(*one).or_default().push(*caller);
@@ -437,12 +503,14 @@ fn stops(program: &Program, mode: Mode) -> (HashSet<Wanted>, HashMap<Wanted, Vec
         next.extend(callers.get(&id).into_iter().flatten().filter(|caller| stops.insert(**caller)));
     }
     let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
-    visit(&program.main.code, &mut |e| {
-        if let K::Call(Callee::Fn(id), _) | K::Code(id) | K::ForC(id, _) = e.k {
-            next.push(Wanted::Function(id));
-        }
-    });
-    let mut ordinary: HashSet<Wanted> = next.iter().copied().collect();
+    for main in &program.mains {
+        visit(&main.code, &mut |e| {
+            if let K::Call(Callee::Fn(id), _) | K::Code(id) | K::ForC(id, _) = e.k {
+                next.push(Wanted::Function(id));
+            }
+        });
+    }
+    let mut ordinary: Set<Wanted> = next.iter().copied().collect();
     while let Some(id) = next.pop() {
         if ![program.panic, program.outside, program.report].map(Wanted::Function).contains(&id) {
             next.extend(calls[&id].iter().filter(|called| ordinary.insert(**called)));
@@ -459,7 +527,7 @@ fn takes_address(e: &E) -> bool {
 }
 
 /// Finds the calls after which a function has nothing left to do. With `last`, that is so after `e`.
-fn last_calls(e: &E, last: bool, found: &mut HashSet<*const E>) {
+fn last_calls(e: &E, last: bool, found: &mut Set<*const E>) {
     match &e.k {
         K::Call(..) if last => {
             found.insert(e);
@@ -539,9 +607,9 @@ struct Counted<'a> {
     limit: &'a E,
     body: &'a E,
     /// Variables that may change in a round, not counting what they borrow and the items of arrays.
-    changed: HashSet<L>,
+    changed: Set<L>,
     /// Variables through which anything may change in a round.
-    touched: HashSet<L>,
+    touched: Set<L>,
 }
 
 impl<'a> Counted<'a> {
@@ -549,7 +617,7 @@ impl<'a> Counted<'a> {
         let K::Bin(BinOp::Lt, counter, limit) = &cond.k else { return None };
         let K::OpAssign(BinOp::Add, stepped, one) = &step.k else { return None };
         let (K::Local(counter), K::Local(stepped), K::Int(1)) = (&counter.k, &stepped.k, &one.k) else { return None };
-        let (mut changed, mut touched) = (HashSet::new(), HashSet::new());
+        let (mut changed, mut touched) = (Set::default(), Set::default());
         if counter != stepped || limit.ty != I64 || !changes(body, &mut changed, &mut touched) || touched.contains(counter) {
             return None;
         }
@@ -699,7 +767,7 @@ fn declares(e: &E, l: L) -> bool {
 
 /// Collects the variables that `e` may change, and those through which it may change something. False if it contains
 /// a loop, or if what it changes cannot be told.
-fn changes(e: &E, changed: &mut HashSet<L>, touched: &mut HashSet<L>) -> bool {
+fn changes(e: &E, changed: &mut Set<L>, touched: &mut Set<L>) -> bool {
     match &e.k {
         K::Loop { .. } => return false,
         K::Let(l, _) => {
@@ -741,6 +809,25 @@ fn has_uneven_steps([cond, body, step]: [&E; 3]) -> bool {
         found
     }
     visit(step, cond) || visit(body, cond)
+}
+
+/// The names of what there is most of, since formatting takes longer than all else.
+fn numbered(prefix: &str, number: impl TryInto<u64>) -> String {
+    let mut name = String::with_capacity(prefix.len() + 7);
+    name.push_str(prefix);
+    push_number(&mut name, number);
+    name
+}
+
+fn push_number(text: &mut String, number: impl TryInto<u64>) {
+    let mut left = number.try_into().ok().expect("what is counted is not negative");
+    let (mut digits, mut count) = ([0; 20], 0);
+    while left > 0 || count == 0 {
+        digits[count] = b'0' + (left % 10) as u8;
+        left /= 10;
+        count += 1;
+    }
+    text.extend(digits[..count].iter().rev().map(|digit| *digit as char));
 }
 
 macro_rules! emit {
@@ -793,7 +880,10 @@ impl Gen<'_> {
     }
 
     fn symbol(&self, id: usize) -> String {
-        format!("@\"{}.{id}\"", self.p.names[id])
+        let mut symbol = ["@\"", &self.p.names[id], "."].concat();
+        push_number(&mut symbol, id);
+        symbol.push('"');
+        symbol
     }
 
     fn want(&mut self, function: Wanted) {
@@ -862,26 +952,31 @@ impl Gen<'_> {
 
     /// The texts from which a failure learns where it is, in the form of a struct with four strings.
     fn texts(&mut self) {
-        let texts = self.places.texts();
+        let texts = self.places.texts(self.sources);
         let fields = texts.map(|text| format!("{{ ptr, i64, i64 }} {{ ptr {}, i64 {}, i64 0 }}", self.string(&text), text.len()));
         writeln!(self.module, "@amy.places = internal constant [4 x {{ ptr, i64, i64 }}] [{}]", fields.join(", ")).unwrap();
         writeln!(self.module, "define internal ptr @amy_places() alwaysinline nounwind {{\n  ret ptr @amy.places\n}}").unwrap();
     }
 
     /// Generates a function of the program, or its top level if it has no number.
-    fn function(&mut self, id: Option<usize>, f: &Function) {
+    fn function(&mut self, id: Option<usize>, f: &Function, symbol: &str) {
         let exit = match id {
             None => Exit::Status,
             Some(_) if f.fails => Exit::Error,
             Some(_) => Exit::Value,
         };
-        let symbol = id.map_or("@amy.main".into(), |id| self.symbol(id));
         let returned = if exit == Exit::Status { "i32".into() } else { self.returned(f.ret, f.fails) };
-        let mut last = HashSet::new();
-        last_calls(&f.code, true, &mut last);
-        self.code = Code { id, params: f.params.clone(), last, takes_address: takes_address(&f.code), exit, returned, block: "entry".into(), ..Code::default() };
+        // The memory of the last function is as good as new.
+        let [mut slots, mut body] = [&mut self.code.slots, &mut self.code.body].map(std::mem::take);
+        slots.clear();
+        body.clear();
+        self.code = Code { id, params: f.params.clone(), exit, returned, block: "entry".into(), slots, body, ..Code::default() };
+        if self.mode == Mode::Fast {
+            last_calls(&f.code, true, &mut self.code.last);
+            self.code.takes_address = takes_address(&f.code);
+        }
         for (l, local) in f.locals.iter().enumerate() {
-            self.slot(&format!("%s{l}"), local.ty);
+            self.slot(&numbered("%s", l), local.ty);
         }
         let mut params = Vec::new();
         if let Some(Layout { size, align, .. }) = self.layout(f.ret) {
@@ -889,9 +984,9 @@ impl Gen<'_> {
         }
         // A returned borrow is the one way a borrowed address can outlive the call, or in std a plain address.
         let returns_borrow = self.p.types.is_borrow(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
-        let captures = if returns_borrow { "" } else { " nocapture" };
+        let captures = if returns_borrow { "" } else { self.hint(" nocapture") };
         for l in &f.params {
-            let (ty, slot) = (f.locals[*l].ty, format!("%s{l}"));
+            let (ty, slot) = (f.locals[*l].ty, numbered("%s", *l));
             if self.ll(ty) == VIEW {
                 // Two parameters, since only a plain pointer can be promised not to alias.
                 params.push(format!("ptr{}{captures} %p{l}, i64 %p{l}.length", self.promises(ty)));
@@ -926,7 +1021,7 @@ impl Gen<'_> {
             _ => "",
         };
         let frame = self.frame(id.map(Wanted::Function));
-        write!(self.module, "\ndefine internal {returned} {symbol}({params}) {inlining}{}{frame} {{\nentry:\n{slots}{body}}}\n", self.attributes).unwrap();
+        self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, " {\nentry:\n", slots, body, "}\n"]);
     }
 
     /// The attribute of functions that can be on the way to a failure.
@@ -945,7 +1040,9 @@ impl Gen<'_> {
             return String::new();
         }
         let name = self.code.id.map_or("main", |id| &self.p.names[id]);
-        format!(" [ \"deopt\"(i32 {}) ]", self.places.call(self.sources, name, span, points))
+        let mut place = numbered(" [ \"deopt\"(i32 ", self.places.call(self.sources, name, span, points));
+        place.push_str(") ]");
+        place
     }
 
     /// What comes before and after a call of one of the program's functions, so that a failure can tell where it was.
@@ -976,7 +1073,7 @@ impl Gen<'_> {
     /// Whether what `called` calls includes the function being generated.
     fn leads_back(&self, called: Wanted) -> bool {
         let this = self.code.id.map(Wanted::Function);
-        let (mut seen, mut next) = (HashSet::from([called]), vec![called]);
+        let (mut seen, mut next) = (Set::from_iter([called]), vec![called]);
         while let Some(function) = next.pop() {
             if Some(function) == this {
                 return true;
@@ -1017,20 +1114,25 @@ impl Gen<'_> {
 
     fn constant_name(&mut self) -> String {
         self.strings += 1;
-        format!("@text.{}", self.strings - 1)
+        numbered("@text.", self.strings - 1)
     }
 
     /// A private constant holding `text`.
     fn string(&mut self, text: &str) -> String {
         let name = self.constant_name();
-        let mut bytes = String::new();
-        for b in text.bytes() {
-            match b {
-                b'"' | b'\\' | 0..=31 | 127.. => write!(bytes, "\\{b:02X}").unwrap(),
-                _ => bytes.push(b as char),
+        self.module.extend([&name, " = private unnamed_addr constant ["]);
+        push_number(&mut self.module, text.len());
+        self.module.push_str(" x i8] c\"");
+        // What needs no escape is whole characters, but in between can be in the middle of one.
+        let mut start = 0;
+        for (at, b) in text.bytes().enumerate().filter(|(_, b)| matches!(b, b'"' | b'\\' | 0..=31 | 127..)) {
+            if start < at {
+                self.module.push_str(&text[start..at]);
             }
+            write!(self.module, "\\{b:02X}").unwrap();
+            start = at + 1;
         }
-        writeln!(self.module, "{name} = private unnamed_addr constant [{} x i8] c\"{bytes}\"", text.len()).unwrap();
+        self.module.extend([&text[start..], "\"\n"]);
         name
     }
 
@@ -1150,9 +1252,17 @@ impl Gen<'_> {
         }
     }
 
+    /// Something that only makes a program faster if LLVM optimizes it.
+    fn hint(&self, hint: &'static str) -> &'static str {
+        if self.mode == Mode::Quick { "" } else { hint }
+    }
+
     /// What the ownership rules guarantee about a borrowed parameter, for LLVM to rely on.
     /// Nothing else changes the memory during the call, and only a `mut` borrow changes it.
     fn promises(&self, t: Ty) -> String {
+        if self.mode == Mode::Quick {
+            return String::new();
+        }
         let (inner, access) = match *self.p.types.kind(t) {
             T::Ref(inner) => (inner, " readonly"),
             T::Mut(inner) => (inner, ""),
@@ -1179,15 +1289,16 @@ impl Gen<'_> {
 
     fn name(&mut self, prefix: &str) -> String {
         self.code.names += 1;
-        format!("{prefix}{}", self.code.names)
+        numbered(prefix, self.code.names)
     }
 
     fn slot(&mut self, name: &str, ty: Ty) {
-        let ty = match self.layout(ty) {
-            Some(l) => format!("[{} x i8], align {}", l.size, l.align),
-            None => self.ll(ty).to_string(),
-        };
-        writeln!(self.code.slots, "  {name} = alloca {ty}").unwrap();
+        let slots = &mut self.code.slots;
+        slots.extend(["  ", name, " = alloca "]);
+        match self.layouts.get(&ty) {
+            Some(l) => writeln!(slots, "[{} x i8], align {}", l.size, l.align).unwrap(),
+            None => self.code.slots.extend([self.ll(ty), "\n"]),
+        }
     }
 
     fn temporary(&mut self, ty: Ty) -> String {
@@ -1198,13 +1309,35 @@ impl Gen<'_> {
 
     /// Emits an instruction that produces a value.
     fn op(&mut self, instruction: std::fmt::Arguments) -> String {
+        let name = self.result();
+        writeln!(self.code.body, "{instruction}").unwrap();
+        name
+    }
+
+    /// The same, but faster, for what there is most of.
+    fn made(&mut self, parts: &[&str]) -> String {
+        let name = self.result();
+        self.code.body.extend(parts.iter().copied());
+        self.code.body.push('\n');
+        name
+    }
+
+    /// The same as `emit!`, but faster.
+    fn line(&mut self, parts: &[&str]) {
+        self.code.body.push_str("  ");
+        self.code.body.extend(parts.iter().copied());
+        self.code.body.push('\n');
+    }
+
+    /// Starts the line of an instruction that produces a value.
+    fn result(&mut self) -> String {
         let name = self.name("%v");
-        emit!(self, "{name} = {instruction}");
+        self.code.body.extend(["  ", &name, " = "]);
         name
     }
 
     fn label(&mut self, label: String) {
-        writeln!(self.code.body, "{label}:").unwrap();
+        self.code.body.extend([&label, ":\n"]);
         self.code.block = label;
     }
 
@@ -1280,7 +1413,7 @@ impl Gen<'_> {
         let raised = if alone { result.clone() } else { self.op(format_args!("extractvalue {returned} {result}, 1")) };
         let bad = self.op(format_args!("icmp ne ptr {raised}, null"));
         let [no, yes] = ["failed", "worked"].map(|l| self.name(l));
-        emit!(self, "br i1 {bad}, label %{no}, label %{yes}{UNLIKELY}");
+        emit!(self, "br i1 {bad}, label %{no}, label %{yes}{}", self.hint(UNLIKELY));
         self.label(no);
         emit!(self, "store ptr {raised}, ptr %s{error}");
         self.value(failed);
@@ -1335,6 +1468,7 @@ impl Gen<'_> {
             return copy;
         }
         match &e.k {
+            K::Int(n) if u64::try_from(*n).is_ok() => numbered("", *n),
             K::Int(n) => n.to_string(),
             K::Float(n) if self.ll(e.ty) == "float" => format!("0x{:016X}", (*n as f32 as f64).to_bits()),
             K::Float(n) => format!("0x{:016X}", n.to_bits()),
@@ -1347,11 +1481,11 @@ impl Gen<'_> {
             }
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
                 let (ty, tag, address) = (self.ll(e.ty), self.tag(e), self.address(e));
-                self.op(format_args!("load {ty}, ptr {address}{tag}"))
+                self.made(&["load ", ty, ", ptr ", &address, tag])
             }
             K::Table(id) => {
                 self.want(Wanted::Table(*id));
-                if self.ll(e.ty) == VIEW { self.op(format_args!("load {VIEW}, ptr @table.{id}{HEADER}")) } else { format!("@table.{id}") }
+                if self.ll(e.ty) == VIEW { self.op(format_args!("load {VIEW}, ptr @table.{id}{}", self.hint(HEADER))) } else { format!("@table.{id}") }
             }
             K::Borrow(a, _) if self.ll(e.ty) == VIEW => match &a.k {
                 K::Str(text) => {
@@ -1365,8 +1499,8 @@ impl Gen<'_> {
                 }
                 // The address and length an array starts with are all a borrow of it needs.
                 _ => {
-                    let address = self.address(a);
-                    self.op(format_args!("load {VIEW}, ptr {address}{HEADER}"))
+                    let (address, header) = (self.address(a), self.hint(HEADER));
+                    self.made(&["load ", VIEW, ", ptr ", &address, header])
                 }
             },
             K::Borrow(a, _) => self.address(a),
@@ -1460,6 +1594,12 @@ impl Gen<'_> {
             K::Loop { cond, step, body } => {
                 let end = self.name("end");
                 let parts = [&**cond, &**body, &**step];
+                if self.mode == Mode::Quick {
+                    // All else here is several versions of the loop, from which LLVM makes a faster one.
+                    self.round(parts, &end, true);
+                    self.label(end);
+                    return String::new();
+                }
                 let counted = Counted::new(&self.p.types, parts);
                 let counters = counted.as_ref().map(Counted::counters).unwrap_or_default();
                 let pushes = counted.as_ref().map(|c| c.pushes(&self.p.names)).unwrap_or_default();
@@ -1632,6 +1772,9 @@ impl Gen<'_> {
 
     /// What LLVM may know about reading and writing the place `e`.
     fn tag(&self, e: &E) -> &'static str {
+        if self.mode == Mode::Quick {
+            return "";
+        }
         let number = self.is_plain(e.ty);
         match &e.k {
             K::Field(array, _) if matches!(self.p.types.kind(array.ty), T::Struct(ARRAY, _)) => HEADER,
@@ -1718,9 +1861,9 @@ impl Gen<'_> {
         let grow = (0..self.p.functions.len()).find(grow).expect("`push` calls it");
         let address = self.value(array);
         let length = self.offset(&address, 8);
-        let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
+        let length = self.op(format_args!("load i64, ptr {length}{}", self.hint(HEADER)));
         let room = self.offset(&address, 16);
-        let room = self.op(format_args!("load i64, ptr {room}{HEADER}"));
+        let room = self.op(format_args!("load i64, ptr {room}{}", self.hint(HEADER)));
         let least = self.op(format_args!("add i64 {length}, {more}"));
         let full = self.op(format_args!("icmp slt i64 {room}, {least}"));
         let [small, fits] = ["small", "fits"].map(|l| self.name(l));
@@ -1737,9 +1880,9 @@ impl Gen<'_> {
     /// Adds an item to an array that is known to have room for it.
     fn push(&mut self, args: &[E]) {
         let (array, item) = (self.value(&args[0]), &args[1]);
-        let items = self.op(format_args!("load ptr, ptr {array}{HEADER}"));
+        let items = self.op(format_args!("load ptr, ptr {array}{}", self.hint(HEADER)));
         let length_at = self.offset(&array, 8);
-        let length = self.op(format_args!("load i64, ptr {length_at}{HEADER}"));
+        let length = self.op(format_args!("load i64, ptr {length_at}{}", self.hint(HEADER)));
         let size = self.size(item.ty);
         let to = self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {items}, i64 {length}"));
         if self.is_plain(item.ty) {
@@ -1749,7 +1892,7 @@ impl Gen<'_> {
             self.write(item, &to);
         }
         let length = self.op(format_args!("add i64 {length}, 1"));
-        emit!(self, "store i64 {length}, ptr {length_at}{HEADER}");
+        emit!(self, "store i64 {length}, ptr {length_at}{}", self.hint(HEADER));
     }
 
     /// Whether the values are numbers for LLVM, so that no address or length can be stored as one.
@@ -1808,7 +1951,7 @@ impl Gen<'_> {
             self.declare("llvm.memcpy.p0.p0.i64", "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
             emit!(self, "call void @llvm.memcpy.p0.p0.i64(ptr align {align} {address}, ptr align {align} {value}, i64 {size}, i1 false)");
         } else {
-            emit!(self, "store {} {value}, ptr {address}{tag}", self.ll(ty));
+            self.line(&["store ", self.ll(ty), " ", value, ", ptr ", address, tag]);
         }
         String::new()
     }
@@ -1960,12 +2103,16 @@ impl Gen<'_> {
         if bytes == 0 {
             return base.to_string();
         }
-        self.op(format_args!("getelementptr inbounds i8, ptr {base}, i64 {bytes}"))
+        let name = self.result();
+        self.code.body.extend(["getelementptr inbounds i8, ptr ", base, ", i64 "]);
+        push_number(&mut self.code.body, bytes);
+        self.code.body.push('\n');
+        name
     }
 
     /// Where `e` is stored; a value that is not stored anywhere is given a temporary.
     fn local(&self, l: usize) -> String {
-        self.code.homes.get(&l).cloned().unwrap_or_else(|| format!("%s{l}"))
+        self.code.homes.get(&l).cloned().unwrap_or_else(|| numbered("%s", l))
     }
 
     fn address(&mut self, e: &E) -> String {
@@ -2038,21 +2185,21 @@ impl Gen<'_> {
     /// The same for the text at this address. See `String` in std/core.amy for how a short one is stored.
     fn text_at(&mut self, address: &str) -> (String, String) {
         let room = self.offset(address, 16);
-        let room = self.op(format_args!("load i64, ptr {room}{HEADER}"));
-        let is_long = self.op(format_args!("icmp sge i64 {room}, 0"));
-        let top = self.op(format_args!("lshr i64 {room}, 56"));
-        let count = self.op(format_args!("and i64 {top}, 127"));
+        let room = self.made(&["load i64, ptr ", &room, self.hint(HEADER)]);
+        let is_long = self.made(&["icmp sge i64 ", &room, ", 0"]);
+        let top = self.made(&["lshr i64 ", &room, ", 56"]);
+        let count = self.made(&["and i64 ", &top, ", 127"]);
         let [long, end] = ["long", "text"].map(|l| self.name(l));
         // LLVM has to believe that this is unlikely, or it reads the length before it knows whether there is one. In a
         // short text that was just written, the processor would have to wait for those bytes.
         let before = self.code.block.clone();
-        emit!(self, "br i1 {is_long}, label %{long}, label %{end}{UNLIKELY}");
+        self.line(&["br i1 ", &is_long, ", label %", &long, ", label %", &end, self.hint(UNLIKELY)]);
         self.label(long.clone());
         let (items, length) = self.array_at(address);
-        emit!(self, "br label %{end}");
+        self.line(&["br label %", &end]);
         self.label(end);
-        let items = self.op(format_args!("phi ptr [ {address}, %{before} ], [ {items}, %{long} ]"));
-        (items, self.op(format_args!("phi i64 [ {count}, %{before} ], [ {length}, %{long} ]")))
+        let items = self.made(&["phi ptr [ ", address, ", %", &before, " ], [ ", &items, ", %", &long, " ]"]);
+        (items, self.made(&["phi i64 [ ", &count, ", %", &before, " ], [ ", &length, ", %", &long, " ]"]))
     }
 
     /// Where the items of an array or a text are that is at this address, and how many.
@@ -2061,14 +2208,15 @@ impl Gen<'_> {
     }
 
     fn array_at(&mut self, address: &str) -> (String, String) {
-        let items = self.op(format_args!("load ptr, ptr {address}{HEADER}"));
+        let header = self.hint(HEADER);
+        let items = self.made(&["load ptr, ptr ", address, header]);
         let length = self.offset(address, 8);
-        (items, self.op(format_args!("load i64, ptr {length}{HEADER}")))
+        (items, self.made(&["load i64, ptr ", &length, header]))
     }
 
     fn view(&mut self, items: &str, length: &str) -> String {
-        let half = self.op(format_args!("insertvalue {VIEW} poison, ptr {items}, 0"));
-        self.op(format_args!("insertvalue {VIEW} {half}, i64 {length}, 1"))
+        let half = self.made(&["insertvalue ", VIEW, " poison, ptr ", items, ", 0"]);
+        self.made(&["insertvalue ", VIEW, " ", &half, ", i64 ", length, ", 1"])
     }
 
     /// The address of an array's items and the index, once it is known to be in bounds.
@@ -2086,10 +2234,42 @@ impl Gen<'_> {
         (items, i)
     }
 
+    /// Generates an argument. Without LLVM to optimize it, a view should not be put together only to be taken apart.
+    fn passed(&mut self, e: &E) -> Passed {
+        if self.mode != Mode::Quick || self.ll(e.ty) != VIEW {
+            return Passed::Whole(self.value(e));
+        }
+        let (items, length) = match &e.k {
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
+                let address = self.address(e);
+                self.array_at(&address)
+            }
+            K::Borrow(whole, _) => match &whole.k {
+                K::Str(text) => (self.string(text.text()), text.text().len().to_string()),
+                K::Deref(view) if view.ty == e.ty => return self.passed(view),
+                _ => {
+                    let address = self.address(whole);
+                    self.items_at(whole, &address)
+                }
+            },
+            K::View(items, length) => (self.value(items), self.value(length)),
+            _ => {
+                let view = self.value(e);
+                self.halves(&view)
+            }
+        };
+        Passed::Halves(items, length)
+    }
+
+    fn halves(&mut self, view: &str) -> (String, String) {
+        let items = self.made(&["extractvalue ", VIEW, " ", view, ", 0"]);
+        (items, self.made(&["extractvalue ", VIEW, " ", view, ", 1"]))
+    }
+
     fn call(&mut self, call: &E, into: Option<&str>) -> String {
         let K::Call(callee, args) = &call.k else { unreachable!("only for calls") };
         let ret = call.ty;
-        let values: Vec<_> = args.iter().map(|a| (a.ty, self.value(a))).collect();
+        let values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
         let (mut tail, mut place) = ("", String::new());
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
@@ -2100,6 +2280,7 @@ impl Gen<'_> {
             Callee::Extern(id) => {
                 let external = &self.p.externs[*id];
                 self.asked.insert(external.module);
+                self.called.insert(external.name.text());
                 if external.noticeable {
                     let flush = self.symbol(self.p.flush);
                     self.want(Wanted::Function(self.p.flush));
@@ -2110,27 +2291,30 @@ impl Gen<'_> {
             }
             Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };
-        let mut list: Vec<_> = into.map(|to| format!("ptr {to}")).into_iter().collect();
-        for (t, v) in &values {
-            if self.ll(*t) == VIEW {
-                let items = self.op(format_args!("extractvalue {VIEW} {v}, 0"));
-                let length = self.op(format_args!("extractvalue {VIEW} {v}, 1"));
-                list.push(format!("ptr {items}, i64 {length}"));
+        let mut list = into.map_or(String::new(), |to| ["ptr ", to].concat());
+        for (ty, extension, value) in values {
+            let before = if list.is_empty() { "" } else { ", " };
+            if ty == VIEW {
+                let (items, length) = match value {
+                    Passed::Whole(view) => self.halves(&view),
+                    Passed::Halves(items, length) => (items, length),
+                };
+                list.extend([before, "ptr ", &items, ", i64 ", &length]);
             } else {
-                let extension = if external { self.extension(*t) } else { "" };
-                list.push(format!("{}{extension} {v}", self.ll(*t)));
+                let Passed::Whole(value) = value else { unreachable!("only views have two halves") };
+                list.extend([before, ty, if external { extension } else { "" }, " ", &value]);
             }
         }
         let extension = if external { self.extension(ret) } else { "" };
-        let (list, returned) = (list.join(", "), self.returned(ret, fails));
+        let returned = self.returned(ret, fails);
         if returned == "void" {
-            emit!(self, "{tail}call void {symbol}({list}){place}");
+            self.line(&[tail, "call void ", &symbol, "(", &list, ")", &place]);
             if ret == NEVER {
                 self.terminate(format_args!("unreachable"));
             }
             return String::new();
         }
-        self.op(format_args!("{tail}call{extension} {returned} {symbol}({list}){place}"))
+        self.made(&[tail, "call", extension, " ", &returned, " ", &symbol, "(", &list, ")", &place])
     }
 
     fn value_or_write(&mut self, e: &E, into: Option<&str>) -> String {

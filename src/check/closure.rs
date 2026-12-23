@@ -6,17 +6,19 @@
 //! with the one around it.
 use super::{node, Checker, Frame, Instance, State};
 use crate::ast::{Arrow, Expr, ExprKind, Mode};
-use crate::hir::{Binding, Callee, Local, E, K, L};
+use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, NEVER, T, VOID};
+use crate::types::{Ty, BOOL, NEVER, T, U8, VOID};
 
 /// An arrow function that has been checked.
 pub(super) struct Closure {
     /// Index into `Checker::instances`.
     pub function: usize,
     signature: FnType,
+    /// Whether an error can leave it.
+    fails: bool,
     /// Whether it changes an outer variable. Then only one borrow of it can exist at a time.
     pub exclusive: bool,
     /// The first outer variable that it uses.
@@ -30,6 +32,8 @@ pub(super) struct Closure {
 pub(super) struct FnType {
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// Whether an error may leave it.
+    pub fails: bool,
 }
 
 /// The function an arrow function is written in.
@@ -75,7 +79,7 @@ impl Checker<'_> {
         Ok(e)
     }
 
-    fn show_fn(&self, FnType { params, ret }: &FnType) -> String {
+    fn show_fn(&self, FnType { params, ret, .. }: &FnType) -> String {
         let params: Vec<_> = params.iter().map(|t| self.show(*t)).collect();
         format!("({}) => {}", params.join(", "), self.show(*ret))
     }
@@ -84,6 +88,7 @@ impl Checker<'_> {
         let mut frame = Frame::new(signature.ret);
         std::mem::swap(&mut self.f, &mut frame);
         self.f.outer = Some(Box::new(Outer { frame, captures: Vec::new(), span }));
+        self.f.fails = signature.fails;
         let body = self.arrow_body(&self.ast().arrows[id], &signature, span);
         let Outer { frame, captures, .. } = *self.f.outer.take().expect("set above");
         let mut inner = std::mem::replace(&mut self.f, frame);
@@ -103,6 +108,7 @@ impl Checker<'_> {
         self.closures.push(Closure {
             function: self.instances.len(),
             signature,
+            fails: inner.failed,
             exclusive: captures.iter().any(|c| c.changed),
             captured: captures.first().map(|c| self.f.locals[c.outer].name),
             unfinished: None,
@@ -185,8 +191,17 @@ impl Checker<'_> {
         let outer = std::mem::replace(&mut self.f, frame);
         let function = self.finish(params, code);
         self.f = outer;
-        self.instances[self.closures[id].function].state = State::Done(Box::new(function?));
+        self.instances[self.closures[id].function].state = State::Done(Box::new(Function { fails: self.closures[id].fails, ..function? }));
         Ok(())
+    }
+
+    /// What `run` in `std/test.amy` needs to know about the body of a test: its code, and whether it can fail.
+    pub(super) fn test_code(&mut self, passed: Ty, span: Span) -> [E; 2] {
+        let (T::Ref(ty) | T::Mut(ty)) = *self.types.kind(passed) else { unreachable!("functions are passed as borrows") };
+        let T::Closure(id, _) = *self.types.kind(ty) else { unreachable!("`test` takes a function") };
+        let Closure { function, fails, .. } = self.closures[id];
+        let code = self.types.add(T::Ptr(U8));
+        [node(K::Code(function), code, span), node(K::Bool(fails), BOOL, span)]
     }
 
     /// Calls the function that a parameter holds.
@@ -195,7 +210,7 @@ impl Checker<'_> {
         let T::Closure(id, _) = *self.types.kind(place.ty) else {
             return err(span, format!("`{}` is not a function", self.f.locals[l].name));
         };
-        let (function, FnType { params, ret }) = (self.closures[id].function, self.closures[id].signature.clone());
+        let (function, FnType { params, ret, .. }) = (self.closures[id].function, self.closures[id].signature.clone());
         let given = args.ids().len();
         if given != params.len() {
             let name = self.f.locals[l].name;
@@ -228,6 +243,11 @@ impl Checker<'_> {
 
     /// The local standing for an outer variable of this name.
     pub(super) fn captured(&mut self, name: Name) -> Option<L> {
+        // Most names are those of functions. They are not worth going outside for.
+        let mut frame = &self.f;
+        while !frame.visible.iter().any(|l| frame.locals[*l].name == name) {
+            frame = &frame.outer.as_ref()?.frame;
+        }
         let span = self.f.outer.as_ref()?.span;
         if let Some(c) = self.captures().iter().find(|c| self.f.locals[c.local].name == name) {
             return Some(c.local);

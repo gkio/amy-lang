@@ -112,7 +112,7 @@ pub struct Param {
     pub mode: Mode,
     /// Absent only for `this` and for arrow parameters typed by context.
     pub ty: Option<TyExpr>,
-    /// A literal to use when the caller leaves the argument out.
+    /// A literal to use when the caller leaves the argument out, or `__caller`.
     pub default: Option<Id<Expr>>,
     /// Whether the function may put another value in its place, rather than just change something in it.
     pub replaced: bool,

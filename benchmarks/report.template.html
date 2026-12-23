@@ -256,6 +256,15 @@ function starts() {
     bars("Slow starts (P99)", "Shorter bar = faster. 99 of 100 starts were at least this fast.", rows("p99"), milliseconds))
 }
 
+function tests() {
+  const suite = "1,000 tests, 100 files"
+  const rows = state => Object.entries(data.tests[suite]).map(([name, states]) => ({ name, value: states[state] }))
+  return el("div", { class: "cards" },
+    bars("Nothing changed", "Shorter bar = faster", rows("unchanged"), milliseconds),
+    bars("After changing one test", "Shorter bar = faster", rows("edit"), milliseconds),
+    bars("New project", "Shorter bar = faster. Everything has to be compiled.", rows("fresh"), milliseconds))
+}
+
 function progress() {
   const shown = data.history.slice(-7)
   const when = time => new Date(time * 1000).toLocaleString("en", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false })
@@ -319,6 +328,7 @@ function render() {
     section("JSON", "Three files that are used to compare JSON libraries everywhere. All but Bun and Node read them into values of known types; those make objects that can hold anything. simdjson only reads.", jsons()),
     section("A real program", "Reading the 4,821 files of VS Code. The program in Amy finds out which function uses which. The other two only read and parse the files here, but build a complete syntax tree, so this is not the same work.", calls()),
     section("Starting a program", `How long a program that prints one line takes from start to end, measured ${data.start.Amy.runs} times.`, starts()),
+    section("Running tests", "1,000 small tests in 100 files, from starting the command to its end.", tests()),
     section("Progress", "Amy compared with Rust, each time the results were published.", progress()),
     numbers(),
     el("section", {}, el("h2", {}, "How to read this"), el("dl", {}, ...facts.flatMap(([title, text]) => [el("dt", {}, title), el("dd", {}, text)]))))

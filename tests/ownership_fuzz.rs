@@ -717,6 +717,10 @@ fn compare(seed: u64, file: &Path) {
     let (_, optimised, _) = amy(&["run"], file);
     let differs = checked.lines().zip(optimised.lines()).find(|(a, b)| a != b);
     assert!(checked == optimised, "seed {seed}, program {}: optimising changes {differs:?}", file.display());
+    // For tests, Amy makes the machine code. There are none here, which it says after what the program printed.
+    let (_, own, errors) = amy(&["test"], file);
+    let differs = checked.lines().zip(own.lines()).find(|(a, b)| a != b);
+    assert!(own.starts_with(&checked), "seed {seed}, program {}: without clang, it differs {differs:?}\n{errors}", file.display());
 }
 
 /// A function with one loop, in which everything that decides about an access can change.

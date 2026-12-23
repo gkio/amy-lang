@@ -1,6 +1,7 @@
 //! Source text to tokens. Newlines matter only as statement terminators (`Token::nl`).
 use crate::intern::Name;
 use crate::source::{err, Res, Source, Span};
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sym {
@@ -113,7 +114,13 @@ pub struct Tokens {
 }
 
 pub fn lex(source: Source) -> Res<Tokens> {
-    let mut lexer = Lexer::new(source);
+    lex_without(source, Vec::new())
+}
+
+/// Leaves out some parts of the text, given in order, each of which starts where a token does.
+pub fn lex_without(source: Source, mut others: Vec<Range<usize>>) -> Res<Tokens> {
+    others.reverse();
+    let mut lexer = Lexer { others, ..Lexer::new(source) };
     lexer.run()?;
     Ok(lexer.out)
 }
@@ -140,6 +147,8 @@ struct Lexer {
     /// Whether to go on after a mistake.
     partly: bool,
     cursor: Option<usize>,
+    /// What to leave out, the next one last.
+    others: Vec<Range<usize>>,
 }
 
 pub fn is_word(b: u8) -> bool {
@@ -159,6 +168,7 @@ impl Lexer {
             closed: None,
             partly: false,
             cursor: None,
+            others: Vec::new(),
         }
     }
 
@@ -250,6 +260,9 @@ impl Lexer {
         loop {
             if self.cursor == Some(self.pos) {
                 return Ok(nl);
+            }
+            if let Some(other) = self.others.pop_if(|other| other.start == self.pos) {
+                self.pos = other.end;
             }
             match (self.peek(0), self.peek(1)) {
                 (b'\n', _) => {

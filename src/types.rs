@@ -1,8 +1,15 @@
 //! Interned types. A `Ty` is an index, so comparing and copying types is free.
-use std::collections::HashMap;
+use crate::intern::{Map, Name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ty(pub u32);
+
+impl Ty {
+    /// For tables, since types are numbered from 0.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum T {
@@ -97,7 +104,7 @@ struct Info {
 
 pub struct Types {
     infos: Vec<Info>,
-    index: HashMap<T, Ty>,
+    index: Map<T, Ty>,
     vars: Vec<Var>,
     /// Variables in the order they were solved, so a failed attempt can be undone.
     trail: Vec<usize>,
@@ -105,7 +112,7 @@ pub struct Types {
 
 impl Types {
     pub fn new() -> Self {
-        let mut t = Types { infos: Vec::new(), index: HashMap::new(), vars: Vec::new(), trail: Vec::new() };
+        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new() };
         for (_, kind) in NAMED {
             t.add(kind.clone());
         }
@@ -113,12 +120,8 @@ impl Types {
     }
 
     /// The types with a name that the program cannot declare.
-    pub fn names() -> impl Iterator<Item = &'static str> {
-        NAMED.iter().map(|(name, _)| *name)
-    }
-
-    pub fn named(name: &str) -> Option<Ty> {
-        NAMED.iter().position(|(n, _)| *n == name).map(|i| Ty(i as u32))
+    pub fn named() -> impl Iterator<Item = (Name, Ty)> {
+        (0..).zip(NAMED).map(|(i, (name, _))| (Name::new(name), Ty(i)))
     }
 
     pub fn add(&mut self, kind: T) -> Ty {
@@ -381,18 +384,22 @@ impl Types {
 mod tests {
     use super::*;
 
+    fn named(name: &str) -> Ty {
+        Types::named().find(|(known, _)| known.text() == name).expect("a built-in type").1
+    }
+
     #[test]
     fn named_constants_match_the_table() {
         let expected = [("void", VOID), ("never", NEVER), ("null", NULL), ("bool", BOOL), ("i64", I64), ("u8", U8), ("f64", F64), ("string", STR)];
         for (name, ty) in expected {
-            assert_eq!(Types::named(name), Some(ty), "{name}");
+            assert_eq!(named(name), ty, "{name}");
         }
     }
 
     #[test]
     fn integer_literals_adopt_the_type_they_meet() {
         let mut t = Types::new();
-        let i32 = Types::named("i32").unwrap();
+        let i32 = named("i32");
         let lit = t.var(true);
         let (xs, param) = (t.array(lit), t.array(i32));
         assert!(t.unify(xs, param));
@@ -423,12 +430,11 @@ mod tests {
     #[test]
     fn only_lossless_widening_is_implicit() {
         let t = Types::new();
-        let ty = |n| Types::named(n).unwrap();
         for (a, b, ok) in [
             ("i32", "i64", true), ("u8", "i16", true), ("u32", "u64", true), ("i32", "f64", true), ("f32", "f64", true),
             ("i64", "i32", false), ("i8", "u16", false), ("u64", "i64", false), ("i64", "f64", false), ("i32", "f32", false),
         ] {
-            assert_eq!(t.widens(ty(a), ty(b)), ok, "{a} to {b}");
+            assert_eq!(t.widens(named(a), named(b)), ok, "{a} to {b}");
         }
     }
 }

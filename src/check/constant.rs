@@ -3,10 +3,10 @@
 //! A number or a text is checked again at every use, as if it stood there. An array or a struct made of constants is
 //! a table: it exists once, in memory that nothing can change, and every use borrows it. In the file being run, one
 //! that no function uses is a variable like any other, so the statements there can change it or give it away.
-use super::{node, Checker, Constant, Frame, Group, Implied, Item};
+use super::{node, Checker, Constant, Entry, Frame, Group, Implied, Item};
 use crate::ast::*;
 use crate::hir::{E, K};
-use crate::intern::Name;
+use crate::intern::{Name, Set};
 use crate::pool::Id;
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, NEVER, T, VOID};
@@ -50,13 +50,15 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks all constants, once every name is known.
-    pub(super) fn check_constants(&mut self) {
+    pub(super) fn check_constants(&mut self, entries: &[Entry]) {
+        // In a part of a file, all of them are tables: what the other parts do with them does not show there.
+        let variables: Set<usize> = entries.iter().filter(|entry| entry.is_whole()).map(|entry| entry.file).collect();
         for id in 0..self.constants.len() {
             let Constant { module, span, kind, name, .. } = self.constants[id];
             let checked = if kind != Kind::Table {
                 self.f = Frame::new(VOID);
                 self.constant(id).and_then(|value| self.finish(Vec::new(), value)).err()
-            } else if module + 1 < self.modules.len() || self.modules[module].module.exported.contains(&name) || self.implied.contains(&Implied::Table(span)) {
+            } else if !variables.contains(&module) || self.modules[module].module.exported.contains(&name) || self.implied.contains(&Implied::Table(span)) {
                 self.table(id).err()
             } else {
                 None

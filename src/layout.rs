@@ -1,7 +1,7 @@
 //! Size, alignment and field offsets of every type.
 use crate::check::Shapes;
+use crate::intern::{Map, Set};
 use crate::types::{Ty, Types, T};
-use std::collections::{HashMap, HashSet};
 
 pub struct Layout {
     pub size: u64,
@@ -15,8 +15,8 @@ pub struct Layout {
 
 /// Lays out every struct type and choice, and those that hold what a closure uses. None contains itself other than in
 /// a box; the checker guarantees it.
-pub fn layouts(types: &Types, shapes: &Shapes) -> HashMap<Ty, Layout> {
-    let mut done = HashMap::new();
+pub fn layouts(types: &Types, shapes: &Shapes) -> Map<Ty, Layout> {
+    let mut done = Map::default();
     for ty in shapes.fields.keys() {
         size_align(types, shapes, &mut done, *ty);
     }
@@ -25,8 +25,8 @@ pub fn layouts(types: &Types, shapes: &Shapes) -> HashMap<Ty, Layout> {
 
 /// The types of values that are in a union or a box, whole or as a part. Where one was, there can be one of another type
 /// next.
-pub fn sharing(types: &Types, shapes: &Shapes) -> HashSet<Ty> {
-    let mut found = HashSet::new();
+pub fn sharing(types: &Types, shapes: &Shapes) -> Set<Ty> {
+    let mut found = Set::default();
     let mut next: Vec<Ty> = shapes.fields.keys().copied().filter(|t| types.is_union(*t) || shapes.recursive.contains(t)).collect();
     while let Some(ty) = next.pop() {
         if found.insert(ty) {
@@ -50,7 +50,7 @@ pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
     Some((size, size))
 }
 
-fn size_align(types: &Types, shapes: &Shapes, done: &mut HashMap<Ty, Layout>, t: Ty) -> (u64, u64) {
+fn size_align(types: &Types, shapes: &Shapes, done: &mut Map<Ty, Layout>, t: Ty) -> (u64, u64) {
     if let Some(scalar) = scalar(types, t) {
         return scalar;
     }

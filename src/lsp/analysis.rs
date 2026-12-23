@@ -74,7 +74,7 @@ impl Job {
         match self.task {
             Task::Check => {
                 let errors = match loader.read(&root) {
-                    Ok(()) => check::check(&loader.modules).err().unwrap_or_default(),
+                    Ok(files) => check::check(&files.modules, files.sources, &files.entries, None).err().unwrap_or_default(),
                     Err(d) => vec![d],
                 };
                 let mut problems: Vec<(String, Vec<Value>)> = Vec::new();
@@ -86,12 +86,12 @@ impl Job {
                     }
                 }
                 // In a folder that does not exist, a file has no identity yet.
-                let read: Vec<_> = loader.loads.iter().map(|(path, _)| uri::exact_uri(loader.identities.get(path).unwrap_or(path))).collect();
+                let read: Vec<_> = loader.loads.iter().map(|(path, _)| uri::exact_uri(loader.identity(path))).collect();
                 json!({ "read": read, "problems": problems })
             }
             Task::Hover(at) | Task::Definition(at) => {
-                let Ok(()) = loader.read_partly(&root, None) else { return Value::Null };
-                let (sources, meanings) = (&loader.sources, check::meanings(&loader.modules, at));
+                let Ok(files) = loader.read_partly(&root, None) else { return Value::Null };
+                let (sources, meanings) = (files.sources, check::meanings(&files.modules, files.sources, at));
                 let Some(first) = meanings.first() else { return Value::Null };
                 if let Task::Hover(_) = self.task {
                     let texts: Vec<_> = meanings.iter().map(|m| m.text.as_str()).collect();
@@ -103,9 +103,9 @@ impl Job {
                 if places.is_empty() { Value::Null } else { Value::Array(places) }
             }
             Task::Completion(at) => {
-                let Ok(()) = loader.read_partly(&root, Some(at)) else { return Value::Null };
-                let offers = check::offers(&loader.modules, at);
-                let source = loader.modules.last().expect("the file itself").source;
+                let Ok(files) = loader.read_partly(&root, Some(at)) else { return Value::Null };
+                let offers = check::offers(&files.modules, files.sources, at);
+                let source = files.modules.last().expect("the file itself").source;
                 let text = Text::new(source.text);
                 let word = source.text.as_bytes()[..at].iter().rev().take_while(|b| lex::is_word(**b)).count();
                 let range = range(text.position(at - word), text.position(at));

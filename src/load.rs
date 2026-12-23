@@ -3,15 +3,13 @@
 //! macOS examines every new executable before its first start. That takes about 0.2 s, longer than compiling most
 //! programs. It does not examine code that a process writes into its own memory. This only knows what the code
 //! generator makes of Amy programs. Where there is anything else, `None` says that it takes an executable.
+use crate::memory::{self, Library, Memory, PAGE};
 use crate::{build, look};
 use std::convert::Infallible;
 use std::ffi::{CStr, CString};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-
-/// Apple's processors protect memory in pages of this size.
-const PAGE: usize = 16 << 10;
 
 /// Runs a program in place of the compiler. `args` are the object file and then the arguments of the program.
 pub fn run(args: &[&str]) -> Result<Infallible, String> {
@@ -20,105 +18,15 @@ pub fn run(args: &[&str]) -> Result<Infallible, String> {
     if let Some((memory, code, main)) = load(&bytes) {
         drop(bytes);
         let args: Vec<CString> = args.iter().map(|a| CString::new(*a).expect("arguments contain no zero")).collect();
+        let code = memory.into_code(code).map_err(|error| look::error(&format!("cannot run {object}: {error}")))?;
+        memory::default_signals();
         // SAFETY: the code generator made the code, and `main` in `codegen.rs` has the type that `run` expects.
-        let error = unsafe { memory.run(code, main, &args) };
-        return Err(look::error(&format!("cannot run {object}: {error}")));
+        std::process::exit(unsafe { code.run(main, &args) });
     }
     let executable = build::link(Path::new(object))?;
     let error = Command::new(&executable).args(&args[1..]).exec();
     Err(look::error(&format!("cannot run {}: {error}", executable.display())))
 }
-
-/// Everything the compiler cannot check.
-mod memory {
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
-    use std::io::Error;
-
-    unsafe extern "C" {
-        fn mmap(address: *mut c_void, size: usize, access: c_int, flags: c_int, file: c_int, offset: i64) -> *mut c_void;
-        fn munmap(address: *mut c_void, size: usize) -> c_int;
-        fn mprotect(address: *mut c_void, size: usize, access: c_int) -> c_int;
-        fn sys_icache_invalidate(address: *mut c_void, size: usize);
-        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
-        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
-        fn signal(signal: c_int, action: usize) -> usize;
-    }
-    const READ_WRITE: c_int = 1 | 2;
-    const READ_EXECUTE: c_int = 1 | 4;
-    const PRIVATE_ANONYMOUS: c_int = 0x2 | 0x1000;
-    const RTLD_NOW: c_int = 2;
-    const DEFAULT: usize = 0;
-
-    /// Whole pages of zeros that nothing else uses.
-    pub struct Memory {
-        start: *mut u8,
-        size: usize,
-    }
-
-    impl Memory {
-        pub fn new(size: usize) -> Option<Memory> {
-            // SAFETY: asks for new memory, wherever there is some.
-            let start = unsafe { mmap(std::ptr::null_mut(), size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0) };
-            (start as isize != -1).then_some(Memory { start: start.cast(), size })
-        }
-
-        pub fn address(&self) -> u64 {
-            self.start as u64
-        }
-
-        pub fn bytes(&mut self) -> &mut [u8] {
-            // SAFETY: `new` got this many bytes, which are zero at first, and only `self` leads to them.
-            unsafe { std::slice::from_raw_parts_mut(self.start, self.size) }
-        }
-
-        /// Makes the first `code` bytes executable instead of writable and runs the `main` in them. Returns only if
-        /// that does not work.
-        ///
-        /// # Safety
-        /// They have to be whole pages of valid code, with a C `main` at `main`.
-        pub unsafe fn run(self, code: usize, main: usize, args: &[CString]) -> Error {
-            let mut pointers: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
-            pointers.push(std::ptr::null());
-            // SAFETY: the pages are inside the memory, and the caller vouches for what is in them. Rust ignores
-            // SIGPIPE and has its own SIGBUS and SIGSEGV; programs start with the defaults.
-            unsafe {
-                if mprotect(self.start.cast(), code, READ_EXECUTE) != 0 {
-                    return Error::last_os_error();
-                }
-                sys_icache_invalidate(self.start.cast(), code);
-                for number in [13, 10, 11] {
-                    signal(number, DEFAULT);
-                }
-                let main: extern "C" fn(c_int, *const *const c_char) -> c_int = std::mem::transmute(self.start.add(main));
-                std::process::exit(main(args.len() as c_int, pointers.as_ptr()))
-            }
-        }
-    }
-
-    impl Drop for Memory {
-        fn drop(&mut self) {
-            // SAFETY: `new` got it, and nothing that borrows it is left.
-            unsafe { munmap(self.start.cast(), self.size) };
-        }
-    }
-
-    pub struct Library(*mut c_void);
-
-    /// The address of a C function in it.
-    pub fn function(library: &Library, name: &CStr) -> Option<u64> {
-        // SAFETY: the text ends with a zero, and nothing closes a library.
-        let address = unsafe { dlsym(library.0, name.as_ptr()) };
-        (!address.is_null()).then_some(address as u64)
-    }
-
-    /// Opens a library for as long as the process lasts.
-    pub fn open(path: &CStr) -> Option<Library> {
-        // SAFETY: the text ends with a zero. Only libraries that came with the system are opened.
-        let library = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
-        (!library.is_null()).then_some(Library(library))
-    }
-}
-use memory::{Library, Memory};
 
 /// A part of the object file that the program needs in memory.
 struct Section {
@@ -156,6 +64,7 @@ fn load(object: &[u8]) -> Option<(Memory, usize, usize)> {
         return None;
     }
     let (mut headers, mut table) = (Vec::new(), None);
+    // Every process has this one already. The others are those that the linker would look for.
     let mut libraries = vec![memory::open(c"/usr/lib/libSystem.B.dylib")?];
     let mut at = 32;
     for _ in 0..size_at(object, 16)? {
@@ -206,10 +115,10 @@ fn load(object: &[u8]) -> Option<(Memory, usize, usize)> {
             // The system is further away than a call reaches, so there is a jump to it nearby: `ldr x16, .+8`, `br x16`
             // and the address. C puts an underscore before every name, and `dlsym` does so by itself.
             let name = CStr::from_bytes_with_nul(name.to_bytes_with_nul().strip_prefix(b"_")?).ok()?;
+            let function = libraries.iter().find_map(|library| memory::function_of(library, name))?;
             let jump = jumps + i * 16;
             bytes[jump..jump + 8].copy_from_slice(&0xd61f_0200_5800_0050_u64.to_le_bytes());
-            let found = libraries.iter().find_map(|library| memory::function(library, name))?;
-            bytes[jump + 8..jump + 16].copy_from_slice(&found.to_le_bytes());
+            bytes[jump + 8..jump + 16].copy_from_slice(&function.to_le_bytes());
             Some(base + jump as u64)
         });
         if name == c"_main" {

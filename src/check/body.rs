@@ -3,6 +3,7 @@ use super::{node, Checker, Implied, Item, Known};
 use crate::ast::*;
 use crate::hir::{Binding, Local, E, K, L};
 use crate::intern::Name;
+use crate::parse::CALLER;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
@@ -610,7 +611,7 @@ impl Checker<'_> {
         let Label::Value(id) = *label else { return None };
         let Expr { kind: ExprKind::Ident(name), span } = self.ast().exprs[id] else { return None };
         let declared = matches!(self.lookup(name), Some(Item::Struct(_) | Item::Union(_) | Item::Enum(_)));
-        let is_type = declared || Types::named(name.text()).is_some() || self.targs.iter().any(|(param, _)| *param == name);
+        let is_type = declared || self.named.contains_key(&name) || self.targs.iter().any(|(param, _)| *param == name);
         (is_type && self.local(name).is_none()).then_some(TyExpr { kind: TyKind::Name(name, List::default()), span })
     }
 
@@ -869,6 +870,8 @@ impl Checker<'_> {
                 (None, ExprKind::Ident(name)) if let Some(Item::Const(constant)) = self.lookup(name) => {
                     self.use_constant(constant, span)?
                 }
+                // Checked for its own sake. A call gives its place instead.
+                (None, ExprKind::Ident(name)) if name.text() == CALLER => node(K::Str(Name::new("")), STR, span),
                 (None, ExprKind::Ident(name)) => {
                     let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: other, .. } if self.declared(other).0 == name);
                     let msg = if matches!(self.lookup(name), Some(Item::Func(_))) {

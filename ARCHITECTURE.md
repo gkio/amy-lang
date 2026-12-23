@@ -14,6 +14,11 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
 | `load.rs` | runs object files from memory on Macs with Apple's processors |
 | `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
+| `test.rs` | `amy test`: compiles test files, runs them and starts again after a crash |
+| `test/find.rs`, `test/pieces.rs`, `check/part.rs` | which files are tests, how a big one is divided, and what a part of one does |
+| `test/orders.rs`, `test/log.rs`, `test/run.rs`, `test/report.rs` | what the process with the tests runs, what it tells, reading and printing that |
+| `native.rs`, `native/` | LLVM IR to machine code in memory without `clang`, for `amy test` |
+| `memory.rs`, `heap.rs` | what the compiler cannot check: machine code, shared memory, processes; and memory for threads that compile |
 | `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
 | `check/fail.rs` | `throw`, `try` and `catch` |
@@ -51,6 +56,48 @@ machine code is the same.
 `tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
 `run` and `build` optimize. The next `clang` is started before there is anything to compile, because starting it takes
 as long as compiling a small program.
+
+**A test runs where it is written.** `test(name, body)` calls `body` at once. The other ways were a list of tests that runs at the
+end, which would have to keep arrow functions after the variables they use are gone, and code that the compiler collects
+into a suite, which would change what a file means. This way, tests need nothing new from the language but the place of a call:
+a parameter of the standard library can have `__caller` as its default.
+
+**Tests do not go through `clang`.** Starting it takes 8 ms, and it needs far more time than everything before it. So
+`native.rs` turns the LLVM IR into machine code itself: one pass, no optimizing, the last few values in registers, and all else in
+memory. That is slower code, but most tests run for microseconds. It reads the IR that `clang` gets from `amy watch`, so there is only one code
+generator, which leaves out hints and versions of loops that only help an optimizer. `tests/native.rs` compares what programs print with what `clang` makes of them. It knows arm64 and x86-64, on macOS
+and Linux. What it does not know, such as libraries that need a linker, still becomes an executable.
+
+**A trace costs nothing until a program fails.** Every call has a number, and the texts that a trace shows for it, with excerpts of the source,
+take as long to make as the code of the call. So a program for tests only gets a list of positions, and calls the compiler, which is in
+the same process, for the texts.
+
+**Nothing of a test run stays on the disk.** There was a cache of compiled tests, with parts for each group of functions. Compiling all of it again now takes
+less time than finding, reading and loading the old programs did, so the cache went. With it went every question of whether an old
+program still fits.
+
+**A program with many entry points.** The files that a thread compiles become one program, in which each has a `main` of its own. What
+they share, such as the standard library, is compiled once. Each file still means what it does alone: files that add methods to types, or
+import each other, do not get into the same program, and if one has a mistake, the others are compiled without it.
+
+**A big file becomes several programs.** From 32 KB on, each thread compiles a part of the tests, and all run one after another. The
+first part makes the constants at the top of the file and shares their addresses. A thread skips the tests of
+the others without reading them, but only where a test stands between two others, since anything else could be part of
+something larger. If a file has more at its top level than constants, declarations and tests, or if anything is wrong with it, one thread compiles the whole
+file, and only that decides what is reported.
+
+**The process that runs the tests starts first.** A copy of a process with little memory takes little time, and tests can run while others are still compiled. The
+compiler writes machine code into memory that both share, and then what to run. If a test ends that process, a new copy goes on with the next file.
+
+**Threads share nothing while they compile.** Each has names, types and memory of its own. `heap.rs` gives every thread large pieces and never
+gives any back, which is only right for a process that ends soon. With the memory of the system, eight threads were slower than one on a Linux server: it grows the
+memory of each thread by 4 KB at a time and stops all others for that. If Linux says that programs wait for processors already, fewer threads
+do the work, as more would only wait as well.
+
+**A test program has to say that it got to its end.** The runner believes nothing else: not the status, which `quit(0)` makes 0, and not
+the results so far. The compiler adds a call at the end of the file that sends this. Messages go the same way as what tests
+print, so both stay in order, and start with a random number that the runner made up. Text of a test that looks like a
+message is therefore only text. What ends too early counts as failed.
 
 **LLVM is told what it cannot see.** Every read of the address or length of an array carries a tag, and so does
 every access to a number in an array or a struct. LLVM then knows that changing a number cannot change a

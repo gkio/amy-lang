@@ -1,5 +1,5 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
-use super::{node, Checker, Item};
+use super::{node, Checker, Decl, Item};
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Intrinsic, E, K};
 use crate::intern::Name;
@@ -302,7 +302,8 @@ impl Checker<'_> {
 
     fn apply(&mut self, target: Target, explicit: List<TyExpr>, args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
         let Target { decl: id, mut targs, receiver } = target;
-        let func = self.decls[id].func;
+        let Decl { func, module, .. } = self.decls[id];
+        let ast = &self.modules[module].module.ast;
         // The mathematics of the standard library cannot do any harm.
         let checked_by_hand = |c: &Self| c.extern_ids.get(&id).is_some_and(|at| c.externs[*at].pure);
         if func.body.is_none() && !self.in_unsafe() && !checked_by_hand(self) {
@@ -329,15 +330,17 @@ impl Checker<'_> {
                 self.types.rollback(before);
             }
         }
-        let mut params = func.params.iter().zip(signature.params);
+        let mut params = func.params.iter().zip(signature.params.iter().copied());
         let mut checked = Vec::new();
         if let Some(receiver) = receiver {
             let (this, _) = params.next().unwrap();
             checked.push(self.pass_to(this, receiver)?);
         }
-        let (most, given) = (params.len(), args.len());
+        // The places of calls come last, and the compiler fills them in.
+        let is_place = |p: &Param| p.default.is_some_and(|value| matches!(ast.exprs[value].kind, ExprKind::Ident(_)));
+        let (most, given) = (params.clone().filter(|(p, _)| !is_place(p)).count(), args.len());
         let defaults = func.params.iter().filter_map(|p| p.default);
-        let least = most - defaults.clone().count();
+        let least = params.len() - defaults.clone().count();
         if given < least || given > most && !func.variadic {
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
@@ -358,13 +361,17 @@ impl Checker<'_> {
                     let arg = self.coerce(arg, ty)?;
                     self.pass_to(param, arg)?
                 }
+                Arg::Default(_) if is_place(param) => {
+                    let place = Name::unique(self.sources.place(span));
+                    self.pass_to(param, node(K::Str(place), STR, span))?
+                }
                 Arg::Default(value) => {
                     let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty))?;
                     self.pass_to(param, value)?
                 }
             });
         }
-        for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions).enumerate() {
+        for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions.iter().cloned()).enumerate() {
             let function = match arg {
                 Arg::Written(arg) => self.function_argument(arg, wanted)?,
                 Arg::Default(arrow) => self.apart(self.decls[id].module, |c| c.function_argument(arrow, wanted))?,

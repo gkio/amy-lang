@@ -11,20 +11,21 @@ mod fail;
 mod foreign;
 mod inspect;
 mod own;
+mod part;
 
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
-use crate::intern::Name;
+use crate::intern::{Map, Name, Set};
 use crate::pool::Id;
-use crate::source::{err, Diag, Res, Source, Span};
+use crate::source::{err, Diag, Res, Source, Sources, Span};
 use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
 pub use ask::{meanings, offers, Kind};
 use ask::Question;
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Stops generic code that instantiates itself with ever larger types. Hand-written types nest
 /// a few levels deep.
@@ -42,11 +43,12 @@ pub const EVERYWHERE: [&str; 2] = ["core", "json"];
 /// The name of the type parameter that stands for a function passed to a parameter. No program can use it.
 const FUNCTION: &str = "(function)";
 
-pub type Fields = Rc<[(Name, Ty)]>;
+pub type Fields = Arc<[(Name, Ty)]>;
 
+#[derive(Clone)]
 pub struct Loaded {
-    pub module: Module,
-    /// For each import, the index of the module it names.
+    pub module: Arc<Module>,
+    /// For each import, the index of the module it names. After those, modules it needs without naming them.
     pub imports: Vec<usize>,
     pub source: Source,
     /// Whether it belongs to the standard library.
@@ -58,7 +60,7 @@ pub struct Program {
     pub functions: Vec<Function>,
     /// The arrays and structs that exist once and never change, worked out.
     pub tables: Vec<E>,
-    /// `f`, or `Point.f` for a method. Instances of one generic function share a name.
+    /// The name of each function, as in `f` and `Point.f`.
     pub names: Vec<String>,
     pub externs: Vec<Extern>,
     /// For each file, the libraries that its `extern` functions are in. A file comes after those it imports.
@@ -66,7 +68,8 @@ pub struct Program {
     /// Whether C can call functions of the program, which it may do on any thread.
     pub calls_back: bool,
     pub shapes: Shapes,
-    pub main: Function,
+    /// What each file does by itself that runs.
+    pub mains: Vec<Function>,
     /// The function that prints an error nothing handled.
     pub report: usize,
     /// Writes what was printed, and the same for the end of the program.
@@ -84,15 +87,15 @@ pub struct Program {
 #[derive(Default)]
 pub struct Shapes {
     /// The fields of structs, and the members of choices.
-    pub fields: HashMap<Ty, Fields>,
+    pub fields: Map<Ty, Fields>,
     /// Structs that contain themselves by way of a choice. In every choice, these are stored in a box: memory of their
     /// own, of which the choice only holds the address.
-    pub recursive: HashSet<Ty>,
+    pub recursive: Set<Ty>,
     /// For types with a `drop` method, the function it became.
-    pub drops: HashMap<Ty, usize>,
+    pub drops: Map<Ty, usize>,
     /// Whether each of these types needs dropping. Remembered, since a small type can contain the
     /// same type a great many times over.
-    needs_drop: HashMap<Ty, bool>,
+    needs_drop: Vec<Option<bool>>,
 }
 
 impl Shapes {
@@ -104,19 +107,22 @@ impl Shapes {
     /// Whether something must happen when a value of type `t` goes away. Such values have one
     /// owner and are moved; all others are copied.
     pub fn needs_drop(&self, t: Ty) -> bool {
-        self.needs_drop.get(&t) == Some(&true)
+        self.needs_drop.get(t.index()) == Some(&Some(true))
     }
 
     /// Works out `needs_drop` for a type whose fields are recorded.
     fn settle(&mut self, t: Ty, types: &Types) -> bool {
-        if let Some(known) = self.needs_drop.get(&t) {
+        if let Some(Some(known)) = self.needs_drop.get(t.index()) {
             return *known;
         }
         let Some(fields) = self.fields.get(&t).cloned() else { return false };
         // A box has to be freed. This also ends the recursion for a type that contains itself.
         let boxed = types.is_choice(t) && (0..fields.len()).any(|i| self.is_boxed(t, i));
         let needs_drop = boxed || self.drops.contains_key(&t) || fields.iter().any(|(_, f)| self.settle(*f, types));
-        self.needs_drop.insert(t, needs_drop);
+        if self.needs_drop.len() <= t.index() {
+            self.needs_drop.resize(t.index() + 1, None);
+        }
+        self.needs_drop[t.index()] = Some(needs_drop);
         needs_drop
     }
 }
@@ -134,14 +140,40 @@ pub struct Extern {
     pub module: usize,
 }
 
-/// Checks a program whose first modules are those in `EVERYWHERE` and whose last is the entry file.
+/// A file to run, or a part of it: the statements at its top level that start in this part of its text. The parts one after
+/// another do what the file does.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub file: usize,
+    pub from: usize,
+    pub to: usize,
+    pub of: usize,
+}
+
+impl Entry {
+    pub fn whole(file: usize) -> Entry {
+        Entry { file, from: 0, to: 1, of: 1 }
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.to - self.from == self.of
+    }
+
+    /// Where its statements start, in a text of this size.
+    pub fn starts(&self, size: usize) -> Range<usize> {
+        size * self.from / self.of..size * self.to / self.of
+    }
+}
+
+/// Checks a program whose first modules are those in `EVERYWHERE`, and that runs `entries`. `tests` is the module that has to
+/// hear when a file got to its end, if there is one.
 ///
 /// What it leaves unsaid only shows on the way: that a function changes a parameter, or that a text needs a
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
-pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
-    let mut implied = HashSet::new();
+pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
+    let mut implied = Set::default();
     loop {
-        match attempt(modules, &implied) {
+        match attempt(modules, sources, entries, tests, &implied) {
             Err(found) => implied.extend(found),
             Ok(result) => return result,
         }
@@ -149,45 +181,46 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
 }
 
 /// Checks a program once. Fails with what it found to be implied and did not know before.
-fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Program, Vec<Diag>>, HashSet<Implied>> {
-    let mut c = Checker::new(modules, implied);
-    let ([report, flush, finish, take_box, free_box, panic, outside], main) = c.run();
+fn attempt(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>, implied: &Set<Implied>) -> Result<Result<Program, Vec<Diag>>, Set<Implied>> {
+    let mut c = Checker::new(modules, sources, implied);
+    let ([report, flush, finish, take_box, free_box, panic, outside], mains) = c.run(entries, tests);
     if !c.found.is_empty() && c.endless.is_none() {
         c.follow_links();
         return Err(c.found);
     }
-    let main = match main {
-        Ok(main) if c.errors.is_empty() => main,
-        result => {
-            c.errors.extend(result.err());
-            c.errors.truncate(c.endless.map_or(usize::MAX, |before| before + 1));
-            // Several callers can run into the same mistake in a callee's declaration.
-            c.errors.sort_by_key(|d| d.span.lo);
-            c.errors.dedup_by_key(|d| d.span);
-            return Ok(Err(c.errors));
-        }
-    };
+    if !c.errors.is_empty() {
+        c.errors.truncate(c.endless.map_or(usize::MAX, |before| before + 1));
+        // Several callers can run into the same mistake in a callee's declaration.
+        c.errors.sort_by_key(|d| d.span.lo);
+        c.errors.dedup_by_key(|d| d.span);
+        return Ok(Err(c.errors));
+    }
     let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
     let calls_back = c.calls_back;
     let (names, functions) = c.instances.into_iter().map(|i| match i.state {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, externs: c.externs, libraries, calls_back, shapes: c.shapes, main, report, flush, finish, take_box, free_box, panic, outside }))
+    Ok(Ok(Program { functions, tables: c.tables, types: c.types, names, externs: c.externs, libraries, calls_back, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside }))
 }
 
 struct Checker<'a> {
     modules: &'a [Loaded],
+    sources: &'a Sources,
     /// The module whose names are in scope, and the type arguments in effect.
     module: usize,
     targs: Vec<(Name, Ty)>,
     types: Types,
-    scopes: Vec<HashMap<Name, Named>>,
+    /// The types that every program has.
+    named: Map<Name, Ty>,
+    scopes: Vec<Map<Name, Named>>,
     decls: Vec<Decl<'a>>,
     structs: Vec<Group<&'a Struct>>,
     enums: Vec<&'a Enum>,
     /// With the module that declares each.
     unions: Vec<(&'a Union, usize)>,
+    /// Of functions without type parameters.
+    signatures: Map<usize, Rc<Signature>>,
     constants: Vec<Constant>,
     tables: Vec<E>,
     /// Where the defaults are written that are being filled in, to notice one that needs itself.
@@ -196,9 +229,9 @@ struct Checker<'a> {
     extends: Vec<Group<&'a Extend>>,
     shapes: Shapes,
     externs: Vec<Extern>,
-    extern_ids: HashMap<usize, usize>,
+    extern_ids: Map<usize, usize>,
     instances: Vec<Instance>,
-    instance_ids: HashMap<(usize, Vec<Ty>), usize>,
+    instance_ids: Map<(usize, Vec<Ty>), usize>,
     closures: Vec<Closure>,
     f: Frame,
     /// The `user` of the function being checked.
@@ -207,11 +240,15 @@ struct Checker<'a> {
     /// Set when generic code creates types without end, to the number of errors before that one. Checking
     /// more would never finish, and what else is found on the way out only follows from it.
     endless: Option<usize>,
-    implied: &'a HashSet<Implied>,
+    implied: &'a Set<Implied>,
     /// What this attempt adds to that.
-    found: HashSet<Implied>,
+    found: Set<Implied>,
+    /// Types that `complete` is done with.
+    completed: Vec<bool>,
     /// Where something is changed through the first, it is also changed through the second.
     links: Vec<(Span, Span)>,
+    /// The functions `test` and `run` of the standard module for tests.
+    test: Option<(usize, usize)>,
     /// What an editor asks. Then mistakes do not stop the check.
     question: Option<Question<'a>>,
 }
@@ -322,6 +359,9 @@ struct Frame {
     /// Whether a `try` around this point allows calls that can fail, and whether something handles their errors.
     marked: bool,
     caught: bool,
+    /// Whether an error may leave this arrow function, and whether one can.
+    fails: bool,
+    failed: bool,
     /// The local that receives errors, once there is one, and how many places so far an error can come from.
     error: Option<L>,
     failing: usize,
@@ -330,7 +370,7 @@ struct Frame {
     /// Only in an arrow function.
     outer: Option<Box<Outer>>,
     /// While a question is answered, the expressions the check got to.
-    seen: HashSet<Span>,
+    seen: Set<Span>,
 }
 
 /// What locals are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
@@ -339,7 +379,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, error: None, failing: 0, constant: false, outer: None, seen: HashSet::new() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, fails: false, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default() }
     }
 }
 
@@ -357,9 +397,14 @@ fn stop_early(e: &mut E) {
         K::If(..) | K::Loop { .. } | K::Check(..) => 1,
         _ => usize::MAX,
     };
-    let mut types = Vec::new();
-    e.each(&mut |part| types.push(part.ty));
-    let Some(last) = types.iter().take(certain).position(|ty| *ty == NEVER) else { return };
+    let (mut count, mut last) = (0, None);
+    e.each(&mut |part| {
+        if part.ty == NEVER && count < certain && last.is_none() {
+            last = Some(count);
+        }
+        count += 1;
+    });
+    let Some(last) = last else { return };
     let mut parts = Vec::new();
     e.each_mut(&mut |part| {
         if parts.len() <= last {
@@ -371,17 +416,20 @@ fn stop_early(e: &mut E) {
 }
 
 impl<'a> Checker<'a> {
-    fn new(modules: &'a [Loaded], implied: &'a HashSet<Implied>) -> Self {
+    fn new(modules: &'a [Loaded], sources: &'a Sources, implied: &'a Set<Implied>) -> Self {
         Checker {
             modules,
+            sources,
             module: 0,
             targs: Vec::new(),
             types: Types::new(),
+            named: Types::named().collect(),
             scopes: Vec::new(),
             decls: Vec::new(),
             structs: Vec::new(),
             enums: Vec::new(),
             unions: Vec::new(),
+            signatures: Map::default(),
             constants: Vec::new(),
             tables: Vec::new(),
             filling: Vec::new(),
@@ -389,34 +437,46 @@ impl<'a> Checker<'a> {
             extends: Vec::new(),
             shapes: Shapes::default(),
             externs: Vec::new(),
-            extern_ids: HashMap::new(),
+            extern_ids: Map::default(),
             instances: Vec::new(),
-            instance_ids: HashMap::new(),
+            instance_ids: Map::default(),
             closures: Vec::new(),
             f: Frame::new(VOID),
             user: Span::default(),
             errors: Vec::new(),
             endless: None,
             implied,
-            found: HashSet::new(),
+            found: Set::default(),
+            completed: Vec::new(),
             links: Vec::new(),
+            test: None,
             question: None,
         }
     }
 
-    /// Checks everything. Returns the functions that every program needs, and the one that runs.
-    fn run(&mut self) -> ([usize; 7], Res<Function>) {
-        self.declare_items();
+    /// Checks everything. Returns the functions that every program needs, and those that run.
+    fn run(&mut self, entries: &[Entry], tests: Option<usize>) -> ([usize; 7], Vec<Function>) {
+        self.declare_items(entries);
         let needed = ["reportError", "flush", "finish", "takeBox", "freeBox", "panic", "outside"].map(|name| self.core(name));
+        self.test = tests.map(|tests| {
+            let [test, run] = ["test", "run"].map(|name| self.function_of(tests, name));
+            (test, self.instance(run, Vec::new(), Span::default()))
+        });
         self.module = self.modules.len() - 1;
         self.look_at_declarations();
-        let main = self.main();
+        let mut mains = Vec::new();
+        for entry in entries {
+            match self.main(entry, tests) {
+                Ok(main) => mains.push(main),
+                Err(e) => self.errors.push(e),
+            }
+        }
         // Checking an instance can add more; the list doubles as the queue.
         let mut next = 0;
         self.functions(&mut next);
         self.look_at_unused();
         self.functions(&mut next);
-        (needed, main)
+        (needed, mains)
     }
 
     fn functions(&mut self, next: &mut usize) {
@@ -507,17 +567,23 @@ impl<'a> Checker<'a> {
 
     /// The declaration of a function of the core library.
     fn core_function(&self, name: &'static str) -> usize {
-        let Item::Func(decl) = self.scopes[0][&Name::new(name)].item else { unreachable!("`{name}` is a function") };
+        self.function_of(0, name)
+    }
+
+    /// The declaration of a function of a module that has it.
+    fn function_of(&self, module: usize, name: &'static str) -> usize {
+        let Item::Func(decl) = self.scopes[module][&Name::new(name)].item else { unreachable!("`{name}` is a function") };
         decl
     }
 
     // ---- declarations ----
 
     /// Registers every name before resolving any, so order in and between files does not matter.
-    fn declare_items(&mut self) {
+    fn declare_items(&mut self, entries: &[Entry]) {
+        let run: Set<usize> = entries.iter().map(|entry| entry.file).collect();
         for (id, loaded) in self.modules.iter().enumerate() {
             self.module = id;
-            self.scopes.push(HashMap::new());
+            self.scopes.push(Map::default());
             let m = &loaded.module;
             for func in &m.funcs {
                 self.define(func.name, Item::Func(self.decls.len()), func.exported, func.span);
@@ -567,9 +633,9 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            self.declare_constants(id + 1 == self.modules.len());
+            self.declare_constants(run.contains(&id));
         }
-        self.check_constants();
+        self.check_constants(entries);
         let builtin = |id: usize| self.structs[id].decl.name.text();
         let first = ["Array", "String", "Map"];
         assert_eq!([ARRAY, STRING, MAP].map(builtin), first, "std/core.amy declares these first");
@@ -675,23 +741,36 @@ impl<'a> Checker<'a> {
 
     // ---- functions ----
 
-    fn main(&mut self) -> Res<Function> {
-        self.f = Frame::new(VOID);
-        let mut code = Vec::new();
-        for stmt in &self.modules[self.module].module.main {
-            let constant = match stmt.kind {
-                StmtKind::Let { name, .. } => match self.lookup(self.declared(name).0) {
-                    Some(Item::Const(id)) => self.constants[id].kind != constant::Kind::Table || self.constants[id].table.is_some(),
-                    _ => false,
-                },
-                _ => false,
-            };
-            if !constant {
-                code.push(self.statement(stmt.span, |c| c.stmt_node(*stmt))?);
-            }
+    /// Whether a statement at the top level of the current file has nothing to do, as its value is known already.
+    fn is_constant(&self, stmt: &Stmt) -> bool {
+        let StmtKind::Let { name, .. } = stmt.kind else { return false };
+        match self.lookup(self.declared(name).0) {
+            Some(Item::Const(id)) => self.constants[id].kind != constant::Kind::Table || self.constants[id].table.is_some(),
+            _ => false,
         }
+    }
+
+    /// The top level of a file.
+    fn main(&mut self, entry: &Entry, tests: Option<usize>) -> Res<Function> {
+        self.module = entry.file;
+        self.f = Frame::new(VOID);
+        let main = &self.modules[self.module].module.main;
+        let statements: Vec<&Stmt> = main.iter().filter(|stmt| !self.is_constant(stmt)).collect();
+        let mut code = match (entry.is_whole(), tests) {
+            (false, Some(tests)) => self.part_of_file(entry, &statements, tests)?,
+            _ => statements.into_iter().map(|stmt| self.statement(stmt.span, |c| c.stmt_node(*stmt))).collect::<Res<_>>()?,
+        };
         let ty = if code.iter().any(|e| e.ty == NEVER) { NEVER } else { VOID };
+        if let (Some(tests), VOID, true) = (tests, ty, entry.to == entry.of) {
+            code.push(self.tell(tests, "complete", Vec::new(), Vec::new(), VOID));
+        }
         self.finish(Vec::new(), node(K::Block(code), ty, Span::default()))
+    }
+
+    /// A call of a function that the module for tests has for the compiler.
+    fn tell(&mut self, tests: usize, function: &'static str, targs: Vec<Ty>, args: Vec<E>, ret: Ty) -> E {
+        let decl = self.function_of(tests, function);
+        node(K::Call(Callee::Fn(self.instance(decl, targs, Span::default())), args), ret, Span::default())
     }
 
     fn instance(&mut self, decl: usize, targs: Vec<Ty>, span: Span) -> usize {
@@ -811,7 +890,19 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn signature(&mut self, id: usize, targs: &[Ty]) -> Res<Signature> {
+    fn signature(&mut self, id: usize, targs: &[Ty]) -> Res<Rc<Signature>> {
+        if let Some(known) = self.signatures.get(&id) {
+            return Ok(known.clone());
+        }
+        let signature = Rc::new(self.new_signature(id, targs)?);
+        // Without type arguments, it is the same for every call.
+        if targs.is_empty() {
+            self.signatures.insert(id, signature.clone());
+        }
+        Ok(signature)
+    }
+
+    fn new_signature(&mut self, id: usize, targs: &[Ty]) -> Res<Signature> {
         let Decl { func, module, .. } = self.decls[id];
         let env = self.tparams(id).into_iter().zip(targs.iter().copied()).collect();
         self.within(module, env, |c| {
@@ -824,7 +915,9 @@ impl<'a> Checker<'a> {
             for p in &func.params {
                 if let (true, Some(TyKind::Fn(params, ret))) = (p.takes_function(), p.ty.map(|t| t.kind)) {
                     let params = params.ids().map(|t| c.ty(c.ast().types[t])).collect::<Res<_>>()?;
-                    functions.push(FnType { params, ret: c.ty(c.ast().types[ret])? });
+                    // Only the body of a test can fail so far.
+                    let fails = c.sources.path(c.modules[module].source) == "std/test.amy";
+                    functions.push(FnType { params, ret: c.ty(c.ast().types[ret])?, fails });
                 }
             }
             Ok(Signature { params: c.declared_params(id)?, functions, ret })
@@ -939,9 +1032,14 @@ impl<'a> Checker<'a> {
             *ty = self.types.resolve(*ty);
             self.complete(*ty, e.span)?;
         }
-        if let K::Call(callee, _) = &mut e.k
+        if let K::Call(callee, args) = &mut e.k
             && let Callee::Pending { decl, targs } = callee
         {
+            if let Some((test, run)) = self.test && *decl == test {
+                *callee = Callee::Fn(run);
+                args.extend(self.test_code(args[1].ty, e.span));
+                return Ok(());
+            }
             let targs = self.solved(targs, *decl, e.span)?;
             self.check_cleanup(*decl, &targs, e.span)?;
             *callee = Callee::Fn(self.instance(*decl, targs, e.span));
@@ -1017,7 +1115,10 @@ impl<'a> Checker<'a> {
         };
         let args = args.ids().map(|a| self.ty(self.ast().types[a])).collect::<Res<Vec<_>>>()?;
         let param = self.targs.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
-        let plain = param.or(Types::named(name.text()));
+        let plain = param.or_else(|| self.named.get(&name).copied());
+        if let (Some(ty), true) = (plain, args.is_empty()) {
+            return Ok(ty);
+        }
         let wanted = match (plain, self.lookup(name)) {
             (Some(_), _) => 0,
             _ if name.text() == "Ptr" => 1,
@@ -1056,8 +1157,8 @@ impl<'a> Checker<'a> {
                 let (decl, module) = self.unions[id];
                 (args, module, &decl.tparams, decl.members.iter().map(|t| (member, *t)).collect())
             }
-            T::Option(inner) => return Ok(Rc::new([(member, inner)])),
-            _ => return Ok(Rc::new([])),
+            T::Option(inner) => return Ok(Arc::new([(member, inner)])),
+            _ => return Ok(Arc::new([])),
         };
         let env = tparams.iter().copied().zip(args).collect();
         let fields = self.within(module, env, |c| {
@@ -1068,6 +1169,9 @@ impl<'a> Checker<'a> {
 
     /// Records what every type reachable from a solved one is made of.
     fn complete(&mut self, t: Ty, span: Span) -> Res<()> {
+        if self.completed.get(t.index()) == Some(&true) {
+            return Ok(());
+        }
         let (mut found, mut next, mut new) = (vec![t], 0, Vec::new());
         while let Some(&t) = found.get(next) {
             next += 1;
@@ -1120,6 +1224,13 @@ impl<'a> Checker<'a> {
         }
         for t in found {
             self.shapes.settle(t, &self.types);
+            // What a closure uses is not known before the function around it is done.
+            if !matches!(self.types.kind(t), T::Closure(..)) {
+                if self.completed.len() <= t.index() {
+                    self.completed.resize(t.index() + 1, false);
+                }
+                self.completed[t.index()] = true;
+            }
         }
         for t in new {
             if let T::Struct(id, targs) = self.types.kind(t).clone() {

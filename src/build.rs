@@ -1,11 +1,13 @@
 //! Runs the pipeline from source file to native binary.
 use crate::ast::{Import, Module};
-use crate::check::Loaded;
+use crate::check::{Entry, Loaded, Program};
 use crate::codegen::Generated;
 use crate::source::{Diag, Source, Sources, Span};
-use crate::{check, codegen, lex, look, parse};
-use std::collections::HashMap;
+use crate::{check, codegen, intern, lex, look, parse};
+use std::collections::{BTreeSet, HashMap};
+use std::fs::Metadata;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,12 +17,16 @@ use std::time::SystemTime;
 pub type Loads = Vec<(PathBuf, Stamp)>;
 
 /// Tells versions of a file apart: when it was changed, its size and its number. `None` if there is no file.
-#[derive(PartialEq, Hash)]
+#[derive(Clone, PartialEq, Hash)]
 pub struct Stamp(Option<(SystemTime, u64, u64)>);
 
 impl Stamp {
     pub fn of(path: &Path) -> Stamp {
-        Stamp(path.metadata().ok().and_then(|data| Some((data.modified().ok()?, data.len(), data.ino()))))
+        Stamp::from(path.metadata().ok().as_ref())
+    }
+
+    fn from(data: Option<&Metadata>) -> Stamp {
+        Stamp(data.and_then(|data| Some((data.modified().ok()?, data.len(), data.ino()))))
     }
 }
 
@@ -30,14 +36,30 @@ pub type Open = HashMap<PathBuf, &'static str>;
 /// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
 pub fn compile(path: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     let mut loader = Loader::default();
-    let loaded = loader.read(Path::new(path));
+    let entry = loader.load(Path::new(path));
     loads.append(&mut loader.loads);
-    match loaded.map_err(|d| vec![d]).and_then(|()| check::check(&loader.modules)) {
-        Ok(program) => Ok(codegen::generate(&program, &loader.sources, mode)),
-        Err(errors) => {
+    let files = loader.files(&[Entry::whole(entry?)], false)?;
+    Ok(codegen::generate(&files.check()?, files.sources, mode))
+}
+
+/// All files of a program, read and parsed but not checked.
+pub struct Files<'a> {
+    pub sources: &'a Sources,
+    /// What every program can use first, and every file after those it imports. Of a program with one entry file, that is the last.
+    pub modules: Vec<Loaded>,
+    /// What runs, one after another.
+    pub entries: Vec<Entry>,
+    /// The standard module for tests, if this is a program of `amy test`.
+    tests: Option<usize>,
+}
+
+impl Files<'_> {
+    /// Finds out what everything in them means, or makes the full error report.
+    pub fn check(&self) -> Result<Program, String> {
+        check::check(&self.modules, self.sources, &self.entries, self.tests).map_err(|errors| {
             let columns = look::columns();
-            Err(errors.iter().map(|d| loader.sources.report(d, columns)).collect::<Vec<_>>().join("\n"))
-        }
+            errors.iter().map(|d| self.sources.report(d, columns)).collect::<Vec<_>>().join("\n")
+        })
     }
 }
 
@@ -81,61 +103,147 @@ const STANDARD: &[(&str, &str)] = &[
     ("system/errors", include_str!("../std/system/errors.linux.amy")),
     #[cfg(not(target_os = "linux"))]
     ("system/errors", include_str!("../std/system/errors.macos.amy")),
+    ("test", include_str!("../std/test.amy")),
 ];
 
-/// Loads a file and everything it imports, each file once.
-#[derive(Default)]
+/// What is in a file of the standard library, by the name that messages give it.
+pub fn standard_text(path: &str) -> &'static str {
+    let name = path.strip_prefix("std/").and_then(|path| path.strip_suffix(".amy"));
+    STANDARD.iter().find(|(known, _)| Some(*known) == name).map_or("", |(_, text)| text)
+}
+
+/// Two paths lead to the same file if these are equal: its folder, the device and the number there. That is less work for
+/// the system than the `identity`, which an editor needs instead, as it has files that are not on the disk yet. For a
+/// standard module, it is only a path that no file has.
+type Key = (PathBuf, u64, u64);
+
+/// Loads files and everything they import, each only once.
+#[derive(Clone, Default)]
 pub struct Loader {
     pub sources: Sources,
-    /// What every program can use, then dependencies first, so the entry file ends up last.
-    pub modules: Vec<Loaded>,
+    /// What every program can use first, and every file after those it imports.
+    modules: Vec<Loaded>,
     /// `None` while a file's own imports are still loading.
-    loaded: HashMap<PathBuf, Option<usize>>,
-    /// The `identity` of each path so far.
-    pub identities: HashMap<PathBuf, PathBuf>,
+    loaded: HashMap<Key, Option<usize>>,
+    /// The key of each path so far. Most files are imported many times, and asking the system takes longer than parsing
+    /// them.
+    keys: HashMap<PathBuf, Key>,
+    /// Where folders really are, by the paths that lead there.
+    folders: HashMap<PathBuf, PathBuf>,
     pub loads: Loads,
-    /// The files that are open in an editor.
-    open: Open,
+    open: Option<Open>,
     /// Whether to go on after a mistake, and where in the entry file a name could be missing.
     partly: bool,
     cursor: Option<usize>,
 }
 
 impl Loader {
-    /// One that takes the texts in `open` for those of their files.
+    /// One for an editor, that takes the texts in `open` for those of their files.
     pub fn with(open: Open) -> Self {
-        Loader { open, ..Loader::default() }
+        Loader { open: Some(open), ..Loader::default() }
     }
 
-    /// Reads the program starting at `path`.
-    pub fn read(&mut self, path: &Path) -> Result<(), Diag> {
-        for name in check::EVERYWHERE {
-            self.standard(name, Span::default())?;
-        }
-        self.file(path, None).map(|_| ())
+    /// One that has read what every program with tests needs. Threads that start after this can go on with copies of it.
+    pub fn for_tests() -> Result<Loader, String> {
+        let mut loader = Loader::default();
+        loader.everywhere().and_then(|_| loader.standard("test", Span::default())).map_err(|d| loader.report(&d))?;
+        intern::share();
+        Ok(loader)
+    }
+
+    /// Reads the file at `path` and returns its number.
+    pub fn load(&mut self, path: &Path) -> Result<usize, String> {
+        self.first(path).map_err(|d| {
+            // Another file may import the same, and should not take that for a circle.
+            self.loaded.retain(|_, id| id.is_some());
+            self.report(&d)
+        })
+    }
+
+    /// The same, but it leaves out parts of the text and forgets the file. It is an error if it is part of itself.
+    pub fn load_without(&mut self, path: &Path, others: impl FnOnce(&str) -> Vec<Range<usize>>) -> Result<usize, Diag> {
+        self.everywhere()?;
+        let source = self.sources.load(path).map_err(|e| Diag::new(Span::default(), e.to_string()))?;
+        let module = lex::lex_without(source, others(source.text)).and_then(|tokens| parse::parse(&tokens))?;
+        self.add(module, path.parent().unwrap_or(Path::new("")), source, false)
+    }
+
+    /// What every program can use.
+    fn everywhere(&mut self) -> Result<Vec<usize>, Diag> {
+        check::EVERYWHERE.into_iter().map(|name| self.standard(name, Span::default())).collect()
+    }
+
+    fn report(&self, d: &Diag) -> String {
+        self.sources.report(d, look::columns())
+    }
+
+    fn first(&mut self, path: &Path) -> Result<usize, Diag> {
+        self.everywhere()?;
+        self.file(path, None)
+    }
+
+    /// Reads the program starting at `path` for an editor.
+    pub fn read(&mut self, path: &Path) -> Result<Files<'_>, Diag> {
+        let entry = self.first(path)?;
+        self.program(&[Entry::whole(entry)], false)
     }
 
     /// Reads as much as there is of a program that someone is still writing. With a `cursor`, a name stands there in
     /// the file at `path`, even if it is empty.
-    pub fn read_partly(&mut self, path: &Path, cursor: Option<usize>) -> Result<(), Diag> {
+    pub fn read_partly(&mut self, path: &Path, cursor: Option<usize>) -> Result<Files<'_>, Diag> {
         (self.partly, self.cursor) = (true, cursor);
         self.read(path)
+    }
+
+    /// The `identity` of a file that an editor has or that one of its files imports, if it has one.
+    pub fn identity<'a>(&'a self, path: &'a Path) -> &'a Path {
+        self.keys.get(path).map_or(path, |(identity, ..)| identity)
+    }
+
+    /// The numbers of these files and of all that they import.
+    pub fn reached(&self, files: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
+        let mut found: Vec<usize> = files.into_iter().collect();
+        let mut reached = BTreeSet::from_iter(found.iter().copied());
+        while let Some(id) = found.pop() {
+            found.extend(self.modules[id].imports.iter().filter(|id| reached.insert(**id)));
+        }
+        reached
+    }
+
+    /// Whether a file adds methods to types, which are there for all files of a program.
+    pub fn extends(&self, file: usize) -> bool {
+        !self.modules[file].module.extends.is_empty()
+    }
+
+    /// The program that runs `entries` one after another. With `tests`, it reports to `amy test`.
+    pub fn files(&mut self, entries: &[Entry], tests: bool) -> Result<Files<'_>, String> {
+        // Nothing in the standard library is missing.
+        self.program(entries, tests).map_err(|d| look::error(&d.msg))
+    }
+
+    fn program(&mut self, entries: &[Entry], tests: bool) -> Result<Files<'_>, Diag> {
+        let mut always = self.everywhere()?;
+        let tests = if tests { Some(self.standard("test", Span::default())?) } else { None };
+        always.extend(tests);
+        let used: Vec<usize> = self.reached(entries.iter().map(|entry| entry.file).chain(always.iter().copied())).into_iter().collect();
+        let place = |id: &usize| used.binary_search(id).expect("it was reached");
+        let modules = used.iter().map(|id| Loaded { imports: self.modules[*id].imports.iter().map(place).collect(), ..self.modules[*id].clone() }).collect();
+        let entries = entries.iter().map(|entry| Entry { file: place(&entry.file), ..entry.clone() }).collect();
+        Ok(Files { sources: &self.sources, modules, entries, tests: tests.as_ref().map(place) })
     }
 
     /// `from` is where the import was written; the entry file has none.
     fn file(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
         let unreadable = |e| Diag::new(from.unwrap_or_default(), format!("cannot read {}: {e}", path.display()));
-        // Most files are imported many times, and asking the system takes longer than parsing them.
-        let canonical = match self.identities.get(path) {
-            Some(canonical) => canonical.clone(),
+        let key = match self.keys.get(path) {
+            Some(key) => key.clone(),
             None => {
-                self.loads.push((path.into(), Stamp::of(path)));
-                let canonical = identity(path).map_err(unreadable)?;
-                self.identities.insert(path.into(), canonical.clone());
-                canonical
+                let key = self.key(path).map_err(unreadable)?;
+                self.keys.insert(path.into(), key.clone());
+                key
             }
         };
-        match self.loaded.get(&canonical) {
+        match self.loaded.get(&key) {
             Some(Some(id)) => return Ok(*id),
             Some(None) => {
                 let msg = format!("{} imports itself through its imports", path.display());
@@ -143,11 +251,38 @@ impl Loader {
             }
             None => {}
         }
-        let source = match self.open.get(&canonical) {
+        let source = match self.open.as_ref().and_then(|open| open.get(&key.0)) {
             Some(text) => self.sources.open(path, text),
             None => self.sources.load(path),
         };
-        self.module(canonical, path.parent().unwrap_or(Path::new("")), source.map_err(unreadable)?, false)
+        self.module(key, path.parent().unwrap_or(Path::new("")), source.map_err(unreadable)?, false)
+    }
+
+    fn key(&mut self, path: &Path) -> io::Result<Key> {
+        if self.open.is_some() {
+            self.loads.push((path.into(), Stamp::of(path)));
+            return Ok((identity(path)?, 0, 0));
+        }
+        let mut data = path.symlink_metadata();
+        let mut place = path.to_path_buf();
+        if data.as_ref().is_ok_and(Metadata::is_symlink) {
+            data = path.metadata();
+            place = path.canonicalize().unwrap_or(place);
+        }
+        self.loads.push((path.into(), Stamp::from(data.as_ref().ok())));
+        let data = data?;
+        Ok((self.folder(&place)?, data.dev(), data.ino()))
+    }
+
+    /// The folder a file is in.
+    fn folder(&mut self, file: &Path) -> io::Result<PathBuf> {
+        let folder = file.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Some(known) = self.folders.get(folder) {
+            return Ok(known.clone());
+        }
+        let found = folder.canonicalize()?;
+        self.folders.insert(folder.into(), found.clone());
+        Ok(found)
     }
 
     fn standard(&mut self, name: &str, from: Span) -> Result<usize, Diag> {
@@ -155,15 +290,16 @@ impl Loader {
             return Err(Diag::new(from, format!("there is no standard module \"{name}\"")));
         };
         // Not absolute, unlike the paths of files.
-        let path = PathBuf::from(format!("std/{name}.amy"));
-        if let Some(id) = self.loaded.get(&path) {
+        let path = format!("std/{name}.amy");
+        let key = (PathBuf::from(&path), 0, 0);
+        if let Some(id) = self.loaded.get(&key) {
             return Ok(id.expect("standard modules do not import each other in circles"));
         }
-        let source = self.sources.standard(&path, text).map_err(|e| Diag::new(from, e.to_string()))?;
-        self.module(path, Path::new(""), source, true)
+        let source = self.sources.standard(Path::new(&path), text).map_err(|e| Diag::new(from, e.to_string()))?;
+        self.module(key, Path::new(""), source, true)
     }
 
-    fn module(&mut self, key: PathBuf, folder: &Path, source: Source, standard: bool) -> Result<usize, Diag> {
+    fn module(&mut self, key: Key, folder: &Path, source: Source, standard: bool) -> Result<usize, Diag> {
         self.loaded.insert(key.clone(), None);
         let module = if self.partly {
             // The entry file is the first that is not part of the standard library.
@@ -172,22 +308,27 @@ impl Loader {
         } else {
             lex::lex(source).and_then(|tokens| parse::parse(&tokens))?
         };
+        let id = self.add(module, folder, source, standard)?;
+        self.loaded.insert(key, Some(id));
+        Ok(id)
+    }
+
+    /// Adds a module after those that it imports.
+    fn add(&mut self, module: Module, folder: &Path, source: Source, standard: bool) -> Result<usize, Diag> {
         let mut imports = Vec::new();
         for import in &module.imports {
             let imported = self.import(import, folder);
             imports.push(match imported {
                 // Then nothing is known of it.
                 Err(_) if self.partly => {
-                    self.modules.push(Loaded { module: Module::default(), imports: Vec::new(), source, standard });
+                    self.modules.push(Loaded { module: Module::default().into(), imports: Vec::new(), source, standard });
                     self.modules.len() - 1
                 }
                 imported => imported?,
             });
         }
-        self.modules.push(Loaded { module, imports, source, standard });
-        let id = self.modules.len() - 1;
-        self.loaded.insert(key, Some(id));
-        Ok(id)
+        self.modules.push(Loaded { module: module.into(), imports, source, standard });
+        Ok(self.modules.len() - 1)
     }
 
     /// The module that an import in a file of `folder` names.

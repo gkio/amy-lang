@@ -5,6 +5,9 @@ use crate::lex::{Sym, Sym::*, Tok, Token, Tokens};
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
 
+/// The default of a parameter that no call can give: the compiler fills in the place of the call.
+pub const CALLER: &str = "__caller";
+
 /// Bounds recursion so hostile input is a diagnostic, not a stack overflow.
 const MAX_DEPTH: u32 = 200;
 
@@ -568,11 +571,13 @@ impl Parser<'_> {
     }
 
     /// Only literals: a call that leaves an argument out should not run hidden code. Functions run where they are called.
+    /// The standard library can also ask for the place of the call.
     fn default(&mut self, mode: Mode) -> Res<Id<Expr>> {
         let id = self.expr_id()?;
         let value = &self.ast.exprs[id];
         let inner = if let ExprKind::Unary(UnOp::Neg, a) = value.kind { &self.ast.exprs[a] } else { value };
-        if !matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Arrow(_)) {
+        let place = matches!(inner.kind, ExprKind::Ident(name) if name.text() == CALLER);
+        if !place && !matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Arrow(_)) {
             self.mistake(value.span, "a default has to be a number, a string, `true`, `false`, `null` or an arrow function")?;
         }
         if mode == Mode::Mut {

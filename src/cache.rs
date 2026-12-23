@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// Programs that nobody ran for this long are deleted. The time is the one Go settled on.
@@ -29,7 +30,9 @@ pub struct Programs {
 impl Programs {
     pub fn new(mode: Mode) -> Result<Programs, String> {
         let folder = folder().ok_or_else(|| look::error("there is no home directory to keep programs in, set XDG_CACHE_HOME"))?;
-        let unfinished = folder.join(format!("unfinished.{}", std::process::id()));
+        // Several threads of a process can build at the same time.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let unfinished = folder.join(format!("unfinished.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         Ok(Programs { mode, folder, unfinished, waiting: None, libraries: Vec::new() })
     }
 
@@ -62,7 +65,7 @@ impl Programs {
     }
 
     /// Returns the command that runs a program, compiling it only if that was not done yet.
-    pub fn program(&mut self, Generated { ir, libraries }: &Generated) -> Result<Command, String> {
+    pub fn program(&mut self, Generated { ir, libraries, .. }: &Generated) -> Result<Command, String> {
         let told = build::link_arguments(libraries);
         if told != build::link_arguments(&self.libraries) {
             self.close();

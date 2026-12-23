@@ -142,6 +142,8 @@ page = {
                            for program, runs in file["programs"].items()}
                     for name, file in files.items()}
              for kind, files in json.loads((here / "results/json.json").read_text()).items()},
+    "tests": {suite: {tool: {state: statistics.median(sample["ms"] for sample in samples) for state, samples in states.items()} for tool, states in tools.items()}
+              for suite, tools in json.loads((here / "results/test.json").read_text())["suites"].items()},
     "history": history(),
 }
 pictures.draw(page)

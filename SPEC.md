@@ -939,6 +939,70 @@ before the next call of `next` is answered with status 500. The server refuses m
 over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. It does not have time limits, other
 headers in answers or HTTPS yet, so do not put it on the internet without another server in front.
 
+## Tests
+
+`amy test` runs every file that ends in `.test.amy` in the current folder and those inside it, `amy test <folder>` those in
+another one, and `amy test <file>` one file, whatever its name is. Hidden files and folders, `target`, `node_modules` and
+links to folders are skipped. Files run in the order of their paths, tests in the order in which they are written.
+
+```ts
+import { test, Test } from "test"
+import { readFile } from "fs"
+
+function isSorted(t: Test, numbers: i64[]) {
+  for (let i = 1; i < numbers.length; i++) t.ok(numbers[i - 1] <= numbers[i])
+}
+
+for (const name of ["ann", "bo"]) {
+  test(`${name} has no spaces`, t => { t.is(name.trim(), name) })
+}
+
+test("sorts", t => {
+  let numbers = [3, 1, 2]
+  numbers.sort((a, b) => a - b)
+  isSorted(t, numbers)
+})
+
+test("needs the file", t => {
+  const text = try readFile("missing.txt") catch "none"
+  t.is(text, "none")
+})
+```
+
+A test file is an ordinary program. `test` calls its function at once, so everything happens in the order in which it is
+written, and a test can use the variables around it and change them. `t` cannot be kept for later.
+
+| | |
+| --- | --- |
+| `t.is(actual, expected)` | checks that `actual == expected`; does not compile for types without `==`, such as arrays and structs |
+| `t.ok(condition)` | checks that a `bool` is true |
+
+A failed check does not end its test, unlike in most languages: Amy cannot leave a function from inside another one. Of each test,
+the first five are shown. A test also fails if an error leaves it and if it checks nothing. Two tests can have the same
+name; both run and count.
+
+A panic, a crash or `quit` ends the program. The test that did it fails, even with status 0, the file is reported as
+incomplete, and the next file runs. The same goes for an error between two tests. A file that does not compile or cannot be read
+fails the run, and so does one without tests.
+
+What tests print themselves is shown between the results. Up to 20 tests that pass are listed by name, more are only
+counted. Results go to standard output, mistakes in a program to standard error. There are colors if standard output
+is a terminal, `NO_COLOR` is not set or empty, and `TERM` is not `dumb`. In names and values, characters that would control
+the terminal are written as `\u{1b}`. Of texts over 240 bytes, only the part around the first difference is shown.
+
+| Status | |
+| --- | --- |
+| 0 | there are tests, and all passed |
+| 1 | a test failed, or a file did not compile, did not run to its end or has no tests |
+| 2 | there is nothing to test, or the command is wrong |
+
+Tests are compiled without optimizing. `amy test --sanitize` also checks them for mistakes in `unsafe` code. One process
+runs many files, one after another. Safe code cannot notice, but what C functions change for the whole process, such as
+the current folder, stays changed.
+
+Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and for files that use a C library or something else that needs
+`clang`, are there executables. They are kept as those of `amy run` are.
+
 ## Not implemented
 
 These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,

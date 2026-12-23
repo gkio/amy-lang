@@ -41,7 +41,13 @@ pub struct Source {
     pub standard: bool,
 }
 
-#[derive(Default)]
+impl Source {
+    pub fn contains(&self, span: Span) -> bool {
+        span.lo >= self.base && span.lo as usize <= self.base as usize + self.text.len()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Sources {
     /// How messages name each file, and what is in it.
     files: Vec<(String, Source)>,
@@ -85,10 +91,25 @@ impl Sources {
             return Err(io::Error::other("the program's source exceeds 4 GB"));
         }
         let source = Source { text, base: base as u32, standard };
-        self.files.push((shown, source));
+        self.put(shown, source);
         self.paths.push(path.into());
-        self.lines.push([0].into_iter().chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1)).collect());
         Ok(source)
+    }
+
+    /// Adds a file with the position that it has in another `Sources`, after those with smaller ones.
+    pub fn put(&mut self, shown: String, source: Source) {
+        self.files.push((shown, source));
+        self.lines.push([0].into_iter().chain(source.text.match_indices('\n').map(|(at, _)| at as u32 + 1)).collect());
+    }
+
+    /// The file that `span` is in, and how messages name it.
+    pub fn file_of(&self, span: Span) -> (&str, Source) {
+        let (path, source) = &self.files[self.file(span)];
+        (path, *source)
+    }
+
+    pub fn path(&self, source: Source) -> &str {
+        &self.files[self.file(Span { lo: source.base, hi: source.base })].0
     }
 
     /// The file that `span` is in, and where that was read from.
@@ -100,6 +121,17 @@ impl Sources {
     /// The number of the file.
     fn file(&self, span: Span) -> usize {
         self.files.partition_point(|(_, s)| s.base <= span.lo) - 1
+    }
+
+    /// `path:line:column`, and below it the first line of what is written there, for the messages of tests.
+    pub fn place(&self, span: Span) -> String {
+        const LONGEST: usize = 120;
+        let (line, marked, _) = self.first_line(span);
+        let written = &line[marked];
+        let shown = written.char_indices().nth(LONGEST).map_or(written, |(end, _)| &written[..end]);
+        let more = if shown.len() < (span.hi - span.lo) as usize { " …" } else { "" };
+        let Position { path, row, column } = self.position(span);
+        [path, ":", &row.to_string(), ":", &column.to_string(), "\n", shown, more].concat()
     }
 
     pub fn is_standard(&self, span: Span) -> bool {

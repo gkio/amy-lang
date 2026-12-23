@@ -46,7 +46,7 @@ pub(super) struct Question<'a> {
     found: Vec<(Span, Found)>,
     offers: Vec<Offer>,
     /// Where the names of variables are, by where they were declared.
-    places: HashMap<Span, Span>,
+    places: Map<Span, Span>,
     /// A type for each name of a type parameter, for generic code that nothing uses.
     parameters: &'a [Enum],
 }
@@ -74,8 +74,8 @@ struct Context {
 
 /// What stands at `cursor`, a place in the text of the last module. Generic code can have several answers, one for each set of
 /// types that it is used with.
-pub fn meanings(modules: &[Loaded], cursor: usize) -> Vec<Meaning> {
-    asked(modules, cursor, false, |c, question| {
+pub fn meanings(modules: &[Loaded], sources: &Sources, cursor: usize) -> Vec<Meaning> {
+    asked(modules, sources, cursor, false, |c, question| {
         let mut meanings = Vec::<Meaning>::new();
         for (at, found) in question.found {
             if let Some((text, declared)) = c.describe(found)
@@ -90,22 +90,22 @@ pub fn meanings(modules: &[Loaded], cursor: usize) -> Vec<Meaning> {
 }
 
 /// What could stand at `cursor`, a place in the text of the last module.
-pub fn offers(modules: &[Loaded], cursor: usize) -> Vec<Offer> {
-    asked(modules, cursor, true, |_, question| question.offers)
+pub fn offers(modules: &[Loaded], sources: &Sources, cursor: usize) -> Vec<Offer> {
+    asked(modules, sources, cursor, true, |_, question| question.offers)
 }
 
-fn asked<R>(modules: &[Loaded], cursor: usize, open: bool, then: impl FnOnce(&mut Checker, Question) -> R) -> R {
+fn asked<R>(modules: &[Loaded], sources: &Sources, cursor: usize, open: bool, then: impl FnOnce(&mut Checker, Question) -> R) -> R {
     let Loaded { module, source, .. } = modules.last().expect("the program itself");
-    let Module { funcs, structs, extends, .. } = module;
+    let Module { funcs, structs, extends, .. } = &**module;
     let methods = structs.iter().flat_map(|s| &s.methods).chain(extends.iter().flat_map(|e| &e.methods));
     let names = funcs.iter().chain(methods).flat_map(|f| &f.tparams).chain(structs.iter().flat_map(|s| &s.tparams)).chain(extends.iter().flat_map(|e| &e.tparams));
-    let names: HashSet<_> = names.collect();
+    let names: Set<_> = names.collect();
     let parameters: Vec<_> = names.into_iter().map(|name| Enum { name: *name, members: Vec::new(), exported: false, span: Span::default() }).collect();
-    let implied = HashSet::new();
-    let mut c = Checker::new(modules, &implied);
-    c.question = Some(Question { cursor: source.base + cursor as u32, open, found: Vec::new(), offers: Vec::new(), places: HashMap::new(), parameters: &parameters });
+    let implied = Set::default();
+    let mut c = Checker::new(modules, sources, &implied);
+    c.question = Some(Question { cursor: source.base + cursor as u32, open, found: Vec::new(), offers: Vec::new(), places: Map::default(), parameters: &parameters });
     // Whether the program is right, and what it would run as, is not the question.
-    let _ = c.run();
+    let _ = c.run(&[Entry::whole(modules.len() - 1)], None);
     let question = c.question.take().expect("set above");
     then(&mut c, question)
 }
@@ -235,7 +235,7 @@ impl Checker<'_> {
         let question = self.question.as_mut().expect("only called with one");
         // Generic code comes by once for each set of types.
         if question.offers.is_empty() {
-            let mut seen = HashSet::new();
+            let mut seen = Set::default();
             question.offers = offers.into_iter().filter(|o| !o.name.text().is_empty() && seen.insert(o.name)).collect();
         }
     }
@@ -296,7 +296,7 @@ impl Checker<'_> {
         if self.types.payload(base.ty) == STR && name.text() == "length" {
             return self.answer(at, Found::Known(LENGTH.into(), None));
         }
-        let fields = self.fields(base.ty).unwrap_or(Rc::new([]));
+        let fields = self.fields(base.ty).unwrap_or(Arc::new([]));
         if let Some(i) = fields.iter().position(|(field, _)| *field == name)
             && let T::Struct(id, _) = *self.types.kind(base.ty)
         {
@@ -318,7 +318,7 @@ impl Checker<'_> {
         if self.is_open() {
             let mut offers: Vec<_> = self.items_in_scope().into_iter().filter(|o| matches!(o.kind, Kind::Struct | Kind::Enum | Kind::Union)).collect();
             let own = self.targs.iter().map(|(name, _)| *name).filter(|name| name.text() != FUNCTION);
-            let known = own.chain(Types::names().map(Name::new));
+            let known = own.chain(Types::named().map(|(name, _)| name));
             offers.extend(known.map(|name| Offer { name, text: name.to_string(), kind: Kind::Type }));
             self.offer(offers);
         } else if !self.targs.iter().any(|(param, _)| *param == name)
@@ -334,7 +334,7 @@ impl Checker<'_> {
         let Some(question) = self.question.as_ref().filter(|q| q.found.is_empty() && q.offers.is_empty()) else { return };
         let (first, parameters) = (self.enums.len(), question.parameters);
         self.enums.extend(parameters);
-        let used: HashSet<_> = self.instance_ids.keys().map(|(decl, _)| *decl).collect();
+        let used: Set<_> = self.instance_ids.keys().map(|(decl, _)| *decl).collect();
         for decl in 0..self.decls.len() {
             let Decl { func, module, .. } = self.decls[decl];
             if module != self.module || func.body.is_none() || used.contains(&decl) {

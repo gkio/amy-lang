@@ -74,6 +74,7 @@ amy run hello.amy
 | --- | --- |
 | `amy run file.amy [args]` | compile if anything changed, and run: about 50 ms after a change, 8 ms without one |
 | `amy watch file.amy [args]` | run again whenever a file of the program changes; does not optimize, to start sooner |
+| `amy test [file or folder]` | [run tests](#tests-in-amy): a file, or every `*.test.amy` in a folder and those inside it |
 | `amy build file.amy -o out` | make an executable that needs nothing else |
 | `amy ir file.amy` | show the generated LLVM IR |
 | `amy lsp` | answer an editor while you type |
@@ -252,6 +253,43 @@ while (true) {
 }
 ```
 
+### Tests in Amy
+
+A test file needs nothing but this. Save it as `math.test.amy` and run `amy test`:
+
+```ts
+import { test } from "test"
+
+function add(a: i64, b: i64): i64 { return a + b }
+
+test("adds two numbers", t => {
+  t.is(add(2, 3), 5)
+})
+
+test("keeps the sign", t => {
+  t.ok(add(-4, 1) < 0)
+})
+```
+
+With a wrong number in line 6:
+
+```text
+  ✖ adds two numbers
+    math.test.amy:6:3
+    t.is(add(2, 3), 6)
+
+    Expected   6
+    Actual     5
+
+  ✔ keeps the sign
+
+  1 passed   1 failed   2 total   7 ms
+```
+
+`t.is(actual, expected)` compares as `==` does, `t.ok(condition)` takes a `bool`. A test fails if one of its checks does, if an
+error leaves it, and if it checks nothing. [SPEC.md](SPEC.md#tests) has the rules, [BENCHMARKS.md](BENCHMARKS.md#running-tests)
+a comparison with the test runners of Rust, Go, Bun and Node.
+
 [SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions, and what goes
 to C and back.
 
@@ -367,7 +405,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **C libraries** | functions with any number of arguments, functions for C, linking | passing structs, making bindings from headers |
 | **Network** | a server for HTTP/1.1 | HTTPS, time limits, sockets, requests to others |
 | **Concurrency** | | threads, async |
-| **Tools** | `run`, `watch`, `build`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
+| **Tools** | `run`, `watch`, `test`, `build`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |
 
 Not planned: classes with inheritance, prototypes, `any`, `undefined` and `eval`.
