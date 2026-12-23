@@ -1,5 +1,5 @@
 //! Size, alignment and field offsets of every type.
-use crate::check::Fields;
+use crate::check::Shapes;
 use crate::types::{Ty, Types, T};
 use std::collections::HashMap;
 
@@ -8,13 +8,17 @@ pub struct Layout {
     pub align: u64,
     /// Offset of each field, in declaration order.
     pub offsets: Vec<u64>,
+    /// For a choice, where the byte is that tells which member it is, starting from 1, or 0 for null. A `T | null`
+    /// whose value is in a box has none: the address of the box is null as well.
+    pub tag: Option<u64>,
 }
 
-/// Lays out every struct type, and those that hold what a closure uses. None contains itself; the checker guarantees it.
-pub fn layouts(types: &Types, fields: &HashMap<Ty, Fields>) -> HashMap<Ty, Layout> {
+/// Lays out every struct type and choice, and those that hold what a closure uses. None contains itself other than in
+/// a box; the checker guarantees it.
+pub fn layouts(types: &Types, shapes: &Shapes) -> HashMap<Ty, Layout> {
     let mut done = HashMap::new();
-    for ty in fields.keys() {
-        size_align(types, fields, &mut done, *ty);
+    for ty in shapes.fields.keys() {
+        size_align(types, shapes, &mut done, *ty);
     }
     done
 }
@@ -23,7 +27,7 @@ pub fn layouts(types: &Types, fields: &HashMap<Ty, Fields>) -> HashMap<Ty, Layou
 pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
     let size = match types.kind(t) {
         T::Void | T::Never => return Some((0, 1)),
-        T::Struct(..) | T::Closure(..) => return None,
+        T::Struct(..) | T::Option(_) | T::Closure(..) => return None,
         T::Ref(inner) if types.is_slice(*inner) => return Some((16, 8)),
         T::Bool | T::Enum(_) => 1,
         T::Int { bits, .. } | T::Float(bits) => *bits as u64 / 8,
@@ -33,14 +37,31 @@ pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
     Some((size, size))
 }
 
-fn size_align(types: &Types, fields: &HashMap<Ty, Fields>, done: &mut HashMap<Ty, Layout>, t: Ty) -> (u64, u64) {
+fn size_align(types: &Types, shapes: &Shapes, done: &mut HashMap<Ty, Layout>, t: Ty) -> (u64, u64) {
     if let Some(scalar) = scalar(types, t) {
         return scalar;
     }
     if let Some(layout) = done.get(&t) {
         return (layout.size, layout.align);
     }
-    let sizes: Vec<_> = fields[&t].iter().map(|(_, f)| size_align(types, fields, done, *f)).collect();
+    let layout = match types.kind(t) {
+        T::Option(_) if shapes.is_boxed(t, 0) => Layout { size: 8, align: 8, offsets: Vec::new(), tag: None },
+        T::Option(inner) => {
+            let (size, align) = size_align(types, shapes, done, *inner);
+            Layout { size: (size + 1).next_multiple_of(align), align, offsets: Vec::new(), tag: Some(size) }
+        }
+        _ => {
+            let sizes: Vec<_> = shapes.fields[&t].iter().map(|(_, f)| size_align(types, shapes, done, *f)).collect();
+            structure(&sizes)
+        }
+    };
+    let result = (layout.size, layout.align);
+    done.insert(t, layout);
+    result
+}
+
+/// Lays out a struct whose fields have these sizes and alignments.
+fn structure(sizes: &[(u64, u64)]) -> Layout {
     // Widest alignment first leaves no gaps between fields. The sort is stable, so fields of
     // equal alignment stay in the order they were written.
     let mut order: Vec<_> = (0..sizes.len()).collect();
@@ -53,6 +74,5 @@ fn size_align(types: &Types, fields: &HashMap<Ty, Fields>, done: &mut HashMap<Ty
     let align = sizes.iter().map(|s| s.1).max().unwrap_or(1);
     // Never zero, so that every item of an array has an address of its own.
     let size = end.next_multiple_of(align).max(1);
-    done.insert(t, Layout { size, align, offsets });
-    (size, align)
+    Layout { size, align, offsets, tag: None }
 }

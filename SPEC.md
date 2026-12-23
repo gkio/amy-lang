@@ -263,7 +263,21 @@ print(p.lengthSquared() > q.lengthSquared())
 - `mut drop()` runs when a value is freed. The fields are freed after it.
 - Structs can be generic: `struct Pair<A, B> { first: A, second: B }`.
 - Fields and methods whose names start with `_` are private to the file.
-- A struct cannot contain itself, except through an array.
+- A struct can contain itself where that can end: in a `T | null` or an array.
+
+```ts
+struct Tree { left: Tree | null, name: string, right: Tree | null }
+
+function insert(mut tree: Tree | null, name: string) {
+  if (tree == null) tree = { left: null, name, right: null }
+  else if (name < tree.name) insert(mut tree.left, name)
+  else insert(mut tree.right, name)
+}
+```
+
+A tree owns its parts: one that goes away frees them, and `tree.left = null` frees that half. Nothing can be part of two
+trees, or of itself. A list can have any length. A tree that is more than some hundred thousand levels deep other than
+by the last of its fields runs out of stack when it is freed.
 
 `extend` adds methods to any type:
 
@@ -544,7 +558,7 @@ headers in answers or HTTPS yet, so do not put it on the internet without anothe
 ## Not implemented
 
 These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
-destructuring, `T | null` for a struct containing itself, `finally`, errors that leave an arrow function,
+destructuring, `finally`, errors that leave an arrow function,
 threads, async, sockets, HTTP requests to others, regular expressions, a formatter, a language server and a package
 manager.
 

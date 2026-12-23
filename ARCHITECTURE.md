@@ -99,9 +99,16 @@ function that does nothing but call itself, the branches take 40 % more, and Rus
 **`try` is written in front of calls that can fail.** The compiler knows which ones can, so it could do without. But then
 every call might leave the function, and nobody could see where.
 
-**Arrays, strings and `T | null` are ordinary structs** in `std/core.amy`. The compiler knows how to
+**Arrays and strings are ordinary structs** in `std/core.amy`. The compiler knows how to
 write their types and literals, and little else: copying, moving and freeing them uses the same code
 as any other struct.
+
+**A type that contains itself is boxed, and nothing else is.** In `struct Node { value: i64, next: Node | null }`, a
+`Node | null` cannot have a `Node` inside of it, or it would have no end. So it is the address of one, or null. The
+compiler finds such structs by going through what every type is made of. Rust asks for a `Box` and Swift for `indirect`.
+Swift cannot decide that by itself because its generic code is compiled once for all types
+([notes](docs/research/unions.md)). A new value is written straight into its box, and freeing a list is a loop: the last
+field that can hold a box is freed by a jump, after the box around it.
 
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals
 and parts of strings need no copy.
@@ -140,8 +147,10 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 
 ## Known limits
 
-- A `T | null` always takes extra space for a flag, even where a spare value such as a null address
-  would do.
+- A `T | null` takes extra space for a flag even where a spare value such as a null address would do, unless its value
+  is boxed.
+- Freeing a tree calls a function for each level, other than for the last field. Roc and Koka need no stack for that,
+  because they have room for a link in front of every value.
 - A closure borrows whole variables. `this.items.forEach(x => { this.sum += x })` is refused, although the two
   fields have nothing to do with each other.
 - Functions that take functions are only checked when they are used, like generic ones.

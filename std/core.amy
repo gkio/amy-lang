@@ -1,6 +1,5 @@
 //! What every program can use without importing it. The compiler relies on the first three
-//! structs being `Array`, `String` and `Option`: they are the types written `T[]`, `string` and
-//! `T | null`.
+//! structs being `Array`, `String` and `Map`. The first two are the types written `T[]` and `string`.
 
 extern function malloc(size: i64): Ptr<u8>;
 extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>;
@@ -204,9 +203,6 @@ export struct String {
     return copy;
   }
 }
-
-/// `T | null`. The compiler reads and writes these fields itself.
-struct Option<T> { _value: T, _some: bool }
 
 // ---- maps ----
 
@@ -1237,11 +1233,23 @@ export struct Error {
   format(mut out: string) { out.push(this.message); }
 }
 
+/// Memory for a value that is stored apart from what it belongs to, such as the nodes of a tree.
+function takeBox(size: i64): Ptr<u8> {
+  unsafe {
+    const box = malloc(size);
+    if (box == null) panic("out of memory");
+    return box;
+  }
+}
+
+function freeBox(box: Ptr<u8>) {
+  unsafe { free(box); }
+}
+
 /// Moves an error to memory of its own, so that a function returns nothing but its address.
 function boxError(own error: Error): Ptr<Error> {
   unsafe {
-    const box = malloc(__size<Error>()) as Ptr<Error>;
-    if (box == null) panic("out of memory");
+    const box = takeBox(__size<Error>()) as Ptr<Error>;
     __write(box[0], error);
     return box;
   }
@@ -1250,7 +1258,7 @@ function boxError(own error: Error): Ptr<Error> {
 function unboxError(box: Ptr<Error>): Error {
   unsafe {
     let error = __read(box[0]);
-    free(box as Ptr<u8>);
+    freeBox(box as Ptr<u8>);
     return error;
   }
 }

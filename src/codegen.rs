@@ -106,7 +106,7 @@ clean:
 
 /// `sanitize` makes the program check its own memory accesses while it runs.
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
-    let layouts = layouts(&program.types, &program.shapes.fields);
+    let layouts = layouts(&program.types, &program.shapes);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
     let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
@@ -126,7 +126,8 @@ pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String 
                 let f = &program.functions[id];
                 g.function(&g.symbol(id), f, if f.fails { Exit::Error } else { Exit::Value });
             }
-            Wanted::Drop(ty) => g.drop_function(ty),
+            Wanted::Drop(ty) => g.drop_function(ty, false),
+            Wanted::DropBox(ty) => g.drop_function(ty, true),
         }
     }
     if g.module.contains(&format!("@{POWERS}(")) {
@@ -159,6 +160,8 @@ enum Wanted {
     Function(usize),
     /// The function dropping values of a type.
     Drop(Ty),
+    /// The same for a value in a box, which it frees as well.
+    DropBox(Ty),
 }
 
 /// What a function returns.
@@ -214,7 +217,7 @@ fn looks_up_rows(body: &E) -> bool {
     fn in_array(place: &E) -> bool {
         match &place.k {
             K::Index(..) => true,
-            K::Field(base, _) | K::Unwrap(base) | K::Deref(base) | K::Borrow(base, _) => in_array(base),
+            K::Field(base, _) | K::Member(base, _) | K::Deref(base) | K::Borrow(base, _) => in_array(base),
             _ => false,
         }
     }
@@ -373,7 +376,7 @@ impl Gen<'_> {
             T::Float(32) => "float",
             T::Float(_) => "double",
             T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
-            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Closure(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Option(_) | T::Closure(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -545,7 +548,7 @@ impl Gen<'_> {
             K::Bool(b) => b.to_string(),
             K::Void => String::new(),
             K::Null => "null".into(),
-            K::Local(_) | K::Field(..) | K::Index(..) | K::Unwrap(_) | K::Deref(_) => {
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
                 let (ty, tag, address) = (self.ll(e.ty), self.tag(e), self.address(e));
                 self.op(format_args!("load {ty}, ptr {address}{tag}"))
             }
@@ -576,6 +579,14 @@ impl Gen<'_> {
             K::IsNull(a) => {
                 let a = self.value(a);
                 self.op(format_args!("icmp eq ptr {a}, null"))
+            }
+            K::IsMember(choice, i) => {
+                let address = self.address(choice);
+                self.is_member(&address, choice.ty, *i)
+            }
+            K::Free(place) => {
+                let address = self.address(place);
+                self.free_box(&address)
             }
             K::Seq(code, value) => {
                 self.run(code);
@@ -676,33 +687,75 @@ impl Gen<'_> {
         String::new()
     }
 
-    /// Generates the function that drops a value of type `ty`: its own `drop` method first, then
-    /// whatever its fields need.
-    fn drop_function(&mut self, ty: Ty) {
+    /// Generates the function that drops the value of type `ty` at `%p`: its own `drop` method first, then whatever its
+    /// fields need. If it is in a box, that is freed as well.
+    fn drop_function(&mut self, ty: Ty, boxed: bool) {
         self.code = Code::default();
         let program = self.p;
-        let nullable = program.types.nullable(ty).is_some();
-        if nullable {
-            let absent = self.absent("%p", ty);
-            emit!(self, "br i1 {absent}, label %none, label %some");
-            self.label("some".into());
-        }
-        if let Some(id) = program.shapes.drops.get(&ty) {
-            self.want(Wanted::Function(*id));
-            emit!(self, "call void {}(ptr %p)", self.symbol(*id));
-        }
-        for (i, (_, field)) in program.shapes.fields[&ty].iter().enumerate() {
-            if program.shapes.needs_drop(*field) {
-                let address = self.field("%p", ty, i);
-                self.drop_at(*field, &address);
+        if program.types.nullable(ty).is_some() {
+            self.drop_choice("%p", ty, boxed);
+        } else {
+            if let Some(id) = program.shapes.drops.get(&ty) {
+                self.want(Wanted::Function(*id));
+                emit!(self, "call void {}(ptr %p)", self.symbol(*id));
+            }
+            let fields = &program.shapes.fields[&ty];
+            let last = fields.iter().rposition(|(_, field)| self.is_boxed(*field));
+            for (i, (_, field)) in fields.iter().enumerate() {
+                if Some(i) != last && program.shapes.needs_drop(*field) {
+                    let address = self.field("%p", ty, i);
+                    self.drop_at(*field, &address);
+                }
+            }
+            match last {
+                Some(i) => {
+                    let address = self.field("%p", ty, i);
+                    self.drop_choice(&address, fields[i].1, boxed);
+                }
+                None => self.end_drop(boxed),
             }
         }
-        if nullable {
-            emit!(self, "br label %none");
-            self.label("none".into());
-        }
+        let (name, promises) = if boxed { ("dropBox", "") } else { ("drop", " noalias nocapture") };
         let body = &self.code.body;
-        write!(self.module, "\ndefine internal void @drop.{}(ptr noalias nocapture %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
+        write!(self.module, "\ndefine internal void @{name}.{}(ptr{promises} %p) {} {{\n{body}}}\n", ty.0, self.attributes).unwrap();
+    }
+
+    /// Ends a function that drops, after freeing the box at `%p` if there is one.
+    fn end_drop(&mut self, boxed: bool) {
+        if boxed {
+            self.free_box("%p");
+        }
+        emit!(self, "ret void");
+    }
+
+    /// Drops the `T | null` at `address` and ends the function. What is in a box is dropped by a jump to another
+    /// function and not by a call, so that a list can be of any length without running out of stack.
+    fn drop_choice(&mut self, address: &str, ty: Ty, boxed: bool) {
+        let inner = self.p.types.nullable(ty).expect("the only choice");
+        let present = self.is_member(address, ty, 0);
+        let [some, none] = ["some", "none"].map(|l| self.name(l));
+        emit!(self, "br i1 {present}, label %{some}, label %{none}");
+        self.label(some);
+        if self.is_boxed(ty) {
+            self.want(Wanted::DropBox(inner));
+            let value = self.member(address, ty);
+            if boxed {
+                self.free_box("%p");
+            }
+            emit!(self, "musttail call void @dropBox.{}(ptr {value})", inner.0);
+            emit!(self, "ret void");
+        } else {
+            self.drop_at(inner, address);
+            self.end_drop(boxed);
+        }
+        self.label(none);
+        self.end_drop(boxed);
+    }
+
+    fn free_box(&mut self, address: &str) -> String {
+        self.want(Wanted::Function(self.p.free_box));
+        emit!(self, "call void {}(ptr {address})", self.symbol(self.p.free_box));
+        String::new()
     }
 
     /// What LLVM may know about reading and writing the place `e`.
@@ -759,6 +812,14 @@ impl Gen<'_> {
                     }
                     return String::new();
                 }
+                K::Null => return self.mark(e.ty, 0, to),
+                K::Choice(i, value) => {
+                    if self.is_boxed(e.ty) {
+                        return self.box_value(value, to);
+                    }
+                    self.write(value, to);
+                    return self.mark(e.ty, i + 1, to);
+                }
                 K::Closure(captures) => {
                     for (i, borrow) in captures.iter().enumerate() {
                         let field = self.field(to, e.ty, i);
@@ -802,11 +863,51 @@ impl Gen<'_> {
         self.offset(base, self.layout(of).unwrap().offsets[index])
     }
 
-    /// Whether the `T | null` at `address` is null.
-    fn absent(&mut self, address: &str, ty: Ty) -> String {
-        let present = self.field(address, ty, 1);
-        let present = self.op(format_args!("load i1, ptr {present}"));
-        self.op(format_args!("xor i1 {present}, true"))
+    /// Whether a value of type `ty` is a `T | null` that keeps its value in a box.
+    fn is_boxed(&self, ty: Ty) -> bool {
+        self.p.types.is_choice(ty) && self.p.shapes.is_boxed(ty, 0)
+    }
+
+    /// Whether the choice at `address` is its member `i`.
+    fn is_member(&mut self, address: &str, ty: Ty, i: usize) -> String {
+        let Some(tag) = self.layouts[&ty].tag else {
+            let value = self.op(format_args!("load ptr, ptr {address}"));
+            return self.op(format_args!("icmp ne ptr {value}, null"));
+        };
+        let tag = self.offset(address, tag);
+        let tag = self.op(format_args!("load i8, ptr {tag}"));
+        self.op(format_args!("icmp eq i8 {tag}, {}", i + 1))
+    }
+
+    /// Where the value of the `T | null` at `address` is.
+    fn member(&mut self, address: &str, ty: Ty) -> String {
+        if self.is_boxed(ty) { self.op(format_args!("load ptr, ptr {address}")) } else { address.to_string() }
+    }
+
+    /// Notes at `to` which member a choice is, counting from 1. For null, that is 0.
+    fn mark(&mut self, ty: Ty, member: usize, to: &str) -> String {
+        match self.layouts[&ty].tag {
+            Some(tag) => {
+                let tag = self.offset(to, tag);
+                emit!(self, "store i8 {member}, ptr {tag}");
+            }
+            None => emit!(self, "store ptr null, ptr {to}"),
+        }
+        String::new()
+    }
+
+    /// Puts a value in a new box, and the address of that at `to`.
+    fn box_value(&mut self, value: &E, to: &str) -> String {
+        // An error on the way to the value leaves before there is a box to free.
+        let ready = value.can_fail().then(|| self.value(value));
+        self.want(Wanted::Function(self.p.take_box));
+        let new = self.op(format_args!("call ptr {}(i64 {})", self.symbol(self.p.take_box), self.size(value.ty)));
+        match ready {
+            Some(ready) => self.store(value.ty, &ready, &new, ""),
+            None => self.write(value, &new),
+        };
+        emit!(self, "store ptr {new}, ptr {to}");
+        String::new()
     }
 
     fn offset(&mut self, base: &str, bytes: u64) -> String {
@@ -824,14 +925,15 @@ impl Gen<'_> {
                 let address = self.address(base);
                 self.field(&address, base.ty, *i)
             }
-            K::Unwrap(base) => {
+            K::Member(base, i) => {
                 let address = self.address(base);
                 if self.sanitize {
                     // The checker made sure of this; see that it did.
-                    let absent = self.absent(&address, base.ty);
+                    let present = self.is_member(&address, base.ty, *i);
+                    let absent = self.op(format_args!("xor i1 {present}, true"));
                     self.panic_if(&absent, "a value known not to be null is null", e.span);
                 }
-                self.field(&address, base.ty, 0)
+                self.member(&address, base.ty)
             }
             K::Deref(view) if self.ll(view.ty) == VIEW => {
                 // A stored view starts like the array it borrows from, so it can stand in for one.

@@ -18,6 +18,8 @@ pub enum T {
     Ptr(Ty),
     Ref(Ty),
     Mut(Ty),
+    /// `T | null`.
+    Option(Ty),
     /// A struct declaration applied to type arguments.
     Struct(usize, Vec<Ty>),
     /// An enum declaration. Its values are stored as `u8`.
@@ -32,7 +34,7 @@ impl T {
     /// The types this one is built from.
     pub fn parts(&self) -> &[Ty] {
         match self {
-            T::Ptr(a) | T::Ref(a) | T::Mut(a) => std::slice::from_ref(a),
+            T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) => std::slice::from_ref(a),
             T::Struct(_, args) | T::Closure(_, args) => args,
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => &[],
         }
@@ -48,11 +50,10 @@ pub const U8: Ty = Ty(5);
 pub const F64: Ty = Ty(6);
 pub const STR: Ty = Ty(7);
 
-/// The structs behind `T[]`, `string` and `T | null`, and `Map`. The core library declares them first.
+/// The structs behind `T[]` and `string`, and `Map`. The core library declares them first.
 pub const ARRAY: usize = 0;
 pub const STRING: usize = 1;
-pub const OPTION: usize = 2;
-pub const MAP: usize = 3;
+pub const MAP: usize = 2;
 /// The field of an array that borrows of it leave out.
 pub const ROOM: usize = 2;
 
@@ -137,12 +138,17 @@ impl Types {
     }
 
     pub fn option(&mut self, value: Ty) -> Ty {
-        self.add(T::Struct(OPTION, vec![value]))
+        self.add(T::Option(value))
     }
 
     /// The `T` of a `T | null`.
     pub fn nullable(&self, t: Ty) -> Option<Ty> {
-        if let T::Struct(OPTION, args) = self.kind(t) { Some(args[0]) } else { None }
+        if let T::Option(inner) = *self.kind(t) { Some(inner) } else { None }
+    }
+
+    /// Whether a value of type `t` is one of several, or null.
+    pub fn is_choice(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Option(_))
     }
 
     /// What `t` accepts besides `null`.
@@ -154,7 +160,7 @@ impl Types {
     pub fn is_borrow(&self, t: Ty) -> bool {
         match self.kind(t) {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
-            T::Struct(OPTION, args) => self.is_borrow(args[0]),
+            T::Option(inner) => self.is_borrow(*inner),
             T::Struct(..) | T::Ptr(_) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
         }
     }
@@ -192,6 +198,7 @@ impl Types {
             T::Ptr(a) => T::Ptr(f(self, a)),
             T::Ref(a) => T::Ref(f(self, a)),
             T::Mut(a) => T::Mut(f(self, a)),
+            T::Option(a) => T::Option(f(self, a)),
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => return self.head(t),
@@ -291,7 +298,8 @@ impl Types {
             (_, T::Var(_)) => self.unify(b, a),
             (T::Ptr(x), T::Ptr(y))
             | (T::Ref(x), T::Ref(y))
-            | (T::Mut(x), T::Mut(y)) => self.unify(x, y),
+            | (T::Mut(x), T::Mut(y))
+            | (T::Option(x), T::Option(y)) => self.unify(x, y),
             (T::Struct(i, xs), T::Struct(j, ys)) => {
                 i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
@@ -326,8 +334,8 @@ impl Types {
             T::Ptr(a) => format!("Ptr<{}>", show(a)),
             T::Ref(a) => format!("ref {}", show(a)),
             T::Mut(a) => format!("mut {}", show(a)),
-            T::Struct(OPTION, args) => format!("{} | null", show(&args[0])),
-            T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Struct(OPTION, _)) => format!("({})[]", show(&args[0])),
+            T::Option(a) => format!("{} | null", show(a)),
+            T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Option(_)) => format!("({})[]", show(&args[0])),
             T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
             T::Struct(STRING, _) => "string".into(),
             t @ T::Struct(_, args) if args.is_empty() => name(t),

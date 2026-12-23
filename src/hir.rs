@@ -14,7 +14,7 @@ pub struct E {
     pub span: Span,
 }
 
-/// `Local`, `Field`, `Index`, `Unwrap` and `Deref` are places. Using a place as a value copies
+/// `Local`, `Field`, `Index`, `Member` and `Deref` are places. Using a place as a value copies
 /// it, or moves it when its type owns memory; `Borrow` takes its address instead.
 pub enum K {
     Int(i128),
@@ -26,8 +26,8 @@ pub enum K {
     Local(L),
     Field(B, usize),
     Index(B, B),
-    /// The value in a `T | null` that is known not to be null.
-    Unwrap(B),
+    /// The value in a choice that is known to be this one of its members. `T | null` is a choice with one member.
+    Member(B, usize),
     Deref(B),
     /// The flag is true for an exclusive borrow.
     Borrow(B, bool),
@@ -36,18 +36,24 @@ pub enum K {
     Cast(B),
     /// Whether a raw pointer is null.
     IsNull(B),
+    /// Whether a choice is this one of its members.
+    IsMember(B, usize),
     /// A borrow made from an address and a length.
     View(B, B),
     Call(Callee, Vec<E>),
     Intrinsic(Intrinsic, Ty, Vec<E>),
     /// Field index and value, in source order.
     Struct(Vec<(usize, E)>),
+    /// A choice that is this one of its members, and the value of that.
+    Choice(usize, B),
     /// An arrow function: borrows of the outer variables it uses. Its type says which function it is.
     Closure(Vec<E>),
     Assign(B, B),
     /// Drops what the place holds, then assigns.
     Replace(B, B),
     Drop(B),
+    /// Frees the box of a `Member` whose value was moved out of it.
+    Free(B),
     OpAssign(BinOp, B, B),
     Let(L, Option<B>),
     If(B, B, B),
@@ -131,8 +137,8 @@ macro_rules! children {
         match $e {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Throw(_) => {}
-            K::Field(a, _) | K::Unwrap(a) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
-            | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
+            K::Field(a, _) | K::Member(a, _) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
+            | K::IsMember(a, _) | K::Choice(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
             K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
             | K::Check(a, _, b) | K::Catch(a, b) => {
                 $f(a);
@@ -163,7 +169,14 @@ impl E {
         children!(&mut self.k, f, iter_mut)
     }
 
+    /// Whether an error can come out of this, or be handled in it.
+    pub fn can_fail(&self) -> bool {
+        let mut found = matches!(self.k, K::Throw(_));
+        self.each(&mut |child| found |= child.can_fail());
+        found
+    }
+
     pub fn is_place(&self) -> bool {
-        matches!(self.k, K::Local(_) | K::Field(..) | K::Index(..) | K::Unwrap(_) | K::Deref(_))
+        matches!(self.k, K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_))
     }
 }

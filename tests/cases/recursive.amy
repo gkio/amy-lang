@@ -1,0 +1,129 @@
+// Types that contain themselves by way of `T | null`: lists, trees, and two types that contain each other.
+import { Box } from "./lib/memory"
+
+struct Item { value: i64, next: Item | null }
+struct Tree { left: Tree | null, name: string, right: Tree | null }
+struct Folder { name: string, files: File[], parent: Folder | null }
+struct File { name: string, folder: Folder | null, link: File | null }
+struct Owner { box: Box<i64>, rest: Rest }
+struct Rest { next: Owner | null, count: i32 }
+
+function range(from: i64, to: i64): Item | null {
+  if (from == to) return null
+  return { value: from, next: range(from + 1, to) }
+}
+
+function sum(item: Item | null): i64 {
+  if (item == null) return 0
+  return item.value + sum(item.next)
+}
+print(sum(range(1, 101)))
+//= 5050
+
+// So long that a call for every item would run out of stack.
+let long: Item | null = null
+for (let i = 0; i < 1_000_000; i++) long = { value: i, next: long }
+print(long == null ? -1 : long.value)
+//= 999999
+long = null
+
+function insert(mut tree: Tree | null, name: string) {
+  if (tree == null) {
+    tree = { left: null, name, right: null }
+    return
+  }
+  if (name < tree.name) insert(mut tree.left, name)
+  else insert(mut tree.right, name)
+}
+
+function list(tree: Tree | null, mut names: string[]) {
+  if (tree == null) return
+  list(tree.left, mut names)
+  names.push(tree.name)
+  list(tree.right, mut names)
+}
+
+let words: Tree | null = null
+for (const word of "the quick brown fox jumps over the lazy dog".split(" ")) insert(mut words, word)
+let names: string[] = []
+list(words, mut names)
+print(names.join(" "))
+//= brown dog fox jumps lazy over quick the the
+
+// Taking a part out frees the rest, and the memory the whole was in.
+function smallest(own tree: Tree): string {
+  let left = tree.left
+  if (left == null) return "none"
+  return left.left == null ? left.name : smallest(left)
+}
+if (words != null) print(smallest(words))
+//= brown
+let detached: Tree | null = { left: { left: null, name: "a" + "b", right: null }, name: "c", right: null }
+if (detached != null) {
+  let whole: Tree = detached
+  print(whole.name)
+  //= c
+  let left = whole.left
+  if (left != null) {
+    let name = left.name
+    print(name)
+    //= ab
+  }
+}
+
+function owners(n: i64): Owner {
+  const next: Owner | null = n == 0 ? null : owners(n - 1)
+  return { box: Box.new(n), rest: { next, count: 1 } }
+}
+let chain = owners(3)
+print(chain.rest.next == null)
+//= false
+chain.rest.next = owners(1)
+chain = owners(0)
+
+const root: Folder = { name: "root", files: [], parent: null }
+const file: File = { name: "a", folder: { name: "b", files: [{ name: "c", folder: null, link: null }], parent: null }, link: null }
+const folder = file.folder
+print(folder == null ? 0 : folder.files.length + root.files.length)
+//= 1
+
+function broken(n: i64): Item {
+  if (n == 0) throw new Error("no more")
+  return { value: n, next: try broken(n - 1) }
+}
+try {
+  const never = try broken(3)
+  print(never.value)
+} catch (e) {
+  print(e.message)
+}
+//= no more
+
+// Its own `drop` runs before what it holds is dropped, all the way down.
+struct Loud {
+  name: string
+  next: Loud | null
+
+  mut drop() { print(`drop ${this.name}`) }
+}
+function loud() {
+  const first: Loud = { name: "a", next: { name: "b", next: { name: "c", next: null } } }
+  print(first.name)
+}
+loud()
+//= a
+//= drop a
+//= drop b
+//= drop c
+
+// Generic, copied out of an array, and read from JSON.
+struct Chain<T> { item: T, rest: Chain<T> | null }
+let chains: Chain<string>[] = [{ item: "x", rest: { item: "y", rest: null } }]
+let popped = chains.pop()
+const rest = popped == null ? null : popped.rest
+print(rest == null ? "none" : rest.item)
+//= y
+let read: Chain<i64> = try JSON.parse("{\"item\":1,\"rest\":{\"item\":2,\"rest\":null}}")
+read.rest = { item: 5, rest: { item: 6, rest: null } }
+print(JSON.stringify(read))
+//= {"item":1,"rest":{"item":5,"rest":{"item":6,"rest":null}}}

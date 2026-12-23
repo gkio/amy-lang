@@ -488,7 +488,7 @@ const PRELUDE: &str = r#"import { Box } from "./memory";
 function check(n: i64) { if (n % 5 == 3) throw new Error(`check ${n}`); }
 function risky(n: i64, own b: Box<i64>): Box<i64> { if ((n + b.get()) % 5 == 3) throw new Error(`risky ${n}`); return b; }
 function certain(n: i64, b: Box<i64>): ref Box<i64> { try check(n + 1); return b; }
-function same(own b: Box<i64>): Box<i64> { return b; }
+function same(own b: Box<i64>): Box<i64> { return b.again(); }
 function either(own a: Box<i64>, own b: Box<i64>): Box<i64> { return a.get() > b.get() ? a : b; }
 function take(own b: Box<i64>): bool { return b.get() % 2 == 0; }
 function look(b: Box<i64>): i64 { return b.get(); }
@@ -529,6 +529,26 @@ struct Cell { value: i64 }
 function touch(mut a: Cell, b: Cell): i64 { __noInline(); const before = b.value; a.value += 1; return b.value - before; }
 "#;
 
+/// The same as the library, with values that contain themselves. Those are freed by the compiler alone.
+const CHAIN: &str = r#"
+export struct Box<T> {
+  _item: T
+  _left: Box<T> | null
+  _right: Box<T> | null
+  static new(own value: T): Box<T> { return { _item: value, _left: null, _right: { _item: value, _left: null, _right: null } }; }
+  item(): ref T { return this._item; }
+  mut set(own value: T) { this._item = value; this._left = { _item: value, _left: null, _right: null }; }
+  own again(): Box<T> {
+    let item = this._item;
+    let right = this._right;
+    if (right == null) return Box.new(item);
+    right._left = Box.new(right._item);
+    return right;
+  }
+}
+extend Box<i64> { get(): i64 { return this.item(); } }
+"#;
+
 fn function(id: usize, rng: &mut Rng) -> String {
     let mut g = Gen {
         rng: Rng(rng.below(usize::MAX) as u64),
@@ -560,8 +580,8 @@ fn amy(args: &[&str], file: &Path) -> (bool, String, String) {
 fn check(seed: u64) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fuzz-{seed}"));
     std::fs::create_dir_all(&dir).unwrap();
-    let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases/lib/memory.amy");
-    std::fs::copy(library, dir.join("memory.amy")).unwrap();
+    let library = if seed.is_multiple_of(2) { CHAIN } else { include_str!("cases/lib/memory.amy") };
+    std::fs::write(dir.join("memory.amy"), library).unwrap();
     let file = dir.join("main.amy");
     let mut rng = Rng(seed);
     let mut functions: Vec<_> = (0..FUNCTIONS).map(|id| (id, function(id, &mut rng))).collect();

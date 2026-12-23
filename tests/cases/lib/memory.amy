@@ -15,6 +15,7 @@ export struct Box<T> {
   }
   item(): ref T { unsafe { return this._item[0]; } }
   mut set(own value: T) { unsafe { this._item[0] = value; } }
+  own again(): Box<T> { return this; }
   mut drop() {
     unsafe {
       __drop(this._item[0]);

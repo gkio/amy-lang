@@ -13,7 +13,7 @@ use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::Id;
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, ARRAY, BOOL, MAP, NEVER, NULL, OPTION, STR, STRING, T, U8, VOID};
+use crate::types::{Ty, Types, ARRAY, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
 use std::collections::{HashMap, HashSet};
@@ -56,20 +56,32 @@ pub struct Program {
     /// Writes what was printed, and the same for the end of the program.
     pub flush: usize,
     pub finish: usize,
+    /// Finds memory for a box of a given size, and takes it back.
+    pub take_box: usize,
+    pub free_box: usize,
 }
 
-/// What the struct types in use are made of.
+/// What the types in use are made of.
 #[derive(Default)]
 pub struct Shapes {
+    /// The fields of structs, and the members of choices.
     pub fields: HashMap<Ty, Fields>,
+    /// Structs that contain themselves by way of a choice. In every choice, these are stored in a box: memory of their
+    /// own, of which the choice only holds the address.
+    recursive: HashSet<Ty>,
     /// For types with a `drop` method, the function it became.
     pub drops: HashMap<Ty, usize>,
-    /// Whether each struct type needs dropping. Remembered, since a small type can contain the
+    /// Whether each of these types needs dropping. Remembered, since a small type can contain the
     /// same type a great many times over.
     needs_drop: HashMap<Ty, bool>,
 }
 
 impl Shapes {
+    /// Whether the member `i` of a choice is stored in a box.
+    pub fn is_boxed(&self, choice: Ty, i: usize) -> bool {
+        self.recursive.contains(&self.fields[&choice][i].1)
+    }
+
     /// Whether something must happen when a value of type `t` goes away. Such values have one
     /// owner and are moved; all others are copied.
     pub fn needs_drop(&self, t: Ty) -> bool {
@@ -77,14 +89,14 @@ impl Shapes {
     }
 
     /// Works out `needs_drop` for a type whose fields are recorded.
-    fn settle(&mut self, t: Ty) -> bool {
+    fn settle(&mut self, t: Ty, types: &Types) -> bool {
         if let Some(known) = self.needs_drop.get(&t) {
             return *known;
         }
         let Some(fields) = self.fields.get(&t).cloned() else { return false };
-        // Ends the recursion for a type that contains itself, which is an error reported elsewhere.
-        self.needs_drop.insert(t, false);
-        let needs_drop = self.drops.contains_key(&t) || fields.iter().any(|(_, f)| self.settle(*f));
+        // A box has to be freed. This also ends the recursion for a type that contains itself.
+        let boxed = types.is_choice(t) && (0..fields.len()).any(|i| self.is_boxed(t, i));
+        let needs_drop = boxed || self.drops.contains_key(&t) || fields.iter().any(|(_, f)| self.settle(*f, types));
         self.needs_drop.insert(t, needs_drop);
         needs_drop
     }
@@ -140,7 +152,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         links: Vec::new(),
     };
     c.declare_items();
-    let [report, flush, finish] = ["reportError", "flush", "finish"].map(|name| c.core(name));
+    let [report, flush, finish, take_box, free_box] = ["reportError", "flush", "finish", "takeBox", "freeBox"].map(|name| c.core(name));
     c.module = modules.len() - 1;
     let main = c.main();
     // Checking an instance can add more; the list doubles as the queue.
@@ -170,7 +182,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report, flush, finish }))
+    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report, flush, finish, take_box, free_box }))
 }
 
 struct Checker<'a> {
@@ -361,7 +373,7 @@ impl<'a> Checker<'a> {
     /// Notes that what `through` stands for is in `place`.
     fn link(&mut self, through: Span, place: &E) {
         let mut root = place;
-        while let K::Field(base, _) | K::Index(base, _) | K::Unwrap(base) | K::Deref(base) = &root.k {
+        while let K::Field(base, _) | K::Index(base, _) | K::Member(base, _) | K::Deref(base) = &root.k {
             root = base;
         }
         if let K::Local(l) = root.k && self.may_change(place.ty) && self.unsaid(l) {
@@ -401,7 +413,7 @@ impl<'a> Checker<'a> {
 
     /// Whether `t` is an array or a struct of the program: something that two names can stand for in JavaScript.
     fn is_object(&self, t: Ty) -> bool {
-        matches!(self.types.kind(t), T::Struct(id, _) if ![STRING, OPTION].contains(id))
+        matches!(self.types.kind(t), T::Struct(id, _) if *id != STRING)
     }
 
     fn in_unsafe(&self) -> bool {
@@ -479,8 +491,8 @@ impl<'a> Checker<'a> {
             self.declare_constants(id + 1 == self.modules.len());
         }
         let builtin = |id: usize| self.structs[id].decl.name.text();
-        let first = ["Array", "String", "Option", "Map"];
-        assert_eq!([ARRAY, STRING, OPTION, MAP].map(builtin), first, "std/core.amy declares these first");
+        let first = ["Array", "String", "Map"];
+        assert_eq!([ARRAY, STRING, MAP].map(builtin), first, "std/core.amy declares these first");
         // Code without type parameters is checked even if nothing uses it.
         for id in 0..self.structs.len() {
             if self.structs[id].decl.tparams.is_empty() {
@@ -750,7 +762,7 @@ impl<'a> Checker<'a> {
             Mode::Own => ty,
             Mode::Borrow => match *self.types.kind(ty) {
                 T::Closure(id, _) if self.closures[id].exclusive => self.types.add(T::Mut(ty)),
-                T::Struct(..) | T::Closure(..) => self.types.add(T::Ref(ty)),
+                T::Struct(..) | T::Option(_) | T::Closure(..) => self.types.add(T::Ref(ty)),
                 _ => ty,
             },
         }
@@ -818,7 +830,7 @@ impl<'a> Checker<'a> {
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
         let by_value = signature.params.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
-        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..))) {
+        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_))) {
             // Fields are reordered, and C has its own rules for passing structs in registers.
             return err(func.span, "extern functions cannot take or return structs");
         }
@@ -918,7 +930,7 @@ impl<'a> Checker<'a> {
             self.types.resolve(inner);
         }
         let inner = self.types.head(inner);
-        if matches!(self.types.kind(inner), T::Struct(..) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
+        if matches!(self.types.kind(inner), T::Struct(..) | T::Option(_) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -959,9 +971,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Field names and types of a struct type; none for other types.
+    /// Names and types of the fields of a struct or the members of a choice; none for other types.
     fn fields(&mut self, t: Ty) -> Res<Fields> {
-        let T::Struct(id, args) = self.types.kind(t).clone() else { return Ok(Rc::new([])) };
+        let (id, args) = match self.types.kind(t).clone() {
+            T::Struct(id, args) => (id, args),
+            T::Option(inner) => return Ok(Rc::new([(Name::new("value"), inner)])),
+            _ => return Ok(Rc::new([])),
+        };
         if let Some(fields) = self.shapes.fields.get(&t) {
             return Ok(fields.clone());
         }
@@ -973,7 +989,7 @@ impl<'a> Checker<'a> {
         Ok(fields.into())
     }
 
-    /// Records the fields of every struct reachable from a solved type.
+    /// Records what every type reachable from a solved one is made of.
     fn complete(&mut self, t: Ty, span: Span) -> Res<()> {
         let (mut found, mut next) = (vec![t], 0);
         while let Some(&t) = found.get(next) {
@@ -990,30 +1006,37 @@ impl<'a> Checker<'a> {
             {
                 return err(span, format!("the keys of a map are text or whole numbers, and not {}", self.show(args[0])));
             }
-            if matches!(self.types.kind(t), T::Struct(..)) {
-                let fields = self.fields(t)?;
-                let T::Struct(id, targs) = self.types.kind(t).clone() else { unreachable!() };
-                for part in fields.iter().map(|(_, field)| field).chain(&targs) {
-                    self.can_be_stored(*part, span)?;
-                    found.push(*part);
-                }
-                self.shapes.fields.insert(t, fields);
-                if let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop")) {
-                    let function = self.instance(drop, targs, span);
-                    self.shapes.drops.insert(t, function);
-                }
-            } else {
+            if !matches!(self.types.kind(t), T::Struct(..) | T::Option(_)) {
                 found.extend(self.types.kind(t).parts());
+                continue;
+            }
+            let fields = self.fields(t)?;
+            for part in fields.iter().map(|(_, field)| field).chain(self.types.kind(t).parts()) {
+                self.can_be_stored(*part, span)?;
+                found.push(*part);
+            }
+            self.shapes.fields.insert(t, fields);
+            if let T::Struct(id, targs) = self.types.kind(t).clone()
+                && let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop"))
+            {
+                let function = self.instance(drop, targs, span);
+                self.shapes.drops.insert(t, function);
             }
         }
-        // In the order found, so a cycle is reported on the type that led into it. A lone type
-        // is either plain or was checked when it was first recorded.
-        let infinite = found.iter().find(|t| found.len() > 1 && self.contains(**t, **t, &mut Vec::new()));
+        // A lone type is either plain or was checked when it was first recorded.
+        if found.len() == 1 {
+            return Ok(());
+        }
+        let is_recursive = |t: &&Ty| matches!(self.types.kind(**t), T::Struct(..)) && self.contains(**t, **t, &mut Vec::new());
+        let recursive: Vec<_> = found.iter().filter(is_recursive).copied().collect();
+        self.shapes.recursive.extend(recursive);
+        // In the order found, so a cycle is reported on the type that led into it.
+        let infinite = found.iter().find(|t| self.contains(**t, **t, &mut Vec::new()));
         if let Some(t) = infinite {
             return err(span, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
         }
         for t in found {
-            self.shapes.settle(t);
+            self.shapes.settle(t, &self.types);
         }
         Ok(())
     }
@@ -1027,10 +1050,11 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    /// Whether a value of type `outer` stores a value of type `inner`.
+    /// Whether a value of type `outer` stores a value of type `inner`, other than in a box.
     fn contains(&self, outer: Ty, inner: Ty, seen: &mut Vec<Ty>) -> bool {
         let Some(fields) = self.shapes.fields.get(&outer) else { return false };
-        fields.iter().any(|(_, t)| {
+        let choice = self.types.is_choice(outer);
+        fields.iter().filter(|(_, t)| !choice || !self.shapes.recursive.contains(t)).any(|(_, t)| {
             *t == inner || (!seen.contains(t) && {
                 seen.push(*t);
                 self.contains(*t, inner, seen)
@@ -1043,19 +1067,14 @@ impl<'a> Checker<'a> {
         if e.ty == NEVER || self.types.unify(e.ty, want) {
             return Ok(e);
         }
-        if matches!((&e.k, self.types.kind(want)), (K::Null, T::Ptr(_))) {
+        if matches!((&e.k, self.types.kind(want)), (K::Null, T::Ptr(_) | T::Option(_))) {
             e.ty = want;
             return Ok(e);
         }
         if let Some(inner) = self.types.nullable(want) {
             let span = e.span;
-            let mut fields = Vec::new();
-            if e.ty != NULL {
-                fields.push((0, self.coerce(e, inner)?));
-            }
-            let present = !fields.is_empty();
-            fields.push((1, node(K::Bool(present), BOOL, span)));
-            return Ok(node(K::Struct(fields), want, span));
+            let value = self.coerce(e, inner)?;
+            return Ok(node(K::Choice(0, value.into()), want, span));
         }
         if let (K::Str(text), true) = (&e.k, self.types.head(want) == U8) {
             if let [byte] = text.text().as_bytes() {

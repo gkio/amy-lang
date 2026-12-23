@@ -116,8 +116,9 @@ struct Path {
 #[derive(Clone, PartialEq)]
 enum Step {
     Field(usize),
-    /// Some element. Which one is not tracked.
-    Element,
+    /// Something in memory of its own, which can go away before the variable does: an element, or what is in a box.
+    /// Which element it is is not tracked.
+    Apart,
     Inside,
 }
 
@@ -130,9 +131,10 @@ impl Path {
             // A temporary with a name.
             K::Seq(_, place) => return Path::of(place, c),
             K::Index(base, _) if matches!(c.types.kind(base.ty), T::Ptr(_)) => return None,
-            K::Index(base, _) => (base, Step::Element),
+            K::Index(base, _) => (base, Step::Apart),
             K::Field(base, i) => (base, Step::Field(*i)),
-            K::Unwrap(base) | K::Deref(base) => (base, Step::Inside),
+            K::Member(base, i) if c.shapes.is_boxed(base.ty, *i) => (base, Step::Apart),
+            K::Member(base, _) | K::Deref(base) => (base, Step::Inside),
             _ => return None,
         };
         let mut path = Path::of(base, c)?;
@@ -232,7 +234,8 @@ impl Pass<'_, '_> {
                 self.value(failed)?;
                 self.flow = worked;
             }
-            K::IsNull(place) => self.base(place)?,
+            K::IsNull(place) | K::IsMember(place, _) => self.base(place)?,
+            K::Choice(_, value) => self.value(value)?,
             K::Seq(code, result) => {
                 let taken = self.needs_drop(result.ty);
                 for stmt in code {
@@ -246,7 +249,7 @@ impl Pass<'_, '_> {
             }
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void => {}
             K::Struct(fields) => {
-                let last = fields.iter().rposition(|(_, e)| can_fail(e));
+                let last = fields.iter().rposition(|(_, e)| e.can_fail());
                 let mut saved = Vec::new();
                 for (i, (_, field)) in fields.iter_mut().enumerate() {
                     self.value(field)?;
@@ -266,8 +269,8 @@ impl Pass<'_, '_> {
                 result?;
             }
             K::Let(..) => unreachable!("declarations are statements"),
-            K::Drop(_) | K::Replace(..) => unreachable!("added after the walk"),
-            K::Local(_) | K::Field(..) | K::Index(..) | K::Unwrap(_) | K::Deref(_) => unreachable!("handled as places"),
+            K::Drop(_) | K::Free(_) | K::Replace(..) => unreachable!("added after the walk"),
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => unreachable!("handled as places"),
         }
         self.flow.dead |= e.ty == NEVER;
         Ok(())
@@ -307,7 +310,7 @@ impl Pass<'_, '_> {
                 }
                 Ok(())
             }
-            K::Unwrap(base) | K::Deref(base) => self.inside(base),
+            K::Member(base, _) | K::Deref(base) => self.inside(base),
             K::Index(base, i) => {
                 self.inside(base)?;
                 let (outer, busy) = (self.loans.len(), self.busy.len());
@@ -377,16 +380,23 @@ impl Pass<'_, '_> {
                 Ok(Vec::new())
             }
             K::Field(whole, i) if !self.is_text(e.ty) && !self.c.shapes.drops.contains_key(&whole.ty) => {
-                let mut rest = self.take(whole)?;
+                let outer = self.take(whole)?;
+                let mut rest = Vec::new();
                 for (j, (_, ty)) in self.c.shapes.fields[&whole.ty].iter().enumerate() {
                     if j != *i && self.needs_drop(*ty) {
                         rest.push(self.drop_(node(K::Field(again(whole).into(), j), *ty, e.span)));
                     }
                 }
+                rest.extend(outer);
                 Ok(rest)
             }
-            // Without the value, nothing is left of the whole.
-            K::Unwrap(whole) => self.take(whole),
+            // Without the value, nothing is left of the whole but the box it was in.
+            K::Member(whole, i) => {
+                let outer = self.take(whole)?;
+                let boxed = self.c.shapes.is_boxed(whole.ty, *i);
+                let free = boxed.then(|| node(K::Free(again(e).into()), VOID, e.span));
+                Ok(free.into_iter().chain(outer).collect())
+            }
             K::Deref(b) => {
                 let K::Local(l) = b.k else { return err(e.span, "this value is borrowed and cannot be moved") };
                 let Local { name, binding, .. } = self.locals[l];
@@ -415,7 +425,7 @@ impl Pass<'_, '_> {
     fn hold(&mut self, place: &E) {
         let Some(path) = Path::of(place, self.c) else { return };
         self.busy.push(path.root);
-        if path.steps.contains(&Step::Element) {
+        if path.steps.contains(&Step::Apart) {
             self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });
         }
     }
@@ -474,7 +484,7 @@ impl Pass<'_, '_> {
 
     fn call(&mut self, args: &mut [E]) -> Res<()> {
         let (outer, busy) = (self.loans.len(), self.busy.len());
-        let last = args.iter().rposition(can_fail);
+        let last = args.iter().rposition(E::can_fail);
         let mut saved = Vec::new();
         // In `xs.push(xs.pop())`, nothing uses the first `xs` before the call, so the second may change it.
         let mut waiting = Vec::new();
@@ -562,7 +572,8 @@ impl Pass<'_, '_> {
             }
             // Memory behind a raw pointer is the business of the unsafe code using it.
             K::Index(base, _) if matches!(self.c.types.kind(base.ty), T::Ptr(_)) => {}
-            K::Seq(_, inner) | K::Field(inner, _) | K::Index(inner, _) | K::Unwrap(inner) | K::Deref(inner) | K::Check(inner, ..) => {
+            K::Seq(_, inner) | K::Field(inner, _) | K::Index(inner, _) | K::Member(inner, _) | K::Choice(_, inner) | K::Deref(inner)
+            | K::Check(inner, ..) => {
                 self.sources(inner, holder);
             }
             // The same goes for a borrow made from one.
@@ -570,7 +581,7 @@ impl Pass<'_, '_> {
             // Text in the program itself is never freed.
             K::Str(_) => {}
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
-            | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
+            | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
             | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}
         }
     }
@@ -957,7 +968,7 @@ fn again(place: &E) -> E {
     let k = match &place.k {
         K::Local(l) => K::Local(*l),
         K::Field(whole, i) => K::Field(again(whole).into(), *i),
-        K::Unwrap(whole) => K::Unwrap(again(whole).into()),
+        K::Member(whole, i) => K::Member(again(whole).into(), *i),
         _ => unreachable!("not a part of a variable"),
     };
     node(k, place.ty, place.span)
@@ -1021,11 +1032,4 @@ fn before_throws(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
         K::Catch(_, handler) => before_throws(handler, drops),
         _ => e.each_mut(&mut |child| before_throws(child, drops)),
     }
-}
-
-/// Whether an error can come out of `e`, or be handled in it.
-fn can_fail(e: &E) -> bool {
-    let mut found = matches!(e.k, K::Throw(_));
-    e.each(&mut |child| found |= can_fail(child));
-    found
 }

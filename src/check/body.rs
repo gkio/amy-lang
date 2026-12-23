@@ -401,14 +401,14 @@ impl Checker<'_> {
 
     /// Whether `e` was just made a `T | null` from a value that is not null.
     fn is_present(&self, e: &E) -> bool {
-        self.types.nullable(e.ty).is_some() && matches!(&e.k, K::Struct(fields) if fields.len() == 2)
+        matches!(e.k, K::Choice(..))
     }
 
     /// The value in a `T | null` known not to be null.
     fn unwrap(&self, e: E) -> E {
         let (inner, span) = (self.types.nullable(e.ty).expect("only for `T | null`"), e.span);
         let inner = self.types.head(inner);
-        let value = node(K::Unwrap(e.into()), inner, span);
+        let value = node(K::Member(e.into(), 0), inner, span);
         match *self.types.kind(inner) {
             T::Ref(target) => node(K::Deref(value.into()), target, span),
             _ => value,
@@ -471,7 +471,7 @@ impl Checker<'_> {
         }
         let mut code = Vec::new();
         let K::Local(l) = self.keep(a, Binding::Const, &mut code).k else { unreachable!() };
-        let present = node(K::Field(self.place_of(l, span).into(), 1), BOOL, span);
+        let present = node(K::IsMember(self.place_of(l, span).into(), 0), BOOL, span);
         let value = self.unwrap(self.place_of(l, span));
         let before = self.f.known.clone();
         let b = self.expr(b, hint.or(Some(value.ty)))?;
@@ -747,7 +747,7 @@ impl Checker<'_> {
                 }
                 self.require_mutable(base, true)
             }
-            K::Unwrap(base) => self.require_mutable(base, within),
+            K::Member(base, _) => self.require_mutable(base, within),
             K::Index(base, _) if matches!(self.types.kind(base.ty), T::Ptr(_)) => Ok(()),
             K::Index(base, _) if base.ty == STR => err(e.span, "the bytes of a string cannot be changed one by one"),
             K::Index(base, _) => self.require_mutable(base, true),
@@ -831,7 +831,7 @@ impl Checker<'_> {
             }
             let not = |e: E| node(K::Un(UnOp::Not, e.into()), BOOL, span);
             if self.types.nullable(operand.ty).is_some() {
-                let present = node(K::Field(operand.into(), 1), BOOL, span);
+                let present = node(K::IsMember(operand.into(), 0), BOOL, span);
                 return Ok(if op == Eq { not(present) } else { present });
             }
             if !matches!(self.types.kind(operand.ty), T::Ptr(_)) {
