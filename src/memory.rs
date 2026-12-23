@@ -163,7 +163,10 @@ impl Room {
     const SIZE: usize = 1 << 30;
 
     pub fn new() -> Option<Room> {
-        map(Self::SIZE, SHARED | UNRESERVED).map(|start| Room { start: start.cast(), used: AtomicUsize::new(0) })
+        let start = map(Self::SIZE, SHARED | UNRESERVED)?;
+        #[cfg(target_os = "linux")]
+        advise(start, Self::SIZE, NOT_IN_DUMPS);
+        Some(Room { start: start.cast(), used: AtomicUsize::new(0) })
     }
 
     /// Gives out some of it, all zeros. The size has to be in whole pages.
@@ -207,14 +210,26 @@ pub fn addresses(size: usize) -> Option<usize> {
     let start = map(size, PRIVATE | UNRESERVED)?;
     #[cfg(target_os = "linux")]
     {
-        unsafe extern "C" {
-            fn madvise(address: *mut c_void, size: usize, advice: c_int) -> c_int;
-        }
         const HUGE_PAGES: c_int = 14;
-        // SAFETY: this only says which pages to use for memory that is not used yet.
-        unsafe { madvise(start, size, HUGE_PAGES) };
+        advise(start, size, HUGE_PAGES);
+        advise(start, size, NOT_IN_DUMPS);
     }
     Some(start as usize)
+}
+
+/// Without this, a program that crashes takes minutes to end where Linux passes what it had in memory to another program, as on
+/// Ubuntu: all addresses go there, and zeros for those that were never used.
+#[cfg(target_os = "linux")]
+const NOT_IN_DUMPS: c_int = 16;
+
+/// Tells Linux something about memory that is not used yet. It does not matter whether it listens.
+#[cfg(target_os = "linux")]
+fn advise(start: *mut c_void, size: usize, advice: c_int) {
+    unsafe extern "C" {
+        fn madvise(address: *mut c_void, size: usize, advice: c_int) -> c_int;
+    }
+    // SAFETY: the advice used here does not change what is in the memory.
+    unsafe { madvise(start, size, advice) };
 }
 
 /// How many threads can work at full speed at the same time. Apple's processors have some slow cores, which would be the
