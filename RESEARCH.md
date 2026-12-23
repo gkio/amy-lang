@@ -8,6 +8,7 @@ only reported by others.
 | --- | --- |
 | [Memory](docs/research/memory.md) | How do Rust, Swift, Koka, Nim, Roc, Hylo, Mojo and others manage memory, and what does it cost? |
 | [Code generation](docs/research/codegen.md) | LLVM, Cranelift or C? What makes the output fast? |
+| [Errors](docs/research/errors.md) | How do compiled languages lower `throw` and `try`, and what should Amy's look like? Not built yet. |
 | [Concurrency and libraries](docs/research/concurrency-and-std.md) | How do the fastest maps, sorts, parsers, number formats and I/O work? |
 
 ## What it changed
