@@ -1,0 +1,191 @@
+//! Syntax tree, stored in flat pools. Sugar such as `x++` is already lowered by the parser.
+use crate::intern::Name;
+use crate::pool::{Id, List, Pool};
+use crate::source::Span;
+
+#[derive(Default)]
+pub struct Ast {
+    pub exprs: Pool<Expr>,
+    pub fields: Pool<(Name, Expr)>,
+    pub arrows: Pool<Arrow>,
+    pub stmts: Pool<Stmt>,
+    pub types: Pool<TyExpr>,
+}
+
+#[derive(Default)]
+pub struct Module {
+    pub ast: Ast,
+    pub imports: Vec<Import>,
+    pub funcs: Vec<Func>,
+    pub structs: Vec<Struct>,
+    pub extends: Vec<Extend>,
+    /// Top-level statements: the program body of the entry module.
+    pub main: Vec<Stmt>,
+}
+
+pub struct Import {
+    pub names: Vec<(Name, Span)>,
+    pub path: Name,
+    pub span: Span,
+}
+
+pub struct Struct {
+    pub name: Name,
+    pub tparams: Vec<Name>,
+    pub fields: Vec<(Name, TyExpr)>,
+    pub methods: Vec<Func>,
+    pub exported: bool,
+    pub span: Span,
+}
+
+/// `extend<T> T[] { ... }`: methods on an existing type.
+pub struct Extend {
+    pub tparams: Vec<Name>,
+    pub target: TyExpr,
+    pub methods: Vec<Func>,
+}
+
+pub struct Func {
+    pub name: Name,
+    pub tparams: Vec<Name>,
+    /// Methods carry `this` as their first parameter.
+    pub params: Vec<Param>,
+    pub ret: Option<TyExpr>,
+    /// Absent for `extern` functions.
+    pub body: Option<Block>,
+    pub exported: bool,
+    pub span: Span,
+}
+
+pub struct Param {
+    pub name: Name,
+    pub mode: Mode,
+    /// Absent only for `this` and for arrow parameters typed by context.
+    pub ty: Option<TyExpr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Borrow,
+    Mut,
+    Own,
+}
+
+#[derive(Clone, Copy)]
+pub struct TyExpr {
+    pub kind: TyKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy)]
+pub enum TyKind {
+    Name(Name, List<TyExpr>),
+    Array(Id<TyExpr>),
+    /// `T | null`
+    Null(Id<TyExpr>),
+    /// `ref T`: a borrow. Legal only in return types and local annotations.
+    Ref(Id<TyExpr>),
+    Fn(List<TyExpr>, Id<TyExpr>),
+}
+
+pub type Block = List<Stmt>;
+
+#[derive(Clone, Copy)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bind {
+    Const,
+    Let,
+    /// `mut p = place`: an exclusive borrow.
+    Mut,
+}
+
+#[derive(Clone, Copy)]
+pub enum StmtKind {
+    Let { bind: Bind, name: Name, ty: Option<Id<TyExpr>>, init: Option<Id<Expr>> },
+    Expr(Id<Expr>),
+    If(Id<Expr>, Block, Block),
+    While(Id<Expr>, Block),
+    For { init: Option<Id<Stmt>>, cond: Option<Id<Expr>>, step: Option<Id<Expr>>, body: Block },
+    ForOf { bind: Bind, name: Name, iter: Id<Expr>, body: Block },
+    /// `for (const k in x)`: unrolled over the fields of a struct at compile time.
+    ForIn { name: Name, object: Id<Expr>, body: Block },
+    Return(Option<Id<Expr>>),
+    Break,
+    Continue,
+    Throw(Id<Expr>),
+    Try { body: Block, name: Name, handler: Block },
+    Block(Block),
+    Unsafe(Block),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, Rem,
+    And, Or, Xor, Shl, Shr,
+    Eq, Ne, Lt, Le, Gt, Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Logic {
+    And,
+    Or,
+    /// `a ?? b`
+    Coalesce,
+}
+
+#[derive(Clone, Copy)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+pub struct Arrow {
+    pub params: Vec<Param>,
+    pub ret: Option<TyExpr>,
+    pub body: Block,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExprKind {
+    Int(u64),
+    Float(f64),
+    Str(Name),
+    Template(List<Expr>),
+    Bool(bool),
+    Null,
+    This,
+    Ident(Name),
+    Array(List<Expr>),
+    Object(List<(Name, Expr)>),
+    Arrow(Id<Arrow>),
+    Unary(UnOp, Id<Expr>),
+    Binary(BinOp, Id<Expr>, Id<Expr>),
+    Logic(Logic, Id<Expr>, Id<Expr>),
+    Assign(Option<BinOp>, Id<Expr>, Id<Expr>),
+    Cond(Id<Expr>, Id<Expr>, Id<Expr>),
+    Cast(Id<Expr>, Id<TyExpr>),
+    Member(Id<Expr>, Name),
+    Index(Id<Expr>, Id<Expr>),
+    Call(Id<Expr>, List<Expr>),
+    /// The `f<T>` of `f<T>(x)`; only ever a callee.
+    Generic(Id<Expr>, List<TyExpr>),
+    New(Id<TyExpr>, List<Expr>),
+    /// `mut x`; only ever an argument.
+    Mut(Id<Expr>),
+}
+
+// Every node counts: a large program has millions.
+const _: () = assert!(size_of::<Expr>() == 24 && size_of::<TyExpr>() == 24 && size_of::<Stmt>() <= 32);

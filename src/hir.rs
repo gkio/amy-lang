@@ -1,0 +1,148 @@
+//! Typed program: names resolved, generics instantiated, sugar gone. The ownership checker and
+//! the code generator both walk this one tree.
+use crate::ast::{BinOp, UnOp};
+use crate::intern::Name;
+use crate::source::Span;
+use crate::types::Ty;
+
+pub type L = usize;
+pub type B = Box<E>;
+
+pub struct E {
+    pub k: K,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+/// `Local`, `Field`, `Index`, `Unwrap` and `Deref` are places. Using a place as a value copies
+/// it, or moves it when its type owns memory; `Borrow` takes its address instead.
+pub enum K {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(Name),
+    Null,
+    Void,
+    Local(L),
+    Field(B, usize),
+    Index(B, B),
+    /// The payload of a `T | null` already known not to be null.
+    Unwrap(B),
+    Deref(B),
+    /// The flag is true for an exclusive borrow.
+    Borrow(B, bool),
+    Un(UnOp, B),
+    Bin(BinOp, B, B),
+    And(B, B),
+    Or(B, B),
+    Cast(B),
+    IsNull(B),
+    Some(B),
+    Call(Callee, Vec<E>),
+    Intrinsic(Intrinsic, Ty, Vec<E>),
+    /// Field index and value, in source order.
+    Struct(Vec<(usize, E)>),
+    Array(Vec<E>),
+    Closure(usize),
+    Assign(B, B),
+    OpAssign(BinOp, B, B),
+    Let(L, Option<B>),
+    If(B, B, B),
+    Loop { cond: B, step: B, body: B },
+    Block(Vec<E>),
+    /// Statements followed by a value.
+    Seq(Vec<E>, B),
+    Return(Option<B>),
+    Break,
+    Continue,
+    Throw(B),
+    Try(B, L, B),
+}
+
+pub enum Callee {
+    /// A generic call whose type arguments may still contain variables.
+    Pending { func: usize, targs: Vec<Ty>, closures: Vec<Ty> },
+    Fn(usize),
+    Closure(usize),
+    Extern(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Intrinsic {
+    Size,
+    NeedsDrop,
+    /// Moves a value out of memory without marking it moved.
+    Read,
+    /// Stores without dropping the previous contents.
+    Write,
+    DropAt,
+    Addr,
+    View,
+    Zeroed,
+}
+
+pub struct Local {
+    pub name: Name,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub span: Span,
+    /// Closure nesting depth at the declaration; captures are locals from a lower level.
+    pub level: u32,
+}
+
+/// A function instance, or a closure within one.
+pub struct Body {
+    pub name: String,
+    pub params: Vec<L>,
+    pub ret: Ty,
+    pub code: E,
+}
+
+pub struct Function {
+    pub body: Body,
+    pub locals: Vec<Local>,
+    /// Closure id and body for each arrow function inside.
+    pub closures: Vec<(usize, Body)>,
+}
+
+macro_rules! children {
+    ($e:expr, $f:expr, $iter:ident) => {
+        match $e {
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Closure(_)
+            | K::Let(_, None) | K::Return(None) | K::Break | K::Continue => {}
+            K::Field(a, _) | K::Unwrap(a) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
+            | K::Some(a) | K::Let(_, Some(a)) | K::Return(Some(a)) | K::Throw(a) => $f(a),
+            K::Index(a, b) | K::Bin(_, a, b) | K::And(a, b) | K::Or(a, b) | K::Assign(a, b) | K::OpAssign(_, a, b)
+            | K::Try(a, _, b) => {
+                $f(a);
+                $f(b);
+            }
+            K::If(a, b, c) | K::Loop { cond: a, body: b, step: c } => {
+                $f(a);
+                $f(b);
+                $f(c);
+            }
+            K::Call(_, xs) | K::Intrinsic(_, _, xs) | K::Array(xs) | K::Block(xs) => xs.$iter().for_each($f),
+            K::Struct(xs) => xs.$iter().for_each(|(_, x)| $f(x)),
+            K::Seq(xs, x) => {
+                xs.$iter().for_each(&mut *$f);
+                $f(x);
+            }
+        }
+    };
+}
+
+impl E {
+    /// Visits direct children in evaluation order.
+    pub fn each(&self, f: &mut dyn FnMut(&E)) {
+        children!(&self.k, f, iter)
+    }
+
+    pub fn each_mut(&mut self, f: &mut dyn FnMut(&mut E)) {
+        children!(&mut self.k, f, iter_mut)
+    }
+
+    pub fn is_place(&self) -> bool {
+        matches!(self.k, K::Local(_) | K::Field(..) | K::Index(..) | K::Unwrap(_) | K::Deref(_))
+    }
+}

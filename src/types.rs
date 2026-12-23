@@ -1,0 +1,299 @@
+//! Interned types. A `Ty` is an index, so comparing and copying types is free.
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ty(pub u32);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum T {
+    Void,
+    /// The type of code that does not return.
+    Never,
+    /// The type of the literal `null` before it meets a `T | null`.
+    Null,
+    Bool,
+    Int { bits: u8, signed: bool },
+    Float(u8),
+    Str,
+    Array(Ty),
+    Option(Ty),
+    /// Unchecked pointer; usable only in `unsafe` code.
+    Ptr(Ty),
+    Ref(Ty),
+    Mut(Ty),
+    /// A struct declaration applied to type arguments.
+    Struct(usize, Vec<Ty>),
+    Fn(Vec<Ty>, Ty),
+    /// Every arrow function has its own type, so generic code specializes to it.
+    Closure(usize),
+    Var(usize),
+}
+
+pub const VOID: Ty = Ty(0);
+pub const NEVER: Ty = Ty(1);
+pub const NULL: Ty = Ty(2);
+pub const BOOL: Ty = Ty(3);
+pub const I64: Ty = Ty(4);
+pub const U8: Ty = Ty(5);
+pub const F64: Ty = Ty(6);
+pub const STR: Ty = Ty(7);
+
+const NAMED: &[(&str, T)] = &[
+    ("void", T::Void),
+    ("never", T::Never),
+    ("null", T::Null),
+    ("bool", T::Bool),
+    ("i64", T::Int { bits: 64, signed: true }),
+    ("u8", T::Int { bits: 8, signed: false }),
+    ("f64", T::Float(64)),
+    ("string", T::Str),
+    ("i8", T::Int { bits: 8, signed: true }),
+    ("i16", T::Int { bits: 16, signed: true }),
+    ("i32", T::Int { bits: 32, signed: true }),
+    ("u16", T::Int { bits: 16, signed: false }),
+    ("u32", T::Int { bits: 32, signed: false }),
+    ("u64", T::Int { bits: 64, signed: false }),
+    ("f32", T::Float(32)),
+];
+
+/// An inference variable: unknown, or known to be some integer type.
+struct Var {
+    bound: Option<Ty>,
+    int: bool,
+}
+
+pub struct Types {
+    kinds: Vec<T>,
+    index: HashMap<T, Ty>,
+    vars: Vec<Var>,
+}
+
+impl Types {
+    pub fn new() -> Self {
+        let mut t = Types { kinds: Vec::new(), index: HashMap::new(), vars: Vec::new() };
+        for (_, kind) in NAMED {
+            t.add(kind.clone());
+        }
+        t
+    }
+
+    pub fn named(name: &str) -> Option<Ty> {
+        NAMED.iter().position(|(n, _)| *n == name).map(|i| Ty(i as u32))
+    }
+
+    pub fn add(&mut self, kind: T) -> Ty {
+        if let Some(t) = self.index.get(&kind) {
+            return *t;
+        }
+        let t = Ty(self.kinds.len() as u32);
+        self.kinds.push(kind.clone());
+        self.index.insert(kind, t);
+        t
+    }
+
+    pub fn var(&mut self, int: bool) -> Ty {
+        self.vars.push(Var { bound: None, int });
+        self.add(T::Var(self.vars.len() - 1))
+    }
+
+    /// The outermost shape of `t`, looking through solved variables.
+    pub fn kind(&self, t: Ty) -> &T {
+        &self.kinds[self.head(t).0 as usize]
+    }
+
+    pub fn head(&self, mut t: Ty) -> Ty {
+        while let T::Var(v) = self.kinds[t.0 as usize] {
+            match self.vars[v].bound {
+                Some(next) => t = next,
+                None => break,
+            }
+        }
+        t
+    }
+
+    fn map(&mut self, t: Ty, f: &mut dyn FnMut(&mut Self, Ty) -> Ty) -> Ty {
+        let kind = match self.kind(t).clone() {
+            T::Array(a) => T::Array(f(self, a)),
+            T::Option(a) => T::Option(f(self, a)),
+            T::Ptr(a) => T::Ptr(f(self, a)),
+            T::Ref(a) => T::Ref(f(self, a)),
+            T::Mut(a) => T::Mut(f(self, a)),
+            T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
+            T::Fn(params, ret) => {
+                let params = params.into_iter().map(|a| f(self, a)).collect();
+                T::Fn(params, f(self, ret))
+            }
+            _ => return self.head(t),
+        };
+        self.add(kind)
+    }
+
+    /// Replaces solved variables throughout `t`; unsolved integers become `i64`.
+    pub fn resolve(&mut self, t: Ty) -> Ty {
+        if self.is_int_var(t) {
+            let h = self.head(t);
+            self.bind(h, I64);
+            return I64;
+        }
+        self.map(t, &mut |s, a| s.resolve(a))
+    }
+
+    pub fn has_vars(&mut self, t: Ty) -> bool {
+        if matches!(self.kind(t), T::Var(_)) {
+            return true;
+        }
+        let mut found = false;
+        self.map(t, &mut |s, a| {
+            found |= s.has_vars(a);
+            a
+        });
+        found
+    }
+
+    pub fn is_int_var(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Var(v) if self.vars[*v].int)
+    }
+
+    pub fn is_int(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Int { .. }) || self.is_int_var(t)
+    }
+
+    pub fn is_float(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Float(_))
+    }
+
+    fn bind(&mut self, var: Ty, to: Ty) {
+        let T::Var(v) = self.kinds[var.0 as usize] else { unreachable!("binding a solved type") };
+        self.vars[v].bound = Some(to);
+    }
+
+    fn occurs(&mut self, var: Ty, t: Ty) -> bool {
+        if self.head(t) == var {
+            return true;
+        }
+        let mut found = false;
+        self.map(t, &mut |s, a| {
+            found |= s.occurs(var, a);
+            a
+        });
+        found
+    }
+
+    /// Makes `a` and `b` equal by solving variables; false if they cannot be.
+    pub fn unify(&mut self, a: Ty, b: Ty) -> bool {
+        let (a, b) = (self.head(a), self.head(b));
+        if a == b {
+            return true;
+        }
+        match (self.kind(a).clone(), self.kind(b).clone()) {
+            (T::Var(v), _) => {
+                if self.vars[v].int && !self.is_int(b) {
+                    return matches!(self.kind(b), T::Var(_)) && self.unify(b, a);
+                }
+                if self.occurs(a, b) {
+                    return false;
+                }
+                self.bind(a, b);
+                true
+            }
+            (_, T::Var(_)) => self.unify(b, a),
+            (T::Array(x), T::Array(y))
+            | (T::Option(x), T::Option(y))
+            | (T::Ptr(x), T::Ptr(y))
+            | (T::Ref(x), T::Ref(y))
+            | (T::Mut(x), T::Mut(y)) => self.unify(x, y),
+            (T::Struct(i, xs), T::Struct(j, ys)) => {
+                i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
+            }
+            (T::Fn(xs, r), T::Fn(ys, s)) => {
+                xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)) && self.unify(r, s)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether every value of `from` is exactly representable in `to`.
+    pub fn widens(&self, from: Ty, to: Ty) -> bool {
+        match (self.kind(from), self.kind(to)) {
+            (T::Int { bits: a, signed: s }, T::Int { bits: b, signed: t }) => a < b && (s == t || *t),
+            (T::Int { bits, .. }, T::Float(f)) => *bits < if *f == 64 { 33 } else { 17 },
+            (T::Float(a), T::Float(b)) => a < b,
+            _ => false,
+        }
+    }
+
+    pub fn show(&self, t: Ty, structs: &dyn Fn(usize) -> String) -> String {
+        let list = |ts: &[Ty]| ts.iter().map(|t| self.show(*t, structs)).collect::<Vec<_>>().join(", ");
+        match self.kind(t) {
+            T::Array(a) if matches!(self.kind(*a), T::Option(_) | T::Fn(..)) => format!("({})[]", self.show(*a, structs)),
+            T::Array(a) => format!("{}[]", self.show(*a, structs)),
+            T::Option(a) => format!("{} | null", self.show(*a, structs)),
+            T::Ptr(a) => format!("Ptr<{}>", self.show(*a, structs)),
+            T::Ref(a) => format!("ref {}", self.show(*a, structs)),
+            T::Mut(a) => format!("mut {}", self.show(*a, structs)),
+            T::Struct(id, args) if args.is_empty() => structs(*id),
+            T::Struct(id, args) => format!("{}<{}>", structs(*id), list(args)),
+            T::Fn(params, ret) => format!("({}) => {}", list(params), self.show(*ret, structs)),
+            T::Closure(_) => "function".into(),
+            T::Var(v) if self.vars[*v].int => "integer".into(),
+            T::Var(_) => "unknown".into(),
+            _ => NAMED[self.head(t).0 as usize].0.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_constants_match_the_table() {
+        let expected = [("void", VOID), ("never", NEVER), ("null", NULL), ("bool", BOOL), ("i64", I64), ("u8", U8), ("f64", F64), ("string", STR)];
+        for (name, ty) in expected {
+            assert_eq!(Types::named(name), Some(ty), "{name}");
+        }
+    }
+
+    #[test]
+    fn integer_literals_adopt_the_type_they_meet() {
+        let mut t = Types::new();
+        let i32 = Types::named("i32").unwrap();
+        let lit = t.var(true);
+        let (xs, param) = (t.add(T::Array(lit)), t.add(T::Array(i32)));
+        assert!(t.unify(xs, param));
+        assert_eq!(t.resolve(xs), param);
+        let free = t.var(true);
+        assert_eq!(t.resolve(free), I64);
+    }
+
+    #[test]
+    fn integer_variables_reject_other_types_in_either_order() {
+        let mut t = Types::new();
+        for ty in [STR, F64, BOOL] {
+            let (a, b) = (t.var(true), t.var(true));
+            assert!(!t.unify(a, ty) && !t.unify(ty, b));
+        }
+        let (any, int) = (t.var(false), t.var(true));
+        assert!(t.unify(any, int) && !t.unify(any, STR));
+    }
+
+    #[test]
+    fn a_type_cannot_contain_itself() {
+        let mut t = Types::new();
+        let v = t.var(false);
+        let xs = t.add(T::Array(v));
+        assert!(!t.unify(v, xs));
+    }
+
+    #[test]
+    fn only_lossless_widening_is_implicit() {
+        let t = Types::new();
+        let ty = |n| Types::named(n).unwrap();
+        for (a, b, ok) in [
+            ("i32", "i64", true), ("u8", "i16", true), ("u32", "u64", true), ("i32", "f64", true), ("f32", "f64", true),
+            ("i64", "i32", false), ("i8", "u16", false), ("u64", "i64", false), ("i64", "f64", false), ("i32", "f32", false),
+        ] {
+            assert_eq!(t.widens(ty(a), ty(b)), ok, "{a} to {b}");
+        }
+    }
+}

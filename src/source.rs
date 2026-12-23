@@ -1,0 +1,60 @@
+//! Loaded files. All of them share one position space, so a `Span` needs no file number.
+use std::io;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Span {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+#[derive(Debug)]
+pub struct Diag {
+    pub span: Span,
+    pub msg: String,
+}
+
+pub type Res<T> = Result<T, Diag>;
+
+pub fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
+    Err(Diag { span, msg: msg.into() })
+}
+
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub text: &'static str,
+    /// Position of the first byte in the shared space.
+    pub base: u32,
+}
+
+#[derive(Default)]
+pub struct Sources {
+    files: Vec<(String, Source)>,
+}
+
+impl Sources {
+    pub fn load(&mut self, path: &str) -> io::Result<Source> {
+        let text = std::fs::read_to_string(path)?;
+        // One past the previous end, so end-of-file positions stay distinct.
+        let base = self.files.last().map_or(0, |(_, s)| s.base as usize + s.text.len() + 1);
+        if base + text.len() >= u32::MAX as usize {
+            return Err(io::Error::other("the program's source exceeds 4 GB"));
+        }
+        let source = Source { text: text.leak(), base: base as u32 };
+        self.files.push((path.to_string(), source));
+        Ok(source)
+    }
+
+    pub fn report(&self, d: &Diag) {
+        let file = self.files.partition_point(|(_, s)| s.base <= d.span.lo) - 1;
+        let (path, Source { text, base }) = &self.files[file];
+        let lo = (d.span.lo - base) as usize;
+        let start = text[..lo].rfind('\n').map_or(0, |i| i + 1);
+        let line = text[start..].lines().next().unwrap_or("");
+        let row = text[..start].matches('\n').count() + 1;
+        let col = text[start..lo].chars().count();
+        let end = (d.span.hi - base) as usize;
+        let marked = text.get(lo..end.min(start + line.len())).unwrap_or("");
+        let marks = "^".repeat(marked.chars().count().max(1));
+        eprintln!("error: {}\n --> {path}:{row}:{}\n  | {line}\n  | {}{marks}", d.msg, col + 1, " ".repeat(col));
+    }
+}
