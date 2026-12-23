@@ -342,7 +342,7 @@ impl Gen<'_> {
         match self.p.types.kind(t) {
             T::Void | T::Never => "void",
             T::Bool => "i1",
-            T::Int { bits: 8, .. } => "i8",
+            T::Int { bits: 8, .. } | T::Enum(_) => "i8",
             T::Int { bits: 16, .. } => "i16",
             T::Int { bits: 32, .. } => "i32",
             T::Int { .. } => "i64",
@@ -374,7 +374,7 @@ impl Gen<'_> {
     fn extension(&self, t: Ty) -> &'static str {
         match self.p.types.kind(t) {
             T::Int { bits: 8 | 16, signed: true } => " signext",
-            T::Int { bits: 8 | 16, .. } | T::Bool => " zeroext",
+            T::Int { bits: 8 | 16, .. } | T::Bool | T::Enum(_) => " zeroext",
             _ => "",
         }
     }

@@ -536,6 +536,10 @@ impl Checker<'_> {
                         self.unwrap(place)
                     }
                 }
+                (None, ExprKind::Ident(name)) if let Some(Item::Const(constant)) = self.lookup(name) => {
+                    let value = self.constant(constant)?;
+                    node(value.k, value.ty, span)
+                }
                 (None, ExprKind::Ident(name)) => {
                     let declared = matches!(self.lookup(name), Some(Item::Func(_)));
                     let msg = if declared { "can only be called; to pass it on, call it in a new function: `x => ...`" } else { "is not defined" };
@@ -543,6 +547,14 @@ impl Checker<'_> {
                 }
                 _ => return err(span, "`this` exists only inside methods"),
             },
+            ExprKind::Member(base, name) if let Some(id) = self.enum_name(base) => {
+                let declared = self.enums[id];
+                let Some(i) = declared.members.iter().position(|member| *member == name) else {
+                    return err(span, format!("{} has no member `{name}`", declared.name));
+                };
+                let ty = self.types.add(T::Enum(id));
+                node(K::Int(i as _), ty, span)
+            }
             ExprKind::Member(base, name) => {
                 let mut base = self.expr(base, None)?;
                 if base.ty == STR && name.text() == "length" {
@@ -602,7 +614,8 @@ impl Checker<'_> {
                     return Ok(node(K::Cast(a.into()), ty, span));
                 }
                 let numeric = |t| self.types.is_int(t) || self.types.is_float(t);
-                if !numeric(ty) || !(numeric(a.ty) || a.ty == BOOL) {
+                let has_number = numeric(a.ty) || a.ty == BOOL || matches!(self.types.kind(a.ty), T::Enum(_));
+                if !numeric(ty) || !has_number {
                     return err(span, format!("cannot convert {} to {}", self.show(a.ty), self.show(ty)));
                 }
                 node(K::Cast(a.into()), ty, span)
@@ -789,7 +802,8 @@ impl Checker<'_> {
             return Ok(if op == Eq { same } else { node(K::Un(UnOp::Not, same.into()), BOOL, span) });
         }
         let ok = match op {
-            Eq | Ne => ty == BOOL || matches!(self.types.kind(ty), T::Ptr(_)) || self.types.is_int(ty) || self.types.is_float(ty),
+            Eq | Ne if ty == BOOL || matches!(self.types.kind(ty), T::Ptr(_)) => true,
+            Eq | Ne | Lt | Le | Gt | Ge if matches!(self.types.kind(ty), T::Enum(_)) => true,
             And | Or | Xor | Shl | Shr => self.types.is_int(ty),
             _ => self.types.is_int(ty) || self.types.is_float(ty),
         };
@@ -806,7 +820,19 @@ impl Checker<'_> {
         if null(b) { Some(a) } else { null(a).then_some(b) }
     }
 
+    /// Checks that `id` does not name a constant outside of functions, which has no place to change.
+    pub(super) fn require_variable(&mut self, id: Id<Expr>) -> Res<()> {
+        let Expr { kind, span } = self.ast().exprs[id];
+        match kind {
+            ExprKind::Ident(name) if self.local(name).is_none() && matches!(self.lookup(name), Some(Item::Const(_))) => {
+                err(span, format!("cannot change `{name}`; declare it with `let`"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn assign(&mut self, op: Option<BinOp>, place: Id<Expr>, value: Id<Expr>, span: Span) -> Res<E> {
+        self.require_variable(place)?;
         let Some(op) = op else {
             let named = self.named(place);
             let target = match named {

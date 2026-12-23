@@ -1,0 +1,18 @@
+import { readFolder } from "fs"
+
+let files = 0
+let found = ""
+for (const entry of try readFolder("tests/cases")) {
+  if (entry.name == "lib" || entry.name == "fs_folder.amy") found += entry.isFolder ? "a folder," : "a file,"
+  files += 1
+}
+print(files > 200)
+//= true
+print(found == "a folder,a file," || found == "a file,a folder,")
+//= true
+const entries = try readFolder("tests/nothing") catch []
+print(entries.length)
+//= 0
+try { readFolder("tests/cases/fs_folder.amy") } catch (e) { print(e); print(e.code) }
+//= cannot open tests/cases/fs_folder.amy: Not a directory
+//= ENOTDIR

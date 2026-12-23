@@ -1,0 +1,5 @@
+export enum Kind { Name, Number, Text }
+const base = 1 << 4
+export const limit = base + 1
+export const wide: f64 = 3
+export function describe(kind: Kind): ref string { return kind == Kind.Text ? "text" : "name" }

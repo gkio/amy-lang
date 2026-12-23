@@ -17,8 +17,8 @@ const text = try readFile("notes.txt") catch ""
 print(`${text.length} bytes`)
 ```
 
-`export` makes a function or struct available to other files. Files cannot import each other in a
-circle. Only the entry file's top-level statements run.
+`export` makes a function, struct, enum or constant available to other files. Files cannot import each other in a
+circle. Only the entry file's top-level statements run. A file that is imported can only declare things.
 
 ## Types
 
@@ -30,7 +30,7 @@ circle. Only the entry file's top-level statements run.
 | `string` | UTF-8 text |
 | `T[]` | an array |
 | `T \| null` | a `T`, or nothing |
-| a struct | see below |
+| a struct, an enum | see below |
 | `Ptr<T>` | an unchecked address, for `unsafe` code |
 
 Types are written after a colon and usually inferred. Every expression has one type, known when the
@@ -78,6 +78,18 @@ const xs = [1, 2]
 xs.push(3)                       // fine: `xs` is still the same array
 xs = []                          // error: cannot change `xs`; declare it with `let`
 ```
+
+Outside of functions, a `const` whose value is known when the program is compiled is a **constant**, which all functions
+can use and which can be exported. That is a number, `true` or `false`, a text or a member of an enum, or an operation on
+such values that needs no memory:
+
+```ts
+export const kilobyte = 1024
+const largest = 64 * kilobyte
+function fits(size: i64): bool { return size <= largest }
+```
+
+Any other variable outside of functions belongs to the statements around it, and functions cannot see it.
 
 ## Functions
 
@@ -264,6 +276,21 @@ print([1, 2, 3].last())
 
 A type can be printed and used in templates if it has a method `format(mut out: string)`.
 
+## Enums
+
+```ts
+enum Color { Red, Green, Blue }
+const favorite = Color.Blue
+print(favorite == Color.Red)     // false
+print(favorite as i64)           // 2
+```
+
+The members count from 0, and one with a lower number is `<` one with a higher. As in JavaScript, a member is printed as
+its number. A number is not a member, though: `const c: Color = 2` is an error. An enum takes one byte, so it can have up
+to 256 members.
+
+## Printing
+
 A terminal shows every printed line at once. A file or another program gets them together: when there are 64 KiB, when
 the program waits for input or a request, and when it ends, however it does. The same happens before every call of a C
 function, except for those that only take and return `f32` and `f64`.
@@ -440,7 +467,8 @@ the source, so a struct that C reads through a pointer needs its fields sorted f
 Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
 `value.toString()`.
 
-`"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`.
+`"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
+`readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`.
 
 Errors from the operating system say what failed and why, as in `cannot open notes.txt: No such file or directory`. Their
 code is the name C has for the reason, here `ENOENT`. `systemError(what, name)` from `"system"` makes such an error after a

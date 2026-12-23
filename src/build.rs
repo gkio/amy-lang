@@ -40,6 +40,10 @@ pub fn compile(path: &str, sanitize: bool, loads: &mut Loads) -> Result<String, 
 const STANDARD: &[(&str, &str)] = &[
     ("core", include_str!("../std/core.amy")),
     ("fs", include_str!("../std/fs.amy")),
+    #[cfg(target_os = "linux")]
+    ("fs/system", include_str!("../std/fs/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("fs/system", include_str!("../std/fs/system.macos.amy")),
     ("http", include_str!("../std/http.amy")),
     #[cfg(target_os = "linux")]
     ("http/system", include_str!("../std/http/system.linux.amy")),

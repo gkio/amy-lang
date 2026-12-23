@@ -1,0 +1,4 @@
+//! Where Linux puts what `readdir` finds. `system.macos.amy` has the same constants for macOS.
+
+export const kindAt = 18;
+export const nameAt = 19;

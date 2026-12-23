@@ -25,7 +25,7 @@ pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
         T::Void | T::Never => return Some((0, 1)),
         T::Struct(..) | T::Closure(..) => return None,
         T::Ref(inner) if types.is_slice(*inner) => return Some((16, 8)),
-        T::Bool => 1,
+        T::Bool | T::Enum(_) => 1,
         T::Int { bits, .. } | T::Float(bits) => *bits as u64 / 8,
         T::Ptr(_) | T::Ref(_) | T::Mut(_) => 8,
         t => unreachable!("{t:?} has no size yet"),

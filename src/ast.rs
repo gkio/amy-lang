@@ -21,9 +21,12 @@ pub struct Module {
     pub imports: Vec<Import>,
     pub funcs: Vec<Func>,
     pub structs: Vec<Struct>,
+    pub enums: Vec<Enum>,
     pub extends: Vec<Extend>,
-    /// Top-level statements: the program body of the entry module.
+    /// Top-level statements: the program body of the entry module, and constants.
     pub main: Vec<Stmt>,
+    /// The constants among them that other files can use.
+    pub exported: Vec<Name>,
 }
 
 pub struct Import {
@@ -37,6 +40,14 @@ pub struct Struct {
     pub tparams: Vec<Name>,
     pub fields: Vec<(Name, TyExpr)>,
     pub methods: Vec<Func>,
+    pub exported: bool,
+    pub span: Span,
+}
+
+/// `enum Color { Red, Green }`: numbers with names, from 0.
+pub struct Enum {
+    pub name: Name,
+    pub members: Vec<Name>,
     pub exported: bool,
     pub span: Span,
 }

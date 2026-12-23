@@ -1,0 +1,35 @@
+// Numbers with names, and constants that every function and file can use.
+import { Kind, limit, wide, describe } from "./lib/kinds"
+enum Color { Red, Green, Blue }
+const favorite = Color.Blue
+const n = 5
+const greeting = "hi"
+const twice: u8 = n as u8 * 2
+
+function next(color: Color): Color { return color == Color.Red ? Color.Green : favorite }
+function greet(name: string): string { return `${greeting} ${name}${n}` }
+
+print(next(Color.Red) == Color.Green)
+//= true
+print(`${next(Color.Green)} ${Color.Red} ${[Color.Blue]}`)
+//= 2 0 [2]
+print(Color.Red < Color.Blue && (favorite as i64) + 1 == 3)
+//= true
+print(greet("Amy"))
+//= hi Amy5
+print(twice)
+//= 10
+
+// A local hides a constant, but not from the other constants made of it.
+{ const n = 1; print(n + twice as i64) }
+//= 11
+
+print(`${limit} ${wide} ${describe(Kind.Text)} ${describe(Kind.Name)}`)
+//= 17 3 text name
+
+struct Token { at: i64, kind: Kind }
+const tokens: Token[] = [{ at: 0, kind: Kind.Name }, { at: 5, kind: Kind.Text }]
+let texts = 0
+for (const token of tokens) if (token.kind == Kind.Text) texts += 1
+print(texts)
+//= 1

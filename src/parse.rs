@@ -255,8 +255,18 @@ impl Parser<'_> {
             m.funcs.push(self.func(name, None, exported, true)?);
         } else if self.eat(Struct) {
             m.structs.push(self.structure(exported)?);
+        } else if self.eat(Enum) {
+            let (span, name) = (self.span(), self.ident()?);
+            self.expect(LBrace)?;
+            let members = self.list(RBrace, Self::ident)?;
+            m.enums.push(crate::ast::Enum { name, members, exported, span });
+        } else if exported && self.is(Const) {
+            let stmt = self.stmt()?;
+            let StmtKind::Let { name, .. } = stmt.kind else { unreachable!("it starts with `const`") };
+            m.exported.push(name);
+            m.main.push(stmt);
         } else if exported {
-            return self.unexpected("`function` or `struct` after `export`");
+            return self.unexpected("`function`, `struct`, `enum` or `const` after `export`");
         } else if self.is_word("extend") && (self.next_is_ident() || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
             self.bump();
             m.extends.push(self.extend()?);
@@ -1086,7 +1096,7 @@ mod tests {
         let types = format!("let x: {}T", "(".repeat(100_000));
         let (parens, braces, generics) = ("(".repeat(100_000), "{".repeat(100_000), "a<".repeat(100_000));
         let long = [&types, &parens, &braces, &generics].map(|s| s.as_str());
-        let short = ["a b", "f(", "let x;", "const x: i32;", "struct {", "`${a b}`", "`${}`", "if a {}", "x as", "export 1", "for (const x of", "enum E {}"];
+        let short = ["a b", "f(", "let x;", "const x: i32;", "struct {", "`${a b}`", "`${}`", "if a {}", "x as", "export 1", "for (const x of", "enum { A }"];
         crate::on_big_stack(|| {
             for src in long.into_iter().chain(short) {
                 assert!(module(src).is_err(), "{:?} should be rejected", &src[..src.len().min(20)]);

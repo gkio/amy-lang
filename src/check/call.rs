@@ -175,7 +175,11 @@ impl Checker<'_> {
         }
     }
 
-    fn method(&mut self, base: E, name: Name, at: Span) -> Res<Target> {
+    fn method(&mut self, mut base: E, name: Name, at: Span) -> Res<Target> {
+        // As in TypeScript, an enum has the methods of a number, and prints as one.
+        if matches!(self.types.kind(base.ty), T::Enum(_)) {
+            base = node(K::Cast(base.into()), I64, at);
+        }
         // Otherwise the first `extend` of any integer type would decide what a literal is.
         if self.types.is_int_var(base.ty) {
             self.types.unify(base.ty, I64);
@@ -231,6 +235,17 @@ impl Checker<'_> {
         match self.ast().exprs[id].kind {
             ExprKind::Ident(name) if self.local(name).is_none() => match self.lookup(name) {
                 Some(Item::Struct(id)) => Some(id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The enum named by `id`, as in `Color.Red`, unless a local hides it.
+    pub(super) fn enum_name(&mut self, id: Id<Expr>) -> Option<usize> {
+        match self.ast().exprs[id].kind {
+            ExprKind::Ident(name) if self.local(name).is_none() => match self.lookup(name) {
+                Some(Item::Enum(id)) => Some(id),
                 _ => None,
             },
             _ => None,
@@ -328,6 +343,9 @@ impl Checker<'_> {
             ExprKind::Mut(place) => (place, true),
             _ => (id, false),
         };
+        if marked {
+            self.require_variable(id)?;
+        }
         let span = self.ast().exprs[id].span;
         let e = self.expr(id, Some(want))?;
         if param.is_none_or(|p| self.mode(p, e.ty) != Mode::Mut) {

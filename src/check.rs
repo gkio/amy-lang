@@ -11,6 +11,7 @@ mod own;
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
+use crate::pool::Id;
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, MAP, NEVER, NULL, OPTION, STR, STRING, T, U8, VOID};
 use closure::{Closure, FnType, Outer};
@@ -118,6 +119,8 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         scopes: Vec::new(),
         decls: Vec::new(),
         structs: Vec::new(),
+        enums: Vec::new(),
+        constants: Vec::new(),
         extends: Vec::new(),
         shapes: Shapes::default(),
         externs: Vec::new(),
@@ -175,6 +178,8 @@ struct Checker<'a> {
     scopes: Vec<HashMap<Name, Named>>,
     decls: Vec<Decl<'a>>,
     structs: Vec<Group<&'a Struct>>,
+    enums: Vec<&'a Enum>,
+    constants: Vec<Constant>,
     extends: Vec<Group<&'a Extend>>,
     shapes: Shapes,
     externs: Vec<Extern>,
@@ -203,6 +208,15 @@ enum Implied {
     Copied(Span),
 }
 
+/// `const limit = 100` outside of functions. Every use checks the value again.
+#[derive(Clone, Copy)]
+struct Constant {
+    module: usize,
+    ty: Option<Id<TyExpr>>,
+    value: Id<Expr>,
+    text: bool,
+}
+
 struct Named {
     item: Item,
     exported: bool,
@@ -213,6 +227,9 @@ enum Item {
     /// Index into `decls`.
     Func(usize),
     Struct(usize),
+    Enum(usize),
+    /// Index into `constants`.
+    Const(usize),
 }
 
 /// A function or method as written.
@@ -429,15 +446,14 @@ impl<'a> Checker<'a> {
                 let methods = self.declare_methods(&e.methods, Owner::Extend(e));
                 self.extends.push(Group { decl: e, module: id, methods });
             }
-            if let (Some(stmt), true) = (m.main.first(), id + 1 < self.modules.len()) {
-                let msg = "only the file being run can have top-level statements";
-                self.errors.push(Diag::new(stmt.span, msg));
+            for e in &m.enums {
+                self.define(e.name, Item::Enum(self.enums.len()), e.exported, e.span);
+                self.enums.push(e);
+                if e.members.len() > 256 {
+                    self.errors.push(Diag::new(e.span, "an enum can have up to 256 members"));
+                }
             }
-        }
-        let builtin = |id: usize| self.structs[id].decl.name.text();
-        assert_eq!([ARRAY, STRING, OPTION].map(builtin), ["Array", "String", "Option"], "std/core.amy declares these first");
-        for (id, loaded) in self.modules.iter().enumerate() {
-            self.module = id;
+            // A file comes after those it imports.
             for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {
                 for (name, span) in &import.names {
                     match self.scopes[*from].get(name) {
@@ -450,7 +466,11 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            self.declare_constants(id + 1 == self.modules.len());
         }
+        let builtin = |id: usize| self.structs[id].decl.name.text();
+        let first = ["Array", "String", "Option", "Map"];
+        assert_eq!([ARRAY, STRING, OPTION, MAP].map(builtin), first, "std/core.amy declares these first");
         // Code without type parameters is checked even if nothing uses it.
         for id in 0..self.structs.len() {
             if self.structs[id].decl.tparams.is_empty() {
@@ -467,6 +487,73 @@ impl<'a> Checker<'a> {
                 self.instance(id, Vec::new());
             }
         }
+    }
+
+    /// Finds the constants among the statements of the current module, which is or is not the file to run.
+    fn declare_constants(&mut self, runs: bool) {
+        let m = &self.modules[self.module].module;
+        for stmt in &m.main {
+            match stmt.kind {
+                StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } if let Some(text) = self.constant_text(value) => {
+                    self.define(name, Item::Const(self.constants.len()), m.exported.contains(&name), stmt.span);
+                    self.constants.push(Constant { module: self.module, ty, value, text });
+                    self.f = Frame::new(VOID);
+                    let checked = self.constant(self.constants.len() - 1).and_then(|value| self.finish(Vec::new(), value));
+                    self.errors.extend(checked.err());
+                }
+                StmtKind::Let { name, .. } if m.exported.contains(&name) => {
+                    let msg = format!("`{name}` can only be exported if it is made of numbers, text and other constants");
+                    self.errors.push(Diag::new(stmt.span, msg));
+                }
+                _ if !runs => {
+                    let msg = "only the file being run can have top-level statements, except for constants";
+                    self.errors.push(Diag::new(stmt.span, msg));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `id` is a text, if it always has the same value and that needs no memory of its own.
+    fn constant_text(&self, id: Id<Expr>) -> Option<bool> {
+        let number = |id| self.constant_text(id).filter(|text| !text);
+        match self.ast().exprs[id].kind {
+            ExprKind::Str(_) => Some(true),
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => Some(false),
+            ExprKind::Unary(_, a) | ExprKind::Cast(a, _) => number(a),
+            ExprKind::Binary(_, a, b) => number(a).and(number(b)),
+            ExprKind::Ident(name) => match self.lookup(name) {
+                Some(Item::Const(id)) => Some(self.constants[id].text),
+                _ => None,
+            },
+            ExprKind::Member(base, _) => {
+                let ExprKind::Ident(name) = self.ast().exprs[base].kind else { return None };
+                matches!(self.lookup(name), Some(Item::Enum(_))).then_some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// The value of a constant, which has the same types as if it stood there itself. It does not see the variables of
+    /// the function that uses it.
+    fn constant(&mut self, id: usize) -> Res<E> {
+        let Constant { module, ty, value, .. } = self.constants[id];
+        self.apart(module, |c| {
+            let ty = ty.map(|ty| c.ty(c.ast().types[ty])).transpose()?;
+            match ty {
+                Some(ty) => c.value(value, ty),
+                None => c.expr(value, None),
+            }
+        })
+    }
+
+    /// Checks something of another module that does not see the variables around its use.
+    fn apart<R>(&mut self, module: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let user = std::mem::replace(&mut self.f, Frame::new(VOID));
+        let r = self.within(module, Vec::new(), f);
+        self.f = user;
+        r
     }
 
     fn declare_methods(&mut self, methods: &'a [Func], owner: Owner<'a>) -> Range<usize> {
@@ -537,7 +624,9 @@ impl<'a> Checker<'a> {
         self.f = Frame::new(VOID);
         let mut code = Vec::new();
         for stmt in &self.modules[self.module].module.main {
-            code.push(self.stmt_node(*stmt)?);
+            if !matches!(stmt.kind, StmtKind::Let { name, .. } if matches!(self.lookup(name), Some(Item::Const(_)))) {
+                code.push(self.stmt_node(*stmt)?);
+            }
         }
         let ty = if code.iter().any(|e| e.ty == NEVER) { NEVER } else { VOID };
         self.finish(Vec::new(), node(K::Block(code), ty, Span::default()))
@@ -781,7 +870,12 @@ impl<'a> Checker<'a> {
     // ---- types ----
 
     fn show(&self, t: Ty) -> String {
-        self.types.show(t, &|id| self.structs[id].decl.name.to_string())
+        let name = |t: &T| match t {
+            T::Struct(id, _) => self.structs[*id].decl.name.to_string(),
+            T::Enum(id) => self.enums[*id].name.to_string(),
+            _ => unreachable!("only these have names of their own"),
+        };
+        self.types.show(t, &name)
     }
 
     fn returned_ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -831,6 +925,7 @@ impl<'a> Checker<'a> {
             (Some(_), _) => 0,
             _ if name.text() == "Ptr" => 1,
             (None, Some(Item::Struct(id))) => self.structs[id].decl.tparams.len(),
+            (None, Some(Item::Enum(_))) => 0,
             _ => return err(t.span, format!("unknown type `{name}`")),
         };
         if args.len() != wanted {
@@ -842,6 +937,7 @@ impl<'a> Checker<'a> {
         match (plain, self.lookup(name)) {
             (Some(ty), _) => Ok(ty),
             (None, Some(Item::Struct(id))) => Ok(self.types.add(T::Struct(id, args))),
+            (None, Some(Item::Enum(id))) => Ok(self.types.add(T::Enum(id))),
             _ => unreachable!("handled above"),
         }
     }

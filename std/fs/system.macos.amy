@@ -1,0 +1,4 @@
+//! Where macOS on ARM puts what `readdir` finds. `system.linux.amy` has the same constants for Linux.
+
+export const kindAt = 20;
+export const nameAt = 21;

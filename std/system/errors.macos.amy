@@ -5,6 +5,9 @@ extern function __error(): Ptr<i32>;
 /// The number of the reason why a C function failed. Only valid right after that.
 export function lastError(): i32 { unsafe { return __error()[0]; } }
 
+/// Some functions only set the number if they fail, and return the same if there is nothing left.
+export function forgetError() { unsafe { __error()[0] = 0; } }
+
 /// The names of the numbers that differ between systems.
 export function codeHere(number: i32): ref string {
   if (number == 35) return "EAGAIN";

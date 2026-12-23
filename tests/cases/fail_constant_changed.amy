@@ -1,0 +1,3 @@
+const n = 5
+function f() { n = 6 }
+//! 2: cannot change `n`; declare it with `let`

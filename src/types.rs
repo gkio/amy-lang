@@ -20,6 +20,8 @@ pub enum T {
     Mut(Ty),
     /// A struct declaration applied to type arguments.
     Struct(usize, Vec<Ty>),
+    /// An enum declaration. Its values are stored as `u8`.
+    Enum(usize),
     /// One arrow function, and the type arguments of the function it is written in. Every arrow has a type of
     /// its own, so that code calling it is compiled for it.
     Closure(usize, Vec<Ty>),
@@ -32,7 +34,7 @@ impl T {
         match self {
             T::Ptr(a) | T::Ref(a) | T::Mut(a) => std::slice::from_ref(a),
             T::Struct(_, args) | T::Closure(_, args) => args,
-            T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Var(_) => &[],
+            T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => &[],
         }
     }
 }
@@ -153,7 +155,7 @@ impl Types {
         match self.kind(t) {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
             T::Struct(OPTION, args) => self.is_borrow(args[0]),
-            T::Struct(..) | T::Ptr(_) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) => false,
+            T::Struct(..) | T::Ptr(_) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
         }
     }
 
@@ -192,7 +194,7 @@ impl Types {
             T::Mut(a) => T::Mut(f(self, a)),
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
-            T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Var(_) => return self.head(t),
+            T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => return self.head(t),
         };
         self.add(kind)
     }
@@ -229,11 +231,12 @@ impl Types {
         matches!(self.kind(t), T::Int { signed: true, .. } | T::Float(_)) || self.is_int_var(t)
     }
 
-    /// The smallest and largest values of a solved integer type.
+    /// The smallest and largest values of a solved integer type, or that an enum could have.
     pub fn int_range(&self, t: Ty) -> (i128, i128) {
         match *self.kind(t) {
             T::Int { bits, signed: true } => (-1 << (bits - 1), (1 << (bits - 1)) - 1),
             T::Int { bits, signed: false } => (0, (1 << bits) - 1),
+            T::Enum(_) => (0, 255),
             _ => unreachable!("not a solved integer type"),
         }
     }
@@ -306,16 +309,17 @@ impl Types {
         }
     }
 
-    pub fn show(&self, t: Ty, structs: &dyn Fn(usize) -> String) -> String {
-        self.show_nested(t, structs, 0)
+    /// `name` finds that of a struct or an enum.
+    pub fn show(&self, t: Ty, name: &dyn Fn(&T) -> String) -> String {
+        self.show_nested(t, name, 0)
     }
 
     /// Cuts off deep types: an error message is no place for a page of brackets.
-    fn show_nested(&self, t: Ty, structs: &dyn Fn(usize) -> String, level: u32) -> String {
+    fn show_nested(&self, t: Ty, name: &dyn Fn(&T) -> String, level: u32) -> String {
         if level > 4 {
             return "...".into();
         }
-        let show = |t: &Ty| self.show_nested(*t, structs, level + 1);
+        let show = |t: &Ty| self.show_nested(*t, name, level + 1);
         let list = |ts: &[Ty]| ts.iter().map(show).collect::<Vec<_>>().join(", ");
         match self.kind(t) {
             T::Ptr(a) => format!("Ptr<{}>", show(a)),
@@ -325,8 +329,9 @@ impl Types {
             T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Struct(OPTION, _)) => format!("({})[]", show(&args[0])),
             T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
             T::Struct(STRING, _) => "string".into(),
-            T::Struct(id, args) if args.is_empty() => structs(*id),
-            T::Struct(id, args) => format!("{}<{}>", structs(*id), list(args)),
+            t @ T::Struct(_, args) if args.is_empty() => name(t),
+            t @ T::Struct(_, args) => format!("{}<{}>", name(t), list(args)),
+            t @ T::Enum(_) => name(t),
             T::Closure(..) => "a function".into(),
             T::Var(v) if self.vars[*v].int => "integer".into(),
             T::Var(_) => "unknown".into(),

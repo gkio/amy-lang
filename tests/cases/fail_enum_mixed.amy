@@ -1,0 +1,4 @@
+enum A { X }
+enum B { X }
+print(A.X == B.X)
+//! 3: expected A, found B

@@ -1,5 +1,7 @@
 //! Files.
 import { systemError } from "system";
+import { lastError, forgetError } from "system/errors";
+import { kindAt, nameAt } from "fs/system";
 
 extern function open(path: Ptr<u8>, flags: i32): i32;
 extern function creat(path: Ptr<u8>, mode: i32): i32;
@@ -9,6 +11,10 @@ extern function lseek(file: i32, offset: i64, from: i32): i64;
 extern function close(file: i32): i32;
 extern function access(path: Ptr<u8>, mode: i32): i32;
 extern function unlink(path: Ptr<u8>): i32;
+extern function opendir(path: Ptr<u8>): Ptr<u8>;
+extern function readdir(folder: Ptr<u8>): Ptr<u8>;
+extern function closedir(folder: Ptr<u8>): i32;
+extern function strlen(text: Ptr<u8>): i64;
 
 /// The content of a file. Text is expected to be UTF-8, but this is not checked.
 export function readFile(path: string): string throws {
@@ -44,6 +50,47 @@ export function exists(path: string): bool {
 export function remove(path: string) throws {
   const name = try cText(path);
   unsafe { if (unlink(name._bytes._items) != 0) throw systemError("cannot delete", path); }
+}
+
+/// What a folder contains. A link is not a folder, even if it leads to one.
+export struct FolderEntry { name: string, isFolder: bool }
+
+/// Everything in a folder, in the order the system has it.
+export function readFolder(path: string): FolderEntry[] throws {
+  let entries: FolderEntry[] = [];
+  unsafe {
+    const folder = try openFolder(path);
+    while (true) {
+      forgetError();
+      const entry = readdir(folder.handle);
+      if (entry == null) {
+        if (lastError() != 0) throw systemError("cannot read", path);
+        return entries;
+      }
+      const start = __address(entry[nameAt]);
+      const name = __text(start, strlen(start));
+      if (name == "." || name == "..") continue;
+      // 4 is DT_DIR and 0 is DT_UNKNOWN, from file systems that do not say.
+      const isFolder = entry[kindAt] == 4 || (entry[kindAt] == 0 && opens(`${path}/${name}`));
+      entries.push({ name: name.clone(), isFolder: isFolder });
+    }
+  }
+}
+
+function openFolder(path: string): Folder throws {
+  const name = try cText(path);
+  unsafe {
+    const folder: Folder = { handle: opendir(name._bytes._items) };
+    if (folder.handle == null) throw systemError("cannot open", path);
+    return folder;
+  }
+}
+
+function opens(path: string): bool { try { openFolder(path); return true; } catch { return false; } }
+
+struct Folder {
+  handle: Ptr<u8>
+  mut drop() { unsafe { if (this.handle != null) closedir(this.handle); } }
 }
 
 /// An open file, or -1. It is closed when it is dropped, if nobody did that before.
