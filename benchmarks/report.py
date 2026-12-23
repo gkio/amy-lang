@@ -94,6 +94,15 @@ for language, shown in NAMES.items():
     if ratios:
         print(f"- {shown}: {math.exp(sum(map(math.log, ratios)) / len(ratios)):.2f}")
 
+
+
+def json_cost(file, program):
+    """Cycles for each byte of text, without those for starting and for reading it once."""
+    runs = file["programs"][program]
+    least = {part: min(run["cycles"] for run in runs[part]) for part in runs}
+    return (least["runs"] - least["start"]) / file["times"] / file["size"]
+
+
 http = {}
 for server, measured in json.loads((here / "results/http.json").read_text()).items():
     turns = {key: [turn[key] for turn in measured["rounds"]] for key in measured["rounds"][0]}
@@ -127,6 +136,10 @@ page = {
               for name, runs in json.loads((here / "results/start.json").read_text()).items()},
     "calls": {name: {key: statistics.median(run[key] for run in runs) for key in runs[0]}
               for name, runs in json.loads((here / "results/calls.json").read_text()).items()},
+    "json": {kind: {name: {program: {"cost": json_cost(file, program), "memory": max(run["bytes"] for run in runs["runs"])}
+                           for program, runs in file["programs"].items()}
+                    for name, file in files.items()}
+             for kind, files in json.loads((here / "results/json.json").read_text()).items()},
     "history": history(),
 }
 data = json.dumps(page).replace("</", "<\\/")

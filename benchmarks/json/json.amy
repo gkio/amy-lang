@@ -1,0 +1,21 @@
+// `json read|write|show <times> <file>`. The types are added at the end of this.
+import { readFile } from "fs"
+import { args } from "process"
+
+const given = args()
+const times = parseInt(given[1]) ?? 0
+const text = try readFile(given[2])
+let bytes = 0
+if (given[0] == "read") {
+  for (let i = 0; i < times; i++) {
+    const root = try JSON.parse<Root>(text)
+    if (root.isEmpty()) bytes++
+  }
+}
+const root = try JSON.parse<Root>(text)
+if (given[0] == "write") {
+  for (let i = 0; i < times; i++) bytes += JSON.stringify(root).length
+}
+print(given[0] == "show" ? JSON.stringify(root) : bytes.toString())
+
+extend Root { isEmpty(): bool { return false } }

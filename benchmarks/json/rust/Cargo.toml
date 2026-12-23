@@ -1,0 +1,24 @@
+[package]
+name = "json"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "json"
+path = "../json.rs"
+
+[features]
+serde_json = ["dep:serde_json"]
+sonic-rs = ["dep:sonic-rs"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"], optional = true }
+sonic-rs = { version = "0.5", optional = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

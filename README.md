@@ -111,6 +111,10 @@ them, on several cores and with 964 MB.
 **Cold start.** A program that prints one line takes 3 ms, as in Rust and C++. From source, `amy run` takes 8 ms if
 nothing changed since the last run and about 50 ms after a change; Bun takes 14 ms and Node 36 ms.
 
+**JSON.** Amy reads JSON straight into structs at 0.9 to 1.5 GB a second on one core. simdjson for
+C++ is up to 64 % faster on two of three files, and sonic-rs up to 9 %; on the one full of numbers, Amy is the fastest.
+Bun is 4 to 30 % slower than Amy, and Go's own library needs 9 to 10 times as long.
+
 **Web server.** On one thread, Amy answers 96,512 requests a second, `hyper` for Rust 89,424, Bun 75,872 and Node 54,064.
 It uses 1.8 MB of memory, Bun 31 MB, and gives its first answer 4 ms after it is started, Bun after 15 ms.
 

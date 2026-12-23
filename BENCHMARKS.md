@@ -1,8 +1,8 @@
 # Benchmarks
 
 `benchmarks/run.sh` measures nine programs, `benchmarks/start/run.py` how long a program takes to start,
-`benchmarks/http/run.py` web servers, and `benchmarks/calls/run.py` a [larger program](examples/calls/README.md). The
-first two use the languages whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
+`benchmarks/http/run.py` web servers, `benchmarks/json/run.py` reading and writing JSON, and `benchmarks/calls/run.py` a
+[larger program](examples/calls/README.md). The first two use the languages whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
 `benchmarks/report.html` shows them all in one page that can be opened without a server.
 
 ## Rules
@@ -227,7 +227,69 @@ Without that setting, which is off by default, `hyper` reached 144,215. Browsers
 request at a time, these servers are too close for requests per second to tell them apart here: `wrk` and `bombardier`
 put Amy first, `oha` Bun, and two rounds of the same server differ by more than that.
 
+## JSON
+
+`benchmarks/json/run.py`: three files that most JSON libraries are compared with. `twitter` is mostly texts,
+`citm_catalog` many small objects, `canada` almost only numbers. Every program reads them into values of the same known
+types, which are worked out from the files; Bun and Node have no such types and make objects that can hold anything. All
+programs have to show the same values as Python reads. Then each reads or writes 100 MB, five times. The numbers are
+processor cycles for each byte of text, lower is better, on one core; those of Go include its garbage collector. On this
+computer, 1 cycle per byte is 3.2 GB a second. Versions: simdjson 5.5.0 (On-Demand), sonic for Go 1.16.0, and those of Rust in
+[`Cargo.lock`](benchmarks/json/rust/Cargo.lock).
+
+| Reading | twitter | citm_catalog | canada |
+| --- | ---: | ---: | ---: |
+| Amy | 2.62 | 2.15 | **3.71** |
+| simdjson (C++) | **1.80** | **1.31** | 6.39 |
+| sonic-rs (Rust) | 2.40 | 2.11 | 5.37 |
+| serde_json (Rust) | 2.81 | 2.49 | 8.03 |
+| sonic (Go) | 3.66 | 2.89 | 9.20 |
+| Go | 22.56 | 22.34 | 34.94 |
+| Zig | 7.01 | 4.38 | 10.01 |
+| Bun | 2.72 | 2.50 | 4.81 |
+| Node | 4.68 | 3.55 | 8.06 |
+
+These files are indented, so up to 71 % of them are spaces, and a library that skips those quickly looks good. Programs
+send each other JSON without spaces. The same files without them:
+
+| Reading, without spaces | twitter | citm_catalog | canada |
+| --- | ---: | ---: | ---: |
+| Amy | 2.60 | **2.73** | **3.74** |
+| simdjson (C++) | **2.29** | 3.55 | 6.39 |
+| sonic-rs (Rust) | 2.57 | 5.27 | 5.38 |
+| serde_json (Rust) | 3.28 | 4.94 | 8.03 |
+| sonic (Go) | 4.30 | 7.62 | 9.10 |
+| Go | 24.32 | 38.64 | 35.03 |
+| Zig | 8.83 | 10.80 | 9.97 |
+| Bun | 3.05 | 4.53 | 4.92 |
+| Node | 5.60 | 8.21 | 8.04 |
+
+| Writing | twitter | citm_catalog | canada |
+| --- | ---: | ---: | ---: |
+| Amy | 1.57 | **1.02** | 3.44 |
+| sonic-rs (Rust) | **1.14** | 2.07 | 2.78 |
+| serde_json (Rust) | 1.97 | 2.30 | **2.72** |
+| sonic (Go) | 5.82 | 10.06 | 14.58 |
+| Go | 4.27 | 5.52 | 11.06 |
+| Zig | 3.81 | 3.54 | 4.76 |
+| Bun | 1.46 | 9.04 | 3.05 |
+| Node | 4.04 | 9.25 | 4.46 |
+
+**Where Amy is ahead.** Objects: the reader of a type compares the text with the name of the field that should come next,
+all at once, instead of reading a name and looking it up. Numbers: eight digits are read at a time, and turned into an
+`f64` with one wide multiplication.
+
+**Where it is behind.** simdjson first finds all quotes, brackets and commas of the whole text with vector instructions,
+64 bytes at a time. That pays off where there is much to skip. When writing, Amy still loses to the best Rust library
+on texts and numbers.
+
+**Memory.** While reading, Amy has a copy of the text, so it needs up to 3.2 MiB more than `serde_json`: 8.0 instead of
+4.8 MiB for `citm_catalog`. Bun needs 46 MiB and Node 67.
+
+**Not the same rules.** Amy accepts comments and a comma after the last item, the others here do not. `simdjson`, `sonic`
+and `sonic-rs` were set up for speed as their documentation says.
+
 ## Not measured yet
 
-JSON, which Amy does not have; hash maps and sorting functions in all languages; many small objects; several threads;
+Hash maps and sorting functions in all languages; many small objects; several threads;
 other processors than Apple's.

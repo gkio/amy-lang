@@ -237,6 +237,18 @@ function calls() {
     bars("Memory", "Shorter bar = less memory", rows("MiB"), n => megabytes(n * 2 ** 20)))
 }
 
+function jsons() {
+  const KINDS = { read: "Reading", "read dense": "Reading, without spaces", write: "Writing" }
+  const FILES = { twitter: "Tweets, mostly texts", citm_catalog: "Events, many small objects", canada: "A map, only numbers" }
+  // The processor of the computer that all of this was measured on makes 3.2 billion cycles a second.
+  const speed = cost => 3.2e9 / cost / 1e6
+  const show = n => `${Math.round(n).toLocaleString("en")} MB/s`
+  return el("div", { class: "cards" }, ...Object.entries(KINDS).flatMap(([kind, title]) => Object.entries(FILES).map(([file, content]) =>
+    bars(title, `${content}. Longer bar = faster`, Object.entries(data.json[kind][file]).map(([name, { cost, memory }]) => ({
+      name, value: speed(cost), tip: `${name}\n${show(speed(cost))}\n${cost.toFixed(2)} cycles per byte\nMemory: ${megabytes(memory)}`,
+    })), show, true))))
+}
+
 function starts() {
   const rows = key => Object.entries(data.start).map(([name, runs]) => ({ name: name.replaceAll("`", ""), value: runs[key] }))
   return el("div", { class: "cards" },
@@ -304,6 +316,7 @@ function render() {
     section(`Amy and ${name}, program by program`, "The longer the blue bar, the further ahead Amy is. Red bars are programs where Amy is behind.", duel()),
     section("All languages", "The best one is on top.", el("div", { style: "margin-bottom: 16px" }, choices("Show", MEASURES, "measure")), programs()),
     section("Web servers", "All answer the same request on one thread. The waiting times are for 5,000 requests a second, which all of them can handle. Differences below 10% are chance.", servers()),
+    section("JSON", "Three files that are used to compare JSON libraries everywhere. All but Bun and Node read them into values of known types; those make objects that can hold anything. simdjson only reads.", jsons()),
     section("A real program", "Reading the 4,821 files of VS Code. The program in Amy finds out which function uses which. The other two only read and parse the files here, but build a complete syntax tree, so this is not the same work.", calls()),
     section("Starting a program", `How long a program that prints one line takes from start to end, measured ${data.start.Amy.runs} times.`, starts()),
     section("Progress", "Amy compared with Rust, each time the results were published.", progress()),
