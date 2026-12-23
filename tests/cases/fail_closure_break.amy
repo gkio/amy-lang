@@ -1,0 +1,4 @@
+function each(xs: i64[], visit: (x: i64) => void) { for (const x of xs) visit(x) }
+for (;;) each([1], x => { if (x < 2) break })
+//! 2: not inside a loop
+//? one report

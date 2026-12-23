@@ -30,6 +30,11 @@ impl Checker<'_> {
             _ => (callee, List::default()),
         };
         let Expr { kind, span: at } = self.ast().exprs[callee];
+        if let ExprKind::Ident(name) = kind
+            && let Some(l) = self.local(name)
+        {
+            return self.call_closure(l, args, span);
+        }
         let target = match kind {
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(Item::Func(decl)) => Target { decl, targs: Vec::new(), receiver: None },
@@ -196,7 +201,7 @@ impl Checker<'_> {
     }
 
     /// The struct named by `id`, as in `Point.origin()`, unless a local hides it.
-    fn struct_name(&self, id: Id<Expr>) -> Option<usize> {
+    fn struct_name(&mut self, id: Id<Expr>) -> Option<usize> {
         match self.ast().exprs[id].kind {
             ExprKind::Ident(name) if self.local(name).is_none() => match self.lookup(name) {
                 Some(Item::Struct(id)) => Some(id),
@@ -218,6 +223,9 @@ impl Checker<'_> {
             (given, n) if given == n => targs.extend(explicit),
             (given, n) => return err(span, format!("`{}` takes {n} type arguments, but {given} were given", func.name)),
         }
+        // The types of functions are filled in once the other arguments are known.
+        let hidden = targs.len();
+        targs.resize(hidden + func.params.iter().filter(|p| p.takes_function()).count(), VOID);
         let signature = self.signature(id, &targs)?;
         if let (Some(ret), Some(hint)) = (signature.ret, hint) {
             // The context may settle type arguments that no parameter mentions.
@@ -230,11 +238,11 @@ impl Checker<'_> {
                 self.types.rollback(before);
             }
         }
-        let mut params = func.params.iter().map(|p| p.mode).zip(signature.params);
+        let mut params = func.params.iter().zip(signature.params);
         let mut checked = Vec::new();
         if let Some(receiver) = receiver {
-            let (mode, _) = params.next().unwrap();
-            checked.push(self.pass(receiver, mode)?);
+            let (this, _) = params.next().unwrap();
+            checked.push(self.pass(receiver, this.mode)?);
         }
         let (most, given) = (params.len(), args.len());
         let defaults = func.params.iter().filter_map(|p| p.default);
@@ -244,7 +252,14 @@ impl Checker<'_> {
             return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
         }
         let args = args.into_iter().chain(defaults.skip(given - least).map(Arg::Default));
-        for (arg, (mode, ty)) in args.zip(params) {
+        let mut functions = Vec::new();
+        for (arg, (Param { mode, .. }, ty)) in args.zip(params) {
+            if functions.len() < signature.functions.len() && func.params[checked.len()].takes_function() {
+                functions.push((checked.len(), arg));
+                checked.push(node(K::Void, VOID, span));
+                continue;
+            }
+            let mode = *mode;
             checked.push(match arg {
                 Arg::Written(arg) => self.argument(arg, mode, ty)?,
                 Arg::Made(arg) => {
@@ -256,6 +271,12 @@ impl Checker<'_> {
                     self.pass(value, mode)?
                 }
             });
+        }
+        for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions).enumerate() {
+            let Arg::Written(arg) = arg else { return err(func.params[at].span, "a function cannot have a default") };
+            let function = self.function_argument(arg, wanted)?;
+            targs[hidden + i] = function.ty;
+            checked[at] = self.pass(function, Mode::Borrow)?;
         }
         let ret = match signature.ret {
             Some(ret) => ret,
@@ -273,7 +294,7 @@ impl Checker<'_> {
         })
     }
 
-    fn argument(&mut self, id: Id<Expr>, mode: Mode, want: Ty) -> Res<E> {
+    pub(super) fn argument(&mut self, id: Id<Expr>, mode: Mode, want: Ty) -> Res<E> {
         let (id, marked) = match self.ast().exprs[id].kind {
             ExprKind::Mut(place) => (place, true),
             _ => (id, false),
@@ -300,12 +321,14 @@ impl Checker<'_> {
         self.pass(e, mode)
     }
 
-    fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
-        if mode == Mode::Mut {
+    pub(super) fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
+        let ty = self.passed(e.ty, mode);
+        let exclusive = matches!(self.types.kind(ty), T::Mut(_));
+        // A closure made for this call is nobody else's.
+        if exclusive && !matches!(e.k, K::Closure(_)) {
             self.require_mutable(&e)?;
         }
-        let by_value = self.passed(e.ty, mode) == e.ty;
-        Ok(if by_value { e } else { self.borrow(e, mode == Mode::Mut) })
+        Ok(if ty == e.ty { e } else { self.borrow(e, exclusive) })
     }
 }
 

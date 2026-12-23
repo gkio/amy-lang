@@ -42,6 +42,8 @@ pub enum K {
     Intrinsic(Intrinsic, Ty, Vec<E>),
     /// Field index and value, in source order.
     Struct(Vec<(usize, E)>),
+    /// An arrow function: borrows of the outer variables it uses. Its type says which function it is.
+    Closure(Vec<E>),
     Assign(B, B),
     /// Drops what the place holds, then assigns.
     Replace(B, B),
@@ -98,6 +100,8 @@ pub enum Binding {
     Let,
     /// Holds an argument or a borrow, neither of which can be replaced.
     Fixed,
+    /// Stands for an outer variable that an arrow function uses.
+    Captured,
     /// Added by the compiler.
     Temporary,
 }
@@ -126,7 +130,7 @@ macro_rules! children {
                 $f(b);
                 $f(c);
             }
-            K::Call(_, xs) | K::Intrinsic(_, _, xs) | K::Block(xs) => xs.$iter().for_each($f),
+            K::Call(_, xs) | K::Intrinsic(_, _, xs) | K::Block(xs) | K::Closure(xs) => xs.$iter().for_each($f),
             K::Struct(xs) => xs.$iter().for_each(|(_, x)| $f(x)),
             K::Seq(xs, x) => {
                 xs.$iter().for_each(&mut *$f);

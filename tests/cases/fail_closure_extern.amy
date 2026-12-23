@@ -1,0 +1,3 @@
+extern function atexit(f: () => void): i32
+//! 1: extern functions cannot take functions
+//? one report

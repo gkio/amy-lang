@@ -14,6 +14,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
 | `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
+| `check/closure.rs` | arrow functions, and which outer variables they use |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
 | `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
@@ -52,6 +53,13 @@ the program runs.
 Its body is checked once for each type it is used with. An error in it therefore shows up only where
 it is used, and the message names the type.
 
+**An arrow function is a struct of borrows.** Its fields are the outer variables it uses, and its body becomes a
+function that gets this struct as an extra argument. The ownership pass then needs no rules of its own for
+closures: making one borrows its fields, and passing one twice is passing a `mut` borrow twice. Every arrow has
+its own type, and a parameter that is a function is a hidden type parameter. So the code calling it is
+compiled for that one arrow, and LLVM builds it in. The price is more code: each `map` in a program is compiled
+separately.
+
 **Arrays, strings and `T | null` are ordinary structs** in `std/core.amy`. The compiler knows how to
 write their types and literals, and little else: copying, moving and freeing them uses the same code
 as any other struct.
@@ -77,8 +85,8 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
 - **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
-  each of them. It has also found a real one: a borrow that was lost when taking an item of a returned
-  slice.
+  each of them. Four more were planted when closures were added, and each was noticed. It has also found a real
+  one: a borrow that was lost when taking an item of a returned slice.
 
 Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen
 around the borders of the algorithm and at random, and compares the digits with Rust's.
@@ -89,5 +97,8 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 
 - A `T | null` always takes extra space for a flag, even where a spare value such as a null address
   would do.
+- A closure borrows whole variables. `this.items.forEach(x => { this.sum += x })` is refused, although the two
+  fields have nothing to do with each other.
+- Functions that take functions are only checked when they are used, like generic ones.
 - Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
 - The compiler stops at 65,536 generic instances or 32 nested types, instead of running forever.

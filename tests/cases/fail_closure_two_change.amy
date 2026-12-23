@@ -1,0 +1,5 @@
+function both(a: () => void, b: () => void) { a(); b() }
+let n = 1
+both(() => { n += 1 }, () => { n += 1 })
+//! 3: cannot change `n` here
+//? one report

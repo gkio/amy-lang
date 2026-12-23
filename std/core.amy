@@ -295,7 +295,59 @@ function sameText(a: string, b: string): bool {
   unsafe { return a.length == b.length && memcmp(a._bytes._items, b._bytes._items, a.length) == 0; }
 }
 
+extend string[] {
+  /// Copies of the items that pass the test.
+  filter(test: (item: string, index: i64) => bool): string[] {
+    let passed: string[] = [];
+    for (let i = 0; i < this.length; i++) if (test(this[i], i)) passed.push(this[i].clone());
+    return passed;
+  }
+}
+
 extend<T> T[] {
+  forEach(visit: (item: T, index: i64) => void) {
+    for (let i = 0; i < this.length; i++) visit(this[i], i);
+  }
+
+  /// What `change` makes of each item.
+  map<U>(change: (item: T, index: i64) => U): U[] {
+    let changed: U[] = [];
+    changed.reserve(this.length);
+    unsafe { for (let i = 0; i < this.length; i++) __write(changed._items[i], change(this[i], i)); }
+    changed.length = this.length;
+    return changed;
+  }
+
+  /// Copies of the items that pass the test. They have to be strings or plain data.
+  filter(test: (item: T, index: i64) => bool): T[] {
+    let passed: T[] = [];
+    for (let i = 0; i < this.length; i++) if (test(this[i], i)) passed.push(this[i]);
+    return passed;
+  }
+
+  /// Combines all items into one value, from the first to the last.
+  reduce<U>(combine: (result: U, item: T, index: i64) => U, own start: U): U {
+    let result = start;
+    for (let i = 0; i < this.length; i++) result = combine(result, this[i], i);
+    return result;
+  }
+
+  /// Where the first item is that passes the test, or `null`.
+  findIndex(test: (item: T, index: i64) => bool): i64 | null {
+    for (let i = 0; i < this.length; i++) if (test(this[i], i)) return i;
+    return null;
+  }
+
+  /// The first item that passes the test, or `null`.
+  find(test: (item: T, index: i64) => bool): ref T | null {
+    const at = this.findIndex(test);
+    return at == null ? null : this.at(at);
+  }
+
+  some(test: (item: T, index: i64) => bool): bool { return this.findIndex(test) != null; }
+
+  every(test: (item: T, index: i64) => bool): bool { return !this.some((item, i) => !test(item, i)); }
+
   /// Where the first item equal to `item` is, looking from position `from`, or `null`.
   indexOf(item: T, from: i64 = 0): i64 | null {
     for (let i = from; i < this.length; i++) if (this[i] == item) return i;
@@ -303,14 +355,12 @@ extend<T> T[] {
   }
 
   includes(item: T): bool { return this.indexOf(item) != null; }
-}
 
-extend string[] {
   join(separator: string = ","): string {
     let result = "";
     for (let i = 0; i < this.length; i++) {
       if (i > 0) result.push(separator);
-      result.push(this[i]);
+      this[i].format(mut result);
     }
     return result;
   }

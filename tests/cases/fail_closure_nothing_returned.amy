@@ -1,0 +1,4 @@
+function m<U>(f: () => U): U { return f() }
+const v = m(() => print(1))
+//! 2: this function has to return a value on every path
+//? one report

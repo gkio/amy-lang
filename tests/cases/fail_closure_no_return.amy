@@ -1,0 +1,4 @@
+function m<U>(f: (x: i64) => U): U { return f(1) }
+const v = m(x => { if (x > 1) return 1 })
+//! 2: this function has to return a value on every path
+//? one report

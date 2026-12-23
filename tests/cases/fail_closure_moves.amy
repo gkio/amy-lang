@@ -1,0 +1,6 @@
+function call(run: () => void) { run() }
+function take(own s: string) {}
+let s = "a" + 1
+call(() => take(s))
+//! 4: `s` belongs to the function around this one
+//? one report

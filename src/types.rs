@@ -20,6 +20,9 @@ pub enum T {
     Mut(Ty),
     /// A struct declaration applied to type arguments.
     Struct(usize, Vec<Ty>),
+    /// One arrow function, and the type arguments of the function it is written in. Every arrow has a type of
+    /// its own, so that code calling it is compiled for it.
+    Closure(usize, Vec<Ty>),
     Var(usize),
 }
 
@@ -28,8 +31,8 @@ impl T {
     pub fn parts(&self) -> &[Ty] {
         match self {
             T::Ptr(a) | T::Ref(a) | T::Mut(a) => std::slice::from_ref(a),
-            T::Struct(_, args) => args,
-            _ => &[],
+            T::Struct(_, args) | T::Closure(_, args) => args,
+            T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Var(_) => &[],
         }
     }
 }
@@ -144,11 +147,12 @@ impl Types {
         self.nullable(t).map_or(t, |inner| self.payload(inner))
     }
 
-    /// Whether a value of type `t` is or may be a borrow.
+    /// Whether a value of type `t` is or may be a borrow. A closure holds borrows of what it uses.
     pub fn is_borrow(&self, t: Ty) -> bool {
         match self.kind(t) {
-            T::Ref(_) | T::Mut(_) => true,
-            _ => self.nullable(t).is_some_and(|inner| self.is_borrow(inner)),
+            T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
+            T::Struct(OPTION, args) => self.is_borrow(args[0]),
+            T::Struct(..) | T::Ptr(_) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) => false,
         }
     }
 
@@ -186,7 +190,8 @@ impl Types {
             T::Ref(a) => T::Ref(f(self, a)),
             T::Mut(a) => T::Mut(f(self, a)),
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
-            _ => return self.head(t),
+            T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
+            T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Var(_) => return self.head(t),
         };
         self.add(kind)
     }
@@ -321,9 +326,10 @@ impl Types {
             T::Struct(STRING, _) => "string".into(),
             T::Struct(id, args) if args.is_empty() => structs(*id),
             T::Struct(id, args) => format!("{}<{}>", structs(*id), list(args)),
+            T::Closure(..) => "a function".into(),
             T::Var(v) if self.vars[*v].int => "integer".into(),
             T::Var(_) => "unknown".into(),
-            _ => NAMED[self.head(t).0 as usize].0.into(),
+            T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) => NAMED[self.head(t).0 as usize].0.into(),
         }
     }
 }

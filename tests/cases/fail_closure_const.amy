@@ -1,0 +1,5 @@
+function call(run: () => void) { run() }
+const n = 1
+call(() => { n = 2 })
+//! 3: cannot change `n`; declare it with `let`
+//? one report

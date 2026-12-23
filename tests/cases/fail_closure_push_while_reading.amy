@@ -1,0 +1,5 @@
+function each(xs: i64[], visit: (x: i64) => void) { for (const x of xs) visit(x) }
+let xs = [1, 2]
+each(xs, x => xs.push(x))
+//! 3: cannot change `xs` here
+//? one report

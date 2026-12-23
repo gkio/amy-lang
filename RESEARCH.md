@@ -8,7 +8,7 @@ only reported by others.
 | --- | --- |
 | [Memory](docs/research/memory.md) | How do Rust, Swift, Koka, Nim, Roc, Hylo, Mojo and others manage memory, and what does it cost? |
 | [Code generation](docs/research/codegen.md) | LLVM, Cranelift or C? What makes the output fast? |
-| [Closures](docs/research/closures.md) | How can `xs.map(x => x * by)` cost as little as a loop, and which functions may outlive their variables? Not built yet. |
+| [Closures](docs/research/closures.md) | How can `xs.map(x => x * by)` cost as little as a loop, and which functions may outlive their variables? Built for functions passed as arguments; keeping them comes next. |
 | [Errors](docs/research/errors.md) | How do compiled languages lower `throw` and `try`, and what should Amy's look like? Not built yet. |
 | [Concurrency and libraries](docs/research/concurrency-and-std.md) | How do the fastest maps, sorts, parsers, number formats and I/O work? |
 

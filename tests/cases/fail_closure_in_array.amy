@@ -1,0 +1,4 @@
+function f(run: () => void) { const all = [run] }
+f(() => {})
+//! 1: found a function
+//? one report

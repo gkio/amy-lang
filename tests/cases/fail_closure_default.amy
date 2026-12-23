@@ -1,0 +1,4 @@
+function f(run: () => void = 5) {}
+f()
+//! 1: a function cannot have a default
+//? one report

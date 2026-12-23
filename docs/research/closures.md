@@ -4,6 +4,19 @@ Snapshot 2026-12-23. Code links are pinned to the commit read. **[M]** = measure
 
 **The design in one paragraph.** Where a function is written decides what it is. Passed to an ordinary parameter, or named with `const`, it *borrows* the variables it uses, costs no allocation, and the function that receives it is compiled once per closure. Passed to an `own` parameter, or stored, returned or named with `let`, it is *kept*: it takes over what it uses and lives behind one pointer. Nobody writes a capture list: the compiler sees in the body what is read and what is changed.
 
+**Built so far, 23 December 2026:** arrow functions written as an argument, borrowing what they use, and the array
+methods that need them. Three things differ from the design below:
+
+- A closure borrows whole variables, not the fields it uses. So `trim` below is still refused. Field by field comes
+  next, now that the random programs contain closures.
+- Naming a function with `const`, passing a declared function by its name, and `mut` and `own` in function types
+  are not done yet, and neither are kept functions.
+- A type argument for the closure is not solved but filled in, so its captures never contain open types.
+
+Experiment 2 is done: one million numbers through `map`, `filter`, `reduce` and `forEach`, 300 times, need 1,762 million
+cycles with closures and 1,777 with loops (Rust's iterators 2,259, Bun 5,718; Apple M1 Max, fastest of 5). No call through
+a pointer is left.
+
 ## 1. Capture mode without annotations
 
 - **Rust infers from use.** Each variable starts as a shared borrow and is ["escalated"](https://github.com/rust-lang/rust/blob/df72f21ebbce200bb5f5756c920b7ee4d6122756/compiler/rustc_hir_typeck/src/upvar.rs#L1-L19) when the body changes or moves it.

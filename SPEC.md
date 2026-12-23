@@ -117,6 +117,39 @@ add(mut words, word)
 print(word)                      // error: `word` no longer has a value here
 ```
 
+### Functions as arguments
+
+A parameter can be a function. The caller writes an arrow function there:
+
+```ts
+function repeat(times: i64, run: (round: i64) => void) {
+  for (let i = 0; i < times; i++) run(i)
+}
+
+let total = 0
+const step = 5
+repeat(3, i => { total += i * step })
+print(total)                     // 15
+print([1, 2, 3].map(x => x * step).join())
+```
+
+- The types of its parameters and of its result come from the function that is called. It may leave out the
+  last parameters.
+- It uses the variables around it directly; nothing is copied and no memory is allocated. While the call runs,
+  they count as borrowed, or as borrowed with `mut` if the function changes them. It cannot move them.
+- `return` leaves the arrow function, and `break` cannot leave it.
+
+```ts
+let xs = [1, 2, 3]
+xs.forEach(x => xs.push(x))      // error: cannot change `xs` here
+```
+
+The function that is called is compiled again for every arrow function, so that LLVM can build the one into the
+other. A loop with `map` or `reduce` is as fast as the same loop written by hand.
+
+For now, functions can only be called and passed on. They cannot be stored in a variable, a field or an array, or
+be returned, and their parameters cannot be `mut` or `own`. To pass a declared function, write `x => f(x)`.
+
 ## Ownership
 
 Memory is managed without a garbage collector or reference counts. Arrays, strings and structs with a
@@ -218,7 +251,12 @@ no such item.
 | `xs.slice(from, to)` | borrows a part, without copying |
 | `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`; whether there is one |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
-| `texts.join(separator = ",")` | a string of all strings in the array |
+| `xs.join(separator = ",")` | a string of all items |
+| `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
+| `xs.filter(test)` | copies of the items that pass, which have to be strings or plain data |
+| `xs.reduce(f, start)` | combines all items with `f(result, item, index)` |
+| `xs.find(test)`, `xs.findIndex(test)` | the first item that passes, borrowed, or where it is; or `null` |
+| `xs.some(test)`, `xs.every(test)` | whether any or all pass |
 | `Array.withRoom(n)` | an empty array with memory for `n` items |
 
 ```ts
@@ -348,9 +386,9 @@ headers in answers or HTTPS yet, so do not put it on the internet without anothe
 
 ## Not implemented
 
-These are parsed and then rejected: arrow functions and function types, `throw`, `try`, `for...in`.
+These are parsed and then rejected: `throw`, `try`, `for...in`.
 
-These do not exist yet: closures, maps and sets, comparing whole structs or arrays,
+These do not exist yet: storing and returning functions, sorting, maps and sets, comparing whole structs or arrays,
 destructuring, `T | null` for a struct containing itself, errors that say why something failed,
 threads, async, sockets, HTTP requests to others, JSON, regular expressions, a formatter, a language server and a package
 manager.

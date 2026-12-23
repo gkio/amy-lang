@@ -1,0 +1,118 @@
+extend<T> T[] {
+  each(visit: (item: T) => void) { for (const x of this) visit(x) }
+  turned<U>(change: (item: T, at: i64) => U): U[] {
+    let out: U[] = []
+    for (let i = 0; i < this.length; i++) out.push(change(this[i], i))
+    return out
+  }
+  first(test: (item: T) => bool): ref T | null {
+    for (let i = 0; i < this.length; i++) if (test(this[i])) return this[i]
+    return null
+  }
+  folded<U>(join: (sum: U, item: T) => U, own start: U): U {
+    let sum = start
+    for (const x of this) sum = join(sum, x)
+    return sum
+  }
+}
+
+// Reads and changes numbers around it.
+const by = 3
+let total = 0
+let xs = [3, 1, 2]
+print(xs.turned(x => x * by).join())
+//= 9,3,6
+xs.each(x => { total += x })
+xs.each(x => total += x)
+print(total)
+//= 12
+print(xs.turned((x, i) => x * 10 + i).join())
+//= 30,11,22
+print(xs.folded((a, b) => a + b, 0) + xs.folded((a: i64, b) => a * b, 1))
+//= 12
+
+// Text and arrays, which have an owner.
+const greeting = "Hello " + by
+let words = ["Ada" + 1, "Bob" + 2]
+let log: string[] = []
+print(words.turned(w => `${greeting} ${w}!`).join())
+//= Hello 3 Ada1!,Hello 3 Bob2!
+words.each(w => log.push(w + greeting.length))
+words.each(w => { log.push(greeting.clone()); log[0] += w })
+print(log.join())
+//= Ada17Ada1Bob2,Bob27,Hello 3,Hello 3
+print(words.folded((all, w) => all + w, ">" + 1))
+//= >1Ada1Bob2
+
+// What is found belongs to the array, not to what the function used.
+let wanted = "Bob" + 2
+const found = words.first(w => w == wanted)
+wanted = "nobody"
+if (found != null) print(found)
+//= Bob2
+
+// Functions within functions, and ones that are passed on.
+function twice(run: (n: i64) => i64, n: i64): i64 { return run(run(n)) }
+function passOn(run: (n: i64) => i64) { return twice(run, 1) + twice(x => run(x) + 1, 1) }
+let calls = 0
+print(passOn(n => { calls++; return n * by }))
+//= 22
+print(calls)
+//= 4
+xs.each(x => words.each(w => { total += x * w.length; log.push(w.clone()) }))
+print(total + log.length)
+//= 70
+
+// Every arrow has its own `return`, and may ignore arguments and results.
+function sign(xs: i64[]): i64 {
+  let seen = 0
+  xs.each(x => { if (x < 2) return; seen += 1 })
+  return seen
+}
+print(sign(xs))
+//= 2
+xs.each(() => calls++)
+xs.each(x => twice(n => n + x, x))
+print(calls)
+//= 7
+
+// Types are inferred in both directions.
+print(xs.turned(x => x as f64 / 2.0)[0])
+//= 1.5
+const lengths = words.turned(w => w.length)
+print(lengths[0] + 1)
+//= 5
+print([1.5, 2.5].turned(x => x * 2.0).join())
+//= 3,5
+
+// What is known not to be null stays known, unless the function changes it.
+function limited(xs: i64[], most: i64 | null): i64 {
+  if (most == null) return 0
+  let last: i64 | null = 5
+  let sum = 0
+  xs.each(x => {
+    if (last != null) sum += last
+    sum += x < most ? x : most
+    last = null
+  })
+  return sum
+}
+print(limited(xs, 2))
+//= 10
+
+struct Window {
+  items: i64[]
+  least: i64
+  count(): i64 {
+    let n = 0
+    this.items.each(x => { if (x >= this.least) n++ })
+    return n
+  }
+  mut raise(by: i64[]) { by.each(x => { this.least += x; this.items.push(x) }) }
+}
+let window: Window = { items: [5, 6, 7], least: 6 }
+print(window.count())
+//= 2
+window.raise(xs)
+print(window.least + window.items.length)
+//= 18

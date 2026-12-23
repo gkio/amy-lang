@@ -1,0 +1,4 @@
+function call(run: () => void) { run() }
+call(5)
+//! 2: expected () => void, found integer
+//? one report

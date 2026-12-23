@@ -308,7 +308,7 @@ impl Gen<'_> {
             T::Float(32) => "float",
             T::Float(_) => "double",
             T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
-            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Closure(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -607,6 +607,13 @@ impl Gen<'_> {
                     for (i, value) in fields {
                         let field = self.field(to, e.ty, *i);
                         self.write(value, &field);
+                    }
+                    return String::new();
+                }
+                K::Closure(captures) => {
+                    for (i, borrow) in captures.iter().enumerate() {
+                        let field = self.field(to, e.ty, i);
+                        self.write(borrow, &field);
                     }
                     return String::new();
                 }

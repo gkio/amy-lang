@@ -72,6 +72,13 @@ pub struct Param {
     pub span: Span,
 }
 
+impl Param {
+    /// Whether it takes a function that is only used during the call.
+    pub fn takes_function(&self) -> bool {
+        self.mode == Mode::Borrow && matches!(self.ty, Some(TyExpr { kind: TyKind::Fn(..), .. }))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
     Borrow,
@@ -93,7 +100,7 @@ pub enum TyKind {
     Null(Id<TyExpr>),
     /// `ref T`: a borrow. Legal only in return types and local annotations.
     Ref(Id<TyExpr>),
-    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
+    /// `(x: T) => U`. Legal only as the type of a parameter.
     Fn(List<TyExpr>, Id<TyExpr>),
 }
 
@@ -163,7 +170,6 @@ pub struct Expr {
     pub span: Span,
 }
 
-#[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
 pub struct Arrow {
     pub params: Vec<Param>,
     pub ret: Option<TyExpr>,
@@ -182,7 +188,6 @@ pub enum ExprKind {
     Ident(Name),
     Array(List<Expr>),
     Object(List<(Name, Id<Expr>)>),
-    #[allow(dead_code, reason = "read by the parser's tests, but not by the checker yet")]
     Arrow(Id<Arrow>),
     Unary(UnOp, Id<Expr>),
     Binary(BinOp, Id<Expr>, Id<Expr>),

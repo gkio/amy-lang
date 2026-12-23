@@ -1,0 +1,3 @@
+function f(own run: () => void) {}
+//! 1: only a parameter without `mut` and `own` can be a function
+//? one report

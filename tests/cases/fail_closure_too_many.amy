@@ -1,0 +1,4 @@
+function call(run: () => void) { run() }
+call(x => {})
+//! 2: this function takes 1 arguments, but is called with 0
+//? one report

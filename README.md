@@ -113,8 +113,8 @@ Bun after 12 ms, Hono after 17 ms, Elysia after 42 ms and Node after 57 ms.
 
 | Works | Partly | Not yet |
 | --- | --- | --- |
-| numbers, strings, arrays, structs | `fs`: whole files, no reasons for errors | closures, `map` and `filter` |
-| functions, generics, methods, `extend` | strings: bytes, no Unicode rules such as upper case | `throw` and `try` |
+| numbers, strings, arrays, structs | `fs`: whole files, no reasons for errors | storing and returning functions |
+| functions, arrow functions as arguments, generics, methods, `extend` | strings: bytes, no Unicode rules such as upper case | `throw` and `try` |
 | ownership, borrows, automatic freeing | | maps, sets, sorting, JSON |
 | `T \| null` with narrowing, `??` | | sockets, HTTP requests |
 | modules, C functions | `http`: a server, without HTTPS or time limits | threads and async |

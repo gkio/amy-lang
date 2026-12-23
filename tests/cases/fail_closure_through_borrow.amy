@@ -1,0 +1,6 @@
+function call(run: () => void) { run() }
+let xs = [1]
+mut p = xs
+call(() => { p.push(1); print(xs.length) })
+//! 4: cannot use `xs` here
+//? one report

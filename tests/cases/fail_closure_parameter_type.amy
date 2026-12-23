@@ -1,0 +1,4 @@
+function each(xs: i64[], visit: (x: i64) => void) { for (const x of xs) visit(x) }
+each([1], (x: string) => {})
+//! 2: expected i64, found string
+//? one report

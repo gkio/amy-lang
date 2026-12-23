@@ -1,0 +1,5 @@
+function call(run: () => void) { run() }
+let m: i64 | null = 1
+if (m != null) call(() => { print(m + 1); m = null })
+//! 3: this may be null
+//? one report

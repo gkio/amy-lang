@@ -142,6 +142,11 @@ impl Pass<'_, '_> {
         self.c.types.is_borrow(t)
     }
 
+    /// Whether `t` is a closure as it is passed on.
+    fn is_function(&self, t: Ty) -> bool {
+        matches!(*self.c.types.kind(t), T::Ref(inner) | T::Mut(inner) if matches!(self.c.types.kind(inner), T::Closure(..)))
+    }
+
     fn declare(&mut self, l: L) {
         if self.needs_drop(self.locals[l].ty) {
             self.owned.push(l);
@@ -158,7 +163,8 @@ impl Pass<'_, '_> {
         }
         match &mut e.k {
             K::Borrow(..) => self.borrow(e)?,
-            K::Call(_, args) => self.call(args)?,
+            // A closure holds all its borrows at once, like a call.
+            K::Call(_, args) | K::Closure(args) => self.call(args)?,
             K::Intrinsic(..) => self.intrinsic(e)?,
             K::Assign(..) | K::OpAssign(..) => self.assign(e)?,
             K::If(..) => self.branch(e)?,
@@ -222,7 +228,8 @@ impl Pass<'_, '_> {
             *uses = uses.checked_sub(1).expect("every use is walked once");
         }
         match &mut e.k {
-            // A `const` that turned out to borrow; its uses were checked as if it held the value.
+            // A `const` that turned out to borrow, or an outer variable; its uses were checked as if it held the
+            // value.
             K::Local(l) if self.locals[*l].ty != e.ty => {
                 let borrow = node(K::Local(*l), self.locals[*l].ty, e.span);
                 e.k = K::Deref(borrow.into());
@@ -298,7 +305,10 @@ impl Pass<'_, '_> {
             K::Unwrap(whole) => self.take(whole),
             K::Deref(b) => {
                 let K::Local(l) = b.k else { return err(e.span, "this value is borrowed and cannot be moved") };
-                let name = self.locals[l].name;
+                let Local { name, binding, .. } = self.locals[l];
+                if binding == Binding::Captured {
+                    return err(e.span, format!("`{name}` belongs to the function around this one and cannot be moved here"));
+                }
                 if name.text() == "this" {
                     return err(e.span, "this method only borrows `this`; declare it `own` to take the value");
                 }
@@ -397,8 +407,14 @@ impl Pass<'_, '_> {
                 self.sources(b, holder);
             }
             K::Call(_, args) if self.is_borrow(e.ty) => {
-                for arg in args.iter().filter(|a| self.is_borrow(a.ty)).collect::<Vec<_>>() {
+                // Nothing a function passed in borrows can be returned: it only gives back values of its own.
+                for arg in args.iter().filter(|a| self.is_borrow(a.ty) && !self.is_function(a.ty)).collect::<Vec<_>>() {
                     self.sources(arg, holder);
+                }
+            }
+            K::Closure(borrows) => {
+                for borrow in borrows {
+                    self.sources(borrow, holder);
                 }
             }
             K::Local(l) => {
@@ -452,8 +468,8 @@ impl Pass<'_, '_> {
     fn assign(&mut self, e: &mut E) -> Res<()> {
         let (K::Assign(place, value) | K::OpAssign(_, place, value)) = &mut e.k else { unreachable!() };
         let (outer, busy) = (self.loans.len(), self.busy.len());
-        // A local may be given a new value whether or not it still has one.
-        if !matches!(place.k, K::Local(_)) {
+        // A local may be given a new value whether or not it still has one. An outer variable has one.
+        if !matches!(place.k, K::Local(l) if self.locals[l].ty == place.ty) {
             self.place(place)?;
             self.hold(place);
             // Its address is already known, so nothing may move the memory it is in.

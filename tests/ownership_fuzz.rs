@@ -35,6 +35,8 @@ struct Gen {
     list_users: usize,
     /// Boxes moved on the way out of a loop, so gone after it.
     left: Vec<String>,
+    /// How many boxes are outside of the arrow function being generated, which cannot move those.
+    outside: usize,
 }
 
 #[derive(Clone)]
@@ -74,7 +76,7 @@ impl Gen {
         if self.wild() {
             return Some(self.rng.below(self.boxes.len()));
         }
-        let first = if moves { self.loops.last().copied().unwrap_or(0) } else { 0 };
+        let first = if moves { self.loops.last().copied().unwrap_or(0).max(self.outside) } else { 0 };
         let good: Vec<_> = (first..self.boxes.len()).filter(|i| self.boxes[*i].1).collect();
         if good.is_empty() { None } else { Some(good[self.rng.below(good.len())]) }
     }
@@ -167,7 +169,13 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(14) {
+        let code = match self.rng.below(20) {
+            14 => format!("const {r} = list[0]; n += once(() => {{ renew(mut list, n); return look({r}); }});"),
+            15 => format!("const {r} = list[0]; n += once(() => {{ list = []; return 0; }}); n += look({r});"),
+            16 => format!("n += each(list, {r} => {{ list.push(Box.new(n)); renew(mut list, n); return look({r}); }});"),
+            17 => format!("remake(mut list, {r} => {{ renew(mut list, n); return Box.new(look({r})); }});"),
+            18 => format!("let {r} = Box.new(n); n += twice(() => {{ take({r}); return 0; }});"),
+            19 => format!("let {r} = Box.new(n); n += during(mut {r}, () => {{ {r} = Box.new(n); return 0; }});"),
             10 => format!("const {r} = list.at(0) ?? list[0]; renew(mut list, n); n += look({r});"),
             11 => format!("{chosen} {r} = null; n += look({r}b);"),
             12 => format!("{chosen} renew(mut list, n); n += look({r}b);"),
@@ -246,6 +254,43 @@ impl Gen {
         writeln!(self.code, "{code}\nif ({name} != null) n += look({name});").unwrap();
     }
 
+    /// Passes on an arrow function that uses what is around it, and is called any number of times.
+    fn arrow(&mut self, depth: usize) {
+        if self.rng.below(5) == 0 && (self.list_users == 0 || self.wild()) {
+            self.changes("list");
+            let (item, outside) = (self.name("c"), std::mem::replace(&mut self.outside, self.boxes.len()));
+            self.list_users += 1;
+            let value = self.owned(1);
+            self.list_users -= 1;
+            self.outside = outside;
+            return writeln!(self.code, "remake(mut list, {item} => look({item}) % 2 == 0 ? {value} : Box.new(look({item})));").unwrap();
+        }
+        let item = (self.rng.below(3) == 0).then(|| self.name("c"));
+        match &item {
+            Some(item) => write!(self.code, "n += each(list, {item} => ").unwrap(),
+            None => {
+                let call = ["once(", "twice(", "passOn(", "sometimes(n, "][self.rng.below(4)];
+                write!(self.code, "n += {call}() => ").unwrap();
+            }
+        }
+        // A function cannot use a borrow and also change what it borrows from. Mostly, avoid one of the two.
+        let (refs, reads) = (self.refs.clone(), self.rng.below(2) == 0 || item.is_some());
+        if !reads {
+            self.refs.clear();
+        }
+        self.refs.extend(item.iter().map(|item| Ref { name: item.clone(), from: "list".into(), mutable: false }));
+        self.list_users += reads as usize;
+        let (loops, left) = (std::mem::take(&mut self.loops), std::mem::take(&mut self.left));
+        let outside = std::mem::replace(&mut self.outside, self.boxes.len());
+        self.block(depth);
+        (self.loops, self.left, self.outside) = (loops, left, outside);
+        self.list_users -= reads as usize;
+        self.refs = if reads { refs.into_iter().filter(|r| self.refs.iter().any(|l| l.name == r.name)).collect() } else { Vec::new() };
+        // Every function here returns a number.
+        assert_eq!(self.code.split_off(self.code.len() - 2), "}\n");
+        self.code.push_str("return n; });\n");
+    }
+
     fn statement(&mut self, depth: usize) {
         if self.rng.below(60) == 0 {
             return self.trap();
@@ -255,6 +300,7 @@ impl Gen {
             2 => return self.empty(),
             3 => return writeln!(self.code, "n += touch(mut cell, other) + cell.value;").unwrap(),
             4 | 5 => return self.choice(),
+            6 | 7 if depth <= 4 => return self.arrow(depth),
             _ => {}
         }
         let mut kind = self.rng.below(if depth > 4 { 12 } else { 17 });
@@ -301,7 +347,7 @@ impl Gen {
                 let jump = ["return n;", "break;", "continue;"][self.rng.below(if self.loops.is_empty() { 1 } else { 3 })];
                 let condition = self.condition();
                 // Leaving a loop is the one chance to move a box from outside it.
-                let leaving = self.boxes.iter().position(|b| b.1).filter(|_| jump != "continue;" && self.rng.below(2) == 0);
+                let leaving = (self.outside..self.boxes.len()).find(|i| self.boxes[*i].1).filter(|_| jump != "continue;" && self.rng.below(2) == 0);
                 let last = leaving.map_or(String::new(), |i| format!("take({});", self.boxes[i].0));
                 if let (Some(i), "break;") = (leaving, jump) {
                     self.left.push(self.boxes[i].0.clone());
@@ -376,6 +422,17 @@ function renewed(mut list: Box<i64>[]): i64 { list = [Box.new(1)]; return 0; }
 function maybe(n: i64, own b: Box<i64>): Box<i64> | null { return n % 3 == 0 ? null : b; }
 function popped(mut list: Box<i64>[]): Box<i64> | null { return list.length > 1 ? list.pop() : null; }
 function empty(mut b: Box<i64> | null) { b = null; }
+function once(run: () => i64): i64 { return run(); }
+function twice(run: () => i64): i64 { return run() + run(); }
+function passOn(run: () => i64): i64 { return twice(() => run() + 1); }
+function sometimes(n: i64, run: () => i64): i64 { return n % 2 == 0 ? run() : 0; }
+function during(mut b: Box<i64>, run: () => i64): i64 { const before = b.item(); return run() + before; }
+function each(list: Box<i64>[], visit: (b: Box<i64>) => i64): i64 {
+  let sum = 0;
+  for (const b of list) sum += visit(b);
+  return sum;
+}
+function remake(mut list: Box<i64>[], make: (b: Box<i64>) => Box<i64>) { for (mut b of list) b = make(b); }
 struct Cell { value: i64 }
 // 0 unless both are the same cell, which is what the optimizer is told cannot be.
 function touch(mut a: Cell, b: Cell): i64 { __noInline(); const before = b.value; a.value += 1; return b.value - before; }
@@ -391,6 +448,7 @@ fn function(id: usize, rng: &mut Rng) -> String {
         loops: Vec::new(),
         list_users: 0,
         left: Vec::new(),
+        outside: 0,
     };
     write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {

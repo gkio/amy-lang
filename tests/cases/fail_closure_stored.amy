@@ -1,0 +1,4 @@
+function f(run: () => void) { const other = run }
+f(() => {})
+//! 1: a function that was passed in can only be called or passed on
+//? one report

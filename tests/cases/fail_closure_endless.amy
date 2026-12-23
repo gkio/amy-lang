@@ -1,0 +1,4 @@
+function walk(d: i64, f: () => i64): i64 { return d == 0 ? 0 : walk(d - 1, () => 1) }
+print(walk(3, () => 1))
+//! 1: this keeps creating larger types without end
+//? one report

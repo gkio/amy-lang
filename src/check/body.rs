@@ -1,5 +1,5 @@
 //! Statements and expressions.
-use super::{node, Checker, Known};
+use super::{node, Checker, Item, Known};
 use crate::ast::*;
 use crate::hir::{Binding, Local, E, K, L};
 use crate::intern::Name;
@@ -71,6 +71,9 @@ impl Checker<'_> {
                         Binding::Fixed
                     }
                 };
+                if matches!(self.types.kind(ty), T::Closure(..)) {
+                    return err(span, "a function that was passed in can only be called or passed on");
+                }
                 let ty = if bind == Bind::Mut { init.ty } else { ty };
                 if bind == Bind::Let && self.types.is_borrow(ty) {
                     return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
@@ -119,6 +122,11 @@ impl Checker<'_> {
             })?,
             StmtKind::Return(value) => {
                 let ret = self.f.ret;
+                if let (Some(value), true, true) = (value, self.f.outer.is_some(), self.types.head(ret) == VOID) {
+                    // `x => count(x)` can be passed where nothing uses what it returns.
+                    let value = self.expr(value, None)?;
+                    return Ok(node(K::Block(vec![value, node(K::Return(None), NEVER, span)]), NEVER, span));
+                }
                 let value = match value {
                     Some(value) => Some(self.returned(value, ret)?.into()),
                     None if self.types.unify(ret, VOID) => None,
@@ -246,7 +254,7 @@ impl Checker<'_> {
     }
 
     /// The local an expression consists of.
-    pub(super) fn named(&self, id: Id<Expr>) -> Option<L> {
+    pub(super) fn named(&mut self, id: Id<Expr>) -> Option<L> {
         match self.ast().exprs[id].kind {
             ExprKind::Ident(name) => self.local(name),
             ExprKind::This => self.local(Name::new("this")),
@@ -254,13 +262,19 @@ impl Checker<'_> {
         }
     }
 
-    /// Forgets what is known about locals that something within `span` changes.
-    fn forget_changed(&mut self, span: Span) {
+    /// The names of what is changed within `span`.
+    pub(super) fn changed(&self, span: Span) -> &[(u32, Name)] {
         let changed = &self.ast().changed;
         let from = changed.partition_point(|(end, _)| *end <= span.lo);
         let to = changed.partition_point(|(end, _)| *end <= span.hi);
-        let locals = &self.f.locals;
-        self.f.known.retain(|l| changed[from..to].iter().all(|(_, name)| *name != locals[*l].name));
+        &changed[from..to]
+    }
+
+    /// Forgets what is known about locals that something within `span` changes.
+    pub(super) fn forget_changed(&mut self, span: Span) {
+        let mut known = std::mem::take(&mut self.f.known);
+        known.retain(|l| self.changed(span).iter().all(|(_, name)| *name != self.f.locals[*l].name));
+        self.f.known = known;
     }
 
     /// Whether `e` was just made a `T | null` from a value that is not null.
@@ -439,13 +453,17 @@ impl Checker<'_> {
                 (Some(l), _) => {
                     let place = self.place_of(l, span);
                     let whole = hint.is_some_and(|t| self.types.nullable(t).is_some());
-                    if whole || !self.f.known.contains(&l) || self.types.nullable(place.ty).is_none() {
+                    if whole || !self.is_known(l) || self.types.nullable(place.ty).is_none() {
                         place
                     } else {
                         self.unwrap(place)
                     }
                 }
-                (None, ExprKind::Ident(name)) => return err(span, format!("`{name}` is not defined")),
+                (None, ExprKind::Ident(name)) => {
+                    let declared = matches!(self.lookup(name), Some(Item::Func(_)));
+                    let msg = if declared { "can only be called; to pass it on, call it in a new function: `x => ...`" } else { "is not defined" };
+                    return err(span, format!("`{name}` {msg}"));
+                }
                 _ => return err(span, "`this` exists only inside methods"),
             },
             ExprKind::Member(base, name) => {
@@ -516,12 +534,13 @@ impl Checker<'_> {
             ExprKind::Call(callee, args) => self.call(callee, args, hint, span)?,
             ExprKind::New(ty, args) => self.construct(ty, args, span)?,
             ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),
-            _ => return err(span, "this expression is not supported yet"),
+            ExprKind::Arrow(_) => return err(span, "a function can only be passed to a parameter that is a function"),
+            ExprKind::Generic(..) => return err(span, "type arguments are only for calls"),
         })
     }
 
     /// The place a local names. A borrowed parameter names what it borrows.
-    fn place_of(&self, l: L, span: Span) -> E {
+    pub(super) fn place_of(&self, l: L, span: Span) -> E {
         let ty = self.f.locals[l].ty;
         let local = node(K::Local(l), ty, span);
         match *self.types.kind(ty) {
@@ -561,7 +580,7 @@ impl Checker<'_> {
         Ok(node(K::Struct(values), ty, span))
     }
 
-    pub(super) fn require_mutable(&self, e: &E) -> Res<()> {
+    pub(super) fn require_mutable(&mut self, e: &E) -> Res<()> {
         match &e.k {
             K::Field(base, _) => {
                 // Safe code relies on these, such as on the length of an array.
@@ -577,6 +596,7 @@ impl Checker<'_> {
             K::Index(base, _) if base.ty == STR => err(e.span, "the bytes of a string cannot be changed one by one"),
             K::Index(base, _) => self.require_mutable(base),
             K::Local(l) if self.f.locals[*l].binding == Binding::Let => Ok(()),
+            K::Local(l) if self.f.locals[*l].binding == Binding::Captured => self.change_captured(*l, e.span),
             K::Local(l) => {
                 err(e.span, format!("cannot change `{}`; declare it with `let`", self.f.locals[*l].name))
             }
@@ -601,8 +621,9 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn local(&self, name: Name) -> Option<L> {
-        self.f.visible.iter().rev().copied().find(|l| self.f.locals[*l].name == name)
+    pub(super) fn local(&mut self, name: Name) -> Option<L> {
+        let here = self.f.visible.iter().rev().copied().find(|l| self.f.locals[*l].name == name);
+        here.or_else(|| self.captured(name))
     }
 
     fn unary(&mut self, op: UnOp, a: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
@@ -630,7 +651,7 @@ impl Checker<'_> {
     fn binary(&mut self, op: BinOp, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
         use BinOp::*;
         if let (Eq | Ne, Some(operand)) = (op, self.against_null(a, b)) {
-            let named = self.named(operand).filter(|l| self.f.known.contains(l));
+            let named = self.named(operand).filter(|l| self.is_known(*l));
             let mut operand = self.expr(operand, None)?;
             if let (Some(l), None) = (named, self.types.nullable(operand.ty)) {
                 // Known already, but asking again is no mistake.

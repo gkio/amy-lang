@@ -4,6 +4,7 @@
 //! one pass for generic and plain code, and every type in the output is concrete.
 mod body;
 mod call;
+mod closure;
 mod own;
 
 use crate::ast::*;
@@ -11,6 +12,7 @@ use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, NEVER, NULL, OPTION, STRING, T, U8, VOID};
+use closure::{Closure, FnType, Outer};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -21,6 +23,9 @@ const MAX_TYPE_DEPTH: u32 = 32;
 
 /// Depth alone does not stop code that branches into two larger types at every level.
 const MAX_INSTANCES: usize = 1 << 16;
+
+/// The name of the type parameter that stands for a function passed to a parameter. No program can use it.
+const FUNCTION: &str = "(function)";
 
 pub type Fields = Rc<[(Name, Ty)]>;
 
@@ -96,6 +101,7 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         extern_ids: HashMap::new(),
         instances: Vec::new(),
         instance_ids: HashMap::new(),
+        closures: Vec::new(),
         f: Frame::new(VOID),
         errors: Vec::new(),
         endless: None,
@@ -106,7 +112,7 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
     // Checking an instance can add more; the list doubles as the queue.
     let mut next = 0;
     while next < c.instances.len() && c.endless.is_none() {
-        if matches!(c.instances[next].state, State::Unchecked) {
+        if matches!(c.instances[next].state, State::Unchecked(..)) {
             c.function(next);
         }
         next += 1;
@@ -122,12 +128,11 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
             return Err(c.errors);
         }
     };
-    let names = c.instances.iter().map(|i| c.name(i.decl)).collect();
-    let functions = c.instances.into_iter().map(|i| match i.state {
-        State::Done(function) => *function,
+    let (names, functions) = c.instances.into_iter().map(|i| match i.state {
+        State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
-    });
-    Ok(Program { functions: functions.collect(), types: c.types, names, externs: c.externs, shapes: c.shapes, main })
+    }).unzip();
+    Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main })
 }
 
 struct Checker<'a> {
@@ -145,6 +150,7 @@ struct Checker<'a> {
     extern_ids: HashMap<usize, usize>,
     instances: Vec<Instance>,
     instance_ids: HashMap<(usize, Vec<Ty>), usize>,
+    closures: Vec<Closure>,
     f: Frame,
     errors: Vec<Diag>,
     /// Set when generic code creates types without end, to the number of errors before that one. Checking
@@ -186,15 +192,15 @@ struct Group<D> {
     methods: Range<usize>,
 }
 
-/// A function with its type arguments filled in.
+/// A function with its type arguments filled in, or an arrow function.
 struct Instance {
-    decl: usize,
-    targs: Vec<Ty>,
+    name: String,
     state: State,
 }
 
 enum State {
-    Unchecked,
+    /// The declaration and the type arguments.
+    Unchecked(usize, Vec<Ty>),
     InProgress,
     Failed,
     Done(Box<Function>),
@@ -202,7 +208,10 @@ enum State {
 
 /// Parameter types as declared, before the passing mode applies.
 struct Signature {
+    /// For one that is a function, the type of what is passed.
     params: Vec<Ty>,
+    /// The declared types of those that are functions.
+    functions: Vec<FnType>,
     /// `None` when only the body can tell.
     ret: Option<Ty>,
 }
@@ -218,13 +227,15 @@ struct Frame {
     in_unsafe: bool,
     /// Locals of type `T | null` that cannot be null at this point.
     known: Known,
+    /// Only in an arrow function.
+    outer: Option<Box<Outer>>,
 }
 
 type Known = Vec<L>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), outer: None }
     }
 }
 
@@ -378,7 +389,8 @@ impl<'a> Checker<'a> {
         if let T::Struct(id, _) = self.types.kind(t) { Some(self.structs[*id].module) } else { None }
     }
 
-    /// Type parameters of a function, those of its struct or `extend` block first.
+    /// Type parameters of a function, those of its struct or `extend` block first. For every parameter that is a
+    /// function there is one more at the end, which stands for the closure that is passed.
     fn tparams(&self, decl: usize) -> Vec<Name> {
         let Decl { func, owner, .. } = self.decls[decl];
         let outer: &[Name] = match owner {
@@ -386,7 +398,8 @@ impl<'a> Checker<'a> {
             Owner::Struct(id) => &self.structs[id].decl.tparams,
             Owner::Extend(e) => &e.tparams,
         };
-        [outer, &func.tparams].concat()
+        let functions = func.params.iter().filter(|p| p.takes_function()).map(|_| Name::new(FUNCTION));
+        outer.iter().chain(&func.tparams).copied().chain(functions).collect()
     }
 
     fn name(&self, decl: usize) -> String {
@@ -410,15 +423,18 @@ impl<'a> Checker<'a> {
     }
 
     fn instance(&mut self, decl: usize, targs: Vec<Ty>) -> usize {
-        *self.instance_ids.entry((decl, targs)).or_insert_with_key(|(decl, targs)| {
-            self.instances.push(Instance { decl: *decl, targs: targs.clone(), state: State::Unchecked });
-            self.instances.len() - 1
-        })
+        let key = (decl, targs);
+        if let Some(id) = self.instance_ids.get(&key) {
+            return *id;
+        }
+        self.instances.push(Instance { name: self.name(decl), state: State::Unchecked(decl, key.1.clone()) });
+        self.instance_ids.insert(key, self.instances.len() - 1);
+        self.instances.len() - 1
     }
 
     fn function(&mut self, id: usize) {
-        self.instances[id].state = State::InProgress;
-        let (decl, targs) = (self.instances[id].decl, self.instances[id].targs.clone());
+        let state = std::mem::replace(&mut self.instances[id].state, State::InProgress);
+        let State::Unchecked(decl, targs) = state else { unreachable!("checked twice") };
         let env: Vec<_> = self.tparams(decl).into_iter().zip(targs).collect();
         let caller = std::mem::replace(&mut self.f, Frame::new(VOID));
         let checked = self.within(self.decls[decl].module, env.clone(), |c| c.function_body(decl));
@@ -427,8 +443,10 @@ impl<'a> Checker<'a> {
             Ok(function) => State::Done(Box::new(function)),
             Err(mut e) => {
                 if !env.is_empty() {
-                    let with: Vec<_> = env.iter().map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
-                    e.msg += &format!(" (in `{}` with {})", self.name(decl), with.join(", "));
+                    let named = env.iter().filter(|(n, _)| n.text() != FUNCTION);
+                    let with: Vec<_> = named.map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
+                    let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
+                    e.msg += &format!(" (in `{}`{with})", self.name(decl));
                 }
                 self.errors.push(e);
                 State::Failed
@@ -464,9 +482,14 @@ impl<'a> Checker<'a> {
 
     fn declared_params(&mut self, decl: usize) -> Res<Vec<Ty>> {
         let Decl { func, owner, .. } = self.decls[decl];
+        let mut functions = self.targs.iter().filter(|(n, _)| n.text() == FUNCTION).map(|(_, t)| *t).collect::<Vec<_>>().into_iter();
         let mut types = Vec::new();
         for p in &func.params {
             types.push(match (p.ty, owner) {
+                (Some(t), _) if p.takes_function() => match functions.next() {
+                    Some(closure) => closure,
+                    None => return err(t.span, "extern functions cannot take functions"),
+                },
                 (Some(t), _) => self.ty(t)?,
                 (None, Owner::Extend(e)) => self.ty(e.target)?,
                 (None, Owner::Struct(id)) => {
@@ -485,8 +508,12 @@ impl<'a> Checker<'a> {
     fn passed(&mut self, ty: Ty, mode: Mode) -> Ty {
         match mode {
             Mode::Mut => self.types.add(T::Mut(ty)),
-            Mode::Borrow if matches!(self.types.kind(ty), T::Struct(..)) => self.types.add(T::Ref(ty)),
-            _ => ty,
+            Mode::Own => ty,
+            Mode::Borrow => match *self.types.kind(ty) {
+                T::Closure(id, _) if self.closures[id].exclusive => self.types.add(T::Mut(ty)),
+                T::Struct(..) | T::Closure(..) => self.types.add(T::Ref(ty)),
+                _ => ty,
+            },
         }
     }
 
@@ -499,7 +526,14 @@ impl<'a> Checker<'a> {
                 None if func.returns_value => None,
                 None => Some(VOID),
             };
-            Ok(Signature { params: c.declared_params(id)?, ret })
+            let mut functions = Vec::new();
+            for p in &func.params {
+                if let (true, Some(TyKind::Fn(params, ret))) = (p.takes_function(), p.ty.map(|t| t.kind)) {
+                    let params = params.ids().map(|t| c.ty(c.ast().types[t])).collect::<Res<_>>()?;
+                    functions.push(FnType { params, ret: c.ty(c.ast().types[ret])? });
+                }
+            }
+            Ok(Signature { params: c.declared_params(id)?, functions, ret })
         })
     }
 
@@ -513,7 +547,7 @@ impl<'a> Checker<'a> {
             self.complete(*t, span)?;
         }
         let instance = self.instance(id, targs);
-        if matches!(self.instances[instance].state, State::Unchecked) {
+        if matches!(self.instances[instance].state, State::Unchecked(..)) {
             self.function(instance);
         }
         match &self.instances[instance].state {
@@ -587,6 +621,9 @@ impl<'a> Checker<'a> {
                 return err(e.span, format!("{n} does not fit in {}", self.show(e.ty)));
             }
         }
+        if let K::Closure(captures) = &e.k {
+            self.finish_closure(e.ty, captures)?;
+        }
         if let K::Intrinsic(_, ty, _) = &mut e.k {
             *ty = self.types.resolve(*ty);
             self.complete(*ty, e.span)?;
@@ -637,7 +674,7 @@ impl<'a> Checker<'a> {
                 return Ok(self.types.option(inner));
             }
             TyKind::Ref(_) => return err(t.span, "`ref` describes what a function returns and nothing else"),
-            _ => return err(t.span, "this type is not supported yet"),
+            TyKind::Fn(..) => return err(t.span, "only a parameter without `mut` and `own` can be a function"),
         };
         let args = args.ids().map(|a| self.ty(self.ast().types[a])).collect::<Res<Vec<_>>>()?;
         let param = self.targs.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);

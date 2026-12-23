@@ -10,7 +10,7 @@ pub struct Layout {
     pub offsets: Vec<u64>,
 }
 
-/// Lays out every struct type. None contains itself; the checker guarantees it.
+/// Lays out every struct type, and those that hold what a closure uses. None contains itself; the checker guarantees it.
 pub fn layouts(types: &Types, fields: &HashMap<Ty, Fields>) -> HashMap<Ty, Layout> {
     let mut done = HashMap::new();
     for ty in fields.keys() {
@@ -19,11 +19,11 @@ pub fn layouts(types: &Types, fields: &HashMap<Ty, Fields>) -> HashMap<Ty, Layou
     done
 }
 
-/// Size and alignment of a type that is not a struct.
+/// Size and alignment of a type without fields.
 pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
     let size = match types.kind(t) {
         T::Void | T::Never => return Some((0, 1)),
-        T::Struct(..) => return None,
+        T::Struct(..) | T::Closure(..) => return None,
         T::Ref(inner) if types.is_slice(*inner) => return Some((16, 8)),
         T::Bool => 1,
         T::Int { bits, .. } | T::Float(bits) => *bits as u64 / 8,

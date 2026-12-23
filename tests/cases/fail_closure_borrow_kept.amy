@@ -1,0 +1,7 @@
+function call(run: () => void) { run() }
+let xs = [1]
+const first = xs.at(0)
+call(() => xs.push(1))
+if (first != null) print(first)
+//! 4: cannot change `xs` here
+//? one report
