@@ -472,7 +472,8 @@ impl Pass<'_, '_> {
             e.k = K::Seq(code, node(K::Borrow(result, exclusive), ty, span).into());
             return self.value(e);
         }
-        if place.is_place() && self.is_text(place.ty) && self.c.implied.contains(&Implied::Copied(e.span)) {
+        // Not to change it, since a change to a copy would be lost.
+        if !exclusive && place.is_place() && self.is_text(place.ty) && self.c.implied.contains(&Implied::Copied(e.span)) {
             self.place(place)?;
             self.copy(place);
             self.keep(place);

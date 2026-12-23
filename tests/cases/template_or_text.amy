@@ -1,0 +1,17 @@
+// A text with values in it, or another one: what is put together must not end up in a copy.
+const name = "Ann"
+let out = ""
+for (const n of [0, 1, 2]) out.push(n == 1 ? "flat" : `round ${n} `)
+print(out)
+//= round 0 flatround 2 
+let chosen = ""
+for (const n of [0, 1]) chosen.push(n == 0 ? `first ${name}, ` : name)
+print(chosen)
+//= first Ann, Ann
+let joined = ""
+for (const n of [0, 1]) joined.push(n == 0 ? "a" + "b" + name : name)
+print(joined)
+//= abAnnAnn
+function greet(n: i64, name: string): string { return n == 0 ? `hi ${name}!` : name }
+print(greet(0, "Bo") + greet(1, "Cy"))
+//= hi Bo!Cy
