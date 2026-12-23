@@ -42,7 +42,7 @@ impl Checker<'_> {
             }
             T::Enum(id) => {
                 let declared = self.enums[id];
-                let members: Vec<_> = declared.members.iter().map(|member| member.text()).collect();
+                let members: Vec<_> = declared.members.iter().map(|(member, _)| member.text()).collect();
                 let value = node(K::Cast(self.place_of(this, span).into()), I64, span);
                 code.push(self.write(to, "_member", vec![text(declared.name.text()), text(members.join("\n").leak()), value], span)?);
             }

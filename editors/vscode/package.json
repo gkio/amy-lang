@@ -1,0 +1,89 @@
+{
+  "name": "amy",
+  "displayName": "Amy",
+  "description": "Colours, snippets, errors, types and completion for the Amy language",
+  "version": "0.2.0",
+  "publisher": "gkio",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gkio/amy-lang"
+  },
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Only colours and snippets work until you trust the folder.",
+      "restrictedConfigurations": [
+        "amy.path"
+      ]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Only colours and snippets work for files that are not on the disk."
+    }
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Amy",
+      "properties": {
+        "amy.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The absolute path of the `amy` program. If it is empty, `amy` is looked for in the folders of `PATH`."
+        }
+      }
+    },
+    "languages": [
+      {
+        "id": "amy",
+        "aliases": [
+          "Amy"
+        ],
+        "extensions": [
+          ".amy"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "amy",
+        "scopeName": "source.amy",
+        "path": "./amy.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "amy",
+        "path": "./snippets.json"
+      }
+    ]
+  },
+  "scripts": {
+    "check": "eslint . && tsc",
+    "test": "node --test test/find.test.js",
+    "smoke": "node test/smoke.js",
+    "package": "mkdir -p ../../target && vsce package --skip-license --out ../../target/amy.vsix"
+  },
+  "dependencies": {
+    "vscode-languageclient": "12.0.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "22.20.8",
+    "@types/vscode": "1.91.0",
+    "@vscode/vsce": "4.1.1",
+    "eslint": "10.17.0",
+    "globals": "17.15.1",
+    "typescript": "7.1.2"
+  }
+}

@@ -37,7 +37,14 @@ impl Checker<'_> {
     }
 
     fn stmt(&mut self, id: Id<Stmt>) -> Res<E> {
-        self.stmt_node(self.ast().stmts[id])
+        let stmt = self.ast().stmts[id];
+        self.statement(stmt.span, |c| c.stmt_node(stmt))
+    }
+
+    /// The name in a declaration, and where it is.
+    pub(super) fn declared(&self, name: Id<Expr>) -> (Name, Span) {
+        let Expr { kind: ExprKind::Ident(name), span } = self.ast().exprs[name] else { unreachable!("parsed as a name") };
+        (name, span)
     }
 
     pub(super) fn stmt_node(&mut self, Stmt { kind, span }: Stmt) -> Res<E> {
@@ -55,7 +62,7 @@ impl Checker<'_> {
                 // to a sum that starts at 0 would make the sum a byte too, and wrap.
                 let ty = self.types.resolve(ty);
                 if ty == NULL {
-                    return err(span, format!("`{name}` needs a type; `null` alone does not say which"));
+                    return err(span, format!("`{}` needs a type; `null` alone does not say which", self.declared(name).0));
                 }
                 self.binding(bind, name, ty, init.unwrap(), span)?
             }
@@ -137,7 +144,8 @@ impl Checker<'_> {
     }
 
     /// Declares `name` and gives it the value `init`.
-    fn binding(&mut self, bind: Bind, name: Name, ty: Ty, mut init: E, span: Span) -> Res<E> {
+    fn binding(&mut self, bind: Bind, name: Id<Expr>, ty: Ty, mut init: E, span: Span) -> Res<E> {
+        let (name, at) = self.declared(name);
         // `never` is also what a function has that failed to check, which is reported already.
         if ty == VOID || (ty == NEVER && self.errors.is_empty()) {
             return err(span, format!("`{name}` would hold no value"));
@@ -168,6 +176,7 @@ impl Checker<'_> {
         }
         let present = self.is_present(&init);
         let local = self.declare(name, ty, binding, span);
+        self.introduce(local, at);
         if present {
             self.f.known.push((local, 0));
         }
@@ -181,7 +190,8 @@ impl Checker<'_> {
         self.forget_changed(span);
         let before = self.f.known.clone();
         if !matches!(self.types.kind(map.ty), T::Struct(MAP, _)) {
-            return err(map.span, format!("{} has no keys and values to loop over", self.show(map.ty)));
+            let error: Res<()> = err(map.span, format!("{} has no keys and values to loop over", self.show(map.ty)));
+            return self.loop_anyway(error, &[key, value], body, span);
         }
         if !map.is_place() {
             // The loop is the only user of this map, and keeps it until it is done.
@@ -201,7 +211,7 @@ impl Checker<'_> {
         self.f.loops.push(false);
         let mut round = Vec::new();
         for (name, part) in [(key, "_keyAt"), (value, "_valueAt")] {
-            let Expr { kind: ExprKind::Ident(name), span } = self.ast().exprs[name] else { unreachable!("parsed as a name") };
+            let (_, span) = self.declared(name);
             let part = self.of_map(map, part, position(), span)?;
             round.push(self.binding(Bind::Const, name, part.ty, part, span)?);
         }
@@ -221,17 +231,20 @@ impl Checker<'_> {
 
     /// Checks the body once for every field, because each can have another type. In there, `key` is the name of that
     /// field, which makes `object[key]` the field itself.
-    fn for_in(&mut self, key: Name, object: Id<Expr>, body: Block, span: Span) -> Res<E> {
+    fn for_in(&mut self, key: Id<Expr>, object: Id<Expr>, body: Block, span: Span) -> Res<E> {
         let object = self.expr(object, None)?;
         let fields = self.fields(object.ty)?;
         let Some(home) = self.home(object.ty).filter(|_| object.is_place()) else {
-            return err(object.span, format!("`for...in` needs a variable that is a struct, and this is {}", self.show(object.ty)));
+            let error: Res<()> = err(object.span, format!("`for...in` needs a variable that is a struct, and this is {}", self.show(object.ty)));
+            return self.loop_anyway(error, &[key], body, span);
         };
+        let (key, at) = self.declared(key);
         let loops = std::mem::take(&mut self.f.loops);
         let mut code = Vec::new();
         for (field, _) in fields.iter() {
             let round = self.require_visible(*field, home, object.span).and_then(|()| self.scoped(|c| {
                 let l = c.declare(key, STR, Binding::Const, span);
+                c.introduce(l, at);
                 c.f.keys.push((l, *field));
                 let name = node(K::Let(l, Some(node(K::Str(*field), STR, span).into())), VOID, span);
                 let body = c.block(body, span)?;
@@ -255,14 +268,15 @@ impl Checker<'_> {
     }
 
     /// Counts through the items. The array stays borrowed, so the body cannot resize it.
-    fn for_of(&mut self, bind: Bind, name: Name, iter: Id<Expr>, body: Block, span: Span) -> Res<E> {
+    fn for_of(&mut self, bind: Bind, name: Id<Expr>, iter: Id<Expr>, body: Block, span: Span) -> Res<E> {
         let mut code = Vec::new();
         let mut array = self.expr(iter, None)?;
         self.forget_changed(span);
         let before = self.f.known.clone();
         let T::Struct(ARRAY, args) = self.types.kind(array.ty).clone() else {
             let instead = if matches!(self.types.kind(array.ty), T::Struct(MAP, _)) { "; write `const [key, value]`" } else { "" };
-            return err(array.span, format!("cannot loop over {}{instead}", self.show(array.ty)));
+            let error: Res<()> = err(array.span, format!("cannot loop over {}{instead}", self.show(array.ty)));
+            return self.loop_anyway(error, &[name], body, span);
         };
         if !array.is_place() {
             // The loop is the only user of this array, and keeps it until it is done.
@@ -293,7 +307,9 @@ impl Checker<'_> {
             Bind::Let => Binding::Let,
             Bind::Mut => Binding::Fixed,
         };
+        let (name, at) = self.declared(name);
         let local = self.declare(name, item.ty, binding, span);
+        self.introduce(local, at);
         let item = node(K::Let(local, Some(item.into())), VOID, span);
         let body = self.block(body, span)?;
         self.f.loops.pop();
@@ -359,7 +375,10 @@ impl Checker<'_> {
         if let ExprKind::Is(value, ty) = kind {
             let mut code = Vec::new();
             let l = self.subject(value, &mut code)?;
-            let tag = self.type_tag(l, self.ast().types[ty])?;
+            let tag = self.type_tag(l, self.ast().types[ty]).map(Some);
+            let Some(tag) = self.go_on(tag, None)? else {
+                return Ok((node(K::Void, NEVER, span), self.f.known.clone(), self.f.known.clone()));
+            };
             let test = self.has_tag(l, tag, span)?;
             let (yes, no) = self.split(l, tag);
             let test = if code.is_empty() { test } else { node(K::Seq(code, test.into()), BOOL, span) };
@@ -378,6 +397,7 @@ impl Checker<'_> {
     /// The local that holds what a `switch` or an `instanceof` looks at. What has no name is kept in a new one.
     fn subject(&mut self, id: Id<Expr>, code: &mut Vec<E>) -> Res<L> {
         if let Some(l) = self.named(id) {
+            self.look(id);
             return Ok(l);
         }
         let e = self.expr(id, None)?;
@@ -411,7 +431,7 @@ impl Checker<'_> {
         let name = |tag: &usize| match (tag, self.types.kind(value)) {
             (0, _) => "null".into(),
             (i, T::Union(..)) => self.show(members[i - 1].1),
-            (i, T::Enum(id)) => format!("{}.{}", self.enums[*id].name, self.enums[*id].members[i - 1]),
+            (i, T::Enum(id)) => format!("{}.{}", self.enums[*id].name, self.enums[*id].members[i - 1].0),
             (i, T::Bool) => (*i == 2).to_string(),
             _ => self.show(value),
         };
@@ -477,14 +497,16 @@ impl Checker<'_> {
         for arm in &self.ast().arms[arms] {
             if arm.labels.is_empty() {
                 if default.replace(arm).is_some() {
-                    return err(arm.span, "this `switch` already has a `default`");
+                    self.mistake(arm.span, "this `switch` already has a `default`")?;
                 }
                 continue;
             }
             // Whether one of the labels fits, and what is known then.
             let mut fits: Option<(E, Known)> = None;
             for label in &arm.labels {
-                let (test, yes, no) = self.label(l, label)?;
+                let label = self.label(l, label);
+                let unknown = (node(K::Void, NEVER, span), self.f.known.clone(), self.f.known.clone());
+                let (test, yes, no) = self.go_on(label, unknown)?;
                 fits = Some(match fits {
                     Some((other, known)) => {
                         let always = node(K::Bool(true), BOOL, span);
@@ -503,13 +525,16 @@ impl Checker<'_> {
         let left: Vec<_> = all.clone().filter(|tag| !excluded.contains(tag)).collect();
         // The `default` comes after all others, wherever it is written.
         let mut rest = match default {
-            Some(arm) if left.is_empty() && !all.is_empty() => {
-                return err(arm.span, "there is a `case` for everything, so `default` never runs");
+            Some(arm) => {
+                if left.is_empty() && !all.is_empty() {
+                    self.mistake(arm.span, "there is a `case` for everything, so `default` never runs")?;
+                }
+                self.arm(arm, &mut ends)?
             }
-            Some(arm) => self.arm(arm, &mut ends)?,
             None if !left.is_empty() => {
                 let names = self.tag_names(self.place_of(l, span).ty, &left)?.join(" and ");
-                return err(span, format!("this `switch` has no `case` for {names}, and no `default`"));
+                self.mistake(span, format!("this `switch` has no `case` for {names}, and no `default`"))?;
+                node(K::Void, VOID, span)
             }
             // One of them has to fit, so the last needs no test.
             None if !all.is_empty() && let Some((_, last)) = ways.pop() => last,
@@ -568,7 +593,7 @@ impl Checker<'_> {
             }
         };
         if self.excluded(l).contains(&tag) {
-            return err(span, "this cannot be the case any more, so it never runs");
+            self.mistake(span, "this cannot be the case any more, so it never runs")?;
         }
         let (yes, no) = self.split(l, tag);
         Ok((test, yes, no))
@@ -795,13 +820,13 @@ impl Checker<'_> {
 
     /// `hint` is the type the context would like; it guides literals and is not enforced.
     pub(super) fn expr(&mut self, id: Id<Expr>, hint: Option<Ty>) -> Res<E> {
-        let mut e = self.expr_kind(id, hint)?;
+        let mut e = if self.question.is_some() { self.expr_anyway(id, hint) } else { self.expr_kind(id, hint)? };
         // Look through solved variables here, so that types can simply be compared elsewhere.
         e.ty = self.types.head(e.ty);
         Ok(e)
     }
 
-    fn expr_kind(&mut self, id: Id<Expr>, hint: Option<Ty>) -> Res<E> {
+    pub(super) fn expr_kind(&mut self, id: Id<Expr>, hint: Option<Ty>) -> Res<E> {
         let Expr { kind, span } = self.ast().exprs[id];
         // Where `T | null` is wanted, a new value is a `T`.
         let part = hint.map(|t| self.types.payload(t));
@@ -843,9 +868,10 @@ impl Checker<'_> {
                 }
                 _ => return err(span, "`this` exists only inside methods"),
             },
+            ExprKind::Missing => return err(span, "expected an expression"),
             ExprKind::Member(base, name) if let Some(id) = self.enum_name(base) => {
                 let declared = self.enums[id];
-                let Some(i) = declared.members.iter().position(|member| *member == name) else {
+                let Some(i) = declared.members.iter().position(|(member, _)| *member == name) else {
                     return err(span, format!("{} has no member `{name}`", declared.name));
                 };
                 let ty = self.types.add(T::Enum(id));
@@ -860,6 +886,7 @@ impl Checker<'_> {
                 self.field(base, name, span)?
             }
             ExprKind::Index(base, i) if let Some(field) = self.key(i) => {
+                self.look(i);
                 let base = self.expr(base, None)?;
                 self.field(base, field, span)?
             }
@@ -1038,6 +1065,9 @@ impl Checker<'_> {
     /// Checks that `e` may be replaced or, if `within`, that something in it may be changed. The second is what
     /// any name of an object allows in JavaScript, so a parameter or `const` need not announce it.
     pub(super) fn require_mutable(&mut self, e: &E, within: bool) -> Res<()> {
+        if self.question.is_some() {
+            return Ok(());
+        }
         match &e.k {
             K::Field(base, _) => {
                 // Safe code relies on these, such as on the length of an array.
@@ -1212,6 +1242,7 @@ impl Checker<'_> {
 
     fn assign(&mut self, op: Option<BinOp>, place: Id<Expr>, value: Id<Expr>, span: Span) -> Res<E> {
         self.require_variable(place)?;
+        self.look(place);
         let Some(op) = op else {
             let named = self.named(place);
             let target = match named {

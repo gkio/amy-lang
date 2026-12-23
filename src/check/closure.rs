@@ -38,6 +38,12 @@ pub(super) struct Outer {
     span: Span,
 }
 
+impl Outer {
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+}
+
 /// An outer variable that an arrow function uses.
 struct Capture {
     /// The local standing for it inside, and the variable itself.
@@ -76,10 +82,10 @@ impl Checker<'_> {
         let mut frame = Frame::new(signature.ret);
         std::mem::swap(&mut self.f, &mut frame);
         self.f.outer = Some(Box::new(Outer { frame, captures: Vec::new(), span }));
-        let (mut params, code) = self.arrow_body(&self.ast().arrows[id], &signature, span)?;
-
+        let body = self.arrow_body(&self.ast().arrows[id], &signature, span);
         let Outer { frame, captures, .. } = *self.f.outer.take().expect("set above");
         let mut inner = std::mem::replace(&mut self.f, frame);
+        let (mut params, code) = body?;
         // The body may run any number of times during the call.
         self.forget_changed(span);
         let mut borrows = Vec::new();
@@ -145,11 +151,15 @@ impl Checker<'_> {
                 return err(at, "cannot tell the type of this parameter; write it, as in `(x: i64) => ...`");
             }
             let ty = self.passed(*ty, Mode::Borrow);
-            params.push(self.declare(name, ty, Binding::Fixed, at));
+            let local = self.declare(name, ty, Binding::Fixed, at);
+            if let Some(p) = arrow.params.get(i) {
+                self.introduce(local, p.at);
+            }
+            params.push(local);
         }
         let code = self.block(arrow.body, span)?;
         if gives_value && (code.ty != NEVER || self.types.head(signature.ret) == VOID) {
-            return err(span, "this function has to return a value on every path");
+            self.mistake(span, "this function has to return a value on every path")?;
         }
         Ok((params, code))
     }
@@ -170,9 +180,9 @@ impl Checker<'_> {
         self.shapes.fields.insert(ty, fields);
         let (params, frame, code) = self.closures[id].unfinished.take().expect("every closure is resolved once");
         let outer = std::mem::replace(&mut self.f, frame);
-        let function = self.finish(params, code)?;
+        let function = self.finish(params, code);
         self.f = outer;
-        self.instances[self.closures[id].function].state = State::Done(Box::new(function));
+        self.instances[self.closures[id].function].state = State::Done(Box::new(function?));
         Ok(())
     }
 

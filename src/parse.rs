@@ -8,11 +8,26 @@ use crate::source::{err, Res, Span};
 /// Bounds recursion so hostile input is a diagnostic, not a stack overflow.
 const MAX_DEPTH: u32 = 200;
 
+/// How many tokens after a mistake may belong to the same statement.
+const MAX_REST: usize = 1000;
+
+const ARM: &str = "`case`, `default` or `}`";
+
 pub fn parse(tokens: &Tokens) -> Res<Module> {
-    let mut p = Parser { tokens, pos: 0, depth: 0, returns_value: false, fails: false, case: None, ast: Ast::default() };
+    module(tokens, false)
+}
+
+/// As much as there is of a file that someone is still writing. A statement ends where it goes wrong, and what it
+/// lacks counts as written. So all that comes before the mistake is there, and all other statements.
+pub fn parse_partly(tokens: &Tokens) -> Module {
+    module(tokens, true).unwrap_or_else(|_| unreachable!("no mistake stops it"))
+}
+
+fn module(tokens: &Tokens, partly: bool) -> Res<Module> {
+    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, case: None, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
-        p.item(&mut m)?;
+        p.part(|p| p.item(&mut m))?;
     }
     m.ast = p.ast;
     Ok(m)
@@ -20,6 +35,9 @@ pub fn parse(tokens: &Tokens) -> Res<Module> {
 
 struct Parser<'a> {
     tokens: &'a Tokens,
+    /// Whether to go on after a mistake, and whether there was one in this statement. Then its tokens end here.
+    partly: bool,
+    cut: bool,
     pos: usize,
     depth: u32,
     /// Set by a `return` with a value in the function being parsed.
@@ -98,7 +116,8 @@ fn describe(t: Tok) -> String {
 impl Parser<'_> {
     fn at(&self, ahead: usize) -> Token {
         let list = &self.tokens.list;
-        list[(self.pos + ahead).min(list.len() - 1)]
+        let token = list[(self.pos + ahead).min(list.len() - 1)];
+        if self.cut { Token { tok: Tok::Eof, ..token } } else { token }
     }
 
     fn peek(&self) -> Tok {
@@ -115,7 +134,9 @@ impl Parser<'_> {
     }
 
     fn bump(&mut self) {
-        self.pos = (self.pos + 1).min(self.tokens.list.len() - 1);
+        if !self.cut {
+            self.pos = (self.pos + 1).min(self.tokens.list.len() - 1);
+        }
     }
 
     fn is(&self, sym: Sym) -> bool {
@@ -164,8 +185,70 @@ impl Parser<'_> {
         if self.eat(sym) { Ok(()) } else { self.unexpected(&format!("`{}`", sym.text())) }
     }
 
-    fn unexpected<T>(&self, wanted: &str) -> Res<T> {
-        err(self.span(), format!("expected {wanted}, found {}", describe(self.peek())))
+    fn unexpected(&mut self, wanted: &str) -> Res<()> {
+        if !self.partly {
+            return err(self.span(), format!("expected {wanted}, found {}", describe(self.peek())));
+        }
+        self.cut = true;
+        Ok(())
+    }
+
+    /// Something that can be parsed, but not be meant.
+    fn mistake(&self, span: Span, msg: impl Into<String>) -> Res<()> {
+        if self.partly { Ok(()) } else { err(span, msg) }
+    }
+
+    /// Parses a statement, or something else that others follow. If it goes wrong, goes on with those.
+    fn part<T>(&mut self, parse: impl FnOnce(&mut Self) -> Res<T>) -> Res<Option<T>> {
+        let (start, case) = (self.pos, self.case);
+        let part = parse(self);
+        if !self.partly || (part.is_ok() && !self.cut) {
+            return part.map(Some);
+        }
+        (self.cut, self.case) = (false, case);
+        self.pos = self.rest(start).unwrap_or_else(|| {
+            let ends = |t: &Token| t.nl || matches!(t.tok, Tok::Sym(Semi | LBrace | RBrace) | Tok::Eof);
+            let after = self.pos.max(start + 1).min(self.tokens.list.len() - 1);
+            after + self.tokens.list[after..].iter().position(ends).expect("the last token ends everything")
+        });
+        Ok(part.ok())
+    }
+
+    /// Where the brackets are closed that a broken statement opened. `None` if there are none, or if one is missing.
+    fn rest(&self, start: usize) -> Option<usize> {
+        let mut open = Vec::new();
+        for (i, token) in self.tokens.list.iter().enumerate().take(self.pos + MAX_REST).skip(start) {
+            if i == self.pos && open.is_empty() || i >= self.pos && self.starts_item(*token) {
+                return None;
+            }
+            match token.tok {
+                Tok::Sym(LParen) => open.push(Tok::Sym(RParen)),
+                Tok::Sym(LBracket) => open.push(Tok::Sym(RBracket)),
+                Tok::Sym(LBrace) => open.push(Tok::Sym(RBrace)),
+                Tok::HoleOpen => open.push(Tok::HoleClose),
+                close @ (Tok::Sym(RParen | RBracket | RBrace) | Tok::HoleClose) if open.pop() != Some(close) => return None,
+                _ => {}
+            }
+            if i >= self.pos && open.is_empty() {
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+
+    /// Whether a block ends here even though nothing closes it.
+    fn is_over(&self) -> bool {
+        self.peek() == Tok::Eof || self.partly && self.starts_item(self.at(0))
+    }
+
+    /// Whether something starts here that cannot be inside of anything else.
+    fn starts_item(&self, token: Token) -> bool {
+        token.nl && matches!(token.tok, Tok::Sym(Function | Struct | Enum | Import | Export))
+    }
+
+    fn placed(&mut self) -> Res<(Name, Span)> {
+        let span = self.span();
+        Ok((self.ident()?, span))
     }
 
     fn name_id(&mut self) -> Res<Id<Expr>> {
@@ -175,7 +258,10 @@ impl Parser<'_> {
     }
 
     fn ident(&mut self) -> Res<Name> {
-        let Tok::Ident(name) = self.peek() else { return self.unexpected("a name") };
+        let Tok::Ident(name) = self.peek() else {
+            self.unexpected("a name")?;
+            return Ok(Name::new(""));
+        };
         self.bump();
         Ok(name)
     }
@@ -194,7 +280,7 @@ impl Parser<'_> {
     /// Parses `item, item, ... close`, allowing a trailing comma.
     fn list<T>(&mut self, close: Sym, mut item: impl FnMut(&mut Self) -> Res<T>) -> Res<Vec<T>> {
         let mut out = Vec::new();
-        while !self.eat(close) {
+        while !self.eat(close) && !self.cut {
             out.push(item(self)?);
             if !self.eat(Comma) {
                 self.expect(close)?;
@@ -263,7 +349,7 @@ impl Parser<'_> {
         } else if self.eat(Enum) {
             let (span, name) = (self.span(), self.ident()?);
             self.expect(LBrace)?;
-            let members = self.list(RBrace, Self::ident)?;
+            let members = self.list(RBrace, Self::placed)?;
             m.enums.push(crate::ast::Enum { name, members, exported, span });
         } else if self.is_word("type") && self.next_is_ident() {
             self.bump();
@@ -271,10 +357,11 @@ impl Parser<'_> {
         } else if exported && self.is(Const) {
             let stmt = self.stmt()?;
             let StmtKind::Let { name, .. } = stmt.kind else { unreachable!("it starts with `const`") };
+            let ExprKind::Ident(name) = self.ast.exprs[name].kind else { unreachable!("parsed as a name") };
             m.exported.push(name);
             m.main.push(stmt);
         } else if exported {
-            return self.unexpected("`function`, `struct`, `enum`, `type` or `const` after `export`");
+            self.unexpected("`function`, `struct`, `enum`, `type` or `const` after `export`")?;
         } else if self.is_word("extend") && (self.next_is_ident() || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
             self.bump();
             m.extends.push(self.extend()?);
@@ -289,14 +376,16 @@ impl Parser<'_> {
         let lo = self.span();
         self.bump();
         self.expect(LBrace)?;
-        let names = self.list(RBrace, |p| {
-            let span = p.span();
-            Ok((p.ident()?, span))
-        })?;
+        let names = self.list(RBrace, Self::placed)?;
         if !self.eat_word("from") {
-            return self.unexpected("`from`");
+            self.unexpected("`from`")?;
         }
-        let Tok::Str(path) = self.peek() else { return self.unexpected("a module path") };
+        let path = if let Tok::Str(path) = self.peek() {
+            path
+        } else {
+            self.unexpected("a module path")?;
+            Name::new("")
+        };
         self.bump();
         Ok(crate::ast::Import { names, path, span: self.since(lo) })
     }
@@ -307,14 +396,14 @@ impl Parser<'_> {
         let tparams = self.type_params()?;
         self.expect(LBrace)?;
         let (mut fields, mut methods) = (Vec::new(), Vec::new());
-        while !self.eat(RBrace) {
+        while !self.eat(RBrace) && !self.cut {
             if !self.next_is(Colon) {
                 methods.push(self.method(exported)?);
                 continue;
             }
-            let name = self.field_name()?;
+            let (span, name) = (self.span(), self.field_name()?);
             self.expect(Colon)?;
-            fields.push((name, self.ty()?));
+            fields.push(Field { name, ty: self.ty()?, span });
             if !self.eat(Comma) {
                 self.end_statement()?;
             }
@@ -330,7 +419,7 @@ impl Parser<'_> {
         let mut members = Vec::new();
         loop {
             if self.is(Null) {
-                return err(self.span(), format!("`null` cannot be part of a `type`; write `{name} | null` where there may be none"));
+                self.mistake(self.span(), format!("`null` cannot be part of a `type`; write `{name} | null` where there may be none"))?;
             }
             members.push(self.ty_postfix()?);
             if !self.eat(Pipe) {
@@ -338,7 +427,7 @@ impl Parser<'_> {
             }
         }
         if members.len() == 1 {
-            return err(span, "a `type` is one of several types, as in `type Shape = Circle | Square`");
+            self.mistake(span, "a `type` is one of several types, as in `type Shape = Circle | Square`")?;
         }
         self.end_statement()?;
         Ok(Union { name, tparams, members, exported, span })
@@ -349,7 +438,7 @@ impl Parser<'_> {
         let target = self.ty()?;
         self.expect(LBrace)?;
         let mut methods = Vec::new();
-        while !self.eat(RBrace) {
+        while !self.eat(RBrace) && !self.cut {
             methods.push(self.method(true)?);
         }
         Ok(Extend { tparams, target, methods })
@@ -372,7 +461,8 @@ impl Parser<'_> {
         } else if self.eat_word("static") {
             None
         } else {
-            return self.unexpected("`mut`, `own`, `static` or a method name");
+            self.unexpected("`mut`, `own`, `static` or a method name")?;
+            None
         };
         let name = self.field_name()?;
         self.func(name, this, exported && !name.text().starts_with('_'), true)
@@ -383,11 +473,11 @@ impl Parser<'_> {
         let span = self.tokens.list[self.pos - 1].span;
         let tparams = self.type_params()?;
         self.expect(LParen)?;
-        let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, replaced: false, span });
+        let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, replaced: false, span, at: span });
         let mut params: Vec<Param> = this.into_iter().collect();
         params.extend(self.list(RParen, |p| p.param(true))?);
         if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
-            return err(late.span, "this parameter needs a default too, because the one before it has one");
+            self.mistake(late.span, "this parameter needs a default too, because the one before it has one")?;
         }
         let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
         let throws = has_body && self.eat_word("throws");
@@ -398,7 +488,7 @@ impl Parser<'_> {
             p.replaced = !has_body || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
         }
         if self.fails && exported && !throws {
-            return err(span, format!("`{name}` can fail, so it needs `throws` after its return type"));
+            self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;
         }
         Ok(Func { name, tparams, params, ret, body, returns_value: self.returns_value, fails: self.fails || throws, exported, span })
     }
@@ -412,16 +502,17 @@ impl Parser<'_> {
         } else {
             Mode::Borrow
         };
-        let name = self.ident()?;
+        let (name, at) = self.placed()?;
         let ty = if self.eat(Colon) {
             Some(self.ty()?)
         } else if typed {
-            return self.unexpected("`:` and a parameter type");
+            self.unexpected("`:` and a parameter type")?;
+            Some(self.ty()?)
         } else {
             None
         };
         let default = if self.eat(Eq) { Some(self.default(mode)?) } else { None };
-        Ok(Param { name, mode, ty, default, replaced: false, span })
+        Ok(Param { name, mode, ty, default, replaced: false, span, at })
     }
 
     /// Only literals: a call that leaves an argument out should not run hidden code. Functions run where they are called.
@@ -430,10 +521,10 @@ impl Parser<'_> {
         let value = &self.ast.exprs[id];
         let inner = if let ExprKind::Unary(UnOp::Neg, a) = value.kind { &self.ast.exprs[a] } else { value };
         if !matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Arrow(_)) {
-            return err(value.span, "a default has to be a number, a string, `true`, `false`, `null` or an arrow function");
+            self.mistake(value.span, "a default has to be a number, a string, `true`, `false`, `null` or an arrow function")?;
         }
         if mode == Mode::Mut {
-            return err(value.span, "a `mut` parameter cannot have a default");
+            self.mistake(self.ast.exprs[id].span, "a `mut` parameter cannot have a default")?;
         }
         Ok(id)
     }
@@ -458,7 +549,7 @@ impl Parser<'_> {
             }
             if p.eat(Pipe) {
                 if !p.eat(Null) {
-                    return p.unexpected("`null`; other choices need a name, as in `type Shape = Circle | Square`");
+                    p.unexpected("`null`; other choices need a name, as in `type Shape = Circle | Square`")?;
                 }
                 ty = p.wrap_ty(lo, ty, TyKind::Null);
             }
@@ -524,10 +615,11 @@ impl Parser<'_> {
         let stmts = self.nested(|p| {
             let mut out = Vec::new();
             while !p.eat(RBrace) {
-                if p.peek() == Tok::Eof {
-                    return p.unexpected("`}`");
+                if p.is_over() {
+                    p.unexpected("`}`")?;
+                    break;
                 }
-                out.push(p.stmt()?);
+                out.extend(p.part(Self::stmt)?);
             }
             Ok(out)
         })?;
@@ -609,7 +701,11 @@ impl Parser<'_> {
                 let arms = self.nested(|p| {
                     let mut out = Vec::new();
                     while !p.eat(RBrace) {
-                        out.push(p.arm()?);
+                        if p.is_over() {
+                            p.unexpected(ARM)?;
+                            break;
+                        }
+                        out.extend(p.part(Self::arm)?);
                     }
                     Ok(out)
                 })?;
@@ -627,7 +723,7 @@ impl Parser<'_> {
                 self.fails = outer;
                 let mut name = None;
                 if self.eat(LParen) {
-                    name = Some(self.ident()?);
+                    name = Some(self.name_id()?);
                     self.expect(RParen)?;
                 }
                 Ok(StmtKind::Try { body, name, handler: self.block()? })
@@ -645,19 +741,19 @@ impl Parser<'_> {
             self.expect(Colon)?;
         }
         if self.is(Default) && !labels.is_empty() {
-            return err(self.span(), "`default` stands for everything without a `case`, so it cannot follow one directly");
+            self.mistake(self.span(), "`default` stands for everything without a `case`, so it cannot follow one directly")?;
         }
         if labels.is_empty() {
             if !self.eat(Default) {
-                return self.unexpected("`case`, `default` or `}`");
+                self.unexpected(ARM)?;
             }
             self.expect(Colon)?;
         }
         let span = self.since(lo);
         let outer = self.case.replace(0);
         let mut body = Vec::new();
-        while !matches!(self.peek(), Tok::Sym(Case | Default | RBrace) | Tok::Eof) {
-            body.push(self.stmt()?);
+        while !matches!(self.peek(), Tok::Sym(Case | Default | RBrace)) && !self.is_over() {
+            body.extend(self.part(Self::stmt)?);
         }
         self.case = outer;
         Ok(Arm { labels, body: self.ast.stmts.add_list(body), span })
@@ -677,7 +773,7 @@ impl Parser<'_> {
         self.end_statement()?;
         let closed = (0..open).all(|i| self.at(i).tok == Tok::Sym(RBrace));
         if !closed || !matches!(self.at(open).tok, Tok::Sym(Case | Default | RBrace)) {
-            return err(span, "`break` can only be the last statement of a `case`; put what follows into an `else`");
+            self.mistake(span, "`break` can only be the last statement of a `case`; put what follows into an `else`")?;
         }
         Ok(StmtKind::Block(List::default()))
     }
@@ -712,11 +808,12 @@ impl Parser<'_> {
     }
 
     fn binding(&mut self, bind: Bind) -> Res<StmtKind> {
-        let name = self.ident()?;
+        let name = self.name_id()?;
         let ty = if self.eat(Colon) { Some(self.ty_id()?) } else { None };
-        let init = if self.eat(Eq) { Some(self.expr_id()?) } else { None };
+        let mut init = if self.eat(Eq) { Some(self.expr_id()?) } else { None };
         if init.is_none() && (bind != Bind::Let || ty.is_none()) {
-            return self.unexpected("`=` and an initial value");
+            self.unexpected("`=` and an initial value")?;
+            init = Some(self.expr_id()?);
         }
         if let (Bind::Mut, Some(place)) = (bind, init) {
             self.changes(place);
@@ -731,7 +828,7 @@ impl Parser<'_> {
         if let (Some(bind), Tok::Ident(word)) = (bind, self.at(1).tok)
             && matches!(word.text(), "of" | "in")
         {
-            let name = self.ident()?;
+            let name = self.name_id()?;
             self.bump();
             let subject = self.expr_id()?;
             self.expect(RParen)?;
@@ -747,7 +844,7 @@ impl Parser<'_> {
             let value = self.name_id()?;
             self.expect(RBracket)?;
             if !self.eat_word("of") {
-                return self.unexpected("`of` and a map");
+                self.unexpected("`of` and a map")?;
             }
             let map = self.expr_id()?;
             self.expect(RParen)?;
@@ -1020,7 +1117,7 @@ impl Parser<'_> {
 
     fn primary(&mut self) -> Res<Expr> {
         let lo = self.span();
-        let tok = self.peek();
+        let (tok, before) = (self.peek(), self.pos);
         self.bump();
         let kind = match tok {
             Tok::Int(i) => ExprKind::Int(self.tokens.numbers[i as usize]),
@@ -1048,8 +1145,15 @@ impl Parser<'_> {
                 self.expect(LParen)?;
                 ExprKind::New(ty, self.args()?)
             }
-            Tok::Sym(Try) => return err(lo, "`try` goes before the whole expression"),
-            _ => return err(lo, format!("expected an expression, found {}", describe(tok))),
+            Tok::Sym(Try) => {
+                self.mistake(lo, "`try` goes before the whole expression")?;
+                return self.primary();
+            }
+            _ => {
+                self.pos = before;
+                self.unexpected("an expression")?;
+                ExprKind::Missing
+            }
         };
         Ok(self.node(lo, kind))
     }
@@ -1073,7 +1177,7 @@ impl Parser<'_> {
                 Tok::HoleOpen => {
                     parts.push(self.expr()?);
                     if self.peek() != Tok::HoleClose {
-                        return self.unexpected("`}`");
+                        self.unexpected("`}`")?;
                     }
                     self.bump();
                 }

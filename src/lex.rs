@@ -113,18 +113,17 @@ pub struct Tokens {
 }
 
 pub fn lex(source: Source) -> Res<Tokens> {
-    let mut lexer = Lexer {
-        source,
-        bytes: source.text.as_bytes(),
-        pos: 0,
-        // Code averages a token per three or four bytes; guessing low costs one regrowth.
-        out: Tokens { list: Vec::with_capacity(source.text.len() / 4 + 1), numbers: Vec::new() },
-        holes: Vec::new(),
-        angles: Vec::new(),
-        closed: None,
-    };
+    let mut lexer = Lexer::new(source);
     lexer.run()?;
     Ok(lexer.out)
+}
+
+/// As much as there is of a text that someone is still writing. At the cursor, if there is one, stands a name in any
+/// case: the word that it touches, or else an empty one.
+pub fn lex_partly(source: Source, cursor: Option<usize>) -> Tokens {
+    let mut lexer = Lexer { partly: true, cursor, ..Lexer::new(source) };
+    lexer.run().expect("no mistake stops it");
+    lexer.out
 }
 
 struct Lexer {
@@ -138,19 +137,41 @@ struct Lexer {
     angles: Vec<u32>,
     /// The `<` matched by the token just pushed, if that was its `>`.
     closed: Option<u32>,
+    /// Whether to go on after a mistake.
+    partly: bool,
+    cursor: Option<usize>,
 }
 
-fn is_word(b: u8) -> bool {
+pub fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 impl Lexer {
+    fn new(source: Source) -> Lexer {
+        Lexer {
+            source,
+            bytes: source.text.as_bytes(),
+            pos: 0,
+            // Code averages a token per three or four bytes; guessing low costs one regrowth.
+            out: Tokens { list: Vec::with_capacity(source.text.len() / 4 + 1), numbers: Vec::new() },
+            holes: Vec::new(),
+            angles: Vec::new(),
+            closed: None,
+            partly: false,
+            cursor: None,
+        }
+    }
+
     fn peek(&self, ahead: usize) -> u8 {
         self.bytes.get(self.pos + ahead).copied().unwrap_or(0)
     }
 
     fn span(&self, lo: usize) -> Span {
         Span { lo: self.source.base + lo as u32, hi: self.source.base + self.pos as u32 }
+    }
+
+    fn mistake(&self, span: Span, msg: impl Into<String>) -> Res<()> {
+        if self.partly { Ok(()) } else { err(span, msg) }
     }
 
     fn push(&mut self, tok: Tok, lo: usize, nl: bool) {
@@ -179,9 +200,14 @@ impl Lexer {
         loop {
             let nl = self.skip_trivia()?;
             let lo = self.pos;
+            if self.cursor == Some(lo) && !is_word(self.peek(0)) {
+                self.cursor = None;
+                self.push(Tok::Ident(Name::new("")), lo, nl);
+                continue;
+            }
             if lo == self.bytes.len() {
                 if !self.holes.is_empty() {
-                    return err(self.span(lo), "unterminated `${` in template literal");
+                    self.mistake(self.span(lo), "unterminated `${` in template literal")?;
                 }
                 self.push(Tok::Eof, lo, nl);
                 return Ok(());
@@ -197,7 +223,7 @@ impl Lexer {
                 quote @ (b'"' | b'\'') => {
                     self.pos += 1;
                     let text = self.text(lo, "unterminated string", |s| s.peek(0) == quote, true)?;
-                    self.pos += 1;
+                    self.pos += (self.peek(0) == quote) as usize;
                     Tok::Str(text)
                 }
                 b if is_word(b) => self.word(),
@@ -222,6 +248,9 @@ impl Lexer {
     fn skip_trivia(&mut self) -> Res<bool> {
         let mut nl = false;
         loop {
+            if self.cursor == Some(self.pos) {
+                return Ok(nl);
+            }
             match (self.peek(0), self.peek(1)) {
                 (b'\n', _) => {
                     nl = true;
@@ -232,12 +261,16 @@ impl Lexer {
                     while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
                         self.pos += 1;
                     }
+                    // The end of the line still belongs to the comment.
+                    self.cursor = self.cursor.filter(|cursor| *cursor != self.pos);
                 }
                 (b'/', b'*') => {
                     let lo = self.pos;
                     let Some(len) = self.source.text[lo + 2..].find("*/") else {
                         self.pos += 2;
-                        return err(self.span(lo), "unterminated comment");
+                        self.mistake(self.span(lo), "unterminated comment")?;
+                        self.pos = self.bytes.len();
+                        return Ok(nl);
                     };
                     self.pos = lo + 2 + len + 2;
                     nl |= self.bytes[lo..self.pos].contains(&b'\n');
@@ -253,9 +286,11 @@ impl Lexer {
             self.pos += 1;
         }
         let name = Name::new(&self.source.text[lo..self.pos]);
+        // `for` may become `format`.
+        let unfinished = self.cursor.take_if(|cursor| (lo..=self.pos).contains(cursor)).is_some();
         match KEYWORDS.get(name.index()) {
-            Some((_, sym)) => Tok::Sym(*sym),
-            None => Tok::Ident(name),
+            Some((_, sym)) if !unfinished => Tok::Sym(*sym),
+            _ => Tok::Ident(name),
         }
     }
 
@@ -269,7 +304,8 @@ impl Lexer {
         let Some(((_, single), longer)) = group.split_last() else {
             let c = self.source.text[lo..].chars().next().unwrap();
             self.pos += c.len_utf8();
-            return err(self.span(lo), format!("unexpected character `{c}`"));
+            self.mistake(self.span(lo), format!("unexpected character `{c}`"))?;
+            return Ok(Semi);
         };
         let hit = longer.iter().find(|(text, _)| rest.starts_with(text.as_bytes()));
         let (len, sym) = hit.map_or((1, *single), |(text, sym)| (text.len(), *sym));
@@ -306,11 +342,11 @@ impl Lexer {
         }
         let text = self.source.text[digits..self.pos].replace('_', "");
         let bits = if float { text.parse().ok().map(f64::to_bits) } else { u64::from_str_radix(&text, radix).ok() };
-        let Some(bits) = bits else {
-            return err(self.span(lo), "invalid number literal, or it does not fit in 64 bits");
-        };
+        if bits.is_none() {
+            self.mistake(self.span(lo), "invalid number literal, or it does not fit in 64 bits")?;
+        }
         let index = self.out.numbers.len() as u32;
-        self.out.numbers.push(bits);
+        self.out.numbers.push(bits.unwrap_or(0));
         Ok(if float { Tok::Float(index) } else { Tok::Int(index) })
     }
 
@@ -323,8 +359,8 @@ impl Lexer {
             self.push(Tok::Str(text), lo, false);
         }
         let lo = self.pos;
-        if self.peek(0) == b'`' {
-            self.pos += 1;
+        if self.peek(0) != b'$' {
+            self.pos = (lo + 1).min(self.bytes.len());
             self.push(Tok::TemplateClose, lo, false);
         } else {
             self.pos += 2;
@@ -340,7 +376,8 @@ impl Lexer {
         let mut decoded = String::new();
         while !ends(self) {
             if self.pos == self.bytes.len() || (one_line && self.bytes[self.pos] == b'\n') {
-                return err(self.span(open), unterminated);
+                self.mistake(self.span(open), unterminated)?;
+                break;
             }
             if self.bytes[self.pos] != b'\\' {
                 self.pos += 1;
@@ -372,14 +409,15 @@ impl Lexer {
                 let hex = self.source.text[self.pos + 1..].split('}').next().unwrap();
                 let decoded = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
                 self.pos = (self.pos + hex.len() + 2).min(self.bytes.len());
-                match decoded {
-                    Some(c) => c,
-                    None => return err(self.span(lo), "invalid unicode escape"),
+                if decoded.is_none() {
+                    self.mistake(self.span(lo), "invalid unicode escape")?;
                 }
+                decoded.unwrap_or(char::REPLACEMENT_CHARACTER)
             }
             _ => {
                 self.pos = lo + 1;
-                return err(self.span(lo), "unknown escape sequence");
+                self.mistake(self.span(lo), "unknown escape sequence")?;
+                '\\'
             }
         })
     }

@@ -5,6 +5,10 @@ edition = "2024"
 description = "Compiler for Amy: JavaScript-like syntax, static types, native code"
 license = "MIT"
 
+[dependencies]
+# The language server talks JSON with programs that Amy does not control.
+serde_json = "1"
+
 [profile.release]
 lto = true
 codegen-units = 1

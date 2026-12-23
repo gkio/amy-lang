@@ -2,6 +2,7 @@
 //!
 //! Generic code is checked once per set of type arguments, with those types known. That keeps
 //! one pass for generic and plain code, and every type in the output is concrete.
+mod ask;
 mod body;
 mod call;
 mod closure;
@@ -13,8 +14,10 @@ use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::Id;
-use crate::source::{err, Diag, Res, Span};
+use crate::source::{err, Diag, Res, Source, Span};
 use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
+pub use ask::{meanings, offers, Kind};
+use ask::Question;
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +46,7 @@ pub struct Loaded {
     pub module: Module,
     /// For each import, the index of the module it names.
     pub imports: Vec<usize>,
+    pub source: Source,
     /// Whether it belongs to the standard library.
     pub standard: bool,
 }
@@ -133,45 +137,8 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
 
 /// Checks a program once. Fails with what it found to be implied and did not know before.
 fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Program, Vec<Diag>>, HashSet<Implied>> {
-    let mut c = Checker {
-        modules,
-        module: 0,
-        targs: Vec::new(),
-        types: Types::new(),
-        scopes: Vec::new(),
-        decls: Vec::new(),
-        structs: Vec::new(),
-        enums: Vec::new(),
-        unions: Vec::new(),
-        constants: Vec::new(),
-        extends: Vec::new(),
-        shapes: Shapes::default(),
-        externs: Vec::new(),
-        extern_ids: HashMap::new(),
-        instances: Vec::new(),
-        instance_ids: HashMap::new(),
-        closures: Vec::new(),
-        f: Frame::new(VOID),
-        user: Span::default(),
-        errors: Vec::new(),
-        endless: None,
-        implied,
-        found: HashSet::new(),
-        links: Vec::new(),
-    };
-    c.declare_items();
-    let [report, flush, finish, take_box, free_box] = ["reportError", "flush", "finish", "takeBox", "freeBox"].map(|name| c.core(name));
-    let [panic, outside] = ["panic", "outside"].map(|name| c.core(name));
-    c.module = modules.len() - 1;
-    let main = c.main();
-    // Checking an instance can add more; the list doubles as the queue.
-    let mut next = 0;
-    while next < c.instances.len() && c.endless.is_none() {
-        if matches!(c.instances[next].state, State::Unchecked(..)) {
-            c.function(next);
-        }
-        next += 1;
-    }
+    let mut c = Checker::new(modules, implied);
+    let ([report, flush, finish, take_box, free_box, panic, outside], main) = c.run();
     if !c.found.is_empty() && c.endless.is_none() {
         c.follow_links();
         return Err(c.found);
@@ -226,6 +193,8 @@ struct Checker<'a> {
     found: HashSet<Implied>,
     /// Where something is changed through the first, it is also changed through the second.
     links: Vec<(Span, Span)>,
+    /// What an editor asks. Then mistakes do not stop the check.
+    question: Option<Question<'a>>,
 }
 
 /// Something that the program leaves unsaid.
@@ -241,6 +210,9 @@ enum Implied {
 #[derive(Clone, Copy)]
 struct Constant {
     module: usize,
+    name: Name,
+    /// Where the name is.
+    at: Span,
     ty: Option<Id<TyExpr>>,
     value: Id<Expr>,
     text: bool,
@@ -330,6 +302,8 @@ struct Frame {
     failing: usize,
     /// Only in an arrow function.
     outer: Option<Box<Outer>>,
+    /// While a question is answered, the expressions the check got to.
+    seen: HashSet<Span>,
 }
 
 /// What locals are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
@@ -338,7 +312,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, error: None, failing: 0, outer: None }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, caught: false, error: None, failing: 0, outer: None, seen: HashSet::new() }
     }
 }
 
@@ -370,6 +344,60 @@ fn stop_early(e: &mut E) {
 }
 
 impl<'a> Checker<'a> {
+    fn new(modules: &'a [Loaded], implied: &'a HashSet<Implied>) -> Self {
+        Checker {
+            modules,
+            module: 0,
+            targs: Vec::new(),
+            types: Types::new(),
+            scopes: Vec::new(),
+            decls: Vec::new(),
+            structs: Vec::new(),
+            enums: Vec::new(),
+            unions: Vec::new(),
+            constants: Vec::new(),
+            extends: Vec::new(),
+            shapes: Shapes::default(),
+            externs: Vec::new(),
+            extern_ids: HashMap::new(),
+            instances: Vec::new(),
+            instance_ids: HashMap::new(),
+            closures: Vec::new(),
+            f: Frame::new(VOID),
+            user: Span::default(),
+            errors: Vec::new(),
+            endless: None,
+            implied,
+            found: HashSet::new(),
+            links: Vec::new(),
+            question: None,
+        }
+    }
+
+    /// Checks everything. Returns the functions that every program needs, and the one that runs.
+    fn run(&mut self) -> ([usize; 7], Res<Function>) {
+        self.declare_items();
+        let needed = ["reportError", "flush", "finish", "takeBox", "freeBox", "panic", "outside"].map(|name| self.core(name));
+        self.module = self.modules.len() - 1;
+        self.look_at_declarations();
+        let main = self.main();
+        // Checking an instance can add more; the list doubles as the queue.
+        let mut next = 0;
+        self.functions(&mut next);
+        self.look_at_unused();
+        self.functions(&mut next);
+        (needed, main)
+    }
+
+    fn functions(&mut self, next: &mut usize) {
+        while *next < self.instances.len() && self.endless.is_none() {
+            if matches!(self.instances[*next].state, State::Unchecked(..)) {
+                self.function(*next);
+            }
+            *next += 1;
+        }
+    }
+
     fn ast(&self) -> &'a Ast {
         &self.modules[self.module].module.ast
     }
@@ -546,13 +574,14 @@ impl<'a> Checker<'a> {
         for stmt in &m.main {
             match stmt.kind {
                 StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } if let Some(text) = self.constant_text(value) => {
+                    let (name, at) = self.declared(name);
                     self.define(name, Item::Const(self.constants.len()), m.exported.contains(&name), stmt.span);
-                    self.constants.push(Constant { module: self.module, ty, value, text });
+                    self.constants.push(Constant { module: self.module, name, at, ty, value, text });
                     self.f = Frame::new(VOID);
                     let checked = self.constant(self.constants.len() - 1).and_then(|value| self.finish(Vec::new(), value));
                     self.errors.extend(checked.err());
                 }
-                StmtKind::Let { name, .. } if m.exported.contains(&name) => {
+                StmtKind::Let { name, .. } if let (name, _) = self.declared(name) && m.exported.contains(&name) => {
                     let msg = format!("`{name}` can only be exported if it is made of numbers, text and other constants");
                     self.errors.push(Diag::new(stmt.span, msg));
                 }
@@ -676,8 +705,8 @@ impl<'a> Checker<'a> {
         self.f = Frame::new(VOID);
         let mut code = Vec::new();
         for stmt in &self.modules[self.module].module.main {
-            if !matches!(stmt.kind, StmtKind::Let { name, .. } if matches!(self.lookup(name), Some(Item::Const(_)))) {
-                code.push(self.stmt_node(*stmt)?);
+            if !matches!(stmt.kind, StmtKind::Let { name, .. } if matches!(self.lookup(self.declared(name).0), Some(Item::Const(_)))) {
+                code.push(self.statement(stmt.span, |c| c.stmt_node(*stmt))?);
             }
         }
         let ty = if code.iter().any(|e| e.ty == NEVER) { NEVER } else { VOID };
@@ -731,7 +760,7 @@ impl<'a> Checker<'a> {
             None => self.types.var(false),
         };
         if func.fails && self.f.ret == NEVER {
-            return err(func.span, "a function that can fail may return, so its result cannot be `never`");
+            self.mistake(func.span, "a function that can fail may return, so its result cannot be `never`")?;
         }
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(types) {
@@ -746,7 +775,11 @@ impl<'a> Checker<'a> {
                 let how = if p.ty.is_none() { format!("`mut {}(...)`", func.name) } else { format!("`mut {}`", p.name) };
                 self.errors.push(Diag::new(p.span, format!("`{}` changes `{}`, and others can call it, so it has to say so: {how}", func.name, p.name)));
             }
-            params.push(self.declare(p.name, ty, binding, p.span));
+            let local = self.declare(p.name, ty, binding, p.span);
+            if p.ty.is_some() {
+                self.introduce(local, p.at);
+            }
+            params.push(local);
             if let Some(default) = p.default.filter(|_| !p.takes_function()) {
                 // Each call checks it again, but a mistake should show without one.
                 self.value(default, wanted)?;
@@ -755,7 +788,7 @@ impl<'a> Checker<'a> {
         let code = self.block(func.body.expect("extern functions have no instances"), func.span)?;
         if code.ty != NEVER && !self.types.unify(self.f.ret, VOID) {
             let ret = self.show(self.f.ret);
-            return err(func.span, format!("`{}` must return {ret} on every path", func.name));
+            self.mistake(func.span, format!("`{}` must return {ret} on every path", func.name))?;
         }
         Ok(Function { fails: func.fails, ..self.finish(params, code)? })
     }
@@ -877,13 +910,14 @@ impl<'a> Checker<'a> {
         let mut locals = std::mem::take(&mut self.f.locals);
         for local in &mut locals {
             local.ty = self.types.resolve(local.ty);
-            self.can_be_stored(local.ty, local.span)?;
-            self.complete(local.ty, local.span)?;
+            let checked = self.can_be_stored(local.ty, local.span).and_then(|()| self.complete(local.ty, local.span));
+            self.go_on(checked, ())?;
         }
         let ret = self.types.resolve(self.f.ret);
-        self.complete(ret, code.span)?;
-        self.resolve(&mut code)?;
-        let locals = self.own(&params, locals, &mut code)?;
+        let checked = self.complete(ret, code.span).and_then(|()| self.resolve(&mut code));
+        self.go_on(checked, ())?;
+        // Who owns what does not change what anything is.
+        let locals = if self.question.is_some() { locals } else { self.own(&params, locals, &mut code)? };
         Ok(Function { params, ret, locals, code, fails: false })
     }
 
@@ -892,7 +926,8 @@ impl<'a> Checker<'a> {
         let mut result = Ok(());
         e.each_mut(&mut |child| {
             if result.is_ok() {
-                result = self.resolve(child);
+                let resolved = self.resolve(child);
+                result = self.go_on(resolved, ());
             }
         });
         result?;
@@ -964,6 +999,15 @@ impl<'a> Checker<'a> {
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
+        if self.question.is_none() {
+            return self.ty_kind(t);
+        }
+        self.look_at_type(t);
+        let ty = self.ty_kind(t);
+        self.go_on(ty, NEVER)
+    }
+
+    fn ty_kind(&mut self, t: TyExpr) -> Res<Ty> {
         let (name, args) = match t.kind {
             TyKind::Name(name, args) => (name, args),
             TyKind::Array(item) => {
@@ -1012,7 +1056,7 @@ impl<'a> Checker<'a> {
         let (args, module, tparams, fields) = match self.types.kind(t).clone() {
             T::Struct(id, args) => {
                 let Group { decl, module, .. } = self.structs[id];
-                (args, module, &decl.tparams, decl.fields.clone())
+                (args, module, &decl.tparams, decl.fields.iter().map(|field| (field.name, field.ty)).collect::<Vec<_>>())
             }
             T::Union(id, args) => {
                 let (decl, module) = self.unions[id];
@@ -1149,7 +1193,8 @@ impl<'a> Checker<'a> {
         } else {
             ""
         };
-        err(e.span, format!("expected {}, found {}{hint}", self.show(want), self.show(e.ty)))
+        self.mistake(e.span, format!("expected {}, found {}{hint}", self.show(want), self.show(e.ty)))?;
+        Ok(node(K::Void, NEVER, e.span))
     }
 
     /// The member of a union that a value becomes: the one of its own type, or else the only one it can be converted to.

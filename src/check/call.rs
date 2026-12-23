@@ -8,8 +8,8 @@ use crate::source::{err, Res, Span};
 use crate::types::{Ty, BOOL, I64, STR, T, VOID};
 
 /// What a call expression turned out to name.
-struct Target {
-    decl: usize,
+pub(super) struct Target {
+    pub decl: usize,
     /// Type arguments known so far: those of the struct or `extend` the function belongs to.
     targs: Vec<Ty>,
     receiver: Option<E>,
@@ -29,6 +29,7 @@ impl Checker<'_> {
             ExprKind::Generic(inner, types) => (inner, types),
             _ => (callee, List::default()),
         };
+        self.look(callee);
         let Expr { kind, span: at } = self.ast().exprs[callee];
         if let ExprKind::Ident(name) = kind
             && let Some(l) = self.local(name)
@@ -157,7 +158,11 @@ impl Checker<'_> {
         let ty = match (named.kind, hint.map(|t| (t, self.types.kind(t)))) {
             // `new Map()` where a `Map<string, i64>` is wanted.
             (TyKind::Name(name, args), Some((wanted, T::Struct(id, _))))
-                if args.ids().next().is_none() && self.lookup(name) == Some(Item::Struct(*id)) => wanted,
+                if args.ids().next().is_none() && self.lookup(name) == Some(Item::Struct(*id)) =>
+            {
+                self.look_at_type(named);
+                wanted
+            }
             _ => self.ty(named)?,
         };
         let T::Struct(id, targs) = self.types.kind(ty).clone() else {
@@ -179,7 +184,7 @@ impl Checker<'_> {
         }
     }
 
-    fn method(&mut self, mut base: E, name: Name, at: Span) -> Res<Target> {
+    pub(super) fn method(&mut self, mut base: E, name: Name, at: Span) -> Res<Target> {
         // As in TypeScript, an enum has the methods of a number, and prints as one. `inspect` shows the name instead.
         if matches!(self.types.kind(base.ty), T::Enum(_)) && !name.text().starts_with("_show") {
             base = node(K::Cast(base.into()), I64, at);
@@ -238,7 +243,7 @@ impl Checker<'_> {
         methods.find(|m| self.decls[*m].func.name == name)
     }
 
-    fn is_static(&self, decl: usize) -> bool {
+    pub(super) fn is_static(&self, decl: usize) -> bool {
         self.decls[decl].func.params.first().is_none_or(|p| p.ty.is_some())
     }
 
@@ -247,7 +252,7 @@ impl Checker<'_> {
     }
 
     /// The struct named by `id`, as in `Point.origin()`, unless a local hides it.
-    fn struct_name(&mut self, id: Id<Expr>) -> Option<usize> {
+    pub(super) fn struct_name(&mut self, id: Id<Expr>) -> Option<usize> {
         match self.ast().exprs[id].kind {
             ExprKind::Ident(name) if self.local(name).is_none() => match self.lookup(name) {
                 Some(Item::Struct(id)) => Some(id),

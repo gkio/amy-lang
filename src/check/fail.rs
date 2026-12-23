@@ -21,7 +21,7 @@ impl Checker<'_> {
     /// The local for an error that arises here, and the code that leaves with it.
     fn leave(&mut self, span: Span) -> Res<(L, E)> {
         if self.f.outer.is_some() && !self.f.caught {
-            return err(span, "an error cannot leave a function that is passed on; handle it in there");
+            self.mistake(span, "an error cannot leave a function that is passed on; handle it in there")?;
         }
         self.f.failing += 1;
         let l = self.f.error.unwrap_or_else(|| self.error_local(span));
@@ -51,7 +51,7 @@ impl Checker<'_> {
         self.f.marked = marked;
         // Whether something in generic code can fail may depend on the types.
         if self.f.failing == failing && self.targs.is_empty() {
-            return err(span, "nothing here can fail; remove `try`");
+            self.mistake(span, "nothing here can fail; remove `try`")?;
         }
         Ok(e)
     }
@@ -66,7 +66,7 @@ impl Checker<'_> {
         match error {
             Some(l) => Ok((e, l)),
             // Generic code may still need it for other types.
-            None if !self.targs.is_empty() => Ok((e, self.error_local(span))),
+            None if !self.targs.is_empty() || self.question.is_some() => Ok((e, self.error_local(span))),
             None => err(span, "nothing here can fail; remove `try`"),
         }
     }
@@ -88,7 +88,7 @@ impl Checker<'_> {
     }
 
     /// `try { ... } catch (name) { ... }`
-    pub(super) fn try_catch(&mut self, body: Block, name: Option<Name>, handler: Block, span: Span) -> Res<E> {
+    pub(super) fn try_catch(&mut self, body: Block, name: Option<Id<Expr>>, handler: Block, span: Span) -> Res<E> {
         let stmts = &self.ast().stmts[body];
         let within = Span { lo: stmts.first().map_or(span.lo, |s| s.span.lo), hi: stmts.last().map_or(span.lo, |s| s.span.hi) };
         let before = self.f.known.clone();
@@ -97,7 +97,11 @@ impl Checker<'_> {
         self.forget_changed(within);
         let handler = self.scoped(|c| {
             let value = c.unbox(error, span)?;
-            let l = c.declare(name.unwrap_or(Name::new("(error)")), value.ty, Binding::Let, span);
+            let named = name.map(|name| c.declared(name));
+            let l = c.declare(named.map_or(Name::new("(error)"), |(name, _)| name), value.ty, Binding::Let, span);
+            if let Some((_, at)) = named {
+                c.introduce(l, at);
+            }
             let start = node(K::Let(l, Some(value.into())), VOID, span);
             let block = c.block(handler, span)?;
             let ty = block.ty;
@@ -122,7 +126,7 @@ impl Checker<'_> {
             return Ok(call);
         }
         if !self.f.marked {
-            return err(span, format!("`{name}` can fail; write `try` before the expression"));
+            self.mistake(span, format!("`{name}` can fail; write `try` before the expression"))?;
         }
         let (l, leave) = self.leave(span)?;
         Ok(node(K::Check(call.into(), l, leave.into()), ty, span))

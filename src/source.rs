@@ -3,7 +3,7 @@ use crate::excerpt::{excerpt, Excerpt};
 use crate::look::{self, CYAN, INDENT, MARGIN, RESET};
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -43,7 +43,9 @@ pub struct Source {
 
 #[derive(Default)]
 pub struct Sources {
+    /// How messages name each file, and what is in it.
     files: Vec<(String, Source)>,
+    paths: Vec<PathBuf>,
     /// Where the lines of each file start.
     lines: Vec<Vec<u32>>,
 }
@@ -63,24 +65,36 @@ impl fmt::Display for Position<'_> {
 
 impl Sources {
     pub fn load(&mut self, path: &Path) -> io::Result<Source> {
-        self.add(shown(path), std::fs::read_to_string(path)?.leak(), false)
+        self.open(path, std::fs::read_to_string(path)?.leak())
+    }
+
+    /// Adds a file with this text instead of the one on the disk.
+    pub fn open(&mut self, path: &Path, text: &'static str) -> io::Result<Source> {
+        self.add(path, shown(path), text, false)
     }
 
     /// Adds a file of the standard library.
     pub fn standard(&mut self, path: &Path, text: &'static str) -> io::Result<Source> {
-        self.add(path.to_string_lossy().into(), text, true)
+        self.add(path, path.to_string_lossy().into(), text, true)
     }
 
-    fn add(&mut self, path: String, text: &'static str, standard: bool) -> io::Result<Source> {
+    fn add(&mut self, path: &Path, shown: String, text: &'static str, standard: bool) -> io::Result<Source> {
         // One past the previous end, so end-of-file positions stay distinct.
         let base = self.files.last().map_or(0, |(_, s)| s.base as usize + s.text.len() + 1);
         if base + text.len() >= u32::MAX as usize {
             return Err(io::Error::other("the program's source exceeds 4 GB"));
         }
         let source = Source { text, base: base as u32, standard };
-        self.files.push((path, source));
+        self.files.push((shown, source));
+        self.paths.push(path.into());
         self.lines.push([0].into_iter().chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1)).collect());
         Ok(source)
+    }
+
+    /// The file that `span` is in, and where that was read from.
+    pub fn source(&self, span: Span) -> (&Path, Source) {
+        let file = self.file(span);
+        (&self.paths[file], self.files[file].1)
     }
 
     /// The number of the file.
@@ -162,7 +176,7 @@ mod tests {
 
     fn report(text: &'static str, lo: u32, hi: u32, columns: usize) -> String {
         let mut sources = Sources::default();
-        sources.add("a.amy".into(), text, false).unwrap();
+        sources.open(Path::new("a.amy"), text).unwrap();
         let report = sources.report(&Diag::new(Span { lo, hi }, "it is wrong"), columns);
         look::plain(&report)
     }

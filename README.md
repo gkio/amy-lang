@@ -76,8 +76,23 @@ amy run hello.amy
 | `amy watch file.amy [args]` | run again whenever a file of the program changes; does not optimize, to start sooner |
 | `amy build file.amy -o out` | make an executable that needs nothing else |
 | `amy ir file.amy` | show the generated LLVM IR |
+| `amy lsp` | answer an editor while you type |
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks.
+
+### In VS Code
+
+The extension shows errors, types and definitions, and completes names while you type. It needs [Node.js](https://nodejs.org) to build.
+
+```sh
+cargo install --path . --locked     # puts `amy` where VS Code finds it
+cd editors/vscode && npm ci && npm run package
+code --install-extension ../../target/amy.vsix
+```
+
+[Language server](docs/language-server.md) has the setup for other editors, and what to do if something does not work.
+
+### More
 
 There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server, and
 [`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses.
@@ -312,7 +327,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Files** | whole files, folders | reading and writing in parts |
 | **Network** | a server for HTTP/1.1 | HTTPS, time limits, sockets, requests to others |
 | **Concurrency** | | threads, async |
-| **Tools** | `run`, `watch`, `build`, `--sanitize` | formatter, language server, packages |
+| **Tools** | `run`, `watch`, `build`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |
 
 Not planned: classes with inheritance, prototypes, `any`, `undefined` and `eval`.
@@ -326,11 +341,12 @@ Not planned: classes with inheritance, prototypes, `any`, `undefined` and `eval`
   </picture>
 </p>
 
-The compiler is written in Rust without dependencies, the standard library in Amy. Checking takes a few milliseconds, and
-almost all the rest is `clang`.
+The compiler is written in Rust, the standard library in Amy. The only dependency is `serde_json`, for the language
+server. Checking takes a few milliseconds, and almost all the rest is `clang`.
 
 - [SPEC.md](SPEC.md): the language
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the compiler works, and why
+- [Language server](docs/language-server.md): editors, how it works, and [how fast it is](benchmarks/lsp/README.md)
 - [RESEARCH.md](RESEARCH.md): what was learned from other compilers and libraries
 - [BENCHMARKS.md](BENCHMARKS.md): measurements
 

@@ -109,6 +109,11 @@ impl Types {
         t
     }
 
+    /// The types with a name that the program cannot declare.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        NAMED.iter().map(|(name, _)| *name)
+    }
+
     pub fn named(name: &str) -> Option<Ty> {
         NAMED.iter().position(|(n, _)| *n == name).map(|i| Ty(i as u32))
     }

@@ -697,7 +697,6 @@ headers in answers or HTTPS yet, so do not put it on the internet without anothe
 
 These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
 destructuring, `finally`, errors that leave an arrow function,
-threads, async, sockets, HTTP requests to others, regular expressions, a formatter, a language server and a package
-manager.
+threads, async, sockets, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

@@ -1,0 +1,139 @@
+{
+  "name": "Amy",
+  "scopeName": "source.amy",
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        { "include": "#block" },
+        { "include": "#members" },
+        { "include": "#declarations" },
+        { "include": "#words" },
+        { "include": "#names" },
+        { "include": "#operators" }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.amy", "match": "//[/!].*$" },
+        { "name": "comment.line.double-slash.amy", "match": "//.*$" },
+        { "name": "comment.block.amy", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.double.amy", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#escapes" }] },
+        { "name": "string.quoted.single.amy", "begin": "'", "end": "'|$", "patterns": [{ "include": "#escapes" }] },
+        {
+          "name": "string.template.amy",
+          "begin": "`",
+          "end": "`",
+          "patterns": [
+            { "include": "#escapes" },
+            {
+              "name": "meta.template.expression.amy",
+              "contentName": "meta.embedded.line.amy",
+              "begin": "\\$\\{",
+              "end": "\\}",
+              "beginCaptures": { "0": { "name": "punctuation.definition.template-expression.begin.amy" } },
+              "endCaptures": { "0": { "name": "punctuation.definition.template-expression.end.amy" } },
+              "patterns": [{ "include": "#code" }]
+            }
+          ]
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        { "name": "constant.character.escape.amy", "match": "\\\\(?:[ntr0\\\\\"'`$]|u\\{[0-9A-Fa-f]+\\})" },
+        { "name": "invalid.illegal.escape.amy", "match": "\\\\." }
+      ]
+    },
+    "numbers": {
+      "name": "constant.numeric.amy",
+      "match": "(?<![\\w$])(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?)(?![\\w$])"
+    },
+    "block": {
+      "comment": "Pairs braces, so that a `}` inside `${ }` does not end the template expression.",
+      "begin": "\\{",
+      "end": "\\}",
+      "beginCaptures": { "0": { "name": "punctuation.definition.block.amy" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.block.amy" } },
+      "patterns": [{ "include": "#code" }]
+    },
+    "members": {
+      "comment": "After a `.` and as the name of a method, keywords are plain names.",
+      "patterns": [
+        {
+          "match": "(\\.)\\s*([A-Za-z_$][\\w$]*)(?=(?:<[\\w$\\s,|<>\\[\\]]*>)?\\()",
+          "captures": { "1": { "name": "punctuation.accessor.amy" }, "2": { "name": "entity.name.function.amy" } }
+        },
+        {
+          "match": "(\\.)\\s*([A-Za-z_$][\\w$]*)",
+          "captures": { "1": { "name": "punctuation.accessor.amy" }, "2": { "name": "variable.other.property.amy" } }
+        },
+        { "name": "entity.name.function.amy", "match": "\\bnew(?=\\()" }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(?:(extern)\\s+)?(function)\\s+([A-Za-z_$][\\w$]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.amy" },
+            "2": { "name": "storage.type.function.amy" },
+            "3": { "name": "entity.name.function.amy" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|type(?=\\s+[A-Za-z_$][\\w$]*\\s*[=<]))\\s+([A-Za-z_$][\\w$]*)",
+          "captures": { "1": { "name": "storage.type.amy" }, "2": { "name": "entity.name.type.amy" } }
+        },
+        {
+          "match": "\\b(const|let|mut)\\s+([A-Za-z_$][\\w$]*)\\s+(of|in)\\b",
+          "captures": {
+            "1": { "name": "storage.type.amy" },
+            "2": { "name": "variable.other.readwrite.amy" },
+            "3": { "name": "keyword.control.loop.amy" }
+          }
+        }
+      ]
+    },
+    "words": {
+      "comment": "The first six patterns are names everywhere else, so they look at what follows.",
+      "patterns": [
+        { "name": "storage.type.amy", "match": "^\\s*extend(?=\\s*<|\\s+[A-Za-z_$])" },
+        { "name": "storage.modifier.amy", "match": "\\b(?:mut|own|static)(?=\\s+[A-Za-z_$])" },
+        { "name": "storage.modifier.amy", "match": "\\bref(?=\\s+[A-Za-z_$(])" },
+        { "name": "keyword.control.import.amy", "match": "\\bfrom(?=\\s*[\"'])" },
+        { "name": "support.type.primitive.amy", "match": "\\b(?:i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|never)\\b(?![(:])" },
+        { "name": "support.function.amy", "match": "\\b(?:print|panic|parseInt|parseFloat|__\\w+)(?=(?:<[\\w$\\s,|<>\\[\\]]*>)?\\()" },
+        { "name": "keyword.control.import.amy", "match": "\\b(?:import|export)\\b" },
+        { "name": "keyword.control.amy", "match": "\\b(?:break|case|catch|continue|default|else|for|if|match|return|switch|throw|try|while)\\b" },
+        { "name": "keyword.control.unsafe.amy", "match": "\\bunsafe\\b" },
+        { "name": "keyword.operator.expression.as.amy", "match": "\\bas\\b" },
+        { "name": "keyword.operator.expression.instanceof.amy", "match": "\\binstanceof\\b" },
+        { "name": "keyword.operator.new.amy", "match": "\\bnew\\b" },
+        { "name": "storage.type.amy", "match": "\\b(?:const|enum|function|let|struct)\\b" },
+        { "name": "constant.language.amy", "match": "\\b(?:false|null|true)\\b" },
+        { "name": "variable.language.this.amy", "match": "\\bthis\\b" }
+      ]
+    },
+    "names": {
+      "patterns": [
+        { "name": "entity.name.function.amy", "match": "[A-Za-z_$][\\w$]*(?=(?:<[\\w$\\s,|<>\\[\\]]*>)?\\()" },
+        { "name": "entity.name.type.amy", "match": "\\b[A-Z][\\w$]*" },
+        { "name": "variable.other.readwrite.amy", "match": "[A-Za-z_$][\\w$]*" }
+      ]
+    },
+    "operators": {
+      "comment": "A lone `<` or `>` is an operator only after a space; otherwise it brackets types.",
+      "patterns": [
+        { "name": "keyword.operator.amy", "match": "=>|<<=?|>>=|[!=]==?|[-+*/%&|^<>]=|\\+\\+|--|&&|\\|\\||\\?\\?|[-+*/%&|^~!=?]|(?<=\\s)(?:>>|[<>])" }
+      ]
+    }
+  }
+}

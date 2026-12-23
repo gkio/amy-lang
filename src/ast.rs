@@ -40,16 +40,23 @@ pub struct Import {
 pub struct Struct {
     pub name: Name,
     pub tparams: Vec<Name>,
-    pub fields: Vec<(Name, TyExpr)>,
+    pub fields: Vec<Field>,
     pub methods: Vec<Func>,
     pub exported: bool,
+    pub span: Span,
+}
+
+pub struct Field {
+    pub name: Name,
+    pub ty: TyExpr,
+    /// The name.
     pub span: Span,
 }
 
 /// `enum Color { Red, Green }`: numbers with names, from 0.
 pub struct Enum {
     pub name: Name,
-    pub members: Vec<Name>,
+    pub members: Vec<(Name, Span)>,
     pub exported: bool,
     pub span: Span,
 }
@@ -95,7 +102,9 @@ pub struct Param {
     pub default: Option<Id<Expr>>,
     /// Whether the function may put another value in its place, rather than just change something in it.
     pub replaced: bool,
+    /// Where it starts, and where its name is.
     pub span: Span,
+    pub at: Span,
 }
 
 impl Param {
@@ -146,25 +155,26 @@ pub enum Bind {
     Mut,
 }
 
+/// The names of variables are stored as expressions, which know their place.
 #[derive(Clone, Copy)]
 pub enum StmtKind {
-    Let { bind: Bind, name: Name, ty: Option<Id<TyExpr>>, init: Option<Id<Expr>> },
+    Let { bind: Bind, name: Id<Expr>, ty: Option<Id<TyExpr>>, init: Option<Id<Expr>> },
     Expr(Id<Expr>),
     If(Id<Expr>, Block, Block),
     While(Id<Expr>, Block),
     For { init: Option<Id<Stmt>>, cond: Option<Id<Expr>>, step: Option<Id<Expr>>, body: Block },
-    ForOf { bind: Bind, name: Name, iter: Id<Expr>, body: Block },
-    /// `for (const [key, value] of map)`. Both names are stored as expressions, which know their place.
+    ForOf { bind: Bind, name: Id<Expr>, iter: Id<Expr>, body: Block },
+    /// `for (const [key, value] of map)`
     ForEntries { key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block },
     /// `for (const k in x)`: unrolled over the fields of a struct at compile time.
-    ForIn { name: Name, object: Id<Expr>, body: Block },
+    ForIn { name: Id<Expr>, object: Id<Expr>, body: Block },
     Switch(Id<Expr>, List<Arm>),
     Return(Option<Id<Expr>>),
     Break,
     Continue,
     Throw(Id<Expr>),
     /// The name is that of the error, if the handler uses it.
-    Try { body: Block, name: Option<Name>, handler: Block },
+    Try { body: Block, name: Option<Id<Expr>>, handler: Block },
     Block(Block),
     Unsafe(Block),
 }
@@ -227,6 +237,8 @@ pub enum ExprKind {
     Null,
     This,
     Ident(Name),
+    /// Nothing, where an expression belongs. Only in a file that someone is still writing.
+    Missing,
     Array(List<Expr>),
     Object(List<(Name, Id<Expr>)>),
     Arrow(Id<Arrow>),

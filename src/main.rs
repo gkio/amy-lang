@@ -12,6 +12,7 @@ mod lex;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod load;
 mod look;
+mod lsp;
 mod parse;
 mod places;
 mod pool;
@@ -32,6 +33,7 @@ const USAGE: &str = "usage:
                                    without optimizing, to start sooner
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
+  amy lsp                          answer an editor on standard input and output
 
   --sanitize, right after the command, makes the program report invalid memory accesses and
   memory it never freed. It runs slower and is meant for testing `unsafe` code.
@@ -62,6 +64,9 @@ fn main() -> ExitCode {
         ["watch", file, ref rest @ ..] => watch::watch(file, if sanitize { Mode::Sanitized } else { Mode::Quick }, rest).map(|never| match never {}),
         ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["lsp"] | ["lsp", "--stdio"] => Ok(lsp::serve()),
+        // Not for people: one of the processes that work for the one above.
+        ["lsp", "--worker"] => Ok(on_big_stack(lsp::work)),
         ["ir", file] => compile(file, mode, &mut Vec::new()).map(|ir| {
             print!("{ir}");
             ExitCode::SUCCESS

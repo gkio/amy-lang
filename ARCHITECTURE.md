@@ -1,7 +1,7 @@
 # Architecture
 
-The compiler is written in Rust and has no dependencies. It turns a program into LLVM IR as text and
-hands that to `clang`, which optimises and links it.
+The compiler is written in Rust. Its only dependency is `serde_json`, for the language server. It turns a
+program into LLVM IR as text and hands that to `clang`, which optimises and links it.
 
 ```
 source → tokens → syntax tree → typed tree → typed tree with explicit drops → LLVM IR → clang → binary
@@ -22,6 +22,8 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check/inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
 | `places.rs` | what a program knows about its source, for reports of failures |
+| `check/ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
+| `lsp.rs`, `lsp/` | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
 | `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `std/*.amy` | the standard library, written in Amy and built into the compiler |

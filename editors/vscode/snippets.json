@@ -1,0 +1,27 @@
+{
+  "Print": { "prefix": "print", "body": "print($0)", "description": "Print a value" },
+  "Function": { "prefix": "function", "body": ["function ${1:name}(${2:x: i64}): ${3:i64} {", "\t$0", "}"], "description": "Declare a function" },
+  "Struct": { "prefix": "struct", "body": ["struct ${1:Name} {", "\t${2:field}: ${3:i64}$0", "}"], "description": "Declare a struct" },
+  "Extend": { "prefix": "extend", "body": ["extend ${1:string} {", "\t${2:name}(): ${3:bool} { return $0 }", "}"], "description": "Add methods to a type" },
+  "If": { "prefix": "if", "body": ["if (${1:condition}) {", "\t$0", "}"], "description": "Run code if a condition holds" },
+  "For of": { "prefix": "forof", "body": ["for (const ${1:item} of ${2:items}) {", "\t$0", "}"], "description": "Loop over an array" },
+  "For": { "prefix": "for", "body": ["for (let ${1:i} = 0; $1 < ${2:n}; $1++) {", "\t$0", "}"], "description": "Loop over numbers" },
+  "While": { "prefix": "while", "body": ["while (${1:condition}) {", "\t$0", "}"], "description": "Loop while a condition holds" },
+  "Import": { "prefix": "import", "body": "import { ${2:readFile} } from \"${1:fs}\"", "description": "Import from a file or the standard library" },
+  "Unsafe": { "prefix": "unsafe", "body": ["unsafe {", "\t$0", "}"], "description": "Call C functions and use Ptr<T>" },
+  "Extern": { "prefix": "extern", "body": "extern function ${1:name}($2): ${3:i32}", "description": "Declare a C function" },
+  "Server": {
+    "prefix": "server",
+    "body": [
+      "import { serve } from \"http\"",
+      "",
+      "let server = serve(${1:8080})",
+      "if (server == null) panic(\"port $1 is taken\")",
+      "while (true) {",
+      "\tconst request = server.next()",
+      "\tserver.respond(request, ${2:\"Hello\"})",
+      "}"
+    ],
+    "description": "A web server"
+  }
+}
