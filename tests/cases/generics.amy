@@ -1,9 +1,7 @@
 import { double } from "./lib/math";
 import { Square, doubled } from "./lib/shapes";
 
-extern function putchar(c: i32): i32;
-function digits(n: i64) { if (n >= 10) digits(n / 10); unsafe { putchar((n % 10) as i32 + 48); } }
-function show(n: i64) { digits(n); unsafe { putchar(10); } }
+import { show } from "./lib/show";
 
 struct Pair<A, B> {
   a: A

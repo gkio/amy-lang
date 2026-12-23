@@ -1,0 +1,7 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function two<T>(mut x: T, y: T) {}
+const a = Box.new(1);
+see(see(a) == 1 ? a : Box.new(2));
+//! 6: would be freed before it is used

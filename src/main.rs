@@ -18,6 +18,9 @@ const USAGE: &str = "usage:
   amy run <file.amy> [args...]     compile and run
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
+
+  --sanitize, right after the command, makes the program report invalid memory accesses and
+  memory it never freed. It runs slower and is meant for testing `unsafe` code.
 ";
 
 /// The compiler recurses over syntax trees, whose depth the parser bounds. This is enough stack
@@ -31,12 +34,16 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let mut args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let sanitize = args.get(1) == Some(&"--sanitize");
+    if sanitize {
+        args.remove(1);
+    }
     let result = match args[..] {
-        ["run", file, ref rest @ ..] => run(file, rest),
-        ["build", file] => build(file, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
-        ["build", file, "-o", output] => build(file, Path::new(output)).map(|()| ExitCode::SUCCESS),
-        ["ir", file] => on_big_stack(|| build::compile(file)).map(|ir| {
+        ["run", file, ref rest @ ..] => run(file, sanitize, rest),
+        ["build", file] => build(file, sanitize, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
+        ["build", file, "-o", output] => build(file, sanitize, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["ir", file] => on_big_stack(|| build::compile(file, sanitize)).map(|ir| {
             print!("{ir}");
             ExitCode::SUCCESS
         }),
@@ -51,14 +58,14 @@ fn main() -> ExitCode {
     })
 }
 
-fn build(file: &str, output: &Path) -> Result<(), String> {
-    let ir = on_big_stack(|| build::compile(file))?;
-    build::link(&ir, output)
+fn build(file: &str, sanitize: bool, output: &Path) -> Result<(), String> {
+    let ir = on_big_stack(|| build::compile(file, sanitize))?;
+    build::link(&ir, output, sanitize)
 }
 
-fn run(file: &str, args: &[&str]) -> Result<ExitCode, String> {
+fn run(file: &str, sanitize: bool, args: &[&str]) -> Result<ExitCode, String> {
     let program = std::env::temp_dir().join(format!("amy-{}", std::process::id()));
-    build(file, &program)?;
+    build(file, sanitize, &program)?;
     let status = Command::new(&program).args(args).status();
     // The program has finished; failing to clean up must not hide its result.
     let _ = std::fs::remove_file(&program);

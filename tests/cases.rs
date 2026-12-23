@@ -1,7 +1,9 @@
 //! Compiles and runs every program in `tests/cases`. A file states what it expects:
 //! `//= text` is a line of standard output, `//! text` must appear in standard error (and makes
 //! failure the expected result), and `//! 12: text` also pins the reported line. `//? one report`
-//! means a single mistake must not surface twice.
+//! means a single mistake must not surface twice. Programs that compile also run sanitized, which
+//! fails on invalid memory accesses and leaks. Those named `sanitize_*` have such a mistake on
+//! purpose and run only that way.
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,9 +13,9 @@ use std::time::{Duration, Instant};
 /// Far above any healthy case, so a hang fails quickly and by name.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
 
-fn run(path: &Path) -> Result<Output, String> {
+fn run(path: &Path, flags: &[&str]) -> Result<Output, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
-    let mut child = command.arg("run").arg(path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = command.arg("run").args(flags).arg(path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > TIME_LIMIT {
@@ -27,9 +29,20 @@ fn run(path: &Path) -> Result<Output, String> {
 }
 
 fn check(path: &Path) -> Result<(), String> {
+    let name = path.file_name().unwrap().to_string_lossy();
+    if !name.starts_with("sanitize_") {
+        check_with(path, &[])?;
+    }
+    if name.starts_with("fail_") {
+        return Ok(());
+    }
+    check_with(path, &["--sanitize"]).map_err(|e| format!("sanitized: {e}"))
+}
+
+fn check_with(path: &Path, flags: &[&str]) -> Result<(), String> {
     let source = std::fs::read_to_string(path).unwrap();
     let expected = |tag| source.lines().filter_map(move |l| l.trim_start().strip_prefix(tag));
-    let output = run(path)?;
+    let output = run(path, flags)?;
     let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let wanted: String = expected("//= ").map(|l| format!("{l}\n")).collect();
     if stdout != wanted {

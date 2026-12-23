@@ -1,16 +1,4 @@
-extern function putchar(c: i32): i32;
-
-function put(c: i32) { unsafe { putchar(c); } }
-
-function digits(n: u64) {
-  if (n >= 10) digits(n / 10);
-  put((n % 10) as i32 + 48);
-}
-
-function show(n: i64) {
-  if (n < 0) { put(45); digits(0 - n as u64); } else { digits(n as u64); }
-  put(10);
-}
+import { show } from "./lib/show";
 
 function fib(n: i64): i64 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 show(fib(20));
@@ -92,3 +80,8 @@ show(false && crash() ? 1 : 2);
 //= 2
 show(true || crash() ? 3 : 4);
 //= 3
+
+// `as` converts `-x`, not only `x`.
+const five: i32 = 5;
+show((-five as u8) as i64);
+//= 251

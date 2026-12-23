@@ -1,0 +1,9 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function two<T>(mut x: T, y: T) {}
+function g(x: List<i64>, y: i64) {}
+let a = new List<i64>();
+a.push(1);
+g(a, a.pop());
+//! 8: cannot change `a` here

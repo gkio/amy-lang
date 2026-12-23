@@ -713,7 +713,7 @@ impl Parser<'_> {
 
     fn binary(&mut self, min: u8) -> Res<Expr> {
         let lo = self.span();
-        let mut left = self.unary()?;
+        let mut left = self.cast()?;
         while let Tok::Sym(sym) = self.peek() {
             if sym == Gt && self.joined(Ge) {
                 break; // `>>=`
@@ -736,22 +736,26 @@ impl Parser<'_> {
         Ok(left)
     }
 
+    /// `as` binds tighter than `*` and looser than `-`: it converts one signed operand, not a
+    /// whole product.
+    fn cast(&mut self) -> Res<Expr> {
+        let lo = self.span();
+        let mut e = self.unary()?;
+        while self.eat(As) {
+            let ty = self.ty_postfix()?;
+            let (value, ty) = (self.add(e), self.ast.types.add(ty));
+            e = self.node(lo, ExprKind::Cast(value, ty));
+        }
+        Ok(e)
+    }
+
     fn unary(&mut self) -> Res<Expr> {
         let lo = self.span();
         let op = match self.peek() {
             Tok::Sym(Minus) => UnOp::Neg,
             Tok::Sym(Bang) => UnOp::Not,
             Tok::Sym(Tilde) => UnOp::BitNot,
-            _ => {
-                let mut e = self.postfix()?;
-                // Binds tighter than `*`: a cast converts one operand, not a whole product.
-                while self.eat(As) {
-                    let ty = self.ty_postfix()?;
-                    let (value, ty) = (self.add(e), self.ast.types.add(ty));
-                    e = self.node(lo, ExprKind::Cast(value, ty));
-                }
-                return Ok(e);
-            }
+            _ => return self.postfix(),
         };
         self.bump();
         let e = self.nested(Self::unary)?;

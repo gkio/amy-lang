@@ -1,0 +1,7 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function two<T>(mut x: T, y: T) {}
+const a = Box.new(1);
+for (let i = 0; i < 2; i++) { if (i == 0) { eat(a); continue; } }
+//! 6: `a` is moved inside a loop

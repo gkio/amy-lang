@@ -1,0 +1,2 @@
+struct S { drop() {} }
+//! 1: must be declared as `mut drop()`

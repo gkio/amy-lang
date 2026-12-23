@@ -1,0 +1,6 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function two<T>(mut x: T, y: T) {}
+function f(b: Box<i64>) { eat(b); }
+//! 5: `b` is borrowed; declare the parameter `own`

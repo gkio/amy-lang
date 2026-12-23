@@ -1,0 +1,15 @@
+extern function write(file: i32, bytes: Ptr<u8>, length: i64): i64;
+
+function put(byte: u8) { unsafe { write(1, __address(byte), 1); } }
+
+function digits(n: u64) {
+  if (n >= 10) digits(n / 10);
+  put((n % 10) as u8 + 48);
+}
+
+/// Prints without a buffer, so the sanitizer sees no memory but the program's own.
+export function show(n: i64) {
+  // The smallest i64 has no positive counterpart, but its wrapped bits read as u64 do.
+  if (n < 0) { put(45); digits(-n as u64); } else digits(n as u64);
+  put(10);
+}

@@ -1,0 +1,8 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function two<T>(mut x: T, y: T) {}
+const list = new List<i64>();
+eat(list);
+const n = list.length;
+//! 7: `list` no longer has a value here

@@ -1,0 +1,4 @@
+extern function malloc(size: i64): Ptr<i64>;
+extern function free(p: Ptr<i64>): void;
+unsafe { const p = malloc(8); p[0] = 5; }
+//! some memory was not freed

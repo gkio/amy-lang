@@ -1,11 +1,11 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
 use super::{node, Checker, Item};
 use crate::ast::*;
-use crate::hir::{Callee, E, K};
+use crate::hir::{Callee, Intrinsic, E, K};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, T};
+use crate::types::{Ty, BOOL, I64, T, VOID};
 
 /// What a call expression turned out to name.
 struct Target {
@@ -25,6 +25,7 @@ impl Checker<'_> {
         let target = match kind {
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(Item::Func(decl)) => Target { decl, targs: Vec::new(), receiver: None },
+                None if name.text().starts_with("__") => return self.intrinsic(name, explicit, args, span),
                 _ => return err(at, format!("`{name}` is not a function")),
             },
             ExprKind::Member(base, name) => match self.struct_name(base) {
@@ -40,6 +41,45 @@ impl Checker<'_> {
             _ => return err(at, "this is not a function"),
         };
         self.finish_call(target, explicit, args, hint, span)
+    }
+
+    fn intrinsic(&mut self, name: Name, targs: List<TyExpr>, args: List<Expr>, span: Span) -> Res<E> {
+        use Intrinsic::*;
+        let (kind, wants_type, wants) = match name.text() {
+            "__size" => (Size, true, 0),
+            "__needsDrop" => (NeedsDrop, true, 0),
+            "__read" => (Read, false, 1),
+            "__write" => (Write, false, 2),
+            "__drop" => (Drop, false, 1),
+            "__address" => (Address, false, 1),
+            _ => return err(span, format!("`{name}` is not a function")),
+        };
+        if targs.ids().len() != wants_type as usize || args.ids().len() != wants {
+            return err(span, format!("`{name}` takes {} type arguments and {wants} arguments", wants_type as usize));
+        }
+        if let Some(ty) = targs.ids().next() {
+            let ty = self.ty(self.ast().types[ty])?;
+            return Ok(node(K::Intrinsic(kind, ty, Vec::new()), if kind == Size { I64 } else { BOOL }, span));
+        }
+        if !self.in_unsafe() {
+            return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));
+        }
+        let mut args = args.ids();
+        let place = self.expr(args.next().unwrap(), None)?;
+        if !place.is_place() {
+            return err(place.span, format!("`{name}` needs a place in memory"));
+        }
+        let held = place.ty;
+        let mut checked = vec![place];
+        if let Some(value) = args.next() {
+            checked.push(self.value(value, held)?);
+        }
+        let ty = match kind {
+            Read => held,
+            Address => self.types.add(T::Ptr(held)),
+            _ => VOID,
+        };
+        Ok(node(K::Intrinsic(kind, held, checked), ty, span))
     }
 
     /// `new Point(1, 2)` calls the static method `new` of `Point`.
@@ -84,12 +124,13 @@ impl Checker<'_> {
         }
         match found {
             Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
+            Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
             Some((decl, targs)) => Ok(Target { decl, targs, receiver: Some(base) }),
             None => err(at, format!("{} has no method `{name}`", self.show(base.ty))),
         }
     }
 
-    fn find_method(&self, mut methods: std::ops::Range<usize>, name: Name) -> Option<usize> {
+    pub(super) fn find_method(&self, mut methods: std::ops::Range<usize>, name: Name) -> Option<usize> {
         methods.find(|m| self.decls[*m].func.name == name)
     }
 

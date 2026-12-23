@@ -33,8 +33,6 @@ pub enum K {
     Borrow(B, bool),
     Un(UnOp, B),
     Bin(BinOp, B, B),
-    And(B, B),
-    Or(B, B),
     Cast(B),
     IsNull(B),
     Some(B),
@@ -45,6 +43,9 @@ pub enum K {
     Array(Vec<E>),
     Closure(usize),
     Assign(B, B),
+    /// Drops what the place holds, then assigns.
+    Replace(B, B),
+    Drop(B),
     OpAssign(BinOp, B, B),
     Let(L, Option<B>),
     If(B, B, B),
@@ -69,18 +70,17 @@ pub enum Callee {
     Extern(usize),
 }
 
+/// The primitives unsafe code is built on, applied to a type or a place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Intrinsic {
     Size,
     NeedsDrop,
-    /// Moves a value out of memory without marking it moved.
+    /// Moves the value out and leaves the place as if it were empty.
     Read,
-    /// Stores without dropping the previous contents.
+    /// Fills an empty place, dropping nothing.
     Write,
-    DropAt,
-    Addr,
-    View,
-    Zeroed,
+    Drop,
+    Address,
 }
 
 pub struct Local {
@@ -112,8 +112,8 @@ macro_rules! children {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Closure(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue => {}
             K::Field(a, _) | K::Unwrap(a) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
-            | K::Some(a) | K::Let(_, Some(a)) | K::Return(Some(a)) | K::Throw(a) => $f(a),
-            K::Index(a, b) | K::Bin(_, a, b) | K::And(a, b) | K::Or(a, b) | K::Assign(a, b) | K::OpAssign(_, a, b)
+            | K::Some(a) | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) | K::Throw(a) => $f(a),
+            K::Index(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
             | K::Try(a, _, b) => {
                 $f(a);
                 $f(b);

@@ -19,12 +19,21 @@ pub fn layouts(types: &Types, fields: &HashMap<Ty, Fields>) -> HashMap<Ty, Layou
     done
 }
 
-fn size_align(types: &Types, fields: &HashMap<Ty, Fields>, done: &mut HashMap<Ty, Layout>, t: Ty) -> (u64, u64) {
+/// The size, and alignment, of a type that fits in a register; `None` for structs.
+pub fn scalar_size(types: &Types, t: Ty) -> Option<u64> {
     match types.kind(t) {
-        T::Bool => return (1, 1),
-        T::Int { bits, .. } | T::Float(bits) => return (*bits as u64 / 8, *bits as u64 / 8),
-        T::Struct(..) => {}
-        t => unreachable!("{t:?} cannot be stored in a struct"),
+        T::Void | T::Never => Some(0),
+        T::Bool => Some(1),
+        T::Int { bits, .. } | T::Float(bits) => Some(*bits as u64 / 8),
+        T::Ptr(_) | T::Ref(_) | T::Mut(_) => Some(8),
+        T::Struct(..) => None,
+        t => unreachable!("{t:?} has no size yet"),
+    }
+}
+
+fn size_align(types: &Types, fields: &HashMap<Ty, Fields>, done: &mut HashMap<Ty, Layout>, t: Ty) -> (u64, u64) {
+    if let Some(size) = scalar_size(types, t) {
+        return (size, size);
     }
     if let Some(layout) = done.get(&t) {
         return (layout.size, layout.align);

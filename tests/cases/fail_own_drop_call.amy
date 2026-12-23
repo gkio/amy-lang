@@ -1,0 +1,7 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function two<T>(mut x: T, y: T) {}
+let a = Box.new(1);
+a.drop();
+//! 6: `drop` runs by itself

@@ -4,6 +4,7 @@
 //! one pass for generic and plain code, and every type in the output is concrete.
 mod body;
 mod call;
+mod own;
 
 use crate::ast::*;
 use crate::hir::{Body, Callee, Function, Local, E, K, L};
@@ -35,9 +36,40 @@ pub struct Program {
     /// `f`, or `Point.f` for a method. Instances of one generic function share a name.
     pub names: Vec<String>,
     pub externs: Vec<Extern>,
-    /// Fields of every struct type in use.
-    pub fields: HashMap<Ty, Fields>,
+    pub shapes: Shapes,
     pub main: Function,
+}
+
+/// What the struct types in use are made of.
+#[derive(Default)]
+pub struct Shapes {
+    pub fields: HashMap<Ty, Fields>,
+    /// For types with a `drop` method, the function it became.
+    pub drops: HashMap<Ty, usize>,
+    /// Whether each struct type needs dropping. Remembered, since a small type can contain the
+    /// same type a great many times over.
+    needs_drop: HashMap<Ty, bool>,
+}
+
+impl Shapes {
+    /// Whether something must happen when a value of type `t` goes away. Such values have one
+    /// owner and are moved; all others are copied.
+    pub fn needs_drop(&self, t: Ty) -> bool {
+        self.needs_drop.get(&t) == Some(&true)
+    }
+
+    /// Works out `needs_drop` for a type whose fields are recorded.
+    fn settle(&mut self, t: Ty) -> bool {
+        if let Some(known) = self.needs_drop.get(&t) {
+            return *known;
+        }
+        let Some(fields) = self.fields.get(&t).cloned() else { return false };
+        // Ends the recursion for a type that contains itself, which is an error reported elsewhere.
+        self.needs_drop.insert(t, false);
+        let needs_drop = self.drops.contains_key(&t) || fields.iter().any(|(_, f)| self.settle(*f));
+        self.needs_drop.insert(t, needs_drop);
+        needs_drop
+    }
 }
 
 pub struct Extern {
@@ -57,7 +89,7 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         decls: Vec::new(),
         structs: Vec::new(),
         extends: Vec::new(),
-        fields: HashMap::new(),
+        shapes: Shapes::default(),
         externs: Vec::new(),
         extern_ids: HashMap::new(),
         instances: Vec::new(),
@@ -92,7 +124,7 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         State::Done(function) => *function,
         _ => unreachable!("unchecked function without an error"),
     });
-    Ok(Program { functions: functions.collect(), types: c.types, names, externs: c.externs, fields: c.fields, main })
+    Ok(Program { functions: functions.collect(), types: c.types, names, externs: c.externs, shapes: c.shapes, main })
 }
 
 struct Checker<'a> {
@@ -105,7 +137,7 @@ struct Checker<'a> {
     decls: Vec<Decl<'a>>,
     structs: Vec<Group<&'a Struct>>,
     extends: Vec<Group<&'a Extend>>,
-    fields: HashMap<Ty, Fields>,
+    shapes: Shapes,
     externs: Vec<Extern>,
     extern_ids: HashMap<usize, usize>,
     instances: Vec<Instance>,
@@ -225,6 +257,13 @@ impl<'a> Checker<'a> {
                 let index = self.structs.len();
                 self.define(s.name, Item::Struct(index), s.exported, s.span);
                 let methods = self.declare_methods(&s.methods, Owner::Struct(index));
+                if let Some(drop) = s.methods.iter().find(|m| m.name.text() == "drop") {
+                    let takes_this = drop.params.first().is_some_and(|p| p.ty.is_none() && p.mode == Mode::Mut);
+                    if !takes_this || drop.params.len() > 1 || drop.returns_value || !drop.tparams.is_empty() {
+                        let msg = "`drop` must be declared as `mut drop()` and return nothing";
+                        self.errors.push(Diag::new(drop.span, msg));
+                    }
+                }
                 self.structs.push(Group { decl: s, module: id, methods });
             }
             for e in &m.extends {
@@ -232,8 +271,8 @@ impl<'a> Checker<'a> {
                 self.extends.push(Group { decl: e, module: id, methods });
             }
             if let (Some(stmt), true) = (m.main.first(), id + 1 < self.modules.len()) {
-                let msg = "only the file being run can have top-level statements".into();
-                self.errors.push(Diag { span: stmt.span, msg });
+                let msg = "only the file being run can have top-level statements";
+                self.errors.push(Diag::new(stmt.span, msg));
             }
         }
         for (id, loaded) in self.modules.iter().enumerate() {
@@ -245,7 +284,7 @@ impl<'a> Checker<'a> {
                         found => {
                             let problem = if found.is_some() { "does not export" } else { "has no" };
                             let msg = format!("\"{}\" {problem} `{name}`", import.path);
-                            self.errors.push(Diag { span: *span, msg });
+                            self.errors.push(Diag::new(*span, msg));
                         }
                     }
                 }
@@ -279,7 +318,7 @@ impl<'a> Checker<'a> {
     fn define(&mut self, name: Name, item: Item, exported: bool, span: Span) {
         let scope = &mut self.scopes[self.module];
         if scope.insert(name, Named { item, exported }).is_some() {
-            self.errors.push(Diag { span, msg: format!("`{name}` is already defined") });
+            self.errors.push(Diag::new(span, format!("`{name}` is already defined")));
         }
     }
 
@@ -463,6 +502,7 @@ impl<'a> Checker<'a> {
         let ret = self.types.resolve(self.f.ret);
         self.complete(ret, code.span)?;
         self.resolve(&mut code)?;
+        let locals = self.own(&params, locals, &mut code)?;
         Ok(Function { body: Body { params, ret, code }, locals, closures: Vec::new() })
     }
 
@@ -482,6 +522,10 @@ impl<'a> Checker<'a> {
             if n < min || n > max {
                 return err(e.span, format!("{n} does not fit in {}", self.show(e.ty)));
             }
+        }
+        if let K::Intrinsic(_, ty, _) = &mut e.k {
+            *ty = self.types.resolve(*ty);
+            self.complete(*ty, e.span)?;
         }
         if let K::Call(callee, _) = &mut e.k {
             if let Callee::Pending { decl, targs } = callee {
@@ -509,11 +553,15 @@ impl<'a> Checker<'a> {
         let plain = param.or(Types::named(name.text()));
         let wanted = match (plain, self.lookup(name)) {
             (Some(_), _) => 0,
+            _ if name.text() == "Ptr" => 1,
             (None, Some(Item::Struct(id))) => self.structs[id].decl.tparams.len(),
             _ => return err(t.span, format!("unknown type `{name}`")),
         };
         if args.len() != wanted {
             return err(t.span, format!("`{name}` takes {wanted} type arguments, but {} were given", args.len()));
+        }
+        if name.text() == "Ptr" {
+            return Ok(self.types.add(T::Ptr(args[0])));
         }
         match (plain, self.lookup(name)) {
             (Some(ty), _) => Ok(ty),
@@ -525,7 +573,7 @@ impl<'a> Checker<'a> {
     /// Field names and types of a struct type; none for other types.
     fn fields(&mut self, t: Ty) -> Res<Fields> {
         let T::Struct(id, args) = self.types.kind(t).clone() else { return Ok(Rc::new([])) };
-        if let Some(fields) = self.fields.get(&t) {
+        if let Some(fields) = self.shapes.fields.get(&t) {
             return Ok(fields.clone());
         }
         let Group { decl, module, .. } = self.structs[id];
@@ -541,17 +589,22 @@ impl<'a> Checker<'a> {
         let (mut found, mut next) = (vec![t], 0);
         while let Some(&t) = found.get(next) {
             next += 1;
-            if self.fields.contains_key(&t) {
+            if self.shapes.fields.contains_key(&t) {
                 continue;
             }
-            if self.types.depth(t) > MAX_TYPE_DEPTH || self.fields.len() > MAX_INSTANCES {
+            if self.types.depth(t) > MAX_TYPE_DEPTH || self.shapes.fields.len() > MAX_INSTANCES {
                 self.endless = true;
                 return err(span, format!("this keeps creating larger types without end, such as {}", self.show(t)));
             }
             if matches!(self.types.kind(t), T::Struct(..)) {
                 let fields = self.fields(t)?;
                 found.extend(fields.iter().map(|(_, field)| *field));
-                self.fields.insert(t, fields);
+                self.shapes.fields.insert(t, fields);
+                let T::Struct(id, targs) = self.types.kind(t).clone() else { unreachable!() };
+                if let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop")) {
+                    let function = self.instance(drop, targs);
+                    self.shapes.drops.insert(t, function);
+                }
             } else {
                 found.extend(self.types.kind(t).parts());
             }
@@ -559,15 +612,18 @@ impl<'a> Checker<'a> {
         // In the order found, so a cycle is reported on the type that led into it. A lone type
         // is either plain or was checked when it was first recorded.
         let infinite = found.iter().find(|t| found.len() > 1 && self.contains(**t, **t, &mut Vec::new()));
-        match infinite {
-            Some(t) => err(span, format!("`{}` contains itself, so it would have infinite size", self.show(*t))),
-            None => Ok(()),
+        if let Some(t) = infinite {
+            return err(span, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
         }
+        for t in found {
+            self.shapes.settle(t);
+        }
+        Ok(())
     }
 
     /// Whether a value of type `outer` stores a value of type `inner`.
     fn contains(&self, outer: Ty, inner: Ty, seen: &mut Vec<Ty>) -> bool {
-        let Some(fields) = self.fields.get(&outer) else { return false };
+        let Some(fields) = self.shapes.fields.get(&outer) else { return false };
         fields.iter().any(|(_, t)| {
             *t == inner || (!seen.contains(t) && {
                 seen.push(*t);
@@ -579,6 +635,10 @@ impl<'a> Checker<'a> {
     /// Converts `e` to `want`, allowing only conversions that keep the exact value.
     fn coerce(&mut self, mut e: E, want: Ty) -> Res<E> {
         if e.ty == NEVER || self.types.unify(e.ty, want) {
+            return Ok(e);
+        }
+        if matches!((&e.k, self.types.kind(want)), (K::Null, T::Ptr(_))) {
+            e.ty = want;
             return Ok(e);
         }
         if let (K::Int(n), true) = (&e.k, self.types.is_float(want)) {

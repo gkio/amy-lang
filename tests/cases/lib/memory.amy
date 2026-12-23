@@ -1,0 +1,55 @@
+extern function malloc(size: i64): Ptr<u8>;
+extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>;
+extern function free(memory: Ptr<u8>): void;
+
+/// One value on the heap.
+export struct Box<T> {
+  _item: Ptr<T>
+
+  static new(own value: T): Box<T> {
+    unsafe {
+      const item = malloc(__size<T>()) as Ptr<T>;
+      __write(item[0], value);
+      return { _item: item };
+    }
+  }
+  mut set(own value: T) { unsafe { this._item[0] = value; } }
+  mut drop() {
+    unsafe {
+      __drop(this._item[0]);
+      free(this._item as Ptr<u8>);
+    }
+  }
+}
+
+export struct List<T> {
+  length: i64
+  _items: Ptr<T>
+  _room: i64
+
+  static new(): List<T> { return { length: 0, _items: null, _room: 0 }; }
+
+  mut push(own item: T) {
+    unsafe {
+      if (this.length == this._room) {
+        this._room = this._room == 0 ? 4 : this._room * 2;
+        this._items = realloc(this._items as Ptr<u8>, this._room * __size<T>()) as Ptr<T>;
+      }
+      __write(this._items[this.length], item);
+    }
+    this.length += 1;
+  }
+
+  /// The list must not be empty.
+  mut pop(): T {
+    this.length -= 1;
+    unsafe { return __read(this._items[this.length]); }
+  }
+
+  mut drop() {
+    unsafe {
+      if (__needsDrop<T>()) for (let i = 0; i < this.length; i++) __drop(this._items[i]);
+      free(this._items as Ptr<u8>);
+    }
+  }
+}

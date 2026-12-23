@@ -1,8 +1,8 @@
 //! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
 use crate::ast::{BinOp, UnOp};
 use crate::check::{Extern, Program};
-use crate::hir::{Callee, Function, E, K};
-use crate::layout::{layouts, Layout};
+use crate::hir::{Callee, Function, Intrinsic, E, K};
+use crate::layout::{layouts, scalar_size, Layout};
 use crate::source::{Sources, Span};
 use crate::types::{Ty, BOOL, NEVER, T, VOID};
 use std::collections::{HashMap, HashSet};
@@ -17,9 +17,37 @@ define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn noun
 }
 ";
 
-pub fn generate(program: &Program, sources: &Sources) -> String {
-    let layouts = layouts(&program.types, &program.fields);
-    let mut g = Gen { p: program, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), code: Code::default() };
+/// The entry point.
+const MAIN: &str = "
+define i32 @main() nounwind {
+  call void @amy.main()
+  ret i32 0
+}
+";
+
+/// The entry point of a sanitized program, which also checks that everything was freed.
+const SANITIZED_MAIN: &str = "
+declare i64 @__sanitizer_get_current_allocated_bytes()
+@amy.leak = private unnamed_addr constant [33 x i8] c\"error: some memory was not freed\\0A\"
+define i32 @main() nounwind {
+  %before = call i64 @__sanitizer_get_current_allocated_bytes()
+  call void @amy.main()
+  %after = call i64 @__sanitizer_get_current_allocated_bytes()
+  %leaks = icmp ne i64 %before, %after
+  br i1 %leaks, label %leak, label %clean
+leak:
+  call void @amy.panic(ptr @amy.leak, i64 33)
+  unreachable
+clean:
+  ret i32 0
+}
+";
+
+/// `sanitize` makes the program check its own memory accesses while it runs.
+pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
+    let layouts = layouts(&program.types, &program.shapes.fields);
+    let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
+    let mut g = Gen { p: program, attributes, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), dropped: HashSet::new(), glue: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     for external in &program.externs {
@@ -29,17 +57,25 @@ pub fn generate(program: &Program, sources: &Sources) -> String {
         g.function(&g.symbol(id), function);
     }
     g.function("@amy.main", &program.main);
-    g.module.push_str("\ndefine i32 @main() nounwind {\n  call void @amy.main()\n  ret i32 0\n}\n");
+    while let Some(ty) = g.glue.pop() {
+        g.drop_function(ty);
+    }
+    g.module.push_str(if sanitize { SANITIZED_MAIN } else { MAIN });
     g.module
 }
 
 struct Gen<'a> {
     p: &'a Program,
+    /// Attributes of every generated function.
+    attributes: &'static str,
     layouts: HashMap<Ty, Layout>,
     sources: &'a Sources,
     module: String,
     strings: u32,
     declared: HashSet<String>,
+    /// Types whose drop function is generated or waiting in `glue`.
+    dropped: HashSet<Ty>,
+    glue: Vec<Ty>,
     code: Code,
 }
 
@@ -104,7 +140,7 @@ impl Gen<'_> {
         }
         let (ret, params) = (self.returned(f.body.ret), params.join(", "));
         let Code { slots, body, .. } = &self.code;
-        write!(self.module, "\ndefine internal {ret} {symbol}({params}) nounwind {{\nentry:\n{slots}{body}}}\n").unwrap();
+        write!(self.module, "\ndefine internal {ret} {symbol}({params}) {} {{\nentry:\n{slots}{body}}}\n", self.attributes).unwrap();
     }
 
     /// A private constant holding `text`.
@@ -130,6 +166,10 @@ impl Gen<'_> {
         self.layouts.get(&t)
     }
 
+    fn size(&self, t: Ty) -> u64 {
+        self.layout(t).map_or_else(|| scalar_size(&self.p.types, t).unwrap(), |l| l.size)
+    }
+
     /// The LLVM return type. Structs are written through a pointer the caller passes first.
     fn returned(&self, t: Ty) -> &'static str {
         if self.layout(t).is_some() { "void" } else { self.ll(t) }
@@ -145,7 +185,7 @@ impl Gen<'_> {
             T::Int { .. } => "i64",
             T::Float(32) => "float",
             T::Float(_) => "double",
-            T::Ref(_) | T::Mut(_) | T::Struct(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -224,11 +264,25 @@ impl Gen<'_> {
             K::Float(n) => format!("0x{:016X}", n.to_bits()),
             K::Bool(b) => b.to_string(),
             K::Void => String::new(),
-            K::Local(_) | K::Field(..) | K::Deref(_) => {
+            K::Null => "null".into(),
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Deref(_) => {
                 let (ty, address) = (self.ll(e.ty), self.address(e));
                 self.op(format_args!("load {ty}, ptr {address}"))
             }
             K::Borrow(a, _) => self.address(a),
+            K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
+            K::IsNull(a) => {
+                let a = self.value(a);
+                self.op(format_args!("icmp eq ptr {a}, null"))
+            }
+            K::Seq(code, value) => {
+                self.run(code);
+                self.value(value)
+            }
+            K::Drop(place) => {
+                let address = self.address(place);
+                self.drop_at(place.ty, &address)
+            }
             K::Un(op, a) => {
                 let (ty, value) = (self.ll(a.ty), self.value(a));
                 match op {
@@ -241,24 +295,24 @@ impl Gen<'_> {
                 let (x, y) = (self.value(a), self.value(b));
                 self.binary(*op, &x, &y, b, e.span)
             }
-            K::And(a, b) => self.short_circuit(a, b, false),
-            K::Or(a, b) => self.short_circuit(a, b, true),
             K::Cast(a) => {
                 let value = self.value(a);
                 self.cast(&value, a.ty, e.ty)
             }
             K::Call(callee, args) => self.call(callee, args, e.ty, None),
             K::Let(l, Some(init)) => self.write(init, &format!("%s{l}")),
-            K::Assign(place, value) => {
-                // Finished before the store, since the value may read the place it replaces.
-                let (ty, value) = (value.ty, self.value(value));
-                let address = self.address(place);
+            K::Assign(place, value) | K::Replace(place, value) => {
+                // The value is finished before the store, since it may read the place it replaces.
+                let (address, ty, value) = (self.address(place), value.ty, self.value(value));
+                if let K::Replace(..) = e.k {
+                    self.drop_at(ty, &address);
+                }
                 self.store(ty, &value, &address)
             }
             K::OpAssign(op, place, value) => {
-                let y = self.value(value);
                 let (ty, address) = (self.ll(place.ty), self.address(place));
                 let x = self.op(format_args!("load {ty}, ptr {address}"));
+                let y = self.value(value);
                 let result = self.binary(*op, &x, &y, value, e.span);
                 self.store(place.ty, &result, &address)
             }
@@ -280,12 +334,7 @@ impl Gen<'_> {
                 self.label(end);
                 String::new()
             }
-            K::Block(code) => {
-                for e in code {
-                    self.value(e);
-                }
-                String::new()
-            }
+            K::Block(code) => self.run(code),
             K::Return(Some(value)) if self.layout(value.ty).is_some() => {
                 self.write(value, "%ret");
                 self.terminate(format_args!("ret void"));
@@ -308,6 +357,40 @@ impl Gen<'_> {
             }
             _ => unreachable!("the checker does not produce this yet"),
         }
+    }
+
+    fn run(&mut self, code: &[E]) -> String {
+        for e in code {
+            self.value(e);
+        }
+        String::new()
+    }
+
+    /// Drops the value stored at `address`.
+    fn drop_at(&mut self, ty: Ty, address: &str) -> String {
+        if self.dropped.insert(ty) {
+            self.glue.push(ty);
+        }
+        emit!(self, "call void @drop.{}(ptr {address})", ty.0);
+        String::new()
+    }
+
+    /// Generates the function that drops a value of type `ty`: its own `drop` method first, then
+    /// whatever its fields need.
+    fn drop_function(&mut self, ty: Ty) {
+        self.code = Code::default();
+        let program = self.p;
+        if let Some(id) = program.shapes.drops.get(&ty) {
+            emit!(self, "call void {}(ptr %p)", self.symbol(*id));
+        }
+        for (i, (_, field)) in program.shapes.fields[&ty].iter().enumerate() {
+            if program.shapes.needs_drop(*field) {
+                let address = self.field("%p", ty, i);
+                self.drop_at(*field, &address);
+            }
+        }
+        let body = &self.code.body;
+        write!(self.module, "\ndefine internal void @drop.{}(ptr %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
     }
 
     /// Copies an operand, which for a struct is an address, into memory.
@@ -335,6 +418,10 @@ impl Gen<'_> {
                 }
                 K::Call(callee, args) => return self.call(callee, args, e.ty, Some(to)),
                 K::If(cond, then, other) => return self.branch(cond, then, other, e.ty, Some(to)),
+                K::Seq(code, value) => {
+                    self.run(code);
+                    return self.write(value, to);
+                }
                 _ => {
                     let from = self.address(e);
                     return self.store(e.ty, &from, to);
@@ -361,6 +448,15 @@ impl Gen<'_> {
                 self.field(&address, base.ty, *i)
             }
             K::Deref(pointer) => self.value(pointer),
+            K::Index(base, i) => {
+                let (base, i) = (self.value(base), self.value(i));
+                let size = self.size(e.ty);
+                self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {base}, i64 {i}"))
+            }
+            K::Seq(code, place) => {
+                self.run(code);
+                self.address(place)
+            }
             _ => self.value(e),
         }
     }
@@ -411,21 +507,6 @@ impl Gen<'_> {
         let operand = |v: String| if v.is_empty() { "poison".to_string() } else { v };
         let (ty, a, b) = (self.ll(ty), operand(a), operand(b));
         self.op(format_args!("phi {ty} [ {a}, %{after_yes} ], [ {b}, %{after_no} ]"))
-    }
-
-    /// `decided` is the value of `a` that makes `b` irrelevant.
-    fn short_circuit(&mut self, a: &E, b: &E, decided: bool) -> String {
-        let a = self.value(a);
-        let from = self.code.block.clone();
-        let [rest, end] = ["rest", "end"].map(|l| self.name(l));
-        let (yes, no) = if decided { (&end, &rest) } else { (&rest, &end) };
-        emit!(self, "br i1 {a}, label %{yes}, label %{no}");
-        self.label(rest);
-        let b = self.value(b);
-        let after = self.code.block.clone();
-        emit!(self, "br label %{end}");
-        self.label(end);
-        self.op(format_args!("phi i1 [ {decided}, %{from} ], [ {b}, %{after} ]"))
     }
 
     /// `divisor` is the right operand, inspected to skip checks a constant makes pointless.

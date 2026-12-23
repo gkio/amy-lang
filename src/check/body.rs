@@ -5,7 +5,7 @@ use crate::hir::{Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, BOOL, F64, NEVER, T, VOID};
+use crate::types::{Ty, BOOL, F64, I64, NEVER, NULL, T, VOID};
 
 impl Checker<'_> {
     pub(super) fn declare(&mut self, name: Name, ty: Ty, mutable: bool, span: Span) -> L {
@@ -55,6 +55,9 @@ impl Checker<'_> {
                     (None, _) => return err(span, "a variable needs an initial value"),
                 };
                 let ty = declared.or(init.as_ref().map(|e| e.ty)).unwrap();
+                if ty == NULL {
+                    return err(span, format!("`{name}` needs a type; `null` alone does not say which"));
+                }
                 if ty == VOID {
                     return err(span, format!("`{name}` would hold no value"));
                 }
@@ -172,6 +175,7 @@ impl Checker<'_> {
                 node(K::Float(n), ty, span)
             }
             ExprKind::Bool(b) => node(K::Bool(b), BOOL, span),
+            ExprKind::Null => node(K::Null, NULL, span),
             ExprKind::Ident(name) => match self.local(name) {
                 Some(l) => self.place_of(l, span),
                 None => return err(span, format!("`{name}` is not defined")),
@@ -188,17 +192,28 @@ impl Checker<'_> {
                 };
                 node(K::Field(base.into(), i), fields[i].1, span)
             }
+            ExprKind::Index(base, i) => {
+                let (base, i) = (self.expr(base, None)?, self.value(i, I64)?);
+                let T::Ptr(item) = *self.types.kind(base.ty) else {
+                    return err(span, format!("{} cannot be indexed", self.show(base.ty)));
+                };
+                if !self.in_unsafe() {
+                    return err(span, "reading through a pointer is unchecked; do it inside `unsafe { }`");
+                }
+                node(K::Index(base.into(), i.into()), item, span)
+            }
             ExprKind::Object(fields) => self.object(fields, hint, span)?,
             ExprKind::Unary(op, a) => self.unary(op, a, hint, span)?,
             ExprKind::Binary(op, a, b) => self.binary(op, a, b, hint, span)?,
             ExprKind::Logic(op, a, b) => {
-                let make = match op {
-                    Logic::And => K::And,
-                    Logic::Or => K::Or,
+                let (a, b) = (self.condition(a)?, self.condition(b)?);
+                let known = |b| node(K::Bool(b), BOOL, span);
+                let (then, other) = match op {
+                    Logic::And => (b, known(false)),
+                    Logic::Or => (known(true), b),
                     Logic::Coalesce => return err(span, "`??` is not supported yet"),
                 };
-                let (a, b) = (self.condition(a)?, self.condition(b)?);
-                node(make(a.into(), b.into()), BOOL, span)
+                node(K::If(a.into(), then.into(), other.into()), BOOL, span)
             }
             ExprKind::Cond(cond, a, b) => {
                 let cond = self.condition(cond)?;
@@ -209,6 +224,10 @@ impl Checker<'_> {
             ExprKind::Cast(a, ty) => {
                 let ty = self.ty(self.ast().types[ty])?;
                 let a = self.expr(a, None)?;
+                let pointer = |t| matches!(self.types.kind(t), T::Ptr(_));
+                if pointer(ty) && pointer(a.ty) {
+                    return Ok(node(K::Cast(a.into()), ty, span));
+                }
                 let numeric = |t| self.types.is_int(t) || self.types.is_float(t);
                 if !numeric(ty) || !(numeric(a.ty) || a.ty == BOOL) {
                     return err(span, format!("cannot convert {} to {}", self.show(a.ty), self.show(ty)));
@@ -259,6 +278,7 @@ impl Checker<'_> {
     pub(super) fn require_mutable(&self, e: &E) -> Res<()> {
         match &e.k {
             K::Field(base, _) => self.require_mutable(base),
+            K::Index(base, _) if matches!(self.types.kind(base.ty), T::Ptr(_)) => Ok(()),
             K::Local(l) if self.f.locals[*l].mutable => Ok(()),
             K::Local(l) => {
                 err(e.span, format!("cannot change `{}`; declare it with `let`", self.f.locals[*l].name))
@@ -302,11 +322,19 @@ impl Checker<'_> {
 
     fn binary(&mut self, op: BinOp, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
         use BinOp::*;
+        if let (Eq | Ne, Some(operand)) = (op, self.against_null(a, b)) {
+            let operand = self.expr(operand, None)?;
+            if !matches!(self.types.kind(operand.ty), T::Ptr(_)) {
+                return err(span, format!("{} is never null", self.show(operand.ty)));
+            }
+            let test = node(K::IsNull(operand.into()), BOOL, span);
+            return Ok(if op == Eq { test } else { node(K::Un(UnOp::Not, test.into()), BOOL, span) });
+        }
         let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
         let (a, b) = self.operands(a, b, if compares { None } else { hint })?;
         let ty = a.ty;
         let ok = match op {
-            Eq | Ne => ty == BOOL || self.types.is_int(ty) || self.types.is_float(ty),
+            Eq | Ne => ty == BOOL || matches!(self.types.kind(ty), T::Ptr(_)) || self.types.is_int(ty) || self.types.is_float(ty),
             And | Or | Xor | Shl | Shr => self.types.is_int(ty),
             _ => self.types.is_int(ty) || self.types.is_float(ty),
         };
@@ -314,6 +342,12 @@ impl Checker<'_> {
             return err(span, format!("this operator does not apply to {}", self.show(ty)));
         }
         Ok(node(K::Bin(op, a.into(), b.into()), if compares { BOOL } else { ty }, span))
+    }
+
+    /// The other operand, if one of them is the literal `null`.
+    fn against_null(&self, a: Id<Expr>, b: Id<Expr>) -> Option<Id<Expr>> {
+        let null = |id: Id<Expr>| matches!(self.ast().exprs[id].kind, ExprKind::Null);
+        if null(b) { Some(a) } else { null(a).then_some(b) }
     }
 
     fn assign(&mut self, op: Option<BinOp>, place: Id<Expr>, value: Id<Expr>, span: Span) -> Res<E> {

@@ -1,0 +1,175 @@
+import { show } from "./lib/show";
+import { Box, List } from "./lib/memory";
+
+// Says when it goes away.
+struct Noisy {
+  id: i64
+  mut drop() { show(-this.id); }
+}
+function noisy(id: i64): Noisy { return { id }; }
+function consume(own n: Noisy) { show(n.id); }
+function look(n: Noisy): i64 { return n.id; }
+
+{
+  const a = noisy(1);
+  const b = noisy(2);
+  show(look(a));
+}
+//= 1
+//= -2
+//= -1
+
+// A moved value is dropped by its new owner, once.
+{
+  const a = noisy(3);
+  consume(a);
+  show(0);
+}
+//= 3
+//= -3
+//= 0
+
+// Moved on one path only: the other path drops it at its end.
+function sometimes(flag: bool) {
+  const a = noisy(4);
+  if (flag) consume(a); else show(40);
+  show(41);
+}
+sometimes(true);
+//= 4
+//= -4
+//= 41
+sometimes(false);
+//= 40
+//= -4
+//= 41
+
+function early(flag: bool): i64 {
+  const a = noisy(5);
+  if (flag) return look(a) * 10;
+  const b = noisy(6);
+  return a.id + b.id;
+}
+show(early(true));
+//= -5
+//= 50
+show(early(false));
+//= -6
+//= -5
+//= 11
+
+// A temporary lives until the end of its statement, an unused result not at all.
+show(look(noisy(7)));
+//= 7
+//= -7
+noisy(8);
+//= -8
+
+// Assigning drops the old value after the new one is ready, unless it was moved.
+let v = noisy(9);
+v = noisy(look(v) + 1);
+//= -9
+consume(v);
+//= 10
+//= -10
+v = noisy(11);
+show(v.id);
+//= 11
+
+// Leaving a loop: `break` with and without the move, and the normal end.
+function search(limit: i64, stop: i64, take: i64) {
+  const target = noisy(20);
+  for (let i = 0; i < limit; i++) {
+    const inner = noisy(21);
+    if (i == stop) break;
+    if (i == take) { consume(target); break; }
+    if (i == 0) continue;
+    show(i);
+  }
+  show(22);
+}
+search(2, 9, 9);
+//= -21
+//= 1
+//= -21
+//= -20
+//= 22
+search(9, 0, 9);
+//= -21
+//= -20
+//= 22
+search(9, 9, 0);
+//= 20
+//= -20
+//= -21
+//= 22
+
+// Given a new value each round, then moved.
+{
+  let current = noisy(30);
+  for (let i = 0; i < 2; i++) {
+    consume(current);
+    current = noisy(31 + i);
+  }
+}
+//= 30
+//= -30
+//= 31
+//= -31
+//= -32
+
+// The right side of `&&` may not run.
+function both(flag: bool): bool {
+  const a = noisy(50);
+  return flag && take(a);
+}
+function take(own n: Noisy): bool { return n.id > 0; }
+show(both(true) ? 1 : 0);
+//= -50
+//= 1
+show(both(false) ? 1 : 0);
+//= -50
+//= 0
+
+// Choosing moves one and drops the other; borrowing a choice moves neither.
+{
+  const a = noisy(60);
+  const b = noisy(61);
+  show(look(a.id > b.id ? a : b));
+  const c = a.id > b.id ? a : b;
+  show(c.id);
+}
+//= 61
+//= -60
+//= 61
+//= -61
+
+// Owners inside owners.
+{
+  let list = new List<Box<Noisy>>();
+  for (let i = 70; i < 75; i++) list.push(Box.new(noisy(i)));
+  list.pop();
+  show(list.length);
+  let first = list.pop();
+  first.set(noisy(80));
+}
+//= -74
+//= 4
+//= -73
+//= -80
+//= -70
+//= -71
+//= -72
+
+struct Pair<T> { a: T, b: T, mut swapIn(own a: T) { this.a = a; } }
+{
+  let pair: Pair<Noisy> = { a: noisy(90), b: noisy(91) };
+  pair.swapIn(noisy(92));
+  let moved = pair;
+  show(moved.a.id);
+}
+//= -90
+//= 92
+//= -92
+//= -91
+//= -11

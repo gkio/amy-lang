@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
-pub fn compile(path: &str) -> Result<String, String> {
+pub fn compile(path: &str, sanitize: bool) -> Result<String, String> {
     let mut loader = Loader { sources: Sources::default(), modules: Vec::new(), loaded: HashMap::new() };
     let result = match loader.load(Path::new(path), None) {
         Ok(_) => check::check(&loader.modules),
         Err(d) => Err(vec![d]),
     };
     match result {
-        Ok(program) => Ok(codegen::generate(&program, &loader.sources)),
+        Ok(program) => Ok(codegen::generate(&program, &loader.sources, sanitize)),
         Err(errors) => Err(errors.iter().map(|d| loader.sources.report(d)).collect()),
     }
 }
@@ -32,7 +32,7 @@ struct Loader {
 impl Loader {
     /// `from` is where the import was written; the entry file has none.
     fn load(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
-        let fail = |msg| Diag { span: from.unwrap_or_default(), msg };
+        let fail = |msg: String| Diag::new(from.unwrap_or_default(), msg);
         let unreadable = |e| fail(format!("cannot read {}: {e}", path.display()));
         let canonical = path.canonicalize().map_err(unreadable)?;
         match self.loaded.insert(canonical.clone(), None) {
@@ -49,7 +49,7 @@ impl Loader {
         for import in &module.imports {
             let name = import.path.text();
             if !name.starts_with("./") && !name.starts_with("../") {
-                return Err(Diag { span: import.span, msg: format!("there is no standard module \"{name}\"") });
+                return Err(Diag::new(import.span, format!("there is no standard module \"{name}\"")));
             }
             let file = path.parent().unwrap_or(Path::new("")).join(format!("{name}.amy"));
             imports.push(self.load(&file, Some(import.span))?);
@@ -62,11 +62,14 @@ impl Loader {
 }
 
 /// Optimizes and links `ir` into an executable at `output`.
-pub fn link(ir: &str, output: &Path) -> Result<(), String> {
+pub fn link(ir: &str, output: &Path, sanitize: bool) -> Result<(), String> {
     let clang = std::env::var("AMY_CLANG").unwrap_or("clang".into());
     // The module names no target, so clang fills in the host's; that is what the flag accepts.
+    // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
+    let mode: &[&str] = if sanitize { &["-O0", "-fsanitize=address"] } else { &["-O3"] };
     let mut child = Command::new(&clang)
-        .args(["-O3", "-Wno-override-module", "-x", "ir", "-", "-o"])
+        .args(mode)
+        .args(["-Wno-override-module", "-x", "ir", "-", "-o"])
         .arg(output)
         .stdin(Stdio::piped())
         .spawn()

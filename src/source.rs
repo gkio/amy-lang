@@ -11,12 +11,20 @@ pub struct Span {
 pub struct Diag {
     pub span: Span,
     pub msg: String,
+    /// Another place that explains the error.
+    pub note: Option<(Span, &'static str)>,
+}
+
+impl Diag {
+    pub fn new(span: Span, msg: impl Into<String>) -> Self {
+        Diag { span, msg: msg.into(), note: None }
+    }
 }
 
 pub type Res<T> = Result<T, Diag>;
 
 pub fn err<T>(span: Span, msg: impl Into<String>) -> Res<T> {
-    Err(Diag { span, msg: msg.into() })
+    Err(Diag::new(span, msg))
 }
 
 #[derive(Clone, Copy)]
@@ -56,15 +64,20 @@ impl Sources {
     }
 
     pub fn report(&self, d: &Diag) -> String {
-        let (path, Source { text, base }) = self.file(d.span);
-        let lo = (d.span.lo - base) as usize;
+        let note = d.note.map(|(span, msg)| self.excerpt("note", msg, span));
+        self.excerpt("error", &d.msg, d.span) + &note.unwrap_or_default()
+    }
+
+    fn excerpt(&self, kind: &str, msg: &str, span: Span) -> String {
+        let (path, Source { text, base }) = self.file(span);
+        let lo = (span.lo - base) as usize;
         let start = text[..lo].rfind('\n').map_or(0, |i| i + 1);
         let line = text[start..].lines().next().unwrap_or("");
         let row = text[..start].matches('\n').count() + 1;
         let col = text[start..lo].chars().count();
-        let end = (d.span.hi - base) as usize;
+        let end = (span.hi - base) as usize;
         let marked = text.get(lo..end.min(start + line.len())).unwrap_or("");
         let marks = "^".repeat(marked.chars().count().max(1));
-        format!("error: {}\n --> {path}:{row}:{}\n  | {line}\n  | {}{marks}\n", d.msg, col + 1, " ".repeat(col))
+        format!("{kind}: {msg}\n --> {path}:{row}:{}\n  | {line}\n  | {}{marks}\n", col + 1, " ".repeat(col))
     }
 }

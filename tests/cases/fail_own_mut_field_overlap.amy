@@ -1,0 +1,9 @@
+import { Box, List } from "./lib/memory";
+function eat<T>(own x: T) {}
+function see<T>(x: T): i64 { return 1; }
+function two<T>(mut x: T, y: T) {}
+struct S { b: Box<i64> }
+function g(mut s: S, b: Box<i64>) {}
+let s: S = { b: Box.new(1) };
+g(mut s, s.b);
+//! 8: `s` is passed twice, once as `mut`
