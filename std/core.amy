@@ -7,6 +7,7 @@ extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>;
 extern function calloc(count: i64, size: i64): Ptr<u8>;
 extern function free(memory: Ptr<u8>): void;
 extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
+extern function memmove(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
 extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
 extern function memchr(text: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function write(file: i32, bytes: Ptr<u8>, size: i64): i64;
@@ -14,6 +15,8 @@ extern function _exit(code: i32): never;
 extern function isatty(file: i32): i32;
 extern function strtod(text: Ptr<u8>, end: Ptr<Ptr<u8>>): f64;
 extern function amy_highHalf(a: u64, b: u64): u64;
+extern function amy_leadingZeros(n: u64): i64;
+extern function amy_trailingZeros(n: u64): i64;
 extern function amy_powersOfTen(): Ptr<u64>;
 extern function amy_output(): Ptr<Output>;
 extern function amy_secrets(): Ptr<u64>;
@@ -439,6 +442,10 @@ extend<T> T {
   _keep(): T { return this; }
 }
 
+/// How many of the highest or lowest bits of a number are 0.
+function leadingZeros(n: u64): i64 { unsafe { return amy_leadingZeros(n); } }
+function trailingZeros(n: u64): i64 { unsafe { return amy_trailingZeros(n); } }
+
 /// Bytes from any address, and not only from one that a number could have.
 function eightBytes(bytes: Ptr<u8>, at: i64): u64 {
   let number: u64 = 0;
@@ -846,49 +853,36 @@ function insertFrom<T, N>(items: Ptr<T>, from: i64, length: i64, compare: (a: T,
 
 // ---- turning values into text ----
 
-function pairsOfDigits(): ref string {
-  return "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+/// The eight digits of `n` as bytes from 0 to 9, the first one lowest. Splits it into two numbers of four digits, then
+/// into four of two, then into eight: multiplying and shifting divides all by 10000, by 100 or by 10 at once, and
+/// what is left of each goes above it. From "How to print integers really fast" by Paul Khuong.
+function eightDigits(n: u64): u64 {
+  const fours = (n << 32) - (n * 109951163 >> 40) * ((10000 << 32) - 1);
+  const twos = (fours << 16) - (fours * 10486 >> 20 & 0x7f0000007f) * ((100 << 16) - 1);
+  return (twos << 8) - (twos * 103 >> 10 & 0xf000f000f000f) * ((10 << 8) - 1);
 }
 
-function countDigits(n: u64): i64 {
-  let count = 1;
-  let rest = n;
-  for (; rest >= 10000; rest /= 10000) count += 4;
-  return count + (rest >= 10 ? 1 : 0) + (rest >= 100 ? 1 : 0) + (rest >= 1000 ? 1 : 0);
-}
+/// The characters for what `eightDigits` returns.
+function characters(digits: u64): u64 { return digits | 0x3030303030303030; }
 
-/// Writes the last `count` digits of `n`, with zeros in front if it has fewer.
-function digits(mut out: string, n: u64, count: i64) {
-  mut bytes = out._bytes;
-  bytes.reserve(count);
-  unsafe {
-    const to = __address(bytes._items[bytes.length]);
-    // Two digits at a time take half the divisions.
-    const pairs = pairsOfDigits()._bytes._items;
-    let rest = n;
-    let at = count;
-    for (; at >= 2; at -= 2) {
-      const pair = (rest % 100 * 2) as i64;
-      to[at - 2] = pairs[pair];
-      to[at - 1] = pairs[pair + 1];
-      rest /= 100;
-    }
-    if (at == 1) to[0] = (rest % 10) as u8 + 48;
-  }
-  bytes.length += count;
+function putEight(to: Ptr<u8>, bytes: u64) {
+  unsafe { memcpy(to, __address(bytes) as Ptr<u8>, 8); }
 }
 
 /// `digits` times ten to the power of `exponent`.
 struct Decimal { digits: u64, exponent: i64 }
 
-/// Multiplies `x` by the 128 bits `high` and `low` and keeps the top 64 bits of the result. The last
-/// of them is set if anything below was not zero, which is enough to compare the result exactly.
+/// Multiplies `x` by a power of ten, whose first 128 bits are `high` and `low`, and keeps the top 64 bits of the
+/// result. The last of them is set if anything below is not zero, which is enough to round or compare it exactly.
+///
+/// The powers are rounded up. That adds less than the lowest bit of `middle`, so a result that has nothing below the
+/// top still shows a zero there.
 function scale(high: u64, low: u64, x: u64): u64 {
   unsafe {
     const carried = amy_highHalf(low, x);
     const middle = high * x + carried;
     const top = amy_highHalf(high, x) + (middle < carried ? 1 : 0);
-    return top | (middle > 1 ? 1 : 0);
+    return top | (middle != 0 ? 1 : 0);
   }
 }
 
@@ -930,16 +924,6 @@ function shortest(fraction: u64, exponent: i64, uneven: bool): Decimal {
   return { digits: (below != above ? above : nearer) ? whole + 1 : whole, exponent: tens };
 }
 
-/// Writes `n`, which has `count` digits, with a point before the last `after` of them.
-function pointed(mut out: string, n: u64, count: i64, after: i64) {
-  let unit: u64 = 1;
-  for (let i = 0; i < after && i < count; i++) unit *= 10;
-  digits(mut out, n / unit, after < count ? count - after : 1);
-  if (after == 0) return;
-  out.push(".");
-  digits(mut out, n % unit, after);
-}
-
 /// Writes a number as JavaScript does, with the fewest digits that read back as the same number.
 /// The last `precision` of its `bits` are the fraction, and `least` is the lowest exponent.
 function decimal(mut out: string, value: f64, bits: u64, precision: u64, least: i64) {
@@ -960,20 +944,50 @@ function decimal(mut out: string, value: f64, bits: u64, precision: u64, least: 
     ? shortest(fraction, least, false)
     : shortest(fraction | leading, least + exponent - 1, fraction == 0 && exponent > 1);
 
+  // Seventeen digits, the last of which may be zeros.
   let n = found.digits;
-  let power = found.exponent;
-  while (n % 10 == 0) { n /= 10; power++; }
-  const count = countDigits(n);
-  const point = count + power;
-  if (point > 21 || point < -5) {
-    pointed(mut out, n, count, count - 1);
-    out.push(point > 0 ? "e+" : "e");
-    (point - 1).format(mut out);
-  } else if (power < 0) {
-    pointed(mut out, n, count, -power);
-  } else {
-    digits(mut out, n, count);
-    for (let i = 0; i < power; i++) out.push("0");
+  let point = found.exponent + 17;
+  // Most have sixteen or seventeen, and nothing tells which, so this does not make the processor guess.
+  const sixteen = n < 10000000000000000;
+  n = sixteen ? n * 10 : n;
+  point -= sixteen ? 1 : 0;
+  while (n < 10000000000000000) { n *= 10; point--; }
+  const rest = n % 10000000000000000;
+  const high = eightDigits(rest / 100000000);
+  const low = eightDigits(rest % 100000000);
+  const count = low != 0 ? 17 - leadingZeros(low) / 8 : 9 - leadingZeros(high) / 8;
+  mut bytes = out._bytes;
+  bytes.reserve(32);
+  unsafe {
+    const start = __address(bytes._items[bytes.length]);
+    const small = point <= 0 && point >= -5;
+    if (small) putEight(start, characters(0));
+    const to = __address(start[small ? 2 - point : 0]);
+    to[0] = (n / 10000000000000000) as u8 + 48;
+    putEight(__address(to[1]), characters(high));
+    putEight(__address(to[9]), characters(low));
+    if (small) {
+      start[1] = ".";
+      bytes.length += 2 - point + count;
+    } else if (point > 0 && point <= 21) {
+      // More zeros, in case the point comes after all digits.
+      putEight(__address(to[17]), characters(0));
+      if (point < count) insertPoint(to, point);
+      bytes.length += point < count ? count + 1 : point;
+    } else {
+      if (count > 1) insertPoint(to, 1);
+      bytes.length += count > 1 ? count + 1 : 1;
+      out.push(point > 0 ? "e+" : "e");
+      (point - 1).format(mut out);
+    }
+  }
+}
+
+/// Puts a point after the first `at` of seventeen digits.
+function insertPoint(digits: Ptr<u8>, at: i64) {
+  unsafe {
+    memmove(__address(digits[at + 1]), __address(digits[at]), 16);
+    digits[at] = ".";
   }
 }
 
@@ -989,7 +1003,34 @@ extend f32 {
     unsafe { decimal(mut out, value, (__address(value) as Ptr<u32>)[0], 23, -149); }
   }
 }
-extend u64 { format(mut out: string) { digits(mut out, this, countDigits(this)); } }
+extend u64 {
+  format(mut out: string) {
+    if (this < 10) { out._bytes.push(this as u8 + 48); return; }
+    // The largest has twenty digits.
+    out._bytes.reserve(24);
+    if (this >= 10000000000000000) {
+      firstDigits(mut out, this / 10000000000000000);
+      nextDigits(mut out, this / 100000000 % 100000000);
+    } else if (this >= 100000000) firstDigits(mut out, this / 100000000);
+    if (this < 100000000) firstDigits(mut out, this); else nextDigits(mut out, this % 100000000);
+  }
+}
+
+/// Writes `n`, which has up to eight digits. There has to be room for all of them.
+function firstDigits(mut out: string, n: u64) {
+  const digits = eightDigits(n);
+  // At least one is written, even if it is a zero.
+  const zeros = trailingZeros(digits | 1 << 56) / 8;
+  unsafe { putEight(__address(out._bytes._items[out.length]), characters(digits) >> (zeros * 8) as u64); }
+  out._bytes.length += 8 - zeros;
+}
+
+/// The same with zeros in front.
+function nextDigits(mut out: string, n: u64) {
+  unsafe { putEight(__address(out._bytes._items[out.length]), characters(eightDigits(n))); }
+  out._bytes.length += 8;
+}
+
 extend i64 {
   format(mut out: string) {
     if (this < 0) out.push("-");
@@ -1062,7 +1103,8 @@ export function parseFloat(text: string): f64 | null {
     if (digit > 9) break;
     found = true;
     digits = digits * 10 + digit;
-    if (digits > 0) count++;
+    // Zeros in front do not count.
+    if (digits > 0 || count > 0) count++;
     if (afterPoint) power--;
   }
   if (!found) return null;
@@ -1072,16 +1114,29 @@ export function parseFloat(text: string): f64 | null {
     if (exponent == null) return null;
     power += exponent;
   }
-  // Up to here, an f64 holds both the digits and the power of ten exactly, so that the one
-  // operation combining them is the only one that rounds.
-  if (count <= 15 && power >= -22 && power <= 22) {
-    let ten = 1.0;
-    for (let i = power < 0 ? -power : power; i > 0; i--) ten *= 10.0;
-    const size = power < 0 ? digits as f64 / ten : digits as f64 * ten;
+  if (count <= 19 && power >= -290 && power <= 288) {
+    const size = float(digits, power);
     return negative ? -size : size;
   }
   const copy = text + "\0";
   unsafe { return strtod(copy._bytes._items, null); }
+}
+
+/// `digits` times ten to the power of `power`, which is from -290 to 288, rounded only once.
+///
+/// This is the unrounded scaling of Russ Cox, from "Floating-Point Printing and Parsing Can Be Simple And Fast".
+function float(digits: u64, power: i64): f64 {
+  if (digits == 0) return 0.0;
+  unsafe {
+    const powers = amy_powersOfTen();
+    const at = (292 + power) * 2;
+    const zeros = leadingZeros(digits);
+    // This has more bits than an f64, and the last one says if there was anything after them. So making an f64 of
+    // it rounds correctly, and changing the exponent of that does not round.
+    let value = scale(powers[at], powers[at + 1], digits << (zeros as u64)) as f64;
+    (__address(value) as Ptr<i64>)[0] += (((power * 1741647) >> 19) + 1 - zeros) << 52;
+    return value;
+  }
 }
 
 /// Whether everything was written.

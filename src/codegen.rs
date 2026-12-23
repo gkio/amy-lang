@@ -23,8 +23,8 @@ define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn noun
 const VIEW: &str = "{ ptr, i64 }";
 
 /// What the standard library declares as `extern` but gets from here: an argument of the program as
-/// C text, or null after the last, the upper half of a 128-bit product, the `Output` of the program, and
-/// the random numbers for hashes.
+/// C text, or null after the last, the upper half of a 128-bit product, the number of zeros at either end
+/// of a number, the `Output` of the program, and the random numbers for hashes.
 const HELPERS: &str = "
 @amy.output = internal global [7 x i64] zeroinitializer
 define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
@@ -44,6 +44,16 @@ define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
   %shifted = lshr i128 %product, 64
   %half = trunc nuw i128 %shifted to i64
   ret i64 %half
+}
+declare i64 @llvm.ctlz.i64(i64, i1)
+declare i64 @llvm.cttz.i64(i64, i1)
+define internal i64 @amy_leadingZeros(i64 %n) alwaysinline nounwind {
+  %count = call i64 @llvm.ctlz.i64(i64 %n, i1 false)
+  ret i64 %count
+}
+define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
+  %count = call i64 @llvm.cttz.i64(i64 %n, i1 false)
+  ret i64 %count
 }
 ";
 
@@ -84,7 +94,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
