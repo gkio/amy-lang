@@ -287,8 +287,43 @@ With a wrong number in line 6:
 ```
 
 `t.is(actual, expected)` compares as `==` does, `t.ok(condition)` takes a `bool`. A test fails if one of its checks does, if an
-error leaves it, and if it checks nothing. [SPEC.md](SPEC.md#tests) has the rules, [BENCHMARKS.md](BENCHMARKS.md#running-tests)
-a comparison with the test runners of Rust, Go, Bun and Node.
+error leaves it, and if it checks nothing.
+
+```sh
+amy test                      # every `*.test.amy` in this folder and those inside it
+amy test shop                 # those in the folder `shop`
+amy test shop/cart.test.amy   # one file
+amy test --sanitize           # also looks for mistakes in `unsafe` code; slower
+```
+
+To test your own code, `export` it and import it like anywhere else. In `shop/cart.amy`:
+
+```ts
+export function pay(price: i64, wallet: i64): i64 throws {
+  if (wallet < price) throw new Error(`${price - wallet} euros missing`)
+  return wallet - price
+}
+```
+
+And in `shop/cart.test.amy`:
+
+```ts
+import { test } from "test"
+import { pay } from "./cart"
+
+test("gives change", t => {
+  t.is(try pay(7, 10), 3)
+})
+
+test("refuses a wallet that is too thin", t => {
+  const change = try pay(15, 10) catch -1
+  t.is(change, -1)
+})
+```
+
+`amy test` ends with status 0 if all tests passed, 1 if something failed and 2 if there was nothing to test, so a script or CI needs
+no more than that line. Nothing is kept on the disk, and there is nothing to configure. [SPEC.md](SPEC.md#tests) has the rules,
+[BENCHMARKS.md](BENCHMARKS.md#running-tests) a comparison with the test runners of Rust, Go, Bun and Node.
 
 [SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions, and what goes
 to C and back.

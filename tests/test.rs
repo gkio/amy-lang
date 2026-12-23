@@ -105,6 +105,22 @@ fn the_first_example() {
     assert!(readme.contains(shown.trim_end()), "the README shows something else than\n{shown}");
 }
 
+/// The files of the README that it says are in `shop`.
+#[test]
+fn the_second_example() {
+    let readme = include_str!("../README.md");
+    let project = Project::new("second_example");
+    for name in ["shop/cart.amy", "shop/cart.test.amy"] {
+        let (_, after) = readme.split_once(&format!("n `{name}`:\n\n```ts\n")).expect("the README has it");
+        project.write(name, after.split("```").next().unwrap());
+    }
+    for path in ["shop", "shop/cart.test.amy"] {
+        let ran = project.run(&["test", path]);
+        let expected = "  ✔ gives change\n  ✔ refuses a wallet that is too thin\n\n  2 passed   2 total   TIME\n";
+        assert_eq!((&*ran.out, &*ran.err, ran.status), (expected, "", Some(0)), "{path}");
+    }
+}
+
 #[test]
 fn finds_tests() {
     let project = Project::new("finds");
