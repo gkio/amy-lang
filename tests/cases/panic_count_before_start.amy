@@ -1,0 +1,12 @@
+// The same with a loop that starts before the array.
+function count(xs: u8[], from: i64): i64 {
+  let found = 0
+  for (let i = from; i < xs.length; i++) if (xs[i] == 1) found++
+  return found
+}
+let xs: u8[] = []
+for (let i = 0; i < 500; i++) xs.push(1)
+print(count(xs, 200))
+//= 300
+print(count(xs, -1))
+//! 4: Index -1 is outside an array of length 500

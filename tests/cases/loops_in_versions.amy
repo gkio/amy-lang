@@ -1,0 +1,113 @@
+// Loops that the compiler makes several versions of: counting in blocks of 192 rounds, checking bounds and room ahead.
+function bytes(n: i64, value: u8): u8[] {
+  let xs: u8[] = [];
+  for (let i = 0; i < n; i++) xs.push(value);
+  return xs;
+}
+
+struct Counts { all: i64, few: i32 }
+
+// Every item counts, so a counter of one byte would overflow in a longer block.
+function count(xs: u8[]): i64 {
+  let counts: Counts = { all: 0, few: 0 };
+  let seen = 0;
+  for (const x of xs) {
+    if (x > 0) counts.all++;
+    if (x > 200) counts.few++;
+    // Read in the loop as well, so this one cannot be kept in a byte.
+    if (seen < 300) seen++;
+  }
+  return counts.all * 1000000 + counts.few as i64 * 1000 + seen;
+}
+for (const n of [0, 1, 191, 192, 193, 384, 1000]) print(count(bytes(n, 7)));
+//= 0
+//= 1000001
+//= 191000191
+//= 192000192
+//= 193000193
+//= 384000300
+//= 1000000300
+print(count(bytes(500, 201)));
+//= 500500300
+
+// Leaving a loop early keeps what was counted.
+function countUntil(xs: u8[], end: i64): i64 {
+  let n = 0;
+  for (let i = 0; i < xs.length; i++) {
+    if (i == end) break;
+    if (xs[i] == 1) n++;
+  }
+  return n;
+}
+print(countUntil(bytes(1000, 1), 700));
+//= 700
+
+// The rows have different lengths, and the loop only stays inside of them because it stops early.
+function addRow(mut to: i64[][], from: i64[][], n: i64, stop: i64) {
+  for (let i = 0; i < n; i++) {
+    if (i == stop) break;
+    to[0][i] += from[1][i];
+  }
+}
+let sums = [[1, 2, 3], [4]];
+addRow(mut sums, [[], [10, 20]], 3, 2);
+print(sums);
+//= [[11, 22, 3], [4]]
+addRow(mut sums, [[], [1, 1, 1]], 3, 9);
+print(sums);
+//= [[12, 23, 4], [4]]
+
+// Pushes in every round, to an array that owns its items, and to one that is made in the loop.
+let words: string[] = ["first"];
+for (let i = 2; i < 5; i++) words.push(`${i}`);
+print(words);
+//= [first, 2, 3, 4]
+let table: i64[][] = [];
+for (let i = 0; i < 3; i++) {
+  let row: i64[] = [];
+  row.push(i);
+  table.push(row);
+}
+print(table);
+//= [[0], [1], [2]]
+
+// One of several types, in a loop that counts bytes and in one that pushes.
+struct Round { size: i64 }
+struct Flat { size: i64, name: string }
+type Shape = Round | Flat
+function kinds(xs: u8[], shape: Shape): i64 {
+  let n = 0;
+  for (const x of xs) {
+    switch (x) {
+      case 7: n++;
+      case 8: n += shape instanceof Round ? 10 : 100;
+      default: n += 1000;
+    }
+  }
+  return n;
+}
+print(kinds(bytes(300, 7), { size: 1 }) + kinds(bytes(3, 8), { size: 1, name: "flat" }));
+//= 600
+let shapes: Shape[] = [];
+for (let i = 0; i < 3; i++) shapes.push(i == 1 ? { size: i, name: `flat ${i}` } : { size: i });
+let names = "";
+for (const shape of shapes) names.push(shape instanceof Flat ? shape.name : `round ${shape.size} `);
+print(names);
+//= round 0 flat 1round 2 
+
+// Nothing to push.
+let none: i64[] = [];
+for (let i = 5; i < 2; i++) none.push(i);
+print(none.length);
+//= 0
+
+// The error is reported where it happens, after everything before it.
+function readTooFar(rows: i64[][], n: i64): i64 {
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += rows[0][i];
+  return sum;
+}
+print(readTooFar([[1, 2, 3]], 3));
+//= 6
+readTooFar([[1, 2, 3]], 4);
+//! 107: Index 3 is outside an array of length 3

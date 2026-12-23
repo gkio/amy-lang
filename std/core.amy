@@ -73,7 +73,9 @@ export struct Array<T> {
 
   /// Exchanges two items.
   mut swap(i: i64, j: i64) {
-    if (i < 0 || i >= this.length || j < 0 || j >= this.length) panic("swap out of bounds");
+    // In the way that `this[i]` is checked, so that LLVM only does it once if the program reads the items as well.
+    const length = this.length as u64;
+    if (i as u64 >= length || j as u64 >= length) panic("swap out of bounds");
     unsafe {
       const items = this._items;
       let item = __read(items[i]);

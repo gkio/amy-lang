@@ -161,7 +161,7 @@ macro_rules! children {
 
 impl E {
     /// Visits direct children in evaluation order.
-    pub fn each(&self, f: &mut dyn FnMut(&E)) {
+    pub fn each<'a>(&'a self, f: &mut dyn FnMut(&'a E)) {
         children!(&self.k, f, iter)
     }
 

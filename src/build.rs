@@ -203,9 +203,7 @@ pub enum Mode {
 pub fn clang(mode: Mode) -> Command {
     let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
     clang.args(match mode {
-        // Without the last option, LLVM runs several rounds at a time of loops it cannot vectorise, and
-        // computes how many there will be before each start. Short loops then cost more to start than to run.
-        Mode::Fast => &["-O3", "-mllvm", "-force-target-max-scalar-interleave=1"][..],
+        Mode::Fast => &["-O3"][..],
         Mode::Quick => &["-O0", "-mllvm", "-global-isel=0"],
         // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
         Mode::Sanitized => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=address"],

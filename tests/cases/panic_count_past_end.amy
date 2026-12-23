@@ -1,0 +1,14 @@
+// Counts in blocks, where the check of each index is left out if the limit is inside of the array. Here it is not.
+function count(xs: u8[], n: i64): i64 {
+  let found = 0
+  for (let i = 0; i < n; i++) if (xs[i] == 1) found++
+  return found
+}
+let xs: u8[] = []
+for (let i = 0; i < 500; i++) xs.push(1)
+print(count(xs, 499))
+//= 499
+print(count(xs, 500))
+//= 500
+print(count(xs, 501))
+//! 4: Index 500 is outside an array of length 500

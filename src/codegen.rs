@@ -7,7 +7,7 @@ use crate::layout::{layouts, scalar, sharing, Layout};
 use crate::places::Places;
 use crate::powers::powers_of_ten;
 use crate::source::{Sources, Span};
-use crate::types::{Ty, BOOL, NEVER, STR, T, VOID};
+use crate::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -134,7 +134,7 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
     let attributes = if mode == Mode::Sanitized { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -175,6 +175,9 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
     g.module.push_str(&main);
     g.module.push_str(TAGS);
+    for id in FIRST_LOOP..FIRST_LOOP + g.loops {
+        writeln!(g.module, "!{id} = distinct !{{!{id}, !6}}").unwrap();
+    }
     g.module
 }
 
@@ -199,6 +202,8 @@ struct Gen<'a> {
     /// Functions called so far, and those among them still to be generated.
     known: HashSet<Wanted>,
     wanted: Vec<Wanted>,
+    /// How many loops have a hint for LLVM.
+    loops: usize,
     code: Code,
 }
 
@@ -247,6 +252,15 @@ struct Code {
     loops: Vec<(String, String)>,
     /// Where an error goes, for each enclosing `catch`.
     handlers: Vec<String>,
+    /// While the bounds of a whole loop are checked: where to go instead of ending the program.
+    slow: Option<String>,
+    /// While a loop runs in blocks: where the end of this block is stored, and its counters of one byte.
+    stop: Option<String>,
+    small: Vec<(Path, String)>,
+    /// Arrays in a loop where the index is known to be in bounds.
+    inside: Vec<*const E>,
+    /// The arguments of calls to `push` that need not look for room.
+    roomy: Vec<*const E>,
 }
 
 /// Changing a number, in an array or in a struct, changes neither the address nor the length of any array.
@@ -265,7 +279,10 @@ const TAGS: &str = r#"
 !3 = !{!1, !1, i64 0}
 !4 = !{!2, !2, i64 0}
 !5 = !{!"branch_weights", i32 1, i32 2000}
+!6 = !{!"llvm.loop.interleave.count", i32 1}
 "#;
+/// The number after the last one in `TAGS`.
+const FIRST_LOOP: usize = 7;
 
 /// Where the program can fail: the functions that look at who called them, those that check an index or a divisor, and
 /// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
@@ -388,6 +405,239 @@ fn looks_up_rows(body: &E) -> bool {
     }
     let mut found = false;
     visit(body, &mut found) && found
+}
+
+/// A variable, or a field in one: the variable, then the fields from the outside in.
+type Path = (L, Vec<usize>);
+
+fn path(place: &E) -> Option<Path> {
+    match &place.k {
+        K::Local(l) => Some((*l, Vec::new())),
+        K::Field(base, field) => {
+            let (l, mut fields) = path(base)?;
+            fields.push(*field);
+            Some((l, fields))
+        }
+        _ => None,
+    }
+}
+
+/// How many rounds a loop runs before counters of one byte are added up. They would hold more, but LLVM likes
+/// to handle 64 bytes at a time, and what is left over takes longer.
+const BLOCK: i64 = 192;
+
+/// For how many new items of an array a loop gets the memory at once.
+const MOST_ROOM: i64 = 1 << 26;
+
+/// An innermost loop that counts up to a limit in steps of one, where the limit is the same in each round.
+struct Counted<'a> {
+    types: &'a Types,
+    counter: L,
+    limit: &'a E,
+    body: &'a E,
+    /// Variables that may change in a round, not counting what they borrow and the items of arrays.
+    changed: HashSet<L>,
+    /// Variables through which anything may change in a round.
+    touched: HashSet<L>,
+}
+
+impl<'a> Counted<'a> {
+    fn new(types: &'a Types, [cond, body, step]: [&'a E; 3]) -> Option<Self> {
+        let K::Bin(BinOp::Lt, counter, limit) = &cond.k else { return None };
+        let K::OpAssign(BinOp::Add, stepped, one) = &step.k else { return None };
+        let (K::Local(counter), K::Local(stepped), K::Int(1)) = (&counter.k, &stepped.k, &one.k) else { return None };
+        let (mut changed, mut touched) = (HashSet::new(), HashSet::new());
+        if counter != stepped || limit.ty != I64 || !changes(body, &mut changed, &mut touched) || touched.contains(counter) {
+            return None;
+        }
+        let counted = Counted { types, counter: *counter, limit, body, changed, touched };
+        counted.is_steady(limit).then_some(counted)
+    }
+
+    /// Whether `e` can be read before the loop, and most likely is the same in each round.
+    fn is_steady(&self, e: &E) -> bool {
+        match &e.k {
+            K::Int(_) => true,
+            K::Local(l) => *l != self.counter && !self.changed.contains(l),
+            K::Field(base, _) => self.is_steady(base),
+            K::Deref(base) => self.types.is_borrow(base.ty) && self.is_steady(base),
+            K::Index(array, index) => self.types.is_slice(array.ty) && self.is_steady(array) && self.is_steady(index),
+            _ => false,
+        }
+    }
+
+    /// Whether `place` can be found without looking into an array or at whether something is null.
+    fn is_direct(&self, place: &E) -> bool {
+        match &place.k {
+            K::Local(_) => true,
+            K::Field(base, _) => self.is_direct(base),
+            K::Deref(base) => self.types.is_borrow(base.ty) && self.is_direct(base),
+            _ => false,
+        }
+    }
+
+    /// The array and the index of items in arrays that can be found before the loop. The index is the counter, or
+    /// is the same in each round.
+    fn lookups(&self) -> Vec<(&'a E, &'a E)> {
+        fn visit<'a>(counted: &Counted<'a>, e: &'a E, found: &mut Vec<(&'a E, &'a E)>) {
+            if let K::Index(array, index) = &e.k {
+                let counts = matches!(index.k, K::Local(l) if l == counted.counter);
+                if counted.types.is_slice(array.ty) && counted.is_steady(array) && (counts || counted.is_steady(index)) {
+                    return found.push((array, index));
+                }
+            }
+            e.each(&mut |child| visit(counted, child, found));
+        }
+        let mut found = Vec::new();
+        visit(self, self.body, &mut found);
+        found
+    }
+
+    /// The calls that add an item to an array in every round, if nothing but the limit can end the loop. This has to
+    /// be right, since the room for the items is only checked once.
+    fn pushes(&self, names: &[String]) -> Vec<&'a [E]> {
+        fn leaves(e: &E) -> bool {
+            let mut found = matches!(e.k, K::Break | K::Continue | K::Return(_) | K::Throw(_) | K::Check(..) | K::Catch(..));
+            e.each(&mut |child| found |= leaves(child));
+            found
+        }
+        fn visit<'a>(e: &'a E, names: &[String], found: &mut Vec<&'a [E]>) {
+            match &e.k {
+                K::Block(code) => code.iter().for_each(|e| visit(e, names, found)),
+                K::Call(Callee::Fn(id), args) if names[*id] == "Array.push" => found.push(&args[..]),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        if root(self.limit).is_some_and(|l| !self.touched.contains(&l)) || matches!(self.limit.k, K::Int(_)) {
+            visit(self.body, names, &mut found);
+        }
+        // The array is there before the loop, and nothing else in a round can change it or how much room it has.
+        found.retain(|args| {
+            let K::Borrow(array, true) = &args[0].k else { return false };
+            matches!(self.types.kind(array.ty), T::Struct(ARRAY, _)) && self.is_direct(array) && root(array).is_some_and(|l| uses(self.body, l) == 1 && !declares(self.body, l))
+        });
+        if found.is_empty() || leaves(self.body) { Vec::new() } else { found }
+    }
+
+    /// What the loop only counts up, if it can do so in bytes: it goes through bytes, and nothing can leave it, change
+    /// an array other than its items, or see or change a counter or the limit in another way. This has to be right as
+    /// well.
+    fn counters(&self) -> Vec<&'a E> {
+        let mut places = Vec::new();
+        let mut bytes = false;
+        if !self.is_simple(self.limit, &mut places, &mut bytes) || bytes || !self.is_simple(self.body, &mut places, &mut bytes) || !bytes {
+            return Vec::new();
+        }
+        let overlap = |a: &Path, b: &Path| a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| x == y);
+        let mut counters: Vec<&E> = Vec::new();
+        for (place, _) in places.iter().filter(|(_, counts)| *counts) {
+            let here = path(place).expect("only variables are collected");
+            // Once in the body, so that a round adds at most one.
+            if places.iter().filter(|(other, _)| overlap(&here, &path(other).expect("as above"))).count() == 1 {
+                counters.push(place);
+            }
+        }
+        counters
+    }
+
+    /// Collects the variables and fields `e` uses, with whether it only adds one, and notes whether it reads bytes.
+    fn is_simple(&self, e: &'a E, places: &mut Vec<(&'a E, bool)>, bytes: &mut bool) -> bool {
+        let stored = |place: &E| path(place).is_some() || matches!(&place.k, K::Index(array, _) if self.types.is_slice(array.ty));
+        match &e.k {
+            K::OpAssign(BinOp::Add, place, one) if matches!(one.k, K::Int(1)) && path(place).is_some() => {
+                // Bytes are small already.
+                let large = matches!(self.types.kind(place.ty), T::Int { bits, .. } if *bits > 8);
+                places.push((place, large));
+                return true;
+            }
+            K::Local(_) | K::Field(..) if path(e).is_some() => {
+                places.push((e, false));
+                return true;
+            }
+            K::Index(array, _) => {
+                if !self.types.is_slice(array.ty) || !matches!(self.types.kind(e.ty), T::Int { bits: 8, .. } | T::Bool) {
+                    return false;
+                }
+                *bytes = true;
+            }
+            K::Assign(place, _) | K::OpAssign(_, place, _) if !stored(place) => return false,
+            K::Int(_) | K::Bool(_) | K::Void | K::Field(..) | K::Deref(_) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::Assign(..)
+            | K::OpAssign(..) | K::Let(..) | K::If(..) | K::Block(_) | K::Seq(..) | K::Continue => {}
+            _ => return false,
+        }
+        let mut simple = true;
+        e.each(&mut |child| simple = simple && self.is_simple(child, places, bytes));
+        simple
+    }
+}
+
+/// The variable a place is in, or is reached from.
+fn root(place: &E) -> Option<L> {
+    match &place.k {
+        K::Local(l) => Some(*l),
+        K::Field(base, _) | K::Deref(base) | K::Member(base, _) | K::Index(base, _) => root(base),
+        _ => None,
+    }
+}
+
+/// How often `e` mentions a variable.
+fn uses(e: &E, l: L) -> usize {
+    let mut count = matches!(e.k, K::Local(x) if x == l) as usize;
+    e.each(&mut |child| count += uses(child, l));
+    count
+}
+
+fn declares(e: &E, l: L) -> bool {
+    let mut found = matches!(e.k, K::Let(x, _) if x == l);
+    e.each(&mut |child| found |= declares(child, l));
+    found
+}
+
+/// Collects the variables that `e` may change, and those through which it may change something. False if it contains
+/// a loop, or if what it changes cannot be told.
+fn changes(e: &E, changed: &mut HashSet<L>, touched: &mut HashSet<L>) -> bool {
+    match &e.k {
+        K::Loop { .. } => return false,
+        K::Let(l, _) => {
+            changed.insert(*l);
+            touched.insert(*l);
+        }
+        K::Assign(place, _) | K::Replace(place, _) | K::OpAssign(_, place, _) | K::Borrow(place, true) | K::Drop(place) | K::Free(place) => {
+            let Some(l) = root(place) else { return false };
+            touched.insert(l);
+            if path(place).is_some() {
+                changed.insert(l);
+            }
+        }
+        // Unsafe code can do anything with a place.
+        K::Intrinsic(_, _, args) => {
+            for place in args.iter().filter(|e| e.is_place()) {
+                let Some(l) = root(place) else { return false };
+                touched.insert(l);
+            }
+        }
+        _ => {}
+    }
+    let mut known = true;
+    e.each(&mut |child| known = known && changes(child, changed, touched));
+    known
+}
+
+/// Whether a loop goes on until a variable is large enough that grows by something else than a constant. How many
+/// rounds there will be then takes a division, and LLVM would do that before each start to run several at a time.
+/// Short loops cost more to start than to run that way.
+fn has_uneven_steps([cond, body, step]: [&E; 3]) -> bool {
+    fn visit(e: &E, cond: &E) -> bool {
+        let mut found = match &e.k {
+            K::Loop { .. } => return false,
+            K::OpAssign(_, place, by) => matches!(place.k, K::Local(l) if !matches!(by.k, K::Int(_)) && uses(cond, l) > 0),
+            _ => false,
+        };
+        e.each(&mut |child| found |= visit(child, cond));
+        found
+    }
+    visit(step, cond) || visit(body, cond)
 }
 
 macro_rules! emit {
@@ -782,8 +1032,28 @@ impl Gen<'_> {
         if alone { String::new() } else { self.op(format_args!("extractvalue {returned} {result}, 0")) }
     }
 
+    /// Where a counter is kept while a loop runs in blocks.
+    fn small(&self, place: &E) -> Option<&str> {
+        if self.code.small.is_empty() {
+            return None;
+        }
+        let place = path(place)?;
+        self.code.small.iter().find(|(counter, _)| *counter == place).map(|(_, small)| &**small)
+    }
+
+    /// Goes to the slower version of a loop if `condition` holds.
+    fn slow_if(&mut self, condition: &str) {
+        let ok = self.name("ok");
+        let slow = self.code.slow.as_ref().expect("only used while checking ahead");
+        emit!(self, "br i1 {condition}, label %{slow}, label %{ok}");
+        self.label(ok);
+    }
+
     /// Ends the program if `condition` holds. `function` says why.
     fn stop_if(&mut self, condition: &str, function: usize, args: &str, span: Span) {
+        if self.code.slow.is_some() {
+            return self.slow_if(condition);
+        }
         let (bad, ok) = (self.name("panic"), self.name("ok"));
         emit!(self, "br i1 {condition}, label %{bad}, label %{ok}");
         self.label(bad);
@@ -878,6 +1148,10 @@ impl Gen<'_> {
                 let value = self.value(a);
                 self.cast(&value, a.ty, e.ty)
             }
+            K::Call(_, args) if self.code.roomy.contains(&args.as_ptr()) => {
+                self.push(args);
+                String::new()
+            }
             K::Call(..) => self.call(e, None),
             K::Let(l, Some(init)) => self.write(init, &format!("%s{l}")),
             K::Assign(place, value) | K::Replace(place, value) => {
@@ -887,6 +1161,13 @@ impl Gen<'_> {
                     self.drop_at(ty, &address, e.span);
                 }
                 self.store(ty, &value, &address, self.tag(place))
+            }
+            K::OpAssign(_, place, _) if self.small(place).is_some() => {
+                let small = self.small(place).expect("just looked").to_string();
+                let count = self.op(format_args!("load i8, ptr {small}"));
+                let count = self.op(format_args!("add i8 {count}, 1"));
+                emit!(self, "store i8 {count}, ptr {small}");
+                String::new()
             }
             K::OpAssign(op, place, value) => {
                 let (ty, tag, address) = (self.ll(place.ty), self.tag(place), self.address(place));
@@ -898,12 +1179,36 @@ impl Gen<'_> {
             K::If(cond, then, other) => self.branch(cond, then, other, e.ty, None),
             K::Loop { cond, step, body } => {
                 let end = self.name("end");
-                // LLVM cannot look up `rows[i]` before the loop, because something in front of it may end the
-                // program first. After a separate first round, it knows the address and length of the row.
-                if looks_up_rows(body) {
-                    self.round([cond, body, step], &end, false);
+                let parts = [&**cond, &**body, &**step];
+                let counted = Counted::new(&self.p.types, parts);
+                let counters = counted.as_ref().map(Counted::counters).unwrap_or_default();
+                let pushes = counted.as_ref().map(|c| c.pushes(&self.p.names)).unwrap_or_default();
+                let rows = looks_up_rows(body);
+                let lookups = counted.as_ref().filter(|_| rows || !pushes.is_empty()).map(Counted::lookups).unwrap_or_default();
+                match counted {
+                    Some(counted) if !counters.is_empty() => {
+                        let slow = self.check_ahead(&counted, &counted.lookups(), &[]);
+                        self.count_in_blocks(parts, &counted, &counters, &end);
+                        self.label(slow);
+                        self.round(parts, &end, true);
+                    }
+                    Some(counted) if !lookups.is_empty() || !pushes.is_empty() => {
+                        let slow = self.check_ahead(&counted, &lookups, &pushes);
+                        self.code.roomy = pushes.iter().map(|args| args.as_ptr()).collect();
+                        self.round(parts, &end, true);
+                        self.code.roomy.clear();
+                        self.label(slow);
+                        self.round(parts, &end, true);
+                    }
+                    _ => {
+                        // LLVM cannot look up `rows[i]` before the loop, because something in front of it may end the
+                        // program first. After a separate first round, it knows the address and length of the row.
+                        if rows {
+                            self.round(parts, &end, false);
+                        }
+                        self.round(parts, &end, true);
+                    }
                 }
-                self.round([cond, body, step], &end, true);
                 self.label(end);
                 String::new()
             }
@@ -1047,9 +1352,9 @@ impl Gen<'_> {
 
     /// What LLVM may know about reading and writing the place `e`.
     fn tag(&self, e: &E) -> &'static str {
-        let number = matches!(self.p.types.kind(e.ty), T::Int { .. } | T::Float { .. });
+        let number = self.is_plain(e.ty);
         match &e.k {
-            K::Field(array, _) if matches!(self.p.types.kind(array.ty), T::Struct(crate::types::ARRAY, _)) => HEADER,
+            K::Field(array, _) if matches!(self.p.types.kind(array.ty), T::Struct(ARRAY, _)) => HEADER,
             // The length of an array can have been where the number is now.
             K::Field(base, _) if number && !self.sharing.contains(&base.ty) => NUMBER,
             // Not through a `Ptr`, which unsafe code can point anywhere.
@@ -1063,8 +1368,15 @@ impl Gen<'_> {
         let [test, run, next] = ["test", "run", "next"].map(|l| self.name(l));
         emit!(self, "br label %{test}");
         self.label(test.clone());
-        let cond = self.value(cond);
-        emit!(self, "br i1 {cond}, label %{run}, label %{end}");
+        let more = match (&self.code.stop, &cond.k) {
+            (Some(stop), K::Bin(_, counter, _)) => {
+                let stop = self.op(format_args!("load i64, ptr {}", stop.clone()));
+                let counter = self.value(counter);
+                self.op(format_args!("icmp slt i64 {counter}, {stop}"))
+            }
+            _ => self.value(cond),
+        };
+        emit!(self, "br i1 {more}, label %{run}, label %{end}");
         self.label(run);
         self.code.loops.push((end.to_string(), next.clone()));
         self.value(body);
@@ -1073,8 +1385,141 @@ impl Gen<'_> {
         self.label(next);
         self.value(step);
         if again {
-            emit!(self, "br label %{test}");
+            let hint = if has_uneven_steps([cond, body, step]) { self.one_at_a_time() } else { String::new() };
+            emit!(self, "br label %{test}{hint}");
         }
+    }
+
+    /// Makes LLVM run one round at a time of a loop it cannot vectorise.
+    fn one_at_a_time(&mut self) -> String {
+        let id = self.loops + FIRST_LOOP;
+        self.loops += 1;
+        format!(", !llvm.loop !{id}")
+    }
+
+    /// Goes to a slower version of the loop unless all rounds stay inside of the arrays. LLVM then finds that the
+    /// checks in the version that follows always succeed. Leaving one out here only costs time. Returns the label
+    /// for the slower version.
+    fn check_ahead(&mut self, counted: &Counted, lookups: &[(&E, &E)], pushes: &[&[E]]) -> String {
+        let slow = self.name("slow");
+        self.code.slow = Some(slow.clone());
+        let limit = self.value(counted.limit);
+        let first = self.op(format_args!("load i64, ptr %s{}", counted.counter));
+        let negative = self.op(format_args!("icmp slt i64 {first}, 0"));
+        self.slow_if(&negative);
+        for (array, index) in lookups {
+            if !matches!(index.k, K::Local(l) if l == counted.counter) {
+                self.checked_index(array, index, index.span);
+                continue;
+            }
+            let array = self.address(array);
+            // Reading the address as well lets LLVM keep it in a register.
+            self.op(format_args!("load ptr, ptr {array}{HEADER}"));
+            let length = self.offset(&array, 8);
+            let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
+            let outside = self.op(format_args!("icmp sgt i64 {limit}, {length}"));
+            self.slow_if(&outside);
+        }
+        if !pushes.is_empty() {
+            let rounds = self.op(format_args!("sub i64 {limit}, {first}"));
+            // Nothing to add, or so much that the program may well end before that.
+            let unusual = self.op(format_args!("icmp ugt i64 {rounds}, {MOST_ROOM}"));
+            self.slow_if(&unusual);
+            for args in pushes {
+                self.reserve(&args[0], &rounds);
+            }
+        }
+        self.code.slow = None;
+        slow
+    }
+
+    /// Makes sure that `more` items fit into the borrowed `array`.
+    fn reserve(&mut self, array: &E, more: &str) {
+        let grow = |id: &usize| self.p.names[*id] == "Array._grow" && self.p.functions[*id].locals[self.p.functions[*id].params[0]].ty == array.ty;
+        let grow = (0..self.p.functions.len()).find(grow).expect("`push` calls it");
+        let address = self.value(array);
+        let length = self.offset(&address, 8);
+        let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
+        let room = self.offset(&address, 16);
+        let room = self.op(format_args!("load i64, ptr {room}{HEADER}"));
+        let least = self.op(format_args!("add i64 {length}, {more}"));
+        let full = self.op(format_args!("icmp slt i64 {room}, {least}"));
+        let [small, fits] = ["small", "fits"].map(|l| self.name(l));
+        emit!(self, "br i1 {full}, label %{small}, label %{fits}");
+        self.label(small);
+        self.want(Wanted::Function(grow));
+        let place = if self.stops.contains(&Wanted::Function(grow)) { self.place(array.span, true) } else { String::new() };
+        let grow = self.symbol(grow);
+        emit!(self, "call void {grow}(ptr {address}, i64 {least}){place}");
+        emit!(self, "br label %{fits}");
+        self.label(fits);
+    }
+
+    /// Adds an item to an array that is known to have room for it.
+    fn push(&mut self, args: &[E]) {
+        let (array, item) = (self.value(&args[0]), &args[1]);
+        let items = self.op(format_args!("load ptr, ptr {array}{HEADER}"));
+        let length_at = self.offset(&array, 8);
+        let length = self.op(format_args!("load i64, ptr {length_at}{HEADER}"));
+        let size = self.size(item.ty);
+        let to = self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {items}, i64 {length}"));
+        if self.is_plain(item.ty) {
+            let value = self.value(item);
+            self.store(item.ty, &value, &to, NUMBER);
+        } else {
+            self.write(item, &to);
+        }
+        let length = self.op(format_args!("add i64 {length}, 1"));
+        emit!(self, "store i64 {length}, ptr {length_at}{HEADER}");
+    }
+
+    /// Whether the values are numbers for LLVM, so that no address or length can be stored as one.
+    fn is_plain(&self, ty: Ty) -> bool {
+        matches!(self.p.types.kind(ty), T::Int { .. } | T::Float { .. } | T::Bool | T::Enum(_))
+    }
+
+    /// Runs a loop in blocks that are short enough to count in bytes, and adds these to the real counters after each.
+    /// LLVM handles as many items at a time as fit in a register, and with counters of 64 bits those are two.
+    fn count_in_blocks(&mut self, parts @ [cond, ..]: [&E; 3], counted: &Counted, counters: &[&E], end: &str) {
+        let [test, start, done] = ["blocks", "block", "counted"].map(|l| self.name(l));
+        let stop = self.temporary(I64);
+        let counters: Vec<_> = counters.iter().map(|place| (*place, self.temporary(U8))).collect();
+        emit!(self, "br label %{test}");
+        self.label(test.clone());
+        let more = self.value(cond);
+        emit!(self, "br i1 {more}, label %{start}, label %{end}");
+        self.label(start);
+        for (_, small) in &counters {
+            emit!(self, "store i8 0, ptr {small}");
+        }
+        let limit = self.value(counted.limit);
+        let first = self.op(format_args!("load i64, ptr %s{}", counted.counter));
+        let left = self.op(format_args!("sub i64 {limit}, {first}"));
+        // Unsigned, since there is at least one round left, but there may be more than a signed number can say.
+        let long = self.op(format_args!("icmp ugt i64 {left}, {BLOCK}"));
+        let last = self.op(format_args!("add i64 {first}, {BLOCK}"));
+        let last = self.op(format_args!("select i1 {long}, i64 {last}, i64 {limit}"));
+        emit!(self, "store i64 {last}, ptr {stop}");
+        self.code.small = counters.iter().map(|(place, small)| (path(place).expect("counters are variables"), small.clone())).collect();
+        self.code.stop = Some(stop);
+        // Checked ahead, and `counters` made sure that nothing in the loop changes an array or the counter. LLVM does
+        // not see that the end of a block is not after the limit. With these checks it would not vectorise the loop.
+        let counts = |index: &E| matches!(index.k, K::Local(l) if l == counted.counter);
+        self.code.inside = counted.lookups().iter().filter(|(_, index)| counts(index)).map(|(array, _)| *array as *const E).collect();
+        self.round(parts, &done, true);
+        self.code.inside.clear();
+        self.code.stop = None;
+        self.code.small.clear();
+        self.label(done);
+        for (place, small) in &counters {
+            let (ty, tag, address) = (self.ll(place.ty), self.tag(place), self.address(place));
+            let total = self.op(format_args!("load {ty}, ptr {address}{tag}"));
+            let small = self.op(format_args!("load i8, ptr {small}"));
+            let more = self.op(format_args!("zext i8 {small} to {ty}"));
+            let total = self.op(format_args!("add {ty} {total}, {more}"));
+            emit!(self, "store {ty} {total}, ptr {address}{tag}");
+        }
+        emit!(self, "br label %{test}");
     }
 
     /// Copies an operand, which for a struct is an address, into memory.
@@ -1269,10 +1714,13 @@ impl Gen<'_> {
 
     /// The address of an array's items and the index, once it is known to be in bounds.
     fn checked_index(&mut self, array: &E, index: &E, span: Span) -> (String, String) {
-        let kind = array.ty;
+        let (kind, inside) = (array.ty, self.code.inside.contains(&(array as *const E)));
         let array = self.address(array);
         let i = self.value(index);
         let items = self.op(format_args!("load ptr, ptr {array}{HEADER}"));
+        if inside {
+            return (items, i);
+        }
         let length = self.offset(&array, 8);
         let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
         // Unsigned, so that a negative index is out of bounds as well.
