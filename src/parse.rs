@@ -616,6 +616,9 @@ impl Parser<'_> {
         if init.is_none() && (bind != Bind::Let || ty.is_none()) {
             return self.unexpected("`=` and an initial value");
         }
+        if let (Bind::Mut, Some(place)) = (bind, init) {
+            self.changes(place);
+        }
         Ok(StmtKind::Let { bind, name, ty, init })
     }
 

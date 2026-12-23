@@ -1,0 +1,6 @@
+// What becomes null through another name is null under its own.
+let x: i64 | null = 5
+mut same: i64 | null = x
+same = null
+print(x + 1)
+//! 5: this may be null; compare it with `null` first

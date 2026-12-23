@@ -1,0 +1,8 @@
+// `same = ...` replaces what the caller passed, so the call has to say `mut`.
+function reset(mut xs: i64[]) {
+  mut same = xs
+  same = []
+}
+let numbers = [1]
+reset(numbers)
+//! 7: the function changes this argument; pass it as `mut`

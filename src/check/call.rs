@@ -367,11 +367,6 @@ impl Checker<'_> {
         if !marked && param.is_some_and(unlike) {
             return err(span, "the function changes this argument; pass it as `mut`");
         }
-        if self.types.nullable(e.ty).is_some() {
-            // The callee may put `null` there.
-            let named = self.named(id);
-            self.f.known.retain(|l| Some(*l) != named);
-        }
         // Writes go through to the caller, so the type must match exactly, without widening.
         if !self.types.unify(e.ty, want) {
             return err(span, format!("expected {}, found {}", self.show(want), self.show(e.ty)));

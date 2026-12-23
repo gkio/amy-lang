@@ -1,0 +1,8 @@
+// The second round comes after the change.
+let x: i64 | null = 5
+for (let i = 0; i < 2; i++) {
+  print(x + 1)
+  mut same: i64 | null = x
+  same = null
+}
+//! 4: this may be null; compare it with `null` first

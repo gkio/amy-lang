@@ -704,6 +704,11 @@ impl Checker<'_> {
     }
 
     pub(super) fn borrow(&mut self, e: E, exclusive: bool) -> E {
+        let named = if let K::Deref(borrow) = &e.k { borrow } else { &e };
+        if let (true, K::Local(l)) = (exclusive, &named.k) {
+            // Through the borrow, it can become null.
+            self.f.known.retain(|known| known != l);
+        }
         let (ty, span) = (e.ty, e.span);
         let ty = self.types.add(if exclusive { T::Mut(ty) } else { T::Ref(ty) });
         node(K::Borrow(e.into(), exclusive), ty, span)
