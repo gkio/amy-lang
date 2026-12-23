@@ -58,11 +58,12 @@ times.
 
 **`sort`: 2 % more cycles than Rust.** Not explained yet.
 
-**`sieve`: 23 % more cycles than Rust.** LLVM removes Amy's bounds check from the inner loop, then
-unrolls the loop, and for that computes the number of rounds before each start. Most rounds of the
-outer loop never enter the inner one, so the preparation costs more than it saves. In Rust's version the
-bounds check stays, which happens to prevent the unrolling. The only switch for this would make other
-loops slower, so it stays a loss.
+**`sieve`: equal to Rust, after a correction.** LLVM ran several rounds of the inner loop at a time, and
+for that computed the number of rounds before each start. Most starts run few rounds or none, so the
+preparation cost more than it saved: 855 million cycles, where Rust needed 693. An earlier version of this
+page blamed LLVM's loop unrolling and said that every way to stop it makes other loops slower. It is a
+step of the vectoriser, and it has a setting of its own. With it, `sieve` takes 706 million cycles; of
+ten small loops written to look for a price, the worst took 3 % longer.
 
 **`strings`: a third fewer cycles than Rust.** About half of the difference is Rust's `write!`, which
 goes through its general formatting code. With digits written by hand, Rust needs 567 million cycles
