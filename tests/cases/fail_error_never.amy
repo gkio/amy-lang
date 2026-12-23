@@ -1,0 +1,4 @@
+function stop(why: string): never { throw new Error(why.clone()) }
+try stop("no")
+//! 1: a function that can fail may return, so its result cannot be `never`
+//? one report

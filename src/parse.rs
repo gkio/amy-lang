@@ -9,7 +9,7 @@ use crate::source::{err, Res, Span};
 const MAX_DEPTH: u32 = 200;
 
 pub fn parse(tokens: &Tokens) -> Res<Module> {
-    let mut p = Parser { tokens, pos: 0, depth: 0, returns_value: false, ast: Ast::default() };
+    let mut p = Parser { tokens, pos: 0, depth: 0, returns_value: false, fails: false, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.item(&mut m)?;
@@ -24,6 +24,8 @@ struct Parser<'a> {
     depth: u32,
     /// Set by a `return` with a value in the function being parsed.
     returns_value: bool,
+    /// Set by a `throw` or `try` in the function being parsed that no `catch` handles.
+    fails: bool,
     ast: Ast,
 }
 
@@ -283,7 +285,7 @@ impl Parser<'_> {
         let (mut fields, mut methods) = (Vec::new(), Vec::new());
         while !self.eat(RBrace) {
             if !self.next_is(Colon) {
-                methods.push(self.method()?);
+                methods.push(self.method(exported)?);
                 continue;
             }
             let name = self.field_name()?;
@@ -302,7 +304,7 @@ impl Parser<'_> {
         self.expect(LBrace)?;
         let mut methods = Vec::new();
         while !self.eat(RBrace) {
-            methods.push(self.method()?);
+            methods.push(self.method(true)?);
         }
         Ok(Extend { tparams, target, methods })
     }
@@ -311,11 +313,11 @@ impl Parser<'_> {
         if self.eat_angle() { self.list(Gt, Self::ident) } else { Ok(Vec::new()) }
     }
 
-    /// `name()`, `mut name()`, `own name()` or `static name()`.
-    fn method(&mut self) -> Res<Func> {
+    /// `name()`, `mut name()`, `own name()` or `static name()`, in a type that is `exported` or not.
+    fn method(&mut self, exported: bool) -> Res<Func> {
         if !self.next_is_ident() && !self.next_is(New) {
             let name = self.field_name()?;
-            return self.func(name, Some(Mode::Borrow), true, true);
+            return self.func(name, Some(Mode::Borrow), exported && !name.text().starts_with('_'), true);
         }
         let this = if self.eat_word("mut") {
             Some(Mode::Mut)
@@ -327,7 +329,7 @@ impl Parser<'_> {
             return self.unexpected("`mut`, `own`, `static` or a method name");
         };
         let name = self.field_name()?;
-        self.func(name, this, true, true)
+        self.func(name, this, exported && !name.text().starts_with('_'), true)
     }
 
     /// The rest of a function whose name was just read.
@@ -342,9 +344,13 @@ impl Parser<'_> {
             return err(late.span, "this parameter needs a default too, because the one before it has one");
         }
         let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
-        self.returns_value = false;
+        let throws = has_body && self.eat_word("throws");
+        (self.returns_value, self.fails) = (false, false);
         let body = if has_body { Some(self.block()?) } else { None };
-        Ok(Func { name, tparams, params, ret, body, returns_value: self.returns_value, exported, span })
+        if self.fails && exported && !throws {
+            return err(span, format!("`{name}` can fail, so it needs `throws` after its return type"));
+        }
+        Ok(Func { name, tparams, params, ret, body, returns_value: self.returns_value, fails: self.fails || throws, exported, span })
     }
 
     fn param(&mut self, typed: bool) -> Res<Param> {
@@ -540,7 +546,7 @@ impl Parser<'_> {
                 self.bump();
                 Ok(StmtKind::Unsafe(self.block()?))
             }
-            Try => {
+            Try if self.next_is(LBrace) => {
                 self.bump();
                 let body = self.block()?;
                 self.expect(Catch)?;
@@ -570,6 +576,7 @@ impl Parser<'_> {
         } else if self.eat(Continue) {
             StmtKind::Continue
         } else if self.eat(Throw) {
+            self.fails = true;
             StmtKind::Throw(self.expr_id()?)
         } else {
             StmtKind::Expr(self.expr_id()?)
@@ -661,6 +668,11 @@ impl Parser<'_> {
         if self.at_arrow() {
             return self.arrow();
         }
+        if self.eat(Try) {
+            self.fails = true;
+            let value = self.expr_id()?;
+            return Ok(self.node(lo, ExprKind::Try(value)));
+        }
         let left = self.ternary()?;
         let op = match self.peek() {
             Tok::Sym(Eq) => None,
@@ -709,17 +721,16 @@ impl Parser<'_> {
             (vec![self.param(false)?], None)
         };
         self.expect(Arrow)?;
+        // What happens in here belongs to the arrow, not to the function around it.
+        let outer = (self.returns_value, self.fails);
         let body = if self.is(LBrace) {
-            // The returns in here belong to the arrow, not to the function around it.
-            let outer = self.returns_value;
-            let body = self.block()?;
-            self.returns_value = outer;
-            body
+            self.block()?
         } else {
             let value = self.expr()?;
             let kind = StmtKind::Return(Some(self.add(value)));
             self.ast.stmts.add_list(vec![Stmt { kind, span: value.span }])
         };
+        (self.returns_value, self.fails) = outer;
         let arrow = self.ast.arrows.add(crate::ast::Arrow { params, ret, body });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))
     }
@@ -885,6 +896,7 @@ impl Parser<'_> {
                 self.expect(LParen)?;
                 ExprKind::New(ty, self.args()?)
             }
+            Tok::Sym(Try) => return err(lo, "`try` goes before the whole expression"),
             _ => return err(lo, format!("expected an expression, found {}", describe(tok))),
         };
         Ok(self.node(lo, kind))
@@ -946,6 +958,7 @@ mod tests {
             ExprKind::Generic(f, types) => format!("{}<{}>", s(f), ast.types[types].len()),
             ExprKind::Call(f, args) => format!("{}({})", s(f), list(args)),
             ExprKind::Mut(a) => format!("mut {}", s(a)),
+            ExprKind::Try(a) => format!("try {}", s(a)),
             ExprKind::Template(parts) => format!("`{}`", list(parts)),
             _ => "?".into(),
         }
@@ -998,6 +1011,16 @@ mod tests {
     fn templates() {
         check("`a${b + `${c}`}d`", &["`\"a\",(b Add `c`),\"d\"`"]);
         check("``", &["``"]);
+    }
+
+    #[test]
+    fn try_covers_the_whole_expression() {
+        check("x = try a() + b()", &["(x = try (a() Add b()))"]);
+        check("f(try a(), b)", &["f(try a(),b)"]);
+        let fails = |src| module(src).map(|m| m.funcs.iter().map(|f| f.fails).collect::<Vec<_>>());
+        let functions = "function a() { throw e } function b() { try a() } function c() throws {} function d() { f(() => { throw e }) }";
+        assert_eq!(fails(functions).unwrap(), [true, true, true, false]);
+        assert!(fails("export function a() { throw e }").is_err());
     }
 
     #[test]

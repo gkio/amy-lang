@@ -142,6 +142,7 @@ impl Checker<'_> {
                 node(K::Break, NEVER, span)
             }
             StmtKind::Continue => node(K::Continue, NEVER, span),
+            StmtKind::Throw(value) => self.throw(value, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
             _ => return err(span, "this statement is not supported yet"),
         })
@@ -533,6 +534,7 @@ impl Checker<'_> {
             ExprKind::Assign(op, place, value) => self.assign(op, place, value, span)?,
             ExprKind::Call(callee, args) => self.call(callee, args, hint, span)?,
             ExprKind::New(ty, args) => self.construct(ty, args, span)?,
+            ExprKind::Try(value) => self.attempt(value, hint, span)?,
             ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),
             ExprKind::Arrow(_) => return err(span, "a function can only be passed to a parameter that is a function"),
             ExprKind::Generic(..) => return err(span, "type arguments are only for calls"),

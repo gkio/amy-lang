@@ -1,0 +1,7 @@
+struct Secret {
+  format(mut out: string) { throw new Error("secret") }
+}
+const s: Secret = {}
+print(s)
+//! 2: `format` cannot fail; handle the error in it
+//? one report

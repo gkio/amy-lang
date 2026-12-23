@@ -5,6 +5,7 @@
 mod body;
 mod call;
 mod closure;
+mod fail;
 mod own;
 
 use crate::ast::*;
@@ -13,6 +14,7 @@ use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
 use crate::types::{Ty, Types, ARRAY, BOOL, NEVER, NULL, OPTION, STRING, T, U8, VOID};
 use closure::{Closure, FnType, Outer};
+use fail::CANNOT_FAIL;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -45,6 +47,8 @@ pub struct Program {
     pub externs: Vec<Extern>,
     pub shapes: Shapes,
     pub main: Function,
+    /// The function that prints an error nothing handled.
+    pub report: usize,
 }
 
 /// What the struct types in use are made of.
@@ -107,6 +111,8 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         endless: None,
     };
     c.declare_items();
+    let Item::Func(report) = c.scopes[0][&Name::new("reportError")].item else { unreachable!("it is a function") };
+    let report = c.instance(report, Vec::new());
     c.module = modules.len() - 1;
     let main = c.main();
     // Checking an instance can add more; the list doubles as the queue.
@@ -132,7 +138,7 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main })
+    Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report })
 }
 
 struct Checker<'a> {
@@ -227,6 +233,11 @@ struct Frame {
     in_unsafe: bool,
     /// Locals of type `T | null` that cannot be null at this point.
     known: Known,
+    /// Whether a `try` around this point allows calls that can fail.
+    marked: bool,
+    /// The local that receives errors, once there is one, and how many places so far an error can come from.
+    error: Option<L>,
+    failing: usize,
     /// Only in an arrow function.
     outer: Option<Box<Outer>>,
 }
@@ -235,7 +246,7 @@ type Known = Vec<L>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), outer: None }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), marked: false, error: None, failing: 0, outer: None }
     }
 }
 
@@ -249,7 +260,7 @@ fn stop_early(e: &mut E) {
     // How many parts run in any case.
     let certain = match e.k {
         K::Block(_) => return,
-        K::If(..) | K::Loop { .. } => 1,
+        K::If(..) | K::Loop { .. } | K::Check(..) => 1,
         _ => usize::MAX,
     };
     let mut types = Vec::new();
@@ -352,6 +363,9 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_methods(&mut self, methods: &'a [Func], owner: Owner<'a>) -> Range<usize> {
+        for func in methods.iter().filter(|m| m.fails && CANNOT_FAIL.contains(&m.name.text())) {
+            self.errors.push(Diag::new(func.span, format!("`{}` cannot fail; handle the error in it", func.name)));
+        }
         let first = self.decls.len();
         let module = self.module;
         self.decls.extend(methods.iter().map(|func| Decl { func, module, owner }));
@@ -462,6 +476,9 @@ impl<'a> Checker<'a> {
             None if !func.returns_value => VOID,
             None => self.types.var(false),
         };
+        if func.fails && self.f.ret == NEVER {
+            return err(func.span, "a function that can fail may return, so its result cannot be `never`");
+        }
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(types) {
             let (wanted, ty) = (ty, self.passed(ty, p.mode));
@@ -477,7 +494,7 @@ impl<'a> Checker<'a> {
             let ret = self.show(self.f.ret);
             return err(func.span, format!("`{}` must return {ret} on every path", func.name));
         }
-        self.finish(params, code)
+        Ok(Function { fails: func.fails, ..self.finish(params, code)? })
     }
 
     fn declared_params(&mut self, decl: usize) -> Res<Vec<Ty>> {
@@ -601,7 +618,7 @@ impl<'a> Checker<'a> {
         self.complete(ret, code.span)?;
         self.resolve(&mut code)?;
         let locals = self.own(&params, locals, &mut code)?;
-        Ok(Function { params, ret, locals, code })
+        Ok(Function { params, ret, locals, code, fails: false })
     }
 
     fn resolve(&mut self, e: &mut E) -> Res<()> {

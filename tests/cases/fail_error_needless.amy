@@ -1,0 +1,3 @@
+print(try parseInt("5") ?? 0)
+//! 1: nothing here can fail; remove `try`
+//? one report

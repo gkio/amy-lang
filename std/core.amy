@@ -616,6 +616,42 @@ export function print<T>(value: T) {
   writeAll(1, line._bytes);
 }
 
+/// What can be thrown.
+export struct Error {
+  /// For people.
+  message: string
+  /// For programs to compare, such as "ENOENT". Empty if the message is all there is.
+  code: string
+
+  static new(own message: string, own code: string = ""): Error { return { message: message, code: code }; }
+
+  format(mut out: string) { out.push(this.message); }
+}
+
+/// Moves an error to memory of its own, so that a function returns nothing but its address.
+function boxError(own error: Error): Ptr<Error> {
+  unsafe {
+    const box = malloc(__size<Error>()) as Ptr<Error>;
+    if (box == null) panic("out of memory");
+    __write(box[0], error);
+    return box;
+  }
+}
+
+function unboxError(box: Ptr<Error>): Error {
+  unsafe {
+    let error = __read(box[0]);
+    free(box as Ptr<u8>);
+    return error;
+  }
+}
+
+/// Prints an error that nothing handled, and the line it came from.
+function reportError(box: Ptr<Error>, line: string) {
+  const text = `error: ${unboxError(box)}\n --> ${line}\n`;
+  writeAll(2, text._bytes);
+}
+
 /// Stops the program with a message on standard error.
 export function panic(message: string): never {
   const line = `panic: ${message}\n`;

@@ -1,0 +1,5 @@
+struct File {
+  mut drop() { throw new Error("cannot close") }
+}
+//! 2: `drop` cannot fail; handle the error in it
+//? one report

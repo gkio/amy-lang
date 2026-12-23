@@ -1,0 +1,4 @@
+function count(x: i64): i64 throws { return x }
+print([1, 2].map(x => try count(x)).join())
+//! 2: an error cannot leave a function that is passed on
+//? one report

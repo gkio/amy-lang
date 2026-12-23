@@ -1,0 +1,5 @@
+function count(x: i64): i64 throws { return x }
+const n = try count(1)
+print([1, 2].map(x => count(x)).join())
+//! 3: `count` can fail; write `try` before the expression
+//? one report

@@ -286,7 +286,10 @@ impl Checker<'_> {
             None => Callee::Extern(self.extern_ids[&id]),
             Some(_) => Callee::Pending { decl: id, targs },
         };
-        let call = node(K::Call(callee, checked), ret, span);
+        let mut call = node(K::Call(callee, checked), ret, span);
+        if func.fails {
+            call = self.check_call(call, func.name)?;
+        }
         // A returned borrow stands for the place it borrows.
         Ok(match *self.types.kind(ret) {
             T::Ref(inner) => node(K::Deref(call.into()), inner, span),

@@ -1,0 +1,7 @@
+export struct Counter {
+  n: i64
+  _check() { if (this.n < 0) throw new Error("negative") }
+  next(): i64 { try this._check(); return this.n + 1 }
+}
+//! 4: `next` can fail, so it needs `throws` after its return type
+//? one report

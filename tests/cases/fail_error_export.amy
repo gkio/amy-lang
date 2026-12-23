@@ -1,0 +1,4 @@
+function count(): i64 throws { return 1 }
+export function twice(): i64 { return 2 * (try count()) }
+//! 2: `twice` can fail, so it needs `throws` after its return type
+//? one report

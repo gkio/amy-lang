@@ -179,6 +179,13 @@ impl Pass<'_, '_> {
             }
             K::Return(..) => self.return_(e)?,
             K::Break | K::Continue => self.jump(e)?,
+            K::Throw(_) => before(e, self.drops(0)),
+            K::Check(call, _, failed) => {
+                self.value(call)?;
+                let worked = self.flow.clone();
+                self.value(failed)?;
+                self.flow = worked;
+            }
             K::IsNull(place) => self.base(place)?,
             K::Seq(code, result) => {
                 let taken = self.needs_drop(result.ty);
@@ -428,7 +435,7 @@ impl Pass<'_, '_> {
             }
             // Memory behind a raw pointer is the business of the unsafe code using it.
             K::Index(base, _) if matches!(self.c.types.kind(base.ty), T::Ptr(_)) => {}
-            K::Seq(_, inner) | K::Field(inner, _) | K::Index(inner, _) | K::Unwrap(inner) | K::Deref(inner) => {
+            K::Seq(_, inner) | K::Field(inner, _) | K::Index(inner, _) | K::Unwrap(inner) | K::Deref(inner) | K::Check(inner, ..) => {
                 self.sources(inner, holder);
             }
             // The same goes for a borrow made from one.
@@ -437,7 +444,7 @@ impl Pass<'_, '_> {
             K::Str(_) => {}
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
-            | K::Block(_) | K::Return(_) | K::Break | K::Continue => {}
+            | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}
         }
     }
 

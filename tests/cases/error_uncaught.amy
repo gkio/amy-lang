@@ -1,0 +1,38 @@
+// An error leaves one function after the other, freeing what they own, and ends the program.
+struct Noisy { name: string, mut drop() { print(`drop ${this.name}`) } }
+function noisy(name: string): Noisy { return { name: name.clone() } }
+function half(n: i64): i64 {
+  const kept = noisy(`half ${n}`)
+  if (n % 2 != 0) throw new Error(`${n} is odd`, "ODD")
+  return n / 2
+}
+function quarter(n: i64): i64 { return try half(half(n)) }
+function describe(n: i64): string { const q = try quarter(n); return `quarter ${q}` }
+function name(n: i64): ref string throws { if (n > 1) throw new Error("no name"); return "name" }
+function nothing(n: i64) { if (n == 7) throw new Error("seven") }
+function maybe(n: i64): f64 | null { if (n == 0) return null; return (try half(n)) as f64 }
+print(try half(8))
+//= drop half 8
+//= 4
+print(try describe(8))
+//= drop half 8
+//= drop half 4
+//= quarter 2
+const x = try name(1)
+print(x)
+//= name
+try nothing(1)
+print(try maybe(0) == null)
+//= true
+print(try maybe(4) ?? 0.0)
+//= drop half 4
+//= 2
+const outer = noisy("outer")
+print(try describe(6))
+//= drop half 6
+//= drop half 3
+//= drop outer
+print("not reached")
+//! error: 3 is odd
+//! error_uncaught.amy:31
+//? one report

@@ -58,6 +58,8 @@ pub struct Func {
     pub body: Option<Block>,
     /// Whether some `return` carries a value. If none does, no inference is needed.
     pub returns_value: bool,
+    /// Whether an error can leave it: it says `throws`, or has a `throw` or `try` that no `catch` handles.
+    pub fails: bool,
     pub exported: bool,
     pub span: Span,
 }
@@ -134,7 +136,6 @@ pub enum StmtKind {
     Return(Option<Id<Expr>>),
     Break,
     Continue,
-    #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
     Throw(Id<Expr>),
     #[expect(dead_code, reason = "parsed, but not supported by the checker yet")]
     Try { body: Block, name: Name, handler: Block },
@@ -203,6 +204,8 @@ pub enum ExprKind {
     New(Id<TyExpr>, List<Expr>),
     /// `mut x`; only ever an argument.
     Mut(Id<Expr>),
+    /// `try a`: if something in `a` fails, the error leaves the function.
+    Try(Id<Expr>),
 }
 
 // Every node counts: a large program has millions.

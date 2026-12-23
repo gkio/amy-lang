@@ -1,0 +1,6 @@
+function take(own xs: i64[]): i64 { if (xs.length > 1) throw new Error("too many"); return 0 }
+let xs = [1, 2]
+print(try take(xs))
+print(xs.length)
+//! 4: `xs` no longer has a value here
+//? one report
