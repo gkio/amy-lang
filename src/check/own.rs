@@ -175,7 +175,12 @@ impl Pass<'_, '_> {
             K::Break | K::Continue => self.jump(e)?,
             K::IsNull(place) => self.base(place)?,
             K::Seq(code, result) => {
+                let taken = self.needs_drop(result.ty);
                 for stmt in code {
+                    // The left side of an `a ?? b` whose value is taken over, not just looked at.
+                    if let (true, K::Let(l, _)) = (taken, &stmt.k) {
+                        self.locals[*l].binding = Binding::Let;
+                    }
                     self.statement(stmt)?;
                 }
                 self.value(result)?;

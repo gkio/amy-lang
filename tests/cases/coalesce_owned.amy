@@ -1,0 +1,23 @@
+struct Person { name: string | null, age: i64 }
+function some(n: i64): string | null { return n > 1 ? "x" + n : null }
+let q: string | null = some(2)
+let b = q ?? "none"
+print(b)
+//= x2
+let gone: string | null = some(1)
+let c = gone ?? "new" + 1
+print(c)
+//= new1
+// Looking at it does not take it over.
+const p: Person = { name: "Ada" + 1, age: 3 }
+print(p.name ?? "nobody")
+print(p.name ?? "nobody")
+//= Ada1
+//= Ada1
+let words: string[] = []
+for (let i = 0; i < 3; i++) {
+  let word: string | null = some(i)
+  words.push(word ?? "word" + i)
+}
+print(words.join())
+//= word0,word1,x2
