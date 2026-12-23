@@ -240,20 +240,23 @@ are processor cycles compared with Amy, and each picture has its own scale. **Sh
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Calling functions | 1.00 | – | 1.00 | 1.14 | 1.09 | 1.78 | 3.49 |
 | Arithmetic | 1.00 | – | 1.00 | 1.44 | 2.67 | 3.67 | 15.13 |
-| Finding primes | 0.98 | – | 1.18 | 1.07 | 1.07 | 1.35 | 1.72 |
+| Finding primes | 1.17 | – | 1.41 | 1.28 | 1.28 | 1.63 | 2.07 |
 | Sorting numbers | 0.98 | – | 1.00 | 1.11 | 1.06 | 1.89 | 2.14 |
 | Searching and replacing | 1.69 | – | 1.58 | 1.73 | 1.15 | 1.59 | 3.08 |
-| Multiplying matrices | 9.56 | 0.81 | 0.82 | 12.66 | 10.97 | 7.28 | 8.44 |
+| Multiplying matrices | 11.76 | 0.99 | 1.00 | 15.50 | 13.45 | 8.78 | 10.30 |
 | Building 3 million texts | 2.13 | 1.16 | 1.63 | 3.49 | 1.12 | 3.93 | 8.98 |
 | Printing 2 million lines | 27.97 | 1.94 | 13.60 | 28.10 | 26.68 | 33.05 | 48.61 |
-| Counting words in 100 MB | 2.88 | 0.78 | 2.99 | 3.84 | 2.25 | 4.65 | 5.53 |
+| Counting words in 100 MB | 8.38 | 2.21 | 8.80 | 11.16 | 6.21 | 13.45 | 15.93 |
 
 </details>
 
 - **Calculating is as fast as in Rust and C++**, since LLVM compiles all three.
 - **Large leads are about how code is usually written.** Rust looks up the rows of a matrix again in every round, and
-  `println!` calls the system for every line. "Rust, tuned" is what an expert would write instead. It beats Amy in two of
-  four programs, multiplying matrices and counting words.
+  `println!` calls the system for every line. "Rust, tuned" is what an expert would write instead. It is as fast as Amy
+  in multiplying matrices, and needs 1.2 to 2.2 times the cycles in the other three programs.
+- **Some of it is work that other compilers leave to you.** Amy checks once before a simple loop, not in every round, that it
+  stays inside of its arrays. A loop that only counts bytes uses counters of one byte, so that the processor handles
+  16 at a time. [What each program gains](BENCHMARKS.md#what-explains-the-differences).
 - **It is not a thousand times faster than Bun**, and for code like this nothing can be: Bun compiles hot loops to machine
   code too.
 

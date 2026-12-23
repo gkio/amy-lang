@@ -52,9 +52,11 @@ as long as compiling a small program.
 
 **LLVM is told what it cannot see.** Every read of the address or length of an array carries a tag, and so does
 every access to a number in an array or a struct. LLVM then knows that changing a number cannot change a
-length. For the inner loops over arrays of arrays, the first round is generated separately, because LLVM may not
-look up a row before the loop if a check in front of it can end the program. Such a loop is generated twice.
-Together this makes a matrix multiplication ten times faster. A wrong tag would silently break programs, so
+length. LLVM also may not look up a row before a loop if a check in front of it can end the program. So a loop that
+counts up to a limit is generated twice. Before it, the program checks that all rounds stay inside of the arrays, and
+makes room for what they `push`. If that holds, the version runs in which LLVM can leave out the checks, otherwise the plain
+one. For other loops over arrays of arrays, only the first round is generated separately, which helps less.
+Together this makes a matrix multiplication thirteen times faster. A wrong tag would silently break programs, so
 only these two kinds of access have one, and a test compares random programs with and without optimisation.
 
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and

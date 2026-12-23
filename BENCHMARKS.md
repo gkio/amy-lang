@@ -40,41 +40,42 @@ bun 1.5.0
 node v26.10.0
 load averages: 5.87 6.61 13.71
 strings: measured again with amy 1724fe9, load averages: 36.35 18.90 14.82
+sieve, matrix, wc: measured again with amy 8ccd8a6, load averages: 128.39 116.48 98.49
 ```
 
 ### Processor cycles, in millions
 
 | | fib | collatz | sieve | sort | matrix | strings | lines | text | wc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Amy** | **373** | **426** | 705 | 1215 | 176 | **324** | **118** | **453** | 179 |
-| Rust | 374 | **426** | **694** | **1192** | 1680 | 691 | 3295 | 764 | 516 |
-| Rust, tuned by hand | – | – | – | – | **142** | 377 | 228 | – | **139** |
-| C++ | **373** | 427 | 829 | 1210 | 144 | 529 | 1602 | 715 | 535 |
-| Zig, unchecked | 384 | 427 | 747 | 1201 | 1376 | 544 | 126 | 2090 | 522 |
-| Zig, checked | 485 | 590 | 857 | 1275 | 1910 | 691 | 187 | 1327 | 558 |
-| Go | 424 | 614 | 753 | 1351 | 2224 | 1130 | 3310 | 785 | 688 |
-| Swift | 485 | 589 | 932 | 1321 | 3320 | 928 | 2196 | – | 672 |
-| Mojo | 404 | 1138 | 755 | 1292 | 1927 | 362 | 3142 | 523 | 403 |
-| Java | 435 | 779 | 951 | 1551 | 820 | 1623 | 5849 | 1861 | 888 |
-| JavaScript, Bun | 663 | 1564 | 949 | 2294 | 1280 | 1274 | 3893 | 721 | 833 |
-| JavaScript, Node | 1302 | 6451 | 1209 | 2604 | 1482 | 2912 | 5725 | 1397 | 991 |
+| **Amy** | **373** | **426** | **590** | 1215 | 143 | **324** | **118** | **453** | **61** |
+| Rust | 374 | **426** | 693 | **1192** | 1682 | 691 | 3295 | 764 | 512 |
+| Rust, tuned by hand | – | – | – | – | **142** | 377 | 228 | – | 135 |
+| C++ | **373** | 427 | 830 | 1210 | 143 | 529 | 1602 | 715 | 538 |
+| Zig, unchecked | 384 | 427 | 749 | 1201 | 1375 | 544 | 126 | 2090 | 517 |
+| Zig, checked | 485 | 590 | 858 | 1275 | 1899 | 691 | 187 | 1327 | 556 |
+| Go | 424 | 614 | 754 | 1351 | 2218 | 1130 | 3310 | 785 | 682 |
+| Swift | 485 | 589 | 930 | 1321 | 3317 | 928 | 2196 | – | 659 |
+| Mojo | 404 | 1138 | 757 | 1292 | 1924 | 362 | 3142 | 523 | 380 |
+| Java | 435 | 779 | 958 | 1551 | 817 | 1623 | 5849 | 1861 | 875 |
+| JavaScript, Bun | 663 | 1564 | 963 | 2294 | 1256 | 1274 | 3893 | 721 | 822 |
+| JavaScript, Node | 1302 | 6451 | 1224 | 2604 | 1474 | 2912 | 5725 | 1397 | 974 |
 
 ### Fastest time, in milliseconds
 
 | | fib | collatz | sieve | sort | matrix | strings | lines | text | wc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Amy** | **121** | 140 | 228 | 396 | 57 | **109** | **40** | **149** | 59 |
-| Rust | **121** | **139** | **224** | **392** | 539 | 227 | 1134 | 248 | 168 |
-| Rust, tuned by hand | – | – | – | – | **50** | 129 | 76 | – | **46** |
-| C++ | **121** | 140 | 270 | 393 | 52 | 181 | 516 | 240 | 174 |
-| Zig, unchecked | 124 | 140 | 243 | **392** | 448 | 187 | 43 | 674 | 168 |
-| Zig, checked | 158 | 196 | 279 | 411 | 633 | 237 | 63 | 433 | 180 |
-| Go | 137 | 201 | 242 | 421 | 734 | 285 | 1116 | 249 | 222 |
-| Swift | 157 | 192 | 301 | 435 | 1065 | 311 | 708 | – | 220 |
-| Mojo | 130 | 370 | 243 | 426 | 638 | 122 | 1038 | 174 | 135 |
-| Java | 143 | 258 | 309 | 495 | 342 | 292 | 1776 | 352 | 279 |
-| JavaScript, Bun | 214 | 506 | 305 | 734 | 414 | 279 | 1342 | 196 | 241 |
-| JavaScript, Node | 425 | 2099 | 383 | 836 | 486 | 743 | 1894 | 408 | 317 |
+| **Amy** | **121** | 140 | **192** | 396 | **47** | **109** | **40** | **149** | **22** |
+| Rust | **121** | **139** | 226 | **392** | 542 | 227 | 1134 | 248 | 166 |
+| Rust, tuned by hand | – | – | – | – | **47** | 129 | 76 | – | 47 |
+| C++ | **121** | 140 | 270 | 393 | **47** | 181 | 516 | 240 | 177 |
+| Zig, unchecked | 124 | 140 | 244 | **392** | 444 | 187 | 43 | 674 | 167 |
+| Zig, checked | 158 | 196 | 279 | 411 | 611 | 237 | 63 | 433 | 180 |
+| Go | 137 | 201 | 243 | 421 | 714 | 285 | 1116 | 249 | 221 |
+| Swift | 157 | 192 | 303 | 435 | 1066 | 311 | 708 | – | 216 |
+| Mojo | 130 | 370 | 247 | 426 | 618 | 122 | 1038 | 174 | 125 |
+| Java | 143 | 258 | 311 | 495 | 260 | 292 | 1776 | 352 | 275 |
+| JavaScript, Bun | 214 | 506 | 311 | 734 | 390 | 279 | 1342 | 196 | 239 |
+| JavaScript, Node | 425 | 2099 | 389 | 836 | 470 | 743 | 1894 | 408 | 310 |
 
 ### Peak memory, in MiB
 
@@ -86,48 +87,50 @@ strings: measured again with amy 1724fe9, load averages: 36.35 18.90 14.82
 | C++ | **1.6** | **1.6** | **6.4** | 103.9 | 4.9 | 166.4 | **1.6** | 443.2 | **97.0** |
 | Zig, unchecked | 1.8 | 1.8 | 6.5 | 69.1 | 4.9 | **110.2** | 1.8 | **289.8** | 97.2 |
 | Zig, checked | 2.0 | 2.0 | 6.6 | 86.0 | 5.0 | 128.3 | 1.9 | 308.0 | 97.4 |
-| Go | 4.3 | 4.4 | 20.4 | 103.2 | 7.6 | 219.9 | 11.0 | 292.0 | 100.6 |
+| Go | 4.3 | 4.4 | 24.6 | 103.2 | 7.8 | 219.9 | 11.0 | 292.0 | 100.7 |
 | Swift | 2.0 | 2.0 | 6.8 | 88.3 | 6.3 | 206.3 | 2.0 | – | 196.6 |
-| Mojo | 12.3 | 12.3 | 17.1 | 114.6 | 15.6 | 177.1 | 12.3 | 396.8 | 396.4 |
-| Java | 40.3 | 40.5 | 136.9 | 171.2 | 44.9 | 290.5 | 152.6 | 440.2 | 236.0 |
-| JavaScript, Bun | 19.1 | 20.8 | 37.1 | 82.2 | 32.8 | 618.1 | 43.7 | 313.8 | 116.0 |
-| JavaScript, Node | 54.6 | 55.5 | 128.7 | 180.1 | 63.3 | 567.3 | 124.5 | 419.3 | 154.1 |
+| Mojo | 12.3 | 12.3 | 17.1 | 114.6 | 15.6 | 177.1 | 12.3 | 396.8 | 396.5 |
+| Java | 40.3 | 40.5 | 137.0 | 171.2 | 44.7 | 290.5 | 152.6 | 440.2 | 236.1 |
+| JavaScript, Bun | 19.1 | 20.8 | 41.5 | 82.2 | 33.2 | 618.1 | 43.7 | 313.8 | 116.0 |
+| JavaScript, Node | 54.6 | 55.5 | 129.5 | 180.1 | 63.4 | 567.3 | 124.5 | 419.3 | 154.1 |
 
 The computer was in use, so times vary: compare the cycles. Between two runs on the same day, those of Amy and Bun differed
 by at most 4 %.
 
-`strings` was measured again in all languages after Amy had changed there. With the same version, the cycles of Amy in the
-other programs were between 4 % fewer and 5 % more than in these tables.
+`strings`, and later `sieve`, `matrix` and `wc`, were measured again in all languages after Amy had changed there. In the
+other programs, the versions before and after the last change need the same cycles within 4 %.
 
-Over all nine programs, as a geometric mean, Rust needs 2.40 times the cycles of Amy, C++ 1.67, Mojo 2.42, Go 2.93, Bun
-3.65 and Node 6.13. **That is not a general ranking.** `matrix` and `lines` were added when they could be improved;
-without them, Rust needs 1.39 times the cycles, C++ 1.37 and Bun 2.42. With the four programs tuned by hand, Rust needs
-1.10 times the cycles over all nine, and is faster than Amy in `matrix` and `wc`. In `fib`, `collatz`, `sieve`
-and `sort`, Amy, Rust and C++ are close to each other, because LLVM compiles all three.
+Over all nine programs, as a geometric mean, Rust needs 2.82 times the cycles of Amy, C++ 1.96, Mojo 2.82, Go 3.44, Bun
+4.29 and Node 7.20. **That is not a general ranking.** `matrix` and `lines` were added when they could be improved, and the
+compiler was improved for the loop in `wc`. Without these three, Rust needs 1.27 times the cycles, C++ 1.24 and Bun 2.24. With
+the four programs tuned by hand, Rust needs 1.29 times the cycles over all nine, and is as fast as Amy in `matrix`. In `fib`,
+`collatz` and `sort`, Amy, Rust and C++ are close to each other, because LLVM compiles all three.
 
 ## What explains the differences
 
 **`fib` and `collatz`: equal to Rust and C++.** LLVM gets practically the same code from all of them. Swift
 and checked Zig also test for overflow. Why Mojo is slow in `collatz` has not been examined.
 
-**`sort`: 2 % more cycles than Rust.** Not explained yet.
+**`sort`: 2 % more cycles than Rust.** `swap` checked its two positions in a way that LLVM could not combine with the
+checks before it. Now it can, and in a later run Amy needed 1,186 million cycles and Rust 1,180. The tables show the run
+before that, because the computer was too busy during the later one for its times to mean anything.
 
-**`sieve`: 1 to 2 % more than Rust, after a correction.** LLVM ran several rounds of the inner loop at a time, and
-for that computed the number of rounds before each start. Most starts run few rounds or none, so the
-preparation cost more than it saved: 855 million cycles. An earlier version of this page blamed LLVM's loop
-unrolling and said that every way to stop it makes other loops slower. It is a step of the vectoriser, and
-it has a setting of its own. With it, `sieve` takes 708 million cycles; of ten small loops written to look
-for a price, the worst took 3 % longer.
+**`sieve`: 15 % fewer cycles than Rust.** The first loop fills an array with `push`. Amy looks once before such a
+loop whether there is room for all items, as `collect` does in Rust, so that a `push` only has to store the item. The inner
+loop has steps that are not constant. LLVM would run several of its rounds at a time, and for that compute the number of rounds before each start.
+Most starts run few rounds or none, so the preparation cost more than it saved: 855 million cycles. Amy asks LLVM not to
+do that, but only for loops with such steps. When it asked for all loops, `map` over an array of numbers took twice as long.
 
-**`matrix`: a tenth of the cycles of Rust, with the same loops and the same checks.** The inner loop is
+**`matrix`: a twelfth of the cycles of Rust, with the same loops and the same checks.** The inner loop is
 `c[i][j] += a[i][k] * b[k][j]`. Rust reads the address and the length of all three rows again in every round,
 since LLVM cannot rule out that writing a number changed them, and so it cannot handle several numbers at once.
-Amy tells LLVM that numbers and lengths are stored in different places, and runs the first round separately,
-after which everything about the rows is known. Before that, it needed 1,900 million cycles. Both parts are
-necessary: 1,680 with only the first, 1,000 with only the second.
+Amy tells LLVM that numbers and lengths are stored in different places. Before the loop, it checks that all rounds stay
+inside of the rows, as Java's HotSpot does. If they do, no round needs a check. If they do not, a second version of the
+loop runs, which stops in the same round and with the same message as if nothing had been checked before. Without either
+of the two, `matrix` needed 1,900 million cycles.
 
-This is about code as it is usually written. If the rows are looked up before the inner loop, with `zip`, Rust needs
-142 million cycles and is faster than Amy. C++ does not check bounds, and needs 144.
+This is about code as it is usually written. If the rows are looked up before the inner loop, with `zip`, Rust is as fast as
+Amy: 142 and 143 million cycles. So is C++, which does not check bounds.
 
 **`strings`: 10 % fewer cycles than Mojo, 53 % fewer than Rust.** A text starts with room for 16 bytes, so most of these
 allocate once, and digits are written eight at a time. From `14a6379` to `db0b27b`, each number of two digits or more
@@ -146,10 +149,13 @@ library, not counting the 43 for reading the file. Zig is slower without its che
 was the same in two separate runs and is not explained. Swift is missing because its strings compare
 Unicode characters, not bytes. That is different work and took 27 billion cycles.
 
-**`wc`: a third of the cycles of Rust or C++.** The loop remembers whether it is inside a word. Amy keeps that
-as one bit, which LLVM recognises, and so it handles 16 bytes at a time. Rust and C++ store a `bool` as a
-byte, and there LLVM gives up. This lead is easy to lose: with the same number instead of a `bool`,
-Rust needs 139 million cycles and is faster than Amy.
+**`wc`: an eighth of the cycles of Rust or C++.** The loop remembers whether it is inside a word. Amy keeps that
+as one bit, which LLVM recognises, and so it can handle 16 bytes at a time. Rust and C++ store a `bool` as a
+byte, and there LLVM gives up. With the same number instead of a `bool`, Rust needs 135 million cycles.
+The rest is how Amy counts. A counter has 64 bits, so only two fit into a register of the processor, next to 16 bytes of
+text. In a loop over bytes that only counts, Amy uses counters of one byte and adds them to the real ones after every
+192 rounds, before they can overflow. That took `wc` from 179 to 61 million cycles. The idea is from the Rust crate
+`bytecount`. With blocks like these written by hand, Rust should be as fast; nobody has measured that here.
 
 **Memory.** Bun's higher use is its engine, about 19 MB before the program does anything, and in `strings` a
 larger object for every string.
