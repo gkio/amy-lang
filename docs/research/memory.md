@@ -7,6 +7,8 @@ Snapshot 2026-12-23. Every link is pinned to the commit read. No benchmarks were
 - **"Arenas first" is only shown for trees that are built and then dropped at once.** In the linker mold, an allocator that never frees was 12 % slower than mimalloc ([mold, 5.3](https://arxiv.org/pdf/2608.23228)).
 - **mimalloc should be an option, not the default.** On macOS 26, the system's allocator is within 2 % of it in 4 of 8 real programs ([mimalloc](https://github.com/microsoft/mimalloc/blob/main3/performance.md), by its authors).
 
+- **Whether a parameter keeps the function it gets should not be inferred**, as the row "Escaping closure" below suggests. The parameter has to say so, or a change inside a library function would break its callers ([closures.md](closures.md), section 2).
+
 | Project | Commit | What was read |
 |---|---|---|
 | koka-lang/koka | `d370c014` | compiler passes + kklib |
