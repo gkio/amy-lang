@@ -553,7 +553,18 @@ function sameText(a: string, b: string): bool {
   unsafe { return a.length == b.length && memcmp(a._bytes._items, b._bytes._items, a.length) == 0; }
 }
 
+/// Below 0 if `a` comes before `b`, and above 0 if it comes after it. The order of the bytes is that of the characters.
+function compareText(a: string, b: string): i64 {
+  unsafe {
+    const order = memcmp(a._bytes._items, b._bytes._items, a.length < b.length ? a.length : b.length);
+    return order != 0 ? order as i64 : a.length - b.length;
+  }
+}
+
 extend string[] {
+  /// Sorts in place, by default by the characters.
+  mut sort(compare: (a: string, b: string) => i64 = (a, b) => compareText(a, b)) { sortBy(mut this, compare); }
+
   /// Copies of the items that pass the test.
   filter(test: (item: string, index: i64) => bool): string[] {
     let passed: string[] = [];
@@ -621,6 +632,215 @@ extend<T> T[] {
       this[i].format(mut result);
     }
     return result;
+  }
+}
+
+// ---- sorting ----
+//
+// This follows the stable sort of Rust. Where an item belongs is close to random, so a processor guesses half of the
+// jumps wrong if the code jumps to one place or another. Here every item is written to a place that is computed instead.
+// Nothing gets lost if `compare` contradicts itself; the items are then in some order.
+
+extend<T> T[] {
+  /// Sorts in place. `compare` returns less than 0 if `a` has to come first, and more if `b` has to. Items for which it
+  /// returns 0 keep their order.
+  mut sort<N>(compare: (a: T, b: T) => N) { sortBy(mut this, compare); }
+}
+
+function sortBy<T, N>(mut xs: T[], compare: (a: T, b: T) => N) {
+  const length = xs.length;
+  unsafe {
+    let sorted = 1;
+    while (sorted < length && !(compare(xs._items[sorted], xs._items[sorted - 1]) < 0)) sorted++;
+    if (sorted >= length) return;
+    if (length <= 20) { insertFrom(xs._items, sorted, length, compare); return; }
+    const spare = grow<T>(null, 0, 0, length + 16).items;
+    let rounds = 0;
+    for (let rest = length; rest > 1; rest /= 2) rounds += 2;
+    quicksort(xs._items, length, spare, rounds, compare);
+    free(spare as Ptr<u8>);
+  }
+}
+
+/// Sorts `length` items. `spare` has room for 16 more. After too many `rounds` it goes on in a way that cannot be slow.
+function quicksort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, rounds: i64, compare: (a: T, b: T) => N): void {
+  unsafe {
+    let start = 0;
+    let end = length;
+    for (let round = rounds; end - start > 32; round--) {
+      const part = __address(items[start]);
+      const count = end - start;
+      if (round == 0) { mergesort(part, count, spare, compare); return; }
+      const eighth = count / 8;
+      const middle = median(part, 0, eighth * 4, eighth * 7, eighth, compare);
+      let left = 0;
+      for (let i = 0; i < count; i++) {
+        const isLess = compare(part[i], part[middle]) < 0;
+        __write(spare[isLess ? left : count - 1 - i + left], __read(part[i]));
+        left += isLess as i64;
+      }
+      if (left == 0) {
+        // It was one of the smallest. Those that are equal to it are finished.
+        for (let i = 0; i < count; i++) {
+          const isEqual = !(compare(part[middle], part[i]) < 0);
+          __write(spare[isEqual ? left : count - 1 - i + left], __read(part[i]));
+          left += isEqual as i64;
+        }
+        takeBack(part, count, spare, left);
+        start += left;
+        continue;
+      }
+      takeBack(part, count, spare, left);
+      quicksort(__address(part[left]), count - left, spare, round - 1, compare);
+      end = start + left;
+    }
+    sortShort(__address(items[start]), end - start, spare, compare);
+  }
+}
+
+/// Copies the items back that were split in two: the first `left`, and the others from the end.
+function takeBack<T>(items: Ptr<T>, length: i64, spare: Ptr<T>, left: i64) {
+  unsafe {
+    memcpy(items as Ptr<u8>, spare as Ptr<u8>, left * __size<T>());
+    for (let i = left; i < length; i++) __write(items[i], __read(spare[length - 1 - i + left]));
+  }
+}
+
+/// Where the item in the middle of three is. In long parts, each of them is the middle one of three others.
+function median<T, N>(items: Ptr<T>, a: i64, b: i64, c: i64, length: i64, compare: (a: T, b: T) => N): i64 {
+  unsafe {
+    if (length >= 8) {
+      const eighth = length / 8;
+      const first = median(items, a, a + eighth * 4, a + eighth * 7, eighth, compare);
+      const second = median(items, b, b + eighth * 4, b + eighth * 7, eighth, compare);
+      const third = median(items, c, c + eighth * 4, c + eighth * 7, eighth, compare);
+      return median(items, first, second, third, 1, compare);
+    }
+    const isLess = compare(items[a], items[b]) < 0;
+    if (isLess != (compare(items[a], items[c]) < 0)) return a;
+    return (compare(items[b], items[c]) < 0) != isLess ? c : b;
+  }
+}
+
+/// Sorts up to 32 items: each half in `spare`, which are then merged.
+function sortShort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, compare: (a: T, b: T) => N) {
+  if (length < 2) return;
+  const half = length / 2;
+  unsafe {
+    const right = __address(items[half]);
+    const spareRight = __address(spare[half]);
+    let done = 1;
+    if (length >= 16 && __size<T>() <= 16) {
+      sort8(items, spare, __address(spare[length]), compare);
+      sort8(right, spareRight, __address(spare[length + 8]), compare);
+      done = 8;
+    } else if (length >= 8) {
+      sort4(items, spare, compare);
+      sort4(right, spareRight, compare);
+      done = 4;
+    } else {
+      __write(spare[0], __read(items[0]));
+      __write(spareRight[0], __read(right[0]));
+    }
+    memcpy(__address(spare[done]) as Ptr<u8>, __address(items[done]) as Ptr<u8>, (half - done) * __size<T>());
+    insertFrom(spare, done, half, compare);
+    memcpy(__address(spareRight[done]) as Ptr<u8>, __address(right[done]) as Ptr<u8>, (length - half - done) * __size<T>());
+    insertFrom(spareRight, done, length - half, compare);
+    mergeHalves(spare, length, items, compare);
+  }
+}
+
+function sort8<T, N>(from: Ptr<T>, to: Ptr<T>, spare: Ptr<T>, compare: (a: T, b: T) => N) {
+  unsafe {
+    sort4(from, spare, compare);
+    sort4(__address(from[4]), __address(spare[4]), compare);
+    mergeHalves(spare, 8, to, compare);
+  }
+}
+
+/// Sorts four items with five comparisons.
+function sort4<T, N>(from: Ptr<T>, to: Ptr<T>, compare: (a: T, b: T) => N) {
+  unsafe {
+    const x = (compare(from[1], from[0]) < 0) as i64;
+    const y = (compare(from[3], from[2]) < 0) as i64;
+    // Now a <= b and c <= d.
+    const a = x;
+    const b = 1 - x;
+    const c = 2 + y;
+    const d = 3 - y;
+    const isFirst = compare(from[c], from[a]) < 0;
+    const isLast = compare(from[d], from[b]) < 0;
+    const p = isFirst ? a : isLast ? c : b;
+    const q = isLast ? d : isFirst ? b : c;
+    const isSwapped = compare(from[q], from[p]) < 0;
+    __write(to[0], __read(from[isFirst ? c : a]));
+    __write(to[1], __read(from[isSwapped ? q : p]));
+    __write(to[2], __read(from[isSwapped ? p : q]));
+    __write(to[3], __read(from[isLast ? b : d]));
+  }
+}
+
+/// Merges two sorted halves from both ends at once.
+function mergeHalves<T, N>(from: Ptr<T>, length: i64, to: Ptr<T>, compare: (a: T, b: T) => N) {
+  const half = length / 2;
+  let left = 0;
+  let right = half;
+  let leftEnd = half;
+  let rightEnd = length;
+  unsafe {
+    for (let i = 0; i < half; i++) {
+      const isRight = compare(from[right], from[left]) < 0;
+      __write(to[i], __read(from[isRight ? right : left]));
+      right += isRight as i64;
+      left += !isRight as i64;
+      const isLeft = compare(from[rightEnd - 1], from[leftEnd - 1]) < 0;
+      __write(to[length - 1 - i], __read(from[(isLeft ? leftEnd : rightEnd) - 1]));
+      leftEnd -= isLeft as i64;
+      rightEnd -= !isLeft as i64;
+    }
+    if (length % 2 != 0) {
+      const isLeft = left < leftEnd;
+      __write(to[half], __read(from[isLeft ? left : right]));
+      left += isLeft as i64;
+      right += !isLeft as i64;
+    }
+    // If the comparisons contradicted each other, some items were taken twice and others never.
+    if (left != leftEnd || right != rightEnd) memcpy(to as Ptr<u8>, from as Ptr<u8>, length * __size<T>());
+  }
+}
+
+/// Merges longer and longer parts. Its time does not depend on the items.
+function mergesort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, compare: (a: T, b: T) => N) {
+  unsafe {
+    for (let start = 0; start < length; start += 32) {
+      sortShort(__address(items[start]), start + 32 < length ? 32 : length - start, spare, compare);
+    }
+    for (let width = 32; width < length; width *= 2) {
+      for (let start = 0; start + width < length; start += 2 * width) {
+        const end = start + 2 * width < length ? start + 2 * width : length;
+        memcpy(spare as Ptr<u8>, __address(items[start]) as Ptr<u8>, width * __size<T>());
+        let left = 0;
+        let right = start + width;
+        for (let to = start; left < width && to < end; to++) {
+          const isRight = right < end && compare(items[right], spare[left]) < 0;
+          if (isRight) { __write(items[to], __read(items[right])); right++; }
+          else { __write(items[to], __read(spare[left])); left++; }
+        }
+      }
+    }
+  }
+}
+
+/// Moves each item from `from` on to the left until it is in order. Those before it are in order already.
+function insertFrom<T, N>(items: Ptr<T>, from: i64, length: i64, compare: (a: T, b: T) => N) {
+  unsafe {
+    for (let i = from; i < length; i++) {
+      if (!(compare(items[i], items[i - 1]) < 0)) continue;
+      let item = __read(items[i]);
+      let at = i;
+      while (at > 0 && compare(item, items[at - 1]) < 0) { __write(items[at], __read(items[at - 1])); at--; }
+      __write(items[at], item);
+    }
   }
 }
 

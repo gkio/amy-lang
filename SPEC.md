@@ -57,7 +57,7 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
   [panic](#panics).
 - Shifts use the amount modulo the width of the type.
 - Conditions have to be `bool`; there are no truthy values.
-- `===` compares numbers, booleans and the text of strings.
+- `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
 
 ```ts
 print(7 / 2)                     // 3
@@ -106,7 +106,7 @@ print(largest(2.5, 1.5))
 Parameters need types. The return type may be left out unless the function calls itself. A generic
 function is compiled again for every type it is used with, and checked then.
 
-A parameter can have a default, which has to be a literal. Those after it need one too.
+A parameter can have a default, which has to be a literal or an arrow function. Those after it need one too.
 
 ```ts
 function price(amount: i64, currency: string = "EUR"): string { return `${amount} ${currency}` }
@@ -310,6 +310,7 @@ no such item.
 | `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`; whether there is one |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
 | `xs.join(separator = ",")` | a string of all items |
+| `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it |
 | `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
 | `xs.filter(test)` | copies of the items that pass, which have to be strings or plain data |
 | `xs.reduce(f, start)` | combines all items with `f(result, item, index)` |
@@ -508,7 +509,7 @@ headers in answers or HTTPS yet, so do not put it on the internet without anothe
 
 `for...in` is parsed and then rejected.
 
-These do not exist yet: storing and returning functions, sorting, sets, comparing whole structs or arrays,
+These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
 destructuring, `T | null` for a struct containing itself, `finally`, errors that leave an arrow function,
 threads, async, sockets, HTTP requests to others, JSON, regular expressions, a formatter, a language server and a package
 manager.

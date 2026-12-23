@@ -689,7 +689,7 @@ impl<'a> Checker<'a> {
                 self.errors.push(Diag::new(p.span, format!("`{}` changes `{}`, and others can call it, so it has to say so: {how}", func.name, p.name)));
             }
             params.push(self.declare(p.name, ty, binding, p.span));
-            if let Some(default) = p.default {
+            if let Some(default) = p.default.filter(|_| !p.takes_function()) {
                 // Each call checks it again, but a mistake should show without one.
                 self.value(default, wanted)?;
             }

@@ -394,13 +394,13 @@ impl Parser<'_> {
         Ok(Param { name, mode, ty, default, replaced: false, span })
     }
 
-    /// Only literals: a call that leaves an argument out should not run hidden code.
+    /// Only literals: a call that leaves an argument out should not run hidden code. Functions run where they are called.
     fn default(&mut self, mode: Mode) -> Res<Id<Expr>> {
         let id = self.expr_id()?;
         let value = &self.ast.exprs[id];
         let inner = if let ExprKind::Unary(UnOp::Neg, a) = value.kind { &self.ast.exprs[a] } else { value };
-        if !matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null) {
-            return err(value.span, "a default has to be a number, a string, `true`, `false` or `null`");
+        if !matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Arrow(_)) {
+            return err(value.span, "a default has to be a number, a string, `true`, `false`, `null` or an arrow function");
         }
         if mode == Mode::Mut {
             return err(value.span, "a `mut` parameter cannot have a default");

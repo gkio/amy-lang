@@ -816,6 +816,10 @@ impl Checker<'_> {
             let same = self.call_core("sameText", vec![a, b], span)?;
             return Ok(if op == Eq { same } else { node(K::Un(UnOp::Not, same.into()), BOOL, span) });
         }
+        if let (Lt | Le | Gt | Ge, STR) = (op, ty) {
+            let order = self.call_core("compareText", vec![a, b], span)?;
+            return Ok(node(K::Bin(op, order.into(), node(K::Int(0), I64, span).into()), BOOL, span));
+        }
         let ok = match op {
             Eq | Ne if ty == BOOL || matches!(self.types.kind(ty), T::Ptr(_)) => true,
             Eq | Ne | Lt | Le | Gt | Ge if matches!(self.types.kind(ty), T::Enum(_)) => true,

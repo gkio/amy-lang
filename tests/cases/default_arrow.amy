@@ -1,0 +1,12 @@
+// A parameter that takes a function can have an arrow function as its default.
+function twice(n: i64): i64 { return n * 2 }
+function apply(xs: i64[], change: (x: i64) => i64 = x => twice(x)): i64[] { return xs.map(x => change(x)) }
+print(apply([1, 2]))
+print(apply([1, 2], x => x + 1))
+const x = "seen by nobody"
+print(apply(apply([1])))
+print(x)
+//= [2, 4]
+//= [2, 3]
+//= [4]
+//= seen by nobody

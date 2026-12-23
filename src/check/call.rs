@@ -312,8 +312,11 @@ impl Checker<'_> {
             });
         }
         for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions).enumerate() {
-            let Arg::Written(arg) = arg else { return err(func.params[at].span, "a function cannot have a default") };
-            let function = self.function_argument(arg, wanted)?;
+            let function = match arg {
+                Arg::Written(arg) => self.function_argument(arg, wanted)?,
+                Arg::Default(arrow) => self.apart(self.decls[id].module, |c| c.function_argument(arrow, wanted))?,
+                Arg::Made(_) => unreachable!("the compiler passes no functions"),
+            };
             targs[hidden + i] = function.ty;
             checked[at] = self.pass(function, Mode::Borrow)?;
         }

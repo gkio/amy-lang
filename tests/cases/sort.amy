@@ -1,0 +1,37 @@
+// Texts are in the order of their characters, and equal items stay as they were.
+const xs = [3, 1, 2]
+xs.sort((a, b) => a - b)
+print(xs)
+xs.sort((a, b) => b - a)
+print(xs)
+const names = ["b", "a" + 1, "", "ab", "é", "z", "😀", "\u{e000}", "a"]
+names.sort()
+print(names)
+names.sort((a, b) => a.length - b.length)
+print(names)
+print(`${"a" < "b"} ${"b" < "ab"} ${"ab" >= "ab"} ${"12345678a" > "12345678A"} ${"😀" < "\u{e000}"} ${"a" <= ""}`)
+struct Person { name: string, age: f64 }
+const people: Person[] = []
+for (let i = 0; i < 1000; i++) people.push({ name: `p${i}`, age: (i * 7919 % 13) as f64 / 2.0 })
+people.sort((a, b) => a.age - b.age)
+let ordered = true
+for (let i = 1; i < people.length; i++) {
+  const a = people[i - 1]
+  const b = people[i]
+  if (a.age > b.age || a.age == b.age && (parseInt(a.name.slice(1, a.name.length)) ?? 0) > (parseInt(b.name.slice(1, b.name.length)) ?? 0)) ordered = false
+}
+print(`${ordered} ${people[0].name} ${people[999].name}`)
+const none: i64[] = []
+none.sort((a, b) => a - b)
+// An order that makes no sense must not do any harm.
+const odd: string[] = []
+for (let i = 0; i < 100; i++) odd.push(`${i}`)
+odd.sort((a, b) => 1)
+print(odd.length)
+//= [1, 2, 3]
+//= [3, 2, 1]
+//= [, a, a1, ab, b, z, é, , 😀]
+//= [, a, b, z, a1, ab, é, , 😀]
+//= true false true true false false
+//= true p0 p994
+//= 100
