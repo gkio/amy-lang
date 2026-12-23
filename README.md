@@ -276,10 +276,10 @@ are processor cycles compared with Amy, and each picture has its own scale. **Sh
 | Arithmetic | 1.00 | – | 1.00 | 1.44 | 2.67 | 3.67 | 15.13 |
 | Finding primes | 1.17 | – | 1.41 | 1.28 | 1.28 | 1.63 | 2.07 |
 | Sorting numbers | 0.98 | – | 1.00 | 1.11 | 1.06 | 1.89 | 2.14 |
-| Searching and replacing | 1.69 | – | 1.58 | 1.73 | 1.15 | 1.59 | 3.08 |
+| Searching and replacing | 2.48 | – | 2.30 | 2.61 | 1.65 | 2.30 | 4.54 |
 | Multiplying matrices | 11.76 | 0.99 | 1.00 | 15.50 | 13.45 | 8.78 | 10.30 |
-| Building 3 million texts | 2.13 | 1.16 | 1.63 | 3.49 | 1.12 | 3.93 | 8.98 |
-| Printing 2 million lines | 27.97 | 1.94 | 13.60 | 28.10 | 26.68 | 33.05 | 48.61 |
+| Building 3 million texts | 5.75 | 3.15 | 4.42 | 9.47 | 2.97 | 11.85 | 23.37 |
+| Printing 2 million lines | 32.05 | 2.29 | 16.32 | 33.49 | 29.90 | 38.53 | 59.91 |
 | Counting words in 100 MB | 8.38 | 2.21 | 8.80 | 11.16 | 6.21 | 13.45 | 15.93 |
 
 </details>
@@ -287,8 +287,8 @@ are processor cycles compared with Amy, and each picture has its own scale. **Sh
 - **Calculating is as fast as in Rust and C++**, since LLVM compiles all three.
 - **Large leads are about how code is usually written.** Rust looks up the rows of a matrix again in every round, and
   `println!` calls the system for every line. "Rust, tuned" is what an expert would write instead. It is as fast as Amy
-  in multiplying matrices, and needs 1.2 to 2.2 times the cycles in the other three programs.
-- **Some of it is work that other compilers leave to you.** Amy checks once before a simple loop, not in every round, that it
+  in multiplying matrices, and needs 2.2 to 3.2 times the cycles in the other three programs.
+- **Some of it is work that other compilers leave to you.** Texts of up to 23 bytes need no memory of their own. Amy checks once before a simple loop, not in every round, that it
   stays inside of its arrays. A loop that only counts bytes uses counters of one byte, so that the processor handles
   16 at a time. [What each program gains](BENCHMARKS.md#what-explains-the-differences).
 - **It is not a thousand times faster than Bun**, and for code like this nothing can be: Bun compiles hot loops to machine
@@ -301,12 +301,13 @@ Reading three files that JSON libraries are often compared with, in cycles for e
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/json-dark.svg">
-    <img alt="Bar charts of cycles per byte. twitter: Amy 2.62, simdjson 1.80, sonic-rs 2.40, serde 2.81, Bun 2.72, Node 4.68. citm_catalog: Amy 2.15, simdjson 1.31, sonic-rs 2.11, serde 2.49, Bun 2.50, Node 3.55. canada: Amy 3.71, simdjson 6.39, sonic-rs 5.37, serde 8.03, Bun 4.81, Node 8.06." src="docs/images/json-light.svg">
+    <img alt="Bar charts of cycles per byte. twitter: Amy 2.46, simdjson 1.80, sonic-rs 2.37, serde 2.82, Bun 2.69, Node 4.75. citm_catalog: Amy 1.53, simdjson 1.29, sonic-rs 2.10, serde 2.49, Bun 2.48, Node 3.55. canada: Amy 2.97, simdjson 6.36, sonic-rs 5.33, serde 7.98, Bun 4.88, Node 7.99." src="docs/images/json-light.svg">
   </picture>
 </p>
 
-That is 0.9 to 1.5 GB a second on one core. simdjson is the fastest where there is much to skip, Amy where there are
-many numbers.
+That is 1.1 to 2.1 GB a second on one core. simdjson is the fastest where there is much to skip, Amy where there are
+many numbers. Writing is measured [as well](BENCHMARKS.md#json): there, Amy needs less than half of the cycles of the
+best Rust library for texts and objects, and 4 % more for numbers.
 
 ### Web server
 
@@ -329,20 +330,20 @@ What `log` costs next to `log/slog` in Go, `eprintln!` in Rust and `console` in 
 
 | | Amy | Rust | Go | Bun |
 | --- | ---: | ---: | ---: | ---: |
-| A message | **0.63 µs** | 1.25 µs | 1.08 µs | 0.68 µs |
-| A `debug` that is turned off | **0.8 ns** | 2.1 ns | 20.7 ns | 1.1 ns |
-| A nested value as text | **2.4 µs** | 6.5 µs | 2.8 µs | 5.6 µs |
-| A failure, 100 calls deep, from start to report | **3.7 ms** | 7.5 ms | 8.0 ms | 14.8 ms |
-| An error that is caught | 57 ns | **15 ns** | 17 ns | 248 ns |
+| A message | **0.53 µs** | 1.30 µs | 1.08 µs | 0.66 µs |
+| A `debug` that is turned off | **0.8 ns** | 2.2 ns | 21.2 ns | 1.1 ns |
+| A nested value as text | **2.3 µs** | 6.5 µs | 2.7 µs | 5.5 µs |
+| A failure, 100 calls deep, from start to report | **4.4 ms** | 8.7 ms | 8.8 ms | 16.5 ms |
+| An error that is caught | 19 ns | **14 ns** | 16 ns | 242 ns |
 
-If all of them write exactly the same message, no difference can be measured. Amy pays for caught errors because each one
+If all of them write exactly the same message, Amy needs 0.53 µs and the others 0.61 to 0.69. Amy pays for caught errors because each one
 [notes where it came from](BENCHMARKS.md#messages-and-failures).
 
 ### A larger program
 
 [What does a function use?](examples/calls/README.md) is 2,400 lines of Amy. It reads the 4,821 files of VS Code and connects
-their functions in 0.48 s, on one core and with 72 MiB. TypeScript 7, in Go, takes as long only to read and parse them, on several
-cores and with 964 MiB. `tsrs`, in Rust, does that in 0.18 s with 513 MiB.
+their functions in 0.52 s, on one core and with 69 MiB. TypeScript 7, in Go, takes 0.49 s only to read and parse them, on several
+cores and with 956 MiB. `tsrs`, in Rust, does that in 0.18 s with 513 MiB.
 
 [BENCHMARKS.md](BENCHMARKS.md) has the method, the causes behind the differences, more languages and the raw data. The authors of
 Amy wrote all programs: if one can be better in your language, please open an issue.

@@ -42,70 +42,72 @@ node v26.10.0
 load averages: 5.87 6.61 13.71
 strings: measured again with amy 1724fe9, load averages: 36.35 18.90 14.82
 sieve, matrix, wc: measured again with amy 8ccd8a6, load averages: 128.39 116.48 98.49
+strings, lines, text: measured again with amy 00899f1, load averages: 8.66 21.58 31.41
 ```
 
 ### Processor cycles, in millions
 
 | | fib | collatz | sieve | sort | matrix | strings | lines | text | wc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Amy** | **373** | **426** | **590** | 1215 | 143 | **324** | **118** | **453** | **61** |
-| Rust | 374 | **426** | 693 | **1192** | 1682 | 691 | 3295 | 764 | 512 |
-| Rust, tuned by hand | – | – | – | – | **142** | 377 | 228 | – | 135 |
-| C++ | **373** | 427 | 830 | 1210 | 143 | 529 | 1602 | 715 | 538 |
-| Zig, unchecked | 384 | 427 | 749 | 1201 | 1375 | 544 | 126 | 2090 | 517 |
-| Zig, checked | 485 | 590 | 858 | 1275 | 1899 | 691 | 187 | 1327 | 556 |
-| Go | 424 | 614 | 754 | 1351 | 2218 | 1130 | 3310 | 785 | 682 |
-| Swift | 485 | 589 | 930 | 1321 | 3317 | 928 | 2196 | – | 659 |
-| Mojo | 404 | 1138 | 757 | 1292 | 1924 | 362 | 3142 | 523 | 380 |
-| Java | 435 | 779 | 958 | 1551 | 817 | 1623 | 5849 | 1861 | 875 |
-| JavaScript, Bun | 663 | 1564 | 963 | 2294 | 1256 | 1274 | 3893 | 721 | 822 |
-| JavaScript, Node | 1302 | 6451 | 1224 | 2604 | 1474 | 2912 | 5725 | 1397 | 974 |
+| **Amy** | **373** | **426** | **590** | 1215 | 143 | **117** | **98** | **293** | **61** |
+| Rust | 374 | **426** | 693 | **1192** | 1682 | 672 | 3127 | 729 | 512 |
+| Rust, tuned by hand | – | – | – | – | **142** | 368 | 223 | – | 135 |
+| C++ | **373** | 427 | 830 | 1210 | 143 | 517 | 1592 | 676 | 538 |
+| Zig, unchecked | 384 | 427 | 749 | 1201 | 1375 | 534 | 124 | 2023 | 517 |
+| Zig, checked | 485 | 590 | 858 | 1275 | 1899 | 676 | 189 | 1290 | 556 |
+| Go | 424 | 614 | 754 | 1351 | 2218 | 1107 | 3268 | 766 | 682 |
+| Swift | 485 | 589 | 930 | 1321 | 3317 | 903 | 2202 | – | 659 |
+| Mojo | 404 | 1138 | 757 | 1292 | 1924 | 347 | 2918 | 483 | 380 |
+| Java | 435 | 779 | 958 | 1551 | 817 | 1687 | 6005 | 1831 | 875 |
+| JavaScript, Bun | 663 | 1564 | 963 | 2294 | 1256 | 1386 | 3759 | 676 | 822 |
+| JavaScript, Node | 1302 | 6451 | 1224 | 2604 | 1474 | 2732 | 5846 | 1331 | 974 |
 
 ### Fastest time, in milliseconds
 
 | | fib | collatz | sieve | sort | matrix | strings | lines | text | wc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Amy** | **121** | 140 | **192** | 396 | **47** | **109** | **40** | **149** | **22** |
-| Rust | **121** | **139** | 226 | **392** | 542 | 227 | 1134 | 248 | 166 |
-| Rust, tuned by hand | – | – | – | – | **47** | 129 | 76 | – | 47 |
-| C++ | **121** | 140 | 270 | 393 | **47** | 181 | 516 | 240 | 177 |
-| Zig, unchecked | 124 | 140 | 244 | **392** | 444 | 187 | 43 | 674 | 167 |
-| Zig, checked | 158 | 196 | 279 | 411 | 611 | 237 | 63 | 433 | 180 |
-| Go | 137 | 201 | 243 | 421 | 714 | 285 | 1116 | 249 | 221 |
-| Swift | 157 | 192 | 303 | 435 | 1066 | 311 | 708 | – | 216 |
-| Mojo | 130 | 370 | 247 | 426 | 618 | 122 | 1038 | 174 | 125 |
-| Java | 143 | 258 | 311 | 495 | 260 | 292 | 1776 | 352 | 275 |
-| JavaScript, Bun | 214 | 506 | 311 | 734 | 390 | 279 | 1342 | 196 | 239 |
-| JavaScript, Node | 425 | 2099 | 389 | 836 | 470 | 743 | 1894 | 408 | 310 |
+| **Amy** | **121** | 140 | **192** | 396 | **47** | **39** | **36** | **97** | **22** |
+| Rust | **121** | **139** | 226 | **392** | 542 | 217 | 1072 | 236 | 166 |
+| Rust, tuned by hand | – | – | – | – | **47** | 120 | 75 | – | 47 |
+| C++ | **121** | 140 | 270 | 393 | **47** | 168 | 507 | 227 | 177 |
+| Zig, unchecked | 124 | 140 | 244 | **392** | 444 | 173 | 42 | 661 | 167 |
+| Zig, checked | 158 | 196 | 279 | 411 | 611 | 219 | 63 | 425 | 180 |
+| Go | 137 | 201 | 243 | 421 | 714 | 258 | 1083 | 241 | 221 |
+| Swift | 157 | 192 | 303 | 435 | 1066 | 290 | 700 | – | 216 |
+| Mojo | 130 | 370 | 247 | 426 | 618 | 115 | 984 | 159 | 125 |
+| Java | 143 | 258 | 311 | 495 | 260 | 221 | 1928 | 333 | 275 |
+| JavaScript, Bun | 214 | 506 | 311 | 734 | 390 | 233 | 1289 | 187 | 239 |
+| JavaScript, Node | 425 | 2099 | 389 | 836 | 470 | 536 | 1468 | 387 | 310 |
 
 ### Peak memory, in MiB
 
 | | fib | collatz | sieve | sort | matrix | strings | lines | text | wc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Amy** | **1.6** | **1.6** | **6.4** | **41.9** | **4.8** | 117.9 | 1.8 | 297.1 | **97.0** |
-| Rust | 1.8 | 1.8 | 6.6 | 42.1 | 4.9 | 118.1 | 1.8 | 295.8 | 97.2 |
+| **Amy** | **1.6** | **1.6** | **6.4** | **41.9** | **4.8** | **70.4** | 1.9 | **256.3** | **97.0** |
+| Rust | 1.8 | 1.8 | 6.6 | 42.1 | 4.9 | 118.1 | 1.8 | 295.7 | 97.2 |
 | Rust, tuned by hand | – | – | – | – | 4.9 | 116.5 | 1.8 | – | 97.2 |
 | C++ | **1.6** | **1.6** | **6.4** | 103.9 | 4.9 | 166.4 | **1.6** | 443.2 | **97.0** |
-| Zig, unchecked | 1.8 | 1.8 | 6.5 | 69.1 | 4.9 | **110.2** | 1.8 | **289.8** | 97.2 |
+| Zig, unchecked | 1.8 | 1.8 | 6.5 | 69.1 | 4.9 | 110.2 | 1.8 | 289.8 | 97.2 |
 | Zig, checked | 2.0 | 2.0 | 6.6 | 86.0 | 5.0 | 128.3 | 1.9 | 308.0 | 97.4 |
-| Go | 4.3 | 4.4 | 24.6 | 103.2 | 7.8 | 219.9 | 11.0 | 292.0 | 100.7 |
+| Go | 4.3 | 4.4 | 24.6 | 103.2 | 7.8 | 226.3 | 11.2 | 292.0 | 100.7 |
 | Swift | 2.0 | 2.0 | 6.8 | 88.3 | 6.3 | 206.3 | 2.0 | – | 196.6 |
-| Mojo | 12.3 | 12.3 | 17.1 | 114.6 | 15.6 | 177.1 | 12.3 | 396.8 | 396.5 |
-| Java | 40.3 | 40.5 | 137.0 | 171.2 | 44.7 | 290.5 | 152.6 | 440.2 | 236.1 |
-| JavaScript, Bun | 19.1 | 20.8 | 41.5 | 82.2 | 33.2 | 618.1 | 43.7 | 313.8 | 116.0 |
-| JavaScript, Node | 54.6 | 55.5 | 129.5 | 180.1 | 63.4 | 567.3 | 124.5 | 419.3 | 154.1 |
+| Mojo | 12.3 | 12.3 | 17.1 | 114.6 | 15.6 | 177.2 | 12.4 | 397.2 | 396.5 |
+| Java | 40.3 | 40.5 | 137.0 | 171.2 | 44.7 | 289.7 | 155.9 | 440.8 | 236.1 |
+| JavaScript, Bun | 19.1 | 20.8 | 41.5 | 82.2 | 33.2 | 621.3 | 43.6 | 313.9 | 116.0 |
+| JavaScript, Node | 54.6 | 55.5 | 129.5 | 180.1 | 63.4 | 571.4 | 694.3 | 420.0 | 154.1 |
 
 The computer was in use, so times vary: compare the cycles. Between two runs on the same day, those of Amy and Bun differed
 by at most 4 %.
 
-`strings`, and later `sieve`, `matrix` and `wc`, were measured again in all languages after Amy had changed there. In the
-other programs, the versions before and after the last change need the same cycles within 4 %.
+`sieve`, `matrix` and `wc`, and later `strings`, `lines` and `text`, were measured again in all languages after Amy had
+changed there. In the other programs, the versions before and after the last change need the same cycles within 2 %.
 
-Over all nine programs, as a geometric mean, Rust needs 2.82 times the cycles of Amy, C++ 1.96, Mojo 2.82, Go 3.44, Bun
-4.29 and Node 7.20. **That is not a general ranking.** `matrix` and `lines` were added when they could be improved, and the
-compiler was improved for the loop in `wc`. Without these three, Rust needs 1.27 times the cycles, C++ 1.24 and Bun 2.24. With
-the four programs tuned by hand, Rust needs 1.29 times the cycles over all nine, and is as fast as Amy in `matrix`. In `fib`,
-`collatz` and `sort`, Amy, Rust and C++ are close to each other, because LLVM compiles all three.
+Over all nine programs, as a geometric mean, Rust needs 3.34 times the cycles of Amy, C++ 2.33, Mojo 3.31, Go 4.11, Bun
+5.14 and Node 8.55. **That is not a general ranking.** `matrix` and `lines` were added when they could be improved, and the
+compiler was improved for the loop in `wc` and the short texts in `strings`. Without these four, Rust needs 1.23 times the
+cycles, C++ 1.26 and Bun 2.15. With the four programs tuned by hand, Rust needs 1.53 times the cycles over all nine, and is
+as fast as Amy in `matrix`. In `fib`, `collatz` and `sort`, Amy, Rust and C++ are close to each other, because LLVM compiles
+all three.
 
 ## What explains the differences
 
@@ -133,22 +135,23 @@ of the two, `matrix` needed 1,900 million cycles.
 This is about code as it is usually written. If the rows are looked up before the inner loop, with `zip`, Rust is as fast as
 Amy: 142 and 143 million cycles. So is C++, which does not check bounds.
 
-**`strings`: 10 % fewer cycles than Mojo, 53 % fewer than Rust.** A text starts with room for 16 bytes, so most of these
-allocate once, and digits are written eight at a time. From `14a6379` to `db0b27b`, each number of two digits or more
-asked for room for 24 bytes: most texts allocated three times, and this program took 921 million cycles and 247 MiB.
-Almost half of what Rust needs is `write!`, which goes through general formatting code; with the digits written by hand,
-it needs 377.
+**`strings`: a third of the cycles of Mojo, a sixth of those of Rust.** A string is an address, a length and how much room
+there is, 24 bytes in all. A text of up to 23 bytes is kept in these instead, so nothing has to be allocated, found again or
+freed for it. All texts here are that short. Before, each of them needed memory of its own, and the program took 324 million
+cycles and 118 MiB instead of 117 and 70. C++ keeps up to 22 bytes in place, too; why it needs more than four times
+the cycles has not been examined. Digits are written eight at a time. Almost half of what Rust needs is `write!`, which goes
+through general formatting code; with the digits written by hand, it needs 368.
 
-**`lines`: 28 times faster than `println!` in Rust.** `println!` calls the system for every line, also when it writes to a
-file or another program. Amy collects lines unless a terminal shows them, as C does. Rust needs 228 million cycles with
-a `BufWriter`. Why C++ needs 1,602 has not been examined.
+**`lines`: a 32nd of the cycles of `println!` in Rust.** `println!` calls the system for every line, also when it writes to
+a file or another program. Amy collects lines unless a terminal shows them, as C does, and writes the parts of a template
+right behind the lines before. Rust needs 223 million cycles with a `BufWriter`. Why C++ needs 1,592 has not been examined.
 
-**`text`: 41 % fewer cycles than Rust, 37 % fewer than C++.** Amy searches 64 places at once, Rust's standard library one
-at a time. Rust programs that need more use the crate `memchr`, where the idea is from, and it is faster than
-Amy: counting a word in 100 MB takes 22 million cycles with it, 37 in Amy and 155 with Rust's standard
-library, not counting the 43 for reading the file. Zig is slower without its checks than with them; that
-was the same in two separate runs and is not explained. Swift is missing because its strings compare
-Unicode characters, not bytes. That is different work and took 27 billion cycles.
+**`text`: 60 % fewer cycles than Rust, 57 % fewer than C++.** Amy looks for the first and last byte of a word at 64 places
+at once, and then compares only where both are. Rust's standard library looks at one place at a time. Rust programs that
+need more use the crate `memchr`, where the idea is from, and Amy is as fast as that now: counting `tion` in the same text
+takes 28 million cycles in Amy and 29 with `memchr`, `the` 27 and 28. Zig is slower without its checks than with them; that
+was the same in two separate runs and is not explained. Swift is missing because its strings compare Unicode characters, not
+bytes. That is different work and took 27 billion cycles.
 
 **`wc`: an eighth of the cycles of Rust or C++.** The loop remembers whether it is inside a word. Amy keeps that
 as one bit, which LLVM recognises, and so it can handle 16 bytes at a time. Rust and C++ store a `bool` as a
@@ -252,52 +255,60 @@ computer, 1 cycle per byte is 3.2 GB a second. Versions: simdjson 5.5.0 (On-Dema
 
 | Reading | twitter | citm_catalog | canada |
 | --- | ---: | ---: | ---: |
-| Amy | 2.62 | 2.15 | **3.71** |
-| simdjson (C++) | **1.80** | **1.31** | 6.39 |
-| sonic-rs (Rust) | 2.40 | 2.11 | 5.37 |
-| serde_json (Rust) | 2.81 | 2.49 | 8.03 |
-| sonic (Go) | 3.66 | 2.89 | 9.20 |
-| Go | 22.56 | 22.34 | 34.94 |
-| Zig | 7.01 | 4.38 | 10.01 |
-| Bun | 2.72 | 2.50 | 4.81 |
-| Node | 4.68 | 3.55 | 8.06 |
+| Amy | 2.46 | 1.53 | **2.97** |
+| simdjson (C++) | **1.80** | **1.29** | 6.36 |
+| sonic-rs (Rust) | 2.37 | 2.10 | 5.33 |
+| serde_json (Rust) | 2.82 | 2.49 | 7.98 |
+| sonic (Go) | 3.59 | 2.88 | 8.96 |
+| Go | 22.35 | 22.19 | 34.61 |
+| Zig | 7.05 | 4.37 | 9.94 |
+| Bun | 2.69 | 2.48 | 4.88 |
+| Node | 4.75 | 3.55 | 7.99 |
 
 These files are indented, so up to 71 % of them are spaces, and a library that skips those quickly looks good. Programs
 send each other JSON without spaces. The same files without them:
 
 | Reading, without spaces | twitter | citm_catalog | canada |
 | --- | ---: | ---: | ---: |
-| Amy | 2.60 | **2.73** | **3.74** |
-| simdjson (C++) | **2.29** | 3.55 | 6.39 |
-| sonic-rs (Rust) | 2.57 | 5.27 | 5.38 |
-| serde_json (Rust) | 3.28 | 4.94 | 8.03 |
-| sonic (Go) | 4.30 | 7.62 | 9.10 |
-| Go | 24.32 | 38.64 | 35.03 |
-| Zig | 8.83 | 10.80 | 9.97 |
-| Bun | 3.05 | 4.53 | 4.92 |
-| Node | 5.60 | 8.21 | 8.04 |
+| Amy | 2.75 | **3.13** | **3.04** |
+| simdjson (C++) | **2.29** | 3.59 | 6.48 |
+| sonic-rs (Rust) | 2.61 | 5.32 | 5.51 |
+| serde_json (Rust) | 3.29 | 4.97 | 8.19 |
+| sonic (Go) | 4.32 | 7.80 | 9.38 |
+| Go | 24.32 | 38.50 | 35.81 |
+| Zig | 8.81 | 10.78 | 10.05 |
+| Bun | 2.94 | 4.71 | 4.85 |
+| Node | 5.70 | 8.23 | 8.12 |
 
 | Writing | twitter | citm_catalog | canada |
 | --- | ---: | ---: | ---: |
-| Amy | 1.57 | **1.02** | 3.44 |
-| sonic-rs (Rust) | **1.14** | 2.07 | 2.78 |
-| serde_json (Rust) | 1.97 | 2.30 | **2.72** |
-| sonic (Go) | 5.82 | 10.06 | 14.58 |
-| Go | 4.27 | 5.52 | 11.06 |
-| Zig | 3.81 | 3.54 | 4.76 |
-| Bun | 1.46 | 9.04 | 3.05 |
-| Node | 4.04 | 9.25 | 4.46 |
+| Amy | **0.56** | **0.85** | 2.85 |
+| sonic-rs (Rust) | 1.14 | 2.05 | 2.80 |
+| serde_json (Rust) | 2.00 | 2.28 | **2.74** |
+| sonic (Go) | 6.01 | 9.28 | 14.51 |
+| Go | 4.32 | 5.21 | 11.07 |
+| Zig | 3.85 | 3.48 | 4.76 |
+| Bun | 1.51 | 8.80 | 3.04 |
+| Node | 4.01 | 9.18 | 4.53 |
 
 **Where Amy is ahead.** Objects: the reader of a type compares the text with the name of the field that should come next,
 all at once, instead of reading a name and looking it up. Numbers: eight digits are read at a time, and turned into an
 `f64` with one wide multiplication.
 
-**Where it is behind.** simdjson first finds all quotes, brackets and commas of the whole text with vector instructions,
-64 bytes at a time. That pays off where there is much to skip. When writing, Amy still loses to the best Rust library
-on texts and numbers.
+**What the reader guesses.** It expects a new line to have as many spaces in front as its depth calls for, and compares them
+instead of counting. Then the processor can go on with what follows before it knows where the last part ended.
 
-**Memory.** While reading, Amy has a copy of the text, so it needs up to 3.2 MiB more than `serde_json`: 8.0 instead of
-4.8 MiB for `citm_catalog`. Bun needs 46 MiB and Node 67.
+**How Amy writes.** Texts are copied and searched for characters to escape in one pass, 16 bytes at a time. There is always
+spare room at the end, so that a number or a short text needs a single check. The shortest digits of a number take one wide
+multiplication in almost all cases.
+
+**Where it is behind.** simdjson first finds all quotes, brackets and commas of the whole text with vector instructions,
+64 bytes at a time. That pays off where there is much to skip. When writing numbers, `serde_json` needs 4 % and `sonic-rs` 2 %
+fewer cycles.
+
+**Memory.** While reading, Amy has a copy of the text, so it needs more than `serde_json`: 8.0 instead of 4.8 MiB for
+`citm_catalog`, and 15.5 instead of 9.4 for `canada` without spaces, where it was 10.9 before the last change. Bun needs 47 and
+60 MiB, Node 68 and 78.
 
 **Not the same rules.** Amy accepts comments and a comma after the last item, the others here do not. `simdjson`, `sonic`
 and `sonic-rs` were set up for speed as their documentation says.
@@ -311,40 +322,41 @@ the rows in milliseconds. A language is only named as the fastest if it is ahead
 
 | | Amy | Rust | Go | Bun | Fastest |
 | --- | ---: | ---: | ---: | ---: | --- |
-| start | 3.2 ms (p95 4.1) | 3.4 ms (p95 4.2) | 4.2 ms (p95 4.7) | 13.4 ms (p95 14.7) | inconclusive |
-| disabled debug | 0.8 ns (p95 0.8) | 2.1 ns (p95 2.2) | 20.7 ns (p95 21.6) | 1.1 ns (p95 1.2) | Amy |
-| message, same bytes | 609.1 ns (p95 678.2) | 598.4 ns (p95 687.8) | 609.9 ns (p95 677.1) | 693.8 ns (p95 776.5) | inconclusive |
-| message, idiomatic | 627.2 ns (p95 722.2) | 1,249.1 ns (p95 1,399.4) | 1,081.3 ns (p95 1,188.9) | 682.8 ns (p95 869.4) | Amy |
-| coloured message, same bytes | 1,452.9 ns (p95 1,571.8) | 1,410.0 ns (p95 1,539.7) | 1,364.7 ns (p95 1,610.2) | 1,491.9 ns (p95 1,832.0) | inconclusive |
-| list, same bytes | 73.9 ns (p95 75.6) | 82.4 ns (p95 85.6) | 35.2 ns (p95 37.5) | 38.3 ns (p95 43.7) | Go |
-| list, idiomatic | 77.8 ns (p95 80.9) | 87.0 ns (p95 92.0) | 220.5 ns (p95 224.6) | 310.4 ns (p95 325.6) | Amy |
-| nested value, idiomatic | 2,427.9 ns (p95 2,457.8) | 6,503.5 ns (p95 6,567.2) | 2,816.4 ns (p95 2,907.7) | 5,626.6 ns (p95 5,794.9) | Amy |
-| caught error | 56.9 ns (p95 64.5) | 15.3 ns (p95 18.1) | 17.3 ns (p95 18.4) | 247.6 ns (p95 273.3) | Rust |
-| uncaught, 1 call deep | 4.0 ms (p95 4.7) | 6.9 ms (p95 7.9) | 7.5 ms (p95 8.1) | 15.5 ms (p95 16.5) | Amy |
-| uncaught, 10 calls deep | 3.5 ms (p95 4.1) | 6.6 ms (p95 7.3) | 7.2 ms (p95 8.2) | 14.4 ms (p95 15.7) | Amy |
-| uncaught, 100 calls deep | 3.7 ms (p95 4.6) | 7.5 ms (p95 8.3) | 8.0 ms (p95 8.5) | 14.8 ms (p95 16.5) | Amy |
+| start | 4.0 ms (p95 4.5) | 4.3 ms (p95 5.7) | 4.9 ms (p95 5.6) | 15.2 ms (p95 16.6) | inconclusive |
+| disabled debug | 0.8 ns (p95 0.8) | 2.2 ns (p95 2.2) | 21.2 ns (p95 21.7) | 1.1 ns (p95 1.2) | Amy |
+| message, same bytes | 531.5 ns (p95 565.3) | 605.6 ns (p95 675.8) | 621.3 ns (p95 675.3) | 691.6 ns (p95 765.1) | Amy |
+| message, idiomatic | 528.9 ns (p95 590.1) | 1,295.9 ns (p95 1,543.0) | 1,076.7 ns (p95 1,197.9) | 657.4 ns (p95 854.1) | Amy |
+| coloured message, same bytes | 1,267.4 ns (p95 1,432.3) | 1,405.2 ns (p95 1,606.1) | 1,373.2 ns (p95 1,472.8) | 1,426.8 ns (p95 1,604.7) | Amy |
+| list, same bytes | 50.0 ns (p95 52.0) | 81.5 ns (p95 83.7) | 33.7 ns (p95 35.7) | 35.8 ns (p95 37.5) | Go |
+| list, idiomatic | 53.2 ns (p95 59.0) | 84.8 ns (p95 90.0) | 218.1 ns (p95 221.9) | 305.3 ns (p95 310.5) | Amy |
+| nested value, idiomatic | 2,333.2 ns (p95 2,399.7) | 6,463.5 ns (p95 6,539.3) | 2,728.6 ns (p95 2,798.5) | 5,501.9 ns (p95 5,710.9) | Amy |
+| caught error | 19.4 ns (p95 20.6) | 14.2 ns (p95 15.8) | 16.0 ns (p95 16.8) | 241.5 ns (p95 244.8) | Rust |
+| uncaught, 1 call deep | 3.9 ms (p95 4.7) | 6.8 ms (p95 7.5) | 7.3 ms (p95 8.3) | 15.1 ms (p95 16.3) | Amy |
+| uncaught, 10 calls deep | 3.9 ms (p95 5.2) | 7.0 ms (p95 7.9) | 7.5 ms (p95 8.5) | 14.9 ms (p95 16.3) | Amy |
+| uncaught, 100 calls deep | 4.4 ms (p95 14.8) | 8.7 ms (p95 28.3) | 8.8 ms (p95 29.4) | 16.5 ms (p95 29.7) | Amy |
 
 The same runs in other units, and what they needed:
 
 | | Amy | Rust | Go | Bun |
 | --- | ---: | ---: | ---: | ---: |
-| message, same bytes: messages/s | 1,641,733 | 1,670,997 | 1,639,613 | 1,441,379 |
+| message, same bytes: messages/s | 1,881,554 | 1,651,153 | 1,609,564 | 1,445,950 |
 | bytes each, writes for ten | 25.8, 10 | 25.8, 10 | 25.8, 10 | 25.8, 10 |
-| message, idiomatic: messages/s | 1,594,266 | 800,555 | 924,796 | 1,464,590 |
+| message, idiomatic: messages/s | 1,890,620 | 771,684 | 928,772 | 1,521,115 |
 | bytes each, writes for ten | 25.8, 10 | 19.8, 30 | 77.8, 10 | 19.8, 10 |
-| coloured message, same bytes: messages/s | 688,268 | 709,208 | 732,737 | 670,293 |
+| coloured message, same bytes: messages/s | 788,988 | 711,640 | 728,202 | 700,866 |
 | bytes each, writes for ten | 34.6, 10 | 34.6, 10 | 34.6, 10 | 34.6, 10 |
-| start: most memory | 1,680 KiB | 1,872 KiB | 4,384 KiB | 11,696 KiB |
-| message, same bytes: most memory | 1,760 KiB | 1,952 KiB | 6,000 KiB | 30,128 KiB |
-| nested value, idiomatic: most memory | 1,872 KiB | 2,096 KiB | 10,992 KiB | 26,944 KiB |
-| uncaught, 100 calls deep: most memory | 1,696 KiB | 5,584 KiB | 4,528 KiB | 13,376 KiB |
-| program | 69 KiB | 532 KiB | 2,971 KiB | – |
+| start: most memory | 1,760 KiB | 1,856 KiB | 4,448 KiB | 11,712 KiB |
+| message, same bytes: most memory | 1,792 KiB | 1,952 KiB | 5,984 KiB | 30,144 KiB |
+| nested value, idiomatic: most memory | 1,872 KiB | 2,096 KiB | 10,864 KiB | 26,944 KiB |
+| uncaught, 100 calls deep: most memory | 1,920 KiB | 5,472 KiB | 4,544 KiB | 13,392 KiB |
+| program | 87 KiB | 532 KiB | 2,971 KiB | – |
 
 Rust has no levels, so its disabled message is a check of a variable. Its programs were built with line numbers and run
 with `RUST_BACKTRACE=1`. Errors in Rust and Go are values without a list of calls, which is what makes them cheap.
 
-**Amy loses twice.** Go and Bun take half as long to make the same text from a list. And an error that is caught costs Amy more than three times as much as Rust and Go, since each `throw` notes
-which calls led there.
+**Amy loses twice.** Go and Bun need about 30 % less time to make the same text from a list. And an error that is caught costs
+Amy 21 to 37 % more than Go and Rust, since each `throw` notes which calls led there. Before short texts were stored in
+place, it was more than three times as much.
 
 ### What it costs programs that never fail
 

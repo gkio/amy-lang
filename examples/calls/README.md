@@ -58,9 +58,9 @@ The whole source of VS Code, on an M1 Max; medians of 7 runs with `benchmarks/ca
 
 | Program | Seconds | Processor seconds | Memory |
 | --- | ---: | ---: | ---: |
-| this one | 0.48 | 0.47 | 72 MiB |
-| TypeScript 7.1.2, in Go | 0.47 | 3.27 | 964 MiB |
-| tsrs 7.1.0, in Rust | 0.18 | 1.16 | 513 MiB |
+| this one | 0.52 | 0.51 | 69 MiB |
+| TypeScript 7.1.2, in Go | 0.49 | 3.48 | 956 MiB |
+| tsrs 7.1.0, in Rust | 0.18 | 1.21 | 513 MiB |
 
 The other two only read and parse here (`--noCheck`), but this is not the same work: they build a syntax tree, also of
 the types of the language, and do not connect the functions. They use several cores and this program only one, since Amy
