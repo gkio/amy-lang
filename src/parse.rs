@@ -335,9 +335,12 @@ impl Parser<'_> {
         let span = self.tokens.list[self.pos - 1].span;
         let tparams = self.type_params()?;
         self.expect(LParen)?;
-        let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, span });
+        let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, span });
         let mut params: Vec<Param> = this.into_iter().collect();
         params.extend(self.list(RParen, |p| p.param(true))?);
+        if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
+            return err(late.span, "this parameter needs a default too, because the one before it has one");
+        }
         let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
         self.returns_value = false;
         let body = if has_body { Some(self.block()?) } else { None };
@@ -361,7 +364,22 @@ impl Parser<'_> {
         } else {
             None
         };
-        Ok(Param { name, mode, ty, span })
+        let default = if self.eat(Eq) { Some(self.default(mode)?) } else { None };
+        Ok(Param { name, mode, ty, default, span })
+    }
+
+    /// Only literals: a call that leaves an argument out should not run hidden code.
+    fn default(&mut self, mode: Mode) -> Res<Id<Expr>> {
+        let id = self.expr_id()?;
+        let value = &self.ast.exprs[id];
+        let inner = if let ExprKind::Unary(UnOp::Neg, a) = value.kind { &self.ast.exprs[a] } else { value };
+        if !matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null) {
+            return err(value.span, "a default has to be a number, a string, `true`, `false` or `null`");
+        }
+        if mode == Mode::Mut {
+            return err(value.span, "a `mut` parameter cannot have a default");
+        }
+        Ok(id)
     }
 
     // ---- types ----

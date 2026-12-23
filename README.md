@@ -49,8 +49,7 @@ Rust, there are no lifetimes or `&` to write. The price is that borrows cannot b
 
 ## Try it
 
-You need [Rust](https://rustup.rs) 1.88 or later and `clang`. Amy is developed on macOS. On Linux, some
-`f64` values are printed with a wrong last digit; that is being fixed.
+You need [Rust](https://rustup.rs) 1.88 or later and `clang`. macOS and Linux are tested.
 
 ```sh
 git clone https://github.com/gkio/amy-lang && cd amy-lang
@@ -89,8 +88,8 @@ Bun, and for code like this nothing can be, since Bun compiles hot loops to mach
 | Works | Partly | Not yet |
 | --- | --- | --- |
 | numbers, strings, arrays, structs | `fs`: whole files, no reasons for errors | closures, `map` and `filter` |
-| functions, generics, methods, `extend` | strings: no `split`, `indexOf` or `trim` | `throw` and `try` |
-| ownership, borrows, automatic freeing | | maps, sets, JSON |
+| functions, generics, methods, `extend` | strings: bytes, no Unicode rules such as upper case | `throw` and `try` |
+| ownership, borrows, automatic freeing | | maps, sets, sorting, JSON |
 | `T \| null` with narrowing, `??` | | HTTP and sockets |
 | modules, C functions | | threads and async |
 | `print`, `fs`, `process` | | formatter, language server, packages |
@@ -105,7 +104,7 @@ Bun, and for code like this nothing can be, since Bun compiles hot loops to mach
 ## Tests
 
 `cargo test` compiles and runs the programs in `tests/cases`, most of them a second time with memory
-checks. It also runs hundreds of random programs that move, borrow and free values, and compiles the
-code blocks in this file and the spec.
+checks. It also runs hundreds of random programs that move, borrow and free values, compares the
+printing and reading of floats with Rust, and compiles the code blocks in this file and the spec.
 
 MIT licensed.

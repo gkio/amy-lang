@@ -7,8 +7,10 @@ extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>;
 extern function free(memory: Ptr<u8>): void;
 extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
 extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
+extern function memchr(text: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function write(file: i32, bytes: Ptr<u8>, size: i64): i64;
 extern function _exit(code: i32): never;
+extern function strtod(text: Ptr<u8>, end: Ptr<Ptr<u8>>): f64;
 extern function amy_highHalf(a: u64, b: u64): u64;
 extern function amy_powersOfTen(): Ptr<u64>;
 
@@ -120,6 +122,74 @@ export struct String {
 
   bytes(): ref u8[] { return this._bytes; }
 
+  /// Where `part` first starts, looking from position `from`, or `null` if it is not there.
+  indexOf(part: string, from: i64 = 0): i64 | null {
+    const rest = this.slice(from, this.length);
+    if (part.length == 0) return from;
+    if (part.length > rest.length) return null;
+    const found = part.length == 1 ? searchByte(rest, part[0]) : search(rest, part);
+    return found == null ? null : from + found;
+  }
+
+  includes(part: string): bool { return this.indexOf(part) != null; }
+
+  startsWith(part: string): bool {
+    return part.length <= this.length && this.slice(0, part.length) == part;
+  }
+
+  endsWith(part: string): bool {
+    return part.length <= this.length && this.slice(this.length - part.length, this.length) == part;
+  }
+
+  /// The text without the spaces, tabs and line breaks around it.
+  trim(): ref string { return this.trimStart().trimEnd(); }
+
+  trimStart(): ref string {
+    let from = 0;
+    while (from < this.length && isSpace(this[from])) from++;
+    return this.slice(from, this.length);
+  }
+
+  trimEnd(): ref string {
+    let to = this.length;
+    while (to > 0 && isSpace(this[to - 1])) to--;
+    return this.slice(0, to);
+  }
+
+  /// Copies of the parts between the places where `separator` occurs.
+  split(separator: string): string[] {
+    if (separator.length == 0) panic("cannot split at an empty string");
+    let parts: string[] = [];
+    let from = 0;
+    while (true) {
+      const to = this.indexOf(separator, from) ?? this.length;
+      parts.push(this.slice(from, to).clone());
+      if (to == this.length) return parts;
+      from = to + separator.length;
+    }
+  }
+
+  /// A copy with every `part` exchanged for `other`.
+  replaceAll(part: string, other: string): string {
+    if (part.length == 0) panic("cannot replace an empty string");
+    let result = "";
+    let from = 0;
+    while (true) {
+      const to = this.indexOf(part, from) ?? this.length;
+      result.push(this.slice(from, to));
+      if (to == this.length) return result;
+      result.push(other);
+      from = to + part.length;
+    }
+  }
+
+  repeat(count: i64): string {
+    let result = "";
+    result._bytes.reserve(this.length * count);
+    for (let i = 0; i < count; i++) result.push(this);
+    return result;
+  }
+
   clone(): string {
     let copy = "";
     copy.push(this);
@@ -154,8 +224,96 @@ function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
   }
 }
 
+function searchByte(text: string, byte: u8): i64 | null {
+  unsafe {
+    const start = text._bytes._items;
+    const found = memchr(start, byte, text.length);
+    return found == null ? null : (found as i64) - (start as i64);
+  }
+}
+
+/// Finds the first place where `part`, of at least two bytes, starts in `text`.
+///
+/// Looks for its first and last byte at 64 places at once, without leaving the block early, so that
+/// LLVM turns the loop into vector instructions. This idea is from the Rust crate `memchr`.
+function search(text: string, part: string): i64 | null {
+  const gap = part.length - 1;
+  const first = part[0];
+  const last = part[gap];
+  const places = text.length - gap;
+  let compared = 0;
+  let at = 0;
+  while (at < places) {
+    const end = at + 64 <= places ? at + 64 : places;
+    if (end - at == 64) {
+      let found: u8 = 0;
+      unsafe {
+        const bytes = text._bytes._items;
+        for (let i = 0; i < 64; i++) {
+          const different = (bytes[at + i] ^ first) | (bytes[at + i + gap] ^ last);
+          found |= different == 0 ? 1 : 0;
+        }
+      }
+      if (found == 0) { at = end; continue; }
+    }
+    for (; at < end; at++) {
+      if (text[at] != first || text[at + gap] != last) continue;
+      if (text.slice(at, at + part.length) == part) return at;
+      compared += part.length;
+    }
+    // Too many near misses, as when looking for `aba` in `aaaaaa`.
+    if (compared > at * 4 + 4096) {
+      const found = searchSteadily(text.slice(at, text.length), part);
+      return found == null ? null : at + found;
+    }
+  }
+  return null;
+}
+
+/// The same with the method of Knuth, Morris and Pratt: slower, but it reads every byte only once.
+function searchSteadily(text: string, part: string): i64 | null {
+  // How much is still matched if the byte after the first `i + 1` of `part` does not fit.
+  let kept: i64[] = [0];
+  let matched = 0;
+  for (let i = 1; i < part.length; i++) {
+    while (matched > 0 && part[i] != part[matched]) matched = kept[matched - 1];
+    if (part[i] == part[matched]) matched++;
+    kept.push(matched);
+  }
+  matched = 0;
+  for (let i = 0; i < text.length; i++) {
+    while (matched > 0 && text[i] != part[matched]) matched = kept[matched - 1];
+    if (text[i] == part[matched]) matched++;
+    if (matched == part.length) return i + 1 - matched;
+  }
+  return null;
+}
+
+function isSpace(byte: u8): bool { return byte == " " || byte >= 9 && byte <= 13; }
+
 function sameText(a: string, b: string): bool {
   unsafe { return a.length == b.length && memcmp(a._bytes._items, b._bytes._items, a.length) == 0; }
+}
+
+extend<T> T[] {
+  /// Where the first item equal to `item` is, looking from position `from`, or `null`.
+  indexOf(item: T, from: i64 = 0): i64 | null {
+    for (let i = from; i < this.length; i++) if (this[i] == item) return i;
+    return null;
+  }
+
+  includes(item: T): bool { return this.indexOf(item) != null; }
+}
+
+extend string[] {
+  join(separator: string = ","): string {
+    let result = "";
+    for (let i = 0; i < this.length; i++) {
+      if (i > 0) result.push(separator);
+      result.push(this[i]);
+    }
+    return result;
+  }
 }
 
 // ---- turning values into text ----
@@ -328,6 +486,61 @@ extend<T> T {
 
 /// The most that is read or written at once. macOS refuses 2 GB and more.
 function transferLimit(): i64 { return 1 << 30; }
+
+// ---- turning text into numbers ----
+
+/// The number written in `text`, or `null` if that is anything but a whole number that fits.
+export function parseInt(text: string): i64 | null {
+  const from = text.startsWith("-") || text.startsWith("+") ? 1 : 0;
+  if (from == text.length) return null;
+  // Counts downwards, because there is one more negative number than there are positive ones.
+  let n = 0;
+  for (let i = from; i < text.length; i++) {
+    const digit = text[i] - 48;
+    if (digit > 9 || n < -922337203685477580) return null;
+    n = n * 10 - digit;
+    if (n > 0) return null;
+  }
+  if (text[0] == "-") return n;
+  return n == -9223372036854775808 ? null : -n;
+}
+
+/// The number written in `text`, as in `-12.5` or `1e9`, or `null` if it is anything else.
+export function parseFloat(text: string): f64 | null {
+  const negative = text.startsWith("-");
+  let at = negative || text.startsWith("+") ? 1 : 0;
+  let digits: u64 = 0;
+  let count = 0;
+  let power = 0;
+  let found = false;
+  let afterPoint = false;
+  for (; at < text.length; at++) {
+    if (text[at] == "." && !afterPoint) { afterPoint = true; continue; }
+    const digit = text[at] - 48;
+    if (digit > 9) break;
+    found = true;
+    digits = digits * 10 + digit;
+    if (digits > 0) count++;
+    if (afterPoint) power--;
+  }
+  if (!found) return null;
+  if (at < text.length) {
+    if (text[at] != "e" && text[at] != "E") return null;
+    const exponent = parseInt(text.slice(at + 1, text.length));
+    if (exponent == null) return null;
+    power += exponent;
+  }
+  // Up to here, an f64 holds both the digits and the power of ten exactly, so that the one
+  // operation combining them is the only one that rounds.
+  if (count <= 15 && power >= -22 && power <= 22) {
+    let ten = 1.0;
+    for (let i = power < 0 ? -power : power; i > 0; i--) ten *= 10.0;
+    const size = power < 0 ? digits as f64 / ten : digits as f64 * ten;
+    return negative ? -size : size;
+  }
+  const copy = text + "\0";
+  unsafe { return strtod(copy._bytes._items, null); }
+}
 
 /// Whether everything was written.
 function writeAll(file: i32, bytes: u8[]): bool {

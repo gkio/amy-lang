@@ -10,7 +10,7 @@ out=target/bench
 results=benchmarks/results
 mkdir -p $out $results
 cargo build --release --quiet
-[ $# -gt 0 ] || set -- fib collatz sieve sort strings wc
+[ $# -gt 0 ] || set -- fib collatz sieve sort strings text wc
 
 {
   date -u +%Y-%m-%d

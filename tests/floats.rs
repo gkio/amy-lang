@@ -1,27 +1,56 @@
-//! Prints many floating-point numbers and compares the digits with those Rust finds. Both promise the
-//! fewest that read back as the same number, and the closest if there are several.
-use std::fmt::LowerExp;
+//! Prints and reads many floating-point numbers and compares the results with Rust's. Both promise to
+//! print the fewest digits that read back as the same number, and the closest if there are several.
+use std::fmt::{Debug, LowerExp};
 use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
 
 /// Prints the numbers whose bits are in a file, 8 bytes each.
-const PROGRAM: &str = r#"
+const PRINT: &str = r#"
 import { readFile } from "fs";
 import { args } from "process";
 
-const list = args();
-const text = readFile(list[0]) ?? "";
+const text = readFile(args()[0]) ?? "";
 for (let at = 0; at < text.length; at += 8) {
   let bits: u64 = 0;
   for (let i = 7; i >= 0; i--) bits = (bits << 8) | text[at + i];
   let half = bits as u32;
-  unsafe {
-    if (list[1] == "f64") print((__address(bits) as Ptr<f64>)[0]);
-    else print((__address(half) as Ptr<f32>)[0]);
-  }
+  unsafe { print((__address(FLOAT)[0]); }
 }
 "#;
+
+/// Prints the bits of the number on each line of a file.
+const READ: &str = r#"
+import { readFile } from "fs";
+import { args } from "process";
+
+for (const line of (readFile(args()[0]) ?? "").split("\n")) {
+  const x = parseFloat(line);
+  if (x == null) { print("null"); continue; }
+  let number = x;
+  unsafe { print((__address(number) as Ptr<u64>)[0]); }
+}
+"#;
+
+fn run(name: &str, program: &str, input: &[u8]) -> Vec<String> {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (source, file) = (folder.join("main.amy"), folder.join("input"));
+    std::fs::write(&source, program).unwrap();
+    std::fs::write(&file, input).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("run").arg(&source).arg(&file).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect()
+}
+
+fn compare<T: Debug>(inputs: &[T], results: &[String], expected: impl Fn(&T) -> String) {
+    assert_eq!(inputs.len(), results.len());
+    let wrong: Vec<String> = inputs.iter().zip(results).filter_map(|(input, result)| {
+        let right = expected(input);
+        (*result != right).then(|| format!("{input:?}: {result} instead of {right}"))
+    }).collect();
+    assert!(wrong.is_empty(), "{} of {} are wrong, such as\n{}", wrong.len(), inputs.len(), wrong[..wrong.len().min(10)].join("\n"));
+}
 
 /// The number as JavaScript writes it, given that Rust's digits are right.
 fn expected<F: LowerExp + FromStr + PartialEq>(x: F) -> String {
@@ -71,29 +100,33 @@ fn inputs(fraction: u32, exponents: u64, bits: impl Fn(f64) -> u64) -> Vec<u64> 
     all
 }
 
-fn compare(kind: &str, bits: &[u64], expected: impl Fn(u64) -> String) {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("floats-{kind}"));
-    std::fs::create_dir_all(&folder).unwrap();
-    let (program, file) = (folder.join("main.amy"), folder.join("bits"));
-    std::fs::write(&program, PROGRAM).unwrap();
-    std::fs::write(&file, bits.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("run").arg(&program).arg(&file).arg(kind).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let printed = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(printed.lines().count(), bits.len());
-    let wrong: Vec<String> = printed.lines().zip(bits).filter_map(|(line, x)| {
-        let right = expected(*x);
-        (line != right).then(|| format!("{x:#x}: {line} instead of {right}"))
-    }).collect();
-    assert!(wrong.is_empty(), "{} of {} are wrong, such as\n{}", wrong.len(), bits.len(), wrong[..wrong.len().min(10)].join("\n"));
+fn to_bytes(bits: &[u64]) -> Vec<u8> {
+    bits.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
 #[test]
 fn f64_prints_like_rust() {
-    compare("f64", &inputs(52, 2047, f64::to_bits), |x| expected(f64::from_bits(x)));
+    let bits = inputs(52, 2047, f64::to_bits);
+    compare(&bits, &run("print-f64", &PRINT.replace("FLOAT", "bits) as Ptr<f64>"), &to_bytes(&bits)), |x| expected(f64::from_bits(*x)));
 }
 
 #[test]
 fn f32_prints_like_rust() {
-    compare("f32", &inputs(23, 255, |x| (x as f32).to_bits() as u64), |x| expected(f32::from_bits(x as u32)));
+    let bits = inputs(23, 255, |x| (x as f32).to_bits() as u64);
+    compare(&bits, &run("print-f32", &PRINT.replace("FLOAT", "half) as Ptr<f32>"), &to_bytes(&bits)), |x| expected(f32::from_bits(*x as u32)));
+}
+
+#[test]
+fn text_reads_like_rust() {
+    let numbers = inputs(52, 2047, f64::to_bits).into_iter().map(f64::from_bits).filter(|x| x.is_finite());
+    let mut texts: Vec<String> = numbers.flat_map(|x| [expected(x), format!("{x:.3e}"), format!("{x:.40e}")]).collect();
+    // Exactly halfway between two floats, and just beside it.
+    for n in (1u64 << 53..).step_by(997).take(2000) {
+        texts.extend([format!("{}", 2 * n + 1), format!("{}.0000000000000000000001", 2 * n + 1), format!("{}e-30", 2 * n + 1)]);
+    }
+    texts.extend(["0", "-0", "+5", ".5", "5.", "00012.50", "1E5", "1e+5", "1e400", "1e-400", "0.000000000000000000000000000000001"].map(String::from));
+    compare(&texts, &run("read-f64", READ, texts.join("\n").as_bytes()), |text| text.parse::<f64>().unwrap().to_bits().to_string());
+
+    let not_numbers = ["", ".", "-", "e5", "1e", "1e+", "1.2.3", "0x10", "inf", "nan", " 1", "1 ", "1,5", "--1", "1e5.5"];
+    assert_eq!(run("read-other", READ, not_numbers.join("\n").as_bytes()), not_numbers.map(|_| "null"));
 }

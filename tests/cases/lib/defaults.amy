@@ -1,0 +1,1 @@
+export function shift(x: i64, amount: i64 = 10): i64 { return x + amount; }

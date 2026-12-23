@@ -68,7 +68,8 @@ if (1) print("one")              // error: expected bool, found integer
 
 ## Variables
 
-`const` cannot be changed, not even inside. `let` can.
+`const` cannot be changed, not even inside. `let` can. A variable has one type from where it is declared;
+if it starts with a whole number and says nothing else, that is `i64`.
 
 ```ts
 let total = 0
@@ -91,6 +92,13 @@ print(largest(2.5, 1.5))
 
 Parameters need types. The return type may be left out unless the function calls itself. A generic
 function is compiled again for every type it is used with, and checked then.
+
+A parameter can have a default, which has to be a literal. Those after it need one too.
+
+```ts
+function price(amount: i64, currency: string = "EUR"): string { return `${amount} ${currency}` }
+print(price(5))
+```
 
 How an argument is passed depends on the parameter:
 
@@ -206,7 +214,9 @@ no such item.
 | `xs.push(x)`, `xs.pop()` | add or remove at the end; `pop` returns `T \| null` |
 | `xs.at(i)` | the item, or `null`; negative positions count from the end |
 | `xs.slice(from, to)` | borrows a part, without copying |
+| `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`; whether there is one |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
+| `texts.join(separator = ",")` | a string of all strings in the array |
 | `Array.withRoom(n)` | an empty array with memory for `n` items |
 
 ```ts
@@ -229,8 +239,24 @@ print(`${line} has ${line.length} bytes`)
 print(line.slice(0, 2) == "ab")
 ```
 
-`s.slice(from, to)` borrows a part, `s.bytes()` borrows the bytes and `s.clone()` copies. A literal of
-one byte can stand for a `u8`, as in `s[0] == "a"`.
+A literal of one byte can stand for a `u8`, as in `s[0] == "a"`.
+
+| | |
+| --- | --- |
+| `s.slice(from, to)`, `s.bytes()` | borrows a part, or the bytes |
+| `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
+| `s.indexOf(part, from = 0)` | the first place of `part`, or `null` |
+| `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
+| `s.split(separator)` | copies of the parts, as a `string[]` |
+| `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string |
+
+`parseInt(s)` and `parseFloat(s)` return the number a string holds. Unlike in JavaScript, they return
+`null` if there is anything else in it.
+
+```ts
+const port = parseInt("80x") ?? 8080
+for (const field of "a=1;b=2".split(";")) print(field.slice(0, field.indexOf("=") ?? 0))
+```
 
 ## Null
 
@@ -279,7 +305,8 @@ C functions can take and return numbers and pointers, but not structs, and canno
 
 ## Standard library
 
-Available everywhere: `print(value)`, `panic(message)` and `value.toString()`.
+Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
+`value.toString()`.
 
 `"fs"`: `readFile(path): string | null`, `writeFile(path, text): bool`, `exists(path): bool`,
 `remove(path): bool`.

@@ -422,9 +422,13 @@ impl<'a> Checker<'a> {
         };
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(types) {
-            let ty = self.passed(ty, p.mode);
+            let (wanted, ty) = (ty, self.passed(ty, p.mode));
             let binding = if p.mode == Mode::Own { Binding::Let } else { Binding::Fixed };
             params.push(self.declare(p.name, ty, binding, p.span));
+            if let Some(default) = p.default {
+                // Each call checks it again, but a mistake should show without one.
+                self.value(default, wanted)?;
+            }
         }
         let code = self.block(func.body.expect("extern functions have no instances"), func.span)?;
         if code.ty != NEVER && !self.types.unify(self.f.ret, VOID) {

@@ -1,0 +1,21 @@
+print(parseInt("42") ?? 0);
+print(parseInt("-7") ?? 0);
+print(parseInt("+7") ?? 0);
+print(parseInt("9223372036854775807"));
+print(parseInt("-9223372036854775808"));
+//= 42
+//= -7
+//= 7
+//= 9223372036854775807
+//= -9223372036854775808
+for (const text of ["", "-", "4x", " 4", "4.5", "9223372036854775808", "-9223372036854775809", "99999999999999999999"]) {
+  if (parseInt(text) != null) print(text);
+}
+print(parseFloat("2.50"));
+print(parseFloat("1e3"));
+print(parseFloat("half"));
+print((parseFloat("0.1") ?? 0.0) + 0.2);
+//= 2.5
+//= 1000
+//= null
+//= 0.30000000000000004

@@ -19,6 +19,8 @@ struct Target {
 pub(super) enum Arg {
     Written(Id<Expr>),
     Made(E),
+    /// The default of a parameter, in the module that declares it.
+    Default(Id<Expr>),
 }
 
 impl Checker<'_> {
@@ -234,16 +236,24 @@ impl Checker<'_> {
             let (mode, _) = params.next().unwrap();
             checked.push(self.pass(receiver, mode)?);
         }
-        if params.len() != args.len() {
-            let (want, got) = (params.len(), args.len());
-            return err(span, format!("`{}` takes {want} arguments, but {got} were given", func.name));
+        let (most, given) = (params.len(), args.len());
+        let defaults = func.params.iter().filter_map(|p| p.default);
+        let least = most - defaults.clone().count();
+        if given < least || given > most {
+            let want = if least == most { most.to_string() } else { format!("{least} to {most}") };
+            return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
         }
-        for (arg, (mode, ty)) in args.into_iter().zip(params) {
+        let args = args.into_iter().chain(defaults.skip(given - least).map(Arg::Default));
+        for (arg, (mode, ty)) in args.zip(params) {
             checked.push(match arg {
                 Arg::Written(arg) => self.argument(arg, mode, ty)?,
                 Arg::Made(arg) => {
                     let arg = self.coerce(arg, ty)?;
                     self.pass(arg, mode)?
+                }
+                Arg::Default(value) => {
+                    let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty))?;
+                    self.pass(value, mode)?
                 }
             });
         }

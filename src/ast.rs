@@ -67,6 +67,8 @@ pub struct Param {
     pub mode: Mode,
     /// Absent only for `this` and for arrow parameters typed by context.
     pub ty: Option<TyExpr>,
+    /// A literal to use when the caller leaves the argument out.
+    pub default: Option<Id<Expr>>,
     pub span: Span,
 }
 

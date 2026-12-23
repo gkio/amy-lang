@@ -1,0 +1,73 @@
+// Compares `indexOf` with the simplest search there is, on random texts of few letters.
+function simple(text: string, part: string): i64 | null {
+  for (let at = 0; at + part.length <= text.length; at++) {
+    if (text.slice(at, at + part.length) == part) return at;
+  }
+  return null;
+}
+
+let state: u64 = 88172645463325252;
+function random(mut state: u64, below: u64): i64 {
+  state ^= state << 13;
+  state ^= state >> 7;
+  state ^= state << 17;
+  return (state % below) as i64;
+}
+function letters(mut state: u64, count: i64, kinds: u64): string {
+  const all = "abcdefghij";
+  let text = "";
+  for (let i = 0; i < count; i++) {
+    const at = random(mut state, kinds);
+    text.push(all.slice(at, at + 1));
+  }
+  return text;
+}
+
+let found = 0;
+let wrong = 0;
+for (let i = 0; i < 4000; i++) {
+  const kinds = (i % 9 + 2) as u64;
+  const size = random(mut state, 300);
+  const text = letters(mut state, size, kinds);
+  const partSize = random(mut state, 8) + 1;
+  const part = letters(mut state, partSize, kinds);
+  const expected = simple(text, part);
+  const at = text.indexOf(part);
+  if (at != null) found++;
+  if ((at ?? -1) != (expected ?? -1)) wrong++;
+}
+print(wrong);
+print(found > 1000 && found < 3500);
+//= 0
+//= true
+
+// Repetitive texts, with enough near misses to make it change its method.
+wrong = 0;
+for (let i = 0; i < 300; i++) {
+  const size = random(mut state, 6) + 1;
+  const block = letters(mut state, size, 2);
+  const odd = letters(mut state, 40, 2);
+  const end = letters(mut state, 3, 2);
+  const text = block.repeat(400) + odd + block.repeat(60) + end + block.repeat(9);
+  const part = block.repeat(50) + end;
+  if ((text.indexOf(part) ?? -1) != (simple(text, part) ?? -1)) wrong++;
+}
+print(wrong);
+//= 0
+
+// Every place around the blocks of 64 that are searched at once.
+for (let at = 0; at < 140; at++) {
+  for (let after = 0; after < 70; after += 23) {
+    const text = "n".repeat(at) + "needle" + "e".repeat(after);
+    if ((text.indexOf("needle") ?? -1) != at) print(at);
+  }
+}
+
+// Near misses everywhere. Comparing each of them from the start would take minutes.
+const text = "a".repeat(3000000) + "b";
+print(text.indexOf("a".repeat(100000) + "b"));
+print(text.indexOf("a".repeat(100000) + "ca"));
+print((text + "ca").indexOf("a".repeat(100000) + "bca"));
+//= 2900000
+//= null
+//= 2900000

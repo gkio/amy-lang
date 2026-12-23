@@ -1,0 +1,2 @@
+function f(mut a: i64 = 1) {}
+//! 1: a `mut` parameter cannot have a default

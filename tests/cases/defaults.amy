@@ -1,0 +1,30 @@
+import { shift } from "./lib/defaults";
+
+function greet(name: string = "you", mark: string = "!", times: i64 = 1): string {
+  return `Hello ${name}${mark.repeat(times)}`;
+}
+struct Counter {
+  n: i64
+  mut add(amount: i64 = 1) { this.n += amount; }
+}
+function first(x: i64 | null = null, ratio: f64 = -0.5): string { return `${x} ${ratio}`; }
+
+print(greet());
+print(greet("Ann"));
+print(greet("Ann", "?", 3));
+let counter: Counter = { n: 0 };
+counter.add();
+counter.add(5);
+print(counter.n);
+print(first());
+print(first(3, 1.5));
+// The default belongs to the module of the function, whatever is called the same here.
+const amount = 100;
+print(shift(1) + amount);
+//= Hello you!
+//= Hello Ann!
+//= Hello Ann???
+//= 6
+//= null -0.5
+//= 3 1.5
+//= 111
