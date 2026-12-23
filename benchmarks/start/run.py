@@ -26,7 +26,8 @@ compilers = {
     "Swift": ["swiftc", "-O", source + ".swift", "-o"],
     "Mojo": [mojo, "build", source + ".mojo", "-o"],
 }
-programs = {}
+# Built by the first start and kept by `amy run`; the other starts only check that nothing changed.
+programs = {"Amy, `amy run`": [str(root / "target/release/amy"), "run", source + ".amy"]}
 for name, command in compilers.items():
     if shutil.which(command[0]):
         program = str(out / name)
@@ -58,5 +59,5 @@ for _ in range(STARTS):
 print("| Language | Median | Fastest | Program |\n| --- | ---: | ---: | ---: |")
 for name, runs in sorted(times.items(), key=lambda item: min(item[1])):
     program = Path(programs[name][0])
-    size = f"{program.stat().st_size / 1024:,.0f} KiB" if program.is_absolute() else "–"
+    size = f"{program.stat().st_size / 1024:,.0f} KiB" if program.parent == out else "–"
     print(f"| {name} | {statistics.median(runs):.1f} ms | {min(runs):.1f} ms | {size} |")

@@ -1,5 +1,6 @@
 mod ast;
 mod build;
+mod cache;
 mod check;
 mod codegen;
 mod hir;
@@ -12,11 +13,13 @@ mod powers;
 mod source;
 mod types;
 
+use std::convert::Infallible;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const USAGE: &str = "usage:
-  amy run <file.amy> [args...]     compile and run
+  amy run <file.amy> [args...]     compile if anything changed, and run
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
 
@@ -41,7 +44,7 @@ fn main() -> ExitCode {
         args.remove(1);
     }
     let result = match args[..] {
-        ["run", file, ref rest @ ..] => run(file, sanitize, rest),
+        ["run", file, ref rest @ ..] => run(file, sanitize, rest).map(|never| match never {}),
         ["build", file] => build(file, sanitize, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, sanitize, Path::new(output)).map(|()| ExitCode::SUCCESS),
         ["ir", file] => on_big_stack(|| build::compile(file, sanitize)).map(|ir| {
@@ -64,12 +67,10 @@ fn build(file: &str, sanitize: bool, output: &Path) -> Result<(), String> {
     build::link(&ir, output, sanitize)
 }
 
-fn run(file: &str, sanitize: bool, args: &[&str]) -> Result<ExitCode, String> {
-    let program = std::env::temp_dir().join(format!("amy-{}", std::process::id()));
-    build(file, sanitize, &program)?;
-    let status = Command::new(&program).args(args).status();
-    // The program has finished; failing to clean up must not hide its result.
-    let _ = std::fs::remove_file(&program);
-    let status = status.map_err(|e| format!("error: cannot run the program: {e}\n"))?;
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+fn run(file: &str, sanitize: bool, args: &[&str]) -> Result<Infallible, String> {
+    let ir = on_big_stack(|| build::compile(file, sanitize))?;
+    let program = cache::program(&ir, sanitize)?;
+    // Returns only if the program cannot take the place of this process.
+    let error = Command::new(&program).args(args).exec();
+    Err(format!("error: cannot run {}: {error}\n", program.display()))
 }

@@ -137,23 +137,27 @@ starting the process to its end.
 
 | Language | Median | Fastest | Program |
 | --- | ---: | ---: | ---: |
-| C++ | 4.3 ms | 3.4 ms | 33 KiB |
-| Rust | 4.7 ms | 3.7 ms | 460 KiB |
-| Swift | 4.9 ms | 3.7 ms | 49 KiB |
-| Amy | 4.4 ms | 3.8 ms | 33 KiB |
-| Zig | 4.7 ms | 3.8 ms | 387 KiB |
-| Go | 5.5 ms | 4.5 ms | 2,434 KiB |
-| Bun | 12.5 ms | 11.2 ms | – |
-| Mojo | 13.0 ms | 11.6 ms | 35 KiB |
-| Deno | 20.3 ms | 18.2 ms | – |
-| Node | 41.3 ms | 36.6 ms | – |
-| Java | 45.9 ms | 38.4 ms | – |
+| C++ | 6.2 ms | 4.0 ms | 33 KiB |
+| Swift | 6.6 ms | 4.0 ms | 49 KiB |
+| Amy | 6.5 ms | 4.1 ms | 33 KiB |
+| Rust | 6.2 ms | 4.3 ms | 460 KiB |
+| Zig | 6.9 ms | 4.5 ms | 387 KiB |
+| Go | 7.9 ms | 4.9 ms | 2,434 KiB |
+| Amy, `amy run` | 14.5 ms | 9.4 ms | – |
+| Bun | 17.1 ms | 11.4 ms | – |
+| Mojo | 16.7 ms | 12.2 ms | 35 KiB |
+| Deno | 25.6 ms | 20.3 ms | – |
+| Node | 50.0 ms | 38.9 ms | – |
+| Java | 71.2 ms | 39.6 ms | – |
 
 The native languages differ by less than the measurement does. Almost all of their time is macOS starting a
 process. The first start of a *new* file takes 65 to 110 ms in all of them, because macOS checks it first.
 
-`amy run` compiles every time. For this program that takes about 220 ms, `go run` 70 ms with a warm cache.
-Amy's own part is 5 ms. The rest is clang (32 ms), linking (54 ms) and macOS's check of the new file (61 ms).
+**`amy run` starts from source, like Bun, and a little faster**, as long as the source has not changed. It keeps
+the programs it builds. Checking the source and finding the program takes about 5 ms more than starting the
+program itself. After a change, this program takes about 240 ms, which is much slower than Bun: Amy needs
+5 ms of it, clang 32, linking 54 and macOS's check of the new file 61. `go run` takes 70 ms if nothing
+changed.
 
 ## Web servers
 

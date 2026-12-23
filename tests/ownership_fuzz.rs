@@ -397,7 +397,8 @@ fn function(id: usize, rng: &mut Rng) -> String {
 
 /// Whether it succeeded, what it printed and what it complained about.
 fn amy(args: &[&str], file: &Path) -> (bool, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_amy")).args(args).arg(file).output().unwrap();
+    let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
+    let output = amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).args(args).arg(file).output().unwrap();
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     (output.status.success(), text(&output.stdout), text(&output.stderr))
 }

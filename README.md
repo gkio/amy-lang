@@ -72,7 +72,7 @@ cargo build --release
 
 | Command | |
 | --- | --- |
-| `amy run file.amy [args]` | compile and run |
+| `amy run file.amy [args]` | compile if anything changed, and run |
 | `amy build file.amy -o out` | make a native binary |
 | `amy ir file.amy` | show the generated LLVM IR |
 
@@ -100,7 +100,8 @@ is in working with text: a faster library, and one loop that LLVM vectorises onl
 a thousand times faster than Bun, and for code like this nothing can be, since Bun compiles hot loops to
 machine code too.
 
-**Cold start.** A program that prints one line takes 4 ms, as in Rust and C++; Bun takes 13 ms, Node 41 ms.
+**Cold start.** A program that prints one line takes 4 ms, as in Rust and C++. From source, `amy run` takes 9 ms if
+nothing changed since the last run and about 240 ms after a change; Bun takes 11 ms and Node 39 ms.
 
 **Web server.** On one thread, Amy needs as many cycles per request as `hyper` for Rust, 18 % fewer than Bun and
 44 % fewer than Node. It uses 1.7 MB of memory, Bun 44 MB. It gives its first answer 4 ms after it is started,

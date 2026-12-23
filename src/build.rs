@@ -87,29 +87,32 @@ impl Loader {
     }
 }
 
-/// Optimizes and links `ir` into an executable at `output`.
-pub fn link(ir: &str, output: &Path, sanitize: bool) -> Result<(), String> {
-    let clang = std::env::var("AMY_CLANG").unwrap_or("clang".into());
-    // The module names no target, so clang fills in the host's; that is what the flag accepts.
-    let mode: &[&str] = if sanitize {
+/// The command that makes an executable from LLVM IR, without the files.
+pub fn clang(sanitize: bool) -> Command {
+    let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
+    clang.args(if sanitize {
         // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
-        &["-O0", "-fsanitize=address"]
+        &["-O0", "-fsanitize=address"][..]
     } else {
         // Without the last option, LLVM runs several rounds at a time of loops it cannot vectorise, and
         // computes how many there will be before each start. Short loops then cost more to start than to run.
         &["-O3", "-mllvm", "-force-target-max-scalar-interleave=1"]
-    };
-    let mut child = Command::new(&clang)
-        .args(mode)
-        .args(["-Wno-override-module", "-x", "ir", "-", "-o"])
-        .arg(output)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("error: cannot run `{clang}`: {e}\n"))?;
+    });
+    // The module names no target, so clang fills in the host's; that is what the flag accepts.
+    clang.arg("-Wno-override-module");
+    clang
+}
+
+/// Optimizes and links `ir` into an executable at `output`.
+pub fn link(ir: &str, output: &Path, sanitize: bool) -> Result<(), String> {
+    let mut clang = clang(sanitize);
+    let name = clang.get_program().display().to_string();
+    let command = clang.args(["-x", "ir", "-", "-o"]).arg(output).stdin(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| format!("error: cannot run `{name}`: {e}\n"))?;
     let written = child.stdin.take().unwrap().write_all(ir.as_bytes());
-    let status = child.wait().map_err(|e| format!("error: {clang}: {e}\n"))?;
+    let status = child.wait().map_err(|e| format!("error: {name}: {e}\n"))?;
     if !status.success() || written.is_err() {
-        return Err(format!("error: {clang} rejected the generated code; this is a bug in amy\n"));
+        return Err(format!("error: {name} rejected the generated code; this is a bug in amy\n"));
     }
     Ok(())
 }

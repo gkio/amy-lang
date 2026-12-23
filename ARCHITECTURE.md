@@ -11,6 +11,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | File | Job |
 | --- | --- |
 | `build.rs` | loads files and their imports, runs the steps, calls `clang` |
+| `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
 | `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
@@ -23,7 +24,9 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 **LLVM through `clang`.** The goal is code as fast as Rust's, and LLVM is how Rust gets there.
 Writing text means no bindings, no matching LLVM version to install and output that can be read.
 The price is build time: of the 61 ms it takes to build a program that prints one word, 58 are spent in
-`clang`, and of the 109 ms for `examples/wc.amy`, 105.
+`clang`, and of the 109 ms for `examples/wc.amy`, 105. So `amy run` builds a program only once: the name of
+the executable is a hash of the LLVM IR and of the `clang` command. Everything before `clang` runs every
+time, which takes a few milliseconds and leaves no question about which files a program depends on.
 
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided

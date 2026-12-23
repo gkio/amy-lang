@@ -38,7 +38,8 @@ fn run(name: &str, program: &str, input: &[u8]) -> Vec<String> {
     let (source, file) = (folder.join("main.amy"), folder.join("input"));
     std::fs::write(&source, program).unwrap();
     std::fs::write(&file, input).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("run").arg(&source).arg(&file).output().unwrap();
+    let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
+    let output = amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).arg("run").arg(&source).arg(&file).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect()
 }

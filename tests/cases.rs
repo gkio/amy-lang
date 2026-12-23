@@ -15,7 +15,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 fn run(path: &Path, flags: &[&str]) -> Result<Output, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
-    let mut child = command.arg("run").args(flags).arg(path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    command.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).arg("run").args(flags).arg(path);
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > TIME_LIMIT {
