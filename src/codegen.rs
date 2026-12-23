@@ -2,7 +2,7 @@
 use crate::ast::{BinOp, UnOp};
 use crate::check::{Extern, Program};
 use crate::hir::{Callee, Function, Intrinsic, E, K};
-use crate::layout::{layouts, scalar_size, Layout};
+use crate::layout::{layouts, scalar, Layout};
 use crate::source::{Sources, Span};
 use crate::types::{Ty, BOOL, NEVER, T, VOID};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,9 @@ define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn noun
   unreachable
 }
 ";
+
+/// The LLVM type of a borrowed array or string.
+const VIEW: &str = "{ ptr, i64 }";
 
 /// The entry point.
 const MAIN: &str = "
@@ -47,18 +50,19 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, attributes, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), dropped: HashSet::new(), glue: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, attributes, layouts, sources, module: PRELUDE.into(), strings: 0, declared: HashSet::new(), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     for external in &program.externs {
         g.external(external);
     }
-    for (id, function) in program.functions.iter().enumerate() {
-        g.function(&g.symbol(id), function);
-    }
     g.function("@amy.main", &program.main);
-    while let Some(ty) = g.glue.pop() {
-        g.drop_function(ty);
+    // Only what the program can reach. Generating one function can ask for more.
+    while let Some(id) = g.wanted.pop() {
+        match id {
+            Wanted::Function(id) => g.function(&g.symbol(id), &program.functions[id]),
+            Wanted::Drop(ty) => g.drop_function(ty),
+        }
     }
     g.module.push_str(if sanitize { SANITIZED_MAIN } else { MAIN });
     g.module
@@ -73,10 +77,18 @@ struct Gen<'a> {
     module: String,
     strings: u32,
     declared: HashSet<String>,
-    /// Types whose drop function is generated or waiting in `glue`.
-    dropped: HashSet<Ty>,
-    glue: Vec<Ty>,
+    /// Functions called so far, and those among them still to be generated.
+    known: HashSet<Wanted>,
+    wanted: Vec<Wanted>,
     code: Code,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Wanted {
+    /// Index into `Program::functions`.
+    Function(usize),
+    /// The function dropping values of a type.
+    Drop(Ty),
 }
 
 /// The function being generated.
@@ -106,6 +118,12 @@ impl Gen<'_> {
         format!("@\"{}.{id}\"", self.p.names[id])
     }
 
+    fn want(&mut self, function: Wanted) {
+        if self.known.insert(function) {
+            self.wanted.push(function);
+        }
+    }
+
     fn declare(&mut self, name: &str, prototype: &str) {
         if self.declared.insert(name.to_string()) {
             writeln!(self.module, "declare {prototype}").unwrap();
@@ -128,9 +146,17 @@ impl Gen<'_> {
             params.push("ptr %ret".to_string());
         }
         for l in &f.body.params {
-            let ty = f.locals[*l].ty;
-            params.push(format!("{} %p{l}", self.ll(ty)));
-            self.store(ty, &format!("%p{l}"), &format!("%s{l}"));
+            let (ty, slot) = (f.locals[*l].ty, format!("%s{l}"));
+            if self.ll(ty) == VIEW {
+                // Two parameters, since only a plain pointer can be promised not to alias.
+                params.push(format!("ptr %p{l}, i64 %p{l}.length"));
+                emit!(self, "store ptr %p{l}, ptr {slot}");
+                let length = self.offset(&slot, 8);
+                emit!(self, "store i64 %p{l}.length, ptr {length}");
+            } else {
+                params.push(format!("{} %p{l}", self.ll(ty)));
+                self.store(ty, &format!("%p{l}"), &slot);
+            }
         }
         self.value(&f.body.code);
         if f.body.code.ty == NEVER {
@@ -167,7 +193,7 @@ impl Gen<'_> {
     }
 
     fn size(&self, t: Ty) -> u64 {
-        self.layout(t).map_or_else(|| scalar_size(&self.p.types, t).unwrap(), |l| l.size)
+        self.layout(t).map_or_else(|| scalar(&self.p.types, t).unwrap().0, |l| l.size)
     }
 
     /// The LLVM return type. Structs are written through a pointer the caller passes first.
@@ -185,6 +211,7 @@ impl Gen<'_> {
             T::Int { .. } => "i64",
             T::Float(32) => "float",
             T::Float(_) => "double",
+            T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
             T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
@@ -269,7 +296,24 @@ impl Gen<'_> {
                 let (ty, address) = (self.ll(e.ty), self.address(e));
                 self.op(format_args!("load {ty}, ptr {address}"))
             }
+            K::Borrow(a, _) if self.ll(e.ty) == VIEW => match &a.k {
+                K::Str(text) => {
+                    let constant = self.string(text.text());
+                    format!("{{ ptr {constant}, i64 {} }}", text.text().len())
+                }
+                K::Deref(view) if view.ty == e.ty => self.value(view),
+                // The address and length an array starts with are all a borrow of it needs.
+                _ => {
+                    let address = self.address(a);
+                    self.op(format_args!("load {VIEW}, ptr {address}"))
+                }
+            },
             K::Borrow(a, _) => self.address(a),
+            K::View(items, length) => {
+                let (items, length) = (self.value(items), self.value(length));
+                let half = self.op(format_args!("insertvalue {VIEW} poison, ptr {items}, 0"));
+                self.op(format_args!("insertvalue {VIEW} {half}, i64 {length}, 1"))
+            }
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
             K::IsNull(a) => {
                 let a = self.value(a);
@@ -368,9 +412,7 @@ impl Gen<'_> {
 
     /// Drops the value stored at `address`.
     fn drop_at(&mut self, ty: Ty, address: &str) -> String {
-        if self.dropped.insert(ty) {
-            self.glue.push(ty);
-        }
+        self.want(Wanted::Drop(ty));
         emit!(self, "call void @drop.{}(ptr {address})", ty.0);
         String::new()
     }
@@ -381,6 +423,7 @@ impl Gen<'_> {
         self.code = Code::default();
         let program = self.p;
         if let Some(id) = program.shapes.drops.get(&ty) {
+            self.want(Wanted::Function(*id));
             emit!(self, "call void {}(ptr %p)", self.symbol(*id));
         }
         for (i, (_, field)) in program.shapes.fields[&ty].iter().enumerate() {
@@ -416,6 +459,15 @@ impl Gen<'_> {
                     }
                     return String::new();
                 }
+                K::Str(text) => {
+                    let constant = self.string(text.text());
+                    emit!(self, "store ptr {constant}, ptr {to}");
+                    let length = self.offset(to, 8);
+                    emit!(self, "store i64 {}, ptr {length}", text.text().len());
+                    let room = self.offset(to, 16);
+                    emit!(self, "store i64 0, ptr {room}");
+                    return String::new();
+                }
                 K::Call(callee, args) => return self.call(callee, args, e.ty, Some(to)),
                 K::If(cond, then, other) => return self.branch(cond, then, other, e.ty, Some(to)),
                 K::Seq(code, value) => {
@@ -433,10 +485,14 @@ impl Gen<'_> {
     }
 
     fn field(&mut self, base: &str, of: Ty, index: usize) -> String {
-        match self.layout(of).unwrap().offsets[index] {
-            0 => base.to_string(),
-            offset => self.op(format_args!("getelementptr inbounds i8, ptr {base}, i64 {offset}")),
+        self.offset(base, self.layout(of).unwrap().offsets[index])
+    }
+
+    fn offset(&mut self, base: &str, bytes: u64) -> String {
+        if bytes == 0 {
+            return base.to_string();
         }
+        self.op(format_args!("getelementptr inbounds i8, ptr {base}, i64 {bytes}"))
     }
 
     /// Where `e` is stored; a value that is not stored anywhere is given a temporary.
@@ -447,9 +503,22 @@ impl Gen<'_> {
                 let address = self.address(base);
                 self.field(&address, base.ty, *i)
             }
+            K::Deref(view) if self.ll(view.ty) == VIEW => {
+                // A stored view starts like the array it borrows from, so it can stand in for one.
+                if view.is_place() {
+                    return self.address(view);
+                }
+                let (value, slot) = (self.value(view), self.temporary(view.ty));
+                self.store(view.ty, &value, &slot);
+                slot
+            }
             K::Deref(pointer) => self.value(pointer),
             K::Index(base, i) => {
-                let (base, i) = (self.value(base), self.value(i));
+                let (base, i) = if self.p.types.is_slice(base.ty) {
+                    self.checked_index(base, i, e.span)
+                } else {
+                    (self.value(base), self.value(i))
+                };
                 let size = self.size(e.ty);
                 self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {base}, i64 {i}"))
             }
@@ -461,22 +530,50 @@ impl Gen<'_> {
         }
     }
 
+    /// The address of an array's items and the index, once it is known to be in bounds.
+    fn checked_index(&mut self, array: &E, index: &E, span: Span) -> (String, String) {
+        let array = self.address(array);
+        let i = self.value(index);
+        let items = self.op(format_args!("load ptr, ptr {array}"));
+        let length = self.offset(&array, 8);
+        let length = self.op(format_args!("load i64, ptr {length}"));
+        // Unsigned, so that a negative index is out of bounds as well.
+        let outside = self.op(format_args!("icmp uge i64 {i}, {length}"));
+        self.panic_if(&outside, "index out of bounds", span);
+        (items, i)
+    }
+
     fn call(&mut self, callee: &Callee, args: &[E], ret: Ty, into: Option<&str>) -> String {
         let args: Vec<_> = args.iter().map(|a| (a.ty, self.value(a))).collect();
         let (symbol, external) = match callee {
-            Callee::Fn(id) => (self.symbol(*id), false),
+            Callee::Fn(id) => {
+                self.want(Wanted::Function(*id));
+                (self.symbol(*id), false)
+            }
             Callee::Extern(id) => (format!("@{}", self.p.externs[*id].name), true),
             _ => unreachable!("closures are not supported yet"),
         };
-        let extension = |t| if external { self.extension(t) } else { "" };
         let mut list: Vec<_> = into.map(|to| format!("ptr {to}")).into_iter().collect();
-        list.extend(args.iter().map(|(t, v)| format!("{}{} {v}", self.ll(*t), extension(*t))));
-        let (list, returned, ext) = (list.join(", "), self.returned(ret), extension(ret));
+        for (t, v) in &args {
+            if self.ll(*t) == VIEW {
+                let items = self.op(format_args!("extractvalue {VIEW} {v}, 0"));
+                let length = self.op(format_args!("extractvalue {VIEW} {v}, 1"));
+                list.push(format!("ptr {items}, i64 {length}"));
+            } else {
+                let extension = if external { self.extension(*t) } else { "" };
+                list.push(format!("{}{extension} {v}", self.ll(*t)));
+            }
+        }
+        let extension = if external { self.extension(ret) } else { "" };
+        let (list, returned) = (list.join(", "), self.returned(ret));
         if returned == "void" {
             emit!(self, "call void {symbol}({list})");
+            if ret == NEVER {
+                self.terminate(format_args!("unreachable"));
+            }
             return String::new();
         }
-        self.op(format_args!("call{ext} {returned} {symbol}({list})"))
+        self.op(format_args!("call{extension} {returned} {symbol}({list})"))
     }
 
     fn value_or_write(&mut self, e: &E, into: Option<&str>) -> String {

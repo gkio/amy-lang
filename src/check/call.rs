@@ -5,7 +5,7 @@ use crate::hir::{Callee, Intrinsic, E, K};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, BOOL, I64, T, VOID};
+use crate::types::{Ty, BOOL, I64, STR, T, VOID};
 
 /// What a call expression turned out to name.
 struct Target {
@@ -13,6 +13,12 @@ struct Target {
     /// Type arguments known so far: those of the struct or `extend` the function belongs to.
     targs: Vec<Ty>,
     receiver: Option<E>,
+}
+
+/// An argument as written, or one the compiler supplies.
+pub(super) enum Arg {
+    Written(Id<Expr>),
+    Made(E),
 }
 
 impl Checker<'_> {
@@ -40,7 +46,25 @@ impl Checker<'_> {
             },
             _ => return err(at, "this is not a function"),
         };
-        self.finish_call(target, explicit, args, hint, span)
+        self.apply(target, explicit, written(args), hint, span)
+    }
+
+    /// Calls a method of `base` that the language itself relies on.
+    pub(super) fn call_method(&mut self, base: E, name: &'static str, args: Vec<E>, span: Span) -> Res<E> {
+        let target = self.method(base, Name::new(name), span)?;
+        self.apply(target, List::default(), args.into_iter().map(Arg::Made).collect(), None, span)
+    }
+
+    pub(super) fn call_static(&mut self, id: usize, targs: Vec<Ty>, name: &'static str, args: Vec<E>, span: Span) -> Res<E> {
+        let target = self.static_method(id, targs, Name::new(name), span)?;
+        self.apply(target, List::default(), args.into_iter().map(Arg::Made).collect(), None, span)
+    }
+
+    /// Calls a function of the core library.
+    pub(super) fn call_core(&mut self, name: &'static str, args: Vec<E>, span: Span) -> Res<E> {
+        let Item::Func(decl) = self.scopes[0][&Name::new(name)].item else { unreachable!("`{name}` is a function") };
+        let target = Target { decl, targs: Vec::new(), receiver: None };
+        self.apply(target, List::default(), args.into_iter().map(Arg::Made).collect(), None, span)
     }
 
     fn intrinsic(&mut self, name: Name, targs: List<TyExpr>, args: List<Expr>, span: Span) -> Res<E> {
@@ -52,8 +76,18 @@ impl Checker<'_> {
             "__write" => (Write, false, 2),
             "__drop" => (Drop, false, 1),
             "__address" => (Address, false, 1),
+            "__view" | "__text" => (Address, false, 2),
             _ => return err(span, format!("`{name}` is not a function")),
         };
+        if let ("__view" | "__text", [items, length]) = (name.text(), &args.ids().collect::<Vec<_>>()[..]) {
+            let (items, length) = (self.expr(*items, None)?, self.value(*length, I64)?);
+            let T::Ptr(item) = *self.types.kind(items.ty) else {
+                return err(items.span, format!("expected a pointer, found {}", self.show(items.ty)));
+            };
+            let ty = if name.text() == "__text" { STR } else { self.types.array(item) };
+            let view = node(K::View(items.into(), length.into()), self.types.add(T::Ref(ty)), span);
+            return Ok(node(K::Deref(view.into()), ty, span));
+        }
         if targs.ids().len() != wants_type as usize || args.ids().len() != wants {
             return err(span, format!("`{name}` takes {} type arguments and {wants} arguments", wants_type as usize));
         }
@@ -89,7 +123,7 @@ impl Checker<'_> {
             return err(span, format!("`new` needs a struct, not {}", self.show(ty)));
         };
         let target = self.static_method(id, targs, Name::new("new"), span)?;
-        self.finish_call(target, List::default(), args, None, span)
+        self.apply(target, List::default(), written(args), None, span)
     }
 
     fn static_method(&self, id: usize, targs: Vec<Ty>, name: Name, at: Span) -> Res<Target> {
@@ -153,7 +187,7 @@ impl Checker<'_> {
         }
     }
 
-    fn finish_call(&mut self, target: Target, explicit: List<TyExpr>, args: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+    fn apply(&mut self, target: Target, explicit: List<TyExpr>, args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
         let Target { decl: id, mut targs, receiver } = target;
         let func = self.decls[id].func;
         if func.body.is_none() && !self.in_unsafe() {
@@ -180,12 +214,18 @@ impl Checker<'_> {
             let (mode, _) = params.next().unwrap();
             checked.push(self.pass(receiver, mode)?);
         }
-        if params.len() != args.ids().len() {
-            let (want, got) = (params.len(), args.ids().len());
+        if params.len() != args.len() {
+            let (want, got) = (params.len(), args.len());
             return err(span, format!("`{}` takes {want} arguments, but {got} were given", func.name));
         }
-        for (arg, (mode, ty)) in args.ids().zip(params) {
-            checked.push(self.argument(arg, mode, ty)?);
+        for (arg, (mode, ty)) in args.into_iter().zip(params) {
+            checked.push(match arg {
+                Arg::Written(arg) => self.argument(arg, mode, ty)?,
+                Arg::Made(arg) => {
+                    let arg = self.coerce(arg, ty)?;
+                    self.pass(arg, mode)?
+                }
+            });
         }
         let ret = match signature.ret {
             Some(ret) => ret,
@@ -232,4 +272,8 @@ impl Checker<'_> {
         let by_value = self.passed(e.ty, mode) == e.ty;
         Ok(if by_value { e } else { self.borrow(e, mode == Mode::Mut) })
     }
+}
+
+fn written(args: List<Expr>) -> Vec<Arg> {
+    args.ids().map(Arg::Written).collect()
 }

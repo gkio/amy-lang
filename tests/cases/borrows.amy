@@ -80,3 +80,22 @@ function build(): List<i64> {
 show(build().length);
 //= 10
 //= 1
+
+// A borrow ends with its last use, so its source can change again.
+{
+  let xs = [3, 4, 5];
+  const part = xs.slice(1, 3);
+  show(part[0]);
+  xs.push(6);
+  mut last = xs[3];
+  last += 1;
+  show(xs[3]);
+  for (let i = 0; i < 2; i++) {
+    const item = xs[i];
+    xs.push(item);
+  }
+  show(xs.length);
+}
+//= 4
+//= 7
+//= 6

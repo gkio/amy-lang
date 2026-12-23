@@ -10,7 +10,8 @@ use std::process::{Command, Stdio};
 /// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
 pub fn compile(path: &str, sanitize: bool) -> Result<String, String> {
     let mut loader = Loader { sources: Sources::default(), modules: Vec::new(), loaded: HashMap::new() };
-    let result = match loader.load(Path::new(path), None) {
+    let loaded = loader.core().and_then(|()| loader.load(Path::new(path), None));
+    let result = match loaded {
         Ok(_) => check::check(&loader.modules),
         Err(d) => Err(vec![d]),
     };
@@ -23,13 +24,20 @@ pub fn compile(path: &str, sanitize: bool) -> Result<String, String> {
 /// Loads a file and everything it imports, each file once.
 struct Loader {
     sources: Sources,
-    /// Dependencies first, so the entry file ends up last.
+    /// The core library, then dependencies first, so the entry file ends up last.
     modules: Vec<Loaded>,
     /// `None` while a file's own imports are still loading.
     loaded: HashMap<PathBuf, Option<usize>>,
 }
 
 impl Loader {
+    fn core(&mut self) -> Result<(), Diag> {
+        let source = self.sources.add("std/core.amy", include_str!("../std/core.amy")).expect("a small file");
+        let module = lex::lex(source).and_then(|tokens| parse::parse(&tokens))?;
+        self.modules.push(Loaded { module, imports: Vec::new() });
+        Ok(())
+    }
+
     /// `from` is where the import was written; the entry file has none.
     fn load(&mut self, path: &Path, from: Option<Span>) -> Result<usize, Diag> {
         let fail = |msg: String| Diag::new(from.unwrap_or_default(), msg);

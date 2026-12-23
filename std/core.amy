@@ -1,0 +1,210 @@
+//! What every program can use without importing it. The compiler relies on `Array` and `String`
+//! being the first two structs here: they are the types written `T[]` and `string`.
+
+extern function malloc(size: i64): Ptr<u8>;
+extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>;
+extern function free(memory: Ptr<u8>): void;
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
+extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
+extern function write(file: i32, bytes: Ptr<u8>, size: i64): i64;
+extern function _exit(code: i32): never;
+
+/// Items stored one after another. A string literal has a length but no room: its bytes are part
+/// of the program, so they are copied before the first change and never freed.
+export struct Array<T> {
+  _items: Ptr<T>
+  length: i64
+  _room: i64
+
+  static new(): T[] { return { _items: null, length: 0, _room: 0 }; }
+
+  /// An empty array that can take `room` items before it has to grow.
+  static withRoom(room: i64): T[] {
+    let array = new T[]();
+    if (room > 0) array._grow(room);
+    return array;
+  }
+
+  mut push(own item: T) {
+    if (this.length >= this._room) this._grow(this.length + 1);
+    unsafe { __write(this._items[this.length], item); }
+    this.length += 1;
+  }
+
+  /// Removes and returns the last item. The array must not be empty.
+  mut pop(): T {
+    if (this.length == 0) panic("pop from an empty array");
+    this.length -= 1;
+    unsafe { return __read(this._items[this.length]); }
+  }
+
+  /// The items from `from` up to but not including `to`.
+  slice(from: i64, to: i64): ref T[] {
+    if (from < 0 || from > to || to > this.length) panic("slice out of bounds");
+    unsafe { return __view(__address(this._items[from]), to - from); }
+  }
+
+  /// Exchanges two items.
+  mut swap(i: i64, j: i64) {
+    if (i < 0 || i >= this.length || j < 0 || j >= this.length) panic("swap out of bounds");
+    unsafe {
+      const items = this._items;
+      let item = __read(items[i]);
+      __write(items[i], __read(items[j]));
+      __write(items[j], item);
+    }
+  }
+
+  /// Drops all items but keeps the memory for new ones.
+  mut clear() {
+    if (this._room > 0) this._dropItems();
+    this.length = 0;
+  }
+
+  /// Makes sure `more` items fit without growing again.
+  mut reserve(more: i64) {
+    if (this._room - this.length < more) this._grow(this.length + more);
+  }
+
+  /// Appends copies of `items`, which must be plain data.
+  mut _append(items: T[]) {
+    this.reserve(items.length);
+    unsafe {
+      memcpy(__address(this._items[this.length]) as Ptr<u8>, items._items as Ptr<u8>, items.length * __size<T>());
+    }
+    this.length += items.length;
+  }
+
+  /// Gives the array room for at least `least` items. Doubling keeps the total work of many
+  /// pushes proportional to their number.
+  mut _grow(least: i64) {
+    const size = __size<T>();
+    let room = this._room * 2;
+    if (room < least) room = least;
+    const smallest = size == 1 ? 8 : size <= 1024 ? 4 : 1;
+    if (room < smallest) room = smallest;
+    // `least` is negative if adding to the length overflowed.
+    if (least < 0 || room > 9223372036854775807 / size) panic("array too large");
+    unsafe {
+      const owned = this._room > 0;
+      const items = realloc(owned ? this._items as Ptr<u8> : null, room * size);
+      if (items == null) panic("out of memory");
+      if (!owned && this.length > 0) memcpy(items, this._items as Ptr<u8>, this.length * size);
+      this._items = items as Ptr<T>;
+    }
+    this._room = room;
+  }
+
+  mut _dropItems() {
+    unsafe {
+      if (__needsDrop<T>()) for (let i = 0; i < this.length; i++) __drop(this._items[i]);
+    }
+  }
+
+  mut drop() {
+    if (this._room == 0) return;
+    this._dropItems();
+    unsafe { free(this._items as Ptr<u8>); }
+  }
+}
+
+/// UTF-8 text. Lengths and positions count bytes.
+export struct String {
+  _bytes: u8[]
+
+  mut push(text: string) { this._bytes._append(text._bytes); }
+
+  slice(from: i64, to: i64): ref string {
+    const bytes = this._bytes.slice(from, to);
+    unsafe { return __text(bytes._items, bytes.length); }
+  }
+
+  bytes(): ref u8[] { return this._bytes; }
+
+  clone(): string {
+    let copy = "";
+    copy.push(this);
+    return copy;
+  }
+}
+
+function sameText(a: string, b: string): bool {
+  unsafe { return a.length == b.length && memcmp(a._bytes._items, b._bytes._items, a.length) == 0; }
+}
+
+// ---- turning values into text ----
+
+function digits(mut out: string, n: u64) {
+  let width = 1;
+  for (let rest = n / 10; rest > 0; rest /= 10) width++;
+  mut bytes = out._bytes;
+  bytes.reserve(width);
+  unsafe {
+    let rest = n;
+    for (let at = bytes.length + width - 1; at >= bytes.length; at--) {
+      bytes._items[at] = (rest % 10) as u8 + 48;
+      rest /= 10;
+    }
+  }
+  bytes.length += width;
+}
+
+extend i64 {
+  format(mut out: string) {
+    if (this < 0) out.push("-");
+    // The smallest i64 has no positive counterpart, but its wrapped bits read as u64 do.
+    digits(mut out, this < 0 ? -this as u64 : this as u64);
+  }
+}
+extend u64 { format(mut out: string) { digits(mut out, this); } }
+extend i8 { format(mut out: string) { (this as i64).format(mut out); } }
+extend i16 { format(mut out: string) { (this as i64).format(mut out); } }
+extend i32 { format(mut out: string) { (this as i64).format(mut out); } }
+extend u8 { format(mut out: string) { digits(mut out, this); } }
+extend u16 { format(mut out: string) { digits(mut out, this); } }
+extend u32 { format(mut out: string) { digits(mut out, this); } }
+extend bool { format(mut out: string) { out.push(this ? "true" : "false"); } }
+extend string { format(mut out: string) { out.push(this); } }
+extend<T> T[] {
+  format(mut out: string) {
+    out.push("[");
+    for (let i = 0; i < this.length; i++) {
+      if (i > 0) out.push(", ");
+      this[i].format(mut out);
+    }
+    out.push("]");
+  }
+}
+extend<T> T {
+  toString(): string {
+    let out = "";
+    this.format(mut out);
+    return out;
+  }
+}
+
+function writeAll(file: i32, bytes: u8[]) {
+  let done = 0;
+  while (done < bytes.length) {
+    unsafe {
+      const count = write(file, __address(bytes._items[done]), bytes.length - done);
+      if (count < 0) return;
+      done += count;
+    }
+  }
+}
+
+/// Writes a value and a line break to standard output.
+export function print<T>(value: T) {
+  let line = "";
+  value.format(mut line);
+  line.push("\n");
+  writeAll(1, line._bytes);
+}
+
+/// Stops the program with a message on standard error.
+export function panic(message: string): never {
+  const line = `panic: ${message}\n`;
+  writeAll(2, line._bytes);
+  unsafe { _exit(101); }
+}

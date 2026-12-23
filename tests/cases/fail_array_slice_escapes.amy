@@ -1,0 +1,2 @@
+function f(): ref i64[] { const xs = [1, 2]; return xs.slice(0, 1); }
+//! 1: `xs` ends with this function

@@ -10,7 +10,7 @@ use crate::ast::*;
 use crate::hir::{Binding, Body, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, NEVER, T, VOID};
+use crate::types::{Ty, Types, NEVER, T, U8, VOID};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -78,7 +78,7 @@ pub struct Extern {
     pub ret: Ty,
 }
 
-/// Checks a program whose entry file is the last module.
+/// Checks a program whose first module is the core library and whose last is the entry file.
 pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
     let mut c = Checker {
         modules,
@@ -323,7 +323,8 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup(&self, name: Name) -> Option<Item> {
-        self.scopes[self.module].get(&name).map(|n| n.item)
+        let core = || self.scopes[0].get(&name).filter(|n| n.exported);
+        self.scopes[self.module].get(&name).or_else(core).map(|n| n.item)
     }
 
     /// Type parameters of a function, those of its struct or `extend` block first.
@@ -556,6 +557,10 @@ impl<'a> Checker<'a> {
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
         let (name, args) = match t.kind {
             TyKind::Name(name, args) => (name, args),
+            TyKind::Array(item) => {
+                let item = self.ty(self.ast().types[item])?;
+                return Ok(self.types.array(item));
+            }
             TyKind::Ref(_) => return err(t.span, "`ref` describes what a function returns and nothing else"),
             _ => return err(t.span, "this type is not supported yet"),
         };
@@ -651,6 +656,12 @@ impl<'a> Checker<'a> {
         if matches!((&e.k, self.types.kind(want)), (K::Null, T::Ptr(_))) {
             e.ty = want;
             return Ok(e);
+        }
+        if let (K::Str(text), true) = (&e.k, self.types.head(want) == U8) {
+            if let [byte] = text.text().as_bytes() {
+                return Ok(node(K::Int(*byte as i128), U8, e.span));
+            }
+            return err(e.span, "only a text of one byte can stand for a `u8`");
         }
         if let (K::Int(n), true) = (&e.k, self.types.is_float(want)) {
             e.k = K::Float(*n as f64);

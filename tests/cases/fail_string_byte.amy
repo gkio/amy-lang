@@ -1,0 +1,3 @@
+let s = "abc";
+s[0] = "x";
+//! 2: the bytes of a string cannot be changed

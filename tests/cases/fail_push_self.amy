@@ -1,0 +1,3 @@
+let s = "abc";
+s.push(s);
+//! 2: `s` is passed twice, once as `mut`

@@ -1,0 +1,49 @@
+const name = "Amy";
+print(`Hello ${name}, ${1 + 1} times ${true}`);
+//= Hello Amy, 2 times true
+print("a" + 1 + "b" + -2);
+//= a1b-2
+print(1 + 2 + "x");
+//= 3x
+
+// A literal is copied before its first change, so the program's own text stays as it is.
+function greeting(): string {
+  let text = "hey";
+  text += "!";
+  return text;
+}
+print(greeting() + greeting());
+//= hey!hey!
+
+let line = "";
+for (let i = 0; i < 5; i++) line += i;
+print(line);
+//= 01234
+print(line == "01234" && line != "0123" && "" == "");
+//= true
+print(line.slice(1, 3) + line.slice(5, 5) + "|");
+//= 12|
+print(line.length + line[0]);
+//= 53
+
+let count = 0;
+for (const byte of "banana".bytes()) if (byte == "a") count++;
+print(count);
+//= 3
+print("ünï".length);
+//= 5
+
+for (const n of [0, 9, 10, 99, 100, -1, 9223372036854775807, -9223372036854775808]) print(n);
+//= 0
+//= 9
+//= 10
+//= 99
+//= 100
+//= -1
+//= 9223372036854775807
+//= -9223372036854775808
+const big: u64 = 18446744073709551615;
+print(big);
+//= 18446744073709551615
+print((-5).toString() + "|" + (255 as u8).toString());
+//= -5|255

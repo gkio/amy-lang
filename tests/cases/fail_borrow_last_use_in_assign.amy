@@ -1,0 +1,8 @@
+import { Box, List } from "./lib/memory";
+function see<T>(x: T): i64 { return 1; }
+function same<T>(x: T): ref T { return x; }
+function both(mut a: i64[], b: i64[]) {}
+let xs = [[1], [2]];
+mut m = xs[0];
+m[0] = xs.pop()[0];
+//! 7: cannot use `xs` here

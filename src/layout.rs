@@ -19,21 +19,23 @@ pub fn layouts(types: &Types, fields: &HashMap<Ty, Fields>) -> HashMap<Ty, Layou
     done
 }
 
-/// The size, and alignment, of a type that fits in a register; `None` for structs.
-pub fn scalar_size(types: &Types, t: Ty) -> Option<u64> {
-    match types.kind(t) {
-        T::Void | T::Never => Some(0),
-        T::Bool => Some(1),
-        T::Int { bits, .. } | T::Float(bits) => Some(*bits as u64 / 8),
-        T::Ptr(_) | T::Ref(_) | T::Mut(_) => Some(8),
-        T::Struct(..) => None,
+/// Size and alignment of a type that is not a struct.
+pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
+    let size = match types.kind(t) {
+        T::Void | T::Never => return Some((0, 1)),
+        T::Struct(..) => return None,
+        T::Ref(inner) if types.is_slice(*inner) => return Some((16, 8)),
+        T::Bool => 1,
+        T::Int { bits, .. } | T::Float(bits) => *bits as u64 / 8,
+        T::Ptr(_) | T::Ref(_) | T::Mut(_) => 8,
         t => unreachable!("{t:?} has no size yet"),
-    }
+    };
+    Some((size, size))
 }
 
 fn size_align(types: &Types, fields: &HashMap<Ty, Fields>, done: &mut HashMap<Ty, Layout>, t: Ty) -> (u64, u64) {
-    if let Some(size) = scalar_size(types, t) {
-        return (size, size);
+    if let Some(scalar) = scalar(types, t) {
+        return scalar;
     }
     if let Some(layout) = done.get(&t) {
         return (layout.size, layout.align);
@@ -49,7 +51,8 @@ fn size_align(types: &Types, fields: &HashMap<Ty, Fields>, done: &mut HashMap<Ty
         end += sizes[i].0;
     }
     let align = sizes.iter().map(|s| s.1).max().unwrap_or(1);
-    let size = end.next_multiple_of(align);
+    // Never zero, so that every item of an array has an address of its own.
+    let size = end.next_multiple_of(align).max(1);
     done.insert(t, Layout { size, align, offsets });
     (size, align)
 }

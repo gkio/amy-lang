@@ -8,8 +8,8 @@
 //! A local moved on only some paths is dropped at the end of the others, so nothing has to
 //! remember at run time whether it was.
 //!
-//! A borrow passed to a call lasts for that call, and one held by a local lasts as long as the
-//! local is in scope. A returned borrow is assumed to come from every borrowed argument, so no
+//! A borrow passed to a call lasts for that call, and one held by a local lasts until the last use
+//! of that local. A returned borrow is assumed to come from every borrowed argument, so no
 //! function has to spell out which.
 use super::{node, Checker};
 use crate::hir::{Binding, Intrinsic, Local, E, K, L};
@@ -29,7 +29,10 @@ impl Checker<'_> {
             loops: Vec::new(),
             loans: Vec::new(),
             borrows: HashMap::new(),
+            uses: HashMap::new(),
+            busy: Vec::new(),
         };
+        locals_in(code, &mut |l| *pass.uses.entry(l).or_default() += 1);
         for l in params {
             pass.declare(*l);
             if pass.is_borrow(pass.locals[*l].ty) {
@@ -54,6 +57,11 @@ struct Pass<'c, 'a> {
     /// For each local holding a borrow, what it borrows. Empty for parameters, whose borrows
     /// outlive the function.
     borrows: HashMap<L, Vec<Loan>>,
+    /// How many uses of each local are still ahead.
+    uses: HashMap<L, u32>,
+    /// Locals whose borrow the enclosing expressions and loops still need, even if no use of the
+    /// local is ahead.
+    busy: Vec<L>,
 }
 
 /// What is known at one point of the function.
@@ -80,9 +88,9 @@ struct Loop {
 struct Loan {
     path: Path,
     exclusive: bool,
-    /// Whether a local holds it. The arguments of a call are not in use before the call starts,
-    /// so until then even what is passed as `mut` may be read.
-    held: bool,
+    /// The local holding it. The arguments of a call have none: they are not in use before the
+    /// call starts, so until then even what is passed as `mut` may be read.
+    holder: Option<L>,
     span: Span,
 }
 
@@ -166,6 +174,12 @@ impl Pass<'_, '_> {
             K::Return(..) => self.return_(e)?,
             K::Break | K::Continue => self.jump(e)?,
             K::IsNull(place) => self.base(place)?,
+            K::Seq(code, result) => {
+                for stmt in code {
+                    self.statement(stmt)?;
+                }
+                self.value(result)?;
+            }
             K::Let(..) => unreachable!("declarations are statements"),
             _ => {
                 let mut result = Ok(());
@@ -185,7 +199,7 @@ impl Pass<'_, '_> {
     fn place(&mut self, e: &mut E) -> Res<()> {
         self.steps(e)?;
         let Some(path) = Path::of(e, self.c) else { return Ok(()) };
-        match self.loans.iter().find(|loan| loan.held && loan.exclusive && loan.path.overlaps(&path)) {
+        match self.conflict(&path, |loan| loan.holder.is_some() && loan.exclusive) {
             Some(loan) => {
                 let msg = format!("cannot use `{}` here", self.locals[path.root].name);
                 Err(Diag { span: e.span, msg, note: Some((loan.span, "this can still change it")) })
@@ -195,6 +209,10 @@ impl Pass<'_, '_> {
     }
 
     fn steps(&mut self, e: &mut E) -> Res<()> {
+        if let K::Local(l) = e.k {
+            let uses = self.uses.get_mut(&l).expect("counted before the walk");
+            *uses = uses.checked_sub(1).expect("every use is walked once");
+        }
         match &mut e.k {
             // A `const` that turned out to borrow; its uses were checked as if it held the value.
             K::Local(l) if self.locals[*l].ty != e.ty => {
@@ -212,7 +230,11 @@ impl Pass<'_, '_> {
             K::Field(base, _) | K::Unwrap(base) | K::Deref(base) => self.inside(base),
             K::Index(base, i) => {
                 self.inside(base)?;
-                self.value(i)
+                let outer = self.busy.len();
+                self.hold(base);
+                self.value(i)?;
+                self.busy.truncate(outer);
+                Ok(())
             }
             _ => unreachable!("not a place"),
         }
@@ -230,7 +252,7 @@ impl Pass<'_, '_> {
             return self.steps(e);
         }
         self.value(e)?;
-        if self.needs_drop(e.ty) {
+        if self.needs_drop(e.ty) && !matches!(e.k, K::Str(_)) {
             let (save, local) = self.save(e);
             let K::Local(l) = local.k else { unreachable!() };
             self.owned.push(l);
@@ -261,10 +283,21 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// A borrow in use that overlaps `path` and is of the given sort.
+    fn conflict(&self, path: &Path, sort: fn(&Loan) -> bool) -> Option<&Loan> {
+        let in_use = |l| self.uses.get(&l).is_some_and(|n| *n > 0) || self.busy.contains(&l);
+        self.loans.iter().find(|loan| sort(loan) && loan.path.overlaps(path) && loan.holder.is_none_or(in_use))
+    }
+
+    /// Keeps the borrow a place goes through in use until `busy` is truncated.
+    fn hold(&mut self, place: &E) {
+        self.busy.extend(Path::of(place, self.c).map(|path| path.root));
+    }
+
     /// Checks that no borrow is in the way of changing or moving `e`.
     fn writable(&self, e: &E, action: &str) -> Res<()> {
         let Some(path) = Path::of(e, self.c) else { return Ok(()) };
-        match self.loans.iter().find(|loan| loan.path.overlaps(&path)) {
+        match self.conflict(&path, |_| true) {
             Some(loan) => {
                 let msg = format!("cannot {action} `{}` here", self.locals[path.root].name);
                 Err(Diag { span: e.span, msg, note: Some((loan.span, "this still borrows it")) })
@@ -291,11 +324,13 @@ impl Pass<'_, '_> {
     }
 
     fn call(&mut self, args: &mut [E]) -> Res<()> {
-        let outer = self.loans.len();
+        let (outer, busy) = (self.loans.len(), self.busy.len());
         for arg in args {
             self.value(arg)?;
             if self.is_borrow(arg.ty) {
-                self.sources(arg, false);
+                let first = self.loans.len();
+                self.sources(arg, None);
+                self.busy.extend(self.loans[first..].iter().map(|loan| loan.path.root));
             }
         }
         // An exclusive borrow after another borrow was refused above; this is the other order.
@@ -307,31 +342,41 @@ impl Pass<'_, '_> {
             }
         }
         self.loans.truncate(outer);
+        self.busy.truncate(busy);
         Ok(())
     }
 
     /// Records what an evaluated borrow comes from as loans.
-    fn sources(&mut self, e: &E, held: bool) {
+    fn sources(&mut self, e: &E, holder: Option<L>) {
         match &e.k {
             K::Borrow(place, exclusive) => match Path::of(place, self.c) {
-                Some(path) => self.loans.push(Loan { path, exclusive: *exclusive, held, span: e.span }),
-                None => self.sources(place, held),
+                Some(path) => {
+                    // What it borrows through may be used for the last time before it is.
+                    let through = if holder.is_some() { self.borrows.get(&path.root) } else { None };
+                    self.loans.extend(through.into_iter().flatten().map(|loan| Loan { holder, ..loan.clone() }));
+                    self.loans.push(Loan { path, exclusive: *exclusive, holder, span: e.span });
+                }
+                None => self.sources(place, holder),
             },
             K::If(_, a, b) => {
-                self.sources(a, held);
-                self.sources(b, held);
+                self.sources(a, holder);
+                self.sources(b, holder);
             }
             K::Call(_, args) if self.is_borrow(e.ty) => {
                 for arg in args.iter().filter(|a| self.is_borrow(a.ty)).collect::<Vec<_>>() {
-                    self.sources(arg, held);
+                    self.sources(arg, holder);
                 }
             }
             K::Local(l) => {
                 let loans = self.borrows.get(l).into_iter().flatten();
-                self.loans.extend(loans.map(|loan| Loan { held, ..loan.clone() }));
+                self.loans.extend(loans.map(|loan| Loan { holder, ..loan.clone() }));
             }
-            K::Seq(_, inner) | K::Field(inner, _) | K::Unwrap(inner) | K::Deref(inner) => self.sources(inner, held),
             // Memory behind a raw pointer is the business of the unsafe code using it.
+            K::Index(base, _) if matches!(self.c.types.kind(base.ty), T::Ptr(_)) => {}
+            K::Seq(_, inner) | K::Field(inner, _) | K::Index(inner, _) | K::Unwrap(inner) | K::Deref(inner) => {
+                self.sources(inner, holder);
+            }
+            // What is left is no borrow, or one of something that is never freed.
             _ => {}
         }
     }
@@ -362,17 +407,19 @@ impl Pass<'_, '_> {
 
     fn assign(&mut self, e: &mut E) -> Res<()> {
         let (K::Assign(place, value) | K::OpAssign(_, place, value)) = &mut e.k else { unreachable!() };
-        let outer = self.loans.len();
+        let (outer, busy) = (self.loans.len(), self.busy.len());
         // A local may be given a new value whether or not it still has one.
         if !matches!(place.k, K::Local(_)) {
             self.place(place)?;
+            self.hold(place);
             // Its address is already known, so nothing may move the memory it is in.
             if let Some(path) = Path::of(place, self.c).filter(|p| p.steps.contains(&Step::Element)) {
-                self.loans.push(Loan { path, exclusive: false, held: false, span: place.span });
+                self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });
             }
         }
         self.value(value)?;
         self.loans.truncate(outer);
+        self.busy.truncate(busy);
         self.writable(place, "change")?;
         if !self.needs_drop(place.ty) {
             return Ok(());
@@ -405,7 +452,7 @@ impl Pass<'_, '_> {
             self.value(init)?;
             if self.is_borrow(self.locals[l].ty) {
                 let first = self.loans.len();
-                self.sources(init, true);
+                self.sources(init, Some(l));
                 let loans = self.loans[first..].to_vec();
                 self.outlives(&loans, outer, init.span)?;
                 self.borrows.insert(l, loans);
@@ -449,7 +496,7 @@ impl Pass<'_, '_> {
 
     fn borrowed(&mut self, e: &E) -> Vec<Loan> {
         let first = self.loans.len();
-        self.sources(e, false);
+        self.sources(e, None);
         self.loans.split_off(first)
     }
 
@@ -543,6 +590,10 @@ impl Pass<'_, '_> {
     }
 
     fn repeat(&mut self, e: &mut E) -> Res<()> {
+        let busy = self.busy.len();
+        // A use anywhere in the loop comes up again in the next round.
+        let (borrows, held) = (&self.borrows, &mut self.busy);
+        locals_in(e, &mut |l| if borrows.contains_key(&l) { held.push(l) });
         let K::Loop { cond, step, body } = &mut e.k else { unreachable!() };
         let unreachable = std::mem::take(&mut self.flow.dead);
         let endless = matches!(cond.k, K::Bool(true));
@@ -579,6 +630,7 @@ impl Pass<'_, '_> {
             before_breaks(body, &mut missing.into_iter());
         }
         self.flow = Flow { moved: all, dead: unreachable || (endless && breaks.is_empty()) };
+        self.busy.truncate(busy);
         Ok(())
     }
 
@@ -647,6 +699,14 @@ impl Pass<'_, '_> {
         before(e, code);
         Ok(())
     }
+}
+
+/// Calls `f` for every use of a local in `e`.
+fn locals_in(e: &E, f: &mut dyn FnMut(L)) {
+    if let K::Local(l) = e.k {
+        f(l);
+    }
+    e.each(&mut |child| locals_in(child, f));
 }
 
 /// Whether `e` is a place, or a choice between places.

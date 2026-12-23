@@ -23,21 +23,49 @@ struct Gen {
     names: usize,
     /// The boxes in scope, and whether each probably still has its value.
     boxes: Vec<(String, bool)>,
+    /// Borrows that can probably still be used.
+    refs: Vec<Ref>,
     /// For each enclosing loop, how many boxes were in scope outside it.
     loops: Vec<usize>,
+    /// How many enclosing expressions and loops are using the list, so should not change it.
+    list_users: usize,
     /// Boxes moved on the way out of a loop, so gone after it.
     left: Vec<String>,
 }
 
+#[derive(Clone)]
+struct Ref {
+    name: String,
+    /// The box it borrows, or `list`.
+    from: String,
+    mutable: bool,
+}
+
+/// Generated code mostly avoids what the compiler should reject, or little would be left to run.
+/// At times it does not, to try the compiler.
 impl Gen {
+    fn wild(&mut self) -> bool {
+        self.rng.below(60) == 0
+    }
+
+    fn name(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
     fn condition(&mut self) -> String {
         format!("(seed + n) % {} == {}", 2 + self.rng.below(3), self.rng.below(2))
     }
 
-    /// A box to use. Mostly one that should be accepted, or few functions would be; at times any
-    /// other, to try the compiler.
+    /// Something changes or moves `name`, which ends the borrows of it.
+    fn changes(&mut self, name: &str) {
+        if !self.wild() {
+            self.refs.retain(|r| r.from != name);
+        }
+    }
+
     fn pick(&mut self, moves: bool) -> Option<usize> {
-        if self.rng.below(100) == 0 {
+        if self.wild() {
             return Some(self.rng.below(self.boxes.len()));
         }
         let first = if moves { self.loops.last().copied().unwrap_or(0) } else { 0 };
@@ -45,70 +73,147 @@ impl Gen {
         if good.is_empty() { None } else { Some(good[self.rng.below(good.len())]) }
     }
 
-    fn look(&mut self) -> String {
-        self.pick(false).map_or("Box.new(n)".into(), |i| self.boxes[i].0.clone())
-    }
-
-    fn take(&mut self) -> String {
-        self.pick(true).map_or("Box.new(n)".into(), |i| {
-            self.boxes[i].1 = false;
-            self.boxes[i].0.clone()
-        })
+    /// An expression to look at, and what it borrows if that is a place.
+    fn look(&mut self) -> (String, Option<String>) {
+        match self.rng.below(5) {
+            0 | 1 if !self.refs.is_empty() => {
+                let r = &self.refs[self.rng.below(self.refs.len())];
+                (r.name.clone(), Some(r.from.clone()))
+            }
+            2 => ("list[0]".into(), Some("list".into())),
+            3 => ("list.slice(0, 1)[0]".into(), Some("list".into())),
+            _ => match self.pick(false) {
+                Some(i) => (self.boxes[i].0.clone(), Some(self.boxes[i].0.clone())),
+                None => ("Box.new(n)".into(), None),
+            },
+        }
     }
 
     /// An expression that hands over a box.
     fn owned(&mut self, depth: usize) -> String {
-        match self.rng.below(if depth > 2 { 2 } else { 6 }) {
+        match self.rng.below(if depth > 2 { 4 } else { 8 }) {
             0 => "Box.new(n)".into(),
-            1 | 2 => self.take(),
-            3 => format!("same({})", self.owned(depth + 1)),
-            4 => format!("either({}, {})", self.owned(depth + 1), self.owned(depth + 1)),
+            1 | 2 => match self.pick(true) {
+                Some(i) => {
+                    self.boxes[i].1 = false;
+                    let name = self.boxes[i].0.clone();
+                    self.changes(&name);
+                    name
+                }
+                None => "Box.new(n)".into(),
+            },
+            3 if self.list_users == 0 || self.wild() => {
+                self.changes("list");
+                "renew(mut list, n)".into()
+            }
+            3 => "Box.new(n)".into(),
+            4 | 5 => format!("same({})", self.owned(depth + 1)),
+            6 => format!("either({}, {})", self.owned(depth + 1), self.owned(depth + 1)),
             _ => format!("({} ? {} : {})", self.condition(), self.owned(depth + 1), self.owned(depth + 1)),
         }
     }
 
+    /// A box for an expression that uses the list itself.
+    fn owned_beside_list(&mut self) -> String {
+        self.list_users += 1;
+        let value = self.owned(0);
+        self.list_users -= 1;
+        value
+    }
+
     fn block(&mut self, depth: usize) {
-        let outer = self.boxes.len();
+        let (boxes, refs) = (self.boxes.len(), self.refs.clone());
         self.code.push_str("{\n");
         for _ in 0..1 + self.rng.below(4) {
             self.statement(depth + 1);
         }
         self.code.push_str("}\n");
-        self.boxes.truncate(outer);
+        self.boxes.truncate(boxes);
+        let left = std::mem::take(&mut self.refs);
+        self.refs = refs.into_iter().filter(|r| left.iter().any(|l| l.name == r.name)).collect();
+    }
+
+    fn borrow(&mut self) {
+        let (value, from) = self.look();
+        let mutable = !value.contains('(') && self.refs.iter().all(|r| r.name != value) && self.rng.below(2) == 0;
+        let name = self.name("r");
+        let (value, from) = match (self.rng.below(3), mutable) {
+            (_, true) => (value, from),
+            (0, _) => (format!("ref_({value})"), from),
+            (1, _) => {
+                let (other, _) = self.look();
+                (format!("pick_({value}, {other})"), from)
+            }
+            _ => (value, from),
+        };
+        writeln!(self.code, "{} {name} = {value};", if mutable { "mut" } else { "const" }).unwrap();
+        if let Some(from) = from {
+            if mutable {
+                self.changes(&from.clone());
+            }
+            self.refs.push(Ref { name, from, mutable });
+        }
+    }
+
+    /// Uses a borrow for the last time in the expression that ends its source. The compiler has
+    /// to reject every one of these.
+    fn trap(&mut self) {
+        let r = self.name("t");
+        let code = match self.rng.below(5) {
+            0 => format!("const {r} = list[0]; n += keep({r}, renew(mut list, n));"),
+            1 => format!("mut {r} = list[0]; put(mut {r}, renew(mut list, n));"),
+            2 => format!("mut {r} = list[0]; {r} = renew(mut list, n);"),
+            3 => format!("const {r} = list.slice(0, 1); n += look({r}[renewed(mut list)]);"),
+            _ => format!("const {r} = list[0]; const {r}b = ref_({r}); renew(mut list, n); n += look({r}b);"),
+        };
+        writeln!(self.code, "{code}").unwrap();
     }
 
     fn statement(&mut self, depth: usize) {
-        let kind = self.rng.below(if depth > 4 { 8 } else { 12 });
+        if self.rng.below(60) == 0 {
+            return self.trap();
+        }
+        let mut kind = self.rng.below(if depth > 4 { 12 } else { 17 });
+        if matches!(kind, 3 | 4) && self.list_users > 0 && !self.wild() {
+            kind = 5;
+        }
         match kind {
             0 | 1 => {
                 let value = self.owned(0);
-                let name = format!("b{}", self.names);
-                self.names += 1;
+                let name = self.name("b");
                 writeln!(self.code, "let {name} = {value};").unwrap();
                 self.boxes.push((name, true));
             }
             2 => {
-                let value = self.owned(0);
                 let i = self.rng.below(self.boxes.len());
+                let name = self.boxes[i].0.clone();
+                self.changes(&name);
+                let value = self.owned(0);
                 self.boxes[i].1 = true;
-                writeln!(self.code, "{} = {value};", self.boxes[i].0).unwrap();
+                writeln!(self.code, "{name} = {value};").unwrap();
             }
             3 => {
-                let value = self.owned(0);
+                self.changes("list");
+                let value = self.owned_beside_list();
                 writeln!(self.code, "list.push({value});").unwrap();
             }
             4 => {
-                let (a, condition) = (self.look(), self.condition());
-                let (b, c) = (self.look(), self.look());
+                self.changes("list");
+                let value = self.owned_beside_list();
+                writeln!(self.code, "list[0] = {value};").unwrap();
+            }
+            5 => {
+                let ((a, _), (b, _), (c, _)) = (self.look(), self.look(), self.look());
+                let condition = self.condition();
                 let choice = if b.contains('(') || c.contains('(') { b } else { format!("{condition} ? {b} : {c}") };
                 writeln!(self.code, "n += look({a}) + look({choice});").unwrap();
             }
-            5 => {
+            6 => {
                 let (condition, value) = (self.condition(), self.owned(0));
                 let op = ["&&", "||"][self.rng.below(2)];
                 writeln!(self.code, "if ({condition} {op} take({value})) n += 1;").unwrap();
             }
-            6 => {
+            7 => {
                 let jump = ["return n;", "break;", "continue;"][self.rng.below(if self.loops.is_empty() { 1 } else { 3 })];
                 let condition = self.condition();
                 // Leaving a loop is the one chance to move a box from outside it.
@@ -119,32 +224,27 @@ impl Gen {
                 }
                 writeln!(self.code, "if ({condition}) {{ n += 1; {last} {jump} }}").unwrap();
             }
-            7 => {
-                // Used a little later, when what it borrows may be gone.
-                let (value, keyword) = (self.look(), ["const", "mut"][self.rng.below(2)]);
-                let through = ["", "ref_", "pick_"][self.rng.below(3)];
-                let (name, other) = (format!("r{}", self.names), self.look());
-                self.names += 1;
-                // Mostly in a block of its own, since its source is locked until the scope ends.
-                let (enclosed, outer) = (self.rng.below(4) > 0, self.boxes.len());
-                self.code.push_str(if enclosed { "{\n" } else { "" });
-                match (keyword, through) {
-                    ("mut", _) => writeln!(self.code, "mut {name} = {value};"),
-                    (_, "") => writeln!(self.code, "const {name} = {value};"),
-                    (_, "ref_") => writeln!(self.code, "const {name} = ref_({value});"),
-                    _ => writeln!(self.code, "const {name} = pick_({value}, {other});"),
+            8 | 9 => self.borrow(),
+            10 => {
+                // A borrow used while its source may change under it.
+                let value = if self.rng.below(12) == 0 { self.owned(0) } else { self.owned_beside_list() };
+                match self.refs.iter().rev().find(|r| r.mutable).map(|r| r.name.clone()) {
+                    Some(name) if self.rng.below(2) == 0 => writeln!(self.code, "{name} = {value};"),
+                    Some(name) => writeln!(self.code, "put(mut {name}, {value});"),
+                    None => {
+                        let (a, _) = self.look();
+                        writeln!(self.code, "n += keep({a}, {value});")
+                    }
                 }
                 .unwrap();
-                if self.rng.below(3) == 0 {
-                    self.statement(5);
-                }
-                writeln!(self.code, "n += look({name});").unwrap();
-                if enclosed {
-                    self.code.push_str("}\n");
-                    self.boxes.truncate(outer);
-                }
             }
-            8 | 9 => {
+            11 => {
+                let name = self.name("s");
+                writeln!(self.code, "const {name} = list.slice(0, 1);").unwrap();
+                let index = if self.rng.below(20) == 0 { "renewed(mut list)" } else { "n - n" };
+                writeln!(self.code, "n += look({name}[{index}]);").unwrap();
+            }
+            12 | 13 => {
                 let condition = self.condition();
                 write!(self.code, "if ({condition}) ").unwrap();
                 self.block(depth);
@@ -153,11 +253,21 @@ impl Gen {
                     self.block(depth);
                 }
             }
-            10 => {
-                write!(self.code, "for (let i = 0; i < 3; i++) ").unwrap();
+            14 | 15 => {
+                let name = self.name("i");
+                let of_list = self.rng.below(3) == 0;
+                if of_list {
+                    write!(self.code, "for (const {name} of list) ").unwrap();
+                    self.refs.push(Ref { name: name.clone(), from: "list".into(), mutable: false });
+                } else {
+                    write!(self.code, "for (let {name} = 0; {name} < 3; {name}++) ").unwrap();
+                }
                 self.loops.push(self.boxes.len());
+                self.list_users += of_list as usize;
                 self.block(depth);
+                self.list_users -= of_list as usize;
                 self.loops.pop();
+                self.refs.retain(|r| r.name != name);
                 for b in &mut self.boxes {
                     b.1 &= !self.left.contains(&b.0);
                 }
@@ -167,19 +277,33 @@ impl Gen {
     }
 }
 
-const PRELUDE: &str = r#"import { Box, List } from "./memory";
+const PRELUDE: &str = r#"import { Box } from "./memory";
 function same(own b: Box<i64>): Box<i64> { return b; }
 function either(own a: Box<i64>, own b: Box<i64>): Box<i64> { return a.get() > b.get() ? a : b; }
 function take(own b: Box<i64>): bool { return b.get() % 2 == 0; }
 function look(b: Box<i64>): i64 { return b.get(); }
 function ref_(b: Box<i64>): ref Box<i64> { return b; }
 function pick_(a: Box<i64>, b: Box<i64>): ref Box<i64> { return a.get() > b.get() ? a : b; }
+function put(mut to: Box<i64>, own b: Box<i64>) { to = b; }
+function keep(a: Box<i64>, own b: Box<i64>): i64 { return a.get() + b.get(); }
+// Both free every item and the memory they were in, so that no stale borrow gets away with it.
+function renew(mut list: Box<i64>[], n: i64): Box<i64> { list = [Box.new(n)]; return Box.new(n); }
+function renewed(mut list: Box<i64>[]): i64 { list = [Box.new(1)]; return 0; }
 "#;
 
 fn function(id: usize, rng: &mut Rng) -> String {
-    let mut g = Gen { rng: Rng(rng.below(usize::MAX) as u64), code: String::new(), names: 0, boxes: vec![("p".into(), true)], loops: Vec::new(), left: Vec::new() };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = new List<Box<i64>>();\n").unwrap();
-    for _ in 0..3 + g.rng.below(5) {
+    let mut g = Gen {
+        rng: Rng(rng.below(usize::MAX) as u64),
+        code: String::new(),
+        names: 0,
+        boxes: vec![("p".into(), true)],
+        refs: Vec::new(),
+        loops: Vec::new(),
+        list_users: 0,
+        left: Vec::new(),
+    };
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\n").unwrap();
+    for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }
     g.code + "return n;\n}\n"
@@ -224,7 +348,7 @@ fn check(seed: u64) {
         functions.retain(|_| (!bad.contains(&i), i += 1).0);
     };
     assert_eq!(errors, "");
-    assert!(functions.len() > FUNCTIONS / 4, "seed {seed}: only {} functions were accepted", functions.len());
+    assert!(functions.len() > FUNCTIONS / 5, "seed {seed}: only {} functions were accepted", functions.len());
     let (ok, errors) = amy(&["run", "--sanitize"], &file);
     assert!(ok, "seed {seed}, program {}:\n{errors}", file.display());
     println!("seed {seed}: ran {} of {FUNCTIONS} functions", functions.len());

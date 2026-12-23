@@ -1,0 +1,5 @@
+const xs = [1];
+let i = 0;
+i -= 1;
+print(xs[i]);
+//! 4: panic: index out of bounds

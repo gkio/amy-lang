@@ -1,0 +1,4 @@
+let xs = [1];
+xs.pop();
+xs.pop();
+//! panic: pop from an empty array

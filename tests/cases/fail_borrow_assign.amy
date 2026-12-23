@@ -5,4 +5,5 @@ function same<T>(x: T): ref T { return x; }
 let a = Box.new(Box.new(1));
 const b = a.item();
 a = Box.new(Box.new(2));
+see(b);
 //! 7: cannot change `a` here

@@ -41,13 +41,16 @@ pub struct Sources {
 
 impl Sources {
     pub fn load(&mut self, path: &str) -> io::Result<Source> {
-        let text = std::fs::read_to_string(path)?;
+        self.add(path, std::fs::read_to_string(path)?.leak())
+    }
+
+    pub fn add(&mut self, path: &str, text: &'static str) -> io::Result<Source> {
         // One past the previous end, so end-of-file positions stay distinct.
         let base = self.files.last().map_or(0, |(_, s)| s.base as usize + s.text.len() + 1);
         if base + text.len() >= u32::MAX as usize {
             return Err(io::Error::other("the program's source exceeds 4 GB"));
         }
-        let source = Source { text: text.leak(), base: base as u32 };
+        let source = Source { text, base: base as u32 };
         self.files.push((path.to_string(), source));
         Ok(source)
     }

@@ -14,8 +14,6 @@ pub enum T {
     Bool,
     Int { bits: u8, signed: bool },
     Float(u8),
-    Str,
-    Array(Ty),
     Option(Ty),
     /// Unchecked pointer; usable only in `unsafe` code.
     Ptr(Ty),
@@ -33,7 +31,7 @@ impl T {
     /// The types this one is built from.
     pub fn parts(&self) -> impl Iterator<Item = Ty> {
         let (list, last): (&[Ty], _) = match self {
-            T::Array(a) | T::Option(a) | T::Ptr(a) | T::Ref(a) | T::Mut(a) => (&[], Some(*a)),
+            T::Option(a) | T::Ptr(a) | T::Ref(a) | T::Mut(a) => (&[], Some(*a)),
             T::Struct(_, args) => (args, None),
             T::Fn(params, ret) => (params, Some(*ret)),
             _ => (&[], None),
@@ -51,6 +49,10 @@ pub const U8: Ty = Ty(5);
 pub const F64: Ty = Ty(6);
 pub const STR: Ty = Ty(7);
 
+/// The structs behind `T[]` and `string`, the first two the core library declares.
+pub const ARRAY: usize = 0;
+pub const STRING: usize = 1;
+
 const NAMED: &[(&str, T)] = &[
     ("void", T::Void),
     ("never", T::Never),
@@ -59,7 +61,7 @@ const NAMED: &[(&str, T)] = &[
     ("i64", T::Int { bits: 64, signed: true }),
     ("u8", T::Int { bits: 8, signed: false }),
     ("f64", T::Float(64)),
-    ("string", T::Str),
+    ("string", T::Struct(STRING, Vec::new())),
     ("i8", T::Int { bits: 8, signed: true }),
     ("i16", T::Int { bits: 16, signed: true }),
     ("i32", T::Int { bits: 32, signed: true }),
@@ -121,6 +123,16 @@ impl Types {
         t
     }
 
+    pub fn array(&mut self, item: Ty) -> Ty {
+        self.add(T::Struct(ARRAY, vec![item]))
+    }
+
+    /// Whether `t` is an array or a string. Borrows of these are an address and a length, so
+    /// that a part of one can be borrowed too.
+    pub fn is_slice(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Struct(ARRAY | STRING, _))
+    }
+
     pub fn var(&mut self, int: bool) -> Ty {
         self.vars.push(Var { bound: None, int });
         self.add(T::Var(self.vars.len() - 1))
@@ -151,7 +163,6 @@ impl Types {
 
     fn map(&mut self, t: Ty, f: &mut dyn FnMut(&mut Self, Ty) -> Ty) -> Ty {
         let kind = match self.kind(t).clone() {
-            T::Array(a) => T::Array(f(self, a)),
             T::Option(a) => T::Option(f(self, a)),
             T::Ptr(a) => T::Ptr(f(self, a)),
             T::Ref(a) => T::Ref(f(self, a)),
@@ -253,8 +264,7 @@ impl Types {
                 true
             }
             (_, T::Var(_)) => self.unify(b, a),
-            (T::Array(x), T::Array(y))
-            | (T::Option(x), T::Option(y))
+            (T::Option(x), T::Option(y))
             | (T::Ptr(x), T::Ptr(y))
             | (T::Ref(x), T::Ref(y))
             | (T::Mut(x), T::Mut(y)) => self.unify(x, y),
@@ -290,12 +300,13 @@ impl Types {
         let show = |t: &Ty| self.show_nested(*t, structs, level + 1);
         let list = |ts: &[Ty]| ts.iter().map(show).collect::<Vec<_>>().join(", ");
         match self.kind(t) {
-            T::Array(a) if matches!(self.kind(*a), T::Option(_) | T::Fn(..)) => format!("({})[]", show(a)),
-            T::Array(a) => format!("{}[]", show(a)),
             T::Option(a) => format!("{} | null", show(a)),
             T::Ptr(a) => format!("Ptr<{}>", show(a)),
             T::Ref(a) => format!("ref {}", show(a)),
             T::Mut(a) => format!("mut {}", show(a)),
+            T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Option(_) | T::Fn(..)) => format!("({})[]", show(&args[0])),
+            T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
+            T::Struct(STRING, _) => "string".into(),
             T::Struct(id, args) if args.is_empty() => structs(*id),
             T::Struct(id, args) => format!("{}<{}>", structs(*id), list(args)),
             T::Fn(params, ret) => format!("({}) => {}", list(params), show(ret)),
@@ -324,7 +335,7 @@ mod tests {
         let mut t = Types::new();
         let i32 = Types::named("i32").unwrap();
         let lit = t.var(true);
-        let (xs, param) = (t.add(T::Array(lit)), t.add(T::Array(i32)));
+        let (xs, param) = (t.array(lit), t.array(i32));
         assert!(t.unify(xs, param));
         assert_eq!(t.resolve(xs), param);
         let free = t.var(true);
@@ -346,7 +357,7 @@ mod tests {
     fn a_type_cannot_contain_itself() {
         let mut t = Types::new();
         let v = t.var(false);
-        let xs = t.add(T::Array(v));
+        let xs = t.array(v);
         assert!(!t.unify(v, xs));
     }
 

@@ -36,6 +36,8 @@ pub enum K {
     Cast(B),
     IsNull(B),
     Some(B),
+    /// A borrow made from an address and a length.
+    View(B, B),
     Call(Callee, Vec<E>),
     Intrinsic(Intrinsic, Ty, Vec<E>),
     /// Field index and value, in source order.
@@ -124,7 +126,7 @@ macro_rules! children {
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue => {}
             K::Field(a, _) | K::Unwrap(a) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
             | K::Some(a) | K::Drop(a) | K::Let(_, Some(a)) | K::Return(Some(a)) | K::Throw(a) => $f(a),
-            K::Index(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
+            K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
             | K::Try(a, _, b) => {
                 $f(a);
                 $f(b);
