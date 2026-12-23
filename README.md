@@ -80,25 +80,31 @@ cargo build --release
 
 ## Speed
 
-Fastest of 6 runs on an Apple M1 Max. Every program is written the same way in all three
-languages and has to print the same result. [BENCHMARKS.md](BENCHMARKS.md) has the method, the causes
-behind the differences and the raw data.
+Processor cycles compared with Amy on an Apple M1 Max: above 1, Amy is faster. Every program uses the same
+algorithm in all languages and has to print the same result. [BENCHMARKS.md](BENCHMARKS.md) has the
+method, the causes behind the differences, more languages and the raw data.
 
-| | Amy | Rust | Bun | Amy memory | Bun memory |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Recursive calls | 119 ms | 120 ms | 211 ms | 1.6 MB | 24 MB |
-| Integer loop | 135 ms | 135 ms | 482 ms | 1.6 MB | 25 MB |
-| Prime sieve | 273 ms | 221 ms | 309 ms | 6.4 MB | 47 MB |
-| Quicksort | 390 ms | 381 ms | 723 ms | 42 MB | 114 MB |
-| Building strings | 155 ms | 233 ms | 278 ms | 118 MB | 616 MB |
-| Searching, replacing, splitting | 151 ms | 252 ms | 212 ms | 297 MB | 319 MB |
-| Counting words in 100 MB | 58 ms | 175 ms | 285 ms | 97 MB | 120 MB |
+| | Rust | C++ | Go | Mojo | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recursive calls | 1.00 | 1.00 | 1.15 | 1.08 | 1.77 | 3.49 |
+| Integer loop | 1.00 | 1.00 | 1.44 | 2.67 | 3.61 | 15.11 |
+| Prime sieve | 0.98 | 1.18 | 1.07 | 1.07 | 1.36 | 1.71 |
+| Quicksort | 0.98 | 1.00 | 1.10 | 1.06 | 1.87 | 2.13 |
+| Building strings | 1.52 | 1.17 | 2.50 | **0.78** | 3.21 | 5.92 |
+| Searching, replacing, splitting | 1.72 | 1.64 | 1.91 | 1.27 | 1.59 | 3.22 |
+| Counting words in 100 MB | 2.86 | 2.99 | 3.77 | 2.18 | 4.52 | 5.55 |
+| Memory, prime sieve (Amy 6.4 MB) | 6.6 MB | 6.4 MB | 20 MB | 17 MB | 47 MB | 129 MB |
 
-As a web server on one thread, Amy needs 10.7 µs of processor time per request, `hyper` for Rust 8.9 µs
-and Bun 12.5 µs, with 1.8, 3.6 and 47 MB of memory.
+In plain calculations Amy is as fast as Rust and C++, since LLVM compiles all three. Its lead
+is in working with text: a faster library, and one loop that LLVM vectorises only in Amy's version. It is not
+a thousand times faster than Bun, and for code like this nothing can be, since Bun compiles hot loops to
+machine code too.
 
-Amy is about as fast as Rust, which is the goal: both use LLVM. It is not a thousand times faster than
-Bun, and for code like this nothing can be, since Bun compiles hot loops to machine code too.
+**Cold start.** A program that prints one line takes 4 ms, as in Rust and C++; Bun takes 13 ms, Node 41 ms.
+
+**Web server.** On one thread, Amy needs as many cycles per request as `hyper` for Rust, 18 % fewer than Bun and
+44 % fewer than Node. It uses 1.7 MB of memory, Bun 44 MB. It gives its first answer 4 ms after it is started,
+Bun after 12 ms, Hono after 17 ms, Elysia after 42 ms and Node after 57 ms.
 
 ## Status
 

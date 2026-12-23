@@ -1,16 +1,20 @@
 #!/bin/sh
-# Compares Amy with Rust and Bun. Every program must print the same before anything is timed.
+# Compares Amy with other languages. Every program must print the same before anything is timed.
 #
 #   benchmarks/run.sh [name...]
 #
-# Needs hyperfine 2, rustc and bun. Raw results go to benchmarks/results.
+# Needs hyperfine 2 and rustc, and measures the other languages whose compilers it finds. `MOJO` can
+# name a Mojo compiler that is not in the path. Raw results go to benchmarks/results.
 set -eu
 cd "$(dirname "$0")/.."
 out=target/bench
 results=benchmarks/results
-mkdir -p $out $results
+mojo=${MOJO:-mojo}
+mkdir -p $out/java $results
 cargo build --release --quiet
 [ $# -gt 0 ] || set -- fib collatz sieve sort strings text wc
+
+has() { command -v "$1" > /dev/null; }
 
 {
   date -u +%Y-%m-%d
@@ -18,26 +22,51 @@ cargo build --release --quiet
   sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 'model name' /proc/cpuinfo
   echo "amy $(git rev-parse --short HEAD), $(clang --version | head -1)"
   rustc --version
-  echo "bun $(bun --version)"
+  ! has zig || echo "zig $(zig version)"
+  ! has go || go version
+  ! has swiftc || swiftc --version 2>/dev/null | head -1
+  ! has "$mojo" || "$mojo" --version 2>/dev/null
+  ! has java || java --version | head -1
+  ! has bun || echo "bun $(bun --version)"
+  ! has node || echo "node $(node --version)"
   uptime | sed 's/.*load/load/'
 } | tee $results/machine.txt
 
-for name; do
-  dir=benchmarks/$name
-  ./target/release/amy build $dir/$name.amy -o $out/$name-amy
-  rustc -C opt-level=3 -C panic=abort -o $out/$name-rust $dir/$name.rs
-  input=
-  if [ -f $dir/input.py ]; then
-    input=$out/$name.txt
-    [ -f $input ] || python3 $dir/input.py > $input
+# Prints one line for each version of the benchmark $1: its language, then the command.
+build() {
+  source=benchmarks/$1/$1
+  program=$out/$1
+  ./target/release/amy build $source.amy -o $program-amy && echo "amy $program-amy"
+  rustc -C opt-level=3 -C panic=abort -o $program-rust $source.rs && echo "rust $program-rust"
+  clang++ -std=c++20 -O3 -o $program-cpp $source.cpp && echo "cpp $program-cpp"
+  if has zig; then
+    zig build-exe -O ReleaseFast -femit-bin=$program-zig $source.zig && echo "zig $program-zig"
+    zig build-exe -O ReleaseSafe -femit-bin=$program-zig-safe $source.zig && echo "zig-safe $program-zig-safe"
   fi
+  ! has go || { go build -o $program-go $source.go && echo "go $program-go"; }
+  # Swift has no version of `text`: BENCHMARKS.md says why.
+  if has swiftc && [ -f $source.swift ]; then
+    swiftc -O -o $program-swift $source.swift && echo "swift $program-swift"
+  fi
+  ! has "$mojo" || { "$mojo" build -o $program-mojo $source.mojo 2>/dev/null && echo "mojo $program-mojo"; }
+  ! has javac || { javac -d $out/java $source.java && echo "java java -cp $out/java $1"; }
+  ! has bun || echo "bun bun $source.js"
+  ! has node || echo "node node $source.js"
+}
+
+for name; do
+  input=
+  if [ -f benchmarks/$name/input.py ]; then
+    input=$out/$name.txt
+    [ -f $input ] || python3 benchmarks/$name/input.py > $input
+  fi
+  build $name > $out/$name.versions
   expected=$($out/$name-rust $input)
-  for command in "$out/$name-amy" "bun $dir/$name.js"; do
+  set --
+  while read -r language command; do
     [ "$($command $input)" = "$expected" ] || { echo "$command prints something else"; exit 1; }
-  done
-  hyperfine --shell=none --warmup 1 --runs "${RUNS:-10}" --export-json $results/$name.json \
-    --command-name amy "$out/$name-amy $input" \
-    --command-name rust "$out/$name-rust $input" \
-    --command-name bun "bun $dir/$name.js $input" > /dev/null 2>&1
+    set -- "$@" --command-name "$language" "$command $input"
+  done < $out/$name.versions
+  hyperfine --shell=none --warmup 1 --runs "${RUNS:-6}" --export-json $results/$name.json "$@" > /dev/null 2>&1
 done
-python3 benchmarks/report.py $results/*.json
+python3 benchmarks/report.py

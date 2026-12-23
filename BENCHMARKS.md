@@ -1,103 +1,189 @@
 # Benchmarks
 
-Run them yourself with `benchmarks/run.sh`. It needs [hyperfine](https://github.com/sharkdp/hyperfine) 2,
-Rust and Bun, takes about a minute and writes raw results to [`benchmarks/results`](benchmarks/results).
+`benchmarks/run.sh` measures seven programs, `benchmarks/start/run.py` how long a program takes to start,
+and `benchmarks/http/run.py` web servers. The first two use the languages whose compilers they find. Raw
+results are in [`benchmarks/results`](benchmarks/results).
 
 ## Rules
 
-- The same algorithm in every language, written the way it normally would be there. The Bun versions
-  use typed arrays or byte buffers where those are faster.
+- The same algorithm in every language, written the way it normally would be there.
 - Nothing is timed until all programs have printed the same result.
-- Rust is built with `opt-level=3` and `panic=abort`, Amy with `clang -O3`. Bun's start-up of about
-  9 ms is included, since a user waits for it too.
+- Release builds: Amy and C++ with `-O3`, Rust with `opt-level=3` and `panic=abort`, Swift with `-O`, Zig
+  both as `ReleaseFast` and as `ReleaseSafe`, the others with their defaults.
+- The start of the JavaScript engines and the Java machine is included, since a user waits for it too.
 - Every benchmark that was written is listed, including those Amy loses.
 
-## Results
+**Not every language does the same checks.** Amy, Rust, Go, Java and JavaScript check array bounds and let
+integers wrap around (JavaScript where the program asks for it). Swift and checked Zig stop at integer
+overflow as well. C++ and unchecked Zig check nothing.
+
+**One person's translations.** The authors of Amy wrote all programs, and know Amy best. If one of them can
+be written better in your language, please open an issue.
+
+## Seven programs
 
 ```
 2026-12-23
 Darwin 27.0.0 arm64
 Apple M1 Max
-amy dd8c0b6, Apple clang version 21.0.0 (clang-2100.3.34.2)
+amy 7bab5e7, Apple clang version 21.0.0 (clang-2100.3.34.2)
 rustc 1.100.0 (0ef1bc386 2026-11-09)
+zig 0.17.1
+go version go1.26.4 darwin/arm64
+Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)
+Mojo 1.3.0 (421b1046)
+openjdk 21.0.12.1 2026-08-18
 bun 1.4.5
-load averages: 11.16 21.60 29.16
+node v26.10.0
+load averages: 21.39 25.24 27.79
 ```
 
-| Benchmark | Language | Median | Fastest | CPU cycles | Peak memory |
-| --- | --- | ---: | ---: | ---: | ---: |
-| collatz | amy | 136.0 ms | 135.1 ms | 426 M | 1.6 MiB |
-| collatz | rust | 135.7 ms | 135.3 ms | 427 M | 1.8 MiB |
-| collatz | bun | 485.2 ms | 481.8 ms | 1532 M | 25.4 MiB |
-| fib | amy | 119.8 ms | 119.3 ms | 373 M | 1.6 MiB |
-| fib | rust | 119.9 ms | 119.6 ms | 373 M | 1.8 MiB |
-| fib | bun | 212.5 ms | 211.3 ms | 660 M | 23.6 MiB |
-| sieve | amy | 272.8 ms | 272.5 ms | 854 M | 6.4 MiB |
-| sieve | rust | 222.1 ms | 220.8 ms | 694 M | 6.6 MiB |
-| sieve | bun | 313.8 ms | 309.4 ms | 947 M | 47.0 MiB |
-| sort | amy | 393.8 ms | 390.3 ms | 1212 M | 41.9 MiB |
-| sort | rust | 382.4 ms | 381.4 ms | 1184 M | 42.1 MiB |
-| sort | bun | 726.1 ms | 722.6 ms | 2277 M | 113.6 MiB |
-| strings | amy | 161.2 ms | 154.6 ms | 459 M | 117.9 MiB |
-| strings | rust | 238.3 ms | 233.0 ms | 686 M | 118.1 MiB |
-| strings | bun | 290.5 ms | 278.1 ms | 1387 M | 616.4 MiB |
-| text | amy | 151.4 ms | 151.0 ms | 451 M | 297.0 MiB |
-| text | rust | 254.8 ms | 252.4 ms | 756 M | 295.7 MiB |
-| text | bun | 276.0 ms | 211.5 ms | 656 M | 319.4 MiB |
-| wc | amy | 59.6 ms | 58.4 ms | 172 M | 97.0 MiB |
-| wc | rust | 189.7 ms | 174.9 ms | 510 M | 97.2 MiB |
-| wc | bun | 324.6 ms | 284.7 ms | 835 M | 120.0 MiB |
+### Processor cycles, in millions
 
-The machine was in use, which makes medians unreliable: between two earlier runs a few minutes apart, they
-differed by up to 46 %. The number of CPU cycles differed by at most 5 %, so compare those, or the fastest
-times.
+| | fib | collatz | sieve | sort | strings | text | wc |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Amy** | **373** | 426 | 708 | 1213 | 444 | **433** | **181** |
+| Rust | 374 | **425** | **697** | **1183** | 676 | 745 | 517 |
+| C++ | **373** | **425** | 833 | 1207 | 519 | 711 | 541 |
+| Zig, unchecked | 385 | 426 | 748 | 1194 | 536 | 2040 | 529 |
+| Zig, checked | 484 | 586 | 857 | 1276 | 675 | 1381 | 555 |
+| Go | 428 | 612 | 760 | 1338 | 1109 | 825 | 683 |
+| Swift | 485 | 587 | 930 | 1309 | 903 | – | 673 |
+| Mojo | 403 | 1137 | 757 | 1282 | **345** | 548 | 394 |
+| Java | 456 | 775 | 955 | 1582 | 1652 | 1888 | 873 |
+| JavaScript, Bun | 660 | 1537 | 962 | 2274 | 1426 | 690 | 819 |
+| JavaScript, Node | 1302 | 6437 | 1211 | 2589 | 2628 | 1393 | 1005 |
+
+### Fastest time, in milliseconds
+
+| | fib | collatz | sieve | sort | strings | text | wc |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Amy** | 123 | 142 | 231 | 401 | 146 | **142** | **62** |
+| Rust | 123 | **141** | **226** | 399 | 220 | 329 | 167 |
+| C++ | **122** | **141** | 277 | 394 | 171 | 352 | 174 |
+| Zig, unchecked | 129 | 144 | 246 | **392** | 175 | 661 | 174 |
+| Zig, checked | 162 | 194 | 279 | 418 | 218 | 2206 | 177 |
+| Go | 147 | 197 | 249 | 419 | 261 | 1369 | 218 |
+| Swift | 161 | 190 | 302 | 431 | 294 | – | 219 |
+| Mojo | 136 | 366 | 244 | 422 | **113** | 346 | 130 |
+| Java | 172 | 253 | 307 | 523 | 214 | 555 | 271 |
+| JavaScript, Bun | 217 | 504 | 313 | 737 | 248 | 236 | 263 |
+| JavaScript, Node | 422 | 2127 | 384 | 844 | 552 | 449 | 321 |
+
+### Peak memory, in MiB
+
+| | fib | collatz | sieve | sort | strings | text | wc |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Amy** | **1.6** | **1.6** | **6.4** | **41.9** | 117.9 | 297.0 | **97.0** |
+| Rust | 1.8 | 1.8 | 6.6 | 42.1 | 118.1 | 295.8 | 97.2 |
+| C++ | **1.6** | **1.6** | **6.4** | 103.9 | 166.5 | 443.2 | **97.0** |
+| Zig, unchecked | 1.8 | 1.8 | 6.5 | 69.1 | **110.2** | **289.8** | 97.2 |
+| Zig, checked | 2.0 | 2.0 | 6.6 | 86.0 | 128.3 | 308.0 | 97.4 |
+| Go | 4.5 | 4.4 | 20.4 | 107.4 | 219.4 | 332.0 | 100.7 |
+| Swift | 2.0 | 2.0 | 6.9 | 88.3 | 206.3 | – | 196.7 |
+| Mojo | 12.3 | 12.3 | 17.1 | 114.6 | 177.2 | 397.2 | 396.4 |
+| Java | 40.4 | 40.5 | 136.9 | 171.2 | 289.6 | 440.8 | 236.0 |
+| JavaScript, Bun | 23.6 | 25.5 | 46.8 | 113.2 | 625.0 | 318.6 | 119.9 |
+| JavaScript, Node | 54.3 | 55.2 | 128.8 | 180.5 | 559.4 | 419.4 | 153.6 |
+
+The computer was in use, so times vary a lot between runs. Cycles differed by at most 3 % between two runs of
+`fib`, `collatz` and `sieve`: compare those. `sort` to `wc` were measured 15 minutes before the others.
+
+Over all seven programs, as a geometric mean, Rust needs 1.33 times the cycles of Amy, C++ 1.31, Mojo 1.32,
+Go 1.66, Bun 2.33 and Node 4.13. **That is not a general ranking.** In the four programs that only
+calculate, Amy, Rust and C++ are within a few percent of each other, because LLVM compiles all three. The
+lead comes from three programs about text: from the library in two of them, and in `wc` from one loop.
 
 ## What explains the differences
 
-**`fib` and `collatz`: equal to Rust.** LLVM gets practically the same code from both.
+**`fib` and `collatz`: equal to Rust and C++.** LLVM gets practically the same code from all of them. Swift
+and checked Zig also test for overflow. Why Mojo is slow in `collatz` has not been examined.
 
-**`sort`: 2 % more cycles than Rust.** Not explained yet.
+**`sort`: 2 to 3 % more cycles than Rust.** Not explained yet.
 
-**`sieve`: equal to Rust, after a correction.** LLVM ran several rounds of the inner loop at a time, and
+**`sieve`: 2 % more than Rust, after a correction.** LLVM ran several rounds of the inner loop at a time, and
 for that computed the number of rounds before each start. Most starts run few rounds or none, so the
-preparation cost more than it saved: 855 million cycles, where Rust needed 693. An earlier version of this
-page blamed LLVM's loop unrolling and said that every way to stop it makes other loops slower. It is a
-step of the vectoriser, and it has a setting of its own. With it, `sieve` takes 706 million cycles; of
-ten small loops written to look for a price, the worst took 3 % longer.
+preparation cost more than it saved: 855 million cycles. An earlier version of this page blamed LLVM's loop
+unrolling and said that every way to stop it makes other loops slower. It is a step of the vectoriser, and
+it has a setting of its own. With it, `sieve` takes 708 million cycles; of ten small loops written to look
+for a price, the worst took 3 % longer.
 
-**`strings`: a third fewer cycles than Rust.** About half of the difference is Rust's `write!`, which
+**`strings`: Mojo needs 22 % fewer cycles than Amy.** Probably because it keeps short strings inside the
+string value, without allocating memory; that has not been tested.
+
+About half of the difference to Rust is Rust's `write!`, which
 goes through its general formatting code. With digits written by hand, Rust needs 567 million cycles
 instead of 678, against 442 for Amy in the same run. The rest is not explained yet.
 
-**`text`: 40 % fewer cycles than Rust, 30 % fewer than Bun.** Amy searches 64 places at once, Rust's
-standard library one at a time. Rust programs that need more use the crate `memchr`, where the idea is
-from, and it is faster than Amy: counting a word in 100 MB takes 22 million cycles with it, 37 in Amy and
-155 with Rust's standard library, not counting the 43 for reading the file.
+**`text`: 40 % fewer cycles than Rust or C++.** Amy searches 64 places at once, Rust's standard library one at a
+time. Rust programs that need more use the crate `memchr`, where the idea is from, and it is faster than
+Amy: counting a word in 100 MB takes 22 million cycles with it, 37 in Amy and 155 with Rust's standard
+library, not counting the 43 for reading the file. Zig is slower without its checks than with them; that
+was the same in two separate runs and is not explained. Swift is missing because its strings compare
+Unicode characters, not bytes. That is different work and took 27 billion cycles.
 
-**`wc`: a third of the cycles of Rust.** The loop remembers whether it is inside a word. Amy keeps that
-as one bit, which LLVM recognises, and so it handles 16 bytes at a time. Rust and C store a `bool` as a
-byte, and there LLVM gives up. C needs as long as Rust (525 million cycles). It could be written so
-that they vectorise too.
+**`wc`: a third of the cycles of Rust or C++.** The loop remembers whether it is inside a word. Amy keeps that
+as one bit, which LLVM recognises, and so it handles 16 bytes at a time. Rust and C++ store a `bool` as a
+byte, and there LLVM gives up. This lead is easy to lose: with the counters in local variables instead of a
+struct, C++ needs 200 million cycles.
 
-**Memory.** Bun's higher use is its engine, about 24 MB before the program does anything, and in
-`strings` a larger object for every string.
+**Memory.** Bun's higher use is its engine, about 24 MB before the program does anything, and in `strings` a
+larger object for every string.
 
-## HTTP server
+## Cold start
 
-`benchmarks/http/run.py`: 64 connections kept open, one request at a time on each, 4 rounds of 3 seconds.
-Every server uses one thread and answers with the same body and the same headers. The load comes from the
-same busy computer, so the processor time per request is the more reliable number.
+`benchmarks/start/run.py`: a program that prints one line, started 40 times in each language in turn, from
+starting the process to its end.
 
-| Server | Requests per second, median | Best | Processor time per request | Memory |
-| --- | ---: | ---: | ---: | ---: |
-| Amy | 72,994 | 81,573 | 10.66 µs | 1.8 MiB |
-| Bun 1.4.5 | 56,341 | 77,781 | 12.51 µs | 46.6 MiB |
-| Rust, hyper 1 with tokio | 85,656 | 106,490 | 8.89 µs | 3.6 MiB |
+| Language | Median | Fastest | Program |
+| --- | ---: | ---: | ---: |
+| C++ | 4.3 ms | 3.4 ms | 33 KiB |
+| Rust | 4.7 ms | 3.7 ms | 460 KiB |
+| Swift | 4.9 ms | 3.7 ms | 49 KiB |
+| Amy | 4.4 ms | 3.8 ms | 33 KiB |
+| Zig | 4.7 ms | 3.8 ms | 387 KiB |
+| Go | 5.5 ms | 4.5 ms | 2,434 KiB |
+| Bun | 12.5 ms | 11.2 ms | – |
+| Mojo | 13.0 ms | 11.6 ms | 35 KiB |
+| Deno | 20.3 ms | 18.2 ms | – |
+| Node | 41.3 ms | 36.6 ms | – |
+| Java | 45.9 ms | 38.4 ms | – |
 
-**Rust needs 17 % less processor time.** In a profile of the Amy server, 38 % is spent in `send`, 36 % in
-`recv` and 25 % in `poll`. Amy's own code takes about 5 %. `hyper` waits with `kqueue` instead of `poll`.
-Whether that explains the difference has not been measured.
+The native languages differ by less than the measurement does. Almost all of their time is macOS starting a
+process. The first start of a *new* file takes 65 to 110 ms in all of them, because macOS checks it first.
+
+`amy run` compiles every time. For this program that takes about 220 ms, `go run` 70 ms with a warm cache.
+Amy's own part is 5 ms. The rest is clang (32 ms), linking (54 ms) and macOS's check of the new file (61 ms).
+
+## Web servers
+
+`benchmarks/http/run.py`: 64 connections kept open, one request at a time on each, six rounds of one second
+after a round to warm up. Every server uses one thread and gives the same answers with the same headers.
+The load comes from the same busy computer, so the cycles per request are the more reliable number. The
+last column is the time from starting the server to its first answer, the median of 15 starts.
+
+| Server | Cycles per request | Requests per second, median | Best | Memory | First answer after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Amy | 36,061 | 57,800 | 77,008 | 1.7 MiB | 4.3 ms |
+| Rust, hyper | 39,157 | 59,656 | 81,392 | 3.6 MiB | 4.4 ms |
+| Bun | 43,753 | 56,464 | 69,328 | 44.0 MiB | 12.0 ms |
+| Elysia on Bun | 45,278 | 55,768 | 73,568 | 54.1 MiB | 42.3 ms |
+| Hono on Bun | 46,786 | 52,808 | 68,096 | 45.5 MiB | 16.7 ms |
+| Node | 64,314 | 38,376 | 54,800 | 89.3 MiB | 57.4 ms |
+
+**Amy and `hyper` are equal within what can be measured here.** In three runs, Amy needed 4 % fewer, 7 % more and
+8 % fewer cycles than `hyper`. An earlier version of this page said `hyper` needs 17 % less processor time.
+That was one run, compared by time instead of cycles.
+
+**About 95 % of a request is macOS**, sending, receiving and waiting. A server's own code cannot change that
+part, so all servers are close. Amy's own code takes about 1,500 cycles per request, `hyper`'s 3,600 and Bun's
+5,500.
+
+**Many idle connections would make Amy slower.** It waits with `poll`, which looks at every connection each
+time. In a minimal server in C, 1,000 idle connections raised the cost of a request with `poll` from 37,000
+to 49,000 cycles. With `kqueue` it did not rise.
 
 ## Not measured yet
 
-Go, Zig, C++ and Mojo; hash maps and JSON, which Amy does not have; many small files.
+Hash maps, sorting functions and JSON, which Amy does not have; many small objects; several threads; many
+small files; other processors than Apple's.
