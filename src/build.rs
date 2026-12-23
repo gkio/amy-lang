@@ -91,11 +91,14 @@ impl Loader {
 pub fn link(ir: &str, output: &Path, sanitize: bool) -> Result<(), String> {
     let clang = std::env::var("AMY_CLANG").unwrap_or("clang".into());
     // The module names no target, so clang fills in the host's; that is what the flag accepts.
-    // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
-    // LLVM otherwise runs several rounds at a time of loops it cannot vectorise, and computes how many
-    // there will be before each start. Short loops then cost more to start than to run.
-    let optimise = ["-O3", "-mllvm", "-force-target-max-scalar-interleave=1"];
-    let mode: &[&str] = if sanitize { &["-O0", "-fsanitize=address"] } else { &optimise };
+    let mode: &[&str] = if sanitize {
+        // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
+        &["-O0", "-fsanitize=address"]
+    } else {
+        // Without the last option, LLVM runs several rounds at a time of loops it cannot vectorise, and
+        // computes how many there will be before each start. Short loops then cost more to start than to run.
+        &["-O3", "-mllvm", "-force-target-max-scalar-interleave=1"]
+    };
     let mut child = Command::new(&clang)
         .args(mode)
         .args(["-Wno-override-module", "-x", "ir", "-", "-o"])
