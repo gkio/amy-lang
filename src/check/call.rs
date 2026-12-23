@@ -82,6 +82,9 @@ impl Checker<'_> {
             "__noInline" => (NoInline, false, 0),
             _ => return err(span, format!("`{name}` is not a function")),
         };
+        if !matches!(kind, Size | NeedsDrop | NoInline) && !self.in_unsafe() {
+            return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));
+        }
         if let ("__view" | "__text", [items, length]) = (name.text(), &args.ids().collect::<Vec<_>>()[..]) {
             let (items, length) = (self.expr(*items, None)?, self.value(*length, I64)?);
             let T::Ptr(item) = *self.types.kind(items.ty) else {
@@ -100,9 +103,6 @@ impl Checker<'_> {
         }
         if kind == NoInline {
             return Ok(node(K::Intrinsic(NoInline, VOID, Vec::new()), VOID, span));
-        }
-        if !self.in_unsafe() {
-            return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));
         }
         let mut args = args.ids();
         let place = self.expr(args.next().unwrap(), None)?;

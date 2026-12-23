@@ -1,0 +1,3 @@
+let nowhere: Ptr<u8> = null;
+print(__text(nowhere, 4));
+//! 2: `__text` is unchecked; call it inside `unsafe { }`

@@ -3,4 +3,4 @@ function eat<T>(own x: T) {}
 function see<T>(x: T): i64 { return 1; }
 function same<T>(x: T): ref T { return x; }
 function f(): ref Box<i64> { return same(Box.new(1)); }
-//! 5: ends with this function
+//! 5: this value ends with this function

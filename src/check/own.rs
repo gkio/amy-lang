@@ -599,7 +599,7 @@ impl Pass<'_, '_> {
             let loans = self.borrowed(&value);
             self.borrows.insert(self.locals.len(), loans);
         }
-        self.locals.push(Local { name: Name::new("temporary"), ty, binding: Binding::Temporary, span });
+        self.locals.push(Local { name: Name::new("(hidden)"), ty, binding: Binding::Temporary, span });
         let l = self.locals.len() - 1;
         (node(K::Let(l, Some(value.into())), VOID, span), node(K::Local(l), ty, span))
     }
