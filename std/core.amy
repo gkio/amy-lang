@@ -1140,6 +1140,36 @@ function scale(high: u64, low: u64, x: u64): u64 {
 /// follows schubfach_64.cc in https://github.com/abolz/Drachennest, copyright 2020 Alexander Bolz,
 /// distributed under the Boost Software License 1.0: see LICENSES/Drachennest.txt.
 function shortest(fraction: u64, exponent: i64, uneven: bool): Decimal {
+  // In units of ten times the power of ten below the distance between two floats, that distance is less than one. So at
+  // most one whole number is close enough to read back as this float, and with one more digit there always is one.
+  const tens = (exponent * 1262611) >> 22;
+  if (uneven || tens >= 292) return carefully(fraction, exponent, uneven);
+  const shift = exponent + ((-(tens + 1) * 1741647) >> 19) + 1;
+  unsafe {
+    const powers = amy_powersOfTen();
+    const high = powers[(291 - tens) * 2];
+    const x = fraction << (shift + 8) as u64;
+    const carried = amy_highHalf(powers[(291 - tens) * 2 + 1], x);
+    const middle = high * x + carried;
+    const top = amy_highHalf(high, x) + (middle < carried ? 1 : 0);
+    // The number is `whole` and a `part` of 2^64, and half the distance to the next floats is `half` of the same.
+    const whole = top >> 8;
+    const part = top << 56 | middle >> 8;
+    const half = high >> (1 - shift) as u64;
+    const after = part * 10;
+    // What was rounded away can only matter right next to where the result changes, which includes every tie.
+    if (part - half + 4 <= 8 || part + half + 4 <= 8 || after - (1 << 63) + 64 <= 128 || whole < 100) {
+      return carefully(fraction, exponent, false);
+    }
+    const nearest = whole * 10 + amy_highHalf(part, 10) + (after >> 63);
+    const up = part > 0 - half;
+    return { digits: part < half ? whole * 10 : up ? whole * 10 + 10 : nearest, exponent: tens };
+  }
+}
+
+/// The same for every number, and slower.
+function carefully(fraction: u64, exponent: i64, uneven: bool): Decimal {
+  __noInline();
   // The power of ten just below the distance between two floats, and what is left to shift.
   const tens = (exponent * 1262611 - (uneven ? 524031 : 0)) >> 22;
   const shift = (exponent + ((-tens * 1741647) >> 19) + 1) as u64;
@@ -1179,19 +1209,36 @@ function decimal(mut out: string, value: f64, bits: u64, precision: u64, least: 
   const size = value < 0.0 ? -value : value;
   if (size > 1.7976931348623157e308) { out.push("Infinity"); return; }
 
+  if (isWhole(size, precision)) { (size as u64).format(mut out); return; }
+  const found = decimalOf(bits, precision, least);
+  add(mut out, 40, (to) => writeDecimal(to, found));
+}
+
+/// The same for a number that is neither infinite nor NaN. Returns the length and uses up to 34 bytes.
+function writeFloat(to: Ptr<u8>, value: f64, bits: u64, precision: u64, least: i64): i64 {
+  const size = value < 0.0 ? -value : value;
+  const sign = value < 0.0 ? 1 : 0;
+  unsafe {
+    to[0] = "-";
+    const start = __address(to[sign]);
+    return sign + (isWhole(size, precision) ? writeWhole(start, size as u64) : writeDecimal(start, decimalOf(bits, precision, least)));
+  }
+}
+
+/// Whether a number that is not negative has no fraction, and is small enough to know all of its digits.
+function isWhole(size: f64, precision: u64): bool {
+  return size < ((2 as u64) << precision) as f64 && (size as u64) as f64 == size;
+}
+
+/// The shortest decimal for a number with a fraction.
+function decimalOf(bits: u64, precision: u64, least: i64): Decimal {
   // The leading 1 of a fraction is not stored, except that the smallest numbers do not have one.
   const leading = (1 as u64) << precision;
-  if (size < (leading * 2) as f64 && (size as u64) as f64 == size) {
-    (size as u64).format(mut out);
-    return;
-  }
   const fraction = bits & (leading - 1);
   const exponent = ((bits >> precision) & (precision == 52 ? 2047 : 255)) as i64;
-  const found = exponent == 0
+  return exponent == 0
     ? shortest(fraction, least, false)
     : shortest(fraction | leading, least + exponent - 1, fraction == 0 && exponent > 1);
-
-  add(mut out, 40, (to) => writeDecimal(to, found));
 }
 
 /// Adds what `write` puts at the address it is given, and returns the length of. It may use `most` bytes there.
@@ -1327,6 +1374,9 @@ function writeFirst(to: Ptr<u8>, n: u64): i64 {
   putEight(to, characters(digits) >> (zeros * 8) as u64);
   return 8 - zeros;
 }
+
+/// Writes a whole number and returns its length. Uses up to 24 bytes.
+function writeWhole(to: Ptr<u8>, n: u64): i64 { return n < 100000000 ? writeFirst(to, n) : writeLong(to, n); }
 
 /// The same for more than eight. The largest number has twenty, and uses 24 bytes.
 function writeLong(to: Ptr<u8>, n: u64): i64 {

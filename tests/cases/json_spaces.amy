@@ -1,0 +1,54 @@
+// Reading guesses how far lines are indented. Whatever is between the parts, the result must be the same.
+struct Item { id: i64, name: string, tags: string[], inner: Item[] }
+struct Page { items: Item[], a_name_that_is_longer_than_sixteen_bytes: bool, last: f64 | null }
+
+const dense = "{\"items\":[{\"id\":1,\"name\":\"  a\\n\",\"tags\":[\"x\",\"y z\"],\"inner\":[{\"id\":2,\"name\":\"\",\"tags\":[],\"inner\":[]},{\"id\":-3,\"name\":\"b\",\"tags\":[\" \"],\"inner\":[]}]},{\"id\":4,\"name\":\"{[,]}\",\"tags\":[],\"inner\":[]}],\"a_name_that_is_longer_than_sixteen_bytes\":true,\"last\":-0.5}";
+
+function random(mut state: u64, below: u64): i64 {
+  state ^= state << 13;
+  state ^= state >> 7;
+  state ^= state << 17;
+  return (state % below) as i64;
+}
+
+/// `dense` with space between all parts: lines indented by `step`, some of them by something else if `odd` is not 0.
+function spread(dense: string, step: i64, odd: u64, line: string, mut state: u64): string {
+  const others = ["", " ", "\t", "\n", "\r\n", "  \n ", "// a comment\n", "/* one */ ", "\n\t\t", "                 "];
+  let out = "";
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < dense.length; i++) {
+    const byte = dense[i];
+    const part = dense.slice(i, i + 1);
+    if (byte == "\"" && (i == 0 || dense[i - 1] != "\\")) quoted = !quoted;
+    const closes = !quoted && (byte == "]" || byte == "}");
+    if (closes) depth--;
+    if (closes) out.push(line + " ".repeat(depth * step));
+    out.push(part);
+    if (quoted) continue;
+    if (byte == "[" || byte == "{") depth++;
+    if (odd > 0 && random(mut state, odd) == 0 && (byte < "0" || byte > "9") && byte != "-" && byte != "." && (byte < "a" || byte > "z")) {
+      out.push(others[random(mut state, 10)]);
+    }
+    if (byte == "," || byte == "[" || byte == "{") out.push(line + " ".repeat(depth * step));
+    if (byte == ":") out.push(" ");
+  }
+  return out;
+}
+
+let state: u64 = 88172645463325252;
+let wrong = 0;
+for (let step = 0; step < 40; step++) {
+  for (const line of ["\n", "\r\n", "\n\n", ""]) {
+    for (const odd of [0, 1, 3, 12]) {
+      const text = spread(dense, step, odd as u64, line, mut state);
+      const read = JSON.stringify(try JSON.parse<Page>(text));
+      if (read != dense) wrong++;
+      // Without its end, it is never valid.
+      const cut = text.slice(0, random(mut state, text.length as u64));
+      try { const page = try JSON.parse<Page>(cut); wrong++; print(page.items.length); } catch { }
+    }
+  }
+}
+print(wrong);
+//= 0

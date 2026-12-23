@@ -32,18 +32,39 @@ define internal ptr @amy_argument(i64 %i) nounwind {
   %argument = load ptr, ptr %place
   ret ptr %argument
 }
-define internal i64 @amy_plainText(ptr %text) alwaysinline nounwind {
-  %bytes = load <16 x i8>, ptr %text, align 1
+define internal i16 @amy.special(<16 x i8> %bytes) alwaysinline nounwind {
   %quote = icmp eq <16 x i8> %bytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
   %backslash = icmp eq <16 x i8> %bytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
   %control = icmp ult <16 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
   %either = or <16 x i1> %quote, %backslash
   %special = or <16 x i1> %either, %control
   %mask = bitcast <16 x i1> %special to i16
+  ret i16 %mask
+}
+define internal i64 @amy_plainText(ptr %text) alwaysinline nounwind {
+  %bytes = load <16 x i8>, ptr %text, align 1
+  %mask = call i16 @amy.special(<16 x i8> %bytes)
   %wide = zext i16 %mask to i64
   %bounded = or i64 %wide, 65536
   %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
   ret i64 %count
+}
+define internal i64 @amy_spaces(ptr %text) alwaysinline nounwind {
+  %bytes = load <16 x i8>, ptr %text, align 1
+  %others = icmp ne <16 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %mask = bitcast <16 x i1> %others to i16
+  %wide = zext i16 %mask to i64
+  %bounded = or i64 %wide, 65536
+  %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
+  ret i64 %count
+}
+define internal i1 @amy_arePlain(i64 %a, i64 %b) alwaysinline nounwind {
+  %half = insertelement <2 x i64> poison, i64 %a, i64 0
+  %both = insertelement <2 x i64> %half, i64 %b, i64 1
+  %bytes = bitcast <2 x i64> %both to <16 x i8>
+  %mask = call i16 @amy.special(<16 x i8> %bytes)
+  %plain = icmp eq i16 %mask, 0
+  ret i1 %plain
 }
 define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
   %x = zext i64 %a to i128
@@ -134,7 +155,7 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
     let attributes = if mode == Mode::Sanitized { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
+    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();

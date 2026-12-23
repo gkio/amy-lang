@@ -5,7 +5,12 @@
 //! at once, and expect the fields in the order in which programs write them, which is the same every time.
 
 extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
+/// How many of the 16 bytes at `text` are in front of the first that cannot simply be copied.
 extern function amy_plainText(text: Ptr<u8>): i64;
+/// How many of the 16 bytes at `text` are spaces in front of the first that is none.
+extern function amy_spaces(text: Ptr<u8>): i64;
+/// Whether these are 16 bytes that can simply be copied.
+extern function amy_arePlain(a: u64, b: u64): bool;
 
 export struct JSON {
   /// The value written in `text`. The type that is wanted says what it has to look like.
@@ -20,9 +25,9 @@ export struct JSON {
   }
 
   static stringify<T>(value: T): string {
-    let out = "";
+    let out = Writer.new();
     value._writeJson(mut out);
-    return out;
+    return out.text();
   }
 }
 
@@ -38,6 +43,8 @@ struct Reader {
   length: i64
   at: i64
   depth: i64
+  /// By how many spaces a line starts further to the right for each object or array around it, as far as is known.
+  step: i64
 
   static new(text: string): Reader {
     unsafe {
@@ -45,28 +52,60 @@ struct Reader {
       if (copy == null) panic("out of memory");
       memcpy(copy, text._bytes._items, text.length);
       memset(__address(copy[text.length]), 0, 16);
-      return { text: copy, length: text.length, at: 0, depth: 0 };
+      return { text: copy, length: text.length, at: 0, depth: 0, step: 2 };
     }
   }
 
   mut drop() { unsafe { free(this.text); } }
 
   /// The next byte that is not part of a space or a comment.
-  mut next(): u8 throws {
+  mut next(): u8 throws { return try this.nextAt(this.depth); }
+
+  /// The same, where a new line probably is in so many objects and arrays.
+  mut nextAt(depth: i64): u8 throws {
     unsafe {
       const byte = this.text[this.at];
       if (byte > " " && byte != "/") return byte;
       // One space, as after a colon.
       const second = this.text[this.at + 1];
-      if (byte != " " || second <= " " || second == "/") return try this.afterSpace();
+      if (byte != " " || second <= " " || second == "/") return try this.afterSpace(depth);
       this.at += 1;
       return second;
     }
   }
 
-  mut afterSpace(): u8 throws {
+  /// Whether the next line starts with this many spaces. Goes there if so. The processor guesses the answer and goes on
+  /// from there, while it would have to wait for a number of spaces that was counted.
+  mut skips(spaces: i64): bool {
+    unsafe {
+      let left = spaces;
+      let from = this.at + 1;
+      if (left < 0 || this.length - from < left) return false;
+      while (left >= 16) {
+        if (amy_spaces(__address(this.text[from])) != 16) return false;
+        from += 16;
+        left -= 16;
+      }
+      if (amy_spaces(__address(this.text[from])) != left) return false;
+      from += left;
+      const byte = this.text[from];
+      if (byte < " " || byte == "/") return false;
+      this.at = from;
+      return true;
+    }
+  }
+
+  mut afterSpace(depth: i64): u8 throws {
+    unsafe {
+      if (this.text[this.at] == 10 && this.skips(depth * this.step)) return this.text[this.at];
+      return try this.afterAnySpace(depth);
+    }
+  }
+
+  mut afterAnySpace(depth: i64): u8 throws {
     __noInline();
     unsafe {
+      const start = this.at;
       while (true) {
         let byte = this.text[this.at];
         if (byte == 10) { this.at += 1; byte = this.text[this.at]; }
@@ -80,7 +119,10 @@ struct Reader {
         }
         if (byte == "/") try this.comment();
         else if (byte == 13) this.at += 1;
-        else if (byte != " " && byte != 10 && byte != 9) return byte;
+        else if (byte != " " && byte != 10 && byte != 9) {
+          if (this.text[start] == 10 && depth > 0) this.step = (this.at - start - 1) / depth;
+          return byte;
+        }
       }
     }
   }
@@ -116,7 +158,7 @@ struct Reader {
 
   /// Whether something follows what was just read. There may be a comma after the last one as well.
   mut another(last: u8): bool throws {
-    let byte = try this.next();
+    let byte = try this.nextAt(this.depth - 1);
     if (byte == ",") {
       this.at += 1;
       byte = try this.next();
@@ -135,10 +177,19 @@ struct Reader {
   /// Takes `key` if it comes next, which includes the quotes and the colon.
   mut takes(key: string): bool {
     unsafe {
-      const found = this.length - this.at >= key.length
-        && memcmp(__address(this.text[this.at]), key._bytes._items, key.length) == 0;
-      if (found) this.at += key.length;
-      return found;
+      const length = key.length;
+      if (this.length - this.at < length) return false;
+      const here = __address(this.text[this.at]);
+      const bytes = key._bytes._items;
+      if (length < 8) {
+        if (memcmp(here, bytes, length) != 0) return false;
+      } else {
+        // Eight at once, and the last eight, which overlap others in most keys.
+        for (let i = 0; i < length - 8; i += 8) if (eightBytes(here, i) != eightBytes(bytes, i)) return false;
+        if (eightBytes(here, length - 8) != eightBytes(bytes, length - 8)) return false;
+      }
+      this.at += length;
+      return true;
     }
   }
 
@@ -381,6 +432,151 @@ struct Reader {
   }
 }
 
+/// How many unused bytes a `Writer` always has. That is more than a number and what stands around it need, so only texts
+/// and each step of an object or array have to see to it.
+const SPARE = 128;
+
+/// JSON being written.
+struct Writer {
+  bytes: Ptr<u8>
+  length: i64
+  room: i64
+
+  static new(): Writer { return { bytes: takeBox(512), length: 0, room: 512 }; }
+
+  mut drop() { unsafe { if (this.room > 0) freeBox(this.bytes, this.room); } }
+
+  /// What was written. Nothing can be written after that.
+  mut text(): string {
+    unsafe {
+      if (this.length <= 1024) return __text(this.bytes, this.length).clone();
+      let text = "";
+      __write(text._bytes, { _items: this.bytes, length: this.length, _room: this.room });
+      this.room = 0;
+      return text;
+    }
+  }
+
+  /// Makes room for `more` bytes in addition to the spare ones.
+  mut reserve(more: i64) { if (this.room - this.length < more + SPARE) this.enlarge(this.length + more + SPARE); }
+
+  mut enlarge(least: i64) {
+    __noInline();
+    unsafe {
+      const grown = grow(this.bytes, this.length, this.room, least);
+      this.bytes = grown.items;
+      this.room = grown.room;
+    }
+  }
+
+  /// Where the next byte goes.
+  end(): Ptr<u8> { unsafe { return __address(this.bytes[this.length]); } }
+
+  mut byte(byte: u8) {
+    unsafe { this.end()[0] = byte; }
+    this.length += 1;
+  }
+
+  /// Adds something short that is known to be JSON.
+  mut add(text: string) {
+    unsafe { memcpy(this.end(), text._bytes._items, text.length); }
+    this.length += text.length;
+  }
+
+  /// Ends an object or array that began at `start`. In front of each of its parts is a comma, and the first of those
+  /// becomes the opening bracket.
+  mut finish(start: i64, first: u8, last: u8) {
+    this.reserve(0);
+    if (this.length == start) this.byte(first);
+    else unsafe { this.bytes[start] = first; }
+    this.byte(last);
+  }
+
+  /// Adds a text in quotes. Copies 16 bytes at once and looks at them on the way. The last ones are covered by two
+  /// copies that overlap, so that nothing after the text is read.
+  mut quoted(text: string) {
+    const length = text.length;
+    this.reserve(length);
+    unsafe {
+      const from = text._bytes._items;
+      this.end()[0] = "\"";
+      const to = __address(this.end()[1]);
+      if (length >= 16) {
+        const last = length - 16;
+        for (let at = 0; at < last; at += 16) {
+          memcpy(__address(to[at]), __address(from[at]), 16);
+          const plain = amy_plainText(__address(from[at]));
+          if (plain < 16) { this.escaped(text, at + plain); return; }
+        }
+        memcpy(__address(to[last]), __address(from[last]), 16);
+        const plain = amy_plainText(__address(from[last]));
+        if (plain < 16) { this.escaped(text, last + plain); return; }
+      } else {
+        // Spaces, which are plain, where there is no text.
+        let a: u64 = 0x2020202020202020;
+        let b = a;
+        if (length >= 8) {
+          a = eightBytes(from, 0);
+          b = eightBytes(from, length - 8);
+          putEight(to, a);
+          putEight(__address(to[length - 8]), b);
+        } else if (length >= 4) {
+          let c: u32 = 0;
+          let d: u32 = 0;
+          memcpy(__address(c) as Ptr<u8>, from, 4);
+          memcpy(__address(d) as Ptr<u8>, __address(from[length - 4]), 4);
+          memcpy(to, __address(c) as Ptr<u8>, 4);
+          memcpy(__address(to[length - 4]), __address(d) as Ptr<u8>, 4);
+          a = c as u64 | (d as u64) << 32;
+        } else if (length > 0) {
+          const middle = length >> 1;
+          to[0] = from[0];
+          to[middle] = from[middle];
+          to[length - 1] = from[length - 1];
+          a = a << 24 | (from[0] as u64) << 16 | (from[middle] as u64) << 8 | from[length - 1] as u64;
+        }
+        if (!amy_arePlain(a, b)) { this.escaped(text, 0); return; }
+      }
+      to[length] = "\"";
+      this.length += length + 2;
+    }
+  }
+
+  /// Finishes a text of which the first `plain` bytes are copied already, and there is room for the others.
+  mut escaped(text: string, plain: i64) {
+    __noInline();
+    unsafe {
+      const from = text._bytes._items;
+      this.length += 1 + plain;
+      let at = plain;
+      while (at < text.length) {
+        const byte = from[at];
+        if (byte < " " || byte == "\"" || byte == "\\") {
+          // Up to six bytes instead of one.
+          this.reserve(text.length - at + 5);
+          const letter = byte < " " ? "uuuuuuuubtnufruuuuuuuuuuuuuuuuuu"[byte] : byte;
+          this.byte("\\");
+          this.byte(letter);
+          if (letter == "u") {
+            this.add(byte < 16 ? "000" : "001");
+            this.byte("0123456789abcdef"[byte & 15]);
+          }
+          at++;
+        } else if (text.length - at >= 16) {
+          memcpy(this.end(), __address(from[at]), 16);
+          const more = amy_plainText(__address(from[at]));
+          this.length += more;
+          at += more;
+        } else {
+          this.byte(byte);
+          at++;
+        }
+      }
+      this.byte("\"");
+    }
+  }
+}
+
 /// A copy of `length` bytes. Copies 16 at once, which is why there have to be that many after the last, and which for
 /// the short texts that most are takes less time than finding out how to copy exactly as many.
 function copyShort(from: Ptr<u8>, length: i64): string {
@@ -440,22 +636,13 @@ struct Seen {
 // `_readJson` fills in a value whose memory is all zeros. That is a value already, if an empty one, so nothing special
 // has to happen when an error leaves it half done.
 
-/// Exchanges the comma in front of the first item for the opening bracket.
-function finishList(mut out: string, start: i64, first: u8, last: u8) {
-  unsafe {
-    if (out.length == start) out._add(1)[0] = first;
-    else out._bytes[start] = first;
-    out._add(1)[0] = last;
-  }
-}
-
 extend bool {
   mut _readJson(mut json: Reader) throws {
     try json.next();
     if (json.word("true")) this = true;
     else if (!json.word("false")) throw json.unexpected("`true` or `false`");
   }
-  _writeJson(mut out: string) { this.format(mut out); }
+  _writeJson(mut out: Writer) { out.add(this ? "true" : "false"); }
 }
 
 extend i8 { mut _readJson(mut json: Reader) throws { this = (try json.integer(-128, 127)) as i8; } }
@@ -466,76 +653,43 @@ extend u8 { mut _readJson(mut json: Reader) throws { this = (try json.integer(0,
 extend u16 { mut _readJson(mut json: Reader) throws { this = (try json.integer(0, 65535)) as u16; } }
 extend u32 { mut _readJson(mut json: Reader) throws { this = (try json.integer(0, 4294967295)) as u32; } }
 extend u64 { mut _readJson(mut json: Reader) throws { this = (try json.integer(0, 18446744073709551615)) as u64; } }
-extend i8 { _writeJson(mut out: string) { this.format(mut out); } }
-extend i16 { _writeJson(mut out: string) { this.format(mut out); } }
-extend i32 { _writeJson(mut out: string) { this.format(mut out); } }
-extend i64 { _writeJson(mut out: string) { this.format(mut out); } }
-extend u8 { _writeJson(mut out: string) { this.format(mut out); } }
-extend u16 { _writeJson(mut out: string) { this.format(mut out); } }
-extend u32 { _writeJson(mut out: string) { this.format(mut out); } }
-extend u64 { _writeJson(mut out: string) { this.format(mut out); } }
+extend i8 { _writeJson(mut out: Writer) { (this as i64)._writeJson(mut out); } }
+extend i16 { _writeJson(mut out: Writer) { (this as i64)._writeJson(mut out); } }
+extend i32 { _writeJson(mut out: Writer) { (this as i64)._writeJson(mut out); } }
+extend i64 {
+  _writeJson(mut out: Writer) {
+    if (this < 0) out.byte("-");
+    // The smallest i64 has no positive counterpart, but its wrapped bits read as u64 do.
+    (this < 0 ? -this as u64 : this as u64)._writeJson(mut out);
+  }
+}
+extend u8 { _writeJson(mut out: Writer) { (this as u64)._writeJson(mut out); } }
+extend u16 { _writeJson(mut out: Writer) { (this as u64)._writeJson(mut out); } }
+extend u32 { _writeJson(mut out: Writer) { (this as u64)._writeJson(mut out); } }
+extend u64 { _writeJson(mut out: Writer) { out.length += writeWhole(out.end(), this); } }
 
 extend f64 {
   mut _readJson(mut json: Reader) throws { this = try json.number(); }
   /// JSON has no infinity and no NaN. As in JavaScript, both become `null`.
-  _writeJson(mut out: string) { if (this - this == 0.0) this.format(mut out); else out.push("null"); }
+  _writeJson(mut out: Writer) {
+    let value = this;
+    if (value - value != 0.0) { out.add("null"); return; }
+    unsafe { out.length += writeFloat(out.end(), value, (__address(value) as Ptr<u64>)[0], 52, -1074); }
+  }
 }
 extend f32 {
   mut _readJson(mut json: Reader) throws { this = (try json.number()) as f32; }
-  _writeJson(mut out: string) { if (this - this == 0.0) this.format(mut out); else out.push("null"); }
+  _writeJson(mut out: Writer) {
+    let value = this;
+    if (value - value != 0.0) { out.add("null"); return; }
+    unsafe { out.length += writeFloat(out.end(), value, (__address(value) as Ptr<u32>)[0], 23, -149); }
+  }
 }
 
 extend string {
   mut _readJson(mut json: Reader) throws { this = try json.string(); }
 
-  _writeJson(mut out: string) {
-    // With zeros at the end, here as well.
-    out._outside(this.length + 18);
-    out.push("\"");
-    unsafe {
-      const to = __address(out._bytes._items[out.length]);
-      memcpy(to, this._bytes._items, this.length);
-      memset(__address(to[this.length]), 0, 16);
-      let at = 0;
-      let plain = 16;
-      while (plain == 16) { plain = amy_plainText(__address(to[at])); at += plain; }
-      out._bytes.length += at;
-      if (at < this.length) escapeRest(mut out, this.slice(at, this.length));
-    }
-    out.push("\"");
-  }
-}
-
-/// Writes `text`, which starts with something that has to be written in another way.
-function escapeRest(mut out: string, text: string) {
-  __noInline();
-  let at = 0;
-  while (at < text.length) {
-    const byte = text[at];
-    const letter = byte < " " ? "uuuuuuuubtnufruuuuuuuuuuuuuuuuuu"[byte] : byte;
-    out.push("\\");
-    unsafe { out._add(1)[0] = letter; }
-    if (letter == "u") {
-      out.push(byte < 16 ? "000" : "001");
-      unsafe { out._add(1)[0] = "0123456789abcdef"[byte & 15]; }
-    }
-    const next = nextSpecial(text, at + 1);
-    out.push(text.slice(at + 1, next));
-    at = next;
-  }
-}
-
-/// The first position after `from` with a byte that cannot simply be copied, or the end.
-function nextSpecial(text: string, from: i64): i64 {
-  let at = from;
-  let plain = 16;
-  while (plain == 16 && at + 16 <= text.length) {
-    unsafe { plain = amy_plainText(__address(text._bytes._items[at])); }
-    at += plain;
-  }
-  if (plain < 16) return at;
-  while (at < text.length && text[at] >= " " && text[at] != "\"" && text[at] != "\\") at++;
-  return at;
+  _writeJson(mut out: Writer) { out.quoted(this); }
 }
 
 extend<T> T | null {
@@ -547,7 +701,7 @@ extend<T> T | null {
       this = value;
     }
   }
-  _writeJson(mut out: string) { if (this == null) out.push("null"); else this._writeJson(mut out); }
+  _writeJson(mut out: Writer) { if (this == null) out.add("null"); else this._writeJson(mut out); }
   _needed(): bool { return false; }
 }
 
@@ -563,10 +717,14 @@ extend<T> T[] {
     }
   }
 
-  _writeJson(mut out: string) {
+  _writeJson(mut out: Writer) {
     const start = out.length;
-    for (const item of this) { out.push(","); item._writeJson(mut out); }
-    finishList(mut out, start, "[", "]");
+    for (const item of this) {
+      out.reserve(0);
+      out.byte(",");
+      item._writeJson(mut out);
+    }
+    out.finish(start, "[", "]");
   }
 }
 
@@ -584,15 +742,16 @@ extend<V> Map<string, V> {
     }
   }
 
-  _writeJson(mut out: string) {
+  _writeJson(mut out: Writer) {
     const start = out.length;
     for (const [key, value] of this) {
-      out.push(",");
-      key._writeJson(mut out);
-      out.push(":");
+      out.reserve(0);
+      out.byte(",");
+      out.quoted(key);
+      out.byte(":");
       value._writeJson(mut out);
     }
-    finishList(mut out, start, "{", "}");
+    out.finish(start, "{", "}");
   }
 }
 
@@ -634,13 +793,14 @@ extend<T> T {
     }
   }
 
-  _writeJson(mut out: string) {
+  _writeJson(mut out: Writer) {
     const start = out.length;
     for (const key in this) {
-      out.push(",\"" + key + "\":");
+      out.reserve(key.length);
+      out.add(",\"" + key + "\":");
       this[key]._writeJson(mut out);
     }
-    finishList(mut out, start, "{", "}");
+    out.finish(start, "{", "}");
   }
 
   /// Whether a field of this type cannot be left out.

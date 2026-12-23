@@ -173,6 +173,11 @@ and parts of strings need no copy.
 in which they are declared, and only looks further where that is wrong. A value starts as zeros, which already are an
 empty array, text or map, or null. So an error in the middle frees it like any other value.
 
+**Reading JSON guesses, and checks the guess.** Where the next part starts depends on where the last one ends, so a
+processor would do one after the other. But it goes on with what it expects while a comparison is still running. So the
+reader does not count the spaces in front of a line: it expects as many as its depth calls for, and compares them. The
+same goes for names of fields. If a guess is wrong, it counts.
+
 **Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline
 anything.
 
