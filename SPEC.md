@@ -296,6 +296,8 @@ A terminal shows every printed line at once. A file or another program gets them
 the program waits for input or a request, and when it ends, however it does. The same happens before every call of a C
 function, except for those that only take and return `f32` and `f64`.
 
+`printError(x)` writes to standard error instead, at once.
+
 ## Arrays
 
 `[a, b]` makes an array; an empty one needs a type. `xs[i]` stops the program with a panic if there is

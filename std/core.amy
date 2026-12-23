@@ -1116,6 +1116,15 @@ export function print<T>(value: T) {
   printLine(line);
 }
 
+/// Writes a value and a line break to standard error at once, and before that everything that was printed.
+export function printError<T>(value: T) {
+  let line = "";
+  value.format(mut line);
+  line.push("\n");
+  flush();
+  writeAll(2, line._bytes);
+}
+
 /// An empty text with the memory of the last line. It is taken out of `Output`, because a `format` of the program can
 /// print something itself.
 function takeLine(): string {

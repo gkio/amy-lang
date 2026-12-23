@@ -61,3 +61,16 @@ fn writes_before_it_waits() {
     assert_eq!(rest, "hello Ann\n");
     assert!(child.wait().unwrap().success());
 }
+
+/// Errors go somewhere else, and after what was printed before them.
+#[test]
+fn writes_errors_in_order() {
+    let mut command = amy("errors", "print(1)\nprintError(`${2} is wrong`)\nprint(3)\n");
+    let output = command.output().unwrap();
+    assert_eq!((&output.stdout[..], &output.stderr[..]), (&b"1\n3\n"[..], &b"2 is wrong\n"[..]));
+    // Both into one file, as a terminal shows them.
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("print_errors.txt");
+    let file = std::fs::File::create(&path).unwrap();
+    assert!(command.stdout(file.try_clone().unwrap()).stderr(file).status().unwrap().success());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "1\n2 is wrong\n3\n");
+}
