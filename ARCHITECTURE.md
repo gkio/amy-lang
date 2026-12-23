@@ -12,7 +12,8 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | --- | --- |
 | `build.rs` | loads files and their imports, runs the steps, calls `clang` |
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
-| `watch.rs` | runs a program again whenever one of its files changes |
+| `load.rs` | runs object files from memory on Macs with Apple's processors |
+| `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
 | `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
 | `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
 | `check/fail.rs` | `throw`, `try` and `catch` |
@@ -31,6 +32,18 @@ The price is build time: of the 61 ms it takes to build a program that prints on
 `clang`, and of the 109 ms for `examples/wc.amy`, 105. So `amy run` builds a program only once: the name of
 the executable is a hash of the LLVM IR and of the `clang` command. Everything before `clang` runs every
 time, which takes a few milliseconds and leaves no question about which files a program depends on.
+
+**`run` and `watch` need no executable on a Mac.** macOS examines every new executable before its first start, which
+takes about 0.2 s, more than compiling most programs. It does not examine what a process writes into its own memory. So
+there, `clang` only makes an object file, and a new `amy` process puts it into memory, fills in the addresses and calls
+its `main`, as `tcc -run` and LLVM's JITLink do. It knows the few kinds of sections and relocations that Amy programs
+have. If there is anything else, it links an executable after all. Programs are as fast as from an executable, since the
+machine code is the same.
+
+**`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
+`tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
+`run` and `build` optimize. The next `clang` is started before there is anything to compile, because starting it takes
+as long as compiling a small program.
 
 **LLVM is told what it cannot see.** Every read of the address or length of an array carries a tag, and so does
 every access to a number in an array or a struct. LLVM then knows that changing a number cannot change a

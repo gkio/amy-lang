@@ -177,9 +177,9 @@ process. The first start of a *new* file takes 65 to 110 ms in all of them, beca
 
 **`amy run` starts from source, like Bun, and a little faster**, as long as the source has not changed. It keeps
 the programs it builds. Checking the source and finding the program takes about 5 ms more than starting the
-program itself. After a change, this program takes about 240 ms, which is much slower than Bun: Amy needs
-5 ms of it, clang 32, linking 54 and macOS's check of the new file 61. `go run` takes 70 ms if nothing
-changed.
+program itself. After a change, this program takes about 50 ms, most of it in clang. On Macs with Apple's
+processors, `amy run` loads the machine code into memory and starts it there. An executable would have to be linked
+and then checked by macOS, which made it 300 ms. `go run` makes one, and takes 70 ms if nothing changed.
 
 ## Web servers
 

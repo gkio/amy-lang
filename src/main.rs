@@ -3,10 +3,13 @@ mod build;
 mod cache;
 mod check;
 mod codegen;
+mod events;
 mod hir;
 mod intern;
 mod layout;
 mod lex;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod load;
 mod parse;
 mod pool;
 mod powers;
@@ -14,15 +17,16 @@ mod source;
 mod types;
 mod watch;
 
-use build::Loads;
+use build::{Loads, Mode};
 use std::convert::Infallible;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   amy run <file.amy> [args...]     compile if anything changed, and run
-  amy watch <file.amy> [args...]   the same, and again whenever a file of the program changes
+  amy watch <file.amy> [args...]   run, and again whenever a file of the program changes. It compiles
+                                   without optimizing, to start sooner
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
 
@@ -46,11 +50,15 @@ fn main() -> ExitCode {
     if sanitize {
         args.remove(1);
     }
+    let mode = if sanitize { Mode::Sanitized } else { Mode::Fast };
     let result = match args[..] {
-        ["run", file, ref rest @ ..] => run(file, sanitize, rest).map(|never| match never {}),
+        // Not for people: how `run` and `watch` start what they compiled.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        ["load", ref program @ ..] if !program.is_empty() => load::run(program).map(|never| match never {}),
+        ["run", file, ref rest @ ..] => run(file, mode, rest).map(|never| match never {}),
         ["watch", file, ref rest @ ..] => watch::watch(file, sanitize, rest).map(|never| match never {}),
-        ["build", file] => build(file, sanitize, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
-        ["build", file, "-o", output] => build(file, sanitize, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
+        ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
         ["ir", file] => compile(file, sanitize, &mut Vec::new()).map(|ir| {
             print!("{ir}");
             ExitCode::SUCCESS
@@ -70,15 +78,15 @@ fn compile(file: &str, sanitize: bool, loads: &mut Loads) -> Result<String, Stri
     on_big_stack(|| build::compile(file, sanitize, loads))
 }
 
-fn build(file: &str, sanitize: bool, output: &Path) -> Result<(), String> {
-    let ir = compile(file, sanitize, &mut Vec::new())?;
-    build::link(&ir, output, sanitize)
+fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
+    let ir = compile(file, mode == Mode::Sanitized, &mut Vec::new())?;
+    build::finish(build::start(&mut build::clang(mode), output)?, &ir)
 }
 
-fn run(file: &str, sanitize: bool, args: &[&str]) -> Result<Infallible, String> {
-    let ir = compile(file, sanitize, &mut Vec::new())?;
-    let program = cache::program(&ir, sanitize)?;
+fn run(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
+    let ir = compile(file, mode == Mode::Sanitized, &mut Vec::new())?;
+    let mut program = cache::Programs::new(mode)?.program(&ir)?;
     // Returns only if the program cannot take the place of this process.
-    let error = Command::new(&program).args(args).exec();
-    Err(format!("error: cannot run {}: {error}\n", program.display()))
+    let error = program.args(args).exec();
+    Err(format!("error: cannot run {}: {error}\n", program.get_program().display()))
 }

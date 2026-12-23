@@ -73,7 +73,7 @@ cargo build --release
 | Command | |
 | --- | --- |
 | `amy run file.amy [args]` | compile if anything changed, and run |
-| `amy watch file.amy [args]` | the same, and again whenever a file of the program changes |
+| `amy watch file.amy [args]` | run, and again whenever a file of the program changes; compiled without optimizing, to start sooner |
 | `amy build file.amy -o out` | make a native binary |
 | `amy ir file.amy` | show the generated LLVM IR |
 
@@ -109,7 +109,7 @@ connects their functions in 0.48 s with 72 MB, on one core. TypeScript 7 in Go t
 them, on several cores and with 964 MB.
 
 **Cold start.** A program that prints one line takes 3 ms, as in Rust and C++. From source, `amy run` takes 8 ms if
-nothing changed since the last run and about 240 ms after a change; Bun takes 14 ms and Node 36 ms.
+nothing changed since the last run and about 50 ms after a change; Bun takes 14 ms and Node 36 ms.
 
 **Web server.** On one thread, Amy answers 96,512 requests a second, `hyper` for Rust 89,424, Bun 75,872 and Node 54,064.
 It uses 1.8 MB of memory, Bun 31 MB, and gives its first answer 4 ms after it is started, Bun after 15 ms.

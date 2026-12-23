@@ -75,3 +75,32 @@ unsafe { print(`${word()} ${getpid()}`); sleep(1000); }\n";
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn leaves_nothing_behind() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("watch-end-test");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let main = folder.join("main.amy");
+    let program = |text: &str| {
+        format!("extern function getpid(): i32\nextern function sleep(seconds: i32): i32\nunsafe {{ print(`{text} ${{getpid()}}`); sleep(1000) }}\n")
+    };
+    for signal_name in ["-HUP", "-TERM"] {
+        fs::write(&main, program("one")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+        let mut amy = command.env("XDG_CACHE_HOME", &folder).arg("watch").arg(&main).stdout(Stdio::piped()).spawn().unwrap();
+        let output = lines(amy.stdout.take().unwrap());
+        output.recv_timeout(PATIENCE).unwrap();
+        // Someone may clean up while it runs.
+        fs::remove_dir_all(folder.join("amy")).unwrap();
+        fs::write(&main, program("two")).unwrap();
+        let line = output.recv_timeout(PATIENCE).unwrap();
+        let id = line.strip_prefix("two ").unwrap();
+
+        assert!(signal(&amy.id().to_string(), signal_name));
+        amy.wait().unwrap();
+        assert!(!signal(id, "-0"), "the program runs on after {signal_name}");
+        let files: Vec<_> = fs::read_dir(folder.join("amy")).unwrap().map(|file| file.unwrap().file_name()).collect();
+        assert!(!files.iter().any(|name| name.to_string_lossy().contains("unfinished")), "{files:?}");
+    }
+}

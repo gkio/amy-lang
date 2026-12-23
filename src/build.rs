@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::SystemTime;
 
 /// The files a program was read from, or should have been, each as it was right before that.
@@ -117,32 +117,62 @@ impl Loader<'_> {
     }
 }
 
+/// What the machine code should be good at.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Fast,
+    /// Is ready up to eight times sooner, and runs 2 to 50 times slower.
+    Quick,
+    /// Reports invalid memory accesses and leaks.
+    Sanitized,
+}
+
 /// The command that makes an executable from LLVM IR, without the files.
-pub fn clang(sanitize: bool) -> Command {
+pub fn clang(mode: Mode) -> Command {
     let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
-    clang.args(if sanitize {
-        // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
-        &["-O0", "-fsanitize=address"][..]
-    } else {
+    clang.args(match mode {
         // Without the last option, LLVM runs several rounds at a time of loops it cannot vectorise, and
         // computes how many there will be before each start. Short loops then cost more to start than to run.
-        &["-O3", "-mllvm", "-force-target-max-scalar-interleave=1"]
+        Mode::Fast => &["-O3", "-mllvm", "-force-target-max-scalar-interleave=1"][..],
+        Mode::Quick => &["-O0"],
+        // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
+        Mode::Sanitized => &["-O0", "-fsanitize=address"],
     });
     // The module names no target, so clang fills in the host's; that is what the flag accepts.
     clang.arg("-Wno-override-module");
     clang
 }
 
-/// Optimizes and links `ir` into an executable at `output`.
-pub fn link(ir: &str, output: &Path, sanitize: bool) -> Result<(), String> {
-    let mut clang = clang(sanitize);
-    let name = clang.get_program().display().to_string();
-    let command = clang.args(["-x", "ir", "-", "-o"]).arg(output).stdin(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| format!("error: cannot run `{name}`: {e}\n"))?;
-    let written = child.stdin.take().unwrap().write_all(ir.as_bytes());
-    let status = child.wait().map_err(|e| format!("error: {name}: {e}\n"))?;
-    if !status.success() || written.is_err() {
-        return Err(format!("error: {name} rejected the generated code; this is a bug in amy\n"));
+/// Starts `clang`, which then waits for the IR to make `output` from.
+pub fn start(clang: &mut Command, output: &Path) -> Result<Child, String> {
+    let command = clang.args(["-x", "ir", "-", "-o"]).arg(output).stdin(Stdio::piped()).stderr(Stdio::piped());
+    command.spawn().map_err(|e| format!("error: cannot run `{}`: {e}\n", command.get_program().display()))
+}
+
+/// Gives `ir` to a started clang and waits until its output is complete.
+pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
+    let written = clang.stdin.take().expect("`start` makes a pipe").write_all(ir.as_bytes());
+    let output = clang.wait_with_output().map_err(|e| format!("error: clang: {e}\n"))?;
+    if !output.status.success() || written.is_err() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{said}error: clang could not compile the generated code\n"));
     }
     Ok(())
+}
+
+/// Makes an executable of an object file and returns its path. One that is there already is taken.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn link(object: &Path) -> Result<PathBuf, String> {
+    let object = object.canonicalize().map_err(|e| format!("error: cannot read {}: {e}\n", object.display()))?;
+    let executable = object.with_extension("linked");
+    if !executable.exists() {
+        let unfinished = object.with_extension(std::process::id().to_string());
+        let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
+        let status = clang.arg(&object).arg("-o").arg(&unfinished).status().map_err(|e| format!("error: cannot run clang: {e}\n"))?;
+        if !status.success() {
+            return Err(format!("error: clang cannot make a program of {}\n", object.display()));
+        }
+        std::fs::rename(&unfinished, &executable).map_err(|e| format!("error: cannot write {}: {e}\n", executable.display()))?;
+    }
+    Ok(executable)
 }
