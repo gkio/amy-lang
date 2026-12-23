@@ -1,0 +1,20 @@
+struct Named { name: string, size: i64 }
+function stop(): never { panic("no number") }
+function add(mut list: string[], own text: string, n: i64): i64 { list.push(text); return n }
+function pick(kind: i64, mut list: string[], own text: string): i64 {
+  if (kind == 1) return stop()
+  if (kind == 2) return add(mut list, text, stop())
+  if (kind == 3 && stop() > 0) return 3
+  if (kind == 4) { const made: Named = { name: text, size: stop() }; return made.size }
+  if (kind == 5) { let n: i64 = stop(); n += stop(); return n }
+  if (kind == 6) while (stop() == 1) list.push("never")
+  if (kind == 7) return list[stop()].length + -stop()
+  return kind
+}
+let list = ["a" + 1]
+let sum = 0
+for (let kind = 8; kind < 12; kind++) sum += pick(kind, mut list, "b" + kind)
+print(sum)
+//= 38
+print(pick(list.length + 1, mut list, "c" + 1))
+//! no number

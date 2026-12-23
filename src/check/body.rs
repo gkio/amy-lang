@@ -57,7 +57,8 @@ impl Checker<'_> {
                 if ty == NULL {
                     return err(span, format!("`{name}` needs a type; `null` alone does not say which"));
                 }
-                if ty == VOID {
+                // `never` is also what a function has that failed to check, which is reported already.
+                if ty == VOID || (ty == NEVER && self.errors.is_empty()) {
                     return err(span, format!("`{name}` would hold no value"));
                 }
                 let mut init = init.unwrap();
@@ -310,17 +311,6 @@ impl Checker<'_> {
             ExprKind::Unary(_, a) => self.is_literal(a),
             _ => false,
         }
-    }
-
-    fn operands(&mut self, op: BinOp, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>) -> Res<(E, E)> {
-        let (a, b) = self.pair(a, b, hint, None)?;
-        // `+` with a string on one side takes anything on the other.
-        if op == BinOp::Add && (a.ty == STR || b.ty == STR) {
-            return Ok((a, b));
-        }
-        self.require_present(&a)?;
-        self.require_present(&b)?;
-        self.join(a, b)
     }
 
     /// Checks two expressions, letting a literal on either side take the type of the other.
@@ -617,6 +607,9 @@ impl Checker<'_> {
 
     fn unary(&mut self, op: UnOp, a: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
         let a = self.expr(a, hint)?;
+        if a.ty == NEVER {
+            return Ok(a);
+        }
         let ok = match op {
             UnOp::Not => a.ty == BOOL,
             UnOp::Neg => self.types.is_signed(a.ty),
@@ -655,10 +648,23 @@ impl Checker<'_> {
             return Ok(if op == Eq { null } else { not(null) });
         }
         let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
-        let (a, b) = self.operands(op, a, b, if compares { None } else { hint })?;
+        let (a, b) = self.pair(a, b, if compares { None } else { hint }, None)?;
+        // `+` with a string on one side takes anything on the other.
         if op == Add && (a.ty == STR || b.ty == STR) {
             return self.concat(a, b, span);
         }
+        self.operate(op, a, b, span)
+    }
+
+    /// Applies an operator to two values that are not null.
+    fn operate(&mut self, op: BinOp, a: E, b: E, span: Span) -> Res<E> {
+        use BinOp::*;
+        self.require_present(&a)?;
+        self.require_present(&b)?;
+        if a.ty == NEVER || b.ty == NEVER {
+            return Ok(node(K::Block(vec![a, b]), NEVER, span));
+        }
+        let (a, b) = self.join(a, b)?;
         let ty = a.ty;
         if let (Eq | Ne, STR) = (op, ty) {
             let same = self.call_core("sameText", vec![a, b], span)?;
@@ -672,7 +678,8 @@ impl Checker<'_> {
         if !ok {
             return err(span, format!("this operator does not apply to {}", self.show(ty)));
         }
-        Ok(node(K::Bin(op, a.into(), b.into()), if compares { BOOL } else { ty }, span))
+        let ty = if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) { BOOL } else { ty };
+        Ok(node(K::Bin(op, a.into(), b.into()), ty, span))
     }
 
     /// The other operand, if one of them is the literal `null`.
@@ -702,11 +709,14 @@ impl Checker<'_> {
             let value = self.expr(value, None)?;
             return self.call_method(value, "format", vec![target], span);
         }
-        let combined = self.binary(op, place, value, Some(target.ty), span)?;
-        let K::Bin(_, a, b) = combined.k else { unreachable!("arithmetic lowers to Bin") };
+        let ty = target.ty;
+        let value = self.expr(value, Some(ty))?;
+        let combined = self.operate(op, target, value, span)?;
+        // Otherwise the value never arrives.
+        let K::Bin(_, a, b) = combined.k else { return Ok(combined) };
         if !a.is_place() {
             // The left side had to widen, so the result would not fit back into it.
-            return err(span, format!("cannot store {} in {}; convert it with `as`", self.show(b.ty), self.show(target.ty)));
+            return err(span, format!("cannot store {} in {}; convert it with `as`", self.show(b.ty), self.show(ty)));
         }
         Ok(node(K::OpAssign(op, a, b), VOID, span))
     }

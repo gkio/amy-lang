@@ -180,8 +180,8 @@ impl Pass<'_, '_> {
                 }
                 self.value(result)?;
             }
-            K::Let(..) => unreachable!("declarations are statements"),
-            _ => {
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void => {}
+            K::Un(..) | K::Bin(..) | K::Cast(_) | K::View(..) | K::Struct(_) => {
                 let mut result = Ok(());
                 e.each_mut(&mut |child| {
                     if result.is_ok() {
@@ -190,6 +190,9 @@ impl Pass<'_, '_> {
                 });
                 result?;
             }
+            K::Let(..) => unreachable!("declarations are statements"),
+            K::Drop(_) | K::Replace(..) => unreachable!("added after the walk"),
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Unwrap(_) | K::Deref(_) => unreachable!("handled as places"),
         }
         self.flow.dead |= e.ty == NEVER;
         Ok(())
@@ -407,8 +410,13 @@ impl Pass<'_, '_> {
             K::Seq(_, inner) | K::Field(inner, _) | K::Index(inner, _) | K::Unwrap(inner) | K::Deref(inner) => {
                 self.sources(inner, holder);
             }
-            // What is left is no borrow, or one of something that is never freed.
-            _ => {}
+            // The same goes for a borrow made from one.
+            K::View(..) | K::Intrinsic(..) => {}
+            // Text in the program itself is never freed.
+            K::Str(_) => {}
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
+            | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
+            | K::Block(_) | K::Return(_) | K::Break | K::Continue => {}
         }
     }
 

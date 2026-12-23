@@ -98,14 +98,14 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         instance_ids: HashMap::new(),
         f: Frame::new(VOID),
         errors: Vec::new(),
-        endless: false,
+        endless: None,
     };
     c.declare_items();
     c.module = modules.len() - 1;
     let main = c.main();
     // Checking an instance can add more; the list doubles as the queue.
     let mut next = 0;
-    while next < c.instances.len() && !c.endless {
+    while next < c.instances.len() && c.endless.is_none() {
         if matches!(c.instances[next].state, State::Unchecked) {
             c.function(next);
         }
@@ -115,6 +115,7 @@ pub fn check(modules: &[Loaded]) -> Result<Program, Vec<Diag>> {
         Ok(main) if c.errors.is_empty() => main,
         result => {
             c.errors.extend(result.err());
+            c.errors.truncate(c.endless.map_or(usize::MAX, |before| before + 1));
             // Several callers can run into the same mistake in a callee's declaration.
             c.errors.sort_by_key(|d| d.span.lo);
             c.errors.dedup_by_key(|d| d.span);
@@ -146,8 +147,9 @@ struct Checker<'a> {
     instance_ids: HashMap<(usize, Vec<Ty>), usize>,
     f: Frame,
     errors: Vec<Diag>,
-    /// Set when generic code creates types without end; checking more would never finish.
-    endless: bool,
+    /// Set when generic code creates types without end, to the number of errors before that one. Checking
+    /// more would never finish, and what else is found on the way out only follows from it.
+    endless: Option<usize>,
 }
 
 struct Named {
@@ -228,6 +230,28 @@ impl Frame {
 
 fn node(k: K, ty: Ty, span: Span) -> E {
     E { k, ty, span }
+}
+
+/// If a part of `e` never finishes, the parts after it never run, and `e` never has a value. Then only the
+/// parts up to that one are left, so that nothing asks for a value that does not exist.
+fn stop_early(e: &mut E) {
+    // How many parts run in any case.
+    let certain = match e.k {
+        K::Block(_) => return,
+        K::If(..) | K::Loop { .. } => 1,
+        _ => usize::MAX,
+    };
+    let mut types = Vec::new();
+    e.each(&mut |part| types.push(part.ty));
+    let Some(last) = types.iter().take(certain).position(|ty| *ty == NEVER) else { return };
+    let mut parts = Vec::new();
+    e.each_mut(&mut |part| {
+        if parts.len() <= last {
+            let span = part.span;
+            parts.push(std::mem::replace(part, node(K::Void, VOID, span)));
+        }
+    });
+    (e.k, e.ty) = (K::Block(parts), NEVER);
 }
 
 impl<'a> Checker<'a> {
@@ -481,7 +505,13 @@ impl<'a> Checker<'a> {
 
     /// The return type of a function that does not declare one, found by checking its body.
     fn inferred_return(&mut self, id: usize, targs: &[Ty], span: Span) -> Res<Ty> {
+        if self.endless.is_some() {
+            return Ok(NEVER);
+        }
         let targs = self.solved(targs, id, span)?;
+        for t in &targs {
+            self.complete(*t, span)?;
+        }
         let instance = self.instance(id, targs);
         if matches!(self.instances[instance].state, State::Unchecked) {
             self.function(instance);
@@ -548,6 +578,7 @@ impl<'a> Checker<'a> {
             }
         });
         result?;
+        stop_early(e);
         e.ty = self.types.resolve(e.ty);
         self.complete(e.ty, e.span)?;
         if let K::Int(n) = e.k {
@@ -566,7 +597,7 @@ impl<'a> Checker<'a> {
             let targs = self.solved(targs, *decl, e.span)?;
             *callee = Callee::Fn(self.instance(*decl, targs));
             if self.instances.len() > MAX_INSTANCES {
-                self.endless = true;
+                self.endless.get_or_insert(self.errors.len());
                 return err(e.span, "this generic call keeps creating new types without end");
             }
         }
@@ -653,7 +684,7 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if self.types.depth(t) > MAX_TYPE_DEPTH || self.shapes.fields.len() > MAX_INSTANCES {
-                self.endless = true;
+                self.endless.get_or_insert(self.errors.len());
                 return err(span, format!("this keeps creating larger types without end, such as {}", self.show(t)));
             }
             if matches!(self.types.kind(t), T::Struct(..)) {

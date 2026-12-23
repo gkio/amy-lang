@@ -1,0 +1,5 @@
+struct Two<T> { a: T, b: T }
+function grow<T>(x: T) { const w: Two<T> = { a: x, b: x }; return grow(w) + grow(w.a) }
+const a = grow(1);
+//! 2: this keeps creating larger types without end
+//? one report
