@@ -86,15 +86,15 @@ method, the causes behind the differences, more languages and the raw data.
 
 | | Rust | C++ | Go | Mojo | Bun | Node |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Recursive calls | 1.00 | 1.00 | 1.15 | 1.08 | 1.77 | 3.49 |
-| Integer loop | 1.00 | 1.00 | 1.44 | 2.67 | 3.61 | 15.11 |
-| Prime sieve | 0.98 | 1.18 | 1.07 | 1.07 | 1.36 | 1.71 |
-| Quicksort | 0.98 | 1.00 | 1.10 | 1.06 | 1.87 | 2.13 |
-| Matrix multiplication | 9.50 | **0.80** | 12.52 | 10.85 | 7.02 | 8.28 |
-| Building strings | 1.52 | 1.17 | 2.50 | **0.78** | 3.21 | 5.92 |
-| Searching, replacing, splitting | 1.72 | 1.64 | 1.91 | 1.27 | 1.59 | 3.22 |
-| Counting words in 100 MB | 2.86 | 2.99 | 3.77 | 2.18 | 4.52 | 5.55 |
-| Memory, prime sieve (Amy 6.4 MB) | 6.6 MB | 6.4 MB | 20 MB | 17 MB | 47 MB | 129 MB |
+| Recursive calls | 1.00 | 1.00 | 1.14 | 1.09 | 1.78 | 3.48 |
+| Integer loop | 1.00 | 1.01 | 1.45 | 2.67 | 3.69 | 15.09 |
+| Prime sieve | 0.99 | 1.18 | 1.08 | 1.08 | 1.38 | 1.72 |
+| Quicksort | 0.98 | 1.00 | 1.12 | 1.07 | 1.88 | 2.14 |
+| Matrix multiplication | 9.61 | **0.81** | 12.73 | 10.97 | 7.31 | 8.45 |
+| Building strings | 1.53 | 1.18 | 2.74 | **0.79** | 2.91 | 6.12 |
+| Searching, replacing, splitting | 1.70 | 1.57 | 1.78 | 1.13 | 1.64 | 3.11 |
+| Counting words in 100 MB | 2.99 | 3.06 | 4.00 | 2.17 | 4.81 | 5.87 |
+| Memory, prime sieve (Amy 6.4 MB) | 6.6 MB | 6.4 MB | 20 MB | 17 MB | 37 MB | 129 MB |
 
 In most plain calculations Amy is as fast as Rust and C++, since LLVM compiles all three. Loops over arrays of
 arrays are fast as they are usually written, where Rust needs a different way of writing them, and then is as fast.
@@ -102,12 +102,12 @@ In working with text, Amy has a faster library, and one loop that LLVM vectorise
 a thousand times faster than Bun, and for code like this nothing can be, since Bun compiles hot loops to
 machine code too.
 
-**Cold start.** A program that prints one line takes 4 ms, as in Rust and C++. From source, `amy run` takes 9 ms if
-nothing changed since the last run and about 240 ms after a change; Bun takes 11 ms and Node 39 ms.
+**Cold start.** A program that prints one line takes 5 ms, as in Rust and C++. From source, `amy run` takes 11 ms if
+nothing changed since the last run and about 240 ms after a change; Bun takes 19 ms and Node 48 ms.
 
-**Web server.** On one thread, Amy needs as many cycles per request as `hyper` for Rust, 18 % fewer than Bun and
-44 % fewer than Node. It uses 1.7 MB of memory, Bun 44 MB. It gives its first answer 4 ms after it is started,
-Bun after 12 ms, Hono after 17 ms, Elysia after 42 ms and Node after 57 ms.
+**Web server.** On one thread, Amy needs somewhat fewer cycles per request than `hyper` for Rust, 22 % fewer than Bun and
+50 % fewer than Node. It uses 1.7 MB of memory, Bun 28 MB. It gives its first answer 5 ms after it is started,
+Bun after 18 ms, Hono after 23 ms, Elysia after 52 ms and Node after 63 ms.
 
 ## Status
 
