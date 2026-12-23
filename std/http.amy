@@ -178,6 +178,8 @@ struct Connection {
   received: string
   /// The end of an answer that the client was too slow to take.
   unsent: string
+  /// How much of `unsent` is sent after all.
+  sent: i64
   /// Whether to close it once everything is sent.
   closing: bool
   /// Whether everything is sent and the client knows. Closing at once would make the system throw
@@ -197,8 +199,9 @@ export struct Server {
   _busy: bool
   _received: string
   _answers: string
-  /// How much of `_received` is dealt with.
+  /// How much of `_received` is dealt with, and how much of `_answers` is sent.
   _done: i64
+  _sent: i64
   /// Number of the last request handed out, and whether it still needs an answer.
   _number: i64
   _waiting: bool
@@ -302,7 +305,7 @@ export struct Server {
         amy_neverWait(file);
         // It has probably sent something already.
         this._sockets.push({ file: file, wanted: canRead(), ready: canRead() });
-        this._connections.push({ received: "", unsent: "", closing: false, finished: false });
+        this._connections.push({ received: "", unsent: "", sent: 0, closing: false, finished: false });
       }
     }
   }
@@ -314,6 +317,7 @@ export struct Server {
     this._busy = true;
     if (this._connections[at].unsent.length > 0) {
       exchange(mut this._answers, mut this._connections[at].unsent);
+      this._sent = this._connections[at].sent;
       // Requests may be waiting in `_received` that were not looked at while the client was slow.
       if (this._send()) return;
       // If the client is gone, `poll` reports more than was asked for, again and again.
@@ -348,8 +352,11 @@ export struct Server {
       unsafe { shutdown(this._sockets[at].file, 1); }
     }
     this._sockets[at].wanted = sent ? canRead() : canWrite();
-    if (!sent) exchange(mut this._answers, mut this._connections[at].unsent);
-    this._answers._bytes.clear();
+    if (!sent) {
+      exchange(mut this._answers, mut this._connections[at].unsent);
+      this._connections[at].sent = this._sent;
+      this._sent = 0;
+    }
 
     const kept = this._received.length - this._done;
     if (kept > 0 && this._done > 0) this._received = this._received.slice(this._done, this._received.length).clone();
@@ -363,18 +370,17 @@ export struct Server {
 
   /// Sends the answers. Returns whether the client took all of them.
   mut _send(): bool {
-    let sent = 0;
+    const bytes = this._answers._bytes;
     unsafe {
-      const bytes = this._answers._bytes;
-      while (sent < bytes.length) {
-        const count = send(this._sockets[this._at].file, __address(bytes._items[sent]), bytes.length - sent, 0);
-        if (count <= 0) break;
-        sent += count;
+      while (this._sent < bytes.length) {
+        const count = send(this._sockets[this._at].file, __address(bytes._items[this._sent]), bytes.length - this._sent, 0);
+        if (count <= 0) return false;
+        this._sent += count;
       }
     }
-    if (sent == this._answers.length) { this._answers._bytes.clear(); return true; }
-    if (sent > 0) this._answers = this._answers.slice(sent, this._answers.length).clone();
-    return false;
+    this._answers._bytes.clear();
+    this._sent = 0;
+    return true;
   }
 
   /// Closes the connection being looked at. The last one takes its place.
@@ -388,6 +394,7 @@ export struct Server {
     this._received._bytes.clear();
     this._answers._bytes.clear();
     this._done = 0;
+    this._sent = 0;
     this._busy = false;
   }
 
@@ -456,8 +463,8 @@ export function serve(port: i64, address: string = "127.0.0.1"): Server | null {
     const chosen = place[2] as i64 * 256 + place[3];
     return {
       port: chosen, _sockets: [{ file: file, wanted: canRead(), ready: 0 }],
-      _connections: [{ received: "", unsent: "", closing: false, finished: false }],
-      _at: 1, _busy: false, _received: "", _answers: "", _done: 0,
+      _connections: [{ received: "", unsent: "", sent: 0, closing: false, finished: false }],
+      _at: 1, _busy: false, _received: "", _answers: "", _done: 0, _sent: 0,
       _number: 0, _waiting: false, _second: 0, _date: "",
     };
   }

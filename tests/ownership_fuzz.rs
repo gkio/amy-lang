@@ -60,7 +60,9 @@ impl Gen {
     /// Something changes or moves `name`, which ends the borrows of it.
     fn changes(&mut self, name: &str) {
         if !self.wild() {
-            self.refs.retain(|r| r.from != name);
+            // One that chose between two places is listed once for each.
+            let ended: Vec<String> = self.refs.iter().filter(|r| r.from == name).map(|r| r.name.clone()).collect();
+            self.refs.retain(|r| !ended.contains(&r.name));
         }
     }
 
@@ -160,7 +162,12 @@ impl Gen {
     fn trap(&mut self) {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
-        let code = match self.rng.below(10) {
+        let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
+        let code = match self.rng.below(14) {
+            10 => format!("const {r} = list.at(0) ?? list[0]; renew(mut list, n); n += look({r});"),
+            11 => format!("{chosen} {r} = null; n += look({r}b);"),
+            12 => format!("{chosen} renew(mut list, n); n += look({r}b);"),
+            13 => "n += keep(maybe(n, Box.new(n)) ?? list[0], renew(mut list, n));".into(),
             5 => "n += touch(mut cell, cell);".into(),
             6 => format!("{maybe} {{ for (let i = 0; i < 2; i++) {{ n += look({r}); {r} = null; }} }}"),
             7 => format!("{maybe} {{ empty(mut {r}); n += look({r}); }}"),
@@ -195,6 +202,34 @@ impl Gen {
         self.boxes.push((name, true));
     }
 
+    /// `a ?? b`, with something borrowed, owned or new on either side.
+    fn choice(&mut self) {
+        let (left, from) = match self.rng.below(4) {
+            0 => (format!("list.at({})", self.rng.below(3) as i64 - 1), Some("list".to_string())),
+            1 => (format!("maybe(n, {})", self.owned(1)), None),
+            _ => {
+                let (name, value) = (self.name("q"), self.owned(1));
+                writeln!(self.code, "let {name}: Box<i64> | null = maybe(n, {value});").unwrap();
+                (name.clone(), Some(name))
+            }
+        };
+        if from.is_none() || self.rng.below(3) == 0 {
+            // Taking the value over is fine if the left side is new or a whole variable.
+            if from.as_deref() != Some("list") && self.rng.below(2) == 0 {
+                let (value, name) = (self.owned(1), self.name("b"));
+                writeln!(self.code, "let {name} = {left} ?? {value};").unwrap();
+                return self.boxes.push((name, true));
+            }
+            let (right, _) = self.look();
+            return writeln!(self.code, "n += look({left} ?? {right});").unwrap();
+        }
+        let ((right, other), name) = (self.look(), self.name("r"));
+        writeln!(self.code, "const {name} = {left} ?? {right};").unwrap();
+        if let (Some(from), Some(other)) = (from, other) {
+            self.refs.extend([from, other].map(|from| Ref { name: name.clone(), from, mutable: false }));
+        }
+    }
+
     /// Takes the value out of something that can be missing, in one of two ways.
     fn empty(&mut self) {
         let Some(i) = (0..self.boxes.len()).rev().find(|i| self.boxes[*i].0.starts_with('o') && self.boxes[*i].1) else {
@@ -211,10 +246,11 @@ impl Gen {
         if self.rng.below(60) == 0 {
             return self.trap();
         }
-        match self.rng.below(16) {
+        match self.rng.below(18) {
             0 | 1 => return self.nullable(),
             2 => return self.empty(),
             3 => return writeln!(self.code, "n += touch(mut cell, other) + cell.value;").unwrap(),
+            4 | 5 => return self.choice(),
             _ => {}
         }
         let mut kind = self.rng.below(if depth > 4 { 12 } else { 17 });

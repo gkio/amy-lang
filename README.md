@@ -94,8 +94,8 @@ behind the differences and the raw data.
 | Searching, replacing, splitting | 151 ms | 252 ms | 212 ms | 297 MB | 319 MB |
 | Counting words in 100 MB | 58 ms | 175 ms | 285 ms | 97 MB | 120 MB |
 
-As a web server on one thread, Amy needs 11.5 µs of processor time per request, `hyper` for Rust 10.3 µs
-and Bun 13.1 µs, with 1.7, 3.6 and 44 MB of memory.
+As a web server on one thread, Amy needs 10.7 µs of processor time per request, `hyper` for Rust 8.9 µs
+and Bun 12.5 µs, with 1.8, 3.6 and 47 MB of memory.
 
 Amy is about as fast as Rust, which is the goal: both use LLVM. It is not a thousand times faster than
 Bun, and for code like this nothing can be, since Bun compiles hot loops to machine code too.
@@ -121,8 +121,9 @@ Bun, and for code like this nothing can be, since Bun compiles hot loops to mach
 ## Tests
 
 `cargo test` compiles and runs the programs in `tests/cases`, most of them a second time with memory
-checks. It talks to a web server over plain sockets, with split, malformed and oversized requests. It also
+checks. It talks to a web server over plain sockets, with split, malformed, oversized and randomly damaged requests. It also
 runs hundreds of random programs that move, borrow and free values, compares the
 printing and reading of floats with Rust, and compiles the code blocks in this file and the spec.
 
-MIT licensed.
+MIT licensed. The function that finds the digits of a float follows code under the
+[Boost Software License](LICENSES/Drachennest.txt).

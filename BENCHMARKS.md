@@ -89,13 +89,13 @@ same busy computer, so the processor time per request is the more reliable numbe
 
 | Server | Requests per second, median | Best | Processor time per request | Memory |
 | --- | ---: | ---: | ---: | ---: |
-| Amy | 75,736 | 76,938 | 11.50 µs | 1.7 MiB |
-| Bun 1.4.5 | 64,965 | 74,634 | 13.13 µs | 43.7 MiB |
-| Rust, hyper 1 with tokio | 70,752 | 90,810 | 10.31 µs | 3.6 MiB |
+| Amy | 72,994 | 81,573 | 10.66 µs | 1.8 MiB |
+| Bun 1.4.5 | 56,341 | 77,781 | 12.51 µs | 46.6 MiB |
+| Rust, hyper 1 with tokio | 85,656 | 106,490 | 8.89 µs | 3.6 MiB |
 
-**Rust needs 10 % less processor time.** In a profile of the Amy server, 38 % is spent in `send`, 36 % in
-`recv` and 25 % in `poll`, which looks at all 64 sockets each time. `hyper` uses `kqueue`, which returns
-only those that are ready. Amy's own code takes about 5 %.
+**Rust needs 17 % less processor time.** In a profile of the Amy server, 38 % is spent in `send`, 36 % in
+`recv` and 25 % in `poll`. Amy's own code takes about 5 %. `hyper` waits with `kqueue` instead of `poll`.
+Whether that explains the difference has not been measured.
 
 ## Not measured yet
 

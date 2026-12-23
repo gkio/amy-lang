@@ -1,0 +1,8 @@
+struct Person {
+  name: string
+  shown(): ref string { return made() ?? this.name; }
+}
+function made(): string | null { return "a" + 1; }
+const ann: Person = { name: "Ann" };
+print(ann.shown());
+//! 3: this value ends with this function, so a borrow of it cannot be returned

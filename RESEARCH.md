@@ -23,8 +23,9 @@ only reported by others.
   second call that normally finds the end. Memory mapping is unsafe if another program shortens the
   file. Reading in parallel helped only from about 16 MB.
 
-- **Floats are printed with Schubfach**, written from
-  [Raffaello Giulietti's paper](https://drive.google.com/file/d/1IEeATSVnEE6TkrHlCYNY2GjaraBjOT4f). A newer
+- **Floats are printed with Schubfach**, an algorithm by
+  [Raffaello Giulietti](https://drive.google.com/file/d/1IEeATSVnEE6TkrHlCYNY2GjaraBjOT4f). The code follows
+  [the implementation by Alexander Bolz](https://github.com/abolz/Drachennest) closely. A newer
   method, used by `yyjson` and `zmij`, needs 6 ns where Schubfach needs 13, but laying out the text takes
   longer than either, and Schubfach handles `f32` and `f64` with the same 40 lines.
 
@@ -45,4 +46,5 @@ only reported by others.
 - **Unoptimised is better for the sanitizer.** At `-O3`, LLVM removes some invalid accesses before
   AddressSanitizer is added, and a test that should fail passes.
 
-The notes describe other projects in our own words. No code was copied from them into Amy.
+The notes describe other projects in our own words. One function in Amy follows
+someone else's code: the one that finds the digits of a float, see [LICENSES](LICENSES).

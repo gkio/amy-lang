@@ -723,7 +723,9 @@ impl Pass<'_, '_> {
                     while let Some(Loan { path, .. }) = loans.pop() {
                         let Some(sources) = self.borrows.get(&path.root) else {
                             let name = self.locals[path.root].name;
-                            return err(value.span, format!("`{name}` ends with this function, so a borrow of it cannot be returned"));
+                            // Values the compiler keeps for itself have names that no program can use.
+                            let what = if name.text().starts_with('(') { "this value".into() } else { format!("`{name}`") };
+                            return err(value.span, format!("{what} ends with this function, so a borrow of it cannot be returned"));
                         };
                         loans.extend_from_slice(sources);
                     }

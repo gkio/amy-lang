@@ -245,3 +245,64 @@ fn rests_after_a_client_leaves_in_the_middle_of_an_answer() {
     assert!(used <= 1.0, "{used} s while there was nothing to do");
     server.stop();
 }
+
+#[test]
+fn survives_damaged_requests() {
+    let server = Server::start("damaged");
+    let mut state = 88172645463325252u64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    let whole = [
+        "GET /a/b?c=d HTTP/1.1\r\nHost: x\r\nX-Test: value\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\nConnection: keep-alive, x\r\n\r\nhello world",
+        "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+        "GET /none HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "GET /large HTTP/1.1\r\nHost: x\r\n\r\n",
+    ];
+    let pieces = ["\r", "\n", "\r\n", "\r\n\r\n", " ", "\t", ":", "?", "0", "9", "-", ",", "\0", "\u{e9}", "/", "HTTP/1.1", "Content-Length: 3\r\n", "Host: y\r\n"];
+    let mut steady = BufReader::new(server.connect());
+    for round in 0..3000 {
+        // The large answer takes a while, so it is asked for less often.
+        let kinds = if round % 100 == 0 { 5 } else { 4 };
+        let mut bytes = Vec::new();
+        for _ in 0..1 + below(3) {
+            bytes.extend(whole[below(kinds)].bytes());
+        }
+        for _ in 0..below(5) {
+            let (at, length) = (below(bytes.len()), below(6));
+            let end = (at + length).min(bytes.len());
+            match below(3) {
+                0 => drop(bytes.drain(at..end)),
+                1 => bytes.splice(at..at, pieces[below(pieces.len())].bytes()).for_each(drop),
+                _ => {
+                    let part = bytes[at..end].to_vec();
+                    bytes.splice(at..at, part).for_each(drop);
+                }
+            }
+            if bytes.is_empty() {
+                bytes.push(b'\n');
+            }
+        }
+        let mut stream = server.connect();
+        let cut = below(bytes.len());
+        stream.write_all(&bytes[..cut]).unwrap();
+        // The server may have refused the first part and closed already.
+        let _ = stream.write_all(&bytes[cut..]);
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut answer = Vec::new();
+        if below(4) > 0 {
+            stream.read_to_end(&mut answer).unwrap_or_else(|e| panic!("{e} after {:?}", String::from_utf8_lossy(&bytes)));
+        }
+        assert!(answer.is_empty() || answer.starts_with(b"HTTP/1.1 "), "{:?}", String::from_utf8_lossy(&bytes));
+        if round % 50 == 0 {
+            steady.get_mut().write_all(b"GET /steady HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            assert_eq!(read_answer(&mut steady).1, "GET /steady [] -");
+        }
+    }
+    drop(steady);
+    server.stop();
+}

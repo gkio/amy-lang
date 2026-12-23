@@ -64,7 +64,7 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   values at random. Whatever the compiler accepts has to run without an invalid access or a leak, and
   has to print the same when optimised. This matters because the rules are also passed to LLVM as
   `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
-- **Planted bugs.** To check that the random programs can find mistakes at all, 21 bugs were put into
+- **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
   each of them. It has also found a real one: a borrow that was lost when taking an item of a returned
   slice.

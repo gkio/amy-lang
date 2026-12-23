@@ -355,7 +355,9 @@ function scale(high: u64, low: u64, x: u64): u64 {
 /// Finds the shortest decimal that reads back as `fraction` * 2^`exponent`, and the closest one if
 /// there are several. `uneven` says that the float below is only half as far away as the one above.
 ///
-/// This is Schubfach, from "The Schubfach way to render doubles" by Raffaello Giulietti.
+/// This is Schubfach, from "The Schubfach way to render doubles" by Raffaello Giulietti. The code
+/// follows schubfach_64.cc in https://github.com/abolz/Drachennest, copyright 2020 Alexander Bolz,
+/// distributed under the Boost Software License 1.0: see LICENSES/Drachennest.txt.
 function shortest(fraction: u64, exponent: i64, uneven: bool): Decimal {
   // The power of ten just below the distance between two floats, and what is left to shift.
   const tens = (exponent * 1262611 - (uneven ? 524031 : 0)) >> 22;
