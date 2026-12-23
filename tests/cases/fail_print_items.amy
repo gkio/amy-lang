@@ -1,0 +1,6 @@
+// A mistake that only shows in the library is reported where the program calls it.
+struct Point { x: i64 }
+const p: Point = { x: 1 }
+print([p])
+//! 4: Point has no method `format`
+//? one report

@@ -129,6 +129,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         instance_ids: HashMap::new(),
         closures: Vec::new(),
         f: Frame::new(VOID),
+        user: Span::default(),
         errors: Vec::new(),
         endless: None,
         implied,
@@ -188,6 +189,8 @@ struct Checker<'a> {
     instance_ids: HashMap<(usize, Vec<Ty>), usize>,
     closures: Vec<Closure>,
     f: Frame,
+    /// The `user` of the function being checked.
+    user: Span,
     errors: Vec<Diag>,
     /// Set when generic code creates types without end, to the number of errors before that one. Checking
     /// more would never finish, and what else is found on the way out only follows from it.
@@ -257,6 +260,8 @@ struct Group<D> {
 /// A function with its type arguments filled in, or an arrow function.
 struct Instance {
     name: String,
+    /// The call that asked for it first. If that is in the standard library, the call which led there.
+    user: Span,
     state: State,
 }
 
@@ -408,7 +413,7 @@ impl<'a> Checker<'a> {
 
     /// The instance of a function of the core library that is not generic.
     fn core(&mut self, name: &'static str) -> usize {
-        self.instance(self.core_function(name), Vec::new())
+        self.instance(self.core_function(name), Vec::new(), Span::default())
     }
 
     /// The declaration of a function of the core library.
@@ -484,7 +489,7 @@ impl<'a> Checker<'a> {
                 let result = self.within(self.decls[id].module, Vec::new(), |c| c.external(id));
                 self.errors.extend(result.err());
             } else if self.tparams(id).is_empty() {
-                self.instance(id, Vec::new());
+                self.instance(id, Vec::new(), Span::default());
             }
         }
     }
@@ -632,12 +637,13 @@ impl<'a> Checker<'a> {
         self.finish(Vec::new(), node(K::Block(code), ty, Span::default()))
     }
 
-    fn instance(&mut self, decl: usize, targs: Vec<Ty>) -> usize {
+    fn instance(&mut self, decl: usize, targs: Vec<Ty>, span: Span) -> usize {
         let key = (decl, targs);
         if let Some(id) = self.instance_ids.get(&key) {
             return *id;
         }
-        self.instances.push(Instance { name: self.name(decl), state: State::Unchecked(decl, key.1.clone()) });
+        let user = if self.modules[self.module].standard { self.user } else { span };
+        self.instances.push(Instance { name: self.name(decl), user, state: State::Unchecked(decl, key.1.clone()) });
         self.instance_ids.insert(key, self.instances.len() - 1);
         self.instances.len() - 1
     }
@@ -646,9 +652,10 @@ impl<'a> Checker<'a> {
         let state = std::mem::replace(&mut self.instances[id].state, State::InProgress);
         let State::Unchecked(decl, targs) = state else { unreachable!("checked twice") };
         let env: Vec<_> = self.tparams(decl).into_iter().zip(targs).collect();
-        let caller = std::mem::replace(&mut self.f, Frame::new(VOID));
+        let user = self.instances[id].user;
+        let caller = (std::mem::replace(&mut self.f, Frame::new(VOID)), std::mem::replace(&mut self.user, user));
         let checked = self.within(self.decls[decl].module, env.clone(), |c| c.function_body(decl));
-        self.f = caller;
+        (self.f, self.user) = caller;
         self.instances[id].state = match checked {
             Ok(function) => State::Done(Box::new(function)),
             Err(mut e) => {
@@ -657,6 +664,10 @@ impl<'a> Checker<'a> {
                     let with: Vec<_> = named.map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
                     let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
                     e.msg += &format!(" (in `{}`{with})", self.name(decl));
+                    // The library is right, so the types it was called with are not.
+                    if self.modules[self.decls[decl].module].standard && user != Span::default() {
+                        e.span = user;
+                    }
                 }
                 self.errors.push(e);
                 State::Failed
@@ -768,7 +779,7 @@ impl<'a> Checker<'a> {
         for t in &targs {
             self.complete(*t, span)?;
         }
-        let instance = self.instance(id, targs);
+        let instance = self.instance(id, targs, span);
         if matches!(self.instances[instance].state, State::Unchecked(..)) {
             self.function(instance);
         }
@@ -858,7 +869,7 @@ impl<'a> Checker<'a> {
             && let Callee::Pending { decl, targs } = callee
         {
             let targs = self.solved(targs, *decl, e.span)?;
-            *callee = Callee::Fn(self.instance(*decl, targs));
+            *callee = Callee::Fn(self.instance(*decl, targs, e.span));
             if self.instances.len() > MAX_INSTANCES {
                 self.endless.get_or_insert(self.errors.len());
                 return err(e.span, "this generic call keeps creating new types without end");
@@ -982,7 +993,7 @@ impl<'a> Checker<'a> {
                 }
                 self.shapes.fields.insert(t, fields);
                 if let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop")) {
-                    let function = self.instance(drop, targs);
+                    let function = self.instance(drop, targs, span);
                     self.shapes.drops.insert(t, function);
                 }
             } else {
