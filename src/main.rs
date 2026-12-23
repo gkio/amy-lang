@@ -4,13 +4,16 @@ mod cache;
 mod check;
 mod codegen;
 mod events;
+mod excerpt;
 mod hir;
 mod intern;
 mod layout;
 mod lex;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod load;
+mod look;
 mod parse;
+mod places;
 mod pool;
 mod powers;
 mod source;
@@ -56,10 +59,10 @@ fn main() -> ExitCode {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["load", ref program @ ..] if !program.is_empty() => load::run(program).map(|never| match never {}),
         ["run", file, ref rest @ ..] => run(file, mode, rest).map(|never| match never {}),
-        ["watch", file, ref rest @ ..] => watch::watch(file, sanitize, rest).map(|never| match never {}),
+        ["watch", file, ref rest @ ..] => watch::watch(file, if sanitize { Mode::Sanitized } else { Mode::Quick }, rest).map(|never| match never {}),
         ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
-        ["ir", file] => compile(file, sanitize, &mut Vec::new()).map(|ir| {
+        ["ir", file] => compile(file, mode, &mut Vec::new()).map(|ir| {
             print!("{ir}");
             ExitCode::SUCCESS
         }),
@@ -69,24 +72,24 @@ fn main() -> ExitCode {
         }
     };
     result.unwrap_or_else(|report| {
-        eprint!("{report}");
+        look::show(&report);
         ExitCode::FAILURE
     })
 }
 
-fn compile(file: &str, sanitize: bool, loads: &mut Loads) -> Result<String, String> {
-    on_big_stack(|| build::compile(file, sanitize, loads))
+fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<String, String> {
+    on_big_stack(|| build::compile(file, mode, loads))
 }
 
 fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
-    let ir = compile(file, mode == Mode::Sanitized, &mut Vec::new())?;
+    let ir = compile(file, mode, &mut Vec::new())?;
     build::finish(build::start(&mut build::clang(mode), output)?, &ir)
 }
 
 fn run(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
-    let ir = compile(file, mode == Mode::Sanitized, &mut Vec::new())?;
+    let ir = compile(file, mode, &mut Vec::new())?;
     let mut program = cache::Programs::new(mode)?.program(&ir)?;
     // Returns only if the program cannot take the place of this process.
     let error = program.args(args).exec();
-    Err(format!("error: cannot run {}: {error}\n", program.get_program().display()))
+    Err(look::error(&format!("cannot run {}: {error}", program.get_program().display())))
 }

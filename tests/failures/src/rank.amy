@@ -1,0 +1,11 @@
+import { scoreAt } from "./scores";
+
+/// The best of the first `count` scores.
+export function bestOf(scores: i64[], count: i64): i64 {
+  let best = 0;
+  for (let i = 0; i <= count; i++) {
+    const score = scoreAt(scores, i);
+    if (score > best) best = score;
+  }
+  return best;
+}

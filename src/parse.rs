@@ -1126,7 +1126,7 @@ mod tests {
     }
 
     fn module(src: &str) -> Res<Module> {
-        parse(&lex(Source { text: src.to_string().leak(), base: 0 })?)
+        parse(&lex(Source { text: src.to_string().leak(), base: 0, standard: false })?)
     }
 
     #[track_caller]

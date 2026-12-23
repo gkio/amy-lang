@@ -1,0 +1,88 @@
+// Fails in the way that its argument names. tests/failures.rs knows what it has to say then.
+import { args, quit } from "process";
+import { bestOf } from "./src/rank";
+import { load, portOf } from "./src/config";
+
+struct Guard {
+  name: string
+
+  mut drop() { if (this.name == "bad") panic("this guard is bad"); }
+}
+
+function apply<T>(value: T, change: (value: T) => T): T { return change(value); }
+
+function down(scores: i64[], n: i64): i64 {
+  return n == 0 ? scores[scores.length] : down(scores, n - 1) * 3 + down(scores, 0);
+}
+
+// Its calls take turns, so that none is there twice in a row.
+function turns(scores: i64[], n: i64): i64 {
+  if (n == 0) return scores[scores.length];
+  return n % 2 == 0 ? turns(scores, n - 1) * 3 + 1 : turns(scores, n - 1) * 5 + 2;
+}
+
+function often(n: i64) throws {
+  if (n == 0) throw new Error("thrown often");
+  try { try often(n - 1); } catch (e) { throw e; }
+}
+
+function last(scores: i64[], n: i64): i64 {
+  return n == 0 ? scores[scores.length] : last(scores, n - 1);
+}
+
+function even(scores: i64[], n: i64): i64 { return n == 0 ? scores[scores.length] : odd(scores, n - 1); }
+function odd(scores: i64[], n: i64): i64 { return n == 0 ? scores[scores.length] : even(scores, n - 1); }
+
+// LLVM makes loops of these.
+function sum(scores: i64[]): i64 { if (scores.length == 0) return 0; return scores[0] + sum(scores.slice(1, scores.length)); }
+function isEven(n: i64): bool { if (n == 0) return true; const rest = isOdd(n - 1); return rest; }
+function isOdd(n: i64): bool { if (n == 0) return false; const rest = isEven(n - 1); return rest; }
+
+function choose(scores: i64[], left: bool): i64 {
+  if (left) return scores[7];
+  return scores[7];
+}
+
+function guarded(name: string): i64 {
+  const guard: Guard = { name: name.clone() };
+  return guard.name.length;
+}
+
+const how = args()[0];
+const count = args().length > 1 ? parseInt(args()[1]) ?? 0 : 0;
+const scores = [8, 13, 21];
+print(`before ${how}`);
+
+if (how == "chain") print(bestOf(scores, 3));
+if (how == "text") print("abc"[count]);
+if (how == "divide") print(10 / count);
+if (how == "arrow") print(apply(4, x => x % count));
+if (how == "down") print(down(scores, count));
+if (how == "turns") print(turns(scores, count));
+if (how == "often") try often(count);
+if (how == "loops") {
+  let ones: i64[] = [];
+  for (let i = 0; i < count; i++) ones.push(1);
+  if (sum(ones) == count && isEven(count)) quit(0);
+}
+if (how == "last") print(last(scores, count));
+if (how == "even") print(even(scores, count));
+if (how == "left" || how == "right") print(choose(scores, how == "left"));
+if (how == "drop") print(guarded("bad"));
+if (how == "library") print("abc".slice(2, count));
+if (how == "wide") print(`日本 👩‍💻 é ${"\t"}` + `${scores[count]}`);
+if (how == "long") print("a long line, so that a part has to be cut off on every screen there is, even on this one".length + scores[count] + "and it goes on after that".length);
+if (how == "message") panic("two\nlines, \u{1b}[31mred\u{1b}[0m, a\rb, \u{202e}c and\ttab\n ERROR  forged");
+if (how == "throw") print(try load("80a"));
+if (how == "handled") print(try load("80a") catch -1);
+if (how == "again") {
+  try { print(try load("80a")); } catch (e) { print(`caught ${e}`); throw e; }
+}
+if (how == "made") {
+  const e = new Error("made early");
+  print("in between");
+  throw e;
+}
+if (how == "port") print(try portOf("x"));
+if (how == "memory") print("x".repeat(9223372036854775807).length);
+quit(3);

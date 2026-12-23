@@ -1,0 +1,19 @@
+// tests/log.rs runs it with different settings and looks at both outputs.
+import { info, debug, warn, error, inspect } from "log";
+import { args, quit } from "process";
+
+function next(mut calls: i64): i64 { calls += 1; print(`call ${calls}`); return calls; }
+
+const how = args().length > 0 ? args()[0] : "";
+let calls = 0;
+info(next(mut calls));
+debug(next(mut calls));
+warn(next(mut calls));
+error(next(mut calls));
+printError("as it is \u{1b}[31m");
+debug("text\nof two lines \u{1b}[0m");
+debug(["quoted"]);
+info("");
+error(new Error("an error that is handled", "CODE"));
+if (how == "many") for (let i = 0; i < 20000; i++) info(`line ${i} of many`);
+quit(4);

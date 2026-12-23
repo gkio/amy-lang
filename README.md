@@ -115,15 +115,16 @@ print(first)
 
 Without that check, `push` could move the array and leave `first` pointing at freed memory. The message shows both places:
 
-```
-error: cannot change `rows` here
- --> rows.amy:3:1
-  | rows.push(["cy"])
-  | ^^^^
-note: this still borrows it
- --> rows.amy:2:15
-  | const first = rows[0]
-  |               ^^^^^^^
+```text
+error cannot change `rows` here
+  rows.amy:3:1
+  3 │ rows.push(["cy"])
+    │ ^^^^
+
+  this still borrows it
+  rows.amy:2:15
+  2 │ const first = rows[0]
+    │               ^^^^^^^
 ```
 
 Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
@@ -166,6 +167,41 @@ while (true) {
   const request = server.next()
   server.respond(request, `You asked for ${request.path()}`)
 }
+```
+
+**A failure says where it was** and which calls led there, also in an optimized program whose source is gone:
+
+```text
+error Index 3 is outside an array of length 3
+  src/scores.amy:8:10
+  8 │ return scores[index];
+    │        ^^^^^^^^^^^^^
+
+  at scoreAt  src/scores.amy:8:10
+  at bestOf   src/rank.amy:14:19
+  at main     main.amy:4:7
+```
+
+**Messages** go to standard error, so that they do not mix with what the program prints. `debug` shows any value, and
+only if `AMY_DEBUG=1` is set:
+
+```ts
+import { info, debug, warn, error } from "log"
+
+const scores = [8, 13, 21]
+info("Loaded scores")
+debug(scores)
+print(scores)
+warn("Using cached scores")
+error("Could not save scores")
+```
+
+```text
+$ AMY_DEBUG=1 amy run examples/scores.amy >/dev/null
+info  Loaded scores
+debug [8, 13, 21]
+warn  Using cached scores
+error Could not save scores
 ```
 
 [SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions and calling C.
@@ -237,6 +273,21 @@ One thread, 64 connections, one request at a time on each:
 About 95 % of a request is the operating system, so do not read much into the first column: of three other tools for
 measuring, two put Amy first and one Bun.
 
+### Messages and failures
+
+What `log` costs next to `log/slog` in Go, `eprintln!` in Rust and `console` in Bun, each used the normal way:
+
+| | Amy | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: |
+| A message | **0.63 µs** | 1.25 µs | 1.08 µs | 0.68 µs |
+| A `debug` that is turned off | **0.8 ns** | 2.1 ns | 20.7 ns | 1.1 ns |
+| A nested value as text | **2.4 µs** | 6.5 µs | 2.8 µs | 5.6 µs |
+| A failure, 100 calls deep, from start to report | **3.7 ms** | 7.5 ms | 8.0 ms | 14.8 ms |
+| An error that is caught | 57 ns | **15 ns** | 17 ns | 248 ns |
+
+If all of them write exactly the same message, no difference can be measured. Amy pays for caught errors because each one
+[notes where it came from](BENCHMARKS.md#messages-and-failures).
+
 ### A larger program
 
 [What does a function use?](examples/calls/README.md) is 2,400 lines of Amy. It reads the 4,821 files of VS Code and connects
@@ -257,6 +308,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
 | **Collections** | arrays, `Map`, sorting | sets; changing in place what `map.get` returns |
 | **JSON** | into and out of known types | reading enums; `A \| B` |
+| **Messages** | levels, any value as text, where a failure was and what called it | levels other than `debug` cannot be turned off; the cause of an error |
 | **Files** | whole files, folders | reading and writing in parts |
 | **Network** | a server for HTTP/1.1 | HTTPS, time limits, sockets, requests to others |
 | **Concurrency** | | threads, async |

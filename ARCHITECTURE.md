@@ -19,6 +19,9 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check/fail.rs` | `throw`, `try` and `catch` |
 | `check/closure.rs` | arrow functions, and which outer variables they use |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
+| `check/inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
+| `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
+| `places.rs` | what a program knows about its source, for reports of failures |
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
 | `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `std/*.amy` | the standard library, written in Amy and built into the compiler |
@@ -96,6 +99,26 @@ and a runtime. Here a parser needs as
 many cycles as the same one that ends the program instead (577 and 578 million; Rust 593 for both). In the worst case, a
 function that does nothing but call itself, the branches take 40 % more, and Rust's `Result` 30 %.
 
+**A failure finds its way back through LLVM's stack map.** Each call that can lead to a failure carries a number, as an
+operand bundle called `deopt`. LLVM keeps such numbers when it moves, copies and inlines code, and it puts the number of
+the outer call in front when it inlines a function. In the end it writes a table from return addresses to these numbers.
+So a call costs nothing until something fails. A panic or a `throw` walks up the frames on the stack and keeps the
+addresses. Only a report looks them up, and the numbers lead to rows of text with the function, the place and the line
+of source, which `places.rs` has prepared. The alternatives were debug information, which macOS keeps outside of the
+program and which needs a parser for DWARF; a list of calls that every function maintains, which costs instructions in
+every call; and labels in the assembly, which nothing keeps in step with an optimiser. Calls that cannot fail have no
+number. Such calls are known, because the compiler sees the whole program. What this costs is in
+[BENCHMARKS.md](BENCHMARKS.md).
+
+A call in the last step of a function is where this and speed collide: LLVM does not turn a call with a number into a
+jump. If a function calls itself and surely gives away no address of its own variables, the compiler says so to LLVM,
+which then still makes a loop of it. In a circle of several functions, the last calls have no number. In both cases the
+report says that calls may be missing. LLVM also moves rare code out of functions. Its return addresses are in the
+table, but those of the functions it came from are not, and nothing is missing if they are skipped.
+
+**Running out of memory is reported without memory.** That message has no list of calls, and nothing it uses can fail
+again. Otherwise every `push` and every text would need a number.
+
 **`try` is written in front of calls that can fail.** The compiler knows which ones can, so it could do without. But then
 every call might leave the function, and nobody could see where.
 
@@ -160,6 +183,9 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   planted when `mut` became optional, the cases missed one at first, and of fourteen with unions, four. It has also found a real
   one: a borrow that was lost when taking an item of a returned slice.
 
+- **Failures.** `tests/failures.rs` runs one program that fails in many ways, optimised, sanitized and from memory, and
+  compares what it says: a call too few, or one that never happened, is a mistake.
+
 Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen
 around the borders of the algorithm and at random, and compares the digits with Rust's.
 
@@ -179,4 +205,6 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 - What one instance of a generic function changes counts as changed in the others whose types could be. That can refuse
   a correct program, which then has to be split.
 - Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
+- A report of a failure lists 16 different calls, does not know why a caught error led to another one, and can miss calls
+  that LLVM turned into a loop. Nothing is reported if the stack is full.
 - The compiler stops at 65,536 generic instances or 32 nested types, instead of running forever.

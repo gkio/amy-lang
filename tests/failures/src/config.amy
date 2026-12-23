@@ -1,0 +1,11 @@
+/// The number in a text such as "80".
+export function portOf(text: string): i64 throws {
+  const port = parseInt(text);
+  if (port == null) throw new Error(`"${text}" is no port`, "BAD_PORT");
+  return port;
+}
+
+export function load(text: string): i64 throws {
+  const port = try portOf(text);
+  return port + 1;
+}

@@ -630,7 +630,7 @@ impl Checker<'_> {
     }
 
     /// The value in a choice that is known to be its member `i`.
-    fn member(&mut self, choice: E, i: usize) -> Res<E> {
+    pub(super) fn member(&mut self, choice: E, i: usize) -> Res<E> {
         let (ty, span) = (self.fields(choice.ty)?[i].1, choice.span);
         let ty = self.types.head(ty);
         let value = node(K::Member(choice.into(), i), ty, span);
@@ -994,6 +994,14 @@ impl Checker<'_> {
                 return err(at, format!("`{name}` is given twice"));
             }
             values.push((i, self.value(*value, expected[i].1)?));
+        }
+        if ty == self.error_ty() {
+            // Those of an error are about its past, which nobody else has to know of.
+            let missing = |(i, (name, _)): &(usize, &(Name, Ty))| name.text().starts_with('_') && !values.iter().any(|(j, _)| j == i);
+            for (i, (_, ty)) in expected.iter().enumerate().filter(missing).collect::<Vec<_>>() {
+                let empty = if *ty == I64 { node(K::Int(0), I64, span) } else { self.array(List::default(), Some(*ty), span)? };
+                values.push((i, empty));
+            }
         }
         let given = |i| values.iter().any(|(j, _)| *j == i);
         if let Some((_, (name, _))) = expected.iter().enumerate().find(|(i, _)| !given(*i)) {

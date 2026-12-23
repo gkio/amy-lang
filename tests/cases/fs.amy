@@ -56,4 +56,4 @@ print((try readFile("/dev/null")).length);
 // Opening more files than allowed works, because every way out closes them.
 for (let i = 0; i < 20000; i++) { const text = try readFile("/tmp") catch ""; if (text.length > 0) print(text); }
 try readFile("/none");
-//! error: cannot open /none: No such file or directory
+//! error cannot open /none: No such file or directory

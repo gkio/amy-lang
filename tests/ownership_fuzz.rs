@@ -695,7 +695,7 @@ fn check(seed: u64) {
             break errors;
         }
         let bad: Vec<usize> = errors
-            .split("error: ")
+            .split("error ")
             .filter_map(|e| e.split("main.amy:").nth(1)?.split(':').next()?.parse().ok())
             .map(|line| ends.partition_point(|end| *end < line))
             .collect();

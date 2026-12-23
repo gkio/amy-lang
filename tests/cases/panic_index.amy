@@ -4,4 +4,4 @@ while (i < 100) i *= 2;
 print(xs[0]);
 print(xs[i]);
 //= 1
-//! 5: panic: index out of bounds
+//! 5: is outside an array of length 3

@@ -95,6 +95,9 @@ impl Checker<'_> {
 
     fn intrinsic(&mut self, name: Name, targs: List<TyExpr>, args: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
         use Intrinsic::*;
+        if name.text() == "__parts" && self.modules[self.module].standard {
+            return self.parts(span);
+        }
         let (kind, wants_type, wants) = match name.text() {
             "__size" => (Size, true, 0),
             "__needsDrop" => (NeedsDrop, true, 0),
@@ -177,8 +180,8 @@ impl Checker<'_> {
     }
 
     fn method(&mut self, mut base: E, name: Name, at: Span) -> Res<Target> {
-        // As in TypeScript, an enum has the methods of a number, and prints as one.
-        if matches!(self.types.kind(base.ty), T::Enum(_)) {
+        // As in TypeScript, an enum has the methods of a number, and prints as one. `inspect` shows the name instead.
+        if matches!(self.types.kind(base.ty), T::Enum(_)) && !name.text().starts_with("_show") {
             base = node(K::Cast(base.into()), I64, at);
         }
         // Otherwise the first `extend` of any integer type would decide what a literal is.
@@ -189,6 +192,8 @@ impl Checker<'_> {
         if let T::Struct(id, targs) = self.types.kind(base.ty).clone() {
             found = self.find_method(self.structs[id].methods.clone(), name).map(|decl| (decl, targs));
         }
+        // A private method does not hide one with the same name that can be called here.
+        let private = found.take_if(|(decl, _)| self.require_visible(name, self.decls[*decl].module, at).is_err());
         for i in 0..self.extends.len() {
             if found.is_some() {
                 break;
@@ -205,7 +210,7 @@ impl Checker<'_> {
                 self.types.rollback(before);
             }
         }
-        match found {
+        match found.or(private) {
             Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
             Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
             Some((decl, targs)) => {

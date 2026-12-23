@@ -538,16 +538,51 @@ const failed = readPort("port.txt")            // error: `readPort` can fail; wr
 - `try` covers everything to its right, so it goes before the whole expression: `try a() + b()`.
 - A function can fail if an error can leave it. An exported one has to say so, with `throws` after the type of its result.
 - `T | null` means that there is none, as in `xs.indexOf(x)`. An error means that something did not work, and why.
-- An error that leaves the top level ends the program with its message, the line and status 1.
+- An error that leaves the top level ends the program with a [report](#reports) of the `throw` and exit code 1. One that
+  is handled prints nothing. An error has no field for another error that caused it.
 - Everything a function owns is freed when an error leaves it, as with `return`. A variable that some errors find moved
   has no value in `catch`.
 - `drop` and `format` cannot fail. An error cannot leave an arrow function yet, so handle it in there.
 
 ## Panics
 
-Mistakes that cannot be found before running stop the program with a message, the line and exit
+Mistakes that cannot be found before running stop the program with a [report](#reports) and exit
 code 101: an index out of bounds, dividing an integer by zero, or running out of memory. Your own
-code can call `panic(message)`. Nothing is freed first.
+code can call `panic(message)`. Nothing is freed first, but everything printed before is written.
+
+## Reports
+
+A panic, or an error that nothing handled, says on standard error what went wrong, where, and which calls led there, the
+latest first. The compiler reports its errors in the same form.
+
+```text
+error Index 3 is outside an array of length 3
+  src/scores.amy:8:10
+  8 │ return scores[index];
+    │        ^^^^^^^^^^^^^
+
+  at scoreAt  src/scores.amy:8:10
+  at bestOf   src/rank.amy:14:19
+  at main     main.amy:4:7
+```
+
+- The place at the top is the latest one in a file of the program. Calls inside the standard library are in the list.
+- Rows and columns count from 1, and columns count characters. Paths are relative to where the program was compiled.
+  Those outside of there start with `~` if they are in the home folder.
+- The line of source is the one that was compiled. It is part of the program, so it is also shown where the source is
+  missing or has changed since. Whoever has the program can read such lines.
+- The list has at most 16 different calls. A call that repeats directly is shown once with a count, and what is left out
+  is counted too, in optimised builds sometimes too low.
+- Functions that call themselves or each other can run as a loop. The report then ends with `calls may be missing,
+  since f can run as a loop`. This only happens in optimised builds.
+- An error that is caught and thrown again lists the calls of both times. After many times, only their number is given.
+  `made at` says where it was made if that is another line than the `throw`.
+- Running out of memory, an array or a map that would be too large, and a failure while reporting another one are
+  reported with the message alone. A signal ends the program without a report, for example when functions call each
+  other so deeply that the stack is full.
+- Colours are used if standard error is a terminal, unless `NO_COLOR` is set and not empty, or `TERM` is `dumb` or
+  missing.
+- Characters that could give a terminal orders are written as in `\u{1b}`, and further lines of a message are indented.
 
 ## Unsafe code
 
@@ -597,6 +632,39 @@ code is the name C has for the reason, here `ENOENT`. `systemError(what, name)` 
 C function has failed.
 
 `"process"`: `args(): string[]`, `quit(code)`.
+
+`"log"`: messages on standard error for whoever runs the program, and values as text for whoever writes it.
+
+```ts
+import { info, debug, warn, error, inspect } from "log"
+
+const scores = [8, 13, 21]
+info("Loaded scores")
+debug(scores)
+print(scores)
+warn("Using cached scores")
+error("Could not save scores")
+print(inspect(["a\n", "b"]))                  // ["a\n", "b"]
+```
+
+| | |
+| --- | --- |
+| `info(value)`, `warn(value)`, `error(value)` | write what `print` would, after `info`, `warn` or `error`. `error` changes neither the flow nor the exit code |
+| `debug(value)` | writes a text as it is and anything else like `inspect`, if the environment variable `AMY_DEBUG` is set and not `0` |
+| `inspect(value)` | the value as a `string`, without colours |
+
+Each call writes one message at once, after everything that was printed before. On a terminal the labels have colours,
+under the same conditions as in [reports](#reports), and further lines and special characters are written in the same
+way.
+
+The argument is worked out once in any case, as with every function. A disabled `debug(scores)` does not look at the
+value, but `debug(inspect(scores))` makes a text that nobody sees.
+
+`inspect` shows texts with quotes, structs with their names, members of enums as `Color.Red`, `-0`, and pointers as
+`<pointer>`. It uses one line if that has at most 72 characters, and one for each part otherwise. It shows four levels,
+20 items of each array or map, 256 characters of each text (or 1,024 bytes that are none) and 8 KiB in all, and says
+what it left out: `… 80 more`, `"aaa"… 744 more bytes`, `Node {…}`, `… cut off`. Fields that start with `_` are private
+and only shown as `…`. It never calls a `format` of the program.
 
 `"http"`: a server for HTTP/1.1.
 

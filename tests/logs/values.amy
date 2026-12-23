@@ -1,0 +1,89 @@
+// What `inspect` makes of every kind of value. tests/log.rs has the lines that it prints.
+import { inspect, debug } from "log";
+
+enum Color { Red, Green }
+struct Point { x: i64, y: f64 }
+struct Node { name: string, next: Node[] }
+struct Empty {}
+struct Team { name: string, all: Node[], last: i64 }
+struct Shy { shown: i64, _secret: i64 }
+// Its own way to be printed is not used.
+struct Loud { n: i64, format(mut out: string) { print("called"); out.push("LOUD"); } }
+// Methods of its own with the names that the library uses do not matter.
+struct Panel {
+  title: string
+
+  _show() { print(this.title); }
+}
+struct Page { rows: string[], after: i64[], total: i64 }
+struct User { name: string, tags: string[], color: Color, home: Point | null, scores: Map<string, i64> }
+
+type Shape = Point | Color | Shape[];
+struct List { item: Shape | null, rest: List | null }
+
+function show<T>(value: T) { print(inspect(value)); }
+function nested(n: i64): Node { return { name: `level ${n}`, next: n == 0 ? [] : [nested(n - 1)] }; }
+
+show("plain");
+show("a \"b\" \\ \n\t\u{1b}[31m é 日本 \u{202e}");
+show(true);
+show(-5);
+show(255 as u8);
+show(1.5);
+show(0.0);
+show(-0.0);
+show(0.0 / 0.0);
+show(-1.0 / 0.0);
+show(-0.0 as f32);
+const nothing: i64 | null = null;
+const something: i64 | null = 5;
+show(nothing);
+show(something);
+show(Color.Green);
+show([1, 2, 3]);
+const none: i64[] = [];
+show(none);
+show([Color.Red, Color.Green]);
+const point: Point = { x: 1, y: -0.0 };
+show(point);
+const empty: Empty = {};
+show(empty);
+const shy: Shy = { shown: 1, _secret: 2 };
+show(shy);
+const loud: Loud = { n: 3 };
+show(loud);
+let scores = new Map<string, i64>();
+show(scores);
+scores.set("a", 1);
+scores.set("b\n", 2);
+show(scores);
+const user: User = { name: "Ann", tags: ["x", "y"], color: Color.Green, home: { x: 3, y: 0.5 }, scores: scores };
+show(user);
+show(nested(6));
+let many: i64[] = [];
+for (let i = 0; i < 100; i++) many.push(i);
+show(many);
+show("é".repeat(300));
+let place = 1;
+unsafe { show(__address(place)); }
+const team: Team = { name: "x".repeat(300), all: [{ name: "y".repeat(100), next: [] }], last: 1 };
+show(team);
+const shapes: Shape[] = [{ x: 1, y: 2.0 }, Color.Red, [Color.Green]];
+show(shapes);
+const list: List = { item: Color.Red, rest: { item: null, rest: null } };
+show(list);
+const panel: Panel = { title: "a" };
+show(panel);
+// Characters count, not bytes.
+show(["é".repeat(40)]);
+let page: Page = { rows: [], after: [1, 2, 3], total: 7 };
+for (let i = 0; i < 20; i++) page.rows.push("日".repeat(256));
+const cut = inspect(page);
+print(cut.length <= 8192);
+print(cut.slice(cut.length - 40, cut.length));
+print("--- large");
+let rows: string[][] = [];
+for (let i = 0; i < 100; i++) { let row: string[] = []; for (let j = 0; j < 100; j++) row.push("日本語".repeat(60)); rows.push(row); }
+const large = inspect(rows);
+print(large.length);
+print(large);

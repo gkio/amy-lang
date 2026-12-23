@@ -1,5 +1,9 @@
 //! Loaded files. All of them share one position space, so a `Span` needs no file number.
+use crate::excerpt::{excerpt, Excerpt};
+use crate::look::{self, CYAN, INDENT, MARGIN, RESET};
+use std::fmt;
 use std::io;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -9,6 +13,7 @@ pub struct Span {
 
 #[derive(Debug)]
 pub struct Diag {
+    /// The default is for mistakes that are not in any file.
     pub span: Span,
     pub msg: String,
     /// Another place that explains the error.
@@ -32,55 +37,153 @@ pub struct Source {
     pub text: &'static str,
     /// Position of the first byte in the shared space.
     pub base: u32,
+    /// Whether it belongs to the standard library.
+    pub standard: bool,
 }
 
 #[derive(Default)]
 pub struct Sources {
     files: Vec<(String, Source)>,
+    /// Where the lines of each file start.
+    lines: Vec<Vec<u32>>,
+}
+
+/// A place in a file, as editors and terminals understand it.
+pub struct Position<'a> {
+    pub path: &'a str,
+    pub row: usize,
+    pub column: usize,
+}
+
+impl fmt::Display for Position<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.path, self.row, self.column)
+    }
 }
 
 impl Sources {
-    pub fn load(&mut self, path: &str) -> io::Result<Source> {
-        self.add(path, std::fs::read_to_string(path)?.leak())
+    pub fn load(&mut self, path: &Path) -> io::Result<Source> {
+        self.add(shown(path), std::fs::read_to_string(path)?.leak(), false)
     }
 
-    pub fn add(&mut self, path: &str, text: &'static str) -> io::Result<Source> {
+    /// Adds a file of the standard library.
+    pub fn standard(&mut self, path: &Path, text: &'static str) -> io::Result<Source> {
+        self.add(path.to_string_lossy().into(), text, true)
+    }
+
+    fn add(&mut self, path: String, text: &'static str, standard: bool) -> io::Result<Source> {
         // One past the previous end, so end-of-file positions stay distinct.
         let base = self.files.last().map_or(0, |(_, s)| s.base as usize + s.text.len() + 1);
         if base + text.len() >= u32::MAX as usize {
             return Err(io::Error::other("the program's source exceeds 4 GB"));
         }
-        let source = Source { text, base: base as u32 };
-        self.files.push((path.to_string(), source));
+        let source = Source { text, base: base as u32, standard };
+        self.files.push((path, source));
+        self.lines.push([0].into_iter().chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1)).collect());
         Ok(source)
     }
 
-    fn file(&self, span: Span) -> &(String, Source) {
-        &self.files[self.files.partition_point(|(_, s)| s.base <= span.lo) - 1]
+    /// The number of the file.
+    fn file(&self, span: Span) -> usize {
+        self.files.partition_point(|(_, s)| s.base <= span.lo) - 1
     }
 
-    /// `path:line`, for messages the compiled program prints.
-    pub fn line(&self, span: Span) -> String {
-        let (path, Source { text, base }) = self.file(span);
-        let before = &text.as_bytes()[..(span.lo - base) as usize];
-        format!("{path}:{}", before.iter().filter(|b| **b == b'\n').count() + 1)
+    pub fn is_standard(&self, span: Span) -> bool {
+        self.files[self.file(span)].1.standard
     }
 
-    pub fn report(&self, d: &Diag) -> String {
-        let note = d.note.map(|(span, msg)| self.excerpt("note", msg, span));
-        self.excerpt("error", &d.msg, d.span) + &note.unwrap_or_default()
+    pub fn position(&self, span: Span) -> Position<'_> {
+        let (line, marked, row) = self.first_line(span);
+        Position { path: &self.files[self.file(span)].0, row, column: line[..marked.start].chars().count() + 1 }
     }
 
-    fn excerpt(&self, kind: &str, msg: &str, span: Span) -> String {
-        let (path, Source { text, base }) = self.file(span);
-        let lo = (span.lo - base) as usize;
-        let start = text[..lo].rfind('\n').map_or(0, |i| i + 1);
-        let line = text[start..].lines().next().unwrap_or("");
-        let row = text[..start].matches('\n').count() + 1;
-        let col = text[start..lo].chars().count();
-        let end = (span.hi - base) as usize;
-        let marked = text.get(lo..end.min(start + line.len())).unwrap_or("");
-        let marks = "^".repeat(marked.chars().count().max(1));
-        format!("{kind}: {msg}\n --> {path}:{row}:{}\n  | {line}\n  | {}{marks}\n", col + 1, " ".repeat(col))
+    /// The line that `span` starts in, the part of it that belongs to `span`, and its number.
+    fn first_line(&self, span: Span) -> (&'static str, std::ops::Range<usize>, usize) {
+        let file = self.file(span);
+        let (_, Source { text, base, .. }) = self.files[file];
+        let (lo, hi) = ((span.lo - base) as usize, (span.hi - base) as usize);
+        let row = self.lines[file].partition_point(|start| *start as usize <= lo);
+        let start = self.lines[file][row - 1] as usize;
+        let line = text[start..].split('\n').next().unwrap_or("");
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let from = (lo - start).min(line.len());
+        (line, from..(hi - start).clamp(from, line.len()), row)
+    }
+
+    /// The first line of what is at `span`, as shown in up to `columns` cells.
+    pub fn excerpt(&self, span: Span, columns: usize) -> Excerpt {
+        let (line, marked, _) = self.first_line(span);
+        excerpt(line, marked, columns)
+    }
+
+    /// What is wrong and where, for a screen of that many columns.
+    pub fn report(&self, d: &Diag, columns: usize) -> String {
+        let mut report = look::error(&d.msg);
+        if d.span != Span::default() {
+            report += &self.show(d.span, columns);
+        }
+        if let Some((span, msg)) = d.note {
+            report += &format!("\n{INDENT}{msg}\n{}", self.show(span, columns));
+        }
+        report
+    }
+
+    fn show(&self, span: Span, columns: usize) -> String {
+        let position = self.position(span);
+        let code = look::code(position.row, &self.excerpt(span, columns.max(MIN_COLUMNS) - MARGIN));
+        format!("{INDENT}{CYAN}{position}{RESET}\n{code}")
+    }
+}
+
+/// On screens that are even smaller, lines wrap.
+const MIN_COLUMNS: usize = 40;
+
+/// How messages name a file: from the current folder if it is in there, and without the name of the home folder.
+fn shown(path: &Path) -> String {
+    let mut short = std::path::PathBuf::new();
+    for part in path.components() {
+        // `a/..` is not always the folder that `a` is in.
+        if part != std::path::Component::CurDir {
+            short.push(part);
+        }
+    }
+    let within = |folder: Option<std::path::PathBuf>, name: &str| {
+        let rest = short.strip_prefix(folder.filter(|folder| folder.is_absolute())?).ok()?;
+        Some(Path::new(name).join(rest))
+    };
+    let short = within(std::env::current_dir().ok(), "").or_else(|| within(std::env::home_dir(), "~")).unwrap_or(short.clone());
+    // Tabs are between the parts of what a program knows about its source.
+    look::escape(&short.to_string_lossy()).replace('\t', "\\t")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(text: &'static str, lo: u32, hi: u32, columns: usize) -> String {
+        let mut sources = Sources::default();
+        sources.add("a.amy".into(), text, false).unwrap();
+        let report = sources.report(&Diag::new(Span { lo, hi }, "it is wrong"), columns);
+        look::plain(&report)
+    }
+
+    #[test]
+    fn points_at_the_place() {
+        let expected = "error it is wrong\n  a.amy:2:4\n  2 │ b(c)\n    │   ^\n";
+        assert_eq!(report("a\r\n\tb(c)\r\nd", 6, 7, 80), expected);
+        // A mistake can be at the end of the file, and one can go on for lines.
+        assert!(report("ab\n", 3, 3, 80).ends_with("a.amy:2:1\n  2 │ \n    │ ^\n"));
+        assert!(report("a {\n b\n}", 2, 8, 80).ends_with("  1 │ a {\n    │   ^\n"));
+        assert!(report("a", 0, 1, 10).contains("a.amy:1:1"));
+    }
+
+    #[test]
+    fn paths_are_short() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(shown(Path::new("./src/./a.amy")), "src/a.amy");
+        assert_eq!(shown(&here.join("a.amy")), "a.amy");
+        assert_eq!(shown(Path::new("../a.amy")), "../a.amy");
+        assert_eq!(shown(&std::env::home_dir().unwrap().join("no such/a\x1b.amy")), "~/no such/a\\u{1b}.amy");
+        assert_eq!(shown(Path::new("/tmp/a.amy")), "/tmp/a.amy");
     }
 }

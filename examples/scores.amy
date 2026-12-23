@@ -1,0 +1,9 @@
+// amy run examples/log/scores.amy, and with AMY_DEBUG=1 in front of it
+import { info, debug, warn, error } from "log";
+
+const scores = [8, 13, 21];
+info("Loaded scores");
+debug(scores);
+print(scores);
+warn("Using cached scores");
+error("Could not save scores");

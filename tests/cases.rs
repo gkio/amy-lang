@@ -56,8 +56,8 @@ fn check_with(path: &Path, flags: &[&str]) -> Result<(), String> {
             Some((line, text)) if line.parse::<u32>().is_ok() => (Some(line), text),
             _ => (None, text),
         };
-        // The place follows the message, as in ` --> main.amy:3:14`.
-        let line_after = |at: usize| stderr[at..].split_once(" --> ")?.1.split_once(".amy:")?.1.split(|c: char| !c.is_ascii_digit()).next();
+        // The place is in the line after the message, as in `  main.amy:3:14`.
+        let line_after = |at: usize| stderr[at..].split_once('\n')?.1.split_once(".amy:")?.1.split(|c: char| !c.is_ascii_digit()).next();
         if !stderr.match_indices(text).any(|(at, _)| line.is_none() || line_after(at) == line) {
             return Err(format!("expected `{text}` in line {line:?} of stderr:\n{stderr}"));
         }
@@ -65,7 +65,7 @@ fn check_with(path: &Path, flags: &[&str]) -> Result<(), String> {
     if output.status.success() == fails {
         return Err(format!("exit status was {}\n{stderr}", output.status));
     }
-    let reports = stderr.matches("error: ").count();
+    let reports = stderr.lines().filter(|l| l.starts_with("error ")).count();
     if source.contains("//? one report") && reports != 1 {
         return Err(format!("{reports} errors for one mistake:\n{stderr}"));
     }
@@ -118,7 +118,7 @@ fn documentation() {
             let expected = source.lines().enumerate().find_map(|(at, line)| Some((at + 1, line.split_once("// error: ")?.1)));
             let right = match expected {
                 None => output.status.success(),
-                Some((line, text)) => stderr.lines().filter(|l| l.starts_with("error: ")).count() == 1 && stderr.contains(text) && stderr.contains(&format!(".amy:{line}:")),
+                Some((line, text)) => stderr.lines().filter(|l| l.starts_with("error ")).count() == 1 && stderr.contains(text) && stderr.contains(&format!(".amy:{line}:")),
             };
             if !right {
                 failures.push(format!("{document}, block {}:\n{source}\n{stderr}", i + 1));

@@ -1,5 +1,6 @@
 //! Keeps the programs `amy run` has built, so that running one again does not build it again.
 use crate::build::{self, Mode};
+use crate::look;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ pub struct Programs {
 
 impl Programs {
     pub fn new(mode: Mode) -> Result<Programs, String> {
-        let folder = folder().ok_or("error: there is no home directory to keep programs in, set XDG_CACHE_HOME\n")?;
+        let folder = folder().ok_or_else(|| look::error("there is no home directory to keep programs in, set XDG_CACHE_HOME"))?;
         let unfinished = folder.join(format!("unfinished.{}", std::process::id()));
         Ok(Programs { mode, folder, unfinished, waiting: None })
     }
@@ -64,19 +65,19 @@ impl Programs {
         let program = self.folder.join(format!("{:016x}", hasher.finish()));
         // The sanitizer's library belongs to one version of clang, which may have been replaced since.
         if self.mode == Mode::Sanitized || !mark_used(&program) {
-            fs::create_dir_all(&self.folder).map_err(|e| format!("error: cannot create {}: {e}\n", self.folder.display()))?;
+            fs::create_dir_all(&self.folder).map_err(|e| look::error(&format!("cannot create {}: {e}", self.folder.display())))?;
             delete_unused(&self.folder);
             // Someone may have stopped the one that waited.
             let waiting = self.waiting.take().and_then(|mut clang| matches!(clang.try_wait(), Ok(None)).then_some(clang));
             let clang = waiting.map_or_else(|| build::start(&mut self.clang(), &self.unfinished), Ok)?;
             build::finish(clang, ir)?;
-            fs::rename(&self.unfinished, &program).map_err(|e| format!("error: cannot write {}: {e}\n", program.display()))?;
+            fs::rename(&self.unfinished, &program).map_err(|e| look::error(&format!("cannot write {}: {e}", program.display())))?;
         }
         if !self.in_memory() {
             return Ok(Command::new(program));
         }
         // A new process, so that the program does not start with the memory of the compiler.
-        let mut amy = Command::new(std::env::current_exe().map_err(|e| format!("error: cannot find amy: {e}\n"))?);
+        let mut amy = Command::new(std::env::current_exe().map_err(|e| look::error(&format!("cannot find amy: {e}")))?);
         amy.arg("load").arg(program);
         Ok(amy)
     }

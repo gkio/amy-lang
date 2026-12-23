@@ -1,0 +1,79 @@
+"plain"
+"a \"b\" \\ \n\t\u{1b}[31m é 日本 \u{202e}"
+true
+-5
+255
+1.5
+0
+-0
+NaN
+-Infinity
+-0
+null
+5
+Color.Green
+[1, 2, 3]
+[]
+[Color.Red, Color.Green]
+Point { x: 1, y: -0 }
+Empty {}
+Shy { shown: 1, … }
+Loud { n: 3 }
+{}
+{ "a": 1, "b\n": 2 }
+User {
+  name: "Ann",
+  tags: ["x", "y"],
+  color: Color.Green,
+  home: Point { x: 3, y: 0.5 },
+  scores: { "a": 1, "b\n": 2 }
+}
+Node {
+  name: "level 6",
+  next: [Node { name: "level 5", next: [Node {…}] }]
+}
+[
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+  16,
+  17,
+  18,
+  19,
+  … 80 more
+]
+"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"… 88 more bytes
+<pointer>
+Team {
+  name: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"… 44 more bytes,
+  all: [
+    Node {
+      name: "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      next: []
+    }
+  ],
+  last: 1
+}
+[Point { x: 1, y: 2 }, Color.Red, [Color.Green]]
+List { item: Color.Red, rest: List { item: null, rest: null } }
+Panel { title: "a" }
+["éééééééééééééééééééééééééééééééééééééééé"]
+true
+  … cut off
+    … 9 more
+  ]
+  …
+}

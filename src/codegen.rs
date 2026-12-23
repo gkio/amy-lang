@@ -1,23 +1,15 @@
 //! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
 use crate::ast::{BinOp, UnOp};
+use crate::build::Mode;
 use crate::check::{Extern, Program};
-use crate::hir::{Callee, Function, Intrinsic, E, K};
+use crate::hir::{Callee, Function, Intrinsic, E, K, L};
 use crate::layout::{layouts, scalar, sharing, Layout};
+use crate::places::Places;
 use crate::powers::powers_of_ten;
 use crate::source::{Sources, Span};
-use crate::types::{Ty, BOOL, NEVER, T, VOID};
+use crate::types::{Ty, BOOL, NEVER, STR, T, VOID};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-
-/// Everything a program needs besides its own code: a way to stop with a message.
-const PRELUDE: &str = "
-define internal void @amy.panic(ptr %text, i64 %len) cold noinline noreturn nounwind {
-  call void @amy.finish()
-  %n = call i64 @write(i32 2, ptr %text, i64 %len)
-  call void @_exit(i32 101)
-  unreachable
-}
-";
 
 /// The LLVM type of a borrowed array or string.
 const VIEW: &str = "{ ptr, i64 }";
@@ -73,6 +65,37 @@ define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
 }
 ";
 
+/// What the standard library declares as `extern` for failures and logs. Each is left out of programs that do not call it.
+const OPTIONAL: &[(&str, &str)] = &[
+    ("amy_failure", "@amy.failure = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_failure() alwaysinline ATTRIBUTES { ret ptr @amy.failure }\n"),
+    ("amy_program", "@amy.program = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_program() alwaysinline ATTRIBUTES { ret ptr @amy.program }\n"),
+    ("amy_settings", "@amy.settings = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_settings() alwaysinline ATTRIBUTES { ret ptr @amy.settings }\n"),
+    ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
+    ("amy_calls", CALLS),
+    ("amy_window", WINDOW),
+];
+
+/// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
+/// Where a function becomes part of its caller, the list of that call is put in front of those in the function. So each
+/// names all functions that the source has there. The intrinsic makes sure that there is a table.
+const CALLS: &str = "
+@\"\\01__LLVM_StackMaps\" = external hidden global i8
+declare void @llvm.experimental.stackmap(i64, i32, ...)
+define internal ptr @amy_calls() noinline ATTRIBUTES {
+  call void (i64, i32, ...) @llvm.experimental.stackmap(i64 0, i32 0)
+  ret ptr @\"\\01__LLVM_StackMaps\"
+}
+";
+
+/// Asks for the size of a terminal. Functions like `ioctl` cannot be declared in Amy.
+const WINDOW: &str = "
+declare i32 @ioctl(i32, i64, ...)
+define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
+  %result = call i32 (i32, i64, ...) @ioctl(i32 %file, i64 REQUEST, ptr %size)
+  ret i32 %result
+}
+";
+
 /// The function returning the table that `powers_of_ten` makes. Few programs need it.
 const POWERS: &str = "amy_powersOfTen";
 
@@ -89,7 +112,7 @@ define i32 @main(i32 %count, ptr %arguments) nounwind {
 /// The entry point of a sanitized program, which also checks that everything was freed.
 const SANITIZED_MAIN: &str = "
 declare i64 @__sanitizer_get_current_allocated_bytes()
-@amy.leak = private unnamed_addr constant [33 x i8] c\"error: some memory was not freed\\0A\"
+@amy.leak = private unnamed_addr constant [25 x i8] c\"some memory was not freed\"
 define i32 @main(i32 %count, ptr %arguments) nounwind {
   store ptr %arguments, ptr @amy.arguments
   %before = call i64 @__sanitizer_get_current_allocated_bytes()
@@ -99,36 +122,36 @@ define i32 @main(i32 %count, ptr %arguments) nounwind {
   %leaks = icmp ne i64 %before, %after
   br i1 %leaks, label %leak, label %clean
 leak:
-  call void @amy.panic(ptr @amy.leak, i64 33)
+  call void PANIC(ptr @amy.leak, i64 25)
   unreachable
 clean:
   ret i32 %status
 }
 ";
 
-/// `sanitize` makes the program check its own memory accesses while it runs.
-pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
+pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     let layouts = layouts(&program.types, &program.shapes);
     let sharing = sharing(&program.types, &program.shapes);
-    let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sharing, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let (stops, calls, ordinary) = stops(program, mode);
+    let attributes = if mode == Mode::Sanitized { "nounwind sanitize_address" } else { "nounwind" };
+    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
     for external in &program.externs {
         g.external(external);
     }
-    g.function("@amy.main", &program.main, Exit::Status);
+    if mode == Mode::Sanitized {
+        g.want(Wanted::Function(program.panic));
+    }
+    g.function(None, &program.main);
     let finish = g.symbol(program.finish);
     g.want(Wanted::Function(program.finish));
     g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{ call void {finish}() ret void }}\n"));
     // Only what the program can reach. Generating one function can ask for more.
     while let Some(id) = g.wanted.pop() {
         match id {
-            Wanted::Function(id) => {
-                let f = &program.functions[id];
-                g.function(&g.symbol(id), f, if f.fails { Exit::Error } else { Exit::Value });
-            }
+            Wanted::Function(id) => g.function(Some(id), &program.functions[id]),
             Wanted::Drop(ty) => g.drop_function(ty, false),
             Wanted::DropBox(ty) => g.drop_function(ty, true),
         }
@@ -136,16 +159,36 @@ pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String 
     if g.module.contains(&format!("@{POWERS}(")) {
         g.powers();
     }
-    g.module.push_str(if sanitize { SANITIZED_MAIN } else { MAIN });
+    if g.module.contains("@amy_places(") {
+        g.texts();
+    }
+    // What a terminal is asked for its size with.
+    let request = if cfg!(target_os = "linux") { "21523" } else { "1074295912" };
+    for (name, definition) in OPTIONAL {
+        if g.module.contains(&format!("@{name}(")) {
+            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request));
+        }
+    }
+    let main = if mode == Mode::Sanitized { SANITIZED_MAIN } else { MAIN };
+    let main = main.replace("PANIC", &g.symbol(program.panic));
+    // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
+    let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
+    g.module.push_str(&main);
     g.module.push_str(TAGS);
     g.module
 }
 
 struct Gen<'a> {
     p: &'a Program,
-    sanitize: bool,
+    mode: Mode,
     /// Attributes of every generated function.
     attributes: &'static str,
+    /// Functions in or below which the program can fail, and what each function calls.
+    stops: HashSet<Wanted>,
+    calls: HashMap<Wanted, Vec<Wanted>>,
+    /// Those that do more than report a failure.
+    ordinary: HashSet<Wanted>,
+    places: Places,
     layouts: HashMap<Ty, Layout>,
     /// Types whose values can be where one of another type was.
     sharing: HashSet<Ty>,
@@ -183,6 +226,12 @@ enum Exit {
 /// The function being generated.
 #[derive(Default)]
 struct Code {
+    /// `None` for the top level.
+    id: Option<usize>,
+    params: Vec<L>,
+    /// The calls after which it has nothing left to do.
+    last: HashSet<*const E>,
+    takes_address: bool,
     exit: Exit,
     /// Its LLVM return type.
     returned: String,
@@ -205,6 +254,8 @@ struct Code {
 /// of these tags may still touch anything.
 const HEADER: &str = ", !tbaa !3";
 const NUMBER: &str = ", !tbaa !4";
+/// Has a function link its frame to that of its caller, if it calls anything.
+const FRAME: &str = " \"frame-pointer\"=\"non-leaf\"";
 /// The first way of a branch is hardly ever taken.
 const UNLIKELY: &str = ", !prof !5";
 const TAGS: &str = r#"
@@ -215,6 +266,109 @@ const TAGS: &str = r#"
 !4 = !{!2, !2, i64 0}
 !5 = !{!"branch_weights", i32 1, i32 2000}
 "#;
+
+/// Where the program can fail: the functions that look at who called them, those that check an index or a divisor, and
+/// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
+/// out of memory is not a reason: nearly everything can. Also returns what each function calls, and which functions do
+/// more than report a failure. A report does not say where in itself it was.
+fn stops(program: &Program, mode: Mode) -> (HashSet<Wanted>, HashMap<Wanted, Vec<Wanted>>, HashSet<Wanted>) {
+    fn visit(e: &E, look: &mut impl FnMut(&E)) {
+        look(e);
+        e.each(&mut |child| visit(child, look));
+    }
+    let (mut stops, mut calls) = (HashSet::new(), HashMap::new());
+    for (id, f) in program.functions.iter().enumerate() {
+        let id = Wanted::Function(id);
+        let mut called = Vec::new();
+        visit(&f.code, &mut |e| {
+            let fails = match &e.k {
+                K::Call(Callee::Extern(id), _) => program.externs[*id].name.text() == "amy_frame",
+                K::Index(array, _) => program.types.is_slice(array.ty),
+                K::Bin(BinOp::Div | BinOp::Rem, a, b) | K::OpAssign(BinOp::Div | BinOp::Rem, a, b) => {
+                    let never_zero = matches!(b.k, K::Int(n) if n != 0) || matches!(b.k, K::Intrinsic(Intrinsic::Size, ..));
+                    !program.types.is_float(a.ty) && !never_zero
+                }
+                K::Member(..) => mode == Mode::Sanitized,
+                _ => false,
+            };
+            if fails {
+                stops.insert(id);
+            }
+            match &e.k {
+                K::Call(Callee::Fn(id), _) => called.push(Wanted::Function(*id)),
+                K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
+                _ => {}
+            }
+        });
+        calls.insert(id, called);
+    }
+    for (ty, fields) in &program.shapes.fields {
+        let parts = fields.iter().filter(|(_, field)| program.shapes.needs_drop(*field)).map(|(_, field)| Wanted::Drop(*field));
+        calls.insert(Wanted::Drop(*ty), parts.chain(program.shapes.drops.get(ty).map(|id| Wanted::Function(*id))).collect());
+    }
+    let mut callers: HashMap<Wanted, Vec<Wanted>> = HashMap::new();
+    for (caller, called) in &calls {
+        for one in called {
+            callers.entry(*one).or_default().push(*caller);
+        }
+    }
+    let mut next: Vec<Wanted> = stops.iter().copied().collect();
+    while let Some(id) = next.pop() {
+        next.extend(callers.get(&id).into_iter().flatten().filter(|caller| stops.insert(**caller)));
+    }
+    let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
+    visit(&program.main.code, &mut |e| {
+        if let K::Call(Callee::Fn(id), _) = e.k {
+            next.push(Wanted::Function(id));
+        }
+    });
+    let mut ordinary: HashSet<Wanted> = next.iter().copied().collect();
+    while let Some(id) = next.pop() {
+        if ![program.panic, program.outside, program.report].map(Wanted::Function).contains(&id) {
+            next.extend(calls[&id].iter().filter(|called| ordinary.insert(**called)));
+        }
+    }
+    (stops, calls, ordinary)
+}
+
+/// Whether `unsafe` code in a function can give away where one of its variables is.
+fn takes_address(e: &E) -> bool {
+    let mut found = matches!(e.k, K::Intrinsic(Intrinsic::Address, ..));
+    e.each(&mut |child| found |= takes_address(child));
+    found
+}
+
+/// Finds the calls after which a function has nothing left to do. With `last`, that is so after `e`.
+fn last_calls(e: &E, last: bool, found: &mut HashSet<*const E>) {
+    match &e.k {
+        K::Call(..) if last => {
+            found.insert(e);
+        }
+        K::Return(Some(value)) => last_calls(value, true, found),
+        K::Let(_, Some(value)) => last_calls(value, last, found),
+        K::Check(call, ..) => last_calls(call, last, found),
+        K::If(_, then, other) => {
+            last_calls(then, last, found);
+            last_calls(other, last, found);
+        }
+        K::Seq(code, value) => {
+            code.iter().for_each(|e| last_calls(e, false, found));
+            last_calls(value, last, found);
+        }
+        K::Block(code) => {
+            for (i, e) in code.iter().enumerate() {
+                let last = match code.get(i + 1) {
+                    Some(E { k: K::Return(None), .. }) => true,
+                    Some(E { k: K::Return(Some(value)), .. }) => matches!((&e.k, &value.k), (K::Let(l, _), K::Local(returned)) if l == returned),
+                    Some(_) => false,
+                    None => last,
+                };
+                last_calls(e, last, found);
+            }
+        }
+        _ => e.each(&mut |child| last_calls(child, false, found)),
+    }
+}
 
 /// Whether the body of a loop uses arrays inside of arrays. Not if it contains a loop itself: that one matters
 /// more, and generating both twice would double the code at every level.
@@ -255,7 +409,7 @@ impl Gen<'_> {
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
         let threads = self.p.externs.iter().any(|e| e.name.text() == "pthread_create");
-        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !threads && !self.sanitize).unwrap();
+        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !threads && self.mode != Mode::Sanitized).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
     }
 
@@ -288,9 +442,26 @@ impl Gen<'_> {
         self.declare(e.name.text(), &format!("{ext} {ret} @{}({})", e.name, params.join(", ")));
     }
 
-    fn function(&mut self, symbol: &str, f: &Function, exit: Exit) {
+    /// The texts from which a failure learns where it is, in the form of a struct with four strings.
+    fn texts(&mut self) {
+        let texts = self.places.texts();
+        let fields = texts.map(|text| format!("{{ ptr, i64, i64 }} {{ ptr {}, i64 {}, i64 0 }}", self.string(&text), text.len()));
+        writeln!(self.module, "@amy.places = internal constant [4 x {{ ptr, i64, i64 }}] [{}]", fields.join(", ")).unwrap();
+        writeln!(self.module, "define internal ptr @amy_places() alwaysinline nounwind {{\n  ret ptr @amy.places\n}}").unwrap();
+    }
+
+    /// Generates a function of the program, or its top level if it has no number.
+    fn function(&mut self, id: Option<usize>, f: &Function) {
+        let exit = match id {
+            None => Exit::Status,
+            Some(_) if f.fails => Exit::Error,
+            Some(_) => Exit::Value,
+        };
+        let symbol = id.map_or("@amy.main".into(), |id| self.symbol(id));
         let returned = if exit == Exit::Status { "i32".into() } else { self.returned(f.ret, f.fails) };
-        self.code = Code { exit, returned, block: "entry".into(), ..Code::default() };
+        let mut last = HashSet::new();
+        last_calls(&f.code, true, &mut last);
+        self.code = Code { id, params: f.params.clone(), last, takes_address: takes_address(&f.code), exit, returned, block: "entry".into(), ..Code::default() };
         for (l, local) in f.locals.iter().enumerate() {
             self.slot(&format!("%s{l}"), local.ty);
         }
@@ -329,11 +500,95 @@ impl Gen<'_> {
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
         // optimises those for size. So only what ends the program may have it.
         let inlining = match f.ret {
+            // Of its own, it would be one more call in a trace.
+            _ if id.is_none() => "alwaysinline ",
             NEVER => "cold noinline ",
+            _ if self.only_reports() => "noinline minsize optsize ",
             _ if *no_inline => "noinline ",
             _ => "",
         };
-        write!(self.module, "\ndefine internal {returned} {symbol}({params}) {inlining}{} {{\nentry:\n{slots}{body}}}\n", self.attributes).unwrap();
+        let frame = self.frame(id.map(Wanted::Function));
+        write!(self.module, "\ndefine internal {returned} {symbol}({params}) {inlining}{}{frame} {{\nentry:\n{slots}{body}}}\n", self.attributes).unwrap();
+    }
+
+    /// The attribute of functions that can be on the way to a failure.
+    fn frame(&self, function: Option<Wanted>) -> &'static str {
+        if function.is_none_or(|function| self.stops.contains(&function)) { FRAME } else { "" }
+    }
+
+    /// Whether the current function does nothing but report failures.
+    fn only_reports(&self) -> bool {
+        self.code.id.is_some_and(|id| !self.ordinary.contains(&Wanted::Function(id)))
+    }
+
+    /// What a call carries that can lead to a failure: the number of its place. With `points`, a report can point at it.
+    fn place(&mut self, span: Span, points: bool) -> String {
+        if self.only_reports() {
+            return String::new();
+        }
+        let name = self.code.id.map_or("main", |id| &self.p.names[id]);
+        format!(" [ \"deopt\"(i32 {}) ]", self.places.call(self.sources, name, span, points))
+    }
+
+    /// What comes before and after a call of one of the program's functions, so that a failure can tell where it was.
+    /// LLVM gives up two things for a call with a place, unless it is marked `tail`: that a function calling itself
+    /// last becomes a loop, and that functions calling each other last take no more room each time. The mark promises
+    /// that the call does not use variables of its caller.
+    fn traced(&mut self, call: &E, id: usize, args: &[E], into: Option<&str>) -> (&'static str, String) {
+        let function = Wanted::Function(id);
+        if !self.stops.contains(&function) {
+            return ("", String::new());
+        }
+        let mut tail = "";
+        if self.mode == Mode::Fast {
+            let last = self.code.last.contains(&(call as *const E));
+            let marked = self.code.id == Some(id) && !self.code.takes_address && into.is_none() && args.iter().all(|arg| self.outlives_call(arg));
+            if marked || last && self.leads_back(function) {
+                self.places.repeats(&self.p.names[id]);
+                if !marked {
+                    return ("", String::new());
+                }
+                tail = "tail ";
+            }
+        }
+        let points = self.sources.is_standard(self.p.functions[id].code.span);
+        (tail, self.place(call.span, points))
+    }
+
+    /// Whether what `called` calls includes the function being generated.
+    fn leads_back(&self, called: Wanted) -> bool {
+        let this = self.code.id.map(Wanted::Function);
+        let (mut seen, mut next) = (HashSet::from([called]), vec![called]);
+        while let Some(function) = next.pop() {
+            if Some(function) == this {
+                return true;
+            }
+            next.extend(self.calls[&function].iter().filter(|called| self.stops.contains(called) && seen.insert(**called)));
+        }
+        false
+    }
+
+    /// Whether an argument surely does not lead to a variable of this function.
+    fn outlives_call(&self, arg: &E) -> bool {
+        // An array is passed as the address of its items, which are never in a variable, and a small struct as it is.
+        if self.layout(arg.ty).is_some() || self.ll(arg.ty) != "ptr" {
+            return self.layout(arg.ty).is_none();
+        }
+        let mut place = arg;
+        if let K::Borrow(borrowed, _) = &arg.k {
+            place = borrowed;
+            while let K::Field(base, _) | K::Member(base, _) = &place.k {
+                place = base;
+            }
+            let K::Deref(borrow) = &place.k else { return false };
+            place = borrow;
+        }
+        match &place.k {
+            K::Local(l) => self.code.params.contains(l) && self.p.types.is_borrow(place.ty),
+            // What a function returns can only be borrowed from what it was given.
+            K::Call(_, args) => self.p.types.is_borrow(place.ty) && args.iter().all(|arg| self.outlives_call(arg)),
+            _ => false,
+        }
     }
 
     /// A private constant holding `text`.
@@ -476,7 +731,7 @@ impl Gen<'_> {
     }
 
     /// Returns from a function that failed.
-    fn throw(&mut self, error: &str, span: Span) {
+    fn throw(&mut self, error: &str) {
         match self.code.exit {
             Exit::Value => unreachable!("the checker marks functions that can fail"),
             Exit::Error => {
@@ -484,10 +739,9 @@ impl Gen<'_> {
                 emit!(self, "br label %exit");
             }
             Exit::Status => {
-                let line = self.sources.line(span);
-                let (text, report) = (self.string(&line), self.symbol(self.p.report));
+                let report = self.symbol(self.p.report);
                 self.want(Wanted::Function(self.p.report));
-                emit!(self, "call void {report}(ptr {error}, ptr {text}, i64 {})", line.len());
+                emit!(self, "call void {report}(ptr {error})");
                 emit!(self, "ret i32 1");
             }
         }
@@ -513,8 +767,7 @@ impl Gen<'_> {
 
     /// A call that can fail, and what happens then.
     fn check(&mut self, call: &E, error: usize, failed: &E, into: Option<&str>) -> String {
-        let K::Call(callee, args) = &call.k else { unreachable!("only calls are checked") };
-        let result = self.call(callee, args, call.ty, into);
+        let result = self.call(call, into);
         let returned = self.returned(call.ty, true);
         let alone = returned == "ptr";
         let raised = if alone { result.clone() } else { self.op(format_args!("extractvalue {returned} {result}, 1")) };
@@ -529,15 +782,21 @@ impl Gen<'_> {
         if alone { String::new() } else { self.op(format_args!("extractvalue {returned} {result}, 0")) }
     }
 
-    fn panic_if(&mut self, condition: &str, message: &str, span: Span) {
-        let text = format!("panic: {message}\n --> {}\n", self.sources.line(span));
-        let constant = self.string(&text);
+    /// Ends the program if `condition` holds. `function` says why.
+    fn stop_if(&mut self, condition: &str, function: usize, args: &str, span: Span) {
         let (bad, ok) = (self.name("panic"), self.name("ok"));
         emit!(self, "br i1 {condition}, label %{bad}, label %{ok}");
         self.label(bad);
-        emit!(self, "call void @amy.panic(ptr {constant}, i64 {})", text.len());
+        self.want(Wanted::Function(function));
+        let (symbol, place) = (self.symbol(function), self.place(span, true));
+        emit!(self, "call void {symbol}({args}){place}");
         emit!(self, "unreachable");
         self.label(ok);
+    }
+
+    fn panic_if(&mut self, condition: &str, message: &str, span: Span) {
+        let text = self.string(message);
+        self.stop_if(condition, self.p.panic, &format!("ptr {text}, i64 {}", message.len()), span);
     }
 
     /// Generates `e` and returns its operand: the address of a fresh copy for a struct, empty for
@@ -601,7 +860,7 @@ impl Gen<'_> {
             }
             K::Drop(place) => {
                 let address = self.address(place);
-                self.drop_at(place.ty, &address)
+                self.drop_at(place.ty, &address, e.span)
             }
             K::Un(op, a) => {
                 let (ty, value) = (self.ll(a.ty), self.value(a));
@@ -619,13 +878,13 @@ impl Gen<'_> {
                 let value = self.value(a);
                 self.cast(&value, a.ty, e.ty)
             }
-            K::Call(callee, args) => self.call(callee, args, e.ty, None),
+            K::Call(..) => self.call(e, None),
             K::Let(l, Some(init)) => self.write(init, &format!("%s{l}")),
             K::Assign(place, value) | K::Replace(place, value) => {
                 // The value is finished before the store, since it may read the place it replaces.
                 let (address, ty, value) = (self.address(place), value.ty, self.value(value));
                 if let K::Replace(..) = e.k {
-                    self.drop_at(ty, &address);
+                    self.drop_at(ty, &address, e.span);
                 }
                 self.store(ty, &value, &address, self.tag(place))
             }
@@ -664,7 +923,7 @@ impl Gen<'_> {
                     Some(handler) => emit!(self, "br label %{handler}"),
                     None => {
                         let error = self.op(format_args!("load ptr, ptr %s{error}"));
-                        self.throw(&error, e.span);
+                        self.throw(&error);
                     }
                 }
                 self.unreachable()
@@ -688,9 +947,11 @@ impl Gen<'_> {
     }
 
     /// Drops the value stored at `address`.
-    fn drop_at(&mut self, ty: Ty, address: &str) -> String {
-        self.want(Wanted::Drop(ty));
-        emit!(self, "call void @drop.{}(ptr {address})", ty.0);
+    fn drop_at(&mut self, ty: Ty, address: &str, span: Span) -> String {
+        let drop = Wanted::Drop(ty);
+        self.want(drop);
+        let place = if self.stops.contains(&drop) { self.place(span, false) } else { String::new() };
+        emit!(self, "call void @drop.{}(ptr {address}){place}", ty.0);
         String::new()
     }
 
@@ -703,15 +964,17 @@ impl Gen<'_> {
             self.drop_choice("%p", ty, in_box);
         } else {
             if let Some(id) = program.shapes.drops.get(&ty) {
-                self.want(Wanted::Function(*id));
-                emit!(self, "call void {}(ptr %p)", self.symbol(*id));
+                let drop = Wanted::Function(*id);
+                self.want(drop);
+                let place = if self.stops.contains(&drop) { self.place(Span::default(), false) } else { String::new() };
+                emit!(self, "call void {}(ptr %p){place}", self.symbol(*id));
             }
             let fields = &program.shapes.fields[&ty];
             let last = fields.iter().rposition(|(_, field)| self.holds_box(*field));
             for (i, (_, field)) in fields.iter().enumerate() {
                 if Some(i) != last && program.shapes.needs_drop(*field) {
                     let address = self.field("%p", ty, i);
-                    self.drop_at(*field, &address);
+                    self.drop_at(*field, &address, Span::default());
                 }
             }
             match last {
@@ -723,8 +986,8 @@ impl Gen<'_> {
             }
         }
         let (name, promises) = if boxed { ("dropBox", "") } else { ("drop", " noalias nocapture") };
-        let body = &self.code.body;
-        write!(self.module, "\ndefine internal void @{name}.{}(ptr{promises} %p) {} {{\n{body}}}\n", ty.0, self.attributes).unwrap();
+        let (body, frame) = (&self.code.body, self.frame(Some(Wanted::Drop(ty))));
+        write!(self.module, "\ndefine internal void @{name}.{}(ptr{promises} %p) {}{frame} {{\n{body}}}\n", ty.0, self.attributes).unwrap();
     }
 
     /// Ends a function that drops, after freeing the box at `%p` if there is one, of a value of type `boxed`.
@@ -767,7 +1030,7 @@ impl Gen<'_> {
                 emit!(self, "musttail call void @dropBox.{}(ptr {value})", member.0);
                 emit!(self, "ret void");
             } else {
-                self.drop_at(member, address);
+                self.drop_at(member, address, Span::default());
                 self.end_drop(boxed);
             }
         }
@@ -871,7 +1134,7 @@ impl Gen<'_> {
                     emit!(self, "call void @llvm.memset.p0.i64(ptr {to}, i8 0, i64 {}, i1 false)", self.size(*ty));
                     return String::new();
                 }
-                K::Call(callee, args) => return self.call(callee, args, e.ty, Some(to)),
+                K::Call(..) => return self.call(e, Some(to)),
                 K::Check(call, error, failed) => return self.check(call, *error, failed, Some(to)),
                 K::Catch(body, handler) => return self.catch(body, handler, e.ty, Some(to)),
                 K::If(cond, then, other) => return self.branch(cond, then, other, e.ty, Some(to)),
@@ -969,7 +1232,7 @@ impl Gen<'_> {
             }
             K::Member(base, i) => {
                 let address = self.address(base);
-                if self.sanitize {
+                if self.mode == Mode::Sanitized {
                     // The checker made sure of this; see that it did.
                     let present = self.is_member(&address, base.ty, *i);
                     let absent = self.op(format_args!("xor i1 {present}, true"));
@@ -1006,6 +1269,7 @@ impl Gen<'_> {
 
     /// The address of an array's items and the index, once it is known to be in bounds.
     fn checked_index(&mut self, array: &E, index: &E, span: Span) -> (String, String) {
+        let kind = array.ty;
         let array = self.address(array);
         let i = self.value(index);
         let items = self.op(format_args!("load ptr, ptr {array}{HEADER}"));
@@ -1013,15 +1277,19 @@ impl Gen<'_> {
         let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
         // Unsigned, so that a negative index is out of bounds as well.
         let outside = self.op(format_args!("icmp uge i64 {i}, {length}"));
-        self.panic_if(&outside, "index out of bounds", span);
+        self.stop_if(&outside, self.p.outside, &format!("i64 {i}, i64 {length}, i1 {}", kind == STR), span);
         (items, i)
     }
 
-    fn call(&mut self, callee: &Callee, args: &[E], ret: Ty, into: Option<&str>) -> String {
-        let args: Vec<_> = args.iter().map(|a| (a.ty, self.value(a))).collect();
+    fn call(&mut self, call: &E, into: Option<&str>) -> String {
+        let K::Call(callee, args) = &call.k else { unreachable!("only for calls") };
+        let ret = call.ty;
+        let values: Vec<_> = args.iter().map(|a| (a.ty, self.value(a))).collect();
+        let (mut tail, mut place) = ("", String::new());
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
                 self.want(Wanted::Function(*id));
+                (tail, place) = self.traced(call, *id, args, into);
                 (self.symbol(*id), false, self.p.functions[*id].fails)
             }
             Callee::Extern(id) => {
@@ -1036,7 +1304,7 @@ impl Gen<'_> {
             Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };
         let mut list: Vec<_> = into.map(|to| format!("ptr {to}")).into_iter().collect();
-        for (t, v) in &args {
+        for (t, v) in &values {
             if self.ll(*t) == VIEW {
                 let items = self.op(format_args!("extractvalue {VIEW} {v}, 0"));
                 let length = self.op(format_args!("extractvalue {VIEW} {v}, 1"));
@@ -1049,13 +1317,13 @@ impl Gen<'_> {
         let extension = if external { self.extension(ret) } else { "" };
         let (list, returned) = (list.join(", "), self.returned(ret, fails));
         if returned == "void" {
-            emit!(self, "call void {symbol}({list})");
+            emit!(self, "{tail}call void {symbol}({list}){place}");
             if ret == NEVER {
                 self.terminate(format_args!("unreachable"));
             }
             return String::new();
         }
-        self.op(format_args!("call{extension} {returned} {symbol}({list})"))
+        self.op(format_args!("{tail}call{extension} {returned} {symbol}({list}){place}"))
     }
 
     fn value_or_write(&mut self, e: &E, into: Option<&str>) -> String {
@@ -1162,7 +1430,7 @@ impl Gen<'_> {
         let constant = if let K::Int(n) = divisor.k { Some(n) } else { None };
         if constant.is_none_or(|n| n == 0) {
             let zero = self.op(format_args!("icmp eq {ll} {y}, 0"));
-            self.panic_if(&zero, "division by zero", span);
+            self.panic_if(&zero, "Division by zero", span);
         }
         if !signed || constant.is_some_and(|n| n != -1) {
             return self.op(format_args!("{name} {ll} {x}, {y}"));

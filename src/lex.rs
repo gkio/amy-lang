@@ -390,7 +390,7 @@ mod tests {
     use super::*;
 
     fn lex_str(src: &str) -> Res<Tokens> {
-        lex(Source { text: src.to_string().leak(), base: 0 })
+        lex(Source { text: src.to_string().leak(), base: 0, standard: false })
     }
 
     fn toks(src: &str) -> Vec<Tok> {

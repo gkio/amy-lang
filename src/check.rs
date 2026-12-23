@@ -6,6 +6,7 @@ mod body;
 mod call;
 mod closure;
 mod fail;
+mod inspect;
 mod own;
 
 use crate::ast::*;
@@ -62,6 +63,9 @@ pub struct Program {
     /// Finds memory for a box of a given size, and takes it back.
     pub take_box: usize,
     pub free_box: usize,
+    /// The functions that end the program with a message, the second one if an index is wrong.
+    pub panic: usize,
+    pub outside: usize,
 }
 
 /// What the types in use are made of.
@@ -157,6 +161,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
     };
     c.declare_items();
     let [report, flush, finish, take_box, free_box] = ["reportError", "flush", "finish", "takeBox", "freeBox"].map(|name| c.core(name));
+    let [panic, outside] = ["panic", "outside"].map(|name| c.core(name));
     c.module = modules.len() - 1;
     let main = c.main();
     // Checking an instance can add more; the list doubles as the queue.
@@ -186,7 +191,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report, flush, finish, take_box, free_box }))
+    Ok(Ok(Program { functions, types: c.types, names, externs: c.externs, shapes: c.shapes, main, report, flush, finish, take_box, free_box, panic, outside }))
 }
 
 struct Checker<'a> {

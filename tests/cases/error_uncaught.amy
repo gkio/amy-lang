@@ -33,6 +33,6 @@ print(try describe(6))
 //= drop half 3
 //= drop outer
 print("not reached")
-//! error: 3 is odd
+//! error 3 is odd
 //! error_uncaught.amy:31
 //? one report

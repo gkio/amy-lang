@@ -1,8 +1,9 @@
 # Benchmarks
 
 `benchmarks/run.sh` measures nine programs, `benchmarks/start/run.py` how long a program takes to start,
-`benchmarks/http/run.py` web servers, `benchmarks/json/run.py` reading and writing JSON, and `benchmarks/calls/run.py` a
-[larger program](examples/calls/README.md). The first two use the languages whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
+`benchmarks/http/run.py` web servers, `benchmarks/json/run.py` reading and writing JSON, `benchmarks/log/run.py` messages
+and failures, and `benchmarks/calls/run.py` a [larger program](examples/calls/README.md). The first two use the languages
+whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
 `benchmarks/report.html` shows them all in one page that can be opened without a server.
 
 ## Rules
@@ -294,6 +295,108 @@ on texts and numbers.
 
 **Not the same rules.** Amy accepts comments and a comma after the last item, the others here do not. `simdjson`, `sonic`
 and `sonic-rs` were set up for speed as their documentation says.
+
+## Messages and failures
+
+`benchmarks/log/run.py`: what `log` costs next to `log/slog` in Go, `eprintln!` in Rust and `console` in Bun, and what an
+error costs that is caught, or that ends the program. "Same bytes" means that all four write exactly the same.
+"Idiomatic" is what each would normally use, so the output differs. The time to start a program is taken out, except in
+the rows in milliseconds. A language is only named as the fastest if it is ahead by 3 % in 95 of 100 random choices from its runs.
+
+| | Amy | Rust | Go | Bun | Fastest |
+| --- | ---: | ---: | ---: | ---: | --- |
+| start | 3.2 ms (p95 4.1) | 3.4 ms (p95 4.2) | 4.2 ms (p95 4.7) | 13.4 ms (p95 14.7) | inconclusive |
+| disabled debug | 0.8 ns (p95 0.8) | 2.1 ns (p95 2.2) | 20.7 ns (p95 21.6) | 1.1 ns (p95 1.2) | Amy |
+| message, same bytes | 609.1 ns (p95 678.2) | 598.4 ns (p95 687.8) | 609.9 ns (p95 677.1) | 693.8 ns (p95 776.5) | inconclusive |
+| message, idiomatic | 627.2 ns (p95 722.2) | 1,249.1 ns (p95 1,399.4) | 1,081.3 ns (p95 1,188.9) | 682.8 ns (p95 869.4) | Amy |
+| coloured message, same bytes | 1,452.9 ns (p95 1,571.8) | 1,410.0 ns (p95 1,539.7) | 1,364.7 ns (p95 1,610.2) | 1,491.9 ns (p95 1,832.0) | inconclusive |
+| list, same bytes | 73.9 ns (p95 75.6) | 82.4 ns (p95 85.6) | 35.2 ns (p95 37.5) | 38.3 ns (p95 43.7) | Go |
+| list, idiomatic | 77.8 ns (p95 80.9) | 87.0 ns (p95 92.0) | 220.5 ns (p95 224.6) | 310.4 ns (p95 325.6) | Amy |
+| nested value, idiomatic | 2,427.9 ns (p95 2,457.8) | 6,503.5 ns (p95 6,567.2) | 2,816.4 ns (p95 2,907.7) | 5,626.6 ns (p95 5,794.9) | Amy |
+| caught error | 56.9 ns (p95 64.5) | 15.3 ns (p95 18.1) | 17.3 ns (p95 18.4) | 247.6 ns (p95 273.3) | Rust |
+| uncaught, 1 call deep | 4.0 ms (p95 4.7) | 6.9 ms (p95 7.9) | 7.5 ms (p95 8.1) | 15.5 ms (p95 16.5) | Amy |
+| uncaught, 10 calls deep | 3.5 ms (p95 4.1) | 6.6 ms (p95 7.3) | 7.2 ms (p95 8.2) | 14.4 ms (p95 15.7) | Amy |
+| uncaught, 100 calls deep | 3.7 ms (p95 4.6) | 7.5 ms (p95 8.3) | 8.0 ms (p95 8.5) | 14.8 ms (p95 16.5) | Amy |
+
+The same runs in other units, and what they needed:
+
+| | Amy | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: |
+| message, same bytes: messages/s | 1,641,733 | 1,670,997 | 1,639,613 | 1,441,379 |
+| bytes each, writes for ten | 25.8, 10 | 25.8, 10 | 25.8, 10 | 25.8, 10 |
+| message, idiomatic: messages/s | 1,594,266 | 800,555 | 924,796 | 1,464,590 |
+| bytes each, writes for ten | 25.8, 10 | 19.8, 30 | 77.8, 10 | 19.8, 10 |
+| coloured message, same bytes: messages/s | 688,268 | 709,208 | 732,737 | 670,293 |
+| bytes each, writes for ten | 34.6, 10 | 34.6, 10 | 34.6, 10 | 34.6, 10 |
+| start: most memory | 1,680 KiB | 1,872 KiB | 4,384 KiB | 11,696 KiB |
+| message, same bytes: most memory | 1,760 KiB | 1,952 KiB | 6,000 KiB | 30,128 KiB |
+| nested value, idiomatic: most memory | 1,872 KiB | 2,096 KiB | 10,992 KiB | 26,944 KiB |
+| uncaught, 100 calls deep: most memory | 1,696 KiB | 5,584 KiB | 4,528 KiB | 13,376 KiB |
+| program | 69 KiB | 532 KiB | 2,971 KiB | – |
+
+Rust has no levels, so its disabled message is a check of a variable. Its programs were built with line numbers and run
+with `RUST_BACKTRACE=1`. Errors in Rust and Go are values without a list of calls, which is what makes them cheap.
+
+**Amy loses twice.** Go and Bun take half as long to make the same text from a list. And an error that is caught costs Amy more than three times as much as Rust and Go, since each `throw` notes
+which calls led there.
+
+### What it costs programs that never fail
+
+`benchmarks/log/cost.py <amy from before>`, the least of ten runs, compared with the compiler from just before this was added:
+
+| | Instructions | Cycles | Most memory | Program |
+| --- | ---: | ---: | ---: | ---: |
+| fib | +0.0% | +0.1% | -1.3% | 33 → 33 KiB |
+| collatz | +0.0% | -0.4% | -0.0% | 33 → 33 KiB |
+| sieve | +0.0% | +0.3% | -0.3% | 33 → 36 KiB |
+| sort | +0.4% | -0.5% | -0.0% | 33 → 36 KiB |
+| matrix | +0.0% | +0.2% | -0.0% | 33 → 52 KiB |
+| strings | +0.0% | +0.1% | +0.0% | 33 → 36 KiB |
+| lines | +1.0% | -0.7% | -1.2% | 33 → 33 KiB |
+| text | +0.0% | +0.2% | +0.0% | 34 → 53 KiB |
+| wc | +0.0% | +0.0% | +0.0% | 34 → 53 KiB |
+| hello | -0.1% | +1.5% | +0.0% | 33 → 33 KiB |
+| checked | +15.0% | -1.6% | -0.0% | 33 → 36 KiB |
+| handled | +164.1% | +164.9% | +0.0% | 33 → 36 KiB |
+
+| `amy run` | Before | Now |
+| --- | ---: | ---: |
+| cache after the first run | 144 KiB | 267 KiB |
+| cache after five more | 144 KiB | 267 KiB |
+| cache after a change | 288 KiB | 535 KiB |
+| most memory of the first run | 1,840 KiB | 2,048 KiB |
+| most memory of the others | 1,824 KiB | 2,064 KiB |
+
+- `checked` is a function that calls itself and checks an index each time, the worst case. `handled` throws and catches
+  a million errors.
+- Programs grow by the tables that lead from an address to a line, and by the code that prints a report.
+- `amy run` keeps more, since the tables are in the object files too. Running a program again writes nothing. Reports and
+  messages are never written to a file.
+
+### What a report knows
+
+| | Calls | Lines of source | Checked |
+| --- | --- | --- | --- |
+| macOS, arm64 | all, also those that LLVM made part of others | yes | the whole suite |
+| Linux, arm64 | the same | yes | in a container, with clang 19 |
+| macOS and Linux, x86-64 | the same | yes | only by hand with an earlier version, under emulation |
+
+In all of them, functions that call themselves or each other can run as a loop, and the report says that calls may be
+missing. A full stack ends the program without a report.
+
+### What other tools do, and what Amy took from them
+
+Looked at on 2026-12-23 by running the same small programs: a failure three calls deep in two or three files, an error
+that is passed on twice, and values with a negative zero, special characters and deep nesting. Rust 1.100.0, Go 1.26.4,
+Zig 0.17.1, Bun 1.5.0, Node 26.10.0 and Python 3.15. [Consola](https://github.com/unjs/consola) was only a model for the look.
+
+| Question | What they do | Amy | The price |
+| --- | --- | --- | --- |
+| Where did it fail? | [Rust's compiler](https://rustc-dev-guide.rust-lang.org/diagnostics.html) marks the expression and adds a second place if that explains the first. [Bun](https://bun.com/docs/runtime/debugger) shows lines of source for errors at run time too, read from the file | The same report for the compiler and for programs. The line is the one that was compiled | Lines of source are in the program, where others can read them |
+| How did execution get here? | [Go](https://pkg.go.dev/runtime#CallersFrames) has tables in every program and names inlined calls. An optimised [Rust](https://doc.rust-lang.org/std/backtrace/struct.Backtrace.html) program shows only `main` unless [debug information](https://llvm.org/docs/SourceLevelDebugging.html) is asked for, which macOS keeps in another file | Tables in every program, as in Go, but only for calls that can fail. They are read only when something fails | The size of programs, see below |
+| Where did the error travel? | [Zig](https://ziglang.org/documentation/master/#Error-Return-Traces) notes each `try` that passes an error on, but not in optimised programs by default. [Python](https://docs.python.org/3/library/traceback.html) keeps causes apart from callers and counts repeated lines after the third | The calls that led to each `throw`, noted there and not at each `try`, since these are the same calls. Thrown again and made elsewhere are named as such. Repeated calls are counted | Every `throw` walks up the stack, also when the error is handled |
+| How should a value read? | [Rust](https://doc.rust-lang.org/std/fmt/trait.Debug.html) shows types and field names without limits. [Node](https://nodejs.org/api/util.html#utilinspectobject-options) stops at 2 levels, 100 items and 10,000 characters, `Bun.inspect` at 100 items. [Elixir](https://hexdocs.pm/elixir/Inspect.Opts.html) limits the items of the whole value | Names as in Rust; limits for levels, items, characters and in all; no code of the program is called | A type cannot choose how `inspect` shows it |
+| How cheap is a disabled message? | Go's [`slog`](https://pkg.go.dev/log/slog) checks the level before it formats, but the caller has built the arguments | The same: `debug(value)` reads one number, and does not look at the value | `debug(inspect(x))` still builds the text |
 
 ## Not measured yet
 

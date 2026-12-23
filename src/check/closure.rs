@@ -98,7 +98,7 @@ impl Checker<'_> {
             exclusive: captures.iter().any(|c| c.changed),
             unfinished: None,
         });
-        self.instances.push(Instance { name: "arrow".into(), user: self.user, state: State::InProgress });
+        self.instances.push(Instance { name: "arrow function".into(), user: self.user, state: State::InProgress });
 
         // The struct comes in as the last parameter, and the first thing to run takes it apart.
         let struct_ = inner.locals.len();

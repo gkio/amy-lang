@@ -1,0 +1,1365 @@
+{
+ "runs": 10,
+ "programs": {
+  "fib": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 1125150652,
+      "cycles": 372555065,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125247409,
+      "cycles": 373069003,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125253568,
+      "cycles": 372964014,
+      "memory": 1261952
+     },
+     {
+      "instructions": 1125148502,
+      "cycles": 372303046,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125155824,
+      "cycles": 372510086,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125243314,
+      "cycles": 372900392,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125179245,
+      "cycles": 372527410,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125162980,
+      "cycles": 372531082,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125168778,
+      "cycles": 372309776,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125425557,
+      "cycles": 373340181,
+      "memory": 1245568
+     }
+    ],
+    "now": [
+     {
+      "instructions": 1125840486,
+      "cycles": 374639404,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125501702,
+      "cycles": 373864263,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125300343,
+      "cycles": 374241267,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125253747,
+      "cycles": 372572189,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125368816,
+      "cycles": 373758444,
+      "memory": 1245568
+     },
+     {
+      "instructions": 1125314199,
+      "cycles": 374072813,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125275392,
+      "cycles": 373060516,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125259459,
+      "cycles": 373736283,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125452309,
+      "cycles": 372706483,
+      "memory": 1229184
+     },
+     {
+      "instructions": 1125525426,
+      "cycles": 374509536,
+      "memory": 1245568
+     }
+    ]
+   },
+   "sizes": {
+    "before": 33592,
+    "now": 33768
+   }
+  },
+  "collatz": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 942330309,
+      "cycles": 426416435,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942210252,
+      "cycles": 426905779,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942346836,
+      "cycles": 426912163,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942544072,
+      "cycles": 427395687,
+      "memory": 1261952
+     },
+     {
+      "instructions": 942420307,
+      "cycles": 427115276,
+      "memory": 1229184
+     },
+     {
+      "instructions": 942217037,
+      "cycles": 426493872,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942357300,
+      "cycles": 426854934,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942406328,
+      "cycles": 426352410,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942492570,
+      "cycles": 427554139,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942436571,
+      "cycles": 426828925,
+      "memory": 1245568
+     }
+    ],
+    "now": [
+     {
+      "instructions": 942404706,
+      "cycles": 427198829,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942569519,
+      "cycles": 427805559,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942291748,
+      "cycles": 426042349,
+      "memory": 1229160
+     },
+     {
+      "instructions": 942634977,
+      "cycles": 425914563,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942372414,
+      "cycles": 426321645,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942372281,
+      "cycles": 426464781,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942462525,
+      "cycles": 427529244,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942417420,
+      "cycles": 424703888,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942424620,
+      "cycles": 426656072,
+      "memory": 1245568
+     },
+     {
+      "instructions": 942361719,
+      "cycles": 426786796,
+      "memory": 1245568
+     }
+    ]
+   },
+   "sizes": {
+    "before": 33584,
+    "now": 33752
+   }
+  },
+  "sieve": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 2661205737,
+      "cycles": 707514697,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2660541236,
+      "cycles": 704646361,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2661239334,
+      "cycles": 710562470,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2660693088,
+      "cycles": 706293209,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2660788370,
+      "cycles": 706965927,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2660633343,
+      "cycles": 703099061,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2660679830,
+      "cycles": 704651220,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2660776503,
+      "cycles": 705759667,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2660963824,
+      "cycles": 708255724,
+      "memory": 6291864
+     },
+     {
+      "instructions": 2661703016,
+      "cycles": 716726239,
+      "memory": 6291864
+     }
+    ],
+    "now": [
+     {
+      "instructions": 2660777194,
+      "cycles": 705143681,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2660789878,
+      "cycles": 705193373,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2661167258,
+      "cycles": 709018907,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2660956699,
+      "cycles": 707807076,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2661240781,
+      "cycles": 710102491,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2661003398,
+      "cycles": 709932381,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2661645991,
+      "cycles": 709338312,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2661177134,
+      "cycles": 706235473,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2663820358,
+      "cycles": 715434267,
+      "memory": 6275480
+     },
+     {
+      "instructions": 2661463450,
+      "cycles": 711659331,
+      "memory": 6275480
+     }
+    ]
+   },
+   "sizes": {
+    "before": 33904,
+    "now": 36920
+   }
+  },
+  "sort": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 1419996943,
+      "cycles": 1201866055,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1421072210,
+      "cycles": 1209961401,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1419942398,
+      "cycles": 1200819628,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1419846565,
+      "cycles": 1199781848,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1421210997,
+      "cycles": 1215305511,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1419655013,
+      "cycles": 1197989620,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1419160886,
+      "cycles": 1195899375,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1422881249,
+      "cycles": 1206291859,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1423164648,
+      "cycles": 1208404288,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1420038402,
+      "cycles": 1203803399,
+      "memory": 43450776
+     }
+    ],
+    "now": [
+     {
+      "instructions": 1425099619,
+      "cycles": 1197360697,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1428442525,
+      "cycles": 1201678381,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1426541831,
+      "cycles": 1196565969,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1424583001,
+      "cycles": 1195484660,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1424293380,
+      "cycles": 1189840584,
+      "memory": 43434392
+     },
+     {
+      "instructions": 1425045717,
+      "cycles": 1192794637,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1424562609,
+      "cycles": 1189706397,
+      "memory": 43434392
+     },
+     {
+      "instructions": 1425006662,
+      "cycles": 1192004312,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1426840105,
+      "cycles": 1199566684,
+      "memory": 43450776
+     },
+     {
+      "instructions": 1425925422,
+      "cycles": 1203268224,
+      "memory": 43450776
+     }
+    ]
+   },
+   "sizes": {
+    "before": 34120,
+    "now": 36744
+   }
+  },
+  "matrix": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 658634002,
+      "cycles": 177307806,
+      "memory": 4620672
+     },
+     {
+      "instructions": 658332528,
+      "cycles": 177970756,
+      "memory": 4571520
+     },
+     {
+      "instructions": 658195571,
+      "cycles": 178614325,
+      "memory": 4571520
+     },
+     {
+      "instructions": 658309446,
+      "cycles": 176730929,
+      "memory": 4587904
+     },
+     {
+      "instructions": 659269323,
+      "cycles": 180473456,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658198604,
+      "cycles": 176276445,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658274765,
+      "cycles": 175655021,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658153199,
+      "cycles": 175541688,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658120605,
+      "cycles": 175645612,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658004479,
+      "cycles": 175137241,
+      "memory": 4571520
+     }
+    ],
+    "now": [
+     {
+      "instructions": 658509101,
+      "cycles": 176982172,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658385991,
+      "cycles": 177428261,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658621761,
+      "cycles": 178972782,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658356652,
+      "cycles": 177691608,
+      "memory": 4571496
+     },
+     {
+      "instructions": 658537274,
+      "cycles": 177967988,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658509718,
+      "cycles": 176981340,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658288453,
+      "cycles": 177557290,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658315272,
+      "cycles": 175526910,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658293774,
+      "cycles": 175563723,
+      "memory": 4587904
+     },
+     {
+      "instructions": 658275826,
+      "cycles": 175411493,
+      "memory": 4587904
+     }
+    ]
+   },
+   "sizes": {
+    "before": 34096,
+    "now": 53512
+   }
+  },
+  "strings": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 1789809943,
+      "cycles": 312432315,
+      "memory": 123175392
+     },
+     {
+      "instructions": 1790227422,
+      "cycles": 321926117,
+      "memory": 123191776
+     },
+     {
+      "instructions": 1790050868,
+      "cycles": 318898471,
+      "memory": 123208160
+     },
+     {
+      "instructions": 1789803130,
+      "cycles": 315524942,
+      "memory": 123175392
+     },
+     {
+      "instructions": 1789972890,
+      "cycles": 312129482,
+      "memory": 123175392
+     },
+     {
+      "instructions": 1789924766,
+      "cycles": 311131813,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1789897813,
+      "cycles": 318100123,
+      "memory": 123191776
+     },
+     {
+      "instructions": 1790419519,
+      "cycles": 320968561,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1789880098,
+      "cycles": 315407024,
+      "memory": 123191776
+     },
+     {
+      "instructions": 1790023264,
+      "cycles": 321425647,
+      "memory": 123175392
+     }
+    ],
+    "now": [
+     {
+      "instructions": 1791186579,
+      "cycles": 311297625,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1790355964,
+      "cycles": 315162726,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1791076283,
+      "cycles": 341395807,
+      "memory": 123208160
+     },
+     {
+      "instructions": 1790368398,
+      "cycles": 314473648,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1791008164,
+      "cycles": 314618586,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1790276214,
+      "cycles": 311597083,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1790377089,
+      "cycles": 325828355,
+      "memory": 123191776
+     },
+     {
+      "instructions": 1790357095,
+      "cycles": 318849993,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1790166744,
+      "cycles": 313554017,
+      "memory": 123158984
+     },
+     {
+      "instructions": 1790137760,
+      "cycles": 315784913,
+      "memory": 123175368
+     }
+    ]
+   },
+   "sizes": {
+    "before": 33920,
+    "now": 36920
+   }
+  },
+  "lines": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 592949247,
+      "cycles": 111840056,
+      "memory": 1376640
+     },
+     {
+      "instructions": 593961498,
+      "cycles": 110174065,
+      "memory": 1376640
+     },
+     {
+      "instructions": 593649152,
+      "cycles": 111447265,
+      "memory": 1376640
+     },
+     {
+      "instructions": 594386923,
+      "cycles": 111649071,
+      "memory": 1376640
+     },
+     {
+      "instructions": 593766928,
+      "cycles": 113731275,
+      "memory": 1376640
+     },
+     {
+      "instructions": 594358357,
+      "cycles": 110339633,
+      "memory": 1376640
+     },
+     {
+      "instructions": 594975824,
+      "cycles": 111537570,
+      "memory": 1376640
+     },
+     {
+      "instructions": 595331702,
+      "cycles": 118752754,
+      "memory": 1376640
+     },
+     {
+      "instructions": 595089967,
+      "cycles": 113956559,
+      "memory": 1376640
+     },
+     {
+      "instructions": 593180012,
+      "cycles": 110600514,
+      "memory": 1376640
+     }
+    ],
+    "now": [
+     {
+      "instructions": 599107288,
+      "cycles": 109741363,
+      "memory": 1376640
+     },
+     {
+      "instructions": 598906537,
+      "cycles": 109381060,
+      "memory": 1360256
+     },
+     {
+      "instructions": 599682130,
+      "cycles": 111331502,
+      "memory": 1360256
+     },
+     {
+      "instructions": 600164112,
+      "cycles": 110586571,
+      "memory": 1360256
+     },
+     {
+      "instructions": 600656255,
+      "cycles": 112054415,
+      "memory": 1360256
+     },
+     {
+      "instructions": 600032875,
+      "cycles": 111389649,
+      "memory": 1376640
+     },
+     {
+      "instructions": 599910369,
+      "cycles": 111056772,
+      "memory": 1360256
+     },
+     {
+      "instructions": 600431467,
+      "cycles": 112346896,
+      "memory": 1376640
+     },
+     {
+      "instructions": 601203277,
+      "cycles": 112474421,
+      "memory": 1360256
+     },
+     {
+      "instructions": 600709077,
+      "cycles": 111185026,
+      "memory": 1360256
+     }
+    ]
+   },
+   "sizes": {
+    "before": 33856,
+    "now": 33848
+   }
+  },
+  "text": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 1562626205,
+      "cycles": 431779125,
+      "memory": 309625456
+     },
+     {
+      "instructions": 1563372231,
+      "cycles": 437107497,
+      "memory": 309641840
+     },
+     {
+      "instructions": 1564192010,
+      "cycles": 432293063,
+      "memory": 309609072
+     },
+     {
+      "instructions": 1564076361,
+      "cycles": 429273902,
+      "memory": 309592688
+     },
+     {
+      "instructions": 1564106982,
+      "cycles": 440066616,
+      "memory": 311181912
+     },
+     {
+      "instructions": 1563898487,
+      "cycles": 429480600,
+      "memory": 309576304
+     },
+     {
+      "instructions": 1563164286,
+      "cycles": 434659652,
+      "memory": 309576304
+     },
+     {
+      "instructions": 1564735030,
+      "cycles": 442409608,
+      "memory": 309674632
+     },
+     {
+      "instructions": 1563097299,
+      "cycles": 436730412,
+      "memory": 309641840
+     },
+     {
+      "instructions": 1562665032,
+      "cycles": 433417883,
+      "memory": 309658248
+     }
+    ],
+    "now": [
+     {
+      "instructions": 1563604930,
+      "cycles": 435479662,
+      "memory": 309674632
+     },
+     {
+      "instructions": 1564580335,
+      "cycles": 439129495,
+      "memory": 311181936
+     },
+     {
+      "instructions": 1563229555,
+      "cycles": 433430451,
+      "memory": 309609072
+     },
+     {
+      "instructions": 1563485317,
+      "cycles": 435483571,
+      "memory": 309658248
+     },
+     {
+      "instructions": 1564465212,
+      "cycles": 438547286,
+      "memory": 311149168
+     },
+     {
+      "instructions": 1563084401,
+      "cycles": 433174828,
+      "memory": 309625456
+     },
+     {
+      "instructions": 1563160587,
+      "cycles": 430086585,
+      "memory": 309576304
+     },
+     {
+      "instructions": 1563339194,
+      "cycles": 432234983,
+      "memory": 309576304
+     },
+     {
+      "instructions": 1563155204,
+      "cycles": 433548661,
+      "memory": 309625456
+     },
+     {
+      "instructions": 1564805425,
+      "cycles": 436654273,
+      "memory": 309625456
+     }
+    ]
+   },
+   "sizes": {
+    "before": 35176,
+    "now": 54168
+   }
+  },
+  "wc": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 588470536,
+      "cycles": 176469160,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588487049,
+      "cycles": 175080664,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588299205,
+      "cycles": 175278707,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588514630,
+      "cycles": 176741473,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588301837,
+      "cycles": 175079108,
+      "memory": 101286320
+     },
+     {
+      "instructions": 588505401,
+      "cycles": 176075652,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588809113,
+      "cycles": 175890130,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588336088,
+      "cycles": 176773314,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588427474,
+      "cycles": 174400422,
+      "memory": 101302728
+     },
+     {
+      "instructions": 588407213,
+      "cycles": 174888887,
+      "memory": 101286320
+     }
+    ],
+    "now": [
+     {
+      "instructions": 588666098,
+      "cycles": 174667093,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588544743,
+      "cycles": 175294692,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588719832,
+      "cycles": 175136138,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588726044,
+      "cycles": 178709173,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588652048,
+      "cycles": 175332196,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588412229,
+      "cycles": 174446011,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588785139,
+      "cycles": 177281701,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588570615,
+      "cycles": 175777007,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588765281,
+      "cycles": 176870114,
+      "memory": 101286344
+     },
+     {
+      "instructions": 588499396,
+      "cycles": 174611584,
+      "memory": 101286344
+     }
+    ]
+   },
+   "sizes": {
+    "before": 34424,
+    "now": 53768
+   }
+  },
+  "hello": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 10891801,
+      "cycles": 6255109,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10921163,
+      "cycles": 5115985,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10820043,
+      "cycles": 4660177,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10820499,
+      "cycles": 4666872,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10913696,
+      "cycles": 4644050,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10824066,
+      "cycles": 4779192,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10816857,
+      "cycles": 4813853,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10829904,
+      "cycles": 4495495,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10814754,
+      "cycles": 4406035,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10822973,
+      "cycles": 4410462,
+      "memory": 1229184
+     }
+    ],
+    "now": [
+     {
+      "instructions": 10820822,
+      "cycles": 5710703,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10818834,
+      "cycles": 4547817,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10920940,
+      "cycles": 4491168,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10877646,
+      "cycles": 4901551,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10822872,
+      "cycles": 4811405,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10822625,
+      "cycles": 4533089,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10880865,
+      "cycles": 4711745,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10807450,
+      "cycles": 4817753,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10823540,
+      "cycles": 4762378,
+      "memory": 1229184
+     },
+     {
+      "instructions": 10804157,
+      "cycles": 4473206,
+      "memory": 1229184
+     }
+    ]
+   },
+   "sizes": {
+    "before": 33824,
+    "now": 33816
+   }
+  },
+  "checked": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 4020501556,
+      "cycles": 3873450550,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4020342877,
+      "cycles": 3871904531,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4019541510,
+      "cycles": 3871401678,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4020447424,
+      "cycles": 3871967839,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4020681776,
+      "cycles": 3871850901,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4023039205,
+      "cycles": 3881032049,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4022623119,
+      "cycles": 3880339338,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4056084125,
+      "cycles": 3919612156,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4040444078,
+      "cycles": 3899069815,
+      "memory": 1245568
+     },
+     {
+      "instructions": 4020858790,
+      "cycles": 3873373306,
+      "memory": 1245568
+     }
+    ],
+    "now": [
+     {
+      "instructions": 4621627778,
+      "cycles": 3809643176,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4621081863,
+      "cycles": 3811436160,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4620834888,
+      "cycles": 3808515861,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4621729304,
+      "cycles": 3811194464,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4621742742,
+      "cycles": 3811576010,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4623556897,
+      "cycles": 3816126097,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4622874487,
+      "cycles": 3815907285,
+      "memory": 1245544
+     },
+     {
+      "instructions": 4622138124,
+      "cycles": 3810462544,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4621414071,
+      "cycles": 3809998681,
+      "memory": 1261952
+     },
+     {
+      "instructions": 4621504309,
+      "cycles": 3810850591,
+      "memory": 1261952
+     }
+    ]
+   },
+   "sizes": {
+    "before": 34016,
+    "now": 36728
+   }
+  },
+  "handled": {
+   "runs": {
+    "before": [
+     {
+      "instructions": 406819002,
+      "cycles": 73887515,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406645725,
+      "cycles": 75332558,
+      "memory": 1311104
+     },
+     {
+      "instructions": 406628439,
+      "cycles": 74638903,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406618197,
+      "cycles": 73180773,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406619294,
+      "cycles": 73311088,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406645333,
+      "cycles": 72932540,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406588184,
+      "cycles": 73049442,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406631569,
+      "cycles": 73463571,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406612075,
+      "cycles": 72774967,
+      "memory": 1294720
+     },
+     {
+      "instructions": 406647170,
+      "cycles": 73122488,
+      "memory": 1311104
+     }
+    ],
+    "now": [
+     {
+      "instructions": 1074133694,
+      "cycles": 197068329,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1074221398,
+      "cycles": 199770008,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073977894,
+      "cycles": 192807418,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073964750,
+      "cycles": 208190434,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073901089,
+      "cycles": 204474875,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073878804,
+      "cycles": 215278806,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073891710,
+      "cycles": 201512364,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073967370,
+      "cycles": 204912422,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073912396,
+      "cycles": 206565723,
+      "memory": 1311104
+     },
+     {
+      "instructions": 1073865288,
+      "cycles": 215800379,
+      "memory": 1294720
+     }
+    ]
+   },
+   "sizes": {
+    "before": 33984,
+    "now": 36840
+   }
+  }
+ },
+ "cache": {
+  "before": {
+   "cache after the first run": 147344,
+   "cache after five more": 147344,
+   "cache after a change": 295072,
+   "most memory of the first run": 1884544,
+   "most memory of the others": 1868160
+  },
+  "now": {
+   "cache after the first run": 273808,
+   "cache after five more": 273808,
+   "cache after a change": 547832,
+   "most memory of the first run": 2097536,
+   "most memory of the others": 2113920
+  }
+ }
+}

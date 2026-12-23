@@ -1,8 +1,8 @@
 //! `amy watch`: runs a program, and again whenever one of its files changes.
 use crate::build::{Loads, Mode, Stamp};
 use crate::cache::Programs;
-use crate::compile;
 use crate::events::Events;
+use crate::{compile, look};
 use std::convert::Infallible;
 use std::io::{IsTerminal, Write};
 use std::process::Child;
@@ -41,13 +41,13 @@ fn handle_signals() {
     }
 }
 
-pub fn watch(file: &str, sanitize: bool, args: &[&str]) -> Result<Infallible, String> {
+pub fn watch(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
     handle_signals();
-    let mut programs = Programs::new(if sanitize { Mode::Sanitized } else { Mode::Quick })?;
+    let mut programs = Programs::new(mode)?;
     let mut running: Option<Child> = None;
     while STOP.load(SeqCst) == 0 {
         let mut loads = Loads::new();
-        let ir = compile(file, sanitize, &mut loads);
+        let ir = compile(file, mode, &mut loads);
         // Perhaps the compiler read a file that someone was writing.
         if changed(&loads) {
             continue;
@@ -67,9 +67,9 @@ pub fn watch(file: &str, sanitize: bool, args: &[&str]) -> Result<Infallible, St
         }
         let started = program.and_then(|mut program| {
             let child = program.args(args).spawn();
-            child.map_err(|e| format!("error: cannot run {}: {e}\n", program.get_program().display()))
+            child.map_err(|e| look::error(&format!("cannot run {}: {e}", program.get_program().display())))
         });
-        running = started.map_err(|report| eprint!("{report}")).ok();
+        running = started.map_err(|report| look::show(&report)).ok();
         // Without either of them it still works, only slower.
         let _ = programs.prepare();
         let events = Events::of(&loads).ok();
@@ -78,7 +78,7 @@ pub fn watch(file: &str, sanitize: bool, args: &[&str]) -> Result<Infallible, St
                 && let Ok(Some(status)) = child.try_wait()
             {
                 running = None;
-                eprintln!("[{status}, waiting for a change]");
+                look::progress(&format!("{status}, waiting for a change"));
             }
             events.as_ref().map_or_else(|| std::thread::sleep(PAUSE), |events| events.wait(PAUSE));
         }

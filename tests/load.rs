@@ -71,5 +71,5 @@ fn makes_an_executable_of_anything_else() {
     std::fs::write(folder.join("damaged.o"), &std::fs::read(&object).unwrap()[..200]).unwrap();
     let output = load(&folder.join("damaged.o"), "clang");
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("error: clang cannot make a program of"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("error clang cannot make a program of"));
 }

@@ -1,0 +1,287 @@
+//! Messages for whoever runs a program, on standard error, and values as text for whoever writes one.
+
+extern function amy_settings(): Ptr<i64>;
+
+/// Says what the program does.
+export function info<T>(value: T) { tell("info", CYAN, value.toString()); }
+
+/// Says that something is not as it should be, but the program goes on.
+export function warn<T>(value: T) { tell("warn", "\u{1b}[1;33m", value.toString()); }
+
+/// Says that something did not work. The program goes on, and its exit status stays the same.
+export function error<T>(value: T) { tell("error", FAILED, value.toString()); }
+
+/// Shows a value as `inspect` does, or a text as it is, if the environment variable `AMY_DEBUG` is set to anything
+/// but 0. Otherwise it does nothing with the value, which the caller has worked out already.
+export function debug<T>(value: T) {
+  if (debugging()) tell("debug", "\u{1b}[35m", value._shown());
+}
+
+/// A value as text, in the way it could be written in source code. Shows up to 4 levels, 20 items of each array or map,
+/// 256 characters of each text and 8 KiB in all, and says what it leaves out. Never calls code of the program.
+export function inspect<T>(value: T): string {
+  let to: Inspector = { text: "", depth: 0, line: 0, trying: false, full: false, missing: false };
+  value._show(mut to);
+  return to.text;
+}
+
+extend string { _shown(): string { return this.clone(); } }
+extend<T> T { _shown(): string { return inspect(this); } }
+
+// ---- messages ----
+
+/// Writes one message at once, after everything that was printed before.
+function tell(label: string, color: string, text: string) {
+  __noInline();
+  let out = colorful() ? `${color}${label}${RESET}` : label.clone();
+  // Messages start below each other.
+  out.push("  ".slice(label.length - 4, 2));
+  escape(mut out, text, false);
+  out.push("\n");
+  flush();
+  writeAll(2, out._bytes);
+}
+
+/// Both answers are looked up once: 1 is yes, 2 is no, and 0 is unknown.
+function debugging(): bool {
+  unsafe {
+    const known = amy_settings()[0];
+    return known != 0 ? known == 1 : lookUp(0);
+  }
+}
+
+function colorful(): bool {
+  unsafe {
+    const known = amy_settings()[1];
+    return known != 0 ? known == 1 : lookUp(1);
+  }
+}
+
+function lookUp(which: i64): bool {
+  __noInline();
+  const wanted = setting("AMY_DEBUG\0");
+  const yes = which == 0 ? wanted.length > 0 && wanted != "0" : errorColumns() > 0 && showsColors();
+  unsafe { amy_settings()[which] = yes ? 1 : 2; }
+  return yes;
+}
+
+// ---- values ----
+
+/// How much is shown of a value: levels, items, characters of a text, and characters on a line.
+const LEVELS = 4;
+const ITEMS = 20;
+const CHARACTERS = 256;
+const LINE = 72;
+/// How many bytes in all. What closes everything at the end has to fit into 8 KiB as well.
+const BYTES = 7936;
+
+/// What is written about a value. Everything with parts is tried on one line, and only written again with a line for each
+/// part if that did not work. No try goes further than a line, so the same part is never written more than a few times.
+struct Inspector {
+  text: string
+  /// How many containers there are around what comes next.
+  depth: i64
+  /// Where the current line starts, and whether everything has to fit on it.
+  line: i64
+  trying: bool
+  /// Whether something did not fit, on the line or at all, and whether fields after that were left out.
+  full: bool
+  missing: bool
+
+  /// Starts something with parts. Returns where, or -1 if it is on a line that is being tried already.
+  mut _begin(): i64 {
+    if (this.trying || this.full) return -1;
+    this.trying = true;
+    return this.text.length;
+  }
+
+  /// Whether what started there has to be written again.
+  mut _again(start: i64): bool {
+    if (start < 0) return false;
+    this.trying = false;
+    if (!this.full) return false;
+    this.full = false;
+    this.text._bytes.length = start;
+    return true;
+  }
+
+  mut _write(part: string) {
+    if (this.full) return;
+    const start = this.text.length;
+    this.text.push(part);
+    this._settle(start);
+  }
+
+  /// Takes back what was written from `start` on if it is too much.
+  mut _settle(start: i64) {
+    // Most lines have few enough bytes, and then not more characters.
+    const fits = !this.trying || this.text.length - this.line <= LINE
+      || this.line + lengthOf(this.text.slice(this.line, this.text.length), LINE) == this.text.length;
+    if (fits && this.text.length <= BYTES) return;
+    this.text._bytes.length = start;
+    this.full = true;
+    if (!this.trying) this.text.push("… cut off");
+  }
+
+  mut _newLine(depth: i64) {
+    this.text.push("\n          ".slice(0, 1 + depth * 2));
+    this.line = this.text.length;
+  }
+
+  /// Starts a container and returns whether to go on with its parts. Not if there are too many containers around it,
+  /// and then `count` says how many parts there are, or -1.
+  mut _open(bracket: string, count: i64, close: string): bool {
+    this._write(bracket);
+    if (this.full) return false;
+    if (this.depth < LEVELS) { this.depth += 1; return true; }
+    if (count != 0) this._write("…");
+    if (count > 0) { this._write(" "); count._number(mut this); }
+    this._write(close);
+    return false;
+  }
+
+  /// Comes before part `i`. On one line, `space` is between the bracket and the first.
+  mut _next(i: i64, space: string) {
+    if (this.trying) { this._write(i > 0 ? ", " : space); return; }
+    if (i > 0) this._write(",");
+    if (!this.full) this._newLine(this.depth);
+  }
+
+  /// Says how many parts are not shown.
+  mut _more(i: i64, space: string, more: i64) {
+    if (more <= 0) return;
+    if (!this.full) { this._next(i, space); this._write(`… ${more} more`); }
+    else if (!this.trying) { this._newLine(this.depth); this.text.push(`… ${more} more`); }
+  }
+
+  mut _close(count: i64, space: string, bracket: string) {
+    this.depth -= 1;
+    if (this.trying) {
+      if (count > 0) this._write(space);
+      this._write(bracket);
+      return;
+    }
+    if (count > 0) this._newLine(this.depth);
+    this.text.push(bracket);
+  }
+
+  // The compiler calls these for structs and enums.
+  mut _openStruct(name: string): bool {
+    this._write(name);
+    return this._open(" {", -1, "}");
+  }
+
+  mut _field(i: i64, name: string) {
+    if (this.full) this.missing = true;
+    this._next(i, " ");
+    this._write(name);
+    this._write(": ");
+  }
+
+  mut _closeStruct(count: i64, hidden: bool) {
+    if (this.full) {
+      if (!this.trying && this.missing) { this._newLine(this.depth); this.text.push("…"); }
+      this.missing = false;
+    } else if (hidden) { this._next(count, " "); this._write("…"); }
+    this._close(hidden ? count + 1 : count, " ", "}");
+  }
+
+  mut _member(name: string, members: string, i: i64) {
+    this._write(name);
+    this._write(".");
+    this._write(part(members, "\n", i));
+  }
+}
+
+/// How many bytes the first `most` characters of a text have. No character has more than four.
+function lengthOf(text: string, most: i64): i64 {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    // A byte that continues a character starts none.
+    if (text[i] >> 6 != 2) count++;
+    if (count > most || i == most * 4) return i;
+  }
+  return text.length;
+}
+
+extend string {
+  _show(mut to: Inspector) {
+    if (to.full) return;
+    const end = lengthOf(this, CHARACTERS);
+    const start = to.text.length;
+    to.text.push("\"");
+    escape(mut to.text, this.slice(0, end), true);
+    to.text.push("\"");
+    if (end < this.length) to.text.push(`… ${this.length - end} more bytes`);
+    to._settle(start);
+  }
+}
+
+extend<T> T[] {
+  _show(mut to: Inspector) {
+    const start = to._begin();
+    this._items(mut to);
+    if (to._again(start)) this._items(mut to);
+  }
+
+  _items(mut to: Inspector) {
+    if (!to._open("[", this.length, "]")) return;
+    let i = 0;
+    for (; i < this.length && i < ITEMS && !to.full; i++) {
+      to._next(i, "");
+      this[i]._show(mut to);
+    }
+    to._more(i, "", this.length - i);
+    to._close(this.length, "", "]");
+  }
+}
+
+extend<K, V> Map<K, V> {
+  _show(mut to: Inspector) {
+    const start = to._begin();
+    this._pairs(mut to);
+    if (to._again(start)) this._pairs(mut to);
+  }
+
+  _pairs(mut to: Inspector) {
+    if (!to._open("{", this.size, "}")) return;
+    let count = 0;
+    for (let i = this._next(0); this._holds(i) && count < ITEMS && !to.full; i = this._next(i + 1)) {
+      to._next(count, " ");
+      this._keyAt(i)._show(mut to);
+      to._write(": ");
+      this._valueAt(i)._show(mut to);
+      count++;
+    }
+    to._more(count, " ", this.size - count);
+    to._close(this.size, " ", "}");
+  }
+}
+
+extend<T> T | null {
+  _show(mut to: Inspector) { if (this == null) to._write("null"); else this._show(mut to); }
+}
+
+extend f64 {
+  // Prints as 0, like in JavaScript, but whoever inspects it wants to know.
+  _show(mut to: Inspector) { if (this == 0.0 && 1.0 / this < 0.0) to._write("-0"); else this._number(mut to); }
+}
+extend f32 {
+  _show(mut to: Inspector) { if (this as f64 == 0.0) (this as f64)._show(mut to); else this._number(mut to); }
+}
+
+extend<T> T {
+  /// `__parts` calls `_show` for each field of a struct, and `_number` for a number.
+  _show(mut to: Inspector) {
+    const start = to._begin();
+    __parts();
+    if (to._again(start)) __parts();
+  }
+
+  _number(mut to: Inspector) {
+    if (to.full) return;
+    const start = to.text.length;
+    this.format(mut to.text);
+    to._settle(start);
+  }
+}

@@ -3,7 +3,7 @@
 //! macOS examines every new executable before its first start. That takes about 0.2 s, longer than compiling most
 //! programs. It does not examine code that a process writes into its own memory. This only knows what the code
 //! generator makes of Amy programs. Where there is anything else, `None` says that it takes an executable.
-use crate::build;
+use crate::{build, look};
 use std::convert::Infallible;
 use std::ffi::{CStr, CString};
 use std::os::unix::process::CommandExt;
@@ -16,17 +16,17 @@ const PAGE: usize = 16 << 10;
 /// Runs a program in place of the compiler. `args` are the object file and then the arguments of the program.
 pub fn run(args: &[&str]) -> Result<Infallible, String> {
     let object = args[0];
-    let bytes = std::fs::read(object).map_err(|e| format!("error: cannot read {object}: {e}\n"))?;
+    let bytes = std::fs::read(object).map_err(|e| look::error(&format!("cannot read {object}: {e}")))?;
     if let Some((memory, code, main)) = load(&bytes) {
         drop(bytes);
         let args: Vec<CString> = args.iter().map(|a| CString::new(*a).expect("arguments contain no zero")).collect();
         // SAFETY: the code generator made the code, and `main` in `codegen.rs` has the type that `run` expects.
         let error = unsafe { memory.run(code, main, &args) };
-        return Err(format!("error: cannot run {object}: {error}\n"));
+        return Err(look::error(&format!("cannot run {object}: {error}")));
     }
     let executable = build::link(Path::new(object))?;
     let error = Command::new(&executable).args(&args[1..]).exec();
-    Err(format!("error: cannot run {}: {error}\n", executable.display()))
+    Err(look::error(&format!("cannot run {}: {error}", executable.display())))
 }
 
 /// Everything the compiler cannot check.
@@ -167,6 +167,8 @@ fn load(object: &[u8]) -> Option<(Memory, usize, usize)> {
     let jumps = code_size.next_multiple_of(16);
     let code = (jumps + symbol_count * 16).next_multiple_of(PAGE);
     let size = place(&headers, &mut sections, b"__DATA\0", code)?;
+    // Where calls are in the source, for reports of failures.
+    let size = place(&headers, &mut sections, b"__LLVM_STACKMAPS", size)?;
     // What describes the code to debuggers is not needed. Anything else is.
     let described = |header: &[u8; 80]| header[16..].starts_with(b"__DWARF\0") || header[16..].starts_with(b"__LD\0");
     if sections.iter().zip(&headers).any(|(section, header)| section.is_none() && !described(header)) {
@@ -240,6 +242,9 @@ fn place(headers: &[&[u8; 80]], sections: &mut [Option<Section>], segment: &[u8]
 
 /// Writes the addresses that were unknown when a section was compiled into it.
 fn relocate(object: &[u8], section: &Section, addresses: &[Option<u64>], base: u64, bytes: &mut [u8]) -> Option<()> {
+    const ADDRESS: u32 = 0;
+    /// Eight bytes, for a symbol, and not relative to where they are.
+    const WHOLE: u32 = 0xe;
     const CALL: u32 = 2;
     const PAGE_OF: u32 = 3;
     const OFFSET_IN_PAGE: u32 = 4;
@@ -254,8 +259,16 @@ fn relocate(object: &[u8], section: &Section, addresses: &[Option<u64>], base: u
             continue;
         }
         let at = section.new + size_at(relocation, 0)?;
-        let instruction = u32_at(bytes, at)?;
         let target = (*addresses.get(symbol)?)?.wrapping_add_signed(std::mem::take(&mut addend));
+        if kind == ADDRESS {
+            if what >> 24 & 0xf != WHOLE {
+                return None;
+            }
+            let address = u64_at(bytes, at)?.wrapping_add(target);
+            bytes[at..at + 8].copy_from_slice(&address.to_le_bytes());
+            continue;
+        }
+        let instruction = u32_at(bytes, at)?;
         let place = base + at as u64;
         let changed = match kind {
             CALL => instruction & 0xfc00_0000 | signed(target.wrapping_sub(place) as i64 >> 2, 26)?,

@@ -13,7 +13,7 @@ pub(super) const CANNOT_FAIL: [&str; 2] = ["drop", "format"];
 
 impl Checker<'_> {
     /// The type of what is thrown.
-    fn error_ty(&mut self) -> Ty {
+    pub(super) fn error_ty(&mut self) -> Ty {
         let Item::Struct(id) = self.scopes[0][&Name::new("Error")].item else { unreachable!("`Error` is a struct") };
         self.types.add(T::Struct(id, Vec::new()))
     }

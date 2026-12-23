@@ -1,0 +1,4 @@
+export function scoreAt(scores: i64[], index: i64): i64 {
+	if (index < 0) return 0;
+	return scores[index];
+}
