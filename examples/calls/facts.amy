@@ -1,0 +1,75 @@
+//! What the parser writes down about a program: who is declared where, and who uses whom.
+import { Names } from "./names"
+
+export enum Kind { File, Function, Method, Class, Value, Enum, Namespace }
+
+/// Something with a name that other code can use.
+export struct Definition {
+  name: i32
+  file: i32
+  /// Where its name is in the file.
+  start: i32
+  /// The definition it is written in. That of a file has none, which is -1.
+  parent: i32
+  kind: Kind
+  /// Whether it belongs to the class itself, and not to each of its objects.
+  isStatic: bool
+}
+
+/// What a name stands for.
+export enum Meaning {
+  // Nothing in this file: part of the language or its surroundings, such as `fetch`.
+  Global,
+  // A parameter or variable of a function.
+  Variable,
+  Definition, Import,
+  // A method of something else than a name, as in `a.b.save()`.
+  Unknown
+}
+
+export struct Reference {
+  /// The definition that uses it.
+  from: i32
+  start: i32
+  name: i32
+  /// The name after it, as in `name.member`, or -1.
+  member: i32
+  meaning: Meaning
+  isCall: bool
+  /// Which definition or import it is. For the `save` of `a.b.save()`, the reference to `a.b`, and otherwise -1.
+  to: i32
+}
+
+export struct Import {
+  file: i32
+  /// The name of the file or package it comes from.
+  source: i32
+  /// What it is called there, or -1 for everything.
+  name: i32
+}
+
+export struct Export {
+  file: i32
+  /// What others call it, or -1 for everything that the import has.
+  name: i32
+  meaning: Meaning
+  to: i32
+}
+
+export struct Facts {
+  names: Names
+  files: string[]
+  definitions: Definition[]
+  references: Reference[]
+  imports: Import[]
+  exports: Export[]
+
+  static new(): Facts {
+    return { names: new Names(), files: [], definitions: [], references: [], imports: [], exports: [] }
+  }
+}
+
+extend<T> T[] {
+  /// Forgets the items after the first `length`.
+  mut cut(length: i64) { while (this.length > length) this.pop() }
+}

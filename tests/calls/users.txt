@@ -1,0 +1,18 @@
+square  lib/src/math.ts:1:14
+├─ cube  lib/src/math.ts:2:17
+│  └─ api.save  src/api.ts:8:3
+│     └─ toggle  src/app.tsx:14:9
+│        └─ App  src/app.tsx:12:25
+├─ api  src/api.ts:6:14
+├─ half  src/syntax.ts:4:37
+│  ├─ less  src/syntax.ts:6:7
+│  ├─ more  src/syntax.ts:6:28
+│  └─ asked  src/syntax.ts:8:7
+├─ choose  src/syntax.ts:5:7
+├─ later  src/syntax.ts:7:7
+├─ hoisted  src/syntax.ts:10:10
+│  └─ shadow  src/syntax.ts:17:10
+├─ shadow  src/syntax.ts:17:10
+└─ Base  src/syntax.ts:28:16
+   ├─ Base  src/syntax.ts:28:16  (see above)
+   └─ Base.walk  src/syntax.ts:33:26

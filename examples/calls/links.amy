@@ -1,0 +1,103 @@
+//! Connects the files of a project: finds the definition that a name means, in whichever file it is.
+import { Facts, Kind, Meaning } from "./facts"
+import { Modules } from "./modules"
+import { Word } from "./names"
+
+const none = -1
+
+/// For each reference, the definition it means, or -1 if that is not in the project or would take the types to know.
+export function link(facts: Facts, modules: Modules): i32[] {
+  const linker = new Linker(facts, modules)
+  const targets: i32[] = []
+  for (let i = 0; i < facts.references.length; i++) targets.push(linker.target(facts, i) as i32)
+  return targets
+}
+
+struct Linker {
+  /// For each import, the number of its file, or -1.
+  sources: i64[]
+  /// For each file, its own definition, and those of its exports that pass on everything from another file.
+  files: i64[]
+  passedOn: i64[][]
+  /// The exports of files, the parts of objects, and what belongs to a class itself, by `key`.
+  exports: Map<i64, i64>
+  members: Map<i64, i64>
+  statics: Map<i64, i64>
+  /// The names that are being looked for. Files can pass on each other's.
+  searched: i64[]
+
+  static new(facts: Facts, modules: Modules): Linker {
+    const linker: Linker = {
+      sources: [], files: [], passedOn: [], exports: new Map(), members: new Map(), statics: new Map(), searched: []
+    }
+    for (let i = 0; i < facts.imports.length; i++) {
+      const now = facts.imports[i]
+      const isSame = i > 0 && facts.imports[i - 1].file == now.file && facts.imports[i - 1].source == now.source
+      linker.sources.push(isSame ? linker.sources[i - 1]
+        : modules.find(facts.files[now.file], facts.names.text(now.source)) ?? none)
+    }
+    for (let i = 0; i < facts.definitions.length; i++) {
+      const definition = facts.definitions[i]
+      if (definition.kind == Kind.File) { linker.files.push(i); linker.passedOn.push([]); continue }
+      const outer = facts.definitions[definition.parent].kind
+      const place = key(definition.parent, definition.name)
+      if (outer == Kind.File || outer == Kind.Function) continue
+      if (definition.isStatic) linker.statics.set(place, i)
+      else if (!linker.members.has(place)) linker.members.set(place, i)
+    }
+    for (let i = 0; i < facts.exports.length; i++) {
+      const now = facts.exports[i]
+      if (now.name == none) linker.passedOn[now.file].push(now.to)
+      else linker.exports.set(key(now.file, now.name), i)
+    }
+    return linker
+  }
+
+  mut target(facts: Facts, reference: i64): i64 {
+    const used = facts.references[reference]
+    if (used.meaning == Meaning.Unknown) {
+      const whole = used.to == none ? none : this.target(facts, used.to)
+      return whole == none ? none : this.part(facts, whole, used.name)
+    }
+    const to = this.behind(facts, used.meaning, used.to)
+    if (to == none || used.member == none) return to
+    const ofObject = used.name == Word.This && !facts.definitions[used.from].isStatic
+    const part = ofObject ? this.members.get(key(to, used.member)) ?? none : this.part(facts, to, used.member)
+    // Using a part that is not known still uses the whole, unless that is what the code is in.
+    return part != none || facts.definitions[to].kind == Kind.File || used.name == Word.This ? part : to
+  }
+
+  /// What a class, an object or a whole file has by that name.
+  mut part(facts: Facts, whole: i64, name: i64): i64 {
+    const kind = facts.definitions[whole].kind
+    if (kind == Kind.File) return this.exported(facts, facts.definitions[whole].file, name)
+    return (kind == Kind.Class ? this.statics : this.members).get(key(whole, name)) ?? none
+  }
+
+  mut behind(facts: Facts, meaning: Meaning, to: i64): i64 {
+    if (meaning == Meaning.Definition) return to
+    if (meaning != Meaning.Import || this.sources[to] == none) return none
+    const name = facts.imports[to].name
+    return name == none ? this.files[this.sources[to]] : this.exported(facts, this.sources[to], name)
+  }
+
+  mut exported(facts: Facts, file: i64, name: i64): i64 {
+    const place = key(file, name)
+    if (this.searched.includes(place)) return none
+    this.searched.push(place)
+    let found = none
+    const direct = this.exports.get(place)
+    if (direct != null) {
+      found = this.behind(facts, facts.exports[direct].meaning, facts.exports[direct].to)
+    } else if (name != Word.Default) {
+      for (let i = 0; i < this.passedOn[file].length && found == none; i++) {
+        const source = this.sources[this.passedOn[file][i]]
+        if (source != none) found = this.exported(facts, source, name)
+      }
+    }
+    this.searched.pop()
+    return found
+  }
+}
+
+function key(owner: i64, name: i64): i64 { return owner << 32 | name }

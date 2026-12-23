@@ -1,0 +1,54 @@
+//! Reads the settings files of a project: JSON in which comments and extra commas are allowed.
+import { Names } from "./names"
+import { Scanner, Token } from "./scan"
+
+export struct Json {
+  /// What it is called in the object around it. Items of lists have no name.
+  key: string
+  /// The value if it is a text. Numbers and the like are not needed, and are empty.
+  text: string
+  items: Json[]
+
+  /// Takes out the part with that name.
+  mut take(key: string): Json | null {
+    const at = this.items.findIndex(item => item.key == key)
+    if (at == null) return null
+    this.items.swap(at, this.items.length - 1)
+    return this.items.pop()
+  }
+}
+
+/// An object without anything in it.
+export function noJson(): Json { return { key: "", text: "", items: [] } }
+
+export function parseJson(own text: string): Json {
+  const names = new Names()
+  const scan = new Scanner(text)
+  scan.next(names)
+  return parseValue(scan, names, "")
+}
+
+function parseValue(mut scan: Scanner, mut names: Names, own key: string): Json {
+  const json: Json = { key: key, text: textOf(scan), items: [] }
+  const first = scan.now.token
+  scan.next(names)
+  // The number after a minus.
+  if (first == Token.Sign) scan.next(names)
+  if (first != Token.OpenBrace && first != Token.OpenBracket) return json
+  while (scan.now.token != Token.CloseBrace && scan.now.token != Token.CloseBracket && scan.now.token != Token.End) {
+    let name = ""
+    if (first == Token.OpenBrace) {
+      name = textOf(scan)
+      scan.next(names)
+      if (scan.now.token == Token.Colon) scan.next(names)
+    }
+    json.items.push(parseValue(scan, names, name))
+    if (scan.now.token == Token.Comma) scan.next(names)
+  }
+  scan.next(names)
+  return json
+}
+
+function textOf(scan: Scanner): string {
+  return scan.now.token == Token.Text ? scan.text.slice(scan.now.start + 1, scan.now.end - 1).clone() : ""
+}

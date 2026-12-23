@@ -1,0 +1,25 @@
+App  src/app.tsx:12:25
+├─ useState  from react
+├─ label  lib/src/parts/label.ts:1:17
+├─ Panel  src/panel.tsx:3:10
+│  └─ Panel  src/panel.tsx:3:10  (see above)
+├─ toggle  src/app.tsx:14:9
+│  └─ api.save  src/api.ts:8:3
+│     ├─ api.load  src/api.ts:7:3
+│     │  └─ store  src/api.ts:4:7
+│     │     └─ Store.create  lib/src/store.ts:4:10
+│     │        └─ Store  lib/src/store.ts:3:22
+│     │           ├─ limit  lib/src/store.ts:1:14
+│     │           └─ Store.reset  lib/src/store.ts:20:3
+│     └─ cube  lib/src/math.ts:2:17
+│        └─ square  lib/src/math.ts:1:14
+├─ ? rows.map()
+├─ Row  src/app.tsx:10:7
+│  ├─ observer  src/observer.ts:1:14
+│  └─ area  src/api.ts:12:17
+│     ├─ geometry  lib/src/shapes.ts:4:18
+│     ├─ geometry.area  lib/src/shapes.ts:5:19
+│     └─ Shape  lib/src/shapes.ts:3:13
+├─ Footer  src/panel.tsx:7:14
+│  └─ observer  src/observer.ts:1:14
+└─ area  src/api.ts:12:17  (see above)

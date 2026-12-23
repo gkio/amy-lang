@@ -1,0 +1,45 @@
+//! Every name in the program gets a number, so that comparing two names is comparing two numbers.
+
+/// The words with a meaning in JavaScript or TypeScript. Up to `With`, they cannot be the name of a variable.
+export enum Word {
+  Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export, Extends, False,
+  Finally, For, Function, If, Import, In, Instanceof, New, Null, Return, Super, Switch, This, Throw, True, Try,
+  Typeof, Var, Void, While, With,
+  Abstract, Accessor, As, Asserts, Async, Await, Constructor, Declare, From, Get, Global, Implements, Infer,
+  Interface, Is, Keyof, Let, Module, Namespace, Of, Out, Override, Private, Protected, Public, Readonly, Require,
+  Satisfies, Set, Static, Type, Unique, Yield
+}
+
+/// The same words in the same order.
+const words = `break case catch class const continue debugger default delete do else enum export extends false finally
+  for function if import in instanceof new null return super switch this throw true try typeof var void
+  while with abstract accessor as asserts async await constructor declare from get global implements infer
+  interface is keyof let module namespace of out override private protected public readonly require
+  satisfies set static type unique yield`
+
+export struct Names {
+  _numbers: Map<string, i64>
+  _texts: string[]
+
+  static new(): Names {
+    const names: Names = { _numbers: new Map(), _texts: [] }
+    for (const word of words.split(" ")) if (word != "") names.numberOf(word.trim())
+    return names
+  }
+
+  mut numberOf(name: string): i64 {
+    const known = this._numbers.get(name)
+    if (known != null) return known
+    const number = this._texts.length
+    this._numbers.set(name, number)
+    this._texts.push(name)
+    return number
+  }
+
+  /// The number of a name that occurred before.
+  find(name: string): i64 | null { return this._numbers.get(name) }
+
+  text(number: i64): ref string { return this._texts[number] }
+
+  count(): i64 { return this._texts.length }
+}

@@ -1,0 +1,146 @@
+//! Finds the file that an import means, as TypeScript does: a path from the file itself, one from the `paths` in
+//! `tsconfig.json`, or a package that is a part of the project.
+import { readFile } from "fs"
+import { Files, endings } from "./files"
+import { Json, noJson, parseJson } from "./json"
+
+/// Names of modules with what they stand for, relative to a folder. A `*` stands for any text.
+struct Table { folder: string, patterns: Json }
+
+export struct Modules {
+  /// The number of each source file, by its path without the ending.
+  _files: Map<string, i64>
+  _endings: string[]
+  /// The `paths` that count in each folder with a `tsconfig.json`.
+  _paths: Map<string, Table>
+  /// The `exports` of each package.
+  _packages: Map<string, Table>
+
+  static new(files: Files): Modules throws {
+    const modules: Modules = { _files: new Map(), _endings: endings(), _paths: new Map(), _packages: new Map() }
+    for (const ending of modules._endings) {
+      for (let i = 0; i < files.sources.length; i++) {
+        const path = files.sources[i]
+        if (path.endsWith(ending)) modules._files.set(path.slice(0, path.length - ending.length), i)
+      }
+    }
+    for (const path of files.settings) modules._paths.set(folderOf(path), try readPaths(path))
+    for (const path of files.packages) {
+      const settings = parseJson(try readFile(path))
+      const name = settings.take("name") ?? noJson()
+      modules._packages.set(name.text, { folder: folderOf(path), patterns: settings.take("exports") ?? noJson() })
+    }
+    return modules
+  }
+
+  /// The number of the file that `source` means in a file at `path`. Packages from elsewhere have none.
+  find(path: string, source: string): i64 | null {
+    const folder = folderOf(path)
+    if (source.startsWith(".")) return this._file(join(folder, source))
+    return this._inPaths(folder, source) ?? this._inPackages(source)
+  }
+
+  _file(path: string): i64 | null {
+    const found = this._files.get(path)
+    if (found != null) return found
+    // `./a.js` can also mean `a.ts`.
+    for (const ending of this._endings) {
+      if (!path.endsWith(ending)) continue
+      const other = this._files.get(path.slice(0, path.length - ending.length))
+      if (other != null) return other
+    }
+    return this._files.get(`${path}/index`)
+  }
+
+  _inPaths(folder: string, source: string): i64 | null {
+    let at = folder
+    while (true) {
+      const table = this._paths.get(at)
+      if (table != null) return this._inTable(table, source)
+      if (!at.includes("/")) return null
+      at = folderOf(at)
+    }
+    return null
+  }
+
+  _inPackages(source: string): i64 | null {
+    // The name of a package can start with that of its owner, as in `@owner/name/part`.
+    let end = source.indexOf("/") ?? source.length
+    if (source.startsWith("@") && end < source.length) end = source.indexOf("/", end + 1) ?? source.length
+    const table = this._packages.get(source.slice(0, end))
+    if (table == null) return null
+    const part = `.${source.slice(end, source.length)}`
+    if (table.patterns.items.length == 0 && table.patterns.text == "") return this._file(join(table.folder, part))
+    // Without names of parts, it is all about the package itself.
+    if (!table.patterns.items.some(item => item.key.startsWith("."))) {
+      return part == "." ? this._firstFile(table.patterns, table.folder, "") : null
+    }
+    return this._inTable(table, part)
+  }
+
+  /// The longest pattern counts.
+  _inTable(table: Table, name: string): i64 | null {
+    let best = -1
+    for (let i = 0; i < table.patterns.items.length; i++) {
+      const pattern = table.patterns.items[i].key
+      if (matches(pattern, name) && (best < 0 || pattern.length > table.patterns.items[best].key.length)) best = i
+    }
+    if (best < 0) return null
+    const pattern = table.patterns.items[best].key
+    const star = pattern.indexOf("*")
+    const middle = star == null ? "" : name.slice(star, name.length - (pattern.length - star - 1))
+    return this._firstFile(table.patterns.items[best], table.folder, middle)
+  }
+
+  /// The first of the paths in `value` that is a source file.
+  _firstFile(value: Json, folder: string, middle: string): i64 | null {
+    if (value.text != "") return this._file(join(folder, value.text.replaceAll("*", middle)))
+    for (const item of value.items) {
+      const found = this._firstFile(item, folder, middle)
+      if (found != null) return found
+    }
+    return null
+  }
+}
+
+function matches(pattern: string, name: string): bool {
+  const star = pattern.indexOf("*")
+  if (star == null) return pattern == name
+  return name.length >= pattern.length - 1 && name.startsWith(pattern.slice(0, star))
+    && name.endsWith(pattern.slice(star + 1, pattern.length))
+}
+
+/// The `paths` of a `tsconfig.json`, or of the one it extends.
+function readPaths(path: string): Table throws {
+  const folder = folderOf(path)
+  const settings = parseJson(try readFile(path))
+  const options = settings.take("compilerOptions") ?? noJson()
+  const paths = options.take("paths")
+  if (paths != null) {
+    const base = options.take("baseUrl") ?? noJson()
+    return { folder: join(folder, base.text), patterns: paths }
+  }
+  const outer = settings.take("extends") ?? noJson()
+  if (!outer.text.startsWith(".")) return { folder: folder, patterns: noJson() }
+  return try readPaths(join(folder, outer.text.endsWith(".json") ? outer.text : `${outer.text}.json`))
+}
+
+/// The path without what follows the last `/`.
+export function folderOf(path: string): ref string {
+  for (let i = path.length - 1; i >= 0; i--) if (path[i] == "/") return path.slice(0, i)
+  return ""
+}
+
+/// Follows a path from a folder, with its `.` and `..`.
+export function join(folder: string, path: string): string {
+  let joined = folder.clone()
+  let start = 0
+  while (start <= path.length) {
+    const end = path.indexOf("/", start) ?? path.length
+    const part = path.slice(start, end)
+    if (part == "..") joined = folderOf(joined).clone()
+    else if (part != "." && part != "") { joined.push("/"); joined.push(part) }
+    start = end + 1
+  }
+  return joined
+}

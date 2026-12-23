@@ -1,0 +1,50 @@
+//! Finds the files of a project.
+import { readFile, readFolder } from "fs"
+
+export struct Files {
+  /// JavaScript and TypeScript.
+  sources: string[]
+  /// Every `tsconfig.json` and `package.json`.
+  settings: string[]
+  packages: string[]
+
+  static new(): Files { return { sources: [], settings: [], packages: [] } }
+
+  /// Adds everything in a folder that belongs to the project. `ignored` are the names in the `.gitignore` of a folder
+  /// around it.
+  mut add(folder: string, ignored: string[]) throws {
+    const entries = try readFolder(folder)
+    const skipped = ignored.map(name => name.clone())
+    if (entries.some(entry => entry.name == ".gitignore")) addIgnored(try readFile(`${folder}/.gitignore`), skipped)
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || skipped.includes(entry.name)) continue
+      const path = `${folder}/${entry.name}`
+      if (entry.isFolder) try this.add(path, skipped)
+      else if (entry.name == "tsconfig.json") this.settings.push(path)
+      else if (entry.name == "package.json") this.packages.push(path)
+      else if (isSource(entry.name)) this.sources.push(path)
+    }
+  }
+}
+
+/// The endings of source files. If several files differ only in it, the last one counts.
+export function endings(): string[] {
+  return [".cjs", ".mjs", ".jsx", ".js", ".cts", ".mts", ".d.cts", ".d.mts", ".d.ts", ".tsx", ".ts"]
+}
+
+function isSource(name: string): bool {
+  return name.endsWith(".ts") || name.endsWith(".tsx") || name.endsWith(".js") || name.endsWith(".jsx")
+    || name.endsWith(".mts") || name.endsWith(".cts") || name.endsWith(".mjs") || name.endsWith(".cjs")
+}
+
+/// Adds the lines that are a plain name.
+/// ponytail: lines with a path or a `*` have no effect, so a few files too many are read; match them if that hurts.
+function addIgnored(lines: string, mut names: string[]) {
+  for (const line of lines.split("\n")) {
+    let name = line.trim()
+    if (name.startsWith("/")) name = name.slice(1, name.length)
+    if (name.endsWith("/")) name = name.slice(0, name.length - 1)
+    const isPlain = !name.startsWith("#") && !name.startsWith("!") && !name.includes("/") && !name.includes("*")
+    if (name != "" && isPlain) names.push(name)
+  }
+}

@@ -1,0 +1,1431 @@
+//! Reads JavaScript, TypeScript and JSX, and writes down what is declared and used. There is no syntax tree: types and
+//! the order of operators do not matter here, so most of the code is passed by once and forgotten.
+import { Word } from "./names"
+import { Place, Scanner, Token } from "./scan"
+import { Facts, Kind, Meaning } from "./facts"
+
+/// A name that code in the same scope can use.
+struct Binding { name: i32, meaning: Meaning, to: i32 }
+
+/// Where the names of a scope start.
+struct Scope { bindings: i64, open: i64, hoisted: i64, isFunction: bool }
+
+/// How much was written down at some point, to come back to it.
+struct Mark { place: Place, definitions: i64, references: i64, bindings: i64, hoisted: i64, open: i64 }
+
+/// What a function or class is called if it has no name itself, as in `const add = (a, b) => a + b`.
+struct Label {
+  /// The name, or -1.
+  name: i64
+  start: i64
+  /// The definition that the name already has, or -1.
+  to: i64
+}
+
+function noLabel(): Label { return { name: none, start: 0, to: none } }
+
+const none = -1
+
+export struct Parser {
+  facts: Facts
+  /// Where the parser met something it does not understand, or -1.
+  failedAt: i64
+  _scan: Scanner
+  /// Whether `<a>` is a tag and not a type.
+  _hasTags: bool
+  /// Whether functions without a body count, as in declarations of types.
+  _ambient: bool
+  _file: i64
+  /// The definition that the code belongs to, and the one that `this` stands for.
+  _from: i64
+  _self: i64
+  _firstExport: i64
+  _scopes: Scope[]
+  _bindings: Binding[]
+  /// The same for `var`, which belongs to the function around it.
+  _hoisted: Binding[]
+  /// The references whose declaration may still come.
+  _open: i32[]
+  /// For each name, one more than the place of its binding while a scope is closed.
+  _places: i32[]
+
+  static new(): Parser {
+    return {
+      facts: new Facts(), failedAt: none, _scan: new Scanner(""), _hasTags: false, _ambient: false, _file: none,
+      _from: none, _self: none, _firstExport: 0, _scopes: [], _bindings: [], _hoisted: [], _open: [], _places: []
+    }
+  }
+
+  /// Reads a file. If it does not understand something, it returns that line, and leaves out the rest of the file.
+  mut file(path: string, own text: string): i64 | null {
+    this._scan = new Scanner(text)
+    this.failedAt = none
+    this._hasTags = !path.endsWith(".ts") && !path.endsWith(".mts") && !path.endsWith(".cts")
+    this._ambient = path.endsWith(".d.ts") || path.endsWith(".d.mts") || path.endsWith(".d.cts")
+    this._file = this.facts.files.length
+    this.facts.files.push(path)
+    this._from = none
+    this._self = none
+    this._from = this._define(Kind.File, none, 0)
+    this._next()
+    // The first line of a program for the shell.
+    if (this._scan.text.startsWith("#!")) {
+      const line = this._scan.now.start
+      while (!this._is(Token.End) && !(this._scan.now.newLine && this._scan.now.start > line)) this._next()
+    }
+    this._firstExport = this.facts.exports.length
+    this._openScope(true)
+    while (!this._is(Token.End)) this._statement()
+    this._closeScope()
+    // These are left if the file has a mistake.
+    this._scopes.cut(0)
+    this._open.cut(0)
+    if (this.failedAt == none) return null
+    let line = 1
+    for (let i = 0; i < this.failedAt; i++) if (this._scan.text[i] == "\n") line += 1
+    return line
+  }
+
+  // ---- tokens ----
+
+  mut _next() { this._scan.next(this.facts.names) }
+  _is(token: Token): bool { return this._scan.now.token == token }
+  _isWord(word: Word): bool { return this._is(Token.Name) && this._scan.now.name == word }
+  /// Whether the token is a name that a variable can have.
+  _isName(): bool { return this._is(Token.Name) && this._scan.now.name > Word.With }
+
+  mut _eat(token: Token): bool {
+    const found = this._is(token)
+    if (found) this._next()
+    return found
+  }
+
+  mut _eatWord(word: Word): bool {
+    const found = this._isWord(word)
+    if (found) this._next()
+    return found
+  }
+
+  mut _expect(token: Token) { if (!this._eat(token)) this._fail() }
+
+  /// Notes the place, and lets the file end here, so that all loops do.
+  mut _fail() {
+    if (this.failedAt == none) this.failedAt = this._scan.now.start
+    this._scan.now.token = Token.End
+    this._scan.now.end = this._scan.text.length
+  }
+
+  /// The token after the current one.
+  mut _peek(): Place {
+    const now = this._scan.now
+    this._next()
+    const next = this._scan.now
+    this._scan.now = now
+    return next
+  }
+
+  _mark(): Mark {
+    return {
+      place: this._scan.now, definitions: this.facts.definitions.length, references: this.facts.references.length,
+      bindings: this._bindings.length, hoisted: this._hoisted.length, open: this._open.length
+    }
+  }
+
+  mut _goBack(to: Mark) {
+    this._scan.now = to.place
+    this.failedAt = none
+    this.facts.definitions.cut(to.definitions)
+    this.facts.references.cut(to.references)
+    this._bindings.cut(to.bindings)
+    this._hoisted.cut(to.hoisted)
+    this._open.cut(to.open)
+  }
+
+  // ---- names ----
+
+  mut _define(kind: Kind, name: i64, start: i64): i64 {
+    this.facts.definitions.push({
+      name: name as i32, file: this._file as i32, start: start as i32, parent: this._from as i32, kind: kind,
+      isStatic: false
+    })
+    return this.facts.definitions.length - 1
+  }
+
+  mut _bind(name: i64, meaning: Meaning, to: i64) {
+    this._bindings.push({ name: name as i32, meaning: meaning, to: to as i32 })
+  }
+
+  /// Declares a variable. Outside of functions, others can use it, so it becomes a definition, which is returned.
+  mut _variable(name: i64, start: i64, isVar: bool): i64 {
+    const shared = this._scopes.length == 1
+    const to = shared ? this._define(Kind.Value, name, start) : none
+    const meaning = shared ? Meaning.Definition : Meaning.Variable
+    const binding: Binding = { name: name as i32, meaning: meaning, to: to as i32 }
+    if (isVar) this._hoisted.push(binding)
+    else this._bindings.push(binding)
+    return to
+  }
+
+  /// Notes that a name is used, and returns which reference that is.
+  mut _refer(name: i64, start: i64): i64 {
+    const at = this.facts.references.length
+    this.facts.references.push({
+      from: this._from as i32, start: start as i32, name: name as i32, member: none, meaning: Meaning.Global,
+      isCall: false, to: none
+    })
+    this._open.push(at as i32)
+    return at
+  }
+
+  mut _openScope(isFunction: bool) {
+    this._scopes.push({
+      bindings: this._bindings.length, open: this._open.length, hoisted: this._hoisted.length, isFunction: isFunction
+    })
+  }
+
+  /// Connects the names used in the scope with those declared in it. The others may be declared further out.
+  mut _closeScope() {
+    const scope = this._scopes.pop()
+    if (scope == null) return
+    if (scope.isFunction) {
+      for (let i = scope.hoisted; i < this._hoisted.length; i++) this._bindings.push(this._hoisted[i])
+      this._hoisted.cut(scope.hoisted)
+    }
+    while (this._places.length < this.facts.names.count()) this._places.push(0)
+    for (let i = scope.bindings; i < this._bindings.length; i++) {
+      const name = this._bindings[i].name
+      const before = this._places[name]
+      // A type and a value can share a name, and a function can have several signatures.
+      if (before == 0 || this._bindings[before - 1].meaning == Meaning.Variable) this._places[name] = (i + 1) as i32
+    }
+    let left = scope.open
+    for (let i = scope.open; i < this._open.length; i++) {
+      const at = this._open[i]
+      const place = this._places[this.facts.references[at].name]
+      if (place == 0) {
+        this._open[left] = at as i32
+        left += 1
+      } else {
+        this.facts.references[at].meaning = this._bindings[place - 1].meaning
+        this.facts.references[at].to = this._bindings[place - 1].to
+      }
+    }
+    this._open.cut(left)
+    if (this._scopes.length == 0) this._connectExports()
+    for (let i = scope.bindings; i < this._bindings.length; i++) this._places[this._bindings[i].name] = 0
+    this._bindings.cut(scope.bindings)
+  }
+
+  /// Finds out what the exported names stand for.
+  mut _connectExports() {
+    for (let i = this._firstExport; i < this.facts.exports.length; i++) {
+      if (this.facts.exports[i].meaning != Meaning.Global) continue
+      const place = this._places[this.facts.exports[i].to]
+      if (place == 0) continue
+      this.facts.exports[i].meaning = this._bindings[place - 1].meaning
+      this.facts.exports[i].to = this._bindings[place - 1].to
+    }
+  }
+
+  // ---- statements ----
+
+  mut _statement() {
+    const token = this._scan.now.token
+    if (token == Token.OpenBrace) { this._block(); return }
+    if (token == Token.Semicolon) { this._next(); return }
+    if (token == Token.At) { this._decorators(); this._statement(); return }
+    if (token == Token.Name && this._startsWithWord()) return
+    if (this._isName() && this._peek().token == Token.Colon) { this._next(); this._next(); this._statement(); return }
+    this._expression()
+    this._eat(Token.Semicolon)
+  }
+
+  mut _block() {
+    this._openScope(false)
+    this._statements()
+    this._closeScope()
+  }
+
+  /// `{ ... }` without a scope of its own.
+  mut _statements() {
+    this._expect(Token.OpenBrace)
+    while (!this._is(Token.CloseBrace) && !this._is(Token.End)) this._statement()
+    this._expect(Token.CloseBrace)
+  }
+
+  /// Reads a statement that starts with a word of the language. Returns false if this is another one.
+  mut _startsWithWord(): bool {
+    const word = this._scan.now.name
+    if (word > Word.Yield) return false
+    if (word == Word.Var || word == Word.Const || word == Word.Let) return this._variables()
+    if (word == Word.Function) { this._next(); this._functionStatement(); return true }
+    if (word == Word.Class) { this._classStatement(); return true }
+    if (word == Word.Enum) { this._enum(); return true }
+    if (word == Word.Import) return this._import()
+    if (word == Word.Export) { this._next(); this._export(); return true }
+    if (word == Word.If || word == Word.While || word == Word.With) {
+      this._next()
+      this._condition()
+      this._statement()
+      if (word == Word.If && this._eatWord(Word.Else)) this._statement()
+      return true
+    }
+    if (word == Word.For) { this._next(); this._for(); return true }
+    if (word == Word.Do) {
+      this._next()
+      this._statement()
+      if (this._eatWord(Word.While)) this._condition()
+      else this._fail()
+      this._eat(Token.Semicolon)
+      return true
+    }
+    if (word == Word.Return || word == Word.Throw) {
+      this._next()
+      if (!this._isEndOfStatement()) this._expression()
+      this._eat(Token.Semicolon)
+      return true
+    }
+    if (word == Word.Break || word == Word.Continue || word == Word.Debugger) {
+      this._next()
+      if (this._isName() && !this._scan.now.newLine) this._next()
+      this._eat(Token.Semicolon)
+      return true
+    }
+    if (word == Word.Switch) { this._next(); this._switch(); return true }
+    if (word == Word.Try) { this._next(); this._try(); return true }
+    return word > Word.With && this._startsWithType()
+  }
+
+  /// The statements that only TypeScript has, and `async function`. Their words are plain names elsewhere.
+  mut _startsWithType(): bool {
+    const word = this._scan.now.name
+    const next = this._peek()
+    if (next.newLine) return false
+    const named = next.token == Token.Name && next.name != Word.In && next.name != Word.Instanceof
+    if (word == Word.Async) {
+      if (!named || next.name != Word.Function) return false
+      this._next()
+      this._next()
+      this._functionStatement()
+      return true
+    }
+    if (word == Word.Type || word == Word.Interface) {
+      if (!named || next.name == Word.As) return false
+      this._next()
+      this._next()
+      this._typeParameters()
+      if (word == Word.Type) this._expect(Token.Assign)
+      else if (this._eatWord(Word.Extends)) { this._type(); while (this._eat(Token.Comma)) this._type() }
+      this._type()
+      this._eat(Token.Semicolon)
+      return true
+    }
+    if (word == Word.Declare || word == Word.Abstract) {
+      if (!named) return false
+      this._next()
+      const outer = this._ambient
+      if (word == Word.Declare) this._ambient = true
+      this._statement()
+      this._ambient = outer
+      return true
+    }
+    if (word == Word.Namespace || word == Word.Module) {
+      if (!named && next.token != Token.Text) return false
+      this._next()
+      this._namespace()
+      return true
+    }
+    if (word == Word.Global && next.token == Token.OpenBrace) { this._next(); this._block(); return true }
+    return false
+  }
+
+  _isEndOfStatement(): bool {
+    const now = this._scan.now
+    return now.newLine || now.token == Token.Semicolon || now.token == Token.CloseBrace || now.token == Token.End
+  }
+
+  /// `(...)` after `if` and the like.
+  mut _condition() {
+    this._expect(Token.OpenParen)
+    this._expression()
+    this._expect(Token.CloseParen)
+  }
+
+  mut _for() {
+    this._eatWord(Word.Await)
+    this._openScope(false)
+    this._expect(Token.OpenParen)
+    const word = this._scan.now.name
+    const declares = this._is(Token.Name) && (word == Word.Var || word == Word.Const || word == Word.Let)
+    if (!(declares && this._declarations(true)) && !this._is(Token.Semicolon)) this._sequence(true)
+    if (this._eatWord(Word.Of) || this._eatWord(Word.In)) {
+      this._expression()
+    } else {
+      this._expect(Token.Semicolon)
+      if (!this._is(Token.Semicolon)) this._expression()
+      this._expect(Token.Semicolon)
+      if (!this._is(Token.CloseParen)) this._expression()
+    }
+    this._expect(Token.CloseParen)
+    this._statement()
+    this._closeScope()
+  }
+
+  mut _switch() {
+    this._condition()
+    this._openScope(false)
+    this._expect(Token.OpenBrace)
+    while (!this._is(Token.CloseBrace) && !this._is(Token.End)) {
+      if (this._eatWord(Word.Case)) { this._expression(); this._expect(Token.Colon) }
+      else if (this._eatWord(Word.Default)) this._expect(Token.Colon)
+      else this._statement()
+    }
+    this._expect(Token.CloseBrace)
+    this._closeScope()
+  }
+
+  mut _try() {
+    this._block()
+    if (this._eatWord(Word.Catch)) {
+      this._openScope(false)
+      if (this._eat(Token.OpenParen)) {
+        this._pattern(false)
+        if (this._eat(Token.Colon)) this._type()
+        this._expect(Token.CloseParen)
+      }
+      this._statements()
+      this._closeScope()
+    }
+    if (this._eatWord(Word.Finally)) this._block()
+  }
+
+  // ---- declarations ----
+
+  /// `const a = 1, b = 2`. Returns false if `let` is a plain name here.
+  mut _variables(): bool {
+    if (!this._declarations(false)) return false
+    this._eat(Token.Semicolon)
+    return true
+  }
+
+  mut _declarations(inFor: bool): bool {
+    const next = this._peek()
+    if (this._isWord(Word.Const) && next.token == Token.Name && next.name == Word.Enum) {
+      this._next()
+      this._enum()
+      return true
+    }
+    const starts = next.token == Token.Name || next.token == Token.OpenBrace || next.token == Token.OpenBracket
+    if (this._isWord(Word.Let) && !(starts && next.name != Word.In && next.name != Word.Instanceof)) return false
+    const isVar = this._isWord(Word.Var)
+    this._next()
+    this._declaration(isVar, inFor)
+    while (this._eat(Token.Comma)) this._declaration(isVar, inFor)
+    return true
+  }
+
+  mut _declaration(isVar: bool, inFor: bool) {
+    const now = this._scan.now
+    if (!this._isName()) {
+      this._pattern(isVar)
+      if (this._eat(Token.Colon)) this._type()
+      if (this._eat(Token.Assign)) this._assignment(inFor, false, noLabel())
+      return
+    }
+    this._next()
+    const to = this._variable(now.name, now.start, isVar)
+    const place = (isVar ? this._hoisted.length : this._bindings.length) - 1
+    this._eat(Token.Not)
+    if (this._eat(Token.Colon)) this._type()
+    if (!this._eat(Token.Assign)) return
+    const outer = this._from
+    const value = this.facts.definitions.length
+    if (to != none) this._from = to
+    this._assignment(inFor, false, { name: now.name, start: now.start, to: to })
+    this._from = outer
+    // A function in a variable of another one becomes a definition with the name of the variable.
+    if (to != none || value == this.facts.definitions.length) return
+    if (this.facts.definitions[value].start != now.start) return
+    const binding: Binding = { name: now.name as i32, meaning: Meaning.Definition, to: value as i32 }
+    if (isVar) this._hoisted[place] = binding
+    else this._bindings[place] = binding
+  }
+
+  /// A name, `{ a, b: c = 1 }` or `[a, b]`, each of which declares variables.
+  mut _pattern(isVar: bool) {
+    const now = this._scan.now
+    if (this._isName()) {
+      this._next()
+      this._variable(now.name, now.start, isVar)
+    } else if (this._eat(Token.OpenBracket)) {
+      while (!this._is(Token.CloseBracket) && !this._is(Token.End)) {
+        if (this._eat(Token.Comma)) continue
+        this._eat(Token.Spread)
+        this._pattern(isVar)
+        this._default()
+      }
+      this._next()
+    } else if (this._eat(Token.OpenBrace)) {
+      while (!this._is(Token.CloseBrace) && !this._is(Token.End)) {
+        const key = this._scan.now
+        if (this._eat(Token.Spread)) this._pattern(isVar)
+        else {
+          this._key()
+          if (this._eat(Token.Colon)) this._pattern(isVar)
+          else if (key.token == Token.Name) this._variable(key.name, key.start, isVar)
+          else this._fail()
+        }
+        this._default()
+        if (!this._is(Token.CloseBrace)) this._expect(Token.Comma)
+      }
+      this._next()
+    } else {
+      this._fail()
+    }
+  }
+
+  mut _default() { if (this._eat(Token.Assign)) this._value() }
+
+  /// The name of a property, which can be computed.
+  mut _key() {
+    if (this._eat(Token.OpenBracket)) {
+      this._value()
+      this._expect(Token.CloseBracket)
+    } else if (this._is(Token.Name) || this._is(Token.Text) || this._is(Token.Number)) {
+      this._next()
+    } else {
+      this._fail()
+    }
+  }
+
+  /// After `function`.
+  mut _functionStatement() {
+    this._eat(Token.Operator)
+    const now = this._scan.now
+    this._expect(Token.Name)
+    const to = this._define(Kind.Function, now.name, now.start)
+    if (this._callable(to, none) || this._ambient) this._bind(now.name, Meaning.Definition, to)
+    // One of several signatures, before the function itself.
+    else this.facts.definitions.cut(to)
+    this._eat(Token.Semicolon)
+  }
+
+  /// Everything from the type parameters to the end of the body, which belongs to `to` if that is not -1. Returns
+  /// whether there is a body.
+  mut _callable(to: i64, self: i64): bool {
+    const from = this._from
+    const outerSelf = this._self
+    if (to != none) this._from = to
+    this._self = self
+    this._openScope(true)
+    this._typeParameters()
+    this._parameters()
+    if (this._eat(Token.Colon)) this._type()
+    const hasBody = this._is(Token.OpenBrace)
+    if (hasBody) this._statements()
+    this._closeScope()
+    this._from = from
+    this._self = outerSelf
+    return hasBody
+  }
+
+  mut _parameters() {
+    this._expect(Token.OpenParen)
+    while (!this._is(Token.CloseParen) && !this._is(Token.End)) {
+      if (this._is(Token.At)) this._decorators()
+      // `private name` and the like.
+      while (this._isName() && this._peek().token == Token.Name) this._next()
+      this._eat(Token.Spread)
+      if (this._isWord(Word.This)) this._next()
+      else this._pattern(false)
+      this._eat(Token.Question)
+      if (this._eat(Token.Colon)) this._type()
+      this._default()
+      if (!this._is(Token.CloseParen)) this._expect(Token.Comma)
+    }
+    this._expect(Token.CloseParen)
+  }
+
+  mut _decorators() {
+    while (this._eat(Token.At)) this._operand(noLabel())
+  }
+
+  mut _classStatement() {
+    const now = this._peek()
+    if (now.token != Token.Name || now.name == Word.Extends || now.name == Word.Implements) { this._fail(); return }
+    const to = this._define(Kind.Class, now.name, now.start)
+    this._bind(now.name, Meaning.Definition, to)
+    this._class(to)
+  }
+
+  /// From `class` on. What is in it belongs to `to`, if that is not -1.
+  mut _class(to: i64) {
+    this._next()
+    if (this._isName() && !this._isWord(Word.Implements)) this._next()
+    this._typeParameters()
+    const from = this._from
+    const self = this._self
+    if (to != none) this._from = to
+    this._self = to
+    if (this._eatWord(Word.Extends)) {
+      this._operand(noLabel())
+      if (this._is(Token.Less)) this._typeArguments()
+    }
+    if (this._eatWord(Word.Implements)) { this._type(); while (this._eat(Token.Comma)) this._type() }
+    this._expect(Token.OpenBrace)
+    while (!this._is(Token.CloseBrace) && !this._is(Token.End)) this._member(to)
+    this._from = from
+    this._self = self
+    this._expect(Token.CloseBrace)
+  }
+
+  mut _member(owner: i64) {
+    if (this._eat(Token.Semicolon)) return
+    if (this._is(Token.At)) this._decorators()
+    const first = this.facts.definitions.length
+    let isStatic = false
+    // Words such as `static` and `async` are names if nothing else can be.
+    while (this._is(Token.Name)) {
+      const next = this._peek().token
+      if (this._isWord(Word.Static) && next == Token.OpenBrace) {
+        this._next()
+        this._openScope(true)
+        this._statements()
+        this._closeScope()
+        return
+      }
+      if (!startsKey(next)) break
+      if (this._isWord(Word.Static)) isStatic = true
+      this._next()
+    }
+    // The `*` of a generator.
+    this._eat(Token.Operator)
+    const now = this._scan.now
+    if (now.token == Token.OpenBracket) {
+      const next = this._peek()
+      if (next.token == Token.Name && this._isIndexSignature()) return
+    }
+    this._key()
+    this._eat(Token.Question)
+    this._eat(Token.Not)
+    const named = owner != none && now.token == Token.Name && now.name != Word.Constructor
+    if (this._is(Token.OpenParen) || this._is(Token.Less)) {
+      const to = named ? this._define(Kind.Method, now.name, now.start) : none
+      if (named) this.facts.definitions[to].isStatic = isStatic
+      if (!this._callable(to, this._self) && to != none && !this._ambient) this.facts.definitions.cut(to)
+      this._eat(Token.Semicolon)
+      return
+    }
+    if (this._eat(Token.Colon)) this._type()
+    if (this._eat(Token.Assign)) {
+      this._assignment(false, false, { name: named ? now.name : none, start: now.start, to: none })
+      const isDefined = this.facts.definitions.length > first && this.facts.definitions[first].start == now.start
+      if (isDefined) this.facts.definitions[first].isStatic = isStatic
+    }
+    this._eat(Token.Semicolon)
+  }
+
+  /// Passes by `[key: string]: Type`, if that is what comes.
+  mut _isIndexSignature(): bool {
+    const now = this._scan.now
+    this._next()
+    this._next()
+    if (!this._eat(Token.Colon)) { this._scan.now = now; return false }
+    this._type()
+    this._expect(Token.CloseBracket)
+    if (this._eat(Token.Colon)) this._type()
+    this._eat(Token.Semicolon)
+    return true
+  }
+
+  mut _enum() {
+    this._next()
+    const now = this._scan.now
+    this._expect(Token.Name)
+    const to = this._define(Kind.Enum, now.name, now.start)
+    this._bind(now.name, Meaning.Definition, to)
+    this._expect(Token.OpenBrace)
+    while (!this._is(Token.CloseBrace) && !this._is(Token.End)) {
+      this._key()
+      this._default()
+      if (!this._is(Token.CloseBrace)) this._expect(Token.Comma)
+    }
+    this._expect(Token.CloseBrace)
+  }
+
+  /// After `namespace` or `module`.
+  mut _namespace() {
+    const now = this._scan.now
+    this._next()
+    const from = this._from
+    if (now.token == Token.Name) {
+      while (this._eat(Token.Dot)) this._expect(Token.Name)
+      const to = this._define(Kind.Namespace, now.name, now.start)
+      this._bind(now.name, Meaning.Definition, to)
+      this._from = to
+    }
+    if (this._is(Token.OpenBrace)) this._block()
+    this._eat(Token.Semicolon)
+    this._from = from
+  }
+
+  // ---- imports and exports ----
+
+  /// Returns false for `import(...)` and `import.meta`.
+  mut _import(): bool {
+    const next = this._peek()
+    if (next.token == Token.OpenParen || next.token == Token.Dot) return false
+    this._next()
+    const first = this.facts.imports.length
+    // `import type`, unless `type` is the name of what is imported.
+    if (this._isWord(Word.Type)) {
+      const after = this._peek()
+      if (after.token != Token.Comma && !(after.token == Token.Name && after.name == Word.From)) this._next()
+    }
+    if (this._isName()) {
+      const now = this._scan.now
+      this._next()
+      if (this._eat(Token.Assign)) {
+        // `import a = require("a")` or `import a = b.c`.
+        const to = this._variable(now.name, now.start, false)
+        this._expression()
+        this._eat(Token.Semicolon)
+        return true
+      }
+      this._imported(Word.Default, now.name)
+      this._eat(Token.Comma)
+    }
+    if (this._eat(Token.Operator)) {
+      if (!this._eatWord(Word.As)) this._fail()
+      this._imported(none, this._scan.now.name)
+      this._expect(Token.Name)
+    } else if (this._eat(Token.OpenBrace)) {
+      while (!this._is(Token.CloseBrace) && !this._is(Token.End)) {
+        const names = this._names()
+        this._imported(names.outer, names.inner)
+        if (!this._is(Token.CloseBrace)) this._expect(Token.Comma)
+      }
+      this._next()
+    }
+    if (this.facts.imports.length > first) { if (!this._eatWord(Word.From)) this._fail() }
+    else this._eatWord(Word.From)
+    this._source(first)
+    return true
+  }
+
+  mut _imported(name: i64, local: i64) {
+    this.facts.imports.push({ file: this._file as i32, source: none, name: name as i32 })
+    this._bind(local, Meaning.Import, this.facts.imports.length - 1)
+  }
+
+  /// The text that says where the imports since `first` come from.
+  mut _source(first: i64) {
+    const now = this._scan.now
+    this._expect(Token.Text)
+    if (this.failedAt != none) return
+    const source = this.facts.names.numberOf(this._scan.text.slice(now.start + 1, now.end - 1))
+    for (let i = first; i < this.facts.imports.length; i++) this.facts.imports[i].source = source as i32
+    if (this._isWord(Word.With) || (this._isName() && !this._scan.now.newLine)) { this._next(); this._object(none) }
+    this._eat(Token.Semicolon)
+  }
+
+  /// `a`, `a as b` or `type a as b` between braces. The first name is the outer one of an import.
+  mut _names(): Renamed {
+    if (this._isWord(Word.Type)) {
+      const next = this._peek()
+      // `type as b` renames, and `type as as b` does as well.
+      if ((next.token == Token.Name && next.name != Word.As) || next.token == Token.Text) this._next()
+    }
+    const outer = this._nameOrText()
+    if (!this._eatWord(Word.As)) return { outer: outer, inner: outer }
+    return { outer: outer, inner: this._nameOrText() }
+  }
+
+  mut _nameOrText(): i64 {
+    const now = this._scan.now
+    if (this._eat(Token.Name)) return now.name
+    this._expect(Token.Text)
+    return this.failedAt == none ? this.facts.names.numberOf(this._scan.text.slice(now.start + 1, now.end - 1)) : 0
+  }
+
+  /// After `export`.
+  mut _export() {
+    if (this._eatWord(Word.Default)) { this._exportDefault(); return }
+    if (this._isWord(Word.Type)) {
+      const next = this._peek().token
+      if (next == Token.OpenBrace || next == Token.Operator) this._next()
+    }
+    const first = this.facts.imports.length
+    if (this._eat(Token.Operator)) {
+      let name = none
+      if (this._eatWord(Word.As)) name = this._nameOrText()
+      if (!this._eatWord(Word.From)) this._fail()
+      this.facts.imports.push({ file: this._file as i32, source: none, name: none })
+      this._exported(name, Meaning.Import, first)
+      this._source(first)
+      return
+    }
+    if (this._eat(Token.OpenBrace)) {
+      const firstExport = this.facts.exports.length
+      while (!this._is(Token.CloseBrace) && !this._is(Token.End)) {
+        const names = this._names()
+        this._exported(names.inner, Meaning.Global, names.outer)
+        if (!this._is(Token.CloseBrace)) this._expect(Token.Comma)
+      }
+      this._next()
+      if (!this._eatWord(Word.From)) { this._eat(Token.Semicolon); return }
+      for (let i = firstExport; i < this.facts.exports.length; i++) {
+        this.facts.imports.push({ file: this._file as i32, source: none, name: this.facts.exports[i].to })
+        this.facts.exports[i].meaning = Meaning.Import
+        this.facts.exports[i].to = (this.facts.imports.length - 1) as i32
+      }
+      this._source(first)
+      return
+    }
+    // `export = a` and `export as namespace A`.
+    if (this._eat(Token.Assign)) { this._expression(); this._eat(Token.Semicolon); return }
+    if (this._eatWord(Word.As)) { this._next(); this._next(); this._eat(Token.Semicolon); return }
+    const bindings = this._bindings.length
+    const hoisted = this._hoisted.length
+    this._statement()
+    // Within a namespace, being a part of it is enough.
+    if (this._scopes.length > 1) return
+    for (let i = bindings; i < this._bindings.length; i++) this._exportOwn(this._bindings[i].name)
+    for (let i = hoisted; i < this._hoisted.length; i++) this._exportOwn(this._hoisted[i].name)
+  }
+
+  /// Exports something of this file by its name.
+  mut _exportOwn(name: i64) { this._exported(name, Meaning.Global, name) }
+
+  mut _exported(name: i64, meaning: Meaning, to: i64) {
+    this.facts.exports.push({ file: this._file as i32, name: name as i32, meaning: meaning, to: to as i32 })
+  }
+
+  /// After `export default`.
+  mut _exportDefault() {
+    const start = this._scan.now
+    const next = this._peek()
+    if (this._declaresName()) {
+      const place = this._bindings.length
+      this._statement()
+      if (this._bindings.length > place) this._exported(Word.Default, Meaning.Global, this._bindings[place].name)
+      return
+    }
+    // A name of its own, unless it is just another name of something.
+    if (this._isName() && (next.newLine || next.token == Token.Semicolon || next.token == Token.End)) {
+      this._exported(Word.Default, Meaning.Global, start.name)
+      this._next()
+    } else {
+      const to = this._define(Kind.Value, Word.Default, start.start)
+      this._exported(Word.Default, Meaning.Definition, to)
+      const from = this._from
+      this._from = to
+      this._assignment(false, false, { name: Word.Default, start: start.start, to: to })
+      this._from = from
+    }
+    this._eat(Token.Semicolon)
+  }
+
+  /// Whether a function, class or interface with a name starts here.
+  mut _declaresName(): bool {
+    const now = this._scan.now
+    if (this._isWord(Word.Async) || this._isWord(Word.Abstract)) this._next()
+    const declares = this._eatWord(Word.Function) || this._eatWord(Word.Class) || this._eatWord(Word.Interface)
+    this._eat(Token.Operator)
+    const found = declares && this._isName() && !this._isWord(Word.Implements)
+    this._scan.now = now
+    return found
+  }
+
+  // ---- expressions ----
+
+  mut _expression() { this._sequence(false) }
+
+  mut _sequence(inFor: bool) {
+    this._assignment(inFor, false, noLabel())
+    while (this._eat(Token.Comma)) this._assignment(inFor, false, noLabel())
+  }
+
+  /// One expression without commas.
+  mut _value() { this._assignment(false, false, noLabel()) }
+
+  /// The same, where it matters what is around it: in the head of a `for`, `in` is not an operator, and between the `?`
+  /// and the `:` of a choice, a colon can end the expression.
+  mut _assignment(inFor: bool, inChoice: bool, label: Label) {
+    if (this._arrow(inChoice, label)) return
+    this._operand(label)
+    while (true) {
+      const token = this._scan.now.token
+      if (token == Token.Greater) { this._scan.greater(); continue }
+      if (token == Token.Assign) { this._next(); this._assignment(inFor, inChoice, noLabel()); return }
+      if (token == Token.Question) {
+        this._next()
+        this._assignment(false, true, noLabel())
+        this._expect(Token.Colon)
+        this._assignment(inFor, inChoice, noLabel())
+        return
+      }
+      const isOperator = token == Token.Operator || token == Token.Sign || token == Token.Less || token == Token.Slash
+        || (this._isWord(Word.In) && !inFor) || this._isWord(Word.Instanceof)
+      if (isOperator) {
+        this._next()
+        this._operand(noLabel())
+      } else if ((this._isWord(Word.As) || this._isWord(Word.Satisfies)) && !this._scan.now.newLine) {
+        this._next()
+        if (!this._eatWord(Word.Const)) this._type()
+      } else {
+        return
+      }
+    }
+  }
+
+  /// A value with everything before and after it that binds more tightly than an operator between two.
+  mut _operand(label: Label) {
+    while (true) {
+      const token = this._scan.now.token
+      if (token == Token.Less && !this._hasTags) {
+        this._typeArguments()
+      } else if (this._isWord(Word.Await) || this._isWord(Word.Yield)) {
+        // Both can be plain names, and `yield` can stand alone.
+        if (this._isWord(Word.Yield)) { this._next(); this._eat(Token.Operator) }
+        else this._next()
+        if (!this._startsValue()) return
+      } else if (token == Token.Sign || token == Token.Step || token == Token.Not || this._isWord(Word.Typeof)
+        || this._isWord(Word.Void) || this._isWord(Word.Delete)) {
+        this._next()
+      } else {
+        break
+      }
+    }
+    this._primary(label)
+  }
+
+  /// Whether a value can start here, after a word that can also stand alone.
+  _startsValue(): bool {
+    const now = this._scan.now
+    if (now.token != Token.Name) {
+      return now.token == Token.Number || now.token == Token.Text || now.token == Token.Template
+        || now.token == Token.TemplateHead || now.token == Token.OpenParen || now.token == Token.OpenBracket
+        || now.token == Token.OpenBrace || now.token == Token.Sign || now.token == Token.Step || now.token == Token.Not
+        || now.token == Token.Slash || now.token == Token.Less
+    }
+    if (now.name == Word.In || now.name == Word.Instanceof || now.name == Word.Of) return false
+    // On the next line, a word such as `if` starts a statement.
+    return !now.newLine || now.name > Word.With || now.name == Word.New
+  }
+
+  mut _primary(label: Label) {
+    const now = this._scan.now
+    const token = now.token
+    let reference = none
+    if (this._isName()) {
+      this._next()
+      if (now.name == Word.Async && this._isWord(Word.Function)) this._functionValue(label)
+      else reference = this._refer(now.name, now.start)
+    } else if (token == Token.Name) {
+      if (now.name == Word.New) this._new()
+      else if (!this._word(label)) this._fail()
+    } else if (token == Token.Number || token == Token.Text) {
+      this._next()
+    } else if (token == Token.Template || token == Token.TemplateHead) {
+      this._template()
+    } else if (token == Token.OpenParen) {
+      this._next()
+      this._expression()
+      this._expect(Token.CloseParen)
+    } else if (token == Token.OpenBracket) {
+      this._next()
+      this._items(Token.CloseBracket)
+    } else if (token == Token.OpenBrace) {
+      this._object(label.to)
+    } else if (token == Token.Slash || token == Token.Assign) {
+      this._scan.regex()
+      this._next()
+    } else if (token == Token.Less) {
+      this._next()
+      this._tag()
+      this._next()
+    } else {
+      this._fail()
+    }
+    this._follow(reference, true)
+  }
+
+  /// A value that starts with a word of the language. Returns false if none does.
+  mut _word(label: Label): bool {
+    const now = this._scan.now
+    if (now.name == Word.Function) { this._functionValue(label); return true }
+    if (now.name == Word.Class) { this._class(this._give(label, Kind.Class)); return true }
+    if (now.name == Word.This) {
+      this._next()
+      this._follow(this._this(now), true)
+      return true
+    }
+    const isValue = now.name == Word.True || now.name == Word.False || now.name == Word.Null
+      || now.name == Word.Super || now.name == Word.Import
+    if (isValue) this._next()
+    return isValue
+  }
+
+  /// Notes that `this` is used, if that is a class or object with a name and a member comes next.
+  mut _this(now: Place): i64 {
+    if (this._self == none || !this._is(Token.Dot)) return none
+    const at = this._refer(now.name, now.start)
+    this._open.pop()
+    this.facts.references[at].meaning = Meaning.Definition
+    this.facts.references[at].to = this._self as i32
+    return at
+  }
+
+  /// `function` with or without a name of its own, as a value.
+  mut _functionValue(label: Label) {
+    this._next()
+    this._eat(Token.Operator)
+    const to = this._give(label, Kind.Function)
+    this._openScope(false)
+    if (this._is(Token.Name)) {
+      this._bind(this._scan.now.name, to == none ? Meaning.Variable : Meaning.Definition, to)
+      this._next()
+    }
+    this._callable(to, none)
+    this._closeScope()
+  }
+
+  /// Makes a definition of what the label was put on, if there was one.
+  mut _give(label: Label, kind: Kind): i64 {
+    if (label.to != none) { this.facts.definitions[label.to].kind = kind; return label.to }
+    return label.name == none ? none : this._define(kind, label.name, label.start)
+  }
+
+  /// Reads `a => b`, `(a, b) => c` or `<T>(a): U => b`, with or without `async`, if that is what comes.
+  mut _arrow(inChoice: bool, label: Label): bool {
+    if (!this._couldBeArrow()) return false
+    const before = this._mark()
+    if (this._isWord(Word.Async) && this._peek().token != Token.Arrow) this._next()
+    const from = this._from
+    const to = this._give(label, Kind.Function)
+    if (to != none) this._from = to
+    this._openScope(true)
+    let typed = false
+    if (this._isName()) {
+      this._pattern(false)
+    } else {
+      this._typeParameters()
+      this._parameters()
+      typed = this._eat(Token.Colon)
+      if (typed) this._type()
+    }
+    let found = this._is(Token.Arrow) && !this._scan.now.newLine
+    if (found) {
+      this._next()
+      if (this._is(Token.OpenBrace)) this._statements()
+      else this._assignment(false, inChoice, noLabel())
+      this._closeScope()
+      // In `a ? (b) : c => d`, the colon belongs to the choice.
+      found = !(typed && inChoice && !this._is(Token.Colon))
+    } else {
+      this._scopes.pop()
+    }
+    this._from = from
+    if (!found) this._goBack(before)
+    return found
+  }
+
+  /// Whether the next two tokens allow an arrow function. Most expressions are ruled out here.
+  mut _couldBeArrow(): bool {
+    const token = this._scan.now.token
+    if (token == Token.Less) return !this._hasTags || this._isGenericArrow()
+    if (token != Token.OpenParen && !this._isName()) return false
+    const next = this._peek()
+    const isName = next.token == Token.Name && next.name > Word.With
+    if (token == Token.Name) {
+      if (next.token == Token.Arrow) return true
+      if (!this._isWord(Word.Async) || next.newLine) return false
+      return isName || next.token == Token.OpenParen || next.token == Token.Less
+    }
+    return isName || next.token == Token.CloseParen || next.token == Token.Spread || next.token == Token.OpenBrace
+      || next.token == Token.OpenBracket || (next.token == Token.Name && next.name == Word.This)
+  }
+
+  /// Whether this is `<T,>` or `<T extends U>`, and not a tag.
+  mut _isGenericArrow(): bool {
+    const now = this._scan.now
+    this._next()
+    this._eatWord(Word.Const)
+    let found = this._eat(Token.Name) && (this._is(Token.Comma) || this._is(Token.Assign))
+    if (this._isWord(Word.Extends)) {
+      const next = this._peek().token
+      found = next != Token.Assign && next != Token.Greater
+    }
+    this._scan.now = now
+    return found
+  }
+
+  mut _new() {
+    this._next()
+    // `new.target`
+    if (this._eat(Token.Dot)) { this._next(); return }
+    let reference = none
+    const now = this._scan.now
+    if (this._isWord(Word.New)) this._new()
+    else if (this._isName()) { this._next(); reference = this._refer(now.name, now.start) }
+    else if (this._eat(Token.OpenParen)) { this._expression(); this._expect(Token.CloseParen) }
+    else if (!this._is(Token.Name) || !this._word(noLabel())) this._fail()
+    this._follow(reference, false)
+    if (this._eat(Token.OpenParen)) this._items(Token.CloseParen)
+  }
+
+  /// What comes after a value: `.a`, `[b]`, `(c)` and so on. `reference` is the value, if it is a name. Without
+  /// `canCall`, `(` ends it, as in `new a.B()`, and what is before it is called.
+  mut _follow(reference: i64, canCall: bool) {
+    // How many names followed, and the last one.
+    let length = 0
+    let last = this._scan.now
+    while (true) {
+      const token = this._scan.now.token
+      if (token == Token.Dot || token == Token.OptionalDot) {
+        this._next()
+        const now = this._scan.now
+        if (now.token == Token.Name) {
+          this._next()
+          last = now
+          length += 1
+          if (length == 1 && reference != none) this.facts.references[reference].member = now.name as i32
+        } else if (token == Token.Dot) {
+          this._fail()
+        }
+      } else if (token == Token.OpenBracket) {
+        this._next()
+        this._expression()
+        this._expect(Token.CloseBracket)
+        length += 2
+        last.token = Token.End
+      } else if (token == Token.OpenParen) {
+        if (!canCall) break
+        this._next()
+        this._called(reference, length, last)
+        this._items(Token.CloseParen)
+        length += 2
+        last.token = Token.End
+      } else if (token == Token.Template || token == Token.TemplateHead) {
+        this._called(reference, length, last)
+        this._template()
+        length += 2
+      } else if (token == Token.Not && !this._scan.now.newLine) {
+        this._next()
+      } else if (token == Token.Step && !this._scan.now.newLine) {
+        this._next()
+        break
+      } else if (token != Token.Less || !this._isCallWithTypes()) {
+        break
+      }
+    }
+    if (!canCall) this._called(reference, length, last)
+  }
+
+  /// Notes a call of `reference`, of its member, or of a method of something unknown.
+  mut _called(reference: i64, length: i64, last: Place) {
+    if (reference != none && length < 2) { this.facts.references[reference].isCall = true; return }
+    if (last.token != Token.Name || length == 0) return
+    const at = this._refer(last.name, last.start)
+    this._open.pop()
+    this.facts.references[at].meaning = Meaning.Unknown
+    if (length == 2) this.facts.references[at].to = reference as i32
+    this.facts.references[at].isCall = true
+  }
+
+  /// Passes by the `<T>` of `f<T>(a)`, if that is what comes, and not `f < a`.
+  mut _isCallWithTypes(): bool {
+    const now = this._scan.now
+    this._typeArguments()
+    if (this.failedAt == none && this._endsTypeArguments()) return true
+    this.failedAt = none
+    this._scan.now = now
+    return false
+  }
+
+  /// Whether this can come after `f<T>`, where `f < T > a` compares.
+  _endsTypeArguments(): bool {
+    const now = this._scan.now
+    return now.newLine || now.token == Token.OpenParen || now.token == Token.Template || now.token == Token.TemplateHead
+      || now.token == Token.CloseParen || now.token == Token.CloseBracket || now.token == Token.CloseBrace
+      || now.token == Token.Comma || now.token == Token.Semicolon || now.token == Token.Colon || now.token == Token.Dot
+      || now.token == Token.OptionalDot || now.token == Token.End || now.token == Token.Operator
+      || now.token == Token.Assign || now.token == Token.Question
+  }
+
+  /// The values up to `end`, separated by commas.
+  mut _items(end: Token) {
+    while (!this._is(end) && !this._is(Token.End)) {
+      if (this._eat(Token.Comma)) continue
+      this._eat(Token.Spread)
+      this._value()
+      if (!this._is(end)) this._expect(Token.Comma)
+    }
+    this._expect(end)
+  }
+
+  mut _template() {
+    while (this._is(Token.TemplateHead)) {
+      this._next()
+      this._expression()
+      if (!this._is(Token.CloseBrace)) { this._fail(); return }
+      this._scan.template()
+    }
+    this._expect(Token.Template)
+  }
+
+  /// `{ a: 1, b() {} }`. The functions in it are parts of `owner`, if that is not -1.
+  mut _object(owner: i64) {
+    const self = this._self
+    this._expect(Token.OpenBrace)
+    while (!this._is(Token.CloseBrace) && !this._is(Token.End)) {
+      if (this._eat(Token.Spread)) this._value()
+      else this._property(owner)
+      if (!this._is(Token.CloseBrace)) this._expect(Token.Comma)
+    }
+    this._expect(Token.CloseBrace)
+    this._self = self
+  }
+
+  mut _property(owner: i64) {
+    // `async`, `get` and `set` are names if nothing else can be.
+    while (this._isWord(Word.Async) || this._isWord(Word.Get) || this._isWord(Word.Set)) {
+      const next = this._peek().token
+      if (!startsKey(next)) break
+      this._next()
+    }
+    this._eat(Token.Operator)
+    const now = this._scan.now
+    this._key()
+    const named = owner != none && now.token == Token.Name
+    const from = this._from
+    if (named) this._from = owner
+    if (this._is(Token.OpenParen) || this._is(Token.Less)) {
+      const to = named ? this._define(Kind.Method, now.name, now.start) : none
+      this._callable(to, owner)
+    } else if (this._eat(Token.Colon)) {
+      this._assignment(false, false, { name: named ? now.name : none, start: now.start, to: none })
+    } else {
+      if (now.token == Token.Name) this._refer(now.name, now.start)
+      this._default()
+    }
+    this._from = from
+  }
+
+  // ---- tags ----
+
+  /// `<a b="c">...</a>` after the first `<`. Ends at the last `>`, because what follows may be text.
+  mut _tag() {
+    if (!this._is(Token.Greater)) {
+      this._tagName()
+      if (this._is(Token.Less)) this._typeArguments()
+      while (!this._is(Token.Greater) && !this._is(Token.Slash) && !this._is(Token.End)) this._attribute()
+      if (this._eat(Token.Slash)) { if (!this._is(Token.Greater)) this._fail(); return }
+    }
+    while (!this._is(Token.End)) {
+      this._scan.tagText(this.facts.names)
+      if (this._eat(Token.OpenBrace)) {
+        this._eat(Token.Spread)
+        if (!this._is(Token.CloseBrace)) this._expression()
+        if (!this._is(Token.CloseBrace)) this._fail()
+      } else if (this._eat(Token.Less)) {
+        if (this._eat(Token.Slash)) {
+          while (!this._is(Token.Greater) && !this._is(Token.End)) this._next()
+          return
+        }
+        this._tag()
+      } else {
+        this._fail()
+      }
+    }
+  }
+
+  /// A name in small letters is an element of the page, and any other one is used as a function.
+  mut _tagName() {
+    const now = this._scan.now
+    this._expect(Token.Name)
+    if (this.failedAt != none) return
+    const first = this._scan.text[now.start]
+    if (this._is(Token.Dot) || !(first >= "a" && first <= "z")) {
+      this._follow(now.name == Word.This ? this._this(now) : this._refer(now.name, now.start), false)
+    } else {
+      this._restOfName()
+    }
+  }
+
+  /// The rest of names such as `aria-label` and `xlink:href`.
+  mut _restOfName() {
+    while (this._is(Token.Sign) || this._is(Token.Step) || this._is(Token.Colon) || this._is(Token.Name)) {
+      if (this._is(Token.Name) && this._isApart()) return
+      this._next()
+    }
+  }
+
+  /// Whether there is a space before the token.
+  _isApart(): bool {
+    const before = this._scan.text[this._scan.now.start - 1]
+    return before == " " || before == "\n" || before == "\t" || before == "\r" || before == "/"
+  }
+
+  mut _attribute() {
+    if (this._eat(Token.OpenBrace)) {
+      this._expect(Token.Spread)
+      this._value()
+      this._expect(Token.CloseBrace)
+      return
+    }
+    this._expect(Token.Name)
+    this._restOfName()
+    if (!this._is(Token.Assign)) return
+    this._scan.tagValue(this.facts.names)
+    if (this._eat(Token.OpenBrace)) {
+      this._value()
+      this._expect(Token.CloseBrace)
+    } else if (this._eat(Token.Less)) {
+      this._tag()
+      this._next()
+    } else {
+      this._expect(Token.Text)
+    }
+  }
+
+  // ---- types ----
+
+  /// Passes by a type.
+  mut _type() {
+    this._typePart()
+    while (this._is(Token.Operator) && this._isBetweenTypes()) { this._next(); this._typePart() }
+    if (this._scan.now.newLine && !this._isWord(Word.Extends)) return
+    if (this._eatWord(Word.Is)) { this._type(); return }
+    if (!this._eatWord(Word.Extends)) return
+    this._type()
+    if (!this._eat(Token.Question)) return
+    this._type()
+    this._expect(Token.Colon)
+    this._type()
+  }
+
+  /// Whether the operator is a single `|` or `&`.
+  _isBetweenTypes(): bool {
+    const now = this._scan.now
+    const byte = this._scan.text[now.start]
+    return now.end == now.start + 1 && (byte == "|" || byte == "&")
+  }
+
+  mut _typePart() {
+    if (this._is(Token.Operator) && this._isBetweenTypes()) this._next()
+    while (this._isTypeWord()) this._next()
+    const now = this._scan.now
+    if (now.token == Token.Name) {
+      this._next()
+      if (now.name == Word.New || now.name == Word.Abstract) { this._typePart(); return }
+      if (now.name == Word.Import && this._is(Token.OpenParen)) this._skip()
+      while (this._eat(Token.Dot)) this._expect(Token.Name)
+      if (this._is(Token.Less) && !this._scan.now.newLine) this._typeArguments()
+    } else if (now.token == Token.Text || now.token == Token.Number) {
+      this._next()
+    } else if (now.token == Token.Sign) {
+      this._next()
+      this._expect(Token.Number)
+    } else if (now.token == Token.Template || now.token == Token.TemplateHead) {
+      this._skipTemplate()
+    } else if (now.token == Token.Less || this._isFunctionType()) {
+      this._typeParameters()
+      this._skip()
+      this._expect(Token.Arrow)
+      this._type()
+      return
+    } else if (now.token == Token.OpenParen || now.token == Token.OpenBrace || now.token == Token.OpenBracket) {
+      this._skip()
+    } else {
+      this._fail()
+    }
+    while (this._is(Token.OpenBracket) && !this._scan.now.newLine) this._skip()
+  }
+
+  /// Whether this is `(a: T) => U` and not a type in brackets, which can stand before the arrow of a function.
+  mut _isFunctionType(): bool {
+    if (!this._is(Token.OpenParen)) return false
+    const now = this._scan.now
+    this._next()
+    let found = this._is(Token.CloseParen) || this._is(Token.Spread)
+    if (!found && (this._is(Token.Name) || this._is(Token.OpenBrace) || this._is(Token.OpenBracket))) {
+      if (this._is(Token.Name)) this._next()
+      else this._skip()
+      found = this._is(Token.Colon) || this._is(Token.Comma) || this._is(Token.Question) || this._is(Token.Assign)
+        || (this._eat(Token.CloseParen) && this._is(Token.Arrow))
+    }
+    this._scan.now = now
+    this.failedAt = none
+    return found
+  }
+
+  /// `keyof T` and the like, where the word is not the type itself.
+  mut _isTypeWord(): bool {
+    const now = this._scan.now
+    const isWord = now.token == Token.Name && (now.name == Word.Keyof || now.name == Word.Unique
+      || now.name == Word.Readonly || now.name == Word.Infer || now.name == Word.Asserts || now.name == Word.Typeof
+      || now.name == Word.Abstract)
+    if (!isWord) return false
+    const next = this._peek()
+    if (next.newLine) return false
+    if (next.token == Token.Name) return next.name != Word.Is && next.name != Word.Extends
+    return next.token == Token.OpenBrace || next.token == Token.OpenBracket || next.token == Token.OpenParen
+      || next.token == Token.Text
+  }
+
+  mut _typeArguments() {
+    this._expect(Token.Less)
+    while (!this._is(Token.Greater) && !this._is(Token.End)) {
+      this._type()
+      if (!this._is(Token.Greater)) this._expect(Token.Comma)
+    }
+    this._expect(Token.Greater)
+  }
+
+  /// `<T, U extends V = W>`, if there are any.
+  mut _typeParameters() {
+    if (!this._eat(Token.Less)) return
+    while (!this._is(Token.Greater) && !this._is(Token.End)) {
+      while (this._isWord(Word.Const) || this._isWord(Word.In) || this._isWord(Word.Out)) {
+        if (this._peek().token != Token.Name) break
+        this._next()
+      }
+      this._type()
+      if (this._eat(Token.Assign)) this._type()
+      if (!this._is(Token.Greater)) this._expect(Token.Comma)
+    }
+    this._expect(Token.Greater)
+  }
+
+  /// Passes by everything from a bracket to the one that closes it. There are only types in between.
+  mut _skip() {
+    this._next()
+    while (!this._is(Token.CloseParen) && !this._is(Token.CloseBracket) && !this._is(Token.CloseBrace)) {
+      if (this._is(Token.End)) { this._fail(); return }
+      if (this._is(Token.OpenParen) || this._is(Token.OpenBracket) || this._is(Token.OpenBrace)) this._skip()
+      else if (this._is(Token.TemplateHead)) this._skipTemplate()
+      else this._next()
+    }
+    this._next()
+  }
+
+  mut _skipTemplate() {
+    while (this._is(Token.TemplateHead)) {
+      this._next()
+      this._type()
+      if (!this._is(Token.CloseBrace)) { this._fail(); return }
+      this._scan.template()
+    }
+    this._expect(Token.Template)
+  }
+}
+
+struct Renamed { outer: i64, inner: i64 }
+
+/// Whether the name of a property can start with the token. The operator is the `*` of a generator.
+function startsKey(token: Token): bool {
+  return token == Token.Name || token == Token.Text || token == Token.Number || token == Token.OpenBracket
+    || token == Token.Operator
+}

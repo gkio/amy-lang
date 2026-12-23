@@ -1,0 +1,231 @@
+//! Splits JavaScript and TypeScript into tokens, one at a time. Some characters mean different things in different
+//! places: `/` can start a regular expression, and `}` can go on with a template. Only the parser knows, so it asks for
+//! those with a method of their own.
+import { Names } from "./names"
+
+export enum Token {
+  End, Name, Number, Text, Regex,
+  // A template up to its end, or up to the next `${`.
+  Template, TemplateHead,
+  OpenParen, CloseParen, OpenBracket, CloseBracket, OpenBrace, CloseBrace,
+  Dot, OptionalDot, Spread, Comma, Semicolon, Colon, Question, Arrow, At,
+  // `=` and all that also calculate, such as `+=`.
+  Assign,
+  Less, Greater, Slash,
+  // `+` or `-`, `++` or `--`, and `!` or `~`.
+  Sign, Step, Not,
+  // Whatever else stands between two values.
+  Operator
+}
+
+/// The token that the parser looks at. A copy is enough to come back to it later.
+export struct Place {
+  token: Token
+  /// Which one, if it is a name.
+  name: i64
+  start: i64
+  end: i64
+  /// Whether it is the first on its line.
+  newLine: bool
+}
+
+function isDigit(byte: u8): bool { return byte >= "0" && byte <= "9" }
+
+/// Names can have any character outside of ASCII. The few that are spaces there are not worth a table.
+function isNamePart(byte: u8): bool {
+  const letter = byte | 32
+  return (letter >= "a" && letter <= "z") || isDigit(byte) || byte == "_" || byte == "$" || byte >= 128 || byte == "\\"
+}
+
+export struct Scanner {
+  text: string
+  now: Place
+
+  static new(own text: string): Scanner {
+    // Skips the mark that some editors put first.
+    const start = text.startsWith("\u{FEFF}") ? 3 : 0
+    return { text: text, now: { token: Token.End, name: 0, start: start, end: start, newLine: true } }
+  }
+
+  /// The byte at `at`, or 0 after the end.
+  _byte(at: i64): u8 { return at < this.text.length ? this.text[at] : 0 }
+
+  mut next(mut names: Names) {
+    this._skipSpace()
+    const start = this.now.end
+    this.now.start = start
+    if (start >= this.text.length) { this.now.token = Token.End; return }
+    const byte = this.text[start]
+    if (isDigit(byte) || (byte == "." && isDigit(this._byte(start + 1)))) {
+      this.now.token = Token.Number
+      this.now.end = this._endOfNumber(start)
+    } else if (isNamePart(byte) || byte == "#") {
+      let end = start + 1
+      while (end < this.text.length && isNamePart(this.text[end])) end += 1
+      this.now.token = Token.Name
+      this.now.end = end
+      this.now.name = names.numberOf(this.text.slice(start, end))
+    } else if (byte == "\"" || byte == "'") {
+      this.now.token = Token.Text
+      this.now.end = this._endOfText(start, byte)
+    } else if (byte == "`") {
+      this.now.end = start + 1
+      this.template()
+    } else {
+      this._symbol(byte)
+    }
+  }
+
+  mut _skipSpace() {
+    let at = this.now.end
+    let newLine = false
+    while (at < this.text.length) {
+      const byte = this.text[at]
+      if (byte == "\n") newLine = true
+      else if (byte == "/" && this._byte(at + 1) == "/") {
+        at = this.text.indexOf("\n", at) ?? this.text.length
+        continue
+      } else if (byte == "/" && this._byte(at + 1) == "*") {
+        const end = (this.text.indexOf("*/", at + 2) ?? this.text.length - 2) + 2
+        while (at < end) { if (this.text[at] == "\n") newLine = true; at += 1 }
+        continue
+      } else if (byte == 0xC2 && this._byte(at + 1) == 0xA0) at += 1
+      else if (byte != " " && byte != "\t" && byte != "\r") break
+      at += 1
+    }
+    this.now.end = at
+    this.now.newLine = newLine
+  }
+
+  _endOfNumber(start: i64): i64 {
+    let at = start
+    while (at < this.text.length) {
+      const byte = this.text[at]
+      const isSign = byte == "+" || byte == "-"
+      const exponent = isSign && (this.text[at - 1] | 32) == "e" && (this._byte(start + 1) | 32) != "x"
+      if (!isNamePart(byte) && byte != "." && !exponent) break
+      at += 1
+    }
+    return at
+  }
+
+  _endOfText(start: i64, quote: u8): i64 {
+    let at = start + 1
+    while (at < this.text.length && this.text[at] != quote) at += this.text[at] == "\\" ? 2 : 1
+    return at < this.text.length ? at + 1 : this.text.length
+  }
+
+  /// Goes on with a template after the "`" that starts it, or after the `}` that ends an expression in it.
+  mut template() {
+    let at = this.now.end
+    this.now.token = Token.Template
+    while (at < this.text.length && this.text[at] != "`") {
+      if (this.text[at] == "$" && this._byte(at + 1) == "{") {
+        this.now.token = Token.TemplateHead
+        at += 1
+        break
+      }
+      at += this.text[at] == "\\" ? 2 : 1
+    }
+    this.now.end = at < this.text.length ? at + 1 : this.text.length
+  }
+
+  /// Reads the regular expression that starts at the current `/`.
+  mut regex() {
+    let at = this.now.start + 1
+    let inClass = false
+    while (at < this.text.length && (inClass || this.text[at] != "/") && this.text[at] != "\n") {
+      if (this.text[at] == "[") inClass = true
+      if (this.text[at] == "]") inClass = false
+      at += this.text[at] == "\\" ? 2 : 1
+    }
+    at += 1
+    while (at < this.text.length && isNamePart(this.text[at])) at += 1
+    this.now.token = Token.Regex
+    this.now.end = at < this.text.length ? at : this.text.length
+  }
+
+  /// Skips the text between two tags, up to the next `<` or `{`.
+  mut tagText(mut names: Names) {
+    let at = this.now.end
+    while (at < this.text.length && this.text[at] != "<" && this.text[at] != "{") at += 1
+    this.now.end = at
+    this.next(names)
+  }
+
+  /// Reads what follows the `=` in a tag. A backslash has no meaning in a text there.
+  mut tagValue(mut names: Names) {
+    this._skipSpace()
+    const quote = this._byte(this.now.end)
+    if (quote != "\"" && quote != "'") { this.next(names); return }
+    this.now.start = this.now.end
+    this.now.token = Token.Text
+    let at = this.now.start + 1
+    while (at < this.text.length && this.text[at] != quote) at += 1
+    this.now.end = at < this.text.length ? at + 1 : at
+  }
+
+  /// Makes one operator of a `>` and what belongs to it. In a type, each `>` counts for itself.
+  mut greater() {
+    let at = this.now.end
+    while (this._byte(at) == ">") at += 1
+    this.now.token = Token.Operator
+    if (this._byte(at) == "=") {
+      if (at > this.now.end) this.now.token = Token.Assign
+      at += 1
+    }
+    this.now.end = at
+  }
+
+  mut _symbol(byte: u8) {
+    const next = this._byte(this.now.start + 1)
+    const third = this._byte(this.now.start + 2)
+    let token = Token.Operator
+    let length = 1
+    if (byte == "(") token = Token.OpenParen
+    else if (byte == ")") token = Token.CloseParen
+    else if (byte == "[") token = Token.OpenBracket
+    else if (byte == "]") token = Token.CloseBracket
+    else if (byte == "{") token = Token.OpenBrace
+    else if (byte == "}") token = Token.CloseBrace
+    else if (byte == ",") token = Token.Comma
+    else if (byte == ";") token = Token.Semicolon
+    else if (byte == ":") token = Token.Colon
+    else if (byte == "@") token = Token.At
+    else if (byte == "~") token = Token.Not
+    else if (byte == ">") token = Token.Greater
+    else if (byte == ".") {
+      const spread = next == "." && third == "."
+      token = spread ? Token.Spread : Token.Dot
+      if (spread) length = 3
+    } else if (byte == "?") {
+      // `a?.5:b` is a choice.
+      if (next == "." && !isDigit(third)) { token = Token.OptionalDot; length = 2 }
+      else if (next == "?") { token = third == "=" ? Token.Assign : Token.Operator; length = third == "=" ? 3 : 2 }
+      else token = Token.Question
+    } else if (byte == "=") {
+      if (next == "=") length = third == "=" ? 3 : 2
+      else if (next == ">") { token = Token.Arrow; length = 2 }
+      else token = Token.Assign
+    } else if (byte == "!") {
+      if (next == "=") length = third == "=" ? 3 : 2
+      else token = Token.Not
+    } else if ((byte == "+" || byte == "-") && next == byte) { token = Token.Step; length = 2 }
+    else {
+      // `&&`, `||`, `**` and `<<` are the ones that can be doubled.
+      const doubled = next == byte && (byte == "&" || byte == "|" || byte == "*" || byte == "<")
+      const after = doubled ? third : next
+      length = doubled ? 2 : 1
+      if (after == "=") {
+        token = byte == "<" && !doubled ? Token.Operator : Token.Assign
+        length += 1
+      } else if (!doubled) {
+        if (byte == "+" || byte == "-") token = Token.Sign
+        else if (byte == "/") token = Token.Slash
+        else if (byte == "<") token = Token.Less
+      }
+    }
+    this.now.token = token
+    this.now.end = this.now.start + length
+  }
+}

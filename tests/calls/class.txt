@@ -1,0 +1,9 @@
+Base  src/syntax.ts:28:16
+├─ Base.walk  src/syntax.ts:33:26
+│  ├─ logged  src/syntax.ts:36:10
+│  ├─ Base  src/syntax.ts:28:16  (see above)
+│  └─ ? this.run()
+├─ square  lib/src/math.ts:1:14
+├─ Base  src/syntax.ts:28:16  (see above)
+├─ limit  lib/src/store.ts:1:14
+└─ logged  src/syntax.ts:36:10

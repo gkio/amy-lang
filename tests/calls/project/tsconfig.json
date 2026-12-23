@@ -1,0 +1,5 @@
+{
+  // Comments and extra commas are allowed here.
+  "compilerOptions": { "jsx": "react-jsx", "module": "esnext", "moduleResolution": "bundler", "target": "esnext", "strict": false,
+    "noEmit": true, "allowJs": true, "experimentalDecorators": true, "types": [], "paths": { "~/*": ["./src/*"], "~/*.setup": ["./src/setup/*"], }, },
+}

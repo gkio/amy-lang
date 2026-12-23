@@ -1,0 +1,167 @@
+//! Prints what a definition uses, or who uses it, and so on for those.
+import { readFile } from "fs"
+import { Facts, Kind, Meaning, Reference } from "./facts"
+
+const none = -1
+
+/// A line of the tree: a definition, or a text if it is not a part of the project.
+struct Node { definition: i64, text: string }
+
+export struct Tree {
+  facts: Facts
+  targets: i32[]
+  /// The folder of the project, which is left out of paths.
+  folder: string
+  showsUsers: bool
+  depth: i64
+  /// The references by the definition that the branches start from: where they are, or what they mean.
+  _branches: Groups
+  /// For each definition, whether it was printed with its branches.
+  _isShown: bool[]
+  /// For each file, where its lines start. Empty until that is needed.
+  _lines: i64[][]
+
+  static new(own facts: Facts, own targets: i32[], own folder: string, showsUsers: bool, depth: i64): Tree {
+    const count = facts.definitions.length
+    const branches = showsUsers ? new Groups(targets, count)
+      : new Groups(facts.references.map(reference => reference.from), count)
+    const isShown = facts.definitions.map(definition => false)
+    const lines: i64[][] = facts.files.map(file => [])
+    return {
+      facts: facts, targets: targets, folder: folder, showsUsers: showsUsers, depth: depth, _branches: branches,
+      _isShown: isShown, _lines: lines
+    }
+  }
+
+  /// Prints the tree of a definition.
+  mut print(definition: i64) throws {
+    print(`${this.title(definition)}  ${try this.place(definition)}`)
+    const nodes: Node[] = []
+    // The methods of a class and the functions of an object.
+    if (!this.showsUsers && this._hasParts(definition)) {
+      for (let i = definition + 1; i < this.facts.definitions.length; i++) {
+        if (this.facts.definitions[i].parent == definition) nodes.push({ definition: i, text: "" })
+      }
+    }
+    this._isShown[definition] = true
+    this._addBranches(definition, nodes)
+    try this._printNodes(nodes, "", 1)
+  }
+
+  mut _printNodes(nodes: Node[], indent: string, level: i64) throws {
+    for (let i = 0; i < nodes.length; i++) {
+      const isLast = i == nodes.length - 1
+      const start = `${indent}${isLast ? "└─" : "├─"} `
+      const at = nodes[i].definition
+      if (at == none) { print(`${start}${nodes[i].text}`); continue }
+      const line = `${start}${this.title(at)}  ${try this.place(at)}`
+      const branches: Node[] = []
+      this._addBranches(at, branches)
+      const isNew = !this._isShown[at]
+      if (branches.length == 0) { print(line); continue }
+      if (!isNew || level >= this.depth) { print(`${line}  ${isNew ? "…" : "(see above)"}`); continue }
+      print(line)
+      this._isShown[at] = true
+      try this._printNodes(branches, `${indent}${isLast ? "   " : "│  "}`, level + 1)
+    }
+  }
+
+  /// Adds what a definition uses or who uses it, each only once.
+  _addBranches(definition: i64, nodes: Node[]) {
+    for (const at of this._branches.of(definition)) {
+      const reference = this.facts.references[at]
+      const other = this.showsUsers ? reference.from : this.targets[at]
+      const text = other == none ? this._outside(reference) : ""
+      // A whole file is only on the way to something in it.
+      const isFile = other != none && !this.showsUsers && this.facts.definitions[other].kind == Kind.File
+      if (isFile || (other == none && text == "")) continue
+      const isKnown = nodes.some(node => node.definition == other && node.text == text)
+      if (!isKnown) nodes.push({ definition: other, text: text })
+    }
+  }
+
+  /// What to say about something that is not a definition of the project. Empty for parameters and built-in names.
+  _outside(reference: Reference): string {
+    const names = this.facts.names
+    let name = names.text(reference.name).clone()
+    if (reference.member >= 0) name = `${name}.${names.text(reference.member)}`
+    if (reference.meaning == Meaning.Import) {
+      const source = names.text(this.facts.imports[reference.to].source)
+      return `${name}  from ${source}`
+    }
+    if (reference.meaning == Meaning.Unknown) return `? .${name}()`
+    return reference.meaning != Meaning.Global && reference.isCall && reference.member >= 0 ? `? ${name}()` : ""
+  }
+
+  _hasParts(definition: i64): bool {
+    const kind = this.facts.definitions[definition].kind
+    return kind == Kind.Class || kind == Kind.Value || kind == Kind.Namespace
+  }
+
+  /// The name with that of its class or object.
+  title(definition: i64): string {
+    const found = this.facts.definitions[definition]
+    if (found.kind == Kind.File) return "(file)"
+    const name = this.facts.names.text(found.name)
+    const parent = found.parent
+    if (!this._hasParts(parent)) return name
+    return `${this.facts.names.text(this.facts.definitions[parent].name)}.${name}`
+  }
+
+  /// Where it is, as `file:line:column`.
+  mut place(definition: i64): string throws {
+    const found = this.facts.definitions[definition]
+    return try this.placeIn(found.file, found.start)
+  }
+
+  mut placeIn(file: i64, start: i64): string throws {
+    const path = this.facts.files[file]
+    if (this._lines[file].length == 0) this._lines[file] = startsOfLines(try readFile(path))
+    const line = lastUpTo(this._lines[file], start)
+    return `${path.slice(this.folder.length + 1, path.length)}:${line + 1}:${start - this._lines[file][line] + 1}`
+  }
+}
+
+/// Numbers sorted by the group they belong to.
+struct Groups {
+  starts: i64[]
+  items: i32[]
+
+  /// `groups` has the group of each number, or -1.
+  static new(groups: i32[], count: i64): Groups {
+    const starts: i64[] = []
+    for (let i = 0; i <= count; i++) starts.push(0)
+    for (const group of groups) if (group >= 0) starts[group + 1] += 1
+    for (let i = 0; i < count; i++) starts[i + 1] += starts[i]
+    const items: i32[] = []
+    for (let i = 0; i < starts[count]; i++) items.push(0)
+    const next = starts.map(start => start)
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i]
+      if (group < 0) continue
+      items[next[group]] = i as i32
+      next[group] += 1
+    }
+    return { starts: starts, items: items }
+  }
+
+  of(group: i64): ref i32[] { return this.items.slice(this.starts[group], this.starts[group + 1]) }
+}
+
+function startsOfLines(text: string): i64[] {
+  const starts = [0]
+  for (let i = 0; i < text.length; i++) if (text[i] == "\n") starts.push(i + 1)
+  return starts
+}
+
+/// The place of the last number that is not above `limit`, in numbers that grow and start with 0.
+function lastUpTo(numbers: i64[], limit: i64): i64 {
+  let low = 0
+  let high = numbers.length
+  while (high - low > 1) {
+    const middle = (low + high) / 2
+    if (numbers[middle] <= limit) low = middle
+    else high = middle
+  }
+  return low
+}

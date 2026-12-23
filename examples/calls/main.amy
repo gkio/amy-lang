@@ -1,0 +1,83 @@
+//! Shows what a function uses, or who uses it, as a tree:
+//!
+//!   calls <folder> <name>            what it uses
+//!   calls <folder> <name> --users    who uses it
+//!   calls <folder> --list            every use in the project, as `file:line:column -> file:line:column`
+//!
+//! `--depth 3` ends the tree there. If several things have the name, `file:name` picks one.
+import { readFile } from "fs"
+import { args, quit } from "process"
+import { Kind } from "./facts"
+import { Files } from "./files"
+import { link } from "./links"
+import { Modules } from "./modules"
+import { Parser } from "./parse"
+import { Tree } from "./tree"
+
+const none = -1
+
+struct Options { folder: string, name: string, users: bool, list: bool, depth: i64 }
+
+function readOptions(): Options | null {
+  const options: Options = { folder: "", name: "", users: false, list: false, depth: 100 }
+  const words = args()
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]
+    if (word == "--users") options.users = true
+    else if (word == "--list") options.list = true
+    else if (word == "--depth" && i + 1 < words.length) {
+      i += 1
+      const depth = parseInt(words[i])
+      if (depth == null) return null
+      options.depth = depth
+    }
+    else if (options.folder == "") options.folder = word
+    else if (options.name == "") options.name = word
+    else return null
+  }
+  return options.folder == "" || (options.name == "" && !options.list) ? null : options
+}
+
+const options = readOptions()
+if (options == null) {
+  print("usage: calls <folder> <name> [--users] [--depth <number>]\n       calls <folder> --list")
+  quit(2)
+}
+const files = new Files()
+try files.add(options.folder, ["node_modules"])
+// The system has them in any order.
+files.sources.sort()
+const parser = new Parser()
+for (const path of files.sources) {
+  const line = parser.file(path, try readFile(path))
+  if (line != null) printError(`${path}:${line} is not understood, and what follows is left out`)
+}
+const targets = link(parser.facts, try new Modules(files))
+const tree = new Tree(parser.facts, targets, options.folder, options.users, options.depth)
+if (options.list) try listUses(tree)
+else try showNamed(tree, options.name)
+
+function listUses(mut tree: Tree) throws {
+  for (let i = 0; i < tree.targets.length; i++) {
+    if (tree.targets[i] < 0) continue
+    const from = tree.facts.definitions[tree.facts.references[i].from].file
+    print(`${try tree.placeIn(from, tree.facts.references[i].start)} -> ${try tree.place(tree.targets[i])}`)
+  }
+}
+
+/// Prints the tree of what `name` means, which can start with a part of the path, as in `api/user.ts:load`.
+function showNamed(mut tree: Tree, name: string) throws {
+  const colon = name.indexOf(":")
+  const path = colon == null ? "" : name.slice(0, colon)
+  const own = colon == null ? name : name.slice(colon + 1, name.length)
+  const found: i64[] = []
+  for (let i = 0; i < tree.facts.definitions.length; i++) {
+    const definition = tree.facts.definitions[i]
+    if (definition.kind == Kind.File || !tree.facts.files[definition.file].includes(path)) continue
+    if (tree.title(i) == own || tree.facts.names.text(definition.name) == own) found.push(i)
+  }
+  if (found.length == 1) { try tree.print(found[0]); return }
+  if (found.length == 0) { print(`nothing is called ${name}`); return }
+  print(`${name} can be one of these; add a part of the path, as in \`file.ts:${own}\`:`)
+  for (const at of found) print(`  ${tree.title(at)}  ${try tree.place(at)}`)
+}
