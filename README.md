@@ -244,7 +244,7 @@ are processor cycles compared with Amy, and each picture has its own scale. **Sh
 | Sorting numbers | 0.98 | – | 1.00 | 1.11 | 1.06 | 1.89 | 2.14 |
 | Searching and replacing | 1.69 | – | 1.58 | 1.73 | 1.15 | 1.59 | 3.08 |
 | Multiplying matrices | 9.56 | 0.81 | 0.82 | 12.66 | 10.97 | 7.28 | 8.44 |
-| Building 3 million texts | 0.76 | 0.42 | 0.59 | 1.25 | 0.40 | 1.54 | 3.15 |
+| Building 3 million texts | 2.13 | 1.16 | 1.63 | 3.49 | 1.12 | 3.93 | 8.98 |
 | Printing 2 million lines | 27.97 | 1.94 | 13.60 | 28.10 | 26.68 | 33.05 | 48.61 |
 | Counting words in 100 MB | 2.88 | 0.78 | 2.99 | 3.84 | 2.25 | 4.65 | 5.53 |
 
@@ -252,10 +252,8 @@ are processor cycles compared with Amy, and each picture has its own scale. **Sh
 
 - **Calculating is as fast as in Rust and C++**, since LLVM compiles all three.
 - **Large leads are about how code is usually written.** Rust looks up the rows of a matrix again in every round, and
-  `println!` calls the system for every line. "Rust, tuned" is what an expert would write instead. It beats Amy in three of
-  four programs.
-- **Amy loses at building texts.** Since a [recent change](https://github.com/gkio/amy-lang/commit/14a6379), putting numbers into short
-  texts takes more than three times the cycles and twice the memory. That is not fixed yet.
+  `println!` calls the system for every line. "Rust, tuned" is what an expert would write instead. It beats Amy in two of
+  four programs, multiplying matrices and counting words.
 - **It is not a thousand times faster than Bun**, and for code like this nothing can be: Bun compiles hot loops to machine
   code too.
 
