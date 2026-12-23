@@ -583,7 +583,7 @@ impl Pass<'_, '_> {
         let mut args = args.into_iter().map(Box::new);
         let mut next = || args.next().expect("the checker counts arguments");
         e.k = match kind {
-            Intrinsic::Size | Intrinsic::NoInline => K::Intrinsic(kind, ty, Vec::new()),
+            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Zero => K::Intrinsic(kind, ty, Vec::new()),
             Intrinsic::NeedsDrop => K::Bool(self.needs_drop(ty)),
             Intrinsic::Read => next().k,
             Intrinsic::Write => K::Assign(next(), next()),

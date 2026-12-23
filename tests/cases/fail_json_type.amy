@@ -1,0 +1,3 @@
+const settings = try JSON.parse("{}")
+//! 1: cannot infer `T`
+//? one report

@@ -1,0 +1,65 @@
+// Reads JSON straight into values, and writes them back.
+struct Address { street: string, city: string | null }
+struct User { id: i64, name: string, tags: string[], address: Address | null, score: f64, active: bool }
+struct Node { name: string, children: Node[] }
+struct Numbers { a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: i64, h: u64, i: f32, j: f64 }
+struct Empty {}
+
+// Any order, unknown and missing fields, a key with an escape, spaces and comments, and commas after the last ones.
+const user: User = try JSON.parse(`{
+  "name" : "Ann", // the name
+  "unknown": [1, {"x": null, "y": [true, false, -1.5e3,],}, "a\\"b"], /* and
+  more */ "id": 42, "tags": ["a", "b",],
+	"sc\\u006fre": 0.1, "active": true,
+  "address": { "street": "Main", },
+}`)
+print(JSON.stringify(user))
+//= {"id":42,"name":"Ann","tags":["a","b"],"address":{"street":"Main","city":null},"score":0.1,"active":true}
+
+// The last of several equal keys counts, and nothing is left of the others.
+const twice: User = try JSON.parse(`{"id":1,"name":"a","tags":["x","y"],"address":{"street":"s","city":"c"},"score":1,
+  "active":true,"id":2,"name":"b","tags":["z"],"address":{"street":"t"},"score":2,"active":false}`)
+print(JSON.stringify(twice))
+//= {"id":2,"name":"b","tags":["z"],"address":{"street":"t","city":null},"score":2,"active":false}
+
+const tree: Node = try JSON.parse(`{"name":"a","children":[{"name":"b","children":[]},{"name":"c","children":[]}]}`)
+print(JSON.stringify(tree))
+//= {"name":"a","children":[{"name":"b","children":[]},{"name":"c","children":[]}]}
+
+const least = `{"a":-128,"b":0,"c":-32768,"d":0,"e":-2147483648,"f":0,"g":-9223372036854775808,"h":0,"i":-1.5,"j":5e-324}`
+const most = `{"a":127,"b":255,"c":32767,"d":65535,"e":2147483647,"f":4294967295,"g":9223372036854775807,"h":18446744073709551615,"i":0.1,"j":1.7976931348623157e+308}`
+print(JSON.stringify(try JSON.parse<Numbers>(least)) == least)
+//= true
+print(JSON.stringify(try JSON.parse<Numbers>(most)) == most)
+//= true
+
+// Anything can be the whole text.
+print(JSON.stringify(try JSON.parse<string[][]>(` [ [ ] , [ "a" , ] , ] `)))
+//= [[],["a"]]
+print(JSON.stringify(try JSON.parse<Empty>(`{"x":1}`)))
+//= {}
+print(try JSON.parse<f64>("-0.5E+1"))
+//= -5
+print(try JSON.parse<i64 | null>("null") == null)
+//= true
+print(JSON.stringify(try JSON.parse<(bool | null)[]>("[true,null,false]")))
+//= [true,null,false]
+const ages: Map<string, i64> = try JSON.parse(`{"Ann":30,"B\\n":7,"Ann":31,}`)
+print(JSON.stringify(ages))
+//= {"Ann":31,"B\n":7}
+
+// Texts: every escape, characters of two halves, a half alone, and texts longer than what is looked at once.
+const text: string = try JSON.parse(`"\\"\\\\\\/\\b\\f\\n\\r\\t\\u0001\\u00e9\\u20AC\\ud83d\\ude00 \\ud83d! \\ude00"`)
+print(JSON.stringify(text))
+//= "\"\\/\b\f\n\r\t\u0001é€😀 �! �"
+let long = ""
+for (let i = 0; i < 70; i++) {
+  const written = JSON.stringify([long, `${long}"`, `"${long}`, `${long}\\${long}`])
+  const read: string[] = try JSON.parse(written)
+  if (read[0] != long || read[1] != `${long}"` || read[2] != `"${long}` || read[3] != `${long}\\${long}`) print(`wrong at ${i}`)
+  long += "é"
+}
+
+// JSON has no such numbers.
+print(JSON.stringify([1.0 / 0.0, 0.0 / 0.0, 1e21, 0.000001]))
+//= [null,null,1e+21,0.000001]

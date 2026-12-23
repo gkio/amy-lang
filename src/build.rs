@@ -25,7 +25,8 @@ impl Stamp {
 /// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
 pub fn compile(path: &str, sanitize: bool, loads: &mut Loads) -> Result<String, String> {
     let mut loader = Loader { sources: Sources::default(), modules: Vec::new(), loaded: HashMap::new(), loads };
-    let loaded = loader.standard("core", Span::default()).and_then(|_| loader.file(Path::new(path), None));
+    let everywhere = check::EVERYWHERE.iter().try_for_each(|name| loader.standard(name, Span::default()).map(|_| ()));
+    let loaded = everywhere.and_then(|()| loader.file(Path::new(path), None));
     let result = match loaded {
         Ok(_) => check::check(&loader.modules),
         Err(d) => Err(vec![d]),
@@ -36,7 +37,7 @@ pub fn compile(path: &str, sanitize: bool, loads: &mut Loads) -> Result<String, 
     }
 }
 
-/// The standard library, part of the compiler. Every program can use `core` without importing it.
+/// The standard library, part of the compiler.
 const STANDARD: &[(&str, &str)] = &[
     ("core", include_str!("../std/core.amy")),
     ("fs", include_str!("../std/fs.amy")),
@@ -49,6 +50,7 @@ const STANDARD: &[(&str, &str)] = &[
     ("http/system", include_str!("../std/http/system.linux.amy")),
     #[cfg(not(target_os = "linux"))]
     ("http/system", include_str!("../std/http/system.macos.amy")),
+    ("json", include_str!("../std/json.amy")),
     ("process", include_str!("../std/process.amy")),
     ("system", include_str!("../std/system.amy")),
     #[cfg(target_os = "linux")]
@@ -60,7 +62,7 @@ const STANDARD: &[(&str, &str)] = &[
 /// Loads a file and everything it imports, each file once.
 struct Loader<'a> {
     sources: Sources,
-    /// The core library, then dependencies first, so the entry file ends up last.
+    /// What every program can use, then dependencies first, so the entry file ends up last.
     modules: Vec<Loaded>,
     /// `None` while a file's own imports are still loading.
     loaded: HashMap<PathBuf, Option<usize>>,

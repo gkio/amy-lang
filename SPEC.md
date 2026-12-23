@@ -488,6 +488,26 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
 `readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`.
 
+`JSON.parse(text)` and `JSON.stringify(value)`, also available everywhere:
+
+```ts
+struct User { name: string, age: i64 | null, tags: string[] }
+
+const user: User = try JSON.parse(`{ "name": "Ann", "tags": ["a", "b",], }`)
+print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["a","b"]}
+```
+
+- The type that is wanted says what the text has to look like. `JSON.parse<User>(text)` names it. It can be made of
+  structs, arrays, `Map<string, T>`, `T | null`, strings, numbers and booleans.
+- Unlike in JavaScript, a comma after the last item and comments are fine. What `stringify` writes has neither.
+- A field that is missing is `null` if its type allows that, and an error otherwise. Unknown fields are skipped.
+- An error has the code `BAD_JSON` and says where it is: ``line 3, column 7: expected a number, found `x` ``. Numbers have
+  to fit: `300` is no `u8`, and `1.5` no `i64`.
+- Objects and arrays can contain each other up to 128 levels deep.
+- As in JavaScript, infinity and NaN become `null`, and a member of an enum its number. An enum cannot be read yet, nor
+  can a value whose type is not known before.
+- A struct with private fields can only be read and written by other code of its file.
+
 Errors from the operating system say what failed and why, as in `cannot open notes.txt: No such file or directory`. Their
 code is the name C has for the reason, here `ENOENT`. `systemError(what, name)` from `"system"` makes such an error after a
 C function has failed.
@@ -525,7 +545,7 @@ headers in answers or HTTPS yet, so do not put it on the internet without anothe
 
 These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
 destructuring, `T | null` for a struct containing itself, `finally`, errors that leave an arrow function,
-threads, async, sockets, HTTP requests to others, JSON, regular expressions, a formatter, a language server and a package
+threads, async, sockets, HTTP requests to others, regular expressions, a formatter, a language server and a package
 manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

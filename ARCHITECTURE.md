@@ -106,6 +106,11 @@ as any other struct.
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals
 and parts of strings need no copy.
 
+**JSON goes straight into values.** `JSON.parse` is written in Amy, in `std/json.amy`, once for each kind of type.
+`for...in` repeats its body for every field, so every struct gets a reader of its own. It expects the fields in the order
+in which they are declared, and only looks further where that is wrong. A value starts as zeros, which already are an
+empty array, text or map, or null. So an error in the middle frees it like any other value.
+
 **Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline
 anything.
 

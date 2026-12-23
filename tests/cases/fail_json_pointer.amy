@@ -1,0 +1,6 @@
+// A mistake that only shows in the library is reported where the program calls it.
+struct File { path: string, handle: Ptr<u8> }
+function load(): File { return try JSON.parse("{}") catch panic("no") }
+print(load().path)
+//! 3: this is Ptr<u8>
+//? one report

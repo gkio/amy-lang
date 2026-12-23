@@ -46,7 +46,7 @@ impl Checker<'_> {
                     }
                     Target { decl, targs: Vec::new(), receiver: None }
                 }
-                None if name.text().starts_with("__") => return self.intrinsic(name, explicit, args, span),
+                None if name.text().starts_with("__") => return self.intrinsic(name, explicit, args, hint, span),
                 _ => return err(at, format!("`{name}` is not a function")),
             },
             ExprKind::Member(base, name) => match self.struct_name(base) {
@@ -93,11 +93,12 @@ impl Checker<'_> {
         Ok(node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span))
     }
 
-    fn intrinsic(&mut self, name: Name, targs: List<TyExpr>, args: List<Expr>, span: Span) -> Res<E> {
+    fn intrinsic(&mut self, name: Name, targs: List<TyExpr>, args: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
         use Intrinsic::*;
         let (kind, wants_type, wants) = match name.text() {
             "__size" => (Size, true, 0),
             "__needsDrop" => (NeedsDrop, true, 0),
+            "__zero" => (Zero, false, 0),
             "__read" => (Read, false, 1),
             "__write" => (Write, false, 2),
             "__drop" => (Drop, false, 1),
@@ -125,8 +126,9 @@ impl Checker<'_> {
             let ty = self.ty(self.ast().types[ty])?;
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), if kind == Size { I64 } else { BOOL }, span));
         }
-        if kind == NoInline {
-            return Ok(node(K::Intrinsic(NoInline, VOID, Vec::new()), VOID, span));
+        if let NoInline | Zero = kind {
+            let ty = if kind == Zero { hint.unwrap_or(VOID) } else { VOID };
+            return Ok(node(K::Intrinsic(kind, ty, Vec::new()), ty, span));
         }
         let mut args = args.ids();
         let place = self.expr(args.next().unwrap(), None)?;

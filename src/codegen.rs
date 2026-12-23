@@ -24,7 +24,8 @@ const VIEW: &str = "{ ptr, i64 }";
 
 /// What the standard library declares as `extern` but gets from here: an argument of the program as
 /// C text, or null after the last, the upper half of a 128-bit product, the number of zeros at either end
-/// of a number, the `Output` of the program, and the random numbers for hashes.
+/// of a number, how many of the next 16 bytes can be copied into or out of JSON text as they are, the
+/// `Output` of the program, and the random numbers for hashes.
 const HELPERS: &str = "
 @amy.output = internal global [7 x i64] zeroinitializer
 define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
@@ -36,6 +37,19 @@ define internal ptr @amy_argument(i64 %i) nounwind {
   %place = getelementptr ptr, ptr %arguments, i64 %i
   %argument = load ptr, ptr %place
   ret ptr %argument
+}
+define internal i64 @amy_plainText(ptr %text) alwaysinline nounwind {
+  %bytes = load <16 x i8>, ptr %text, align 1
+  %quote = icmp eq <16 x i8> %bytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %backslash = icmp eq <16 x i8> %bytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+  %control = icmp ult <16 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %either = or <16 x i1> %quote, %backslash
+  %special = or <16 x i1> %either, %control
+  %mask = bitcast <16 x i1> %special to i16
+  %wide = zext i16 %mask to i64
+  %bounded = or i64 %wide, 65536
+  %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
+  ret i64 %count
 }
 define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
   %x = zext i64 %a to i128
@@ -94,7 +108,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -554,6 +568,7 @@ impl Gen<'_> {
                 self.op(format_args!("insertvalue {VIEW} {half}, i64 {length}, 1"))
             }
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
+            K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
             K::Intrinsic(Intrinsic::NoInline, ..) => {
                 self.code.no_inline = true;
                 String::new()
@@ -758,6 +773,11 @@ impl Gen<'_> {
                     emit!(self, "store i64 {}, ptr {length}", text.text().len());
                     let room = self.offset(to, 16);
                     emit!(self, "store i64 0, ptr {room}");
+                    return String::new();
+                }
+                K::Intrinsic(Intrinsic::Zero, ty, _) => {
+                    self.declare("llvm.memset.p0.i64", "void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+                    emit!(self, "call void @llvm.memset.p0.i64(ptr {to}, i8 0, i64 {}, i1 false)", self.size(*ty));
                     return String::new();
                 }
                 K::Call(callee, args) => return self.call(callee, args, e.ty, Some(to)),

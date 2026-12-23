@@ -27,6 +27,9 @@ const MAX_TYPE_DEPTH: u32 = 32;
 /// Depth alone does not stop code that branches into two larger types at every level.
 const MAX_INSTANCES: usize = 1 << 16;
 
+/// The modules that every program can use without importing them. They are loaded first, in this order.
+pub const EVERYWHERE: [&str; 2] = ["core", "json"];
+
 /// The name of the type parameter that stands for a function passed to a parameter. No program can use it.
 const FUNCTION: &str = "(function)";
 
@@ -95,7 +98,7 @@ pub struct Extern {
     pub noticeable: bool,
 }
 
-/// Checks a program whose first module is the core library and whose last is the entry file.
+/// Checks a program whose first modules are those in `EVERYWHERE` and whose last is the entry file.
 ///
 /// What it leaves unsaid only shows on the way: that a function changes a parameter, or that a text needs a
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
@@ -581,8 +584,9 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup(&self, name: Name) -> Option<Item> {
-        let core = || self.scopes[0].get(&name).filter(|n| n.exported || self.modules[self.module].standard);
-        self.scopes[self.module].get(&name).or_else(core).map(|n| n.item)
+        let everywhere = || self.scopes.iter().take(EVERYWHERE.len()).find_map(|scope| scope.get(&name));
+        let shared = || everywhere().filter(|n| n.exported || self.modules[self.module].standard);
+        self.scopes[self.module].get(&name).or_else(shared).map(|n| n.item)
     }
 
     /// Whether code in the current module may use the private parts of `module`. The standard
