@@ -26,6 +26,10 @@ const STANDARD: &[(&str, &str)] = &[
     ("core", include_str!("../std/core.amy")),
     ("fs", include_str!("../std/fs.amy")),
     ("http", include_str!("../std/http.amy")),
+    #[cfg(target_os = "linux")]
+    ("http/system", include_str!("../std/http/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("http/system", include_str!("../std/http/system.macos.amy")),
     ("process", include_str!("../std/process.amy")),
 ];
 

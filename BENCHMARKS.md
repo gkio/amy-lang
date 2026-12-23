@@ -183,9 +183,19 @@ That was one run, compared by time instead of cycles.
 part, so all servers are close. Amy's own code takes about 1,500 cycles per request, `hyper`'s 3,600 and Bun's
 5,500.
 
-**Many idle connections would make Amy slower.** It waits with `poll`, which looks at every connection each
-time. In a minimal server in C, 1,000 idle connections raised the cost of a request with `poll` from 37,000
-to 49,000 cycles. With `kqueue` it did not rise.
+**Idle connections cost little since Amy waits with `kqueue`, or `epoll` on Linux.** The table is from before that
+change, when it used `poll`, which looks at every connection each time. Both versions side by side, with the
+other servers, in cycles per request:
+
+| | 64 busy connections | and 1,000 idle ones |
+| --- | ---: | ---: |
+| Amy with `poll` | 37,400 | 81,900 |
+| Amy with `kqueue` | 32,000 | 35,700 |
+| Rust, hyper | 40,200 | 41,400 |
+| Bun | 43,900 | 43,500 |
+
+These are medians of four rounds on a computer with five times more work than it has cores, so small
+differences mean nothing. `benchmarks/http/run.py` now measures idle connections too.
 
 ## Not measured yet
 

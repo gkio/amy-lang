@@ -76,7 +76,7 @@ clean:
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes.fields);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_highHalf", "amy_onLinux", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_highHalf", "amy_onX86", "amy_neverWait", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -150,11 +150,11 @@ impl Gen<'_> {
     /// What differs between systems. `fcntl` takes any number of arguments, which functions
     /// declared in Amy cannot.
     fn system(&mut self) {
-        let linux = cfg!(target_os = "linux");
+        let x86 = cfg!(target_arch = "x86_64");
         // Sets the flags of a file to `O_NONBLOCK`.
-        let flag = if linux { 0x800 } else { 4 };
+        let flag = if cfg!(target_os = "linux") { 0x800 } else { 4 };
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
-        writeln!(self.module, "define internal i1 @amy_onLinux() alwaysinline nounwind {{\n  ret i1 {linux}\n}}").unwrap();
+        writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
     }
 

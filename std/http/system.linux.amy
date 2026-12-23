@@ -1,0 +1,71 @@
+//! What the server needs from Linux. `system.macos.amy` has the same functions for macOS, and says why.
+
+extern function epoll_create1(flags: i32): i32;
+extern function epoll_ctl(queue: i32, action: i32, file: i32, event: Ptr<i32>): i32;
+extern function epoll_wait(queue: i32, events: Ptr<i32>, room: i32, milliseconds: i32): i32;
+extern function close(file: i32): i32;
+/// Defined by the compiler.
+extern function amy_onX86(): bool;
+
+/// An event is the kind of event and then 8 bytes for the program, which here hold the number of the socket.
+/// Only on x86-64, there is no gap between the two.
+function eventWords(): i64 { unsafe { return amy_onX86() ? 3 : 4; } }
+
+function canRead(): i32 { return 1; }
+function canWrite(): i32 { return 4; }
+
+export struct Watcher {
+  /// How many sockets were ready when `wait` returned.
+  length: i64
+  _queue: i32
+  _events: i32[]
+
+  /// The number of a ready socket.
+  socket(at: i64): i64 { return this._events[(at + 1) * eventWords() - 2]; }
+
+  /// Whether the connection failed or both sides have closed it.
+  broken(at: i64): bool { return (this._events[at * eventWords()] & 0x18) != 0; }
+
+  /// Watches whether a new socket can be read.
+  mut add(socket: i64) { this._tell(1, socket, canRead()); }
+
+  /// Watches a socket for something else from now on, or for nothing.
+  mut change(socket: i64, reading: bool, writing: bool) {
+    this._tell(3, socket, (reading ? canRead() : 0) | (writing ? canWrite() : 0));
+  }
+
+  mut _tell(action: i32, socket: i64, kinds: i32) {
+    let event: i32[] = [kinds, 0, 0, 0];
+    event[eventWords() - 2] = socket as i32;
+    unsafe { epoll_ctl(this._queue, action, socket as i32, event._items); }
+  }
+
+  /// Waits until a socket is ready, or for some time unless that is negative.
+  mut wait(milliseconds: i64) {
+    const room = this._events.length / 4;
+    unsafe {
+      const count = epoll_wait(this._queue, this._events._items, room as i32, milliseconds as i32);
+      // Negative if a signal interrupted it.
+      this.length = count < 0 ? 0 : count;
+    }
+  }
+
+  mut drop() { unsafe { close(this._queue); } }
+}
+
+export function watcher(): Watcher | null {
+  unsafe {
+    const queue = epoll_create1(0x80000);
+    if (queue < 0) return null;
+    let events: i32[] = [];
+    for (let i = 0; i < 1024; i++) events.push(0);
+    return { length: 0, _queue: queue, _events: events };
+  }
+}
+
+/// Where the family is in the address of a socket.
+export function familyAt(): i64 { return 0; }
+
+/// The numbers of `SOL_SOCKET` and `SO_REUSEADDR`.
+export function socketOptions(): i32 { return 1; }
+export function reuseAddress(): i32 { return 2; }

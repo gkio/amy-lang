@@ -4,6 +4,8 @@
 //! Idle connections have no buffers. The server has one for reading and one for writing, and a
 //! connection only keeps what was cut off: the start of a request, or the rest of an answer.
 
+import { Watcher, watcher, familyAt, socketOptions, reuseAddress } from "http/system";
+
 extern function socket(family: i32, kind: i32, protocol: i32): i32;
 extern function setsockopt(file: i32, level: i32, option: i32, mut value: i32, size: i32): i32;
 extern function inet_pton(family: i32, text: Ptr<u8>, address: Ptr<u8>): i32;
@@ -11,7 +13,6 @@ extern function bind(file: i32, address: Ptr<u8>, size: i32): i32;
 extern function getsockname(file: i32, address: Ptr<u8>, mut size: i32): i32;
 extern function listen(file: i32, waiting: i32): i32;
 extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
-extern function poll(files: Ptr<Watched>, count: i64, milliseconds: i32): i32;
 extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
 extern function send(file: i32, from: Ptr<u8>, size: i64, flags: i32): i64;
 extern function shutdown(file: i32, how: i32): i32;
@@ -19,14 +20,7 @@ extern function close(file: i32): i32;
 extern function signal(number: i32, handler: i64): i64;
 extern function time(result: Ptr<i64>): i64;
 /// Defined by the compiler.
-extern function amy_onLinux(): bool;
 extern function amy_neverWait(file: i32): i32;
-
-/// One socket for `poll`, as C lays it out.
-struct Watched { file: i32, wanted: i16, ready: i16 }
-
-function canRead(): i16 { return 1; }
-function canWrite(): i16 { return 4; }
 
 function largestHead(): i64 { return 1 << 16; }
 function largestBody(): i64 { return 1 << 24; }
@@ -174,12 +168,15 @@ function lower(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : b
 // ---- the server ----
 
 struct Connection {
+  open: bool
   /// The start of a request whose rest has not arrived.
   received: string
   /// The end of an answer that the client was too slow to take.
   unsent: string
   /// How much of `unsent` is sent after all.
   sent: i64
+  /// Whether it is watched for taking more instead of for new requests.
+  slow: bool
   /// Whether to close it once everything is sent.
   closing: bool
   /// Whether everything is sent and the client knows. Closing at once would make the system throw
@@ -187,14 +184,20 @@ struct Connection {
   finished: bool
 }
 
+function unused(): Connection {
+  return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, finished: false };
+}
+
 export struct Server {
   /// The port it listens on, which is useful after asking for port 0, meaning any that is free.
   port: i64
-  /// The listening socket and then those of the connections, which have the same positions in
-  /// `_connections`.
-  _sockets: Watched[]
+  _listener: i64
+  /// Whether it is ignored for a moment, because there are too many open files.
+  _paused: bool
+  /// Every connection is at the number of its socket. The system always gives out the lowest free one.
   _connections: Connection[]
-  /// The socket being looked at, and whether its connection is using the buffers below.
+  _watcher: Watcher
+  /// Which of the ready sockets is being looked at, and whether its connection is using the buffers below.
   _at: i64
   _busy: bool
   _received: string
@@ -214,10 +217,10 @@ export struct Server {
     if (this._waiting) this._answer("", 500, "text/plain", false);
     while (true) {
       if (!this._busy) { this._find(); continue; }
-      if (this._connections[this._at].closing) { this._leave(); continue; }
+      if (this._connections[this._socket()].closing) { this._leave(); continue; }
       const head = readHead(this._received.slice(this._done, this._received.length));
       if (head.status == 0) { this._leave(); continue; }
-      this._connections[this._at].closing = !head.keep;
+      this._connections[this._socket()].closing = !head.keep;
       if (head.status != 200) { this._answer(reason(head.status), head.status, "text/plain", false); continue; }
 
       const text = this._received.slice(this._done, this._done + head.end).clone();
@@ -239,7 +242,7 @@ export struct Server {
   /// `headOnly` leaves out the body, but not its length.
   mut _answer(body: string, status: i64, type: string, headOnly: bool) {
     this._waiting = false;
-    const closing = this._connections[this._at].closing;
+    const closing = this._connections[this._socket()].closing;
     mut out = this._answers;
     out.push("HTTP/1.1 ");
     status.format(mut out);
@@ -259,29 +262,23 @@ export struct Server {
     if (!empty && !headOnly) out.push(body);
   }
 
+  _socket(): i64 { return this._watcher.socket(this._at); }
+
   /// Goes on to the next socket that has something to do.
   mut _find() {
-    if (this._at == this._sockets.length) { this._wait(); return; }
-    if (this._sockets[this._at].ready == 0) { this._at++; return; }
-    if (this._at > 0) { this._enter(); return; }
+    if (this._at == this._watcher.length) { this._wait(); return; }
+    if (this._socket() != this._listener) { this._enter(); return; }
     this._accept();
     this._at++;
   }
 
   /// Waits until some socket is ready.
-  // ponytail: `poll` looks at every socket each time, which is a quarter of the time per request
-  // with 64 connections, and more with many idle ones. `kqueue` and `epoll` only return the ready
-  // ones, but each exists on one system only, and Amy cannot leave out code for the other yet.
   mut _wait() {
-    const paused = this._sockets[0].wanted == 0;
-    unsafe {
-      const count = poll(this._sockets._items, this._sockets.length, paused ? 100 : -1);
-      // Interrupted by a signal, which leaves the old results in place.
-      if (count < 0) for (mut each of this._sockets) each.ready = 0;
-      this._tellTime(time(null));
-    }
-    this._sockets[0].wanted = canRead();
+    this._watcher.wait(this._paused ? 100 : -1);
     this._at = 0;
+    if (this._paused) this._watcher.change(this._listener, true, false);
+    this._paused = false;
+    unsafe { this._tellTime(time(null)); }
   }
 
   /// Writes the date that every answer has to carry, once a second.
@@ -292,27 +289,30 @@ export struct Server {
   }
 
   mut _accept() {
+    let accepted = 0;
     unsafe {
       while (true) {
-        const file = accept(this._sockets[0].file, null, null);
-        if (file < 0) {
-          // Nobody is left, or there are too many open files. `poll` would report the second
-          // without end, so new connections have to wait a moment.
-          if (this._sockets[0].ready != 0) this._sockets[0].wanted = 0;
-          return;
-        }
-        this._sockets[0].ready = 0;
+        const file = accept(this._listener as i32, null, null);
+        if (file < 0) break;
         amy_neverWait(file);
-        // It has probably sent something already.
-        this._sockets.push({ file: file, wanted: canRead(), ready: canRead() });
-        this._connections.push({ received: "", unsent: "", sent: 0, closing: false, finished: false });
+        while (this._connections.length <= file) this._connections.push(unused());
+        this._connections[file].open = true;
+        this._watcher.add(file);
+        accepted++;
       }
+    }
+    // Somebody was there, but there are too many open files. The system would report that without
+    // end, so new connections have to wait a moment.
+    if (accepted == 0) {
+      this._watcher.change(this._listener, false, false);
+      this._paused = true;
     }
   }
 
   /// Starts with a connection: sends what was left over, or receives.
   mut _enter() {
-    const at = this._at;
+    const at = this._socket();
+    const broken = this._watcher.broken(this._at);
     if (this._connections[at].received.length > 0) exchange(mut this._received, mut this._connections[at].received);
     this._busy = true;
     if (this._connections[at].unsent.length > 0) {
@@ -320,23 +320,23 @@ export struct Server {
       this._sent = this._connections[at].sent;
       // Requests may be waiting in `_received` that were not looked at while the client was slow.
       if (this._send()) return;
-      // If the client is gone, `poll` reports more than was asked for, again and again.
-      if (this._sockets[at].ready != canWrite()) this._close(); else this._leave();
+      // If the client is gone, the system reports that again and again.
+      if (broken) this._close(); else this._leave();
       return;
     }
     const count = this._receive();
-    // Closed by the client, or broken: then `poll` reports more than was asked for.
-    if (count == 0 || count < 0 && this._sockets[at].ready != canRead()) { this._close(); return; }
+    if (count == 0 || count < 0 && broken) { this._close(); return; }
     if (this._connections[at].finished) this._done = this._received.length;
     if (count < 0 || this._connections[at].finished) this._leave();
   }
 
   /// Receives what fits into the buffer. Returns 0 at the end, and less if there is nothing yet.
   mut _receive(): i64 {
+    const at = this._socket();
     mut bytes = this._received._bytes;
     bytes.reserve(largestHead());
     unsafe {
-      const count = recv(this._sockets[this._at].file, __address(bytes._items[bytes.length]), bytes._room - bytes.length, 0);
+      const count = recv(at as i32, __address(bytes._items[bytes.length]), bytes._room - bytes.length, 0);
       if (count > 0) bytes.length += count;
       return count;
     }
@@ -344,14 +344,17 @@ export struct Server {
 
   /// Finishes with a connection for now: sends the answers and keeps what is incomplete.
   mut _leave() {
-    const at = this._at;
+    const at = this._socket();
     const sent = this._send();
     if (sent && this._connections[at].closing && !this._connections[at].finished) {
       this._connections[at].finished = true;
       this._done = this._received.length;
-      unsafe { shutdown(this._sockets[at].file, 1); }
+      unsafe { shutdown(at as i32, 1); }
     }
-    this._sockets[at].wanted = sent ? canRead() : canWrite();
+    if (this._connections[at].slow == sent) {
+      this._watcher.change(at, sent, !sent);
+      this._connections[at].slow = !sent;
+    }
     if (!sent) {
       exchange(mut this._answers, mut this._connections[at].unsent);
       this._connections[at].sent = this._sent;
@@ -370,10 +373,11 @@ export struct Server {
 
   /// Sends the answers. Returns whether the client took all of them.
   mut _send(): bool {
+    const at = this._socket();
     const bytes = this._answers._bytes;
     unsafe {
       while (this._sent < bytes.length) {
-        const count = send(this._sockets[this._at].file, __address(bytes._items[this._sent]), bytes.length - this._sent, 0);
+        const count = send(at as i32, __address(bytes._items[this._sent]), bytes.length - this._sent, 0);
         if (count <= 0) return false;
         this._sent += count;
       }
@@ -383,25 +387,26 @@ export struct Server {
     return true;
   }
 
-  /// Closes the connection being looked at. The last one takes its place.
+  /// Closes the connection being looked at. The system stops watching it.
   mut _close() {
-    unsafe { close(this._sockets[this._at].file); }
-    const last = this._sockets.length - 1;
-    this._sockets.swap(this._at, last);
-    this._connections.swap(this._at, last);
-    this._sockets.pop();
-    this._connections.pop();
+    const at = this._socket();
+    unsafe { close(at as i32); }
+    this._connections[at] = unused();
     this._received._bytes.clear();
     this._answers._bytes.clear();
     this._done = 0;
     this._sent = 0;
     this._busy = false;
+    this._at++;
   }
 
   mut drop() {
     // The last answer, if the program ends without asking for another request.
     if (this._busy) this._send();
-    unsafe { for (const each of this._sockets) close(each.file); }
+    unsafe {
+      for (let i = 0; i < this._connections.length; i++) if (this._connections[i].open) close(i as i32);
+      close(this._listener as i32);
+    }
   }
 }
 
@@ -444,27 +449,29 @@ export function serve(port: i64, address: string = "127.0.0.1"): Server | null {
   if (port < 0 || port > 65535) return null;
   const host = address + "\0";
   let size: i32 = 16;
-  // The family, which is 2 for IPv4 and has the size before it on macOS, the port and the address.
-  let place: u8[] = [0, 2, (port >> 8) as u8, port as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  // The family, the port and the address.
+  let place: u8[] = [0, 0, (port >> 8) as u8, port as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   unsafe {
-    if (amy_onLinux()) place.swap(0, 1);
+    // IPv4.
+    place[familyAt()] = 2;
     if (inet_pton(2, host._bytes._items, __address(place._items[4])) != 1) return null;
     const file = socket(2, 1, 0);
     if (file < 0) return null;
     // Otherwise the port stays taken for a while after the program ends.
     let yes: i32 = 1;
-    setsockopt(file, amy_onLinux() ? 1 : 0xffff, amy_onLinux() ? 2 : 4, mut yes, 4);
+    setsockopt(file, socketOptions(), reuseAddress(), mut yes, 4);
     // Send small answers at once. Connections inherit this.
     setsockopt(file, 6, 1, mut yes, 4);
     const ready = bind(file, place._items, size) == 0 && listen(file, 1024) == 0 && amy_neverWait(file) == 0;
     if (!ready || getsockname(file, place._items, mut size) != 0) { close(file); return null; }
     // Sending to a client that is gone should be an error, not the end of the program.
     signal(13, 1);
-    const chosen = place[2] as i64 * 256 + place[3];
+    let ears = watcher();
+    if (ears == null) { close(file); return null; }
+    ears.add(file);
     return {
-      port: chosen, _sockets: [{ file: file, wanted: canRead(), ready: 0 }],
-      _connections: [{ received: "", unsent: "", sent: 0, closing: false, finished: false }],
-      _at: 1, _busy: false, _received: "", _answers: "", _done: 0, _sent: 0,
+      port: place[2] as i64 * 256 + place[3], _listener: file, _paused: false, _connections: [], _watcher: ears,
+      _at: 0, _busy: false, _received: "", _answers: "", _done: 0, _sent: 0,
       _number: 0, _waiting: false, _second: 0, _date: "",
     };
   }

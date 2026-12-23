@@ -38,7 +38,10 @@ impl Server {
         std::fs::write(&source, PROGRAM).unwrap();
         let built = Command::new(env!("CARGO_BIN_EXE_amy")).args(["build", "--sanitize"]).arg(&source).arg("-o").arg(&binary).output().unwrap();
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        let mut process = Command::new(&binary).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // With room for few connections, so that a test can use them up.
+        let mut limited = Command::new("sh");
+        limited.args(["-c", "ulimit -n 128; exec \"$0\""]).arg(&binary);
+        let mut process = limited.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(process.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
         Server { process, port: line.trim().parse().unwrap() }
@@ -75,6 +78,14 @@ impl Server {
         let mut errors = String::new();
         self.process.stderr.take().unwrap().read_to_string(&mut errors).unwrap();
         assert!(status.success(), "{status}\n{errors}");
+    }
+}
+
+/// A test that fails should not leave its server behind.
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -243,6 +254,24 @@ fn rests_after_a_client_leaves_in_the_middle_of_an_answer() {
     let used = server.effort() - before;
     // Some systems only count whole seconds.
     assert!(used <= 1.0, "{used} s while there was nothing to do");
+    server.stop();
+}
+
+#[test]
+fn goes_on_when_there_are_too_many_connections() {
+    let server = Server::start("many");
+    let mut first = BufReader::new(server.connect());
+    let others: Vec<TcpStream> = (0..200).map(|_| server.connect()).collect();
+    for _ in 0..3 {
+        first.get_mut().write_all(b"GET /first HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(read_answer(&mut first).1, "GET /first [] -");
+    }
+    let before = server.effort();
+    std::thread::sleep(Duration::from_millis(1700));
+    let used = server.effort() - before;
+    assert!(used <= 1.0, "{used} s while there was nothing to do");
+    drop(others);
+    assert!(server.send(b"GET /last HTTP/1.1\r\nHost: x\r\n\r\n").ends_with("GET /last [] -"));
     server.stop();
 }
 

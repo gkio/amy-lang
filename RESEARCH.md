@@ -38,6 +38,10 @@ only reported by others.
 - **Closing a connection can destroy an answer.** If the client is still sending when the server closes, the
   system discards what the client has not read yet. The server now says that it is done, and reads until
   the client closes.
+- **`poll` makes idle connections expensive.** On macOS it builds a temporary `kqueue` for every call. With
+  1,000 idle connections, a request took the server 81,900 cycles, and 35,700 with a permanent `kqueue`.
+- **macOS drops a connection when a program has no room for more open files.** `accept` fails, and the client
+  sees its connection reset instead of waiting.
 - **A client that leaves can cost a whole processor.** `poll` reports its socket as broken every time, so a
   server that keeps waiting to send the rest of an answer never sleeps again.
 - **`cold` spreads.** Marking the function that grows an array as rarely used made LLVM treat every

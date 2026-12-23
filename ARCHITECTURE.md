@@ -18,6 +18,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
 | `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `std/*.amy` | the standard library, written in Amy and built into the compiler |
+| `std/http/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 
 ## Decisions
 

@@ -304,6 +304,8 @@ unsafe { print(getpid() > 0) }
 ```
 
 C functions can take and return numbers and pointers, but not structs, and cannot be variadic.
+Amy stores the largest fields of a struct first, whatever their order in the source. C keeps the order in
+the source, so a struct that C reads through a pointer needs its fields sorted from large to small.
 
 ## Standard library
 

@@ -5,6 +5,7 @@ say more than how many requests it answers per second."""
 import ctypes
 import json
 import os
+import resource
 import socket
 import statistics
 import subprocess
@@ -13,7 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROUNDS, SECONDS, CONNECTIONS, STARTS = 6, 1, 64, 15
+ROUNDS, SECONDS, CONNECTIONS, IDLE, STARTS = 5, 1, 64, 1000, 15
 root = Path(__file__).resolve().parents[2]
 out = root / "target/bench"
 
@@ -81,16 +82,16 @@ servers = {
     "Hono on Bun": (8104, ["bun", here / "hono.js"]),
     "Node": (8106, ["node", here / "node.js"]),
 }
-results = {name: {"first_answer": [], "rounds": []} for name in servers}
+results = {name: {"first_answer": [], "rounds": [], "rounds_with_idle": []} for name in servers}
 for _ in range(STARTS):
     for name, (port, command) in servers.items():
         results[name]["first_answer"].append(first_answer(port, command))
 
+resource.setrlimit(resource.RLIMIT_NOFILE, (8192, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 running = {name: launch(command) for name, (_, command) in servers.items()}
-try:
-    time.sleep(1)
-    answers = [(fetch(port, "/hello"), fetch(port, "/other")) for port, _ in servers.values()]
-    assert all(answer == answers[0] for answer in answers), answers
+
+
+def measure(rounds):
     # The first round is not counted, so that JavaScript engines can compile what is used often.
     for turn in range(ROUNDS + 1):
         for name, (port, _) in servers.items():
@@ -98,15 +99,29 @@ try:
             rate = int(sh(str(out / "load"), str(port), str(CONNECTIONS), str(SECONDS)))
             after, memory = usage(running[name])
             if turn > 0:
-                results[name]["rounds"].append({"rate": rate, "cycles": (after - before) / (rate * SECONDS), "bytes": memory})
+                results[name][rounds].append({"rate": rate, "cycles": (after - before) / (rate * SECONDS), "bytes": memory})
+
+
+try:
+    time.sleep(1)
+    answers = [(fetch(port, "/hello"), fetch(port, "/other")) for port, _ in servers.values()]
+    assert all(answer == answers[0] for answer in answers), answers
+    measure("rounds")
+    idle = []
+    for port, _ in servers.values():
+        for _ in range(IDLE):
+            idle.append(socket.create_connection(("127.0.0.1", port)))
+            time.sleep(0.0002)
+    measure("rounds_with_idle")
 finally:
     for server in running.values():
         server.kill()
 
 (root / "benchmarks/results/http.json").write_text(json.dumps(results, indent=2) + "\n")
-print("| Server | Cycles per request | Requests per second, median | Best | Memory | First answer after |")
-print("| --- | ---: | ---: | ---: | ---: | ---: |")
+print(f"| Server | Cycles per request | With {IDLE:,} idle connections | Requests per second, median | Best | Memory | First answer after |")
+print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
 for name, result in results.items():
     rates, cycles, memory = ([turn[key] for turn in result["rounds"]] for key in ("rate", "cycles", "bytes"))
-    print(f"| {name} | {statistics.median(cycles):,.0f} | {statistics.median(rates):,.0f} | {max(rates):,}"
-          f" | {max(memory) / 2**20:.1f} MiB | {statistics.median(result['first_answer']):.1f} ms |")
+    idle_cycles = [turn["cycles"] for turn in result["rounds_with_idle"]]
+    print(f"| {name} | {statistics.median(cycles):,.0f} | {statistics.median(idle_cycles):,.0f} | {statistics.median(rates):,.0f}"
+          f" | {max(rates):,} | {max(memory) / 2**20:.1f} MiB | {statistics.median(result['first_answer']):.1f} ms |")
