@@ -6,7 +6,7 @@ use crate::source::Span;
 #[derive(Default)]
 pub struct Ast {
     pub exprs: Pool<Expr>,
-    pub fields: Pool<(Name, Expr)>,
+    pub fields: Pool<(Name, Id<Expr>)>,
     pub arrows: Pool<Arrow>,
     pub stmts: Pool<Stmt>,
     pub types: Pool<TyExpr>,
@@ -171,7 +171,7 @@ pub enum ExprKind {
     This,
     Ident(Name),
     Array(List<Expr>),
-    Object(List<(Name, Expr)>),
+    Object(List<(Name, Id<Expr>)>),
     Arrow(Id<Arrow>),
     Unary(UnOp, Id<Expr>),
     Binary(BinOp, Id<Expr>, Id<Expr>),

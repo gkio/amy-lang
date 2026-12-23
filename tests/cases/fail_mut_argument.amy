@@ -1,0 +1,4 @@
+function f(mut n: i64) { n += 1; }
+let n = 1;
+f(n);
+//! 3: the function changes this argument; pass it as `mut`

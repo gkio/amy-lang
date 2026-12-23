@@ -4,6 +4,7 @@ mod check;
 mod codegen;
 mod hir;
 mod intern;
+mod layout;
 mod lex;
 mod parse;
 mod pool;

@@ -851,11 +851,11 @@ impl Parser<'_> {
     }
 
     /// `name: value`, or `name` alone for `name: name`.
-    fn object_field(&mut self) -> Res<(Name, Expr)> {
+    fn object_field(&mut self) -> Res<(Name, Id<Expr>)> {
         let lo = self.span();
         let name = self.field_name()?;
         let value = if self.eat(Colon) { self.expr()? } else { self.node(lo, ExprKind::Ident(name)) };
-        Ok((name, value))
+        Ok((name, self.add(value)))
     }
 
     fn template(&mut self) -> Res<ExprKind> {

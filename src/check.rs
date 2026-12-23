@@ -2,9 +2,9 @@
 use crate::ast::*;
 use crate::hir::{Body, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
-use crate::pool::Id;
+use crate::pool::{Id, List};
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, BOOL, F64, NEVER, VOID};
+use crate::types::{Ty, Types, BOOL, F64, NEVER, T, VOID};
 use std::collections::HashMap;
 
 pub struct Program {
@@ -12,8 +12,15 @@ pub struct Program {
     /// `None` for `extern` declarations.
     pub functions: Vec<Option<Function>>,
     pub signatures: Vec<Signature>,
-    pub names: Vec<Name>,
+    /// `f`, or `Point.f` for a method.
+    pub names: Vec<String>,
+    pub structs: Vec<StructDef>,
     pub main: Function,
+}
+
+pub struct StructDef {
+    pub name: Name,
+    pub fields: Vec<(Name, Ty)>,
 }
 
 #[derive(Clone)]
@@ -35,16 +42,15 @@ pub fn check(module: &Module) -> Result<Program, Vec<Diag>> {
         ast: &module.ast,
         types: Types::new(),
         scope: HashMap::new(),
-        states: module.funcs.iter().map(|_| State::Unchecked).collect(),
+        decls: Vec::new(),
+        methods: Vec::new(),
+        structs: Vec::new(),
+        states: Vec::new(),
         f: Frame::new(VOID),
         errors: Vec::new(),
     };
-    for (id, func) in module.funcs.iter().enumerate() {
-        if c.scope.insert(func.name, id).is_some() {
-            c.errors.push(Diag { span: func.span, msg: format!("`{}` is already defined", func.name) });
-        }
-    }
-    for id in 0..module.funcs.len() {
+    c.items();
+    for id in 0..c.decls.len() {
         if matches!(c.states[id], State::Unchecked) {
             c.function(id);
         }
@@ -59,23 +65,46 @@ pub fn check(module: &Module) -> Result<Program, Vec<Diag>> {
             return Err(c.errors);
         }
     };
+    let name = |d: &Decl| match d.owner {
+        Some(id) => format!("{}.{}", c.structs[id].name, d.func.name),
+        None => d.func.name.to_string(),
+    };
+    let names = c.decls.iter().map(name).collect();
     let (mut functions, mut signatures) = (Vec::new(), Vec::new());
     for state in c.states {
         let State::Done(function, signature) = state else { unreachable!("unchecked function without an error") };
         functions.push(function);
         signatures.push(signature);
     }
-    Ok(Program { types: c.types, functions, signatures, names: module.funcs.iter().map(|f| f.name).collect(), main })
+    Ok(Program { types: c.types, functions, signatures, names, structs: c.structs, main })
 }
 
 struct Checker<'a> {
     module: &'a Module,
     ast: &'a Ast,
     types: Types,
-    scope: HashMap<Name, usize>,
+    scope: HashMap<Name, Item>,
+    /// Every function and method; an index here identifies it everywhere.
+    decls: Vec<Decl<'a>>,
+    /// For each struct, the ids of its methods.
+    methods: Vec<std::ops::Range<usize>>,
+    structs: Vec<StructDef>,
     states: Vec<State>,
     f: Frame,
     errors: Vec<Diag>,
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    Func(usize),
+    Struct(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Decl<'a> {
+    func: &'a Func,
+    /// The struct this is a method of.
+    owner: Option<usize>,
 }
 
 /// The function being checked.
@@ -100,6 +129,54 @@ fn node(k: K, ty: Ty, span: Span) -> E {
 }
 
 impl Checker<'_> {
+    // ---- declarations ----
+
+    /// Registers every name first, so order in the file does not matter.
+    fn items(&mut self) {
+        let module = self.module;
+        for func in &module.funcs {
+            self.define(func.name, Item::Func(self.decls.len()), func.span);
+            self.decls.push(Decl { func, owner: None });
+        }
+        for (id, s) in module.structs.iter().enumerate() {
+            self.define(s.name, Item::Struct(id), s.span);
+            let first = self.decls.len();
+            self.decls.extend(s.methods.iter().map(|func| Decl { func, owner: Some(id) }));
+            self.methods.push(first..self.decls.len());
+            self.structs.push(StructDef { name: s.name, fields: Vec::new() });
+        }
+        self.states.extend(self.decls.iter().map(|_| State::Unchecked));
+        for (id, s) in module.structs.iter().enumerate() {
+            for (name, ty) in &s.fields {
+                match self.ty(*ty) {
+                    Ok(ty) => self.structs[id].fields.push((*name, ty)),
+                    Err(e) => self.errors.push(e),
+                }
+            }
+        }
+        for (id, s) in module.structs.iter().enumerate() {
+            if self.contains(id, id, &mut vec![false; module.structs.len()]) {
+                let msg = format!("`{}` contains itself, so it would have infinite size", s.name);
+                self.errors.push(Diag { span: s.span, msg });
+            }
+        }
+    }
+
+    fn define(&mut self, name: Name, item: Item, span: Span) {
+        if self.scope.insert(name, item).is_some() {
+            self.errors.push(Diag { span, msg: format!("`{name}` is already defined") });
+        }
+    }
+
+    /// Whether a value of struct `outer` stores a value of struct `inner`.
+    fn contains(&self, outer: usize, inner: usize, seen: &mut Vec<bool>) -> bool {
+        self.structs[outer].fields.iter().any(|(_, t)| match self.types.kind(*t) {
+            T::Struct(id, _) if *id == inner => true,
+            T::Struct(id, _) if !std::mem::replace(&mut seen[*id], true) => self.contains(*id, inner, seen),
+            _ => false,
+        })
+    }
+
     // ---- functions ----
 
     fn main(&mut self) -> Res<Function> {
@@ -116,8 +193,7 @@ impl Checker<'_> {
     fn function(&mut self, id: usize) {
         self.states[id] = State::InProgress;
         let caller = std::mem::replace(&mut self.f, Frame::new(VOID));
-        let module = self.module;
-        let checked = self.function_body(&module.funcs[id]);
+        let checked = self.function_body(self.decls[id]);
         self.f = caller;
         self.states[id] = match checked {
             Ok((function, signature)) => State::Done(function, signature),
@@ -128,11 +204,12 @@ impl Checker<'_> {
         };
     }
 
-    fn function_body(&mut self, func: &Func) -> Res<(Option<Function>, Signature)> {
+    fn function_body(&mut self, decl: Decl) -> Res<(Option<Function>, Signature)> {
+        let func = decl.func;
         if !func.tparams.is_empty() {
             return err(func.span, "generic functions are not supported yet");
         }
-        let signature = self.declared_params(func)?;
+        let signature = self.declared_params(decl)?;
         let Some(body) = func.body else {
             let ret = func.ret.map_or(Ok(VOID), |t| self.ty(t))?;
             return Ok((None, Signature { params: signature, ret }));
@@ -144,7 +221,7 @@ impl Checker<'_> {
         };
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(&signature) {
-            params.push(self.declare(p.name, *ty, p.mode != Mode::Borrow, p.span));
+            params.push(self.declare(p.name, *ty, p.mode == Mode::Own, p.span));
         }
         let code = self.block(body, func.span)?;
         let returns = code.ty == NEVER || self.types.unify(self.f.ret, VOID);
@@ -157,20 +234,32 @@ impl Checker<'_> {
         Ok((Some(function), Signature { params: signature, ret }))
     }
 
-    fn declared_params(&mut self, func: &Func) -> Res<Vec<Ty>> {
-        func.params
-            .iter()
-            .map(|p| match p.ty {
-                Some(t) => self.ty(t),
-                None => err(p.span, "methods are not supported yet"),
-            })
-            .collect()
+    /// Parameter types as passed. Borrowing a scalar copies it, which is cheaper than pointing.
+    fn declared_params(&mut self, decl: Decl) -> Res<Vec<Ty>> {
+        let mut params = Vec::new();
+        for p in &decl.func.params {
+            let ty = match (p.ty, decl.owner) {
+                (Some(t), _) => self.ty(t)?,
+                (None, Some(id)) => self.types.add(T::Struct(id, Vec::new())),
+                (None, None) => unreachable!("only `this` may omit its type"),
+            };
+            params.push(match p.mode {
+                Mode::Mut => self.types.add(T::Mut(ty)),
+                Mode::Borrow if self.is_struct(ty) => self.types.add(T::Ref(ty)),
+                _ => ty,
+            });
+        }
+        Ok(params)
+    }
+
+    fn is_struct(&self, t: Ty) -> bool {
+        matches!(self.types.kind(t), T::Struct(..))
     }
 
     /// The signature of a callee, checking its body first if the return type is inferred.
     fn signature(&mut self, id: usize, span: Span) -> Res<Signature> {
-        let module = self.module;
-        let func = &module.funcs[id];
+        let decl = self.decls[id];
+        let func = decl.func;
         let inferred = func.ret.is_none() && func.returns_value;
         if inferred && matches!(self.states[id], State::Unchecked) {
             self.function(id);
@@ -187,7 +276,7 @@ impl Checker<'_> {
             // It has been reported already. `never` fits anywhere, so callers add no noise.
             None => NEVER,
         };
-        Ok(Signature { params: self.declared_params(func)?, ret })
+        Ok(Signature { params: self.declared_params(decl)?, ret })
     }
 
     /// Solves the remaining type variables and validates what depended on them.
@@ -221,14 +310,15 @@ impl Checker<'_> {
     // ---- types ----
 
     fn show(&self, t: Ty) -> String {
-        self.types.show(t, &|_| unreachable!("structs are not supported yet"))
+        self.types.show(t, &|id| self.structs[id].name.to_string())
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
         match t.kind {
-            TyKind::Name(name, args) if args.is_empty() => match Types::named(name.text()) {
-                Some(ty) => Ok(ty),
-                None => err(t.span, format!("unknown type `{name}`")),
+            TyKind::Name(name, args) if args.is_empty() => match (Types::named(name.text()), self.scope.get(&name)) {
+                (Some(ty), _) => Ok(ty),
+                (None, Some(Item::Struct(id))) => Ok(self.types.add(T::Struct(*id, Vec::new()))),
+                _ => err(t.span, format!("unknown type `{name}`")),
             },
             _ => err(t.span, "this type is not supported yet"),
         }
@@ -429,10 +519,25 @@ impl Checker<'_> {
                 node(K::Float(n), ty, span)
             }
             ExprKind::Bool(b) => node(K::Bool(b), BOOL, span),
-            ExprKind::Ident(name) => {
-                let Some(l) = self.local(name) else { return err(span, format!("`{name}` is not defined")) };
-                node(K::Local(l), self.f.locals[l].ty, span)
+            ExprKind::Ident(name) => match self.local(name) {
+                Some(l) => self.place_of(l, span),
+                None => return err(span, format!("`{name}` is not defined")),
+            },
+            ExprKind::This => match self.local(Name::new("this")) {
+                Some(l) => self.place_of(l, span),
+                None => return err(span, "`this` exists only inside methods"),
+            },
+            ExprKind::Member(base, name) => {
+                let base = self.expr(base, None)?;
+                let T::Struct(id, _) = *self.types.kind(base.ty) else {
+                    return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
+                };
+                let Some(i) = self.structs[id].fields.iter().position(|(n, _)| *n == name) else {
+                    return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
+                };
+                node(K::Field(base.into(), i), self.structs[id].fields[i].1, span)
             }
+            ExprKind::Object(fields) => self.object(fields, hint, span)?,
             ExprKind::Unary(op, a) => self.unary(op, a, hint, span)?,
             ExprKind::Binary(op, a, b) => self.binary(op, a, b, hint, span)?,
             ExprKind::Logic(op, a, b) => {
@@ -460,31 +565,170 @@ impl Checker<'_> {
                 node(K::Cast(a.into()), ty, span)
             }
             ExprKind::Assign(op, place, value) => self.assign(op, place, value, span)?,
-            ExprKind::Call(callee, args) => {
-                let ExprKind::Ident(name) = self.ast.exprs[callee].kind else {
-                    return err(span, "only named functions can be called for now");
-                };
-                let Some(&func) = self.scope.get(&name) else {
-                    return err(self.ast.exprs[callee].span, format!("`{name}` is not defined"));
-                };
-                let is_extern = self.module.funcs[func].body.is_none();
-                if is_extern && !self.f.in_unsafe {
-                    return err(span, format!("`{name}` is an extern function; call it inside `unsafe {{ }}`"));
-                }
-                let signature = self.signature(func, span)?;
-                let (want, got) = (signature.params.len(), args.ids().len());
-                if want != got {
-                    return err(span, format!("`{name}` takes {want} arguments, but {got} were given"));
-                }
-                let mut checked = Vec::new();
-                for (arg, ty) in args.ids().zip(signature.params) {
-                    checked.push(self.value(arg, ty)?);
-                }
-                let callee = if is_extern { Callee::Extern(func) } else { Callee::Fn(func) };
-                node(K::Call(callee, checked), signature.ret, span)
-            }
+            ExprKind::Call(callee, args) => self.call(callee, args, span)?,
+            ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),
             _ => return err(span, "this expression is not supported yet"),
         })
+    }
+
+    /// The place a local names. A borrowed parameter names what it borrows.
+    fn place_of(&self, l: L, span: Span) -> E {
+        let ty = self.f.locals[l].ty;
+        let local = node(K::Local(l), ty, span);
+        match *self.types.kind(ty) {
+            T::Ref(inner) | T::Mut(inner) => node(K::Deref(local.into()), inner, span),
+            _ => local,
+        }
+    }
+
+    fn object(&mut self, fields: List<(Name, Id<Expr>)>, hint: Option<Ty>, span: Span) -> Res<E> {
+        let Some((ty, id)) = hint.and_then(|t| match self.types.kind(t) {
+            T::Struct(id, _) => Some((t, *id)),
+            _ => None,
+        }) else {
+            return err(span, "cannot tell which struct this is; add a type annotation");
+        };
+        let mut values: Vec<(usize, E)> = Vec::new();
+        for (name, value) in &self.ast.fields[fields] {
+            let at = self.ast.exprs[*value].span;
+            let Some(i) = self.structs[id].fields.iter().position(|(n, _)| n == name) else {
+                return err(at, format!("{} has no field `{name}`", self.show(ty)));
+            };
+            if values.iter().any(|(j, _)| *j == i) {
+                return err(at, format!("`{name}` is given twice"));
+            }
+            values.push((i, self.value(*value, self.structs[id].fields[i].1)?));
+        }
+        let given = |i| values.iter().any(|(j, _)| *j == i);
+        if let Some((_, (name, _))) = self.structs[id].fields.iter().enumerate().find(|(i, _)| !given(*i)) {
+            return err(span, format!("`{name}` is missing"));
+        }
+        Ok(node(K::Struct(values), ty, span))
+    }
+
+    // ---- calls ----
+
+    fn call(&mut self, callee: Id<Expr>, args: List<Expr>, span: Span) -> Res<E> {
+        let Expr { kind, span: at } = self.ast.exprs[callee];
+        let (id, receiver) = match kind {
+            ExprKind::Ident(name) => match self.scope.get(&name) {
+                Some(Item::Func(id)) => (*id, None),
+                _ => return err(at, format!("`{name}` is not a function")),
+            },
+            ExprKind::Member(base, name) => {
+                let (owner, receiver) = match self.struct_name(base) {
+                    Some(id) => (id, None),
+                    None => {
+                        let base = self.expr(base, None)?;
+                        let T::Struct(id, _) = *self.types.kind(base.ty) else {
+                            return err(at, format!("{} has no method `{name}`", self.show(base.ty)));
+                        };
+                        (id, Some(base))
+                    }
+                };
+                let Some(id) = self.methods[owner].clone().find(|m| self.decls[*m].func.name == name) else {
+                    return err(at, format!("{} has no method `{name}`", self.structs[owner].name));
+                };
+                let is_static = self.decls[id].func.params.first().is_none_or(|p| p.ty.is_some());
+                if is_static != receiver.is_none() {
+                    let kind = if is_static { "is static; call it on the type" } else { "needs a value to act on" };
+                    return err(at, format!("`{name}` {kind}"));
+                }
+                (id, receiver)
+            }
+            _ => return err(at, "this is not a function"),
+        };
+        let func = self.decls[id].func;
+        if func.body.is_none() && !self.f.in_unsafe {
+            return err(span, format!("`{}` is an extern function; call it inside `unsafe {{ }}`", func.name));
+        }
+        let signature = self.signature(id, span)?;
+        let mut params = func.params.iter().map(|p| p.mode).zip(signature.params);
+        let mut checked = Vec::new();
+        if let Some(receiver) = receiver {
+            let (mode, _) = params.next().unwrap();
+            checked.push(self.pass(receiver, mode)?);
+        }
+        if params.len() != args.ids().len() {
+            let (want, got) = (params.len(), args.ids().len());
+            return err(span, format!("`{}` takes {want} arguments, but {got} were given", func.name));
+        }
+        for (arg, (mode, ty)) in args.ids().zip(params) {
+            checked.push(self.argument(arg, mode, ty)?);
+        }
+        let callee = if func.body.is_none() { Callee::Extern(id) } else { Callee::Fn(id) };
+        Ok(node(K::Call(callee, checked), signature.ret, span))
+    }
+
+    /// The struct named by `id`, as in `Point.origin()`, unless a local hides it.
+    fn struct_name(&self, id: Id<Expr>) -> Option<usize> {
+        match self.ast.exprs[id].kind {
+            ExprKind::Ident(name) if self.local(name).is_none() => match self.scope.get(&name) {
+                Some(Item::Struct(id)) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn argument(&mut self, id: Id<Expr>, mode: Mode, param: Ty) -> Res<E> {
+        let (id, marked) = match self.ast.exprs[id].kind {
+            ExprKind::Mut(place) => (place, true),
+            _ => (id, false),
+        };
+        let span = self.ast.exprs[id].span;
+        if marked != (mode == Mode::Mut) {
+            let msg = if marked { "this parameter is not `mut`" } else { "the function changes this argument; pass it as `mut`" };
+            return err(span, msg);
+        }
+        let want = match *self.types.kind(param) {
+            T::Ref(t) | T::Mut(t) => t,
+            _ => param,
+        };
+        if !marked {
+            let e = self.value(id, want)?;
+            return self.pass(e, mode);
+        }
+        let e = self.expr(id, None)?;
+        // Writes go through to the caller, so the type must match exactly, without widening.
+        if !self.types.unify(e.ty, want) {
+            return err(span, format!("expected {}, found {}", self.show(want), self.show(e.ty)));
+        }
+        self.pass(e, mode)
+    }
+
+    fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
+        let (ty, span) = (e.ty, e.span);
+        let wrap = match mode {
+            Mode::Mut => {
+                self.require_mutable(&e)?;
+                T::Mut(ty)
+            }
+            Mode::Borrow if self.is_struct(ty) => T::Ref(ty),
+            _ => return Ok(e),
+        };
+        Ok(node(K::Borrow(e.into(), mode == Mode::Mut), self.types.add(wrap), span))
+    }
+
+    fn require_mutable(&self, e: &E) -> Res<()> {
+        match &e.k {
+            K::Field(base, _) => self.require_mutable(base),
+            K::Local(l) if self.f.locals[*l].mutable => Ok(()),
+            K::Local(l) => {
+                err(e.span, format!("cannot change `{}`; declare it with `let`", self.f.locals[*l].name))
+            }
+            K::Deref(b) => match (&b.k, self.types.kind(b.ty)) {
+                (_, T::Mut(_)) => Ok(()),
+                (K::Local(l), _) if self.f.locals[*l].name.text() == "this" => {
+                    err(e.span, "this method must be declared `mut` to change `this`")
+                }
+                (K::Local(l), _) => {
+                    err(e.span, format!("`{}` is borrowed; declare the parameter as `mut`", self.f.locals[*l].name))
+                }
+                _ => err(e.span, "cannot change a borrowed value"),
+            },
+            _ => err(e.span, "this is a temporary value, so changing it has no effect"),
+        }
     }
 
     fn local(&self, name: Name) -> Option<L> {
@@ -528,18 +772,14 @@ impl Checker<'_> {
 
     fn assign(&mut self, op: Option<BinOp>, place: Id<Expr>, value: Id<Expr>, span: Span) -> Res<E> {
         let target = self.expr(place, None)?;
-        let K::Local(l) = target.k else { return err(target.span, "cannot assign to this expression") };
-        if !self.f.locals[l].mutable {
-            let name = self.f.locals[l].name;
-            return err(span, format!("cannot change `{name}`; declare it with `let`"));
-        }
+        self.require_mutable(&target)?;
         let Some(op) = op else {
             let value = self.value(value, target.ty)?;
             return Ok(node(K::Assign(target.into(), value.into()), VOID, span));
         };
         let combined = self.binary(op, place, value, Some(target.ty), span)?;
         let K::Bin(_, a, b) = combined.k else { unreachable!("arithmetic lowers to Bin") };
-        if !matches!(a.k, K::Local(_)) {
+        if !a.is_place() {
             // The left side had to widen, so the result would not fit back into it.
             return err(span, format!("cannot store {} in {}; convert it with `as`", self.show(b.ty), self.show(target.ty)));
         }

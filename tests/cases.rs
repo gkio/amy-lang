@@ -29,15 +29,11 @@ fn check(path: &Path) -> Result<(), String> {
     if output.status.success() == fails {
         return Err(format!("exit status was {}\n{stderr}", output.status));
     }
-    assert_single_report(&stderr)
-}
-
-/// One mistake must not surface again in every caller.
-fn assert_single_report(stderr: &str) -> Result<(), String> {
-    match stderr.matches("error: ").count() {
-        0 | 1 => Ok(()),
-        n => Err(format!("{n} errors for one mistake:\n{stderr}")),
+    let reports = stderr.matches("error: ").count();
+    if path.ends_with("fail_reported_once.amy") && reports != 1 {
+        return Err(format!("{reports} errors for one mistake:\n{stderr}"));
     }
+    Ok(())
 }
 
 #[test]

@@ -1,0 +1,5 @@
+struct P { x: i64
+ mut set() { this.x = 1; } }
+const p: P = { x: 1 };
+p.set();
+//! 4: cannot change `p`; declare it with `let`
