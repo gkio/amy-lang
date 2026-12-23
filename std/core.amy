@@ -75,24 +75,13 @@ export struct Array<T> {
     this.length += items.length;
   }
 
-  /// Gives the array room for at least `least` items. Doubling keeps the total work of many
-  /// pushes proportional to their number.
+  /// Gives the array room for at least `least` items.
   mut _grow(least: i64) {
-    const size = __size<T>();
-    let room = this._room * 2;
-    if (room < least) room = least;
-    const smallest = size == 1 ? 8 : size <= 1024 ? 4 : 1;
-    if (room < smallest) room = smallest;
-    // `least` is negative if adding to the length overflowed.
-    if (least < 0 || room > 9223372036854775807 / size) panic("array too large");
     unsafe {
-      const owned = this._room > 0;
-      const items = realloc(owned ? this._items as Ptr<u8> : null, room * size);
-      if (items == null) panic("out of memory");
-      if (!owned && this.length > 0) memcpy(items, this._items as Ptr<u8>, this.length * size);
-      this._items = items as Ptr<T>;
+      const grown = grow(this._items, this.length, this._room, least);
+      this._items = grown.items;
+      this._room = grown.room;
     }
-    this._room = room;
   }
 
   mut _dropItems() {
@@ -125,6 +114,30 @@ export struct String {
     let copy = "";
     copy.push(this);
     return copy;
+  }
+}
+
+struct Memory<T> { items: Ptr<T>, room: i64 }
+
+/// Moves `length` items to memory with room for at least `least`.
+///
+/// Takes and returns plain values, not the array: with its address passed to a function that is
+/// not inlined, every push would have to read the array back from memory.
+function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
+  __noInline();
+  const size = __size<T>();
+  // Doubling keeps the total work of many pushes proportional to their number.
+  let more = room * 2;
+  if (more < least) more = least;
+  const smallest = size == 1 ? 8 : size <= 1024 ? 4 : 1;
+  if (more < smallest) more = smallest;
+  // `least` is negative if adding to the length overflowed.
+  if (least < 0 || more > 9223372036854775807 / size) panic("array too large");
+  unsafe {
+    const moved = realloc(room > 0 ? items as Ptr<u8> : null, more * size);
+    if (moved == null) panic("out of memory");
+    if (room == 0 && length > 0) memcpy(moved, items as Ptr<u8>, length * size);
+    return { items: moved as Ptr<T>, room: more };
   }
 }
 

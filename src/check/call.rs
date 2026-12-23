@@ -77,6 +77,7 @@ impl Checker<'_> {
             "__drop" => (Drop, false, 1),
             "__address" => (Address, false, 1),
             "__view" | "__text" => (Address, false, 2),
+            "__noInline" => (NoInline, false, 0),
             _ => return err(span, format!("`{name}` is not a function")),
         };
         if let ("__view" | "__text", [items, length]) = (name.text(), &args.ids().collect::<Vec<_>>()[..]) {
@@ -94,6 +95,9 @@ impl Checker<'_> {
         if let Some(ty) = targs.ids().next() {
             let ty = self.ty(self.ast().types[ty])?;
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), if kind == Size { I64 } else { BOOL }, span));
+        }
+        if kind == NoInline {
+            return Ok(node(K::Intrinsic(NoInline, VOID, Vec::new()), VOID, span));
         }
         if !self.in_unsafe() {
             return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));

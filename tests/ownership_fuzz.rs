@@ -309,9 +309,11 @@ fn function(id: usize, rng: &mut Rng) -> String {
     g.code + "return n;\n}\n"
 }
 
-fn amy(args: &[&str], file: &Path) -> (bool, String) {
+/// Whether it succeeded, what it printed and what it complained about.
+fn amy(args: &[&str], file: &Path) -> (bool, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_amy")).args(args).arg(file).output().unwrap();
-    (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status.success(), text(&output.stdout), text(&output.stderr))
 }
 
 fn check(seed: u64) {
@@ -331,10 +333,11 @@ fn check(seed: u64) {
             ends.push(source.lines().count());
         }
         for (id, _) in &functions {
-            writeln!(source, "for (let i = 0; i < 12; i++) f{id}(i, Box.new(i));").unwrap();
+            writeln!(source, "let r{id} = 0;\nfor (let i = 0; i < 12; i++) r{id} = r{id} * 31 + f{id}(i, Box.new(i));").unwrap();
+            writeln!(source, "print(`f{id} ${{r{id}}}`);").unwrap();
         }
         std::fs::write(&file, source).unwrap();
-        let (ok, errors) = amy(&["ir"], &file);
+        let (ok, _, errors) = amy(&["ir"], &file);
         if ok {
             break errors;
         }
@@ -349,8 +352,12 @@ fn check(seed: u64) {
     };
     assert_eq!(errors, "");
     assert!(functions.len() > FUNCTIONS / 5, "seed {seed}: only {} functions were accepted", functions.len());
-    let (ok, errors) = amy(&["run", "--sanitize"], &file);
+    let (ok, checked, errors) = amy(&["run", "--sanitize"], &file);
     assert!(ok, "seed {seed}, program {}:\n{errors}", file.display());
+    // Optimising relies on what the ownership rules promise, so a broken promise shows up here.
+    let (_, optimised, _) = amy(&["run"], &file);
+    let differs = checked.lines().zip(optimised.lines()).find(|(a, b)| a != b);
+    assert!(checked == optimised, "seed {seed}, program {}: optimising changes {differs:?}", file.display());
     println!("seed {seed}: ran {} of {FUNCTIONS} functions", functions.len());
 }
 

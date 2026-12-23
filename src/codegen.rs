@@ -97,6 +97,8 @@ struct Code {
     /// Kept apart from the body because LLVM only promotes slots allocated on entry.
     slots: String,
     body: String,
+    /// Whether the function should stay out of its callers.
+    no_inline: bool,
     names: u32,
     /// The label instructions are currently being added under.
     block: String,
@@ -142,19 +144,23 @@ impl Gen<'_> {
             self.slot(&format!("%s{l}"), local.ty);
         }
         let mut params = Vec::new();
-        if self.layout(f.body.ret).is_some() {
-            params.push("ptr %ret".to_string());
+        if let Some(Layout { size, align, .. }) = self.layout(f.body.ret) {
+            params.push(format!("ptr noalias captures(none) align {align} dereferenceable({size}) %ret"));
         }
+        // A returned borrow is the one way a borrowed address can outlive the call.
+        let returns_borrow = matches!(self.p.types.kind(f.body.ret), T::Ref(_));
+        let captures = if returns_borrow { "" } else { " captures(none)" };
         for l in &f.body.params {
             let (ty, slot) = (f.locals[*l].ty, format!("%s{l}"));
             if self.ll(ty) == VIEW {
                 // Two parameters, since only a plain pointer can be promised not to alias.
-                params.push(format!("ptr %p{l}, i64 %p{l}.length"));
+                params.push(format!("ptr{}{captures} %p{l}, i64 %p{l}.length", self.promises(ty)));
                 emit!(self, "store ptr %p{l}, ptr {slot}");
                 let length = self.offset(&slot, 8);
                 emit!(self, "store i64 %p{l}.length, ptr {length}");
             } else {
-                params.push(format!("{} %p{l}", self.ll(ty)));
+                let captures = if self.promises(ty).is_empty() { "" } else { captures };
+                params.push(format!("{}{}{captures} %p{l}", self.ll(ty), self.promises(ty)));
                 self.store(ty, &format!("%p{l}"), &slot);
             }
         }
@@ -165,8 +171,15 @@ impl Gen<'_> {
             emit!(self, "ret void");
         }
         let (ret, params) = (self.returned(f.body.ret), params.join(", "));
-        let Code { slots, body, .. } = &self.code;
-        write!(self.module, "\ndefine internal {ret} {symbol}({params}) {} {{\nentry:\n{slots}{body}}}\n", self.attributes).unwrap();
+        let Code { slots, body, no_inline, .. } = &self.code;
+        // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
+        // optimises those for size. So only what ends the program may have it.
+        let inlining = match f.body.ret {
+            NEVER => "cold noinline ",
+            _ if *no_inline => "noinline ",
+            _ => "",
+        };
+        write!(self.module, "\ndefine internal {ret} {symbol}({params}) {inlining}{} {{\nentry:\n{slots}{body}}}\n", self.attributes).unwrap();
     }
 
     /// A private constant holding `text`.
@@ -215,6 +228,22 @@ impl Gen<'_> {
             T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
+    }
+
+    /// What the ownership rules guarantee about a borrowed parameter, for LLVM to rely on.
+    /// Nothing else changes the memory during the call, and only a `mut` borrow changes it.
+    fn promises(&self, t: Ty) -> String {
+        let (inner, access) = match *self.p.types.kind(t) {
+            T::Ref(inner) => (inner, " readonly"),
+            T::Mut(inner) => (inner, ""),
+            _ => return String::new(),
+        };
+        if self.ll(t) == VIEW {
+            // An empty array may have no items to point at.
+            return format!(" noalias{access}");
+        }
+        let (size, align) = self.layout(inner).map_or_else(|| scalar(&self.p.types, inner).unwrap(), |l| (l.size, l.align));
+        format!(" noalias{access} align {align} dereferenceable({size})")
     }
 
     /// C callers extend small integers to a full register, and callees rely on it.
@@ -315,6 +344,10 @@ impl Gen<'_> {
                 self.op(format_args!("insertvalue {VIEW} {half}, i64 {length}, 1"))
             }
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
+            K::Intrinsic(Intrinsic::NoInline, ..) => {
+                self.code.no_inline = true;
+                String::new()
+            }
             K::IsNull(a) => {
                 let a = self.value(a);
                 self.op(format_args!("icmp eq ptr {a}, null"))
@@ -433,7 +466,7 @@ impl Gen<'_> {
             }
         }
         let body = &self.code.body;
-        write!(self.module, "\ndefine internal void @drop.{}(ptr %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
+        write!(self.module, "\ndefine internal void @drop.{}(ptr noalias captures(none) %p) {} {{\n{body}  ret void\n}}\n", ty.0, self.attributes).unwrap();
     }
 
     /// Copies an operand, which for a struct is an address, into memory.

@@ -10,7 +10,7 @@ use crate::ast::*;
 use crate::hir::{Binding, Body, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, NEVER, T, U8, VOID};
+use crate::types::{Ty, Types, ARRAY, NEVER, STRING, T, U8, VOID};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -275,6 +275,8 @@ impl<'a> Checker<'a> {
                 self.errors.push(Diag::new(stmt.span, msg));
             }
         }
+        let builtin = |id: usize| self.structs[id].decl.name.text();
+        assert_eq!((builtin(ARRAY), builtin(STRING)), ("Array", "String"), "std/core.amy declares these first");
         for (id, loaded) in self.modules.iter().enumerate() {
             self.module = id;
             for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {

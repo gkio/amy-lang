@@ -83,6 +83,8 @@ pub enum Intrinsic {
     Write,
     Drop,
     Address,
+    /// Keeps the enclosing function out of its callers.
+    NoInline,
 }
 
 #[derive(Clone, Copy)]
