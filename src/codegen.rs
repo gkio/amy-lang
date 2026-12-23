@@ -780,6 +780,7 @@ impl Gen<'_> {
         let bits = |t: &str| t[1..].parse::<u32>().unwrap_or(0);
         let instruction = match (self.p.types.is_float(from), self.p.types.is_float(to)) {
             _ if a == b => return value.to_string(),
+            _ if a == "ptr" => "ptrtoint",
             (true, true) => if a == "float" { "fpext" } else { "fptrunc" },
             (false, true) => if signed { "sitofp" } else { "uitofp" },
             (true, false) => {

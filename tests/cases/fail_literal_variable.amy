@@ -1,0 +1,4 @@
+let n = 0;
+const big: u64 = 1;
+n += big;
+//! 3: expected i64, found u64

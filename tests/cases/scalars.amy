@@ -9,8 +9,8 @@ function twice(x: i32) { return x * 2; }
 show(twice(21));
 //= 42
 
-// A literal takes the type its variable is used at.
-const small = 7;
+// A literal takes the type that is expected of it.
+const small: u8 = 7;
 const exact: u8 = small;
 show(exact);
 //= 7

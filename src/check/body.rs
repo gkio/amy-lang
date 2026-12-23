@@ -51,6 +51,9 @@ impl Checker<'_> {
                     (None, _) => return err(span, "a variable needs an initial value"),
                 };
                 let ty = declared.or(init.as_ref().map(|e| e.ty)).unwrap();
+                // Whole numbers become `i64` here and now. If a later use could decide, adding bytes
+                // to a sum that starts at 0 would make the sum a byte too, and wrap.
+                let ty = self.types.resolve(ty);
                 if ty == NULL {
                     return err(span, format!("`{name}` needs a type; `null` alone does not say which"));
                 }
@@ -510,7 +513,7 @@ impl Checker<'_> {
                 let ty = self.ty(self.ast().types[ty])?;
                 let a = self.expr(a, None)?;
                 let pointer = |t| matches!(self.types.kind(t), T::Ptr(_));
-                if pointer(ty) && pointer(a.ty) {
+                if pointer(a.ty) && (pointer(ty) || ty == I64) {
                     return Ok(node(K::Cast(a.into()), ty, span));
                 }
                 let numeric = |t| self.types.is_int(t) || self.types.is_float(t);

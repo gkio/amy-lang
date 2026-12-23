@@ -1,0 +1,13 @@
+// A variable that starts with a whole number is an i64, whatever is done with it later.
+let sum = 0;
+for (const byte of "hello world".bytes()) sum += byte;
+print(sum);
+let list = [0];
+for (const byte of "hi".bytes()) list.push(byte);
+list[0] = list[1] + list[2];
+print(list);
+const picked = sum > 0 ? 200 : 100;
+print(picked + ("d")[0]);
+//= 1116
+//= [209, 104, 105]
+//= 300
