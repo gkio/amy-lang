@@ -1,0 +1,103 @@
+// A text of up to 23 bytes is stored in the variable, field or item itself. Compares texts around that length with
+// arrays of bytes, while they grow, move and are borrowed.
+function random(mut state: u64, below: u64): i64 {
+  state ^= state << 13;
+  state ^= state >> 7;
+  state ^= state << 17;
+  return (state % below) as i64;
+}
+
+function same(text: string, bytes: u8[]): bool {
+  if (text.length != bytes.length) return false;
+  for (let i = 0; i < bytes.length; i++) if (text[i] != bytes[i]) return false;
+  return true;
+}
+
+struct Named { name: string, bytes: u8[], next: string | null }
+
+let state: u64 = 88172645463325252;
+const letters = "abcdefghijklmnopqrstuvwxyz0123456789";
+let wrong = 0;
+let named: Named[] = [];
+for (let round = 0; round < 3000; round++) {
+  let text = "";
+  let bytes: u8[] = [];
+  const steps = random(mut state, 6);
+  for (let step = 0; step < steps; step++) {
+    const from = random(mut state, 20);
+    const part = letters.slice(from, from + random(mut state, 15));
+    text.push(part);
+    for (const byte of part.bytes()) bytes.push(byte);
+    if (!same(text, bytes)) wrong++;
+  }
+  const copy = text.clone();
+  const twice = text + copy;
+  if (twice.length != 2 * text.length || twice.slice(text.length, twice.length) != text) wrong++;
+  text.push("!");
+  if (!same(copy, bytes) || copy == text || !(copy < text)) wrong++;
+  // Moves into a struct, which moves into an array that grows and changes its order.
+  named.push({ name: copy, bytes, next: round % 3 == 0 ? null : text });
+  if (named.length > 2) named.swap(random(mut state, named.length as u64), named.length - 1);
+}
+for (const item of named) {
+  if (!same(item.name, item.bytes)) wrong++;
+  const next = item.next;
+  if (next != null && next != item.name + "!") wrong++;
+}
+print(wrong);
+//= 0
+
+// Each length on both sides of the border, in a template, repeated, and with letters of more than one byte.
+for (const count of [0, 1, 22, 23, 24, 25]) {
+  const text = "x".repeat(count);
+  const other = `${text}é`;
+  print(`${text.length} ${other.length} ${other.slice(0, count) == text} ${other.slice(count, other.length)}`);
+}
+//= 0 2 true é
+//= 1 3 true é
+//= 22 24 true é
+//= 23 25 true é
+//= 24 26 true é
+//= 25 27 true é
+
+// Passes on a text that is in a variable of the function that makes the call.
+function pass(text: string, left: i64): i64 {
+  if (left == 0) return text.length * 1000 + text[0];
+  let next = "";
+  next.push(text.slice(1, text.length));
+  next.push("abcdefgh".slice(left % 8, left % 8 + 1));
+  const found = pass(next, left - 1);
+  return found + next.length;
+}
+print(pass("12345", 40));
+//= 5302
+
+function passBytes(bytes: u8[], left: i64): i64 {
+  if (left == 0) return bytes.length * 1000 + bytes[0];
+  const next = `${left} left`;
+  return passBytes(next.bytes(), left - 1);
+}
+print(passBytes("".bytes(), 300));
+//= 6049
+
+// An arrow function changes a text of the function around it, which moves to other memory on the way.
+function each(parts: string[], use: (part: string) => void) { for (const part of parts) use(part); }
+let kept: string | null = "short";
+each(["er", " than twenty-three bytes no more"], (part) => { if (kept != null) kept.push(part); });
+print(kept ?? "none");
+//= shorter than twenty-three bytes no more
+
+// The index is worked out after the borrow it goes into, and changes what that was made from.
+function replace(mut text: string): i64 { text = "zzzzz"; return 0; }
+let first = "abcde";
+print(first.trim()[replace(mut first)]);
+//= 97
+let second = "abcde";
+print(second.bytes()[replace(mut second)]);
+//= 97
+
+// JSON whose lists start where the length of a short text is.
+struct Long { abcdefghijkl: i64[] }
+const long: Long = { abcdefghijkl: [1] };
+print(JSON.stringify([[1], [2], [3], [4], [5]]) + JSON.stringify(long));
+//= [[1],[2],[3],[4],[5]]{"abcdefghijkl":[1]}

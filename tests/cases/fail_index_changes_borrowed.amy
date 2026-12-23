@@ -1,0 +1,5 @@
+// The borrow that a call returned is still used after the index was worked out.
+//! 5: cannot change `items` here
+function change(mut items: i64[]): i64 { items = [9, 9, 9]; return 0; }
+let items = [1, 2, 3];
+print(items.slice(0, 2)[change(mut items)]);

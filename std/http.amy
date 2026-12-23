@@ -341,8 +341,8 @@ export struct Server {
   /// Receives what fits into the buffer. Returns 0 at the end, and less if there is nothing yet.
   mut _receive(): i64 {
     const at = this._socket();
+    this._received._outside(largestHead());
     mut bytes = this._received._bytes;
-    bytes.reserve(largestHead());
     unsafe {
       const count = recv(at as i32, __address(bytes._items[bytes.length]), bytes._room - bytes.length, 0);
       if (count > 0) bytes.length += count;
@@ -373,7 +373,7 @@ export struct Server {
     if (kept > 0 && this._done > 0) this._received = this._received.slice(this._done, this._received.length).clone();
     if (kept > 0) exchange(mut this._received, mut this._connections[at].received);
     else this._connections[at].received = "";
-    this._received._bytes.clear();
+    this._received._clear();
     this._done = 0;
     this._busy = false;
     this._at++;
@@ -390,7 +390,7 @@ export struct Server {
         this._sent += count;
       }
     }
-    this._answers._bytes.clear();
+    this._answers._clear();
     this._sent = 0;
     return true;
   }
@@ -400,8 +400,8 @@ export struct Server {
     const at = this._socket();
     unsafe { close(at as i32); }
     this._connections[at] = unused();
-    this._received._bytes.clear();
-    this._answers._bytes.clear();
+    this._received._clear();
+    this._answers._clear();
     this._done = 0;
     this._sent = 0;
     this._busy = false;

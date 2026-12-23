@@ -130,6 +130,13 @@ every call might leave the function, and nobody could see where.
 write their types and literals, and little else: copying, moving and freeing them uses the same code
 as any other struct.
 
+**A short text is stored where its variable is.** A string is three numbers: where its bytes are, how many, and how much
+room there is. That is 24 bytes, so a text of up to 23 is kept in them instead, with its length in the last one. Most
+texts are that short, and then nothing has to be allocated, found or freed. Building three million of them took 2.5 times
+the cycles before. A borrow is an address and a length in both cases, so only code that owns a text can tell the
+difference. But such a borrow can lead into a variable, so the rules below that are about addresses count the bytes of a
+text as a part of it.
+
 **A type that contains itself is boxed, and nothing else is.** In `struct Node { value: i64, next: Node | null }`, a
 `Node | null` cannot have a `Node` inside of it, or it would have no end. So it is the address of one, or null. The
 compiler finds such structs by going through what every type is made of. Rust asks for a `Box` and Swift for `indirect`.
@@ -147,7 +154,7 @@ well, so a mistake here stops the program.
 
 **A number and the length of an array never share an address**, is what LLVM is told, so that a loop does not read the
 length again after each number it writes. In a union they do, and in a box, after another value. So the fields of
-values that can be in one are left out of this promise.
+values that can be in one are left out of this promise, and so are the bytes of texts.
 
 **Boxes come from pages.** `malloc` has to find a place for each value, and trees have millions of small ones. So
 `std/core.amy` divides pages of 64 KiB into boxes of one size, and each page has a list of its free ones, as in
@@ -155,6 +162,7 @@ mimalloc. Building, counting and freeing twenty trees of half a million nodes to
 takes 226 (Rust's `Box`: 665). One list for all pages would be simpler. But after many values were freed in random order,
 it hands out places all over the memory, and building a tree in those was 15 times slower than with `malloc`. With a list
 for each page it stays faster than `malloc`: 400 million cycles instead of 929, and in the worst case 680 instead of 1,326.
+Arrays and texts of up to 1 KiB come from pages as well, and a page without any box in use is free for another size.
 A page belongs to one thread, so programs that start threads use `malloc`.
 
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals

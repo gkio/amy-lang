@@ -24,6 +24,7 @@ export function readFile(path: string): string throws {
     // 0 is O_RDONLY.
     const file: File = { number: open(name._bytes._items, 0) };
     if (file.number < 0) throw systemError("cannot open", path);
+    text._outside(1);
     if (!readAll(file.number, mut text._bytes)) throw systemError("cannot read", path);
   }
   return text;
@@ -111,7 +112,6 @@ struct File {
 function cText(text: string): string {
   for (const byte of text._bytes) if (byte == 0) throw new Error("a path cannot contain a zero byte", "EINVAL");
   let copy = "";
-  copy._bytes.reserve(text.length + 1);
   copy.push(text);
   copy.push("\0");
   return copy;

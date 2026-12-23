@@ -134,7 +134,7 @@ pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> String {
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
     let attributes = if mode == Mode::Sanitized { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
+    let mut g = Gen { p: program, mode, attributes, stops, calls, ordinary, places: Places::new(), layouts, sharing, sources, module: HELPERS.to_string(), strings: 0, declared: ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", POWERS].into_iter().chain(OPTIONAL.iter().map(|(name, _)| *name)).map(String::from).collect(), known: HashSet::new(), wanted: Vec::new(), loops: 0, code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -261,6 +261,8 @@ struct Code {
     inside: Vec<*const E>,
     /// The arguments of calls to `push` that need not look for room.
     roomy: Vec<*const E>,
+    /// The addresses of local variables that are not in a slot of their own.
+    homes: HashMap<usize, String>,
 }
 
 /// Changing a number, in an array or in a struct, changes neither the address nor the length of any array.
@@ -658,6 +660,25 @@ impl Gen<'_> {
         let flag = if cfg!(target_os = "linux") { 0x800 } else { 4 };
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
+        // Tells macOS that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE`.
+        let give_back = if cfg!(target_os = "macos") && self.mode != Mode::Sanitized {
+            self.declare("madvise", "i32 @madvise(ptr, i64, i32)");
+            "  %address = ptrtoint ptr %memory to i64
+  %over = add i64 %address, 16383
+  %start = and i64 %over, -16384
+  %after = add i64 %address, %size
+  %end = and i64 %after, -16384
+  %length = sub i64 %end, %start
+  %skipped = sub i64 %start, %address
+  %first = getelementptr i8, ptr %memory, i64 %skipped
+  %result = call i32 @madvise(ptr %first, i64 %length, i32 7)
+"
+        } else {
+            ""
+        };
+        writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
+{give_back}  ret void
+}}").unwrap();
         let threads = self.p.externs.iter().any(|e| e.name.text() == "pthread_create");
         writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !threads && self.mode != Mode::Sanitized).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
@@ -719,8 +740,8 @@ impl Gen<'_> {
         if let Some(Layout { size, align, .. }) = self.layout(f.ret) {
             params.push(format!("ptr noalias nocapture align {align} dereferenceable({size}) %ret"));
         }
-        // A returned borrow is the one way a borrowed address can outlive the call.
-        let returns_borrow = self.p.types.is_borrow(f.ret);
+        // A returned borrow is the one way a borrowed address can outlive the call, or in std a plain address.
+        let returns_borrow = self.p.types.is_borrow(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
         let captures = if returns_borrow { "" } else { " nocapture" };
         for l in &f.params {
             let (ty, slot) = (f.locals[*l].ty, format!("%s{l}"));
@@ -820,8 +841,10 @@ impl Gen<'_> {
 
     /// Whether an argument surely does not lead to a variable of this function.
     fn outlives_call(&self, arg: &E) -> bool {
-        // An array is passed as the address of its items, which are never in a variable, and a small struct as it is.
-        if self.layout(arg.ty).is_some() || self.ll(arg.ty) != "ptr" {
+        // An array is passed as the address of its items, which are never in a variable, unless they are the bytes of a
+        // short text.
+        let bytes = matches!(self.p.types.kind(arg.ty), T::Ref(of) if *of == STR || matches!(self.p.types.kind(*of), T::Struct(ARRAY, item) if item[0] == U8));
+        if self.layout(arg.ty).is_some() || self.ll(arg.ty) != "ptr" && !bytes {
             return self.layout(arg.ty).is_none();
         }
         let mut place = arg;
@@ -829,6 +852,10 @@ impl Gen<'_> {
             place = borrowed;
             while let K::Field(base, _) | K::Member(base, _) = &place.k {
                 place = base;
+            }
+            // A constant, or an item of an array.
+            if matches!(&place.k, K::Str(_)) || matches!(&place.k, K::Index(array, _) if !self.is_own_text(array)) {
+                return true;
             }
             let K::Deref(borrow) = &place.k else { return false };
             place = borrow;
@@ -1084,6 +1111,10 @@ impl Gen<'_> {
             K::Bool(b) => b.to_string(),
             K::Void => String::new(),
             K::Null => "null".into(),
+            K::Field(bytes, field @ 0..=1) if self.is_own_text(bytes) => {
+                let (items, length) = self.own_text(bytes);
+                if *field == 0 { items } else { length }
+            }
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
                 let (ty, tag, address) = (self.ll(e.ty), self.tag(e), self.address(e));
                 self.op(format_args!("load {ty}, ptr {address}{tag}"))
@@ -1094,6 +1125,10 @@ impl Gen<'_> {
                     format!("{{ ptr {constant}, i64 {} }}", text.text().len())
                 }
                 K::Deref(view) if view.ty == e.ty => self.value(view),
+                _ if self.is_own_text(a) => {
+                    let (items, length) = self.own_text(a);
+                    self.view(&items, &length)
+                }
                 // The address and length an array starts with are all a borrow of it needs.
                 _ => {
                     let address = self.address(a);
@@ -1103,8 +1138,7 @@ impl Gen<'_> {
             K::Borrow(a, _) => self.address(a),
             K::View(items, length) => {
                 let (items, length) = (self.value(items), self.value(length));
-                let half = self.op(format_args!("insertvalue {VIEW} poison, ptr {items}, 0"));
-                self.op(format_args!("insertvalue {VIEW} {half}, i64 {length}, 1"))
+                self.view(&items, &length)
             }
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
             K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
@@ -1153,7 +1187,10 @@ impl Gen<'_> {
                 String::new()
             }
             K::Call(..) => self.call(e, None),
-            K::Let(l, Some(init)) => self.write(init, &format!("%s{l}")),
+            K::Let(l, Some(init)) => {
+                let place = self.local(*l);
+                self.write(init, &place)
+            }
             K::Assign(place, value) | K::Replace(place, value) => {
                 // The value is finished before the store, since it may read the place it replaces.
                 let (address, ty, value) = (self.address(place), value.ty, self.value(value));
@@ -1358,7 +1395,8 @@ impl Gen<'_> {
             // The length of an array can have been where the number is now.
             K::Field(base, _) if number && !self.sharing.contains(&base.ty) => NUMBER,
             // Not through a `Ptr`, which unsafe code can point anywhere.
-            K::Index(array, _) if number && self.p.types.is_slice(array.ty) => NUMBER,
+            // Nor for the bytes of a text, which can be where its length is.
+            K::Index(array, _) if number && self.p.types.is_slice(array.ty) && !self.is_own_text(array) => NUMBER,
             _ => "",
         }
     }
@@ -1404,7 +1442,7 @@ impl Gen<'_> {
         let slow = self.name("slow");
         self.code.slow = Some(slow.clone());
         let limit = self.value(counted.limit);
-        let first = self.op(format_args!("load i64, ptr %s{}", counted.counter));
+        let first = self.op(format_args!("load i64, ptr {}", self.local(counted.counter)));
         let negative = self.op(format_args!("icmp slt i64 {first}, 0"));
         self.slow_if(&negative);
         for (array, index) in lookups {
@@ -1412,11 +1450,9 @@ impl Gen<'_> {
                 self.checked_index(array, index, index.span);
                 continue;
             }
-            let array = self.address(array);
-            // Reading the address as well lets LLVM keep it in a register.
-            self.op(format_args!("load ptr, ptr {array}{HEADER}"));
-            let length = self.offset(&array, 8);
-            let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
+            // This reads the address as well, which lets LLVM keep it in a register.
+            let address = self.address(array);
+            let (_, length) = self.items_at(array, &address);
             let outside = self.op(format_args!("icmp sgt i64 {limit}, {length}"));
             self.slow_if(&outside);
         }
@@ -1493,7 +1529,7 @@ impl Gen<'_> {
             emit!(self, "store i8 0, ptr {small}");
         }
         let limit = self.value(counted.limit);
-        let first = self.op(format_args!("load i64, ptr %s{}", counted.counter));
+        let first = self.op(format_args!("load i64, ptr {}", self.local(counted.counter)));
         let left = self.op(format_args!("sub i64 {limit}, {first}"));
         // Unsigned, since there is at least one round left, but there may be more than a signed number can say.
         let long = self.op(format_args!("icmp ugt i64 {left}, {BLOCK}"));
@@ -1565,6 +1601,16 @@ impl Gen<'_> {
                     }
                     return String::new();
                 }
+                K::Str(text) if text.text().len() < 24 => {
+                    let mut bytes = [0; 24];
+                    bytes[..text.text().len()].copy_from_slice(text.text().as_bytes());
+                    bytes[23] = 128 + text.text().len() as u8;
+                    for (at, word) in (0..).step_by(8).zip(bytes.as_chunks::<8>().0) {
+                        let to = self.offset(to, at);
+                        emit!(self, "store i64 {}, ptr {to}", i64::from_ne_bytes(*word));
+                    }
+                    return String::new();
+                }
                 K::Str(text) => {
                     let constant = self.string(text.text());
                     emit!(self, "store ptr {constant}, ptr {to}");
@@ -1583,6 +1629,13 @@ impl Gen<'_> {
                 K::Check(call, error, failed) => return self.check(call, *error, failed, Some(to)),
                 K::Catch(body, handler) => return self.catch(body, handler, e.ty, Some(to)),
                 K::If(cond, then, other) => return self.branch(cond, then, other, e.ty, Some(to)),
+                // What is made in steps, such as a template, is made right where it goes. Nothing reads that before.
+                K::Seq(code, value) if matches!(value.k, K::Local(l) if code.iter().any(|e| matches!(e.k, K::Let(made, _) if made == l))) => {
+                    let K::Local(l) = value.k else { unreachable!() };
+                    self.code.homes.insert(l, to.to_string());
+                    self.run(code);
+                    return String::new();
+                }
                 K::Seq(code, value) => {
                     self.run(code);
                     return self.write(value, to);
@@ -1668,9 +1721,13 @@ impl Gen<'_> {
     }
 
     /// Where `e` is stored; a value that is not stored anywhere is given a temporary.
+    fn local(&self, l: usize) -> String {
+        self.code.homes.get(&l).cloned().unwrap_or_else(|| format!("%s{l}"))
+    }
+
     fn address(&mut self, e: &E) -> String {
         match &e.k {
-            K::Local(l) => format!("%s{l}"),
+            K::Local(l) => self.local(*l),
             K::Field(base, i) => {
                 let address = self.address(base);
                 self.field(&address, base.ty, *i)
@@ -1712,17 +1769,70 @@ impl Gen<'_> {
         }
     }
 
+    /// Whether this is a text, or the bytes of one, that is not borrowed. Then it may be short and stored in place.
+    fn is_own_text(&self, e: &E) -> bool {
+        let mut text = match &e.k {
+            K::Field(text, 0) if text.ty == STR => text,
+            _ if e.ty == STR => e,
+            _ => return false,
+        };
+        while let K::Seq(_, last) = &text.k {
+            text = last;
+        }
+        !matches!(&text.k, K::Deref(view) if self.ll(view.ty) == VIEW)
+    }
+
+    /// Where the bytes of a text are that is not borrowed, and how many.
+    fn own_text(&mut self, text: &E) -> (String, String) {
+        let address = self.address(text);
+        self.text_at(&address)
+    }
+
+    /// The same for the text at this address. See `String` in std/core.amy for how a short one is stored.
+    fn text_at(&mut self, address: &str) -> (String, String) {
+        let room = self.offset(address, 16);
+        let room = self.op(format_args!("load i64, ptr {room}{HEADER}"));
+        let is_long = self.op(format_args!("icmp sge i64 {room}, 0"));
+        let top = self.op(format_args!("lshr i64 {room}, 56"));
+        let count = self.op(format_args!("and i64 {top}, 127"));
+        let [long, end] = ["long", "text"].map(|l| self.name(l));
+        // LLVM has to believe that this is unlikely, or it reads the length before it knows whether there is one. In a
+        // short text that was just written, the processor would have to wait for those bytes.
+        let before = self.code.block.clone();
+        emit!(self, "br i1 {is_long}, label %{long}, label %{end}{UNLIKELY}");
+        self.label(long.clone());
+        let (items, length) = self.array_at(address);
+        emit!(self, "br label %{end}");
+        self.label(end);
+        let items = self.op(format_args!("phi ptr [ {address}, %{before} ], [ {items}, %{long} ]"));
+        (items, self.op(format_args!("phi i64 [ {count}, %{before} ], [ {length}, %{long} ]")))
+    }
+
+    /// Where the items of an array or a text are that is at this address, and how many.
+    fn items_at(&mut self, array: &E, address: &str) -> (String, String) {
+        if self.is_own_text(array) { self.text_at(address) } else { self.array_at(address) }
+    }
+
+    fn array_at(&mut self, address: &str) -> (String, String) {
+        let items = self.op(format_args!("load ptr, ptr {address}{HEADER}"));
+        let length = self.offset(address, 8);
+        (items, self.op(format_args!("load i64, ptr {length}{HEADER}")))
+    }
+
+    fn view(&mut self, items: &str, length: &str) -> String {
+        let half = self.op(format_args!("insertvalue {VIEW} poison, ptr {items}, 0"));
+        self.op(format_args!("insertvalue {VIEW} {half}, i64 {length}, 1"))
+    }
+
     /// The address of an array's items and the index, once it is known to be in bounds.
     fn checked_index(&mut self, array: &E, index: &E, span: Span) -> (String, String) {
         let (kind, inside) = (array.ty, self.code.inside.contains(&(array as *const E)));
-        let array = self.address(array);
+        let address = self.address(array);
         let i = self.value(index);
-        let items = self.op(format_args!("load ptr, ptr {array}{HEADER}"));
+        let (items, length) = self.items_at(array, &address);
         if inside {
             return (items, i);
         }
-        let length = self.offset(&array, 8);
-        let length = self.op(format_args!("load i64, ptr {length}{HEADER}"));
         // Unsigned, so that a negative index is out of bounds as well.
         let outside = self.op(format_args!("icmp uge i64 {i}, {length}"));
         self.stop_if(&outside, self.p.outside, &format!("i64 {i}, i64 {length}, i1 {}", kind == STR), span);

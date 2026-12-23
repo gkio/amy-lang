@@ -423,7 +423,7 @@ impl Pass<'_, '_> {
     /// Keeps the address of a place valid until `loans` and `busy` are truncated: the borrow it goes through stays in
     /// use, and nothing may move the memory it is in.
     fn hold(&mut self, place: &E) {
-        let Some(path) = Path::of(place, self.c) else { return };
+        let Some(path) = Path::of(place, self.c) else { return self.sources(place, None) };
         self.busy.push(path.root);
         if path.steps.contains(&Step::Apart) {
             self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });

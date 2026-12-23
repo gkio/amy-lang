@@ -1,0 +1,59 @@
+// Loops that are checked before they run find the bytes of a text wherever they are.
+function vowels(text: string): i64 {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) if (text[i] == 'a' || text[i] == 'e') count++;
+  return count;
+}
+
+struct Row { name: string, note: string }
+
+function same(row: Row, limit: i64): i64 {
+  let count = 0;
+  for (let i = 0; i < limit; i++) if (row.name[i] == row.note[i]) count++;
+  return count;
+}
+
+function bytes(own text: string): u8[] {
+  let found: u8[] = [];
+  for (let i = 0; i < text.length; i++) found.push(text[i]);
+  return found;
+}
+
+const texts: string[] = [];
+for (let length = 0; length < 48; length++) {
+  let text = "";
+  for (let i = 0; i < length; i++) text += i % 3 == 0 ? "a" : i % 3 == 1 ? "b" : "e";
+  texts.push(text);
+}
+let long = "";
+for (let i = 0; i < 1000; i++) long += i % 5 == 0 ? "a" : "-";
+texts.push(long);
+
+let wrong = 0;
+for (const text of texts) {
+  // Copies are variables of this loop, so that short ones are in them.
+  const own = `${text}`;
+  let count = 0;
+  let small: u8 = 0;
+  for (let i = 0; i < own.length; i++) {
+    if (own[i] == 'a') count++;
+    if (own[i] == 'b') small++;
+  }
+  const expected = text.length == 1000 ? 200 : (text.length + 2) / 3;
+  if (count != expected) wrong++;
+  if (text.length < 1000 && small as i64 != (text.length + 1) / 3) wrong++;
+  if (vowels(own) != vowels(text)) wrong++;
+  const row: Row = { name: `${text}`, note: `${text}` };
+  if (same(row, text.length) != text.length) wrong++;
+  const copy = bytes(`${text}`);
+  if (copy.length != text.length) wrong++;
+  for (let i = 0; i < copy.length; i++) if (copy[i] != text[i]) wrong++;
+}
+print(`${wrong} wrong`);
+
+const row: Row = { name: `${texts[5]}`, note: `${texts[7]}` };
+print(same(row, 5));
+print(same(row, 6));
+//= 0 wrong
+//= 5
+//! 12: Index 5 is outside a text of length 5

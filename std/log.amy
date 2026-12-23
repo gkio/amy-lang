@@ -101,7 +101,7 @@ struct Inspector {
     this.trying = false;
     if (!this.full) return false;
     this.full = false;
-    this.text._bytes.length = start;
+    this.text._cut(start);
     return true;
   }
 
@@ -118,7 +118,7 @@ struct Inspector {
     const fits = !this.trying || this.text.length - this.line <= LINE
       || this.line + lengthOf(this.text.slice(this.line, this.text.length), LINE) == this.text.length;
     if (fits && this.text.length <= BYTES) return;
-    this.text._bytes.length = start;
+    this.text._cut(start);
     this.full = true;
     if (!this.trying) this.text.push("… cut off");
   }

@@ -186,7 +186,7 @@ struct Reader {
       } else {
         const plain = "\"\\/bfnrt".indexOf(__text(__address(this.text[this.at + 1]), 1));
         if (plain == null) throw this.unexpected("one of \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u");
-        text._bytes.push("\"\\/\u{8}\u{c}\n\r\t"[plain]);
+        text._add(1)[0] = "\"\\/\u{8}\u{c}\n\r\t"[plain];
         this.at += 2;
       }
       const start = this.at;
@@ -207,6 +207,7 @@ struct Reader {
         else this.at = start;
       }
       if (code >> 11 == 0xd800 >> 11) code = 0xfffd;
+      text._outside(4);
       mut bytes = text._bytes;
       if (code < 0x80) { bytes.push(code as u8); return; }
       if (code < 0x800) bytes.push((0xc0 | code >> 6) as u8);
@@ -387,8 +388,14 @@ function copyShort(from: Ptr<u8>, length: i64): string {
   if (length == 0) return text;
   const room = (length + 15) & -16;
   unsafe {
-    const to = malloc(room);
-    if (to == null) panic("out of memory");
+    if (length < 24) {
+      const start = __address(text) as Ptr<u8>;
+      memcpy(start, from, 16);
+      if (length > 16) memcpy(__address(start[16]), __address(from[16]), 8);
+      start[23] = (128 + length) as u8;
+      return text;
+    }
+    const to = takeBox(room);
     if (length > 64) memcpy(to, from, length);
     else for (let at = 0; at < length; at += 16) memcpy(__address(to[at]), __address(from[at]), 16);
     __write(text._bytes, { _items: to, length: length, _room: room });
@@ -435,9 +442,11 @@ struct Seen {
 
 /// Exchanges the comma in front of the first item for the opening bracket.
 function finishList(mut out: string, start: i64, first: u8, last: u8) {
-  if (out.length == start) out._bytes.push(first);
-  else out._bytes[start] = first;
-  out._bytes.push(last);
+  unsafe {
+    if (out.length == start) out._add(1)[0] = first;
+    else out._bytes[start] = first;
+    out._add(1)[0] = last;
+  }
 }
 
 extend bool {
@@ -481,7 +490,7 @@ extend string {
 
   _writeJson(mut out: string) {
     // With zeros at the end, here as well.
-    out._bytes.reserve(this.length + 18);
+    out._outside(this.length + 18);
     out.push("\"");
     unsafe {
       const to = __address(out._bytes._items[out.length]);
@@ -505,10 +514,10 @@ function escapeRest(mut out: string, text: string) {
     const byte = text[at];
     const letter = byte < " " ? "uuuuuuuubtnufruuuuuuuuuuuuuuuuuu"[byte] : byte;
     out.push("\\");
-    out._bytes.push(letter);
+    unsafe { out._add(1)[0] = letter; }
     if (letter == "u") {
       out.push(byte < 16 ? "000" : "001");
-      out._bytes.push("0123456789abcdef"[byte & 15]);
+      unsafe { out._add(1)[0] = "0123456789abcdef"[byte & 15]; }
     }
     const next = nextSpecial(text, at + 1);
     out.push(text.slice(at + 1, next));

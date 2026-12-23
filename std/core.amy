@@ -120,17 +120,70 @@ export struct Array<T> {
   }
 
   mut drop() {
-    if (this._room == 0) return;
+    if (this._room <= 0) return;
     this._dropItems();
-    unsafe { free(this._items as Ptr<u8>); }
+    unsafe { freeBox(this._items as Ptr<u8>, this._room * __size<T>()); }
   }
 }
 
+/// How many bytes a text can have that is stored in place.
+const MOST_INSIDE = 23;
+
 /// UTF-8 text. Lengths and positions count bytes.
+///
+/// Most texts are short. Up to 23 bytes are stored here, in place of the array, and the last byte is then 128 plus
+/// their number, which makes `_room` negative. A borrow, `length` and `[i]` work for both. What changes `_bytes` has
+/// to call `_outside` first.
 export struct String {
   _bytes: u8[]
 
-  mut push(text: string) { this._bytes._append(text._bytes); }
+  mut push(text: string) { unsafe { memcpy(this._add(text.length), text._bytes._items, text.length); } }
+
+  /// Makes the text longer by `count` bytes, and returns where they are for the caller to fill in.
+  mut _add(count: i64): Ptr<u8> {
+    unsafe {
+      const start = __address(this) as Ptr<u8>;
+      mut array = (start as Ptr<u8[]>)[0];
+      const length = this.length;
+      if (array._room < 0 && length + count <= MOST_INSIDE) {
+        array._room += count << 56;
+        return __address(start[length]);
+      }
+      if (array._room < length + count) this._outside(count);
+      array.length = length + count;
+      return __address(array._items[length]);
+    }
+  }
+
+  /// Moves the text to memory of its own, if it is not there yet, with room for `more` bytes after it.
+  mut _outside(more: i64) {
+    __noInline();
+    unsafe {
+      mut array = (__address(this) as Ptr<u8[]>)[0];
+      const length = this.length;
+      if (array._room > 0) { array.reserve(more); return; }
+      // What grew once probably does so again.
+      const least = length > 0 && length + more < 48 ? 48 : length + more;
+      const grown = grow(this._bytes._items, length, 0, least);
+      __write(array, { _items: grown.items, length: length, _room: grown.room });
+    }
+  }
+
+  /// Keeps the memory, if there is any.
+  mut _clear() {
+    unsafe {
+      mut array = (__address(this) as Ptr<u8[]>)[0];
+      if (array._room > 0) array.length = 0; else __write(this, "");
+    }
+  }
+
+  /// Forgets what comes after the first `length` bytes.
+  mut _cut(length: i64) {
+    unsafe {
+      mut array = (__address(this) as Ptr<u8[]>)[0];
+      if (array._room < 0) array._room -= (this.length - length) << 56; else array.length = length;
+    }
+  }
 
   slice(from: i64, to: i64): ref string {
     const bytes = this._bytes.slice(from, to);
@@ -202,8 +255,20 @@ export struct String {
 
   repeat(count: i64): string {
     let result = "";
-    result._bytes.reserve(this.length * count);
-    for (let i = 0; i < count; i++) result.push(this);
+    if (count <= 0 || this.length == 0) return result;
+    const length = this.length * count;
+    if (length / count != this.length) panic("text too large");
+    unsafe {
+      const to = result._add(length);
+      memcpy(to, this._bytes._items, this.length);
+      // What is there already is copied as a whole, which doubles it.
+      let done = this.length;
+      while (done < length) {
+        const more = done < length - done ? done : length - done;
+        memcpy(__address(to[done]), to, more);
+        done += more;
+      }
+    }
     return result;
   }
 
@@ -364,10 +429,10 @@ export struct Map<K, V> {
         this._used = kept;
         this._deleted = [];
       }
-      const memory = realloc(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
-      free(this._places as Ptr<u8>);
+      const memory = enlarge(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
+      release(this._places as Ptr<u8>, (this._mask + 1) * 4);
       const empty = calloc(places, 4);
-      if (memory == null || empty == null) stopNow("out of memory");
+      if (empty == null) stopNow("out of memory");
       this._entries = memory as Ptr<Entry<K, V>>;
       this._places = empty as Ptr<u32>;
       this._mask = places - 1;
@@ -391,8 +456,8 @@ export struct Map<K, V> {
     if (this._mask == 0) return;
     this._dropEntries();
     unsafe {
-      free(this._entries as Ptr<u8>);
-      free(this._places as Ptr<u8>);
+      release(this._entries as Ptr<u8>, (this._mask + 1) / 2 * __size<Entry<K, V>>());
+      release(this._places as Ptr<u8>, (this._mask + 1) * 4);
     }
   }
 }
@@ -472,14 +537,17 @@ function fourBytes(bytes: Ptr<u8>, at: i64): u64 {
 /// boxes of one size. A page keeps a list of its free boxes, and new ones come from one page as long as it has any.
 /// So what is made together is stored together, also after many others were freed in any order.
 ///
-/// ponytail: a page is never used for another size or given back. Count its boxes once a program needs that.
+/// A page without any boxes in use is given back, so that its memory can serve something else.
 struct Page {
-  /// Another page with free boxes of this size.
+  /// Other pages with free boxes of this size.
   next: Ptr<Page>
+  previous: Ptr<Page>
   /// The first free box. Each holds the address of the next.
   free: Ptr<Ptr<u8>>
   /// Where the part begins that was never used.
   unused: i64
+  /// How many boxes are in use, and one more while new boxes come from this page.
+  used: i64
   /// Whether new boxes come from this page, or will once those before it are full.
   offered: bool
 }
@@ -487,19 +555,28 @@ struct Page {
 /// Where new boxes of one size come from: this page, and then those.
 struct Shelf { page: Ptr<Page>, others: Ptr<Page> }
 
+/// Empty pages that are kept, since a program that frees much often needs it again.
+struct Spares {
+  first: Ptr<Page>
+  count: i32
+  /// Whether a large block was made larger. See `release`.
+  hasGrown: bool
+}
+
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
 const PAGE = 65536;
-/// Pages are taken from the system this many at a time.
-const PAGES = 16;
+const MOST_SPARES = 16;
 /// Of larger boxes, too few would fit in a page.
 const LARGEST_BOX = 1024;
+const LARGE_BLOCK = 4194304;
 
 /// Whether boxes come from pages. Not in programs with several threads, since a page belongs to one, nor in those that
 /// check their own use of memory.
 extern function amy_hasPages(): bool;
-/// The `Shelf` of every size, in steps of 8 bytes. The first has pages without a size yet, from `page` up to `others`.
+/// The `Shelf` of every size, in steps of 8 bytes. In place of the first are the `Spares`.
 extern function amy_shelves(): Ptr<Shelf>;
 extern function aligned_alloc(step: i64, size: i64): Ptr<u8>;
+extern function amy_giveBack(memory: Ptr<u8>, size: i64): void;
 
 function takeBox(size: i64): Ptr<u8> {
   unsafe {
@@ -508,18 +585,37 @@ function takeBox(size: i64): Ptr<u8> {
     if (page == null || page[0].free == null) return firstBox(size);
     const box = page[0].free;
     page[0].free = box[0] as Ptr<Ptr<u8>>;
+    page[0].used += 1;
     return box as Ptr<u8>;
   }
 }
 
 function freeBox(box: Ptr<u8>, size: i64) {
   unsafe {
-    if (!amy_hasPages() || size > LARGEST_BOX) { free(box); return; }
+    if (!amy_hasPages() || size > LARGEST_BOX) { release(box, size); return; }
     const page = __address(box[-((box as i64) & (PAGE - 1))]) as Ptr<Page>;
     const slot = box as Ptr<Ptr<u8>>;
     slot[0] = page[0].free as Ptr<u8>;
     page[0].free = slot;
-    if (!page[0].offered) offer(page, size);
+    page[0].used -= 1;
+    if (!page[0].offered || page[0].used == 0) sortIn(page, size);
+  }
+}
+
+/// Makes a block larger that is not from a page.
+function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
+  unsafe {
+    if (amy_hasPages() && size >= LARGE_BLOCK) (amy_shelves() as Ptr<Spares>)[0].hasGrown = true;
+    return present(realloc(memory, size));
+  }
+}
+
+/// Frees memory that is not from a page. Once a block of about 5 MiB has grown, macOS 27 keeps its memory after `free`
+/// without using it again, unless the program says before that it does not need the contents.
+function release(memory: Ptr<u8>, size: i64) {
+  unsafe {
+    if (size >= LARGE_BLOCK && (!amy_hasPages() || (amy_shelves() as Ptr<Spares>)[0].hasGrown)) amy_giveBack(memory, size);
+    free(memory);
   }
 }
 
@@ -530,9 +626,13 @@ function firstBox(size: i64): Ptr<u8> {
     const room = (size + 7) / 8 * 8;
     mut shelf = amy_shelves()[room / 8];
     if (shelf.page == null || shelf.page[0].unused + room > PAGE) {
-      if (shelf.page != null) shelf.page[0].offered = false;
-      shelf.page = shelf.others == null ? newPage() : shelf.others;
-      shelf.others = shelf.page[0].next;
+      if (shelf.page != null) { shelf.page[0].offered = false; shelf.page[0].used -= 1; }
+      if (shelf.others == null) shelf.page = newPage();
+      else {
+        shelf.page = shelf.others;
+        leaveShelf(mut shelf, shelf.page);
+      }
+      shelf.page[0].used += 1;
     }
     if (shelf.page[0].free == null) divide(shelf.page, room);
     return takeBox(size);
@@ -558,32 +658,48 @@ function divide(page: Ptr<Page>, room: i64) {
 
 function newPage(): Ptr<Page> {
   unsafe {
-    mut spare = amy_shelves()[0];
-    if (spare.page == spare.others) {
-      const memory = present(aligned_alloc(PAGE, PAGE * PAGES));
-      spare.page = memory as Ptr<Page>;
-      spare.others = __address(memory[PAGE * PAGES]) as Ptr<Page>;
-    }
-    const page = spare.page;
-    spare.page = __address((page as Ptr<u8>)[PAGE]) as Ptr<Page>;
-    page[0] = { next: null, free: null, unused: __size<Page>(), offered: true };
+    mut spares = (amy_shelves() as Ptr<Spares>)[0];
+    let page = spares.first;
+    if (page == null) page = present(aligned_alloc(PAGE, PAGE)) as Ptr<Page>;
+    else { spares.first = page[0].next; spares.count -= 1; }
+    page[0] = { next: null, previous: null, free: null, unused: __size<Page>(), used: 0, offered: true };
     return page;
   }
 }
 
-/// Notes that there are free boxes again in a page that was full.
-function offer(page: Ptr<Page>, size: i64) {
+/// Called when a page that was full has a free box again, or when none of its boxes are in use any more.
+function sortIn(page: Ptr<Page>, size: i64) {
   __noInline();
   unsafe {
     mut shelf = amy_shelves()[(size + 7) / 8];
-    page[0].next = shelf.others;
-    page[0].offered = true;
-    shelf.others = page;
+    if (!page[0].offered) {
+      page[0].next = shelf.others;
+      page[0].previous = null;
+      if (shelf.others != null) shelf.others[0].previous = page;
+      shelf.others = page;
+      page[0].offered = true;
+      return;
+    }
+    leaveShelf(mut shelf, page);
+    mut spares = (amy_shelves() as Ptr<Spares>)[0];
+    if (spares.count >= MOST_SPARES) { free(page as Ptr<u8>); return; }
+    page[0].next = spares.first;
+    spares.first = page;
+    spares.count += 1;
+  }
+}
+
+/// Takes a page out of the list of `others`.
+function leaveShelf(mut shelf: Shelf, page: Ptr<Page>) {
+  unsafe {
+    const next = page[0].next;
+    if (next != null) next[0].previous = page[0].previous;
+    if (page[0].previous == null) shelf.others = next; else page[0].previous[0].next = next;
   }
 }
 
 function present(memory: Ptr<u8>): Ptr<u8> {
-  if (memory == null) panic("out of memory");
+  if (memory == null) stopNow("out of memory");
   return memory;
 }
 
@@ -606,9 +722,12 @@ function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
   // `least` is negative if adding to the length overflowed.
   if (least < 0 || more > 9223372036854775807 / __size<T>()) stopNow("the array is too large");
   unsafe {
-    const moved = realloc(room > 0 ? items as Ptr<u8> : null, more * size);
-    if (moved == null) stopNow("out of memory");
-    if (room == 0 && length > 0) memcpy(moved, items as Ptr<u8>, length * size);
+    const old = items as Ptr<u8>;
+    // Memory from a page cannot grow where it is.
+    if (room * size > LARGEST_BOX || !amy_hasPages() && room > 0) return { items: enlarge(old, more * size) as Ptr<T>, room: more };
+    const moved = takeBox(more * size);
+    if (length > 0) memcpy(moved, old, length * size);
+    if (room > 0) freeBox(old, room * size);
     return { items: moved as Ptr<T>, room: more };
   }
 }
@@ -793,7 +912,7 @@ function sortBy<T, N>(mut xs: T[], compare: (a: T, b: T) => N) {
     let rounds = 0;
     for (let rest = length; rest > 1; rest /= 2) rounds += 2;
     quicksort(xs._items, length, spare, rounds, compare);
-    free(spare as Ptr<u8>);
+    freeBox(spare as Ptr<u8>, (length + 16) * __size<T>());
   }
 }
 
@@ -1080,21 +1199,20 @@ function decimal(mut out: string, value: f64, bits: u64, precision: u64, least: 
 /// Digits are written eight at a time, over the end of the number. Where a text has no room for that, they are written
 /// next to it first, so that it never gets more memory than the number needs.
 function add(mut out: string, most: i64, write: (to: Ptr<u8>) => i64) {
-  mut bytes = out._bytes;
-  // The first memory of a text has 16 bytes, which is enough for most.
-  if (bytes._room == 0) bytes.reserve(8);
+  unsafe {
+    mut bytes = (__address(out) as Ptr<u8[]>)[0];
+    if (bytes._room - out.length < most) { addAside(mut out, write); return; }
+    bytes.length += write(__address(bytes._items[bytes.length]));
+  }
+}
+
+function addAside(mut out: string, write: (to: Ptr<u8>) => i64) {
+  __noInline();
   unsafe {
     let aside: FortyBytes = __zero();
-    const fits = bytes._room - bytes.length >= most;
-    const to = fits ? __address(bytes._items[bytes.length]) : __address(aside) as Ptr<u8>;
-    const length = write(to);
-    if (!fits) {
-      bytes.reserve(length);
-      const end = __address(bytes._items[bytes.length]);
-      // Copying a fixed length is faster.
-      if (length <= 16 && bytes._room - bytes.length >= 16) memcpy(end, to, 16); else memcpy(end, to, length);
-    }
-    bytes.length += length;
+    const from = __address(aside) as Ptr<u8>;
+    const length = write(from);
+    memcpy(out._add(length), from, length);
   }
 }
 
@@ -1162,9 +1280,42 @@ extend f32 {
 }
 extend u64 {
   format(mut out: string) {
-    if (this < 10) out._bytes.push(this as u8 + 48);
-    else if (this < 100000000) add(mut out, 8, (to) => writeFirst(to, this));
-    else add(mut out, 24, (to) => writeLong(to, this));
+    if (this < 100000000) pushDigits(mut out, this);
+    else pushLong(mut out, this);
+  }
+}
+
+function pushNegative(mut out: string, n: i64) {
+  __noInline();
+  out.push("-");
+  (-n as u64).format(mut out);
+}
+
+/// Apart from the others, so that those are short enough to become a part of their callers.
+function pushLong(mut out: string, n: u64) {
+  __noInline();
+  add(mut out, 24, (to) => writeLong(to, n));
+}
+
+/// Adds `n`, which has up to eight digits.
+function pushDigits(mut out: string, n: u64) {
+  const digits = eightDigits(n);
+  // The last digit stays even if it is 0.
+  const zeros = trailingZeros(digits | 1 << 56) / 8;
+  const text = characters(digits) >> (zeros * 8) as u64;
+  const count = 8 - zeros;
+  unsafe {
+    const to = out._add(count);
+    if (count >= 4) {
+      // Two halves that may overlap.
+      const last = text >> ((count - 4) * 8) as u64;
+      memcpy(to, __address(text) as Ptr<u8>, 4);
+      memcpy(__address(to[count - 4]), __address(last) as Ptr<u8>, 4);
+    } else {
+      to[0] = text as u8;
+      if (count > 1) to[1] = (text >> 8) as u8;
+      if (count > 2) to[2] = (text >> 16) as u8;
+    }
   }
 }
 
@@ -1186,11 +1337,7 @@ function writeLong(to: Ptr<u8>, n: u64): i64 {
 }
 
 extend i64 {
-  format(mut out: string) {
-    if (this < 0) out.push("-");
-    // The smallest i64 has no positive counterpart, but its wrapped bits read as u64 do.
-    (this < 0 ? -this as u64 : this as u64).format(mut out);
-  }
+  format(mut out: string) { if (this < 0) pushNegative(mut out, this); else (this as u64).format(mut out); }
 }
 extend i8 { format(mut out: string) { (this as i64).format(mut out); } }
 extend i16 { format(mut out: string) { (this as i64).format(mut out); } }
@@ -1354,7 +1501,9 @@ function printLine(own line: string) {
     if (line.length > 65536) { writeAll(1, line._bytes); return; }
     output.text.push(line);
     if (output.terminal == 1) flush();
-    line._bytes.clear();
+    line._clear();
+    // Enough for most lines. It stays, so this happens once.
+    if ((__address(line) as Ptr<u8[]>)[0]._room <= 0) line._outside(100);
     output.line = line;
   }
 }
@@ -1365,7 +1514,7 @@ function flush() {
     mut text = amy_output()[0].text;
     if (text.length == 0) return;
     writeAll(1, text._bytes);
-    text._bytes.clear();
+    text._clear();
   }
 }
 
