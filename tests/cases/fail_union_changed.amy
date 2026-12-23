@@ -1,0 +1,25 @@
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+function circle(): Shape { return { radius: 1.0 } }
+function square(mut shape: Shape) { shape = { side: 1.0 } }
+function f1() { let s = circle(); if (s instanceof Circle) { s = { side: 1.0 }; print(s.radius) } }
+function f2() { let s = circle(); if (s instanceof Circle) { square(mut s); print(s.radius) } }
+function f3() { let s = circle(); if (s instanceof Circle) { mut same: Shape = s; same = { side: 1.0 }; print(s.radius) } }
+function f4() { let s = circle(); if (s instanceof Circle) { for (const i of [1, 2]) { print(s.radius); s = { side: 1.0 } } } }
+function f5() { let s = circle(); if (s instanceof Circle) { [1, 2].forEach(i => { print(s.radius); s = { side: 1.0 } }) } }
+function f6() { let s = circle(); if (s instanceof Circle) { [1, 2].forEach(i => { s = { side: 1.0 } }); print(s.radius) } }
+function f7() { let s = circle(); switch (s) { case Circle: { s = { side: 1.0 }; print(s.radius) }; default: print(1) } }
+function f8() { let s = circle(); if (!(s instanceof Circle)) s = circle(); print(s.radius) }
+function f9() { let s = circle(); while (s instanceof Circle) { if (s.radius > 0.5) break; s = { side: 1.0 } }; print(s.side) }
+function g1() { let some: Shape | null = circle(); if (some instanceof Circle) { some = null; print(some.radius) } }
+//! 6: this can be Circle or Square
+//! 7: this can be Circle or Square
+//! 8: this can be Circle or Square
+//! 9: this can be Circle or Square
+//! 10: this can be Circle or Square
+//! 11: this can be Circle or Square
+//! 12: this can be Circle or Square
+//! 13: this can be Circle or Square
+//! 14: this can be Circle or Square
+//! 15: this may be null

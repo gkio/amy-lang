@@ -1,0 +1,14 @@
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+function circle(): Shape { return { radius: 1.0 } }
+type Id = i64 | string
+type Thing = Shape | Id
+function f1(s: Shape) { print(s instanceof string) }
+function f2(n: i64) { print(n instanceof string) }
+function f3(text: string) { print(text instanceof string) }
+function f4(thing: Thing) { print(thing instanceof i64) }
+//! 7: this is never string, but Circle or Square
+//! 8: this is never string, but i64
+//! 9: this is always string
+//! 10: this is never i64, but Shape or Id

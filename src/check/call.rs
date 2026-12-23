@@ -210,12 +210,22 @@ impl Checker<'_> {
             Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
             Some((decl, targs)) => {
                 self.require_visible(name, self.decls[decl].module, at)?;
+                // Where a function can do this, the call says `mut`, and nothing that was known holds any more.
+                let this = &self.decls[decl].func.params[0];
+                if this.mode == Mode::Mut && this.replaced && self.types.is_union(self.present(base.ty)) {
+                    let ty = self.show(base.ty);
+                    return err(at, format!("`{name}` replaces `this`, which no method of `{ty}` can; use a function with a `mut` parameter"));
+                }
                 Ok(Target { decl, targs, receiver: Some(base) })
             }
-            None => {
-                self.require_present(&base)?;
-                err(at, format!("{} has no method `{name}`", self.show(base.ty)))
-            }
+            None => match base.k {
+                // The union has it, and not the member that this is known to be.
+                K::Member(whole, _) if self.types.is_union(whole.ty) => self.method(*whole, name, at),
+                _ => {
+                    self.require_one(&base)?;
+                    err(at, format!("{} has no method `{name}`", self.show(base.ty)))
+                }
+            },
         }
     }
 
@@ -274,8 +284,8 @@ impl Checker<'_> {
             let before = self.types.snapshot();
             let ret = if let T::Ref(inner) = *self.types.kind(ret) { inner } else { ret };
             let part = if self.types.nullable(ret).is_some() { hint } else { self.types.payload(hint) };
-            // A plain `T` where `U | null` is wanted could be either `U` or all of it.
-            let unclear = part != hint && matches!(self.types.kind(ret), T::Var(_));
+            // A plain `T` where `U | null` is wanted could be either `U` or all of it, and a member where a union is.
+            let unclear = (part != hint || self.types.is_union(part)) && matches!(self.types.kind(ret), T::Var(_));
             if unclear || !self.types.unify(ret, part) {
                 self.types.rollback(before);
             }
@@ -375,7 +385,15 @@ impl Checker<'_> {
         if marked || e.is_place() || self.chooses(&e) {
             self.require_mutable(&e, !marked)?;
         }
-        Ok(self.borrow(e, true))
+        Ok(if marked { self.borrow(e, true) } else { self.lend(e, true) })
+    }
+
+    /// Borrows `e` for a function that was not given it as `mut`. That cannot replace a union, so what is known holds.
+    fn lend(&mut self, e: E, exclusive: bool) -> E {
+        let known = self.types.is_union(e.ty).then(|| self.f.known.clone());
+        let e = self.borrow(e, exclusive);
+        self.f.known = known.unwrap_or_else(|| std::mem::take(&mut self.f.known));
+        e
     }
 
     fn pass_to(&mut self, param: &Param, e: E) -> Res<E> {
@@ -393,7 +411,7 @@ impl Checker<'_> {
         if exclusive && !new {
             self.require_mutable(&e, within)?;
         }
-        Ok(if ty == e.ty { e } else { self.borrow(e, exclusive) })
+        Ok(if ty == e.ty { e } else { self.lend(e, exclusive) })
     }
 }
 

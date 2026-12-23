@@ -1,0 +1,12 @@
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+function circle(): Shape { return { radius: 1.0 } }
+extend Shape {
+  // The call does not show it, and can be in a loop where it is known what the value is.
+  mut turn() { this.become() }
+  mut become() { this = { side: 1.0 } }
+}
+let s = circle()
+if (s instanceof Circle) { for (const i of [1, 2]) { print(s.radius); s.turn() } }
+//! 7: `become` replaces `this`, which no method of `Shape` can; use a function with a `mut` parameter

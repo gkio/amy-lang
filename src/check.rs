@@ -13,7 +13,7 @@ use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::Name;
 use crate::pool::Id;
 use crate::source::{err, Diag, Res, Span};
-use crate::types::{Ty, Types, ARRAY, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
+use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,9 @@ const MAX_TYPE_DEPTH: u32 = 32;
 
 /// Depth alone does not stop code that branches into two larger types at every level.
 const MAX_INSTANCES: usize = 1 << 16;
+
+/// How many types are looked at to find what a union can be. Only one that contains itself has more, which is refused.
+const MAX_LEAVES: usize = 1 << 12;
 
 /// The modules that every program can use without importing them. They are loaded first, in this order.
 pub const EVERYWHERE: [&str; 2] = ["core", "json"];
@@ -68,7 +71,7 @@ pub struct Shapes {
     pub fields: HashMap<Ty, Fields>,
     /// Structs that contain themselves by way of a choice. In every choice, these are stored in a box: memory of their
     /// own, of which the choice only holds the address.
-    recursive: HashSet<Ty>,
+    pub recursive: HashSet<Ty>,
     /// For types with a `drop` method, the function it became.
     pub drops: HashMap<Ty, usize>,
     /// Whether each of these types needs dropping. Remembered, since a small type can contain the
@@ -135,6 +138,7 @@ fn attempt(modules: &[Loaded], implied: &HashSet<Implied>) -> Result<Result<Prog
         decls: Vec::new(),
         structs: Vec::new(),
         enums: Vec::new(),
+        unions: Vec::new(),
         constants: Vec::new(),
         extends: Vec::new(),
         shapes: Shapes::default(),
@@ -195,6 +199,8 @@ struct Checker<'a> {
     decls: Vec<Decl<'a>>,
     structs: Vec<Group<&'a Struct>>,
     enums: Vec<&'a Enum>,
+    /// With the module that declares each.
+    unions: Vec<(&'a Union, usize)>,
     constants: Vec<Constant>,
     extends: Vec<Group<&'a Extend>>,
     shapes: Shapes,
@@ -246,6 +252,7 @@ enum Item {
     Func(usize),
     Struct(usize),
     Enum(usize),
+    Union(usize),
     /// Index into `constants`.
     Const(usize),
 }
@@ -307,7 +314,6 @@ struct Frame {
     /// For each enclosing loop, whether a `break` leaves it.
     loops: Vec<bool>,
     in_unsafe: bool,
-    /// Locals of type `T | null` that cannot be null at this point.
     known: Known,
     /// Variables of a `for...in`, with the field that each is the name of.
     keys: Vec<(L, Name)>,
@@ -321,7 +327,9 @@ struct Frame {
     outer: Option<Box<Outer>>,
 }
 
-type Known = Vec<L>;
+/// What locals are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
+/// counting from 1.
+type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
@@ -411,9 +419,10 @@ impl<'a> Checker<'a> {
         self.is_object(t) || matches!(self.types.kind(t), T::Closure(..))
     }
 
-    /// Whether `t` is an array or a struct of the program: something that two names can stand for in JavaScript.
+    /// Whether `t` is an array, a struct of the program or a union, which can be one: something that two names can stand
+    /// for in JavaScript.
     fn is_object(&self, t: Ty) -> bool {
-        matches!(self.types.kind(t), T::Struct(id, _) if *id != STRING)
+        matches!(self.types.kind(t), T::Struct(id, _) if *id != STRING) || self.types.is_union(t)
     }
 
     fn in_unsafe(&self) -> bool {
@@ -475,6 +484,13 @@ impl<'a> Checker<'a> {
                     self.errors.push(Diag::new(e.span, "an enum can have up to 256 members"));
                 }
             }
+            for u in &m.unions {
+                self.define(u.name, Item::Union(self.unions.len()), u.exported, u.span);
+                self.unions.push((u, id));
+                if u.members.len() > 255 {
+                    self.errors.push(Diag::new(u.span, "a `type` can have up to 255 members"));
+                }
+            }
             // A file comes after those it imports.
             for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {
                 for (name, span) in &import.names {
@@ -498,6 +514,14 @@ impl<'a> Checker<'a> {
             if self.structs[id].decl.tparams.is_empty() {
                 let ty = self.types.add(T::Struct(id, Vec::new()));
                 let result = self.complete(ty, self.structs[id].decl.span);
+                self.errors.extend(result.err());
+            }
+        }
+        for id in 0..self.unions.len() {
+            let union = self.unions[id].0;
+            if union.tparams.is_empty() {
+                let ty = self.types.add(T::Union(id, Vec::new()));
+                let result = self.complete(ty, union.span);
                 self.errors.extend(result.err());
             }
         }
@@ -762,7 +786,7 @@ impl<'a> Checker<'a> {
             Mode::Own => ty,
             Mode::Borrow => match *self.types.kind(ty) {
                 T::Closure(id, _) if self.closures[id].exclusive => self.types.add(T::Mut(ty)),
-                T::Struct(..) | T::Option(_) | T::Closure(..) => self.types.add(T::Ref(ty)),
+                T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => self.types.add(T::Ref(ty)),
                 _ => ty,
             },
         }
@@ -830,7 +854,7 @@ impl<'a> Checker<'a> {
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
         let by_value = signature.params.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
-        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_))) {
+        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..))) {
             // Fields are reordered, and C has its own rules for passing structs in registers.
             return err(func.span, "extern functions cannot take or return structs");
         }
@@ -901,6 +925,7 @@ impl<'a> Checker<'a> {
     fn show(&self, t: Ty) -> String {
         let name = |t: &T| match t {
             T::Struct(id, _) => self.structs[*id].decl.name.to_string(),
+            T::Union(id, _) => self.unions[*id].0.name.to_string(),
             T::Enum(id) => self.enums[*id].name.to_string(),
             _ => unreachable!("only these have names of their own"),
         };
@@ -930,7 +955,7 @@ impl<'a> Checker<'a> {
             self.types.resolve(inner);
         }
         let inner = self.types.head(inner);
-        if matches!(self.types.kind(inner), T::Struct(..) | T::Option(_) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
+        if matches!(self.types.kind(inner), T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -954,6 +979,7 @@ impl<'a> Checker<'a> {
             (Some(_), _) => 0,
             _ if name.text() == "Ptr" => 1,
             (None, Some(Item::Struct(id))) => self.structs[id].decl.tparams.len(),
+            (None, Some(Item::Union(id))) => self.unions[id].0.tparams.len(),
             (None, Some(Item::Enum(_))) => 0,
             _ => return err(t.span, format!("unknown type `{name}`")),
         };
@@ -966,6 +992,7 @@ impl<'a> Checker<'a> {
         match (plain, self.lookup(name)) {
             (Some(ty), _) => Ok(ty),
             (None, Some(Item::Struct(id))) => Ok(self.types.add(T::Struct(id, args))),
+            (None, Some(Item::Union(id))) => Ok(self.types.add(T::Union(id, args))),
             (None, Some(Item::Enum(id))) => Ok(self.types.add(T::Enum(id))),
             _ => unreachable!("handled above"),
         }
@@ -973,18 +1000,25 @@ impl<'a> Checker<'a> {
 
     /// Names and types of the fields of a struct or the members of a choice; none for other types.
     fn fields(&mut self, t: Ty) -> Res<Fields> {
-        let (id, args) = match self.types.kind(t).clone() {
-            T::Struct(id, args) => (id, args),
-            T::Option(inner) => return Ok(Rc::new([(Name::new("value"), inner)])),
-            _ => return Ok(Rc::new([])),
-        };
         if let Some(fields) = self.shapes.fields.get(&t) {
             return Ok(fields.clone());
         }
-        let Group { decl, module, .. } = self.structs[id];
-        let env = decl.tparams.iter().copied().zip(args).collect();
+        let member = Name::new("(member)");
+        let (args, module, tparams, fields) = match self.types.kind(t).clone() {
+            T::Struct(id, args) => {
+                let Group { decl, module, .. } = self.structs[id];
+                (args, module, &decl.tparams, decl.fields.clone())
+            }
+            T::Union(id, args) => {
+                let (decl, module) = self.unions[id];
+                (args, module, &decl.tparams, decl.members.iter().map(|t| (member, *t)).collect())
+            }
+            T::Option(inner) => return Ok(Rc::new([(member, inner)])),
+            _ => return Ok(Rc::new([])),
+        };
+        let env = tparams.iter().copied().zip(args).collect();
         let fields = self.within(module, env, |c| {
-            decl.fields.iter().map(|(name, t)| Ok((*name, c.ty(*t)?))).collect::<Res<Vec<_>>>()
+            fields.into_iter().map(|(name, t)| Ok((name, c.ty(t)?))).collect::<Res<Vec<_>>>()
         })?;
         Ok(fields.into())
     }
@@ -1006,7 +1040,7 @@ impl<'a> Checker<'a> {
             {
                 return err(span, format!("the keys of a map are text or whole numbers, and not {}", self.show(args[0])));
             }
-            if !matches!(self.types.kind(t), T::Struct(..) | T::Option(_)) {
+            if !matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..)) {
                 found.extend(self.types.kind(t).parts());
                 continue;
             }
@@ -1014,6 +1048,11 @@ impl<'a> Checker<'a> {
             for part in fields.iter().map(|(_, field)| field).chain(self.types.kind(t).parts()) {
                 self.can_be_stored(*part, span)?;
                 found.push(*part);
+            }
+            if self.types.is_union(t)
+                && let Some((_, twice)) = fields.iter().enumerate().find_map(|(i, f)| fields[..i].contains(f).then_some(f))
+            {
+                return err(span, format!("{} can be {} in two ways, so nothing could tell which", self.show(t), self.show(*twice)));
             }
             self.shapes.fields.insert(t, fields);
             if let T::Struct(id, targs) = self.types.kind(t).clone()
@@ -1076,6 +1115,12 @@ impl<'a> Checker<'a> {
             let value = self.coerce(e, inner)?;
             return Ok(node(K::Choice(0, value.into()), want, span));
         }
+        if self.types.is_union(want) {
+            let (i, span) = (self.member_for(&e, want)?, e.span);
+            let member = self.fields(want)?[i].1;
+            let value = self.coerce(e, member)?;
+            return Ok(node(K::Choice(i, value.into()), want, span));
+        }
         if let (K::Str(text), true) = (&e.k, self.types.head(want) == U8) {
             if let [byte] = text.text().as_bytes() {
                 return Ok(node(K::Int(*byte as i128), U8, e.span));
@@ -1092,8 +1137,75 @@ impl<'a> Checker<'a> {
             return Ok(node(K::Cast(e.into()), want, span));
         }
         let numeric = |t| self.types.is_int(t) || self.types.is_float(t);
-        let hint = if numeric(e.ty) && numeric(want) { "; convert it with `as`" } else { "" };
+        let hint = if numeric(e.ty) && numeric(want) {
+            "; convert it with `as`"
+        } else if self.types.is_union(e.ty) && self.fields(e.ty)?.iter().any(|(_, member)| *member == want) {
+            "; find out with `instanceof` or `switch` first"
+        } else {
+            ""
+        };
         err(e.span, format!("expected {}, found {}{hint}", self.show(want), self.show(e.ty)))
+    }
+
+    /// The member of a union that a value becomes: the one of its own type, or else the only one it can be converted to.
+    fn member_for(&mut self, e: &E, union: Ty) -> Res<usize> {
+        let members = self.fields(union)?;
+        // As everywhere, a whole number is an `i64` if nothing else is said.
+        let own = if self.types.is_int_var(e.ty) { I64 } else { self.types.head(e.ty) };
+        if let Some(i) = members.iter().position(|(_, member)| *member == own) {
+            return Ok(i);
+        }
+        let mut fitting = Vec::new();
+        for (i, (_, member)) in members.iter().enumerate() {
+            if self.leaves(*member)?.into_iter().any(|leaf| self.fits(e, leaf)) {
+                fitting.push(i);
+            }
+        }
+        match fitting[..] {
+            [i] => Ok(i),
+            [] => err(e.span, format!("expected {}, found {}", self.show(union), self.show(e.ty))),
+            [a, b, ..] => {
+                let [a, b] = [a, b].map(|i| self.show(members[i].1));
+                err(e.span, format!("this could become {a} or {b}; say which, as in `... as {a}`"))
+            }
+        }
+    }
+
+    /// The members of a union, with those of a union among them in its place. Any other type is its own only one.
+    fn leaves(&mut self, t: Ty) -> Res<Vec<Ty>> {
+        let (mut all, mut next) = (vec![t], 0);
+        // One that contains itself is refused elsewhere, but could be looked at here before.
+        while next < all.len().min(MAX_LEAVES) {
+            if self.types.is_union(all[next]) {
+                for (_, member) in self.fields(all[next])?.iter() {
+                    if !all.contains(member) {
+                        all.push(*member);
+                    }
+                }
+            }
+            next += 1;
+        }
+        all.retain(|t| !self.types.is_union(*t));
+        Ok(all)
+    }
+
+    /// Whether `coerce` can turn `e` into a `want`, which is no union.
+    fn fits(&mut self, e: &E, want: Ty) -> bool {
+        self.types.can_unify(e.ty, want) || self.types.widens(e.ty, want)
+            || matches!(e.k, K::Int(_)) && self.types.is_float(want)
+            || self.types.nullable(want).is_some_and(|inner| e.ty == NULL || self.fits(e, inner))
+    }
+
+    /// Brings two operands to a common type. If a union is wanted, they can be different members of it.
+    fn join_as(&mut self, a: E, b: E, hint: Option<Ty>) -> Res<(E, E)> {
+        match hint {
+            Some(want) if a.ty != b.ty && self.types.is_union(self.types.payload(want)) => {
+                // Where a borrow is returned, the hint does not say that it can be null.
+                let null = [a.ty, b.ty].contains(&NULL) && self.types.nullable(want).is_none();
+                if null { self.join(a, b) } else { Ok((self.coerce(a, want)?, self.coerce(b, want)?)) }
+            }
+            _ => self.join(a, b),
+        }
     }
 
     /// Brings two operands to a common type.

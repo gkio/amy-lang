@@ -1,0 +1,2 @@
+type Maybe = i64 | null
+//! 1: `null` cannot be part of a `type`; write `Maybe | null` where there may be none

@@ -22,6 +22,8 @@ pub enum T {
     Option(Ty),
     /// A struct declaration applied to type arguments.
     Struct(usize, Vec<Ty>),
+    /// A union declaration applied to type arguments: one of several types.
+    Union(usize, Vec<Ty>),
     /// An enum declaration. Its values are stored as `u8`.
     Enum(usize),
     /// One arrow function, and the type arguments of the function it is written in. Every arrow has a type of
@@ -35,7 +37,7 @@ impl T {
     pub fn parts(&self) -> &[Ty] {
         match self {
             T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) => std::slice::from_ref(a),
-            T::Struct(_, args) | T::Closure(_, args) => args,
+            T::Struct(_, args) | T::Union(_, args) | T::Closure(_, args) => args,
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => &[],
         }
     }
@@ -148,7 +150,11 @@ impl Types {
 
     /// Whether a value of type `t` is one of several, or null.
     pub fn is_choice(&self, t: Ty) -> bool {
-        matches!(self.kind(t), T::Option(_))
+        matches!(self.kind(t), T::Option(_) | T::Union(..))
+    }
+
+    pub fn is_union(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Union(..))
     }
 
     /// What `t` accepts besides `null`.
@@ -161,7 +167,7 @@ impl Types {
         match self.kind(t) {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
             T::Option(inner) => self.is_borrow(*inner),
-            T::Struct(..) | T::Ptr(_) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
+            T::Struct(..) | T::Union(..) | T::Ptr(_) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
         }
     }
 
@@ -200,6 +206,7 @@ impl Types {
             T::Mut(a) => T::Mut(f(self, a)),
             T::Option(a) => T::Option(f(self, a)),
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
+            T::Union(id, args) => T::Union(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => return self.head(t),
         };
@@ -300,11 +307,19 @@ impl Types {
             | (T::Ref(x), T::Ref(y))
             | (T::Mut(x), T::Mut(y))
             | (T::Option(x), T::Option(y)) => self.unify(x, y),
-            (T::Struct(i, xs), T::Struct(j, ys)) => {
+            (T::Struct(i, xs), T::Struct(j, ys)) | (T::Union(i, xs), T::Union(j, ys)) => {
                 i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
             _ => false,
         }
+    }
+
+    /// Whether `unify` would succeed.
+    pub fn can_unify(&mut self, a: Ty, b: Ty) -> bool {
+        let before = self.snapshot();
+        let same = self.unify(a, b);
+        self.rollback(before);
+        same
     }
 
     /// Whether every value of `from` is exactly representable in `to`.
@@ -318,7 +333,7 @@ impl Types {
         }
     }
 
-    /// `name` finds that of a struct or an enum.
+    /// `name` finds that of a struct, a union or an enum.
     pub fn show(&self, t: Ty, name: &dyn Fn(&T) -> String) -> String {
         self.show_nested(t, name, 0)
     }
@@ -338,8 +353,8 @@ impl Types {
             T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Option(_)) => format!("({})[]", show(&args[0])),
             T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
             T::Struct(STRING, _) => "string".into(),
-            t @ T::Struct(_, args) if args.is_empty() => name(t),
-            t @ T::Struct(_, args) => format!("{}<{}>", name(t), list(args)),
+            t @ (T::Struct(_, args) | T::Union(_, args)) if args.is_empty() => name(t),
+            t @ (T::Struct(_, args) | T::Union(_, args)) => format!("{}<{}>", name(t), list(args)),
             t @ T::Enum(_) => name(t),
             T::Closure(..) => "a function".into(),
             T::Var(v) if self.vars[*v].int => "integer".into(),

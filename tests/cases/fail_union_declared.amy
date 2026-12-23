@@ -1,0 +1,9 @@
+type Twice = i64 | string | i64
+type Either<A, B> = A | B
+function same(e: Either<i64, i64>) {}
+type Endless = Endless | i64
+struct Node { next: Node, value: i64 }
+//! 1: Twice can be i64 in two ways, so nothing could tell which
+//! 3: Either<i64, i64> can be i64 in two ways
+//! 4: `Endless` contains itself, so it would have infinite size
+//! 5: `Node` contains itself, so it would have infinite size

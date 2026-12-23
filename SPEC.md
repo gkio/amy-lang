@@ -30,7 +30,7 @@ circle. Only the entry file's top-level statements run. A file that is imported 
 | `string` | UTF-8 text |
 | `T[]` | an array |
 | `T \| null` | a `T`, or nothing |
-| a struct, an enum | see below |
+| a struct, an enum, one of several types | see below |
 | `Ptr<T>` | an unchecked address, for `unsafe` code |
 
 Types are written after a colon and usually inferred. Every expression has one type, known when the
@@ -420,10 +420,80 @@ This follows `if`, `else`, `&&`, `||`, `!`, `?:`, loops and early exits. Assigni
 variable usable as well; assigning `null`, or passing it as `mut`, ends that. It works for variables,
 not for fields: put `node.next` in a `const` first.
 
+## One of several types
+
+`type` names a value that can be of one type or another. A `switch` or `instanceof` finds out which, and from there on
+the variable is of that type:
+
+```ts
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+
+function area(shape: Shape): f64 {
+  switch (shape) {
+    case Circle: return 3.14 * shape.radius * shape.radius
+    case Square: return shape.side * shape.side
+  }
+}
+
+function describe(shape: Shape | null): string {
+  if (shape instanceof Circle) return `circle of ${shape.radius}`
+  if (shape == null) return "nothing"
+  return `square of ${shape.side}`            // what is left
+}
+
+const shapes: Shape[] = [{ radius: 1.0 }, { side: 2.0 }]
+for (const shape of shapes) print(area(shape))
+print(shapes[0].radius)                       // error: this can be Circle or Square
+```
+
+- Any types can be members: `type Id = i64 | string`. They can be generic, as in `type Result<T> = T | Failure`, and
+  contain the type itself, which makes a tree of different nodes. `null` is not one of them; write `Shape | null` where
+  it is needed.
+- A value of a member becomes a `Shape` where one is wanted. An object becomes the struct with exactly its fields. If
+  there are two, `{ side: 2.0 } as Square` says which.
+- Only a `type` can have members that are not null: `function show(id: i64 | string)` is an error.
+- What is known about a variable ends when it gets another value or is passed as `mut`, as with `null`.
+- `extend Shape { ... }` adds methods to all of them. Such a method can change what is in `this`, but not make it a
+  different `Shape`, since the call would not show that. A function with a `mut` parameter can.
+- If a member is a `type` as well, a first `switch` finds that, and a second one what it is.
+- A value takes as much memory as its largest member and a byte that says which it is, rounded up as for a struct.
+
+Unlike in TypeScript, the members keep their names while the program runs, so there is no need for a field like
+`kind: "circle"`.
+
 ## Control flow
 
-`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in
-JavaScript. `switch` does not exist.
+`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in JavaScript.
+
+`switch` compares a value with each `case`, or finds out [which type it has](#one-of-several-types). Only the first
+`case` that fits runs, and none after it, so it needs no `break`:
+
+```ts
+enum Light { Red, Yellow, Green }
+
+function wait(light: Light): i64 {
+  switch (light) {
+    case Light.Red: return 30
+    case Light.Yellow: return 3
+    case Light.Green: return 0
+  }
+}
+
+for (const word of ["if", "while", "x"]) {
+  switch (word) {
+    case "if": case "while": print("keyword")
+    default: print("name")
+  }
+}
+
+switch (Light.Red) { case Light.Red: print(1) }   // error: this `switch` has no `case` for Light.Yellow and Light.Green
+```
+
+There has to be a `case` for everything that an enum, a `bool`, a `T | null` or one of several types can be, or a
+`default`. So a new member shows every place that has to handle it. A `break` can be written as the last statement of a
+`case`, where it changes nothing. `continue` goes on with the loop around the `switch`.
 
 `for (const key in object)` goes through the fields of a struct. `key` is the name of the field and `object[key]` the
 field itself. In a generic function, that works for every struct.
@@ -518,8 +588,8 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["a","b"]}
 - An error has the code `BAD_JSON` and says where it is: ``line 3, column 7: expected a number, found `x` ``. Numbers have
   to fit: `300` is no `u8`, and `1.5` no `i64`.
 - Objects and arrays can contain each other up to 128 levels deep.
-- As in JavaScript, infinity and NaN become `null`, and a member of an enum its number. An enum cannot be read yet, nor
-  can a value whose type is not known before.
+- As in JavaScript, infinity and NaN become `null`, and a member of an enum its number. An enum cannot be read yet, and
+  one of several types neither read nor written.
 - A struct with private fields can only be read and written by other code of its file.
 
 Errors from the operating system say what failed and why, as in `cannot open notes.txt: No such file or directory`. Their

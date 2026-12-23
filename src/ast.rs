@@ -8,6 +8,7 @@ pub struct Ast {
     pub exprs: Pool<Expr>,
     pub fields: Pool<(Name, Id<Expr>)>,
     pub arrows: Pool<Arrow>,
+    pub arms: Pool<Arm>,
     pub stmts: Pool<Stmt>,
     pub types: Pool<TyExpr>,
     /// Every name that is given a new value, passed as `mut` or has another `mut` name, with the
@@ -22,6 +23,7 @@ pub struct Module {
     pub funcs: Vec<Func>,
     pub structs: Vec<Struct>,
     pub enums: Vec<Enum>,
+    pub unions: Vec<Union>,
     pub extends: Vec<Extend>,
     /// Top-level statements: the program body of the entry module, and constants.
     pub main: Vec<Stmt>,
@@ -48,6 +50,15 @@ pub struct Struct {
 pub struct Enum {
     pub name: Name,
     pub members: Vec<Name>,
+    pub exported: bool,
+    pub span: Span,
+}
+
+/// `type Shape = Circle | Square`: one of several types.
+pub struct Union {
+    pub name: Name,
+    pub tparams: Vec<Name>,
+    pub members: Vec<TyExpr>,
     pub exported: bool,
     pub span: Span,
 }
@@ -147,6 +158,7 @@ pub enum StmtKind {
     ForEntries { key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block },
     /// `for (const k in x)`: unrolled over the fields of a struct at compile time.
     ForIn { name: Name, object: Id<Expr>, body: Block },
+    Switch(Id<Expr>, List<Arm>),
     Return(Option<Id<Expr>>),
     Break,
     Continue,
@@ -155,6 +167,20 @@ pub enum StmtKind {
     Try { body: Block, name: Option<Name>, handler: Block },
     Block(Block),
     Unsafe(Block),
+}
+
+/// `case a: case b: ...` in a `switch`, or `default: ...`, which has no labels.
+pub struct Arm {
+    pub labels: Vec<Label>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy)]
+pub enum Label {
+    Type(TyExpr),
+    /// A value, or the name of a type. Which one it is depends on what the name stands for.
+    Value(Id<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -210,6 +236,8 @@ pub enum ExprKind {
     Assign(Option<BinOp>, Id<Expr>, Id<Expr>),
     Cond(Id<Expr>, Id<Expr>, Id<Expr>),
     Cast(Id<Expr>, Id<TyExpr>),
+    /// `a instanceof T`
+    Is(Id<Expr>, Id<TyExpr>),
     Member(Id<Expr>, Name),
     Index(Id<Expr>, Id<Expr>),
     Call(Id<Expr>, List<Expr>),

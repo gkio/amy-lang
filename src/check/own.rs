@@ -391,7 +391,7 @@ impl Pass<'_, '_> {
                 Ok(rest)
             }
             // Without the value, nothing is left of the whole but the box it was in.
-            K::Member(whole, i) => {
+            K::Member(whole, i) if !self.is_text(e.ty) || self.is_text(whole.ty) => {
                 let outer = self.take(whole)?;
                 let boxed = self.c.shapes.is_boxed(whole.ty, *i);
                 let free = boxed.then(|| node(K::Free(again(e).into()), VOID, e.span));

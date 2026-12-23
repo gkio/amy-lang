@@ -1,0 +1,195 @@
+// One of several types: `instanceof` and `switch` find out which.
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+struct Label { text: string, at: i64 }
+type Shape = Circle | Square | Label
+
+function area(shape: Shape): f64 {
+  switch (shape) {
+    case Circle: return shape.radius * shape.radius * 3.0
+    case Square: return shape.side * shape.side
+    case Label: return 0.0
+  }
+}
+const shapes: Shape[] = [{ radius: 2.0 }, { side: 3.0 }, { text: "hi", at: 4 }]
+for (const shape of shapes) print(area(shape))
+//= 12
+//= 9
+//= 0
+
+function describe(shape: Shape): string {
+  if (shape instanceof Label) return `${shape.text} at ${shape.at}`
+  // What is left is a circle or a square, and after this only a square.
+  if (shape instanceof Circle) return `circle ${shape.radius}`
+  return `square ${shape.side}`
+}
+print(`${describe(shapes[0])}, ${describe(shapes[1])}, ${describe(shapes[2])}`)
+//= circle 2, square 3, hi at 4
+
+// A union that contains itself.
+struct Number { value: i64 }
+struct Add { left: Expr, right: Expr }
+struct Negate { of: Expr }
+type Expr = Number | Add | Negate
+
+function evaluate(e: Expr): i64 {
+  switch (e) {
+    case Number: return e.value
+    case Add: return evaluate(e.left) + evaluate(e.right)
+    case Negate: return -evaluate(e.of)
+  }
+}
+function number(value: i64): Expr { return { value } }
+const sum: Expr = { left: number(1), right: { of: { left: number(2), right: number(3) } } }
+print(evaluate(sum))
+//= -4
+
+extend Expr {
+  format(mut out: string) {
+    switch (this) {
+      case Number: out.push(`${this.value}`)
+      case Add: out.push(`(${this.left} + ${this.right})`)
+      case Negate: out.push(`-${this.of}`)
+    }
+  }
+}
+print(sum)
+//= (1 + -(2 + 3))
+
+// Changed in place, moved out and replaced.
+function double(e: Expr) {
+  switch (e) {
+    case Number: e.value *= 2
+    case Add: { double(e.left); double(e.right) }
+    case Negate: double(e.of)
+  }
+}
+function simplify(own e: Expr): Expr {
+  switch (e) {
+    case Negate: {
+      let inner = e.of
+      if (inner instanceof Negate) return simplify(inner.of)
+      return { of: simplify(inner) }
+    }
+    default: return e
+  }
+}
+let tree: Expr = { of: { of: { of: { of: { left: number(1), right: { of: number(7) } } } } } }
+double(tree)
+print(tree)
+tree = simplify(tree)
+print(tree)
+//= ----(2 + -14)
+//= (2 + -14)
+
+// Unions of other types, that can be null, generic ones, and unions in unions.
+type Id = i64 | string
+function show(id: Id | null): string {
+  switch (id) {
+    case null: return "none"
+    case i64: return `number ${id + 1}`
+    case string: return `text ${id.length}`
+  }
+}
+print(`${show(null)}, ${show(41)}, ${show("abc")}`)
+//= none, number 42, text 3
+
+type Result<T, E> = Ok<T> | Failed<E>
+struct Ok<T> { value: T }
+struct Failed<E> { reason: E }
+function half(n: i64): Result<i64, string> {
+  if (n % 2 != 0) return { reason: `${n} is odd` }
+  return { value: n / 2 }
+}
+for (const n of [10, 7]) {
+  const result = half(n)
+  if (result instanceof Ok<i64>) print(result.value)
+  else print(result.reason)
+}
+//= 5
+//= 7 is odd
+
+type Thing = Shape | Id | bool
+function isText(id: Id): bool { return id instanceof string }
+const things: Thing[] = [{ side: 1.5 }, 3, "x", true, { text: "y", at: 0 }]
+for (const thing of things) {
+  switch (thing) {
+    case Shape: print(area(thing))
+    case Id: print(isText(thing))
+    case bool: print(thing ? "yes" : "no")
+  }
+}
+//= 2.25
+//= false
+//= true
+//= yes
+//= 0
+
+// Numbers, text and enums. Only the first that fits runs, with or without `break`.
+enum Color { Red, Green, Blue }
+function name(color: Color): string {
+  switch (color) {
+    case Color.Red: return "red"
+    case Color.Green:
+    case Color.Blue: return "not red"
+  }
+}
+print(`${name(Color.Red)}, ${name(Color.Blue)}`)
+//= red, not red
+function kind(n: i64): string {
+  let out = ""
+  switch (n) {
+    case 0:
+      out = "zero"
+      break
+    case 1:
+    case 2: {
+      out = "few"
+      break
+    }
+    default: out = "many"
+  }
+  return out
+}
+print(`${kind(0)} ${kind(2)} ${kind(9)}`)
+//= zero few many
+for (const word of ["while", "if", "x"]) {
+  switch (word) {
+    case "if": case "while": print(`${word}!`)
+  }
+  switch (word.length) { case 1: continue; default: print(word.length) }
+}
+//= while!
+//= 5
+//= if!
+//= 2
+function level(color: Color | null): i64 {
+  switch (color) {
+    case null: return -1
+    case Color.Green: return 5
+    default: return 0
+  }
+}
+print(level(null) + level(Color.Green) * 10 + level(Color.Blue))
+//= 49
+
+// What is known holds for both ways of a condition, and until the variable gets another value.
+let some: Shape | null = null
+print(some instanceof Circle)
+some = { radius: 1.0 }
+if (some instanceof Circle && some.radius > 0.5) some.radius += 1.0
+if (!(some instanceof Circle)) print("no")
+else print(some.radius)
+if (some == null || some instanceof Square || some instanceof Label) print("no")
+else print(some.radius)
+some = { side: 4.0 }
+print(some instanceof Square ? some.side : 0.0)
+const chosen: Shape = shapes.length > 9 ? { radius: 1.0 } : { side: 2.0 }
+print(area(chosen))
+print([{ radius: 1.0 } as Shape, { side: 1.0 } as Square].length)
+//= false
+//= 2
+//= 2
+//= 4
+//= 4
+//= 2

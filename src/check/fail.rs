@@ -80,7 +80,7 @@ impl Checker<'_> {
         let b = self.expr(b, hint.or(Some(a.ty)))?;
         self.f.known = before;
         self.forget_changed(span);
-        let (a, b) = self.join(a, b)?;
+        let (a, b) = self.join_as(a, b, hint)?;
         let ty = if a.ty == NEVER { b.ty } else { a.ty };
         let unused = self.unbox(error, span)?;
         let handler = node(K::Seq(vec![unused], b.into()), ty, span);

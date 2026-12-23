@@ -44,8 +44,8 @@ struct Capture {
     local: L,
     outer: L,
     changed: bool,
-    /// Whether it is known not to be null whenever the function runs.
-    present: bool,
+    /// What it is known not to be whenever the function runs.
+    known: Vec<usize>,
 }
 
 impl Checker<'_> {
@@ -219,21 +219,23 @@ impl Checker<'_> {
         if let Some(c) = self.captures().iter().find(|c| self.f.locals[c.local].name == name) {
             return Some(c.local);
         }
-        let (outer, variable, known) = self.outside(|c| {
+        let (outer, variable, mut known) = self.outside(|c| {
             let l = c.local(name)?;
-            Some((l, Local { ty: c.place_of(l, span).ty, ..c.f.locals[l] }, c.is_known(l)))
+            Some((l, Local { ty: c.place_of(l, span).ty, ..c.f.locals[l] }, c.excluded(l)))
         })?;
         // The function can run again after a change further down in it.
-        let present = known && self.changed(span).iter().all(|(_, changed)| *changed != name);
+        known.retain(|tag| self.lasts(variable, *tag, span));
         let local = self.f.locals.len();
         self.f.locals.push(Local { binding: Binding::Captured, ..variable });
-        self.f.outer.as_mut()?.captures.push(Capture { local, outer, changed: false, present });
+        self.f.outer.as_mut()?.captures.push(Capture { local, outer, changed: false, known });
         Some(local)
     }
 
-    /// Whether a local of type `T | null` cannot be null at this point.
-    pub(super) fn is_known(&self, l: L) -> bool {
-        self.f.known.contains(&l) || self.captures().iter().any(|c| c.local == l && c.present)
+    /// What a local is known not to be at this point; see `Known`.
+    pub(super) fn excluded(&self, l: L) -> Vec<usize> {
+        let here = self.f.known.iter().filter(|(known, _)| *known == l).map(|(_, tag)| *tag);
+        let around = self.captures().iter().filter(|c| c.local == l).flat_map(|c| &c.known);
+        here.chain(around.copied()).collect()
     }
 
     /// Checks that the outer variable `l` stands for may be changed, as in `require_mutable`, and notes that it is.

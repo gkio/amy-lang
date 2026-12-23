@@ -1,0 +1,203 @@
+// Unions in arrays, maps, functions of the library and loops.
+struct Circle { radius: f64, name: string }
+struct Square { side: f64 }
+type Shape = Circle | Square | string | f64
+const xs: Shape[] = [{ radius: 1.0, name: "one" }, { side: 2.0 }, "text", 2.5]
+const g = xs.find(s => s instanceof Circle)
+if (g instanceof Circle) print(g.name)
+const names = xs.map(s => {
+  switch (s) {
+    case Circle: return s.name
+    case string: return s
+    default: return "?"
+  }
+})
+print(names.join(" "))
+print(xs.every(s => !(s instanceof Square)))
+print(xs.some(s => s instanceof f64))
+const m = new Map<string, Shape>()
+m.set("a", { side: 3.0 })
+m.set("b", "text")
+m.set("a", { side: 4.0 })
+for (const [key, value] of m) {
+  switch (value) {
+    case Square: print(`${key} ${value.side}`)
+    case string: print(`${key} ${value}`)
+    default: print("never")
+  }
+}
+let ys: Shape[] = []
+ys.push("a")
+ys.push({ side: 1.0 })
+ys[0] = 3.0
+ys.push({ radius: 3.0, name: "x" })
+const last = ys.pop()
+if (last instanceof Square) print(last.side)
+print(ys.length)
+let zs: Shape[] = [1.0]
+zs.push("b")
+print(zs[1] instanceof string)
+let slot: Shape | null = null
+for (const x of xs) if (x instanceof Square) slot = x
+print(slot instanceof Square ? slot.side : -1.0)
+function pick(xs: Shape[], n: i64): Shape {
+  if (n == 0) return 1.5
+  if (n == 1) return "word"
+  if (n == 2) return n > 5 ? "many" : { side: 9.0 }
+  return n > 3 ? 7.5 : "x"
+}
+for (const i of [0, 1, 2, 3, 4]) {
+  const p = pick(xs, i)
+  switch (p) {
+    case f64: print(p * 2.0)
+    case string: print(p + "!")
+    case Square: print(p.side)
+    case Circle: print(p.name)
+  }
+}
+
+// Values without a name, looked at in every round.
+type Part = Circle | Square
+function make(n: i64): Part { return n < 3 ? { radius: 1.0, name: "abcdefghijklmnopqrstuvwxyz".repeat(2) } : { side: 1.0 } }
+let n = 0
+while (make(n) instanceof Circle) n++
+print(n)
+for (let i = 0; make(i) instanceof Circle && i < 2; i++) { if (!(make(i) instanceof Circle)) print("no"); else print(i) }
+for (let i = 1; i < 4; i++) {
+  switch (make(i)) { case Circle: { if (i == 1) continue } case Square: print("square") }
+}
+const made = [make(0), make(5)]
+print(made[0] instanceof Circle)
+print(made[1] instanceof Circle ? "circle" : "square")
+const lengths = made.map(x => x instanceof Circle ? x.name.length : 0)
+print(lengths)
+function early(from: i64): i64 {
+  let n = from
+  for (;;) { switch (make(n)) { case Circle: return n; default: n -= 1 } }
+}
+print(early(6))
+function side(part: Part | null): f64 {
+  switch (part) {
+    case Circle: return part.radius
+    case null: return 0.0
+    default: print("a square")
+  }
+  return part.side
+}
+print(side(make(4)) + side(make(0)) * 10.0 + side(null))
+
+// Text in a union can be used again after it was given away, like any other.
+type Id = i64 | string
+function show(id: Id): string { switch (id) { case string: return id; case i64: return `${id}` } }
+function makeId(n: i64): Id { return n == 0 ? n : "abcdefghijklmnopqrstuvwxyz".repeat(n) }
+let words: string[] = []
+for (const i of [0, 2]) {
+  let id = makeId(i)
+  if (id instanceof string) {
+    words.push(id)
+    let own = id
+    own += "!"
+    words.push(own)
+  }
+  print(show(id).length)
+}
+let final: Id = "x"
+if (final instanceof string) { final += "yz"; words[0] = final }
+print(`${show(final)} ${words[0]} ${words[1].length}`)
+
+// The length of an array and a number can be at the same address, one after the other.
+struct Pair { a: i64, b: i64 }
+type Either = i64[] | Pair
+function old(mut e: Either, n: i64): i64 {
+  __noInline()
+  if (e instanceof i64[]) {
+    const length = e.length
+    e = { a: n, b: n + 1 }
+    if (e instanceof Pair) e.b = 5
+    return length
+  }
+  return -1
+}
+function loop(mut e: Either, n: i64): i64 {
+  __noInline()
+  let sum = 0
+  for (let i = 0; i < n; i++) {
+    if (e instanceof i64[]) { sum += e.length; e = { a: i, b: 100 } }
+    else if (e instanceof Pair) { sum += e.b; e = [i, i, i] }
+  }
+  return sum
+}
+let e: Either = [1, 2, 3]
+print(old(mut e, 7))
+e = [1, 2]
+print(loop(mut e, 5))
+print(e instanceof Pair ? e.b : -1)
+e = [1, 2]
+print(loop(mut e, 4))
+print(e instanceof i64[] ? e.length : -1)
+
+// A method that replaces a number or null ends what a `switch` found out.
+extend bool { mut turn() { this.become() }
+  mut become() { this = !this } }
+let flag = true
+let maybe: i64 | null = null
+extend i64 | null { mut fill() { this = 5 } }
+switch (maybe) {
+  case null: for (const i of [1, 2]) {
+    switch (maybe) { case null: print("null"); case i64: print(maybe) }
+    maybe.fill()
+  }
+  case i64: print("no")
+}
+let empty: i64 | null = null
+switch (empty) {
+  case null: {
+    empty.fill()
+    switch (empty) { case null: print("still null"); case i64: print(empty + 1) }
+  }
+  case i64: print("no")
+}
+switch (flag) {
+  case true: for (const i of [1, 2]) {
+    switch (flag) { case true: print("yes"); case false: print("no") }
+    flag.turn()
+  }
+  case false: print("no")
+}
+//= one
+//= one ? text ?
+//= false
+//= true
+//= a 4
+//= b text
+//= 2
+//= true
+//= 2
+//= 3
+//= word!
+//= 9
+//= x!
+//= 15
+//= 3
+//= 0
+//= 1
+//= square
+//= true
+//= square
+//= [52, 0]
+//= 2
+//= a square
+//= 11
+//= 1
+//= 52
+//= xyz xyz 53
+//= 3
+//= 208
+//= 100
+//= 205
+//= 3
+//= null
+//= 5
+//= 6
+//= yes
+//= no

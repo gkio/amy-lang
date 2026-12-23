@@ -1,0 +1,2 @@
+function show(id: i64 | string) {}
+//! 1: expected `null`; other choices need a name, as in `type Shape = Circle | Square`

@@ -2,7 +2,7 @@
 use crate::ast::{BinOp, UnOp};
 use crate::check::{Extern, Program};
 use crate::hir::{Callee, Function, Intrinsic, E, K};
-use crate::layout::{layouts, scalar, Layout};
+use crate::layout::{layouts, scalar, sharing, Layout};
 use crate::powers::powers_of_ten;
 use crate::source::{Sources, Span};
 use crate::types::{Ty, BOOL, NEVER, T, VOID};
@@ -109,8 +109,9 @@ clean:
 /// `sanitize` makes the program check its own memory accesses while it runs.
 pub fn generate(program: &Program, sources: &Sources, sanitize: bool) -> String {
     let layouts = layouts(&program.types, &program.shapes);
+    let sharing = sharing(&program.types, &program.shapes);
     let attributes = if sanitize { "nounwind sanitize_address" } else { "nounwind" };
-    let mut g = Gen { p: program, sanitize, attributes, layouts, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
+    let mut g = Gen { p: program, sanitize, attributes, layouts, sharing, sources, module: PRELUDE.to_string() + HELPERS, strings: 0, declared: HashSet::from(["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", POWERS].map(String::from)), known: HashSet::new(), wanted: Vec::new(), code: Code::default() };
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
@@ -146,6 +147,8 @@ struct Gen<'a> {
     /// Attributes of every generated function.
     attributes: &'static str,
     layouts: HashMap<Ty, Layout>,
+    /// Types whose values can be where one of another type was.
+    sharing: HashSet<Ty>,
     sources: &'a Sources,
     module: String,
     strings: u32,
@@ -380,7 +383,7 @@ impl Gen<'_> {
             T::Float(32) => "float",
             T::Float(_) => "double",
             T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
-            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Option(_) | T::Closure(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -696,7 +699,7 @@ impl Gen<'_> {
     fn drop_function(&mut self, ty: Ty, boxed: bool) {
         self.code = Code::default();
         let (program, in_box) = (self.p, boxed.then_some(ty));
-        if program.types.nullable(ty).is_some() {
+        if program.types.is_choice(ty) {
             self.drop_choice("%p", ty, in_box);
         } else {
             if let Some(id) = program.shapes.drops.get(&ty) {
@@ -704,7 +707,7 @@ impl Gen<'_> {
                 emit!(self, "call void {}(ptr %p)", self.symbol(*id));
             }
             let fields = &program.shapes.fields[&ty];
-            let last = fields.iter().rposition(|(_, field)| self.is_boxed(*field));
+            let last = fields.iter().rposition(|(_, field)| self.holds_box(*field));
             for (i, (_, field)) in fields.iter().enumerate() {
                 if Some(i) != last && program.shapes.needs_drop(*field) {
                     let address = self.field("%p", ty, i);
@@ -732,25 +735,41 @@ impl Gen<'_> {
         emit!(self, "ret void");
     }
 
-    /// Drops the `T | null` at `address` and ends the function. What is in a box is dropped by a jump to another
-    /// function and not by a call, so that a list can be of any length without running out of stack.
+    /// Drops the choice at `address` and ends the function. What is in a box is dropped by a jump to another function and
+    /// not by a call, so that a list can be of any length without running out of stack.
     fn drop_choice(&mut self, address: &str, ty: Ty, boxed: Option<Ty>) {
-        let inner = self.p.types.nullable(ty).expect("the only choice");
-        let present = self.is_member(address, ty, 0);
-        let [some, none] = ["some", "none"].map(|l| self.name(l));
-        emit!(self, "br i1 {present}, label %{some}, label %{none}");
-        self.label(some);
-        if self.is_boxed(ty) {
-            self.want(Wanted::DropBox(inner));
-            let value = self.member(address, ty);
-            if let Some(ty) = boxed {
-                self.free_box("%p", ty);
+        // A union that is null has the tag 0, which none of its members has.
+        let ty = self.nullable_union(ty).unwrap_or(ty);
+        let members = self.p.shapes.fields[&ty].iter().enumerate().map(|(i, (_, member))| (i, *member));
+        let ways: Vec<_> = members.filter(|(i, member)| self.is_boxed(ty, *i) || self.p.shapes.needs_drop(*member)).collect();
+        let ways: Vec<_> = ways.into_iter().map(|(i, member)| (i, member, self.name("member"))).collect();
+        let none = self.name("none");
+        match self.layouts[&ty].tag {
+            Some(tag) => {
+                let tag = self.offset(address, tag);
+                let tag = self.op(format_args!("load i8, ptr {tag}"));
+                let ways: String = ways.iter().map(|(i, _, label)| format!(" i8 {}, label %{label}", i + 1)).collect();
+                emit!(self, "switch i8 {tag}, label %{none} [{ways} ]");
             }
-            emit!(self, "musttail call void @dropBox.{}(ptr {value})", inner.0);
-            emit!(self, "ret void");
-        } else {
-            self.drop_at(inner, address);
-            self.end_drop(boxed);
+            None => {
+                let present = self.is_member(address, ty, 0);
+                emit!(self, "br i1 {present}, label %{}, label %{none}", ways[0].2);
+            }
+        }
+        for (i, member, label) in ways {
+            self.label(label);
+            if self.is_boxed(ty, i) {
+                self.want(Wanted::DropBox(member));
+                let value = self.member(address, ty, i);
+                if let Some(ty) = boxed {
+                    self.free_box("%p", ty);
+                }
+                emit!(self, "musttail call void @dropBox.{}(ptr {value})", member.0);
+                emit!(self, "ret void");
+            } else {
+                self.drop_at(member, address);
+                self.end_drop(boxed);
+            }
         }
         self.label(none);
         self.end_drop(boxed);
@@ -768,7 +787,8 @@ impl Gen<'_> {
         let number = matches!(self.p.types.kind(e.ty), T::Int { .. } | T::Float { .. });
         match &e.k {
             K::Field(array, _) if matches!(self.p.types.kind(array.ty), T::Struct(crate::types::ARRAY, _)) => HEADER,
-            K::Field(..) if number => NUMBER,
+            // The length of an array can have been where the number is now.
+            K::Field(base, _) if number && !self.sharing.contains(&base.ty) => NUMBER,
             // Not through a `Ptr`, which unsafe code can point anywhere.
             K::Index(array, _) if number && self.p.types.is_slice(array.ty) => NUMBER,
             _ => "",
@@ -819,11 +839,16 @@ impl Gen<'_> {
                 }
                 K::Null => return self.mark(e.ty, 0, to),
                 K::Choice(i, value) => {
-                    if self.is_boxed(e.ty) {
-                        return self.box_value(value, to);
+                    if self.is_boxed(e.ty, *i) {
+                        self.box_value(value, to);
+                    } else {
+                        self.write(value, to);
                     }
-                    self.write(value, to);
-                    return self.mark(e.ty, i + 1, to);
+                    // Without a tag, the address of the box tells, and in a union that can be null, the tag of the union.
+                    if self.layouts[&e.ty].tag.is_some() && self.nullable_union(e.ty).is_none() {
+                        self.mark(e.ty, i + 1, to);
+                    }
+                    return String::new();
                 }
                 K::Closure(captures) => {
                     for (i, borrow) in captures.iter().enumerate() {
@@ -868,9 +893,19 @@ impl Gen<'_> {
         self.offset(base, self.layout(of).unwrap().offsets[index])
     }
 
-    /// Whether a value of type `ty` is a `T | null` that keeps its value in a box.
-    fn is_boxed(&self, ty: Ty) -> bool {
-        self.p.types.is_choice(ty) && self.p.shapes.is_boxed(ty, 0)
+    fn is_boxed(&self, choice: Ty, i: usize) -> bool {
+        self.p.shapes.is_boxed(choice, i)
+    }
+
+    /// Whether a value of type `ty` is a choice, and can have its value in a box.
+    fn holds_box(&self, ty: Ty) -> bool {
+        let ty = self.nullable_union(ty).unwrap_or(ty);
+        self.p.types.is_choice(ty) && (0..self.p.shapes.fields[&ty].len()).any(|i| self.is_boxed(ty, i))
+    }
+
+    /// The union in a `Union | null`, which is stored in the same way.
+    fn nullable_union(&self, ty: Ty) -> Option<Ty> {
+        self.p.types.nullable(ty).filter(|inner| self.p.types.is_union(*inner))
     }
 
     /// Whether the choice at `address` is its member `i`.
@@ -881,12 +916,14 @@ impl Gen<'_> {
         };
         let tag = self.offset(address, tag);
         let tag = self.op(format_args!("load i8, ptr {tag}"));
-        self.op(format_args!("icmp eq i8 {tag}, {}", i + 1))
+        // For a `T | null`, that it is not null. If the value is a union, the tag also says which member that is.
+        let nullable = self.p.types.nullable(ty).is_some();
+        if nullable { self.op(format_args!("icmp ne i8 {tag}, 0")) } else { self.op(format_args!("icmp eq i8 {tag}, {}", i + 1)) }
     }
 
-    /// Where the value of the `T | null` at `address` is.
-    fn member(&mut self, address: &str, ty: Ty) -> String {
-        if self.is_boxed(ty) { self.op(format_args!("load ptr, ptr {address}")) } else { address.to_string() }
+    /// Where the value of the choice at `address` is, which is its member `i`.
+    fn member(&mut self, address: &str, ty: Ty, i: usize) -> String {
+        if self.is_boxed(ty, i) { self.op(format_args!("load ptr, ptr {address}")) } else { address.to_string() }
     }
 
     /// Notes at `to` which member a choice is, counting from 1. For null, that is 0.
@@ -936,9 +973,9 @@ impl Gen<'_> {
                     // The checker made sure of this; see that it did.
                     let present = self.is_member(&address, base.ty, *i);
                     let absent = self.op(format_args!("xor i1 {present}, true"));
-                    self.panic_if(&absent, "a value known not to be null is null", e.span);
+                    self.panic_if(&absent, "a value is not what it is known to be", e.span);
                 }
-                self.member(&address, base.ty)
+                self.member(&address, base.ty, *i)
             }
             K::Deref(view) if self.ll(view.ty) == VIEW => {
                 // A stored view starts like the array it borrows from, so it can stand in for one.

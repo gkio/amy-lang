@@ -82,6 +82,7 @@ let maybe: (i64 | null)[] = [4, null];
 const first = maybe.pop();
 print(first == null);
 if (first != null) print(first == null);
+print(first instanceof (i64 | null));
 print(maybe);
 
 // Changing the value inside, and through a `mut` parameter.
@@ -126,6 +127,7 @@ print(session.name);
 //= 3
 //= 9
 //= false
+//= true
 //= true
 //= [4]
 //= 2

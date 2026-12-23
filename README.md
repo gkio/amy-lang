@@ -126,8 +126,8 @@ It uses 1.8 MB of memory, Bun 31 MB, and gives its first answer 4 ms after it is
 | functions, arrow functions as arguments, generics, methods, `extend` | strings: bytes, no Unicode rules such as upper case | sets, regular expressions |
 | `Map`, sorting, constants | `Map`: what `get` returns cannot be changed in place | copying, comparing and printing whole structs |
 | ownership, borrows, automatic freeing | `throw`, `try`, `catch`: no `finally` yet, and not out of arrow functions | sockets, HTTP requests |
-| `T \| null` with narrowing, `??` | `http`: a server, without HTTPS or time limits | threads and async |
-| modules, C functions, `print`, `process` | `JSON`: into and out of known types, not enums | formatter, language server, packages |
+| `T \| null` with narrowing, `??`, `type Shape = Circle \| Square`, `switch` | `http`: a server, without HTTPS or time limits | threads and async |
+| modules, C functions, `print`, `process` | `JSON`: into and out of known types, not enums or `A \| B` | formatter, language server, packages |
 
 ## Documentation
 

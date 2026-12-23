@@ -39,6 +39,10 @@ struct Gen {
     outside: usize,
     /// Whether calls that can fail need no `try` here.
     can_fail: bool,
+    /// Whether a `break` here would belong to a `switch`, where it can only come last.
+    in_case: bool,
+    /// Whether the function asked what `any` is since it changed. Asking again is mostly an error.
+    asked: bool,
 }
 
 #[derive(Clone)]
@@ -206,7 +210,12 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(25) {
+        let code = match self.rng.below(30) {
+            25 => "if (any instanceof Pair) { any = n; n += look(any.right); }".into(),
+            26 => format!("if (any instanceof Pair) {{ for (let {r} = 0; {r} < 2; {r}++) {{ n += look(any.right); settle(mut any, Box.new(n)); }} }}"),
+            27 => format!("if (any instanceof Pair) {{ mut {r}: Any | null = any; {r} = n; n += look(any.right); }}"),
+            28 => format!("const {r} = any; if ({r} instanceof Pair) {{ any = n; n += look({r}.right); }}"),
+            29 => "if (any instanceof Pair) n += twice(() => { n += look(any.right); any = n; return 0; });".into(),
             24 => format!("let {r} = [[Box.new(n)]]; n += look({r}[0][remadeRows(mut {r})]);"),
             20 => format!("const {r} = list[0]; {r}.set(1); renew(mut list, n); {r}.set(2);"),
             21 => format!("const {r} = list[0]; {r}.set(1); n += look(list[0]); {r}.set(2);"),
@@ -298,6 +307,62 @@ impl Gen {
         writeln!(self.code, "{code}\nif ({name} != null) n += look({name});").unwrap();
     }
 
+    /// Something that is one of several types, and can contain itself. Where it is known what it is, a box in it can be
+    /// borrowed until it changes.
+    fn union(&mut self, depth: usize) {
+        let ask = depth <= 4 && (!self.asked || self.wild());
+        match self.rng.below(if ask { 10 } else { 4 }) {
+            0 | 1 => {
+                let value = self.owned(0);
+                self.changes("any");
+                self.asked = false;
+                let code = [format!("any = next(n, {value});"), format!("settle(mut any, {value});")][self.rng.below(2)].clone();
+                writeln!(self.code, "{code}").unwrap();
+            }
+            2 | 3 => writeln!(self.code, "n += size(any);").unwrap(),
+            4 if self.outside == 0 => {
+                self.changes("any");
+                writeln!(self.code, "if (any instanceof Pair) {{ const rest = any.left; any = rest; }}").unwrap();
+                self.asked = true;
+            }
+            kind => {
+                let mut members = vec![("Box<i64>", Some("any")), ("Pair", Some("any.right")), ("string", None), ("i64", None), ("null", None)];
+                let left = if kind < 7 { self.rng.below(4) } else { 4 };
+                while kind < 9 && members.len() > left.max(1) {
+                    members.remove(self.rng.below(members.len()));
+                }
+                let all = members.len() == 5;
+                if kind < 7 && members[0].0 != "null" {
+                    members.truncate(1);
+                    write!(self.code, "if (any instanceof {}) ", members[0].0).unwrap();
+                    self.known_block(members[0].1, depth);
+                    self.code.push_str("else ");
+                    return self.known_block(None, depth);
+                }
+                self.code.push_str("switch (any) {\n");
+                let outer = std::mem::replace(&mut self.in_case, true);
+                for (member, place) in members {
+                    write!(self.code, "case {member}: ").unwrap();
+                    self.known_block(place, depth);
+                }
+                if !all {
+                    self.code.push_str("default: ");
+                    self.known_block(None, depth);
+                }
+                self.in_case = outer;
+                self.code.push_str("}\n");
+            }
+        }
+    }
+
+    /// A block in which it is known what `any` is, with a box at `place`.
+    fn known_block(&mut self, place: Option<&str>, depth: usize) {
+        self.asked = true;
+        self.refs.extend(place.map(|name| Ref { name: name.into(), from: "any".into(), mutable: false }));
+        self.block(depth);
+        self.refs.retain(|r| Some(r.name.as_str()) != place);
+    }
+
     /// Passes on an arrow function that uses what is around it, and is called any number of times.
     fn arrow(&mut self, depth: usize) {
         if self.rng.below(5) == 0 && (self.list_users == 0 || self.wild()) {
@@ -375,6 +440,7 @@ impl Gen {
                 return writeln!(self.code, "{how}{name}.set({name}.get() + n);").unwrap();
             }
             11 | 12 => return self.text(),
+            13 | 14 => return self.union(depth),
             4 | 5 => return self.choice(),
             6 | 7 if depth <= 4 => return self.arrow(depth),
             8 | 9 if depth <= 4 => return self.try_catch(depth),
@@ -421,7 +487,8 @@ impl Gen {
                 writeln!(self.code, "if ({condition} {op} take({value})) n += 1;").unwrap();
             }
             7 => {
-                let jump = ["return n;", "break;", "continue;"][self.rng.below(if self.loops.is_empty() { 1 } else { 3 })];
+                let jumps = ["return n;", "continue;", "break;"];
+                let jump = jumps[self.rng.below(if self.loops.is_empty() { 1 } else { 3 - self.in_case as usize })];
                 let condition = self.condition();
                 // Leaving a loop is the one chance to move a box from outside it.
                 let leaving = (self.outside..self.boxes.len()).find(|i| self.boxes[*i].1).filter(|_| jump != "continue;" && self.rng.below(2) == 0);
@@ -471,7 +538,9 @@ impl Gen {
                 }
                 self.loops.push(self.boxes.len());
                 self.list_users += of_list as usize;
+                let in_case = std::mem::take(&mut self.in_case);
                 self.block(depth);
+                self.in_case = in_case;
                 self.list_users -= of_list as usize;
                 self.loops.pop();
                 self.refs.retain(|r| r.name != name);
@@ -524,6 +593,27 @@ function each(list: Box<i64>[], visit: (b: Box<i64>) => i64): i64 {
   return sum;
 }
 function remake(mut list: Box<i64>[], make: (b: Box<i64>) => Box<i64>) { for (mut b of list) b = make(b); }
+type Any = Box<i64> | Pair | string | i64;
+struct Pair { left: Any, right: Box<i64> }
+function some(n: i64, own b: Box<i64>): Any {
+  switch (n % 4) {
+    case 0: return b;
+    case 1: return { left: some(n / 4, Box.new(n)), right: b };
+    case 2: return `some ${n}`;
+    default: return n;
+  }
+}
+function size(any: Any | null): i64 { return any == null ? 0 : sizeOf(any); }
+function sizeOf(any: Any): i64 {
+  switch (any) {
+    case Box<i64>: return any.get();
+    case Pair: return sizeOf(any.left) + any.right.get();
+    case string: return any.length;
+    case i64: return any % 100;
+  }
+}
+function next(n: i64, own b: Box<i64>): Any | null { return n % 5 == 4 ? null : some(n, b); }
+function settle(mut any: Any | null, own b: Box<i64>) { any = next(b.get() + 1, b.again()); }
 struct Cell { value: i64 }
 // 0 unless both are the same cell, which is what the optimizer is told cannot be.
 function touch(mut a: Cell, b: Cell): i64 { __noInline(); const before = b.value; a.value += 1; return b.value - before; }
@@ -561,8 +651,10 @@ fn function(id: usize, rng: &mut Rng) -> String {
         left: Vec::new(),
         outside: 0,
         can_fail: false,
+        in_case: false,
+        asked: false,
     };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\n").unwrap();
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }
@@ -610,6 +702,7 @@ fn check(seed: u64) {
         assert!(!bad.is_empty(), "seed {seed}: the compiler failed without naming a line:\n{errors}");
         let mut i = 0;
         functions.retain(|_| (!bad.contains(&i), i += 1).0);
+        assert!(!functions.is_empty(), "seed {seed}: nothing is left, and still:\n{errors}");
     };
     assert_eq!(errors, "");
     assert!(functions.len() > FUNCTIONS / 8, "seed {seed}: only {} functions were accepted", functions.len());

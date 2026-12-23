@@ -1,0 +1,27 @@
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+function circle(): Shape { return { radius: 1.0 } }
+struct Box { shape: Shape }
+function f1(s: Shape) { print(s.radius) }
+function f2() { print(circle().radius) }
+function f3(box: Box) { if (box.shape instanceof Circle) print(box.shape.radius) }
+function f4(s: Shape) { if (s instanceof Circle) print(s.side) }
+function f5(s: Shape) { if (!(s instanceof Circle)) print(s.radius) }
+function f6(s: Shape) { const c: Circle = s }
+function f7(some: Shape | null) { if (!(some instanceof Circle)) print(some.side) }
+function f8(some: Shape | null) { if (some instanceof Circle || some instanceof Square) print(some.side) }
+function f9(s: Shape | null) { switch (s) { case Circle: case Square: print(s.radius); case null: print(0) } }
+function g1(n: i64) { let some: Shape | null = null; switch (n) { case 1: some = circle(); default: print(n) }; print(some.radius) }
+function g2(s: Shape) { switch (s) { case Circle: print(1); default: return }; print(s.side) }
+//! 6: this can be Circle or Square; find out which with `switch` or `instanceof` first
+//! 7: this can be Circle or Square; store it in a `const`, and find out which with `switch` or `instanceof` first
+//! 8: this can be Circle or Square; store it in a `const`
+//! 9: Circle has no field `side`
+//! 10: Square has no field `radius`
+//! 11: expected Circle, found Shape; find out with `instanceof` or `switch` first
+//! 12: this may be null; compare it with `null` first
+//! 13: this can be Circle or Square; find out which
+//! 14: this can be Circle or Square
+//! 15: this may be null
+//! 16: Circle has no field `side`

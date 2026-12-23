@@ -1,0 +1,25 @@
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+function circle(): Shape { return { radius: 1.0 } }
+enum Color { Red, Green, Blue }
+function f1(s: Shape) { switch (s) { case Circle: print(1) } }
+function f2(s: Shape | null) { switch (s) { case Circle: print(1) } }
+function f3(c: Color) { switch (c) { case Color.Red: print(1) } }
+function f4(b: bool) { switch (b) { case true: print(1) } }
+function f5(s: Shape) { switch (s) { case Circle: print(1); case Square: print(2); default: print(3) } }
+function f6(s: Shape) { switch (s) { case Circle: print(1); case Circle: print(2); default: print(3) } }
+function f7(s: Shape) { switch (s) { case null: print(1); default: print(2) } }
+function f8(n: i64) { switch (n) { default: print(1); default: print(2) } }
+function f9(n: i64) { switch (n) { case "a": print(1) } }
+function g1(n: i64): i64 { switch (n) { case 1: return 1 } }
+//! 6: this `switch` has no `case` for Square, and no `default`
+//! 7: this `switch` has no `case` for null and Square, and no `default`
+//! 8: this `switch` has no `case` for Color.Green and Color.Blue, and no `default`
+//! 9: this `switch` has no `case` for false, and no `default`
+//! 10: there is a `case` for everything, so `default` never runs
+//! 11: this cannot be the case any more, so it never runs
+//! 12: Shape is never null
+//! 13: this `switch` already has a `default`
+//! 14: expected i64, found string
+//! 15: `g1` must return i64 on every path

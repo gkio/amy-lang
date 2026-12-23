@@ -1,0 +1,23 @@
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+function circle(): Shape { return { radius: 1.0 } }
+struct Tile { side: f64 }
+struct Pair { a: i64, b: i64 }
+type Flat = Square | Tile
+type Real = f64 | f32
+type Few = Pair | i64
+function f1() { const a: Shape = "text" }
+function f2() { const a: Shape = { size: 1.0 } }
+function f3() { const a: Flat = { side: 1.0 } }
+function f4() { const a: Real = 1 }
+function f5() { const a: Few = { a: 1 } }
+function f6() { print(circle() == circle()) }
+function f7() { print(circle()) }
+//! 10: expected Shape, found string
+//! 11: nothing in Shape has exactly these fields
+//! 12: this could be Square or Tile; say which, as in `{ ... } as Square`
+//! 13: this could become f64 or f32; say which, as in `... as f64`
+//! 14: `b` is missing
+//! 15: this can be Circle or Square
+//! 16: this can be Circle or Square

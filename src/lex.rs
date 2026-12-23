@@ -4,9 +4,10 @@ use crate::source::{err, Res, Source, Span};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sym {
-    // Keywords. `enum` and `match` are reserved but not implemented yet.
-    As, Break, Catch, Const, Continue, Else, Enum, Export, False, For, Function, If, Import, Let,
-    Match, New, Null, Return, Struct, This, Throw, True, Try, Unsafe, While,
+    // Keywords. `match` is reserved but not implemented yet.
+    As, Break, Case, Catch, Const, Continue, Default, Else, Enum, Export, False, For, Function, If,
+    Import, Instanceof, Let, Match, New, Null, Return, Struct, Switch, This, Throw, True, Try, Unsafe,
+    While,
     // Punctuation.
     Bang, NotEq, Percent, PercentEq, Amp, AmpEq, AndAnd, LParen, RParen, Star, StarEq, Plus,
     PlusEq, PlusPlus, Comma, Minus, MinusEq, MinusMinus, Dot, Slash, SlashEq, Colon, Semi, Lt, Le,
@@ -17,11 +18,12 @@ pub enum Sym {
 use Sym::*;
 
 pub const KEYWORDS: &[(&str, Sym)] = &[
-    ("as", As), ("break", Break), ("catch", Catch), ("const", Const), ("continue", Continue),
-    ("else", Else), ("enum", Enum), ("export", Export), ("false", False), ("for", For),
-    ("function", Function), ("if", If), ("import", Import), ("let", Let), ("match", Match),
-    ("new", New), ("null", Null), ("return", Return), ("struct", Struct), ("this", This),
-    ("throw", Throw), ("true", True), ("try", Try), ("unsafe", Unsafe), ("while", While),
+    ("as", As), ("break", Break), ("case", Case), ("catch", Catch), ("const", Const),
+    ("continue", Continue), ("default", Default), ("else", Else), ("enum", Enum), ("export", Export),
+    ("false", False), ("for", For), ("function", Function), ("if", If), ("import", Import),
+    ("instanceof", Instanceof), ("let", Let), ("match", Match), ("new", New), ("null", Null),
+    ("return", Return), ("struct", Struct), ("switch", Switch), ("this", This), ("throw", Throw),
+    ("true", True), ("try", Try), ("unsafe", Unsafe), ("while", While),
 ];
 
 /// Grouped by first byte, longest first within a group. `>>` is never one token: `Map<K, V[]>>`

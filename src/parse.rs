@@ -9,7 +9,7 @@ use crate::source::{err, Res, Span};
 const MAX_DEPTH: u32 = 200;
 
 pub fn parse(tokens: &Tokens) -> Res<Module> {
-    let mut p = Parser { tokens, pos: 0, depth: 0, returns_value: false, fails: false, ast: Ast::default() };
+    let mut p = Parser { tokens, pos: 0, depth: 0, returns_value: false, fails: false, case: None, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.item(&mut m)?;
@@ -26,6 +26,8 @@ struct Parser<'a> {
     returns_value: bool,
     /// Set by a `throw` or `try` in the function being parsed that no `catch` handles.
     fails: bool,
+    /// In a `case` and not in a loop within it, how many blocks are open there.
+    case: Option<usize>,
     ast: Ast,
 }
 
@@ -34,6 +36,9 @@ enum Infix {
     Bin(BinOp),
     Logic(Logic),
 }
+
+/// The binding strength of `<` and its like, and of `instanceof`.
+const COMPARES: u8 = 8;
 
 /// Binding strength and meaning of an infix operator.
 fn infix(sym: Sym) -> Option<(u8, Infix)> {
@@ -47,10 +52,10 @@ fn infix(sym: Sym) -> Option<(u8, Infix)> {
         Amp => (6, Bin(BinOp::And)),
         EqEq => (7, Bin(BinOp::Eq)),
         NotEq => (7, Bin(BinOp::Ne)),
-        Lt => (8, Bin(BinOp::Lt)),
-        Le => (8, Bin(BinOp::Le)),
-        Gt => (8, Bin(BinOp::Gt)),
-        Ge => (8, Bin(BinOp::Ge)),
+        Lt => (COMPARES, Bin(BinOp::Lt)),
+        Le => (COMPARES, Bin(BinOp::Le)),
+        Gt => (COMPARES, Bin(BinOp::Gt)),
+        Ge => (COMPARES, Bin(BinOp::Ge)),
         Shl => (9, Bin(BinOp::Shl)),
         Plus => (10, Bin(BinOp::Add)),
         Minus => (10, Bin(BinOp::Sub)),
@@ -260,13 +265,16 @@ impl Parser<'_> {
             self.expect(LBrace)?;
             let members = self.list(RBrace, Self::ident)?;
             m.enums.push(crate::ast::Enum { name, members, exported, span });
+        } else if self.is_word("type") && self.next_is_ident() {
+            self.bump();
+            m.unions.push(self.union(exported)?);
         } else if exported && self.is(Const) {
             let stmt = self.stmt()?;
             let StmtKind::Let { name, .. } = stmt.kind else { unreachable!("it starts with `const`") };
             m.exported.push(name);
             m.main.push(stmt);
         } else if exported {
-            return self.unexpected("`function`, `struct`, `enum` or `const` after `export`");
+            return self.unexpected("`function`, `struct`, `enum`, `type` or `const` after `export`");
         } else if self.is_word("extend") && (self.next_is_ident() || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
             self.bump();
             m.extends.push(self.extend()?);
@@ -312,6 +320,28 @@ impl Parser<'_> {
             }
         }
         Ok(crate::ast::Struct { name, tparams, fields, methods, exported, span })
+    }
+
+    fn union(&mut self, exported: bool) -> Res<Union> {
+        let (span, name) = (self.span(), self.ident()?);
+        let tparams = self.type_params()?;
+        self.expect(Eq)?;
+        self.eat(Pipe);
+        let mut members = Vec::new();
+        loop {
+            if self.is(Null) {
+                return err(self.span(), format!("`null` cannot be part of a `type`; write `{name} | null` where there may be none"));
+            }
+            members.push(self.ty_postfix()?);
+            if !self.eat(Pipe) {
+                break;
+            }
+        }
+        if members.len() == 1 {
+            return err(span, "a `type` is one of several types, as in `type Shape = Circle | Square`");
+        }
+        self.end_statement()?;
+        Ok(Union { name, tparams, members, exported, span })
     }
 
     fn extend(&mut self) -> Res<Extend> {
@@ -428,7 +458,7 @@ impl Parser<'_> {
             }
             if p.eat(Pipe) {
                 if !p.eat(Null) {
-                    return p.unexpected("`null` (general unions are not supported)");
+                    return p.unexpected("`null`; other choices need a name, as in `type Shape = Circle | Square`");
                 }
                 ty = p.wrap_ty(lo, ty, TyKind::Null);
             }
@@ -490,6 +520,7 @@ impl Parser<'_> {
 
     fn block(&mut self) -> Res<Block> {
         self.expect(LBrace)?;
+        self.case = self.case.map(|open| open + 1);
         let stmts = self.nested(|p| {
             let mut out = Vec::new();
             while !p.eat(RBrace) {
@@ -500,7 +531,16 @@ impl Parser<'_> {
             }
             Ok(out)
         })?;
+        self.case = self.case.map(|open| open - 1);
         Ok(self.ast.stmts.add_list(stmts))
+    }
+
+    /// The body of `while` or `for`, where `break` leaves the loop and not a `case` around it.
+    fn loop_body(&mut self) -> Res<Block> {
+        let outer = self.case.take();
+        let body = self.body()?;
+        self.case = outer;
+        Ok(body)
     }
 
     /// The body of `if`, `while` or `for`: a block or a single statement.
@@ -556,11 +596,24 @@ impl Parser<'_> {
             While => {
                 self.bump();
                 let cond = self.condition()?;
-                Ok(StmtKind::While(cond, self.body()?))
+                Ok(StmtKind::While(cond, self.loop_body()?))
             }
             For => {
                 self.bump();
                 self.for_loop()
+            }
+            Switch => {
+                self.bump();
+                let subject = self.condition()?;
+                self.expect(LBrace)?;
+                let arms = self.nested(|p| {
+                    let mut out = Vec::new();
+                    while !p.eat(RBrace) {
+                        out.push(p.arm()?);
+                    }
+                    Ok(out)
+                })?;
+                Ok(StmtKind::Switch(subject, self.ast.arms.add_list(arms)))
             }
             Unsafe => {
                 self.bump();
@@ -583,6 +636,52 @@ impl Parser<'_> {
         }
     }
 
+    /// One or more `case ...:` or `default:`, and the statements up to the next one.
+    fn arm(&mut self) -> Res<Arm> {
+        let lo = self.span();
+        let mut labels = Vec::new();
+        while self.eat(Case) {
+            labels.push(self.label()?);
+            self.expect(Colon)?;
+        }
+        if self.is(Default) && !labels.is_empty() {
+            return err(self.span(), "`default` stands for everything without a `case`, so it cannot follow one directly");
+        }
+        if labels.is_empty() {
+            if !self.eat(Default) {
+                return self.unexpected("`case`, `default` or `}`");
+            }
+            self.expect(Colon)?;
+        }
+        let span = self.since(lo);
+        let outer = self.case.replace(0);
+        let mut body = Vec::new();
+        while !matches!(self.peek(), Tok::Sym(Case | Default | RBrace) | Tok::Eof) {
+            body.push(self.stmt()?);
+        }
+        self.case = outer;
+        Ok(Arm { labels, body: self.ast.stmts.add_list(body), span })
+    }
+
+    fn label(&mut self) -> Res<Label> {
+        let brackets = self.next_is(LBracket) && self.at(2).tok == Tok::Sym(RBracket);
+        if matches!(self.peek(), Tok::Ident(_)) && (brackets || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
+            return Ok(Label::Type(self.ty_postfix()?));
+        }
+        Ok(Label::Value(self.expr_id()?))
+    }
+
+    /// What `break` means as the last statement of a `case`, which is nothing: it ends there anyway.
+    fn break_case(&mut self, open: usize) -> Res<StmtKind> {
+        let span = self.tokens.list[self.pos - 1].span;
+        self.end_statement()?;
+        let closed = (0..open).all(|i| self.at(i).tok == Tok::Sym(RBrace));
+        if !closed || !matches!(self.at(open).tok, Tok::Sym(Case | Default | RBrace)) {
+            return err(span, "`break` can only be the last statement of a `case`; put what follows into an `else`");
+        }
+        Ok(StmtKind::Block(List::default()))
+    }
+
     /// Statements that end with `;` or a new line.
     fn simple_stmt(&mut self) -> Res<StmtKind> {
         let kind = if let Some(bind) = self.bind() {
@@ -596,6 +695,9 @@ impl Parser<'_> {
                 StmtKind::Return(Some(value))
             }
         } else if self.eat(Break) {
+            if let Some(open) = self.case {
+                return self.break_case(open);
+            }
             StmtKind::Break
         } else if self.eat(Continue) {
             StmtKind::Continue
@@ -633,7 +735,7 @@ impl Parser<'_> {
             self.bump();
             let subject = self.expr_id()?;
             self.expect(RParen)?;
-            let body = self.body()?;
+            let body = self.loop_body()?;
             return Ok(match word.text() {
                 "of" => StmtKind::ForOf { bind, name, iter: subject, body },
                 _ => StmtKind::ForIn { name, object: subject, body },
@@ -649,7 +751,7 @@ impl Parser<'_> {
             }
             let map = self.expr_id()?;
             self.expect(RParen)?;
-            let body = self.body()?;
+            let body = self.loop_body()?;
             return Ok(StmtKind::ForEntries { key, value, map, body });
         }
         let init = match bind {
@@ -666,7 +768,7 @@ impl Parser<'_> {
         self.expect(Semi)?;
         let step = if self.is(RParen) { None } else { Some(self.expr_id()?) };
         self.expect(RParen)?;
-        Ok(StmtKind::For { init, cond, step, body: self.body()? })
+        Ok(StmtKind::For { init, cond, step, body: self.loop_body()? })
     }
 
     // ---- expressions ----
@@ -765,7 +867,7 @@ impl Parser<'_> {
         };
         self.expect(Arrow)?;
         // What happens in here belongs to the arrow, not to the function around it.
-        let outer = (self.returns_value, self.fails);
+        let outer = (self.returns_value, self.fails, self.case.take());
         let body = if self.is(LBrace) {
             self.block()?
         } else {
@@ -773,7 +875,7 @@ impl Parser<'_> {
             let kind = StmtKind::Return(Some(self.add(value)));
             self.ast.stmts.add_list(vec![Stmt { kind, span: value.span }])
         };
-        (self.returns_value, self.fails) = outer;
+        (self.returns_value, self.fails, self.case) = outer;
         let arrow = self.ast.arrows.add(crate::ast::Arrow { params, ret, body });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))
     }
@@ -802,6 +904,13 @@ impl Parser<'_> {
         while let Tok::Sym(sym) = self.peek() {
             if sym == Gt && self.joined(Ge) {
                 break; // `>>=`
+            }
+            if sym == Instanceof && min <= COMPARES {
+                self.bump();
+                let ty = self.ty_postfix()?;
+                let (value, ty) = (self.add(left), self.ast.types.add(ty));
+                left = self.node(lo, ExprKind::Is(value, ty));
+                continue;
             }
             let shift = sym == Gt && self.joined(Gt);
             let op = if shift { Some((9, Infix::Bin(BinOp::Shr))) } else { infix(sym) };
@@ -999,6 +1108,7 @@ mod tests {
             ExprKind::Logic(op, a, b) => format!("({} {op:?} {})", s(a), s(b)),
             ExprKind::Unary(op, a) => format!("({op:?} {})", s(a)),
             ExprKind::Cast(a, _) => format!("({} as)", s(a)),
+            ExprKind::Is(a, _) => format!("({} is)", s(a)),
             ExprKind::Cond(a, b, c) => format!("({} ? {} : {})", s(a), s(b), s(c)),
             ExprKind::Assign(None, a, b) => format!("({} = {})", s(a), s(b)),
             ExprKind::Assign(Some(op), a, b) => format!("({} {op:?}= {})", s(a), s(b)),
@@ -1036,6 +1146,20 @@ mod tests {
         check("s / n as f64", &["(s Div (n as))"]);
         check("-a.b[1]", &["(Neg a.b[1])"]);
         check("x = y = 1", &["(x = (y = 1))"]);
+        check("a == b instanceof C<i64>[] && d", &["((a Eq (b is)) And d)"]);
+        check("a + b instanceof C", &["((a Add b) is)"]);
+    }
+
+    #[test]
+    fn break_ends_a_case_or_a_loop() {
+        let ok = |src: &str| module(src).is_ok();
+        assert!(ok("switch (a) { case 1: b(); break; case C<i64>: case D[]: { b(); break } default: if (c) { break } }"));
+        assert!(ok("switch (a) { case 1: while (b) { if (c) break; d() } e() }"));
+        assert!(ok("while (a) { switch (b) { case 1: { break } } break; c() }"));
+        assert!(!ok("switch (a) { case 1: if (b) { break } c() }"));
+        assert!(!ok("switch (a) { case 1: if (b) { break } else { c() } }"));
+        assert!(!ok("switch (a) { b() }"));
+        assert!(!ok("switch (a) { case 1: default: b() }"));
     }
 
     #[test]

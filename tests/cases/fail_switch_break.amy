@@ -1,0 +1,9 @@
+for (const i of [1, 2]) {
+  switch (i) {
+    case 1: {
+      if (i > 0) break
+      print(i)
+    }
+  }
+}
+//! 4: `break` can only be the last statement of a `case`; put what follows into an `else`

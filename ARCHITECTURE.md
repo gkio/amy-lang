@@ -110,6 +110,18 @@ Swift cannot decide that by itself because its generic code is compiled once for
 ([notes](docs/research/unions.md)). A new value is written straight into its box, and freeing a list is a loop: the last
 field that can hold a box is freed by a jump, after the box around it.
 
+**What a variable is known not to be.** For each variable, the checker keeps a list of what it cannot be at this
+point: null, or some member of a type like `Circle | Square`. If only one is left, that is its type. Conditions,
+`switch` and early exits add to the list, and where two ways meet, only what both know stays. The same list tells what
+a `switch` has forgotten. It covers variables only, and ends with everything that could change one: a new value, a
+`mut` borrow, or a loop or an arrow function that contains either. Methods are the one thing that can replace a value
+without the call showing it. So those of a union may not. In checked programs, every use of a member tests the tag as
+well, so a mistake here stops the program.
+
+**A number and the length of an array never share an address**, is what LLVM is told, so that a loop does not read the
+length again after each number it writes. In a union they do, and in a box, after another value. So the fields of
+values that can be in one are left out of this promise.
+
 **Boxes come from pages.** `malloc` has to find a place for each value, and trees have millions of small ones. So
 `std/core.amy` divides pages of 64 KiB into boxes of one size, and each page has a list of its free ones, as in
 mimalloc. Building, counting and freeing twenty trees of half a million nodes took 604 million cycles with `malloc` and
@@ -145,7 +157,7 @@ The ownership rules carry the promise of memory safety, so most of the testing i
 - **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
   each of them. Four more were planted when closures were added and six with errors, and each was noticed. Of nine
-  planted when `mut` became optional, the cases missed one at first. It has also found a real
+  planted when `mut` became optional, the cases missed one at first, and of fourteen with unions, four. It has also found a real
   one: a borrow that was lost when taking an item of a returned slice.
 
 Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen
