@@ -495,8 +495,16 @@ The commands, from start to end, at 80 columns:
 ¹ writes another layout, ² also writes some numbers in another way. Texts from 1 MB on are cut into parts that all
 processors format at once: of the 15.9 ms for `large`, formatting takes 5.7, and 24.7 on one processor.
 
-**Where it is behind.** Biome and Oxfmt format many files in one process: 300 small ones take them 27 and 61 ms, and
-starting `amyjsonfmt` 300 times takes 854. In memory, no other program needs less time for any of the 24 files.
+Many files at once, formatted in place at 80 columns, with the most memory:
+
+| | 300 small files | 5000 small files | 24 files, 33.5 MB |
+| --- | ---: | ---: | ---: |
+| Amy | 9.9 ms, 2 MiB | 83.0 ms, 2 MiB | 19.9 ms, 48 MiB |
+| Amy, one thread | 18.8 ms (1.9×), 2 MiB | 247.3 ms (3.0×), 2 MiB | 72.7 ms (3.7×), 33 MiB |
+| Biome | 27.0 ms (2.7×), 17 MiB | 285.9 ms (3.4×), 45 MiB | 368.5 ms (18.5×), 548 MiB |
+| Oxfmt | 61.8 ms (6.2×), 26 MiB | 320.8 ms (3.9×), 29 MiB | 131.7 ms (6.6×), 467 MiB |
+
+In memory, no other program needs less time for any of the 24 files.
 
 ## Messages and failures
 

@@ -6,7 +6,7 @@ write.
 ```sh
 python3 benchmarks/jsonfmt/run.py                 # everything, about 15 minutes on an idle Mac; writes RESULTS.md
 python3 benchmarks/jsonfmt/run.py build           # only downloads, builds and makes the files, all with fixed versions
-python3 benchmarks/jsonfmt/run.py memory report   # one part: memory, held, threads, command, small
+python3 benchmarks/jsonfmt/run.py memory report   # one part: memory, held, threads, command, several
 ```
 
 Before anything is measured, the result of each program is compared with Amy's: ¹ has another layout, ² has other tokens,
@@ -70,6 +70,7 @@ It has a price on very regular files, where the guesses were right: `citm_catalo
 0.88 (yyjson 1.43), and without spaces 2.58 instead of 2.54. The other layout still guesses. No other program is faster
 there, but `twitter-irregular` takes 4.5 times as long as `twitter`. The places need up to 17 KB of memory.
 
-What is behind others ([RESULTS.md](RESULTS.md)): only many small files. Biome and Oxfmt format all in one process, while
-`amyjsonfmt` is started for each, and 300 starts take most of a second. As a trial, one process that formats all 300 on one
-processor took 28 ms, as long as Biome.
+**Many files.** One process for each of 300 small files took 854 ms, nine tenths of it for starting. `--write` formats all
+in one process: 18.8 ms with one thread and 9.9 with all, where an empty program takes 4. Biome needs 27.0 and Oxfmt 61.8.
+For up to ten files, the threads neither help nor cost anything. Opening each file once instead of twice took a third off,
+and the order in which a file is written, so that nothing is lost, adds 5 %.

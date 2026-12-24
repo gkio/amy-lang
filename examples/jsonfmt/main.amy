@@ -3,21 +3,23 @@
 //!   amyjsonfmt [file]               each entry on a line of its own
 //!   amyjsonfmt --width 80 [file]    as much on a line as fits, as Oxfmt and Prettier do
 //!   amyjsonfmt --biome 80 [file]    the same with the rules of Biome
+//!   amyjsonfmt --write file...      changes these files
 //!
-//! Without a file, it reads standard input. The result goes to standard output, and no file is changed.
+//! Without a file, it reads standard input. Without `--write`, the result goes to standard output, and no file is changed.
 import { readFile } from "fs"
 import { args, quit } from "process"
 import { systemError } from "system"
+import { formatFiles } from "./files"
 import { format } from "./parallel"
 
 extern function read(file: i32, to: Ptr<u8>, size: i64): i64
 extern function write(file: i32, from: Ptr<u8>, size: i64): i64
 
-struct Options { path: string | null, width: i64 | null, biome: bool }
+struct Options { paths: string[], width: i64 | null, biome: bool, write: bool }
 
 /// `null` if they make no sense.
 function readOptions(): Options | null {
-  const options: Options = { path: null, width: null, biome: false }
+  const options: Options = { paths: [], width: null, biome: false, write: false }
   const words = args()
   for (let i = 0; i < words.length; i++) {
     const word = words[i]
@@ -28,19 +30,25 @@ function readOptions(): Options | null {
       options.width = width
       options.biome = word == "--biome"
     }
-    else if (word.startsWith("-") || options.path != null) return null
-    else options.path = word
+    else if (word == "--write") options.write = true
+    else if (word.startsWith("-")) return null
+    else options.paths.push(word)
   }
-  return options
+  return (options.write ? options.paths.length > 0 : options.paths.length < 2) ? options : null
 }
 
 const options = readOptions()
 if (options == null) {
-  printError("usage: amyjsonfmt [--width <columns> | --biome <columns>] [file]")
+  printError("usage: amyjsonfmt [--width <columns> | --biome <columns>] [file | --write file...]")
   quit(2)
 }
-const path = options.path
 const width = options.width
+if (options.write) {
+  const messages = formatFiles(options.paths, { width, biome: options.biome })
+  for (const message of messages) printError(message)
+  quit(messages.length == 0 ? 0 : 1)
+}
+const path = options.paths.at(0)
 try {
   const text = path == null ? readInput() : readFile(path)
   for (const part of format(text, { width, biome: options.biome })) writeOut(part.text())

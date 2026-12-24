@@ -9,10 +9,17 @@ amyjsonfmt data.json                 # each entry on a line of its own, as JSON.
 amyjsonfmt --width 80 data.json      # as much on a line as fits, as Oxfmt does
 amyjsonfmt --biome 80 data.json      # the same with the rules of Biome
 curl … | amyjsonfmt                  # without a file, from standard input
+amyjsonfmt --write *.json            # changes these files, several at once; with --width and --biome as well
 ```
 
-The result goes to standard output, with line feeds and one of them at the end. No file is changed. If the input is not
-JSON, nothing is written, the exit status is 1, and standard error has the reason with its line and column.
+The result goes to standard output, with line feeds and one of them at the end. If the input is not JSON, nothing is
+written, the exit status is 1, and standard error has the reason with its line and column.
+
+Only `--write` changes files, on all processors or as many threads as `AMY_WORKERS` says. One that is not JSON or cannot be
+written stays as it was, and the others are still formatted. Files keep their permissions and links, and those that are
+formatted already are not touched. What a longer result adds is written first, so that a full disk is noticed while the old
+text is still there. Only if the program is killed or the computer stops in the middle of writing, a file can be left with
+a part of both.
 
 In a program: `format(text, { width: 80, biome: false })` in `parallel.amy` returns the texts that make up the result.
 `expand(text)` and `wrap(text, 80)` do the same on one thread and return one text.
@@ -21,6 +28,7 @@ In a program: `format(text, { width: 80, biome: false })` in `parallel.amy` retu
 | --- | --- |
 | `main.amy` | the command |
 | `parallel.amy` | cuts long texts into parts and formats them on all processors |
+| `files.amy` | formats files in place, several at once |
 | `expand.amy`, `wrap.amy` | the two layouts; each goes through the text once and needs no tree |
 | `index.amy` | where all parts of a text start, 64 bytes at a time; for `expand.amy` |
 | `scan.amy` | where the parts of a JSON text end, and what is wrong with it |
