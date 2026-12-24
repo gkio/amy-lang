@@ -1,0 +1,35 @@
+/// Counts lines, words and bytes.
+namespace wc
+
+@derive(Copy)
+struct Counts { lines: u64, words: u64, bytes: u64 }
+
+fn count(text: [u8]) -> Counts {
+    let counts = Counts { lines: 0, words: 0, bytes: text.len() }
+    let in_word = false
+    for byte in text {
+        if byte == '\n' { counts.lines += 1 }
+        let space = byte == ' ' || (byte >= 9 && byte <= 13)
+        if in_word && space { counts.words += 1 }
+        in_word = !space
+    }
+    if in_word { counts.words += 1 }
+    counts
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let failed: u8 = 0
+    for path in std.os.args() {
+        // The bytes, since `read_text` would also check the encoding, which Amy does not.
+        let text = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.write_out("$path: cannot be read\n")?
+                failed = 1
+                continue
+            },
+        }
+        let counts = count(text)
+        std.sys.Stdio.write_out("${counts.lines} ${counts.words} ${counts.bytes} $path\n")?
+    }
+    failed
+}

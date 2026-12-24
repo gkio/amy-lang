@@ -1,4 +1,4 @@
-"""Draws the pictures of README.md into `docs/images`, each for a light and a dark page. `report.py` calls this."""
+"""Draws the pictures of README.md into `docs/images`, each for a light and a dark page. `report.py` and `compare.py` call this."""
 from pathlib import Path
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
@@ -6,6 +6,17 @@ FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, A
 THEMES = {
     "light": {"ink": "#1f2328", "quiet": "#59636e", "amy": "#d6336c", "other": "#afb8c1", "line": "#d1d9e0", "box": "#f6f8fa"},
     "dark": {"ink": "#f0f6fc", "quiet": "#9198a1", "amy": "#f0679e", "other": "#484f58", "line": "#3d444d", "box": "#151b23"},
+}
+BENCHMARKS = {
+    "fib": "Calling functions",
+    "collatz": "Arithmetic",
+    "sieve": "Finding primes",
+    "sort": "Sorting numbers",
+    "matrix": "Multiplying matrices",
+    "strings": "Building 3 million texts",
+    "lines": "Printing 2 million lines",
+    "text": "Searching and replacing",
+    "wc": "Counting words",
 }
 WIDTH = 830
 PANEL, GAP = 256, 31
@@ -23,7 +34,14 @@ def text(x, y, words, color, size=12, weight=400, anchor="start"):
     return f'<text x="{x:g}" y="{y:g}" fill="{color}" font-size="{size}" font-weight="{weight}" text-anchor="{anchor}">{words}</text>'
 
 
-def panel(colors, x, y, title, rows, show, names, pitch=20):
+def bar(x, top, length, thick, color):
+    """Starts at a line on the left, so only its right end is round."""
+    round_ = min(4, length / 2)
+    return (f'<path fill="{color}" d="M{x:g} {top}h{length - round_:.1f}a{round_:.1f} {round_:.1f} 0 0 1 {round_:.1f} {round_:.1f}'
+            f'v{thick - 2 * round_:.1f}a{round_:.1f} {round_:.1f} 0 0 1 -{round_:.1f} {round_:.1f}H{x:g}z"/>')
+
+
+def panel(colors, x, y, title, rows, show, names, pitch=20, wide=PANEL):
     """Bars that start at the same line, with the value at the end of each. `rows` is a list of names and values."""
     yield text(x, y + 12, title, colors["ink"], 13, 600)
     thick, start = pitch - 6, x + names + 8
@@ -31,12 +49,10 @@ def panel(colors, x, y, title, rows, show, names, pitch=20):
     for i, (name, value) in enumerate(rows):
         top = y + 24 + i * pitch
         amy = name == "Amy"
-        length = max(value / longest * (PANEL - names - 8 - 62), 3)
-        round_ = min(4, length / 2)
+        length = max(value / longest * (wide - names - 8 - 62), 3)
         weight = 600 if amy else 400
         yield text(start - 8, top + thick - 3, name, colors["ink" if amy else "quiet"], 12, weight, "end")
-        yield (f'<path fill="{colors["amy" if amy else "other"]}" d="M{start:g} {top}h{length - round_:.1f}a{round_:.1f} {round_:.1f} 0 0 1 {round_:.1f} {round_:.1f}'
-               f'v{thick - 2 * round_:.1f}a{round_:.1f} {round_:.1f} 0 0 1 -{round_:.1f} {round_:.1f}H{start:g}z"/>')
+        yield bar(start, top, length, thick, colors["amy" if amy else "other"])
         yield text(start + length + 6, top + thick - 3, show(value), colors["ink" if amy else "quiet"], 12, weight)
 
 
@@ -77,6 +93,36 @@ def reading_json(page):
         (title, [(name, page["json"]["read"][file][program]["cost"]) for program, name in shown.items()], lambda n: f"{n:.2f}", 84)
         for file, title in titles.items()
     ], 146))
+
+
+def compared(rows, averages, show):
+    """Two versions of Amy, from what became much faster to what became slower, and then next to other languages."""
+    def versions(colors):
+        start, long = 184, 350
+        for x, color, name in [(start, "amy", "Now"), (start + 58, "other", "Before")]:
+            yield f'<rect x="{x}" y="1" width="12" height="12" rx="3" fill="{colors[color]}"/>'
+            yield text(x + 18, 11, name, colors["quiet"])
+        scale = long / max(1, *(row["ratio"] for row in rows))
+        for i, row in enumerate(rows):
+            top, weight = 28 + i * 30, 600 if row["changed"] else 400
+            line = top + 11
+            yield text(0, line, row["title"], colors["ink"], 13, weight)
+            both = [bar(start, top, scale, 14, colors["other"]), bar(start, top, max(row["ratio"] * scale, 3), 14, colors["amy"])]
+            # What became slower is behind, so that the time before can be seen.
+            yield from reversed(both) if row["changed"] and row["ratio"] > 1 else both
+            yield text(start + long + 66, line, show(row["times"]["before"]), colors["quiet"], 13, 400, "end")
+            yield text(start + long + 82, line, "→", colors["quiet"], 13, 400, "middle")
+            yield text(start + long + 148, line, show(row["times"]["now"]), colors["ink"], 13, 600, "end")
+            yield text(WIDTH, line, row["verdict"], colors["ink" if row["changed"] else "quiet"], 13, weight, "end")
+
+    write("compare", 14 + len(rows) * 30, versions)
+    ratios = [("Amy", 1), *((language.title(), ratio) for language, ratio in averages.items())]
+    write("compare-average", 36 + 20 * len(ratios), lambda colors: panel(
+        colors, 0, 0, "Time compared with Amy, on average", ratios, lambda n: f"{n:.2f}×", 44, wide=WIDTH))
+    shown = {"now": "Amy", "before": "Before", **{language: language.title() for language in averages}}
+    panels = [(row["title"], [(name, row["times"][who]) for who, name in shown.items() if who in row["times"]], show, 44, 18) for row in rows]
+    height = 44 + 18 * max(len(bars) for _, bars, *_ in panels)
+    write("compare-languages", (len(panels) + 2) // 3 * height - 14, columns(panels, height))
 
 
 def logo(colors):

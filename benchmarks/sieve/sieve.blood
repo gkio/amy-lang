@@ -1,0 +1,24 @@
+namespace sieve
+
+/// Counts the primes below `limit`.
+fn sieve(limit: u64) -> u64 {
+    let composite: Vec<bool> = Vec.with_capacity<bool>(limit)
+    for _ in 0..limit { composite.push(false) }
+    let count: u64 = 0
+    for i in 2..limit {
+        if composite[i] { continue }
+        count += 1
+        let j = i * i
+        while j < limit {
+            composite[j] = true
+            j += i
+        }
+    }
+    count
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for round in 0..20 { total += sieve(5000000 + round) }
+    std.sys.Stdio.write_out("$total\n")?
+}

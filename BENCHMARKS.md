@@ -10,6 +10,11 @@ and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
 `benchmarks/report.html` shows them all in one page that can be opened without a server.
 
+After a change of the compiler or the library, `benchmarks/compare.py` measures the nine programs with Amy as it was and as
+it is now, next to Bun, Rust, Blood, Go and Zig. [`benchmarks/COMPARE.md`](benchmarks/COMPARE.md) then says how much faster or
+slower each became. It compares with the last commit, or with the one that you name: `benchmarks/compare.py f599fa6`. On
+main, GitHub does that after each merge that passed CI, on one of its Linux computers.
+
 ## Rules
 
 - The same algorithm in every language, written the way it normally would be there. Where an expert would write it
@@ -21,7 +26,7 @@ whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/
 - Every benchmark that was written is listed, including those Amy loses.
 
 **Not every language does the same checks.** Amy, Rust, Go, Java and JavaScript check array bounds and let
-integers wrap around (JavaScript where the program asks for it). Swift and checked Zig stop at integer
+integers wrap around (JavaScript where the program asks for it). Swift, Blood and checked Zig stop at integer
 overflow as well. C++ and unchecked Zig check nothing.
 
 **One person's translations.** The authors of Amy wrote all programs, and know Amy best. If one of them can

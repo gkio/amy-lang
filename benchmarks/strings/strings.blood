@@ -1,0 +1,14 @@
+namespace strings
+
+/// Builds many short strings and keeps them.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let words: Vec<str> = []
+    for i in 0..3000000 { words.push("user-${i % 1000}:$i") }
+    let bytes: u64 = 0
+    let matches: u64 = 0
+    for word in words {
+        bytes += word.len()
+        if word[0..7] == "user-42" { matches += 1 }
+    }
+    std.sys.Stdio.write_out("$bytes $matches\n")?
+}

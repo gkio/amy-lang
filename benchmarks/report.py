@@ -7,20 +7,10 @@ from datetime import datetime
 from pathlib import Path
 
 import pictures
+from pictures import BENCHMARKS
 
 NAMES = {"amy": "**Amy**", "rust": "Rust", "rust-tuned": "Rust, tuned by hand", "cpp": "C++", "zig": "Zig, unchecked", "zig-safe": "Zig, checked", "go": "Go",
          "swift": "Swift", "mojo": "Mojo", "java": "Java", "bun": "JavaScript, Bun", "node": "JavaScript, Node"}
-BENCHMARKS = {
-    "fib": "Calling functions",
-    "collatz": "Arithmetic",
-    "sieve": "Finding primes",
-    "sort": "Sorting numbers",
-    "matrix": "Multiplying matrices",
-    "strings": "Building 3 million texts",
-    "lines": "Printing 2 million lines",
-    "text": "Searching and replacing",
-    "wc": "Counting words",
-}
 here = Path(__file__).parent
 
 

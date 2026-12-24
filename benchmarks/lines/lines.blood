@@ -1,0 +1,8 @@
+namespace lines
+
+/// Prints many lines through the standard library's buffered writer.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.io.StdoutWriter.new()
+    for i in 0..2000000 { out.write_str("$i ${i * i}\n")? }
+    out.finish()?
+}

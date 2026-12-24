@@ -1,0 +1,44 @@
+// Multiplies arrays of arrays, with the loops as they are usually written.
+namespace matrix
+
+@overflow(wrap)
+fn matrix(n: u64, seed: i32) -> Vec<Vec<i32>> {
+    let rows: Vec<Vec<i32>> = []
+    let x = seed
+    for _ in 0..n {
+        let row: Vec<i32> = []
+        for _ in 0..n {
+            x = x * 1103515245 + 12345
+            row.push((x >> 16) & 1023)
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+@overflow(wrap)
+fn multiply(a: Vec<Vec<i32>>, b: Vec<Vec<i32>>, mut c: Vec<Vec<i32>>, n: u64) {
+    for i in 0..n {
+        for k in 0..n {
+            for j in 0..n { c[i][j] += a[i][k] * b[k][j] }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 512
+    let a = matrix(n, 1)
+    let b = matrix(n, 2)
+    let c: Vec<Vec<i32>> = []
+    for _ in 0..n {
+        let row: Vec<i32> = []
+        for _ in 0..n { row.push(0) }
+        c.push(move row)
+    }
+    for _ in 0..4 { multiply(a, b, mut c, n) }
+    let sum: i64 = 0
+    for row in c {
+        for x in row { sum += x.to_i64() }
+    }
+    std.sys.Stdio.write_out("$sum\n")?
+}
