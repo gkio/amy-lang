@@ -30,6 +30,7 @@ mod watch;
 use build::{Loads, Mode};
 use codegen::Generated;
 use std::convert::Infallible;
+use std::io::{ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -91,8 +92,14 @@ fn main() -> ExitCode {
         // Not for people: one of the processes that work for the one above.
         ["lsp", "--worker"] => Ok(on_big_stack(lsp::work)),
         ["ir", file] => compile(file, mode, &mut Vec::new()).map(|program| {
-            print!("{}", program.ir);
-            ExitCode::SUCCESS
+            // Whoever reads this can stop early, as `head` does.
+            match std::io::stdout().write_all(program.ir.as_bytes()) {
+                Err(e) if e.kind() != ErrorKind::BrokenPipe => {
+                    look::show(&look::error(&format!("cannot write the generated code: {e}")));
+                    ExitCode::FAILURE
+                }
+                _ => ExitCode::SUCCESS,
+            }
         }),
         _ => {
             eprint!("{USAGE}");

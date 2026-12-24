@@ -1,8 +1,9 @@
 //! What Amy makes of a program: that its code gets out whole, and what it costs. Costs are counted or compared with
 //! those of a similar program, so nothing here depends on how fast the computer is.
 use std::fmt::Write;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn source(name: &str, code: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("generated_{name}.amy"));
@@ -40,4 +41,16 @@ fn names_are_not_taken() {
         assert!(output.status.success(), "{name}");
         assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), lines, "{name}");
     }
+}
+
+/// `amy ir main.amy | head` is not a mistake.
+#[test]
+fn a_reader_may_stop_early() {
+    let path = source("pipe", "print([1, 2, 3])\n");
+    let mut child = amy().arg("ir").arg(path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut start = [0; 16];
+    child.stdout.take().unwrap().read_exact(&mut start).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", output.status);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
