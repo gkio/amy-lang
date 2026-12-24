@@ -96,11 +96,19 @@ export struct Parser {
 
   /// Goes to the next token.
   mut next() {
+    __noInline()
+    this.goOn()
+  }
+  /// The same for the few places that are run most, each with a copy of its own. The processor then guesses better what
+  /// comes next, as it knows what was in front.
+  mut goOn() {
+    __inline()
     this.before = this.end
     this.scan(this.end)
   }
 
   mut scan(from: i64) {
+    __inline()
     let at = from
     while (true) {
       if ((at - this.base) as u64 >= WINDOW) this.fill(at)
@@ -182,6 +190,7 @@ export struct Parser {
   }
 
   mut word(at: i64) {
+    __inline()
     const length = this.lengthAt(at)
     unsafe {
       const after = this.from[at + length]

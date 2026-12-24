@@ -113,7 +113,7 @@ extend Parser {
 
   /// A statement ends with a `;`, before a `}`, or with its line.
   mut semicolon(): void {
-    if (this.token == Token.Semicolon) this.next()
+    if (this.token == Token.Semicolon) this.goOn()
     else if (this.token != Token.CloseBrace && this.token != Token.End && !this.newLine()) this.fail("expected `;` or a new line", this.start)
   }
 
@@ -135,8 +135,10 @@ extend Parser {
   }
   /// A name that can also be a reserved word.
   mut anyName(): void {
-    if (this.token >= Token.EscapedWord) this.leaf(Kind.Name, this.token < Token.Name ? ESCAPED : 0)
-    else this.fail("expected a name", this.start)
+    if (this.token >= Token.EscapedWord) {
+      this.tree.add(Kind.Name, this.token < Token.Name ? ESCAPED : 0, this.start, this.end, this.here())
+      this.goOn()
+    } else this.fail("expected a name", this.start)
   }
   mut privateName(): void {
     const start = this.start
@@ -773,7 +775,8 @@ extend Parser {
   }
   mut nameAndSuffix(start: i64, first: i64): void {
     __inline()
-    this.leaf(Kind.Name)
+    this.tree.add(Kind.Name, 0, this.start, this.end, first)
+    this.goOn()
     if (this.token > Token.Tilde) this.suffix(start, first)
     else if (this.token == Token.OpenParen || this.token == Token.OpenBracket) this.suffix(start, first)
   }
@@ -961,7 +964,7 @@ extend Parser {
     while (more) {
       switch (this.token) {
         case Token.Dot:
-          this.next()
+          this.goOn()
           this.member()
           this.close(Kind.Member, 0, start, first)
         case Token.OpenParen:
@@ -1034,15 +1037,16 @@ extend Parser {
   mut arguments(): void {
     const limits = this.limits
     this.limits = 0
-    this.next()
+    this.goOn()
     while (this.token != Token.CloseParen && this.token != Token.End) {
       if (this.token == Token.Dots) this.spread()
       else this.assignment()
       if (this.token != Token.Comma) break
-      this.next()
+      this.goOn()
     }
     this.limits = limits
-    this.expect(Token.CloseParen, "expected `,` or `)`")
+    if (this.token == Token.CloseParen) this.goOn()
+    else this.fail("expected `,` or `)`", this.start)
   }
 
   /// Its flags are not 0 if a comma follows, which a pattern cannot have there.
