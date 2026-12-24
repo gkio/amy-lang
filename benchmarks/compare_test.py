@@ -19,6 +19,6 @@ assert headline([row(0.5), row(2)]) == "Amy is as fast as before"
 assert headline([row(0.9, False), row(1, False)]) == "Amy is as fast as before"
 
 # Twice as long in one program and half as long in the other is the same on average.
-assert averages([{"times": {"now": 10, "go": 20}}, {"times": {"now": 10, "go": 5}}]) == {"go": 1}
+assert averages([{"times": {"amy": 10, "go": 20}}, {"times": {"amy": 10, "go": 5}}]) == {"go": 1}
 assert [listed(words) for words in (["Go"], ["Go", "Zig"], ["Bun", "Go", "Zig"])] == ["Go", "Go and Zig", "Bun, Go and Zig"]
 print("ok")

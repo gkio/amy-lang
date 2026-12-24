@@ -119,7 +119,7 @@ def compared(rows, averages, show):
     ratios = [("Amy", 1), *((language.title(), ratio) for language, ratio in averages.items())]
     write("compare-average", 36 + 20 * len(ratios), lambda colors: panel(
         colors, 0, 0, "Time compared with Amy, on average", ratios, lambda n: f"{n:.2f}×", 44, wide=WIDTH))
-    shown = {"now": "Amy", "before": "Before", **{language: language.title() for language in averages}}
+    shown = {"amy": "Amy", **{language: language.title() for language in averages}}
     panels = [(row["title"], [(name, row["times"][who]) for who, name in shown.items() if who in row["times"]], show, 44, 18) for row in rows]
     height = 44 + 18 * max(len(bars) for _, bars, *_ in panels)
     write("compare-languages", (len(panels) + 2) // 3 * height - 14, columns(panels, height))

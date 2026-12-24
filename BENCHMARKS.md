@@ -15,6 +15,10 @@ it is now, next to Bun, Rust, Blood, Go and Zig. [`benchmarks/COMPARE.md`](bench
 slower each became. It compares with the last commit, or with the one that you name: `benchmarks/compare.py f599fa6`. On
 main, GitHub does that after each merge that passed CI, on one of its Linux computers.
 
+For before and now, clang puts functions and loops at multiples of 64 bytes. Otherwise a change of one function moves the
+code after it, and that alone made finding primes 11 to 15 % slower on some processors ([#42](https://github.com/gkio/amy-lang/issues/42)).
+Next to other languages, Amy is what `amy build` makes, without that.
+
 `benchmarks/instructions.py` does the same with the number of instructions, also for reading and writing JSON. That number hardly
 depends on the computer, so it shows changes that times hide. GitHub adds it to the page. The change that made reading JSON
 slower in [#16](https://github.com/gkio/amy-lang/issues/16) only shows on a Mac: +14 % for `citm_catalog` there and nothing on
