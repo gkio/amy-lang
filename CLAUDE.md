@@ -66,4 +66,3 @@ Test behavior, not implementation details. Write the minimum number of tests nee
 - For complex bugs or risky changes, test as thoroughly as necessary.
 
 Stop when correctness is established. More tests do not necessarily mean better code. Required profiling and performance checks still apply.
-||||||| parent of 504cfc9 (Say in CLAUDE.md how to find out why something is slow)
