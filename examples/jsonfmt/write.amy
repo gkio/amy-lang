@@ -1,0 +1,58 @@
+//! The memory that formatted text is written to, and what both layouts write.
+import { byteAt, copyText, skipSpace, unexpected } from "./scan"
+
+extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>
+
+/// More than what is written at once, apart from long indentation.
+export const SPARE = 64
+
+/// A text in memory of its own.
+export struct Formatted {
+  bytes: Ptr<u8>
+  length: i64
+  text(): ref string { unsafe { return __text(this.bytes, this.length) } }
+  /// Makes room for `size` bytes, and for half as many more, so that this happens rarely.
+  mut grow(size: i64): i64 {
+    const room = size + size / 2
+    unsafe { this.bytes = realloc(this.bytes, room) }
+    if (this.bytes == null) panic("out of memory")
+    return room
+  }
+  mut drop() { unsafe { free(this.bytes) } }
+}
+
+/// `realloc` of nothing is `malloc`.
+export function memory(): Formatted { return { bytes: null, length: 0 } }
+
+/// Writes a line break and the spaces after it, and up to 15 more that are not counted.
+export function startLine(to: Ptr<u8>, depth: i64) {
+  unsafe {
+    to[0] = 10
+    memset(__address(to[1]), 32, 16)
+    if (depth > 8) memset(__address(to[17]), 32, depth <= 16 ? 16 : depth * 2 - 16)
+  }
+}
+
+/// Copies a key and writes a colon and a space after it. Returns where the key ends.
+export function copyKey(from: Ptr<u8>, size: i64, start: i64, to: Ptr<u8>): i64 throws {
+  if (byteAt(from, size, start) != "\"") throw unexpected(from, size, start, "a key in double quotes")
+  const end = try copyText(from, size, start, to)
+  const colon = skipSpace(from, size, end)
+  if (byteAt(from, size, colon) != ":") throw unexpected(from, size, colon, "`:`")
+  unsafe { to[end - start] = ":"; to[end - start + 1] = " " }
+  return end
+}
+
+export function afterColon(from: Ptr<u8>, size: i64, end: i64): i64 { return skipSpace(from, size, skipSpace(from, size, end) + 1) }
+
+/// Copies `length` bytes, and up to 31 more, since copying 16 at once takes less time than finding out how to copy fewer.
+export function copyShort(from: Ptr<u8>, size: i64, start: i64, length: i64, to: Ptr<u8>) {
+  unsafe {
+    if (length > 32 || start + 32 > size) { memcpy(to, __address(from[start]), length); return }
+    memcpy(to, __address(from[start]), 16)
+    if (length > 16) memcpy(__address(to[16]), __address(from[start + 16]), 16)
+  }
+}

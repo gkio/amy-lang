@@ -160,7 +160,7 @@ def wrap(value, width, records, columns, depth=0, start=0, comma=0):
 
 def columns(text):
     """The width of characters that the generated texts have."""
-    return sum(0 if char in "\u0301\u200d" else 2 if char >= "\u1100" and char not in "\u2028\ufffd" else 1 for char in text.decode())
+    return sum(0 if char in "\u0301\u200d" else 2 if char >= "\u1100" and char not in "\u2028\ud7ff\uee80\ufffd\uffff\U00010000\U0010ffff" else 1 for char in text.decode())
 
 
 LAYOUTS = {
@@ -283,6 +283,11 @@ CASES += [prefix + b'"' + b"x" * n + b'"' + suffix for n in range(60, 80) for pr
 CASES += [b"[" + b",".join([b"1234567"] * n + [b"1" * m]) + b"]" + end for n in range(7, 11) for m in range(1, 12) for end in (b"", b" ")]
 # Lengths around the steps in which a scanner may look at a text.
 CASES += [b'["' + b"a" * n + part + b"b" * 40 + b'"]' for n in list(range(0, 34)) + [63, 64, 65] for part in (b"\\n", "é".encode(), b"\x01", b"\xff", b'",2,"')]
+
+# The first and last characters of each length, and those next to them that are none, cut off or not, at every place in a
+# block of 16 bytes.
+EDGES = ["c280", "dfbf", "c1bf", "e0a080", "e09fbf", "ed9fbf", "eda080", "eeba80", "efbfbf", "f0908080", "f08fbfbf", "f48fbfbf", "f4908080", "f5808080", "ff", "80", "e381", "f09f98", "c3"]
+CASES += [b'["' + b"a" * n + bytes.fromhex(edge) + rest + b'"]' for n in range(18) for edge in EDGES for rest in (b"", b"b" * 20, "\u3042".encode() * 7)]
 
 
 def generated():

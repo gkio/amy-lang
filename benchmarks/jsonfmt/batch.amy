@@ -17,7 +17,8 @@ while (at < all.length) {
   const text = all.slice(start, end)
   try {
     const result = layout == "expand" ? expand(text) : wrap(text, width, layout == "width")
-    print(`ok ${result.length}\n${result}`)
+    const all = result.text()
+    print(`ok ${all.length}\n${all}`)
   } catch (e) {
     print(`${e.code} ${e.message.length}\n${e}`)
   }

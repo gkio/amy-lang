@@ -2,114 +2,268 @@
 //!
 //! JSON is what RFC 8259 describes, in UTF-8, without a mark at the start. An error has the code `BAD_JSON` and says where
 //! it is.
+//!
+//! The text is an address and a size, which stay in registers. The compiler would have to read both again after every byte
+//! that is written if they were part of a `string`. Nothing after the end is read.
+
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+/// How many of the 16 bytes at `text` are in front of the first that is a quote, a backslash or a control character.
+extern function amy_plainText(text: Ptr<u8>): i64
+/// How many of the 16 bytes at `text` are spaces in front of the first that is none.
+extern function amy_spaces(text: Ptr<u8>): i64
+extern function amy_trailingZeros(n: u64): i64
 
 /// How deep objects and arrays can contain each other. Each level makes every line inside of it longer, so a small text
 /// could fill the memory without a limit.
 export const DEEPEST = 1024
 
 /// The byte at `at`, or 0 after the end, which no JSON contains.
-export function byteAt(text: string, at: i64): u8 { return at < text.length ? text[at] : 0 }
+export function byteAt(text: Ptr<u8>, size: i64, at: i64): u8 { unsafe { return at < size ? text[at] : 0 } }
 
-function isDigit(byte: u8): bool { return byte >= "0" && byte <= "9" }
+export function eightBytes(text: Ptr<u8>, at: i64): u64 {
+  let bytes: u64 = 0
+  unsafe { memcpy(__address(bytes) as Ptr<u8>, __address(text[at]), 8) }
+  return bytes
+}
 
-export function skipSpace(text: string, start: i64): i64 {
+/// Most values and commas are followed by no space, or by one, or by a line break and many.
+export function skipSpace(text: Ptr<u8>, size: i64, start: i64): i64 {
+  if (byteAt(text, size, start) > " ") return start
+  if (byteAt(text, size, start + 1) > " " && byteAt(text, size, start) != 0) return afterOne(text, size, start)
+  return skipSpaces(text, size, start)
+}
+
+function afterOne(text: Ptr<u8>, size: i64, at: i64): i64 {
+  const byte = byteAt(text, size, at)
+  return byte == " " || byte == "\n" || byte == "\r" || byte == "\t" ? at + 1 : at
+}
+
+function skipSpaces(text: Ptr<u8>, size: i64, start: i64): i64 {
   let at = start
   while (true) {
-    const byte = byteAt(text, at)
-    if (byte != " " && byte != "\n" && byte != "\r" && byte != "\t") return at
-    at += 1
-  }
-}
-
-/// Where the text, number or word that starts at `start` ends.
-export function endOfValue(text: string, start: i64): i64 throws {
-  const first = byteAt(text, start)
-  if (first == "\"") return try endOfText(text, start)
-  if (first == "-" || isDigit(first)) return try endOfNumber(text, start)
-  for (const word of ["true", "false", "null"]) {
-    const end = start + word.length
-    if (first == word[0] && end <= text.length && text.slice(start, end) == word) return end
-  }
-  throw unexpected(text, start, "a value")
-}
-
-function endOfNumber(text: string, start: i64): i64 throws {
-  let at = byteAt(text, start) == "-" ? start + 1 : start
-  if (byteAt(text, at) == "0") at += 1
-  else at = try endOfDigits(text, at)
-  if (byteAt(text, at) == ".") at = try endOfDigits(text, at + 1)
-  if ((byteAt(text, at) | 32) == "e") {
-    const sign = byteAt(text, at + 1)
-    at = try endOfDigits(text, sign == "+" || sign == "-" ? at + 2 : at + 1)
-  }
-  return at
-}
-
-function endOfDigits(text: string, start: i64): i64 throws {
-  let at = start
-  while (isDigit(byteAt(text, at))) at += 1
-  if (at == start) throw unexpected(text, at, "a digit")
-  return at
-}
-
-export function endOfText(text: string, start: i64): i64 throws {
-  let at = start + 1
-  while (true) {
-    const byte = byteAt(text, at)
-    if (byte == "\"") return at + 1
-    if (byte == "\\") at = try endOfEscape(text, at)
-    else if (byte < " ") throw unexpected(text, at, "`\"` at the end of a text")
-    else if (byte < 128) at += 1
-    else at = try endOfCharacter(text, at)
-  }
-}
-
-function endOfEscape(text: string, start: i64): i64 throws {
-  const kind = byteAt(text, start + 1)
-  if (kind != "u") {
-    if (kind == 0 || !"\"\\/bfnrt".includes(text.slice(start + 1, start + 2))) {
-      throw problem(text, start, "expected one of \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u")
+    const byte = byteAt(text, size, at)
+    if (byte == " ") {
+      if (at + 16 <= size) unsafe { at += amy_spaces(__address(text[at])) }
+      else at += 1
     }
+    else if (byte == "\n" || byte == "\r" || byte == "\t") at += 1
+    else return at
+  }
+}
+
+/// Where something starts, and how many lines end in the spaces before it.
+export struct Gap { at: i64, breaks: i64 }
+
+/// The same as `skipSpace`, for spaces whose line breaks matter.
+export function skipLines(text: Ptr<u8>, size: i64, start: i64): Gap {
+  let at = start
+  let breaks = 0
+  while (true) {
+    const byte = byteAt(text, size, at)
+    if (byte > " ") return { at, breaks }
+    if (byte == " ") {
+      if (at + 16 <= size) unsafe { at += amy_spaces(__address(text[at])) }
+      else at += 1
+    } else if (byte == "\n" || byte == "\r") {
+      // Both together are one.
+      if (byte == "\n" || byteAt(text, size, at + 1) != "\n") breaks += 1
+      at += 1
+    } else if (byte == "\t") at += 1
+    else return { at, breaks }
+  }
+}
+
+/// Where the number or word that starts at `start` ends.
+export function endOfPlain(text: Ptr<u8>, size: i64, start: i64): i64 throws {
+  const first = byteAt(text, size, start)
+  if (first == "-" || isDigit(first)) return try endOfNumber(text, size, start)
+  if (first == "n" && continues(text, size, start, "null")) return start + 4
+  if (first == "t" && continues(text, size, start, "true")) return start + 4
+  if (first == "f" && continues(text, size, start, "false")) return start + 5
+  throw unexpected(text, size, start, "a value")
+}
+
+function continues(text: Ptr<u8>, size: i64, start: i64, word: string): bool {
+  if (start + word.length > size) return false
+  let same = true
+  unsafe { for (let i = 1; i < word.length; i++) same = same && text[start + i] == word[i] }
+  return same
+}
+
+export function isDigit(byte: u8): bool { return byte - 48 <= 9 }
+
+function endOfNumber(text: Ptr<u8>, size: i64, start: i64): i64 throws {
+  let at = byteAt(text, size, start) == "-" ? start + 1 : start
+  if (byteAt(text, size, at) == "0") at += 1
+  else at = try endOfDigits(text, size, at)
+  if (byteAt(text, size, at) == ".") at = try endOfDigits(text, size, at + 1)
+  if ((byteAt(text, size, at) | 32) == "e") {
+    const sign = byteAt(text, size, at + 1)
+    at = try endOfDigits(text, size, sign == "+" || sign == "-" ? at + 2 : at + 1)
+  }
+  return at
+}
+
+function endOfDigits(text: Ptr<u8>, size: i64, start: i64): i64 throws {
+  const at = skipDigits(text, size, start)
+  if (at == start) throw unexpected(text, size, at, "a digit")
+  return at
+}
+
+function skipDigits(text: Ptr<u8>, size: i64, start: i64): i64 {
+  let at = start
+  while (at + 8 <= size) {
+    // From 0 to 9 for digits. Adding 0x76 sets the highest bit of all others that do not have it already.
+    const digits = eightBytes(text, at) ^ 0x3030303030303030
+    const others = (digits + 0x7676767676767676 | digits) & 0x8080808080808080
+    unsafe { if (others != 0) return at + (amy_trailingZeros(others) >> 3) }
+    at += 8
+  }
+  while (isDigit(byteAt(text, size, at))) at += 1
+  return at
+}
+
+/// Copies the text that starts at `start` with its quotes. Returns where it ends. Up to 15 bytes after that are written
+/// as well.
+export function copyText(text: Ptr<u8>, size: i64, start: i64, to: Ptr<u8>): i64 throws {
+  unsafe {
+    to[0] = "\""
+    let at = start + 1
+    // All bytes together. The highest bit says whether there is any outside of ASCII.
+    let all: u64 = 0
+    while (true) {
+      let plain = 16
+      while (plain == 16 && at + 16 <= size) {
+        const a = eightBytes(text, at)
+        const b = eightBytes(text, at + 8)
+        all |= a | b
+        memcpy(__address(to[at - start]), __address(text[at]), 16)
+        plain = amy_plainText(__address(text[at]))
+        at += plain
+      }
+      const byte = byteAt(text, size, at)
+      to[at - start] = byte
+      if (byte == "\"") {
+        if ((all & 0x8080808080808080) != 0) try checkText(text, size, start, at)
+        return at + 1
+      }
+      if (byte == "\\") {
+        const end = try endOfEscape(text, size, at)
+        for (let i = at; i < end; i++) to[i - start] = text[i]
+        at = end
+      } else if (byte < " ") throw unexpected(text, size, at, "`\"` at the end of a text")
+      else { all |= byte as u64; at += 1 }
+    }
+  }
+}
+
+export function endOfEscape(text: Ptr<u8>, size: i64, start: i64): i64 throws {
+  const kind = byteAt(text, size, start + 1)
+  if (kind != "u") {
+    if (kind == 0 || "\"\\/bfnrt".indexOf(one(text, start + 1)) == null) throw problem(text, size, start, "expected one of \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u")
     return start + 2
   }
   for (let i = 2; i < 6; i++) {
-    const letter = byteAt(text, start + i) | 32
-    if (!isDigit(byteAt(text, start + i)) && (letter < "a" || letter > "f")) {
-      throw problem(text, start, "expected four hexadecimal digits after \\u")
-    }
+    const byte = byteAt(text, size, start + i)
+    const letter = byte | 32
+    if (!isDigit(byte) && (letter < "a" || letter > "f")) throw problem(text, size, start, "expected four hexadecimal digits after \\u")
   }
   return start + 6
 }
 
+function one(text: Ptr<u8>, at: i64): ref string { unsafe { return __text(__address(text[at]), 1) } }
+
+/// Checks that a text between two quotes is UTF-8.
+function checkText(text: Ptr<u8>, size: i64, start: i64, end: i64) throws {
+  __noInline()
+  let at = start + 1
+  // Blocks look at the three bytes in front of them.
+  while (at < 3 && at < end) at = try endOfCharacter(text, size, at)
+  if (end >= 18) {
+    // With the quote at the end, before which a character has to be complete. The last block overlaps what is known to be
+    // right, which can be in front of this text.
+    while (at + 16 <= end + 1 && goesOn(text, at)) at += 16
+    if (at + 16 > end + 1 && goesOn(text, end - 15)) return
+  }
+  // Too short, or something is wrong. This finds out where.
+  at = start + 1
+  while (at < end) at = try endOfCharacter(text, size, at)
+}
+
+/// Whether each of 16 bytes fits to the three before it: a byte that goes on with a character is where one has to be,
+/// and nowhere else. All are read and nothing branches, so that LLVM does it for all of them at once.
+function goesOn(text: Ptr<u8>, from: i64): bool {
+  let wrong: u8 = 0
+  unsafe {
+    const here = __address(text[from - 3])
+    for (let i = 0; i < 16; i++) {
+      const a = here[i]
+      const b = here[i + 1]
+      const c = here[i + 2]
+      const d = here[i + 3]
+      const wanted = (a >= 0xf0) as u8 | (b >= 0xe0) as u8 | (c >= 0xc0) as u8
+      // After these, not every byte that goes on is right.
+      const special = (c >= 0xf0) as u8 | (c == 0xe0) as u8 | (c == 0xed) as u8 | (c >> 1 == 0x60) as u8
+      const bad = (d >> 6 == 2) as u8 ^ wanted | special
+      wrong = bad > wrong ? bad : wrong
+    }
+  }
+  return wrong == 0 || isExact(text, from)
+}
+
+/// The same for all bytes. Each character has only one valid form: the shortest, for numbers up to 0x10ffff that are not
+/// halves of a pair.
+function isExact(text: Ptr<u8>, from: i64): bool {
+  __noInline()
+  let wrong: u8 = 0
+  unsafe {
+    const here = __address(text[from - 3])
+    for (let i = 0; i < 16; i++) {
+      const a = here[i]
+      const b = here[i + 1]
+      const c = here[i + 2]
+      const d = here[i + 3]
+      const wanted = (a >= 0xf0) as u8 | (b >= 0xe0) as u8 | (c >= 0xc0) as u8
+      const long = (c == 0xe0) as u8 & (d < 0xa0) as u8 | (c == 0xf0) as u8 & (d < 0x90) as u8 | (c >> 1 == 0x60) as u8
+      const large = (c == 0xed) as u8 & (d >= 0xa0) as u8 | (c == 0xf4) as u8 & (d >= 0x90) as u8 | (c >= 0xf5) as u8
+      const bad = (d >> 6 == 2) as u8 ^ wanted | long | large
+      wrong = bad > wrong ? bad : wrong
+    }
+  }
+  return wrong == 0
+}
+
 /// Where a character of several bytes ends. Each has only one valid form: the shortest, for numbers up to 0x10ffff that
 /// are not halves of a pair.
-function endOfCharacter(text: string, start: i64): i64 throws {
-  const first = text[start]
+function endOfCharacter(text: Ptr<u8>, size: i64, start: i64): i64 throws {
+  const first = byteAt(text, size, start)
+  if (first < 128) return start + 1
   const count = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : 2
   const least: u8 = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80
   const most: u8 = first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf
-  const second = byteAt(text, start + 1)
+  const second = byteAt(text, size, start + 1)
   let valid = first >= 0xc2 && first <= 0xf4 && second >= least && second <= most
-  for (let i = 2; i < count; i++) valid = valid && byteAt(text, start + i) >> 6 == 2
-  if (!valid) throw problem(text, start, "this is not UTF-8")
+  for (let i = 2; i < count; i++) valid = valid && byteAt(text, size, start + i) >> 6 == 2
+  if (!valid) throw problem(text, size, start, "this is not UTF-8")
   return start + count
 }
 
 /// An error that says what should be at this position.
-export function unexpected(text: string, at: i64, wanted: string): Error {
-  if (at >= text.length) return problem(text, at, `expected ${wanted}, found the end`)
-  const byte = text[at]
-  if (byte <= " " || byte >= 127) return problem(text, at, `expected ${wanted}, found byte ${byte}`)
-  return problem(text, at, `expected ${wanted}, found \`${text.slice(at, at + 1)}\``)
+export function unexpected(text: Ptr<u8>, size: i64, at: i64, wanted: string): Error {
+  if (at >= size) return problem(text, size, at, `expected ${wanted}, found the end`)
+  const byte = byteAt(text, size, at)
+  if (byte <= " " || byte >= 127) return problem(text, size, at, `expected ${wanted}, found byte ${byte}`)
+  return problem(text, size, at, `expected ${wanted}, found \`${one(text, at)}\``)
 }
 
-export function problem(text: string, at: i64, message: string): Error {
+export function problem(text: Ptr<u8>, size: i64, at: i64, message: string): Error {
   let line = 1
   let column = 1
   for (let i = 0; i < at; i++) {
-    if (text[i] == "\n") { line += 1; column = 1 }
+    const byte = byteAt(text, size, i)
+    if (byte == "\n") { line += 1; column = 1 }
     // The other bytes of a character start with the bits 10.
-    else if (text[i] >> 6 != 2) column += 1
+    else if (byte >> 6 != 2) column += 1
   }
   return new Error(`line ${line}, column ${column}: ${message}`, "BAD_JSON")
 }

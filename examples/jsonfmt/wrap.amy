@@ -7,211 +7,267 @@
 //! - it is an array of at least two objects, or two arrays, that all have at least two entries (not in Biome),
 //! - or something in it has to be on several lines.
 //! Arrays of numbers that do not fit fill each line instead of having a line for each number.
-import { DEEPEST, byteAt, endOfText, endOfValue, problem, skipSpace, unexpected } from "./scan"
+//!
+//! Each one is written on one line at first. If that does not work, what was written is forgotten, and it is started
+//! again with a line for each entry. No more than a line is lost by that. In the worst case, half as many objects and
+//! arrays as the line has columns contain each other, and then a text in the innermost is read that many times.
+import { DEEPEST, byteAt, copyText, eightBytes, endOfPlain, isDigit, problem, skipLines, skipSpace, unexpected } from "./scan"
 import { widthOf } from "./widths"
+import { Formatted, SPARE, afterColon, copyKey, copyShort, memory, startLine } from "./write"
 
-/// How the entries of an object or array are divided.
-enum Layout { Line, Lines, Fill }
-
-struct Open { closer: u8, layout: Layout }
+/// How far reading and writing got, and how many columns are left on the line.
+struct Line { at: i64, length: i64, left: i64 }
 
 /// `records` is whether arrays of objects or arrays are treated in the special way.
-export function wrap(text: string, width: i64, records: bool = true): string throws {
-  let out = ""
-  const around: Open[] = []
-  let at = skipSpace(text, 0)
-  // In which column the value starts.
-  let column = 0
-  while (true) {
-    const first = byteAt(text, at)
-    if (first == "{" || first == "[") {
-      // In ASCII, `}` is two after `{`, and `]` two after `[`.
-      const closer = first + 2
-      const next = skipSpace(text, at + 1)
-      if (around.length == DEEPEST) throw problem(text, at, `more than ${DEEPEST} objects and arrays in each other`)
-      if (byteAt(text, next) != closer) {
-        const inLine = around.length > 0 && around[around.length - 1].layout == Layout.Line
-        const layout = inLine || fits(text, at, width - column, records) ? Layout.Line
-          : closer == "]" && onlyNumbers(text, next) ? Layout.Fill : Layout.Lines
-        around.push({ closer, layout })
-        out.push(text.slice(at, at + 1))
-        if (layout != Layout.Line) startLine(mut out, around.length)
-        else if (closer == "}") out.push(" ")
-        column = around.length * 2
-        at = next
-        if (closer == "}") at = try copyKey(text, at, mut out, mut column)
-        continue
-      }
-      out.push(closer == "}" ? "{}" : "[]")
-      at = next + 1
-    } else {
-      const end = try endOfValue(text, at)
-      out.push(text.slice(at, end))
-      column += end - at
-      at = end
-    }
+export function wrap(text: string, width: i64, records: bool = true): Formatted throws {
+  const bytes = text.bytes()
+  const size = bytes.length
+  unsafe {
+    const from = size == 0 ? null : __address(bytes[0])
+    // There is always room for the rest of the text, the spaces that one line can add to it, and the spare bytes.
+    const spare = SPARE + width
+    let done = memory()
+    let room = done.grow(size + spare)
+    let out = done.bytes
+    let length = 0
+    // What ends each object and array around `at`. All of them have a line for each entry.
+    const closers: u8[] = []
+    closers.reserve(64)
+    let closer: u8 = 0
+    let at = skipSpace(from, size, 0)
+    // Where the key in front of the value is.
+    let key = 0
+    let endOfKey = 0
+    // Whether the innermost array is believed to have only numbers in it, in which column it is, and where it started.
+    let filling = false
+    let column = 0
+    let start = 0
+    let lengthAtStart = 0
     while (true) {
-      at = skipSpace(text, at)
-      if (around.length == 0) {
-        if (at < text.length) throw unexpected(text, at, "nothing more")
-        out.push("\n")
-        return out
-      }
-      const closer = around[around.length - 1].closer
-      const layout = around[around.length - 1].layout
-      const next = byteAt(text, at)
-      if (next == ",") {
-        out.push(",")
-        const start = at + 1
-        at = skipSpace(text, start)
-        if (layout == Layout.Line) out.push(" ")
-        else if (layout == Layout.Fill && lineBreaks(text, start, at) < 2 && column + 2 + numberWidth(text, at) <= width) {
-          out.push(" ")
-          column += 2
+      // Here starts a value.
+      const first = byteAt(from, size, at)
+      if (first == "\"") {
+        const end = try copyText(from, size, at, __address(out[length]))
+        length += end - at
+        at = end
+      } else if (first == "{" || first == "[") {
+        if (closers.length == DEEPEST) throw problem(from, size, at, `more than ${DEEPEST} objects and arrays in each other`)
+        const next = skipLines(from, size, at + 1)
+        // In ASCII, `}` is two after `{`, and `]` two after `[`.
+        const isEmpty = byteAt(from, size, next.at) == first + 2
+        const line: Line = { at, length, left: width - closers.length * 2 }
+        if (closer == "}") line.left -= columns(from, key, endOfKey) + 2
+        if (isEmpty) {
+          out[length] = first
+          out[length + 1] = first + 2
+          length += 2
+          at = next.at + 1
+        } else if (fits(from, size, out, line, closers.length, records)) {
+          at = line.at
+          length = line.length
         } else {
-          if (lineBreaks(text, start, at) >= 2) out.push("\n")
-          startLine(mut out, around.length)
-          column = around.length * 2
+          out[length] = first
+          closers.push(closer)
+          closer = first + 2
+          length += 1
+          const wanted = length + closers.length * 2 + size - at + spare
+          if (wanted > room) { room = done.grow(wanted); out = done.bytes }
+          startLine(__address(out[length]), closers.length)
+          length += 1 + closers.length * 2
+          at = next.at
+          if (closer == "}") {
+            key = at
+            endOfKey = try copyKey(from, size, at, __address(out[length]))
+            length += endOfKey - at + 2
+            at = afterColon(from, size, endOfKey)
+          } else if (isNumber(from, size, at)) {
+            filling = true
+            start = at
+            lengthAtStart = length
+          }
+          continue
         }
-        if (closer == "}") at = try copyKey(text, at, mut out, mut column)
-        break
+      } else {
+        const end = try endOfPlain(from, size, at)
+        copyShort(from, size, at, end - at, __address(out[length]))
+        length += end - at
+        column = closers.length * 2 + end - at
+        at = end
       }
-      if (next != closer) throw unexpected(text, at, closer == "}" ? "`,` or `}`" : "`,` or `]`")
-      around.pop()
-      if (layout != Layout.Line) startLine(mut out, around.length)
-      else if (closer == "}") out.push(" ")
-      out.push(text.slice(at, at + 1))
-      at += 1
+      // Here ended one.
+      while (true) {
+        at = skipSpace(from, size, at)
+        if (closer == 0) {
+          if (at < size) throw unexpected(from, size, at, "nothing more")
+          out[length] = 10
+          done.length = length + 1
+          return done
+        }
+        const next = byteAt(from, size, at)
+        const wanted = length + closers.length * 2 + size - at + spare
+        if (wanted > room) { room = done.grow(wanted); out = done.bytes }
+        if (next == ",") {
+          const gap = skipLines(from, size, at + 1)
+          if (filling && !isNumber(from, size, gap.at)) {
+            filling = false
+            at = start
+            length = lengthAtStart
+            break
+          }
+          out[length] = next
+          length += 1
+          if (filling) {
+            const end = try endOfPlain(from, size, gap.at)
+            const comma = byteAt(from, size, skipSpace(from, size, end)) == "," ? 1 : 0
+            const wide = end - gap.at
+            column += 2 + wide
+            if (gap.breaks < 2 && column + comma <= width) {
+              out[length] = " "
+              length += 1
+              copyShort(from, size, gap.at, wide, __address(out[length]))
+              length += wide
+              at = end
+              continue
+            }
+          }
+          if (gap.breaks >= 2) { out[length] = 10; length += 1 }
+          startLine(__address(out[length]), closers.length)
+          length += 1 + closers.length * 2
+          at = gap.at
+          if (closer == "}") {
+            key = at
+            endOfKey = try copyKey(from, size, at, __address(out[length]))
+            length += endOfKey - at + 2
+            at = afterColon(from, size, endOfKey)
+          }
+          break
+        }
+        if (next != closer) throw unexpected(from, size, at, closer == "}" ? "`,` or `}`" : "`,` or `]`")
+        filling = false
+        closer = closers.pop() ?? 0
+        startLine(__address(out[length]), closers.length)
+        length += 1 + closers.length * 2
+        out[length] = next
+        length += 1
+        at += 1
+      }
     }
   }
 }
 
-function startLine(mut out: string, depth: i64) {
-  out.push("\n")
-  for (let i = 0; i < depth; i++) out.push("  ")
+function isNumber(from: Ptr<u8>, size: i64, at: i64): bool {
+  const first = byteAt(from, size, at)
+  return isDigit(first) || first == "-"
 }
 
-/// Copies a key and its colon. Returns where the value starts.
-function copyKey(text: string, start: i64, mut out: string, mut column: i64): i64 throws {
-  if (byteAt(text, start) != "\"") throw unexpected(text, start, "a key in double quotes")
-  const end = try endOfText(text, start)
-  const colon = skipSpace(text, end)
-  if (byteAt(text, colon) != ":") throw unexpected(text, colon, "`:`")
-  out.push(text.slice(start, end))
-  out.push(": ")
-  column += columns(text, start, end) + 2
-  return skipSpace(text, colon + 1)
+/// Writes the object or array at `line.at`. Returns whether it is on one line then, with the comma after it.
+function fits(from: Ptr<u8>, size: i64, out: Ptr<u8>, line: Line, depth: i64, records: bool): bool {
+  if (writeLine(from, size, out, line, depth, records) < 0) return false
+  if (byteAt(from, size, skipSpace(from, size, line.at)) == ",") line.left -= 1
+  return line.left >= 0
 }
 
-/// Where something is tried on one line, and how many columns are left of that.
-struct Trial { at: i64, left: i64 }
-
-/// Whether the object or array at `start` can be on one line, with the comma after it.
-function fits(text: string, start: i64, room: i64, records: bool): bool {
-  const trial: Trial = { at: start, left: room }
-  if (countEntries(text, trial, records) < 0) return false
-  if (byteAt(text, skipSpace(text, trial.at)) == ",") trial.left -= 1
-  return trial.left >= 0
-}
-
-/// Goes past an object or array. Returns how many entries it has, or -1 if it cannot be on one line. That is also the
+/// Writes an object or array on one line. Returns how many entries it has, or -1 if that cannot be done. That is also the
 /// answer for what is not JSON, which `wrap` finds itself when it gets there.
-function countEntries(text: string, trial: Trial, records: bool): i64 {
-  const start = trial.at + 1
-  const closer = text[trial.at] + 2
-  let at = skipSpace(text, start)
-  if (byteAt(text, at) == closer) {
-    trial.at = at + 1
-    trial.left -= 2
-    return 0
-  }
-  if (closer == "}" && lineBreaks(text, start, at) > 0) return -1
-  trial.left -= closer == "}" ? 4 : 2
-  const kind = byteAt(text, at)
-  let areRecords = records && closer == "]"
-  let count = 0
-  while (trial.left >= 0) {
-    if (closer == "}") {
-      if (byteAt(text, at) != "\"") return -1
-      const end = try endOfText(text, at) catch -1
-      if (end < 0) return -1
-      trial.left -= columns(text, at, end) + 2
-      at = skipSpace(text, end)
-      if (byteAt(text, at) != ":") return -1
-      at = skipSpace(text, at + 1)
+function writeLine(from: Ptr<u8>, size: i64, out: Ptr<u8>, line: Line, depth: i64, records: bool): i64 {
+  if (depth == DEEPEST) return -1
+  const first = byteAt(from, size, line.at)
+  const closer = first + 2
+  const inside = skipLines(from, size, line.at + 1)
+  let at = inside.at
+  let length = line.length
+  let left = line.left
+  const kind = byteAt(from, size, at)
+  if (kind != closer && closer == "}" && inside.breaks > 0) return -1
+  unsafe {
+    out[length] = first
+    length += 1
+    if (kind == closer) {
+      out[length] = closer
+      line.at = at + 1
+      line.length = length + 1
+      line.left = left - 2
+      return 0
     }
-    const first = byteAt(text, at)
-    if (first == "{" || first == "[") {
-      trial.at = at
-      const inside = countEntries(text, trial, records)
-      if (inside < 0) return -1
-      areRecords = areRecords && inside >= 2 && first == kind
-      at = trial.at
-    } else {
-      const end = try endOfValue(text, at) catch -1
-      if (end < 0) return -1
-      trial.left -= columns(text, at, end)
-      areRecords = false
-      at = end
+    left -= 2
+    if (closer == "}") { out[length] = " "; length += 1; left -= 2 }
+    let areRecords = records && closer == "]"
+    let count = 0
+    while (left >= 0) {
+      if (closer == "}") {
+        const end = try copyKey(from, size, at, __address(out[length])) catch -1
+        if (end < 0) return -1
+        left -= columns(from, at, end) + 2
+        length += end - at + 2
+        at = afterColon(from, size, end)
+      }
+      const start = byteAt(from, size, at)
+      if (start == "{" || start == "[") {
+        line.at = at
+        line.length = length
+        line.left = left
+        const entries = writeLine(from, size, out, line, depth + 1, records)
+        if (entries < 0) return -1
+        areRecords = areRecords && entries >= 2 && start == kind
+        at = line.at
+        length = line.length
+        left = line.left
+      } else {
+        let end = 0
+        if (start == "\"") {
+          end = try copyText(from, size, at, __address(out[length])) catch -1
+          if (end < 0) return -1
+          left -= columns(from, at, end)
+        } else {
+          end = try endOfPlain(from, size, at) catch -1
+          if (end < 0) return -1
+          copyShort(from, size, at, end - at, __address(out[length]))
+          left -= end - at
+        }
+        length += end - at
+        areRecords = false
+        at = end
+      }
+      count += 1
+      at = skipSpace(from, size, at)
+      const next = byteAt(from, size, at)
+      if (next == closer) {
+        if (areRecords && count >= 2) return -1
+        if (closer == "}") { out[length] = " "; length += 1 }
+        out[length] = closer
+        line.at = at + 1
+        line.length = length + 1
+        line.left = left
+        return left < 0 ? -1 : count
+      }
+      if (next != ",") return -1
+      const gap = skipLines(from, size, at + 1)
+      if (gap.breaks >= 2) return -1
+      out[length] = ","
+      out[length + 1] = " "
+      length += 2
+      left -= 2
+      at = gap.at
     }
-    count += 1
-    at = skipSpace(text, at)
-    const next = byteAt(text, at)
-    if (next == closer) {
-      trial.at = at + 1
-      return trial.left < 0 || (areRecords && count >= 2) ? -1 : count
-    }
-    if (next != ",") return -1
-    const from = at + 1
-    at = skipSpace(text, from)
-    if (lineBreaks(text, from, at) >= 2) return -1
-    trial.left -= 2
   }
   return -1
 }
 
-/// Whether the array whose first entry is at `start` has only numbers in it.
-function onlyNumbers(text: string, start: i64): bool {
-  let at = start
-  while (true) {
-    const first = byteAt(text, at)
-    if (first != "-" && (first < "0" || first > "9")) return false
-    const end = try endOfValue(text, at) catch -1
-    if (end < 0) return false
-    at = skipSpace(text, end)
-    const next = byteAt(text, at)
-    if (next != ",") return next == "]"
-    at = skipSpace(text, at + 1)
-  }
-}
-
-/// The columns of the number at `at` and the comma after it, or 0 if there is no number.
-function numberWidth(text: string, at: i64): i64 {
-  const end = try endOfValue(text, at) catch at
-  return byteAt(text, skipSpace(text, end)) == "," ? end - at + 1 : end - at
-}
-
-/// How many lines end in the spaces from `from` to `to`.
-function lineBreaks(text: string, from: i64, to: i64): i64 {
-  let count = 0
-  for (let at = from; at < to; at++) {
-    if (text[at] == "\n" || (text[at] == "\r" && byteAt(text, at + 1) != "\n")) count += 1
-  }
-  return count
-}
-
 /// How many columns valid text takes.
-function columns(text: string, from: i64, to: i64): i64 {
-  let count = 0
+function columns(text: Ptr<u8>, from: i64, to: i64): i64 {
   let at = from
-  while (at < to) {
-    const first = text[at]
-    if (first < 128) { count += 1; at += 1; continue }
-    const length = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : 2
-    let character = (first as u32) & (length == 4 ? 7 : length == 3 ? 15 : 31)
-    for (let i = 1; i < length; i++) character = character << 6 | (text[at + i] & 63) as u32
-    count += widthOf(character)
-    at += length
+  while (at + 8 <= to && (eightBytes(text, at) & 0x8080808080808080) == 0) at += 8
+  let count = at - from
+  unsafe {
+    while (at < to) {
+      const first = text[at]
+      if (first < 128) { count += 1; at += 1; continue }
+      const length = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : 2
+      let character = (first as u32) & (length == 4 ? 7 : length == 3 ? 15 : 31)
+      for (let i = 1; i < length; i++) character = character << 6 | (text[at + i] & 63) as u32
+      count += widthOf(character)
+      at += length
+    }
   }
   return count
 }
