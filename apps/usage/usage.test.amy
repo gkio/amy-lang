@@ -1,0 +1,41 @@
+import { writeFile } from "fs"
+import { test } from "test"
+import { parseTime } from "./entry"
+import { readUsage } from "./logs"
+import { costOf, priceOf } from "./prices"
+
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+
+const HOME = "/tmp/amyusage-test"
+
+function folder(path: string) {
+  const text = `${HOME}${path}\0`
+  unsafe { mkdir(__address(text.bytes()[0]), 0o700) }
+}
+
+/// One answer of Claude. `rest` are more fields of the record.
+function answer(id: string, output: i64, rest: string): string {
+  return `{"type":"assistant","timestamp":"2026-12-24T10:00:00.500Z","sessionId":"one","requestId":"r-${id}"${rest},"message":{"id":"${id}","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":${output},"cache_read_input_tokens":2000,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200}}}}\n`
+}
+
+test("counts each request once and prices it", t => {
+  for (const path of ["", "/.claude", "/.claude/projects", "/.claude/projects/-Users-me-dev-thing"]) folder(path)
+  const logs = `${HOME}/.claude/projects/-Users-me-dev-thing`
+  // The same answer is written again while it grows, and once more by a fork. The last line is not complete yet.
+  const fork = `,"forkedFrom":{"sessionId":"zero"}`
+  try writeFile(`${logs}/one.jsonl`, answer("a", 10, "") + answer("a", 500, "") + answer("b", 7, fork) + `{"type":"assis`)
+  try writeFile(`${logs}/two.jsonl`, answer("a", 500, "") + answer("c", 20, ""))
+  const usage = readUsage(HOME)
+  let output = 0
+  let cost = 0.0
+  for (const e of usage.entries) { output += e.output; cost += costOf(e, priceOf(usage.models[e.model])) }
+  t.is(usage.entries.length, 2)
+  t.is(output, 520)
+  // Twice 1000 x $4 + 2000 x $0.20 + 100 x $5 + 200 x $8, and 520 x $20, for a million each.
+  t.is(cost > 0.023399 && cost < 0.023401, true)
+})
+
+test("reads the times of the logs", t => {
+  t.is(parseTime("2026-12-24T10:00:00.500Z"), 1798106400500)
+  t.is(parseTime("yesterday"), null)
+})

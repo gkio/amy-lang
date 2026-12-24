@@ -1,0 +1,171 @@
+//! Reads the lines of large files. Only what a caller asks for is looked at, and one buffer serves all files of a thread.
+import { systemError } from "system"
+
+extern function open(path: Ptr<u8>, flags: i32): i32
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function lseek(file: i32, offset: i64, from: i32): i64
+extern function close(file: i32): i32
+extern function malloc(size: i64): Ptr<u8>
+extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+extern function memmove(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+/// Which of the 64 bytes at `text` are this one, as a bit for each.
+extern function amy_same(text: Ptr<u8>, byte: u8): u64
+extern function amy_leadingZeros(n: u64): i64
+
+extern library "zstd"
+extern function ZSTD_createDCtx(): Ptr<u8>
+extern function ZSTD_freeDCtx(context: Ptr<u8>): i64
+extern function ZSTD_DCtx_reset(context: Ptr<u8>, what: i32): i64
+extern function ZSTD_decompressStream(context: Ptr<u8>, to: Ptr<i64>, from: Ptr<i64>): i64
+extern function ZSTD_isError(code: i64): u32
+
+/// Small enough to stay in the second cache of a processor.
+const ROOM = 1048576
+const PACKED = 262144
+
+export struct Lines {
+  buffer: Ptr<u8>
+  room: i64
+  /// For compressed files: what was read of them, how much, how much of that is used up, and the state of zstd.
+  packed: Ptr<u8>
+  filled: i64 = 0
+  used: i64 = 0
+  context: Ptr<u8>
+  file: i32 = -1
+  isPacked: bool = false
+
+  static new(): Lines {
+    unsafe {
+      const lines: Lines = { buffer: malloc(ROOM), room: ROOM, packed: malloc(PACKED), context: ZSTD_createDCtx() }
+      if (lines.buffer == null || lines.packed == null || lines.context == null) panic("out of memory")
+      return lines
+    }
+  }
+
+  mut drop() { unsafe { free(this.buffer); free(this.packed); ZSTD_freeDCtx(this.context) } }
+
+  mut open(path: string, from: i64) throws {
+    const name = `${path}\0`
+    unsafe {
+      this.file = open(__address(name.bytes()[0]), 0)
+      if (this.file < 0) throw systemError("cannot open", path)
+      if (from > 0) lseek(this.file, from, 0)
+      this.isPacked = path.endsWith(".zst")
+      this.filled = 0
+      this.used = 0
+      if (this.isPacked) ZSTD_DCtx_reset(this.context, 1)
+    }
+  }
+
+  /// Adds bytes behind the first `held`, and returns how many: 0 at the end, less after an error.
+  mut more(held: i64): i64 {
+    unsafe {
+      if (held == this.room) {
+        this.room *= 2
+        this.buffer = realloc(this.buffer, this.room)
+        if (this.buffer == null) panic("out of memory")
+      }
+      if (!this.isPacked) return read(this.file, __address(this.buffer[held]), this.room - held)
+      let to: i64[3]
+      to[0] = __address(this.buffer[held]) as i64
+      to[1] = this.room - held
+      while (true) {
+        if (this.used == this.filled) {
+          this.filled = read(this.file, this.packed, PACKED)
+          this.used = 0
+          if (this.filled <= 0) return this.filled < 0 ? -1 : to[2]
+        }
+        let from: i64[3]
+        from[0] = this.packed as i64
+        from[1] = this.filled
+        from[2] = this.used
+        if (ZSTD_isError(ZSTD_decompressStream(this.context, __address(to[0]), __address(from[0]))) != 0) return -1
+        this.used = from[2]
+        if (to[2] == to[1]) return to[2]
+      }
+      return 0
+    }
+  }
+
+  /// Calls `visit` with each complete line. A compressed file that is damaged ends early.
+  mut each(path: string, visit: (line: string) => void): i64 throws {
+    try this.open(path, 0)
+    let base = 0
+    let held = 0
+    let searched = 0
+    unsafe {
+      while (true) {
+        const count = this.more(held)
+        if (count <= 0) {
+          close(this.file)
+          return base
+        }
+        held += count
+        const text = __text(this.buffer, held)
+        let at = 0
+        while (true) {
+          const stop = text.indexOf("\n", at > searched ? at : searched)
+          if (stop == null) break
+          visit(text.slice(at, stop))
+          at = stop + 1
+        }
+        memmove(this.buffer, __address(this.buffer[at]), held - at)
+        held -= at
+        searched = held
+        base += at
+      }
+      return base
+    }
+  }
+
+  /// Calls `visit` with each complete line that contains `part`, starting `from` bytes into the file, where a line has to start.
+  /// Returns where the first line starts that is not complete yet: somebody may still be writing it.
+  mut withPart(path: string, from: i64, part: string, visit: (line: string) => void): i64 throws {
+    try this.open(path, from)
+    unsafe {
+      let base = from
+      let held = 0
+      while (true) {
+        const count = this.more(held)
+        if (count <= 0) {
+          close(this.file)
+          return base
+        }
+        // A line that is not complete is looked at again as a whole. That is rare: it takes one that is longer than the buffer.
+        const fresh = held
+        held += count
+        const end = lineStart(this.buffer, fresh, held)
+        if (end == fresh && (fresh == 0 || this.buffer[fresh - 1] != "\n")) continue
+        const text = __text(this.buffer, end)
+        let at = 0
+        while (true) {
+          const found = text.indexOf(part, at)
+          if (found == null) break
+          const start = lineStart(this.buffer, at, found)
+          const stop = text.indexOf("\n", found) ?? end
+          visit(text.slice(start, stop))
+          at = stop + 1
+          if (at >= end) break
+        }
+        memmove(this.buffer, __address(this.buffer[end]), held - end)
+        held -= end
+        base += end
+      }
+    }
+  }
+}
+
+/// Where the line starts that contains the byte before `at`, but not before `low`.
+function lineStart(bytes: Ptr<u8>, low: i64, at: i64): i64 {
+  let end = at
+  unsafe {
+    while (end - low >= 64) {
+      const found = amy_same(__address(bytes[end - 64]), "\n")
+      if (found != 0) return end - amy_leadingZeros(found)
+      end -= 64
+    }
+    while (end > low && bytes[end - 1] != "\n") end--
+  }
+  return end
+}

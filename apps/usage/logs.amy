@@ -1,0 +1,250 @@
+//! All logs of this computer, read by all processors, with each request once.
+import { readFolder } from "fs"
+import { Atomic } from "shared"
+import { Group } from "tasks"
+import { isBetter, readClaude } from "./claude"
+import { readCodex } from "./codex"
+import { Entry, Found, numberOf } from "./entry"
+import { Lines } from "./lines"
+import { Notes, State, Writer, openNotes, stateOf } from "./notes"
+
+/// How many read at the same time.
+const WORKERS = 10
+
+export enum Program { Claude, Codex }
+
+export struct Log {
+  path: string
+  program: Program
+  session: string
+  /// A number of a name.
+  project: i32 = 0
+}
+
+/// All requests, and the names that they have numbers of.
+export struct Usage { logs: Log[], entries: Entry[], models: string[], projects: string[], bytes: i64, fresh: i64 }
+
+/// One log that was read.
+struct Part { log: i64, found: Found, fresh: i64 }
+
+/// More new bytes than this are worth writing the notes again. Less is read again the next time.
+const WORTH = 16000000
+
+export function readUsage(home: string): Usage {
+  const path = `${home}/.cache/amyusage/requests`
+  const logs = findLogs(home)
+  const states = logs.parallelMap(log => stateOf(log.path))
+  // The old notes are as large as everything else together, so they go before the requests are put together.
+  const parts = readAll(logs, states, openNotes(path))
+  let fresh = 0
+  for (const part of parts) fresh += part.fresh
+  if (fresh > WORTH) {
+    let writer = new Writer()
+    for (const part of parts) writer.add(logs[part.log].path, states[part.log], part.found)
+    // Without notes, the next run only takes longer.
+    try { writer.save(`${home}/.cache/amyusage`, path) } catch (e) { printError(e) }
+  }
+  const usage = merge(logs, parts, fresh, folderName(home))
+  return usage
+}
+
+function findLogs(home: string): Log[] {
+  const roots: [string, Program][] = [
+    [`${home}/.claude/projects`, Program.Claude], [`${home}/.config/claude/projects`, Program.Claude],
+    [`${home}/.codex/sessions`, Program.Codex], [`${home}/.codex/archived_sessions`, Program.Codex],
+  ]
+  const logs: Log[] = []
+  for (const [root, program] of roots) {
+    const paths = filesBelow(root)
+    paths.sort()
+    for (const path of paths) {
+      logs.push({ path, program, session: sessionOf(path.slice(root.length + 1, path.length), program) })
+    }
+  }
+  return logs
+}
+
+function filesBelow(folder: string): string[] {
+  const files: string[] = []
+  const folders: string[] = []
+  try {
+    for (const entry of readFolder(folder)) {
+      // Claude Code keeps much here that is no log.
+      if (entry.isFolder && entry.name != "tool-results" && entry.name != "memory") folders.push(`${folder}/${entry.name}`)
+      else if (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst")) files.push(`${folder}/${entry.name}`)
+    }
+  } catch { return files }
+  for (const below of folders.parallelMap(path => filesBelow(path))) for (const path of below) files.push(path)
+  return files
+}
+
+/// `project/session.jsonl`, `project/session/subagents/agent.jsonl`, or for Codex the name of the file.
+function sessionOf(path: string, program: Program): string {
+  const parts = path.split("/")
+  const name = parts[parts.length - 1]
+  const plain = name.slice(0, name.indexOf(".jsonl") ?? name.length)
+  if (program == Program.Codex || parts.length < 3) return plain.clone()
+  for (let i = 2; i < parts.length - 1; i++) if (parts[i] == "subagents") return parts[i - 1].clone()
+  return parts[parts.length - 2].clone()
+}
+
+function readAll(logs: Log[], states: State[], notes: Notes): Part[] {
+  const next = new Atomic(0)
+  const all: Part[] = []
+  const group = new Group()
+  let tasks = [group.run(() => work(logs, states, notes, next))]
+  for (let i = 1; i < WORKERS; i++) tasks.push(group.run(() => work(logs, states, notes, next)))
+  while (true) {
+    const task = tasks.pop()
+    if (task == null) break
+    let done = task.join()
+    while (true) {
+      const part = done.pop()
+      if (part == null) break
+      all.push(part)
+    }
+  }
+  all.sort((a, b) => a.log - b.log)
+  return all
+}
+
+/// The next log goes to whoever is done first, since one can be as large as a thousand others.
+function work(logs: Log[], states: State[], notes: Notes, next: Atomic<i64>): Part[] {
+  const done: Part[] = []
+  let lines = new Lines()
+  while (true) {
+    const i = next.add(1)
+    if (i >= logs.length) return done
+    const log = logs[i]
+    let [found, isDone] = notes.find(log.path, states[i], log.program == Program.Claude)
+    const before = found.end
+    if (!isDone) {
+      try {
+        found = log.program == Program.Claude ? readClaude(mut lines, log.path, log.session, found) : readCodex(mut lines, log.path)
+      } catch (e) { printError(e); continue }
+    }
+    done.push({ log: i, fresh: found.end - before, found })
+  }
+  return done
+}
+
+function merge(own logs: Log[], parts: Part[], fresh: i64, own: string): Usage {
+  const entries: Entry[] = []
+  const models: string[] = []
+  const projects: string[] = []
+  const places = new Map<u64, i32>()
+  const replays = new Map<u64, i32>()
+  const sessions = new Map<u64, i64>()
+  let bytes = 0
+  for (let i = 0; i < parts.length; i++) if (parts[i].found.id != 0 && !sessions.has(parts[i].found.id)) sessions.set(parts[i].found.id, i)
+  for (const part of parts) {
+    const found = part.found
+    const log = logs[part.log]
+    bytes += found.end
+    log.project = numberOf(projects, projectOf(log, found.cwd, own))
+    const numbers = found.models.map(name => numberOf(models, name))
+    let from = 0
+    let gapFrom = 0
+    let gapTo = 0
+    if (found.parent != 0) {
+      const at = sessions.get(found.parent)
+      if (at != null) from = copiedFrom(parts[at].found, found)
+      if (found.ownFrom >= 0 && found.foreignFrom >= 0) { gapFrom = found.foreignFrom; gapTo = found.ownFrom }
+    }
+    const seen = new Map<u64, i64>()
+    let skip = from
+    for (let i = 0; i < found.entries.length; i++) {
+      let entry = found.entries[i]
+      if (log.program == Program.Codex && entry.replay != 0) {
+        if (skip > 0) { skip--; continue }
+        if (i >= gapFrom && i < gapTo) continue
+        // The same twice at one moment in one log are two requests, in two logs they are one.
+        const times = seen.getOrInsert(entry.key, 0)
+        const before = times
+        seen.set(entry.key, before + 1)
+        entry.key += before as u64
+        entry.replay = 0
+      }
+      entry.model = numbers[entry.model]
+      entry.file = part.log as i32
+      add(entry, entries, places, replays)
+    }
+  }
+  return { logs, entries, models, projects, bytes, fresh }
+}
+
+/// Keeps `entry`, unless there is a better record of the same request.
+function add(entry: Entry, entries: Entry[], places: Map<u64, i32>, replays: Map<u64, i32>) {
+  if (entry.key == 0) { entries.push(entry); return }
+  let known = places.get(entry.key) ?? -1
+  if (known < 0 && entry.replay != 0) {
+    // A side question starts with the last answer of its session, which then has another request.
+    const other = replays.get(entry.replay) ?? -1
+    if (other >= 0 && (entry.sidechain || entries[other].sidechain)) known = other
+  }
+  if (known < 0) {
+    known = entries.length as i32
+    entries.push(entry)
+  } else if (isBetter(entry, entries[known])) entries[known] = entry
+  places.set(entry.key, known)
+  if (entry.replay != 0) replays.set(entry.replay, known)
+}
+
+/// How many entries at the start of `child` its parent has as well: either from the parent's start on, or up to its end.
+function copiedFrom(parent: Found, child: Found): i64 {
+  const old: u64[] = []
+  for (const e of parent.entries) {
+    if (child.forkedAt > 0 && e.time > child.forkedAt) break
+    if (e.replay != 0) old.push(e.replay)
+  }
+  const new_: u64[] = []
+  const end = child.ownFrom >= 0 ? child.ownFrom : child.entries.length
+  for (let i = 0; i < end && new_.length < old.length; i++) if (child.entries[i].replay != 0) new_.push(child.entries[i].replay)
+  let same = 0
+  while (same < new_.length && new_[same] == old[same]) same++
+  if (new_.length == 0) return 0
+  // The longest start of `new_` that `old` ends with, after Knuth, Morris and Pratt.
+  const kept: i64[] = [0]
+  let matched = 0
+  for (let i = 1; i < new_.length; i++) {
+    while (matched > 0 && new_[i] != new_[matched]) matched = kept[matched - 1]
+    if (new_[i] == new_[matched]) matched++
+    kept.push(matched)
+  }
+  matched = 0
+  for (let i = old.length - new_.length; i < old.length; i++) {
+    while (matched > 0 && old[i] != new_[matched]) matched = kept[matched - 1]
+    if (old[i] == new_[matched]) matched++
+    if (matched == new_.length) break
+  }
+  return same > matched ? same : matched
+}
+
+/// The folder where the work was, below the own one and without `dev-`. Claude Code writes `/a/b.c` as `-a-b-c`, so both programs
+/// get names like that. Programs make thousands of folders for a short time, which are all one project here, as are the
+/// folders that Codex makes for chats.
+function projectOf(log: Log, cwd: string, home: string): string {
+  let name = ""
+  if (log.program == Program.Codex) name = folderName(cwd)
+  else {
+    const at = log.path.indexOf("/projects/") ?? 0
+    const rest = log.path.slice(at + 10, log.path.length)
+    name = rest.slice(0, rest.indexOf("/") ?? rest.length).clone()
+  }
+  if (name == "") return "unknown"
+  for (const start of ["-private-tmp", "-private-var-", "-tmp", "-var-folders-"]) if (name.startsWith(start)) return "temporary folders"
+  if (name == home) return "home folder"
+  if (name.startsWith(`${home}-`)) name = name.slice(home.length + 1, name.length).clone()
+  if (name.startsWith("Documents-Codex")) return "Codex chats"
+  return name.startsWith("dev-") ? name.slice(4, name.length).clone() : name
+}
+
+function folderName(path: string): string {
+  const letters = "0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz"
+  let name = ""
+  for (const b of path.bytes()) {
+    const isPlain = (b >= "a" && b <= "z") || (b >= "A" && b <= "Z") || (b >= "0" && b <= "9")
+    name += isPlain ? letters.slice(b as i64 - 48, b as i64 - 47) : "-"
+  }
+  return name
+}
