@@ -1644,9 +1644,10 @@ function writeOutput() {
 
 /// Called when the program ends, in whatever way.
 function finish() {
-  flush();
   unsafe {
     if (__threaded()) holdOutput();
+    // Without letting go in between: what others print then would be lost, although more of theirs can still follow.
+    writeOutput();
     mut output = amy_output()[0];
     output.text = "";
     output.line = "";

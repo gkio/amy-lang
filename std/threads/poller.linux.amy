@@ -23,13 +23,17 @@ const WATCHED = 0x80002005 as i32;
 /// Returns less than 0 if there are too many open files.
 export function newPoller(): i32 { unsafe { return epoll_create1(0x80000); } }
 
-/// Room for events. In the first word is the file that wakes the thread.
+/// Room for events, or null if there are too many open files. In the first word is the file that wakes the thread.
 export function newEvents(poller: i32): Ptr<i64> {
   unsafe {
     const events = calloc(ROOM + 1, 16) as Ptr<i64>;
     if (events == null) panic("out of memory");
     const file = eventfd(0, 0x80800);
-    if (file < 0 || !watch(poller, file, null)) panic("too many open files for light tasks");
+    if (file < 0 || !watch(poller, file, null)) {
+      if (file >= 0) close(file);
+      free(events as Ptr<u8>);
+      return null;
+    }
     events[0] = file;
     return events;
   }
@@ -37,7 +41,7 @@ export function newEvents(poller: i32): Ptr<i64> {
 
 export function closePoller(poller: i32, events: Ptr<i64>) {
   unsafe {
-    close(events[0] as i32);
+    if (events != null) close(events[0] as i32);
     close(poller);
     free(events as Ptr<u8>);
   }

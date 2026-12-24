@@ -5,7 +5,7 @@ import { Group } from "tasks";
 
 function printAll(thread: i64, end: string) {
   for (let i = 0; i < 400; i++) {
-    print(`${thread} ${i} ${"x".repeat(i % 199 == 0 ? 70000 : i % 40)}`);
+    print(`${thread} ${i} ${"x".repeat(i % 40 == 0 ? 70000 : i % 40)}`);
     if (thread == 3 && i == 200) {
       if (end == "quit") quit(3);
       if (end == "panic") panic("stop");

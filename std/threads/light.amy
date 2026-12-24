@@ -314,12 +314,18 @@ function startThread(lights: Ptr<Lights>): bool {
 /// the pool is held.
 function addLight(lights: Ptr<Lights>): bool {
   unsafe {
-    const light = malloc(__size<Light>()) as Ptr<Light>;
     const poller = newPoller();
+    const events = poller < 0 ? null : newEvents(poller);
+    if (events == null) {
+      if (poller >= 0) closePoller(poller, null);
+      // The program may have closed some files by the next time.
+      if (lights[0].started > 0) return false;
+      panic("too many open files for light tasks");
+    }
+    const light = malloc(__size<Light>()) as Ptr<Light>;
     if (light == null) panic("out of memory");
-    if (poller < 0) panic("too many open files for light tasks");
     __write(light[0], {
-      lights: lights, poller: poller, events: newEvents(poller), task: null, spare: null, spares: 0, bare: null, wanted: null, left: null, gone: null,
+      lights: lights, poller: poller, events: events, task: null, spare: null, spares: 0, bare: null, wanted: null, left: null, gone: null,
       root: null, round: 0, rounds: 0, turns: TURNS, kept: false, victim: null, looking: true, patient: true, thread: 0, next: lastLight(lights), gap: noSpace(), made: 0, soon: 0,
       changes: 0, seen: -1, lock: 0, ready: 0, fresh: 0, readyLast: null, tasks: [], oldest: 0, asleep: false, called: false, times: [], first: 0, gap2: noSpace(),
     });

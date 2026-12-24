@@ -137,7 +137,7 @@ fn prints_whole_lines() {
                     let parts: Vec<_> = line.split(' ').collect();
                     let (thread, i): (usize, usize) = (parts[0].parse().unwrap(), parts[1].parse().unwrap());
                     assert_eq!(i, next[thread], "{end}, schedule {schedule}: thread {thread}");
-                    assert_eq!(parts[2], "x".repeat(if i % 199 == 0 { 70000 } else { i % 40 }), "{end}, schedule {schedule}");
+                    assert_eq!(parts[2], "x".repeat(if i % 40 == 0 { 70000 } else { i % 40 }), "{end}, schedule {schedule}");
                     next[thread] += 1;
                 }
                 assert!(text.ends_with('\n') && if status == 0 { next == [400; 6] && text.ends_with("\ndone\n") } else { next[3] == 201 }, "{end}: {next:?}");
@@ -172,7 +172,9 @@ fn work_runs_on_different_threads() {
     let program = build("distinct", &[]);
     let threads = |workers| String::from_utf8(run(&program, &[], workers, 1).unwrap().stdout).unwrap();
     assert_eq!(threads(1), "1\n4\n");
-    assert_eq!(threads(4), "4\n4\n");
+    // On a busy computer, the others can be done before the last one gets a processor.
+    let several: Vec<_> = (0..20).map(|_| threads(4)).take_while(|seen| seen != "4\n4\n").collect();
+    assert!(several.len() < 20, "{several:?}");
 }
 
 /// Shows that the race detector sees what Amy code does. Without this, its silence would mean nothing.
