@@ -1184,7 +1184,8 @@ fn hands_over(program: &Program) -> Set<usize> {
     fn visit(e: &E, takes: &mut bool, calls: &mut Vec<usize>, kept: &dyn Fn(Ty) -> Vec<usize>) {
         match &e.k {
             K::Code(_, true) | K::ForC(..) => *takes = true,
-            K::Call(Callee::Fn(id), _) => calls.push(*id),
+            // `amy test` hands the body of a test to `run` in this way, which calls it.
+            K::Call(Callee::Fn(id), _) | K::Code(id, false) => calls.push(*id),
             K::Call(Callee::Kept, args) => calls.extend(kept(args[0].ty)),
             // This only runs if there are threads, so it is no reason to have them.
             K::If(cond, _, other) if matches!(cond.k, K::Intrinsic(Intrinsic::Threaded, ..)) => return visit(other, takes, calls, kept),

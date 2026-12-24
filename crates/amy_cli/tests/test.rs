@@ -474,3 +474,25 @@ fn stays_out_of_other_programs() {
     has(&ran, &["✔ a.test.amy › one", "error some memory was not freed", "  ✖ leak.test.amy\n    Its program failed after the last test, exit status: 101\n", "2 passed   1 file incomplete"]);
     assert_eq!(ran.status, Some(1));
 }
+
+/// The body of a test is only called by the library, and what it starts counts all the same.
+#[test]
+fn threads_of_a_test_can_print() {
+    let project = Project::new("printing_threads");
+    project.tests(
+        "a.test.amy",
+        "import { Group } from \"tasks\"
+function many() { for (let i = 0; i < 20000; i++) print(\"abcdefghij\") }
+
+test(\"prints\", t => {
+  {
+    const group = new Group()
+    for (let i = 0; i < 8; i++) group.thread(i => many(), i)
+  }
+  t.ok(true)
+})
+",
+    );
+    let ran = project.run(&["test"]);
+    assert_eq!((ran.out.lines().filter(|line| *line == "abcdefghij").count(), ran.status), (160_000, Some(0)));
+}
