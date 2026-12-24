@@ -12,7 +12,7 @@ use amy_checker::{Extern, Program, Why};
 use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
 use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
-use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
+use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, MAP, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
 use amy_checker::layout::{layouts, scalar, sharing, Layout};
@@ -419,9 +419,30 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_pointer", "define internal ptr @amy_pointer(i64 %n) alwaysinline ATTRIBUTES {\n  %p = inttoptr i64 %n to ptr\n  ret ptr %p\n}\n"),
     ("amy_publish", PUBLISH),
     ("amy_checks", "define internal i64 @amy_checks() alwaysinline ATTRIBUTES { ret i64 CHECKS }\n"),
-    // For `amy profile --collect waste`, which has two numbers behind each block: how many bytes of it the array uses, and the
-    // most that it did. To LLVM they are outside of the block, so without `volatile` it would leave them out.
-    ("amy_use", "define internal void @amy_use(ptr %array, i64 %size) alwaysinline ATTRIBUTES {
+    // For `amy profile --collect waste`, which has four numbers behind each block: how many bytes of it the array uses, the most that
+    // it did, the size of an item, which is negative in a map, and how many bytes were in use and then not any more. To LLVM
+    // they are outside of the block, so without `volatile` it would leave them out.
+    ("amy_use", "define internal void @amy_holds(ptr %behind, i64 %used, i64 %item) alwaysinline ATTRIBUTES {
+  %had = load volatile i64, ptr %behind, align 1
+  store volatile i64 %used, ptr %behind, align 1
+  %most.at = getelementptr i8, ptr %behind, i64 8
+  %most = load volatile i64, ptr %most.at, align 1
+  %is.more = icmp sgt i64 %used, %most
+  %more = select i1 %is.more, i64 %used, i64 %most
+  store volatile i64 %more, ptr %most.at, align 1
+  %item.at = getelementptr i8, ptr %behind, i64 16
+  store volatile i64 %item, ptr %item.at, align 1
+  %less = sub i64 %had, %used
+  %is.less = icmp sgt i64 %less, 0
+  %gone = select i1 %is.less, i64 %less, i64 0
+  %lost.at = getelementptr i8, ptr %behind, i64 24
+  %before = load volatile i64, ptr %lost.at, align 1
+  %lost = add i64 %before, %gone
+  store volatile i64 %lost, ptr %lost.at, align 1
+  ret void
+}
+
+define internal void @amy_use(ptr %array, i64 %size) alwaysinline ATTRIBUTES {
   %room.at = getelementptr i8, ptr %array, i64 16
   %room = load i64, ptr %room.at
   %is.there = icmp sgt i64 %room, 0
@@ -433,12 +454,23 @@ note:
   %used = mul i64 %length, %size
   %bytes = mul i64 %room, %size
   %behind = getelementptr i8, ptr %items, i64 %bytes
-  store volatile i64 %used, ptr %behind, align 1
-  %most.at = getelementptr i8, ptr %behind, i64 8
-  %most = load volatile i64, ptr %most.at, align 1
-  %is.more = icmp sgt i64 %used, %most
-  %more = select i1 %is.more, i64 %used, i64 %most
-  store volatile i64 %more, ptr %most.at, align 1
+  call void @amy_holds(ptr %behind, i64 %used, i64 %size)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @amy_useMap(ptr %entries, i64 %mask, i64 %count, i64 %size) alwaysinline ATTRIBUTES {
+  %is.there = icmp sgt i64 %mask, 0
+  br i1 %is.there, label %note, label %done
+note:
+  %places = add i64 %mask, 1
+  %room = lshr i64 %places, 1
+  %used = mul i64 %count, %size
+  %bytes = mul i64 %room, %size
+  %behind = getelementptr i8, ptr %entries, i64 %bytes
+  %kind = sub i64 0, %size
+  call void @amy_holds(ptr %behind, i64 %used, i64 %kind)
   br label %done
 done:
   ret void
@@ -3188,6 +3220,23 @@ done:
         {
             let (size, array) = (self.size(item[0]), self.op(format_args!("getelementptr i8, ptr {address}, i64 -{}", i * 8)));
             self.note_array(&array, size);
+        }
+        // How many entries a map has. They change after its memory did.
+        if self.mode == Mode::Sized
+            && let K::Field(map, 0) = &place.k
+            && let T::Struct(MAP, _) = self.p.types.kind(map.ty)
+        {
+            let fields = self.p.shapes.fields[&map.ty].iter().map(|(name, ty)| (name.text(), *ty)).collect::<Vec<_>>();
+            let at = |wanted: &str| fields.iter().position(|(name, _)| *name == wanted).expect("std/core.amy has it");
+            let (entries, mask, offsets) = (at("_entries"), at("_mask"), self.layout(map.ty).expect("it is a struct").offsets.clone());
+            let T::Ptr(entry) = *self.p.types.kind(fields[entries].1) else { unreachable!("they are behind an address") };
+            let field = |g: &mut Self, i: usize, ty: &str| {
+                let at = g.op(format_args!("getelementptr i8, ptr {address}, i64 {}", offsets[i] as i64 - offsets[0] as i64));
+                g.op(format_args!("load {ty}, ptr {at}"))
+            };
+            let (items, mask, count) = (field(self, entries, "ptr"), field(self, mask, "i64"), field(self, 0, "i64"));
+            self.called.insert("amy_use");
+            emit!(self, "call void @amy_useMap(ptr {items}, i64 {mask}, i64 {count}, i64 {})", self.size(entry));
         }
     }
 

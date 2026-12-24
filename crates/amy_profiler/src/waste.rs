@@ -1,9 +1,9 @@
 //! What a program asked for and did not need, by the line that asked: room in arrays and texts that nothing used, and copies
 //! where a borrow or the original itself would have done. The runtime notes it, see `AMY_WASTE` there.
 use super::help::EXACT;
-use super::recording::{Cost, Recording, shown, whole};
+use super::recording::{Cost, Frame, Recording, Row, shown, whole};
 use super::tables::{Cause, rounded};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
@@ -43,12 +43,12 @@ impl Recording {
         let mut lines: BTreeMap<(Cause, String), Cost> = BTreeMap::new();
         for row in &self.stacks {
             let (cause, asked) = self.cause(row);
-            let at = asked.or(row.frames.len().checked_sub(1)).map_or(String::new(), |i| self.frames[row.frames[i]].at());
+            let at = self.line_of(row, asked).map_or(String::new(), |frame| frame.at());
             lines.entry((cause, at)).or_default().add(&row.cost);
         }
         let mut rows: Vec<(f64, Value)> = lines.into_iter().flat_map(|((cause, at), cost)| {
             let line = Line { cause, at, cost };
-            [self.needless(&line), self.movable(&line), self.unused(&line)].into_iter().flatten().collect::<Vec<_>>()
+            [self.growing(&line), self.needless(&line), self.movable(&line), self.unused(&line)].into_iter().flatten().collect::<Vec<_>>()
         }).collect();
         rows.sort_by(|(a, one), (b, other)| b.total_cmp(a).then_with(|| one["at"].as_str().cmp(&other["at"].as_str())));
         rows.into_iter().enumerate().map(|(i, (share, mut row))| {
@@ -58,10 +58,25 @@ impl Recording {
         }).collect()
     }
 
+    fn line_of(&self, row: &Row, asked: Option<usize>) -> Option<&Frame> {
+        asked.or(row.frames.len().checked_sub(1)).map(|i| &self.frames[row.frames[i]])
+    }
+
+    /// Keeps what the program calls the containers that only grow, since its source can be another one later.
+    pub fn name_containers(&mut self) {
+        let growing = self.stacks.iter().filter(|row| row.cost.get("growing_entries") > 0);
+        let names = growing.filter_map(|row| {
+            let frame = self.line_of(row, self.cause(row).1)?;
+            let text = std::fs::read_to_string(&frame.file).ok()?;
+            Some((frame.at(), json!(container(text.lines().nth((frame.line as usize).checked_sub(1)?)?, frame.column as usize)?)))
+        });
+        self.info["containers"] = names.collect::<Map<_, _>>().into();
+    }
+
     pub fn waste_findings(&self) -> Vec<Value> {
         let rows = self.waste().into_iter().filter(|row| {
             let saves = |name: &str| row["saves"][name].as_u64().unwrap_or(0);
-            row["worth"].as_f64() >= Some(WORTHWHILE) && (saves("peak_bytes") >= ENOUGH_BYTES || saves("allocations") >= ENOUGH_COPIES)
+            row["kind"] == "only-grows" || row["worth"].as_f64() >= Some(WORTHWHILE) && (saves("peak_bytes") >= ENOUGH_BYTES || saves("allocations") >= ENOUGH_COPIES)
         });
         let mut findings: Vec<Value> = rows.map(|mut row| {
             row["evidence"] = json!([row["id"]]);
@@ -110,6 +125,29 @@ impl Recording {
         (share, row)
     }
 
+    fn growing(&self, line: &Line) -> Option<(f64, Value)> {
+        let [more, entries, lost] = ["growing_entries", "entries", "lost_entries"].map(|name| line.cost.get(name));
+        let all = self.total();
+        let share = all.get("growing_bytes") as f64 / self.held() as f64;
+        (more > 0 && share >= WORTHWHILE).then(|| {
+            let name = self.info["containers"][&line.at].as_str().map_or("what grows here".into(), |name| format!("`{name}`"));
+            let lost = if lost == 0 { "none".into() } else { lost.to_string() };
+            let fact = format!("{name} got {} entries and lost {lost}, and still grew at the end while the rest came and went", entries + line.cost.get("lost_entries"));
+            let (_, mut row) = self.row("only-grows", "growing_entries", "entries", line, [0; 3], fact);
+            row.as_object_mut().expect("made as one").remove("saves");
+            for (name, value) in [("entries", entries), ("lost_entries", line.cost.get("lost_entries"))] {
+                row[name] = whole(value);
+            }
+            row["per_second"] = json!((entries as f64 / self.info["metrics"]["elapsed_ms"].as_f64().unwrap_or(0.0).max(1.0) * 1000.0).round() as u64);
+            if all.get("growing_entries") == more {
+                row["bytes_each"] = json!(all.get("growing_bytes") / more);
+            }
+            row["or"] = json!("it is what the program is there to make, or it stops growing after a while");
+            row["try"] = json!("give it a limit, or take out what nobody asks for any more");
+            (1.0 + share, row)
+        })
+    }
+
     fn needless(&self, line: &Line) -> Option<(f64, Value)> {
         let [count, bytes, peak, all] = ["needless_copies", "needless_copy_bytes", "needless_at_peak_bytes", "whole_copies"].map(|name| line.cost.get(name));
         let why = &self.info["copied"][&line.at];
@@ -144,4 +182,12 @@ impl Recording {
             (share, row)
         })
     }
+}
+
+/// What stands before the last point of a call, such as `log.lines` in `log.lines.push(one)`. A call begins at the column, which
+/// counts from 1.
+fn container(line: &str, column: usize) -> Option<&str> {
+    let call = line.get(column.checked_sub(1)?..)?;
+    let end = call.find(|c: char| !(c.is_alphanumeric() || "_.[]!?".contains(c)))?;
+    call[..end].rsplit_once('.').map(|(name, _)| name.trim_end_matches(['!', '?'])).filter(|name| !name.is_empty())
 }

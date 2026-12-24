@@ -116,6 +116,7 @@ enum { HASH, PLACE, CPU_SAMPLES, CPU_TIME, ALLOCS, ALLOC_BYTES, HELD, HELD_BYTES
        CALLS, CALL_BYTES, CALL_TIME, RECORDED, FIRST_TIME, WALL, TEMPORARY, FREED_ELSEWHERE, OTHERS_WAITED,
        // Only with `AMY_WASTE`, in the order of `WASTE` in `raw.rs`.
        UNUSED, UNTOUCHED, NEVER_USED, OVERSIZED, ENDED_ARRAYS, WHOLE_COPIES, WHOLE_BYTES, NEEDLESS, NEEDLESS_BYTES, MOVABLE, MOVABLE_BYTES, NEEDLESS_AT_PEAK,
+       ENTRIES, LOST_ENTRIES, MORE_ENTRIES, MORE_HELD,
        STACK = 40 };
 
 // What a stack ends with, if that is a call to the system instead of an address.
@@ -780,9 +781,10 @@ static struct Block forget(u64 address) {
 #ifdef AMY_WASTE
 // ---- waste: room that no array used, and copies that nobody needed ----
 
-// Each block has this behind it. The arrays of the program write it themselves, see `amy_use` in `amy_codegen`. It is
-// negative in a block that is not of an array.
-struct Use { int64_t now, most; };
+// Each block has this behind it: how many bytes of it are in use and were at most, the size of an item, and how many bytes
+// were in use once and then not any more. Arrays and maps write it themselves, see `amy_use` in `amy_codegen`. In any other
+// block, the first two are negative, and in one of a map, `item` is.
+struct Use { int64_t now, most, item, lost; };
 #define BEHIND sizeof(struct Use)
 
 typedef struct Use __attribute__((aligned(1))) AnyUse;
@@ -794,7 +796,7 @@ static struct Use use_of(u64 address, u64 size) {
 }
 
 static inline void *unused(void *memory, u64 size) {
-  if (memory) *(AnyUse *)((char *)memory + size) = (struct Use){-1, -1};
+  if (memory) *(AnyUse *)((char *)memory + size) = (struct Use){-1, -1, 0, 0};
   return memory;
 }
 
@@ -851,6 +853,9 @@ static void ends(struct Block block, uint32_t thread) {
   struct Use use = use_of(block.address, block.size);
   if (use.now < 0) return;
   shared *stack = file->stacks[block.stack];
+  if (use.item) add(&stack[ENTRIES], use.now / llabs(use.item)), add(&stack[LOST_ENTRIES], use.lost / llabs(use.item));
+  // Maps have a rule of their own for how much room they take, and nobody can change it.
+  if (use.item < 0) return;
   int at_peak = origin.seen && origin.seen == atomic_load(&looks);
   // An array that doubles when it is full has up to half of its room left. One that is empty at the peak, but was not shortly
   // before or later, is a buffer and needs its room.
@@ -920,7 +925,7 @@ static void weigh(struct Block *block, u64 look) {
   struct Use use = use_of(block->address, block->size);
   u64 end = block->address + block->size, without = untouched(block->address + (use.now < 0 ? 0 : use.now), end);
   add(&stack[UNTOUCHED], without);
-  if (use.now < 0) return;
+  if (use.now < 0 || use.item < 0) return;
   block->origin.free = block->size - use.now - without;
   block->origin.lately = use.most;
   if ((u64)use.most > block->origin.used) block->origin.used = use.most;
@@ -944,11 +949,79 @@ static void look_at_peak(int at_end) {
   atomic_flag_clear(&picturing);
 }
 
+// Looks at regular distances, for which the clock is how much the program has allocated: how many entries the arrays and maps
+// of each stack have, how many bytes it holds, and how many arrays and maps there are.
+enum { MARKS = 16, SERIES = 3 };
+static u64 marks[MARKS][SERIES][MAX_STACKS];
+static u64 marked, distance = 1 << 16;
+static shared clock_bytes, next_mark = 1 << 16;
+static atomic_flag marking;
+static void count_entries(struct Block *block, u64 mark) {
+  struct Use use = use_of(block->address, block->size);
+  if (use.now > 0 && use.item) marks[mark][0][block->stack] += use.now / llabs(use.item), marks[mark][2][block->stack]++;
+}
+
+static u64 stacks_known(void) {
+  u64 used = atomic_load(&allocators_used);
+  return used < MAX_STACKS ? used : MAX_STACKS;
+}
+
+static void mark(u64 size) {
+  if (atomic_fetch_add_explicit(&clock_bytes, size, memory_order_relaxed) + size < atomic_load_explicit(&next_mark, memory_order_relaxed)) return;
+  if (atomic_flag_test_and_set(&marking)) return;
+  u64 used = stacks_known();
+  if (marked == MARKS) {
+    // Every second one is enough from now on.
+    for (u64 i = 0; i < MARKS / 2; i++)
+      for (u64 j = 0; j < used; j++)
+        for (u64 of = 0, stack = atomic_load(&allocators[j]); of < SERIES; of++) marks[i][of][stack] = marks[2 * i + 1][of][stack];
+    marked /= 2, distance *= 2;
+  }
+  for (u64 i = 0; i < used; i++) {
+    u64 stack = atomic_load(&allocators[i]);
+    marks[marked][0][stack] = marks[marked][2][stack] = 0, marks[marked][1][stack] = atomic_load(&file->stacks[stack][HELD_BYTES]);
+  }
+  for_all_blocks(count_entries, marked++);
+  atomic_store(&next_mark, atomic_load(&clock_bytes) + distance);
+  atomic_flag_clear(&marking);
+}
+
+// What never got less, and still got more in nearly every distance of the second half, in which the program also did much that
+// is gone again. A program that only builds something large allocates little more than that.
+static void judge_growth(void) {
+  enum { ENOUGH = 10 };
+  u64 used = stacks_known(), half = marked / 2, all = 0;
+  if (marked < MARKS / 2) return;
+  for (u64 i = 0; i < used; i++) {
+    u64 stack = atomic_load(&allocators[i]);
+    for (u64 of = 0; of < 2; of++) {
+      u64 rises = 0, before = 0, falls = 0;
+      for (u64 at = 0; at < marked; at++) {
+        u64 now = marks[at][of][stack];
+        falls += now < before, rises += at > half && now > before, before = now;
+      }
+      if (falls || !rises) continue;
+      u64 more = before - marks[half][of][stack];
+      if (of) {
+        atomic_store(&file->stacks[stack][MORE_HELD], more), all += more;
+        continue;
+      }
+      // Memory grows in steps, but entries do not. More arrays of the same size are no array that grows.
+      u64 had = marks[half][0][stack], were = marks[half][2][stack], are = marks[marked - 1][2][stack];
+      if (rises * 4 < (marked - 1 - half) * 3 || !were || are > were && more * were < 2 * (are - were) * had) continue;
+      atomic_store(&file->stacks[stack][MORE_ENTRIES], more);
+    }
+  }
+  if (all * ENOUGH > distance * (marked - 1 - half))
+    for (u64 i = 0; i < used; i++) atomic_store(&file->stacks[atomic_load(&allocators[i])][MORE_ENTRIES], 0);
+}
+
 // Blocks that are never freed end with the program. Each is judged by itself, without the lock of its part.
 static struct Block *left;
 static u64 left_count;
 static void collect_left(struct Block *block, u64 room) { if (left_count < room) left[left_count++] = *block; }
 static void end_all(u64 *me) {
+  judge_growth();
   look_at_peak(1);
   u64 room = 0;
   for (u64 i = 0; i < 64; i++) room += parts[i].used;
@@ -963,6 +1036,7 @@ static void end_all(u64 *me) {
 #define BEHIND 0
 #define unused(memory, size) memory
 #define note_copy(to, from, size, stack) (void)stack
+#define mark(size) (void)0
 #endif
 
 static u64 bytes_of(struct Block block) { return block.size * block.weight / WHOLE; }
@@ -1027,6 +1101,7 @@ static __attribute__((noinline)) void record(u64 *me, u64 what, void *frame, voi
   else block.origin.number = atomic_fetch_add(&numbers, 1) + 1;
 #endif
   hold(block);
+  mark(size);
 }
 
 // The points at which one is recorded have distances of `rate` bytes on average. What an allocation has beyond a point
@@ -1109,8 +1184,13 @@ void *OWN(realloc)(void *memory, size_t size) {
   // many others would otherwise do so for as many large ones once it has grown.
   u64 weight = due(me, size);
   u64 before = old.address ? old.size : weight ? malloc_size(memory) : 0;
+#ifdef AMY_WASTE
+  struct Use use = old.address ? use_of(old.address, old.size) : (struct Use){-1, -1, 0, 0};
+#endif
   DURING(me, REALLOC, void *result = REAL(realloc)(memory, size + BEHIND));
-  unused(result, size);
+#ifdef AMY_WASTE
+  if (result) *(AnyUse *)((char *)result + size) = use;
+#endif
   if (!result && size) {
     if (old.address) remember(old);
     return NULL;

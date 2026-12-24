@@ -24,6 +24,7 @@ amy profile diff wc-1 wc-2                       # where two recorded runs diffe
 amy profile compare old.amy new.amy -- arg1      # is it faster, and why? ordinary builds, in turns, with statistics
 amy profile compare app.amy --before path/to/amy # the same program from two compilers
 amy profile compare old.amy new.amy --runs 0     # only which functions have other machine code; runs nothing
+amy profile without checks,frees,copies,allocations,growth app.amy -- arg1 # what each of these takes at most
 amy profile export latest base.json              # a baseline to commit; later `diff base.json latest`
 amy profile export latest stacks.pb              # for pprof, Perfetto and Speedscope; stacks.txt for flame graphs
 amy profile help                                 # every name, number, unit, status and limit, as JSON
@@ -99,6 +100,31 @@ Instructions are counted by the processor: on Macs always, with those of the ker
 the kernel. Virtual machines mostly do not. Then `blind_spots` says so, and only the code tells more work from a move.
 Two executables have no text to compare and only one place each.
 
+## What would it gain?
+
+`amy profile without checks,frees,copies,allocations,growth app.amy` builds the program once more for each cost, without it,
+and runs both in turns. So it says before any work how much there is to win. `at_most_ms` and `share` are that: clang can
+often leave out more once a cost is gone, so no change of the program gains more, and what several take does not add up.
+
+| Cost | What the other build does not do |
+| --- | --- |
+| `checks` | look whether an index is inside of its array |
+| `frees` | find all that a value owns when it ends, and give it back. A `drop` of the program still runs |
+| `copies` | copy texts of more than 23 bytes: the copy looks at the original |
+| `allocations` | find free memory: it takes the next bytes of a large block |
+| `growth` | move arrays and texts that are full: one run notes how large each gets, and the next asks for that at once |
+
+| `verdict` | Means |
+| --- | --- |
+| `found` | clearly faster without it |
+| `nothing` | not faster, or the machine code is the same, and then nothing ran |
+| `unclear` | the times differ too much, or new pages (`new_pages_ms`) take more than was saved: without frees, all memory is new |
+| `refused` | the program prints something else without it, ends with an error, or asks for more than 4 GB when it gives nothing back |
+
+Nobody else can make such programs: they are changed in the LLVM IR of this one command, and deleted at once. `amy build` has no
+such option, since a program without checks is wrong as soon as an index is. Copies and allocations are compared with a
+program that frees nothing either. So use a program that runs for some 100 ms, and no more input than it needs for that.
+
 ## In CI
 
 Keep a recording as a file, commit it, and compare each change with it:
@@ -137,7 +163,9 @@ To set a limit for one function instead of a whole program, use [`t.within`](../
 | Do the threads share the work? | `threads`, `timeline` (`parallelism`); finding `uneven` |
 | Who holds the lock that others wait for? | finding `holding` |
 | What allocates, and is it kept, or gone at once? | `operations` after `--collect memory`: `temporary_allocations`, `peak_live_bytes`, `freed_elsewhere` |
+| What would be gained without checks, frees or copies? | `without` |
 | Which memory and which copies did nobody need? | `waste` after `--collect waste`: `enough`, `why` and `saves` |
+| Will it run out of memory after a week? | finding `only-grows` after `--collect waste`: the container, `entries`, `lost_entries`, `bytes_each` |
 | Why is one run slower than the others? | `trials` after `--repeat`, then `diff TYPICAL WORST` |
 | What did LLVM not do, and why? | `remarks`, `asm:FUNCTION` |
 | Will it stay fast with more input? | `grow` |
@@ -181,6 +209,9 @@ memory, so a crash or a kill loses nothing.
   runtime keeps a hash and the length of the original. When one of the two ends, it looks whether they are still the
   same: if the copy ends first and neither changed, a borrow was enough; if the original ends first and did not change, a
   move was. This says what happened in one run and not what is always so.
+  At up to 16 moments, equally far apart by how much the program allocated, it also looks how many entries arrays and maps
+  have. A container that never had fewer and still gets more in the second half is one that only grows, if the program
+  allocates ten times as much as stays. Without that, it is a program that makes something large, which is no finding.
 - **Counts.** The compiler adds a counter to each function and loop. A run always gives the same numbers.
 - **From outside.** For `counters`, `branches`, `misses` and `kernel`, the program stops before its first statement
   until somebody else watches it: Xcode's `xctrace` on a Mac, which may read the counters of the processor without the
@@ -218,6 +249,8 @@ These interfere, so each run has one of them.
 - `waste` sees copies that have a block of their own: no texts of up to 23 bytes. It does not see that an original was read
   after it was copied, unless that was one more copy, so `move` says what to check. What a thread gives back that another one
   made counts as needed. Blocks of other kinds are only asked for pages that nobody touched.
+- `without` knows copies of texts, not of arrays or structs, and frees of `std/`, not of libraries in C. In programs with
+  threads, `growth` is refused, since nobody knows which array grows first.
 - Who woke whom is not recorded. `waits` says where a thread waited, `holding` who kept a lock.
   Of the time that several wait, each place that gives the lock back answers for the part since the last one did.
 - A program can have any number of threads, but no more than 256 rows: later threads go on with the rows of ended ones.

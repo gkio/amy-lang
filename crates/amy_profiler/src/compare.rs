@@ -49,7 +49,17 @@ const LINKERS: usize = 4;
 const SLOW_START: bool = cfg!(target_os = "macos");
 
 pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
-    let (name, folder) = store::create(trial.programs[1])?;
+    let (_, folder) = store::create(trial.programs[1])?;
+    let read = read(trial, &folder);
+    let _ = std::fs::remove_dir_all(&folder);
+    let (programs, empties) = read?;
+    measure(trial, programs.each_ref(), Some(empties))
+}
+
+type Read = ([Program; 2], [Option<Result<Program, Failure>>; 2]);
+
+/// Reads both programs, and an empty one as each of the compilers makes it.
+fn read(trial: &Trial, folder: &Path) -> Result<Read, Failure> {
     let empty = folder.join("empty.amy");
     std::fs::write(&empty, EMPTY).map_err(|e| Failure::tool(format!("cannot write {}: {e}", empty.display())))?;
     let read = |which: usize, program: &str, place: &str| Program::read(program, trial.compiler.filter(|_| which == 0), &folder.join(place));
@@ -63,8 +73,15 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
         (programs.map(|job| job.join().expect("it does not panic")), empties.map(|job| job.join().expect("it does not panic")))
     });
     let [a, b] = programs;
-    let programs = [a?, b?];
-    let Alike { changes, is_one } = programs[0].alike(&programs[1]);
+    Ok(([a?, b?], empties))
+}
+
+/// Runs both in turns. Without empty programs, nobody wants to know why one takes longer.
+pub fn measure(trial: &Trial, programs: [&Program; 2], empties: Option<[Option<Result<Program, Failure>>; 2]>) -> Result<(Recording, Value), Failure> {
+    let (name, folder) = store::create(trial.programs[1])?;
+    let asks_why = empties.is_some();
+    let empties = empties.unwrap_or_default();
+    let Alike { changes, is_one } = programs[0].alike(programs[1]);
     let same_code = changes.as_ref().map_or(is_one, |changes| changes.none());
     let mut said = json!({ "schema": SCHEMA, "kind": "compare", "run": name, "status": "ok", "a": trial.programs[0], "b": trial.programs[1] });
     trial.compiler.into_iter().for_each(|compiler| said["compiler_of_a"] = json!(compiler));
@@ -104,7 +121,7 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
     };
     // The first start does not count. It shows whether both do the same.
     let printed = NAMES.map(|name| folder.join(format!("{name}.stdout")));
-    let (mut endings, mut first) = (Vec::new(), Vec::new());
+    let (mut endings, mut exits, mut first) = (Vec::new(), Vec::new(), Vec::new());
     for (which, path) in printed.iter().enumerate() {
         let (used, timed_out) = start(&place(which, 0), trial.args, &Output::File(path.clone(), true))?;
         if timed_out || matches!(used.ending, Ending::Signal(_)) {
@@ -115,6 +132,12 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
         }
         endings.push(used.ending);
         first.push(used.elapsed.map(ms));
+        let Ending::Exit(status) = used.ending else { unreachable!("signals were looked at before") };
+        if !asks_why && which == 0 && status != 0 {
+            (said["status"], said["message"]) = (json!("exited"), json!(format!("the program ends with exit status {status}; only from one that succeeds can something be left out")));
+            return finish(said, Vec::new(), &folder);
+        }
+        exits.push(status);
     }
     let different = first_difference(&printed);
     printed.iter().for_each(|path| drop(std::fs::remove_file(path)));
@@ -180,15 +203,15 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
         said["parts"] = cause::parts(&trials, &starts);
     }
     if !same {
-        said["verdict"] = json!("not-comparable");
+        (said["verdict"], said["exits"]) = (json!("not-comparable"), json!(exits));
         let how = different.map_or("the programs end differently".into(), |line| format!("the programs print something else from line {line} on"));
         spots.push(json!({ "what": "different-result", "fact": format!("{how}; one of them is wrong, or they do different work") }));
     } else if let Some(changes) = &changes {
         if same_code {
             said["verdict"] = json!("unchanged");
             said["cause"] = cause::of_code(changes, is_one);
-        } else if rounds > 0 {
-            counts(&programs, trial, &folder).into_iter().for_each(|counts| said["counts"] = counts);
+        } else if rounds > 0 && asks_why {
+            counts(programs, trial, &folder).into_iter().for_each(|counts| said["counts"] = counts);
             let evidence = Evidence { changes, results: &results, parts: &said["parts"], verdict: said["verdict"].as_str().unwrap_or_default(), busy };
             let hot = evidence.asks_where().then(|| hot(trial)).flatten();
             let (what, verdict) = cause::find(&evidence, hot.as_deref());
@@ -238,7 +261,7 @@ fn together<T: Copy + Sync>(jobs: &[T], work: impl Fn(T) -> Result<(), Failure> 
 }
 
 /// What both ask the system for, from one more run of each that counts it. `None` if one cannot be counted.
-fn counts(programs: &[Program; 2], trial: &Trial, folder: &Path) -> Option<Value> {
+fn counts(programs: [&Program; 2], trial: &Trial, folder: &Path) -> Option<Value> {
     let count = |which: usize| -> Option<Raw> {
         let path = folder.join(format!("{}count", NAMES[which]));
         programs[which].made()?.count(&path).ok().filter(|counts| *counts)?;

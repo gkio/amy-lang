@@ -110,6 +110,7 @@ amy profile run app.amy -- arg1                        # which lines take the ti
 amy profile show latest --focus F1                     # callers and possible causes of the first; runs nothing
 amy profile run --collect memory app.amy -- arg1       # allocations, copies, what was held at the peak
 amy profile run --collect waste app.amy -- arg1        # which of it nobody needed, by line, and what a fix saves
+amy profile without checks,frees,copies app.amy -- a   # how much could be gained at most, before you change anything
 amy profile check old.amy app.amy -- arg1              # after a change: same output? faster? less work?
 ```
 
@@ -136,6 +137,7 @@ The line is known, but not why it is slow? Go by what you see:
 | `discarded` is large | `branches` | which line it guesses wrong | calculate instead of `if`, or first collect the indexes of what matters |
 | `processing` is large | `misses` | which line waits for memory | smaller items (`u16` instead of `i64`), going through them in order |
 | `peak_live_bytes` or `copies` are large | `waste` | which copies could be a borrow or a move, and why the compiler made them; which arrays have more than twice the room they use | `ref`, `own`, `Array.withRoom(n)`, no array for one item |
+| memory rises as long as it runs | `waste` | the container that only gets more entries, and the bytes for each: `only-grows` | a limit, or `delete` what is over |
 | `useful` is large | `counts` | how often each loop runs | only less work |
 | `system_cpu_ms` is large | `kernel` | what the system does inside of a call such as `open` | only fewer calls |
 

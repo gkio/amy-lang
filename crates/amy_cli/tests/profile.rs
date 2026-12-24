@@ -1,6 +1,6 @@
 //! `amy profile`: programs whose costs are known, and what it says of them.
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -165,13 +165,56 @@ fn names_what_nobody_needed() {
     assert!(run["metrics"]["whole_copies"].as_u64() > Some(5000), "{run}");
     assert!(["needless_copies", "movable_copies"].iter().all(|name| run["metrics"].get(name).is_none()), "{run}");
 
+    // What each round of a server leaves behind, but not what it needs for a round. The texts double their room twice.
+    let run = amy.run(&["--collect", "waste", "tests/profile/grows.amy", "--", "1000"]);
+    let growing: Vec<_> = run["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "only-grows").collect();
+    assert!(growing.len() == 1 && growing[0]["fact"].as_str().unwrap().starts_with("`sessions` got 1000 entries and lost none"), "{run}");
+    assert!((80..160).contains(&growing[0]["bytes_each"].as_u64().unwrap()) && run["metrics"].get("movable_copies").is_none(), "{run}");
+
     // One item in room for a million, of which nearly all has addresses but no memory.
     let reserved = amy.0.join("reserved.amy");
     fs::write(&reserved, "let xs: i64[] = [];\nxs.reserve(1 << 20);\nxs.push(1);\nprint(xs.length);\n").unwrap();
     let run = amy.run(&["--collect", "waste", reserved.to_str().unwrap()]);
+    // A program that makes one large result, with much that it needs only for that, and one that it uses again and again.
+    let result = amy.0.join("result.amy");
+    let source = "let all: string[] = [];\nlet again: i64[] = [];\nfor (let i = 0; i < 20000; i++) { const parts = `${i},a name that is rather long`.split(\",\"); again.clear(); for (let k = 0; k < i % 9; k++) again.push(k); all.push(`${parts[1]} ${i} ${again.length}`) }\nprint(all.length);\n";
+    fs::write(&result, source).unwrap();
+    let made = amy.run(&["--collect", "waste", result.to_str().unwrap()]);
+    assert!(made["findings"].as_array().unwrap().iter().all(|finding| finding["kind"] != "only-grows"), "{made}");
     let [untouched, unused] = ["untouched_bytes", "unused_bytes"].map(|name| run["metrics"][name].as_u64().unwrap_or(0));
     assert!(untouched > 8_000_000 && unused < 200_000, "{run}");
     assert_eq!(run["findings"].as_array().unwrap().last().unwrap()["kind"], "untouched", "{run}");
+}
+
+#[test]
+fn leaves_out_one_cost() {
+    let amy = Profiler::new("without");
+    let of = |costs: &str, name: &str, source: &str| {
+        let path = amy.0.join(name);
+        fs::write(&path, source).unwrap();
+        let (said, _) = amy.ask(&["without", costs, path.to_str().unwrap(), "--runs", "5"]);
+        said["costs"].as_array().unwrap_or_else(|| panic!("{said}")).iter().map(|row| (row["cost"].as_str().unwrap().to_string(), row.clone())).collect::<HashMap<_, _>>()
+    };
+    // Nearly all it does is to copy. It has no array, so without checks and growth, it is the same.
+    let copies = of("checks,copies", "copies.amy", "function again(text: string): string { return text }\nconst all = \"some words \".repeat(100000);\nlet sum = 0;\nfor (let i = 0; i < 300; i++) { const copy = again(all); if (copy.endsWith(\" \")) sum += copy.length }\nprint(sum);\n");
+    assert_eq!(copies["checks"]["verdict"], "nothing", "{copies:?}");
+    assert!(copies["copies"]["verdict"] == "found" && copies["copies"]["share"].as_f64() > Some(0.2), "{copies:?}");
+
+    // The original changes after it was copied, so the copy has to be one. What a `drop` of the program does has to stay.
+    let source = "struct Loud { name: string; mut drop() { print(`end of ${this.name}`) } }\nfunction all(): void { const loud: Loud = { name: \"a\" }; let text = \"a text of more than 23 bytes\".repeat(2); const copy = text; text.clear(); text.push(\"something else that is longer\"); print(`${loud.name} ${copy} ${text}`) }\nall();\n";
+    let needed = of("copies,frees", "needed.amy", source);
+    assert_eq!(needed["copies"]["verdict"], "refused", "{needed:?}");
+    assert_ne!(needed["frees"]["verdict"], "refused", "{needed:?}");
+
+    // 8 GB in all, of which it holds 8 MB at a time.
+    let large = of("frees", "large.amy", "let sum = 0;\nfor (let i = 0; i < 1000; i++) { let xs: i64[] = []; xs.reserve(1 << 20); xs.push(i); sum += xs.length }\nprint(sum);\n");
+    assert!(large["frees"]["verdict"] == "refused" && large["frees"]["fact"].as_str().unwrap().contains("4 GB"), "{large:?}");
+
+    // An index that is outside ends the program, and nobody wants to see what it does instead.
+    let ends = of("checks", "ends.amy", "const xs = [1, 2];\nlet i = 0;\nwhile (true) { print(xs[i]); i += 1 }\n");
+    assert_eq!(ends["checks"]["verdict"], "refused", "{ends:?}");
+    let kept: Vec<_> = fs::read_dir(amy.0.join("amy/profile/runs")).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_file()).collect();
+    assert!(kept.is_empty(), "{kept:?}");
 }
 
 #[test]

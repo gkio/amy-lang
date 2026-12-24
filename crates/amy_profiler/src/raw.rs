@@ -48,9 +48,9 @@ pub const COPIES: &[&str] = &["memcpy", "memmove"];
 pub const EVENTS: [&str; 4] = ["wrong_guesses", "load_misses", "store_misses", "tlb_misses"];
 
 /// What a stack has after everything else, with `--collect waste`. The same order as in `runtime.c`.
-pub const WASTE: [&str; 12] = [
+pub const WASTE: [&str; 16] = [
     "unused_bytes", "untouched_bytes", "never_used_bytes", "oversized_blocks", "ended_blocks", "whole_copies", "whole_copy_bytes", "needless_copies", "needless_copy_bytes",
-    "movable_copies", "movable_copy_bytes", "needless_at_peak_bytes",
+    "movable_copies", "movable_copy_bytes", "needless_at_peak_bytes", "entries", "lost_entries", "growing_entries", "growing_bytes",
 ];
 
 /// Times are in nanoseconds.

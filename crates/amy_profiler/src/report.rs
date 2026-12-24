@@ -125,7 +125,7 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
             if run.collect == Collect::Waste {
                 let mut all = Cost::default();
                 stacks.iter().for_each(|row| all.add(&row.cost));
-                for name in WASTE {
+                for name in WASTE.into_iter().filter(|name| !name.contains("entries") && *name != "growing_bytes") {
                     put(name, whole(all.get(name)));
                 }
             }
@@ -253,7 +253,11 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
     if run.collect == Collect::Waste {
         (info["copied"], info["prices"]) = (built.copied.clone(), waste::prices());
     }
-    Ok(Recording { info, frames, stacks })
+    let mut recording = Recording { info, frames, stacks };
+    if run.collect == Collect::Waste {
+        recording.name_containers();
+    }
+    Ok(recording)
 }
 
 fn stopped() -> Value {

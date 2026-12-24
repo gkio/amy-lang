@@ -10,12 +10,12 @@ use std::collections::HashMap;
 
 /// The numbers that a stack can have, by their names in `help.rs`. The names tell the unit: `_ms` are kept in
 /// nanoseconds. `PARTS` are kept in parts of 256.
-pub const COSTS: [&str; 41] = [
+pub const COSTS: [&str; 45] = [
     "cpu_ms", "samples", "allocations", "allocated_bytes", "reallocations", "moved_bytes", "peak_live_bytes", "live_at_exit_bytes", "frees", "copies", "copied_bytes",
     "reads", "read_bytes", "writes", "written_bytes", "io_ms", "waits", "wait_ms", "lock_waits", "lock_wait_ms", "first_thread_wait_ms", "wall_ms", "temporary_allocations", "freed_elsewhere", "others_waited_ms",
     "wrong_guesses", "load_misses", "store_misses", "tlb_misses",
     "unused_bytes", "untouched_bytes", "never_used_bytes", "oversized_blocks", "ended_blocks", "whole_copies", "whole_copy_bytes", "needless_copies", "needless_copy_bytes",
-    "movable_copies", "movable_copy_bytes", "needless_at_peak_bytes",
+    "movable_copies", "movable_copy_bytes", "needless_at_peak_bytes", "entries", "lost_entries", "growing_entries", "growing_bytes",
 ];
 const PARTS: [&str; 5] = ["allocations", "reallocations", "frees", "temporary_allocations", "freed_elsewhere"];
 
@@ -179,7 +179,12 @@ pub fn resolve(raw: &Raw, image: &Image, linked: Option<&Image>, places: &Places
             own += stack.values.cpu;
             continue;
         };
-        sum.add(chain.into_iter(), &cost(stack));
+        let mut cost = cost(stack);
+        // An array that moves to a larger block is no copy: the first one is given back at once.
+        if chain.get(1).is_some_and(|by| by.function == "grow" && by.file.starts_with(STANDARD)) {
+            WASTE.iter().filter(|name| name.contains("cop") || name.contains("needless")).for_each(|name| cost.set(name, 0));
+        }
+        sum.add(chain.into_iter(), &cost);
     }
     let (frames, stacks) = sum.finish();
     (frames, stacks, own)

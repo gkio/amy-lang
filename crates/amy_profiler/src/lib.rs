@@ -29,8 +29,9 @@ mod show;
 mod store;
 mod system;
 mod tables;
-#[cfg(target_os = "macos")]
 mod waste;
+mod without;
+#[cfg(target_os = "macos")]
 mod xctrace;
 
 pub use bench::bench;
@@ -85,6 +86,7 @@ const FLAGS: &[(&str, &[&str])] = &[
     ("diff", &["--limit"]),
     ("check", TRIAL),
     ("compare", &["--runs", "--threshold", "--timeout", "--stdin", "--before"]),
+    ("without", &["--runs", "--timeout", "--stdin"]),
     ("grow", &["--times", "--timeout", "--stdin"]),
     ("export", &[]),
     ("help", &[]),
@@ -99,7 +101,9 @@ struct Arguments<'a> {
 
 impl<'a> Arguments<'a> {
     fn read(command: &str, args: &'a [&'a str]) -> Result<Arguments<'a>, Failure> {
-        let known = FLAGS.iter().find(|(name, _)| *name == command).map_or(&[][..], |(_, flags)| flags);
+        let Some((_, known)) = FLAGS.iter().find(|(name, _)| *name == command) else {
+            return Ok(Arguments { plain: args.to_vec(), flags: Vec::new(), program: &[] });
+        };
         let split = args.iter().position(|arg| *arg == "--");
         let (own, program) = split.map_or((args, &[][..]), |at| (&args[..at], &args[at + 1..]));
         let mut read = Arguments { plain: Vec::new(), flags: Vec::new(), program };
@@ -192,8 +196,15 @@ pub fn main(args: &[&str]) -> ExitCode {
             };
             if trial.early { check::check(&trial, &amy) } else { compare::compare(&trial).map(|(_, said)| said) }
         }
+        "without" => {
+            let [costs, program] = args.two()?;
+            let limit = Duration::from_secs_f64(args.number("--timeout", 60.0, 86400.0)?);
+            let input = args.get("--stdin").map_or(Input::Nothing, Input::File);
+            let runs = (args.number("--runs", 9.0, 200.0)? as usize).max(5);
+            without::without(costs, &compare::Trial { programs: [program; 2], compiler: None, args: args.program, runs, threshold: 0.02, limit, input, early: true }, &amy)
+        }
         "grow" => grow(&args, &amy),
-        _ => Err(Failure::usage(format!("there is no command {command:?}; there are run, build, show, check, grow, diff, compare, export and help"))),
+        _ => Err(Failure::usage(format!("there is no command {command:?}; there are run, build, show, check, grow, diff, compare, without, export and help"))),
     });
     let mut said = result.unwrap_or_else(|failure| said_of(&failure, &amy));
     if said["kind"] != "help" {

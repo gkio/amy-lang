@@ -4,7 +4,7 @@ use super::code::{self, Changes, Code};
 use super::collect::{Collect, compiled, folder, observer, redirected};
 use super::{Failure, Kind, object};
 use amy_codegen::Mode;
-use amy_driver::{cache, clang};
+use amy_driver::{cache, clang, loader::Loader};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,43 @@ impl Program {
             (Program::Executable(_, old), Program::Executable(_, new)) => Alike { changes: None, is_one: old == new },
             _ => Alike { changes: None, is_one: false },
         }
+    }
+}
+
+/// A program before clang gets it, with the names of its functions.
+pub struct Source {
+    pub ir: String,
+    libraries: Vec<OsString>,
+    names: Vec<String>,
+}
+
+impl Source {
+    pub fn read(program: &str) -> Result<Source, Failure> {
+        amy_common::stack::on_big_stack(|| {
+            let mut loader = Loader::default();
+            let files = loader.whole(Path::new(program))?;
+            files.compile(Mode::Fast, |program, sources, mode| {
+                let generated = amy_codegen::generate(program, sources, mode);
+                Source { ir: generated.ir, libraries: clang::link_arguments(&generated.libraries).into_iter().map(OsString::from).collect(), names: program.names.clone() }
+            })
+        })
+        .map_err(|report| Failure::new(Kind::Build, report))
+    }
+
+    /// How the IR calls a function that every program has. Those come before all others of the same name.
+    pub fn symbol(&self, name: &str) -> String {
+        let id = self.names.iter().position(|known| known == name).unwrap_or_else(|| panic!("std/core.amy has no {name}"));
+        format!("@\"{name}:{id}\"")
+    }
+
+    /// The program with this IR in place of its own, and some object files more.
+    pub fn made(&self, ir: String, objects: &[PathBuf]) -> Result<Made, Failure> {
+        let mut libraries = self.libraries.clone();
+        if !objects.is_empty() {
+            // What was said to be assembly before is not that any more.
+            libraries.extend(["-x", "none"].map(OsString::from).into_iter().chain(objects.iter().map(OsString::from)));
+        }
+        Made::of(ir, clang::command(Mode::Fast).get_args().map(OsString::from).collect(), libraries)
     }
 }
 
