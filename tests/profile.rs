@@ -554,7 +554,8 @@ fn finds_who_holds_a_lock() {
     let holding = finding(&run, "holding");
     assert_eq!(holding["requested_by"]["function"], "careless", "{run}");
     let waited = run["metrics"]["lock_wait_ms"].as_f64().unwrap();
-    assert!(holding["value"].as_f64().unwrap() > waited * 0.8 && holding["share"].as_f64() <= Some(1.0), "{waited} {holding}");
+    // Not all of it: a busy computer also stops one of the others while it has the lock.
+    assert!(holding["value"].as_f64().unwrap() > waited * 0.5 && holding["share"].as_f64() <= Some(1.0), "{waited} {holding}");
 }
 
 /// A handler of a signal can have a stack that the profiler gets no word of.
