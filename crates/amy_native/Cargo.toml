@@ -1,0 +1,17 @@
+[package]
+name = "amy_native"
+description = "LLVM IR to machine code in memory, without clang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_ast.workspace = true
+amy_codegen.workspace = true
+amy_std.workspace = true
+amy_system.workspace = true
+
+[lints]
+workspace = true

@@ -110,9 +110,9 @@ def kernels(part, title, **how):
 
 
 def errors():
-    """The worst error of each function, for cases from tests/math/reference.py, which computes with 420 digits."""
+    """The worst error of each function, for cases from crates/amy_cli/tests/math/reference.py, which computes with 420 digits."""
     cases = out / "math.txt"
-    cases.write_text(said(sys.executable, root / "tests/math/reference.py", "plain"))
+    cases.write_text(said(sys.executable, root / "crates/amy_cli/tests/math/reference.py", "plain"))
     rows = {}
     for language in LANGUAGES:
         collect(said(*programs["kernels"][language], "errors", SEED, cases), language, rows)
@@ -332,10 +332,13 @@ def escapes():
 def lexer():
     """How fast both versions read source text, without the rest of the compiler."""
     rows = {}
-    for which, folder in [("before", Path(source_before) / "src"), ("now", root / "src")]:
-        file = out / f"lexer-{which}.rs"
-        file.write_text((here / "lexer.rs").read_text().replace("SOURCES", str(folder)))
-        do("rustc", "--edition", "2024", "-C", "opt-level=3", "-o", out / f"lexer-{which}", file, capture_output=True)
+    for which, folder in [("before", Path(source_before)), ("now", root)]:
+        package = out / f"lexer-{which}-package"
+        package.mkdir(exist_ok=True)
+        crates = "".join(f'{name} = {{ path = "{folder.resolve() / "crates" / name}" }}\n' for name in ["amy_common", "amy_parser"])
+        (package / "Cargo.toml").write_text(f'[package]\nname = "lexer"\nedition = "2024"\n[[bin]]\nname = "lexer"\npath = "{here / "lexer.rs"}"\n[dependencies]\n{crates}[workspace]\n')
+        do("cargo", "build", "--release", "--manifest-path", package / "Cargo.toml", "--target-dir", package / "target", capture_output=True)
+        shutil.copy(package / "target/release/lexer", out / f"lexer-{which}")
     for i in range(ROUNDS):
         for which in ["before", "now"][::1 if i % 2 else -1]:
             collect(said(out / f"lexer-{which}", "new" if which == "now" else ""), which, rows)

@@ -3,10 +3,131 @@
 version = 4
 
 [[package]]
-name = "amy"
+name = "amy_ast"
 version = "0.1.0"
 dependencies = [
+ "amy_common",
+]
+
+[[package]]
+name = "amy_checker"
+version = "0.1.0"
+dependencies = [
+ "amy_ast",
+ "amy_common",
+ "amy_hir",
+]
+
+[[package]]
+name = "amy_cli"
+version = "0.1.0"
+dependencies = [
+ "amy_codegen",
+ "amy_common",
+ "amy_driver",
+ "amy_lsp",
+ "amy_profiler",
+ "amy_system",
+ "amy_test_runner",
  "serde_json",
+]
+
+[[package]]
+name = "amy_codegen"
+version = "0.1.0"
+dependencies = [
+ "amy_ast",
+ "amy_checker",
+ "amy_common",
+ "amy_hir",
+]
+
+[[package]]
+name = "amy_common"
+version = "0.1.0"
+dependencies = [
+ "amy_std",
+ "amy_system",
+]
+
+[[package]]
+name = "amy_driver"
+version = "0.1.0"
+dependencies = [
+ "amy_ast",
+ "amy_checker",
+ "amy_codegen",
+ "amy_common",
+ "amy_parser",
+ "amy_std",
+ "amy_system",
+]
+
+[[package]]
+name = "amy_hir"
+version = "0.1.0"
+dependencies = [
+ "amy_ast",
+ "amy_common",
+]
+
+[[package]]
+name = "amy_lsp"
+version = "0.1.0"
+dependencies = [
+ "amy_checker",
+ "amy_common",
+ "amy_driver",
+ "amy_parser",
+ "serde_json",
+]
+
+[[package]]
+name = "amy_native"
+version = "0.1.0"
+dependencies = [
+ "amy_ast",
+ "amy_codegen",
+ "amy_std",
+ "amy_system",
+]
+
+[[package]]
+name = "amy_parser"
+version = "0.1.0"
+dependencies = [
+ "amy_ast",
+ "amy_common",
+]
+
+[[package]]
+name = "amy_profiler"
+version = "0.1.0"
+dependencies = [
+ "amy_codegen",
+ "amy_common",
+ "amy_driver",
+ "serde_json",
+]
+
+[[package]]
+name = "amy_std"
+version = "0.1.0"
+
+[[package]]
+name = "amy_system"
+version = "0.1.0"
+
+[[package]]
+name = "amy_test_runner"
+version = "0.1.0"
+dependencies = [
+ "amy_checker",
+ "amy_codegen",
+ "amy_common",
+ "amy_driver",
+ "amy_native",
+ "amy_system",
 ]
 
 [[package]]

@@ -267,7 +267,7 @@ a table without having it passed through all its callers. 159 older programs giv
 **How others do it.** Rust runs [its own middle representation in Miri](https://github.com/rust-lang/rust/blob/5425a60cff296e5b267f700a2349fb5c56bf2816/compiler/rustc_const_eval/src/interpret/step.rs), Zig
 [its typed tree in Sema](https://github.com/ziglang/zig/blob/18ce961fca33704095d3d09ddbc34703164812d0/src/Sema.zig), with a [quota of backward branches](https://ziglang.org/documentation/master/#setEvalBranchQuota).
 Both have the memory of the compiled program byte by byte, for casts between pointers. Here, values are trees, which refuses
-such casts, needs no layout, and takes 630 lines. Machine code from `native.rs` would be faster, but it would run in the
+such casts, needs no layout, and takes 630 lines. Machine code from `amy_native` would be faster, but it would run in the
 language server while somebody types.
 
 **What was tried.**
@@ -284,7 +284,7 @@ Counting calls instead of nodes also let 200 calls of deeply nested code overflo
 **Not done.** `Map` and texts that are put together: both work on bytes. Mathematics from C: the compiler would need the results of the
 system that the program is for. Types that contain themselves. A keyword that forces it: use from a function does.
 
-**Checked.** `tests/constants.rs` makes 240 functions with random arithmetic on all ten kinds of numbers, runs each in the compiler and in
+**Checked.** `crates/amy_cli/tests/constants.rs` makes 240 functions with random arithmetic on all ten kinds of numbers, runs each in the compiler and in
 the program, and compares. 1,680 more with other seeds agreed. The first version of this test compared a program with itself and would have
 passed anything. Two mistakes that were put into the compiler on purpose (shifts, `f32`) now make it fail. It also looks for the four squares in the
 LLVM IR.
@@ -400,7 +400,7 @@ Others: 1,000,000 times a saturating blend of 4,096 bytes 187 ms (Rust 239), 204
 **What it costs others.** Nothing in the program: 163 older ones give the same LLVM IR, but for the numbers of lines in the library. Four more that import `math` also declare `fma`. The library is 50 lines longer, which takes less than can
 be measured (34 against 35 ms for a program that prints one word). The compiler grows by 15 KB.
 
-**Checked.** `tests/integers.rs` compares ten results for eight types with Rust: all 65,536 pairs of 8 bits, all pairs near the ends of every type, and
+**Checked.** `crates/amy_cli/tests/integers.rs` compares ten results for eight types with Rust: all 65,536 pairs of 8 bits, all pairs near the ends of every type, and
 20,000 random ones. `integers.amy` does the same for `amy test`, which has no LLVM, and for constants that are made while compiling.
 
 **Not done.** Division: it only fails for 0 and for the smallest number by -1, which a condition says as well. Leading and trailing zeros: nothing

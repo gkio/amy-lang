@@ -1,4 +1,4 @@
-// The document workload in TypeScript for Bun. See trace.py for the format and ../../src/lsp/text.rs for what Amy does.
+// The document workload in TypeScript for Bun. See trace.py for the format and ../../../crates/amy_lsp/src/text.rs for what Amy does.
 // It works on bytes like the others: the positions of a JavaScript string would make the conversion disappear.
 class Text {
   readonly starts: number[]

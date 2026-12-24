@@ -1,0 +1,3200 @@
+//! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
+pub mod debug;
+mod mode;
+pub mod places;
+mod powers;
+
+pub use mode::Mode;
+use amy_ast::{BinOp, Library, UnOp};
+use amy_ast::intern::{Map, Set};
+use amy_checker::{Extern, Program};
+use amy_common::phases::timed;
+use amy_common::source::{Sources, Span};
+use amy_hir::{Callee, Function, Intrinsic, E, K, L};
+use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
+use crate::debug::Debug;
+use amy_checker::layout::{layouts, scalar, sharing, Layout};
+use crate::places::Places;
+use crate::powers::powers_of_ten;
+use std::fmt::Write;
+/// What the library calls before the program ends because of a panic. This does what is still to be done, once there
+/// was anything. `cleanup/registry.amy` keeps the function for it, in the first field of its `Registry`.
+const CLEAN_UP: &str = "define internal void @amy_cleanUp(ptr %text, i64 %length) nounwind {
+  %function = load atomic ptr, ptr @amy.cleanups acquire, align 8
+  %none = icmp eq ptr %function, null
+  br i1 %none, label %done, label %some
+some:
+  call void %function(ptr %text, i64 %length)
+  br label %done
+done:
+  ret void
+}
+";
+const NO_CLEAN_UP: &str = "define internal void @amy_cleanUp(ptr %text, i64 %length) alwaysinline nounwind { ret void }\n";
+
+
+/// The LLVM type of a borrowed array or string.
+const VIEW: &str = "{ ptr, i64 }";
+
+/// What the standard library declares as `extern` but gets from here: an argument of the program as
+/// C text, or null after the last, the upper half of a 128-bit product, the places where new boxes come from, the
+/// `Output` of the program, and the random numbers for hashes.
+const HELPERS: &str = "
+@amy.output = internal global [9 x i64] zeroinitializer
+define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
+@amy.secrets = internal global [2 x i64] zeroinitializer
+define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
+@amy.shelves = internal global [129 x [2 x ptr]] zeroinitializer
+define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
+@amy.arguments = internal global ptr null
+define internal ptr @amy_argument(i64 %i) nounwind {
+  %arguments = load ptr, ptr @amy.arguments
+  %place = getelementptr ptr, ptr %arguments, i64 %i
+  %argument = load ptr, ptr %place
+  ret ptr %argument
+}
+define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
+  %x = zext i64 %a to i128
+  %y = zext i64 %b to i128
+  %product = mul nuw i128 %x, %y
+  %shifted = lshr i128 %product, 64
+  %half = trunc nuw i128 %shifted to i64
+  ret i64 %half
+}
+";
+
+/// The same for what takes special instructions. A program that runs from memory gets it from `amy_native`.
+const SPECIAL: &str = "
+define internal i64 @amy_matches(ptr %one, ptr %two, i8 %a, i8 %b) alwaysinline nounwind {
+  %x = load <64 x i8>, ptr %one, align 1
+  %y = load <64 x i8>, ptr %two, align 1
+  %as.0 = insertelement <64 x i8> poison, i8 %a, i64 0
+  %as = shufflevector <64 x i8> %as.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %bs.0 = insertelement <64 x i8> poison, i8 %b, i64 0
+  %bs = shufflevector <64 x i8> %bs.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %x.different = xor <64 x i8> %x, %as
+  %y.different = xor <64 x i8> %y, %bs
+  %different = or <64 x i8> %x.different, %y.different
+  ; Finding out that there is none is cheaper than the mask. LLVM would make the mask first without the weights, or if
+  ; both were written the same way.
+  %least = call i8 @llvm.vector.reduce.umin.v64i8(<64 x i8> %different)
+  %any = icmp eq i8 %least, 0
+  br i1 %any, label %marked, label %end, !prof !5
+marked:
+  %same = icmp eq <64 x i8> %different, zeroinitializer
+  %mask = bitcast <64 x i1> %same to i64
+  br label %end
+end:
+  %result = phi i64 [ 0, %0 ], [ %mask, %marked ]
+  ret i64 %result
+}
+declare i8 @llvm.vector.reduce.umin.v64i8(<64 x i8>)
+define internal i16 @amy.special(<16 x i8> %bytes) alwaysinline nounwind {
+  %quote = icmp eq <16 x i8> %bytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %backslash = icmp eq <16 x i8> %bytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+  %control = icmp ult <16 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %either = or <16 x i1> %quote, %backslash
+  %special = or <16 x i1> %either, %control
+  %mask = bitcast <16 x i1> %special to i16
+  ret i16 %mask
+}
+define internal i64 @amy_plainText(ptr %text) alwaysinline nounwind {
+  %bytes = load <16 x i8>, ptr %text, align 1
+  %mask = call i16 @amy.special(<16 x i8> %bytes)
+  %wide = zext i16 %mask to i64
+  %bounded = or i64 %wide, 65536
+  %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
+  ret i64 %count
+}
+define internal void @amy_digits(ptr %number) alwaysinline nounwind {
+  %n = load <2 x i64>, ptr %number, align 8
+  %n.scaled = mul <2 x i64> %n, <i64 109951163, i64 109951163>
+  %n.above = lshr <2 x i64> %n.scaled, <i64 40, i64 40>
+  %n.moved = mul <2 x i64> %n.above, <i64 4294957296, i64 4294957296>
+  %n.split = add <2 x i64> %n, %n.moved
+  %fours = bitcast <2 x i64> %n.split to <4 x i32>
+  %fours.scaled = mul <4 x i32> %fours, <i32 10486, i32 10486, i32 10486, i32 10486>
+  %fours.above = lshr <4 x i32> %fours.scaled, <i32 20, i32 20, i32 20, i32 20>
+  %fours.moved = mul <4 x i32> %fours.above, <i32 65436, i32 65436, i32 65436, i32 65436>
+  %fours.split = add <4 x i32> %fours, %fours.moved
+  %twos = bitcast <4 x i32> %fours.split to <8 x i16>
+  %twos.scaled = mul <8 x i16> %twos, <i16 103, i16 103, i16 103, i16 103, i16 103, i16 103, i16 103, i16 103>
+  %twos.above = lshr <8 x i16> %twos.scaled, <i16 10, i16 10, i16 10, i16 10, i16 10, i16 10, i16 10, i16 10>
+  %twos.moved = mul <8 x i16> %twos.above, <i16 246, i16 246, i16 246, i16 246, i16 246, i16 246, i16 246, i16 246>
+  %twos.split = add <8 x i16> %twos, %twos.moved
+  %last.first = bitcast <8 x i16> %twos.split to <2 x i64>
+  %digits = call <2 x i64> @llvm.bswap.v2i64(<2 x i64> %last.first)
+  store <2 x i64> %digits, ptr %number, align 8
+  ret void
+}
+declare <2 x i64> @llvm.bswap.v2i64(<2 x i64>)
+define internal i64 @amy_spaces(ptr %text) alwaysinline nounwind {
+  %bytes = load <16 x i8>, ptr %text, align 1
+  %others = icmp ne <16 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %mask = bitcast <16 x i1> %others to i16
+  %wide = zext i16 %mask to i64
+  %bounded = or i64 %wide, 65536
+  %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
+  ret i64 %count
+}
+define internal i1 @amy_arePlain(i64 %a, i64 %b) alwaysinline nounwind {
+  %half = insertelement <2 x i64> poison, i64 %a, i64 0
+  %both = insertelement <2 x i64> %half, i64 %b, i64 1
+  %bytes = bitcast <2 x i64> %both to <16 x i8>
+  %mask = call i16 @amy.special(<16 x i8> %bytes)
+  %plain = icmp eq i16 %mask, 0
+  ret i1 %plain
+}
+declare i64 @llvm.ctlz.i64(i64, i1)
+declare i64 @llvm.cttz.i64(i64, i1)
+define internal i64 @amy_leadingZeros(i64 %n) alwaysinline nounwind {
+  %count = call i64 @llvm.ctlz.i64(i64 %n, i1 false)
+  ret i64 %count
+}
+define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
+  %count = call i64 @llvm.cttz.i64(i64 %n, i1 false)
+  ret i64 %count
+}
+";
+const SPECIAL_NAMES: [&str; 7] = ["amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
+
+/// What the standard library declares as `extern` for some of what it does. Each is left out of programs that do not call it.
+const OPTIONAL: &[(&str, &str)] = &[
+    ("amy_failure", "@amy.failure = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_failure() alwaysinline ATTRIBUTES { ret ptr @amy.failure }\n"),
+    ("amy_program", "@amy.program = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_program() alwaysinline ATTRIBUTES { ret ptr @amy.program }\n"),
+    ("amy_settings", "@amy.settings = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_settings() alwaysinline ATTRIBUTES { ret ptr @amy.settings }\n"),
+    ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
+    ("amy_calls", CALLS),
+    ("amy_window", WINDOW),
+    ("amy_minimum", "declare double @llvm.minimum.f64(double, double)\ndefine internal double @amy_minimum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.minimum.f64(double %a, double %b)\n  ret double %n\n}\n"),
+    ("amy_maximum", "declare double @llvm.maximum.f64(double, double)\ndefine internal double @amy_maximum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.maximum.f64(double %a, double %b)\n  ret double %n\n}\n"),
+    ("amy_addOverflows", "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_addOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_subOverflows", "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_subOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_mulOverflows", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_mulOverflowsUnsigned", "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflowsUnsigned(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
+    ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
+    // For what C may do on another thread. Those that change something order everything around them.
+    ("amy_load", "define internal i64 @amy_load(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p acquire, align 8\n  ret i64 %n\n}\n"),
+    ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
+    ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
+    ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
+    // The rest is for threads and light tasks.
+    ("amy_runtime", "@amy.runtime = internal global ptr null\ndefine internal ptr @amy_runtime() alwaysinline ATTRIBUTES { ret ptr @amy.runtime }\n"),
+    ("amy_add", "define internal i64 @amy_add(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw add ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
+    ("amy_peek", "define internal i64 @amy_peek(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p monotonic, align 8\n  ret i64 %n\n}\n"),
+    ("amy_set", "define internal void @amy_set(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p monotonic, align 8\n  ret void\n}\n"),
+    ("amy_take", "define internal i64 @amy_take(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %n, i64 0 monotonic monotonic, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %one = zext i1 %done to i64\n  ret i64 %one\n}\n"),
+    ("amy_pointer", "define internal ptr @amy_pointer(i64 %n) alwaysinline ATTRIBUTES {\n  %p = inttoptr i64 %n to ptr\n  ret ptr %p\n}\n"),
+    ("amy_publish", PUBLISH),
+    ("amy_checks", "define internal i64 @amy_checks() alwaysinline ATTRIBUTES { ret i64 CHECKS }\n"),
+    ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    ("amy_settle", "define internal void @amy_settle() alwaysinline ATTRIBUTES {\n  fence seq_cst\n  ret void\n}\n"),
+    ("amy_relax", RELAX),
+    ("amy_mine", MINE),
+    ("amy_setMine", SET_MINE),
+];
+
+/// Those of them that `amy_native` has itself.
+const IN_MEMORY: [&str; 6] = ["amy_frame", "amy_calls", "amy_addOverflows", "amy_subOverflows", "amy_mulOverflows", "amy_mulOverflowsUnsigned"];
+const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @amy_places() nounwind {\n  %places = call ptr @amy_unpack(ptr @amy.places)\n  ret ptr %places\n}\n";
+
+/// Goes on where another stack was left, and leaves this one the same way, until somebody comes back to it. Both are
+/// described by a `Stack` of `threads/light`, whose first field says how far the stack is in use. What the calling
+/// convention lets a function keep in registers goes on the stack, in the order that `newFrame` there knows.
+#[cfg(target_arch = "aarch64")]
+#[macro_export]
+macro_rules! change {
+    () => {
+        concat!(
+            "sub sp, sp, #160\nstp x19, x20, [sp]\nstp x21, x22, [sp, #16]\nstp x23, x24, [sp, #32]\n",
+            "stp x25, x26, [sp, #48]\nstp x27, x28, [sp, #64]\nstp x29, x30, [sp, #80]\nstp d8, d9, [sp, #96]\n",
+            "stp d10, d11, [sp, #112]\nstp d12, d13, [sp, #128]\nstp d14, d15, [sp, #144]\nmov x9, sp\nstr x9, [x0]\n",
+            "ldr x9, [x1]\nmov sp, x9\nldp x19, x20, [sp]\nldp x21, x22, [sp, #16]\nldp x23, x24, [sp, #32]\n",
+            "ldp x25, x26, [sp, #48]\nldp x27, x28, [sp, #64]\nldp x29, x30, [sp, #80]\nldp d8, d9, [sp, #96]\n",
+            "ldp d10, d11, [sp, #112]\nldp d12, d13, [sp, #128]\nldp d14, d15, [sp, #144]\nadd sp, sp, #160\nret\n",
+        )
+    };
+}
+#[cfg(target_arch = "x86_64")]
+#[macro_export]
+macro_rules! change {
+    () => {
+        concat!(
+            "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\nsubq $8, %rsp\nstmxcsr (%rsp)\n",
+            "fnstcw 4(%rsp)\nmovq %rsp, (%rdi)\nmovq (%rsi), %rsp\nldmxcsr (%rsp)\nfldcw 4(%rsp)\naddq $8, %rsp\n",
+            "popq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp\nretq\n",
+        )
+    };
+}
+
+/// `change` as a function with this name.
+fn change_stacks(name: &str) -> String {
+    let code = change!().trim_end().replace('\n', "\\0A").replace('$', "$$");
+    format!("define internal void @{name}(ptr %from, ptr %to) naked noinline nounwind {{\n  call void asm sideeffect \"{code}\", \"\"()\n  unreachable\n}}\n")
+}
+
+/// What tells the library of clang that watches the program which stack is in use: `amy_change` around the real one,
+/// `amy_arrive` for the first moment on a new stack, and `amy_watch` and `amy_forget` for a stack that comes and goes.
+/// Without such a library, only the change itself is left.
+const NOT_WATCHED: &str = "define internal void @amy_arrive() alwaysinline nounwind { ret void }
+define internal ptr @amy_watch(i64 %new) alwaysinline nounwind { ret ptr null }
+define internal void @amy_forget(ptr %known) alwaysinline nounwind { ret void }
+";
+const WATCHED_MEMORY: &str = "declare void @__sanitizer_start_switch_fiber(ptr, ptr, i64)
+declare void @__sanitizer_finish_switch_fiber(ptr, ptr, ptr)
+define internal void @amy_change(ptr %from, ptr %to) noinline nounwind {
+  %kept = alloca ptr
+  %last.at = getelementptr i64, ptr %from, i64 3
+  %last = load i64, ptr %last.at
+  %stays = icmp eq i64 %last, 0
+  %keep = select i1 %stays, ptr %kept, ptr null
+  %bottom.at = getelementptr i64, ptr %to, i64 1
+  %bottom = load ptr, ptr %bottom.at
+  %size.at = getelementptr i64, ptr %to, i64 2
+  %size = load i64, ptr %size.at
+  call void @__sanitizer_start_switch_fiber(ptr %keep, ptr %bottom, i64 %size)
+  call void @amy.change(ptr %from, ptr %to)
+  %back = load ptr, ptr %kept
+  call void @__sanitizer_finish_switch_fiber(ptr %back, ptr null, ptr null)
+  ret void
+}
+define internal void @amy_arrive() nounwind {
+  call void @__sanitizer_finish_switch_fiber(ptr null, ptr null, ptr null)
+  ret void
+}
+define internal ptr @amy_watch(i64 %new) alwaysinline nounwind { ret ptr null }
+define internal void @amy_forget(ptr %known) alwaysinline nounwind { ret void }
+";
+const WATCHED_RACES: &str = "declare ptr @__tsan_get_current_fiber()
+declare ptr @__tsan_create_fiber(i32)
+declare void @__tsan_destroy_fiber(ptr)
+declare void @__tsan_switch_to_fiber(ptr, i32)
+define internal void @amy_change(ptr %from, ptr %to) noinline nounwind {
+  %known.at = getelementptr i64, ptr %to, i64 4
+  %known = load ptr, ptr %known.at
+  call void @__tsan_switch_to_fiber(ptr %known, i32 0)
+  call void @amy.change(ptr %from, ptr %to)
+  ret void
+}
+define internal void @amy_arrive() alwaysinline nounwind { ret void }
+define internal ptr @amy_watch(i64 %new) nounwind {
+  %own = icmp eq i64 %new, 0
+  br i1 %own, label %this, label %other
+this:
+  %here = call ptr @__tsan_get_current_fiber()
+  ret ptr %here
+other:
+  %made = call ptr @__tsan_create_fiber(i32 0)
+  ret ptr %made
+}
+define internal void @amy_forget(ptr %known) nounwind {
+  call void @__tsan_destroy_fiber(ptr %known)
+  ret void
+}
+";
+
+const RELAX: &str = if cfg!(target_arch = "aarch64") {
+    "declare void @llvm.aarch64.isb(i32)\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.aarch64.isb(i32 15)\n  ret void\n}\n"
+} else {
+    "declare void @llvm.x86.sse2.pause()\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.x86.sse2.pause()\n  ret void\n}\n"
+};
+
+/// The pointer that each thread has for itself.
+const MINE: &str = "declare ptr @pthread_getspecific(i64)\ndefine internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = call ptr @pthread_getspecific(i64 %key)\n  ret ptr %p\n}\n";
+const SET_MINE: &str = "declare i32 @pthread_setspecific(i64, ptr)\ndefine internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  call i32 @pthread_setspecific(i64 %key, ptr %p)\n  ret void\n}\n";
+/// Linux finds it with one instruction, without the key. On macOS that takes a call too, and programs that start from
+/// memory cannot have such variables.
+const OWN: &str = "@amy.mine = internal thread_local(localexec) global ptr null\n";
+const OWN_MINE: &str = "define internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = load ptr, ptr @amy.mine\n  ret ptr %p\n}\n";
+const OWN_SET_MINE: &str = "define internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  store ptr %p, ptr @amy.mine\n  ret void\n}\n";
+
+/// Like `amy_store`. An ARM processor has to finish a releasing store before it can take the number back, which costs
+/// three times as much as this fence. The race detector does not know fences.
+const PUBLISH: &str = "define internal void @amy_publish(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  fence release\n  store atomic i64 %n, ptr %p monotonic, align 8\n  ret void\n}\n";
+const PUBLISH_CHECKED: &str = "define internal void @amy_publish(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n";
+
+/// The library calls this where two threads can meet in more than one order. Programs that check themselves then
+/// sometimes let another thread go first. When they do so depends on where they got to and on `AMY_SCHEDULE`.
+const PAUSE: &str = "
+@amy.schedule = internal global i64 0
+@amy.schedule.name = private unnamed_addr constant [13 x i8] c\"AMY_SCHEDULE\\00\"
+define internal void @amy_pause() nounwind {
+  %seen = load atomic i64, ptr @amy.schedule monotonic, align 8
+  %first = icmp eq i64 %seen, 0
+  br i1 %first, label %start, label %next
+start:
+  %text = call ptr @getenv(ptr @amy.schedule.name)
+  %none = icmp eq ptr %text, null
+  br i1 %none, label %next, label %read
+read:
+  %seed = call i64 @atol(ptr %text)
+  %mixed = mul i64 %seed, -4658895280553007687
+  %some = or i64 %mixed, 1
+  %ignored = cmpxchg ptr @amy.schedule, i64 0, i64 %some monotonic monotonic, align 8
+  br label %next
+next:
+  %step = atomicrmw add ptr @amy.schedule, i64 -7046029254386353131 monotonic, align 8
+  %high = lshr i64 %step, 29
+  %folded = xor i64 %step, %high
+  %spread = mul i64 %folded, -4658895280553007687
+  %choice = lshr i64 %spread, 60
+  switch i64 %choice, label %done [ i64 0, label %sleep i64 1, label %yield i64 2, label %yield i64 3, label %yield i64 4, label %yield ]
+yield:
+  %yielded = call i32 @sched_yield()
+  ret void
+sleep:
+  %slept = call i32 @usleep(i32 30)
+  ret void
+done:
+  ret void
+}
+";
+const NO_PAUSE: &str = "define internal void @amy_pause() alwaysinline nounwind { ret void }\n";
+
+/// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
+/// Where a function becomes part of its caller, the list of that call is put in front of those in the function. So each
+/// names all functions that the source has there. The intrinsic makes sure that there is a table.
+const CALLS: &str = "
+@\"\\01__LLVM_StackMaps\" = external hidden global i8
+declare void @llvm.experimental.stackmap(i64, i32, ...)
+define internal ptr @amy_calls() noinline ATTRIBUTES {
+  call void (i64, i32, ...) @llvm.experimental.stackmap(i64 0, i32 0)
+  ret ptr @\"\\01__LLVM_StackMaps\"
+}
+";
+
+/// Asks for the size of a terminal. Needs a declaration of `ioctl`, which the program can have as well.
+const WINDOW: &str = "
+define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
+  %result = call i32 (i32, i64, ...) @ioctl(i32 %file, i64 REQUEST, ptr %size)
+  ret i32 %result
+}
+";
+
+/// The function returning the table that `powers_of_ten` makes. Few programs need it.
+const POWERS: &str = "amy_powersOfTen";
+
+/// The entry point of the file with this number, instead of NUMBER.
+const MAIN: &str = "
+define i32 @mainNUMBER(i32 %count, ptr %arguments) nounwind {
+  store ptr %arguments, ptr @amy.arguments
+  %status = call i32 @amy.mainNUMBER()
+  call void @amy.finish()
+  ret i32 %status
+}
+";
+
+/// Ends the threads there are. The function that does so is the first field of what `@amy.runtime` points to.
+const STOP_THREADS: &str = "  %runtime = load ptr, ptr @amy.runtime
+  %started = icmp ne ptr %runtime, null
+  br i1 %started, label %stop, label %finish
+stop:
+  %function = load ptr, ptr %runtime
+  call void %function(ptr %runtime, ptr null)
+  br label %finish
+finish:
+";
+
+/// The entry point of a sanitized program, which also checks that everything was freed.
+const SANITIZED_MAIN: &str = "
+declare i64 @__sanitizer_get_current_allocated_bytes()
+@amy.leak = private unnamed_addr constant [25 x i8] c\"some memory was not freed\"
+define i32 @main(i32 %count, ptr %arguments) nounwind {
+  store ptr %arguments, ptr @amy.arguments
+  %before = call i64 @__sanitizer_get_current_allocated_bytes()
+  %status = call i32 @amy.main()
+  call void @amy.finish()
+  %after = call i64 @__sanitizer_get_current_allocated_bytes()
+  %leaks = icmp ne i64 %before, %after
+  br i1 %leaks, label %leak, label %clean
+leak:
+  call void PANIC(ptr @amy.leak, i64 25)
+  unreachable
+clean:
+  ret i32 %status
+}
+";
+
+/// LLVM IR, and the libraries that the functions it calls are in.
+pub struct Generated {
+    pub ir: String,
+    /// By name, such as "z" for libz.
+    pub libraries: Vec<String>,
+    /// For a program in memory, the calls that a failure can come from.
+    pub places: Vec<u8>,
+}
+
+/// Something whose runs are counted.
+pub struct Counter {
+    pub kind: &'static str,
+    /// The function it is in.
+    pub function: String,
+    /// Where it is written. Nobody wrote what the compiler adds.
+    pub place: Option<Span>,
+}
+
+/// A program that `amy profile` can observe, and its counters in the order of their numbers in `@amy.counts`.
+pub struct Observed {
+    pub generated: Generated,
+    pub counters: Vec<Counter>,
+    pub functions: usize,
+}
+
+pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
+    module(program, sources, mode, false).generated
+}
+
+/// Like `generate`, for the modes that `amy profile` has.
+pub fn observed(program: &Program, sources: &Sources, mode: Mode) -> Observed {
+    module(program, sources, mode, false)
+}
+
+/// The same for `amy_native`, which has some functions of its own instead of what only LLVM knows.
+pub fn generate_for_memory(program: &Program, sources: &Sources, mode: Mode) -> Generated {
+    module(program, sources, mode, true).generated
+}
+
+fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> Observed {
+    let layouts = layouts(&program.types, &program.shapes);
+    let sharing = sharing(&program.types, &program.shapes);
+    let (stops, calls, ordinary) = stops(program, mode);
+    let attributes = match mode {
+        Mode::Fast | Mode::Quick => "nounwind",
+        Mode::Sanitized => "nounwind sanitize_address",
+        Mode::Races => "nounwind sanitize_thread",
+        // Who called whom is read from the chain of frames.
+        Mode::Profiled | Mode::Traced | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
+    };
+    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
+    let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
+    let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
+    let change = ["amy_change"].iter().filter(|_| !in_memory);
+    let mut g = Gen {
+        p: program,
+        mode,
+        attributes,
+        stops,
+        calls,
+        ordinary,
+        hands_over: hands_over(program),
+        places: Places::default(),
+        layouts,
+        sharing,
+        sources,
+        module: HELPERS.to_string(),
+        strings: 0,
+        declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).chain(change).map(|name| name.to_string()).collect(),
+        asked: Set::default(),
+        called: Set::default(),
+        stored: Map::default(),
+        known: Set::default(),
+        wanted: Vec::new(),
+        loops: 0,
+        debug: mode.is_observed().then(|| Debug::new(sources)),
+        counters: Vec::new(),
+        code: Code::default(),
+    };
+    if !in_memory {
+        g.module.push_str(SPECIAL);
+    }
+    g.declare("write", "i64 @write(i32, ptr, i64)");
+    g.declare("_exit", "void @_exit(i32) noreturn");
+    g.system();
+    for external in &program.externs {
+        g.external(external);
+    }
+    if mode == Mode::Sanitized {
+        g.want(Wanted::Function(program.panic));
+    }
+    // What tells the files apart, if there are several.
+    let names = if let [_] = program.mains[..] { vec![String::new()] } else { (0..program.mains.len()).map(|n| format!(".{n}")).collect() };
+    for (main, name) in program.mains.iter().zip(&names) {
+        g.function(None, main, &format!("@amy.main{name}"));
+    }
+    let finish = g.symbol(program.finish);
+    g.want(Wanted::Function(program.finish));
+    // `debug.rs` goes through it line by line.
+    let [start, end] = if mode.is_observed() { ["\n  ", "\n"] } else { [" "; 2] };
+    g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{{start}call void {finish}(){start}ret void{end}}}\n"));
+    // Only what the program can reach. Generating one function can ask for more.
+    let mut prepare = None;
+    loop {
+        while let Some(id) = g.wanted.pop() {
+            let name = |_: &()| match id {
+                Wanted::Function(id) => format!("{}.{id}", program.names[id]),
+                Wanted::Drop(ty) => format!("drop.{}", ty.0),
+                Wanted::DropBox(ty) => format!("dropBox.{}", ty.0),
+                Wanted::ForC(id) => format!("forC.{id}"),
+                Wanted::Kept(id) => format!("kept.{id}"),
+                Wanted::Any(ty) => format!("any.{}", ty.0),
+                Wanted::Table(id) => format!("table.{id}"),
+            };
+            timed("generate a function", name, || match id {
+                Wanted::Function(id) => g.function(Some(id), &program.functions[id], &g.symbol(id)),
+                Wanted::Drop(ty) => g.drop_function(ty, false),
+                Wanted::DropBox(ty) => g.drop_function(ty, true),
+                Wanted::ForC(id) => g.function_for_c(id),
+                Wanted::Kept(id) => g.kept_function(id),
+                Wanted::Any(_) => unreachable!("only `stops` asks for it"),
+                Wanted::Table(id) => g.table(id),
+            });
+        }
+        // A thread that C started could be the first to use the library for threads, which is not made for that.
+        let Some(id) = program.prepare.filter(|_| prepare.is_none() && g.called.contains("amy_runtime")) else { break };
+        g.want(Wanted::Function(id));
+        prepare = Some(id);
+    }
+    if g.called.contains(POWERS) {
+        g.powers();
+    }
+    let mut places = Vec::new();
+    if g.called.contains("amy_places") {
+        if in_memory {
+            places = g.places.pack(sources);
+            g.module.push_str(PLACES_LATER);
+        } else {
+            g.texts();
+        }
+    }
+    g.for_threads(in_memory);
+    if g.called.contains("amy_cleanUp") {
+        g.module.push_str(if g.called.contains("amy_cleanups") { CLEAN_UP } else { NO_CLEAN_UP });
+    }
+    // What a terminal is asked for its size with.
+    let request = if cfg!(target_os = "linux") { "21523" } else { "1074295912" };
+    for (name, definition) in optional {
+        if g.called.contains(name) {
+            if *name == "amy_window" {
+                g.declare("ioctl", "i32 @ioctl(i32, i64, ...)");
+            }
+            let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
+            let own = cfg!(target_os = "linux") && !in_memory;
+            let definition = match *name {
+                "amy_mine" if own => OWN_MINE,
+                "amy_setMine" if own => OWN_SET_MINE,
+                _ => definition,
+            };
+            // LLVM may use the address of such a variable again after a call. A light task can be on another thread by then.
+            let moves = g.called.contains("amy_change") && ["amy_mine", "amy_setMine"].contains(name);
+            let definition = if moves { definition.replace("alwaysinline", "noinline") } else { definition.to_string() };
+            let checks = if mode.checks() { "1" } else { "0" };
+            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks));
+        }
+    }
+    let main = if mode == Mode::Sanitized { SANITIZED_MAIN } else { MAIN };
+    let main = main.replace("PANIC", &g.symbol(program.panic));
+    // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
+    let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
+    let stop = if g.called.contains("amy_runtime") { STOP_THREADS } else { "" };
+    let main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
+    let prepare = prepare.map(|id| format!("  call ptr {}()\n", g.symbol(id))).unwrap_or_default();
+    let mut main = main.replacen("  %status = ", &format!("{prepare}  %status = "), 1);
+    if mode.is_observed() {
+        // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
+        const PAGE: usize = 16 << 10;
+        let counts = (g.counters.len() * 8).next_multiple_of(PAGE);
+        writeln!(g.module, "@amy.counts = internal global [{counts} x i8] zeroinitializer, align {PAGE}\ndeclare void @amy_profile_begin(ptr, ptr, i64)\ndeclare void @amy_profile_end()").unwrap();
+        let begin = format!("  call void @amy_profile_begin(ptr @main, ptr @amy.counts, i64 {counts})\n  store ptr %arguments");
+        main = main.replacen("  store ptr %arguments", &begin, 1).replacen("  ret i32 %status", "  call void @amy_profile_end()\n  ret i32 %status", 1);
+    }
+    for name in names {
+        g.module.push_str(&main.replace("NUMBER", &name));
+    }
+    g.module.push_str(TAGS);
+    for id in FIRST_LOOP..FIRST_LOOP + g.loops {
+        writeln!(g.module, "!{id} = distinct !{{!{id}, !6}}").unwrap();
+    }
+    let libraries = g.libraries();
+    let ir = g.debug.take().map(|debug| debug.finish(&g.module)).unwrap_or(g.module);
+    Observed { generated: Generated { ir, libraries, places }, counters: g.counters, functions: g.known.len() }
+}
+
+struct Gen<'a> {
+    p: &'a Program,
+    mode: Mode,
+    /// Attributes of every generated function.
+    attributes: &'static str,
+    /// Functions that can give another thread something they were passed. Empty if the program has no other threads.
+    hands_over: Set<usize>,
+    /// Functions in or below which the program can fail, and what each function calls.
+    stops: Set<Wanted>,
+    calls: Map<Wanted, Vec<Wanted>>,
+    /// Those that do more than report a failure.
+    ordinary: Set<Wanted>,
+    places: Places,
+    layouts: Map<Ty, Layout>,
+    /// Types whose values can be where one of another type was.
+    sharing: Set<Ty>,
+    sources: &'a Sources,
+    module: String,
+    strings: u32,
+    /// The names of the types that values in tables have.
+    stored: Map<String, String>,
+    declared: Set<String>,
+    /// The files whose `extern` functions are called, and the names of these functions.
+    asked: Set<usize>,
+    called: Set<&'static str>,
+    /// Functions called so far, and those among them still to be generated.
+    known: Set<Wanted>,
+    wanted: Vec<Wanted>,
+    /// How many loops have a hint for LLVM.
+    loops: usize,
+    /// Says where code comes from, for `amy profile`.
+    debug: Option<Debug<'a>>,
+    counters: Vec<Counter>,
+    code: Code,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Wanted {
+    /// Index into `Program::functions`.
+    Function(usize),
+    /// The function dropping values of a type.
+    Drop(Ty),
+    /// The same for a value in a box, which it frees as well.
+    DropBox(Ty),
+    /// What C calls to call a function.
+    ForC(usize),
+    /// What a kept function needs besides its code: see `kept_function`.
+    Kept(usize),
+    /// Whichever kept function of this type a call reaches.
+    Any(Ty),
+    /// Index into `Program::tables`.
+    Table(usize),
+}
+
+/// What a function returns.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Exit {
+    #[default]
+    Value,
+    /// Its value, if it has one that fits in registers, and then the address of an error, or null.
+    Error,
+    /// The status of the program. An error is reported right here.
+    Status,
+}
+
+/// The function being generated.
+#[derive(Default)]
+struct Code {
+    /// `None` for the top level.
+    id: Option<usize>,
+    params: Vec<L>,
+    /// The calls after which it has nothing left to do.
+    last: Set<*const E>,
+    takes_address: bool,
+    exit: Exit,
+    /// Its LLVM return type.
+    returned: String,
+    /// Kept apart from the body because LLVM only promotes slots allocated on entry.
+    slots: String,
+    /// How many bytes those take that hold more than one number.
+    frame: u64,
+    body: String,
+    /// Whether the function should stay out of its callers.
+    no_inline: bool,
+    names: u32,
+    /// The label instructions are currently being added under.
+    block: String,
+    /// Targets of `break` and `continue` for each enclosing loop.
+    loops: Vec<(String, String)>,
+    /// Where an error goes, for each enclosing `catch`.
+    handlers: Vec<String>,
+    /// While the bounds of a whole loop are checked: where to go instead of ending the program.
+    slow: Option<String>,
+    /// While a loop runs in blocks: where the end of this block is stored, and its counters of one byte.
+    stop: Option<String>,
+    small: Vec<(Path, String)>,
+    /// Arrays in a loop where the index is known to be in bounds.
+    inside: Vec<*const E>,
+    /// The arguments of calls to `push` that need not look for room.
+    roomy: Vec<*const E>,
+    /// Texts of which the function reads single bytes.
+    scanned: Vec<Path>,
+    /// The addresses of local variables that are not in a slot of their own.
+    homes: Map<usize, String>,
+    /// What every instruction ends with, which says where it comes from. Empty unless someone asked for that.
+    at: String,
+    /// What to show of the function, if someone observes it.
+    name: String,
+}
+
+/// An argument of a call. A view is passed as an address and a length.
+enum Passed {
+    Whole(String),
+    Halves(String, String),
+}
+
+/// The size of a part of a table, its LLVM type and its value.
+type Part = (u64, (String, String));
+
+/// Nothing but zeros.
+fn gap(size: u64) -> Part {
+    (size, (format!("[{size} x i8]"), "zeroinitializer".into()))
+}
+
+/// Changing a number, in an array or in a struct, changes neither the address nor the length of any array.
+/// LLVM cannot see that by itself and would read both again after every change. Memory accesses without one
+/// of these tags may still touch anything.
+const HEADER: &str = ", !tbaa !3";
+const NUMBER: &str = ", !tbaa !4";
+/// Has a function link its frame to that of its caller, if it calls anything.
+const FRAME: &str = " \"frame-pointer\"=\"non-leaf\"";
+/// Has a function touch every page of its frame in turn, so that one without room for it ends there, and not somewhere
+/// beyond the page that guards the stack. Only arrays of a fixed length make a frame that large.
+const PROBES: &str = " \"probe-stack\"=\"inline-asm\"";
+const PAGE: u64 = 4096;
+/// The first way of a branch is hardly ever taken.
+const UNLIKELY: &str = ", !prof !5";
+/// It nearly always is.
+const LIKELY: &str = ", !prof !7";
+const TAGS: &str = r#"
+!0 = !{!"memory"}
+!1 = !{!"address or length of an array", !0}
+!2 = !{!"number", !0}
+!3 = !{!1, !1, i64 0}
+!4 = !{!2, !2, i64 0}
+!5 = !{!"branch_weights", i32 1, i32 2000}
+!6 = !{!"llvm.loop.interleave.count", i32 1}
+!7 = !{!"branch_weights", i32 2000, i32 1}
+"#;
+/// The number after the last one in `TAGS`.
+const FIRST_LOOP: usize = 8;
+
+/// Before what a kept function took with it, there are the addresses of what to call and of what drops it.
+const TAKEN: u64 = 16;
+
+/// The kept functions of each type, with the type of what each took with it.
+fn kept(program: &Program) -> Map<Ty, Vec<(usize, Ty)>> {
+    fn visit(e: &E, found: &mut Map<Ty, Vec<(usize, Ty)>>) {
+        if let K::Keep(id, closure) = &e.k {
+            found.entry(e.ty).or_default().push((*id, closure.ty));
+        }
+        e.each(&mut |child| visit(child, found));
+    }
+    let mut found = Map::default();
+    program.functions.iter().chain(&program.mains).for_each(|f| visit(&f.code, &mut found));
+    found
+}
+
+/// The type that a borrow is of.
+fn borrowed(program: &Program, t: Ty) -> Ty {
+    let T::Ref(inner) = *program.types.kind(t) else { unreachable!("a kept function is borrowed for a call") };
+    inner
+}
+
+/// Where the program can fail: the functions that look at who called them, those that check an index or a divisor, and
+/// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
+/// out of memory is not a reason: nearly everything can. Also returns what each function calls, and which functions do
+/// more than report a failure. A report does not say where in itself it was.
+fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>>, Set<Wanted>) {
+    fn visit(e: &E, look: &mut impl FnMut(&E)) {
+        look(e);
+        e.each(&mut |child| visit(child, look));
+    }
+    let (mut stops, mut calls) = (Set::default(), Map::default());
+    for (id, f) in program.functions.iter().enumerate() {
+        let id = Wanted::Function(id);
+        let mut called = Vec::new();
+        visit(&f.code, &mut |e| {
+            let fails = match &e.k {
+                K::Call(Callee::Extern(id), _) => program.externs[*id].name.text() == "amy_frame",
+                K::Index(array, _) => program.types.is_slice(array.ty),
+                K::Bin(BinOp::Div | BinOp::Rem, a, b) | K::OpAssign(BinOp::Div | BinOp::Rem, a, b) => {
+                    let never_zero = matches!(b.k, K::Int(n) if n != 0) || matches!(b.k, K::Intrinsic(Intrinsic::Size, ..));
+                    !program.types.is_float(a.ty) && !never_zero
+                }
+                K::Member(..) => mode == Mode::Sanitized,
+                _ => false,
+            };
+            if fails {
+                stops.insert(id);
+            }
+            match &e.k {
+                // Whoever gets the address of a function calls it at some time.
+                K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => called.push(Wanted::Function(*id)),
+                K::Call(Callee::Kept, args) => called.push(Wanted::Any(borrowed(program, args[0].ty))),
+                K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
+                _ => {}
+            }
+        });
+        calls.insert(id, called);
+    }
+    let kept = kept(program);
+    let functions = (0..program.types.len()).map(|t| Ty(t as u32)).filter(|t| matches!(program.types.kind(*t), T::Function(..)));
+    for ty in functions {
+        let these = kept.get(&ty).map_or(&[][..], |these| these);
+        calls.insert(Wanted::Any(ty), these.iter().map(|(id, _)| Wanted::Function(*id)).collect());
+        calls.insert(Wanted::Drop(ty), these.iter().filter(|(_, taken)| program.shapes.needs_drop(*taken)).map(|(_, taken)| Wanted::Drop(*taken)).collect());
+    }
+    for (ty, fields) in &program.shapes.fields {
+        let parts = fields.iter().filter(|(_, field)| program.shapes.needs_drop(*field)).map(|(_, field)| Wanted::Drop(*field));
+        calls.insert(Wanted::Drop(*ty), parts.chain(program.shapes.drops.get(ty).map(|id| Wanted::Function(*id))).collect());
+    }
+    let mut callers: Map<Wanted, Vec<Wanted>> = Map::default();
+    for (caller, called) in &calls {
+        for one in called {
+            callers.entry(*one).or_default().push(*caller);
+        }
+    }
+    let mut next: Vec<Wanted> = stops.iter().copied().collect();
+    while let Some(id) = next.pop() {
+        next.extend(callers.get(&id).into_iter().flatten().filter(|caller| stops.insert(**caller)));
+    }
+    let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
+    for main in &program.mains {
+        visit(&main.code, &mut |e| {
+            match &e.k {
+                K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => next.push(Wanted::Function(*id)),
+                K::Call(Callee::Kept, args) => next.push(Wanted::Any(borrowed(program, args[0].ty))),
+                _ => {}
+            }
+        });
+    }
+    let mut ordinary: Set<Wanted> = next.iter().copied().collect();
+    while let Some(id) = next.pop() {
+        if ![program.panic, program.outside, program.report].map(Wanted::Function).contains(&id) {
+            next.extend(calls[&id].iter().filter(|called| ordinary.insert(**called)));
+        }
+    }
+    (stops, calls, ordinary)
+}
+
+/// The functions that lead to one whose address is taken, which is how the standard library starts work on other
+/// threads. LLVM counts an address that another thread gets to see as kept, even if that thread is done before the
+/// function returns. Empty if nothing the program can reach does so.
+fn hands_over(program: &Program) -> Set<usize> {
+    if !program.starts_threads {
+        return Set::default();
+    }
+    fn visit(e: &E, takes: &mut bool, calls: &mut Vec<usize>, kept: &dyn Fn(Ty) -> Vec<usize>) {
+        match &e.k {
+            K::Code(_, true) | K::ForC(..) => *takes = true,
+            K::Call(Callee::Fn(id), _) => calls.push(*id),
+            K::Call(Callee::Kept, args) => calls.extend(kept(args[0].ty)),
+            // This only runs if there are threads, so it is no reason to have them.
+            K::If(cond, _, other) if matches!(cond.k, K::Intrinsic(Intrinsic::Threaded, ..)) => return visit(other, takes, calls, kept),
+            _ => {}
+        }
+        e.each(&mut |child| visit(child, takes, calls, kept));
+    }
+    let kept = kept(program);
+    let any = |t| kept.get(&borrowed(program, t)).into_iter().flatten().map(|(id, _)| *id).collect();
+    let look = |f: &Function| {
+        let (mut takes, mut calls) = (false, Vec::new());
+        visit(&f.code, &mut takes, &mut calls, &any);
+        (takes, calls)
+    };
+    let mains = program.mains.iter().flat_map(|main| look(main).1);
+    let functions: Vec<_> = program.functions.iter().map(look).collect();
+    // What drops a value is not in the code yet, so all of it counts.
+    let mut reached: Vec<usize> = mains.chain(program.shapes.drops.values().copied()).collect();
+    let mut known: Set<usize> = reached.iter().copied().collect();
+    while let Some(id) = reached.pop() {
+        reached.extend(functions[id].1.iter().filter(|called| known.insert(**called)));
+    }
+    let mut found: Set<usize> = known.iter().copied().filter(|id| functions[*id].0).collect();
+    loop {
+        let more: Vec<_> = known.iter().copied().filter(|id| !found.contains(id) && functions[*id].1.iter().any(|f| found.contains(f))).collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
+}
+
+/// Whether `unsafe` code in a function can give away where one of its variables is.
+fn takes_address(e: &E) -> bool {
+    let mut found = matches!(e.k, K::Intrinsic(Intrinsic::Address, ..));
+    e.each(&mut |child| found |= takes_address(child));
+    found
+}
+
+/// Finds the calls after which a function has nothing left to do. With `last`, that is so after `e`.
+fn last_calls(e: &E, last: bool, found: &mut Set<*const E>) {
+    match &e.k {
+        K::Call(..) if last => {
+            found.insert(e);
+        }
+        K::Return(Some(value)) => last_calls(value, true, found),
+        K::Let(_, Some(value)) => last_calls(value, last, found),
+        K::Check(call, ..) => last_calls(call, last, found),
+        K::If(_, then, other) => {
+            last_calls(then, last, found);
+            last_calls(other, last, found);
+        }
+        K::Seq(code, value) => {
+            code.iter().for_each(|e| last_calls(e, false, found));
+            last_calls(value, last, found);
+        }
+        K::Block(code) => {
+            for (i, e) in code.iter().enumerate() {
+                let last = match code.get(i + 1) {
+                    Some(E { k: K::Return(None), .. }) => true,
+                    Some(E { k: K::Return(Some(value)), .. }) => matches!((&e.k, &value.k), (K::Let(l, _), K::Local(returned)) if l == returned),
+                    Some(_) => false,
+                    None => last,
+                };
+                last_calls(e, last, found);
+            }
+        }
+        _ => e.each(&mut |child| last_calls(child, false, found)),
+    }
+}
+
+/// The variable that every `return` of a function returns, if there is one.
+fn returned_local(code: &E) -> Option<L> {
+    fn visit(e: &E, returned: &mut Set<Option<L>>) {
+        if let K::Return(Some(value)) = &e.k {
+            returned.insert(if let K::Local(l) = value.k { Some(l) } else { None });
+        }
+        e.each(&mut |child| visit(child, returned));
+    }
+    let mut returned = Set::default();
+    visit(code, &mut returned);
+    if returned.len() == 1 { returned.into_iter().next()? } else { None }
+}
+
+/// Whether the body of a loop uses arrays inside of arrays. Not if it contains a loop itself: that one matters
+/// more, and generating both twice would double the code at every level.
+fn looks_up_rows(body: &E) -> bool {
+    fn in_array(place: &E) -> bool {
+        match &place.k {
+            K::Index(..) => true,
+            K::Field(base, _) | K::Member(base, _) | K::Deref(base) | K::Borrow(base, _) => in_array(base),
+            _ => false,
+        }
+    }
+    fn visit(e: &E, found: &mut bool) -> bool {
+        *found |= matches!(&e.k, K::Index(array, _) if in_array(array));
+        let mut innermost = !matches!(e.k, K::Loop { .. });
+        e.each(&mut |child| innermost &= visit(child, found));
+        innermost
+    }
+    let mut found = false;
+    visit(body, &mut found) && found
+}
+
+/// A variable, or a field in one: the variable, then the fields from the outside in.
+type Path = (L, Vec<usize>);
+
+/// The variable or field of a text, or of the bytes of one. What a borrow stands for counts as the borrow.
+fn text_path(e: &E) -> Option<Path> {
+    match &e.k {
+        K::Deref(borrow) => text_path(borrow),
+        K::Field(text, 0) if text.ty == STR => text_path(text),
+        K::Field(base, field) => {
+            let (l, mut fields) = text_path(base)?;
+            fields.push(*field);
+            Some((l, fields))
+        }
+        _ => path(e),
+    }
+}
+
+fn path(place: &E) -> Option<Path> {
+    match &place.k {
+        K::Local(l) => Some((*l, Vec::new())),
+        K::Field(base, field) => {
+            let (l, mut fields) = path(base)?;
+            fields.push(*field);
+            Some((l, fields))
+        }
+        _ => None,
+    }
+}
+
+/// How many rounds a loop runs before counters of one byte are added up. They would hold more, but LLVM likes
+/// to handle 64 bytes at a time, and what is left over takes longer.
+const BLOCK: i64 = 192;
+
+/// For how many new items of an array a loop gets the memory at once.
+const MOST_ROOM: i64 = 1 << 26;
+
+/// An innermost loop that counts up to a limit in steps of one, where the limit is the same in each round.
+struct Counted<'a> {
+    types: &'a Types,
+    counter: L,
+    limit: &'a E,
+    body: &'a E,
+    /// Variables that may change in a round, not counting what they borrow and the items of arrays.
+    changed: Set<L>,
+    /// Variables through which anything may change in a round.
+    touched: Set<L>,
+}
+
+impl<'a> Counted<'a> {
+    fn new(types: &'a Types, [cond, body, step]: [&'a E; 3]) -> Option<Self> {
+        let K::Bin(BinOp::Lt, counter, limit) = &cond.k else { return None };
+        let K::OpAssign(BinOp::Add, stepped, one) = &step.k else { return None };
+        let (K::Local(counter), K::Local(stepped), K::Int(1)) = (&counter.k, &stepped.k, &one.k) else { return None };
+        let (mut changed, mut touched) = (Set::default(), Set::default());
+        if counter != stepped || limit.ty != I64 || !changes(body, &mut changed, &mut touched) || touched.contains(counter) {
+            return None;
+        }
+        let counted = Counted { types, counter: *counter, limit, body, changed, touched };
+        counted.is_steady(limit).then_some(counted)
+    }
+
+    /// Whether `e` can be read before the loop, and most likely is the same in each round.
+    fn is_steady(&self, e: &E) -> bool {
+        match &e.k {
+            K::Int(_) => true,
+            K::Local(l) => *l != self.counter && !self.changed.contains(l),
+            K::Field(base, _) => self.is_steady(base),
+            K::Deref(base) => self.types.is_borrow(base.ty) && self.is_steady(base),
+            K::Index(array, index) => self.types.is_slice(array.ty) && self.is_steady(array) && self.is_steady(index),
+            _ => false,
+        }
+    }
+
+    /// Whether `place` can be found without looking into an array or at whether something is null.
+    fn is_direct(&self, place: &E) -> bool {
+        match &place.k {
+            K::Local(_) => true,
+            K::Field(base, _) => self.is_direct(base),
+            K::Deref(base) => self.types.is_borrow(base.ty) && self.is_direct(base),
+            _ => false,
+        }
+    }
+
+    /// The array and the index of items in arrays that can be found before the loop. The index is the counter, or
+    /// is the same in each round.
+    fn lookups(&self) -> Vec<(&'a E, &'a E)> {
+        fn visit<'a>(counted: &Counted<'a>, e: &'a E, found: &mut Vec<(&'a E, &'a E)>) {
+            if let K::Index(array, index) = &e.k {
+                let counts = matches!(index.k, K::Local(l) if l == counted.counter);
+                if counted.types.is_slice(array.ty) && counted.is_steady(array) && (counts || counted.is_steady(index)) {
+                    return found.push((array, index));
+                }
+            }
+            e.each(&mut |child| visit(counted, child, found));
+        }
+        let mut found = Vec::new();
+        visit(self, self.body, &mut found);
+        found
+    }
+
+    /// The calls that add an item to an array in every round, if nothing but the limit can end the loop. This has to
+    /// be right, since the room for the items is only checked once.
+    fn pushes(&self, names: &[String]) -> Vec<&'a [E]> {
+        fn leaves(e: &E) -> bool {
+            let mut found = matches!(e.k, K::Break | K::Continue | K::Return(_) | K::Throw(_) | K::Check(..) | K::Catch(..));
+            e.each(&mut |child| found |= leaves(child));
+            found
+        }
+        fn visit<'a>(e: &'a E, names: &[String], found: &mut Vec<&'a [E]>) {
+            match &e.k {
+                K::Block(code) => code.iter().for_each(|e| visit(e, names, found)),
+                K::Call(Callee::Fn(id), args) if names[*id] == "Array.push" => found.push(&args[..]),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        if root(self.limit).is_some_and(|l| !self.touched.contains(&l)) || matches!(self.limit.k, K::Int(_)) {
+            visit(self.body, names, &mut found);
+        }
+        // The array is there before the loop, and nothing else in a round can change it or how much room it has.
+        found.retain(|args| {
+            let K::Borrow(array, true) = &args[0].k else { return false };
+            matches!(self.types.kind(array.ty), T::Struct(ARRAY, _)) && self.is_direct(array) && root(array).is_some_and(|l| uses(self.body, l) == 1 && !declares(self.body, l))
+        });
+        if found.is_empty() || leaves(self.body) { Vec::new() } else { found }
+    }
+
+    /// What the loop only counts up, if it can do so in bytes: it goes through bytes, and nothing can leave it, change
+    /// an array other than its items, or see or change a counter or the limit in another way. This has to be right as
+    /// well.
+    fn counters(&self) -> Vec<&'a E> {
+        let mut places = Vec::new();
+        let mut bytes = false;
+        if !self.is_simple(self.limit, &mut places, &mut bytes) || bytes || !self.is_simple(self.body, &mut places, &mut bytes) || !bytes {
+            return Vec::new();
+        }
+        let overlap = |a: &Path, b: &Path| a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| x == y);
+        let mut counters: Vec<&E> = Vec::new();
+        for (place, _) in places.iter().filter(|(_, counts)| *counts) {
+            let here = path(place).expect("only variables are collected");
+            // Once in the body, so that a round adds at most one.
+            if places.iter().filter(|(other, _)| overlap(&here, &path(other).expect("as above"))).count() == 1 {
+                counters.push(place);
+            }
+        }
+        counters
+    }
+
+    /// Collects the variables and fields `e` uses, with whether it only adds one, and notes whether it reads bytes.
+    fn is_simple(&self, e: &'a E, places: &mut Vec<(&'a E, bool)>, bytes: &mut bool) -> bool {
+        let stored = |place: &E| path(place).is_some() || matches!(&place.k, K::Index(array, _) if self.types.is_slice(array.ty));
+        match &e.k {
+            K::OpAssign(BinOp::Add, place, one) if matches!(one.k, K::Int(1)) && path(place).is_some() => {
+                // Bytes are small already.
+                let large = matches!(self.types.kind(place.ty), T::Int { bits, .. } if *bits > 8);
+                places.push((place, large));
+                return true;
+            }
+            K::Local(_) | K::Field(..) if path(e).is_some() => {
+                places.push((e, false));
+                return true;
+            }
+            K::Index(array, _) => {
+                if !self.types.is_slice(array.ty) || !matches!(self.types.kind(e.ty), T::Int { bits: 8, .. } | T::Bool) {
+                    return false;
+                }
+                *bytes = true;
+            }
+            K::Assign(place, _) | K::OpAssign(_, place, _) if !stored(place) => return false,
+            K::Int(_) | K::Bool(_) | K::Void | K::Field(..) | K::Deref(_) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::Assign(..)
+            | K::OpAssign(..) | K::Let(..) | K::If(..) | K::Block(_) | K::Seq(..) | K::Continue => {}
+            _ => return false,
+        }
+        let mut simple = true;
+        e.each(&mut |child| simple = simple && self.is_simple(child, places, bytes));
+        simple
+    }
+}
+
+/// The variable a place is in, or is reached from.
+fn root(place: &E) -> Option<L> {
+    match &place.k {
+        K::Local(l) => Some(*l),
+        K::Field(base, _) | K::Deref(base) | K::Member(base, _) | K::Index(base, _) => root(base),
+        _ => None,
+    }
+}
+
+/// How often `e` mentions a variable.
+fn uses(e: &E, l: L) -> usize {
+    let mut count = matches!(e.k, K::Local(x) if x == l) as usize;
+    e.each(&mut |child| count += uses(child, l));
+    count
+}
+
+fn declares(e: &E, l: L) -> bool {
+    let mut found = matches!(e.k, K::Let(x, _) if x == l);
+    e.each(&mut |child| found |= declares(child, l));
+    found
+}
+
+/// Collects the variables that `e` may change, and those through which it may change something. False if it contains
+/// a loop, or if what it changes cannot be told.
+fn changes(e: &E, changed: &mut Set<L>, touched: &mut Set<L>) -> bool {
+    match &e.k {
+        K::Loop { .. } => return false,
+        K::Let(l, _) => {
+            changed.insert(*l);
+            touched.insert(*l);
+        }
+        K::Assign(place, _) | K::Replace(place, _) | K::OpAssign(_, place, _) | K::Borrow(place, true) | K::Drop(place) | K::Free(place) => {
+            let Some(l) = root(place) else { return false };
+            touched.insert(l);
+            if path(place).is_some() {
+                changed.insert(l);
+            }
+        }
+        // Unsafe code can do anything with a place.
+        K::Intrinsic(_, _, args) => {
+            for place in args.iter().filter(|e| e.is_place()) {
+                let Some(l) = root(place) else { return false };
+                touched.insert(l);
+            }
+        }
+        _ => {}
+    }
+    let mut known = true;
+    e.each(&mut |child| known = known && changes(child, changed, touched));
+    known
+}
+
+/// Whether a loop goes on until a variable is large enough that grows by something else than a constant. How many
+/// rounds there will be then takes a division, and LLVM would do that before each start to run several at a time.
+/// Short loops cost more to start than to run that way.
+fn has_uneven_steps([cond, body, step]: [&E; 3]) -> bool {
+    fn visit(e: &E, cond: &E) -> bool {
+        let mut found = match &e.k {
+            K::Loop { .. } => return false,
+            K::OpAssign(_, place, by) => matches!(place.k, K::Local(l) if !matches!(by.k, K::Int(_)) && uses(cond, l) > 0),
+            _ => false,
+        };
+        e.each(&mut |child| found |= visit(child, cond));
+        found
+    }
+    visit(step, cond) || visit(body, cond)
+}
+
+/// The names of what there is most of, since formatting takes longer than all else.
+fn numbered(prefix: &str, number: impl TryInto<u64>) -> String {
+    let mut name = String::with_capacity(prefix.len() + 7);
+    name.push_str(prefix);
+    push_number(&mut name, number);
+    name
+}
+
+fn push_number(text: &mut String, number: impl TryInto<u64>) {
+    let mut left = number.try_into().ok().expect("what is counted is not negative");
+    let (mut digits, mut count) = ([0; 20], 0);
+    while left > 0 || count == 0 {
+        digits[count] = b'0' + (left % 10) as u8;
+        left /= 10;
+        count += 1;
+    }
+    text.extend(digits[..count].iter().rev().map(|digit| *digit as char));
+}
+
+macro_rules! emit {
+    ($g:expr, $($text:tt)*) => {{
+        $g.code.body.push_str("  ");
+        write!($g.code.body, $($text)*).unwrap();
+        $g.code.end();
+    }};
+}
+
+impl Code {
+    /// Ends the line of an instruction.
+    fn end(&mut self) {
+        self.body.push_str(&self.at);
+        self.body.push('\n');
+    }
+}
+
+impl Gen<'_> {
+    // ---- module level ----
+
+    /// What differs between systems. `fcntl` takes any number of arguments, which functions
+    /// declared in Amy cannot.
+    fn system(&mut self) {
+        let x86 = cfg!(target_arch = "x86_64");
+        // Sets the flags of a file to `O_NONBLOCK`.
+        let flag = if cfg!(target_os = "linux") { 0x800 } else { 4 };
+        self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
+        writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
+        // Tells the system that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE` on macOS, and
+        // `MADV_DONTNEED` on Linux. There, `free` gives large blocks back itself, which leaves those from `PAGE`.
+        let (page, advice, most) = if cfg!(target_os = "macos") { (16384, 7, i64::MAX) } else { (4096, 4, 65536) };
+        let give_back = if self.mode.checks() {
+            String::new()
+        } else {
+            self.declare("madvise", "i32 @madvise(ptr, i64, i32)");
+            format!("  %known = icmp sgt i64 %size, {most}
+  br i1 %known, label %done, label %give
+give:
+  %address = ptrtoint ptr %memory to i64
+  %over = add i64 %address, {}
+  %start = and i64 %over, -{page}
+  %after = add i64 %address, %size
+  %end = and i64 %after, -{page}
+  %length = sub i64 %end, %start
+  %skipped = sub i64 %start, %address
+  %first = getelementptr i8, ptr %memory, i64 %skipped
+  %result = call i32 @madvise(ptr %first, i64 %length, i32 {advice})
+  br label %done
+done:
+", page - 1)
+        };
+        writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
+{give_back}  ret void
+}}").unwrap();
+        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && !self.mode.checks() && self.mode != Mode::Traced).unwrap();
+        writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
+    }
+
+    /// Whether the program can have more than one thread.
+    fn threaded(&self) -> bool {
+        self.p.prepare.is_some() || !self.hands_over.is_empty()
+    }
+
+    /// What the library for threads needs that depends on the mode, if the program uses it.
+    fn for_threads(&mut self, in_memory: bool) {
+        let checks = self.mode.checks();
+        if checks && self.called.contains("amy_pause") {
+            // A program can declare these as well.
+            for (name, prototype) in [("getenv", "ptr @getenv(ptr)"), ("atol", "i64 @atol(ptr)"), ("sched_yield", "i32 @sched_yield()"), ("usleep", "i32 @usleep(i32)")] {
+                self.declare(name, prototype);
+            }
+        }
+        if cfg!(target_os = "linux") && !in_memory && (self.called.contains("amy_mine") || self.called.contains("amy_setMine")) {
+            self.module.push_str(OWN);
+        }
+        if self.called.contains("amy_pause") {
+            self.module.push_str(if checks { PAUSE } else { NO_PAUSE });
+        }
+        if self.called.contains("amy_change") {
+            if !in_memory {
+                self.module.push_str(&change_stacks(if checks { "amy.change" } else { "amy_change" }));
+            }
+            self.module.push_str(match self.mode {
+                Mode::Sanitized => WATCHED_MEMORY,
+                Mode::Races => WATCHED_RACES,
+                _ => NOT_WATCHED,
+            });
+        }
+    }
+
+    /// Each power is stored as its upper and then its lower half.
+    fn powers(&mut self) {
+        let halves: Vec<String> = powers_of_ten().iter().flat_map(|p| [(p >> 64) as u64, *p as u64]).map(|half| format!("i64 {half}")).collect();
+        writeln!(self.module, "@amy.powers = private unnamed_addr constant [{} x i64] [{}]", halves.len(), halves.join(", ")).unwrap();
+        writeln!(self.module, "define internal ptr @{POWERS}() alwaysinline nounwind {{\n  ret ptr @amy.powers\n}}").unwrap();
+    }
+
+    /// The name of a function in the IR. No name of the compiler's own, such as `@text.12`, has a colon, so a function
+    /// can be called `text` as well.
+    fn symbol(&self, id: usize) -> String {
+        let mut symbol = ["@\"", &self.p.names[id], ":"].concat();
+        push_number(&mut symbol, id);
+        symbol.push('"');
+        symbol
+    }
+
+    fn want(&mut self, function: Wanted) {
+        if self.known.insert(function) {
+            self.wanted.push(function);
+        }
+    }
+
+    fn declare(&mut self, name: &str, prototype: &str) {
+        if self.declared.insert(name.to_string()) {
+            writeln!(self.module, "declare {prototype}").unwrap();
+        }
+    }
+
+    fn external(&mut self, e: &Extern) {
+        let mut params: Vec<_> = e.params.iter().map(|t| format!("{}{}", self.ll(*t), self.extension(*t))).collect();
+        if e.variadic {
+            params.push("...".into());
+        }
+        let (ext, ret) = (self.extension(e.ret), self.ll(e.ret));
+        // So LLVM can use an instruction instead, and leaves out what it knows already.
+        let about = if e.pure { " nounwind willreturn memory(none)" } else { "" };
+        // LLVM writes out copies of a known size, and then nobody can count them.
+        let about = if self.mode == Mode::Traced && ["memcpy", "memmove"].contains(&e.name.text()) { " nobuiltin" } else { about };
+        self.declare(e.name.text(), &format!("{ext} {ret} @{}({}){about}", e.name, params.join(", ")));
+    }
+
+    /// The names of the libraries of the files that use theirs, each once, and what has the linker of macOS look for them
+    /// without being told by whoever starts it. One that needs another has to come before it.
+    fn libraries(&mut self) -> Vec<String> {
+        let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
+        let all: Vec<Library> = asked.flat_map(|(_, libraries)| libraries).copied().collect();
+        let once: Vec<Library> = all.iter().enumerate().filter(|(i, library)| !all[i + 1..].contains(library)).map(|(_, library)| *library).collect();
+        if cfg!(target_os = "macos") && !once.is_empty() {
+            let first = FIRST_LOOP + self.loops;
+            let numbers: Vec<_> = (0..once.len()).map(|i| format!("!{}", first + i)).collect();
+            writeln!(self.module, "!llvm.linker.options = !{{{}}}", numbers.join(", ")).unwrap();
+            for (i, library) in once.iter().enumerate() {
+                let option = if library.framework { "-framework\", !\"" } else { "-l" };
+                writeln!(self.module, "!{} = !{{!\"{option}{}\"}}", first + i, library.name).unwrap();
+            }
+        }
+        once.iter().map(|library| library.name.to_string()).collect()
+    }
+
+    /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
+    /// expects nothing of what it gets and says what it returns. An arrow function also wants the variables around it,
+    /// of which there are none.
+    fn function_for_c(&mut self, id: usize) {
+        self.want(Wanted::Function(id));
+        let function = self.symbol(id);
+        let f = &self.p.functions[id];
+        let (mut params, mut args) = (Vec::new(), Vec::new());
+        for (i, l) in f.params.iter().enumerate() {
+            let ty = f.locals[*l].ty;
+            if self.p.types.is_borrow(ty) {
+                args.push("ptr %none".into());
+                continue;
+            }
+            params.push(format!("{} %{i}", self.ll(ty)));
+            args.push(format!("{} %{i}", self.ll(ty)));
+        }
+        let (ext, ret) = (self.extension(f.ret), self.ll(f.ret));
+        let (params, args) = (params.join(", "), args.join(", "));
+        let (result, returned) = if ret == "void" { ("", "") } else { ("%result = ", " %result") };
+        writeln!(self.module, "define internal{ext} {ret} @forC.{id}({params}) {}{FRAME} {{\n  %none = alloca i64\n  {result}call {ret} {function}({args})\n  ret {ret}{returned}\n}}", self.attributes).unwrap();
+    }
+
+    /// Generates what a kept function needs besides its code: `@kept.N`, which its callers call with the block that it is,
+    /// and which hands over what is in there; `@dropKept.N`, which drops that and frees the block; and if there is
+    /// nothing in it, the block itself, a constant that needs no drop.
+    fn kept_function(&mut self, id: usize) {
+        self.want(Wanted::Function(id));
+        let (program, function) = (self.p, self.symbol(id));
+        let f = &program.functions[id];
+        let (taken, params) = f.params.split_last().expect("what it took comes last");
+        let taken = borrowed(program, f.locals[*taken].ty);
+        let is_constant = program.shapes.fields[&taken].is_empty();
+
+        self.code = Code::default();
+        let described = self.describe(|g| format!("{} (kept)", g.shown(id)), &format!("@kept.{id}"), Some(f.code.span));
+        let (mut given, mut args) = (Vec::new(), Vec::new());
+        if let Some(Layout { size, align, .. }) = self.layout(f.ret) {
+            given.push(format!("ptr noalias nocapture align {align} dereferenceable({size}) %ret"));
+            args.push("ptr %ret".to_string());
+        }
+        for l in params {
+            let ty = f.locals[*l].ty;
+            if self.ll(ty) == VIEW {
+                given.push(format!("ptr{} %p{l}, i64 %p{l}.length", self.promises(ty)));
+                args.push(format!("ptr %p{l}, i64 %p{l}.length"));
+            } else {
+                given.push(format!("{}{} %p{l}", self.ll(ty), self.promises(ty)));
+                args.push(format!("{} %p{l}", self.ll(ty)));
+            }
+        }
+        let inside = self.offset("%block", TAKEN);
+        args.push(format!("ptr {inside}"));
+        let (returned, args) = (self.returned(f.ret, false), args.join(", "));
+        if returned == "void" {
+            emit!(self, "call void {function}({args})");
+            emit!(self, "ret void");
+        } else {
+            let result = self.op(format_args!("call {returned} {function}({args})"));
+            emit!(self, "ret {returned} {result}");
+        }
+        given.push("ptr %block".into());
+        let (body, frame) = (std::mem::take(&mut self.code.body), self.frame(Some(Wanted::Function(id))));
+        write!(self.module, "\ndefine internal {returned} @kept.{id}({}) {}{frame}{described} {{\n{body}}}\n", given.join(", "), self.attributes).unwrap();
+        if is_constant {
+            writeln!(self.module, "@keptBlock.{id} = internal unnamed_addr constant <{{ ptr, ptr }}> <{{ ptr @kept.{id}, ptr null }}>, align 8").unwrap();
+            return;
+        }
+
+        self.code = Code::default();
+        let described = self.describe(|g| format!("drop {} (kept)", g.shown(id)), &format!("@dropKept.{id}"), None);
+        if program.shapes.needs_drop(taken) {
+            let inside = self.offset("%block", TAKEN);
+            self.drop_at(taken, &inside, Span::default());
+        }
+        self.want(Wanted::Function(program.free_box));
+        emit!(self, "call void {}(ptr %block, i64 {})", self.symbol(program.free_box), TAKEN + self.size(taken));
+        emit!(self, "ret void");
+        let (body, frame) = (&self.code.body, self.frame(Some(Wanted::Drop(taken))));
+        write!(self.module, "\ndefine internal void @dropKept.{id}(ptr %block) {}{frame}{described} {{\n{body}}}\n", self.attributes).unwrap();
+    }
+
+    /// Makes a function that is kept, and returns the address of its block.
+    fn keep(&mut self, id: usize, closure: &E) -> String {
+        self.want(Wanted::Kept(id));
+        if self.p.shapes.fields[&closure.ty].is_empty() {
+            return format!("@keptBlock.{id}");
+        }
+        self.want(Wanted::Function(self.p.take_box));
+        let block = self.op(format_args!("call ptr {}(i64 {})", self.symbol(self.p.take_box), TAKEN + self.size(closure.ty)));
+        emit!(self, "store ptr @kept.{id}, ptr {block}");
+        let drop = self.offset(&block, 8);
+        emit!(self, "store ptr @dropKept.{id}, ptr {drop}");
+        let inside = self.offset(&block, TAKEN);
+        self.write(closure, &inside);
+        block
+    }
+
+    /// The texts from which a failure learns where it is, in the form of a struct with four strings.
+    fn texts(&mut self) {
+        let texts = self.places.texts(self.sources);
+        let fields = texts.map(|text| format!("{{ ptr, i64, i64 }} {{ ptr {}, i64 {}, i64 0 }}", self.string(&text), text.len()));
+        writeln!(self.module, "@amy.places = internal constant [4 x {{ ptr, i64, i64 }}] [{}]", fields.join(", ")).unwrap();
+        writeln!(self.module, "define internal ptr @amy_places() alwaysinline nounwind {{\n  ret ptr @amy.places\n}}").unwrap();
+    }
+
+    /// Generates a function of the program, or its top level if it has no number.
+    fn function(&mut self, id: Option<usize>, f: &Function, symbol: &str) {
+        let exit = match id {
+            None => Exit::Status,
+            Some(_) if f.fails => Exit::Error,
+            Some(_) => Exit::Value,
+        };
+        let returned = if exit == Exit::Status { "i32".into() } else { self.returned(f.ret, f.fails) };
+        // The memory of the last function is as good as new.
+        let [mut slots, mut body] = [&mut self.code.slots, &mut self.code.body].map(std::mem::take);
+        slots.clear();
+        body.clear();
+        self.code = Code { id, params: f.params.clone(), exit, returned, block: "entry".into(), slots, body, ..Code::default() };
+        if self.mode.is_fast() {
+            last_calls(&f.code, true, &mut self.code.last);
+            self.code.takes_address = takes_address(&f.code);
+            self.scanned(&f.code);
+        }
+        // The statements of the program itself are not written as a function.
+        let place = if id.is_none() { f.code.first_span() } else { Some(f.code.span) };
+        let described = self.describe(|g| id.map_or_else(|| "(top level)".into(), |id| g.shown(id)), symbol, place);
+        let counter = self.counter("calls", place);
+        self.count(counter);
+        for (l, local) in f.locals.iter().enumerate() {
+            self.slot(&numbered("%s", l), local.ty);
+        }
+        let mut params = Vec::new();
+        if let Some(Layout { size, align, .. }) = self.layout(f.ret) {
+            params.push(format!("ptr noalias nocapture align {align} dereferenceable({size}) %ret"));
+            // Made right where the caller wants it, so that `return` has nothing to copy.
+            if let Some(l) = returned_local(&f.code) {
+                self.code.homes.insert(l, "%ret".into());
+            }
+        }
+        // A returned borrow is the one way a borrowed address can outlive the call, or in std a plain address.
+        let returns_borrow = self.p.types.borrows(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
+        // Another thread may get to see what these were passed.
+        let shares = id.is_some_and(|id| self.hands_over.contains(&id));
+        let captures = if returns_borrow || shares { "" } else { self.hint(" nocapture") };
+        for l in &f.params {
+            let (ty, slot) = (f.locals[*l].ty, numbered("%s", *l));
+            if self.ll(ty) == VIEW {
+                // Two parameters, since only a plain pointer can be promised not to alias.
+                params.push(format!("ptr{}{captures} %p{l}, i64 %p{l}.length", self.promises(ty)));
+                emit!(self, "store ptr %p{l}, ptr {slot}");
+                let length = self.offset(&slot, 8);
+                emit!(self, "store i64 %p{l}.length, ptr {length}");
+            } else if let Some(Layout { size, align, .. }) = self.layout(ty) {
+                // The caller made a copy for this function, which can stay where it is.
+                params.push(format!("ptr noalias align {align} dereferenceable({size}) %p{l}"));
+                self.code.homes.insert(*l, format!("%p{l}"));
+            } else {
+                let captures = if self.promises(ty).is_empty() { "" } else { captures };
+                params.push(format!("{}{}{captures} %p{l}", self.ll(ty), self.promises(ty)));
+                self.store(ty, &format!("%p{l}"), &slot, "");
+            }
+        }
+        self.value(&f.code);
+        if f.code.ty == NEVER {
+            emit!(self, "unreachable");
+        } else {
+            self.leave(VOID, "");
+        }
+        self.code.at = self.debug.as_mut().map(|debug| debug.at(None)).unwrap_or_default();
+        if exit == Exit::Error {
+            self.exit(f.ret);
+        }
+        let params = params.join(", ");
+        let Code { returned, slots, body, no_inline, frame: memory, .. } = &self.code;
+        // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
+        // optimises those for size. So only what ends the program may have it.
+        let inlining = match f.ret {
+            // Of its own, it would be one more call in a trace.
+            _ if id.is_none() => "alwaysinline ",
+            NEVER => "cold noinline ",
+            _ if self.only_reports() => "noinline minsize optsize ",
+            _ if *no_inline => "noinline ",
+            _ => "",
+        };
+        let frame = self.frame(id.map(Wanted::Function));
+        let probes = if *memory > PAGE { PROBES } else { "" };
+        self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, probes, &described, " {\nentry:\n", slots, body, "}\n"]);
+    }
+
+    /// Starts to say of all code that it belongs to this function, and returns what the definition has to say.
+    fn describe(&mut self, name: impl FnOnce(&Self) -> String, symbol: &str, place: Option<Span>) -> String {
+        if self.debug.is_none() {
+            return String::new();
+        }
+        self.code.name = name(self);
+        let debug = self.debug.as_mut().expect("seen above");
+        let described = debug.function(&self.code.name, symbol, place);
+        self.code.at = debug.at(None);
+        described
+    }
+
+    /// What to show of a function: a method with the type that it belongs to.
+    fn shown(&self, id: usize) -> String {
+        let (name, f) = (&self.p.names[id], &self.p.functions[id]);
+        match f.params.first().map(|l| &f.locals[*l]) {
+            Some(this) if this.name.text() == "this" => {
+                let of = match self.p.types.kind(this.ty) {
+                    T::Ref(inner) | T::Mut(inner) => *inner,
+                    _ => this.ty,
+                };
+                let method = name.split('<').next().unwrap_or(name);
+                format!("{}.{}", self.show(of), method.rsplit('.').next().unwrap_or(method))
+            }
+            _ => name.clone(),
+        }
+    }
+
+    fn show(&self, ty: Ty) -> String {
+        let name = |t: &T| match t {
+            T::Struct(id, _) => self.p.structs[*id].to_string(),
+            T::Union(id, _) => self.p.unions[*id].to_string(),
+            T::Enum(id) => self.p.enums[*id].to_string(),
+            _ => unreachable!("only these have names of their own"),
+        };
+        self.p.types.show(ty, &name)
+    }
+
+    /// Generates code that comes from `span`, unless nobody wrote it.
+    fn from<R>(&mut self, span: Span, generate: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(debug) = self.debug.as_mut().filter(|_| span != Span::default()) else { return generate(self) };
+        let around = std::mem::replace(&mut self.code.at, debug.at(Some(span)));
+        let result = generate(self);
+        self.code.at = around;
+        result
+    }
+
+    /// A new counter, if the program is to have any.
+    fn counter(&mut self, kind: &'static str, place: Option<Span>) -> Option<usize> {
+        (self.mode == Mode::Counted).then(|| {
+            self.counters.push(Counter { kind, function: self.code.name.clone(), place });
+            self.counters.len() - 1
+        })
+    }
+
+    /// Has the program count that it got here.
+    fn count(&mut self, counter: Option<usize>) {
+        let Some(counter) = counter else { return };
+        let place = format!("getelementptr (i64, ptr @amy.counts, i64 {counter})");
+        if self.has_threads() {
+            emit!(self, "atomicrmw add ptr {place}, i64 1 monotonic, align 8");
+        } else {
+            let before = self.op(format_args!("load i64, ptr {place}"));
+            let after = self.op(format_args!("add i64 {before}, 1"));
+            emit!(self, "store i64 {after}, ptr {place}");
+        }
+    }
+
+    /// Whether code of the program can run on several threads.
+    fn has_threads(&self) -> bool {
+        self.p.starts_threads
+    }
+
+    /// The attribute of functions that can be on the way to a failure.
+    fn frame(&self, function: Option<Wanted>) -> &'static str {
+        if function.is_none_or(|function| self.stops.contains(&function)) { FRAME } else { "" }
+    }
+
+    /// Whether the current function does nothing but report failures.
+    fn only_reports(&self) -> bool {
+        self.code.id.is_some_and(|id| !self.ordinary.contains(&Wanted::Function(id)))
+    }
+
+    /// What a call carries that can lead to a failure: the number of its place. With `points`, a report can point at it.
+    fn place(&mut self, span: Span, points: bool) -> String {
+        if self.only_reports() {
+            return String::new();
+        }
+        let name = self.code.id.map_or("main", |id| &self.p.names[id]);
+        let mut place = numbered(" [ \"deopt\"(i32 ", self.places.call(self.sources, name, span, points));
+        place.push_str(") ]");
+        place
+    }
+
+    /// What comes before and after a call of one of the program's functions, so that a failure can tell where it was.
+    /// LLVM gives up two things for a call with a place, unless it is marked `tail`: that a function calling itself
+    /// last becomes a loop, and that functions calling each other last take no more room each time. The mark promises
+    /// that the call does not use variables of its caller.
+    fn traced(&mut self, call: &E, id: usize, args: &[E], into: Option<&str>) -> (&'static str, String) {
+        let function = Wanted::Function(id);
+        if !self.stops.contains(&function) {
+            return ("", String::new());
+        }
+        let mut tail = "";
+        if self.mode.is_fast() {
+            let last = self.code.last.contains(&(call as *const E));
+            let marked = self.code.id == Some(id) && !self.code.takes_address && into.is_none() && args.iter().all(|arg| self.outlives_call(arg));
+            if marked || last && self.leads_back(function) {
+                self.places.repeats(&self.p.names[id]);
+                if !marked {
+                    return ("", String::new());
+                }
+                tail = "tail ";
+            }
+        }
+        let points = self.sources.is_standard(self.p.functions[id].code.span);
+        (tail, self.place(call.span, points))
+    }
+
+    /// Whether what `called` calls includes the function being generated.
+    fn leads_back(&self, called: Wanted) -> bool {
+        let this = self.code.id.map(Wanted::Function);
+        let (mut seen, mut next) = (Set::from_iter([called]), vec![called]);
+        while let Some(function) = next.pop() {
+            if Some(function) == this {
+                return true;
+            }
+            next.extend(self.calls[&function].iter().filter(|called| self.stops.contains(called) && seen.insert(**called)));
+        }
+        false
+    }
+
+    /// Whether an argument surely does not lead to a variable of this function.
+    fn outlives_call(&self, arg: &E) -> bool {
+        // An array is passed as the address of its items, which are never in a variable, unless they are the bytes of a
+        // short text.
+        let bytes = matches!(self.p.types.kind(arg.ty), T::Ref(of) if *of == STR || matches!(self.p.types.kind(*of), T::Struct(ARRAY, item) if item[0] == U8));
+        if self.layout(arg.ty).is_some() || self.ll(arg.ty) != "ptr" && !bytes {
+            return self.layout(arg.ty).is_none();
+        }
+        let mut place = arg;
+        if let K::Borrow(borrowed, _) = &arg.k {
+            place = borrowed;
+            while let K::Field(base, _) | K::Member(base, _) = &place.k {
+                place = base;
+            }
+            // A constant, or an item of an array.
+            if matches!(&place.k, K::Str(_)) || matches!(&place.k, K::Index(array, _) if !self.is_own_text(array)) {
+                return true;
+            }
+            let K::Deref(borrow) = &place.k else { return false };
+            place = borrow;
+        }
+        match &place.k {
+            K::Local(l) => self.code.params.contains(l) && self.p.types.is_borrow(place.ty),
+            // What a function returns can only be borrowed from what it was given.
+            K::Call(_, args) => self.p.types.is_borrow(place.ty) && args.iter().all(|arg| self.outlives_call(arg)),
+            _ => false,
+        }
+    }
+
+    fn constant_name(&mut self) -> String {
+        self.strings += 1;
+        numbered("@text.", self.strings - 1)
+    }
+
+    /// A private constant holding `text`.
+    fn string(&mut self, text: &str) -> String {
+        let name = self.constant_name();
+        self.module.extend([&name, " = private unnamed_addr constant ["]);
+        push_number(&mut self.module, text.len());
+        self.module.push_str(" x i8] c\"");
+        // What needs no escape is whole characters, but in between can be in the middle of one.
+        let mut start = 0;
+        for (at, b) in text.bytes().enumerate().filter(|(_, b)| matches!(b, b'"' | b'\\' | 0..=31 | 127..)) {
+            if start < at {
+                self.module.push_str(&text[start..at]);
+            }
+            write!(self.module, "\\{b:02X}").unwrap();
+            start = at + 1;
+        }
+        self.module.extend([&text[start..], "\"\n"]);
+        name
+    }
+
+    /// The global that holds a table, whose types and values say everything about it.
+    fn table(&mut self, id: usize) {
+        let table = &self.p.tables[id];
+        let (ty, value) = self.constant(table);
+        writeln!(self.module, "@table.{id} = internal unnamed_addr constant {ty} {value}, align {}", self.align(table.ty)).unwrap();
+    }
+
+    /// The LLVM type and the value of a part of a table, as it is in memory. Two values of one type can have different
+    /// ones here, since a choice looks like the member that it is.
+    fn constant(&mut self, e: &E) -> (String, String) {
+        // Without room, an array is never freed.
+        let array = |items: &str, length: usize| ("<{ ptr, i64, i64 }>".into(), format!("<{{ ptr {items}, i64 {length}, i64 0 }}>"));
+        match &e.k {
+            K::Str(text) => array(&self.string(text.text()), text.text().len()),
+            K::Items(items) if items.is_empty() && matches!(self.p.types.kind(e.ty), T::Fixed(..)) => gap(self.size(e.ty)).1,
+            K::Items(items) if items.is_empty() => array("null", 0),
+            K::Items(items) => {
+                let parts: Vec<_> = items.iter().map(|item| self.constant(item)).collect();
+                let (ty, value) = if parts.iter().all(|(ty, _)| *ty == parts[0].0) {
+                    let values: Vec<_> = parts.iter().map(|(ty, value)| format!("{ty} {value}")).collect();
+                    (format!("[{} x {}]", parts.len(), parts[0].0), format!("[{}]", values.join(", ")))
+                } else {
+                    self.packed(parts)
+                };
+                if matches!(self.p.types.kind(e.ty), T::Fixed(..)) {
+                    return (ty, value);
+                }
+                array(&self.constant_at(&ty, &value, self.align(items[0].ty)), items.len())
+            }
+            K::Struct(values) => {
+                let offsets = &self.layouts[&e.ty].offsets;
+                let mut order: Vec<_> = values.iter().map(|(i, value)| (offsets[*i], value)).collect();
+                order.sort_by_key(|(offset, _)| *offset);
+                let parts = order.into_iter().map(|(_, value)| (self.size(value.ty), self.constant(value))).collect();
+                self.filled(parts, self.size(e.ty))
+            }
+            K::Null if self.layout(e.ty).is_some() => self.filled(Vec::new(), self.size(e.ty)),
+            K::Choice(i, value) => {
+                let inside = if self.is_boxed(e.ty, *i) {
+                    let (ty, inside) = self.constant(value);
+                    (8, ("ptr".into(), self.constant_at(&ty, &inside, self.align(value.ty))))
+                } else {
+                    (self.size(value.ty), self.constant(value))
+                };
+                let Some(tag) = self.layouts[&e.ty].tag.filter(|_| self.nullable_union(e.ty).is_none()) else { return inside.1 };
+                let parts = [inside.clone(), gap(tag - inside.0), (1, ("i8".into(), (i + 1).to_string()))];
+                self.filled(parts.into(), self.size(e.ty))
+            }
+            _ => (self.ll(e.ty).into(), self.value(e)),
+        }
+    }
+
+    /// Parts one after another, each with its size, and zeros up to the size of the whole.
+    fn filled(&mut self, mut parts: Vec<Part>, size: u64) -> (String, String) {
+        parts.push(gap(size - parts.iter().map(|(size, _)| size).sum::<u64>()));
+        self.packed(parts.into_iter().filter(|(size, _)| *size > 0).map(|(_, part)| part).collect())
+    }
+
+    /// A struct of these parts without gaps. Its type gets a name, so that a long table does not repeat it.
+    fn packed(&mut self, parts: Vec<(String, String)>) -> (String, String) {
+        let types: Vec<_> = parts.iter().map(|(ty, _)| ty.as_str()).collect();
+        let values: Vec<_> = parts.iter().map(|(ty, value)| format!("{ty} {value}")).collect();
+        let (ty, value) = (format!("<{{ {} }}>", types.join(", ")), format!("<{{ {} }}>", values.join(", ")));
+        let count = self.stored.len();
+        let name = self.stored.entry(ty).or_insert_with_key(|ty| {
+            let name = format!("%stored.{count}");
+            writeln!(self.module, "{name} = type {ty}").unwrap();
+            name
+        });
+        (name.clone(), value)
+    }
+
+    /// The address of a private constant.
+    fn constant_at(&mut self, ty: &str, value: &str, align: u64) -> String {
+        let name = self.constant_name();
+        writeln!(self.module, "{name} = private unnamed_addr constant {ty} {value}, align {align}").unwrap();
+        name
+    }
+
+    fn align(&self, ty: Ty) -> u64 {
+        self.layout(ty).map_or_else(|| scalar(&self.p.types, ty).unwrap().1, |l| l.align)
+    }
+
+    // ---- types ----
+
+    /// The layout of a struct type. Struct values are handled by address; everything else fits
+    /// in a register.
+    fn layout(&self, t: Ty) -> Option<&Layout> {
+        self.layouts.get(&t)
+    }
+
+    fn size(&self, t: Ty) -> u64 {
+        self.layout(t).map_or_else(|| scalar(&self.p.types, t).unwrap().0, |l| l.size)
+    }
+
+    /// The LLVM return type. Structs are written through a pointer the caller passes first.
+    fn returned(&self, t: Ty, fails: bool) -> String {
+        match if self.layout(t).is_some() { "void" } else { self.ll(t) } {
+            "void" if fails => "ptr".into(),
+            ty if fails => format!("{{ {ty}, ptr }}"),
+            ty => ty.into(),
+        }
+    }
+
+    fn ll(&self, t: Ty) -> &'static str {
+        match self.p.types.kind(t) {
+            T::Void | T::Never => "void",
+            T::Bool => "i1",
+            T::Int { bits: 8, .. } | T::Enum(_) => "i8",
+            T::Int { bits: 16, .. } => "i16",
+            T::Int { bits: 32, .. } => "i32",
+            T::Int { .. } => "i64",
+            T::Float(32) => "float",
+            T::Float(_) => "double",
+            T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) | T::Function(..) => "ptr",
+            t => unreachable!("no value has type {t:?}"),
+        }
+    }
+
+    /// Something that only makes a program faster if LLVM optimizes it.
+    fn hint(&self, hint: &'static str) -> &'static str {
+        if self.mode == Mode::Quick { "" } else { hint }
+    }
+
+    /// What the ownership rules guarantee about a borrowed parameter, for LLVM to rely on.
+    /// Nothing else changes the memory during the call, and only a `mut` borrow changes it.
+    fn promises(&self, t: Ty) -> String {
+        if self.mode == Mode::Quick {
+            return String::new();
+        }
+        let (inner, access) = match *self.p.types.kind(t) {
+            T::Ref(inner) => (inner, " readonly"),
+            T::Mut(inner) => (inner, ""),
+            _ => return String::new(),
+        };
+        if self.ll(t) == VIEW {
+            // An empty array may have no items to point at.
+            return format!(" noalias{access}");
+        }
+        let (size, align) = self.layout(inner).map_or_else(|| scalar(&self.p.types, inner).unwrap(), |l| (l.size, l.align));
+        format!(" noalias{access} align {align} dereferenceable({size})")
+    }
+
+    /// C callers extend small integers to a full register, and callees rely on it.
+    fn extension(&self, t: Ty) -> &'static str {
+        match self.p.types.kind(t) {
+            T::Int { bits: 8 | 16, signed: true } => " signext",
+            T::Int { bits: 8 | 16, .. } | T::Bool | T::Enum(_) => " zeroext",
+            _ => "",
+        }
+    }
+
+    // ---- instructions ----
+
+    fn name(&mut self, prefix: &str) -> String {
+        self.code.names += 1;
+        numbered(prefix, self.code.names)
+    }
+
+    fn slot(&mut self, name: &str, ty: Ty) {
+        let slots = &mut self.code.slots;
+        slots.extend(["  ", name, " = alloca "]);
+        match self.layouts.get(&ty) {
+            Some(l) => {
+                self.code.frame += l.size;
+                writeln!(slots, "[{} x i8], align {}", l.size, l.align).unwrap()
+            }
+            None => self.code.slots.extend([self.ll(ty), "\n"]),
+        }
+    }
+
+    fn temporary(&mut self, ty: Ty) -> String {
+        let name = self.name("%t");
+        self.slot(&name, ty);
+        name
+    }
+
+    /// Emits an instruction that produces a value.
+    fn op(&mut self, instruction: std::fmt::Arguments) -> String {
+        let name = self.result();
+        write!(self.code.body, "{instruction}").unwrap();
+        self.code.end();
+        name
+    }
+
+    /// The same, but faster, for what there is most of.
+    fn made(&mut self, parts: &[&str]) -> String {
+        let name = self.result();
+        self.code.body.extend(parts.iter().copied());
+        self.code.end();
+        name
+    }
+
+    /// The same as `emit!`, but faster.
+    fn line(&mut self, parts: &[&str]) {
+        self.code.body.push_str("  ");
+        self.code.body.extend(parts.iter().copied());
+        self.code.end();
+    }
+
+    /// Starts the line of an instruction that produces a value.
+    fn result(&mut self) -> String {
+        let name = self.name("%v");
+        self.code.body.extend(["  ", &name, " = "]);
+        name
+    }
+
+    fn label(&mut self, label: String) {
+        self.code.body.extend([&label, ":\n"]);
+        self.code.block = label;
+    }
+
+    /// Ends the block. Whatever follows is unreachable but still needs a block to live in.
+    fn terminate(&mut self, instruction: std::fmt::Arguments) {
+        emit!(self, "{instruction}");
+        self.unreachable();
+    }
+
+    /// Starts a block for what follows the end of one.
+    fn unreachable(&mut self) -> String {
+        let dead = self.name("dead");
+        self.label(dead);
+        String::new()
+    }
+
+    /// Returns from a function that did not fail.
+    fn leave(&mut self, ty: Ty, value: &str) {
+        let ty = self.ll(ty);
+        match self.code.exit {
+            Exit::Status => emit!(self, "ret i32 0"),
+            Exit::Value => emit!(self, "ret {ty} {value}"),
+            Exit::Error => {
+                if ty != "void" {
+                    emit!(self, "store {ty} {value}, ptr %value");
+                }
+                emit!(self, "store ptr null, ptr %error");
+                emit!(self, "br label %exit");
+            }
+        }
+    }
+
+    /// Returns from a function that failed.
+    fn throw(&mut self, error: &str) {
+        match self.code.exit {
+            Exit::Value => unreachable!("the checker marks functions that can fail"),
+            Exit::Error => {
+                emit!(self, "store ptr {error}, ptr %error");
+                emit!(self, "br label %exit");
+            }
+            Exit::Status => {
+                let report = self.symbol(self.p.report);
+                self.want(Wanted::Function(self.p.report));
+                emit!(self, "call void {report}(ptr {error})");
+                emit!(self, "ret i32 1");
+            }
+        }
+    }
+
+    /// The one place where a function that can fail returns. This way LLVM sees that there is no value after an
+    /// error, and passes on what a call returned without looking at it again.
+    fn exit(&mut self, ty: Ty) {
+        let returned = self.code.returned.clone();
+        self.code.slots.push_str("  %error = alloca ptr\n");
+        self.label("exit".into());
+        let error = self.op(format_args!("load ptr, ptr %error"));
+        if returned == "ptr" {
+            return emit!(self, "ret ptr {error}");
+        }
+        self.slot("%value", ty);
+        let ty = self.ll(ty);
+        let value = self.op(format_args!("load {ty}, ptr %value"));
+        let half = self.op(format_args!("insertvalue {returned} poison, {ty} {value}, 0"));
+        let both = self.op(format_args!("insertvalue {returned} {half}, ptr {error}, 1"));
+        emit!(self, "ret {returned} {both}");
+    }
+
+    /// A call that can fail, and what happens then.
+    fn check(&mut self, call: &E, error: usize, failed: &E, into: Option<&str>) -> String {
+        let result = self.call(call, into);
+        let returned = self.returned(call.ty, true);
+        let alone = returned == "ptr";
+        let raised = if alone { result.clone() } else { self.op(format_args!("extractvalue {returned} {result}, 1")) };
+        let bad = self.op(format_args!("icmp ne ptr {raised}, null"));
+        let [no, yes] = ["failed", "worked"].map(|l| self.name(l));
+        emit!(self, "br i1 {bad}, label %{no}, label %{yes}{}", self.hint(UNLIKELY));
+        self.label(no);
+        emit!(self, "store ptr {raised}, ptr %s{error}");
+        self.value(failed);
+        emit!(self, "unreachable");
+        self.label(yes);
+        if alone { String::new() } else { self.op(format_args!("extractvalue {returned} {result}, 0")) }
+    }
+
+    /// Where a counter is kept while a loop runs in blocks.
+    fn small(&self, place: &E) -> Option<&str> {
+        if self.code.small.is_empty() {
+            return None;
+        }
+        let place = path(place)?;
+        self.code.small.iter().find(|(counter, _)| *counter == place).map(|(_, small)| &**small)
+    }
+
+    /// Goes to the slower version of a loop if `condition` holds.
+    fn slow_if(&mut self, condition: &str) {
+        let ok = self.name("ok");
+        let slow = self.code.slow.as_ref().expect("only used while checking ahead");
+        emit!(self, "br i1 {condition}, label %{slow}, label %{ok}");
+        self.label(ok);
+    }
+
+    /// Ends the program if `condition` holds. `function` says why.
+    fn stop_if(&mut self, condition: &str, function: usize, args: &str, span: Span) {
+        if self.code.slow.is_some() {
+            return self.slow_if(condition);
+        }
+        let (bad, ok) = (self.name("panic"), self.name("ok"));
+        emit!(self, "br i1 {condition}, label %{bad}, label %{ok}");
+        self.label(bad);
+        self.want(Wanted::Function(function));
+        let (symbol, place) = (self.symbol(function), self.place(span, true));
+        emit!(self, "call void {symbol}({args}){place}");
+        emit!(self, "unreachable");
+        self.label(ok);
+    }
+
+    fn panic_if(&mut self, condition: &str, message: &str, span: Span) {
+        let text = self.string(message);
+        self.stop_if(condition, self.p.panic, &format!("ptr {text}, i64 {}", message.len()), span);
+    }
+
+    /// Generates `e` and returns its operand: the address of a fresh copy for a struct, empty for
+    /// code without a value.
+    fn value(&mut self, e: &E) -> String {
+        self.from(e.span, |g| g.value_here(e))
+    }
+
+    fn value_here(&mut self, e: &E) -> String {
+        if self.layout(e.ty).is_some() {
+            let copy = self.temporary(e.ty);
+            self.write(e, &copy);
+            return copy;
+        }
+        match &e.k {
+            // The result of a task that has none.
+            K::Index(..) if e.ty == VOID => String::new(),
+            K::Int(n) if u64::try_from(*n).is_ok() => numbered("", *n),
+            K::Int(n) => n.to_string(),
+            K::Float(n) if self.ll(e.ty) == "float" => format!("0x{:016X}", (*n as f32 as f64).to_bits()),
+            K::Float(n) => format!("0x{:016X}", n.to_bits()),
+            K::Bool(b) => b.to_string(),
+            K::Void => String::new(),
+            K::Null => "null".into(),
+            K::Field(bytes, field @ 0..=1) if self.is_own_text(bytes) => {
+                let (items, length) = self.own_text(bytes);
+                if *field == 0 { items } else { length }
+            }
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
+                let (ty, tag, address) = (self.ll(e.ty), self.tag(e), self.address(e));
+                self.made(&["load ", ty, ", ptr ", &address, tag])
+            }
+            K::Table(id) => {
+                self.want(Wanted::Table(*id));
+                if self.ll(e.ty) == VIEW { self.op(format_args!("load {VIEW}, ptr @table.{id}{}", self.hint(HEADER))) } else { format!("@table.{id}") }
+            }
+            K::Borrow(a, _) if self.ll(e.ty) == VIEW => match &a.k {
+                K::Str(text) => {
+                    let constant = self.string(text.text());
+                    format!("{{ ptr {constant}, i64 {} }}", text.text().len())
+                }
+                K::Deref(view) if view.ty == e.ty => self.value(view),
+                _ if self.is_own_text(a) => {
+                    let (items, length) = self.own_text(a);
+                    self.view(&items, &length)
+                }
+                // The address and length an array starts with are all a borrow of it needs.
+                _ => {
+                    let (address, header) = (self.address(a), self.hint(HEADER));
+                    self.made(&["load ", VIEW, ", ptr ", &address, header])
+                }
+            },
+            K::Borrow(a, _) => self.address(a),
+            K::View(items, length) => {
+                let (items, length) = (self.value(items), self.value(length));
+                self.view(&items, &length)
+            }
+            K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
+            K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
+            K::Intrinsic(Intrinsic::Threaded, ..) => self.threaded().to_string(),
+            K::Code(id, _) => {
+                self.want(Wanted::Function(*id));
+                self.symbol(*id)
+            }
+            K::ForC(id, _) => {
+                self.want(Wanted::ForC(*id));
+                format!("@forC.{id}")
+            }
+            K::Keep(id, closure) => self.keep(*id, closure),
+            K::Intrinsic(Intrinsic::NoInline, ..) => {
+                self.code.no_inline = true;
+                String::new()
+            }
+            K::IsNull(a) => {
+                let a = self.value(a);
+                self.op(format_args!("icmp eq ptr {a}, null"))
+            }
+            K::IsMember(choice, i) => {
+                let address = self.address(choice);
+                self.is_member(&address, choice.ty, *i)
+            }
+            K::Free(place) => {
+                let address = self.address(place);
+                self.free_box(&address, place.ty)
+            }
+            K::Seq(code, value) => {
+                self.run(code);
+                self.value(value)
+            }
+            K::Drop(place) => {
+                let address = self.address(place);
+                self.drop_at(place.ty, &address, e.span)
+            }
+            K::Un(op, a) => {
+                let (ty, value) = (self.ll(a.ty), self.value(a));
+                match op {
+                    UnOp::Neg if self.p.types.is_float(a.ty) => self.op(format_args!("fneg {ty} {value}")),
+                    UnOp::Neg => self.op(format_args!("sub {ty} 0, {value}")),
+                    UnOp::Not | UnOp::BitNot => self.op(format_args!("xor {ty} {value}, -1")),
+                }
+            }
+            K::Bin(op, a, b) => {
+                let (x, y) = (self.value(a), self.value(b));
+                self.binary(*op, &x, &y, b, e.span)
+            }
+            K::Cast(a) => {
+                let value = self.value(a);
+                self.cast(&value, a.ty, e.ty)
+            }
+            K::Call(_, args) if self.code.roomy.contains(&args.as_ptr()) => {
+                self.push(args);
+                String::new()
+            }
+            K::Call(..) => self.call(e, None),
+            K::Let(l, Some(init)) => {
+                let place = self.local(*l);
+                self.write(init, &place)
+            }
+            K::Assign(place, value) | K::Replace(place, value) => {
+                // The value is finished before the store, since it may read the place it replaces.
+                let (address, ty, value) = (self.address(place), value.ty, self.value(value));
+                if let K::Replace(..) = e.k {
+                    self.drop_at(ty, &address, e.span);
+                }
+                self.store(ty, &value, &address, self.tag(place))
+            }
+            K::OpAssign(_, place, _) if self.small(place).is_some() => {
+                let small = self.small(place).expect("just looked").to_string();
+                let count = self.op(format_args!("load i8, ptr {small}"));
+                let count = self.op(format_args!("add i8 {count}, 1"));
+                emit!(self, "store i8 {count}, ptr {small}");
+                String::new()
+            }
+            K::OpAssign(op, place, value) => {
+                let (ty, tag, address) = (self.ll(place.ty), self.tag(place), self.address(place));
+                let x = self.op(format_args!("load {ty}, ptr {address}{tag}"));
+                let y = self.value(value);
+                let result = self.binary(*op, &x, &y, value, e.span);
+                self.store(place.ty, &result, &address, tag)
+            }
+            K::If(cond, then, other) => self.branch(cond, then, other, e.ty, None),
+            K::Loop { cond, step, body } => {
+                let end = self.name("end");
+                let parts = [&**cond, &**body, &**step];
+                let counter = self.counter("iterations", Some(e.span));
+                if self.mode == Mode::Quick {
+                    // All else here is several versions of the loop, from which LLVM makes a faster one.
+                    self.round(parts, counter, &end, true);
+                    self.label(end);
+                    return String::new();
+                }
+                let counted = Counted::new(&self.p.types, parts);
+                let counters = counted.as_ref().map(Counted::counters).unwrap_or_default();
+                let pushes = counted.as_ref().map(|c| c.pushes(&self.p.names)).unwrap_or_default();
+                let rows = looks_up_rows(body);
+                let lookups = counted.as_ref().filter(|_| rows || !pushes.is_empty()).map(Counted::lookups).unwrap_or_default();
+                match counted {
+                    Some(counted) if !counters.is_empty() => {
+                        let slow = self.check_ahead(&counted, &counted.lookups(), &[]);
+                        self.count_in_blocks(parts, counter, &counted, &counters, &end);
+                        self.label(slow);
+                        self.round(parts, counter, &end, true);
+                    }
+                    Some(counted) if !lookups.is_empty() || !pushes.is_empty() => {
+                        let slow = self.check_ahead(&counted, &lookups, &pushes);
+                        self.code.roomy = pushes.iter().map(|args| args.as_ptr()).collect();
+                        self.round(parts, counter, &end, true);
+                        self.code.roomy.clear();
+                        self.label(slow);
+                        self.round(parts, counter, &end, true);
+                    }
+                    _ => {
+                        // LLVM cannot look up `rows[i]` before the loop, because something in front of it may end the
+                        // program first. After a separate first round, it knows the address and length of the row.
+                        if rows {
+                            self.round(parts, counter, &end, false);
+                        }
+                        self.round(parts, counter, &end, true);
+                    }
+                }
+                self.label(end);
+                String::new()
+            }
+            K::Block(code) => self.run(code),
+            K::Return(value) => {
+                let (ty, value) = match value {
+                    Some(value) if matches!(value.k, K::Local(l) if self.local(l) == "%ret") => (VOID, String::new()),
+                    Some(value) if self.layout(value.ty).is_some() => (VOID, self.write(value, "%ret")),
+                    Some(value) => (value.ty, self.value(value)),
+                    None => (VOID, String::new()),
+                };
+                self.leave(ty, &value);
+                self.unreachable()
+            }
+            K::Check(call, error, failed) => self.check(call, *error, failed, None),
+            K::Throw(error) => {
+                match self.code.handlers.last().cloned() {
+                    Some(handler) => emit!(self, "br label %{handler}"),
+                    None => {
+                        let error = self.op(format_args!("load ptr, ptr %s{error}"));
+                        self.throw(&error);
+                    }
+                }
+                self.unreachable()
+            }
+            K::Catch(body, handler) => self.catch(body, handler, e.ty, None),
+            K::Break | K::Continue => {
+                let (end, next) = self.code.loops.last().unwrap().clone();
+                let target = if matches!(e.k, K::Break) { end } else { next };
+                self.terminate(format_args!("br label %{target}"));
+                String::new()
+            }
+            _ => unreachable!("the checker does not produce this yet"),
+        }
+    }
+
+    fn run(&mut self, code: &[E]) -> String {
+        for e in code {
+            self.value(e);
+        }
+        String::new()
+    }
+
+    /// Drops the value stored at `address`.
+    fn drop_at(&mut self, ty: Ty, address: &str, span: Span) -> String {
+        let drop = Wanted::Drop(ty);
+        self.want(drop);
+        let place = if self.stops.contains(&drop) { self.place(span, false) } else { String::new() };
+        emit!(self, "call void @drop.{}(ptr {address}){place}", ty.0);
+        String::new()
+    }
+
+    /// Generates the function that drops the value of type `ty` at `%p`: its own `drop` method first, then whatever its
+    /// fields need. If it is in a box, that is freed as well.
+    fn drop_function(&mut self, ty: Ty, boxed: bool) {
+        self.code = Code::default();
+        let what = if boxed { "dropBox" } else { "drop" };
+        let described = self.describe(|g| format!("drop {}", g.show(ty)), &format!("@{what}.{}", ty.0), None);
+        let counter = self.counter("calls", None);
+        self.count(counter);
+        let (program, in_box) = (self.p, boxed.then_some(ty));
+        if program.types.is_choice(ty) {
+            self.drop_choice("%p", ty, in_box);
+        } else if let T::Fixed(item, length) = *program.types.kind(ty) {
+            let [test, body, done] = ["test", "body", "done"].map(|l| self.name(l));
+            emit!(self, "%at = alloca i64");
+            emit!(self, "store i64 0, ptr %at");
+            emit!(self, "br label %{test}");
+            self.label(test.clone());
+            emit!(self, "%i = load i64, ptr %at");
+            emit!(self, "%more = icmp ult i64 %i, {length}");
+            emit!(self, "br i1 %more, label %{body}, label %{done}");
+            self.label(body);
+            emit!(self, "%next = add i64 %i, 1");
+            emit!(self, "store i64 %next, ptr %at");
+            emit!(self, "%item = getelementptr inbounds [{} x i8], ptr %p, i64 %i", self.size(item));
+            self.drop_at(item, "%item", Span::default());
+            emit!(self, "br label %{test}");
+            self.label(done);
+            self.end_drop(in_box);
+        } else if let T::Function(..) = program.types.kind(ty) {
+            let block = self.op(format_args!("load ptr, ptr %p"));
+            let drop = self.offset(&block, 8);
+            let drop = self.op(format_args!("load ptr, ptr {drop}"));
+            let [taken, none] = ["taken", "none"].map(|label| self.name(label));
+            let nothing = self.op(format_args!("icmp eq ptr {drop}, null"));
+            emit!(self, "br i1 {nothing}, label %{none}, label %{taken}");
+            self.label(taken);
+            let place = if self.stops.contains(&Wanted::Drop(ty)) { self.place(Span::default(), false) } else { String::new() };
+            emit!(self, "call void {drop}(ptr {block}){place}");
+            emit!(self, "br label %{none}");
+            self.label(none);
+            self.end_drop(in_box);
+        } else {
+            if let Some(id) = program.shapes.drops.get(&ty) {
+                let drop = Wanted::Function(*id);
+                self.want(drop);
+                let place = if self.stops.contains(&drop) { self.place(Span::default(), false) } else { String::new() };
+                emit!(self, "call void {}(ptr %p){place}", self.symbol(*id));
+            }
+            let fields = &program.shapes.fields[&ty];
+            let last = fields.iter().rposition(|(_, field)| self.holds_box(*field));
+            for (i, (_, field)) in fields.iter().enumerate() {
+                if Some(i) != last && program.shapes.needs_drop(*field) {
+                    let address = self.field("%p", ty, i);
+                    self.drop_at(*field, &address, Span::default());
+                }
+            }
+            match last {
+                Some(i) => {
+                    let address = self.field("%p", ty, i);
+                    self.drop_choice(&address, fields[i].1, in_box);
+                }
+                None => self.end_drop(in_box),
+            }
+        }
+        let promises = if boxed { "" } else { " noalias nocapture" };
+        let (body, frame) = (&self.code.body, self.frame(Some(Wanted::Drop(ty))));
+        write!(self.module, "\ndefine internal void @{what}.{}(ptr{promises} %p) {}{frame}{described} {{\n{body}}}\n", ty.0, self.attributes).unwrap();
+    }
+
+    /// Ends a function that drops, after freeing the box at `%p` if there is one, of a value of type `boxed`.
+    fn end_drop(&mut self, boxed: Option<Ty>) {
+        if let Some(ty) = boxed {
+            self.free_box("%p", ty);
+        }
+        emit!(self, "ret void");
+    }
+
+    /// Drops the choice at `address` and ends the function. What is in a box is dropped by a jump to another function and
+    /// not by a call, so that a list can be of any length without running out of stack.
+    fn drop_choice(&mut self, address: &str, ty: Ty, boxed: Option<Ty>) {
+        // A union that is null has the tag 0, which none of its members has.
+        let ty = self.nullable_union(ty).unwrap_or(ty);
+        let members = self.p.shapes.fields[&ty].iter().enumerate().map(|(i, (_, member))| (i, *member));
+        let ways: Vec<_> = members.filter(|(i, member)| self.is_boxed(ty, *i) || self.p.shapes.needs_drop(*member)).collect();
+        let ways: Vec<_> = ways.into_iter().map(|(i, member)| (i, member, self.name("member"))).collect();
+        let none = self.name("none");
+        match self.layouts[&ty].tag {
+            Some(tag) => {
+                let tag = self.offset(address, tag);
+                let tag = self.op(format_args!("load i8, ptr {tag}"));
+                let ways: String = ways.iter().map(|(i, _, label)| format!(" i8 {}, label %{label}", i + 1)).collect();
+                emit!(self, "switch i8 {tag}, label %{none} [{ways} ]");
+            }
+            None => {
+                let present = self.is_member(address, ty, 0);
+                emit!(self, "br i1 {present}, label %{}, label %{none}", ways[0].2);
+            }
+        }
+        for (i, member, label) in ways {
+            self.label(label);
+            if self.is_boxed(ty, i) {
+                self.want(Wanted::DropBox(member));
+                let value = self.member(address, ty, i);
+                if let Some(ty) = boxed {
+                    self.free_box("%p", ty);
+                }
+                emit!(self, "musttail call void @dropBox.{}(ptr {value})", member.0);
+                emit!(self, "ret void");
+            } else {
+                self.drop_at(member, address, Span::default());
+                self.end_drop(boxed);
+            }
+        }
+        self.label(none);
+        self.end_drop(boxed);
+    }
+
+    /// Frees the box at `address`, of a value of type `ty`.
+    fn free_box(&mut self, address: &str, ty: Ty) -> String {
+        self.want(Wanted::Function(self.p.free_box));
+        emit!(self, "call void {}(ptr {address}, i64 {})", self.symbol(self.p.free_box), self.size(ty));
+        String::new()
+    }
+
+    /// What LLVM may know about reading and writing the place `e`.
+    fn tag(&self, e: &E) -> &'static str {
+        if self.mode == Mode::Quick {
+            return "";
+        }
+        let number = self.is_plain(e.ty);
+        match &e.k {
+            K::Field(array, _) if matches!(self.p.types.kind(array.ty), T::Struct(ARRAY, _)) => HEADER,
+            // The length of an array can have been where the number is now.
+            K::Field(base, _) if number && !self.sharing.contains(&base.ty) => NUMBER,
+            // Not through a `Ptr`, which unsafe code can point anywhere.
+            // Nor for the bytes of a text, which can be where its length is.
+            K::Index(array, _) if number && self.p.types.is_slice(array.ty) && !self.is_own_text(array) => NUMBER,
+            _ => "",
+        }
+    }
+
+    /// One round of a loop, after which it goes on with what is generated next, or `again` from the start.
+    fn round(&mut self, [cond, body, step]: [&E; 3], counter: Option<usize>, end: &str, again: bool) {
+        let [test, run, next] = ["test", "run", "next"].map(|l| self.name(l));
+        emit!(self, "br label %{test}");
+        self.label(test.clone());
+        let more = match (&self.code.stop, &cond.k) {
+            (Some(stop), K::Bin(_, counter, _)) => {
+                let stop = self.op(format_args!("load i64, ptr {}", stop.clone()));
+                let counter = self.value(counter);
+                self.op(format_args!("icmp slt i64 {counter}, {stop}"))
+            }
+            _ => self.value(cond),
+        };
+        emit!(self, "br i1 {more}, label %{run}, label %{end}");
+        self.label(run);
+        self.count(counter);
+        self.code.loops.push((end.to_string(), next.clone()));
+        self.value(body);
+        self.code.loops.pop();
+        emit!(self, "br label %{next}");
+        self.label(next);
+        self.value(step);
+        if again {
+            let hint = if has_uneven_steps([cond, body, step]) { self.one_at_a_time() } else { String::new() };
+            emit!(self, "br label %{test}{hint}");
+        }
+    }
+
+    /// Makes LLVM run one round at a time of a loop it cannot vectorise.
+    fn one_at_a_time(&mut self) -> String {
+        let id = self.loops + FIRST_LOOP;
+        self.loops += 1;
+        format!(", !llvm.loop !{id}")
+    }
+
+    /// Goes to a slower version of the loop unless all rounds stay inside of the arrays. LLVM then finds that the
+    /// checks in the version that follows always succeed. Leaving one out here only costs time. Returns the label
+    /// for the slower version.
+    fn check_ahead(&mut self, counted: &Counted, lookups: &[(&E, &E)], pushes: &[&[E]]) -> String {
+        let slow = self.name("slow");
+        self.code.slow = Some(slow.clone());
+        let limit = self.value(counted.limit);
+        let first = self.op(format_args!("load i64, ptr {}", self.local(counted.counter)));
+        let negative = self.op(format_args!("icmp slt i64 {first}, 0"));
+        self.slow_if(&negative);
+        for (array, index) in lookups {
+            if !matches!(index.k, K::Local(l) if l == counted.counter) {
+                self.checked_index(array, index, index.span);
+                continue;
+            }
+            // This reads the address as well, which lets LLVM keep it in a register.
+            let address = self.address(array);
+            let (_, length) = self.items_at(array, &address);
+            let outside = self.op(format_args!("icmp sgt i64 {limit}, {length}"));
+            self.slow_if(&outside);
+        }
+        if !pushes.is_empty() {
+            let rounds = self.op(format_args!("sub i64 {limit}, {first}"));
+            // Nothing to add, or so much that the program may well end before that.
+            let unusual = self.op(format_args!("icmp ugt i64 {rounds}, {MOST_ROOM}"));
+            self.slow_if(&unusual);
+            for args in pushes {
+                self.reserve(&args[0], &rounds);
+            }
+        }
+        self.code.slow = None;
+        slow
+    }
+
+    /// Makes sure that `more` items fit into the borrowed `array`.
+    fn reserve(&mut self, array: &E, more: &str) {
+        let grow = |id: &usize| self.p.names[*id] == "Array._grow" && self.p.functions[*id].locals[self.p.functions[*id].params[0]].ty == array.ty;
+        let grow = (0..self.p.functions.len()).find(grow).expect("`push` calls it");
+        let address = self.value(array);
+        let length = self.offset(&address, 8);
+        let length = self.op(format_args!("load i64, ptr {length}{}", self.hint(HEADER)));
+        let room = self.offset(&address, 16);
+        let room = self.op(format_args!("load i64, ptr {room}{}", self.hint(HEADER)));
+        let least = self.op(format_args!("add i64 {length}, {more}"));
+        let full = self.op(format_args!("icmp slt i64 {room}, {least}"));
+        let [small, fits] = ["small", "fits"].map(|l| self.name(l));
+        emit!(self, "br i1 {full}, label %{small}, label %{fits}");
+        self.label(small);
+        self.want(Wanted::Function(grow));
+        let place = if self.stops.contains(&Wanted::Function(grow)) { self.place(array.span, true) } else { String::new() };
+        let grow = self.symbol(grow);
+        emit!(self, "call void {grow}(ptr {address}, i64 {least}){place}");
+        emit!(self, "br label %{fits}");
+        self.label(fits);
+    }
+
+    /// Adds an item to an array that is known to have room for it.
+    fn push(&mut self, args: &[E]) {
+        let (array, item) = (self.value(&args[0]), &args[1]);
+        let items = self.op(format_args!("load ptr, ptr {array}{}", self.hint(HEADER)));
+        let length_at = self.offset(&array, 8);
+        let length = self.op(format_args!("load i64, ptr {length_at}{}", self.hint(HEADER)));
+        let size = self.size(item.ty);
+        let to = self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {items}, i64 {length}"));
+        if self.is_plain(item.ty) {
+            let value = self.value(item);
+            self.store(item.ty, &value, &to, NUMBER);
+        } else {
+            self.write(item, &to);
+        }
+        let length = self.op(format_args!("add i64 {length}, 1"));
+        emit!(self, "store i64 {length}, ptr {length_at}{}", self.hint(HEADER));
+    }
+
+    /// Whether the values are numbers for LLVM, so that no address or length can be stored as one.
+    fn is_plain(&self, ty: Ty) -> bool {
+        matches!(self.p.types.kind(ty), T::Int { .. } | T::Float { .. } | T::Bool | T::Enum(_))
+    }
+
+    /// Runs a loop in blocks that are short enough to count in bytes, and adds these to the real counters after each.
+    /// LLVM handles as many items at a time as fit in a register, and with counters of 64 bits those are two.
+    fn count_in_blocks(&mut self, parts @ [cond, ..]: [&E; 3], counter: Option<usize>, counted: &Counted, counters: &[&E], end: &str) {
+        let [test, start, done] = ["blocks", "block", "counted"].map(|l| self.name(l));
+        let stop = self.temporary(I64);
+        let counters: Vec<_> = counters.iter().map(|place| (*place, self.temporary(U8))).collect();
+        emit!(self, "br label %{test}");
+        self.label(test.clone());
+        let more = self.value(cond);
+        emit!(self, "br i1 {more}, label %{start}, label %{end}");
+        self.label(start);
+        for (_, small) in &counters {
+            emit!(self, "store i8 0, ptr {small}");
+        }
+        let limit = self.value(counted.limit);
+        let first = self.op(format_args!("load i64, ptr {}", self.local(counted.counter)));
+        let left = self.op(format_args!("sub i64 {limit}, {first}"));
+        // Unsigned, since there is at least one round left, but there may be more than a signed number can say.
+        let long = self.op(format_args!("icmp ugt i64 {left}, {BLOCK}"));
+        let last = self.op(format_args!("add i64 {first}, {BLOCK}"));
+        let last = self.op(format_args!("select i1 {long}, i64 {last}, i64 {limit}"));
+        emit!(self, "store i64 {last}, ptr {stop}");
+        self.code.small = counters.iter().map(|(place, small)| (path(place).expect("counters are variables"), small.clone())).collect();
+        self.code.stop = Some(stop);
+        // Checked ahead, and `counters` made sure that nothing in the loop changes an array or the counter. LLVM does
+        // not see that the end of a block is not after the limit. With these checks it would not vectorise the loop.
+        let counts = |index: &E| matches!(index.k, K::Local(l) if l == counted.counter);
+        self.code.inside = counted.lookups().iter().filter(|(_, index)| counts(index)).map(|(array, _)| *array as *const E).collect();
+        self.round(parts, counter, &done, true);
+        self.code.inside.clear();
+        self.code.stop = None;
+        self.code.small.clear();
+        self.label(done);
+        for (place, small) in &counters {
+            let (ty, tag, address) = (self.ll(place.ty), self.tag(place), self.address(place));
+            let total = self.op(format_args!("load {ty}, ptr {address}{tag}"));
+            let small = self.op(format_args!("load i8, ptr {small}"));
+            let more = self.op(format_args!("zext i8 {small} to {ty}"));
+            let total = self.op(format_args!("add {ty} {total}, {more}"));
+            emit!(self, "store {ty} {total}, ptr {address}{tag}");
+        }
+        emit!(self, "br label %{test}");
+    }
+
+    /// Copies an operand, which for a struct is an address, into memory.
+    fn store(&mut self, ty: Ty, value: &str, address: &str, tag: &str) -> String {
+        if ty == VOID {
+            return String::new();
+        }
+        if let Some(Layout { size, align, .. }) = self.layout(ty) {
+            let (size, align) = (*size, *align);
+            self.declare("llvm.memcpy.p0.p0.i64", "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
+            emit!(self, "call void @llvm.memcpy.p0.p0.i64(ptr align {align} {address}, ptr align {align} {value}, i64 {size}, i1 false)");
+        } else {
+            self.line(&["store ", self.ll(ty), " ", value, ", ptr ", address, tag]);
+        }
+        String::new()
+    }
+
+    /// Generates `e` straight into fresh memory at `to`, which nothing in `e` can observe.
+    fn write(&mut self, e: &E, to: &str) -> String {
+        self.from(e.span, |g| g.write_here(e, to))
+    }
+
+    fn write_here(&mut self, e: &E, to: &str) -> String {
+        if self.layout(e.ty).is_some() {
+            match &e.k {
+                K::Struct(fields) => {
+                    for (i, value) in fields {
+                        let field = self.field(to, e.ty, *i);
+                        self.write(value, &field);
+                    }
+                    return String::new();
+                }
+                K::Items(items) => {
+                    if items.is_empty() {
+                        self.declare("llvm.memset.p0.i64", "void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+                        let (size, align) = (self.size(e.ty), self.align(e.ty));
+                        emit!(self, "call void @llvm.memset.p0.i64(ptr align {align} {to}, i8 0, i64 {size}, i1 false)");
+                    }
+                    for (i, item) in (0..).zip(items) {
+                        let at = self.offset(to, i * self.size(item.ty));
+                        self.write(item, &at);
+                    }
+                    return String::new();
+                }
+                K::Null => return self.mark(e.ty, 0, to),
+                K::Choice(i, value) => {
+                    if self.is_boxed(e.ty, *i) {
+                        self.box_value(value, to);
+                    } else {
+                        self.write(value, to);
+                    }
+                    // Without a tag, the address of the box tells, and in a union that can be null, the tag of the union.
+                    if self.layouts[&e.ty].tag.is_some() && self.nullable_union(e.ty).is_none() {
+                        self.mark(e.ty, i + 1, to);
+                    }
+                    return String::new();
+                }
+                K::Closure(captures) => {
+                    for (i, borrow) in captures.iter().enumerate() {
+                        let field = self.field(to, e.ty, i);
+                        self.write(borrow, &field);
+                    }
+                    return String::new();
+                }
+                K::Str(text) if text.text().len() < 24 => {
+                    let mut bytes = [0; 24];
+                    bytes[..text.text().len()].copy_from_slice(text.text().as_bytes());
+                    bytes[23] = 128 + text.text().len() as u8;
+                    for (at, word) in (0..).step_by(8).zip(bytes.as_chunks::<8>().0) {
+                        let to = self.offset(to, at);
+                        emit!(self, "store i64 {}, ptr {to}", i64::from_ne_bytes(*word));
+                    }
+                    return String::new();
+                }
+                K::Str(text) => {
+                    let constant = self.string(text.text());
+                    emit!(self, "store ptr {constant}, ptr {to}");
+                    let length = self.offset(to, 8);
+                    emit!(self, "store i64 {}, ptr {length}", text.text().len());
+                    let room = self.offset(to, 16);
+                    emit!(self, "store i64 0, ptr {room}");
+                    return String::new();
+                }
+                K::Intrinsic(Intrinsic::Zero, ty, _) => {
+                    self.declare("llvm.memset.p0.i64", "void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+                    emit!(self, "call void @llvm.memset.p0.i64(ptr {to}, i8 0, i64 {}, i1 false)", self.size(*ty));
+                    return String::new();
+                }
+                K::Call(..) => return self.call(e, Some(to)),
+                K::Check(call, error, failed) => return self.check(call, *error, failed, Some(to)),
+                K::Catch(body, handler) => return self.catch(body, handler, e.ty, Some(to)),
+                K::If(cond, then, other) => return self.branch(cond, then, other, e.ty, Some(to)),
+                // What is made in steps, such as a template, is made right where it goes. Nothing reads that before.
+                K::Seq(code, value) if matches!(value.k, K::Local(l) if code.iter().any(|e| matches!(e.k, K::Let(made, _) if made == l))) => {
+                    let K::Local(l) = value.k else { unreachable!() };
+                    self.code.homes.insert(l, to.to_string());
+                    self.run(code);
+                    return String::new();
+                }
+                K::Seq(code, value) => {
+                    self.run(code);
+                    return self.write(value, to);
+                }
+                _ => {
+                    let from = self.address(e);
+                    return self.store(e.ty, &from, to, "");
+                }
+            }
+        }
+        let value = self.value(e);
+        if e.ty == NEVER { String::new() } else { self.store(e.ty, &value, to, "") }
+    }
+
+    fn field(&mut self, base: &str, of: Ty, index: usize) -> String {
+        self.offset(base, self.layout(of).unwrap().offsets[index])
+    }
+
+    fn is_boxed(&self, choice: Ty, i: usize) -> bool {
+        self.p.shapes.is_boxed(choice, i)
+    }
+
+    /// Whether a value of type `ty` is a choice, and can have its value in a box.
+    fn holds_box(&self, ty: Ty) -> bool {
+        let ty = self.nullable_union(ty).unwrap_or(ty);
+        self.p.types.is_choice(ty) && (0..self.p.shapes.fields[&ty].len()).any(|i| self.is_boxed(ty, i))
+    }
+
+    /// The union in a `Union | null`, which is stored in the same way.
+    fn nullable_union(&self, ty: Ty) -> Option<Ty> {
+        self.p.types.nullable(ty).filter(|inner| self.p.types.is_union(*inner))
+    }
+
+    /// Whether the choice at `address` is its member `i`.
+    fn is_member(&mut self, address: &str, ty: Ty, i: usize) -> String {
+        let Some(tag) = self.layouts[&ty].tag else {
+            let value = self.op(format_args!("load ptr, ptr {address}"));
+            return self.op(format_args!("icmp ne ptr {value}, null"));
+        };
+        let tag = self.offset(address, tag);
+        let tag = self.op(format_args!("load i8, ptr {tag}"));
+        // For a `T | null`, that it is not null. If the value is a union, the tag also says which member that is.
+        let nullable = self.p.types.nullable(ty).is_some();
+        if nullable { self.op(format_args!("icmp ne i8 {tag}, 0")) } else { self.op(format_args!("icmp eq i8 {tag}, {}", i + 1)) }
+    }
+
+    /// Where the value of the choice at `address` is, which is its member `i`.
+    fn member(&mut self, address: &str, ty: Ty, i: usize) -> String {
+        if self.is_boxed(ty, i) { self.op(format_args!("load ptr, ptr {address}")) } else { address.to_string() }
+    }
+
+    /// Notes at `to` which member a choice is, counting from 1. For null, that is 0.
+    fn mark(&mut self, ty: Ty, member: usize, to: &str) -> String {
+        match self.layouts[&ty].tag {
+            Some(tag) => {
+                let tag = self.offset(to, tag);
+                emit!(self, "store i8 {member}, ptr {tag}");
+            }
+            None => emit!(self, "store ptr null, ptr {to}"),
+        }
+        String::new()
+    }
+
+    /// Puts a value in a new box, and the address of that at `to`.
+    fn box_value(&mut self, value: &E, to: &str) -> String {
+        // An error on the way to the value leaves before there is a box to free.
+        let ready = value.can_fail().then(|| self.value(value));
+        self.want(Wanted::Function(self.p.take_box));
+        let new = self.op(format_args!("call ptr {}(i64 {})", self.symbol(self.p.take_box), self.size(value.ty)));
+        match ready {
+            Some(ready) => self.store(value.ty, &ready, &new, ""),
+            None => self.write(value, &new),
+        };
+        emit!(self, "store ptr {new}, ptr {to}");
+        String::new()
+    }
+
+    fn offset(&mut self, base: &str, bytes: u64) -> String {
+        if bytes == 0 {
+            return base.to_string();
+        }
+        let name = self.result();
+        self.code.body.extend(["getelementptr inbounds i8, ptr ", base, ", i64 "]);
+        push_number(&mut self.code.body, bytes);
+        self.code.end();
+        name
+    }
+
+    /// Where `e` is stored; a value that is not stored anywhere is given a temporary.
+    fn local(&self, l: usize) -> String {
+        self.code.homes.get(&l).cloned().unwrap_or_else(|| numbered("%s", l))
+    }
+
+    fn address(&mut self, e: &E) -> String {
+        self.from(e.span, |g| g.address_here(e))
+    }
+
+    fn address_here(&mut self, e: &E) -> String {
+        match &e.k {
+            K::Local(l) => self.local(*l),
+            K::Field(base, i) => {
+                let address = self.address(base);
+                self.field(&address, base.ty, *i)
+            }
+            K::Member(base, i) => {
+                let address = self.address(base);
+                if self.mode == Mode::Sanitized {
+                    // The checker made sure of this; see that it did.
+                    let present = self.is_member(&address, base.ty, *i);
+                    let absent = self.op(format_args!("xor i1 {present}, true"));
+                    self.panic_if(&absent, "a value is not what it is known to be", e.span);
+                }
+                self.member(&address, base.ty, *i)
+            }
+            K::Deref(borrow) if let K::Table(id) = borrow.k => {
+                self.want(Wanted::Table(id));
+                format!("@table.{id}")
+            }
+            K::Deref(view) if self.ll(view.ty) == VIEW => {
+                // A stored view starts like the array it borrows from, so it can stand in for one.
+                if view.is_place() {
+                    return self.address(view);
+                }
+                let (value, slot) = (self.value(view), self.temporary(view.ty));
+                self.store(view.ty, &value, &slot, "");
+                slot
+            }
+            K::Deref(pointer) => self.value(pointer),
+            K::Index(base, i) => {
+                let (base, i) = if self.p.types.is_slice(base.ty) {
+                    self.checked_index(base, i, e.span)
+                } else if let T::Fixed(_, length) = *self.p.types.kind(base.ty) {
+                    let (address, at) = (self.address(base), self.value(i));
+                    // The checker looked at an index that is known.
+                    if !matches!(i.k, K::Int(_)) {
+                        let outside = self.op(format_args!("icmp uge i64 {at}, {length}"));
+                        self.stop_if(&outside, self.p.outside, &format!("i64 {at}, i64 {length}, i1 false"), e.span);
+                    }
+                    (address, at)
+                } else {
+                    (self.value(base), self.value(i))
+                };
+                let size = self.size(e.ty);
+                self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {base}, i64 {i}"))
+            }
+            K::Seq(code, place) => {
+                self.run(code);
+                self.address(place)
+            }
+            _ => self.value(e),
+        }
+    }
+
+    /// Whether this is a text, or the bytes of one, that is not borrowed. Then it may be short and stored in place.
+    fn is_own_text(&self, e: &E) -> bool {
+        let mut text = match &e.k {
+            K::Field(text, 0) if text.ty == STR => text,
+            _ if e.ty == STR => e,
+            _ => return false,
+        };
+        while let K::Seq(_, last) = &text.k {
+            text = last;
+        }
+        !matches!(&text.k, K::Deref(view) if self.ll(view.ty) == VIEW)
+    }
+
+    /// Notes the texts that are not borrowed and of which `e` reads single bytes.
+    fn scanned(&mut self, e: &E) {
+        if let K::Index(bytes, _) = &e.k
+            && self.is_own_text(bytes)
+            && let Some(text) = text_path(bytes)
+            && !self.code.scanned.contains(&text)
+        {
+            self.code.scanned.push(text);
+        }
+        e.each(&mut |child| self.scanned(child));
+    }
+
+    /// Where the bytes of a text are that is not borrowed, and how many.
+    fn own_text(&mut self, text: &E) -> (String, String) {
+        let address = self.address(text);
+        self.text_at(&address, text)
+    }
+
+    /// The same for `text`, which is at this address. See `String` in std/core.amy for how a short one is stored.
+    fn text_at(&mut self, address: &str, text: &E) -> (String, String) {
+        let room = self.offset(address, 16);
+        let room = self.made(&["load i64, ptr ", &room, self.hint(HEADER)]);
+        let is_long = self.made(&["icmp sge i64 ", &room, ", 0"]);
+        let top = self.made(&["lshr i64 ", &room, ", 56"]);
+        let count = self.made(&["and i64 ", &top, ", 127"]);
+        let [long, end] = ["long", "text"].map(|l| self.name(l));
+        // LLVM has to believe that it knows the answer, or it reads the length before it knows whether there is one. In a
+        // short text that was just written, the processor would have to wait for those bytes. Where it takes time to go
+        // through a text byte by byte, it is long.
+        let is_scanned = text_path(text).is_some_and(|text| self.code.scanned.contains(&text));
+        let before = self.code.block.clone();
+        self.line(&["br i1 ", &is_long, ", label %", &long, ", label %", &end, self.hint(if is_scanned { LIKELY } else { UNLIKELY })]);
+        self.label(long.clone());
+        let (items, length) = self.array_at(address);
+        self.line(&["br label %", &end]);
+        self.label(end);
+        let items = self.made(&["phi ptr [ ", address, ", %", &before, " ], [ ", &items, ", %", &long, " ]"]);
+        (items, self.made(&["phi i64 [ ", &count, ", %", &before, " ], [ ", &length, ", %", &long, " ]"]))
+    }
+
+    /// Where the items of an array or a text are that is at this address, and how many.
+    fn items_at(&mut self, array: &E, address: &str) -> (String, String) {
+        if self.is_own_text(array) { self.text_at(address, array) } else { self.array_at(address) }
+    }
+
+    fn array_at(&mut self, address: &str) -> (String, String) {
+        let header = self.hint(HEADER);
+        let items = self.made(&["load ptr, ptr ", address, header]);
+        let length = self.offset(address, 8);
+        (items, self.made(&["load i64, ptr ", &length, header]))
+    }
+
+    fn view(&mut self, items: &str, length: &str) -> String {
+        let half = self.made(&["insertvalue ", VIEW, " poison, ptr ", items, ", 0"]);
+        self.made(&["insertvalue ", VIEW, " ", &half, ", i64 ", length, ", 1"])
+    }
+
+    /// The address of an array's items and the index, once it is known to be in bounds.
+    fn checked_index(&mut self, array: &E, index: &E, span: Span) -> (String, String) {
+        let (kind, inside) = (array.ty, self.code.inside.contains(&(array as *const E)));
+        let address = self.address(array);
+        let i = self.value(index);
+        let (items, length) = self.items_at(array, &address);
+        if inside {
+            return (items, i);
+        }
+        // Unsigned, so that a negative index is out of bounds as well.
+        let outside = self.op(format_args!("icmp uge i64 {i}, {length}"));
+        self.stop_if(&outside, self.p.outside, &format!("i64 {i}, i64 {length}, i1 {}", kind == STR), span);
+        (items, i)
+    }
+
+    /// Generates an argument. Without LLVM to optimize it, a view should not be put together only to be taken apart.
+    fn passed(&mut self, e: &E) -> Passed {
+        if self.mode != Mode::Quick || self.ll(e.ty) != VIEW {
+            return Passed::Whole(self.value(e));
+        }
+        let (items, length) = match &e.k {
+            K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
+                let address = self.address(e);
+                self.array_at(&address)
+            }
+            K::Borrow(whole, _) => match &whole.k {
+                K::Str(text) => (self.string(text.text()), text.text().len().to_string()),
+                K::Deref(view) if view.ty == e.ty => return self.passed(view),
+                _ => {
+                    let address = self.address(whole);
+                    self.items_at(whole, &address)
+                }
+            },
+            K::View(items, length) => (self.value(items), self.value(length)),
+            _ => {
+                let view = self.value(e);
+                self.halves(&view)
+            }
+        };
+        Passed::Halves(items, length)
+    }
+
+    fn halves(&mut self, view: &str) -> (String, String) {
+        let items = self.made(&["extractvalue ", VIEW, " ", view, ", 0"]);
+        (items, self.made(&["extractvalue ", VIEW, " ", view, ", 1"]))
+    }
+
+    fn call(&mut self, call: &E, into: Option<&str>) -> String {
+        let K::Call(callee, args) = &call.k else { unreachable!("only for calls") };
+        let ret = call.ty;
+        let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
+        let (mut tail, mut place) = ("", String::new());
+        let (symbol, external, fails) = match callee {
+            Callee::Fn(id) => {
+                self.want(Wanted::Function(*id));
+                (tail, place) = self.traced(call, *id, args, into);
+                (self.symbol(*id), false, self.p.functions[*id].fails)
+            }
+            Callee::Extern(id) => {
+                let external = &self.p.externs[*id];
+                self.asked.insert(external.module);
+                self.called.insert(external.name.text());
+                if external.noticeable {
+                    let flush = self.symbol(self.p.flush);
+                    self.want(Wanted::Function(self.p.flush));
+                    emit!(self, "call void {flush}()");
+                }
+                let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
+                (if external.variadic { format!("({}, ...) @{}", fixed.join(", "), external.name) } else { format!("@{}", external.name) }, true, false)
+            }
+            Callee::Kept => {
+                let (_, _, Passed::Whole(function)) = values.remove(0) else { unreachable!("not a view") };
+                let block = self.op(format_args!("load ptr, ptr {function}"));
+                let code = self.op(format_args!("load ptr, ptr {block}"));
+                if self.stops.contains(&Wanted::Any(borrowed(self.p, args[0].ty))) {
+                    place = self.place(call.span, false);
+                }
+                // It finds what it took in its block.
+                values.push(("ptr", "", Passed::Whole(block)));
+                (code, false, false)
+            }
+            Callee::Pending { .. } => unreachable!("resolved by the checker"),
+        };
+        let mut list = into.map_or(String::new(), |to| ["ptr ", to].concat());
+        for (ty, extension, value) in values {
+            let before = if list.is_empty() { "" } else { ", " };
+            if ty == VIEW {
+                let (items, length) = match value {
+                    Passed::Whole(view) => self.halves(&view),
+                    Passed::Halves(items, length) => (items, length),
+                };
+                list.extend([before, "ptr ", &items, ", i64 ", &length]);
+            } else {
+                let Passed::Whole(value) = value else { unreachable!("only views have two halves") };
+                list.extend([before, ty, if external { extension } else { "" }, " ", &value]);
+            }
+        }
+        let extension = if external { self.extension(ret) } else { "" };
+        let returned = self.returned(ret, fails);
+        if returned == "void" {
+            self.line(&[tail, "call void ", &symbol, "(", &list, ")", &place]);
+            if ret == NEVER {
+                self.terminate(format_args!("unreachable"));
+            }
+            return String::new();
+        }
+        self.made(&[tail, "call", extension, " ", &returned, " ", &symbol, "(", &list, ")", &place])
+    }
+
+    fn value_or_write(&mut self, e: &E, into: Option<&str>) -> String {
+        match into {
+            Some(to) => self.write(e, to),
+            None => self.value(e),
+        }
+    }
+
+    /// With `into`, each side writes its struct there instead of producing an operand.
+    fn branch(&mut self, cond: &E, then: &E, other: &E, ty: Ty, into: Option<&str>) -> String {
+        // Programs without other threads do not even have what is only for them.
+        if let K::Intrinsic(Intrinsic::Threaded, ..) = cond.k {
+            return self.value_or_write(if self.threaded() { then } else { other }, into);
+        }
+        let cond = self.value(cond);
+        let [yes, no] = ["then", "else"].map(|l| self.name(l));
+        emit!(self, "br i1 {cond}, label %{yes}, label %{no}");
+        self.label(yes);
+        let a = self.value_or_write(then, into);
+        self.meet(a, no, other, ty, into)
+    }
+
+    fn catch(&mut self, body: &E, handler: &E, ty: Ty, into: Option<&str>) -> String {
+        let label = self.name("catch");
+        self.code.handlers.push(label.clone());
+        let a = self.value_or_write(body, into);
+        self.code.handlers.pop();
+        self.meet(a, label, handler, ty, into)
+    }
+
+    /// Ends one of two ways to a value, whose operand is `a`, and generates the other one at the label `no`.
+    fn meet(&mut self, a: String, no: String, other: &E, ty: Ty, into: Option<&str>) -> String {
+        let end = self.name("end");
+        let after_yes = self.code.block.clone();
+        emit!(self, "br label %{end}");
+        self.label(no);
+        let b = self.value_or_write(other, into);
+        let after_no = self.code.block.clone();
+        emit!(self, "br label %{end}");
+        self.label(end);
+        if ty == VOID || ty == NEVER || into.is_some() {
+            return String::new();
+        }
+        // A side that never finishes produces no operand, but the phi still lists it.
+        let operand = |v: String| if v.is_empty() { "poison".to_string() } else { v };
+        let (ty, a, b) = (self.ll(ty), operand(a), operand(b));
+        self.op(format_args!("phi {ty} [ {a}, %{after_yes} ], [ {b}, %{after_no} ]"))
+    }
+
+    /// `divisor` is the right operand, inspected to skip checks a constant makes pointless.
+    fn binary(&mut self, op: BinOp, x: &str, y: &str, divisor: &E, span: Span) -> String {
+        use BinOp::*;
+        let ty = divisor.ty;
+        let ll = self.ll(ty);
+        let float = self.p.types.is_float(ty);
+        let signed = self.p.types.is_signed(ty);
+        let instruction = match op {
+            Add => "add",
+            Sub => "sub",
+            Mul => "mul",
+            Div | Rem if !float => return self.divide(op, x, y, divisor, span),
+            Div => "div",
+            Rem => "rem",
+            And => "and",
+            Or => "or",
+            Xor => "xor",
+            Shl | Shr => {
+                // The amount wraps at the type's width, as in JavaScript.
+                let mask = self.p.types.int_range(ty).1.count_ones() + signed as u32 - 1;
+                let amount = self.op(format_args!("and {ll} {y}, {mask}"));
+                let shift = if op == Shl { "shl" } else if signed { "ashr" } else { "lshr" };
+                return self.op(format_args!("{shift} {ll} {x}, {amount}"));
+            }
+            Eq | Ne | Lt | Le | Gt | Ge => {
+                let test = match op {
+                    Eq => "eq",
+                    Ne => "ne",
+                    Lt => "lt",
+                    Le => "le",
+                    Gt => "gt",
+                    _ => "ge",
+                };
+                if float {
+                    // `!=` is the one comparison that holds when an operand is NaN.
+                    let order = if op == Ne { 'u' } else { 'o' };
+                    return self.op(format_args!("fcmp {order}{test} {ll} {x}, {y}"));
+                }
+                let sign = if matches!(op, Eq | Ne) || ty == BOOL { "" } else if signed { "s" } else { "u" };
+                return self.op(format_args!("icmp {sign}{test} {ll} {x}, {y}"));
+            }
+        };
+        let kind = if float { "f" } else { "" };
+        self.op(format_args!("{kind}{instruction} {ll} {x}, {y}"))
+    }
+
+    /// LLVM leaves dividing by zero, and the minimum by -1, undefined. Here the first panics and
+    /// the second wraps like every other overflow.
+    fn divide(&mut self, op: BinOp, x: &str, y: &str, divisor: &E, span: Span) -> String {
+        let ll = self.ll(divisor.ty);
+        let signed = self.p.types.is_signed(divisor.ty);
+        let name = match (op, signed) {
+            (BinOp::Div, true) => "sdiv",
+            (BinOp::Div, false) => "udiv",
+            (_, true) => "srem",
+            (_, false) => "urem",
+        };
+        let constant = if let K::Int(n) = divisor.k { Some(n) } else { None };
+        if constant.is_none_or(|n| n == 0) {
+            let zero = self.op(format_args!("icmp eq {ll} {y}, 0"));
+            self.panic_if(&zero, "Division by zero", span);
+        }
+        if !signed || constant.is_some_and(|n| n != -1) {
+            return self.op(format_args!("{name} {ll} {x}, {y}"));
+        }
+        let minus_one = self.op(format_args!("icmp eq {ll} {y}, -1"));
+        let safe = self.op(format_args!("select i1 {minus_one}, {ll} 1, {ll} {y}"));
+        let result = self.op(format_args!("{name} {ll} {x}, {safe}"));
+        let wrapped = if op == BinOp::Div { self.op(format_args!("sub {ll} 0, {x}")) } else { "0".into() };
+        self.op(format_args!("select i1 {minus_one}, {ll} {wrapped}, {ll} {result}"))
+    }
+
+    fn cast(&mut self, value: &str, from: Ty, to: Ty) -> String {
+        let (a, b) = (self.ll(from), self.ll(to));
+        let signed = from != BOOL && self.p.types.is_signed(from);
+        let bits = |t: &str| t[1..].parse::<u32>().unwrap_or(0);
+        let instruction = match (self.p.types.is_float(from), self.p.types.is_float(to)) {
+            _ if a == b => return value.to_string(),
+            _ if a == "ptr" => "ptrtoint",
+            (true, true) => if a == "float" { "fpext" } else { "fptrunc" },
+            (false, true) => if signed { "sitofp" } else { "uitofp" },
+            (true, false) => {
+                // Saturates, and sends NaN to zero; plain `fptosi` is undefined out of range.
+                let sign = if self.p.types.is_signed(to) { "s" } else { "u" };
+                let suffix = if a == "float" { "f32" } else { "f64" };
+                let intrinsic = format!("llvm.fpto{sign}i.sat.{b}.{suffix}");
+                self.declare(&intrinsic, &format!("{b} @{intrinsic}({a})"));
+                return self.op(format_args!("call {b} @{intrinsic}({a} {value})"));
+            }
+            (false, false) if bits(a) > bits(b) => "trunc",
+            (false, false) => if signed { "sext" } else { "zext" },
+        };
+        self.op(format_args!("{instruction} {a} {value} to {b}"))
+    }
+}

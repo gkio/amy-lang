@@ -1,0 +1,15 @@
+[package]
+name = "amy_hir"
+description = "The typed tree of Amy, and its types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_ast.workspace = true
+amy_common.workspace = true
+
+[lints]
+workspace = true

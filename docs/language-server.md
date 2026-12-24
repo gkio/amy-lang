@@ -12,7 +12,7 @@ cd editors/vscode && npm ci && npm run package
 code --install-extension ../../target/amy.vsix
 ```
 
-It starts the `amy` in your `PATH`; `cargo install --path . --locked` in the main folder puts it there. If yours is somewhere else, put its absolute path into the setting `amy.path`, such as
+It starts the `amy` in your `PATH`; `cargo install --path crates/amy_cli --locked` in the main folder puts it there. If yours is somewhere else, put its absolute path into the setting `amy.path`, such as
 `/Users/me/amy-lang/target/release/amy`. Only your own settings count, not those of a folder. In a folder that you do not
 trust, only colours and snippets work.
 
@@ -67,7 +67,7 @@ editor ⇄ server.rs ⇄ documents.rs        one process, as long as the editor 
 
 - *What a program imports stays checked.* All that the checker knows only grows: what a file adds comes after what was there
   before. So a process checks the imports once, then the file that is being edited, answers, and goes back to where
-  only the imports were checked ([`check/keep.rs`](../src/check/keep.rs)). The next version of the file costs only itself.
+  only the imports were checked ([`keep.rs`](../crates/amy_checker/src/keep.rs)). The next version of the file costs only itself.
 - *The standard library is taken to be right.* Only what it declares is read, not what its functions do, until a program
   uses generic code of it with types of its own. A test checks all of it. That halves the time to the first answer.
 - *Questions about names are answered in advance.* After each check, the process sends what every name in the file means.
@@ -76,7 +76,7 @@ editor ⇄ server.rs ⇄ documents.rs        one process, as long as the editor 
 
 **What if that is not enough?** Then the job is done from nothing, as `amy run` does it: when a file that is imported has a mistake
 itself, or when the program uses something of it in a way that changes how that has to be checked. The answer is the
-same, only later. A test asks about every program in `tests/cases`, whole and damaged, and compares all three ways.
+same, only later. A test asks about every program in `crates/amy_cli/tests/cases`, whole and damaged, and compares all three ways.
 
 **Why other processes?** The compiler never frees text and names, since it normally ends soon. It also works
 recursively, and a program with 9,000 functions that call each other in long expressions overflows its stack, which
@@ -104,7 +104,7 @@ and nesting that are easy to get wrong. The compiler itself does not use it.
 
 ## Tests
 
-Most cases are one line in [`src/lsp/tests.rs`](../src/lsp/tests.rs): the program, `$0` for the cursor, and the answer.
+Most cases are one line in [`tests.rs`](../crates/amy_lsp/src/tests.rs): the program, `$0` for the cursor, and the answer.
 
 ```rust
 hover("const n = 1\nprint(n$0)", "n: i64");
@@ -115,8 +115,8 @@ mistake("print($[x$])", "`x` is not defined");
 
 | Command | |
 | --- | --- |
-| `cargo test lsp::tests` | those cases, without starting a process |
-| `cargo test lsp::cases` | questions about all programs in `tests/cases`, whole and damaged, and whether every way to an answer leads to the same; `AMY_QUESTIONS=10` asks more |
+| `cargo test -p amy_lsp tests::` | those cases, without starting a process |
+| `cargo test -p amy_lsp cases::` | questions about all programs in `crates/amy_cli/tests/cases`, whole and damaged, and whether every way to an answer leads to the same; `AMY_QUESTIONS=10` asks more |
 | `cargo test --test lsp` | whole conversations with `amy lsp` |
 | `cd editors/vscode && npm run check && npm test` | the extension |
 | `npm run package && npm run smoke -- $PWD/../../target/release/amy` | the packaged extension in a real VS Code with its own settings |

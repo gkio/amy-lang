@@ -56,11 +56,11 @@ There were three designs, each measured before the next one.
    not changed: 84 of the 94 functions in a small test file are the standard library's.
 2. **Parts in a cache.** A program was made of modules for about 64 functions each, found by a hash of their LLVM IR. An edit to one of 1,000 tests took 72 ms
    instead of 383. What was left was the 8 ms that `clang` needs to start, everything in a new project, and an edit to a file that all others use.
-3. **Machine code of Amy's own, and no cache.** `native.rs` translates the IR in one pass. All of it is compiled each time, which takes less time than finding and
+3. **Machine code of Amy's own, and no cache.** `amy_native` translates the IR in one pass. All of it is compiled each time, which takes less time than finding and
    loading old programs did. So there is no difference any more between a new project, an edit and no change, and nothing to keep.
 
 The third was put off at first, since a second way to machine code has mistakes of its own, in what is supposed to find mistakes. So one
-code generator serves both, `tests/native.rs` compares what programs print with those of `clang`, and `tests/cases.rs` runs all test programs
+code generator serves both, `crates/amy_cli/tests/native.rs` compares what programs print with those of `clang`, and `crates/amy_cli/tests/cases.rs` runs all test programs
 both ways.
 
 ## What was improved after measuring

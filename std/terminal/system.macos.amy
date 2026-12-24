@@ -1,5 +1,5 @@
 //! How macOS describes a terminal. `system.linux.amy` has the same functions for Linux. Both follow the `termios.h` of
-//! the system, which `tests/terminal.rs` compares them with.
+//! the system, which `crates/amy_cli/tests/terminal.rs` compares them with.
 
 extern function tcflush(file: i32, what: i32): i32;
 

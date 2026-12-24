@@ -1,0 +1,17 @@
+[package]
+name = "amy_common"
+description = "Places in the source, reports, storage and clocks for all steps of the compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_system.workspace = true
+
+[dev-dependencies]
+amy_std.workspace = true
+
+[lints]
+workspace = true

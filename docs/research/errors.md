@@ -261,7 +261,7 @@ Catch { body: Box<E>, error: L, handler: Box<E> },
 
 ## Experiments for what is open
 
-1. **Is it sound?** Let `tests/ownership_fuzz.rs` create functions that fail at the n-th call, for every n, under `--sanitize`. This decides whether stage 1 is done.
+1. **Is it sound?** Let `crates/amy_cli/tests/ownership_fuzz.rs` create functions that fail at the n-th call, for every n, under `--sanitize`. This decides whether stage 1 is done.
 2. **What does it cost?** JSON parser and HTTP server, inner functions with and without `throws`, both machines. Try `swifterror` only if checks cost over 3 %.
 3. **Do hidden operands cost?** Compare the assembly of `both()` with and without failing calls.
 4. **Do marks get in the way?** Port `std` and three programs, count the marks, and try both rules inside `try` blocks.

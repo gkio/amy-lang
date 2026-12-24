@@ -1,50 +1,77 @@
 # Architecture
 
-The compiler is written in Rust. Its only dependency is `serde_json`, for the language server. It turns a
+The compiler is written in Rust. Its only dependency is `serde_json`, for the language server and the profiler. It turns a
 program into LLVM IR as text and hands that to `clang`, which optimises and links it.
 
 ```
 source → tokens → syntax tree → typed tree → typed tree with explicit drops → LLVM IR → clang → binary
-         lex.rs    parse.rs      check/       check/own.rs                     codegen.rs
+           amy_parser           amy_checker  own.rs in amy_checker            amy_codegen
 ```
+
+## Where things are
+
+| Folder | |
+| --- | --- |
+| `crates/` | the compiler and its tools, in the crates below |
+| `std/` | the standard library, written in Amy. It is a crate too, `amy_std`, so that the compiler has it built in |
+| `editors/` | the extension for VS Code |
+| `examples/` | programs in Amy |
+| `benchmarks/` | Amy against other languages, with the results that [BENCHMARKS.md](BENCHMARKS.md) shows |
+| `docs/` | the language server, the profiler, and what was learned from others |
+
+A crate uses only crates from lines below its own, which `cargo` makes sure of:
+
+| Crate | Job |
+| --- | --- |
+| `amy_cli` | the command `amy`, `amy watch`, and in `crates/amy_cli/tests/` all tests that run the command |
+| `amy_lsp`, `amy_profiler`, `amy_test_runner` | what `amy lsp`, `amy profile` and `amy test` do. They do not know each other |
+| `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` |
+| `amy_driver` | reads files and their imports, runs the steps, calls `clang`, keeps built programs |
+| `amy_codegen` | typed tree to LLVM IR |
+| `amy_checker` | syntax tree to typed tree: names, types, ownership |
+| `amy_parser`, `amy_hir` | text to syntax tree; the typed tree and its types |
+| `amy_ast` | the syntax tree, names, and the words and signs of the language |
+| `amy_common` | places in the source, reports, storage for trees, clocks for the steps |
+| `amy_system`, `amy_std` | what the compiler asks the system for; the standard library |
+
+So the checker knows nothing of files, the code generator nothing of `clang`, and both can be tested without them. Something
+new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs` says what others can use.
 
 | File | Job |
 | --- | --- |
-| `build.rs` | loads files and their imports, runs the steps, calls `clang` |
+| **`amy_driver`** `loader.rs`, `clang.rs` | loads files and their imports; calls `clang` |
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
-| `load.rs` | runs object files from memory on Macs with Apple's processors |
-| `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
-| `test.rs` | `amy test`: compiles test files, runs them and starts again after a crash |
-| `test/find.rs`, `test/pieces.rs`, `check/part.rs` | which files are tests, how a big one is divided, and what a part of one does |
-| `test/orders.rs`, `test/log.rs`, `test/run.rs`, `test/report.rs` | what the process with the tests runs, what it tells, reading and printing that |
-| `native.rs`, `native/` | LLVM IR to machine code in memory without `clang`, for `amy test` |
-| `memory.rs`, `heap.rs` | what the compiler cannot check: machine code, shared memory, processes; and memory for threads that compile |
-| `lex.rs`, `parse.rs`, `ast.rs` | text to syntax tree |
-| `check.rs`, `check/body.rs`, `check/call.rs` | names, types, generics, narrowing of `T \| null` |
-| `check/fail.rs` | `throw`, `try` and `catch` |
-| `check/closure.rs` | arrow functions, and which outer variables they use |
-| `check/constant.rs` | tables that functions share, and defaults of fields |
-| `check/evaluate.rs` | runs functions while compiling, for tables that they make |
-| `check/foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
-| `check/group.rs`, `check/send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
-| `check/pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
-| `check/iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
-| `check/whole.rs` | equality, hashes and copies of whole values |
-| `check/limit.rs` | interfaces, and the check of functions where they are written |
-| `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
-| `check/inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
-| `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
+| `object.rs` | runs object files from memory on Macs with Apple's processors |
+| **`amy_cli`** `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
+| **`amy_test_runner`** `lib.rs` | compiles test files, runs them and starts again after a crash |
+| `find.rs`, `pieces.rs`, and `part.rs` in `amy_checker` | which files are tests, how a big one is divided, and what a part of one does |
+| `orders.rs`, `log.rs`, `run.rs`, `report.rs` | what the process with the tests runs, what it tells, reading and printing that |
+| **`amy_system`** `memory.rs`, `heap.rs`, `usage.rs` | what Rust's compiler cannot check: machine code, shared memory, processes; memory for threads that compile; clocks |
+| **`amy_checker`** `lib.rs`, `body.rs`, `call.rs` | names, types, generics, narrowing of `T \| null` |
+| `fail.rs` | `throw`, `try` and `catch` |
+| `closure.rs` | arrow functions, and which outer variables they use |
+| `constant.rs` | tables that functions share, and defaults of fields |
+| `evaluate.rs` | runs functions while compiling, for tables that they make |
+| `foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
+| `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
+| `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
+| `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
+| `whole.rs` | equality, hashes and copies of whole values |
+| `limit.rs` | interfaces, and the check of functions where they are written |
+| `layout.rs` | where fields are in memory |
+| `own.rs` | who owns what, which borrows are in the way, where values are dropped |
+| `inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
+| `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
+| `keep.rs` | keeps imports checked while someone edits the file that uses them |
+| **`amy_common`** `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
+| `phases.rs` | how long each step of the compiler takes, for `amy profile build` |
+| **`amy_codegen`** `lib.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `places.rs` | what a program knows about its source, for reports of failures |
-| `check/ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
-| `check/keep.rs` | keeps imports checked while someone edits the file that uses them |
-| `lsp.rs`, `lsp/` | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
-| `profile.rs`, `profile/` | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
-| `types.rs`, `layout.rs`, `hir.rs` | types, their memory layout, the typed tree |
-| `codegen.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
-| `std/*.amy` | the standard library, written in Amy and built into the compiler |
-| `std/threads/pool.amy`, `std/threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels and `net` are built on them |
-| `std/*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
+| **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
+| **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
+| **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels and `net` are built on them |
+| `*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 
 ## Decisions
 
@@ -63,7 +90,7 @@ have. If there is anything else, it links an executable after all. Programs are 
 machine code is the same.
 
 **`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
-`tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
+`crates/amy_cli/tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
 `run` and `build` optimize. The next `clang` is started before there is anything to compile, because starting it takes
 as long as compiling a small program.
 
@@ -73,9 +100,9 @@ into a suite, which would change what a file means. This way, tests need nothing
 a parameter of the standard library can have `__caller` as its default.
 
 **Tests do not go through `clang`.** Starting it takes 8 ms, and it needs far more time than everything before it. So
-`native.rs` turns the LLVM IR into machine code itself: one pass, no optimizing, the last few values in registers, and all else in
+`amy_native` turns the LLVM IR into machine code itself: one pass, no optimizing, the last few values in registers, and all else in
 memory. That is slower code, but most tests run for microseconds. It reads the IR that `clang` gets from `amy watch`, so there is only one code
-generator, which leaves out hints and versions of loops that only help an optimizer. `tests/native.rs` compares what programs print with what `clang` makes of them. It knows arm64 and x86-64, on macOS
+generator, which leaves out hints and versions of loops that only help an optimizer. `crates/amy_cli/tests/native.rs` compares what programs print with what `clang` makes of them. It knows arm64 and x86-64, on macOS
 and Linux. What it does not know, such as libraries that need a linker, still becomes an executable.
 
 **A trace costs nothing until a program fails.** Every call has a number, and the texts that a trace shows for it, with excerpts of the source,
@@ -207,7 +234,7 @@ of borrows, behind two addresses: a small function `@kept.N` that hands that str
 drops it. One that captures nothing is a constant with an empty `drop`, so storing it allocates nothing. The second way, a
 pair of code and environment, saves a load in each call and costs 8 bytes for each value;
 [closures.md](docs/research/closures.md) has the measurements. Its type says only how it is called. What a call may reach
-and what a drop may free is therefore known for all functions of a type together, which `stops` in `codegen.rs` uses. A
+and what a drop may free is therefore known for all functions of a type together, which `stops` in `amy_codegen` uses. A
 kept function never changes what it took, so a call needs no more than a shared borrow.
 
 **After a function took a variable, that variable no longer changes.** JavaScript would show the change in the function. The
@@ -367,7 +394,7 @@ convention of C. It reads a small number from the lower bits of its register onl
 rest.
 
 **Libraries are named in the source and reach the linker in the object file.** macOS has a place for that in every object,
-which both the linker and `load.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
+which both the linker and `object.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
 that the program can call are named, so `import` alone makes no program larger or slower to start.
 
 **The device never waits for the program.** Sounds reach the mixer through a ring with one writer and one reader, without a
@@ -448,10 +475,10 @@ The ownership rules carry the promise of memory safety, so most of the testing i
 
 - **The rewrite is explicit.** `own.rs` turns every drop into a visible operation, and the code
   generator adds none of its own.
-- **Cases.** `tests/cases` has a program for each rule, including one that has to be rejected for each
+- **Cases.** `crates/amy_cli/tests/cases` has a program for each rule, including one that has to be rejected for each
   way to break it. Accepted programs also run with AddressSanitizer and a leak check, unoptimised,
   because LLVM deletes some invalid accesses before the sanitizer can see them.
-- **Random programs.** `tests/ownership_fuzz.rs` writes functions that move, borrow, replace and free
+- **Random programs.** `crates/amy_cli/tests/ownership_fuzz.rs` writes functions that move, borrow, replace and free
   values at random, and call others that fail at times. Whatever the compiler accepts has to run without an invalid access or a leak, and
   has to print the same when optimised. This matters because the rules are also passed to LLVM as
   `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
@@ -461,17 +488,17 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   planted when `mut` became optional, the cases missed one at first, and of fourteen with unions, four. It has also found a real
   one: a borrow that was lost when taking an item of a returned slice.
 
-- **Schedules.** `tests/threads.rs` runs programs with 1, 2, 4 and more threads than processors, and with random pauses at each
+- **Schedules.** `crates/amy_cli/tests/threads.rs` runs programs with 1, 2, 4 and more threads than processors, and with random pauses at each
   step where threads could get in each other's way. A seed decides the pauses, so a failure can be repeated. They run with
   AddressSanitizer, ThreadSanitizer and optimised, and programs with a race have to be reported.
-- **Failures.** `tests/failures.rs` runs one program that fails in many ways, optimised, sanitized and from memory, and
+- **Failures.** `crates/amy_cli/tests/failures.rs` runs one program that fails in many ways, optimised, sanitized and from memory, and
   compares what it says: a call too few, or one that never happened, is a mistake.
 - **Terminals, C and panics.** Terminals are tested on pseudo-terminals, which show what a program wrote and in what state it left them, after every way
 to end. The numbers for each system are compared with what its C headers say. Panics are tested in processes of their own.
-What goes between Amy and C is compared with the same calls made by C, in `tests/foreign`. `sin` and the like are
-compared with results that `tests/math/reference.py` computes with 420 digits. No test plays a sound.
+What goes between Amy and C is compared with the same calls made by C, in `crates/amy_cli/tests/foreign`. `sin` and the like are
+compared with results that `crates/amy_cli/tests/math/reference.py` computes with 420 digits. No test plays a sound.
 
-Floating-point numbers are checked separately: `tests/floats.rs` prints tens of thousands of them, chosen
+Floating-point numbers are checked separately: `crates/amy_cli/tests/floats.rs` prints tens of thousands of them, chosen
 around the borders of the algorithm and at random, and compares the digits with Rust's.
 
 This is testing and not a proof. Code in `unsafe` blocks, including the standard library, is trusted.

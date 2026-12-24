@@ -1,0 +1,19 @@
+[package]
+name = "amy_test_runner"
+description = "`amy test`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_checker.workspace = true
+amy_codegen.workspace = true
+amy_common.workspace = true
+amy_driver.workspace = true
+amy_native.workspace = true
+amy_system.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,360 @@
+//! Translates LLVM IR from `amy_codegen` into machine code in memory, without `clang`.
+//!
+//! For programs that run only once, like tests: the code is slower than what LLVM makes of it, but there within
+//! microseconds. Whatever this does not know is an error, and then `clang` can do it.
+#[cfg(target_arch = "aarch64")]
+#[path = "aarch64.rs"]
+mod cpu;
+#[cfg(target_arch = "x86_64")]
+#[path = "x86_64.rs"]
+mod cpu;
+mod read;
+mod translate;
+
+use amy_ast::intern::Map;
+use amy_codegen::Generated;
+use amy_codegen::places::Places;
+use amy_system::memory::{self, PAGE, Place, Room};
+use cpu::Machine;
+use read::{Function, Globals, Reader, Symbol};
+use std::cell::Cell;
+use std::ffi::CString;
+use translate::Translator;
+
+/// How an address goes into the code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// In full.
+    Absolute,
+    /// As the distance from where it is used.
+    Relative,
+    /// As the distance in pages, and then the place in the page.
+    #[cfg(target_arch = "aarch64")]
+    Page,
+}
+
+/// A place in the code that needs the address of something.
+#[derive(Debug)]
+pub struct Relocation {
+    at: u32,
+    kind: Kind,
+    symbol: Symbol,
+    plus: i32,
+}
+
+/// Machine code that has no place in memory yet.
+#[derive(Default)]
+struct Unit {
+    machine: Machine,
+    functions: Vec<(Symbol, u32)>,
+    globals: Globals,
+    /// The calls that a failure can come from: where each returns to, and the number of its place in the source.
+    calls: Vec<(u32, u32)>,
+}
+
+impl Unit {
+    fn translate(ir: &str) -> Result<Unit, String> {
+        let mut unit = Unit::default();
+        let (mut function, mut translator) = (Function::default(), Translator::default());
+        let mut reader = Reader::new(ir, &mut unit.globals);
+        while reader.function(&mut function)? {
+            let symbol = function.symbol.expect("every function has a name");
+            unit.functions.push((symbol, unit.machine.code.len() as u32));
+            translator.function(&function, &mut unit.machine).map_err(|what| format!("{what} in {symbol:?}"))?;
+        }
+        drop(reader);
+        unit.calls = translator.calls;
+        Ok(unit)
+    }
+
+    fn name(&self, index: u32) -> &str {
+        str::from_utf8(&self.globals.names[index as usize]).expect("the code generator writes text")
+    }
+}
+
+/// Translates a program and puts it into the room. Functions of the system can be replaced by others.
+pub fn compile(Generated { ir, libraries, places }: &Generated, replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
+    // Only the linker knows where to look for them, except for the one with mathematics.
+    if let Some(library) = libraries.iter().find(|library| *library != "m" || !memory::open_mathematics()) {
+        return Err(format!("the library {library} is missing"));
+    }
+    link(&Unit::translate(ir)?, places, replaced, room)
+}
+
+/// A program in the room.
+pub struct Program {
+    pub place: Place,
+    /// Where the entry point of each file is, counted from the start of the program.
+    pub mains: Vec<usize>,
+}
+
+/// The name of the table that `call_table` makes.
+const CALLS: &str = "amy.calls";
+/// What `Places::pack` made.
+const PLACES: &str = "amy.places";
+
+/// The table that LLVM would make of the calls that a failure can come from, in the third version of its format.
+/// `std/core.amy` reads it. It has one function with all calls in it, and one that is only there to say where the code ends.
+fn call_table(calls: &[(u32, u32)], start: u64, end: u64) -> Vec<u8> {
+    const VERSION: u32 = 3;
+    /// How a constant is stored, and how many values a call has: three say how it was made, the last of them that one
+    /// number follows.
+    const CONSTANT: u32 = 4;
+    const VALUES: u32 = 4;
+    let mut table = Vec::with_capacity(64 + 72 * calls.len());
+    let mut add = |numbers: &[u32]| numbers.iter().for_each(|n| table.extend_from_slice(&n.to_le_bytes()));
+    let count = calls.len() as u32;
+    add(&[VERSION, 2, 0, count]);
+    add(&[start as u32, (start >> 32) as u32, 0, 0, count, 0]);
+    add(&[end as u32, (end >> 32) as u32, 0, 0, 0, 0]);
+    for (returns_to, place) in calls {
+        add(&[0, 0, *returns_to, VALUES << 16]);
+        for value in [0, 0, 1, *place] {
+            add(&[CONSTANT, 0, value]);
+        }
+        add(&[0, 0]);
+    }
+    table
+}
+
+/// Puts a program into the room: the code, then the constants, then memory that starts out as zeros.
+fn link(unit: &Unit, places: &[u8], replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
+    const ALIGNED: usize = 16;
+    let place = |end: &mut usize, size: usize| {
+        let start = *end;
+        *end = (start + size).next_multiple_of(ALIGNED);
+        start
+    };
+    let machine_size = unit.machine.code.len();
+    // Only its size matters yet.
+    let table_size = call_table(&unit.calls, 0, 0).len();
+    let mut end = machine_size.next_multiple_of(ALIGNED);
+    let constants = place(&mut end, unit.globals.bytes.len());
+    let table = place(&mut end, table_size);
+    let packed = place(&mut end, places.len());
+    let code = end.next_multiple_of(PAGE);
+    end = code;
+    let zeros: Vec<usize> = unit.globals.zeros.iter().map(|(_, size)| place(&mut end, *size)).collect();
+    let bytes = room.take(end.next_multiple_of(PAGE)).ok_or("no memory for the program")?;
+    let place = Place { start: bytes.as_ptr().addr() as u64, code, size: bytes.len() };
+    let base = place.start;
+    bytes[table..][..table_size].copy_from_slice(&call_table(&unit.calls, base, base + machine_size as u64));
+
+    let mut numbered = Numbered::default();
+    let mut named: Map<&str, u64> = replaced.iter().map(|(name, function)| (*name, *function as u64)).collect();
+    bytes[packed..][..places.len()].copy_from_slice(places);
+    named.insert(CALLS, base + table as u64);
+    named.insert(PLACES, base + packed as u64);
+    // One is just `main`, and several have their number after it.
+    let mut mains = Vec::new();
+    for (symbol, at) in &unit.functions {
+        let address = base + u64::from(*at);
+        let (Symbol::Named(name) | Symbol::External(name)) = symbol else {
+            numbered.set(*symbol, address);
+            continue;
+        };
+        let name = unit.name(*name);
+        if let Some(number) = name.strip_prefix("main") {
+            let number = number.strip_prefix('.').map_or(Ok(0), str::parse::<usize>);
+            mains.push((number.map_err(|e| format!("{name}: {e}"))?, *at as usize));
+        }
+        named.insert(name, address);
+    }
+    mains.sort();
+    for data in &unit.globals.constants {
+        let address = base + (constants + data.bytes.start) as u64;
+        match data.symbol {
+            Symbol::Named(name) => drop(named.insert(unit.name(name), address)),
+            symbol => numbered.set(symbol, address),
+        }
+    }
+    for ((symbol, _), at) in unit.globals.zeros.iter().zip(&zeros) {
+        let Symbol::Named(name) = symbol else { return Err(format!("{symbol:?} is zeros")) };
+        named.insert(unit.name(*name), base + *at as u64);
+    }
+
+    // Where names lead, as far as something needed them already.
+    let mut found: Vec<u64> = vec![0; unit.globals.names.len()];
+    let mut address = |symbol: Symbol| {
+        let (Symbol::Named(index) | Symbol::External(index)) = symbol else {
+            return numbered.get(symbol).ok_or_else(|| format!("{symbol:?} is missing"));
+        };
+        let known = &mut found[index as usize];
+        if *known == 0 {
+            let name = unit.name(index);
+            *known = named.get(name).copied().or_else(|| system(name)).ok_or_else(|| format!("{name} is missing"))?;
+        }
+        Ok(*known)
+    };
+    bytes[constants..][..unit.globals.bytes.len()].copy_from_slice(&unit.globals.bytes);
+    for (at, symbol) in &unit.globals.addresses {
+        bytes[constants + at..][..8].copy_from_slice(&address(*symbol)?.to_le_bytes());
+    }
+    let machine = &mut bytes[..machine_size];
+    machine.copy_from_slice(&unit.machine.code);
+    for relocation in &unit.machine.relocations {
+        cpu::link(machine, base, relocation, address(relocation.symbol)?).ok_or("an address is too far away")?;
+    }
+    Ok(Program { place, mains: mains.into_iter().map(|(_, at)| at).collect() })
+}
+
+/// The addresses of what has a number in its name, for each kind of name. Those that are not there are 0.
+#[derive(Default)]
+struct Numbered([Vec<u64>; 6]);
+
+impl Numbered {
+    fn table(symbol: Symbol) -> (usize, usize) {
+        let (kind, number) = match symbol {
+            Symbol::Function(number) => (0, number),
+            Symbol::Drop(number) => (1, number),
+            Symbol::DropBox(number) => (2, number),
+            Symbol::ForC(number) => (3, number),
+            Symbol::Table(number) => (4, number),
+            Symbol::Text(number) => (5, number),
+            Symbol::Named(_) | Symbol::External(_) => unreachable!("these are found by name"),
+        };
+        (kind, number as usize)
+    }
+
+    fn set(&mut self, symbol: Symbol, address: u64) {
+        let (kind, number) = Self::table(symbol);
+        let addresses = &mut self.0[kind];
+        if addresses.len() <= number {
+            addresses.resize(number + 1, 0);
+        }
+        addresses[number] = address;
+    }
+
+    fn get(&self, symbol: Symbol) -> Option<u64> {
+        let (kind, number) = Self::table(symbol);
+        self.0[kind].get(number).copied().filter(|address| *address != 0)
+    }
+}
+
+/// The address of a function that is not part of the program.
+fn system(name: &str) -> Option<u64> {
+    if name == "amy_change" {
+        return Some(change as *const () as u64);
+    }
+    let helper = HELPERS.iter().find(|(helper, _)| *helper == name).map(|(_, function)| *function as u64);
+    helper.or_else(|| memory::function(&CString::new(name).ok()?))
+}
+
+/// Goes on with another stack. The arguments are in registers, where the code looks for them.
+///
+/// # Safety
+/// Both have to be what `threads/light` calls a `Stack`, and nobody else may be on the second one.
+#[unsafe(naked)]
+unsafe extern "C" fn change(_from: *mut u8, _to: *mut u8) {
+    #[cfg(target_arch = "aarch64")]
+    std::arch::naked_asm!(amy_codegen::change!());
+    #[cfg(target_arch = "x86_64")]
+    std::arch::naked_asm!(amy_codegen::change!(), options(att_syntax));
+}
+
+/// Bytes that the program has at an address.
+fn bytes<'a>(address: u64, size: usize) -> &'a [u8] {
+    // SAFETY: the standard library only passes addresses with as many bytes behind them as these functions read.
+    unsafe { memory::borrowed(address as *const u8, size) }
+}
+
+/// Whether a byte is the same inside of JSON text.
+fn is_plain(byte: u8) -> bool {
+    byte >= 32 && byte != b'"' && byte != b'\\'
+}
+
+/// How many of the next 16 bytes come before the first that is not like that.
+fn count(address: u64, is_like: impl Fn(u8) -> bool) -> u64 {
+    bytes(address, 16).iter().take_while(|byte| is_like(**byte)).count() as u64
+}
+
+/// The smaller of two numbers. As in JavaScript, -0 is smaller than 0, and if one is no number, neither is the result.
+fn least(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a < b || a == b && a.is_sign_negative() { a } else { b }
+}
+
+thread_local! {
+    /// The places of the program that failed last: where they were packed, and as texts.
+    static UNPACKED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// The address of the struct `Places` in `std/core.amy`, for what is packed at an address.
+fn unpack(packed: u64) -> u64 {
+    let (known, texts) = UNPACKED.get();
+    if known == packed {
+        return texts;
+    }
+    let size = u32::from_le_bytes(*bytes(packed, 4).first_chunk().expect("these are 4"));
+    let texts = Places::unpack(bytes(packed, size as usize), amy_std::text);
+    // Each is the address, the length, and no room of its own, so that nothing frees it.
+    let strings = texts.map(|text| {
+        let text = text.leak();
+        [text.as_ptr() as u64, text.len() as u64, 0]
+    });
+    let texts = Box::leak(Box::new(strings)).as_ptr() as u64;
+    UNPACKED.set((packed, texts));
+    texts
+}
+
+/// Functions that machine code can call, with names that the reader uses.
+macro_rules! helpers {
+    ($($name:literal: |$($argument:ident),+| $result:expr;)*) => {
+        const HELPERS: &[(&str, *const ())] = &[$(($name, {
+            extern "C" fn helper($($argument: u64),+) -> u64 {
+                $result
+            }
+            helper as *const ()
+        })),*];
+    };
+}
+
+// First what `amy_codegen` calls to learn where a failure is, then what it has for LLVM in `SPECIAL`, then what takes many
+// instructions. Floats come and go as their bits. Rust converts them as the code generator wants it: what is too large
+// becomes the largest number, and what is no number becomes 0.
+helpers! {
+    "amy_unpack": |packed| unpack(packed);
+    "amy_leadingZeros": |n| n.leading_zeros().into();
+    "amy_trailingZeros": |n| n.trailing_zeros().into();
+    "amy_plainText": |text| count(text, is_plain);
+    "amy_spaces": |text| count(text, |byte| byte == b' ');
+    "amy_arePlain": |a, b| [a, b].iter().all(|bytes| bytes.to_le_bytes().into_iter().all(is_plain)).into();
+    "amy_matches": |one, two, a, b| {
+        let both = bytes(one, 64).iter().zip(bytes(two, 64)).map(|(x, y)| *x == a as u8 && *y == b as u8);
+        both.enumerate().fold(0, |mask, (at, same)| mask | u64::from(same) << at)
+    };
+    "amy_digits": |number| {
+        let digits = [number, number + 8].map(|half| format!("{:08}", unsafe { *(half as *const u64) }));
+        let bytes: Vec<u8> = digits.concat().bytes().map(|digit| digit - b'0').collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), number as *mut u8, 16) };
+        0
+    };
+    "amy_addOverflows": |a, b| (a as i64).checked_add(b as i64).is_none().into();
+    "amy_subOverflows": |a, b| (a as i64).checked_sub(b as i64).is_none().into();
+    "amy_mulOverflows": |a, b| (a as i64).checked_mul(b as i64).is_none().into();
+    "amy_mulOverflowsUnsigned": |a, b| a.checked_mul(b).is_none().into();
+    "native.float64": |n| (n as f64).to_bits();
+    "native.float32": |n| u64::from((n as f32).to_bits());
+    "native.remainder64": |a, b| (f64::from_bits(a) % f64::from_bits(b)).to_bits();
+    "native.remainder32": |a, b| u64::from((f32::from_bits(a as u32) % f32::from_bits(b as u32)).to_bits());
+    "native.minimum": |a, b| least(f64::from_bits(a), f64::from_bits(b)).to_bits();
+    "native.maximum": |a, b| (-least(-f64::from_bits(a), -f64::from_bits(b))).to_bits();
+    "native.signed64": |x| f64::from_bits(x) as i64 as u64;
+    "native.signed32": |x| u64::from(f64::from_bits(x) as i32 as u32);
+    "native.signed16": |x| u64::from(f64::from_bits(x) as i16 as u16);
+    "native.signed8": |x| u64::from(f64::from_bits(x) as i8 as u8);
+    "native.unsigned64": |x| f64::from_bits(x) as u64;
+    "native.unsigned32": |x| u64::from(f64::from_bits(x) as u32);
+    "native.unsigned16": |x| u64::from(f64::from_bits(x) as u16);
+    "native.unsigned8": |x| u64::from(f64::from_bits(x) as u8);
+    "native.signed64of32": |x| f32::from_bits(x as u32) as i64 as u64;
+    "native.signed32of32": |x| u64::from(f32::from_bits(x as u32) as i32 as u32);
+    "native.signed16of32": |x| u64::from(f32::from_bits(x as u32) as i16 as u16);
+    "native.signed8of32": |x| u64::from(f32::from_bits(x as u32) as i8 as u8);
+    "native.unsigned64of32": |x| f32::from_bits(x as u32) as u64;
+    "native.unsigned32of32": |x| u64::from(f32::from_bits(x as u32) as u32);
+    "native.unsigned16of32": |x| u64::from(f32::from_bits(x as u32) as u16);
+    "native.unsigned8of32": |x| u64::from(f32::from_bits(x as u32) as u8);
+}

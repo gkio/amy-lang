@@ -89,7 +89,7 @@ amy run hello.amy
 The extension shows errors, types and definitions, and completes names while you type. It needs [Node.js](https://nodejs.org) to build.
 
 ```sh
-cargo install --path . --locked     # puts `amy` where VS Code finds it
+cargo install --path crates/amy_cli --locked     # puts `amy` where VS Code finds it
 cd editors/vscode && npm ci && npm run package
 code --install-extension ../../target/amy.vsix
 ```
@@ -613,7 +613,7 @@ server. Checking takes a few milliseconds, and almost all the rest is `clang`.
 - [RESEARCH.md](RESEARCH.md): what was learned from other compilers and libraries
 - [BENCHMARKS.md](BENCHMARKS.md): measurements
 
-`cargo test` compiles and runs the programs in `tests/cases`, most of them a second time with memory checks. It sends a web
+`cargo test` compiles and runs the programs in `crates/amy_cli/tests/cases`, most of them a second time with memory checks. It sends a web
 server split, malformed, oversized and randomly damaged requests, runs programs on
 pseudo-terminals and hundreds of random programs that move, borrow and free values, on several threads too, and compiles the code blocks in this file and the spec.
 

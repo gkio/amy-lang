@@ -1,6 +1,6 @@
 //! Tests, for `amy test`. The runner reads everything that a test program prints. In between, this module tells it what
 //! happens. Each of these messages starts with a mark that the runner made up for this run, so nothing that a test
-//! prints can look like one. `src/test/run.rs` reads them.
+//! prints can look like one. `crates/amy_test_runner/src/run.rs` reads them.
 
 import { inspect } from "log";
 
