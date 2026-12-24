@@ -783,6 +783,9 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
 /// threads. LLVM counts an address that another thread gets to see as kept, even if that thread is done before the
 /// function returns. Empty if nothing the program can reach does so.
 fn hands_over(program: &Program) -> Set<usize> {
+    if !program.starts_threads {
+        return Set::default();
+    }
     fn visit(e: &E, takes: &mut bool, calls: &mut Vec<usize>) {
         match &e.k {
             K::Code(_, true) | K::ForC(..) => *takes = true,

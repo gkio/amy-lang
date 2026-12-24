@@ -342,12 +342,13 @@ impl Pass<'_, '_> {
     fn place(&mut self, e: &mut E) -> Res<()> {
         self.steps(e)?;
         let Some(path) = Path::of(e, self.c) else { return Ok(()) };
-        let msg = format!("cannot use `{}` here", self.locals[path.root].name);
+        // Only put together if it is wrong, as this happens for everything that a program uses.
+        let msg = || format!("cannot use `{}` here", self.locals[path.root].name);
         if let Some(loan) = self.lent(&path, |loan| loan.exclusive) {
-            return Err(Diag { span: e.span, msg, note: still(loan, e.span) });
+            return Err(Diag { span: e.span, msg: msg(), note: still(loan, e.span) });
         }
         match self.conflict(&path, |loan| loan.holder.is_some() && loan.exclusive) {
-            Some(loan) => Err(Diag { span: e.span, msg, note: Some((loan.span, "this can still change it")) }),
+            Some(loan) => Err(Diag { span: e.span, msg: msg(), note: Some((loan.span, "this can still change it")) }),
             None => Ok(()),
         }
     }
@@ -1032,7 +1033,8 @@ impl Pass<'_, '_> {
     }
 
     fn repeat(&mut self, e: &mut E) -> Res<()> {
-        if self.starts_tasks(e) {
+        // Most programs have no tasks, and then nobody has to look for them in every loop.
+        if !self.c.works.is_empty() && self.starts_tasks(e) {
             // What a round leaves running, the next one meets. A first walk finds out what that is.
             // ponytail: this doubles the work for every loop around another; give up the copy if deep ones get slow.
             let mut first = Pass {
@@ -1056,7 +1058,7 @@ impl Pass<'_, '_> {
     }
 
     fn starts_tasks(&self, e: &E) -> bool {
-        let mut found = !self.c.works.is_empty() && self.started(e).is_some();
+        let mut found = self.started(e).is_some();
         e.each(&mut |child| found = found || self.starts_tasks(child));
         found
     }
