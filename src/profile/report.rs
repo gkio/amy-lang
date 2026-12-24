@@ -132,6 +132,9 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
             if run.collect == Collect::Time && own * 10 > cpu && own > 5_000_000 {
                 spots.push(json!({ "what": "watching", "fact": format!("the profiler itself took {} ms, most of it for calls that are watched, such as malloc and read; cpu_ms is without that, elapsed_ms is not", own / 1_000_000) }));
             }
+            if raw.unseen * 20 > cpu {
+                spots.push(json!({ "what": "paused", "fact": format!("for {} ms of cpu_ms nothing ran, as on a busy virtual machine; shares are of the rest", raw.unseen / 1_000_000) }));
+            }
             let samples: u64 = stacks.iter().map(|row| row.cost.get("samples")).sum();
             if run.collect == Collect::Time && (ENOUGH..200).contains(&samples) {
                 spots.push(json!({ "what": "few-samples", "fact": format!("{samples} samples; see share_95 before trusting an order") }));

@@ -66,6 +66,8 @@ pub struct Raw {
     pub unknown_frees: u64,
     /// Whether nobody looked where the program was.
     pub blind: bool,
+    /// Processor time in which nobody knows where the threads were. The times of `stacks` have it already, each its part.
+    pub unseen: u64,
     /// Those that were ever there. The last ones can share the numbers of `threads`, see `Thread::shared_by`.
     pub thread_count: u64,
     pub threads: Vec<Thread>,
@@ -185,6 +187,7 @@ impl Raw {
             live: at(15)?,
             peak: at(16)?,
             blind: at(20)? != 0,
+            unseen: at(27)?,
             own_code: at(21)?..at(22)?,
             ..Raw::default()
         };
@@ -235,11 +238,45 @@ impl Raw {
             stack.returns = found;
             raw.stacks.push(stack);
         }
+        spread(raw.unseen, raw.stacks.iter_mut().map(|stack| &mut stack.values.cpu).collect());
+        spread(at(28)?, raw.stacks.iter_mut().map(|stack| &mut stack.values.wall).collect());
         for i in 0..(at(26)? as usize).min((HEADER - MOMENTS) / MOMENT) {
             let n = |field: usize| at(MOMENTS + i * MOMENT + field);
             raw.moments.push(Moment { when: n(0)?, cpu: n(1)?, busy: n(2)?, live: n(3)?, allocated: n(4)? });
         }
         raw.counts = bytes.get(end..end + at(19)? as usize)?.as_chunks::<8>().0.iter().map(|count| u64::from_le_bytes(*count)).collect();
         Some(raw)
+    }
+}
+
+/// Adds `more` to all times, to each as much as it has of their sum.
+fn spread(more: u64, times: Vec<&mut u64>) {
+    let sum: u64 = times.iter().map(|time| **time).sum();
+    for time in times {
+        *time += (u128::from(*time) * u128::from(more)).checked_div(u128::from(sum)).unwrap_or(0) as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What nobody saw changes no share, wherever the program is seen next.
+    #[test]
+    fn unseen_time_belongs_to_all() {
+        let mut file = vec![0; (HEADER + (MAX_THREADS + 1) * THREAD + MAX_STACKS * STACK + MAX_ADDRESSES) * 8 + PAGE];
+        let mut put = |place: usize, value: u64| file[place * 8..][..8].copy_from_slice(&value.to_le_bytes());
+        for (place, value) in [(0, MAGIC), (27, 500), (28, 100)] {
+            put(place, value);
+        }
+        let stacks = HEADER + (MAX_THREADS + 1) * THREAD;
+        for (i, time) in [(0, 900), (1, 100)] {
+            for (field, value) in [(1, 1), (2, 1), (3, time), (18, time)] {
+                put(stacks + i * STACK + field, value);
+            }
+        }
+        let raw = Raw::read(&file).unwrap();
+        let times: Vec<_> = raw.stacks.iter().map(|stack| (stack.values.cpu, stack.values.wall)).collect();
+        assert_eq!((raw.unseen, times), (500, vec![(1350, 990), (150, 110)]));
     }
 }
