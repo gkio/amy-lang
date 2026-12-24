@@ -81,6 +81,8 @@ export extern function amy_call as amy_draw(code: Ptr<u8>, wanted: Ptr<GlyphWant
 export const NO_LIMIT = 1000000000.0;
 /// So many passes after its last use, a paragraph goes.
 const PATIENCE = 120;
+/// After so many new glyphs, all go that the last pass did not use: each letter written into a long text shapes all of it.
+const MOST_GLYPHS = 20000;
 
 export struct Texts {
   /// Number 0 is none.
@@ -94,6 +96,8 @@ export struct Texts {
   now: i64 = 0
   /// How many were shaped, for measuring.
   shaped: i64 = 0
+  /// How many glyphs were made since something was forgotten.
+  glyphs: i64 = 0
   /// Goes up when the numbers of paragraphs stand for others.
   era: i64 = 0
 
@@ -118,12 +122,14 @@ export struct Texts {
     }
     let paragraph: Paragraph = { key: key, used: this.now };
     const bytes = text._bytes;
+    paragraph.glyphs.reserve(bytes.length);
     unsafe {
       // For the system, a font of size 0 is one of the usual size.
       const wanted: Shaping = { text: bytes._items, length: size > 0.0 ? bytes.length : 0, size: size > 0.0 ? size : 0.01, bold: bold, mono: mono, room: room, fonts: this.fonts, face: face == 0 ? null : __address(this.faces[face - 1]), faceNumber: face };
       amy_shape(this.shape, __address(wanted), __address(paragraph));
     }
     this.shaped += 1;
+    this.glyphs += paragraph.glyphs.length;
     this.items.push(paragraph);
     this.places.set(key, this.items.length - 1);
     return this.items.length - 1;
@@ -132,10 +138,12 @@ export struct Texts {
   /// Forgets what has not been used for long. Only before `arrange`, since nodes know the numbers.
   mut prune() {
     this.now += 1;
-    if (this.now % PATIENCE != 0) return;
+    const patience = this.glyphs > MOST_GLYPHS ? 2 : PATIENCE;
+    if (this.now % patience != 0) return;
+    if (patience == 2) this.glyphs = 0;
     let kept = 0;
     for (let i = 0; i < this.items.length; i++) {
-      if (this.now - this.items[i].used >= PATIENCE) continue;
+      if (this.now - this.items[i].used >= patience) continue;
       if (kept != i) this.items.swap(kept, i);
       kept += 1;
     }
@@ -156,17 +164,20 @@ export struct Texts {
 extend Paragraph {
   height(): f64 { return this.lines.length as f64 * this.lineHeight; }
 
-  /// Which line the byte at `at` is in. The end of a line that goes on belongs to the next.
-  lineOf(at: i64): i64 {
+  /// Which line the byte at `at` is in. The end of a line that goes on belongs to the next, or with `early` to this one.
+  lineOf(at: i64, early: bool = false): i64 {
     let line = 0;
     while (line + 1 < this.lines.length && this.lines[line + 1].from <= at) line++;
-    return line;
+    return early && line > 0 && this.lines[line].from == at && this.goesOn(line - 1) ? line - 1 : line;
   }
 
+  /// Whether a line ends only because there is no more room.
+  goesOn(line: i64): bool { return line + 1 < this.lines.length && this.lines[line + 1].from == this.lines[line].to; }
+
   /// Where the letter at `at` begins, from the start of its line.
-  xOf(at: i64): f64 {
+  xOf(at: i64, early: bool = false): f64 {
     if (this.lines.length == 0) return 0.0;
-    const line = this.lines[this.lineOf(at)];
+    const line = this.lines[this.lineOf(at, early)];
     // Glyphs are in the order in which they are seen, so the last one before `at` can be anywhere.
     let after = 0.0;
     let last = -1;
@@ -198,13 +209,16 @@ extend Paragraph {
     return end;
   }
 
+  /// The line at this height, or the nearest one.
+  rowAt(y: f64): i64 {
+    const number = y < 0.0 ? 0 : (y / this.lineHeight) as i64;
+    return number < this.lines.length ? number : this.lines.length - 1;
+  }
+
   /// Between which letters a point is: the byte that the letter after it begins with.
   at(x: f64, y: f64): i64 {
     if (this.lines.length == 0) return 0;
-    let number = (y / this.lineHeight) as i64;
-    if (y < 0.0) number = 0;
-    if (number >= this.lines.length) number = this.lines.length - 1;
-    const line = this.lines[number];
+    const line = this.lines[this.rowAt(y)];
     for (let i = line.first; i < line.last; i++) {
       const glyph = this.glyphs[i];
       if (x >= glyph.x + glyph.width) continue;

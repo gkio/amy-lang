@@ -1,7 +1,7 @@
 //! Turns a tree into what a graphics processor draws: a list of quads, in the order from back to front. All of them look
 //! the same to it, whether they are a box with round corners, a letter or a line, so one call can draw the whole window.
 import { floor, max, min, round, sqrt } from "math";
-import { Job, Ui, barPlace, barSize, scrolls, serve } from "ui/state";
+import { Job, Ui, barPlace, barSize, rowHeight, scrolls, serve } from "ui/state";
 import { GlyphWanted, Paragraph, Picture, amy_draw } from "ui/text";
 import { Theme, fade, mix } from "ui/theme";
 import { Pixels } from "ui/image";
@@ -441,18 +441,21 @@ export function paintSlider(mut painter: Painter, node: Node, theme: Theme, clip
 export function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, outer: Clip, focused: bool) {
   const at = ui.slots.items[node.slot].editor;
   const x = node.x + node.left;
-  const y = node.y + node.top;
+  const y = node.y + node.top - ui.slots.items[node.slot].scroll;
   const width = node.width - node.left - node.right;
   const clip: Clip = {
     left: max(outer.left, x - 2.0), top: max(outer.top, node.y), right: min(outer.right, x + width + 2.0), bottom: min(outer.bottom, node.y + node.height),
   };
   const paragraph = ui.texts.items[node.paragraph];
+  const high = rowHeight(ui.texts, node);
   const hint = node.checked;
   const start = ui.editors[at].start();
   const composing = ui.editors[at].composing.length;
   // What an input method shows is part of the text here.
   const cursor = hint ? 0 : composing > 0 ? start + ui.editors[at].composingAt : ui.editors[at].cursor;
-  const cursorX = paragraph.xOf(cursor);
+  const early = ui.editors[at].early && !hint && composing == 0;
+  // Spaces at the end of a line that goes on need no room.
+  const cursorX = node.wrap ? min(paragraph.xOf(cursor, early), width) : paragraph.xOf(cursor);
   if (!node.wrap) {
     // The cursor can always be seen, and no room is wasted at the end.
     let shift = ui.editors[at].shift;
@@ -467,18 +470,18 @@ export function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: 
       const row = paragraph.lines[number];
       const left = start <= row.from ? 0.0 : paragraph.xOf(start);
       const right = end >= row.to ? row.width : paragraph.xOf(end);
-      box(painter, from + left, y + number as f64 * paragraph.lineHeight, max(right - left, 3.0), paragraph.lineHeight, { color: fade(theme.accent, ui.active ? 0.35 : 0.18), radius: 2.0 }, clip);
+      box(painter, from + left, y + number as f64 * high, max(right - left, 3.0), high, { color: fade(theme.accent, ui.active ? 0.35 : 0.18), radius: 2.0 }, clip);
     }
   }
-  letters(painter, paragraph, from, y, width, 0.0, node.color, clip);
+  letters(painter, paragraph, from, y, width, 0.0, node.color, clip, high);
   if (!focused || !ui.active) return;
-  const top = y + paragraph.lineOf(cursor) as f64 * paragraph.lineHeight;
+  const top = y + paragraph.lineOf(cursor, early) as f64 * high;
   if (composing > 0) {
     const left = paragraph.xOf(start);
     const right = paragraph.xOf(start + composing);
-    box(painter, from + left, top + paragraph.lineHeight - 2.0, max(right - left, 1.0), 1.0, { color: theme.text }, clip);
+    box(painter, from + left, top + high - 2.0, max(right - left, 1.0), 1.0, { color: theme.text }, clip);
   }
-  if (ui.cursorShows()) box(painter, from + cursorX - 0.5, top + 1.0, 1.5, paragraph.lineHeight - 2.0, { color: theme.accent }, clip);
+  if (ui.cursorShows()) box(painter, from + cursorX - 0.5, top + (high - paragraph.lineHeight) / 2.0 + 1.0, 1.5, paragraph.lineHeight - 2.0, { color: theme.accent }, clip);
 }
 
 // ---- what was drawn on a canvas ----

@@ -9,7 +9,7 @@ import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
 import { Painter, newPainter, paint } from "ui/paint";
-import { Ui, find, newUi, pointerOf, settle, update, wantedHeight } from "ui/state";
+import { Ui, find, newUi, pointerOf, rowHeight, settle, update, wantedHeight } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
 import { Pointer, Role } from "ui/tree";
 import { max, min } from "math";
@@ -23,6 +23,8 @@ extern function objc_msgSend as openWindow(to: Ptr<u8>, what: Ptr<u8>, content: 
 extern function objc_msgSend as nextEvent(to: Ptr<u8>, what: Ptr<u8>, kinds: i64, until: Ptr<u8>, mode: Ptr<u8>, take: i64): Ptr<u8>;
 extern function objc_msgSend as trackPointer(to: Ptr<u8>, what: Ptr<u8>, rect: Rect, options: i64, owner: Ptr<u8>, more: Ptr<u8>): Ptr<u8>;
 extern function objc_msgSend as onMainThread(to: Ptr<u8>, what: Ptr<u8>, does: Ptr<u8>, with: Ptr<u8>, waits: bool): void;
+extern function objc_msgSend as sendLater(to: Ptr<u8>, what: Ptr<u8>, does: Ptr<u8>, with: Ptr<u8>, seconds: f64): void;
+extern function NSStringFromSelector(what: Ptr<u8>): Ptr<u8>;
 extern function objc_msgSendSuper as sizeAbove(to: Ptr<Super>, what: Ptr<u8>, size: Size): void;
 extern function object_getInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, into: Ptr<Ptr<u8>>): Ptr<u8>;
 extern function object_setInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, value: Ptr<u8>): Ptr<u8>;
@@ -113,6 +115,13 @@ function startApp(title: string): Ptr<u8> {
   const own = addMenu(bar, title);
   addItem(own, `Hide ${title}`, "hide:\0", "h");
   addItem(own, `Quit ${title}`, "terminate:\0", "q");
+  const edit = addMenu(bar, "Edit");
+  addItem(edit, "Undo", "undo:\0", "z");
+  addItem(edit, "Redo", "redo:\0", "Z");
+  addItem(edit, "Cut", "cut:\0", "x");
+  addItem(edit, "Copy", "copy:\0", "c");
+  addItem(edit, "Paste", "paste:\0", "v");
+  addItem(edit, "Select All", "selectAll:\0", "a");
   const windows = addMenu(bar, "Window");
   addItem(windows, "Close", "performClose:\0", "w");
   addItem(windows, "Minimize", "performMiniaturize:\0", "m");
@@ -351,8 +360,13 @@ function pointAs(mut window: Window, again: bool) {
   send(send(classOf("NSCursor\0"), name), "set\0");
 }
 
-/// Copies and pastes what an input asked for.
+/// Copies and pastes what an input asked for, and opens its menu.
 function exchange(mut window: Window) {
+  if (window.ui.wantsMenu) {
+    window.ui.wantsMenu = false;
+    // Not from here: the menu has events of its own, and only returns once it is closed.
+    unsafe { sendLater(window.view, selector("performSelector:withObject:afterDelay:\0"), selector("amyMenu:\0"), null, 0.0); }
+  }
   if (!window.ui.hasCopied && !window.ui.wantsPaste) return;
   const board = send(classOf("NSPasteboard\0"), "generalPasteboard\0");
   const kind = constant("NSPasteboardTypeString\0");
@@ -401,6 +415,8 @@ function makeClasses() {
       "rightMouseDragged:\0", "otherMouseDown:\0", "otherMouseUp:\0", "otherMouseDragged:\0", "scrollWheel:\0", "magnifyWithEvent:\0"]) method(view, name, "v@:@\0", pointer);
     method(view, "cursorUpdate:\0", "v@:@\0", __codeHere(onCursor(null, null, null)));
     method(view, "keyDown:\0", "v@:@\0", __codeHere(onKey(null, null, null)));
+    for (const name of ["undo:\0", "redo:\0", "cut:\0", "copy:\0", "paste:\0", "selectAll:\0"]) method(view, name, "v@:@\0", __codeHere(onEdit(null, null, null)));
+    method(view, "amyMenu:\0", "v@:@\0", __codeHere(onMenu(null, null, null)));
     method(view, "keyUp:\0", "v@:@\0", __codeHere(onKeyUp(null, null, null)));
     method(view, "performKeyEquivalent:\0", "c@:@\0", __codeHere(onShortcut(null, null, null)));
     method(view, "setFrameSize:\0", "v@:{CGSize=dd}\0", __codeHere(onSize(null, null, 0.0, 0.0)));
@@ -559,7 +575,11 @@ function keyOf(event: Ptr<u8>, what: What): Event {
     case 119: made.key = Key.End;
     case 116: made.key = Key.PageUp;
     case 121: made.key = Key.PageDown;
-    default: made.text = small(textOf(send(event, "charactersIgnoringModifiers\0")));
+    default: {
+      made.text = small(textOf(send(event, "charactersIgnoringModifiers\0")));
+      // A Greek or Russian keyboard gives its own letter here, and the one that shortcuts are named after with the command key.
+      if (made.command || made.text != "" && made.text[0] >= 0x80) made.text = small(textOf(sendNumber(event, "charactersByApplyingModifiers:\0", 1 << 20)));
+    }
   }
   return made;
 }
@@ -605,12 +625,50 @@ function onShortcut(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>): bool {
   return true;
 }
 
-/// A key that an input method has no use for, such as an arrow.
+/// A key that an input method has no use for, such as an arrow. The system says what it means, so that everything works that
+/// works in other programs: Control with A, E, K and the like, and what people have set up for themselves.
 function onCommand(me: Ptr<u8>, what: Ptr<u8>, name: Ptr<u8>) {
   unsafe {
     const window = windowOf(me);
-    if (window != null && window[0].key != null) note(me, keyOf(window[0].key, What.Key));
+    if (window != null && window[0].key != null) note(me, meaning(textOf(NSStringFromSelector(name)), keyOf(window[0].key, What.Key)));
   }
+}
+
+/// The key that does what a command such as `moveWordLeftAndModifySelection:` says, or the one that was pressed.
+function meaning(name: string, own pressed: Event): Event {
+  const deletes = name.startsWith("delete");
+  if (!deletes && !name.startsWith("move") && !name.startsWith("page")) return pressed;
+  const back = name.includes("Left") || name.includes("Backward") || name.includes("Beginning") || name.includes("Up");
+  const [word, line, part, all] = [name.includes("Word"), name.includes("Line"), name.includes("Paragraph"), name.includes("Document")];
+  let key = back ? Key.Left : Key.Right;
+  if (deletes) key = back ? Key.Backspace : Key.Delete;
+  else if (name.startsWith("page")) key = back ? Key.PageUp : Key.PageDown;
+  else if (part || all || name.startsWith("moveUp") || name.startsWith("moveDown")) key = back ? Key.Up : Key.Down;
+  return {
+    what: What.Key, key, shift: name.includes("Modify"), alt: word || part && !deletes, command: line || all || part && deletes,
+    repeated: pressed.repeated, time: pressed.time,
+  };
+}
+
+/// The menu "Edit" says what shortcuts say, also to a dialog of the system that has a text of its own.
+function onEdit(me: Ptr<u8>, what: Ptr<u8>, from: Ptr<u8>) {
+  unsafe {
+    const name = textOf(NSStringFromSelector(what));
+    const letter = name == "undo:" || name == "redo:" ? "z" : name == "cut:" ? "x" : name == "copy:" ? "c" : name == "paste:" ? "v" : "a";
+    note(me, { what: What.Key, text: letter, command: true, shift: name == "redo:" });
+  }
+}
+
+/// The menu that the right button opens in a text.
+function onMenu(me: Ptr<u8>, what: Ptr<u8>, nothing: Ptr<u8>) {
+  const menu = make("NSMenu\0");
+  addItem(menu, "Cut", "cut:\0", "");
+  addItem(menu, "Copy", "copy:\0", "");
+  addItem(menu, "Paste", "paste:\0", "");
+  addItem(menu, "Select All", "selectAll:\0", "");
+  const event = send(send(classOf("NSApplication\0"), "sharedApplication\0"), "currentEvent\0");
+  send3(classOf("NSMenu\0"), "popUpContextMenu:withEvent:forView:\0", menu, event, me);
+  release(menu);
 }
 
 function plainText(text: Ptr<u8>): string {
@@ -720,8 +778,8 @@ extern function ui_firstRect(me: Ptr<u8>, what: Ptr<u8>, from: i64, length: i64,
     const frame = getRect(window[0].window, "frame\0");
     const start = own.checked ? 0 : editor.start();
     return {
-      x: frame.x + own.x + own.left + paragraph.xOf(start) - editor.shift,
-      y: frame.y + ui.height - own.y - own.top - (paragraph.lineOf(start) + 1) as f64 * paragraph.lineHeight, width: 1.0, height: paragraph.lineHeight,
+      x: frame.x + own.x + own.left + paragraph.xOf(start) - editor.shift, width: 1.0, height: rowHeight(ui.texts, own),
+      y: frame.y + ui.height - own.y - own.top + ui.slots.items[own.slot].scroll - (paragraph.lineOf(start) + 1) as f64 * rowHeight(ui.texts, own),
     };
   }
 }

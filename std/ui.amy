@@ -1024,7 +1024,8 @@ export struct Screen {
     const node = this._ui.nodeOf(this._ui.focus);
     if (node < 0 || this._ui.trees[1].nodes[node].role != Role.Input) return -1.0;
     const own = this._ui.trees[1].nodes[node];
-    return this._ui.texts.items[own.paragraph].xOf(this._ui.editors[this._ui.slots.items[own.slot].editor].cursor);
+    const editor = this._ui.editors[this._ui.slots.items[own.slot].editor];
+    return this._ui.texts.items[own.paragraph].xOf(editor.cursor, editor.early);
   }
 
   /// What was put into the clipboard last.

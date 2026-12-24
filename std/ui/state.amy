@@ -128,6 +128,12 @@ export struct Ui {
   copied: string = ""
   hasCopied: bool = false
   wantsPaste: bool = false
+  /// What Control and K took out of a text, for Control and Y.
+  killed: string = ""
+  /// Whether the menu for a text is to be opened at the pointer.
+  wantsMenu: bool = false
+  /// Whether the cursor moved, so that it has to be scrolled to.
+  follow: bool = false
   /// When the cursor of an input was last moved, so that it only blinks if it rests.
   touchedAt: i64 = 0
   counts: Counts
@@ -231,6 +237,7 @@ function describe(ui: Ptr<Ui>) {
     own.hit = 0;
     own.typed.clear();
     own.touched = 0;
+    if (own.pressed) leaveLine(own);
     own.pressed = false;
     own.trees.swap(0, 1);
   }
@@ -269,13 +276,29 @@ export function arrange(mut ui: Ui) {
     ui.rolled = showNode(ui, ui.slots.find(ui.focus));
     if (ui.rolled) place(ui);
   }
+  if (ui.follow) {
+    ui.follow = false;
+    if (showCursor(ui)) { ui.rolled = true; place(ui); }
+  }
   ui.over = ui.inside() ? find(ui, ui.x, ui.y) : 0;
 }
 
 function place(mut ui: Ui) {
-  if (ui.engine.state == null) { layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height); return; }
-  unsafe { serve(ui.engine, __address(ui), { job: Job.Place }); }
+  if (ui.engine.state == null) layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
+  else unsafe { serve(ui.engine, __address(ui), { job: Job.Place }); }
+  // Text of several lines that is higher than its input scrolls in it.
+  for (let i = 0; i < ui.trees[1].nodes.length && ui.editors.length > 0; i++) {
+    mut node = ui.trees[1].nodes[i];
+    if (node.role != Role.Input || !node.wrap || node.paragraph < 0) continue;
+    node.content = ui.texts.items[node.paragraph].lines.length as f64 * rowHeight(ui.texts, node) + node.top + node.bottom;
+    node.scroll = node.content > node.height + 0.5;
+    mut slot = ui.slots.items[node.slot];
+    slot.scroll = node.scroll ? min(slot.scroll, node.content - node.height) : 0.0;
+  }
 }
+
+/// How far the lines of an input are apart.
+export function rowHeight(texts: Texts, node: Node): f64 { return node.apart >= 0.0 ? node.apart : texts.items[node.paragraph].lineHeight; }
 
 /// Whether something is under the pointer, pressed or chosen now for which a sheet has rules, or is not any more.
 function restate(ui: Ptr<Ui>): bool {
@@ -287,7 +310,7 @@ function resized(mut ui: Ui): bool {
   let changed = false;
   for (let i = 0; i < ui.trees[1].nodes.length; i++) {
     const node = ui.trees[1].nodes[i];
-    if (node.shape != Shape.Canvas && !node.scroll) continue;
+    if (node.shape != Shape.Canvas && (!node.scroll || node.role == Role.Input)) continue;
     mut slot = ui.slots.items[node.slot];
     slot.x = node.x;
     slot.y = node.y;
@@ -505,8 +528,8 @@ function movePointer(mut ui: Ui, own event: Event): bool {
   const over = contains(ui, node, event.x, event.y) ? ui.held : 0;
   if (over != ui.over) { ui.over = over; ui.stale = true; }
   if (ui.trees[1].nodes[node].role == Role.Input) {
-    chooseTo(ui, node, true);
-    return false;
+    clickText(ui, node, event);
+    return showCursor(ui);
   }
   return tell(ui, ui.held, event);
 }
@@ -538,8 +561,8 @@ function pressPointer(mut ui: Ui, own event: Event): bool {
     focusOn(ui, ui.trees[1].nodes[node].focusable ? id : 0, false);
     return tell(ui, id, event);
   }
-  if (event.button != 0) return false;
-  ui.held = id;
+  if (event.button != 0 && (event.button != 1 || role != Role.Input)) return false;
+  if (event.button == 0) ui.held = id;
   if (role == Role.Input) {
     focusOn(ui, id, false);
     if (ui.trees[1].nodes[node].disabled) return false;
@@ -628,10 +651,27 @@ function showNode(mut ui: Ui, slot: i64): bool {
   if (slot < 0) return false;
   const at = ui.slots.items[slot].node;
   if (at < 0) return false;
-  let top = ui.trees[1].nodes[at].y;
-  let bottom = top + ui.trees[1].nodes[at].height;
+  const node = ui.trees[1].nodes[at];
+  return showPart(ui, node.parent, node.y, node.y + node.height);
+}
+
+/// The same for the line of the cursor, which an input of several lines can scroll away itself.
+function showCursor(mut ui: Ui): bool {
+  const node = ui.nodeOf(ui.focus);
+  if (node < 0 || ui.trees[1].nodes[node].role != Role.Input || ui.trees[1].nodes[node].paragraph < 0) return false;
+  const own = ui.trees[1].nodes[node];
+  const slot = ui.slots.items[own.slot];
+  const high = rowHeight(ui.texts, own);
+  const editor = ui.editors[slot.editor];
+  const top = own.y + own.top - slot.scroll + (own.checked ? 0 : ui.texts.items[own.paragraph].lineOf(editor.cursor, editor.early)) as f64 * high;
+  return showPart(ui, node, top, top + high);
+}
+
+function showPart(mut ui: Ui, from: i64, upper: f64, lower: f64): bool {
+  let top = upper;
+  let bottom = lower;
   let changed = false;
-  for (let i = ui.trees[1].nodes[at].parent; i >= 0; i = ui.trees[1].nodes[i].parent) {
+  for (let i = from; i >= 0; i = ui.trees[1].nodes[i].parent) {
     const node = ui.trees[1].nodes[i];
     if (!scrolls(node)) continue;
     const edge = 8.0;
@@ -723,10 +763,9 @@ function pressKey(mut ui: Ui, own event: Event): bool {
   const plain = !event.control && !event.alt && !event.command;
   if (event.key == Key.Tab && plain) return nextFocus(ui, event.shift);
   if (role == Role.Input) {
-    ui.typed.push(copyOf(event));
     ui.touchedAt = ui.time;
-    // Nobody else gets the keys that change text, wherever in the body they are asked for.
-    if (changesText(ui, node, event)) return true;
+    // Nobody else gets the keys that mean something for text, wherever in the body they are asked for.
+    if (pressText(ui, node, event)) return true;
   } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter && role != Role.Checkbox && role != Role.Radio) && acts(ui.trees[1].nodes[node]) && !touches(role)) {
     ui.showFocus = true;
     ui.stale = true;
@@ -764,15 +803,91 @@ function pressKey(mut ui: Ui, own event: Event): bool {
 }
 
 /// Whether an input has a use for a key, as `command` has.
-function changesText(ui: Ui, node: i64, event: Event): bool {
+/// What a key means for the text of an input. The cursor moves right here, where it is known which lines can be seen, and
+/// `input` changes the text later. Returns whether it means something.
+function pressText(mut ui: Ui, node: i64, event: Event): bool {
+  const own = ui.trees[1].nodes[node];
+  const at = ui.slots.items[own.slot].editor;
+  if (at < 0) return false;
   const main = ui.apple ? event.command : event.control;
+  const word = ui.apple ? event.alt : event.control;
+  // What stands there while it is empty is no text.
+  const text = ui.trees[1].letters.slice(own.from, own.checked ? own.from : own.to);
+  const lines = ui.texts.items[own.paragraph];
+  mut editor = ui.editors[at];
+  ui.follow = true;
   switch (event.key) {
-    case Key.Left: case Key.Right: case Key.Home: case Key.End: case Key.Backspace: case Key.Delete: return true;
-    case Key.Up: case Key.Down: case Key.Enter: return ui.trees[1].nodes[node].wrap;
-    case Key.Other: return !main || event.text == "a" || event.text == "c" || event.text == "x" || event.text == "v" || event.text == "z" || event.text == "y";
+    case Key.Left: case Key.Right:
+      if (!own.checked) editor.move(text, lines, word ? Move.Word : main ? Move.Line : Move.Letter, event.key == Key.Right, event.shift);
+      return true;
+    case Key.Home: case Key.End:
+      if (!own.checked) editor.move(text, lines, main ? Move.All : Move.Line, event.key == Key.End, event.shift);
+      return true;
+    case Key.Up: case Key.Down:
+      if (own.checked) return own.wrap;
+      if (main || event.alt) editor.move(text, lines, main ? Move.All : Move.Part, event.key == Key.Down, event.shift);
+      else if (own.wrap) editor.climb(text, lines, event.key == Key.Down ? 1 : -1, event.shift);
+      else return false;
+      return true;
+    case Key.PageUp: case Key.PageDown: {
+      if (!own.wrap) return false;
+      const page = max((own.height - own.top - own.bottom) / rowHeight(ui.texts, own) - 1.0, 1.0) as i64;
+      if (!own.checked) editor.climb(text, lines, event.key == Key.PageDown ? page : -page, event.shift);
+      return true;
+    }
+    case Key.Backspace: case Key.Delete: {
+      const on = event.key == Key.Delete;
+      if (!own.checked && editor.cursor == editor.anchor) {
+        editor.move(text, lines, word ? Move.Word : main ? (on ? Move.Part : Move.Line) : Move.Letter, on, true);
+        // At the end of a line, what is left of it is the line break.
+        if (editor.cursor == editor.anchor) editor.move(text, lines, Move.Letter, on, true);
+      }
+      if (main && on) ui.killed = text.slice(editor.start(), editor.end());
+      ui.typed.push(copyOf(event));
+      return true;
+    }
+    // With the main key it is for whoever sends the text.
+    case Key.Enter:
+      if (!own.wrap || main) return false;
+      ui.typed.push(copyOf(event));
+      return true;
     case Key.Space: return !main;
+    case Key.Other: {}
     default: return false;
   }
+  if (ui.apple && event.control && event.text == "y") { ui.typed.push({ what: What.Text, text: ui.killed.clone() }); return true; }
+  if (!main) return !event.control;
+  switch (event.text) {
+    case "a":
+      editor.place(0, false);
+      editor.place(text.length, true);
+      ui.follow = false;
+      return true;
+    case "c": case "x":
+      if (editor.cursor == editor.anchor) return true;
+      ui.copied = text.slice(editor.start(), editor.end());
+      ui.hasCopied = true;
+      if (event.text == "x") ui.typed.push(copyOf(event));
+      return true;
+    case "v":
+      ui.wantsPaste = true;
+      return true;
+    case "z": case "y":
+      ui.typed.push(copyOf(event));
+      return true;
+    default: return false;
+  }
+}
+
+/// In an input of one line, up and down go to its ends, unless the body had a use for them, such as a list below it.
+function leaveLine(mut ui: Ui) {
+  const node = ui.nodeOf(ui.focus);
+  const event = ui.press;
+  if (node < 0 || ui.trees[1].nodes[node].role != Role.Input || event.key != Key.Up && event.key != Key.Down) return;
+  const own = ui.trees[1].nodes[node];
+  const editor = ui.slots.items[own.slot].editor;
+  if (editor < 0 || own.wrap || own.checked) return;
+  ui.editors[editor].place(event.key == Key.Up ? 0 : own.to - own.from, event.shift);
 }
 
 function copyOf(event: Event): Event {
@@ -880,121 +995,60 @@ function typeText(mut ui: Ui, own event: Event): bool {
     ui.editors[editor].composingAt = event.at;
     return true;
   }
+  ui.follow = true;
   ui.typed.push(event);
   return true;
 }
 
 // ---- text that is being edited ----
 
-/// Which byte of the text of an input is at the pointer.
-function byteAt(ui: Ui, node: i64): i64 {
-  const own = ui.trees[1].nodes[node];
-  const editor = ui.slots.items[own.slot].editor;
-  if (editor < 0 || own.paragraph < 0) return 0;
-  return ui.texts.items[own.paragraph].at(ui.x - own.x - own.left + ui.editors[editor].shift, ui.y - own.y - own.top);
-}
-
-function chooseTo(mut ui: Ui, node: i64, keep: bool) {
-  const at = byteAt(ui, node);
-  const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
-  if (editor < 0) return;
-  ui.editors[editor].place(at, keep);
-  ui.stale = true;
-  ui.touchedAt = ui.time;
-}
-
+/// Puts the cursor of an input to the pointer, or chooses up to there while it is held.
 function clickText(mut ui: Ui, node: i64, event: Event) {
   const own = ui.trees[1].nodes[node];
-  const editor = ui.slots.items[own.slot].editor;
-  if (editor < 0) return;
-  const text = ui.trees[1].letters.slice(own.from, own.to);
-  const at = byteAt(ui, node);
+  const slot = ui.slots.items[own.slot];
+  if (slot.editor < 0 || own.paragraph < 0) return;
+  ui.stale = true;
+  ui.touchedAt = ui.time;
+  mut editor = ui.editors[slot.editor];
   // What stands there while it is empty is no text.
-  if (own.checked) { ui.editors[editor].place(0, false); return; }
-  if (event.clicks == 2) ui.editors[editor].chooseWord(text, at);
-  else if (event.clicks > 2) { ui.editors[editor].place(0, false); ui.editors[editor].place(text.length, true); }
-  else ui.editors[editor].place(at, event.shift);
+  if (own.checked) { editor.place(0, false); if (event.button == 1) ui.wantsMenu = true; return; }
+  const text = ui.trees[1].letters.slice(own.from, own.to);
+  const lines = ui.texts.items[own.paragraph];
+  const x = event.x - own.x - own.left + editor.shift;
+  const y = (event.y - own.y - own.top + slot.scroll) * lines.lineHeight / rowHeight(ui.texts, own);
+  if (event.what == What.Move && editor.by != Move.Letter) editor.stretch(text, lines.at(x, y));
+  else if (event.button == 1) {
+    // As everywhere on macOS, the menu is for the word under the pointer, unless that is chosen already.
+    const at = lines.at(x, y);
+    if (at < editor.start() || at > editor.end() || editor.cursor == editor.anchor) editor.hold(text, at, Move.Word);
+    ui.wantsMenu = true;
+  } else if (event.what == What.Down && event.clicks > 1) editor.hold(text, lines.at(x, y), event.clicks == 2 ? Move.Word : Move.Part);
+  else {
+    editor.by = Move.Letter;
+    editor.point(lines, x, y, event.what == What.Move || event.shift);
+  }
 }
 
 /// Does what was typed for an input with this text. Returns whether the text changed.
 export function edit(mut ui: Ui, at: i64, mut text: string, several: bool): bool {
   let changed = false;
-  let events: Event[] = [];
-  while (true) {
-    const event = ui.typed.pop();
-    if (event == null) break;
-    events.push(event);
-  }
   ui.editors[at].fit(text);
-  while (true) {
-    const event = events.pop();
-    if (event == null) break;
+  for (let i = 0; i < ui.typed.length; i++) {
+    const event = ui.typed[i];
+    mut editor = ui.editors[at];
     if (event.what == What.Text) {
-      const added = several ? event.text : event.text.replaceAll("\n", " ");
-      ui.editors[at].composing = "";
-      ui.editors[at].write(mut text, added);
-      changed = true;
-      ui.again = true;
-      continue;
-    }
-    const before = text.length;
-    if (command(ui, at, mut text, event, several)) {
-      ui.again = true;
-      if (before != text.length || event.command || event.control) changed = true;
-    }
+      let added = event.text.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+      if (!several) added = added.replaceAll("\n", " ");
+      editor.composing = "";
+      changed = editor.write(mut text, added) || changed;
+    } else if (event.key == Key.Enter) changed = editor.write(mut text, "\n") || changed;
+    else if (event.text == "z" && !event.shift) changed = editor.undo(mut text) || changed;
+    else if (event.text == "z" || event.text == "y") changed = editor.redo(mut text) || changed;
+    else changed = editor.write(mut text, "") || changed;
   }
+  if (ui.typed.length > 0) ui.again = true;
+  ui.typed.clear();
   return changed;
-}
-
-/// Does what a key means for text, and returns whether it means something.
-function command(mut ui: Ui, at: i64, mut text: string, event: Event, several: bool): bool {
-  const main = ui.apple ? event.command : event.control;
-  const how = (ui.apple ? event.alt : event.control) ? Move.Word : ui.apple && event.command ? Move.Line : Move.Letter;
-  mut editor = ui.editors[at];
-  switch (event.key) {
-    case Key.Left: case Key.Right:
-      editor.move(text, how, event.key == Key.Right, event.shift);
-      return true;
-    case Key.Home: case Key.End:
-      editor.move(text, main ? Move.All : Move.Line, event.key == Key.End, event.shift);
-      return true;
-    case Key.Up: case Key.Down:
-      if (!several) return false;
-      editor.move(text, main ? Move.All : Move.Line, event.key == Key.Down, event.shift);
-      return true;
-    case Key.Backspace: case Key.Delete:
-      editor.delete(mut text, how, event.key == Key.Delete);
-      return true;
-    case Key.Enter:
-      if (!several) return false;
-      editor.write(mut text, "\n");
-      return true;
-    case Key.Escape: case Key.Tab: case Key.PageUp: case Key.PageDown: return false;
-    default: {}
-  }
-  if (!main) return false;
-  switch (event.text) {
-    case "a":
-      editor.place(0, false);
-      editor.place(text.length, true);
-      return true;
-    case "c": case "x":
-      if (editor.cursor == editor.anchor) return true;
-      ui.copied = text.slice(editor.start(), editor.end());
-      ui.hasCopied = true;
-      if (event.text == "x") editor.write(mut text, "");
-      return true;
-    case "v":
-      ui.wantsPaste = true;
-      return true;
-    case "z":
-      if (event.shift) editor.redo(mut text); else editor.undo(mut text);
-      return true;
-    case "y":
-      editor.redo(mut text);
-      return true;
-    default: return false;
-  }
 }
 
 /// Keeps an error for later, and adds nothing to it.

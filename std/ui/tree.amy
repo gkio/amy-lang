@@ -53,6 +53,8 @@ export struct Node {
   color: i64 = 0
   /// Where its lines are in its width: 0 is left, and 1 is right.
   lean: f64 = 0.0
+  /// How far its lines are apart, for an input with a sheet. Below 0, the font says it.
+  apart: f64 = -1.0
 
   // Its box. A color below 0 is none.
   background: i64 = -1
