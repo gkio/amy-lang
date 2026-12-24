@@ -1,6 +1,7 @@
 //! What the graphics processor draws, without a window. Computers without one pass over this.
+import { abs } from "math"
 import { test } from "test"
-import { Photo, Screen, block, css, text } from "ui"
+import { Image, Pen, Photo, Screen, block, canvas, css, text } from "ui"
 
 /// Red, green and blue of a point.
 function color(photo: Photo, x: i64, y: i64): i64 {
@@ -78,4 +79,34 @@ test("a box of 0% is not seen", t => {
     block({ class: "bar round", css: "width: 0%" }) {}
   })
   try { t.is(ink(screen.photo(2.0), 0, 0, 200, 120), 0) } catch (error) { t.ok(error.code == "ENODEV" || error.code == "ENOSYS") }
+})
+
+struct Turned { x: f64 = 0.0, y: f64 = 0.0 }
+
+test("a canvas turns and skews what is drawn, and shows a part of a picture", t => {
+  let screen = new Screen(200, 200)
+  let picture = new Image(2, 1)
+  picture.set([255, 0, 0, 255, 0, 0, 255, 255])      // blue, and red
+  let seen: Turned = {}
+  screen.moveTo(100.0, 60.0)
+  // The first time says where the canvas is.
+  for (let i = 0; i < 2; i++) screen.show(() => { css("body { padding: 0 }"); canvas((pen: Pen) => {
+    pen.turned({ x: 100.0, y: 100.0, angle: 90.0, scaleX: 2.0 }, (inside) => {
+      inside.box(0, 0, 40, 20, { color: 0x00ff00 })
+      seen.x = inside.x
+      seen.y = inside.y
+    })
+    pen.image(picture, 0, 0, 40, 40, 0.0, 1.0, { x: 0.5, y: 0.0, width: 0.5, height: 1.0 })
+  }, { height: 200 }) })
+  // Turned to the right, what went to the right goes down, and what went down goes to the left.
+  try {
+    const photo = screen.photo()
+    t.is(color(photo, 90, 170), 0x00ff00)
+    t.ok(color(photo, 110, 110) != 0x00ff00)
+    t.ok(color(photo, 90, 185) != 0x00ff00)
+    t.is(color(photo, 35, 20), 0xff0000)
+  } catch (error) {
+    t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
+  }
+  t.ok(abs(seen.x + 20.0) < 0.001 && abs(seen.y) < 0.001)
 })

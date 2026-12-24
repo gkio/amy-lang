@@ -106,6 +106,10 @@ export struct Node {
 export struct Clip { left: f64, top: f64, right: f64, bottom: f64 }
 
 /// Something that was drawn on a canvas. Its place counts from the corner of that.
+/// How a node and all that is in it is turned and moved: x becomes `a * x + c * y + e`, and y `b * x + d * y + f`. The
+/// clip is that of what is around it, and `up` is the turn around it, or -1.
+export struct Turn { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, left: f64, top: f64, right: f64, bottom: f64, up: i64 = -1 }
+
 export struct Mark {
   kind: MarkKind
   x: f64
@@ -133,6 +137,8 @@ export struct Mark {
   clipTop: f64 = 0.0
   clipRight: f64 = 1000000000.0
   clipBottom: f64 = 1000000000.0
+  /// Which of the turns of the tree it is in, or -1. What clips it is turned as well then.
+  turn: i64 = -1
 }
 
 export enum MarkKind { Box, Line, Text, Picture }
@@ -154,6 +160,8 @@ export struct Tree {
   nodes: Node[] = []
   letters: string = ""
   marks: Mark[] = []
+  /// How parts of canvases are turned, counted from the corner of their canvas.
+  turns: Turn[] = []
   clips: Clip[] = []
   /// The pictures that its marks show. The tree holds them, since the program may drop them right after.
   pictures: Ptr<Pixels>[] = []
@@ -163,6 +171,7 @@ export struct Tree {
     this.nodes.clear();
     this.letters.clear();
     this.marks.clear();
+    this.turns.clear();
     this.named.clear();
     for (const picture of this.pictures) letGo(picture);
     this.pictures.clear();
@@ -184,7 +193,10 @@ export struct Slot {
   /// How far it changed to the look under the pointer and to the one while pressed, from 0 to 1.
   hover: f64 = 0.0
   press: f64 = 0.0
-  /// The size it had, which is what drawing on it goes by.
+  /// Where a canvas was, and the size it had, which is what drawing on it goes by. The last tree does not know it while
+  /// everything is described a second time, because only the last of these passes is arranged.
+  x: f64 = 0.0
+  y: f64 = 0.0
   width: f64 = 0.0
   height: f64 = 0.0
   /// Of an input, the number of its editor, or -1.

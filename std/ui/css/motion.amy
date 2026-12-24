@@ -101,9 +101,12 @@ export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut 
   }
   own.movers[k].pass = own.pass;
   if (ui.still) own.movers[k].runs.clear();
-  else if (!alike(own.movers[k].goal, styles[at])) change(own, css, k, copyOf(styles[at]), now);
-  own.movers[k].goal = copyOf(styles[at]);
+  if (!alike(own.movers[k].goal, styles[at])) {
+    if (!ui.still) change(own, css, k, copyOf(styles[at]), now);
+    own.movers[k].goal = copyOf(styles[at]);
+  }
   play(own, css, styles, limits, initial, ui.themes[ui.trees[1].nodes[i].theme], k, at, outer, now);
+  if (own.movers[k].runs.length == 0 && styles[at].animation.from == styles[at].animation.to) return at;
 
   let made = copyOf(styles[at]);
   made.like = at;
@@ -187,11 +190,12 @@ function change(mut own: Motions, mut css: Css, k: i64, goal: Styled, now: i64) 
   if (own.props.length == 0) own.props = covers(css.known, word("all"));
   for (let p = 0; p < own.props.length; p++) {
     const prop = own.props[p];
-    if (same(prop, old, goal)) continue;
     let r = 0;
     while (r < own.movers[k].runs.length && own.movers[k].runs[r].prop != prop) r += 1;
     const runs = r < own.movers[k].runs.length;
     const n = chosen[prop as i64];
+    // To compare copies the whole style, and most properties have no transition.
+    if (n < 0 && !runs || same(prop, old, goal)) continue;
     let probe = copyOf(goal);
     const change = (span: Span): i64 => span.from + n % (span.to - span.from);
     let lasts = n < 0 ? 0.0 : max(css.pool.changes[change(goal.transitionTime)].lasts, 0.0);

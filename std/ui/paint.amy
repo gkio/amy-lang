@@ -5,7 +5,7 @@ import { Job, Ui, barPlace, barSize, scrolls, serve } from "ui/state";
 import { GlyphWanted, Paragraph, Picture, amy_draw } from "ui/text";
 import { Theme, fade, mix } from "ui/theme";
 import { Pixels } from "ui/image";
-import { Clip, Mark, MarkKind, Node, Role, Shape } from "ui/tree";
+import { Clip, Mark, MarkKind, Node, Role, Shape, Turn } from "ui/tree";
 
 extern function amy_call as amy_renew(code: Ptr<u8>, gpu: Ptr<u8>, painter: Ptr<Painter>): void;
 extern function amy_call as amy_load(code: Ptr<u8>, gpu: Ptr<u8>, wanted: Ptr<PictureWanted>): void;
@@ -418,13 +418,24 @@ export function paintTick(mut painter: Painter, node: Node, theme: Theme, clip: 
 }
 
 export function paintSlider(mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
-  const y = node.y + node.height / 2.0;
-  const width = node.width - 16.0;
-  const at = node.x + 8.0 + width * max(0.0, min(1.0, node.value));
-  box(painter, node.x, y - 2.0, node.width, 4.0, { color: mix(theme.border, theme.text, 0.1), radius: 2.0 }, clip);
-  box(painter, node.x, y - 2.0, at - node.x, 4.0, { color: node.disabled ? mix(theme.surface, theme.accent, 0.35) : theme.accent, radius: 2.0 }, clip);
+  const upright = node.height > node.width;
+  const share = max(0.0, min(1.0, node.value));
+  const [x, y] = [node.x + node.width / 2.0, node.y + node.height / 2.0];
+  // How far the middle of the knob is from the left end, or from the lower one.
+  const at = 8.0 + ((upright ? node.height : node.width) - 16.0) * share;
+  const left = upright ? x : node.x + at;
+  const top = upright ? node.y + node.height - at : y;
+  const rail = mix(theme.border, theme.text, 0.1);
+  const color = node.disabled ? mix(theme.surface, theme.accent, 0.35) : theme.accent;
+  if (upright) {
+    box(painter, x - 2.0, node.y, 4.0, node.height, { color: rail, radius: 2.0 }, clip);
+    box(painter, x - 2.0, top, 4.0, at, { color: color, radius: 2.0 }, clip);
+  } else {
+    box(painter, node.x, y - 2.0, node.width, 4.0, { color: rail, radius: 2.0 }, clip);
+    box(painter, node.x, y - 2.0, at, 4.0, { color: color, radius: 2.0 }, clip);
+  }
   const knob = theme.dark ? node.disabled ? mix(theme.surface, theme.text, 0.4) : theme.text : theme.surface;
-  box(painter, at - 8.0, y - 8.0, 16.0, 16.0, { color: knob, border: mix(theme.border, theme.text, node.disabled ? 0.0 : 0.3), thick: 1.0, radius: 8.0 }, clip);
+  box(painter, left - 8.0, top - 8.0, 16.0, 16.0, { color: knob, border: mix(theme.border, theme.text, node.disabled ? 0.0 : 0.3), thick: 1.0, radius: 8.0 }, clip);
 }
 
 export function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, outer: Clip, focused: bool) {
@@ -476,14 +487,22 @@ export function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: 
   const clip: Clip = {
     left: max(outer.left, node.x), top: max(outer.top, node.y), right: min(outer.right, node.x + node.width), bottom: min(outer.bottom, node.y + node.height),
   };
+  const [turn, mask] = [painter.turn, painter.mask];
+  let last = -1;
   for (let i = node.marksFrom; i < node.marksTo; i++) {
+    const wanted = ui.trees[1].marks[i].turn;
+    if (wanted != last) {
+      last = wanted;
+      painter.turn = turn;
+      painter.mask = mask;
+      if (wanted >= 0) turnMarks(painter, ui.trees[1].turns[wanted], node, clip);
+    }
     // An `image` fills its node, whatever size that got.
     if (ui.trees[1].marks[i].width < 0.0) { ui.trees[1].marks[i].width = node.width; ui.trees[1].marks[i].height = node.height; }
     const mark = ui.trees[1].marks[i];
-    const own: Clip = {
-      left: max(clip.left, node.x + mark.clipLeft), top: max(clip.top, node.y + mark.clipTop),
-      right: min(clip.right, node.x + mark.clipRight), bottom: min(clip.bottom, node.y + mark.clipBottom),
-    };
+    let own: Clip = { left: node.x + mark.clipLeft, top: node.y + mark.clipTop, right: node.x + mark.clipRight, bottom: node.y + mark.clipBottom };
+    // The canvas itself is not turned.
+    if (wanted < 0) own = { left: max(clip.left, own.left), top: max(clip.top, own.top), right: min(clip.right, own.right), bottom: min(clip.bottom, own.bottom) };
     const x = node.x + mark.x;
     const y = node.y + mark.y;
     if (own.left >= own.right || own.top >= own.bottom) continue;
@@ -495,6 +514,34 @@ export function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: 
       letters(painter, ui.texts.items[at], x, y, 0.0, 0.0, mark.color, own);
     } else paintPicture(painter, ui.trees[1].pictures[mark.picture], mark, x, y, own);
   }
+  painter.turn = turn;
+  painter.mask = mask;
+}
+
+/// Turns what comes next. The numbers are those of a turned node in "ui/css/draw": how, what clips it, and the round corners.
+function turnMarks(mut painter: Painter, turn: Turn, node: Node, clip: Clip) {
+  const scale = painter.scale;
+  if (painter.numbers.length == 0) painter.numbers.push(0.0 as f32);
+  const at = painter.numbers.length;
+  const [x, y] = [node.x * scale, node.y * scale];
+  let own: Turn = {
+    a: turn.a, b: turn.b, c: turn.c, d: turn.d, e: turn.e * scale + x - turn.a * x - turn.c * y, f: turn.f * scale + y - turn.b * x - turn.d * y,
+    left: max(clip.left, node.x + turn.left) * scale, top: max(clip.top, node.y + turn.top) * scale,
+    right: min(clip.right, node.x + turn.right) * scale, bottom: min(clip.bottom, node.y + turn.bottom) * scale,
+  };
+  let corners = painter.mask as f64;
+  if (painter.turn > 0) {
+    // ponytail: in a canvas that is turned itself, only what is around the canvas clips this.
+    const up = (i: i64): f64 => painter.numbers[painter.turn + i] as f64;
+    own = {
+      a: up(0) * own.a + up(2) * own.b, b: up(1) * own.a + up(3) * own.b, c: up(0) * own.c + up(2) * own.d, d: up(1) * own.c + up(3) * own.d,
+      e: up(0) * own.e + up(2) * own.f + up(4), f: up(1) * own.e + up(3) * own.f + up(5), left: up(6), top: up(7), right: up(8), bottom: up(9),
+    };
+    corners = up(10);
+  }
+  for (const each of [own.a, own.b, own.c, own.d, own.e, own.f, own.left, own.top, own.right, own.bottom, corners]) painter.numbers.push(each as f32);
+  painter.turn = at;
+  painter.mask = 0;
 }
 
 /// Goes into the quad, so that a picture with new points makes a difference.

@@ -1770,7 +1770,7 @@ what the body throws. The body is only borrowed until then.
 | `scroll(style) { }` | a block that takes the height that is left, and scrolls |
 | `text`, `heading`, `separator`, `space` | show something |
 | `button(label)` | returns `true` once for each press, with the pointer or with Space or Enter |
-| `checkbox(label, mut on)`, `radio(label, mut value, choice)`, `slider(label, mut value, from, to)`, `input(mut text, hint, lines)` | change a variable, and return whether they did just now |
+| `checkbox(label, mut on)`, `radio(label, mut value, choice)`, `slider(label, mut value, from, to, step)`, `input(mut text, hint, lines)` | change a variable, and return whether they did just now |
 | `key(value) { }` | says to which item of a list something belongs |
 | `look(theme)`, `themed(theme) { }`, `theme()` | change and read colors and sizes. Without them, a window looks as the system does: light, dark, or with high contrast |
 | `css(sheet)` | rules in CSS for what is in the window, see below |

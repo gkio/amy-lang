@@ -23,7 +23,7 @@ outside of it, change them where a control returns `true`, and never store contr
 
 | | |
 | --- | --- |
-| `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0 }`; 0 is as high as its content |
+| `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true }`; 0 is as high as its content. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
 | `closeWindow()`, `graphics()` | closes it from the body; what draws it: `"Metal, Apple M4 Pro"` |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
 | `wake()` | runs it again too, and is the only one that any thread can call: when a task has something new to show |
@@ -33,7 +33,7 @@ outside of it, change them where a control returns `true`, and never store contr
 | `text(content)`, `heading(content)`, `separator()`, `space()` | `space` takes the room that is left |
 | `button(label): bool` | `true` once for each press |
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
-| `slider(label, mut value, from = 0.0, to = 1.0)` | the value is an `f64` |
+| `slider(label, mut value, from = 0.0, to = 1.0, step = 0.0)` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
 | `input(mut text, hint = "", lines = 1): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
 | `list(count, height, index => { })` | any number of rows, each `height` high; only those that can be seen are described |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
@@ -148,12 +148,30 @@ function track(clip: Clip) {
 - **What happened** is only `true` in one pass: `pressed`, `moved`, `released`. `held` stays `true` from the press until the
   release, also outside of the canvas. `x`, `y`, `over`, `button`, `clicks`, `shift`, `alt`, `main`, `wheelX`, `wheelY`, and `zoom`
   for two fingers. `width` and `height` are its size.
-- **To draw**: `box`, `line`, `text`, `image(picture, x, y, width, height, radius, opacity)`, `clip(x, y, width, height, pen => { })` for
+- **To draw**: `box`, `line`, `text`, `image(picture, x, y, width, height, radius, opacity, part)` where `part` is
+  a `Place` from 0 to 1, `turned(pose, pen => { })` for things that are turned or scaled, where a `Pose` is
+  `{ x, y, scaleX, scaleY, angle, skewX, skewY, aboutX, aboutY }` and the pointer inside is turned back, `clip(x, y, width, height, pen => { })` for
   a part of it, `widthOf(text, paint)`. A `Paint` has `color`, `border`, `thick`, `radius`, `size`, `bold`, `mono`.
 - **Name its parts** with `part(label, x, y, width, height, chosen)`: Tab goes to them, and screen readers and tests find them.
   What the pointer does there is still up to you.
+- **A slider with a look of its own**: `pen.slider(label, mut value, from, to, step, x, y, width, height)` does everything that `slider`
+  does, also for the pointer, and draws nothing. Do not write the dragging yourself.
 - Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
 - `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
+
+## What controls do by themselves
+
+They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of their look:
+
+| | |
+| --- | --- |
+| `button` | Space when it is let go, Enter at once. Leaving it before letting go is no press |
+| `checkbox` | Space. Enter is left to `shortcut("enter")`, as in a form |
+| `radio` | Tab goes to the chosen one, or the first. The arrow keys choose the next one, and after the last comes the first |
+| `option` | the same, but it stops at the ends; Home and End go to those, also in a `list` of a million |
+| `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob that is taken beside its middle does not jump; Escape puts it back |
+
+`disabled` in a style takes all of it away.
 
 ## What often goes wrong
 
@@ -187,7 +205,8 @@ test("counts", t => {
 `print(screen)` shows everything in it with its place. `click(label, which = 0)`, `type(key, shift, main, word, text)` where `main` is
 the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`, `pinch(by)`,
 `resize(width, height)`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
-the same width everywhere. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
+the same width everywhere. For letters as in a window, and for many photos one after another, call `real()`
+first. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
 `Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`. Nothing moves by itself in a test: transitions are at their
 end at once. After a first `wait(0.0)`, time goes on only with `wait(seconds)`, and the next `show` is that much later.
 

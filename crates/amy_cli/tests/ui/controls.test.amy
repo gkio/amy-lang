@@ -1,6 +1,6 @@
 //! What people do with a window, and what the program notices of it.
 import { test } from "test"
-import { Align, Key, Screen, Style, block, button, checkbox, heading, input, key, radio, row, scroll, shortcut, slider, space, text } from "ui"
+import { Align, Key, Screen, Style, block, button, canvas, checkbox, heading, input, key, list, option, radio, row, scroll, shortcut, slider, space, splitter, text } from "ui"
 
 struct Counter { count: i64 = 0, presses: i64 = 0 }
 
@@ -235,4 +235,113 @@ test("letters change an input, and only Enter sends it", t => {
   screen.type(Key.Enter)
   screen.show(() => form(state))
   t.is(`${state.text} ${state.sent} ${state.changes}`, " ab 2")
+})
+
+struct Mix { volume: f64 = 50.0, bass: f64 = 0.0, wide: f64 = 100.0, screen: Screen
+  mut show() {
+    this.screen.show(() => {
+      row(() => {
+        block(() => {
+          slider("Volume", mut this.volume, 0.0, 100.0, 5.0, { width: 216 })
+          canvas((pen) => pen.slider("Bass", mut this.bass, -10.0, 10.0, 0.1, 0.0, 0.0, 20.0, 200.0), { height: 200 })
+        }, { width: this.wide + 200.0 })
+        splitter("Width", mut this.wide, 50.0, 500.0)
+        block(() => {}, { grow: 1 })
+      }, { wrap: false })
+    })
+  }
+  mut press(key: Key, shift: bool = false) { this.screen.type(key, shift); this.show() }
+  mut to(x: f64, y: f64) { this.screen.moveTo(x, y); this.show() }
+}
+
+test("a slider follows the pointer and the keys, with its look and without", t => {
+  let mix: Mix = { screen: new Screen(800, 400) }
+  mix.show()
+  const at = mix.screen.place("Volume")
+  // Taken beside its middle, the knob does not jump. It goes by whole steps, and Escape puts it back.
+  mix.to(at.x + 112.0, at.y + 12.0)
+  mix.screen.press()
+  mix.show()
+  t.is(mix.volume, 50.0)
+  mix.to(at.x + 135.0, at.y + 300.0)
+  t.is(mix.volume, 60.0)
+  mix.press(Key.Escape)
+  t.is(mix.volume, 50.0)
+  mix.to(at.x + 200.0, at.y)
+  t.is(mix.volume, 50.0)
+  mix.screen.release()
+
+  // A press beside the knob brings it there, and gives it the keyboard.
+  mix.to(at.x + 28.0, at.y + 12.0)
+  mix.screen.press()
+  mix.screen.release()
+  mix.show()
+  t.is(mix.volume, 10.0)
+  mix.press(Key.Right)
+  t.is(mix.volume, 15.0)
+  mix.press(Key.Up, true)
+  t.is(mix.volume, 65.0)
+  mix.press(Key.PageDown)
+  t.is(mix.volume, 15.0)
+  mix.press(Key.End)
+  t.is(mix.volume, 100.0)
+  mix.press(Key.Home)
+  t.is(mix.volume, 0.0)
+
+  // Without a look, and from the bottom to the top.
+  const bass = mix.screen.place("Bass")
+  mix.to(bass.x + 5.0, bass.y + 30.0)
+  mix.screen.press()
+  mix.show()
+  t.is(mix.bass, 7.0)
+  mix.screen.release()
+  mix.press(Key.Down)
+  t.is(mix.bass, 6.9)
+
+  // The line between two parts is one as well.
+  mix.press(Key.Tab)
+  t.is(mix.screen.focused(), "Width")
+  mix.press(Key.Right)
+  t.is(mix.wide, 116.0)
+  mix.press(Key.End)
+  t.is(mix.wide, 500.0)
+})
+
+struct Trip { name: string = "", seat: i64 = 2, meal: bool = false, sent: i64 = 0, city: i64 = 0, screen: Screen
+  mut show() {
+    this.screen.show(() => {
+      input(mut this.name, "Name")
+      for (let i = 1; i <= 3; i++) radio(`Seat ${i}`, mut this.seat, i)
+      checkbox("Meal", mut this.meal)
+      block(() => list(100, 20.0, (i) => { if (option(`City ${i}`, this.city == i, () => text(`City ${i}`))) this.city = i }), { height: 100 })
+      button("Book")
+      if (shortcut("enter")) this.sent += 1
+    })
+  }
+  mut press(key: Key): string { this.screen.type(key); this.show(); return this.screen.focused() }
+}
+
+test("Tab goes to several choices once, the arrows from one to the other, and Enter sends", t => {
+  let trip: Trip = { screen: new Screen(400, 400) }
+  trip.show()
+  trip.press(Key.Tab)
+  t.is(trip.press(Key.Tab), "Seat 2")
+  t.is(trip.press(Key.Down), "Seat 3")
+  t.is(trip.press(Key.Down), "Seat 1")
+  t.is(trip.press(Key.Up), "Seat 3")
+  t.is(trip.seat, 3)
+  t.is(trip.press(Key.Tab), "Meal")
+  trip.press(Key.Enter)
+  t.ok(!trip.meal)
+  t.is(trip.sent, 1)
+  trip.press(Key.Space)
+  t.ok(trip.meal)
+
+  // Also to the end of a list of which only a few are there.
+  t.is(trip.press(Key.Tab), "City 0")
+  t.is(trip.press(Key.End), "City 99")
+  t.is(trip.city, 99)
+  t.is(trip.press(Key.Up), "City 98")
+  t.is(trip.press(Key.Home), "City 0")
+  t.is(trip.press(Key.Tab), "Book")
 })

@@ -45,7 +45,7 @@ export function settings(mut state: Settings) {
         radio("Dark", mut state.look, 2)
       }
     }
-    setting("Volume", `${(state.volume * 100.0 + 0.5) as i64} %`) { slider("Volume", mut state.volume, 0.0, 1.0, { width: 200, disabled: !state.sound }) }
+    setting("Volume", `${(state.volume * 100.0 + 0.5) as i64} %`) { slider("Volume", mut state.volume, 0.0, 1.0, 0.01, { width: 200, disabled: !state.sound }) }
     checkbox("Play sounds", mut state.sound)
     separator()
     group("Updates") {
