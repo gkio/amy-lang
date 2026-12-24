@@ -525,6 +525,7 @@ function waitBefore(tries: i64) {
 function sleep(me: Ptr<Worker>): bool {
   unsafe {
     const pool = me[0].pool;
+    flush();
     hold(pool);
     pool[0].sleeping += 1;
     amy_add(__address(pool[0].free), 1);
@@ -836,6 +837,7 @@ function serveOne(me: Ptr<Worker>): Ptr<u8> {
     while (true) {
       amy_store(__address(me[0].task[0].taker), me as i64);
       runTaken(me, me[0].task);
+      flush();
       amy_pause();
       hold(pool);
       me[0].resting = pool[0].resting;
@@ -922,6 +924,7 @@ function help(me: Ptr<Worker>, child: Ptr<Child>) {
       if (part != null) { runTaken(me, part); if (me[0].waits == null) tries = 0; continue; }
       tries += 1;
       if (tries < TRIES) { waitBefore(tries); continue; }
+      if (me[0].waits == null) flush();
       amy_pause();
       hold(me[0].pool);
       if (amy_replace(__address(child[0].state), OPEN, AWAITED) == 1) rest(me);
@@ -978,6 +981,7 @@ export function waitForOthers(me: Ptr<Worker>, group: Ptr<State>) {
     while (amy_load(__address(group[0].over)) != group[0].open) {
       tries += 1;
       if (tries < TRIES) { waitBefore(tries); continue; }
+      if (me[0].waits == null) flush();
       amy_pause();
       hold(me[0].pool);
       // The last one sees that the number was -1.

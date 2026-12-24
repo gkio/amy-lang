@@ -88,6 +88,39 @@ fn writes_before_it_waits() {
     assert!(child.wait().unwrap().success());
 }
 
+/// The same for each way in which threads and tasks wait. These programs never end by themselves.
+#[test]
+fn writes_before_threads_wait() {
+    let ways = [
+        ("sleep", "print(\"here\")\ntry sleep(1000000)"),
+        ("receive", "let lines = new Channel<string>(1)\nconst out = lines.sender()\nprint(\"here\")\ntry lines.receive()\ntry out.send(\"\")"),
+        ("join", "const task = try group.task(() => { try sleep(1000000); return 1 })\nprint(\"here\")\nprint(try task.join())"),
+        ("group", "try group.task(() => { try sleep(1000000) })\nprint(\"here\")"),
+        ("task", "try group.task(() => { try sleep(20); print(\"here\"); try sleep(1000000) })\ntry sleep(1000000)"),
+        ("thread", "try group.thread(() => { try sleep(20); print(\"here\") })\ntry sleep(1000000)"),
+        ("run", "group.run(() => { let i = 0; while (i < 100000000) i++; print(\"here\"); return i })\ntry sleep(1000000)"),
+    ];
+    std::thread::scope(|scope| {
+        for (name, way) in ways {
+            scope.spawn(move || {
+                let code = format!("import {{ Channel }} from \"channels\"\nimport {{ Group, sleep }} from \"tasks\"\nconst group = new Group()\n{way}\n");
+                let mut child = amy(&format!("waits_{name}"), &code).stdout(Stdio::piped()).spawn().unwrap();
+                let (said, hear) = std::sync::mpsc::channel();
+                let mut output = BufReader::new(child.stdout.take().unwrap());
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    output.read_line(&mut line).unwrap();
+                    said.send(line)
+                });
+                let line = hear.recv_timeout(std::time::Duration::from_secs(60));
+                child.kill().unwrap();
+                child.wait().unwrap();
+                assert_eq!(line.as_deref(), Ok("here\n"), "{name}");
+            });
+        }
+    });
+}
+
 /// Errors go somewhere else, and after what was printed before them.
 #[test]
 fn writes_errors_in_order() {

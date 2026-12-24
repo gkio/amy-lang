@@ -265,6 +265,8 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
   task that nobody took is run by whoever joins it.
 - *Sleeping.* A thread looks for work for 0.1 to 0.2 ms before it sleeps. It says that it is going to and looks once more
   before it does, and who adds a task looks at that after adding it, so one of the two sees the other.
+  Before that, it writes out what was printed. That can take as long as nobody reads it, so a thread for light tasks does it
+  while it counts neither as looking for work nor as asleep: nobody hands it a task then, and it does not wait for the sockets.
 
 **`parallelMap` splits when someone asks.** It is a loop. After each block of items it looks whether its queue is empty, and only
 then gives away half of what is left, first from the outermost of the arrays it is in the middle of. Splitting everything

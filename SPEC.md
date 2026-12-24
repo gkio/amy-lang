@@ -389,7 +389,8 @@ error. An enum takes one byte, so it can have up to 256 members.
 ## Printing
 
 A terminal shows every printed line at once. A file or another program gets them together: when there are 64 KiB, when
-the program waits for input or a request, and when it ends, however it does. The same happens before every call of a C
+the program waits for input or a request, when one of its threads has nothing to do, as in a `sleep`, `receive` or
+`join`, and when it ends, however it does. The same happens before every call of a C
 function, except for those that only take and return `f32` and `f64`, and some that nobody can notice, such as `memcpy`.
 
 If the system does not take the text, for example because the disk is full, the program says so at its end and exits with
@@ -864,6 +865,8 @@ while (true) {
 | `channel.receive()` | the next value, or `null` once no sender is left and everything was received |
 
 - Values of one sender arrive in the order in which they were sent.
+- A `Channel<T | null>` can send `null` too. Then `value == null` asks first whether the channel is over, and once that is
+  known not to be so, whether the value is `null`.
 - An end is closed when its owner goes away. At the end of a block, the ends and connections that nobody can use any more
   go before the block waits for its tasks. So a task that waits for them does not wait for ever.
 - `run` and `parallelMap` refuse functions that use a channel or a connection. The threads they share are for

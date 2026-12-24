@@ -379,7 +379,9 @@ impl Checker<'_> {
             params.push(local);
         }
         let code = self.block(arrow.body, span)?;
-        if signature.how == Use::Task && code.ty != NEVER {
+        // A task that never ends and returns nothing on the way has no other type that anybody could mean.
+        let returned = !matches!(self.types.kind(signature.ret), T::Var(_)) || self.types.is_int_var(signature.ret);
+        if signature.how == Use::Task && (code.ty != NEVER || !returned) {
             self.types.unify(signature.ret, VOID);
         }
         let gives_value = self.types.head(signature.ret) != VOID;

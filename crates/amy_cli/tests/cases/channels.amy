@@ -63,6 +63,18 @@ function fail(): i64 throws { try sleep(1); throw new Error("this one failed"); 
   socket.finish();
   print(try said.join());
 }
+// `null` can be a value. Then the first comparison is about the end of the channel, and the second about the value.
+{
+  let names = new Channel<string | null>(1);
+  const out = names.sender();
+  const group = new Group();
+  try group.task(own => { try own.send("Ann"); try own.send(null); try own.send("a name that needs memory of its own"); try own.send(null); }, out);
+  while (true) {
+    const name = try names.receive();
+    if (name == null) break;
+    print(name == null ? "nobody" : name);
+  }
+}
 //= line 0
 //= line 1
 //= line 2
@@ -73,3 +85,7 @@ function fail(): i64 throws { try sleep(1); throw new Error("this one failed"); 
 //= CLOSED
 //= this one failed
 //= ping pong
+//= Ann
+//= nobody
+//= a name that needs memory of its own
+//= nobody
