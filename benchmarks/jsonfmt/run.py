@@ -47,7 +47,6 @@ PAIRS = 10
 
 # For every layout: a program, how it is started, and what is different about it. Those without a remark check the text
 # as strictly as Amy does and keep every token.
-TREE = "through a tree, which can change numbers and escapes"
 PROGRAMS = {
     "expanded": {
         "Amy": ("amy expand 80", ""),
@@ -71,17 +70,19 @@ PROGRAMS = {
         "JJPWRGEM": ("rust jjpwrgem", "a layout of its own"),
     },
     "tree": {
-        "Amy": ("amy expand 80", "makes no tree"),
-        "yyjson (C)": ("yyjson", TREE),
-        "sonic-rs (Rust)": ("rust sonic-rs", TREE),
-        "serde_json (Rust)": ("rust serde_json", TREE),
-        "Zig std Stringify": ("zig stringify", TREE),
-        "json.zig (Zig)": ("zig dense", TREE + "; writes no spaces"),
+        "Amy": ("amy expand 80", ""),
+        "yyjson (C)": ("yyjson", ""),
+        "sonic-rs (Rust)": ("rust sonic-rs", ""),
+        "serde_json (Rust)": ("rust serde_json", ""),
+        "Zig std Stringify": ("zig stringify", ""),
+        "json.zig (Zig)": ("zig dense", "writes no spaces"),
     },
 }
 # Whose bytes those of a program are compared with, if not Amy's.
 SAME_AS = {"Biome": "Amy, rules of Biome"}
 NODE = here / "node/node_modules/.bin"
+# The command that npm installs is a script for Node that starts this one.
+BIOME = here / "node/node_modules/@biomejs/cli-darwin-arm64/biome"
 COMMANDS = {
     "expanded": {
         "Amy": [out / "amyjsonfmt"],
@@ -93,7 +94,7 @@ COMMANDS = {
         "Amy": [out / "amyjsonfmt", "--width", "80"],
         "Oxfmt": [NODE / "oxfmt", "--stdin-filepath=a.json"],
         "Amy, rules of Biome": [out / "amyjsonfmt", "--biome", "80"],
-        "Biome": [NODE / "biome", "format", "--indent-style=space", "--indent-width=2", "--line-width=80", "--files-max-size=100000000", "--stdin-file-path=a.json"],
+        "Biome": [BIOME, "format", "--indent-style=space", "--indent-width=2", "--line-width=80", "--files-max-size=100000000", "--stdin-file-path=a.json"],
         "Prettier": [NODE / "prettier", "--parser=json", "--stdin-filepath=a.json"],
     },
 }
@@ -141,6 +142,8 @@ def generate():
 
 def build():
     out.mkdir(parents=True, exist_ok=True)
+    # Without it, Oxfmt has lines of 100 columns.
+    (out / ".oxfmtrc.json").write_text('{"printWidth": 80}\n')
     download()
     if not (out / "large.json").exists():
         generate()
@@ -251,14 +254,14 @@ def command(files):
             measured, results = {}, {}
             for name, words in programs.items():
                 with open(path, "rb") as text, open(out / "result", "wb") as result:
-                    _, status, _ = watch(words, stdin=text, stdout=result)
+                    _, status, _ = watch(words, stdin=text, stdout=result, cwd=out)
                 results[name] = (out / "result").read_bytes()
                 measured[name] = {"failed": status} if status else {"bytes": compared(results[name], results[SAME_AS.get(name, "Amy")]), "runs": []}
             for turn in range(PAIRS):
                 names = [name for name in measured if "runs" in measured[name]]
                 for name in names if turn % 2 else names[::-1]:
                     with open(path, "rb") as text:
-                        measured[name]["runs"].append(watch(programs[name], stdin=text, stdout=subprocess.DEVNULL)[2])
+                        measured[name]["runs"].append(watch(programs[name], stdin=text, stdout=subprocess.DEVNULL, cwd=out)[2])
             table.setdefault(layout, {})[file] = {"size": path.stat().st_size, "programs": measured}
     return table
 
@@ -280,6 +283,14 @@ def spread(file, name):
     return (high - low) / 2 / middle * 100
 
 
+HEAD = """# Results
+
+Made by `run.py report`; [README.md](README.md) says what the numbers mean. {processor}, macOS {system}, commit {commit}.
+
+¹ another layout, ² other numbers or texts. Only programs that write the same bytes as Amy get a ratio: their time divided
+by Amy's, so more than 1 means that Amy is faster.
+
+"""
 MARKS = {"same": "", "layout": " ¹", "tokens": " ²"}
 
 
@@ -289,14 +300,16 @@ def rows(heads, lines):
 
 def in_memory_report(table, programs, detail):
     files = list(table)
-    ours = lambda name: SAME_AS.get(name, "Amy")
+    measured = table[files[0]]["programs"]
+    programs = {**programs, **{name: ("", "") for name in measured if name not in programs}}
+    ours = lambda name: SAME_AS[name] if SAME_AS.get(name) in measured else "Amy"
 
     def cell(name, file):
         one = table[file]["programs"][name]
         if "failed" in one:
             return "fails"
         value = cycles(table[file], name)
-        if name.startswith("Amy") and name not in SAME_AS:
+        if name.startswith("Amy"):
             return f"**{value:.2f}**"
         ratio = f"{value / cycles(table[file], ours(name)):.2f}×"
         return f"{value:.2f} ({ratio}){MARKS[one['bytes']]}" if one["bytes"] == "same" else f"{value:.2f}{MARKS[one['bytes']]}"
@@ -349,27 +362,32 @@ def report(results):
 
 
 def main():
-    parts = sys.argv[1:] or ["build", "memory", "threads", "command", "held", "report"]
+    parts = sys.argv[1:] or ["build", "memory", "held", "threads", "command", "report"]
     also = dict(entry.split("=", 1) for entry in filter(None, os.environ.get("ALSO", "").split(";")))
     results = json.loads(stored.read_text()) if stored.exists() else {}
+
+    def store(part, result):
+        results[part] = result
+        stored.write_text(json.dumps(results, separators=(",", ":")) + "\n")
+
     if "build" in parts:
         build()
-        results["machine"] = {"processor": sh("sysctl", "-n", "machdep.cpu.brand_string").strip(), "system": sh("sw_vers", "-productVersion").strip(), "commit": sh("git", "rev-parse", "HEAD", cwd=root).strip()}
+        store("machine", {"processor": sh("sysctl", "-n", "machdep.cpu.brand_string").strip(), "system": sh("sw_vers", "-productVersion").strip(), "commit": sh("git", "rev-parse", "HEAD", cwd=root).strip()})
     for part, files in (("memory", WORKLOADS), ("held", HELD)):
         if part in parts:
-            results[part] = {}
+            tables = {}
             for layout, programs in PROGRAMS.items():
                 more = {name: (command.replace("expand|width", "width" if layout == "width" else "expand"), "") for name, command in also.items()}
                 print(f"--- {part}, {layout}: cycles for a byte")
-                results[part][layout] = in_memory(files, {**programs, **more})
+                tables[layout] = in_memory(files, {**programs, **more})
+            store(part, tables)
     if "threads" in parts:
-        results["threads"] = threads(["tiny", "twitter", "citm_catalog", "canada", "semanticscholar-corpus", "large"])
+        store("threads", threads(["tiny", "twitter", "citm_catalog", "canada", "semanticscholar-corpus", "large"]))
     if "command" in parts:
-        results["command"] = command(["tiny", "twitter", "citm_catalog", "canada", "large"])
-    stored.write_text(json.dumps(results, separators=(",", ":")) + "\n")
+        store("command", command(["tiny", "twitter", "citm_catalog", "canada", "large"]))
     if "report" in parts:
-        (out / "report.md").write_text(report(results) + "\n")
-        print(out / "report.md")
+        (here / "RESULTS.md").write_text(HEAD.format(**results["machine"]) + report(results) + "\n")
+        print(here / "RESULTS.md")
 
 
 if __name__ == "__main__":

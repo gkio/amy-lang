@@ -22,8 +22,8 @@ export struct Style { width: i64 | null, biome: bool }
 /// The result is these texts one after another. `part` is how long a part is: with less, cutting would take a larger
 /// share of the time, and with more, short texts would not keep all processors busy.
 export function format(text: string, style: Style, part: i64 = 65536): Formatted[] throws {
-  // Waking up other threads takes time as well.
-  if (text.length >= part * 4) {
+  // Waking up other threads takes about as long as formatting half a megabyte.
+  if (text.length >= part * 16) {
     const parts = formatParts(text, style, part)
     if (parts != null) return parts
   }
