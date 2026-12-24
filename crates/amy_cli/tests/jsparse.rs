@@ -253,8 +253,12 @@ fn readme() {
     std::fs::create_dir_all(&folder).unwrap();
     let _ = std::os::unix::fs::symlink(root.join("apps/jsparse"), folder.join("jsparse"));
     let text = std::fs::read_to_string(root.join("apps/jsparse/README.md")).unwrap();
-    let program = text.split("```ts\n").nth(1).unwrap().split("```").next().unwrap();
-    std::fs::write(folder.join("names.amy"), program).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("run").arg(folder.join("names.amy")).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "add\n", "{}", String::from_utf8_lossy(&output.stderr));
+    let file = folder.join("sum.ts");
+    std::fs::write(&file, "a + b").unwrap();
+    for (block, expected) in text.split("```ts\n").skip(1).zip(["add\n", "6\n"]) {
+        let program = folder.join("example.amy");
+        std::fs::write(&program, block.split("```").next().unwrap()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("run").arg(program).arg(&file).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{}", String::from_utf8_lossy(&output.stderr));
+    }
 }

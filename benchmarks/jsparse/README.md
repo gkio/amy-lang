@@ -140,7 +140,7 @@ the 1,555. The others need scopes or types, or are wrong only in a comment for J
 **Real projects, compared with Oxc.** VS Code 1.105.0: 6,203 files, 4 differ, since they have two parameters with the same name in strict
 code, which Oxc leaves to its second pass. A private project: 39,350 files, none differs.
 
-**Damaged programs:** 535,100 in the last run, no crash and no access to memory that is not its own.
+**Damaged programs:** 467,900 in the last run, no crash and no access to memory that is not its own.
 
 ## What did not help
 
@@ -156,7 +156,10 @@ Percentages are the cycles for `typescript.js` compared with those of SWC Next, 
 | Words and signs in one way without conditions | 96 → 114 % |
 | No counter for the depth | 3 % fewer instructions, the same time |
 | Building small functions such as `leaf`, `close`, `accept` or `scan` into their callers | nothing that repeats |
+| A copy of `next` in the 8 places that are run most | 1 to 2 % less time: taken. In more places, or in all of them: nothing more |
+| Taking `?.`, templates, `!` and types out of the two busiest functions | nothing that repeats |
 | Asking for `.` and `(` before the jump over a table that follows each value | nothing |
+| In `check`: one condition for names and all other nodes instead of two | 3 to 4 % more for parsing and checking |
 | Other settings of LLVM | 1 % at most |
 | Building more functions into others in general | 3 to 10 % less time, but a program of 820 instead of 358 KB: not taken |
 | Letting LLVM know from a run which way each condition goes | 82 to 91 % in four files, 76 % in `react.js`: Amy cannot do that yet, see [#31](https://github.com/gkio/amy-lang/issues/31) |

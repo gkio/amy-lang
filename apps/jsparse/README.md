@@ -36,6 +36,24 @@ for (const name of functions(tree)) print(name)              // add
 | `check(tree, language)` | What else is wrong, or `null`: see [below](#what-is-wrong). It returns `tree.problem` too, so one question is enough. |
 | `toJson(tree, typescript, parens)` | The tree as ESTree JSON. With `typescript`, it is as TypeScript-ESLint makes it, otherwise as Acorn does. `parens` keeps parentheses as nodes. |
 
+**Many files** are read on all cores at once, since a parser shares nothing with another:
+
+```ts
+import { readFile } from "fs"
+import { args } from "process"
+import { parse } from "./jsparse/parse"
+import { Goal, Language } from "./jsparse/scan"
+
+function size(path: string): i64 throws { return parse(try readFile(path), Language.Tsx, Goal.Either).nodes.length }
+
+let nodes = 0
+for (const count of try args().parallelMap(path => try size(path))) nodes += count
+print(nodes)
+```
+
+On the 8 fast cores of an M1 Max, that is 4 to 5 times as fast as one thread: 65 instead of 275 ms for the 6,203 files of VS Code,
+with reading them. One file is always read by one thread, as what a `/` means depends on everything in front of it.
+
 `Language` is `JavaScript`, `Jsx`, `TypeScript`, `Tsx` or `Declarations` (`.d.ts`). `Goal` is `Script`, `Module`, or `Either`:
 then a text is a module if it imports or exports something. There is no other setting.
 
