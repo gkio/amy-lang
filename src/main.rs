@@ -50,6 +50,8 @@ const USAGE: &str = "usage:
   --sanitize, right after the command, makes the program report invalid memory accesses and
   memory it never freed. It runs slower and is meant for testing `unsafe` code.
   --sanitize=thread makes it report memory that several threads use at once while one changes it.
+  --cpu=native, right after `build`, uses all that this processor can do, and --cpu=x86-64-v3 what processors of
+  that kind can. The program does not run on older ones. Without it, it runs on every one.
 ";
 
 /// The compiler recurses over syntax trees, whose depth the parser bounds. This is enough stack
@@ -74,6 +76,11 @@ fn main() -> ExitCode {
     if mode != Mode::Fast {
         args.remove(1);
     }
+    // Not for `run`: a folder with kept programs can be shared with a machine that has another processor.
+    let cpu = args.get(1).filter(|_| args[0] == "build").and_then(|arg| arg.strip_prefix("--cpu=")).filter(|name| !name.is_empty());
+    if cpu.is_some() {
+        args.remove(1);
+    }
     // For programs that are compiled more often than they run for long.
     let soon = if mode == Mode::Fast { Mode::Quick } else { mode };
     let result = match args[..] {
@@ -84,8 +91,8 @@ fn main() -> ExitCode {
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
         ["test"] => test::test(None, soon),
         ["test", path] if !path.starts_with('-') => test::test(Some(path), soon),
-        ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
-        ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["build", file] => build(file, mode, cpu, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
+        ["build", file, "-o", output] => build(file, mode, cpu, Path::new(output)).map(|()| ExitCode::SUCCESS),
         ["profile", ref rest @ ..] => Ok(profile::main(rest)),
         ["lsp"] | ["lsp", "--stdio"] => Ok(lsp::serve()),
         // Not for people: one of the processes that work for the one above.
@@ -109,9 +116,12 @@ fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, Strin
     on_big_stack(|| build::compile(file, mode, loads))
 }
 
-fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
+fn build(file: &str, mode: Mode, cpu: Option<&str>, output: &Path) -> Result<(), String> {
     let Generated { ir, libraries, .. } = compile(file, mode, &mut Vec::new())?;
-    build::finish(build::start(&mut build::clang(mode), output, &libraries)?, &ir)
+    let mut clang = build::clang(mode);
+    // On ARM, `-march` takes the version of the architecture.
+    clang.args(cpu.map(|name| format!("{}={name}", if cfg!(target_arch = "aarch64") { "-mcpu" } else { "-march" })));
+    build::finish(build::start(&mut clang, output, &libraries)?, &ir)
 }
 
 fn run(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String> {

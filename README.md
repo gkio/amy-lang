@@ -82,6 +82,7 @@ amy run hello.amy
 | `amy lsp` | answer an editor while you type |
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks, and `--sanitize=thread` data races.
+`amy build --cpu=native` makes a program for this processor, which can be faster but does not run on older ones.
 
 ### In VS Code
 

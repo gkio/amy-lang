@@ -331,3 +331,47 @@ Patterns as parameters are one line more in the body. `a | b` inside a pattern: 
 **Checked.** 14 cases, most of them of what is refused. The random programs of `ownership_fuzz.rs` take structs, tuples and unions apart in
 all three ways, move and refill single parts, and use conditions. On the way, `p.tags = f(p)` was found to read freed memory, also before
 this work. It is refused now (`fail_assign_moved.amy`).
+
+## 10. Vectors and a choice of processor
+
+**Decision.** No vector type. `amy build --cpu=...`, and `fma` by name.
+
+The issue asks to measure four loops with vectors in LLVM IR first, and to build the type if two become twice as fast. Against the loop
+as anyone writes it, all four do. But a loop over a fixed array (section 4) does as well. LLVM makes the same vectors of it,
+and the results are the same bit by bit. CPU time in ms, least and median, load 9:
+
+| | one by one | lanes in `T[N]` | vectors in IR | lanes, `x86-64-v3` | vectors, `x86-64-v3` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| product of 1,024 pairs of `f64`, 300,000 times | 318 / 391 | 90 / 128 | 86 / 120 | 56 / 88 | 57 / 72 |
+| sum of 4,096 `f32`, 100,000 times | 461 / 602 | 33 / 59 | 32 / 43 | 30 / 38 | 32 / 48 |
+| a byte in 65,536, 10,000 times | 261 / 382 | 28 / 44 | 29 / 33 | 21 / 43 | 17 / 23 |
+| Mandelbrot, 1,200 x 800 | 116 / 253 | 39 / 79 | 44 / 129 | 33 / 62 | 35 / 48 |
+
+So a type would bring nothing that can be measured, and cost one in the checker, the layout and both ways to machine code. It is worth
+another look when a program needs what such a loop cannot say, such as moving bytes around by a table.
+
+The same loops in other languages (`benchmarks/lanes`), all with equal results, load 12 to 17:
+
+| CPU ms, least / median | Amy | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: |
+| product, one by one | 333 / 407 | 492 / 611 | 446 / 655 | 423 / 528 |
+| product, lanes | 81 / 89 | 104 / 122 | 488 / 554 | 801 / 1,011 |
+| sum, one by one | 574 / 616 | 443 / 773 | 577 / 1,011 | 591 / 796 |
+| sum, lanes | 32 / 36 | 36 / 55 | 329 / 643 | 881 / 1,015 |
+| byte, one by one | 235 / 433 | 402 / 436 | 1,219 / 1,787 | 762 / 1,439 |
+| byte, lanes | 27 / 38 | 34 / 40 | 1,246 / 1,952 | 1,639 / 2,624 |
+| Mandelbrot, one by one | 115 / 214 | 137 / 221 | 141 / 248 | 275 / 438 |
+| Mandelbrot, lanes | 44 / 104 | 37 / 62 | 101 / 217 | 220 / 482 |
+| memory, most of all | 1.2 MiB | 2.0 MiB | 2.5 MiB | 28.5 MiB |
+
+Amy and Rust use the same LLVM, so differences between them are noise. Bun's time has 20 to 30 ms for its start in it.
+
+**`--cpu`** is only for `amy build`. `amy run` keeps programs in a folder that can be shared with a machine that has another processor. Without
+it, programs run on every processor of the kind, as before: older programs are built with the same command.
+
+**The same floats everywhere.** LLVM joins `a * b + c` only where it is allowed to, and Amy never allows it. A test builds one program for the
+oldest processor, for this one and without a word, and compares (`are_the_same_on_every_processor`). All 621 cases give the same output with
+`x86-64-v3`, and the ARM code of `lanes.amy` has 34 lines with vectors and none that joins. Go does join them on ARM,
+[unless there is a conversion](https://go.dev/ref/spec#Floating_point_operators) around the product.
+
+**Not tried on a real ARM processor**: there was none.

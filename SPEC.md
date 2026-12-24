@@ -408,6 +408,28 @@ print(unit.cells.length)         // 4
 - `T[4]` and `T[5]` are different types. A function cannot be generic over the length; let it take a `T[]`.
 - As a whole, it moves like a struct. Give a function `mut cells: i64[8]` to have it fill one.
 
+**Several items at once.** Processors can calculate with a few numbers in one step. There is no type for that. A loop over a few items
+with one result for each of their places is enough, and gives the same numbers on every processor:
+
+```ts
+function sum(xs: f64[]): f64 {
+  let lanes: f64[8]
+  let i = 0
+  for (; i + 8 <= xs.length; i += 8) {
+    const part = xs.slice(i, i + 8)
+    for (let k = 0; k < 8; k++) lanes[k] += part[k]
+  }
+  let all = 0.0
+  for (const lane of lanes) all += lane
+  for (; i < xs.length; i++) all += xs[i]
+  return all
+}
+```
+
+With `f32`, this is more than ten times as fast as adding one after the other. The compiler cannot do it by itself, since floats added in
+another order give another result. For whole numbers it does, so a simple loop is fine. `amy build --cpu=native` uses all that this processor can do,
+and `--cpu=x86-64-v3` what those since about 2013 can. The program then does not run on older ones.
+
 One takes at most 64 KiB, a quarter of the stack of a [light task](#light-tasks). A program whose stack is full ends, and
 never writes past it. JavaScript has nothing like this: even a `Uint8Array` is an object with memory elsewhere.
 
@@ -1382,6 +1404,7 @@ and only shown as `…`. It never calls a `format` of the program.
 | `exp(x)`, `log(x)` | the natural logarithm |
 | `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)` | |
 | `min(a, b)`, `max(a, b)` | |
+| `fma(x, y, z)` | `x * y + z`, rounded once instead of twice; nothing else in a program is ever joined like that |
 
 - They are the functions of the C library of the system, so the last digit can differ between systems. `sqrt`, `floor`,
   `ceil`, `round`, `abs`, `min` and `max` are exact everywhere.
