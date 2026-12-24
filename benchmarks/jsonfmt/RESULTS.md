@@ -221,13 +221,14 @@ The time that goes by, from standard input to nowhere, and the most memory.
 | Biome | 11.7 ms (3.2×), 12 MiB | 26.4 ms (6.2×), 21 MiB | 43.2 ms (8.7×), 39 MiB | 137.1 ms (24.0×), 98 MiB | 1290.0 ms, 612 MiB ² |
 | Prettier | 72.5 ms (20.1×), 28 MiB | 196.1 ms (48.3×), 141 MiB | 315.0 ms (66.6×), 195 MiB | 608.3 ms (111.9×), 321 MiB | 5000.6 ms, 2685 MiB ² |
 
-## 300 small files
+## Several files in one process
 
-The time until all are formatted. Amy starts a process for each and uses one processor.
+The time until all are formatted in place, the most memory, and how many files have the same bytes as Amy's.
 
-| At 80 columns | Time | Same as Amy |
-| --- | ---: | ---: |
-| Amy, 300 processes | 854 ms | 300 |
-| Oxfmt | 61 ms | 300 |
-| Biome | 27 ms | 300 |
+| At 80 columns | 300 small files, 0.1 MB | 5000 small files, 1.9 MB | The files from above, 33.5 MB |
+| --- | ---: | ---: | ---: |
+| Amy | 9.9 ms, 2 MiB, 300 | 83.0 ms, 2 MiB, 5000 | 19.9 ms, 48 MiB, 24 |
+| Amy, one thread | 18.8 ms (1.9×), 2 MiB, 300 | 247.3 ms (3.0×), 2 MiB, 5000 | 72.7 ms (3.7×), 33 MiB, 24 |
+| Oxfmt | 61.8 ms (6.2×), 26 MiB, 300 | 320.8 ms (3.9×), 29 MiB, 5000 | 131.7 ms (6.6×), 467 MiB, 22 |
+| Biome | 27.0 ms (2.7×), 17 MiB, 300 | 285.9 ms (3.4×), 45 MiB, 5000 | 368.5 ms (18.5×), 548 MiB, 22 |
 

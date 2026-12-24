@@ -1,0 +1,83 @@
+//! The two things that a WebSocket server has to say: the answer to the handshake, and text (RFC 6455).
+
+import { textOf } from "./url"
+
+/// What `Sec-WebSocket-Accept` has to be for the key of a client.
+export function acceptKey(key: string): string {
+  return base64(sha1(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`))
+}
+
+/// One message of text, unmasked as servers send it.
+export function textFrame(text: string): string {
+  const head: u8[] = [129]
+  if (text.length < 126) head.push(text.length as u8)
+  else {
+    const size = text.length < 65536 ? 2 : 8
+    head.push(size == 2 ? 126 : 127)
+    for (let i = size - 1; i >= 0; i--) head.push(((text.length >> (i * 8)) & 255) as u8)
+  }
+  let frame = textOf(head)
+  frame.push(text)
+  return frame
+}
+
+function sha1(text: string): u8[] {
+  const data: u8[] = []
+  for (const byte of text.bytes()) data.push(byte)
+  data.push(128)
+  while (data.length % 64 != 56) data.push(0)
+  for (let i = 7; i >= 0; i--) data.push((((text.length * 8) >> (i * 8)) & 255) as u8)
+
+  const h: u32[] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+  let w: u32[80]
+  for (let block = 0; block < data.length; block += 64) {
+    for (let i = 0; i < 16; i++) {
+      const at = block + i * 4
+      w[i] = (data[at] as u32) << 24 | (data[at + 1] as u32) << 16 | (data[at + 2] as u32) << 8 | data[at + 3] as u32
+    }
+    for (let i = 16; i < 80; i++) w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotateLeft(1)
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    for (let i = 0; i < 80; i++) {
+      let f: u32 = b ^ c ^ d
+      let k: u32 = i < 40 ? 0x6ed9eba1 : 0xca62c1d6
+      if (i < 20) { f = (b & c) | ((b ^ 0xffffffff) & d); k = 0x5a827999 }
+      else if (i >= 40 && i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc }
+      const next = a.rotateLeft(5) + f + e + k + w[i]
+      e = d
+      d = c
+      c = b.rotateLeft(30)
+      b = a
+      a = next
+    }
+    h[0] += a
+    h[1] += b
+    h[2] += c
+    h[3] += d
+    h[4] += e
+  }
+  const out: u8[] = []
+  for (const word of h) {
+    for (let i = 3; i >= 0; i--) out.push(((word >> (i as u32 * 8)) & 255) as u8)
+  }
+  return out
+}
+
+function base64(bytes: u8[]): string {
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  let out = ""
+  for (let i = 0; i < bytes.length; i += 3) {
+    const left = bytes.length - i
+    let group = (bytes[i] as i64) << 16
+    if (left > 1) group |= (bytes[i + 1] as i64) << 8
+    if (left > 2) group |= bytes[i + 2] as i64
+    for (let k = 0; k < 4; k++) {
+      const value = (group >> (18 - k * 6)) & 63
+      out += k <= left ? letters.slice(value, value + 1) : "="
+    }
+  }
+  return out
+}

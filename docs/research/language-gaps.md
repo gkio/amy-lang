@@ -528,7 +528,7 @@ Only what a program in this repository lacks was built. Two did:
 
 | Program | What it lacked | What was added |
 | --- | --- | --- |
-| `examples/jsonfmt` | all of standard input, and an error at once if the output cannot be written. It declared C's `read` and `write` for that | `readInput()`, `writeOutput(text)` |
+| `apps/jsonfmt` | all of standard input, and an error at once if the output cannot be written. It declared C's `read` and `write` for that | `readInput()`, `writeOutput(text)` |
 | `examples/wc.amy` | files larger than the memory: 211 MB for one of 220 MB | `openFile(path)`, `file.read(mut text)` |
 
 - **`readInput` begins where the program before stopped.** `readFile` goes to the start of a file first, which would be wrong for `(read line; amyjsonfmt) < file`.
@@ -573,8 +573,8 @@ that needs them. A chunked body is refused with the status 501, as before. Sever
 
 **Nothing was built.** No program here has a queue, a heap or a sorted map, or a map that is used as a set:
 
-- `examples/calls` is the largest one, with 10 files. Over 994 files of npm, with 20,648 lines as its result, 2.4 % of its time is in `Map`. Its two searches through arrays, `searched.includes(place)` and `items.findIndex(…)`, did not show in 382 samples.
-- `examples/jsonfmt` has stacks, for which `push` and `pop` are enough. The dungeon sorts all it draws, every time.
+- `apps/calls` is the largest one, with 10 files. Over 994 files of npm, with 20,648 lines as its result, 2.4 % of its time is in `Map`. Its two searches through arrays, `searched.includes(place)` and `items.findIndex(…)`, did not show in 382 samples.
+- `apps/jsonfmt` has stacks, for which `push` and `pop` are enough. The dungeon sorts all it draws, every time.
 - The light tasks have a heap for their time limits. It has to know where each task is in it, to take one out of the middle. A `Heap<T>` for everybody would not have that.
 - Light tasks whose wait is over are linked to each other, so a `Deque<T>` would add memory.
 
@@ -605,7 +605,7 @@ differences of less than a third say nothing here. No program that existed befor
 | `lines` | 181 / 314 | 229 / 293 | 212 / 413 |
 | `text` | 461 / 626 | 460 / 553 | 455 / 530 |
 | `wc`, whole file | 174 / 214 | 152 / 209 | 175 / 205 |
-| `examples/calls`, npm | 186 / 395 | 194 / 328 | 169 / 244 |
+| `apps/calls`, npm | 186 / 395 | 194 / 328 | 169 / 244 |
 | light tasks: 1,000,000 messages | 159 / 276 | 156 / 250 | 153 / 199 |
 | light tasks: start 200,000 | 901 / 1421 | 438 / 593 | 470 / 510 |
 | tasks: `fib 27` | 26 / 105 | 24 / 55 | 27 / 90 |
@@ -613,7 +613,7 @@ differences of less than a third say nothing here. No program that existed befor
 **Size of programs** that use nothing new, in bytes: `hello` 16,528 → 16,656, `sort` 31,552 → 31,648, `text` 44,160 → 44,256, `tasks` 67,112 → 67,192, `calls` 286,320 → 298,984. `main` alone has 298,944 for the last one.
 Light tasks: 131,176 → 147,792 (`main`: 143,696), since time limits are part of how they wait.
 
-**The compiler** has 5,224,560 → 6,253,432 bytes (`main`: 5,738,312). To check a program and write its IR, it needs about 0.5 MiB more than `main`: 12.8 → 13.3 MiB and 128 → 140 ms for `examples/calls`, 7.3 → 8.0 MiB and 36 → 38 ms for `hello`.
+**The compiler** has 5,224,560 → 6,253,432 bytes (`main`: 5,738,312). To check a program and write its IR, it needs about 0.5 MiB more than `main`: 12.8 → 13.3 MiB and 128 → 140 ms for `apps/calls`, 7.3 → 8.0 MiB and 36 → 38 ms for `hello`.
 
 **On a quiet computer.** `benchmarks/compare.py` ran in CI (AMD EPYC, 15 runs in turns) with `0cfd03f` and `71089cd`, which has this work and some more of `main`. On
 average, programs are 1.01× slower: `lines` is 1.08× faster, `sieve` 1.10×, `strings` 1.09× and `matrix` 1.03× slower, and the other five have no clear change. The LLVM IR

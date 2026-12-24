@@ -9,7 +9,7 @@ branches go, with other input than what is measured where there is any. Programs
 processor cycles outside of the kernel, without those of the start. Needs macOS.
 
 It takes the JSON files that `json/run.py` and `jsonfmt/run.py` have downloaded. CALLS names two folders with TypeScript for
-`examples/calls`: the one to measure and the one to record with."""
+`apps/calls`: the one to measure and the one to record with."""
 import json
 import os
 import re
@@ -62,7 +62,7 @@ def programs():
                 yield f"format {name} {layout}", formatter, [layout, 80, 1, rounds, files[name], "/dev/null"], recorded
     if "CALLS" in os.environ:
         measured, recorded = os.environ["CALLS"].split(":")
-        yield "calls", root / "examples/calls/main.amy", [measured, "nothing_has_this_name"], [[recorded, "nothing_has_this_name"]]
+        yield "calls", root / "apps/calls/main.amy", [measured, "nothing_has_this_name"], [[recorded, "nothing_has_this_name"]]
     threads = root / "benchmarks/parallel/parallel.amy"
     yield "parallel", threads, ["rising", 100000, 5, "parallel"], [["even", 100000, 2, "parallel"], ["even", 100000, 2, "serial"]]
 

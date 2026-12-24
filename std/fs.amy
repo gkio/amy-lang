@@ -1,7 +1,7 @@
 //! Files.
 import { systemError } from "system";
 import { lastError, forgetError } from "system/errors";
-import { kindAt, nameAt } from "fs/system";
+import { kindAt, nameAt, modifiedAt, sizeAt } from "fs/system";
 
 extern function open(path: Ptr<u8>, flags: i32): i32;
 extern function creat(path: Ptr<u8>, mode: i32): i32;
@@ -11,6 +11,7 @@ extern function lseek(file: i32, offset: i64, from: i32): i64;
 extern function close(file: i32): i32;
 extern function access(path: Ptr<u8>, mode: i32): i32;
 extern function unlink(path: Ptr<u8>): i32;
+extern function stat(path: Ptr<u8>, to: Ptr<i64>): i32;
 extern function opendir(path: Ptr<u8>): Ptr<u8>;
 extern function readdir(folder: Ptr<u8>): Ptr<u8>;
 extern function closedir(folder: Ptr<u8>): i32;
@@ -110,6 +111,24 @@ export function writeFile(path: string, text: string) throws {
 export function exists(path: string): bool {
   // 0 is F_OK.
   try { const name = cText(path); unsafe { return access(name._bytes._items, 0) == 0; } } catch { return false; }
+}
+
+/// The size in bytes, and when the content was last changed, in nanoseconds since 1970.
+export struct FileInfo { size: i64, modified: i64 }
+
+/// What the system knows of a file, without opening it. `null` if there is none.
+export function fileInfo(path: string): FileInfo | null {
+  let found: i64[32];
+  // The path for C, without memory of its own: this may be asked about thousands of files many times a second. No system
+  // takes a longer one.
+  let name: u8[4096];
+  if (path.length >= 4096) return null;
+  for (let i = 0; i < path.length; i++) {
+    if (path[i] == 0) return null;
+    name[i] = path[i];
+  }
+  unsafe { if (stat(__address(name[0]), __address(found[0])) != 0) return null; }
+  return { size: found[sizeAt], modified: found[modifiedAt] * 1000000000 + found[modifiedAt + 1] };
 }
 
 /// Deletes a file.

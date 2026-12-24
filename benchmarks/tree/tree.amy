@@ -1,0 +1,43 @@
+// `examples/tree.amy` with threads: every folder is mapped with `parallelMap`, also inside of others, and the scheduler
+// shares them out. `AMY_WORKERS` says among how many threads.
+import { readFolder, FolderEntry } from "fs"
+import { args, quit } from "process"
+
+function isExcluded(name: string): bool {
+  return ["node_modules", "dist", "build", ".git", ".pnpm-store", ".worktrees", ".crush", ".turbo"].includes(name)
+}
+function entriesOf(path: string): FolderEntry[] throws {
+  let shown: FolderEntry[] = []
+  for (const entry of try readFolder(path)) {
+    if (!entry.isFolder || !isExcluded(entry.name)) shown.push({ name: entry.name, isFolder: entry.isFolder })
+  }
+  shown.sort((a, b) => a.name < b.name ? -1 : 1)
+  return shown
+}
+
+/// What there is in a folder, as text and as numbers.
+struct Shown { text: string, folders: i64, files: i64, failed: i64 }
+
+function show(path: string, indent: string): Shown {
+  let entries: FolderEntry[] = []
+  try { entries = entriesOf(path) } catch (e) { return { text: `${indent}└── [${e}]\n`, folders: 0, files: 0, failed: 1 } }
+  const inside = entries.parallelMap((entry, i) => {
+    const none: Shown = { text: "", folders: 0, files: 0, failed: 0 }
+    return entry.isFolder ? show(`${path}/${entry.name}`, `${indent}${i == entries.length - 1 ? "    " : "│   "}`) : none
+  })
+  let all: Shown = { text: "", folders: 0, files: 0, failed: 0 }
+  for (let i = 0; i < entries.length; i++) {
+    all.text += `${indent}${i == entries.length - 1 ? "└── " : "├── "}${entries[i].name}${entries[i].isFolder ? "/" : ""}\n${inside[i].text}`
+    if (entries[i].isFolder) all.folders++; else all.files++
+    all.folders += inside[i].folders
+    all.files += inside[i].files
+    all.failed += inside[i].failed
+  }
+  return all
+}
+
+const given = args()
+const root = given.length > 0 ? given[0] : "."
+const all = show(root, "")
+print(`${root}\n${all.text}\n${all.folders} folders, ${all.files} files`)
+if (all.failed > 0) quit(1)

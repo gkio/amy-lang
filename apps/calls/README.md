@@ -4,7 +4,7 @@ The largest program in Amy so far: 2,400 lines that read a JavaScript or TypeScr
 uses, as a tree, or who uses it.
 
 ```sh
-amy build examples/calls/main.amy -o calls
+amy build apps/calls/main.amy -o calls
 ./calls vscode/src localize
 ./calls vscode/src localize --users --depth 2
 ./calls vscode/src --list

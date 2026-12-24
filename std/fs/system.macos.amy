@@ -2,3 +2,6 @@
 
 export const kindAt = 20;
 export const nameAt = 21;
+/// Where `stat` puts the time of the last change, in seconds and then nanoseconds, and the size, counted in 8 bytes.
+export const modifiedAt = 6;
+export const sizeAt = 12;

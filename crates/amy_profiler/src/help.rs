@@ -298,7 +298,7 @@ pub const UNUSED: &[Unused] = &[
     },
 ];
 
-const NO_BRANCHES: &str = "code without branches, or first an index of where things are and then a loop over it, as in examples/jsonfmt/index.amy";
+const NO_BRANCHES: &str = "code without branches, or first an index of where things are and then a loop over it, as in apps/jsonfmt/index.amy";
 
 /// Something that slows an instruction down, and what to do about it.
 pub struct Slowed {

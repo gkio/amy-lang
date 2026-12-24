@@ -1528,7 +1528,8 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 `value.toString()`.
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
-`readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`. `readInput(): string throws`
+`fileInfo(path): FileInfo | null` says how long a file is (`size`, in bytes) and when it was last changed (`modified`,
+nanoseconds since 1970) without opening it. `readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`. `readInput(): string throws`
 returns all of standard input once nobody can write to it any more. `writeOutput(text) throws` writes a text as it is, without a line
 break and without copying it first, and fails at once if that does not work. `print` only says so at the end of the program.
 

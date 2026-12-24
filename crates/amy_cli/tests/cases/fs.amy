@@ -1,4 +1,4 @@
-import { exists, openFile, readFile, remove, writeFile } from "fs"
+import { exists, fileInfo, openFile, readFile, remove, writeFile } from "fs"
 const path = "/tmp/amy-fs-case.txt";
 
 try writeFile(path, "one\ntwo\n");
@@ -44,9 +44,20 @@ print((try readFile(path)) == text);
 //= ENOENT: cannot open /none: No such file or directory
 //= 262144
 
+// What the system knows without opening it.
+{
+  const info = fileInfo(path);
+  if (info != null) print(`${info.size} ${info.modified > 1700000000000000000}`);
+  print(fileInfo("/tmp/amy-fs-case\0.txt") == null);
+}
+//= 262144 true
+//= true
+
 try remove(path);
 print(exists(path));
+print(fileInfo(path) == null);
 //= false
+//= true
 
 // Every error says what failed, with what and why, and has the name of the reason as its code.
 function read(path: string) { try { print(readFile(path).length); } catch (e) { print(`${e.code}: ${e}`); } }

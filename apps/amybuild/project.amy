@@ -1,0 +1,291 @@
+//! The files below one folder: what they import, what a browser gets for them, and what a change of one means.
+
+import { fileInfo, openFile, readFolder } from "fs"
+import { Graph, Change, Type } from "./graph"
+import { Found, Ref, scanPage, scanScript, scanStyle } from "./scan"
+import { decode, isExternal, joinPath, textOf, urlOf } from "./url"
+
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
+extern function free(memory: Ptr<u8>)
+extern function strlen(text: Ptr<u8>): i64
+
+/// Where a URL stands in a file, and whose it is.
+struct Place { start: i64, end: i64, target: i64 }
+
+struct State {
+  /// The path on disk.
+  file: string
+  loaded: bool = false
+  /// What `fileInfo` said when the file was read.
+  size: i64 = -1
+  modified: i64 = 0
+  /// For how many more looks the content is compared as well. A second write can leave size and time as they were.
+  recheck: i64 = 0
+  /// As the browser gets it next, but for the URLs.
+  content: string = ""
+  places: Place[] = []
+  /// Something is wrong that only reading it again can repair.
+  unresolved: bool = false
+  /// The browser was given an answer that it cannot use.
+  failed: bool = false
+  gone: bool = false
+  /// A change that was seen once. An editor may be half way through writing, so it has to be seen twice.
+  pending: bool = false
+  next: string = ""
+  nextGone: bool = false
+}
+
+/// A few looks after a change, so that it covers the coarsest clock of a file system.
+const RECHECKS = 4
+
+export struct Page { body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8" }
+
+export struct Project {
+  /// Without links, and without `/` at the end.
+  root: string
+  graph: Graph
+  states: State[] = []
+  errors: Map<i64, string>
+  buffer: string = ""
+  /// A file has changed and was seen only once, so it has to be looked at again soon.
+  unsettled: bool = false
+
+  /// The answer for the path of a request.
+  mut get(request: string): Page {
+    const path = joinPath("/", request)
+    // What starts with a dot is nobody's business: `.env`, `.git`.
+    if (path == null || decode(request).includes("/.")) return { body: "Not found", status: 404 }
+    let found = this.find(path)
+    if (found == null) found = this.find(path == "/" ? "/index.html" : `${path}/index.html`)
+    if (found == null) return { body: "Not found", status: 404 }
+    const id = this.module(found)
+    if (!this.states[id].loaded) this.load(id)
+    if (this.states[id].gone || !this.states[id].loaded) return { body: "Not found", status: 404 }
+    const type = mime(found)
+    if (this.errors.has(id)) {
+      this.states[id].failed = true
+      if (this.graph.modules[id].type != Type.Page) return { body: "see the page", status: 500 }
+    }
+    return { body: this.output(id), type }
+  }
+
+  /// Looks at every file that a browser has asked for, and says what the changes mean.
+  mut poll(): Change {
+    let change: Change = {}
+    this.unsettled = false
+    for (let id = 0; id < this.states.length; id++) {
+      if (!this.states[id].loaded) continue
+      const info = fileInfo(this.states[id].file)
+      if (info != null && !this.states[id].gone && !this.states[id].pending && !this.states[id].unresolved && this.states[id].recheck == 0
+        && info.size == this.states[id].size && info.modified == this.states[id].modified) continue
+      if (info != null) {
+        if (info.size != this.states[id].size || info.modified != this.states[id].modified) this.states[id].recheck = RECHECKS
+        this.states[id].size = info.size
+        this.states[id].modified = info.modified
+      }
+      if (this.states[id].recheck > 0) this.states[id].recheck--
+      const gone = info == null || !readInto(this.states[id].file, mut this.buffer)
+      const same = gone == this.states[id].gone && (gone || this.buffer == this.states[id].content)
+      if (same) {
+        this.states[id].pending = false
+        if (this.states[id].unresolved && !gone && this.analyze(id)) this.apply(id, mut change)
+        continue
+      }
+      const settled = this.states[id].pending && this.states[id].nextGone == gone && (gone || this.states[id].next == this.buffer)
+      if (!settled) {
+        this.states[id].pending = true
+        this.unsettled = true
+        this.states[id].nextGone = gone
+        this.states[id].next = this.buffer.clone()
+        continue
+      }
+      this.states[id].pending = false
+      this.states[id].gone = gone
+      if (gone) {
+        if (this.graph.modules[id].importers.length > 0 || this.graph.modules[id].entry) {
+          this.errors.set(id, `${this.graph.modules[id].path} was deleted`)
+        } else if (!this.graph.dropped(id)) change.reload = true
+        continue
+      }
+      this.states[id].content = this.buffer.clone()
+      if (this.analyze(id)) this.apply(id, mut change)
+    }
+    for (let id = 0; id < this.states.length; id++) if (this.graph.dropped(id)) this.errors.delete(id)
+    return change
+  }
+
+  /// All that is wrong now, or nothing.
+  problems(): string {
+    let all = ""
+    for (const [_, message] of this.errors) all += all == "" ? message.clone() : `\n\n${message}`
+    return all
+  }
+
+  url(id: i64): string { return urlOf(this.graph.modules[id].path, this.graph.modules[id].version) }
+
+  mut apply(id: i64, mut change: Change) {
+    if (this.states[id].failed) {
+      this.states[id].failed = false
+      change.reload = true
+    } else this.graph.change(id, mut change)
+  }
+
+  mut module(path: string): i64 {
+    const id = this.graph.id(path, typeOf(path))
+    if (id == this.states.length) this.states.push({ file: `${this.root}${path}` })
+    return id
+  }
+
+  mut load(id: i64) {
+    const info = fileInfo(this.states[id].file)
+    if (info != null) {
+      this.states[id].size = info.size
+      this.states[id].modified = info.modified
+      this.states[id].recheck = RECHECKS
+    }
+    if (!readInto(this.states[id].file, mut this.buffer)) return
+    this.states[id].loaded = true
+    this.states[id].gone = false
+    this.states[id].content = this.buffer.clone()
+    this.analyze(id)
+  }
+
+  /// Finds what a file imports. False, with an entry in `errors`, if it is broken. The graph then stays as it was.
+  mut analyze(id: i64): bool {
+    const type = this.graph.modules[id].type
+    const path = this.graph.modules[id].path.clone()
+    let found: Found = {}
+    if (type == Type.Script) scanScript(this.states[id].content, 0, mut found)
+    else if (type == Type.Style) scanStyle(this.states[id].content, mut found)
+    else if (type == Type.Page) scanPage(this.states[id].content, mut found)
+    this.states[id].unresolved = false
+    if (found.error != "") {
+      this.errors.set(id, `${path}:${found.error}`)
+      return false
+    }
+    found.refs.sort((a, b) => a.start - b.start)
+    const places: Place[] = []
+    const imports: i64[] = []
+    const accepts: i64[] = []
+    for (const ref of found.refs) {
+      if (isExternal(ref.spec)) continue
+      const bare = type == Type.Script && !ref.spec.startsWith("./") && !ref.spec.startsWith("../") && !ref.spec.startsWith("/")
+      const joined = joinPath(path, ref.spec)
+      let target: string | null = null
+      if (!bare && joined != null) {
+        target = this.find(joined)
+        if (target == null && type == Type.Script) target = this.find(`${joined}.js`)
+        if (target == null && type == Type.Script) target = this.find(`${joined}/index.js`)
+      }
+      if (target == null) {
+        this.states[id].unresolved = true
+        const why = bare ? "packages of npm are not supported yet" : "there is no such file"
+        this.errors.set(id, `${path}: cannot resolve "${ref.spec}": ${why}`)
+        return false
+      }
+      const to = this.module(target)
+      places.push({ start: ref.start, end: ref.end, target: to })
+      if (!imports.includes(to)) imports.push(to)
+      if (found.accepts.includes(ref.spec)) accepts.push(to)
+    }
+    this.errors.delete(id)
+    this.states[id].places = places
+    this.graph.link(id, imports, accepts, found.self)
+    return true
+  }
+
+  /// The content with the current URLs, and what connects it to this server.
+  output(id: i64): string {
+    const content = this.states[id].content
+    const type = this.graph.modules[id].type
+    let out = ""
+    let done = 0
+    if (type == Type.Page) {
+      const head = content.indexOf("<head>")
+      const doctype = content.startsWith("<!") ? (content.indexOf(">") ?? -1) + 1 : 0
+      done = head == null ? doctype : head + 6
+      out.push(content.slice(0, done))
+      out.push(`<script type="module" src="/@amybuild/client.js"></script>`)
+    }
+    // On one line with what follows, so that lines keep their numbers.
+    if (type == Type.Script && content.includes("import.meta.hot")) {
+      const path = JSON.stringify(this.graph.modules[id].path)
+      out.push(`import { createHot as __createHot } from "/@amybuild/client.js";import.meta.hot = __createHot(${path});`)
+    }
+    // A broken file keeps the places of its last good version, which mean nothing now.
+    if (!this.errors.has(id)) {
+      for (const place of this.states[id].places) {
+        out.push(content.slice(done, place.start))
+        out.push(this.url(place.target))
+        done = place.end
+      }
+    }
+    out.push(content.slice(done, content.length))
+    return out
+  }
+
+  /// `path`, if it is a file that is really below the root.
+  find(path: string): string | null {
+    const file = `${this.root}${path}\0`
+    let inside = false
+    const bytes = file.bytes()
+    unsafe {
+      const real = realpath(__address(bytes[0]), null)
+      if (real == null) return null
+      const text = __text(real, strlen(real))
+      inside = text.startsWith(this.root) && text.length > this.root.length && text[this.root.length] == "/"
+        && !text.slice(this.root.length, text.length).includes("/.")
+      free(real)
+    }
+    if (!inside || isFolder(file.slice(0, file.length - 1))) return null
+    return path.clone()
+  }
+}
+
+/// A project of the files below `folder`, which has to exist.
+export function openProject(folder: string): Project throws {
+  const name = `${folder}\0`
+  const bytes = name.bytes()
+  unsafe {
+    const real = realpath(__address(bytes[0]), null)
+    if (real == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
+    const root = __text(real, strlen(real)).clone()
+    free(real)
+    return { root, graph: { ids: new Map() }, errors: new Map() }
+  }
+}
+
+function isFolder(path: string): bool {
+  try {
+    readFolder(path)
+    return true
+  } catch { return false }
+}
+
+/// Reads a file into memory that is used again and again. False if it cannot be read.
+function readInto(path: string, mut text: string): bool {
+  text.clear()
+  try {
+    let file = try openFile(path)
+    while (try file.read(mut text) > 0) {}
+    return true
+  } catch { return false }
+}
+
+function typeOf(path: string): Type {
+  if (path.endsWith(".js") || path.endsWith(".mjs")) return Type.Script
+  if (path.endsWith(".css")) return Type.Style
+  if (path.endsWith(".html")) return Type.Page
+  return Type.Other
+}
+
+function mime(path: string): string {
+  const types = [
+    [".html", "text/html; charset=utf-8"], [".js", "text/javascript; charset=utf-8"], [".mjs", "text/javascript; charset=utf-8"],
+    [".css", "text/css; charset=utf-8"], [".json", "application/json"], [".svg", "image/svg+xml"], [".png", "image/png"],
+    [".jpg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"], [".ico", "image/x-icon"], [".woff2", "font/woff2"],
+    [".wasm", "application/wasm"], [".txt", "text/plain; charset=utf-8"],
+  ]
+  for (let i = 0; i < types.length; i++) if (path.endsWith(types[i][0])) return types[i][1].clone()
+  return "application/octet-stream"
+}

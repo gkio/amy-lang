@@ -1,0 +1,123 @@
+//! Who imports whom, and what a change means for a page that runs. Pure: no files, no connections.
+//!
+//! A module is a number and keeps it for good, and so does its version: the browser never loads a URL twice.
+
+export enum Type { Script, Style, Page, Other }
+
+export struct Module {
+  path: string
+  type: Type
+  version: i64 = 0
+  imports: i64[] = []
+  importers: i64[] = []
+  accepts: i64[] = []
+  selfAccepts: bool = false
+  /// A page loads it itself.
+  entry: bool = false
+  /// Something has imported it at some time.
+  linked: bool = false
+}
+
+/// The module `boundary` takes the new version of `path`.
+export struct Update { boundary: i64, path: i64 }
+
+export struct Change {
+  /// No module can take it.
+  reload: bool = false
+  updates: Update[] = []
+  /// Style sheets of pages that have to be loaded again.
+  styles: i64[] = []
+  /// Modules whose new version is going to run.
+  replaced: i64[] = []
+}
+
+export struct Graph {
+  modules: Module[] = []
+  ids: Map<string, i64>
+
+  mut id(path: string, type: Type): i64 {
+    const known = this.ids.get(path)
+    if (known != null) return known
+    const id = this.modules.length
+    this.modules.push({ path: path.clone(), type })
+    this.ids.set(path.clone(), id)
+    return id
+  }
+
+  mut link(id: i64, own imports: i64[], own accepts: i64[], selfAccepts: bool) {
+    for (const old of this.modules[id].imports) {
+      const at = this.modules[old].importers.indexOf(id)
+      if (at == null) continue
+      this.modules[old].importers.swap(at, this.modules[old].importers.length - 1)
+      this.modules[old].importers.pop()
+    }
+    for (const target of imports) {
+      if (!this.modules[target].importers.includes(id)) this.modules[target].importers.push(id)
+      this.modules[target].linked = true
+      if (this.modules[id].type == Type.Page) this.modules[target].entry = true
+    }
+    this.modules[id].imports = imports
+    this.modules[id].accepts = accepts
+    this.modules[id].selfAccepts = selfAccepts
+  }
+
+  /// Nothing imports it any more, so it is not part of the page that a reload would make.
+  dropped(id: i64): bool {
+    const module = this.modules[id]
+    return module.linked && !module.entry && module.importers.length == 0
+  }
+
+  /// What the running page has to do because `id` has changed. Gives new versions to all that has to be loaded again.
+  mut change(id: i64, mut change: Change) {
+    if (this.modules[id].type == Type.Style) {
+      let seen: i64[] = []
+      this.restyle(id, mut seen, mut change)
+      return
+    }
+    let above: i64[] = []
+    if (!this.climb(id, mut above, mut change)) change.reload = true
+  }
+
+  /// Looks for who accepts the change, on every way up from `id`. False if there is a way without one.
+  mut climb(id: i64, mut above: i64[], mut change: Change): bool {
+    // A cycle would leave some of it with the old modules and some with new ones.
+    if (above.includes(id)) return false
+    if (!change.replaced.includes(id)) {
+      this.modules[id].version++
+      change.replaced.push(id)
+    }
+    if (this.dropped(id)) return true
+    if (this.modules[id].selfAccepts) {
+      add(mut change.updates, id, id)
+      return true
+    }
+    if (this.modules[id].entry || this.modules[id].importers.length == 0) return false
+    above.push(id)
+    const importers = this.modules[id].importers.map(x => x)
+    for (const importer of importers) {
+      if (this.modules[importer].accepts.includes(id)) add(mut change.updates, importer, id)
+      else if (!this.climb(importer, mut above, mut change)) return false
+    }
+    above.pop()
+    return true
+  }
+
+  mut restyle(id: i64, mut seen: i64[], mut change: Change) {
+    if (seen.includes(id)) return
+    seen.push(id)
+    this.modules[id].version++
+    if (this.modules[id].entry) { if (!change.styles.includes(id)) change.styles.push(id) }
+    else if (this.modules[id].importers.length == 0 && !this.dropped(id)) change.reload = true
+    const importers = this.modules[id].importers.map(x => x)
+    for (const importer of importers) {
+      // A script or a page with a style sheet in it: only a reload is sure.
+      if (this.modules[importer].type == Type.Style) this.restyle(importer, mut seen, mut change)
+      else if (this.modules[importer].type != Type.Page) change.reload = true
+    }
+  }
+}
+
+function add(mut updates: Update[], boundary: i64, path: i64) {
+  for (const update of updates) if (update.boundary == boundary && update.path == path) return
+  updates.push({ boundary, path })
+}
