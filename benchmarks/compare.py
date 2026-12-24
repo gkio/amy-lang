@@ -62,7 +62,8 @@ def build_before(commit):
     if not compiler.exists():
         # Not inside this folder, where cargo would take it for a part of this workspace.
         with tempfile.TemporaryDirectory() as source:
-            run("tar", "-x", "-C", source, input=run("git", "archive", commit))
+            # `-m` makes the files new. With the time of the commit, cargo would take them for those of an earlier build.
+            run("tar", "-x", "-m", "-C", source, input=run("git", "archive", commit))
             run("cargo", "build", "--release", "--quiet", "--locked", "--target-dir", out / "cargo", cwd=source)
         compiler.parent.mkdir(exist_ok=True)
         shutil.copy(out / "cargo/release/amy", compiler)

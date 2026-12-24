@@ -35,6 +35,7 @@ def sh(*command, **options):
 
 
 def download(url, expected):
+    out.mkdir(parents=True, exist_ok=True)
     path = out / url.rsplit("/", 1)[1]
     if not path.exists():
         with urllib.request.urlopen(url) as answer:
@@ -42,14 +43,31 @@ def download(url, expected):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == expected, f"{path} is not the file that was measured before"
 
 
+def declared(name, language):
+    return sh("python3", "-I", here / "declare.py", out / f"{name}.json", language)
+
+
+def write_program(name):
+    """Writes the program in Amy for the types in one file."""
+    path = out / f"{name}.amy"
+    path.write_text((here / "json.amy").read_text() + declared(name, "amy"))
+    return path
+
+
+def write_dense(name):
+    """Writes the same file without spaces and line breaks, as programs send it to each other."""
+    path = out / f"{name}.dense.json"
+    path.write_text(re.sub(r'("(?:\\.|[^"\\])*")|\s+', r"\1", (out / f"{name}.json").read_text()))
+    return path
+
+
 def build(name):
     """Compiles the program of every language for the types in one file."""
-    types = {language: out / f"{name}.types.{language}" for language in ("amy", "rust", "go", "zig", "cpp")}
+    types = {language: out / f"{name}.types.{language}" for language in ("rust", "go", "zig", "cpp")}
     for language, path in types.items():
-        path.write_text(sh("python3", "-I", here / "declare.py", out / f"{name}.json", language))
+        path.write_text(declared(name, language))
 
-    amy = out / f"{name}.amy"
-    amy.write_text((here / "json.amy").read_text() + types["amy"].read_text())
+    amy = write_program(name)
     sh(root / "target/release/amy", "build", amy, "-o", out / f"{name}-amy")
 
     environment = {**os.environ, "TYPES": str(types["rust"]), "RUSTFLAGS": "-C target-cpu=native -A non_snake_case"}
@@ -104,41 +122,42 @@ def run(command, action, times, path):
     return {"cycles": find(r"(\d+)\s+cycles elapsed"), "bytes": find(r"(\d+)\s+maximum resident")}
 
 
-out.mkdir(parents=True, exist_ok=True)
-for url, expected in DOWNLOADS.items():
-    download(url, expected)
-sh("cargo", "build", "--release", "--quiet", cwd=root)
-sh("clang++", "-std=c++20", "-O3", "-march=native", "-c", "-o", out / "simdjson.o", out / "simdjson.cpp")
-results = {}
-for name in FILES:
-    build(name)
-    text = (out / f"{name}.json").read_text()
-    # The same without spaces and line breaks, as programs send it to each other.
-    dense = out / f"{name}.dense.json"
-    dense.write_text(re.sub(r'("(?:\\.|[^"\\])*")|\s+', r"\1", text))
-    expected = same(json.loads(text))
-    for path in (out / f"{name}.json", dense):
-        for program, command in programs(name).items():
-            assert same(json.loads(sh(*command, "show", 0, path))) == expected, (program, path)
-    for kind, action, path in (("read", "read", out / f"{name}.json"), ("read dense", "read", dense), ("write", "write", dense)):
-        size = path.stat().st_size
-        times = BYTES // size
-        measured = {program: {"start": [], "runs": []} for program in programs(name) if action == "read" or program not in READ_ONLY}
-        for _ in range(ROUNDS):
-            for program, measurements in measured.items():
-                measurements["start"].append(run(programs(name)[program], action, 0, path))
-                measurements["runs"].append(run(programs(name)[program], action, times, path))
-        results.setdefault(kind, {})[name] = {"size": size, "times": times, "programs": measured}
-(root / "benchmarks/results/json.json").write_text(json.dumps(results, separators=(",", ":")) + "\n")
-
-
 def cycles(file, program):
     """Cycles for each byte of text, without those for starting and for reading it once."""
     least = {key: min(run["cycles"] for run in file["programs"][program][key]) for key in ("start", "runs")}
     return (least["runs"] - least["start"]) / file["times"] / file["size"]
 
 
-for kind, files in results.items():
-    print(f"\n{kind}, cycles per byte\n\n| | {' | '.join(files)} |\n| --- |{' ---: |' * len(files)}")
-    for program in files["twitter"]["programs"]:
-        print(f"| {program} | {' | '.join(f'{cycles(file, program):.2f}' for file in files.values())} |")
+def main():
+    for url, expected in DOWNLOADS.items():
+        download(url, expected)
+    sh("cargo", "build", "--release", "--quiet", cwd=root)
+    sh("clang++", "-std=c++20", "-O3", "-march=native", "-c", "-o", out / "simdjson.o", out / "simdjson.cpp")
+    results = {}
+    for name in FILES:
+        build(name)
+        text = (out / f"{name}.json").read_text()
+        dense = write_dense(name)
+        expected = same(json.loads(text))
+        for path in (out / f"{name}.json", dense):
+            for program, command in programs(name).items():
+                assert same(json.loads(sh(*command, "show", 0, path))) == expected, (program, path)
+        for kind, action, path in (("read", "read", out / f"{name}.json"), ("read dense", "read", dense), ("write", "write", dense)):
+            size = path.stat().st_size
+            times = BYTES // size
+            measured = {program: {"start": [], "runs": []} for program in programs(name) if action == "read" or program not in READ_ONLY}
+            for _ in range(ROUNDS):
+                for program, measurements in measured.items():
+                    measurements["start"].append(run(programs(name)[program], action, 0, path))
+                    measurements["runs"].append(run(programs(name)[program], action, times, path))
+            results.setdefault(kind, {})[name] = {"size": size, "times": times, "programs": measured}
+    (root / "benchmarks/results/json.json").write_text(json.dumps(results, separators=(",", ":")) + "\n")
+
+    for kind, files in results.items():
+        print(f"\n{kind}, cycles per byte\n\n| | {' | '.join(files)} |\n| --- |{' ---: |' * len(files)}")
+        for program in files["twitter"]["programs"]:
+            print(f"| {program} | {' | '.join(f'{cycles(file, program):.2f}' for file in files.values())} |")
+
+
+if __name__ == "__main__":
+    main()
