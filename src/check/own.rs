@@ -971,6 +971,12 @@ impl Pass<'_, '_> {
         self.value(value)?;
         self.loans.truncate(outer);
         self.busy.truncate(busy);
+        if !matches!(place.k, K::Local(_))
+            && let Some(path) = Path::of(place, self.c)
+        {
+            // The new value may have taken along what this is a part of.
+            self.has_value(path.root, place.span)?;
+        }
         self.writable(place, "change")?;
         if !self.needs_drop(place.ty) {
             return Ok(());
