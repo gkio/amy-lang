@@ -59,6 +59,8 @@ fn check(start: &dyn Fn() -> Command) {
     let arrow = calls(&failure(start(), "arrow", 101));
     let names: Vec<_> = arrow.iter().map(|call| call.split(" main.amy").next().unwrap()).collect();
     assert_eq!(names, ["arrow function", "apply", "main"], "{arrow:?}");
+    let kept = calls(&failure(start(), "kept", 101));
+    assert!(kept.len() == 2 && kept[0].starts_with("arrow function main.amy:") && kept[1].starts_with("main main.amy:"), "{kept:?}");
     assert!(calls(&failure(start(), "drop", 101))[0].starts_with("Guard.drop main.amy:"));
 
     let report = failure(start(), "divide", 101);

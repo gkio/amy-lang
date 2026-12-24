@@ -177,20 +177,80 @@ print([1, 2, 3].map(x => x * step).join())
 - The types of its parameters and of its result come from the function that is called. It may leave out the
   last parameters.
 - It uses the variables around it directly; nothing is copied and no memory is allocated. While the call runs,
-  they count as borrowed, and those it changes cannot be used by anything else. It cannot move them.
+  they count as borrowed, and those it changes cannot be used by anything else. It cannot move them. Of a struct, only the
+  fields that it uses count: `this.items.forEach(x => { this.sum += x })` is fine.
 - `return` leaves the arrow function, and `break` cannot leave it.
+- The parameters of a function type can be `own` or `mut`, as in `change: (mut app: App) => void`. Whoever calls such a
+  function writes `mut` as for any other: `change(mut app)`.
 
 ```ts
 let xs = [1, 2, 3]
 xs.forEach(x => xs.push(x))      // error: cannot change `xs` here
 ```
 
+The name of a declared function can stand for an arrow function that calls it: `xs.map(double)`. A function with a name
+of its own, after `const`, also uses the variables around it directly, until it is called for the last time:
+
+```ts
+let sum = 0
+const add = (x: i64) => { sum += x }
+add(1)
+add(2)
+print(sum)                       // 3
+```
+
 The function that is called is compiled again for every arrow function, so that LLVM can build the one into the
 other. A loop with `map` or `reduce` is as fast as the same loop written by hand.
 
-For now, functions can only be called and passed on. They cannot be stored in a variable, a field or an array, or
-be returned, and their parameters cannot be `mut`. They can be `own`, as in `use: (own text: Text) => void`. To pass a
-declared function, write `x => f(x)`.
+### Functions that are kept
+
+A function is a value like any other in a field, an array, a `let`, a result, or a parameter with `own`:
+
+```ts
+struct Route {
+  path: string
+  run: (name: string) => string
+}
+
+const route: Route = { path: "/", run: name => `Hello ${name}` }
+print(route.run("Ada"))          // Hello Ada
+
+function adder(by: i64): (x: i64) => i64 { return x => x + by }
+print(adder(2)(3))               // 5
+```
+
+It can outlast the variables around it, so it **takes** what it uses instead of borrowing it. Strings, arrays and structs
+move in, as if they were assigned; numbers and bools are copied. It has one owner, which frees all of that with it.
+
+| It is written | It uses the variables around it |
+| --- | --- |
+| as an argument, or after `const` | directly, for as long as it is in use |
+| in a field, an array or a `let`, after `return`, or for an `own` parameter | by taking them along |
+
+- It can be called any number of times, also through a `const` or a borrow, so it cannot change what it took or give it
+  away. Put what changes in a struct with a `mut` method, or pass it as a `mut` parameter.
+- In JavaScript it would see what the variables change to later. Here it has its own copy, so they no longer change once it
+  is made. In a loop, each round has variables of its own, also the `i` of `for (let i = 0; ...)`.
+- A function that was passed in only lends itself. To keep it, declare the parameter `own`.
+- An error cannot leave it, and it cannot go to another thread. Functions cannot be compared.
+
+```ts
+let n = 1
+let log = () => n
+n += 1                           // error: cannot change `n`: the function here has its own copy; copy `n` to a `const` first if that is what you want
+```
+
+```ts
+function counter(): () => i64 {
+  let n = 0
+  return () => { n += 1; return n }     // error: this function is kept, so it cannot change `n`
+}
+counter()
+```
+
+A function that is kept takes 8 bytes where it is stored. If it took something, that is in memory of its own, together with
+two addresses. One that took nothing is a constant and allocates nothing. Calling it goes through an address, so LLVM cannot
+build it into its caller; for the function of a `map`, prefer to write it there.
 
 ## Ownership
 

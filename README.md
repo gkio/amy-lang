@@ -148,6 +148,23 @@ error cannot change `rows` here
 
 Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
 
+**Functions are values.** One that is only passed on uses the variables around it directly and costs nothing. One that is
+stored or returned takes them along:
+
+```ts
+struct Route {
+  path: string
+  run: (name: string) => string
+}
+
+const greeting = "Hello"
+const routes: Route[] = [
+  { path: "/", run: name => `${greeting} ${name}` },
+  { path: "/bye", run: name => `Bye ${name}` },
+]
+for (const route of routes) print(route.run("Ada"))     // Hello Ada, then Bye Ada
+```
+
 **Errors cannot be forgotten.** A call that can fail needs a `try`, in front of it or around it:
 
 ```ts
@@ -534,7 +551,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | | Works | Missing |
 | --- | --- | --- |
 | **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
-| **Functions** | generics, methods, `extend`, arrow functions as arguments | storing and returning functions |
+| **Functions** | generics, methods, `extend`, arrow functions that are passed, stored or returned | arrow functions that change what they took along; methods as values |
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
 | **Memory** | owners and borrows, checked when compiling; constant tables; `atEnd` for what has to be undone also after a panic | borrows stored in structs |
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |

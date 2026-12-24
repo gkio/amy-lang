@@ -156,6 +156,22 @@ its own type, and a parameter that is a function is a hidden type parameter. So 
 compiled for that one arrow, and LLVM builds it in. The price is more code: each `map` in a program is compiled
 separately.
 
+It holds one pointer for each variable, and the ownership pass one loan for each part of it that the body uses. So
+`this.items.forEach(x => { this.sum += x })` works, and the struct does not grow. A pointer needs no permission; only
+the loan does.
+
+**A function that is kept is one pointer to a block `[call, drop, captures…]`.** It is the same struct with values instead
+of borrows, behind two addresses: a small function `@kept.N` that hands that struct to the code of the arrow, and one that
+drops it. One that captures nothing is a constant with an empty `drop`, so storing it allocates nothing. The second way, a
+pair of code and environment, saves a load in each call and costs 8 bytes for each value;
+[closures.md](docs/research/closures.md) has the measurements. Its type says only how it is called. What a call may reach
+and what a drop may free is therefore known for all functions of a type together, which `stops` in `codegen.rs` uses. A
+kept function never changes what it took, so a call needs no more than a shared borrow.
+
+**After a function took a variable, that variable no longer changes.** JavaScript would show the change in the function. The
+ownership pass keeps a list of these variables as part of the flow, next to those that were moved, so branches and loops
+need no rules of their own.
+
 **An error is a second result.** A function that can fail returns the address of an error in a register next to its
 value, or null, and every call of it is followed by one branch. The alternative, unwinding the stack as C++ does, costs
 nothing until something fails and then over 100 times more ([sources](docs/research/errors.md)). It also needs tables
@@ -399,8 +415,8 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
   is boxed.
 - Freeing a tree calls a function for each level, other than for the last field. Roc and Koka need no stack for that,
   because they have room for a link in front of every value.
-- A closure borrows whole variables. `this.items.forEach(x => { this.sum += x })` is refused, although the two
-  fields have nothing to do with each other.
+- A function that is kept takes whole variables. For one field of a struct, write `const port = config.port` first.
+- A `T | null` of a function takes 16 bytes, although the address could be null instead.
 - Functions that take functions are only checked when they are used, like generic ones.
 - Plain structs, which own no memory, are copied by `const p = points[0]` and `let p = points[0]`. A later change to
   one is not seen in the other, unlike in JavaScript. Only a `const` that is itself changed stands for the original.
