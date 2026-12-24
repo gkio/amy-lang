@@ -1,0 +1,42 @@
+// Shows everything in a folder as a tree: `amy run examples/tree.amy /full/path/to/project`
+import { readFolder, FolderEntry } from "fs"
+import { args, quit } from "process"
+
+/// Folders that are left out, wherever they are.
+function isExcluded(name: string): bool {
+  return ["node_modules", "dist", "build", ".git", ".pnpm-store", ".worktrees", ".crush", ".turbo"].includes(name)
+}
+
+struct Counts { folders: i64, files: i64, failed: i64 }
+
+/// Prints what is in the folder `path`. Every line starts with `indent`. Links are shown but not followed.
+function show(path: string, indent: string, counts: Counts) {
+  let shown: FolderEntry[] = []
+  try {
+    for (const entry of readFolder(path)) {
+      if (!entry.isFolder || !isExcluded(entry.name)) shown.push({ name: entry.name, isFolder: entry.isFolder })
+    }
+  } catch (e) {
+    print(`${indent}└── [${e}]`)
+    counts.failed++
+    return
+  }
+  shown.sort((a, b) => a.name < b.name ? -1 : 1)
+  for (let i = 0; i < shown.length; i++) {
+    const entry = shown[i]
+    const isLast = i == shown.length - 1
+    print(`${indent}${isLast ? "└── " : "├── "}${entry.name}${entry.isFolder ? "/" : ""}`)
+    if (entry.isFolder) {
+      counts.folders++
+      show(`${path}/${entry.name}`, `${indent}${isLast ? "    " : "│   "}`, counts)
+    } else counts.files++
+  }
+}
+
+const given = args()
+const root = given.length > 0 ? given[0] : "."
+const counts: Counts = { folders: 0, files: 0, failed: 0 }
+print(root)
+show(root, "", counts)
+print(`\n${counts.folders} folders, ${counts.files} files`)
+if (counts.failed > 0) quit(1)
