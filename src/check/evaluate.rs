@@ -397,6 +397,7 @@ impl Checker<'_> {
                 let args = args.iter().map(|arg| self.run_code(m, arg)).collect::<Run<Vec<_>>>()?;
                 match callee {
                     Callee::Fn(id) => self.call_function(m, *id, args, e.span)?,
+                    Callee::Extern(id) if let Some(over) = overflows(self.externs[*id].name.text(), &args) => V::Number(Number::Bool(over)),
                     Callee::Extern(id) => return later(e.span, &format!("`{}`, which is not written in Amy,", self.externs[*id].name)),
                     Callee::Kept => return later(e.span, KEPT),
                     Callee::Pending { .. } => unreachable!("resolved with the types"),
@@ -512,6 +513,7 @@ impl Checker<'_> {
             (Intrinsic::NeedsDrop, _) => V::Number(Number::Bool(self.shapes.needs_drop(ty))),
             (Intrinsic::Threaded, _) => V::Number(Number::Bool(false)),
             (Intrinsic::NoInline, _) => V::Void,
+            (Intrinsic::Size, _) if self.types.is_int(ty) => V::Number(Number::Int(crate::layout::size(&self.types, &self.shapes, ty) as i128)),
             (Intrinsic::Size, _) => return later(span, MEMORY),
             (Intrinsic::Zero, _) => self.zero(m, ty, span)?,
             (Intrinsic::Read, [place]) => {
@@ -627,5 +629,19 @@ impl Checker<'_> {
             _ => return stop(span, format!("a constant that functions use is made of numbers, texts, arrays and structs, and not of {}", self.show(ty))),
         };
         Ok(node(k, ty, span))
+    }
+}
+
+/// Whether 64 bits have no room for the result.
+fn overflows(operation: &str, args: &[V]) -> Option<bool> {
+    let [V::Number(Number::Int(a)), V::Number(Number::Int(b))] = args else { return None };
+    // Two numbers of 64 bits can be too much for 127 as well.
+    let signed = |n: Option<i128>| n.is_none_or(|n| i64::try_from(n).is_err());
+    match operation {
+        "amy_addOverflows" => Some(signed(a.checked_add(*b))),
+        "amy_subOverflows" => Some(signed(a.checked_sub(*b))),
+        "amy_mulOverflows" => Some(signed(a.checked_mul(*b))),
+        "amy_mulOverflowsUnsigned" => Some(a.checked_mul(*b).is_none_or(|n| u64::try_from(n).is_err())),
+        _ => None,
     }
 }

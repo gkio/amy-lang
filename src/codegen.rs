@@ -163,6 +163,10 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_window", WINDOW),
     ("amy_minimum", "declare double @llvm.minimum.f64(double, double)\ndefine internal double @amy_minimum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.minimum.f64(double %a, double %b)\n  ret double %n\n}\n"),
     ("amy_maximum", "declare double @llvm.maximum.f64(double, double)\ndefine internal double @amy_maximum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.maximum.f64(double %a, double %b)\n  ret double %n\n}\n"),
+    ("amy_addOverflows", "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_addOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_subOverflows", "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_subOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_mulOverflows", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_mulOverflowsUnsigned", "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflowsUnsigned(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
@@ -187,8 +191,8 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_setMine", SET_MINE),
 ];
 
-/// Those of them that are instructions for `native.rs`.
-const IN_MEMORY: [&str; 2] = ["amy_frame", "amy_calls"];
+/// Those of them that `native.rs` has itself.
+const IN_MEMORY: [&str; 6] = ["amy_frame", "amy_calls", "amy_addOverflows", "amy_subOverflows", "amy_mulOverflows", "amy_mulOverflowsUnsigned"];
 const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @amy_places() nounwind {\n  %places = call ptr @amy_unpack(ptr @amy.places)\n  ret ptr %places\n}\n";
 
 /// Goes on where another stack was left, and leaves this one the same way, until somebody comes back to it. Both are

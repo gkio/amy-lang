@@ -375,3 +375,33 @@ oldest processor, for this one and without a word, and compares (`are_the_same_o
 [unless there is a conversion](https://go.dev/ref/spec#Floating_point_operators) around the product.
 
 **Not tried on a real ARM processor**: there was none.
+
+## 11. Integers that check, stop at the end, and their bits
+
+**Decision.** `checkedAdd`, `saturatingAdd` and the same for `Sub` and `Mul`, `countOnes`, `rotateLeft` and `rotateRight`, on all eight types of
+whole numbers. The names are [Rust's](https://github.com/rust-lang/rust/blob/9431e4e320dee2ca9b1ddc393113a8d41d673ad5/library/core/src/num/int_macros.rs#L666). `+` wraps around, as before.
+
+They are 50 lines of Amy in `std/core.amy`, written once for all types (`extend<Integer> Integer`, which only the library can say). LLVM
+knows the usual forms of a rotation, of counting bits and of the addition that stops at the end: `ror`, `popcnt` with `--cpu=x86-64-v3`, and
+`paddusb` for 16 bytes at once.
+
+**What was tried** for `checkedMul` and `checkedAdd` with 64 bits, 4,096 products added up, 100,000 times (CPU ms, least / median, load 8 to 12):
+
+| | Amy | Rust |
+| --- | ---: | ---: |
+| division for the product, `(a ^ sum) & (b ^ sum) < 0` for the sum | 1,127 / 1,604 | 650 / 853 |
+| the flag of the processor (`llvm.smul.with.overflow`) | 522 / 575 | 603 / 771 |
+| without a check | 432 / 554 | 418 / 677 |
+
+LLVM turned the division into the flag as well, but the guards for 0 and -1 stayed. Up to 32 bits, calculating with 64 and comparing is enough.
+Others: 1,000,000 times a saturating blend of 4,096 bytes 187 ms (Rust 239), 204,800,000 rounds of a hash with a rotation and a count
+801 ms (Rust 848), with `x86-64-v3` 400 (399).
+
+**What it costs others.** Nothing in the program: 177 older ones give the same LLVM IR, but for the numbers of lines in the library. The library is 50 lines longer, which takes less than can
+be measured (34 against 35 ms for a program that prints one word). The compiler grows by 15 KB.
+
+**Checked.** `tests/integers.rs` compares ten results for eight types with Rust: all 65,536 pairs of 8 bits, all pairs near the ends of every type, and
+20,000 random ones. `integers.amy` does the same for `amy test`, which has no LLVM, and for constants that are made while compiling.
+
+**Not done.** Division: it only fails for 0 and for the smallest number by -1, which a condition says as well. Leading and trailing zeros: nothing
+needed them.

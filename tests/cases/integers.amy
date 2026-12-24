@@ -1,0 +1,65 @@
+// Whole numbers that say when there is no room, or stop at the end, and their bits.
+print((9223372036854775807).checkedAdd(1))
+print((9223372036854775806).checkedAdd(1))
+print([(255 as u8).checkedAdd(1) ?? 7, (254 as u8).saturatingAdd(9), (3 as u8).saturatingSub(9), (16 as u8).saturatingMul(16)])
+print((-128 as i8).checkedMul(-1)); print((-128 as i8).checkedMul(0))
+print([(-128 as i8).saturatingMul(-1), (-100 as i8).saturatingAdd(-100), (100 as i8).saturatingSub(-100)])
+print(((1 as u64) << 63).checkedMul(2)); print((2000000000 as i32).checkedAdd(2000000000) ?? -1)
+print([(-1).countOnes(), (-1 as i8).countOnes(), (-1 as i32).countOnes(), (0).countOnes()])
+print([(1 as u8).rotateLeft(9), (1 as u8).rotateRight(1), (1 as u8).rotateLeft(-1), (129 as u8).rotateLeft(0), (129 as u8).rotateLeft(8)])
+print([(5).rotateLeft(64), (5).rotateLeft(0), (1).rotateRight(1)])
+print((-128 as i8).rotateLeft(1))
+
+// `+` wraps around, as before.
+print((255 as u8) + 1)
+
+// They also work while compiling.
+function made(): u32[] {
+  let hash: u32 = 1
+  const out: u32[] = []
+  for (let i = 0; i < 4; i++) { hash = hash.rotateLeft(5) ^ (i as u32) * 2654435769; out.push(hash) }
+  return out
+}
+const HASHES = made()
+const LARGEST = (200 as u8).saturatingAdd(100)
+const FULL = [(9223372036854775807).checkedAdd(1) == null, (-9223372036854775807).checkedSub(2) == null, (1 << 62).checkedMul(2) == null, (~(0 as u64)).checkedMul(2) == null, (1 << 61).checkedMul(2) == null]
+function hash(i: i64): u32 { return HASHES[i] }
+function full(i: i64): bool { return FULL[i] }
+print([full(0), full(1), full(2), full(3), full(4)])
+print([hash(0), hash(1), hash(2), hash(3)]); print(LARGEST)
+
+// All pairs of 8 bits, compared with numbers that have room for everything.
+function within(n: i64, from: i64, to: i64): i64 { return n < from ? from : n > to ? to : n }
+let wrong = 0
+for (let a = -128; a < 128; a++) for (let b = -128; b < 128; b++) {
+  const x = a as i8
+  const y = b as i8
+  const sum = x.checkedAdd(y)
+  const product = x.checkedMul(y)
+  if ((sum == null) != (a + b != within(a + b, -128, 127))) wrong++
+  if ((product == null) != (a * b != within(a * b, -128, 127))) wrong++
+  if (x.saturatingAdd(y) as i64 != within(a + b, -128, 127) || x.saturatingSub(y) as i64 != within(a - b, -128, 127)) wrong++
+  if (x.saturatingMul(y) as i64 != within(a * b, -128, 127)) wrong++
+  const u = a + 128
+  const v = b + 128
+  if ((u as u8).saturatingSub(v as u8) as i64 != within(u - v, 0, 255) || (u as u8).saturatingMul(v as u8) as i64 != within(u * v, 0, 255)) wrong++
+}
+print(wrong)
+
+//= null
+//= 9223372036854775807
+//= [7, 255, 0, 255]
+//= null
+//= 0
+//= [127, -128, 127]
+//= null
+//= -1
+//= [64, 8, 32, 0]
+//= [2, 128, 128, 129, 129]
+//= [5, 5, -9223372036854775808]
+//= 1
+//= 0
+//= [true, true, true, true, false]
+//= [32, 2654436793, 4202775617, 2324620564]
+//= 255
+//= 0

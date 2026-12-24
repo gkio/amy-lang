@@ -332,6 +332,10 @@ helpers! {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), number as *mut u8, 16) };
         0
     };
+    "amy_addOverflows": |a, b| (a as i64).checked_add(b as i64).is_none().into();
+    "amy_subOverflows": |a, b| (a as i64).checked_sub(b as i64).is_none().into();
+    "amy_mulOverflows": |a, b| (a as i64).checked_mul(b as i64).is_none().into();
+    "amy_mulOverflowsUnsigned": |a, b| a.checked_mul(b).is_none().into();
     "native.float64": |n| (n as f64).to_bits();
     "native.float32": |n| u64::from((n as f32).to_bits());
     "native.remainder64": |a, b| (f64::from_bits(a) % f64::from_bits(b)).to_bits();

@@ -346,7 +346,11 @@ impl Checker<'_> {
             let (extend, module) = (self.extends[i].decl, self.extends[i].module);
             let Some(decl) = self.find_method(self.extends[i].methods.clone(), name) else { continue };
             let before = self.types.snapshot();
-            let targs = self.fresh(extend.tparams.len());
+            let targs = match extend.tparams.as_slice() {
+                // Only the standard library can say this.
+                [only] if only.name.text() == "Integer" && self.modules[module].standard => vec![self.types.var(true)],
+                all => self.fresh(all.len()),
+            };
             let env = extend.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
             let target = self.within(module, env, |c| c.ty(extend.target))?;
             if self.types.unify(target, ty) {

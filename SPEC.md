@@ -55,7 +55,11 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - Both operands need the same type. A literal takes the type of the other side.
 - Integers wrap around on overflow. `/` rounds towards zero, and dividing by zero is a
   [panic](#panics).
+- Where that would be a mistake, `a.checkedAdd(b)` is null if there is no room for the result, and `a.saturatingAdd(b)` the largest or
+  smallest number of the type. The same goes for `Sub` and `Mul`.
 - Shifts use the amount modulo the width of the type.
+- `n.countOnes()` is how many bits are 1. `n.rotateLeft(places)` and `n.rotateRight(places)` let the bits that leave on one side come back
+  on the other, for any number of places.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
 - It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
@@ -72,6 +76,9 @@ print([a].includes({ x: 1, y: 3 }))    // false
 print(7 / 2)                     // 3
 print(7.0 / 2.0 > 3.0)           // true
 print((255 as u8) + 1)           // 0
+print((255 as u8).checkedAdd(1)) // null
+print((255 as u8).saturatingAdd(1)) // 255
+print((129 as u8).rotateLeft(1)) // 3
 if (1) print("one")              // error: expected bool, found integer
 ```
 
