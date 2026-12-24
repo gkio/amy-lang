@@ -1,0 +1,4 @@
+const xs = [1, -1]
+xs.forEach(x => { if (x < 0) break })
+//! 2: not inside a loop
+//? one report

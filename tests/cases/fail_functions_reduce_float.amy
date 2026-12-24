@@ -1,0 +1,4 @@
+const prices = [1.5, 2.5]
+print(prices.reduce((a, b) => a + b, 0))
+//! 2: expected integer, found f64; write the whole number as `0.0` if it is a `0`
+//? one report

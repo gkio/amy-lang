@@ -1,0 +1,6 @@
+const names = ["a"]
+let all: (() => i64)[] = []
+for (let i = 0; i < 2; i++) all.push(() => names.length)
+print(all.length)
+//! 3: `names` is moved inside a loop, so the next round would not have it
+//? one report

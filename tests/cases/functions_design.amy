@@ -1,0 +1,64 @@
+// The program of docs/research/closures.md that has to compile, with what it prints. `retain` is not in the library.
+extend<T> T[] {
+  mut retain(test: (item: T) => bool) {
+    let kept: T[] = []
+    while (this.length > 0) {
+      const item = this.pop()
+      if (item != null && test(item)) kept.push(item)
+    }
+    while (kept.length > 0) {
+      const item = kept.pop()
+      if (item != null) this.push(item)
+    }
+  }
+}
+
+const by = 3
+let total = 0
+let xs = [3, 1, 2]
+print(xs.map(x => x * by))              // borrows `by`
+//= [9, 3, 6]
+xs.forEach(x => { total += x })         // changes `total` during the call
+xs.sort((a, b) => b - a)
+print(xs)
+//= [3, 2, 1]
+print(xs.reduce((a, b) => a + b, 0))
+//= 6
+
+const add = (x: i64) => { total += x }  // holds `total` until the last `add`
+add(1)
+add(2)
+print(total)
+//= 9
+
+struct Window {
+  items: i64[]
+  least: i64
+
+  mut trim() { this.items.retain(x => x >= this.least) }   // two fields, no conflict
+}
+let window: Window = { items: [1, 5, 3, 0, 4], least: 3 }
+window.trim()
+print(window.items)
+//= [5, 3, 4]
+
+struct Route {
+  path: string
+  run: (name: string) => string
+}
+
+function adder(by: i64): (x: i64) => i64 { return x => x + by }
+print(adder(2)(3))
+//= 5
+
+const greeting = "Hello " + by
+const route: Route = { path: "/", run: name => greeting + name }   // `greeting` moves in
+print(route.run("Ada"))
+//= Hello 3Ada
+
+struct App { hits: i64 }
+function visit(mut app: App, handle: (mut app: App, path: string) => void) { handle(mut app, "/") }
+let state: App = { hits: 0 }
+visit(mut state, (mut app, path) => { app.hits += 1 })
+print(state.hits)
+//= 1

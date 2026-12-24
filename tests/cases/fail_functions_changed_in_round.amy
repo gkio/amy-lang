@@ -1,0 +1,5 @@
+let all: (() => i64)[] = []
+for (let i = 0; i < 4; i++) { all.push(() => i); i += 1 }
+print(all.length)
+//! 2: cannot change `i`: the function here has its own copy
+//? one report

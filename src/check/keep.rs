@@ -202,7 +202,7 @@ impl Checker<'static> {
 
 impl Implied {
     fn span(&self) -> Span {
-        let (Implied::Changed(span) | Implied::Copied(span) | Implied::Table(span) | Implied::Fails(span)) = *self;
+        let (Implied::Changed(span) | Implied::Copied(span) | Implied::Taken(span) | Implied::Table(span) | Implied::Fails(span)) = *self;
         span
     }
 }

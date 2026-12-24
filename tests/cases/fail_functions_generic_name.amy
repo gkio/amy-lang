@@ -1,0 +1,4 @@
+function same<T>(own x: T): T { return x }
+const f = same
+//! 2: cannot tell for which types `same` is wanted here
+//? one report

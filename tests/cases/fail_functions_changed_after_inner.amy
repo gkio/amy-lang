@@ -1,0 +1,8 @@
+function call(run: () => void) { run() }
+let n = 0
+let all: (() => i64)[] = []
+call(() => all.push(() => n))
+n = 5
+print(all[0]())
+//! 5: cannot change `n`: the function here has its own copy
+//? one report

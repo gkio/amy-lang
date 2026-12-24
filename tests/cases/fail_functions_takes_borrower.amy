@@ -1,0 +1,4 @@
+function outer(run: () => i64): () => i64 { return () => run() }
+print(outer(() => 1)())
+//! 1: `run` only borrows its value; declare the parameter `own` to take it over
+//? one report

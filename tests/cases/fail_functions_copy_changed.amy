@@ -1,0 +1,7 @@
+let n = 1
+let log: () => i64 = () => n
+n += 1
+print(log())
+//! 3: cannot change `n`: the function here has its own copy; copy `n` to a `const` first if that is what you want
+//! this function is kept, so it would not see the change
+//? one report

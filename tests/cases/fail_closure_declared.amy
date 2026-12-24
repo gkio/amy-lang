@@ -1,5 +1,0 @@
-function call(run: () => void) { run() }
-function f() {}
-call(f)
-//! 3: `f` can only be called; to pass it on
-//? one report

@@ -19,14 +19,15 @@ mod send;
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::{Map, Name, Set};
-use crate::pool::{Id, List};
+use crate::pool::Id;
 use crate::profile::phases::{recording, timed};
 use crate::source::{err, Diag, Res, Source, Sources, Span};
 use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
 pub use ask::{meanings, offers, Kind, Meaning, Offer};
 pub use keep::Kept;
 use ask::Question;
-use closure::{Closure, FnType, Outer};
+use closure::{Closure, FnType, Outer, Use};
+use own::Used;
 use fail::CANNOT_FAIL;
 use group::Work;
 use std::ops::Range;
@@ -128,10 +129,12 @@ impl Shapes {
         if let Some(Some(known)) = self.needs_drop.get(t.index()) {
             return *known;
         }
-        let Some(fields) = self.fields.get(&t).cloned() else { return false };
+        // Nobody knows what a kept function took with it, so all of them are asked to drop that.
+        let kept = matches!(types.kind(t), T::Function(..));
+        let Some(fields) = self.fields.get(&t).cloned().or(kept.then(|| Arc::new([]) as Fields)) else { return false };
         // A box has to be freed. This also ends the recursion for a type that contains itself.
         let boxed = types.is_choice(t) && (0..fields.len()).any(|i| self.is_boxed(t, i));
-        let needs_drop = boxed || self.drops.contains_key(&t) || fields.iter().any(|(_, f)| self.settle(*f, types));
+        let needs_drop = kept || boxed || self.drops.contains_key(&t) || fields.iter().any(|(_, f)| self.settle(*f, types));
         if self.needs_drop.len() <= t.index() {
             self.needs_drop.resize(t.index() + 1, None);
         }
@@ -237,6 +240,8 @@ struct Checker<'a> {
     instances: Vec<Instance>,
     instance_ids: Map<(usize, Vec<Ty>), usize>,
     closures: Vec<Closure>,
+    /// What the function whose ownership was checked last uses of the variables around it.
+    used: Used,
     /// The instances that start or end tasks.
     works: Map<usize, Work>,
     f: Frame,
@@ -267,6 +272,8 @@ enum Implied {
     Changed(Span),
     /// The text used here, or held by the variable declared here, has to be a copy.
     Copied(Span),
+    /// The function that is kept and uses this text takes a copy of it.
+    Taken(Span),
     /// A task of the group made here can fail.
     Fails(Span),
     /// A function uses the array or struct declared here, so it is a table.
@@ -454,6 +461,7 @@ impl<'a> Checker<'a> {
             instances: Vec::new(),
             instance_ids: Map::default(),
             closures: Vec::new(),
+            used: Used::default(),
             works: Map::default(),
             f: Frame::new(VOID),
             user: Span::default(),
@@ -893,7 +901,7 @@ impl<'a> Checker<'a> {
             params.push(local);
             // One for any type at all, as `own input: I = 0`, says what the type is if nothing else does.
             let open = matches!(p.ty, Some(TyExpr { kind: TyKind::Name(name, _), .. }) if func.tparams.contains(&name));
-            if let Some(default) = p.default.filter(|_| !p.takes_function() && !open) {
+            if let Some(default) = p.default.filter(|value| !open && !matches!(self.ast().exprs[*value].kind, ExprKind::Arrow(_))) {
                 // Each call checks it again, but a mistake should show without one.
                 self.value(default, wanted)?;
             }
@@ -937,7 +945,7 @@ impl<'a> Checker<'a> {
             Mode::Own => ty,
             Mode::Borrow => match *self.types.kind(ty) {
                 T::Closure(id, _) if self.closures[id].exclusive() => self.types.add(T::Mut(ty)),
-                T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => self.types.add(T::Ref(ty)),
+                T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Function(..) => self.types.add(T::Ref(ty)),
                 _ => ty,
             },
         }
@@ -977,13 +985,8 @@ impl<'a> Checker<'a> {
             let mut functions = Vec::new();
             for p in &func.params {
                 if let (true, Some(TyExpr { kind: TyKind::Fn(signature), span })) = (p.takes_function(), p.ty) {
-                    let Signature { params, ret, error } = c.ast().signatures[signature];
-                    let params = params.ids().map(|t| match c.ast().types[t] {
-                        TyExpr { kind: TyKind::Own(inner), .. } => Ok((c.ty(c.ast().types[inner])?, Mode::Own)),
-                        plain => Ok((c.ty(plain)?, Mode::Borrow)),
-                    }).collect::<Res<_>>()?;
-                    let error = error.map(|name| c.ty(TyExpr { kind: TyKind::Name(name, List::default()), span })).transpose()?;
-                    functions.push(FnType { params, ret: c.ty(c.ast().types[ret])?, error, task: c.work(id) == Some(Work::Starts) });
+                    let how = if c.work(id) == Some(Work::Starts) { Use::Task } else { Use::Passed };
+                    functions.push(c.fn_type(signature, span, how)?);
                 }
             }
             Ok(Parameters { types: c.declared_params(id)?, functions, ret })
@@ -1032,9 +1035,9 @@ impl<'a> Checker<'a> {
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
         let by_value = signature.types.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
-        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..))) {
+        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..) | T::Function(..))) {
             // Fields are reordered, and C has its own rules for passing structs in registers.
-            return err(func.span, "extern functions cannot take or return structs");
+            return err(func.span, "extern functions cannot take or return structs, nor return functions");
         }
         let params = func.params.iter().zip(&signature.types).map(|(p, t)| self.passed(*t, p.mode)).collect();
         self.extern_ids.insert(decl, self.externs.len());
@@ -1103,7 +1106,7 @@ impl<'a> Checker<'a> {
         {
             if let Some((test, run)) = self.test && *decl == test {
                 *callee = Callee::Fn(run);
-                args.extend(self.test_code(args[1].ty, e.span));
+                args.extend(self.test_code(args[1].ty, args[1].span)?);
                 return Ok(());
             }
             let targs = self.solved(targs, *decl, e.span)?;
@@ -1157,7 +1160,7 @@ impl<'a> Checker<'a> {
             self.types.resolve(inner);
         }
         let inner = self.types.head(inner);
-        if matches!(self.types.kind(inner), T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
+        if matches!(self.types.kind(inner), T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Function(..) | T::Var(_)) { t } else { self.types.option(inner) }
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -1181,9 +1184,15 @@ impl<'a> Checker<'a> {
                 return Ok(self.types.option(inner));
             }
             TyKind::Ref(_) => return err(t.span, "`ref` describes what a function returns and nothing else"),
-            TyKind::Own(_) => unreachable!("only parsed in the type of a function"),
+            TyKind::Own(_) | TyKind::Mut(_) => unreachable!("only parsed in the type of a function"),
             TyKind::ForC(signature, null) => return self.function_for_c(signature, null),
-            TyKind::Fn(..) => return err(t.span, "only a parameter without `mut` and `own` can be a function"),
+            TyKind::Fn(signature) => {
+                if self.ast().signatures[signature].error.is_some() {
+                    return err(t.span, "only a parameter without `mut` and `own` can be a function that throws; one that is kept has to handle its errors");
+                }
+                let signature = self.fn_type(signature, t.span, Use::Kept)?;
+                return Ok(self.kept_ty(&signature));
+            }
         };
         let args = args.ids().map(|a| self.ty(self.ast().types[a])).collect::<Res<Vec<_>>>()?;
         let param = self.targs.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
@@ -1255,7 +1264,11 @@ impl<'a> Checker<'a> {
             }
             if self.types.depth(t) > MAX_TYPE_DEPTH || self.shapes.fields.len() > MAX_INSTANCES {
                 self.endless.get_or_insert(self.errors.len());
-                return err(span, format!("this keeps creating larger types without end, such as {}", self.show(t)));
+                // A function that only calls another one is a new type each time, which that other one is not.
+                let inner = if let T::Ref(inner) | T::Mut(inner) = *self.types.kind(t) { inner } else { t };
+                let calls = if let T::Closure(id, _) = self.types.kind(inner) { self.closures[*id].calls } else { None };
+                let hint = calls.map_or(format!(", such as {}", self.show(t)), |name| format!("; pass `{name}` itself"));
+                return err(span, format!("this keeps creating larger types without end{hint}"));
             }
             if let T::Struct(MAP, args) = self.types.kind(t)
                 && !(args[0] == STR || self.types.is_int(args[0]))
@@ -1344,6 +1357,9 @@ impl<'a> Checker<'a> {
         if e.ty == NEVER || self.types.unify(e.ty, want) {
             return Ok(e);
         }
+        if let T::Closure(..) = self.types.kind(e.ty) {
+            return self.keep_named(e, want);
+        }
         if matches!((&e.k, self.types.kind(want)), (K::Null, T::Ptr(_) | T::Option(_))) {
             e.ty = want;
             return Ok(e);
@@ -1375,7 +1391,9 @@ impl<'a> Checker<'a> {
             return Ok(node(K::Cast(e.into()), want, span));
         }
         let numeric = |t| self.types.is_int(t) || self.types.is_float(t);
-        let hint = if numeric(e.ty) && numeric(want) {
+        let hint = if self.types.is_float(e.ty) && matches!(self.types.kind(want), T::Var(_)) {
+            "; write the whole number as `0.0` if it is a `0`"
+        } else if numeric(e.ty) && numeric(want) {
             "; convert it with `as`"
         } else if self.types.is_union(e.ty) && self.fields(e.ty)?.iter().any(|(_, member)| *member == want) {
             "; find out with `instanceof` or `switch` first"

@@ -1,8 +1,0 @@
-// Correct, but refused for now: a function borrows whole variables, not single fields.
-struct Sum {
-  items: i64[]
-  sum: i64
-  mut add() { this.items.forEach(x => { this.sum += x }) }
-}
-//! 5: cannot change `this` here
-//? one report

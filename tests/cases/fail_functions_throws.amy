@@ -1,0 +1,3 @@
+struct Job { run: () => void throws Error }
+//! 1: one that is kept has to handle its errors
+//? one report

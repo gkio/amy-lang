@@ -660,6 +660,7 @@ fn written(ast: &Ast, t: TyExpr) -> String {
         TyKind::Null(value) => format!("{} | null", inner(value)),
         TyKind::Ref(target) => format!("ref {}", inner(target)),
         TyKind::Own(value) => format!("own {}", inner(value)),
+        TyKind::Mut(value) => format!("mut {}", inner(value)),
         TyKind::ForC(id, true) => format!("({}) | null", written(ast, TyExpr { kind: TyKind::Fn(id), ..t })),
         TyKind::Fn(id) | TyKind::ForC(id, false) => {
             let Signature { params, ret, error } = ast.signatures[id];

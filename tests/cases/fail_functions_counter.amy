@@ -1,0 +1,7 @@
+function counter(): () => i64 {
+  let n = 0
+  return () => { n += 1; return n }
+}
+print(counter()())
+//! 3: this function is kept, so it cannot change `n`; put `n` in a struct with a `mut` method, or pass it as a `mut` parameter
+//? one report

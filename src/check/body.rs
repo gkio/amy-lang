@@ -63,6 +63,13 @@ impl Checker<'_> {
             StmtKind::Let { bind: Bind::Const, name, ty: None, init: Some(init) } if self.makes_group(init) => self.open_group(name, init, span)?,
             StmtKind::Let { bind, name, ty, init } => {
                 let declared = ty.map(|t| self.ty(self.ast().types[t])).transpose()?;
+                let is_function = |t: Option<Ty>| t.is_none_or(|t| matches!(self.types.kind(t), T::Function(..)));
+                if let (Bind::Const, Some(init), true) = (bind, init, is_function(declared))
+                    && self.is_function(init)
+                {
+                    let function = self.named_function(init, declared)?;
+                    return self.binding(bind, name, function.ty, function, span);
+                }
                 let init = match (init, declared) {
                     (Some(init), Some(ty)) => Some(self.value(init, ty)?),
                     (Some(init), None) => Some(self.expr(init, None)?),
@@ -201,10 +208,18 @@ impl Checker<'_> {
             Bind::Let => Binding::Let,
             Bind::Mut => Binding::Fixed,
         };
-        if matches!(self.types.kind(ty), T::Closure(..)) {
-            return err(span, "a function that was passed in can only be called or passed on");
+        let mut ty = if borrows { init.ty } else { ty };
+        if let T::Closure(..) = self.types.kind(ty)
+            && !matches!(init.k, K::Closure(_))
+        {
+            if bind != Bind::Const || !init.is_place() {
+                init = self.keep_named(init, ty)?;
+            } else {
+                // Another name for the same function.
+                init = self.pass(init, Mode::Borrow)?;
+            }
+            ty = init.ty;
         }
-        let ty = if borrows { init.ty } else { ty };
         if bind == Bind::Let && self.types.is_borrow(ty) {
             return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
         }
@@ -700,7 +715,7 @@ impl Checker<'_> {
     }
 
     /// The place a local names, or the part of it that its value is known to be, unless the context wants the whole.
-    fn known_place(&mut self, l: L, hint: Option<Ty>, span: Span) -> Res<E> {
+    pub(super) fn known_place(&mut self, l: L, hint: Option<Ty>, span: Span) -> Res<E> {
         let (mut place, excluded) = (self.place_of(l, span), self.excluded(l));
         let whole = |c: &mut Self, ty| hint.is_some_and(|t| c.types.is_choice(t) && c.types.can_unify(ty, t));
         if self.types.nullable(place.ty).is_some() {
@@ -902,11 +917,10 @@ impl Checker<'_> {
                 }
                 // Checked for its own sake. A call gives its place instead.
                 (None, ExprKind::Ident(name)) if name.text() == CALLER => node(K::Str(Name::new("")), STR, span),
+                (None, ExprKind::Ident(_)) if self.is_function(id) => self.kept_function(id, part)?,
                 (None, ExprKind::Ident(name)) => {
                     let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: other, .. } if self.declared(other).0 == name);
-                    let msg = if matches!(self.lookup(name), Some(Item::Func(_))) {
-                        "can only be called; to pass it on, call it in a new function: `x => ...`"
-                    } else if self.modules[self.module].module.main.iter().any(variable) {
+                    let msg = if self.modules[self.module].module.main.iter().any(variable) {
                         "is not defined here: it is no constant, so only the statements after it can use it"
                     } else {
                         "is not defined"
@@ -1002,7 +1016,10 @@ impl Checker<'_> {
             ExprKind::Try(a, None) => self.attempt(a, hint, span)?,
             ExprKind::Try(a, Some(b)) => self.attempt_or(a, b, hint, span)?,
             ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),
-            ExprKind::Arrow(_) => return err(span, "a function can only be passed to a parameter that is a function"),
+            ExprKind::Arrow(_) => {
+                let wanted = self.only(part, |types, t| matches!(types.kind(t), T::Function(..)));
+                self.kept_function(id, wanted)?
+            }
             ExprKind::Generic(..) => return err(span, "type arguments are only for calls"),
         })
     }
@@ -1017,7 +1034,7 @@ impl Checker<'_> {
         found.next().filter(|_| found.next().is_none())
     }
 
-    fn field(&mut self, base: E, name: Name, span: Span) -> Res<E> {
+    pub(super) fn field(&mut self, base: E, name: Name, span: Span) -> Res<E> {
         self.require_one(&base)?;
         let fields = self.fields(base.ty)?;
         let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
@@ -1139,6 +1156,8 @@ impl Checker<'_> {
             K::Index(base, _) => self.require_mutable(base, true),
             K::Local(l) if self.f.locals[*l].binding == Binding::Let => Ok(()),
             K::Local(l) if self.f.locals[*l].binding == Binding::Captured => self.change_captured(*l, within, e.span),
+            // What the function changes was checked where it is written.
+            K::Local(_) if within && matches!(self.types.kind(e.ty), T::Closure(..)) => Ok(()),
             // Known already, it holds a value of its own; otherwise the next attempt finds out.
             K::Local(l) if within && (self.implied.contains(&Implied::Changed(self.f.locals[*l].span)) || self.may_imply(*l)) => Ok(()),
             K::Local(l) => {

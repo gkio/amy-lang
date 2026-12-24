@@ -1,0 +1,8 @@
+struct Desk {
+  handlers: (() => void)[]
+  mut on(run: () => void) { this.handlers.push(run) }
+}
+let desk: Desk = { handlers: [] }
+desk.on(() => {})
+//! 3: `run` only borrows its value; declare the parameter `own` to take it over
+//? one report

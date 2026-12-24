@@ -1,0 +1,6 @@
+const names = ["a"]
+const first = names.at(0)
+const f: (() => bool)[] = [() => first == null]
+print(f.length)
+//! 3: `first` only borrows its value; a function that is kept needs a value of its own
+//? one report

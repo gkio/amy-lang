@@ -1,0 +1,6 @@
+let names = ["a"]
+const f: (() => i64)[] = [() => names.length]
+names = ["b"]
+print(f[0]())
+//! 3: cannot change `names`: the function here took it over; move it to another variable first if that is what you want
+//? one report
