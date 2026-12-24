@@ -1,0 +1,11 @@
+import { ship } from "./stock"
+
+let stock: i64 = 1
+
+export function send() {
+  ship(mut stock)
+}
+
+export function enoughStock(): bool {
+  return stock >= 0
+}

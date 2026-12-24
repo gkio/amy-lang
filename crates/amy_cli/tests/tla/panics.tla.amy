@@ -1,0 +1,17 @@
+const items = [10, 20, 30]
+const by = [0, 1, 2]
+let i: i64 = 0
+let last: i64 = 0
+
+export function next() {
+  last = items[i]
+  i += 1
+}
+
+export function divide(by: i64) {
+  last = last / by
+}
+
+export function small(): bool {
+  return last <= 30
+}

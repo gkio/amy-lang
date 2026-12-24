@@ -1,6 +1,6 @@
 # The command `amy`
 
-[Commands](#commands) · [Tests](#tests) · [Profiler](#profiler) · [What costs time and memory](#what-costs-time-and-memory) ·
+[Commands](#commands) · [Tests](#tests) · [Every state](#every-state) · [Profiler](#profiler) · [What costs time and memory](#what-costs-time-and-memory) ·
 [Sanitizers](#sanitizers) · [Settings](#settings) · [Editors](#editors) · [Install](#install)
 
 ## Commands
@@ -17,6 +17,7 @@
 | `amy record app.amy [args]` | runs and keeps what happens often; `--more` adds a run. Then `amy build --recorded app.amy -o out` needs up to a quarter fewer cycles, or a tenth more: measure. After any change of the program, record again |
 | `amy profile ...` | what takes time and memory, as JSON |
 | `amy bench app.amy` | which of two functions is faster, from a cycle on: `compare("a", n => ..., "b", n => ...)` of `"bench"` |
+| `amy tla model.tla.amy` | checks what a model claims in every state it can reach, see [below](#every-state) |
 | `amy ir file.amy` | LLVM IR, thousands of lines. Its status says whether the program compiles, without running it: `amy ir file.amy > /dev/null` |
 | `amy lsp` | a language server on standard input and output |
 
@@ -64,6 +65,40 @@ for (const n of [1, 2]) test(`${n} is small`, t => isSmall(t, n))
 - `name.test.amy` imports what `name.amy` exports. That file cannot have statements at the top level.
 - Status: 0 all passed, 1 something failed, 2 there were no tests.
 - `amy test file.amy` runs one file. A single test cannot be chosen by name.
+
+## Every state
+
+`amy tla` finds what tests miss: orders of calls that nobody thought of, lost updates, deadlocks, panics. A model is Amy that imports the
+real functions. In `stock.amy`:
+
+```ts
+export function ship(mut stock: i64) { stock -= 1 }
+```
+
+In `stock.tla.amy`:
+
+```ts
+import { ship } from "./stock"
+
+const amount = [1, 2]                                  // what the parameter `amount` can be
+let stock: i64 = 3                                     // state: every `let` at the top level, with its type
+
+export function send(amount: i64) {                    // changes the state: an action, which is one step
+  if (stock < amount) return                           // a call that changes nothing did not happen
+  for (let i = 0; i < amount; i++) ship(mut stock)
+}
+
+export function enough(): bool { return stock >= 0 }   // a `bool` without parameters: has to be true in every state
+export function done(): bool { return stock == 0 }     // where it may end; anywhere else, it is a deadlock
+```
+
+- Status 0: holds in every state. 1: the output has the calls that lead to each violation. **2: nobody knows, which is not a pass.**
+- No text, floats, `Map`, `T[4]`, functions as values, `throw`, C or printing in a model. The message says where.
+- What another thread or server can come between has to be two actions, with what each of them remembers in the state.
+- `amy tla install` gets TLC once; it needs Java. `amy tla replay model.tla.amy 'send(1)'` runs calls with the compiled functions.
+
+It only reads. Show the user every violation with all of its steps, and ask before you change code. Never change the model, its lists
+of values or its properties to make it pass. Say within which values something holds, and what was not checked.
 
 ## Profiler
 

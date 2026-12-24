@@ -21,6 +21,7 @@ amy_parser = { path = "crates/amy_parser" }
 amy_profiler = { path = "crates/amy_profiler" }
 amy_system = { path = "crates/amy_system" }
 amy_test_runner = { path = "crates/amy_test_runner" }
+amy_tla = { path = "crates/amy_tla" }
 amy_std = { path = "std" }
 # The language server and the profiler talk JSON with programs that Amy does not control.
 serde_json = "1"

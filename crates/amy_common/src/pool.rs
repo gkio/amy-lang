@@ -2,7 +2,7 @@
 //! 4 and 8 bytes, with every node of a kind contiguous in memory and freed at once.
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::ops::Index;
+use std::ops::{Index, IndexMut};
 
 /// Index plus one, so `Option<Id<T>>` is also 4 bytes.
 pub struct Id<T>(NonZeroU32, PhantomData<fn() -> T>);
@@ -64,12 +64,23 @@ impl<T> Pool<T> {
         self.0.extend(nodes);
         list
     }
+
+    /// All nodes there are now, in the order in which they were added: parts come before the whole.
+    pub fn ids(&self) -> impl Iterator<Item = Id<T>> + use<T> {
+        (0..self.0.len()).map(Id::at)
+    }
 }
 
 impl<T> Index<Id<T>> for Pool<T> {
     type Output = T;
     fn index(&self, id: Id<T>) -> &T {
         &self.0[id.0.get() as usize - 1]
+    }
+}
+
+impl<T> IndexMut<Id<T>> for Pool<T> {
+    fn index_mut(&mut self, id: Id<T>) -> &mut T {
+        &mut self.0[id.0.get() as usize - 1]
     }
 }
 

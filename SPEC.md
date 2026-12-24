@@ -1916,6 +1916,11 @@ the current folder, stays changed.
 Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and for files that use a C library or something else that needs
 `clang`, are there executables. They are kept as those of `amy run` are.
 
+## Models
+
+A model for `amy tla` is a program with one difference: its functions can use and change the `let` variables at the top level.
+Those are its state, exported functions are what can happen and what has to hold. [docs/tla.md](docs/tla.md) has the rules.
+
 ## Not implemented
 
 These do not exist yet: sets, `finally`, tasks without a group, HTTP requests to others, regular expressions, a formatter and a package manager.

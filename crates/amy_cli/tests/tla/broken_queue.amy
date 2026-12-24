@@ -1,0 +1,31 @@
+// A queue that never holds more than `capacity` numbers, in a ring.
+export struct Queue {
+  items: i64[],
+  first: i64,
+  count: i64,
+}
+
+export const capacity = 3
+
+export function empty(): Queue {
+  return { items: [0, 0, 0], first: 0, count: 0 }
+}
+
+export function push(mut queue: Queue, value: i64): bool {
+  if (queue.count > capacity) {
+    return false
+  }
+  queue.items[(queue.first + queue.count) % capacity] = value
+  queue.count += 1
+  return true
+}
+
+export function pop(mut queue: Queue): i64 | null {
+  if (queue.count == 0) {
+    return null
+  }
+  const value = queue.items[queue.first]
+  queue.first = (queue.first + 1) % capacity
+  queue.count -= 1
+  return value
+}

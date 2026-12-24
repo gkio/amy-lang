@@ -1,0 +1,9 @@
+let n: i64 = 0
+
+export function grow() {
+  n += 1
+}
+
+export function positive(): bool {
+  return n >= 0
+}

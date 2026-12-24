@@ -1,0 +1,32 @@
+// Six clients read a counter and write it back in separate steps. It never gets larger than their number.
+const who = [0, 1, 2, 3, 4, 5]
+let counter: i64 = 0
+let step: i64[] = [0, 0, 0, 0, 0, 0]
+let seen: i64[] = [0, 0, 0, 0, 0, 0]
+
+export function read(who: i64) {
+  if (step[who] == 0) {
+    seen[who] = counter
+    step[who] = 1
+  }
+}
+
+export function write(who: i64) {
+  if (step[who] == 1) {
+    counter = seen[who] + 1
+    step[who] = 2
+  }
+}
+
+export function done(): bool {
+  for (const one of step) {
+    if (one != 2) {
+      return false
+    }
+  }
+  return true
+}
+
+export function inRange(): bool {
+  return counter >= 0 && counter <= 6
+}

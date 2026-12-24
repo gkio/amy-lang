@@ -1,0 +1,56 @@
+import { capacity, empty, pop, push, Queue } from "./queue"
+
+// Beside the queue, a plain list says what should be in it.
+const value = [1, 2]
+let queue: Queue = empty()
+let expected: i64[] = []
+let wrong: bool = false
+
+export function add(value: i64) {
+  const before = expected.length
+  const added = push(mut queue, value)
+  if (added) {
+    expected.push(value)
+  }
+  if (added != (before < capacity)) {
+    wrong = true
+  }
+}
+
+export function take() {
+  const got = pop(mut queue)
+  if (expected.length == 0) {
+    if (got != null) {
+      wrong = true
+    }
+    return
+  }
+  if (got == null || got != expected[0]) {
+    wrong = true
+  }
+  let rest: i64[] = []
+  for (let i = 1; i < expected.length; i += 1) {
+    rest.push(expected[i])
+  }
+  expected = rest
+}
+
+export function neverTooMany(): bool {
+  return queue.count >= 0 && queue.count <= capacity
+}
+
+export function inOrder(): bool {
+  if (queue.count != expected.length) {
+    return false
+  }
+  for (let i = 0; i < expected.length; i += 1) {
+    if (queue.items[(queue.first + i) % capacity] != expected[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+export function answersFit(): bool {
+  return !wrong
+}
