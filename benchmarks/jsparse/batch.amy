@@ -1,0 +1,33 @@
+//! Parses many texts in one process, for conform.py: `batch <file>`. The file has for each text a line with its language,
+//! its goal, the form of the tree and the number of bytes, and then the text. For each, this prints `ok` with the number of
+//! bytes of the JSON behind it, or `error` with the place and the message.
+import { readFile } from "fs"
+import { args } from "process"
+import { check } from "../../apps/jsparse/check"
+import { toJson } from "../../apps/jsparse/estree"
+import { parseAgain } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+import { Tree } from "../../apps/jsparse/tree"
+
+const languages: Language[] = [Language.JavaScript, Language.Jsx, Language.TypeScript, Language.Tsx, Language.Declarations]
+const goals: Goal[] = [Goal.Script, Goal.Module, Goal.Either]
+const all = try readFile(args()[0])
+let at = 0
+// One tree for all, so that anything left from the text before would show.
+let tree: Tree = { text: "", nodes: [], long: [], comments: [], problem: null }
+while (at < all.length) {
+  const line = all.indexOf("\n", at) ?? all.length
+  const words = all.slice(at, line).split(" ")
+  const start = line + 1
+  const end = start + (parseInt(words[3]) ?? 0)
+  tree.text = all.slice(start, end).clone()
+  tree = parseAgain(tree, languages[parseInt(words[0]) ?? 0], goals[parseInt(words[1]) ?? 0])
+  at = end
+  const problem = check(tree, languages[parseInt(words[0]) ?? 0])
+  if (problem != null) { print(`error ${problem.at} ${problem.message}`); continue }
+  if (words[2] == "none") { print(`ok 0\n`); continue }
+  try {
+    const json = toJson(tree, words[2] == "ts", words[2] == "js")
+    print(`ok ${json.length}\n${json}`)
+  } catch (e) { print(`error 0 ${e}`) }
+}

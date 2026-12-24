@@ -1,0 +1,17 @@
+[package]
+name = "jsparse-oxc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+oxc_allocator = "=0.164.0"
+oxc_ast = { version = "=0.164.0", features = ["serialize"] }
+oxc_ast_visit = { version = "=0.164.0", features = ["serialize"] }
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+
+[profile.release]
+opt-level = 3

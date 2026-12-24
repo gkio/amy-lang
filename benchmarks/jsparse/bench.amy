@@ -1,0 +1,66 @@
+//! Parses a file again and again: `bench amy <new|kept> <rounds> <file>`. Prints for each round how many nanoseconds the
+//! parser took, and how many it took to free the tree. With `list`, it parses all files of a list, see rust/src/main.rs.
+import { readFile } from "fs"
+import { args } from "process"
+import { now } from "clock"
+import { parse, parseAgain } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+import { Tree } from "../../apps/jsparse/tree"
+
+const words = args()
+const rounds = parseInt(words[2]) ?? 1
+const path = words[3]
+const language = languageOf(path)
+let text = try readFile(path)
+
+function languageOf(path: string): Language {
+  if (path.endsWith(".d.ts") || path.endsWith(".d.mts") || path.endsWith(".d.cts")) return Language.Declarations
+  if (path.endsWith(".tsx")) return Language.Tsx
+  return path.endsWith("ts") ? Language.TypeScript : Language.JavaScript
+}
+
+/// Stops at an error, since a tree with one would not be complete.
+function check(tree: Tree) {
+  const problem = tree.problem
+  if (problem != null) panic(`${problem.at}: ${problem.message}`)
+}
+
+/// Frees everything but the text.
+function free(own tree: Tree): string { return tree.text }
+
+if (words[1] == "list") {
+  let tree: Tree = { text: "", nodes: [], long: [], comments: [], problem: null }
+  for (let round = 0; round < rounds || round == 0; round++) {
+    let nanoseconds = 0
+    let refused = 0
+    for (const file of text.split("\n")) {
+      if (file == "") continue
+      tree.text = try readFile(file)
+      if (rounds == 0) continue
+      const kind = languageOf(file)
+      const start = now()
+      tree = parseAgain(tree, kind == Language.JavaScript ? Language.Jsx : kind, Goal.Either)
+      nanoseconds += now() - start
+      if (tree.problem != null) refused += 1
+    }
+    print(`${nanoseconds} ${refused}`)
+  }
+} else if (words[1] == "kept") {
+  let tree: Tree = { text, nodes: [], long: [], comments: [], problem: null }
+  for (let round = 0; round < rounds; round++) {
+    const start = now()
+    tree = parseAgain(tree, language, Goal.Module)
+    print(`${now() - start} 0`)
+    check(tree)
+  }
+} else {
+  for (let round = 0; round < rounds; round++) {
+    let start = now()
+    let tree = parse(text, language, Goal.Module)
+    const parsed = now() - start
+    check(tree)
+    start = now()
+    text = free(tree)
+    print(`${parsed} ${now() - start}`)
+  }
+}
