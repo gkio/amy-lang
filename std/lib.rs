@@ -55,6 +55,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("ui/css/apply", include_str!("ui/css/apply.amy")),
     ("ui/css/box", include_str!("ui/css/box.amy")),
     ("ui/css/color", include_str!("ui/css/color.amy")),
+    ("ui/css/draw", include_str!("ui/css/draw.amy")),
     ("ui/css/engine", include_str!("ui/css/engine.amy")),
     ("ui/css/flow", include_str!("ui/css/flow.amy")),
     ("ui/css/grid", include_str!("ui/css/grid.amy")),

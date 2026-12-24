@@ -4,7 +4,8 @@
 //! All of it happens once the body has described the window. So rules can ask for what comes after a node, or for what is
 //! in it, and nodes for which everything is the same share one `Styled`.
 import { Css, BLOCKS, BUTTONS, CANVASES, CHECKBOXES, HEADINGS, IMAGES, INPUTS, LISTS, OPTIONS, RADIOS, ROWS, SEPARATORS, SLIDERS, SPLITTERS, Seen, TEXTS, WINDOW, boundTo, filled, inline, judge, newCss, resolve, rulesFor, scopeOf, scopeOfSpan, scopeWith, sweep, use } from "ui/css/sheet";
-import { finish, inherit, isEarly, put, take } from "ui/css/apply";
+import { finish, inherit, isEarly, put, resolved, shown, take } from "ui/css/apply";
+import { drawTree } from "ui/css/draw";
 import { Flow, NO, has, hides, outOfFlow, pointsOf } from "ui/css/box";
 import { layOutFlow } from "ui/css/flow";
 import { Prop } from "ui/css/property";
@@ -12,14 +13,16 @@ import { exact, word } from "ui/css/scan";
 import {
   ACTIVE, AT_BETWEEN, AT_CENTER, AT_END, AT_NORMAL, AT_START, AT_STRETCH, AUTO, BLOCK, CHECKED, CLIP, COLUMN, COLUMN_REVERSE, CONTENTS, DISABLED, EMPTY, FIXED, FLEX, FOCUS, FOCUS_VISIBLE, FOCUS_WITHIN,
   HIDDEN, HOVER, Known, LAST, LAST_OF_TYPE, LIMITS, Limit, NONE, NORMAL, NOWRAP, NO_SIZE, PLACEHOLDER, POINTS, ROW, SCROLL, SOLID, START, STATIC, STICKY, Size, Styled, WRAP, plain,
+  copyOf,
 } from "ui/css/style";
-import { SYSTEM, color, px } from "ui/css/value";
+import { Value, What, color, sumOf } from "ui/css/value";
 import { append } from "ui/css/property";
-import { Job, Task, Ui, contains, current } from "ui/state";
+import { Painter } from "ui/paint";
+import { Job, Task, Turn, Ui, contains, current } from "ui/state";
 import { Theme, mix, opacity } from "ui/theme";
 import { placeParts } from "ui/layout";
 import { Align, Justify, Node, Pointer, Role, Shape, join } from "ui/tree";
-import { max, min } from "math";
+import { cos, max, min, sin, tan } from "math";
 
 /// So much text of sheets and inline styles is kept before everything is read anew, and so many computed styles.
 const MOST_TEXT = 4000000;
@@ -46,6 +49,8 @@ struct Dresser {
   dressed: i64 = 0
   /// The themes that a sheet made, by the names that it set.
   themes: Theme[] = []
+  /// A number for each theme of the window, the same for equal ones.
+  keys: i64[] = []
   themed: Map<i64, i64>
 }
 
@@ -92,6 +97,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
     }
     mut own = (ui[0].engine.state as Ptr<Dresser>)[0];
     if (task[0].job == Job.States) { task[0].changed = restate(own, ui[0]); return; }
+    if (task[0].job == Job.Paint) { drawTree(own.flow, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (own.dressed != ui[0].pass) { own.dressed = ui[0].pass; dress(own, ui[0]); }
     if (task[0].job == Job.Height) { task[0].height = arrange(own, ui[0], task[0].width, NO); return; }
     arrange(own, ui[0], ui[0].width, ui[0].height);
@@ -100,7 +106,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
   }
 }
 
-function forget(mut own: Dresser) { own.made.clear(); own.styles.clear(); own.limits.clear(); }
+function forget(mut own: Dresser) { own.made.clear(); own.styles.clear(); own.limits.clear(); own.flow.era += 1; }
 
 // ---- who is who ----
 
@@ -202,8 +208,10 @@ function isFiller(nodes: Node[], i: i64): bool { return nodes[nodes[i].parent].r
 function numberOf(n: f64): i64 { return (n * 64.0) as i64; }
 function keyOf(theme: Theme): i64 {
   let key = theme.dark ? 1 : 2;
-  for (const each of [theme.background, theme.surface, theme.field, theme.text, theme.muted, theme.accent, theme.onAccent, theme.border, theme.focus]) key = join(key, each);
-  for (const each of [theme.size, theme.gap, theme.margin, theme.padding, theme.paddingY, theme.radius, theme.borderWidth, theme.fades]) key = join(key, numberOf(each));
+  const colors: i64[9] = [theme.background, theme.surface, theme.field, theme.text, theme.muted, theme.accent, theme.onAccent, theme.border, theme.focus];
+  const sizes: f64[8] = [theme.size, theme.gap, theme.margin, theme.padding, theme.paddingY, theme.radius, theme.borderWidth, theme.fades];
+  for (let i = 0; i < 9; i++) key = join(key, colors[i]);
+  for (let i = 0; i < 8; i++) key = join(key, numberOf(sizes[i]));
   return key;
 }
 
@@ -280,22 +288,6 @@ function recolored(old: Theme, now: Theme, color: i64): i64 {
   return color;
 }
 
-function systemColor(theme: Theme, color: i64): i64 {
-  switch (SYSTEM - color) {
-    case 0: case 13: return theme.background;
-    case 1: case 6: case 9: case 14: case 15: return theme.text;
-    case 2: case 3: case 4: case 10: case 12: case 17: return theme.accent;
-    case 5: return theme.surface;
-    case 7: return theme.border;
-    case 8: return theme.field;
-    case 11: case 18: return theme.onAccent;
-    case 16: return theme.muted;
-    default: return theme.text;
-  }
-}
-/// The names of the system stand for the colors of the theme.
-function shown(theme: Theme, color: i64): i64 { return color <= SYSTEM ? systemColor(theme, color) : color; }
-
 // ---- what a node is like ----
 
 function points(n: f64): Size { return { points: n, by: POINTS }; }
@@ -307,7 +299,7 @@ const JUSTIFIES = [AT_NORMAL, AT_CENTER, AT_END, AT_BETWEEN];
 function usualOf(own: Dresser, nodes: Node[], i: i64, outer: Styled): Styled {
   const node = nodes[i];
   const known = own.known[i];
-  let made = own.initial;
+  let made = copyOf(own.initial);
   if (i > 0) {
     inherit(made, outer);
     const above = own.known[node.parent];
@@ -336,6 +328,8 @@ function usualOf(own: Dresser, nodes: Node[], i: i64, outer: Styled): Styled {
   if (node.scroll) made.overflow = [HIDDEN, AUTO];
   made.grow = -1.0;
   made.shrink = -1.0;
+  // The ring around what has the keyboard, unless a rule says something else.
+  made.outlineStyle = AUTO;
   if (node.grow >= 0.0) { made.grow = node.grow; made.basis = points(0.0); }
   if (node.role == Role.Button) made.textAlign = word("center");
   else if (outer.native && node.shape == Shape.Text && (outer.items[1] == AT_CENTER || outer.items[1] == AT_END)) made.textAlign = outer.items[1] == AT_CENTER ? word("center") : word("end");
@@ -415,8 +409,8 @@ function dress(mut own: Dresser, mut ui: Ui) {
   if (own.styles.length > MOST_STYLES) forget(own);
   know(own, ui);
   own.looks.clear();
-  let themes: i64[] = [];
-  for (let i = 0; i < ui.themes.length; i++) themes.push(keyOf(ui.themes[i]));
+  own.keys.clear();
+  for (let i = 0; i < ui.themes.length; i++) own.keys.push(keyOf(ui.themes[i]));
   const first = scopeOfTheme(own, 0, theme);
   for (let i = 0; i < ui.trees[1].nodes.length; i++) {
     const parent = ui.trees[1].nodes[i].parent;
@@ -430,15 +424,15 @@ function dress(mut own: Dresser, mut ui: Ui) {
       const before = scope;
       if (own.css.found[found].custom) scope = scopeOf(own.css, scope, found);
       if (span >= 0) scope = scopeOfSpan(own.css, scope, span);
-      if (scope != before) retheme(own, ui, i, scope, themes);
-      const key = join(join(join(join(i == 0 ? -1 : own.looks[parent], found), span), scope), fieldsOf(own, ui.trees[1].nodes, i, themes[ui.trees[1].nodes[i].theme]));
+      if (scope != before) retheme(own, ui, i, scope);
+      const key = join(join(join(join(i == 0 ? -1 : own.looks[parent], found), span), scope), fieldsOf(own, ui.trees[1].nodes, i, own.keys[ui.trees[1].nodes[i].theme]));
       let at = own.made.get(key) ?? -1;
       if (at < 0) {
-        const outer = i == 0 ? own.initial : own.styles[own.looks[parent]];
+        const outer = copyOf(i == 0 ? own.initial : own.styles[own.looks[parent]]);
         const alone = own.css.found[found].disabled && ui.trees[1].nodes[i].disabled;
         if (alone) { ui.trees[1].nodes[i].color &= 0xffffff; own.known[i].color = own.known[parent].color; if (ui.trees[1].nodes[i].background >= 0) ui.trees[1].nodes[i].background &= 0xffffff; if (ui.trees[1].nodes[i].border >= 0) ui.trees[1].nodes[i].border &= 0xffffff; }
         const usual = usualOf(own, ui.trees[1].nodes, i, outer);
-        let made = usual;
+        let made = copyOf(usual);
         made.names = scope;
         putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, true);
         putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, false);
@@ -459,14 +453,14 @@ function dress(mut own: Dresser, mut ui: Ui) {
 }
 
 /// Gives a node and all that is in it the theme that the names in this scope make.
-function retheme(mut own: Dresser, mut ui: Ui, i: i64, scope: i64, mut themes: i64[]) {
+function retheme(mut own: Dresser, mut ui: Ui, i: i64, scope: i64) {
   const old = ui.trees[1].nodes[i].theme;
   const made = themeIn(own, scope, ui.themes[old]);
   const key = keyOf(own.themes[made]);
-  if (key == themes[old]) return;
+  if (key == own.keys[old]) return;
   const now = ui.themes.length;
   ui.themes.push(own.themes[made]);
-  themes.push(key);
+  own.keys.push(key);
   const [from, to] = [ui.themes[old], ui.themes[now]];
   for (let k = i; k < ui.trees[1].nodes[i].end; k++) {
     mut node = ui.trees[1].nodes[k];
@@ -590,11 +584,14 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
   // Nothing can be seen in this one.
   ui.trees[1].clips.push({ left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 });
   own.states.clear();
+  ui.turns.clear();
+  ui.turned.clear();
   for (let i = 0; i < count; i++) {
     const work = own.flow.work[i];
     const style = own.styles[own.looks[i]];
     let clip = 0;
     // For what is in it: `states` has the number of its clip here.
+    if (ui.turned.length > 0) ui.turned.push(ui.turned[ui.trees[1].nodes[i].parent]);
     if (i > 0 && ui.trees[1].nodes[ui.trees[1].nodes[i].parent].shape == Shape.Canvas) { ui.trees[1].nodes[i].height = ui.trees[1].nodes[i].givenHeight; own.states.push(0); continue; }
     if (i > 0 && (work.up < 0 || style.display == NONE || style.display == CONTENTS)) {
       ui.trees[1].nodes[i].x = 0.0;
@@ -626,6 +623,7 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
     ui.trees[1].nodes[i].y = y;
     ui.trees[1].nodes[i].width = work.size[0];
     ui.trees[1].nodes[i].height = work.size[1];
+    if (isMoved(style)) clip = turn(own, ui, i, style, clip);
     ui.trees[1].nodes[i].clip = clip;
     ui.trees[1].nodes[i].radius = orNone(pointsOf(own.flow, style.corners[0], work.size[0]));
     ui.trees[1].nodes[i].content = max(work.size[1], own.reach[i]);
@@ -643,6 +641,57 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
     if (ui.trees[1].nodes[i].shape == Shape.Canvas && ui.trees[1].nodes[i].end > i + 1) placeParts(ui.trees[1].nodes, i, ui.trees[1].clips);
   }
 }
+/// Turns a node with everything in it. Returns the clip for that, which has no edges: those of what is around it are on
+/// the screen, where nothing is turned.
+function turn(own: Dresser, mut ui: Ui, i: i64, style: Styled, clip: i64): i64 {
+  if (ui.turned.length == 0) for (let k = 0; k <= i; k++) ui.turned.push(-1);
+  const node = ui.trees[1].nodes[i];
+  const [x, y] = [node.x + orNone(pointsOf(own.flow, style.origin[0], node.width)), node.y + orNone(pointsOf(own.flow, style.origin[1], node.height))];
+  const up = ui.turned[i];
+  const outer = ui.trees[1].clips[clip];
+  let made: Turn = { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: outer.left, top: outer.top, right: outer.right, bottom: outer.bottom, up };
+  if (up >= 0) made = ui.turns[up];
+  made.up = up;
+  made = after(made, 1.0, 0.0, 0.0, 1.0, x + orNone(pointsOf(own.flow, style.move[0], node.width)), y + orNone(pointsOf(own.flow, style.move[1], node.height)));
+  if (style.turn != 0.0) made = rotated(made, style.turn);
+  made = after(made, style.scale[0], 0.0, 0.0, style.scale[1], 0.0, 0.0);
+  for (let k = style.transform.from; k < style.transform.to; k++) {
+    const step = own.css.pool.steps[k];
+    const one = (value: Value): f64 => value.a;
+    const far = (value: Value, base: f64): f64 => resolved(own.css, sumOf(own.css.pool, value), style.fontSize, base);
+    const [a, b] = [one(step.a), one(step.b)];
+    const name = step.name;
+    if (name == word("translate") || name == word("translate3d")) made = after(made, 1.0, 0.0, 0.0, 1.0, far(step.a, node.width), far(step.b, node.height));
+    else if (name == word("translatex")) made = after(made, 1.0, 0.0, 0.0, 1.0, far(step.a, node.width), 0.0);
+    else if (name == word("translatey")) made = after(made, 1.0, 0.0, 0.0, 1.0, 0.0, far(step.a, node.height));
+    else if (name == word("scale") || name == word("scale3d")) made = after(made, a, 0.0, 0.0, step.count > 1 ? b : a, 0.0, 0.0);
+    else if (name == word("scalex")) made = after(made, a, 0.0, 0.0, 1.0, 0.0, 0.0);
+    else if (name == word("scaley")) made = after(made, 1.0, 0.0, 0.0, a, 0.0, 0.0);
+    else if (name == word("rotate") || name == word("rotatez")) made = rotated(made, a);
+    else if (name == word("skew")) made = after(made, 1.0, tan(b * TO_ARC), tan(a * TO_ARC), 1.0, 0.0, 0.0);
+    else if (name == word("skewx")) made = after(made, 1.0, 0.0, tan(a * TO_ARC), 1.0, 0.0, 0.0);
+    else if (name == word("skewy")) made = after(made, 1.0, tan(a * TO_ARC), 0.0, 1.0, 0.0, 0.0);
+    else if (name == word("matrix")) made = after(made, a, b, one(step.c), one(step.d), one(step.e), one(step.f));
+  }
+  ui.turns.push(after(made, 1.0, 0.0, 0.0, 1.0, -x, -y));
+  ui.turned[i] = ui.turns.length - 1;
+  ui.trees[1].clips.push({ left: -1.0e6, top: -1.0e6, right: 1.0e6, bottom: 1.0e6 });
+  return ui.trees[1].clips.length - 1;
+}
+const TO_ARC = 0.017453292519943295;
+/// One turn inside of another.
+function after(outer: Turn, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64): Turn {
+  let made = outer;
+  made.a = outer.a * a + outer.c * b;
+  made.b = outer.b * a + outer.d * b;
+  made.c = outer.a * c + outer.c * d;
+  made.d = outer.b * c + outer.d * d;
+  made.e = outer.a * e + outer.c * f + outer.e;
+  made.f = outer.b * e + outer.d * f + outer.f;
+  return made;
+}
+function rotated(outer: Turn, by: f64): Turn { const [s, c] = [sin(by * TO_ARC), cos(by * TO_ARC)]; return after(outer, c, s, -s, c, 0.0, 0.0); }
+
 function orNone(n: f64): f64 { return has(n) ? n : 0.0; }
 function scrolled(ui: Ui, node: i64): f64 { const own = ui.trees[1].nodes[node]; return own.scroll ? ui.slots.items[own.slot].scroll : 0.0; }
 

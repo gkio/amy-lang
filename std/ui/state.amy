@@ -23,14 +23,14 @@ export const BLINK = 530000000;
 export const BLINKS = 10600000000;
 
 /// What a window with a sheet asks for. Only `css` knows who does it, so that programs without one do not contain that.
-export enum Job { Place, Height, States, End }
-export struct Task { job: Job, width: f64 = 0.0, height: f64 = 0.0, changed: bool = false }
+export enum Job { Place, Height, States, Paint, End }
+export struct Task { job: Job, width: f64 = 0.0, height: f64 = 0.0, changed: bool = false, painter: Ptr<u8> = null }
 export struct Engine {
   code: Ptr<u8> = null
   state: Ptr<u8> = null
   mut drop() { if (this.state != null) serve(this, null, { job: Job.End }); }
 }
-function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
+export function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
   let own = task;
   unsafe {
     if (ui == null) amy_serve(engine.code, engine.state as Ptr<Ui>, __address(own));
@@ -38,6 +38,10 @@ function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
   }
   return own;
 }
+
+/// How a node and all that is in it is turned and moved: x becomes `a * x + c * y + e`, and y `b * x + d * y + f`. The
+/// clip is that of what is around it, and `up` is the turn around it, or -1.
+export struct Turn { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, left: f64, top: f64, right: f64, bottom: f64, up: i64 = -1 }
 
 /// How often things happened, for measuring.
 export struct Counts { passes: i64 = 0, layouts: i64 = 0, paints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
@@ -59,6 +63,9 @@ export struct Ui {
   /// What knows the sheets, if there are any, and the order in which nodes are painted if that is not the one of the tree.
   engine: Engine
   order: i64[] = []
+  /// How things are turned, and for each node which of these it has, or nothing if none is.
+  turns: Turn[] = []
+  turned: i64[] = []
 
   width: f64
   height: f64
@@ -441,6 +448,19 @@ function find(ui: Ui, x: f64, y: f64): i64 {
 export function contains(ui: Ui, node: i64, x: f64, y: f64): bool {
   const own = ui.trees[1].nodes[node];
   if (!own.solid) return false;
+  if (ui.turned.length > 0 && ui.turned[node] >= 0) {
+    // Where the pointer would be if nothing was turned.
+    const turn = ui.turns[ui.turned[node]];
+    const size = turn.a * turn.d - turn.b * turn.c;
+    if (x < turn.left || y < turn.top || x >= turn.right || y >= turn.bottom || size == 0.0) return false;
+    const [right, down] = [x - turn.e, y - turn.f];
+    return isIn(ui, node, (turn.d * right - turn.c * down) / size, (turn.a * down - turn.b * right) / size);
+  }
+  return isIn(ui, node, x, y);
+}
+
+function isIn(ui: Ui, node: i64, x: f64, y: f64): bool {
+  const own = ui.trees[1].nodes[node];
   const more = own.handle ? 4.0 : 0.0;
   if (x < own.x - more || y < own.y - more || x >= own.x + own.width + more || y >= own.y + own.height + more) return false;
   const clip = ui.trees[1].clips[own.clip];

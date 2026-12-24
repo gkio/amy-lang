@@ -79,6 +79,10 @@ export struct Line { number: i64 = 0, name: i64 = 0, span: bool = false }
 /// What there is for both directions is an array: first across, as `width` and `left`, then down, as `height` and `top`.
 /// What there is on all sides is left, top, right, bottom, so that the end of a direction is two after its start.
 export struct Styled {
+  /// Always empty. What has an owner is looked at, and not copied: `const style = styleOf(flow, i)` would otherwise copy
+  /// all of this, more than 1.5 KB. `copyOf` makes a second one.
+  owner: i64[] = []
+
   // Where it is.
   display: i64
   position: i64
@@ -191,6 +195,8 @@ export struct Styled {
   containerName: i64 = 0
 }
 
+/// Its `owner` is empty, so two can have it.
+export function copyOf(style: Styled): Styled { unsafe { return __read(style); } }
 export function plain(): Styled {
   const auto: Size = {};
   const zero: Size = { by: POINTS };

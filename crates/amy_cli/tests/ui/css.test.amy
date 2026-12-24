@@ -113,3 +113,45 @@ function overlay(mut state: State, more: string) {
   if (button("under", { id: "under" })) state.count += 1
   if (button("over", { id: "over", css: more })) state.count += 10
 }
+
+/// What a window with a memory for places has to forget: other texts, rules, parents, sizes and orders.
+function changing(step: i64) {
+  css(step % 5 < 3 ? ".g { display: grid; grid-template-columns: 1fr 1fr } .pin { position: absolute; right: 2px; top: 3px }" : ".pin { position: absolute; left: 5% }")
+  block(() => {
+    text(step % 2 == 0 ? "short" : "a longer text that needs a second line in here")
+    row { button("one"); if (step % 3 == 0) button("two"); text("three") }
+    text("pin", { class: "pin" })
+    canvas((pen: Pen) => { pen.part("part", 5.0, 6.0, 20.0, 20.0) }, { height: 40.0 })
+  }, { class: "g", width: 100.0 + (step % 4) as f64 * 30.0, css: step % 7 == 0 ? "position: relative" : "" })
+  block(() => text("last"), { css: step % 6 == 0 ? "order: -1; display: none" : "margin: 4px" })
+}
+
+test("a window that changed looks like a new one", t => {
+  let old = new Screen(300, 300)
+  for (let step = 0; step < 420; step++) {
+    old.show(() => changing(step))
+    let fresh = new Screen(300, 300)
+    fresh.show(() => changing(step))
+    if (`${old}` != `${fresh}`) { t.is(`${step}\n${old}`, `${step}\n${fresh}`); return }
+  }
+  t.ok(true)
+})
+
+function turned(mut state: State) {
+  css("button { position: absolute; left: 100px; top: 100px; width: 100px; height: 20px; transform: rotate(90deg) }")
+  if (button("b")) state.count += 1
+}
+
+test("the pointer meets what is turned where it can be seen", t => {
+  let state: State = {}
+  let screen = new Screen(400, 300)
+  screen.show(() => turned(mut state))
+  // Its middle is at 150, 110, and it stands upright there.
+  for (const [x, y] of [[110.0, 110.0], [150.0, 70.0]] as [f64, f64][]) {
+    screen.moveTo(x, y)
+    screen.press()
+    screen.release()
+    screen.show(() => turned(mut state))
+  }
+  t.is(state.count, 1)
+})

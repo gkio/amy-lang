@@ -113,7 +113,9 @@ try window("Cards") {
 | Selectors | all combinators and attributes for `id` and `class`; `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `:disabled`, `:checked`, `:root`, `:empty`, `:first-child` ... `:nth-last-of-type(2n+1 of .a)`, `:is()`, `:where()`, `:not()`, `:has()`; nesting with `&` |
 | At-rules | `@media`, `@container`, `@supports`, `@layer` |
 | Layout | `block`, `flex`, `grid`, `contents`, `none`; `position` with `sticky` and `fixed`; margins that collapse, `aspect-ratio`, `min-content` ..., `calc()`, `min()`, `max()`, `clamp()`, `order`, `z-index`, `overflow` |
+| Look | gradients of all kinds, several backgrounds, their places and sizes; every border style, also different on each side; round corners with two radii; several shadows, also `inset`; outlines, `opacity`, `transform`, `translate`, `rotate`, `scale`; `overflow: hidden` with round corners; `text-shadow`, `text-decoration`, `line-height`, `accent-color`, `caret-color`, `cursor` |
 | Values | all units but those of containers (`cqw`), all color spaces, `color-mix()`, `light-dark()`, relative colors, `var()` with a fallback, `inherit`, `initial`, `unset`, `revert` |
+| Read, but without effect yet | `transition`, `animation`, `filter`, `backdrop-filter`, `letter-spacing`, `text-transform`, `font-style`, families besides `monospace`, `text-overflow`; `opacity` counts for each thing in a box, not for all of it at once |
 | Not there | floats, tables, columns, `::before` and other generated content, `writing-mode`, scrolling sideways; each text is a box of its own, so nothing flows around it |
 
 ## Drawing

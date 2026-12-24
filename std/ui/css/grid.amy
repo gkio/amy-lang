@@ -62,7 +62,7 @@ function addTrack(mut flow: Flow, node: i64, at: i64, gap: Size) {
   unsafe {
     if (at >= 0) {
       const track = flow.css[0].pool.tracks[at];
-      const em = styleOf(flow, node).fontSize;
+      const em = styleOf(flow.styles, flow.looks, node).fontSize;
       const [low, high] = [track.least, track.most];
       lane.lowKind = low.what == What.Fr ? AUTOS : low.what != What.Word ? FIXED : low.n == MIN_CONTENT ? LEASTS : low.n == MAX_CONTENT ? MOSTS : AUTOS;
       if (lane.lowKind == FIXED) lane.low = sizeOf(flow.css[0], flow.limits[0], low, em);
@@ -77,7 +77,7 @@ function addTrack(mut flow: Flow, node: i64, at: i64, gap: Size) {
 
 /// How often `repeat(auto-fill, ...)` repeats what is in it, and how many tracks there are then.
 function countTracks(flow: Flow, node: i64, axis: i64, size: f64, over: bool): [i64, i64] {
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const [list, em] = [own.tracks[axis], own.fontSize];
   let [plain, repeated, used, each] = [0, 0, 0.0, 0.0];
   let inside = 0;
@@ -110,7 +110,7 @@ function countTracks(flow: Flow, node: i64, axis: i64, size: f64, over: bool): [
 
 /// Remembers which lines have which names.
 function nameLines(mut flow: Flow, node: i64, axis: i64, times: i64) {
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const [list, areas] = [own.tracks[axis], own.areas];
   unsafe {
     let line = 0;
@@ -184,7 +184,7 @@ function spanTo(flow: Flow, grid: Grid, axis: i64, line: Line, from: i64, back: 
 /// From which line to which something goes, and whether it says so. Otherwise, `to` is how many tracks it needs.
 struct Where { from: i64, to: i64, set: bool = true }
 function whereOf(flow: Flow, grid: Grid, child: i64, axis: i64): Where {
-  const own = styleOf(flow, child);
+  const own = styleOf(flow.styles, flow.looks, child);
   const [from, to] = [own.from[axis], own.to[axis]];
   const [a, b] = [sideOf(flow, grid, axis, from, false), sideOf(flow, grid, axis, to, true)];
   if (a.kind == LINE && b.kind == LINE) return a.n == b.n ? { from: a.n, to: a.n + 1 } : a.n < b.n ? { from: a.n, to: b.n } : { from: b.n, to: a.n };
@@ -283,7 +283,7 @@ function isUsed(flow: Flow, grid: Grid, axis: i64, line: i64): bool {
 
 /// Makes the list of tracks in one direction, for the lines from `low` to `high`.
 function makeTracks(mut flow: Flow, node: i64, grid: Grid, axis: i64, times: i64, low: i64, high: i64) {
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const [list, autos, gap] = [own.tracks[axis], own.autoTracks[axis], own.gap[axis]];
   const first = flow.lanes.length;
   flow.lanes.push(gapLane(gap));
@@ -345,10 +345,10 @@ function sureSize(flow: Flow, at: i64, area: f64[2]): f64[2] {
   const f = frameOf(flow, cell.node, area, true);
   const margins = marginsOf(flow, at, area[0]);
   let size = f.size;
-  const aspect = styleOf(flow, cell.node).aspect;
+  const aspect = styleOf(flow.styles, flow.looks, cell.node).aspect;
   for (let axis = 0; axis < 2; axis++) {
     if (!has(size[axis])) {
-      const style = styleOf(flow, cell.node);
+      const style = styleOf(flow.styles, flow.looks, cell.node);
       const left = max(area[axis] - margins[axis], 0.0);
       const free = has(area[axis]) ? left : NO;
       if (style.size[axis].by >= LEAST) size[axis] = meantBy(style.size[axis], free).size;
@@ -361,7 +361,7 @@ function sureSize(flow: Flow, at: i64, area: f64[2]): f64[2] {
 
 function marginsOf(flow: Flow, at: i64, width: f64): f64[2] {
   const cell = flow.cells[at];
-  const own = styleOf(flow, cell.node).margin;
+  const own = styleOf(flow.styles, flow.looks, cell.node).margin;
   return [orZero(pointsOf(flow, own[0], 0.0)) + orZero(pointsOf(flow, own[2], 0.0)), orZero(pointsOf(flow, own[1], width)) + orZero(pointsOf(flow, own[3], width)) + cell.shim];
 }
 
@@ -380,7 +380,7 @@ function contentSize(mut flow: Flow, grid: Grid, at: i64, axis: i64, most: bool)
     let room: f64[2] = [most ? WIDE : TIGHT, most ? WIDE : TIGHT];
     if (has(area[cross])) room[cross] = max(area[cross] - marginsOf(flow, at, area[0])[cross], 0.0);
     for (let i = 0; i < 2; i++) {
-      const meant = meantBy(styleOf(flow, node).size[i], has(area[i]) ? max(area[i] - marginsOf(flow, at, area[0])[i], 0.0) : NO);
+      const meant = meantBy(styleOf(flow.styles, flow.looks, node).size[i], has(area[i]) ? max(area[i] - marginsOf(flow, at, area[0])[i], 0.0) : NO);
       if (has(meant.room)) room[i] = meant.room;
     }
     size = measureFor(flow, node, known, area, room, true, axis);
@@ -402,7 +402,7 @@ function leastSize(mut flow: Flow, grid: Grid, at: i64, axis: i64): f64 {
 function floorOf(mut flow: Flow, grid: Grid, at: i64, axis: i64, area: f64[2]): f64 {
   const cell = flow.cells[at];
   const f = frameOf(flow, cell.node, area, true);
-  const own = styleOf(flow, cell.node);
+  const own = styleOf(flow.styles, flow.looks, cell.node);
   if (has(f.size[axis])) return clamp(f.size[axis], pointsOf(flow, own.least[axis], area[axis]) + f.more[axis], pointsOf(flow, own.most[axis], area[axis]) + f.more[axis]);
   const by = own.size[axis].by;
   const margins = marginsOf(flow, at, area[0])[axis];
@@ -646,7 +646,7 @@ function spreadGaps(mut flow: Flow, grid: Grid, axis: i64) {
   for (let i = from + 2; i < to; i += 2) flow.lanes[i].extra = free / parts as f64 * inner as f64;
 }
 
-function onBaseline(flow: Flow, cell: Cell): bool { const own = styleOf(flow, cell.node); return (cell.self[1] & 31) == AT_BASELINE && own.margin[1].by != NO_SIZE && own.margin[3].by != NO_SIZE; }
+function onBaseline(flow: Flow, cell: Cell): bool { const own = styleOf(flow.styles, flow.looks, cell.node); return (cell.self[1] & 31) == AT_BASELINE && own.margin[1].by != NO_SIZE && own.margin[3].by != NO_SIZE; }
 
 function alignBaselines(mut flow: Flow, grid: Grid) {
   for (let i = grid.cells; i < grid.end; i++) {
@@ -659,10 +659,10 @@ function alignBaselines(mut flow: Flow, grid: Grid) {
     for (let turn = 0; turn < 2; turn++) for (let k = i; k < grid.end; k++) {
       const other = flow.cells[k];
       if (other.from[1] != own.from[1] || !onBaseline(flow, other)) continue;
-      const above = orZero(pointsOf(flow, styleOf(flow, other.node).margin[1], grid.inner[0]));
+      const above = orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, other.node).margin[1], grid.inner[0]));
       if (turn == 0) {
         const got = askFor(flow, other.node, { known: [NO, NO], parent: grid.inner, room: [TIGHT, TIGHT], own: true, place: true, joins: [false, false] });
-        flow.cells[k].baseline = baselineOf(got, styleOf(flow, other.node));
+        flow.cells[k].baseline = baselineOf(got, styleOf(flow.styles, flow.looks, other.node));
         most = max(most, flow.cells[k].baseline + above);
       } else flow.cells[k].shim = most - other.baseline - above;
     }
@@ -687,7 +687,7 @@ function intrinsicSizes(mut flow: Flow, grid: Grid, axis: i64) {
         if (cell.flexible[axis] != flex || !flex && cell.to[axis] - cell.from[axis] != span) continue;
         any = true;
         const [a, b] = [from + 2 * cell.from[axis] + 1, from + 2 * cell.to[axis]];
-        const scrolls = hides(styleOf(flow, cell.node).overflow[axis]);
+        const scrolls = hides(styleOf(flow.styles, flow.looks, cell.node).overflow[axis]);
         const cap = scrolls ? Cap.Fit : Cap.Limit;
         if (step == 0) {
           if (!cell.intrinsic[axis]) continue;
@@ -734,7 +734,7 @@ function singles(mut flow: Flow, grid: Grid, axis: i64) {
     if (cell.flexible[axis] || cell.to[axis] - cell.from[axis] != 1) continue;
     const at = grid.at[axis] + 2 * cell.from[axis] + 1;
     const lane = flow.lanes[at];
-    const scrolls = hides(styleOf(flow, cell.node).overflow[axis]);
+    const scrolls = hides(styleOf(flow.styles, flow.looks, cell.node).overflow[axis]);
     let size = 0.0;
     if (lane.lowKind == LEASTS || lane.lowKind == MOSTS) size = contentSize(flow, grid, i, axis, lane.lowKind == MOSTS);
     else if (lane.lowKind == AUTOS || !has(lowOf(flow, lane, base))) {
@@ -802,7 +802,7 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
     known[i] = raise(clamp(known[i], f.least[i], f.most[i]), f.sum[i]);
   }
   if (!ask.place && has(known[0]) && (has(known[1]) || ask.axis == 0)) return sized(known[0], orZero(known[1]));
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const back = own.back;
   const [laneStart, cellStart, nameStart] = [flow.lanes.length, flow.cells.length, flow.names.length];
   let grid: Grid = {
@@ -818,7 +818,7 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
     times[i] = n;
     grid.explicit[i] = count;
   }
-  const areas = styleOf(flow, node).areas;
+  const areas = styleOf(flow.styles, flow.looks, node).areas;
   unsafe {
     if (areas.to > areas.from) {
       const whole = flow.css[0].pool.areas[areas.from];
@@ -833,9 +833,9 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
   let high: i64[2] = grid.explicit;
   let widest: i64[2] = [0, 0];
   for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
-    const style = styleOf(flow, child);
+    const style = styleOf(flow.styles, flow.looks, child);
     if (outOfFlow(style)) continue;
-    const mine = styleOf(flow, node);
+    const mine = styleOf(flow.styles, flow.looks, node);
     let cell: Cell = { node: child, from: [0, 0], to: [0, 0], set: [false, false], self: [0, 0], flexible: [false, false], intrinsic: [false, false], area: [NO, NO], leastSize: [NO, NO], mostSize: [NO, NO], floor: [NO, NO] };
     for (let i = 0; i < 2; i++) {
       const place = whereOf(flow, grid, child, i);
@@ -850,7 +850,7 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
   }
   grid.end = flow.cells.length;
   for (let i = 0; i < 2; i++) if (high[i] - low[i] < widest[i]) high[i] = low[i] + widest[i];
-  placeAll(flow, grid, low, high, styleOf(flow, node).flowDown, styleOf(flow, node).dense);
+  placeAll(flow, grid, low, high, styleOf(flow.styles, flow.looks, node).flowDown, styleOf(flow.styles, flow.looks, node).dense);
   for (let i = 0; i < 2; i++) {
     grid.at[i] = flow.lanes.length;
     makeTracks(flow, node, grid, i, times[i], low[i], high[i]);
@@ -913,8 +913,9 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
     if (cell.from[1] < topRow || cell.from[1] == topRow && steady && !sure) { topRow = cell.from[1]; baseline = base; sure = steady; }
   }
   for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
-    if (!outOfFlow(styleOf(flow, child))) continue;
-    const [style, mine] = [styleOf(flow, child), styleOf(flow, node)];
+    if (!outOfFlow(styleOf(flow.styles, flow.looks, child))) continue;
+    const style = styleOf(flow.styles, flow.looks, child);
+    const mine = styleOf(flow.styles, flow.looks, node);
     const across = selfOf((style.self[0] & 31) == AT_AUTO ? mine.items[0] : style.self[0], style, mine, true);
     const down = selfOf((style.self[1] & 31) == AT_AUTO ? mine.items[1] : style.self[1], style, mine, false);
     let area: f64[4] = [f.inset[0], f.inset[1], size[0] - f.inset[2], size[1] - f.inset[3]];
@@ -984,7 +985,7 @@ function placeCell(mut flow: Flow, at: i64, place: f64[4], back: bool): f64 {
   const node = cell.node;
   const area: f64[2] = [place[2] - place[0], place[3] - place[1]];
   const f = frameOf(flow, node, area, true);
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const [aspect, sizes] = [own.aspect, own.size];
   const margin: f64[4] = [pointsOf(flow, own.margin[0], area[0]), pointsOf(flow, own.margin[1], area[0]), pointsOf(flow, own.margin[2], area[0]), pointsOf(flow, own.margin[3], area[0])];
   const free: f64[2] = [max(area[0] - orZero(margin[0]) - orZero(margin[2]), 0.0), max(area[1] - orZero(margin[1]) - orZero(margin[3]) - cell.shim, 0.0)];
@@ -1024,5 +1025,5 @@ function placeCell(mut flow: Flow, at: i64, place: f64[4], back: bool): f64 {
   }
   const shift = shiftOf(flow, node, area, back);
   putAt(flow, node, spot[0] + shift[0], spot[1] + shift[1], size);
-  return spot[1] + baselineOf(got, styleOf(flow, node));
+  return spot[1] + baselineOf(got, styleOf(flow.styles, flow.looks, node));
 }

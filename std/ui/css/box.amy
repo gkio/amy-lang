@@ -70,6 +70,16 @@ export struct Work {
   /// The number of its text in one line, or -1, and where the next answer goes.
   whole: i64 = -1
   memo: i64 = 0
+  /// Everything that its answers depend on besides the question: how it looks, its text, and all that is in it. Answers are
+  /// kept from pass to pass as long as this is the same.
+  key: i64 = 0
+  /// Whether that changed since the last pass.
+  fresh: bool = true
+  /// Of text and whatever draws itself, once it has a place: where that is in it (left, top, right, bottom), and the
+  /// number of the text.
+  leaf: bool = false
+  edges: f64[4]
+  paragraph: i64 = -1
 }
 
 export struct Flow {
@@ -90,12 +100,16 @@ export struct Flow {
   lanes: Lane[] = []
   cells: Cell[] = []
   names: NamedLine[] = []
+  keys: i64[] = []
   /// For measuring: how often boxes were asked, and how often the answer was known.
   asked: i64 = 0
   known: i64 = 0
+  /// Goes up when the numbers of styles stand for others.
+  era: i64 = 0
 }
 
-export function styleOf(flow: Flow, node: i64): ref Styled { unsafe { return flow.styles[flow.looks[node]]; } }
+/// Borrows from two pointers instead of from all of `flow`, which can change meanwhile.
+export function styleOf(styles: Ptr<Styled>, looks: Ptr<i64>, node: i64): ref Styled { unsafe { return styles[looks[node]]; } }
 export function nodeOf(flow: Flow, node: i64): ref Node { unsafe { return flow.nodes[node]; } }
 
 /// The points of a size, or `NO`. `base` is what a percentage is of.
@@ -143,7 +157,7 @@ export struct Frame {
   most: f64[2]
 }
 export function frameOf(flow: Flow, node: i64, parent: f64[2], shapes: bool): Frame {
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const padding = sidesOf(flow, own.padding, parent[0]);
   const border = own.border;
   const inset: f64[4] = [padding[0] + border[0], padding[1] + border[1], padding[2] + border[2], padding[3] + border[3]];
@@ -241,7 +255,7 @@ export function gaps(gap: f64, count: i64): f64 { return count <= 1 ? 0.0 : gap 
 
 /// Where `relative` moves a box to.
 export function shiftOf(flow: Flow, node: i64, parent: f64[2], back: bool): f64[2] {
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   if (own.position != RELATIVE) return [0.0, 0.0];
   const [left, top, right, bottom] = [pointsOf(flow, own.inset[0], parent[0]), pointsOf(flow, own.inset[1], parent[1]), pointsOf(flow, own.inset[2], parent[0]), pointsOf(flow, own.inset[3], parent[1])];
   return [orZero(back ? or(-right, left) : or(left, -right)), orZero(or(top, -bottom))];

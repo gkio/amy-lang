@@ -6,6 +6,7 @@ import { word } from "ui/css/scan";
 import {
   AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, LIMITS, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE,
 } from "ui/css/style";
+import { Theme } from "ui/theme";
 import { max } from "math";
 
 export const ITALIC = word("italic");
@@ -358,3 +359,19 @@ export function finish(mut own: Styled) {
   if (plainX && !plainY) own.overflow[0] = x == CLIP ? HIDDEN : AUTO;
   if (plainY && !plainX) own.overflow[1] = y == CLIP ? HIDDEN : AUTO;
 }
+
+function systemColor(theme: Theme, color: i64): i64 {
+  switch (SYSTEM - color) {
+    case 0: case 13: return theme.background;
+    case 1: case 6: case 9: case 14: case 15: return theme.text;
+    case 2: case 3: case 4: case 10: case 12: case 17: return theme.accent;
+    case 5: return theme.surface;
+    case 7: return theme.border;
+    case 8: return theme.field;
+    case 11: case 18: return theme.onAccent;
+    case 16: return theme.muted;
+    default: return theme.text;
+  }
+}
+/// The names of the system stand for the colors of the theme.
+export function shown(theme: Theme, color: i64): i64 { return color <= SYSTEM ? systemColor(theme, color) : color; }

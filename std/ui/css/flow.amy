@@ -10,7 +10,7 @@ import {
 import { gridBox } from "ui/css/grid";
 import { AT_AUTO, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, BLOCK, COLUMN, COLUMN_REVERSE, CONTENTS, FILL, FIXED, FLEX, GRID, LEAST, MOST, NONE, NOWRAP, NO_SIZE, POINTS, PRE, ROW_REVERSE, SAFE, STATIC, Styled, WRAP_REVERSE } from "ui/css/style";
 import { NO_LIMIT } from "ui/text";
-import { Role, Shape } from "ui/tree";
+import { Role, Shape, join } from "ui/tree";
 import { ceil, max, min } from "math";
 
 /// `boxOf` for other modules.
@@ -31,10 +31,10 @@ export function boxOf(mut flow: Flow, node: i64, ask: Ask): Got {
     if (sameAsk(asked, ask)) { flow.known += 1; return memo.got; }
   }
   const shape = nodeOf(flow, node).shape;
-  const display = styleOf(flow, node).display;
+  const display = styleOf(flow.styles, flow.looks, node).display;
   let got = display == NONE ? sized(0.0, 0.0) : shape == Shape.Text || shape == Shape.Canvas ? leaf(flow, node, ask)
     : display == FLEX ? flexBox(flow, node, ask) : display == GRID ? gridBox(flow, node, ask) : blockBox(flow, node, ask);
-  if (ask.low && !ask.place && styleOf(flow, node).usual != 0 && isScroller(styleOf(flow, node))) got.size[1] = min(got.size[1], max(48.0, orZero(pointsOf(flow, styleOf(flow, node).least[1], NO))));
+  if (ask.low && !ask.place && styleOf(flow.styles, flow.looks, node).usual != 0 && isScroller(styleOf(flow.styles, flow.looks, node))) got.size[1] = min(got.size[1], max(48.0, orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, node).least[1], NO))));
   const at = ask.place ? from : from + 1 + flow.work[node].memo % (MEMOS - 1);
   if (!ask.place) flow.work[node].memo += 1;
   flow.memos[at] = { ask, got, node };
@@ -52,7 +52,7 @@ export function measure(mut flow: Flow, node: i64, known: f64[2], parent: f64[2]
 function contentOf(mut flow: Flow, node: i64, room: f64, place: bool): f64[3] {
   unsafe {
     mut own = flow.nodes[node];
-    const style = styleOf(flow, node);
+    const style = styleOf(flow.styles, flow.looks, node);
     if (own.shape == Shape.Canvas) {
       // ponytail: a canvas has no size of its own, unless it says so.
       return [limited(room) ? min(room, 160.0) : room > 0.0 ? 160.0 : 0.0, style.grow > 0.0 ? 48.0 : 120.0, NO];
@@ -73,7 +73,7 @@ function contentOf(mut flow: Flow, node: i64, room: f64, place: bool): f64[3] {
       at = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, max(width, 1.0));
       if (room < least) width = least;
     }
-    if (place) own.paragraph = at;
+    if (place) flow.work[node].paragraph = at;
     const paragraph = texts.items[at];
     const high = lineHeightOf(style, style.fontSize, paragraph.lineHeight);
     const lines = style.mostLines > 0 && paragraph.lines.length > style.mostLines ? style.mostLines : paragraph.lines.length;
@@ -85,7 +85,7 @@ export function lineHeightOf(style: Styled, size: f64, usual: f64): f64 {
 }
 
 function leaf(mut flow: Flow, node: i64, ask: Ask): Got {
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const f = frameOf(flow, node, ask.parent, false);
   const [aspect, given] = [ask.own ? own.aspect : 0.0, ask.own];
   const nothing: f64[2] = [NO, NO];
@@ -116,13 +116,7 @@ function leaf(mut flow: Flow, node: i64, ask: Ask): Got {
     const middle = nodeOf(flow, node).focusable && !nodeOf(flow, node).wrap || nodeOf(flow, node).role == Role.Button || own.display == FLEX && (own.items[1] & 31) == AT_CENTER || own.display == GRID && (own.items[1] & 31) == AT_CENTER;
     if (middle && left > 0.0) top += left / 2.0;
   }
-  if (ask.place) unsafe {
-    mut mine = flow.nodes[node];
-    mine.left = f.inset[0];
-    mine.right = f.inset[2];
-    mine.top = top;
-    mine.bottom = f.inset[3];
-  }
+  if (ask.place) { flow.work[node].leaf = true; flow.work[node].edges = [f.inset[0], top, f.inset[2], f.inset[3]]; }
   let got = sized(x, y);
   got.baseline = top + content[2];
   got.through = y == 0.0 && content[1] == 0.0 && f.sum[1] == 0.0 && !isScroller(own) && !outOfFlow(own);
@@ -133,7 +127,7 @@ function leaf(mut flow: Flow, node: i64, ask: Ask): Got {
 
 function marginOf(item: Item, axis: i64): f64 { return item.margin[axis] + item.margin[axis + 2]; }
 function stretches(flow: Flow, item: Item, cross: i64): bool {
-  const by = styleOf(flow, item.node).size[cross].by;
+  const by = styleOf(flow.styles, flow.looks, item.node).size[cross].by;
   return !item.auto[cross] && !item.auto[cross + 2] && (by == FILL || by == NO_SIZE && item.self == AT_STRETCH);
 }
 function byBaseline(item: Item, cross: i64): bool { return item.self == AT_BASELINE && !item.auto[cross] && !item.auto[cross + 2]; }
@@ -153,7 +147,7 @@ function ownSize(f: Frame, ask: Ask, both: bool): f64[2] {
 function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
   const f = asked(frameOf(flow, node, ask.parent, true), ask);
   let known = ownSize(f, ask, false);
-  const style = styleOf(flow, node);
+  const style = styleOf(flow.styles, flow.looks, node);
   const down = style.direction == COLUMN || style.direction == COLUMN_REVERSE;
   const main = down ? 1 : 0;
   const cross = 1 - main;
@@ -174,16 +168,16 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
   // Everything in it.
   const first = flow.items.length;
   for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
-    const own = styleOf(flow, child);
+    const own = styleOf(flow.styles, flow.looks, child);
     if (outOfFlow(own)) continue;
     const g = frameOf(flow, child, [innerSize[0], NO], false);
-    const own2 = styleOf(flow, child);
+    const own2 = styleOf(flow.styles, flow.looks, child);
     const more = g.more;
     let size = shaped(both(flow, own2.size, base, [0.0, 0.0]), own2.aspect);
     size[0] += more[0];
     size[1] += more[1];
-    const self = (own2.self[1] & 31) == AT_AUTO ? styleOf(flow, node).items[1] : own2.self[1];
-    let at = selfOf(self, own2, styleOf(flow, node), down);
+    const self = (own2.self[1] & 31) == AT_AUTO ? styleOf(flow.styles, flow.looks, node).items[1] : own2.self[1];
+    let at = selfOf(self, own2, styleOf(flow.styles, flow.looks, node), down);
     if ((at & 31) == AT_NORMAL) at = own2.usual != 0 ? own2.usual : AT_STRETCH;
     flow.items.push({
       node: child, size, least: both(flow, own2.least, base, more), most: both(flow, own2.most, base, more), margin: sidesOf(flow, own2.margin, innerSize[0]),
@@ -222,7 +216,7 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
   const lastLine = flow.lines.length;
   const count = lastLine - firstLine;
   // Without CSS, a single line has all the height that there is, and several stay at the top.
-  const lineContent = styleOf(flow, node).native && (styleOf(flow, node).content[1] & 31) == AT_NORMAL && count > 1 ? AT_FLEX_START : styleOf(flow, node).content[1];
+  const lineContent = styleOf(flow.styles, flow.looks, node).native && (styleOf(flow.styles, flow.looks, node).content[1] & 31) == AT_NORMAL && count > 1 ? AT_FLEX_START : styleOf(flow.styles, flow.looks, node).content[1];
   const stretchLines = (lineContent & 31) == AT_NORMAL || (lineContent & 31) == AT_STRETCH;
 
   // How long it is itself.
@@ -252,7 +246,7 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
   const innerMain = max(outerMain - f.sum[main], 0.0);
   if (!has(known[main])) {
     innerSize[main] = innerMain;
-    gap[main] = orZero(pointsOf(flow, styleOf(flow, node).gap[main], innerMain));
+    gap[main] = orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, node).gap[main], innerMain));
   }
   if (!ask.place && ask.axis == main) {
     leave(flow, first, firstLine);
@@ -263,7 +257,7 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
 
   // How high each of them would be, and the lines.
   const knownCross = known[cross];
-  const single = (!wraps || styleOf(flow, node).native && count == 1) && has(knownCross);
+  const single = (!wraps || styleOf(flow.styles, flow.looks, node).native && count == 1) && has(knownCross);
   for (let i = first; i < end; i++) crossSize(flow, i, main, single, known, innerSize, room, outerMain, mainGiven, ask.low);
   if (!down) for (let i = firstLine; i < lastLine; i++) baselines(flow, i, innerSize, room, outerMain, mainGiven, known);
   if (single) flow.lines[firstLine].cross = max(clamp(knownCross, f.least[cross], f.most[cross]) - f.sum[cross], 0.0);
@@ -297,7 +291,7 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
       flow.items[j].target[cross] = target;
       flow.items[j].whole[cross] = target + marginOf(item, cross);
     }
-    justify(flow, i, main, innerMain, gap[main], reverse, styleOf(flow, node).content[0], back);
+    justify(flow, i, main, innerMain, gap[main], reverse, styleOf(flow.styles, flow.looks, node).content[0], back);
     alignRow(flow, i, cross, back, wraps, wrapsBack, down);
   }
   const outerCross = max(clamp(has(knownCross) ? knownCross : total + f.sum[cross], f.least[cross], f.most[cross]), f.sum[cross]);
@@ -328,7 +322,7 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
       const alongX = !down && back;
       const a = alongX ? mainAt - item.offset[0] - item.margin[2] + item.shift[0] - got.size[0] : mainAt + item.offset[0] + item.margin[main] + item.shift[main];
       const b = crossAt + item.offset[1] + (turned ? 0.0 : row.offset) + item.margin[cross] + item.shift[cross];
-      const base = baselineOf(got, styleOf(flow, item.node));
+      const base = baselineOf(got, styleOf(flow.styles, flow.looks, item.node));
       flow.items[j].baseline = down ? mainAt + item.offset[0] + item.margin[1] + base : crossAt + item.offset[1] + row.offset + item.margin[1] + base;
       putAt(flow, item.node, down ? b : a, down ? a : b, got.size);
       const step = item.offset[0] + marginOf(item, main) + got.size[main];
@@ -339,9 +333,9 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
 
   // What is not in the flow would be alone in it.
   for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
-    const own = styleOf(flow, child);
+    const own = styleOf(flow.styles, flow.looks, child);
     if (!outOfFlow(own)) continue;
-    const mine = styleOf(flow, node);
+    const mine = styleOf(flow.styles, flow.looks, node);
     const mainBack = reverse != (!down && back);
     const crossBack = wrapsBack != (down && back);
     const alongAt = edgeOf(mine.content[0] & 31, mainBack, !down && back);
@@ -375,7 +369,7 @@ function firmHeight(flow: Flow, item: Item, down: bool, mainGiven: bool): bool {
 function findBasis(mut flow: Flow, at: i64, main: i64, base: f64[2], innerSize: f64[2], room: f64[2], wraps: bool, crossGiven: bool) {
   const cross = 1 - main;
   const item = flow.items[at];
-  const own = styleOf(flow, item.node);
+  const own = styleOf(flow.styles, flow.looks, item.node);
   const [ownBasis, ownMain] = [own.basis, own.size[main]];
   const low = shaped(item.least, item.aspect);
   const high = shaped(item.most, item.aspect);
@@ -452,7 +446,7 @@ function contribution(mut flow: Flow, at: i64, main: i64, innerSize: f64[2], roo
   const most = or(lower(high, item.grow == 0.0 ? start : NO), item.grow == 0.0 ? start : WIDE);
   let size = 0.0;
   // Without CSS, what takes the height that is left asks for as little as it can.
-  if (main == 1 && item.grow > 0.0 && styleOf(flow, item.node).usual != 0) return [least + margin, least + margin];
+  if (main == 1 && item.grow > 0.0 && styleOf(flow.styles, flow.looks, item.node).usual != 0) return [least + margin, least + margin];
   if (has(wish) && (most <= least || most <= wish)) size = max(min(wish, most), least) + margin;
   else if (most <= least) size = least + margin;
   else if (item.scrolls) size = item.basis + margin;
@@ -543,7 +537,7 @@ function crossSize(mut flow: Flow, at: i64, main: i64, single: bool, known: f64[
   const high = shaped(item.most, item.aspect);
   let size = raise(clamp(item.size[cross], low[cross], high[cross]), item.sum[cross]);
   let crossRoom = limited(room[cross]) ? max(clamp(max(room[cross] - marginOf(item, cross), 0.0), low[cross], high[cross]), item.sum[cross]) : room[cross];
-  const meant = meantBy(styleOf(flow, item.node).size[cross], has(innerSize[cross]) ? max(innerSize[cross] - marginOf(item, cross), 0.0) : NO);
+  const meant = meantBy(styleOf(flow.styles, flow.looks, item.node).size[cross], has(innerSize[cross]) ? max(innerSize[cross] - marginOf(item, cross), 0.0) : NO);
   if (has(meant.room)) crossRoom = meant.room;
   else if (has(meant.size)) size = raise(clamp(meant.size, item.least[cross], item.most[cross]), item.sum[cross]);
   if (!has(size)) {
@@ -569,7 +563,7 @@ function baselines(mut flow: Flow, line: i64, innerSize: f64[2], room: f64[2], o
       known: [item.target[0], item.inner[1]], loose: !firmHeight(flow, item, false, mainGiven), parent: innerSize,
       room: [max(outerMain - marginOf(item, 0), 0.0), roomLess(or(known[1], room[1]), marginOf(item, 1))], place: true, joins: [false, false],
     });
-    flow.items[i].baseline = baselineOf(got, styleOf(flow, item.node)) + item.margin[1];
+    flow.items[i].baseline = baselineOf(got, styleOf(flow.styles, flow.looks, item.node)) + item.margin[1];
   }
 }
 
@@ -629,7 +623,7 @@ function alignRow(mut flow: Flow, line: i64, cross: i64, back: bool, wraps: bool
 
 // ---- blocks ----
 
-export function join(a: Joint, margin: f64): Joint { return { more: max(a.more, margin), less: min(a.less, margin) }; }
+export function withMargin(a: Joint, margin: f64): Joint { return { more: max(a.more, margin), less: min(a.less, margin) }; }
 function joined(a: Joint, b: Joint): Joint { return { more: max(a.more, b.more), less: min(a.less, b.less) }; }
 function joint(a: Joint): f64 { return a.more + a.less; }
 
@@ -640,7 +634,7 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
   const f = asked(frameOf(flow, node, ask.parent, true), ask);
   let known = ownSize(f, ask, true);
   if (!ask.place && has(known[0]) && (has(known[1]) || ask.axis == 0)) return sized(known[0], orZero(known[1]));
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const derived = shaped(known, own.aspect);
   for (let i = 0; i < 2; i++) if (!has(known[i])) known[i] = clamp(derived[i], f.least[i], f.most[i]);
   const back = own.back;
@@ -660,14 +654,14 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
     const room = roomLess(ask.room[0], f.sum[0]);
     let most = 0.0;
     for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
-      if (outOfFlow(styleOf(flow, child))) continue;
+      if (outOfFlow(styleOf(flow.styles, flow.looks, child))) continue;
       const g = frameOf(flow, child, base, true);
-      const margin = sidesOf(flow, styleOf(flow, child).margin, limited(room) ? room : NO);
+      const margin = sidesOf(flow, styleOf(flow.styles, flow.looks, child).margin, limited(room) ? room : NO);
       const sum = margin[0] + margin[2];
       const size: f64[2] = [clamp(g.size[0], g.least[0], g.most[0]), clamp(g.size[1], g.least[1], g.most[1])];
       let wide = size[0];
       if (!has(wide)) {
-        const by = styleOf(flow, child).size[0].by;
+        const by = styleOf(flow.styles, flow.looks, child).size[0].by;
         const inside = by == LEAST ? TIGHT : by == MOST ? WIDE : roomLess(room, sum);
         const joinsIt = sameFlow(flow, child);
         wide = measure(flow, child, size, [NO, NO], [inside, TIGHT], true, 0, joinsIt);
@@ -688,20 +682,20 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
   let allThrough = true;
   let baseline = NO;
   for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
-    if (outOfFlow(styleOf(flow, child))) {
+    if (outOfFlow(styleOf(flow.styles, flow.looks, child))) {
       if (ask.place) {
-        const style = styleOf(flow, child);
-        const across = selfOf((style.self[0] & 31) == AT_AUTO ? items : style.self[0], style, styleOf(flow, node), true);
-        leaveAt(flow, child, [f.inset[0], absoluteY, width - f.inset[2], absoluteY], edgeOf(across, back, back), edgeOf(selfOf(style.self[1], style, styleOf(flow, node), false), false, false));
+        const style = styleOf(flow.styles, flow.looks, child);
+        const across = selfOf((style.self[0] & 31) == AT_AUTO ? items : style.self[0], style, styleOf(flow.styles, flow.looks, node), true);
+        leaveAt(flow, child, [f.inset[0], absoluteY, width - f.inset[2], absoluteY], edgeOf(across, back, back), edgeOf(selfOf(style.self[1], style, styleOf(flow.styles, flow.looks, node), false), false, false));
       }
       continue;
     }
     const g = frameOf(flow, child, parent, true);
-    const style = styleOf(flow, child);
+    const style = styleOf(flow.styles, flow.looks, child);
     const margin = sidesOf(flow, style.margin, inner);
     const [autoLeft, autoRight] = [style.margin[0].by == NO_SIZE, style.margin[2].by == NO_SIZE];
     const joinsIt = sameFlow(flow, child);
-    const across = selfOf((style.self[0] & 31) == AT_AUTO ? items : style.self[0], style, styleOf(flow, node), true);
+    const across = selfOf((style.self[0] & 31) == AT_AUTO ? items : style.self[0], style, styleOf(flow.styles, flow.looks, node), true);
     const plain = across & 31;
     const aligned = plain != AT_NORMAL && plain != AT_STRETCH;
     const stretch = max(inner - margin[0] - margin[2], 0.0);
@@ -718,8 +712,8 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
     if (!has(size[1]) && style.size[1].by == FILL && has(parent[1])) size[1] = parent[1] - (touches[0] ? 0.0 : margin[1]) - (touches[1] ? 0.0 : margin[3]);
     for (let i = 0; i < 2; i++) size[i] = clamp(size[i], g.least[i], g.most[i]);
     const got = boxOf(flow, child, { known: size, parent, room: [stretch, WIDE], own: true, place: ask.place, joins: [joinsIt, joinsIt] });
-    const above = join(got.above, margin[1]);
-    const below = join(got.below, margin[3]);
+    const above = withMargin(got.above, margin[1]);
+    const below = withMargin(got.below, margin[3]);
     let offset = 0.0;
     if (!atStart || !joins[0]) offset = joint(joined(active, above));
     const spare = max(stretch - got.size[0], 0.0);
@@ -758,21 +752,21 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
     const by = offsetOf(free, 1, 0.0, fallback(free, 1, content), false, true);
     if (has(baseline)) baseline += by;
     if (by != 0.0) for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
-      if (outOfFlow(styleOf(flow, child))) { flow.work[child].area[1] += by; flow.work[child].area[3] += by; } else flow.work[child].at[1] += by;
+      if (outOfFlow(styleOf(flow.styles, flow.looks, child))) { flow.work[child].area[1] += by; flow.work[child].area[3] += by; } else flow.work[child].at[1] += by;
     }
   }
   let got = sized(width, height);
   got.baseline = baseline;
   const held = f.least[1] > 0.0 && f.least[1] >= height;
-  got.above = joins[0] ? first : join({}, 0.0);
-  got.below = joins[1] && !held ? end : join({}, 0.0);
+  got.above = joins[0] ? first : withMargin({}, 0.0);
+  got.below = joins[1] && !held ? end : withMargin({}, 0.0);
   got.through = isBlock && open && ask.joins[0] && f.sum[1] == 0.0 && height == 0.0 && allThrough;
   return got;
 }
 
 /// Whether the margins of a child can go into those around it: blocks do that, but nothing that arranges its own content.
 function sameFlow(flow: Flow, node: i64): bool {
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   return own.display == BLOCK && !closed(own) && nodeOf(flow, node).shape != Shape.Text && nodeOf(flow, node).shape != Shape.Canvas;
 }
 
@@ -850,7 +844,7 @@ function placeIn(way: Way, size: f64, margin: f64[2]): f64 {
 /// Places something `absolute` in a box of this size. `corner` is where that is, seen from the parent of the node.
 export function placeAbsolute(mut flow: Flow, node: i64, area: f64[2], corner: f64[2], back: bool, scrolls: bool[2]) {
   const f = frameOf(flow, node, area, true);
-  const own = styleOf(flow, node);
+  const own = styleOf(flow.styles, flow.looks, node);
   const [aspect, size] = [own.aspect, own.size];
   const inset: f64[4] = [pointsOf(flow, own.inset[0], area[0]), pointsOf(flow, own.inset[1], area[1]), pointsOf(flow, own.inset[2], area[0]), pointsOf(flow, own.inset[3], area[1])];
   const margin: f64[4] = [pointsOf(flow, own.margin[0], area[0]), pointsOf(flow, own.margin[1], area[0]), pointsOf(flow, own.margin[2], area[0]), pointsOf(flow, own.margin[3], area[0])];
@@ -910,15 +904,15 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
   putAt(flow, 0, 0.0, 0.0, got.size);
   // Boxes that others are placed in come before them.
   for (let i = 1; i < count; i++) {
-    const own = styleOf(flow, i);
+    const own = styleOf(flow.styles, flow.looks, i);
     if (flow.work[i].up < 0 || !outOfFlow(own) || own.display == NONE) continue;
     let box = flow.work[i].up;
     let corner: f64[2] = [0.0, 0.0];
-    while (box > 0 && (own.position == FIXED ? !isMoved(styleOf(flow, box)) : !holds(styleOf(flow, box)))) {
+    while (box > 0 && (own.position == FIXED ? !isMoved(styleOf(flow.styles, flow.looks, box)) : !holds(styleOf(flow.styles, flow.looks, box)))) {
       corner = [corner[0] - flow.work[box].at[0], corner[1] - flow.work[box].at[1]];
       box = flow.work[box].up;
     }
-    const outer = styleOf(flow, box);
+    const outer = styleOf(flow.styles, flow.looks, box);
     const line = outer.border;
     const size = flow.work[box].size;
     let area: f64[2] = [size[0] - line[0] - line[2], size[1] - line[1] - line[3]];
@@ -928,6 +922,17 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
       area = [cage[2] - cage[0], cage[3] - cage[1]];
     } else corner = [corner[0] + line[0], corner[1] + line[1]];
     placeAbsolute(flow, i, area, corner, outer.back, [hides(outer.overflow[0]), hides(outer.overflow[1])]);
+  }
+  // What was told to nodes before is gone, since the body made new ones.
+  for (let i = 0; i < count; i++) unsafe {
+    const work = flow.work[i];
+    if (!work.leaf) continue;
+    mut node = flow.nodes[i];
+    node.left = work.edges[0];
+    node.top = work.edges[1];
+    node.right = work.edges[2];
+    node.bottom = work.edges[3];
+    node.paragraph = work.paragraph;
   }
   return got.size[1];
 }
@@ -939,22 +944,57 @@ function holds(own: Styled): bool { return own.position != STATIC || isMoved(own
 function prepare(mut flow: Flow, count: i64) {
   flow.asked = 0;
   flow.known = 0;
-  const work: Work = { at: [0.0, 0.0], size: [0.0, 0.0], area: [0.0, 0.0, 0.0, 0.0], align: [AT_START, AT_START], cage: [0.0, 0.0, 0.0, 0.0] };
+  const work: Work = { at: [0.0, 0.0], size: [0.0, 0.0], area: [0.0, 0.0, 0.0, 0.0], align: [AT_START, AT_START], cage: [0.0, 0.0, 0.0, 0.0], edges: [0.0, 0.0, 0.0, 0.0] };
   while (flow.work.length < count) flow.work.push(work);
   const memo: Memo = { ask: { known: [NO, NO], parent: [NO, NO], room: [NO, NO], joins: [false, false] }, got: sized(0.0, 0.0) };
   while (flow.memos.length < count * MEMOS) flow.memos.push(memo);
-  for (let i = 0; i < count; i++) {
-    flow.work[i] = work;
-    for (let j = 0; j < MEMOS; j++) flow.memos[i * MEMOS + j].node = -1;
-    if (i == 0) continue;
+  findKeys(flow, count, work);
+  for (let i = 1; i < count; i++) {
     // Whoever is `contents` is not there, but what is in it is.
     const parent = nodeOf(flow, i).parent;
-    const outer = styleOf(flow, parent).display;
+    const outer = styleOf(flow.styles, flow.looks, parent).display;
     const up = outer == CONTENTS ? flow.work[parent].up : outer == NONE || flow.work[parent].up < 0 && parent > 0 ? -1 : parent;
     flow.work[i].up = up;
-    const own = styleOf(flow, i);
+    const own = styleOf(flow.styles, flow.looks, i);
     if (up < 0 || own.display == CONTENTS || own.display == NONE || nodeOf(flow, up).shape == Shape.Canvas) continue;
     hang(flow, up, i, own.order);
+  }
+}
+
+/// Forgets the answers of every node that is not as it was in the last pass, or that has something in it that is not.
+/// ponytail: nodes are compared by their number, so what comes after a new one is asked again.
+function findKeys(mut flow: Flow, count: i64, fresh: Work) {
+  flow.keys.clear();
+  unsafe {
+    mut texts = flow.texts[0];
+    const era = join(flow.era, texts.era);
+    for (let i = 0; i < count; i++) {
+      const node = nodeOf(flow, i);
+      let key = join(join(era, flow.looks[i]), node.shape as i64 << 8 | node.role as i64 << 2 | (node.focusable ? 2 : 0) | (node.wrap ? 1 : 0));
+      if (node.shape == Shape.Text) key = join(key, flow.letters[0].slice(node.from, node.to)._hash() as i64);
+      flow.keys.push(key);
+    }
+    // Whatever is in a node comes after it.
+    for (let i = count - 1; i > 0; i--) { const parent = nodeOf(flow, i).parent; flow.keys[parent] = join(flow.keys[parent], flow.keys[i]); }
+    for (let i = 0; i < count; i++) {
+      const another = i > 0 && flow.work[nodeOf(flow, i).parent].fresh;
+      mut work = flow.work[i];
+      if (work.key != flow.keys[i]) {
+        work = fresh;
+        work.key = flow.keys[i];
+        for (let j = 0; j < MEMOS; j++) flow.memos[i * MEMOS + j].node = -1;
+        continue;
+      }
+      work.fresh = false;
+      // Another parent may have no grid.
+      if (another) work.caged = false;
+      work.first = -1;
+      work.last = -1;
+      work.next = -1;
+      work.up = -1;
+      if (work.whole >= 0) texts.items[work.whole].used = texts.now;
+      if (work.paragraph >= 0) texts.items[work.paragraph].used = texts.now;
+    }
   }
 }
 
@@ -962,10 +1002,10 @@ function prepare(mut flow: Flow, count: i64) {
 function hang(mut flow: Flow, parent: i64, child: i64, order: i64) {
   const last = flow.work[parent].last;
   if (last < 0) { flow.work[parent].first = child; flow.work[parent].last = child; return; }
-  if (styleOf(flow, last).order <= order) { flow.work[last].next = child; flow.work[parent].last = child; return; }
+  if (styleOf(flow.styles, flow.looks, last).order <= order) { flow.work[last].next = child; flow.work[parent].last = child; return; }
   let before = -1;
   let next = flow.work[parent].first;
-  while (styleOf(flow, next).order <= order) { before = next; next = flow.work[next].next; }
+  while (styleOf(flow.styles, flow.looks, next).order <= order) { before = next; next = flow.work[next].next; }
   flow.work[child].next = next;
   if (before < 0) flow.work[parent].first = child; else flow.work[before].next = child;
 }
