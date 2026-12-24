@@ -138,10 +138,10 @@ define internal i64 @amy_spaces(ptr %text) alwaysinline nounwind {
   %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
   ret i64 %count
 }
-; The same number. But what comes next need not wait for it: the processor guesses from what it was before, as it does for
+; The same number, up to 16. But what comes next need not wait for it: the processor guesses from what it was before, as it does for
 ; every branch, and only checks that. Without the empty assembly LLVM would see that all this does nothing.
 define internal i64 @amy_foresee(i64 %n) alwaysinline nounwind {
-  switch i64 %n, label %end [ i64 0, label %is.0 i64 1, label %is.1 i64 2, label %is.2 i64 3, label %is.3 i64 4, label %is.4 i64 5, label %is.5 i64 6, label %is.6 i64 7, label %is.7 i64 8, label %is.8 i64 9, label %is.9 i64 10, label %is.10 i64 11, label %is.11 i64 12, label %is.12 i64 13, label %is.13 i64 14, label %is.14 i64 15, label %is.15 ]
+  switch i64 %n, label %end [ i64 0, label %is.0 i64 1, label %is.1 i64 2, label %is.2 i64 3, label %is.3 i64 4, label %is.4 i64 5, label %is.5 i64 6, label %is.6 i64 7, label %is.7 i64 8, label %is.8 i64 9, label %is.9 i64 10, label %is.10 i64 11, label %is.11 i64 12, label %is.12 i64 13, label %is.13 i64 14, label %is.14 i64 15, label %is.15 i64 16, label %is.16 ]
 is.0:
   %n.0 = call i64 asm \"\", \"=r,0\"(i64 0)
   br label %end
@@ -190,8 +190,11 @@ is.14:
 is.15:
   %n.15 = call i64 asm \"\", \"=r,0\"(i64 15)
   br label %end
+is.16:
+  %n.16 = call i64 asm \"\", \"=r,0\"(i64 16)
+  br label %end
 end:
-  %same = phi i64 [ %n, %0 ], [ %n.0, %is.0 ], [ %n.1, %is.1 ], [ %n.2, %is.2 ], [ %n.3, %is.3 ], [ %n.4, %is.4 ], [ %n.5, %is.5 ], [ %n.6, %is.6 ], [ %n.7, %is.7 ], [ %n.8, %is.8 ], [ %n.9, %is.9 ], [ %n.10, %is.10 ], [ %n.11, %is.11 ], [ %n.12, %is.12 ], [ %n.13, %is.13 ], [ %n.14, %is.14 ], [ %n.15, %is.15 ]
+  %same = phi i64 [ %n, %0 ], [ %n.0, %is.0 ], [ %n.1, %is.1 ], [ %n.2, %is.2 ], [ %n.3, %is.3 ], [ %n.4, %is.4 ], [ %n.5, %is.5 ], [ %n.6, %is.6 ], [ %n.7, %is.7 ], [ %n.8, %is.8 ], [ %n.9, %is.9 ], [ %n.10, %is.10 ], [ %n.11, %is.11 ], [ %n.12, %is.12 ], [ %n.13, %is.13 ], [ %n.14, %is.14 ], [ %n.15, %is.15 ], [ %n.16, %is.16 ]
   ret i64 %same
 }
 define internal i1 @amy_arePlain(i64 %a, i64 %b) alwaysinline nounwind {

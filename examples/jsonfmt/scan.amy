@@ -55,9 +55,13 @@ export function skipSpace(text: Ptr<u8>, size: i64, start: i64): i64 {
 
 /// The same for places where a line break with `depth` times `step` spaces after it is likely.
 export function skipLine(text: Ptr<u8>, size: i64, start: i64, step: i64, depth: i64): i64 {
-  const byte = byteAt(text, size, start)
-  if (byte > " ") return start
-  if (byte == "\n" && hasIndent(text, size, start + 1, step * depth)) return start + 1 + step * depth
+  return byteAt(text, size, start) > " " ? start : skipIndent(text, size, start, step, depth)
+}
+
+/// Not part of the loops that use it, so that those keep more in registers. Texts without line breaks need that.
+function skipIndent(text: Ptr<u8>, size: i64, start: i64, step: i64, depth: i64): i64 {
+  __noInline()
+  if (byteAt(text, size, start) == "\n" && hasIndent(text, size, start + 1, step * depth)) return start + 1 + step * depth
   return skipSpace(text, size, start)
 }
 
@@ -83,18 +87,18 @@ function afterOne(text: Ptr<u8>, size: i64, at: i64): i64 {
   return byte == " " || byte == "\n" || byte == "\r" || byte == "\t" ? at + 1 : at
 }
 
+/// One question for each byte, since the processor can only guess the answer.
 function skipSpaces(text: Ptr<u8>, size: i64, start: i64): i64 {
   let at = start
-  while (true) {
-    const byte = byteAt(text, size, at)
-    if (byte == " ") {
-      if (at + 16 <= size) unsafe { at += amy_spaces(__address(text[at])) }
-      else at += 1
-    }
-    else if (byte == "\n" || byte == "\r" || byte == "\t") at += 1
-    else return at
+  while (isSpace(byteAt(text, size, at))) {
+    at += 1
+    // Long lines of spaces have their own.
+    if (at - start >= 8 && at + 16 <= size) unsafe { at += amy_spaces(__address(text[at])) }
   }
+  return at
 }
+
+function isSpace(byte: u8): bool { return byte == " " || byte == "\n" || byte == "\r" || byte == "\t" }
 
 /// Where something starts, and how many lines end in the spaces before it.
 export struct Gap { at: i64, breaks: i64 }

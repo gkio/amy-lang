@@ -26,7 +26,9 @@ func indent(text []byte) []byte {
 	if err := json.Indent(&out, text, "", "  "); err != nil {
 		panic(err)
 	}
-	out.WriteByte('\n')
+	if text[len(text)-1] != '\n' { // It keeps those at the end.
+		out.WriteByte('\n')
+	}
 	return out.Bytes()
 }
 

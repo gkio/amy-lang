@@ -278,11 +278,11 @@ function writeLine(from: Ptr<u8>, size: i64, out: Ptr<u8>, line: Line, depth: i6
 /// How many columns valid text takes. Biome adds up those of all characters, and counts none for control characters.
 function columns(text: Ptr<u8>, from: i64, to: i64, biome: bool): i64 {
   let at = from
-  while (at + 8 <= to && (eightBytes(text, at) & 0x8080808080808080) == 0) at += 8
-  // Nearly all texts are ASCII, and for those this is enough.
+  // Nearly all texts are ASCII, and for those this is enough. Adding 1 finds the only control character that can be there.
+  while (at + 8 <= to && ((eightBytes(text, at) + 0x0101010101010101 | eightBytes(text, at)) & 0x8080808080808080) == 0) at += 8
   let rest: u8 = 0
-  unsafe { for (let i = at; i < to; i++) rest |= text[i] }
-  return rest < 128 && !biome ? to - from : columnsOfAll(text, from, to, biome)
+  unsafe { for (let i = at; i < to; i++) rest |= text[i] | text[i] + 1 }
+  return rest < 128 ? to - from : columnsOfAll(text, from, to, biome)
 }
 
 function columnsOfAll(text: Ptr<u8>, from: i64, to: i64, biome: bool): i64 {

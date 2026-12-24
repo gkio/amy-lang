@@ -1,6 +1,6 @@
-//! Formats a file again and again: `zig-bench <samples> <rounds> <file> <out>`. See bench.amy. The scanner of the standard
-//! library checks the text, and what it went past is copied as it is.
+//! Formats a file again and again: `zig-bench <library> <samples> <rounds> <file> <out>`. See bench.amy.
 const std = @import("std");
+const json = @import("json");
 
 const allocator = std.heap.c_allocator;
 
@@ -15,7 +15,8 @@ fn startLine(out: *std.ArrayList(u8), depth: usize) !void {
     try out.appendNTimes(allocator, ' ', depth * 2);
 }
 
-fn format(text: []const u8) ![]u8 {
+/// The scanner of the standard library checks the text, and what it went past is copied as it is.
+fn scan(text: []const u8) ![]u8 {
     var scanner = std.json.Scanner.initCompleteInput(allocator, text);
     defer scanner.deinit();
     var out: std.ArrayList(u8) = .empty;
@@ -65,6 +66,23 @@ fn format(text: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Into a tree and back with the standard library. Numbers stay as they are, and escapes are written in another way.
+fn stringify(text: []const u8) ![]u8 {
+    const tree = try std.json.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false });
+    defer tree.deinit();
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    try std.json.Stringify.value(tree.value, .{ .whitespace = .indent_2 }, &out.writer);
+    try out.writer.writeByte('\n');
+    return out.toOwnedSlice();
+}
+
+/// Into a tree and back with json.zig, which only writes without spaces. Numbers become f64 or i64.
+fn dense(text: []const u8) ![]u8 {
+    const tree = try json.decodeFromSlice(json.Value, allocator, text, .{});
+    defer tree.deinit();
+    return json.encodeAlloc(allocator, tree.value);
+}
+
 fn read(path: [*:0]const u8) ![]u8 {
     const file = std.c.fopen(path, "rb") orelse return error.NoFile;
     defer _ = std.c.fclose(file);
@@ -86,9 +104,13 @@ pub export fn main(count: c_int, words: [*][*:0]const u8) c_int {
 }
 
 fn run(words: [*][*:0]const u8) !void {
-    const samples = try std.fmt.parseInt(usize, std.mem.span(words[1]), 10);
-    const rounds = try std.fmt.parseInt(usize, std.mem.span(words[2]), 10);
-    const text = try read(words[3]);
+    const format: *const fn ([]const u8) anyerror![]u8 = switch (words[1][0]) {
+        's' => if (words[1][1] == 'c') &scan else &stringify,
+        else => &dense,
+    };
+    const samples = try std.fmt.parseInt(usize, std.mem.span(words[2]), 10);
+    const rounds = try std.fmt.parseInt(usize, std.mem.span(words[3]), 10);
+    const text = try read(words[4]);
     var result: []u8 = &.{};
     for (0..samples) |_| {
         const start = worked();
@@ -98,7 +120,7 @@ fn run(words: [*][*:0]const u8) !void {
         }
         _ = printf("%lld\n", worked() - start);
     }
-    const file = std.c.fopen(words[4], "wb") orelse return error.NoFile;
+    const file = std.c.fopen(words[5], "wb") orelse return error.NoFile;
     if (std.c.fwrite(result.ptr, 1, result.len, file) != result.len) return error.Write;
     if (std.c.fclose(file) != 0) return error.Write;
 }

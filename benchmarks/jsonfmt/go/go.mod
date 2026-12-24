@@ -1,7 +1,5 @@
 module jsonfmt
 
-go 1.27
+go 1.26
 
 require github.com/tidwall/pretty v1.2.1
-
-replace github.com/tidwall/pretty => ./pretty
