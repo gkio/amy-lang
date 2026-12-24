@@ -11,7 +11,7 @@ use amy_ast::intern::{Map, Set};
 use amy_checker::{Extern, Program};
 use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
-use amy_hir::{Callee, Function, Intrinsic, E, K, L};
+use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
 use crate::debug::Debug;
 use crate::layout::{layouts, scalar, sharing, Layout};
@@ -157,7 +157,6 @@ define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
   ret i64 %count
 }
 ";
-const SPECIAL_NAMES: [&str; 7] = ["amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
 
 /// What the standard library declares as `extern` for some of what it does. Each is left out of programs that do not call it.
 const OPTIONAL: &[(&str, &str)] = &[

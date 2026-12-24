@@ -770,8 +770,9 @@ impl Checker<'_> {
     /// Checks two expressions, letting a literal on either side take the type of the other. If a union is wanted, they can
     /// be different members of it. `known` is what is known in `b`, if that is not simply what is known after `a`.
     fn pair(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, known: Option<Known>) -> Res<(E, E)> {
-        let union = hint.is_some_and(|t| self.types.is_union(self.types.payload(t)));
-        let like = |other| if union || other == NULL { hint } else { Some(other) };
+        // What a text of one byte becomes cannot be seen from another one.
+        let decides = hint.is_some_and(|t| self.types.is_union(self.types.payload(t)) || self.types.head(t) == U8);
+        let like = |other| if decides || other == NULL { hint } else { Some(other) };
         if self.is_literal(a) && !self.is_literal(b) {
             self.f.known = known.unwrap_or_else(|| self.f.known.clone());
             let b = self.expr(b, hint)?;

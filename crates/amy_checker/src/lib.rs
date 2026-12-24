@@ -21,7 +21,7 @@ use amy_ast::intern::{Map, Name, Set};
 use amy_common::phases::{recording, timed};
 use amy_common::pool::Id;
 use amy_common::source::{err, Diag, Res, Source, Sources, Span};
-use amy_hir::{Binding, Callee, Function, Local, E, K, L};
+use amy_hir::{Binding, Callee, Function, Local, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
 pub use ask::{meanings, offers, Kind, Meaning, Offer};
 pub use keep::Kept;
@@ -147,6 +147,9 @@ impl Shapes {
         needs_drop
     }
 }
+
+/// The functions of C that work on memory and do nothing that anybody else could notice.
+const QUIET: [&str; 10] = ["calloc", "free", "malloc", "memchr", "memcmp", "memcpy", "memmove", "memset", "realloc", "strlen"];
 
 pub struct Extern {
     pub name: Name,
@@ -1081,7 +1084,7 @@ impl<'a> Checker<'a> {
             params,
             ret,
             variadic: func.variadic,
-            noticeable: !standard && !mathematics,
+            noticeable: !standard && !mathematics && !QUIET.contains(&func.name.text()) && !SPECIAL_NAMES.contains(&func.name.text()),
             pure: standard && mathematics,
             module: self.decls[decl].module,
         });
@@ -1496,6 +1499,9 @@ impl<'a> Checker<'a> {
                 let null = [a.ty, b.ty].contains(&NULL) && self.types.nullable(want).is_none();
                 if null { self.join(a, b) } else { Ok((self.coerce(a, want)?, self.coerce(b, want)?)) }
             }
+            Some(want) if self.types.head(want) == U8 && matches!((&a.k, &b.k), (K::Str(_), K::Str(_))) => {
+                Ok((self.coerce(a, want)?, self.coerce(b, want)?))
+            }
             _ => self.join(a, b),
         }
     }
@@ -1506,6 +1512,8 @@ impl<'a> Checker<'a> {
         let want = match (a.ty, b.ty) {
             (NULL, t) | (t, NULL) if t != NULL && t != NEVER && !nullable(t) => self.types.option(t),
             (t, NEVER) | (NULL | NEVER, t) => t,
+            // Text of one byte may stand for it, wherever it is written.
+            (_, U8) if matches!(a.k, K::Str(_)) => U8,
             (t, u) if self.types.widens(t, u) || (nullable(u) && !nullable(t)) => u,
             (t, _) => t,
         };
