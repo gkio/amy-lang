@@ -118,6 +118,27 @@ function use(): string { return `${order} ${doubled} ${answer} ${caught} ${steps
 
 print(use())
 
+// Texts can be read: a number for a word, and the bytes of one.
+function hash(word: string): i64 {
+  let n = 7
+  for (let i = 0; i < word.length; i++) n = n * 31 + word[i] as i64
+  return n
+}
+
+function spaces(text: string): i64 {
+  let sum = 0
+  for (const byte of text.bytes()) if (byte == " ") sum += 1
+  return sum
+}
+
+const RED = hash("red")
+const words = ["blue", "red"].map(word => hash(word) == RED)
+const gaps = spaces("a b c")
+
+function known(): string { return `${words} ${gaps} ${RED == hash("red")}` }
+
+print(known())
+
 // The same functions in the program.
 print(squares() == table && crcTable() == crc && sorted() == order && fib(12) + chained() == answer)
 
@@ -132,5 +153,6 @@ print(own.length)
 //= 1 row 5 [1, 0, -1] 0 -1
 //= 0 row 8 [2, 0, -2] 1.5 2
 //= [9, 3, 5, 1, 90] [18, 6, 10, 2, 180] 509 3 [0.25, 1, 1.25, 2, 2.25] 2.25
+//= [false, true] 2 true
 //= true
 //= 5

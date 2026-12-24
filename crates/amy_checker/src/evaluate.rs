@@ -26,7 +26,7 @@ enum V {
     Void,
     Null,
     Number(Number),
-    /// Only stored and passed on.
+    /// Only read and passed on. Whoever looks inside gets its bytes from `Machine::texts`.
     Text(Name),
     Place(Place),
     /// A struct, a closure, or an array of a fixed length. An array has its three fields.
@@ -96,7 +96,7 @@ fn stop<R>(span: Span, msg: impl Into<String>) -> Run<R> {
 const LATER: &str = "only runs with the program";
 const MEMORY: &str = "code that works on memory directly";
 const KEPT: &str = "a function that is kept";
-const TEXTS: &str = "texts can only be stored and passed on while compiling";
+const TEXTS: &str = "texts can only be read and passed on while compiling";
 
 fn later<R>(span: Span, what: &str) -> Run<R> {
     stop(span, format!("{what} {LATER}"))
@@ -121,6 +121,10 @@ struct Machine {
     items: usize,
     code: Map<usize, Code>,
     tables: Map<usize, usize>,
+    /// Where the bytes of a text are, once something read them. Nothing can change them.
+    texts: Map<Name, usize>,
+    /// The memory of all of them.
+    fixed: Map<usize, ()>,
 }
 
 impl Machine {
@@ -141,7 +145,44 @@ impl Machine {
         Some(v)
     }
 
+    /// What is in a place now.
+    fn read(&mut self, place: &Place, span: Span) -> Run<V> {
+        if self.at(place).is_some() {
+            return Ok(self.at(place).expect("just looked").clone());
+        }
+        for (i, _) in place.path.iter().enumerate() {
+            let (whole, inside) = place.path.split_at(i);
+            if let (Some(V::Text(text)), [_, inside @ ..]) = (self.at(&Place { path: whole.to_vec(), ..*place }), inside) {
+                let text = *text;
+                let bytes = V::Fields(vec![self.bytes(text, span)?]);
+                let bytes = Place::new(self.allocate(vec![bytes]), 0).part(0);
+                return self.read(&inside.iter().fold(bytes, |place, i| place.part(*i)), span);
+            }
+        }
+        later(span, MEMORY)
+    }
+
+    /// The array with the bytes of a text.
+    fn bytes(&mut self, text: Name, span: Span) -> Run<V> {
+        let length = text.text().len();
+        let memory = match self.texts.get(&text) {
+            Some(memory) => *memory,
+            None => {
+                self.need(length, span)?;
+                let memory = self.allocate(text.text().bytes().map(|byte| V::Number(Number::Int(byte.into()))).collect());
+                self.texts.insert(text, memory);
+                self.fixed.insert(memory, ());
+                memory
+            }
+        };
+        Ok(V::Fields(vec![V::Place(Place::new(memory, 0)), V::Number(Number::Int(length as i128)), V::Number(Number::Int(0))]))
+    }
+
+    /// The same place to change what is in it.
     fn slot(&mut self, place: &Place, span: Span) -> Run<&mut V> {
+        if self.fixed.contains_key(&place.memory) {
+            return stop(span, TEXTS);
+        }
         if self.at(place).is_none() {
             let of_text = place.path.split_last().is_some_and(|(_, path)| matches!(self.at(&Place { path: path.to_vec(), ..*place }), Some(V::Text(_))));
             return if of_text { stop(span, TEXTS) } else { later(span, MEMORY) };
@@ -305,6 +346,16 @@ impl Checker<'_> {
         let is_pointer = matches!(self.types.kind(base.ty), T::Ptr(_));
         let whole = if is_pointer { self.run_code(m, base)? } else { V::Place(self.place(m, base)?) };
         let Number::Int(i) = self.number(m, index)? else { unreachable!("an index is a whole number") };
+        let whole = match whole {
+            V::Place(place) if !is_pointer && !matches!(m.at(&place), Some(V::Fields(_))) => {
+                let v = match m.read(&place, span)? {
+                    V::Text(text) => m.bytes(text, span)?,
+                    v => v,
+                };
+                V::Place(Place::new(m.allocate(vec![v]), 0))
+            }
+            whole => whole,
+        };
         let (first, length) = match whole {
             V::Place(place) if is_pointer => (place, None),
             V::Place(place) => match m.slot(&place, span)? {
@@ -366,7 +417,7 @@ impl Checker<'_> {
             K::Void | K::Free(_) => V::Void,
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
                 let place = self.place(m, e)?;
-                let v = m.slot(&place, e.span)?.clone();
+                let v = m.read(&place, e.span)?;
                 // Copying a large one is as much work as many of these.
                 m.steps += v.parts() / 4;
                 v

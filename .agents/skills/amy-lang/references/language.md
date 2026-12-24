@@ -279,7 +279,7 @@ cells[0] = 1
 - An interface is only for `<T extends Named>`. Having the methods is enough. For a mixed array, use `type Any = A | B`.
 - A `ref struct` holds borrows. It can be a `const`, a parameter or a result, but not in an array, a map or a `let`.
 - A generator is no value: use it in `for...of`, or with `map`, `filter`, `take`, `toArray`, `reduce`, `forEach` after it.
-- A constant can be made by a function of your own, which then runs while compiling: `const table = squares()`.
+- A constant can be made by a function of your own, which then runs while compiling: `const table = squares()`. It can read texts, but not put new ones together.
 
 ## Null
 
