@@ -187,6 +187,7 @@ pub fn rows(recording: &Recording, table: &str) -> Vec<Value> {
         }).collect(),
         "findings" => recording.findings(),
         "tree" => recording.tree(),
+        "waste" => recording.waste(),
         other => recording.info[other].as_array().cloned().unwrap_or_default(),
     }
 }
@@ -219,7 +220,7 @@ fn about(recording: &Recording, finding: Value, question: &Question, said: &mut 
         said["done_in"] = places(&caused.work.iter().map(|(frame, cost)| (format!("{} ({})", frame.function, frame.layer()), *cost)).collect::<Vec<_>>(), limit);
         said["total_stacks"] = json!(caused.stacks.len());
     }
-    let tables = ["stacks", "counts", "phases", "compiled"].map(|table| rows(recording, table));
+    let tables = ["stacks", "counts", "phases", "compiled", "waste"].map(|table| rows(recording, table));
     said["evidence"] = tables.iter().flatten().filter(|row| evidence.iter().any(|id| row["id"] == **id)).cloned().collect();
     said["finding"] = finding;
 }

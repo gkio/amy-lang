@@ -68,8 +68,8 @@ pub fn diff(base: &str, candidate: &str, limit: usize) -> Result<Value, Failure>
     let (mut better, mut worse, mut metrics) = (Vec::new(), Vec::new(), Vec::new());
     let time = if a.info["kind"] == "build" { Some(&JUDGED_BUILD) } else { (a.info["collect"] == "time").then_some(&JUDGED_TIME) };
     // Whoever sees one allocation in many only estimates what is held at a time.
-    let estimated = |name: &str| a.info["collect"] != "memory" && ["peak_live_bytes", "live_at_exit_bytes"].contains(&name);
-    let is_exact = [&a, &b].iter().all(|recording| recording.info["collect"] == "memory" && recording.info["metrics"]["threads"] == 1);
+    let estimated = |name: &str| !is_counted(&a) && ["peak_live_bytes", "live_at_exit_bytes"].contains(&name);
+    let is_exact = [&a, &b].iter().all(|recording| is_counted(recording) && recording.info["metrics"]["threads"] == 1);
     let judged = |name: &str| JUDGED.iter().chain(time).find(|(judged, ..)| *judged == name && !estimated(name));
     for (name, x) in a.info["metrics"].as_object().into_iter().flatten().chain([(&"runs".to_string(), &runs(&a))]) {
         let y = if name == "runs" { runs(&b) } else { b.info["metrics"][name].clone() };
@@ -118,6 +118,11 @@ pub fn number(value: &Value) -> Option<f64> {
 }
 
 /// How often the program ran for the numbers of a recording. Of `--repeat`, one has the sum of all runs.
+/// Whether each allocation and copy was noted.
+fn is_counted(recording: &Recording) -> bool {
+    recording.info["collect"].as_str().is_some_and(|name| ["memory", "waste"].contains(&name))
+}
+
 fn runs_in(recording: &Recording) -> Value {
     let repeated = &recording.info["repeated"];
     if repeated["shown"] == SUM { repeated["runs"].clone() } else { json!(1) }

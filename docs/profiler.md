@@ -11,6 +11,7 @@ leaves the computer.
 amy profile run program.amy -- arg1 "arg 2"      # compile, run once, overview with ranked findings
 amy profile show latest --focus F1               # lines, callers, stacks and possible causes of the first finding
 amy profile run --collect memory program.amy     # every allocation, free, copy, and who held what at the peak
+amy profile run --collect waste program.amy      # which copies and which room in arrays nobody needed, by line
 amy profile run --collect counts program.amy     # exact calls and loop rounds; for short programs
 amy profile run --collect counters program.amy   # why the processor needs its cycles: wrong guesses, memory, code
 amy profile run --collect branches program.amy   # which lines have the wrong guesses; `misses` for the cache and the TLB
@@ -136,6 +137,7 @@ To set a limit for one function instead of a whole program, use [`t.within`](../
 | Do the threads share the work? | `threads`, `timeline` (`parallelism`); finding `uneven` |
 | Who holds the lock that others wait for? | finding `holding` |
 | What allocates, and is it kept, or gone at once? | `operations` after `--collect memory`: `temporary_allocations`, `peak_live_bytes`, `freed_elsewhere` |
+| Which memory and which copies did nobody need? | `waste` after `--collect waste`: `enough`, `why` and `saves` |
 | Why is one run slower than the others? | `trials` after `--repeat`, then `diff TYPICAL WORST` |
 | What did LLVM not do, and why? | `remarks`, `asm:FUNCTION` |
 | Will it stay fast with more input? | `grow` |
@@ -173,6 +175,12 @@ memory, so a crash or a kill loses nothing.
   in the object file, which LLVM never sees, so it optimizes as always. `time` counts all allocations and records one in
   about 64 KiB of them, `memory` records all. Values of up to 1 KiB share blocks of 64 KiB in programs with one thread:
   `time` and `counts` leave that as it is and only see the blocks, `memory` gives each value a block of its own.
+- **Waste.** Like `memory`, but each array and text also writes behind its block how much of it it uses, so nothing has to be
+  filled with a pattern, and pages that nobody touched stay without memory. At a peak and when an owner ends, room is
+  weighed: one that uses at least half of it is what doubling leaves, and one that is filled again later is a buffer. For each copy of a whole text or array of plain data, the
+  runtime keeps a hash and the length of the original. When one of the two ends, it looks whether they are still the
+  same: if the copy ends first and neither changed, a borrow was enough; if the original ends first and did not change, a
+  move was. This says what happened in one run and not what is always so.
 - **Counts.** The compiler adds a counter to each function and loop. A run always gives the same numbers.
 - **From outside.** For `counters`, `branches`, `misses` and `kernel`, the program stops before its first statement
   until somebody else watches it: Xcode's `xctrace` on a Mac, which may read the counters of the processor without the
@@ -207,6 +215,9 @@ These interfere, so each run has one of them.
   can be necessary. Virtual machines often have no counters. `counters` needs a processor of Intel with `topdown-retiring`
   in `/sys/bus/event_source/devices/cpu/events`. So far, only `kernel` has run on Linux, on Arm; the other three have been
   tested without real counters. A place can be some instructions after the one that did it.
+- `waste` sees copies that have a block of their own: no texts of up to 23 bytes. It does not see that an original was read
+  after it was copied, unless that was one more copy, so `move` says what to check. What a thread gives back that another one
+  made counts as needed. Blocks of other kinds are only asked for pages that nobody touched.
 - Who woke whom is not recorded. `waits` says where a thread waited, `holding` who kept a lock.
   Of the time that several wait, each place that gives the lock back answers for the part since the last one did.
 - A program can have any number of threads, but no more than 256 rows: later threads go on with the rows of ended ones.

@@ -2,7 +2,7 @@
 //! or when someone asks.
 use super::dwarf::Places;
 use super::object::Image;
-use super::raw::{EVENTS, Raw, Stack};
+use super::raw::{EVENTS, Raw, Stack, WASTE};
 use super::system;
 use amy_codegen::debug::{GENERATED, STANDARD};
 use serde_json::{Map, Value, json};
@@ -10,15 +10,23 @@ use std::collections::HashMap;
 
 /// The numbers that a stack can have, by their names in `help.rs`. The names tell the unit: `_ms` are kept in
 /// nanoseconds. `PARTS` are kept in parts of 256.
-pub const COSTS: [&str; 29] = [
+pub const COSTS: [&str; 41] = [
     "cpu_ms", "samples", "allocations", "allocated_bytes", "reallocations", "moved_bytes", "peak_live_bytes", "live_at_exit_bytes", "frees", "copies", "copied_bytes",
     "reads", "read_bytes", "writes", "written_bytes", "io_ms", "waits", "wait_ms", "lock_waits", "lock_wait_ms", "first_thread_wait_ms", "wall_ms", "temporary_allocations", "freed_elsewhere", "others_waited_ms",
     "wrong_guesses", "load_misses", "store_misses", "tlb_misses",
+    "unused_bytes", "untouched_bytes", "never_used_bytes", "oversized_blocks", "ended_blocks", "whole_copies", "whole_copy_bytes", "needless_copies", "needless_copy_bytes",
+    "movable_copies", "movable_copy_bytes", "needless_at_peak_bytes",
 ];
 const PARTS: [&str; 5] = ["allocations", "reallocations", "frees", "temporary_allocations", "freed_elsewhere"];
 
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Cost([u64; COSTS.len()]);
+
+impl Default for Cost {
+    fn default() -> Cost {
+        Cost([0; COSTS.len()])
+    }
+}
 
 impl Cost {
     pub fn of(name: &str) -> Option<usize> {
@@ -122,7 +130,7 @@ impl Recording {
     /// The cost that this kind of run is about, which rows are compared by.
     pub fn main_cost(&self) -> &'static str {
         match self.info["collect"].as_str() {
-            Some("memory") => "allocated_bytes",
+            Some("memory" | "waste") => "allocated_bytes",
             Some("branches") => "wrong_guesses",
             Some("misses") => "load_misses",
             _ => "cpu_ms",
@@ -351,6 +359,7 @@ fn cost(stack: &Stack) -> Cost {
     set(&[("cpu_ms", v.cpu), ("samples", v.samples), ("allocations", v.allocations.saturating_sub(v.moves)), ("allocated_bytes", v.allocated), ("reallocations", v.moves)]);
     set(&[("moved_bytes", v.moved), ("peak_live_bytes", v.held_at_peak), ("live_at_exit_bytes", v.held_bytes), ("frees", v.freed), ("first_thread_wait_ms", v.first_time)]);
     set(&[("wall_ms", v.wall), ("temporary_allocations", v.temporary), ("freed_elsewhere", v.freed_elsewhere), ("others_waited_ms", v.others_waited)]);
+    WASTE.iter().zip(v.waste).for_each(|(name, count)| set(&[(name, count)]));
     EVENTS.iter().zip(v.events).for_each(|(name, count)| set(&[(name, count)]));
     match stack.call {
         Some("memcpy" | "memmove") => set(&[("copies", v.calls), ("copied_bytes", v.call_bytes)]),

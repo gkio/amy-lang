@@ -12,6 +12,8 @@ pub enum Mode {
     Profiled,
     /// The same, but each copy that the library asks for is a call that can be watched, even of a known size.
     Traced,
+    /// Like `Traced`, and each array writes behind its memory how much of that it uses. See `amy_use`.
+    Sized,
     /// Like `Profiled`, and counts how often each function and loop runs, which costs some of the speed.
     Counted,
 }
@@ -23,7 +25,12 @@ impl Mode {
     }
 
     pub fn is_observed(self) -> bool {
-        matches!(self, Mode::Profiled | Mode::Traced | Mode::Counted)
+        matches!(self, Mode::Profiled | Mode::Traced | Mode::Sized | Mode::Counted)
+    }
+
+    /// Whether every block and every copy can be watched.
+    pub fn shows_memory(self) -> bool {
+        matches!(self, Mode::Traced | Mode::Sized)
     }
 
     /// Whether the program should run as fast as it can.

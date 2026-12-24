@@ -145,6 +145,36 @@ fn tells_turnover_from_what_is_held() {
 }
 
 #[test]
+fn names_what_nobody_needed() {
+    let amy = Profiler::new("waste");
+    let run = amy.run(&["--collect", "waste", "tests/profile/needless.amy"]);
+    let of_kind = |kind: &str| run["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == kind).cloned().collect::<Vec<_>>();
+    let copies = of_kind("needless-copies");
+    let lines: HashSet<&str> = copies.iter().map(|copy| copy["requested_by"]["at"].as_str().unwrap().split(':').nth(1).unwrap()).collect();
+    assert_eq!(lines, HashSet::from(["11", "12"]), "{run}");
+    for copy in &copies {
+        let fact = (copy["value"].as_u64(), copy["share"].as_f64(), copy["enough"].as_str(), copy["saves"]["allocations"].as_u64());
+        assert_eq!(fact, (Some(100_000), Some(1.0), Some("borrow"), Some(100_000)), "{copy}");
+        assert!(copy["why"]["reason"].as_str().unwrap().contains("belongs to something"), "{copy}");
+    }
+    // Room for four texts of 24 bytes in arrays with one: 20,000 of the orders, and as many of their last copy.
+    assert_eq!((run["metrics"]["unused_bytes"].as_u64(), of_kind("unused-room").len()), (Some(40_000 * 72), 2), "{run}");
+
+    // Copies that were changed, whose original was changed, and that went to another thread.
+    let run = amy.run(&["--collect", "waste", "tests/profile/kept.amy"]);
+    assert!(run["metrics"]["whole_copies"].as_u64() > Some(5000), "{run}");
+    assert!(["needless_copies", "movable_copies"].iter().all(|name| run["metrics"].get(name).is_none()), "{run}");
+
+    // One item in room for a million, of which nearly all has addresses but no memory.
+    let reserved = amy.0.join("reserved.amy");
+    fs::write(&reserved, "let xs: i64[] = [];\nxs.reserve(1 << 20);\nxs.push(1);\nprint(xs.length);\n").unwrap();
+    let run = amy.run(&["--collect", "waste", reserved.to_str().unwrap()]);
+    let [untouched, unused] = ["untouched_bytes", "unused_bytes"].map(|name| run["metrics"][name].as_u64().unwrap_or(0));
+    assert!(untouched > 8_000_000 && unused < 200_000, "{run}");
+    assert_eq!(run["findings"].as_array().unwrap().last().unwrap()["kind"], "untouched", "{run}");
+}
+
+#[test]
 fn estimates_are_close_to_what_is_counted() {
     let amy = Profiler::new("estimates");
     let run = amy.run(&["tests/profile/memory.amy"]);
@@ -469,7 +499,7 @@ fn explains_every_name_it_uses() {
     let all = help.to_string();
     written.for_each(|name| assert!(all.contains(&format!("\"{name}\"")) || ["requested_by", "done_in"].contains(&name), "{name} is only in the documentation"));
     let mut from_outside = HashSet::new();
-    let programs = [&["run", "tests/profile/memory.amy"][..], &["run", "--collect", "memory", "tests/profile/copies.amy"], &["run", "--collect", "counts", "tests/profile/callers.amy"], &["run", "tests/profile/threads.amy"], &["run", "tests/profile/holding.amy"], &["run", "--repeat", "3", "tests/profile/uneven.amy"], &["build", "tests/profile/words.amy"]];
+    let programs = [&["run", "tests/profile/memory.amy"][..], &["run", "--collect", "memory", "tests/profile/copies.amy"], &["run", "--collect", "waste", "tests/profile/needless.amy"], &["run", "--collect", "counts", "tests/profile/callers.amy"], &["run", "tests/profile/threads.amy"], &["run", "tests/profile/holding.amy"], &["run", "--repeat", "3", "tests/profile/uneven.amy"], &["build", "tests/profile/words.amy"]];
     for args in programs {
         let (run, _) = amy.ask(args);
         all_is_explained(&amy, &help, &run);

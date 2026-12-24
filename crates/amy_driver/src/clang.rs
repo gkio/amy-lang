@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 pub fn command(mode: Mode) -> Command {
     let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
     clang.args(match mode {
-        Mode::Fast | Mode::Profiled | Mode::Traced | Mode::Counted => &["-O3"][..],
+        Mode::Fast | Mode::Profiled | Mode::Traced | Mode::Sized | Mode::Counted => &["-O3"][..],
         Mode::Quick => &["-O0", "-mllvm", "-global-isel=0"],
         // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
         Mode::Sanitized => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=address"],

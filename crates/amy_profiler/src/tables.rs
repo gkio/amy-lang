@@ -69,7 +69,7 @@ impl Recording {
         row.frames.iter().map(|frame| &self.frames[*frame]).collect()
     }
 
-    fn cause(&self, row: &Row) -> (Cause, Option<usize>) {
+    pub fn cause(&self, row: &Row) -> (Cause, Option<usize>) {
         let stack = self.stack(row);
         let asked = stack.iter().position(|frame| frame.layer() == "application");
         // Those of the library that keep threads or start the program ask for themselves.
@@ -267,6 +267,7 @@ impl Recording {
         let mut findings = match self.info["collect"].as_str() {
             _ if self.info["kind"] == "build" => super::compile::findings(&self.info),
             Some("memory") => self.memory(),
+            Some("waste") => self.waste_findings(),
             Some("counts") => self.counts(),
             Some("counters") => self.counters(),
             Some("branches" | "misses") => self.events(),

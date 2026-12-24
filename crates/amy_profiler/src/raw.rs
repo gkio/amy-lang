@@ -8,7 +8,7 @@ const PAGE: usize = 16 << 10;
 const HEADER: usize = 2048;
 const THREAD: usize = 40;
 const MAX_THREADS: usize = 256;
-const STACK: usize = 24;
+const STACK: usize = 40;
 const MAX_STACKS: usize = (1 << 15) + 1;
 const MAX_ADDRESSES: usize = 1 << 20;
 /// Where the moments begin, and how many numbers each has.
@@ -46,6 +46,12 @@ pub const COPIES: &[&str] = &["memcpy", "memmove"];
 
 /// What the processor can say of an instruction that it slowed down, by the names in `help.rs`.
 pub const EVENTS: [&str; 4] = ["wrong_guesses", "load_misses", "store_misses", "tlb_misses"];
+
+/// What a stack has after everything else, with `--collect waste`. The same order as in `runtime.c`.
+pub const WASTE: [&str; 12] = [
+    "unused_bytes", "untouched_bytes", "never_used_bytes", "oversized_blocks", "ended_blocks", "whole_copies", "whole_copy_bytes", "needless_copies", "needless_copy_bytes",
+    "movable_copies", "movable_copy_bytes", "needless_at_peak_bytes",
+];
 
 /// Times are in nanoseconds.
 #[derive(Default, Debug)]
@@ -165,6 +171,8 @@ pub struct Values {
     /// Allocations that were given back at once, and by another thread, in parts of 256.
     pub temporary: u64,
     pub freed_elsewhere: u64,
+    /// See `WASTE`.
+    pub waste: [u64; WASTE.len()],
     /// How long others waited for a lock until it was given back here.
     pub others_waited: u64,
     /// How many of each of `EVENTS`. Only someone outside of the program can see these, see `outside.rs`.
@@ -218,11 +226,14 @@ impl Raw {
             let n = |field: usize| at(stacks + i * STACK + field);
             let place = n(1)?;
             let [copies, copied] = copies.remove(&i).unwrap_or_default();
-            let values = Values {
+            let mut values = Values {
                 samples: n(2)?, cpu: n(3)?, allocations: n(4)?, allocated: n(5)?, held_bytes: n(7)?, held_at_peak: n(8)?, moves: n(9)?,
                 moved: n(10)?, freed: n(11)?, calls: n(13)? + copies, call_bytes: n(14)? + copied, call_time: n(15)?, recorded: n(16)?, first_time: n(17)?,
-                wall: n(18)?, temporary: n(19)?, freed_elsewhere: n(20)?, others_waited: n(21)?, events: Default::default(),
+                wall: n(18)?, temporary: n(19)?, freed_elsewhere: n(20)?, others_waited: n(21)?, waste: Default::default(), events: Default::default(),
             };
+            for (i, value) in values.waste.iter_mut().enumerate() {
+                *value = n(22 + i)?;
+            }
             if place == 0 && values.samples + values.recorded + values.calls + values.freed == 0 {
                 continue;
             }

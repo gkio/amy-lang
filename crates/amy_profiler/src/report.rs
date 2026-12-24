@@ -3,11 +3,11 @@ use super::collect::{Built, Collect, Effort, Output, Ran};
 use super::dwarf::Places;
 use super::help::{OVERVIEW, SCHEMA, UNUSED};
 use super::object::Image;
-use super::raw::{Moment, Raw};
+use super::raw::{Moment, Raw, WASTE};
 use super::recording::{Cost, Recording, ms, resolve, whole};
 use super::system::{self, Ending};
 use super::tables::{ENOUGH, rounded};
-use super::{Failure, outside, store};
+use super::{Failure, outside, store, waste};
 use amy_driver::cache;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -118,9 +118,16 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
             for (name, value) in [("io_ms", sum(|t| t.io_time)), ("wait_ms", sum(|t| t.waited)), ("lock_wait_ms", sum(|t| t.lock_time))] {
                 put(name, ms(value));
             }
-            if run.collect == Collect::Memory {
+            if run.collect.is_exact() {
                 put("copies", whole(sum(|t| t.copies)));
                 put("copied_bytes", whole(sum(|t| t.copied)));
+            }
+            if run.collect == Collect::Waste {
+                let mut all = Cost::default();
+                stacks.iter().for_each(|row| all.add(&row.cost));
+                for name in WASTE {
+                    put(name, whole(all.get(name)));
+                }
             }
             let end = raw.end.unwrap_or(raw.begin + elapsed);
             for (i, t) in raw.threads.iter().enumerate() {
@@ -148,7 +155,7 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
                 lost = true;
                 spots.push(json!({ "what": "lost", "fact": format!("{} threads began while 256 others ran; they have no samples and share the last row of `threads`, so cpu per place and parallelism are too low", raw.lost_threads) }));
             }
-            if run.collect == Collect::Memory && raw.unknown_frees > 0 {
+            if run.collect.is_exact() && raw.unknown_frees > 0 {
                 spots.push(json!({ "what": "libraries", "fact": format!("{} blocks were allocated or given back inside of libraries, where nobody looks; live_at_exit_bytes can be too high", raw.unknown_frees) }));
             }
             let gone = [("call stacks", raw.lost_stacks), ("blocks", raw.lost_blocks)];
@@ -187,7 +194,8 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
     }
     if used.small {
         spots.push(json!({ "what": "small-program", "fact": system::SMALL }));
-    } else {
+    // What the profiler keeps about each block is too much of it here.
+    } else if run.collect != Collect::Waste {
         put("peak_resident_bytes", whole(used.resident));
     }
     for (name, value) in [("instructions", used.instructions), ("cycles", used.cycles)] {
@@ -233,7 +241,7 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
             printed = json!(mark(&std::fs::read(path).unwrap_or_default()));
         }
     }
-    let info = json!({
+    let mut info = json!({
         "schema": SCHEMA, "kind": "run", "run": run.name, "status": status, "program": run.program, "collect": run.collect.name(), "target": target,
         "build": effort(&built.effort, built.cached), "metrics": metrics, "blind_spots": spots, "threads": threads, "timeline": ran.raw.as_ref().map(timeline), "counts": counts, "object": built.object,
         "identity": {
@@ -242,6 +250,9 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
             "arguments": { "count": run.args.len(), "mark": mark(run.args.join("\0").as_bytes()) }, "output": printed,
         },
     });
+    if run.collect == Collect::Waste {
+        (info["copied"], info["prices"]) = (built.copied.clone(), waste::prices());
+    }
     Ok(Recording { info, frames, stacks })
 }
 
@@ -434,7 +445,11 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
             }
             collect("which functions the time goes to".into(), "time");
         }
-        "memory" | "counts" | "branches" | "misses" | "kernel" => collect("what this costs in time".into(), "time"),
+        "memory" => {
+            collect("which room and which copies nobody needed, by line".into(), "waste");
+            collect("what this costs in time".into(), "time");
+        }
+        "waste" | "counts" | "branches" | "misses" | "kernel" => collect("what this costs in time".into(), "time"),
         _ if info["kind"] == "build" => {
             next.push(json!({ "why": "the slowest files, functions and passes", "argv": [amy, "profile", "show", run, "--focus", "compiled"], "runs_program": false }));
             next.push(json!({ "why": "what the program itself costs", "argv": [amy, "profile", "run", program], "runs_program": true }));

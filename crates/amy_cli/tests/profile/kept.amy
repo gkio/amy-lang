@@ -1,0 +1,45 @@
+import { Channel, Sender } from "channels";
+import { Group } from "tasks";
+// Copies that somebody needed, each for another reason.
+function changed(texts: string[]): i64 {
+  let sum = 0;
+  for (const text of texts) {
+    let mine = text;
+    mine += "!";
+    sum += mine.length;
+  }
+  return sum;
+}
+function snapshots(): i64 {
+  let state = "a state that is long enough to need memory of its own";
+  let sum = 0;
+  for (let i = 0; i < 2000; i++) {
+    const before = state.clone();
+    state += "x";
+    sum += before.length;
+  }
+  return sum;
+}
+function send(texts: string[], own out: Sender<string>) {
+  for (const text of texts) try out.send(text);
+}
+/// Another thread ends these copies, while the originals go on.
+function sent(texts: string[]): i64 {
+  let lines = new Channel<string>(16);
+  const out = lines.sender();
+  const group = new Group();
+  const lengths = try group.thread(input => {
+    let sum = 0;
+    while (true) {
+      const line = try input.receive();
+      if (line == null) break;
+      sum += line.length;
+    }
+    return sum;
+  }, lines);
+  try send(texts, out);
+  return try lengths.join();
+}
+let texts: string[] = [];
+for (let i = 0; i < 2000; i++) texts.push(`a text that is long enough to need memory of its own ${i}`);
+print(try changed(texts) + snapshots() + sent(texts));

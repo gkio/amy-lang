@@ -30,6 +30,7 @@ mod store;
 mod system;
 mod tables;
 #[cfg(target_os = "macos")]
+mod waste;
 mod xctrace;
 
 pub use bench::bench;
