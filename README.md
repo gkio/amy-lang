@@ -113,7 +113,8 @@ ln -s "$PWD/.agents/skills/amy-lang" ~/.agents/skills/amy-lang     # Codex
 
 There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server,
 `dungeon.amy` is a game for the terminal, [`jsonfmt`](examples/jsonfmt/README.md) formats JSON, and
-[`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses.
+[`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses. [`jsparse`](apps/jsparse/README.md)
+reads JavaScript and TypeScript, for other programs to import.
 
 ## A tour
 
@@ -561,6 +562,9 @@ half of the cycles of the best Rust library for texts and objects, and 18 % less
 [A formatter for JSON](examples/jsonfmt/README.md) that is written in Amy and has the layout of Oxfmt takes
 1.49 cycles for a byte of `twitter`, Oxc 12.75 and Biome 44.74 ([more](BENCHMARKS.md#formatting-json)).
 
+[A parser for JavaScript and TypeScript](apps/jsparse/README.md), written in Amy as well, needs 154 ms and 25 MiB to read all of VS Code,
+SWC Next 158 and 31, Oxc 202 and 45 ([more](BENCHMARKS.md#parsing-javascript-and-typescript)).
+
 ### Web server
 
 One thread, 64 connections, one request at a time on each:
@@ -655,4 +659,5 @@ pseudo-terminals and hundreds of random programs that move, borrow and free valu
 </p>
 
 MIT licensed. The function that finds the digits of a float follows code under the
-[Boost Software License](LICENSES/Drachennest.txt).
+[Boost Software License](LICENSES/Drachennest.txt), and the parser for JavaScript in `apps/jsparse` has
+[notices of its own](LICENSES/jsparse.txt).

@@ -244,3 +244,17 @@ fn deep_programs() {
     parse(&batch, &GUESSES.iter().map(|part| program(TS, EITHER, part.repeat(200))).collect::<Vec<_>>());
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
+
+/// The program in the README imports the parser as others do.
+#[test]
+fn readme() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("jsparse-readme");
+    std::fs::create_dir_all(&folder).unwrap();
+    let _ = std::os::unix::fs::symlink(root.join("apps/jsparse"), folder.join("jsparse"));
+    let text = std::fs::read_to_string(root.join("apps/jsparse/README.md")).unwrap();
+    let program = text.split("```ts\n").nth(1).unwrap().split("```").next().unwrap();
+    std::fs::write(folder.join("names.amy"), program).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("run").arg(folder.join("names.amy")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "add\n", "{}", String::from_utf8_lossy(&output.stderr));
+}

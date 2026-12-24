@@ -3,7 +3,8 @@
 `benchmarks/run.sh` measures nine programs, `benchmarks/start/run.py` how long a program takes to start,
 `benchmarks/http/run.py`, `scale.py` and `mixed.py` web servers, `benchmarks/tasks/run.py`
 [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON,
-`benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/log/run.py` messages
+`benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/jsparse/run.py` [parsing JavaScript and TypeScript](#parsing-javascript-and-typescript),
+`benchmarks/log/run.py` messages
 and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
@@ -546,6 +547,54 @@ processors format at once: of the 15.9 ms for `large`, formatting takes 5.7, and
 
 **Where it is behind.** Biome and Oxfmt format many files in one process: 300 small ones take them 27 and 61 ms, and
 starting `amyjsonfmt` 300 times takes 854. In memory, no other program needs less time for any of the 24 files.
+
+## Parsing JavaScript and TypeScript
+
+[jsparse](apps/jsparse/README.md) makes a complete syntax tree of JavaScript, TypeScript, JSX and TSX. `benchmarks/jsparse/run.py`
+compares it with SWC Next 0.12, Yuku, Oxc 0.164 and SWC 48: the text is in memory, the tree is complete, one process, one
+thread, and the others are built for speed and for this processor, those in Rust with mimalloc. The times below are for new memory in
+each round; [the other tables](benchmarks/jsparse/README.md#results) have it with memory kept, for a new process and for freeing the tree.
+
+| Time | typescript.js, 8.2 MB | checker.ts, 3.1 MB | lib.dom.d.ts, 2.4 MB | cal.com.tsx, 1.1 MB | react.js, 72 KB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Amy | **13.64 ms** | **4.65 ms** | **1.42 ms** | **2.04 ms** | 84.9 µs |
+| SWC Next (Rust) | 14.11 ms (1.03×) | 4.76 ms (1.02×) | 1.57 ms (1.11×) | 2.17 ms (1.06×) | **80.7 µs** (0.95×) |
+| Yuku (Zig) | 18.24 ms (1.34×) | 6.24 ms (1.34×) | 2.36 ms (1.66×) | 3.60 ms (1.76×) | 120.3 µs (1.42×) |
+| Oxc (Rust) | 22.22 ms (1.63×) | 6.39 ms (1.37×) | 2.55 ms (1.80×) | 2.69 ms (1.32×) | 116.0 µs (1.37×) |
+| SWC (Rust) | 43.97 ms (3.22×) | 13.87 ms (2.98×) | 4.88 ms (3.44×) | 6.72 ms (3.29×) | 301.0 µs (3.55×) |
+
+| Most memory, without the text | typescript.js | checker.ts | lib.dom.d.ts | cal.com.tsx | react.js |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Amy | **9.7 MiB** | **3.4 MiB** | **1.7 MiB** | **1.6 MiB** | **0.2 MiB** |
+| SWC Next | 20.1 MiB | 6.5 MiB | 3.1 MiB | 4.1 MiB | 0.4 MiB |
+| Yuku | 45.2 MiB | 15.0 MiB | 6.9 MiB | 7.1 MiB | 0.5 MiB |
+| Oxc | 40.4 MiB | 12.4 MiB | 5.8 MiB | 6.2 MiB | 0.5 MiB |
+| SWC | 76.7 MiB | 24.1 MiB | 9.1 MiB | 12.0 MiB | 1.0 MiB |
+
+That is 12.6 bytes for each of the 806,042 nodes of `typescript.js`, against 26 with SWC Next, 53 with Oxc, 59 with Yuku and 100 with SWC.
+
+| Every file, once | VS Code 1.105.0: 6,203 files, 77 MB | | a private project: 39,350 files, 653 MB | |
+| --- | ---: | ---: | ---: | ---: |
+| Amy | **154 ms** | **24.9 MiB** | **1577 ms** | **27.6 MiB** |
+| SWC Next | 158 ms (1.03×) | 30.8 MiB | 1864 ms (1.18×) | 55.5 MiB |
+| Yuku | 189 ms (1.23×) | 59.1 MiB | 2010 ms (1.27×) | 51.0 MiB |
+| Oxc | 202 ms (1.31×) | 45.4 MiB | 2210 ms (1.40×) | 53.3 MiB |
+| SWC | 545 ms (3.54×) | 75.8 MiB | 6038 ms (3.83×) | 54.9 MiB |
+
+**Where it is behind.** SWC Next needs 5 % less time for `react.js`. Amy needs 8 % fewer instructions for it and guesses fewer
+conditions wrongly, but its calculations wait longer for one another: 7 % of its cycles against 2 %. The rest is the measurement: a small file that is
+parsed 400 times is learned by heart by the processor, which helps those most who ask the most conditions. With the text of `react.js` twice in
+one file, SWC Next needs 2.19 times as long and Amy 2.02 times, and with eight copies Amy is 9 % ahead. It is also ahead by 27 % when a new
+process parses `react.js` as its first file.
+
+**What the times leave out.** Every parser finds some errors only in a second pass, which is not in the table. Of 4,802 wrong programs
+of Test262, parsing alone refuses 2,711 with Amy, 2,798 with SWC Next, 2,931 with Yuku, 2,909 with Oxc and 3,121 with SWC. With
+[`check`](apps/jsparse/README.md#what-is-wrong) behind it, Amy refuses 4,584, or 4,602 if it is told which of them are modules, and needs
+1.75 times as long: 23.94 ms for `typescript.js`. The second passes of the others were not measured; they also find names that are declared
+twice, which `check` does not.
+
+**The trees are right.** All 39 of acorn-jsx, all 47,812 of Test262 and 10,309 of 10,315 of TypeScript's own tests are the same as those of
+Acorn and TypeScript-ESLint; [the other six](benchmarks/jsparse/README.md#what-is-not-the-same) have a reason each.
 
 ## Messages and failures
 

@@ -4,7 +4,7 @@
 //! only turns out later to be a pattern, as in `[a, b] = c`, is read as an expression first and changed where it stands.
 //! Where TypeScript cannot be told apart in that way, the parser tries one meaning and goes back if it does not fit.
 //!
-//! What is wrong only because of something further away, such as a second `let` with the same name, is for others to find.
+//! What is wrong only because of something further away, such as a `break` without a loop, is for `check` to find.
 import { escapeAt, unescaped } from "./characters"
 import { BEFORE_COLON, finish, Goal, Language, NO_CONDITIONAL, NO_IN, Parser, startParser } from "./scan"
 import { powers } from "./tables"
