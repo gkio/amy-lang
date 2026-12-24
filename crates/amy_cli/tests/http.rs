@@ -482,11 +482,14 @@ fn closes_connections_of_silent_clients() {
         stream.write_all(text.as_bytes()).unwrap();
         stream
     };
+    let mut large = send("GET /large HTTP/1.1\r\nHost: x\r\n\r\n");
+    // Its answer takes a while to make, and only then does the client have to take it.
+    large.read_exact(&mut [0]).unwrap();
     let silent = [
         send(""),
         send("GET / HT"),
         send("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"),
-        send("GET /large HTTP/1.1\r\nHost: x\r\n\r\n"),
+        large,
     ];
     let mut trickles = send("GET /");
     let mut waits = BufReader::new(send("GET /sleep?2500 HTTP/1.1\r\nHost: x\r\n\r\n"));
