@@ -397,7 +397,7 @@ LLVM turned the division into the flag as well, but the guards for 0 and -1 stay
 Others: 1,000,000 times a saturating blend of 4,096 bytes 187 ms (Rust 239), 204,800,000 rounds of a hash with a rotation and a count
 801 ms (Rust 848), with `x86-64-v3` 400 (399).
 
-**What it costs others.** Nothing in the program: 177 older ones give the same LLVM IR, but for the numbers of lines in the library. The library is 50 lines longer, which takes less than can
+**What it costs others.** Nothing in the program: 163 older ones give the same LLVM IR, but for the numbers of lines in the library. Four more that import `math` also declare `fma`. The library is 50 lines longer, which takes less than can
 be measured (34 against 35 ms for a program that prints one word). The compiler grows by 15 KB.
 
 **Checked.** `tests/integers.rs` compares ten results for eight types with Rust: all 65,536 pairs of 8 bits, all pairs near the ends of every type, and
