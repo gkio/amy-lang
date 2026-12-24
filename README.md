@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-    <img alt="Amy" src="docs/images/logo-light.svg" width="192" height="88">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/mascot/logo-dark.webp">
+    <img alt="Amy" src="assets/mascot/logo-light.webp" width="224" height="247" title="Amy, a Jack Russell Terrier">
   </picture>
 </h1>
 
@@ -55,6 +55,8 @@ That is a whole program. It compiles to an executable of about 70 KB, and all it
 > **Amy is an early experiment.** It runs real programs, but [a lot is missing](#what-is-missing) and anything may change.
 
 ## Try it
+
+<img align="right" alt="Amy waves with a big paw" src="assets/mascot/wave.webp" width="133" height="150">
 
 You need [Rust](https://rustup.rs) 1.88 or later and `clang`, on macOS or Linux.
 
@@ -393,6 +395,8 @@ to C and back.
 
 ## Profiler
 
+<img align="right" alt="Amy looks up and thinks" src="assets/mascot/think.webp" width="117" height="120">
+
 `amy profile` says what a program spends time and memory on, and which line causes it. It is made for coding agents: every
 command prints one JSON object, small enough to read whole, and says what to ask next. For people, `| jq` makes it readable.
 
@@ -455,6 +459,8 @@ no numbers of instructions and energy. [docs/profiler.md](docs/profiler.md) expl
 cannot see.
 
 ## Speed
+
+<img align="right" alt="Amy runs" src="assets/mascot/run.webp" width="119" height="110">
 
 Every program uses the same algorithm in all languages and has to print the same result before it is measured. The bars
 are processor cycles compared with Amy, and each picture has its own scale. **Shorter is better.**
@@ -594,6 +600,14 @@ server. Checking takes a few milliseconds, and almost all the rest is `clang`.
 `cargo test` compiles and runs the programs in `crates/amy_cli/tests/cases`, most of them a second time with memory checks. It sends a web
 server split, malformed, oversized and randomly damaged requests, runs programs on
 pseudo-terminals and hundreds of random programs that move, borrow and free values, on several threads too, and compiles the code blocks in this file and the spec.
+
+<p align="center">
+  <img alt="Amy wants you to throw the ball" src="assets/mascot/bow.webp" width="176" height="160">
+</p>
+
+<p align="center">
+  <i>Amy is a Jack Russell Terrier: small, fast, and she does not let go. <a href="assets/mascot/README.md">More of her</a>.</i>
+</p>
 
 MIT licensed. The function that finds the digits of a float follows code under the
 [Boost Software License](LICENSES/Drachennest.txt).
