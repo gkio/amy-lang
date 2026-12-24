@@ -410,7 +410,7 @@ one of its tasks were over. That way the end of all others does not have to ask 
 
 **No threads, no cost.** The runtime is compiled only into programs that reach it. There is no generated thread-local storage on
 macOS, because programs that are run from memory cannot have any; there, each thread finds its own data with
-`pthread_getspecific`.
+`pthread_getspecific`, or, in optimized programs on Apple's processors, with the two instructions that this consists of.
 
 **A constant table is data in the program.** A `const` of constants outside of functions becomes a read-only global, but
 only if a function uses it or it is exported. An array that only the statements around it use stays an ordinary variable,

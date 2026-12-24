@@ -330,6 +330,10 @@ one [below](#light-tasks), without channels.
 fast with `parallelMap`. Skynet does not get faster from four threads to eight: at 5 ms, waking the others is a large part of it.
 A program normally starts goroutines and not threads in Go, so that row is empty there.
 
+Since this table, a thread on Apple's processors finds out which one it is without a call. In turns with the version before, Fibonacci takes 8 % less
+time on one thread and 11 % less on eight, on a busy computer. Most of what is left is that `join` does not know which function it runs, so LLVM cannot
+put it in place; for Rayon's `join`, that is a part of the type.
+
 ### The items of an array
 
 `benchmarks/parallel/run.py` compares `parallelMap` with `map` and with Rayon: nine rounds in turns, the median, on 2026-12-24, load average 6.

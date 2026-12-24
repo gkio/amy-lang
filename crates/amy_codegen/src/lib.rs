@@ -474,6 +474,17 @@ const RELAX: &str = if cfg!(target_arch = "aarch64") {
 /// The pointer that each thread has for itself.
 const MINE: &str = "declare ptr @pthread_getspecific(i64)\ndefine internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = call ptr @pthread_getspecific(i64 %key)\n  ret ptr %p\n}\n";
 const SET_MINE: &str = "declare i32 @pthread_setspecific(i64, ptr)\ndefine internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  call i32 @pthread_setspecific(i64 %key, ptr %p)\n  ret void\n}\n";
+/// What `pthread_getspecific` does on Apple's processors, without the call. Go relies on that as well, in `runtime/tls_arm64.h`.
+/// The assembly has an effect as far as LLVM knows, so it asks again after a light task has changed its thread.
+const DIRECT_MINE: &str = r#"define internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {
+  %register = call i64 asm sideeffect "mrs $0, TPIDRRO_EL0", "=r"()
+  %address = and i64 %register, -8
+  %all = inttoptr i64 %address to ptr
+  %mine = getelementptr ptr, ptr %all, i64 %key
+  %p = load ptr, ptr %mine
+  ret ptr %p
+}
+"#;
 /// Linux finds it with one instruction, without the key. On macOS that takes a call too, and programs that start from
 /// memory cannot have such variables.
 const OWN: &str = "@amy.mine = internal thread_local(localexec) global ptr null\n";
@@ -787,13 +798,16 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
             // A library that is loaded later has no such place.
             let own = cfg!(target_os = "linux") && kind == Kind::Program;
+            // `amy test` translates programs without `clang`, and knows no assembly.
+            let direct = cfg!(all(target_os = "macos", target_arch = "aarch64")) && mode != Mode::Quick && !mode.checks();
             let definition = match *name {
                 "amy_mine" if own => OWN_MINE,
+                "amy_mine" if direct => DIRECT_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
                 _ => definition,
             };
             // LLVM may use the address of such a variable again after a call. A light task can be on another thread by then.
-            let moves = g.called.contains("amy_change") && ["amy_mine", "amy_setMine"].contains(name);
+            let moves = !direct && g.called.contains("amy_change") && ["amy_mine", "amy_setMine"].contains(name);
             let definition = if moves { definition.replace("alwaysinline", "noinline") } else { definition.to_string() };
             let checks = if mode.checks() { "1" } else { "0" };
             let mac = if cfg!(target_os = "macos") { "true" } else { "false" };
