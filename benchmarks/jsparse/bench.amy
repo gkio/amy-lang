@@ -1,13 +1,16 @@
 //! Parses a file again and again: `bench amy <new|kept> <rounds> <file>`. Prints for each round how many nanoseconds the
 //! parser took, and how many it took to free the tree. With `list`, it parses all files of a list, see rust/src/main.rs.
+//! With `checked` instead of `amy`, the time is that for parsing and then calling `check`.
 import { readFile } from "fs"
 import { args } from "process"
 import { now } from "clock"
+import { check } from "../../apps/jsparse/check"
 import { parse, parseAgain } from "../../apps/jsparse/parse"
 import { Goal, Language } from "../../apps/jsparse/scan"
-import { Tree } from "../../apps/jsparse/tree"
+import { Problem, Tree } from "../../apps/jsparse/tree"
 
 const words = args()
+const isChecked = words[0] == "checked"
 const rounds = parseInt(words[2]) ?? 1
 const path = words[3]
 const language = languageOf(path)
@@ -19,11 +22,14 @@ function languageOf(path: string): Language {
   return path.endsWith("ts") ? Language.TypeScript : Language.JavaScript
 }
 
-/// Stops at an error, since a tree with one would not be complete.
-function check(tree: Tree) {
+/// What is wrong, if anything.
+function problemOf(tree: Tree, language: Language, isChecked: bool): Problem | null {
   const problem = tree.problem
-  if (problem != null) panic(`${problem.at}: ${problem.message}`)
+  if (isChecked) return check(tree, language)
+  return problem == null ? null : { message: problem.message, at: problem.at }
 }
+/// A tree with an error would not be complete.
+function stopAt(problem: Problem | null) { if (problem != null) panic(`${problem.at}: ${problem.message}`) }
 
 /// Frees everything but the text.
 function free(own tree: Tree): string { return tree.text }
@@ -37,11 +43,13 @@ if (words[1] == "list") {
       if (file == "") continue
       tree.text = try readFile(file)
       if (rounds == 0) continue
-      const kind = languageOf(file)
+      const named = languageOf(file)
+      const kind = named == Language.JavaScript ? Language.Jsx : named
       const start = now()
-      tree = parseAgain(tree, kind == Language.JavaScript ? Language.Jsx : kind, Goal.Either)
+      tree = parseAgain(tree, kind, Goal.Either)
+      const problem = problemOf(tree, kind, isChecked)
       nanoseconds += now() - start
-      if (tree.problem != null) refused += 1
+      if (problem != null) refused += 1
     }
     print(`${nanoseconds} ${refused}`)
   }
@@ -50,15 +58,17 @@ if (words[1] == "list") {
   for (let round = 0; round < rounds; round++) {
     const start = now()
     tree = parseAgain(tree, language, Goal.Module)
+    const problem = problemOf(tree, language, isChecked)
     print(`${now() - start} 0`)
-    check(tree)
+    stopAt(problem)
   }
 } else {
   for (let round = 0; round < rounds; round++) {
     let start = now()
     let tree = parse(text, language, Goal.Module)
+    const problem = problemOf(tree, language, isChecked)
     const parsed = now() - start
-    check(tree)
+    stopAt(problem)
     start = now()
     text = free(tree)
     print(`${parsed} ${now() - start}`)

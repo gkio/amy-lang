@@ -15,7 +15,7 @@ export function wrongInTypeScript(tree: Tree, node: i64, around: i64[], ambient:
   const kind = tree.kind(node)
   const outer = at(around, 0)
   switch (kind) {
-    case Kind.Member: if (tree.kind(tree.before(node, node - 1)) == Kind.Instantiation) return wrong(tree, "nothing can be read from this, since it has types behind it", node)
+    case Kind.Instantiation: if (tree.kind(outer) == Kind.Member) return wrong(tree, "nothing can be read from this, since it has types behind it", outer)
     case Kind.Default: if (!isImplemented(tree, node, around)) return wrong(tree, "only a function with a body can have a default here", node)
 
     case Kind.Function:
@@ -55,7 +55,7 @@ export function wrongInTypeScript(tree: Tree, node: i64, around: i64[], ambient:
       if (problem != null) return problem
       if ((ambient || (flags & DECLARE) != 0) && (flags & 7) >= USING) return wrong(tree, "what is only declared cannot be disposed of", node)
     case Kind.Declarator:
-      const typed = tree.kind(tree.parts(node)[0]) == Kind.Typed
+      const typed = tree.kind(tree.firstPart(node)) == Kind.Typed
       if ((flags & DEFINITE) != 0) return wrongDefinite(tree, node, typed, (flags & HAS_VALUE) != 0 || ambient)
       if (ambient && (flags & HAS_VALUE) != 0 && !canBeAmbient(tree, node - 1, typed, (tree.flags(outer) & 7) == CONST)) return wrong(tree, NO_VALUE, node - 1)
 
@@ -214,7 +214,7 @@ function wrongFunction(tree: Tree, node: i64, outer: i64, ambient: bool): Proble
     const hasDefault = tree.kind(inner) == Kind.Default
     if (hasDefault) inner = tree.before(inner, inner - 1)
     const isOptional = tree.kind(inner) == Kind.Typed && tree.has(inner, OPTIONAL)
-    if (tree.kind(inner) == Kind.Typed) inner = tree.parts(inner)[0]
+    if (tree.kind(inner) == Kind.Typed) inner = tree.firstPart(inner)
     const isRest = tree.kind(inner) == Kind.Rest
     const isPattern = tree.kind(inner) == Kind.ObjectPattern || tree.kind(inner) == Kind.ArrayPattern
     const isThis = tree.kind(inner) == Kind.Name && !tree.has(inner, ESCAPED) && tree.source(inner) == "this"
@@ -311,7 +311,7 @@ function wrongIndex(tree: Tree, node: i64): Problem | null {
       if (tree.kind(part) != Kind.Typed || tree.kind(part - 1) != Kind.TypeAnnotation) return wrong(tree, "this needs a type", part)
       const type = part - 2
       const isKey = tree.kind(type) != Kind.KeywordType && tree.kind(type) != Kind.LiteralType || tree.flags(type) == Token.StringType as u8 || tree.flags(type) == Token.NumberType as u8 || tree.flags(type) == Token.Symbol as u8
-      if (tree.has(part, OPTIONAL) || tree.kind(tree.parts(part)[0]) != Kind.Name) return wrong(tree, "there can only be a name with a type here", part)
+      if (tree.has(part, OPTIONAL) || tree.kind(tree.firstPart(part)) != Kind.Name) return wrong(tree, "there can only be a name with a type here", part)
       if (!isKey) return wrong(tree, "a key can only be a string, a number or a symbol", type)
   }
   return hasType ? null : wrong(tree, "this needs a type", node)

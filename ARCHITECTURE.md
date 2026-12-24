@@ -516,10 +516,12 @@ text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 an
 sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons. `amy_words` finds all
 bytes that a name can have, with two lookups; [`jsparse`](apps/jsparse) reads names with it.
 
-**What is seldom needed stands apart.** `__rarely()` as the first statement keeps a function out of its callers, puts it far
-away from them and lets it save nearly all registers itself (`preserve_mostcc`), so that a loop with such a call in it does
-not have to. `push` grows an array this way. `__inline()` always builds a function in, and `__noInline()` never does. Only
-`std/` and programs that have measured a gain should say any of these.
+**What is seldom needed stands apart.** `__rarely()` as the first statement keeps a function out of its callers and lets it
+save nearly all registers itself (`preserve_mostcc`), so that a loop with such a call in it does not have to. A condition in
+front of such a call counts as seldom true, and what it leads to is put out of the way. `push` grows an array like this. The
+function is not `cold` for LLVM: the first `push` to a new array always calls it, and then all code around that would be cold
+too, which cost a sieve 15 %. `__inline()` always builds a function in, and `__noInline()` never does. Only `std/` and
+programs that have measured a gain should say any of these.
 
 **Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline
 anything.

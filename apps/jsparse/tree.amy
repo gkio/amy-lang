@@ -304,6 +304,12 @@ export struct Tree {
     const first = this.nodes[part].first as i64
     return first == this.nodes[node].first as i64 ? 0 : first - 1
   }
+  /// The first part of a node, or 0.
+  firstPart(node: i64): i64 {
+    let first = 0
+    for (let part = this.last(node); part != 0; part = this.before(node, part)) first = part
+    return first
+  }
   /// The parts of a node, in the order of the text.
   parts(node: i64): i64[] {
     let parts: i64[] = []

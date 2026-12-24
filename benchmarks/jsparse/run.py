@@ -2,7 +2,7 @@
 
 Parts are `build`, `time`, `memory` and `report`. Without any, all run; without `build`, that takes about a minute. The raw
 samples are in benchmarks/results/jsparse.json. `run.py project <name> <folder>` parses every file of a project instead, and
-stores only totals under that name."""
+stores only totals under that name. `run.py wrong` counts how many wrong programs of Test262 each parser refuses."""
 import ctypes
 import hashlib
 import json
@@ -30,7 +30,7 @@ DOWNLOADS = {
 }
 YUKU = ("https://github.com/yuku-toolchain/yuku", "22cd8216e957f779e2f7b66506c6696ef4679e86")
 NAMES = [url.rsplit("/", 1)[1] for url in DOWNLOADS]
-PROGRAMS = {"Amy": "amy amy", "SWC Next": "rust swc-next", "Yuku": "yuku yuku", "Oxc": "rust oxc", "SWC": "rust swc"}
+PROGRAMS = {"Amy": "amy amy", "Amy with `check`": "amy checked", "SWC Next": "rust swc-next", "Yuku": "yuku yuku", "Oxc": "rust oxc", "SWC": "rust swc"}
 PAIRS = 7
 
 
@@ -110,6 +110,19 @@ def memory(files, programs):
     return {file: {name: statistics.median(run(program, "new", 1, file)[1] - run(program, "new", 0, file)[1] for _ in range(5)) for name, program in programs.items()} for file in files}
 
 
+def wrong():
+    """How many of the wrong programs of Test262 each parser refuses. All get them as files, and may take them for scripts or modules."""
+    import conform
+    cases = conform.test262()[1]
+    with tempfile.TemporaryDirectory() as folder:
+        paths = [Path(folder) / f"{number}.js" for number in range(len(cases))]
+        for path, case in zip(paths, cases):
+            path.write_bytes(case.text)
+        listed = Path(folder) / "all"
+        listed.write_text("\n".join(map(str, paths)))
+        return {"programs": len(cases), "refused": {name: run(program, "list", 1, listed)[0][0][1] for name, program in PROGRAMS.items()}}
+
+
 def project(folder):
     """The time for every file of a folder once, with memory kept, how many are refused, and the most memory."""
     import conform
@@ -149,7 +162,9 @@ def report(results):
     def cell(file, name, memory, of):
         samples = results["time"][file][name][memory][of]
         low, value, high = statistics.quantiles(samples, n=4)
-        return f"{value / 1e6:.2f} ms ±{(high - low) / 2 / max(value, 1) * 100:.0f} %"
+        # How exact the time for freeing nothing is, says nothing.
+        spread = f" ±{(high - low) / 2 / value * 100:.0f} %" if value > 5000 else ""
+        return (f"{value / 1e6:.2f} ms" if value > 1e6 else f"{value / 1e3:.1f} µs") + spread
 
     for title, kind, of in (("Parsing, with memory kept from the round before", "kept", "parse"), ("Parsing, with new memory for each round", "new", "parse"),
                             ("The first file of a new process", "new", "first"), ("Freeing the tree", "new", "free")):
@@ -162,6 +177,9 @@ def report(results):
         lines += rows(["", "time", "MB/s", "refused", "most memory, with the text"], [
             [name, f"{statistics.median(samples) / 1e6:.0f} ms", f"{found['bytes'] / statistics.median(samples) * 1e3:.0f}", str(found["refused"][name]), f"{found['memory'][name] / 1048576:.1f} MiB"]
             for name, samples in found["time"].items()])
+    if "wrong" in results:
+        found = results["wrong"]
+        lines += [f"### Refused, of {found['programs']:,} wrong programs of Test262", "", *rows(["", "refused"], [[name, f"{count:,}"] for name, count in found["refused"].items()])]
     return "\n".join(lines)
 
 
@@ -170,6 +188,9 @@ def main():
     results = json.loads(stored.read_text()) if stored.exists() else {}
     if parts[0] == "project":
         results.setdefault("projects", {})[parts[1]] = project(parts[2])
+        parts = ["report"]
+    if parts[0] == "wrong":
+        results["wrong"] = wrong()
         parts = ["report"]
     if "build" in parts:
         build()
