@@ -67,6 +67,31 @@ when a gap stays:
 Say which of these the gap comes from. If it is the architecture, say so early, with the numbers and what a change would
 cost, instead of reporting small gains.
 
+### Look for these first
+
+Each was found by measuring `apps/usage`, which reads 14 GB of logs. "Tried" means measured, but not built yet.
+
+| What costs | Instead | Before | After |
+| --- | --- | ---: | ---: |
+| Making what nobody asked for: `JSON.parse` built texts that the struct has no field for | go over it, and still report its mistakes | 4.9 million allocations | 2.0 million |
+| `malloc` for something small that ends at once | room on the stack, up to 512 bytes: more is slower, since it is cleared first (#67) | 102 cycles | 71 |
+| Reading the same data twice: logs that were copied under another name | compare a few places, then read one of them | 17.2 s of processor time | 13.8 s |
+| Asking again although nothing changed: listing 3,700 folders at each start | keep the list, and ask only when each folder changed (tried) | 0.15 s | 0.10 s |
+| Answering only when everything is read | the newest first, the rest while that is shown (tried) | 2.3 s | 0.12 s |
+| Copying the input to have room behind its end | read it where it is (#66) | 200 MB for 100 MB | open |
+
+- **These brought nothing:** more threads than processors, larger reads, the largest files first, `mmap` instead of `read` into one
+  buffer that is used again (1.4 s against 1.15 s of processor time), and longer texts without `malloc` (5 to 9 cycles).
+- **Doubt the tool too.** The profiler said 3.4 GB were copied out of 1.2 GB: it counted each reading of 8 bytes. If a
+  number cannot be true, make the smallest program that shows it.
+
+All of it together, for the first run of `amyusage` (medians of 5 runs in turns on a busy M1 Max, same output):
+
+| Logs | Before | After | ccusage |
+| --- | ---: | ---: | ---: |
+| Claude Code, 8 GB | 0.55 s | 0.49 s | 0.56 s |
+| with Codex, 14 GB | 3.06 s | 2.33 s | 4.12 s |
+
 ## Testing
 
 Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.
