@@ -1,5 +1,4 @@
 //! What a program says when it fails, built in each way there is. The programs are in tests/failures.
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
