@@ -3,6 +3,7 @@ use super::collect::{Built, Collect, Effort, Output, Ran};
 use super::dwarf::Places;
 use super::help::{OVERVIEW, SCHEMA, UNUSED};
 use super::object::Image;
+use super::path::PATH;
 use super::raw::{Moment, Raw, WASTE};
 use super::recording::{Cost, Recording, ms, resolve, whole};
 use super::system::{self, Ending};
@@ -127,6 +128,19 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
                 stacks.iter().for_each(|row| all.add(&row.cost));
                 for name in WASTE.into_iter().filter(|name| !name.contains("entries") && *name != "growing_bytes") {
                     put(name, whole(all.get(name)));
+                }
+            }
+            if run.collect == Collect::Path {
+                for name in PATH {
+                    put(name, ms(stacks.iter().map(|row| row.cost.get(name)).sum()));
+                }
+                match &raw.way {
+                    None => {
+                        lost = true;
+                        spots.push(json!({ "what": "no-path", "fact": "nobody knows what the program waited for in the end, since it did not come to one" }));
+                    }
+                    Some(way) if way.unknown > 0 => spots.push(json!({ "what": "no-path", "fact": format!("it waited so often that only the last {} ms are known; path_ms is of those", ms(elapsed.saturating_sub(way.unknown))) })),
+                    Some(_) => {}
                 }
             }
             let end = raw.end.unwrap_or(raw.begin + elapsed);
@@ -453,7 +467,7 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
             collect("which room and which copies nobody needed, by line".into(), "waste");
             collect("what this costs in time".into(), "time");
         }
-        "waste" | "counts" | "branches" | "misses" | "kernel" => collect("what this costs in time".into(), "time"),
+        "waste" | "counts" | "branches" | "misses" | "kernel" | "path" => collect("what this costs in time".into(), "time"),
         _ if info["kind"] == "build" => {
             next.push(json!({ "why": "the slowest files, functions and passes", "argv": [amy, "profile", "show", run, "--focus", "compiled"], "runs_program": false }));
             next.push(json!({ "why": "what the program itself costs", "argv": [amy, "profile", "run", program], "runs_program": true }));

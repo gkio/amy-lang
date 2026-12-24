@@ -17,6 +17,7 @@ mod grow;
 mod help;
 mod object;
 mod outside;
+mod path;
 #[cfg(target_os = "linux")]
 mod perf;
 mod program;

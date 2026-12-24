@@ -12,6 +12,7 @@ amy profile run program.amy -- arg1 "arg 2"      # compile, run once, overview w
 amy profile show latest --focus F1               # lines, callers, stacks and possible causes of the first finding
 amy profile run --collect memory program.amy     # every allocation, free, copy, and who held what at the peak
 amy profile run --collect waste program.amy      # which copies and which room in arrays nobody needed, by line
+amy profile run --collect path program.amy       # with threads or tasks: what the end of the program waited for
 amy profile run --collect counts program.amy     # exact calls and loop rounds; for short programs
 amy profile run --collect counters program.amy   # why the processor needs its cycles: wrong guesses, memory, code
 amy profile run --collect branches program.amy   # which lines have the wrong guesses; `misses` for the cache and the TLB
@@ -162,6 +163,7 @@ To set a limit for one function instead of a whole program, use [`t.within`](../
 | Why does a call of the system take so long? | the findings after `--collect kernel`: `call`, and what is `inside` of it |
 | Do the threads share the work? | `threads`, `timeline` (`parallelism`); finding `uneven` |
 | Who holds the lock that others wait for? | finding `holding` |
+| Which of the threads and tasks has to get faster? | `lines` and the findings after `--collect path`: `path_ms`; `beside` does not |
 | What allocates, and is it kept, or gone at once? | `operations` after `--collect memory`: `temporary_allocations`, `peak_live_bytes`, `freed_elsewhere` |
 | What would be gained without checks, frees or copies? | `without` |
 | Which memory and which copies did nobody need? | `waste` after `--collect waste`: `enough`, `why` and `saves` |
@@ -212,6 +214,11 @@ memory, so a crash or a kill loses nothing.
   At up to 16 moments, equally far apart by how much the program allocated, it also looks how many entries arrays and maps
   have. A container that never had fewer and still gets more in the second half is one that only grows, if the program
   allocates ten times as much as stays. Without that, it is a program that makes something large, which is no finding.
+- **Path.** Threads and light tasks note what they waited for, and who ended that: a task that is over, a value in a channel, a
+  signal, a lock given back. From the end of the program, the way goes back along these notes to its beginning: through what
+  one did, then to whoever it had waited for last, and so on. Each moment belongs to one line, so `path_ms` of all lines adds
+  up to `elapsed_ms`: `path_work_ms` where it worked, `path_outside_ms` where it waited for the clock, a file or a connection, and
+  `path_ready_ms` where it could go on but had no thread yet. Once something on it is faster, another way can be the longest one.
 - **Counts.** The compiler adds a counter to each function and loop. A run always gives the same numbers.
 - **From outside.** For `counters`, `branches`, `misses` and `kernel`, the program stops before its first statement
   until somebody else watches it: Xcode's `xctrace` on a Mac, which may read the counters of the processor without the
@@ -251,8 +258,10 @@ These interfere, so each run has one of them.
   made counts as needed. Blocks of other kinds are only asked for pages that nobody touched.
 - `without` knows copies of texts, not of arrays or structs, and frees of `std/`, not of libraries in C. In programs with
   threads, `growth` is refused, since nobody knows which array grows first.
-- Who woke whom is not recorded. `waits` says where a thread waited, `holding` who kept a lock.
+- Only `path` knows who woke whom. `waits` says where a thread waited, `holding` who kept a lock.
   Of the time that several wait, each place that gives the lock back answers for the part since the last one did.
+- `path` keeps the last 500,000 notes, and says how far back these go. A program that waits all the time, such as two tasks that
+  send each other a million values, takes up to three times as long with it.
 - A program can have any number of threads, but no more than 256 rows: later threads go on with the rows of ended ones.
   If more than that run at once, the others share one more row and have no samples. The status is `partial` then.
 - Only this process is profiled, not those that it starts or forks.

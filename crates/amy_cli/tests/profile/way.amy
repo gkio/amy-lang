@@ -1,0 +1,32 @@
+// The clock for 40 ms, then 60 ms of work in a light task, then 60 ms here. `aside` works next to them, but nobody waits for it.
+import { Channel } from "channels"
+import { now } from "clock"
+import { Group, sleep } from "tasks"
+
+// Asks for the time so rarely that nearly all of it is work of its own.
+function work(milliseconds: i64): i64 {
+  const until = now() + milliseconds * 1000000
+  let x = 1
+  while (now() < until) for (let i = 0; i < 100000; i++) x = (x * 1103515245 + 12345) & 0x7fffffff
+  return x
+}
+function aside(): i64 {
+  const until = now() + 50000000
+  let x = 1
+  while (now() < until) for (let i = 0; i < 100000; i++) x = (x * 69069 + 1) & 0x7fffffff
+  return x
+}
+function first(): i64 throws { try sleep(40); return work(60) }
+function last(ready: i64): i64 { return ready + work(60) }
+
+function main() throws {
+  let numbers = new Channel<i64>(1)
+  const sender = numbers.sender()
+  const group = new Group()
+  const busy = group.run(() => aside())
+  try group.task(own => { try own.send(try first()) }, sender)
+  const ready = try numbers.receive() ?? 0
+  print(last(ready) > 0)
+  print(busy.join() > 0)
+}
+try main()

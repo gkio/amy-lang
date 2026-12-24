@@ -288,7 +288,7 @@ fn functions(ir: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// The same IR with other functions: `change` gets the name, the first line and the lines before the last brace.
-fn changed(ir: &str, mut change: impl FnMut(&str, &str, &str) -> String) -> String {
+pub fn changed(ir: &str, mut change: impl FnMut(&str, &str, &str) -> String) -> String {
     let mut parts = ir.split("\ndefine ");
     let mut all = parts.next().unwrap_or_default().to_string();
     for text in parts {

@@ -145,6 +145,20 @@ fn tells_turnover_from_what_is_held() {
 }
 
 #[test]
+fn goes_back_along_what_the_end_waited_for() {
+    let amy = Profiler::new("path");
+    let run = amy.run(&["--collect", "path", "tests/profile/way.amy"]);
+    let ms = |name: &str| run["metrics"][name].as_f64().unwrap();
+    assert!((ms("path_work_ms") + ms("path_outside_ms") + ms("path_ready_ms") - ms("elapsed_ms")).abs() < 0.01, "{run}");
+    // The clock for 40 ms in a light task, then work in there and in the first thread.
+    let finding = |kind: &str, function: &str| run["findings"].as_array().unwrap().iter().find(|f| f["kind"] == kind && f["requested_by"]["function"] == function).cloned().unwrap_or_default();
+    let (work, sleep) = (finding("on-the-way", "work"), finding("on-the-way", "first"));
+    assert!(work["path_work_ms"].as_f64() > Some(100.0) && sleep["path_outside_ms"].as_f64() > Some(39.0) && sleep["via"] == "sleep", "{run}");
+    // Another thread works for as long, but nobody waits for that.
+    assert!(finding("beside", "aside")["value"].as_f64() > Some(20.0) && finding("on-the-way", "aside").is_null(), "{run}");
+}
+
+#[test]
 fn names_what_nobody_needed() {
     let amy = Profiler::new("waste");
     let run = amy.run(&["--collect", "waste", "tests/profile/needless.amy"]);
@@ -545,7 +559,7 @@ fn explains_every_name_it_uses() {
     let all = help.to_string();
     written.for_each(|name| assert!(all.contains(&format!("\"{name}\"")) || ["requested_by", "done_in"].contains(&name), "{name} is only in the documentation"));
     let mut from_outside = HashSet::new();
-    let programs = [&["run", "tests/profile/memory.amy"][..], &["run", "--collect", "memory", "tests/profile/copies.amy"], &["run", "--collect", "waste", "tests/profile/needless.amy"], &["run", "--collect", "counts", "tests/profile/callers.amy"], &["run", "tests/profile/threads.amy"], &["run", "tests/profile/holding.amy"], &["run", "--repeat", "3", "tests/profile/uneven.amy"], &["build", "tests/profile/words.amy"]];
+    let programs = [&["run", "tests/profile/memory.amy"][..], &["run", "--collect", "memory", "tests/profile/copies.amy"], &["run", "--collect", "waste", "tests/profile/needless.amy"], &["run", "--collect", "path", "tests/profile/way.amy"], &["run", "--collect", "counts", "tests/profile/callers.amy"], &["run", "tests/profile/threads.amy"], &["run", "tests/profile/holding.amy"], &["run", "--repeat", "3", "tests/profile/uneven.amy"], &["build", "tests/profile/words.amy"]];
     for args in programs {
         let (run, _) = amy.ask(args);
         all_is_explained(&amy, &help, &run);

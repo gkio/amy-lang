@@ -5,9 +5,9 @@ use amy_common::source::{Position, Span};
 use amy_driver::{cache, clang};
 use amy_driver::loader::{self, Loader};
 use super::outside::{Seen, Watcher};
-use super::raw::{COPIES, OBSERVED, Raw};
+use super::raw::{COPIES, OBSERVED, Raw, SIGNALS};
 use super::system::{self, Ending, Used};
-use super::{Failure, Kind, object};
+use super::{Failure, Kind, object, path};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -33,6 +33,7 @@ const PATIENCE: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Collect {
     Time,
+    Path,
     Memory,
     Waste,
     Counts,
@@ -43,11 +44,12 @@ pub enum Collect {
 }
 
 impl Collect {
-    pub const ALL: [Collect; 8] = [Collect::Time, Collect::Memory, Collect::Waste, Collect::Counts, Collect::Counters, Collect::Branches, Collect::Misses, Collect::Kernel];
+    pub const ALL: [Collect; 9] = [Collect::Time, Collect::Path, Collect::Memory, Collect::Waste, Collect::Counts, Collect::Counters, Collect::Branches, Collect::Misses, Collect::Kernel];
 
     pub fn name(self) -> &'static str {
         match self {
             Collect::Time => "time",
+            Collect::Path => "path",
             Collect::Memory => "memory",
             Collect::Waste => "waste",
             Collect::Counts => "counts",
@@ -174,7 +176,8 @@ fn once(path: &Path, make: impl FnOnce(&Path) -> Result<(), Failure>) -> Result<
 
 pub fn redirected(collect: Collect) -> Vec<&'static str> {
     let copies = if collect.is_exact() { COPIES } else { &[] };
-    OBSERVED.iter().chain(copies).copied().collect()
+    let signals = if collect == Collect::Path { SIGNALS } else { &[] };
+    OBSERVED.iter().chain(copies).chain(signals).copied().collect()
 }
 
 /// The object file of `runtime.c`.
@@ -192,6 +195,9 @@ pub fn observer(folder: &Path, collect: Collect) -> Result<PathBuf, Failure> {
     }
     if collect == Collect::Waste {
         clang.arg("-DAMY_WASTE");
+    }
+    if collect == Collect::Path {
+        clang.arg("-DAMY_PATH");
     }
     let path = folder.join(format!("observer-{:016x}.o", cache::hash(&(RUNTIME, format!("{clang:?}")))));
     once(&path, |unfinished| {
@@ -217,7 +223,16 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
             let files = timed("load*", |_| String::new(), || loader.whole(Path::new(program)))?;
             let effort = Effort::of(&files);
             let source = cache::hash(&files.texts().collect::<Vec<_>>());
-            let observed = files.compile(mode, amy_codegen::observed)?;
+            let observed = files.compile(mode, |program, sources, mode| {
+                let mut observed = amy_codegen::observed(program, sources, mode);
+                if collect == Collect::Path {
+                    observed.generated.ir = path::watched(&observed.generated.ir, |id| {
+                        let span = program.functions.get(id)?.code.span;
+                        sources.is_standard(span).then(|| sources.position(span).path.to_string())
+                    });
+                }
+                observed
+            })?;
             let place = |span: &Option<Span>| span.map_or((String::new(), 0, 0), |span| {
                 let Position { path, row, column } = files.sources.position(span);
                 (if files.sources.is_standard(span) { format!("{}{path}", amy_codegen::debug::STANDARD) } else { path.into() }, row as u32, column as u32)
@@ -330,6 +345,12 @@ pub fn run(built: &Built, args: &[&str], collect: Collect, limit: Duration, inpu
     let mut noted = fs::read(raw).ok().and_then(|bytes| Raw::read(&bytes));
     if let (Some(Ok(seen)), Some(noted)) = (&mut seen, &mut noted) {
         noted.stacks = std::mem::take(&mut seen.stacks);
+    }
+    if let Some(noted) = noted.as_mut().filter(|_| collect == Collect::Path) {
+        noted.way = path::back(noted);
+        for (stack, spent) in noted.way.iter().flat_map(|way| &way.spent) {
+            noted.stacks[*stack].values.path = *spent;
+        }
     }
     let _ = fs::remove_file(raw);
     Ok(Ran { used, timed_out, raw: noted, seen, dropped_output })
