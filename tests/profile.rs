@@ -826,6 +826,13 @@ fn checks_a_change() {
     let (said, _) = amy.ask(&["check", "--runs", "5", old, &larger]);
     assert!(said["meaning"].as_str().unwrap().ends_with("It needs more memory, see `metrics`"), "{said}");
 
+    // Linux cannot tell the peak of two small ones, so nothing may be said about it.
+    let copy = changed("copy.amy", text.replace("print(", "print(1);\nprint("));
+    let (said, _) = amy.ask(&["compare", "--runs", "3", &copy, &changed("again.amy", text.replace("print(", "if (spin(3) == -1) print(2);\nprint(1);\nprint("))]);
+    let told = |list: &str, key: &str, value: &str| said[list].as_array().unwrap().iter().any(|row| row[key] == value);
+    assert_eq!(told("metrics", "metric", "peak_resident_bytes"), cfg!(target_os = "macos"), "{said}");
+    assert_eq!(told("blind_spots", "what", "small-program"), cfg!(target_os = "linux"), "{said}");
+
     let other = changed("other.amy", text.replace("print(", "print(\"first\");\nprint(\"second\");\nprint("));
     let (said, status) = amy.ask(&["check", &changed("one.amy", text.replace("print(", "print(\"first\");\nprint(")), &other]);
     assert_eq!((said["verdict"].as_str(), said["runs_each"].as_u64(), status), (Some("not-comparable"), Some(0), 31), "{said}");

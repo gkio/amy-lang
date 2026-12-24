@@ -140,6 +140,8 @@ These interfere, so each run has one of them.
   1.1 to 1.5 times for three that allocate a lot, 1.2 times for one that reads byte by byte; `memory` 2 to 8 times where much
   is allocated, and its times mean nothing; `counts` 1.02 to 2.7 times. `time` on Linux: up to 1.3 times. `cpu_ms` leaves the
   part of the profiler out, and was within 5 % of ordinary runs, on Linux within 9 %. `elapsed_ms` has it.
+- On Linux, a process starts with the peak of the one that started it. So there is no `peak_resident_bytes` for programs
+  that need less than the profiler itself, about 10 MiB. `peak_live_bytes` is exact.
 - On Linux, functions of the system have no names except those that the runtime watches, and there are no numbers of
   instructions, cycles and energy. `queued_ms` is there if the kernel has `schedstat`.
 - Reports have names, paths and lines of the program, but no source, arguments, input, environment or output. They are in

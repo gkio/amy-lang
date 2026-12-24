@@ -2,7 +2,7 @@
 use super::collect::{Input, Output, compiled, folder, watch};
 use super::help::SCHEMA;
 use super::recording::{Recording, ms, whole};
-use super::system::{Ending, Used, signal_name};
+use super::system::{Ending, SMALL, Used, signal_name};
 use super::tables::rounded;
 use super::{Failure, Kind, report, store};
 use crate::build::{self, Mode};
@@ -84,8 +84,10 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
         ("instructions", |used| used.instructions.map(|n| n as f64)),
         ("peak_resident_bytes", |used| Some(used.resident as f64)),
     ];
+    // Next to a large program, a small one counts with the most that it can have had.
+    let small = trials.iter().flatten().all(|used| used.small);
     let mut results = Vec::new();
-    for (metric, of) in metrics {
+    for (metric, of) in metrics.into_iter().filter(|(metric, _)| !(small && *metric == "peak_resident_bytes")) {
         let [a, b] = [0, 1].map(|which| trials[which].iter().filter_map(of).collect::<Vec<f64>>());
         if runs > 0 && a.len() == runs && b.len() == runs {
             let mut result = judge(a, b, trial.threshold);
@@ -107,6 +109,9 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
             said["verdict"] = json!("unchanged");
         }
         spots.push(json!({ "what": "same-program", "fact": "both are the same code; a change that should be between them is not in there" }));
+    }
+    if small && runs > 0 {
+        spots.push(json!({ "what": "small-program", "fact": SMALL }));
     }
     if said["verdict"] == "regressed" {
         said["status"] = json!("regressed");
@@ -180,7 +185,7 @@ fn rows(trials: &[Vec<Used>; 2]) -> Vec<Value> {
         for used in trials {
             rows.push(json!({
                 "id": format!("tr{}", rows.len() + 1), "of": NAMES[which], "elapsed_ms": used.elapsed.map(ms), "cpu_ms": ms(used.user + used.system), "cycles": used.cycles.map(whole),
-                "instructions": used.instructions.map(whole), "peak_resident_bytes": whole(used.resident), "queued_ms": used.queued.map(ms),
+                "instructions": used.instructions.map(whole), "peak_resident_bytes": (!used.small).then(|| whole(used.resident)), "queued_ms": used.queued.map(ms),
                 "fast_core_share": used.fast_share.map(rounded), "page_faults": used.faults[0], "involuntary_switches": used.switches[1],
             }));
         }

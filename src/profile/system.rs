@@ -91,6 +91,8 @@ pub struct Used {
     pub system: u64,
     /// The most memory it had at once, in bytes, that was in the computer's own.
     pub resident: u64,
+    /// Whether it had less than that, and nobody knows how much.
+    pub small: bool,
     pub instructions: Option<u64>,
     pub cycles: Option<u64>,
     /// How often a thread made room for others: because it waited, and because it had to.
@@ -126,6 +128,9 @@ pub fn ended(child: &Child) -> Receiver<()> {
     told
 }
 
+/// Why there is no `peak_resident_bytes`.
+pub const SMALL: &str = "Linux does not tell the peak of a program that needs less memory than the profiler; see peak_live_bytes of `run`";
+
 /// Waits for a process and says what it used. Nothing may have waited for it before.
 pub fn collect(child: &Child) -> Result<Used, String> {
     let process = child.id() as c_int;
@@ -145,7 +150,9 @@ pub fn collect(child: &Child) -> Result<Used, String> {
     // Linux fills only half of the second number, which is the lower one here.
     let nanoseconds = |[seconds, microseconds]: [i64; 2]| seconds as u64 * 1_000_000_000 + (microseconds as u32) as u64 * 1000;
     let resident = usage.resident();
-    Ok(Used { ending, elapsed, user: nanoseconds(usage.user), system: nanoseconds(usage.system), resident, instructions, cycles, switches: usage.switches.map(|n| n as u64), faults: usage.faults.map(|n| n as u64), fast_share, energy, queued })
+    // On Linux, a process starts with the peak of the one that started it.
+    let small = cfg!(target_os = "linux") && resident <= own_peak();
+    Ok(Used { ending, elapsed, user: nanoseconds(usage.user), system: nanoseconds(usage.system), resident, small, instructions, cycles, switches: usage.switches.map(|n| n as u64), faults: usage.faults.map(|n| n as u64), fast_share, energy, queued })
 }
 
 /// What only some systems count. Times are in nanoseconds.
