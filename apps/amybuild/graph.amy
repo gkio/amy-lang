@@ -82,10 +82,11 @@ export struct Graph {
   mut climb(id: i64, mut above: i64[], mut change: Change): bool {
     // A cycle would leave some of it with the old modules and some with new ones.
     if (above.includes(id)) return false
-    if (!change.replaced.includes(id)) {
-      this.modules[id].version++
-      change.replaced.push(id)
-    }
+    // All ways up from here were looked at already, and one without anybody ends the whole climb. Without this, shared
+    // modules on top of each other double the work at every step.
+    if (change.replaced.includes(id)) return true
+    this.modules[id].version++
+    change.replaced.push(id)
     if (this.dropped(id)) return true
     if (this.modules[id].selfAccepts) {
       add(mut change.updates, id, id)

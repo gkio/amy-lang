@@ -86,3 +86,17 @@ test("speaks WebSocket", t => {
   t.is(textFrame("hi").length, 4)
   t.is(textFrame("x".repeat(200)).length, 204)
 })
+
+test("shared modules on top of each other are climbed once", t => {
+  // 24 diamonds: more than 16 million ways up from the bottom to the top, which accepts itself.
+  let graph: Graph = { ids: new Map() }
+  for (let i = 0; i <= 72; i++) graph.id(`/m${i}.js`, Type.Script)
+  for (let i = 0; i < 72; i += 3) {
+    graph.link(i, [i + 1, i + 2], [], i == 0)
+    graph.link(i + 1, [i + 3], [], false)
+    graph.link(i + 2, [i + 3], [], false)
+  }
+  const change = changed(mut graph, 72)
+  t.ok(!change.reload)
+  t.is(change.replaced.length, 73)
+})
