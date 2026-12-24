@@ -14,6 +14,7 @@ mod group;
 mod inspect;
 mod keep;
 mod own;
+mod pattern;
 mod part;
 mod send;
 mod iterate;

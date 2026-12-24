@@ -288,3 +288,46 @@ system that the program is for. Types that contain themselves. A keyword that fo
 the program, and compares. 1,680 more with other seeds agreed. The first version of this test compared a program with itself and would have
 passed anything. Two mistakes that were put into the compiler on purpose (shifts, `f32`) now make it fail. It also looks for the four squares in the
 LLVM IR.
+
+## 9. Taking values apart, tuples and patterns
+
+**Decision.** `const { name, at: [x, y] } = user`, tuples as types, and the same patterns in a `case`, with conditions.
+
+- **Borrowing or moving** is said by the word in front: `const` borrows every part, `let` moves it, `mut` changes it in place. Rust decides
+  that from the type of what is matched ([binding modes](https://doc.rust-lang.org/reference/patterns.html#binding-modes)), which has to be learned. In
+  JavaScript nothing moves.
+- **What is left of a value** can still be used and is dropped with its variable, as with the
+  [move paths](https://github.com/rust-lang/rust/blob/5425a60cff296e5b267f700a2349fb5c56bf2816/compiler/rustc_mir_dataflow/src/move_paths/mod.rs) of Rust. Before this, moving one field ended all.
+  Where a part may be gone on one way and there on another, the drop moves to the way on which it is there. So there are no flags.
+- **Tuples** are structs with the fields `0`, `1` and so on, in the compiler and in `core.amy`. The type says `[string, i64]`, since `[1, 2]`
+  alone stays an array. Swift and Rust write `( )`, which in JavaScript means something else.
+- **Complete or not** is decided as by [Maranget](http://moscova.inria.fr/~maranget/papers/warn/index.html), like in
+  [Rust](https://github.com/rust-lang/rust/blob/5425a60cff296e5b267f700a2349fb5c56bf2816/compiler/rustc_pattern_analysis/src/usefulness.rs) and OCaml. A `case` with a condition counts for nothing.
+- **A condition cannot change what is looked at.** The names of its `case` borrow from there. Rust has the same rule
+  ([fake borrows](https://github.com/rust-lang/rust/blob/5425a60cff296e5b267f700a2349fb5c56bf2816/compiler/rustc_mir_build/src/builder/matches/mod.rs)); OCaml allows it, and
+  [compiled it wrongly](https://github.com/ocaml/ocaml/issues/7241) for years.
+
+**What it costs.** Nothing while running, against the same program without patterns. At a load of 7 to 17 on 16 cores, in turns:
+
+| | CPU time: least | median | Allocated |
+| --- | ---: | ---: | ---: |
+| 100,000,000 values, one of three types, patterns with a condition | 268 ms | 413 ms | 65,440 bytes |
+| the same with `if` in every `case` | 279 ms | 422 ms | 65,440 bytes |
+| 2,000,000 values, `let { name, list } = make(i)` | 120 ms | 178 ms | 328 MB, 4,000,002 times |
+| the same with `let name = made.name` | 205 ms | 273 ms | 429 MB, 6,000,002 times |
+| 200,000,000 pairs returned as `[i64, i64]` | 1,851 ms | 3,124 ms | |
+| the same as a struct | 2,276 ms | 2,731 ms | |
+
+The second pair differs because `made.name` copies the text: `made` could still be used. A pattern has nothing else to use it from. The
+machine code of the last pair has the same size, and which one is ahead changes from run to run. 150 older programs give the same functions in
+LLVM IR as before, except `move_field.amy`, which now drops the rest of a value later.
+
+**What was tried.** The first version asked for the tag of the last possible type as well, and lost 50 ms of 320 in the first program. One
+drop flag for each part, as Rust does it, was not needed: the check already knows all ways on which a part is gone.
+
+**Not done.** Defaults (`{ a = 1 }`) need a value that can be missing, which only `T | null` has. `...others` needs a type without a name.
+Patterns as parameters are one line more in the body. `a | b` inside a pattern: two cases do. Ranges: a condition does.
+
+**Checked.** 14 cases, most of them of what is refused. The random programs of `ownership_fuzz.rs` take structs, tuples and unions apart in
+all three ways, move and refill single parts, and use conditions. On the way, `p.tags = f(p)` was found to read freed memory, also before
+this work. It is refused now (`fail_assign_moved.amy`).

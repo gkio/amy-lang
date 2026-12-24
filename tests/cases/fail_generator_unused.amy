@@ -10,4 +10,4 @@ a(); b(); c(); d(); e()
 //! 4: a generator and a chain only run
 //! 5: a generator and a chain only run
 //! 6: a generator and a chain only run
-//! 7: a generator and a chain have no keys; write `for (const value of ...)`
+//! 7: i64 has no parts, as it is no tuple

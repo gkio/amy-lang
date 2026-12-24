@@ -27,6 +27,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check/evaluate.rs` | runs functions while compiling, for tables that they make |
 | `check/foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
 | `check/group.rs`, `check/send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
+| `check/pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
 | `check/iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
 | `check/whole.rs` | equality, hashes and copies of whole values |
 | `check/limit.rs` | interfaces, and the check of functions where they are written |
@@ -393,6 +394,17 @@ a `switch` has forgotten. It covers variables only, and ends with everything tha
 `mut` borrow, or a loop or an arrow function that contains either. Methods are the one thing that can replace a value
 without the call showing it. So those of a union may not. In checked programs, every use of a member tests the tag as
 well, so a mistake here stops the program.
+
+**Taking values apart is made of declarations.** `const { a, b: [c] } = f()` becomes a hidden variable for what `f` returns and one
+ordinary declaration for each name. So `const`, `let` and `mut` need no rules of their own. What is new is in `own.rs`: a variable
+can have lost some of its parts. The flow keeps the paths that were moved away, as Rust does with its move paths. At the end of
+the variable, the parts that are left are dropped one by one, without a flag that is looked at while the program runs.
+
+**A pattern in a `case` is one condition and the declarations of its names.** Whether a `case` is missing or can never run is decided
+on a table of all patterns, column by column, as [Maranget](http://moscova.inria.fr/~maranget/papers/warn/index.html)
+describes and Rust and OCaml do. It names an example of what is missing. That table can grow with the product of the cases,
+so it ends after 20,000 steps with an error that asks to look at fewer parts at once. The tests themselves run from top to bottom. LLVM joins those
+that ask for the same tag. The last possible tag is not asked for: it cost 50 of 320 ms in a loop that does little else.
 
 **A number and the length of an array never share an address**, is what LLVM is told, so that a loop does not read the
 length again after each number it writes. In a union they do, and in a box, after another value. So the fields of

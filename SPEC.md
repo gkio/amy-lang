@@ -107,6 +107,30 @@ There is one copy of such a table, inside the program. Using it takes no memory 
 change it or take it over. That is unlike JavaScript, where a function can change what is in a `const`. An array that no
 function uses and that is not exported is a variable like any other.
 
+### Taking values apart
+
+`{ }` gives names to fields and `[ ]` to the parts of a [tuple](#tuples), an array of a fixed length, or the key and value of a
+map in a loop. What is on the right is made once.
+
+```ts
+struct User { name: string, tags: string[], at: [i64, i64] }
+const user: User = { name: "Ann", tags: ["new"], at: [3, 4] }
+
+const { name, at: [x, y] } = user      // borrows the parts
+print(`${name} ${x} ${y}`)
+mut { tags: labels } = user            // `labels` can change the field
+labels.push("admin")
+
+let { tags } = user                    // moves this field out of `user`
+print(user.name)                       // the others are still there
+print(user.tags)                       // error: `user.tags` no longer has a value here
+```
+
+Every name follows the rules of a variable declared with the same word, so `const` borrows its part, `let` moves it and `mut`
+changes it in place. JavaScript copies a reference instead. Names can be left out, and `_` stands for a part that is not needed.
+There are no defaults, no `...others`, and no patterns as parameters. The length of a `T[]` is not known when compiling, so take
+its items with an index.
+
 ### Constants made by functions
 
 If functions use a `const`, or it is exported or in a file that is imported, functions can make it as well. They run while the program is
@@ -300,7 +324,8 @@ not allow it, the compiler makes a copy, and nobody can tell a copy of a text fr
 
 - `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.
 - `const b = a` borrows it instead.
-- `let b = a.items` moves a field out of `a`, and drops the rest of `a`, which cannot be used any more either.
+- `let b = a.items` moves a field out of `a`. The other fields can still be used, and are dropped when `a` ends. `a` as a whole
+  can be used again once the field has a new value.
 - A value cannot be moved out of an array item, something borrowed, or a value with a `drop` method.
 
 ```ts
@@ -385,6 +410,23 @@ print(unit.cells.length)         // 4
 
 One takes at most 64 KiB, a quarter of the stack of a [light task](#light-tasks). A program whose stack is full ends, and
 never writes past it. JavaScript has nothing like this: even a `Uint8Array` is an object with memory elsewhere.
+
+## Tuples
+
+`[string, i64]` is a value of exactly two parts, each with its own type. It is for returning a few things that need no names:
+
+```ts
+function divide(a: i64, b: i64): [i64, i64] { return [a / b, a % b] }
+const [whole, rest] = divide(17, 5)
+const pair: [string, i64] = ["Ann", 36]
+print(pair[1])                         // 36
+print(pair)                            // [Ann, 36]
+```
+
+- It needs no memory of its own, and moves, compares, prints and becomes JSON like a struct with these fields.
+- The index has to be a number that is written there: every part can have another type. A tuple has 2 to 16 parts.
+- Without a type, `[1, 2]` is an array and `[1, "a"]` is an error, so say `[i64, string]` where a tuple is meant. In JavaScript, both
+  are arrays.
 
 ## Structs
 
@@ -761,6 +803,41 @@ for (const word of ["if", "while", "x"]) {
 
 switch (Light.Red) { case Light.Red: print(1) }   // error: this `switch` has no `case` for Light.Yellow and Light.Green
 ```
+
+A `case` can also look inside the value, with the same [patterns](#taking-values-apart) as a declaration, and have a condition:
+
+```ts
+struct Leaf { value: i64 }
+struct Node { left: Tree, right: Tree }
+type Tree = Leaf | Node
+
+function sum(tree: Tree): i64 {
+  switch (tree) {
+    case Leaf { value } if (value < 0): return 0
+    case Leaf { value }: return value
+    case Node { left: Leaf { value: 1 }, right }: return 1 + sum(right)
+    case Node { left, right }: return sum(left) + sum(right)
+  }
+}
+
+function fizz(i: i64): string {
+  switch ([i % 3, i % 5]) {
+    case [0, 0]: return "FizzBuzz"
+    case [0, _]: return "Fizz"
+    case [_, 0]: return "Buzz"
+    default: return `${i}`
+  }
+}
+```
+
+- `Name { field }` asks for a type and names a field of it, `{ field: pattern }` looks into the field, `[a, b]` into a tuple. A number,
+  a text, `null`, a member of an enum or a constant asks for that value. `_` fits everything.
+- A name that starts with a small letter is new and borrows its part. Names of constants keep their meaning.
+- The cases are tried in order, but nothing is made or tested twice.
+- One with a condition may not run, so it does not count as the `case` for anything. The condition cannot change the value that the
+  `switch` looks at.
+- `error: this `switch` has no `case` for every `Node { left: Node, right: Node }`` names something that was forgotten, and a `case`
+  that can never run is an error as well.
 
 There has to be a `case` for everything that an enum, a `bool`, a `T | null` or one of several types can be, or a
 `default`. So a new member shows every place that has to handle it. A `break` can be written as the last statement of a
@@ -1514,6 +1591,6 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 
 ## Not implemented
 
-These do not exist yet: sets, destructuring, `finally`, tasks without a group, waiting for one of several channels, HTTP requests to others, regular expressions, a formatter and a package manager.
+These do not exist yet: sets, `finally`, tasks without a group, waiting for one of several channels, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

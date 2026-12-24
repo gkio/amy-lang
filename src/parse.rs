@@ -942,15 +942,18 @@ impl Parser<'_> {
     /// One or more `case ...:` or `default:`, and the statements up to the next one.
     fn arm(&mut self) -> Res<Arm> {
         let lo = self.span();
-        let mut labels = Vec::new();
+        let mut cases = Vec::new();
         while self.eat(Case) {
-            labels.push(self.label()?);
+            let at = self.span();
+            let label = self.label()?;
+            let guard = if self.eat(If) { Some(self.condition()?) } else { None };
+            cases.push(crate::ast::Case { label, guard, span: self.since(at) });
             self.expect(Colon)?;
         }
-        if self.is(Default) && !labels.is_empty() {
+        if self.is(Default) && !cases.is_empty() {
             self.mistake(self.span(), "`default` stands for everything without a `case`, so it cannot follow one directly")?;
         }
-        if labels.is_empty() {
+        if cases.is_empty() {
             if !self.eat(Default) {
                 self.unexpected(ARM)?;
             }
@@ -963,15 +966,58 @@ impl Parser<'_> {
             body.extend(self.part(Self::stmt)?);
         }
         self.case = outer;
-        Ok(Arm { labels, body: self.ast.stmts.add_list(body), span })
+        Ok(Arm { cases, body: self.ast.stmts.add_list(body), span })
+    }
+
+    /// Whether what follows is a pattern between these brackets, and not a value that starts like one.
+    fn is_group(&self, open: Sym, close: Sym) -> bool {
+        self.is(open) && matches!(self.after_group(open, close), Tok::Sym(Colon | Comma | RBracket | RBrace | If))
     }
 
     fn label(&mut self) -> Res<Label> {
+        let lo = self.span();
+        if self.is_group(LBrace, RBrace) {
+            let parts = self.parts()?;
+            return Ok(Label::Object(parts, self.since(lo)));
+        }
+        if self.is_group(LBracket, RBracket) {
+            self.bump();
+            let parts = self.nested(|p| p.list(RBracket, |p| {
+                p.no_rest()?;
+                let span = p.span();
+                Ok(Part { name: Name::new(""), label: p.label()?, span })
+            }))?;
+            let value = |part: &Part| if let Label::Value(id) = part.label { Some(self.ast.exprs[id]) } else { None };
+            let Some(items) = parts.iter().map(value).collect() else {
+                return Ok(Label::Tuple(self.ast.parts.add_list(parts), self.since(lo)));
+            };
+            let list = ExprKind::Array(self.ast.exprs.add_list(items));
+            let list = self.node(lo, list);
+            return Ok(Label::Value(self.ast.exprs.add(list)));
+        }
         let brackets = self.next_is(LBracket) && self.at(2).tok == Tok::Sym(RBracket);
-        if matches!(self.peek(), Tok::Ident(_)) && (brackets || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
-            return Ok(Label::Type(self.ty_postfix()?));
+        if matches!(self.peek(), Tok::Ident(_)) && (brackets || self.next_is(Lt) || self.next_is(LBrace) || self.at(1).tok == Tok::TypeArgs) {
+            let ty = self.ty_postfix()?;
+            if !self.is(LBrace) {
+                return Ok(Label::Type(ty));
+            }
+            let (ty, parts) = (self.ast.types.add(ty), self.parts()?);
+            return Ok(Label::Of(ty, parts, self.since(lo)));
         }
         Ok(Label::Value(self.expr_id()?))
+    }
+
+    /// `{ x: 1, y }` in a label.
+    fn parts(&mut self) -> Res<List<Part>> {
+        self.expect(LBrace)?;
+        let parts = self.nested(|p| p.list(RBrace, |p| {
+            p.no_rest()?;
+            let (name, span) = (p.field_name()?, p.tokens.list[p.pos - 1].span);
+            let label = if p.eat(Colon) { p.label()? } else { Label::Name(p.ast.exprs.add(Expr { kind: ExprKind::Ident(name), span })) };
+            p.no_default()?;
+            Ok(Part { name, label, span })
+        }))?;
+        Ok(self.ast.parts.add_list(parts))
     }
 
     /// What `break` means as the last statement of a `case`, which is nothing: it ends there anyway.

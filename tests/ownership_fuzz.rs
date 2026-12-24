@@ -307,7 +307,7 @@ impl Gen {
     }
 
     /// Values with several boxes in them. Each part is a box like any other, which can move out and come back alone.
-    fn parts(&mut self) {
+    fn parts(&mut self, depth: usize) {
         let shapes: [(&str, &[&str]); 3] =
             [("Two", &[".left", ".right"]), ("[Box<i64>, Box<i64>]", &["[0]", "[1]"]), ("Three", &[".two.left", ".two.right", ".last"])];
         let (shape, parts) = shapes[self.rng.below(3)];
@@ -323,6 +323,11 @@ impl Gen {
             parts.iter().all(|part| self.boxes.iter().any(|(name, here)| *here && *name == format!("{whole}{part}")))
         });
         let names: Vec<String> = parts.iter().map(|_| self.name("b")).collect();
+        if let (0, Some(whole)) = (self.rng.below(4), &whole)
+            && depth <= 4
+        {
+            return self.cases(whole, parts, &names, &pattern(&names), depth);
+        }
         match (self.rng.below(6), whole) {
             (0 | 1, Some(whole)) => {
                 for part in parts {
@@ -363,6 +368,27 @@ impl Gen {
                 self.boxes.extend(parts.iter().map(|part| (format!("{name}{part}"), true)));
             }
         }
+    }
+
+    /// A `switch` that names the parts of something, with a condition on one of them. The names borrow as long as they are
+    /// used, and the parts themselves can move after that.
+    fn cases(&mut self, whole: &str, parts: &[&str], names: &[String], pattern: &str, depth: usize) {
+        let borrowed: Vec<_> = names.iter().zip(parts).map(|(name, part)| Ref { name: name.clone(), from: format!("{whole}{part}"), mutable: false }).collect();
+        writeln!(self.code, "switch ({whole}) {{").unwrap();
+        let outer = std::mem::replace(&mut self.in_case, true);
+        for last in [false, true] {
+            let condition = match self.rng.below(3) {
+                _ if last => String::new(),
+                0 => format!(" if ({})", self.condition()),
+                _ => format!(" if (look({}) % 2 == 0)", names[self.rng.below(names.len())]),
+            };
+            write!(self.code, "case {pattern}{condition}: ").unwrap();
+            self.refs.extend(borrowed.iter().cloned());
+            self.block(depth);
+            self.refs.retain(|r| !names.contains(&r.name));
+        }
+        self.in_case = outer;
+        self.code.push_str("}\n");
     }
 
     /// Something that can be missing. Once it is known not to be, it is a box like any other.
@@ -461,6 +487,15 @@ impl Gen {
                 self.code.push_str("switch (any) {\n");
                 let outer = std::mem::replace(&mut self.in_case, true);
                 for (member, place) in members {
+                    if member == "Pair" && self.rng.below(2) == 0 {
+                        let name = self.name("c");
+                        let condition = if self.rng.below(2) == 0 { format!(" if (look({name}) % 2 == 0)") } else { String::new() };
+                        write!(self.code, "case Pair {{ right: {name} }}{condition}: ").unwrap();
+                        self.known_block(Some(&name), depth);
+                        if condition.is_empty() {
+                            continue;
+                        }
+                    }
                     write!(self.code, "case {member}: ").unwrap();
                     self.known_block(place, depth);
                 }
@@ -820,7 +855,7 @@ impl Gen {
             kind = 5;
         }
         match kind {
-            0 if self.rng.below(2) == 0 => self.parts(),
+            0 if self.rng.below(2) == 0 => self.parts(depth),
             0 | 1 => {
                 let value = self.owned(0);
                 let name = self.name("b");

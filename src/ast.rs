@@ -9,6 +9,7 @@ pub struct Ast {
     pub fields: Pool<(Name, Id<Expr>)>,
     pub arrows: Pool<Arrow>,
     pub arms: Pool<Arm>,
+    pub parts: Pool<Part>,
     pub signatures: Pool<Signature>,
     pub stmts: Pool<Stmt>,
     pub types: Pool<TyExpr>,
@@ -239,18 +240,43 @@ pub enum StmtKind {
     Unsafe(Block),
 }
 
-/// `case a: case b: ...` in a `switch`, or `default: ...`, which has no labels.
+/// `case a: case b: ...` in a `switch`, or `default: ...`, which has no cases.
 pub struct Arm {
-    pub labels: Vec<Label>,
+    pub cases: Vec<Case>,
     pub body: Block,
+    pub span: Span,
+}
+
+/// `case label if (guard):`
+#[derive(Clone, Copy)]
+pub struct Case {
+    pub label: Label,
+    pub guard: Option<Id<Expr>>,
     pub span: Span,
 }
 
 #[derive(Clone, Copy)]
 pub enum Label {
     Type(TyExpr),
-    /// A value, or the name of a type. Which one it is depends on what the name stands for.
+    /// A value, or the name of a type. Which one it is depends on what the name stands for. Within another label, it can also
+    /// be a new name.
     Value(Id<Expr>),
+    /// A new name for a part, as `x` in `{ x }`.
+    Name(Id<Expr>),
+    /// `Circle { radius: 1 }`
+    Of(Id<TyExpr>, List<Part>, Span),
+    /// `{ x: 1, y }`
+    Object(List<Part>, Span),
+    /// `[0, { x }]`. One in which all parts are values is a value as well.
+    Tuple(List<Part>, Span),
+}
+
+/// What a label asks of a part. Those of a tuple have no names.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub name: Name,
+    pub label: Label,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

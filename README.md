@@ -574,7 +574,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 
 | | Works | Missing |
 | --- | --- | --- |
-| **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
+| **Values** | numbers, strings, arrays, structs, tuples, enums, `A \| B`, `T \| null`; taking values apart, patterns in a `case` | copying and printing whole structs; defaults and `...others` when taking apart |
 | **Functions** | generics, methods, `extend`, arrow functions that are passed, stored or returned | arrow functions that change what they took along; methods as values |
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
 | **Memory** | owners and borrows, checked when compiling; arrays of a fixed length, stored in place; constant tables, also made by functions while compiling; `ref struct` for structs that borrow; `atEnd` for what has to be undone also after a panic | |
