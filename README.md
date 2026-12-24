@@ -186,7 +186,8 @@ error cannot change `rows` here
     │               ^^^^^^^
 ```
 
-Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
+Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be
+stored in arrays, maps and ordinary structs, only in a `ref struct`, which nothing can keep.
 
 **Functions are values.** One that is only passed on uses the variables around it directly and costs nothing. One that is
 stored or returned takes them along:

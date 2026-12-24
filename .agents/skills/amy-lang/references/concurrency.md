@@ -200,7 +200,9 @@ while (true) {
 - A `Request` has `method()`, `path()`, `query()`, `header(name): string | null` and `body()`, as they were sent:
   use `decode` from below for `%20` and `+`. A handler returns an `Answer`: `{ body, status: 200, type: "text/plain; charset=utf-8" }`.
 - If a handler fails, the answer has the status 500 and the error is printed.
-- HTTP/1.1 only. No HTTPS, time limits, other headers in answers, or bodies in chunks: put another server in front.
+- `answer(handler, patience = 60000)` closes a connection whose client takes longer than this many milliseconds for its next request,
+  or for 64 KiB of a longer one, or to take as much of an answer. The time of the handler does not count. `next` has no such limit.
+- HTTP/1.1 only. No HTTPS, other headers in answers, or bodies in chunks: put another server in front.
 
 ```ts
 function digit(byte: u8): i64 {

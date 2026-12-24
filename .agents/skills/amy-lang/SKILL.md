@@ -140,4 +140,4 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 | [concurrency.md](references/concurrency.md) | for threads, tasks, channels, TCP, and any web server |
 | [errors.md](references/errors.md) | when a message of the compiler or a stopped program does not explain itself |
 | [tools.md](references/tools.md) | for tests, the profiler, `--sanitize`, `build`, editors and scripts that call `amy` |
-| [unsafe.md](references/unsafe.md) | to call C |
+| [unsafe.md](references/unsafe.md) | to call C, and to make a library for C |
