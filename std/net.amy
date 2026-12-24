@@ -35,15 +35,18 @@ export function connectTo(port: i64, address: string = "127.0.0.1"): Socket thro
     const file = socket._file.number as i32;
     if (connect(file, place._items, 16) != 0) {
       if (!connects(lastError())) throw systemError("cannot connect to", name);
-      const source = socket._source;
-      try waitFor(mut socket, __address(source[0].write), signalsOf(__address(source[0].write)));
-      // Only a connection has another end. Without one, sending says why not.
+      const side = __address(socket._source[0].write);
       let size: i32 = 16;
       let other: u8[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-      if (getpeername(file, other._items, mut size) != 0) {
+      while (true) {
+        const seen = signalsOf(side);
+        // Only a connection has another end. Without one, sending and receiving say why not: it takes time, or failed.
+        if (getpeername(file, other._items, mut size) == 0) break;
         send(file, other._items, 0, 0);
-        recv(file, other._items, 1, 0);
-        throw systemError("cannot connect to", name);
+        // MSG_PEEK: if it is connected by now, whatever has arrived stays there.
+        if (recv(file, other._items, 1, 2) >= 0) break;
+        if (!mustWait(lastError())) throw systemError("cannot connect to", name);
+        try waitFor(mut socket, side, seen);
       }
     }
   }
@@ -88,6 +91,9 @@ export struct Socket {
   _source: Ptr<Source>
   /// How often it could be read when the last `read` took all there was. It is no use to try again before the next time.
   _empty: i64
+  /// How much `read` makes room for. It grows as long as that is too little, so that connections with little to say
+  /// need little memory.
+  _room: i64
 
   /// Adds what has arrived to the end of `text`, and waits if that is nothing. Returns how many bytes, or 0 once the
   /// other side sends no more.
@@ -96,7 +102,7 @@ export struct Socket {
       const me = usePool();
       takeTurn(me);
       const side = __address(this._source[0].read);
-      text._outside(16384);
+      text._outside(this._room);
       mut bytes = text._bytes;
       const room = bytes._room - bytes.length;
       while (true) {
@@ -104,7 +110,7 @@ export struct Socket {
         if (seen != this._empty || isOver(this._source)) {
           const count = recv(this._file.number as i32, __address(bytes._items[bytes.length]), room, 0);
           if (count >= 0) {
-            if (count < room) this._empty = seen;
+            if (count < room) this._empty = seen; else if (this._room < 65536) this._room *= 2;
             bytes.length += count;
             return count;
           }
@@ -143,7 +149,8 @@ export struct Socket {
   mut drop() { unsafe { freeSource(usePool(), this._source); } }
 }
 
-function watched(own file: File): Socket { return { _file: file, _source: newSource(usePool()), _empty: -1 }; }
+/// Takes over a file that never lets a thread wait.
+export function watched(own file: File): Socket { return { _file: file, _source: newSource(usePool()), _empty: -1, _room: 2048 }; }
 
 function waitFor(mut socket: Socket, side: Ptr<Side>, seen: i64) throws {
   flush();
