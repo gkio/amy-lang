@@ -1,4 +1,4 @@
-"""Compares JSON formatters: `benchmarks/jsonfmt/run.py [part...]`. Needs macOS, Rust, clang, Go, Zig, Node and jq.
+"""Compares JSON formatters: `python3 benchmarks/jsonfmt/run.py [part...]`. Needs macOS, Rust, clang, Go, Zig, Node and jq.
 
 Parts are `build`, `memory` (in one process), `threads`, `command` (a new process for each file), `small` (many files),
 `held` (files that nobody looked at while the formatter was made) and `report`. Without any, all run. Other programs for `memory` can be
@@ -215,9 +215,13 @@ def in_memory(files, programs):
                 measured[name] = {"failed": status}
                 continue
             results[name] = (out / "result").read_bytes()
-            # Long enough for the clock, and not much longer for slow ones.
-            first = int(said) / 1e9
-            measured[name] = {"rounds": max(2, min(200000, int(0.025 / max(first, 1e-7)))), "short": [], "long": []}
+            # Long enough for the clock, and not much longer for slow ones. The first round finds nothing in the caches and
+            # can take 20 times as long for a small file, so more of them say how long one takes.
+            rounds = 1
+            for _ in range(2):
+                rounds = max(2, min(200000, int(0.025 * rounds / max(int(said) / 1e9, 1e-7))))
+                said = watch(start_of(program, 1, rounds, path, "/dev/null"))[0]
+            measured[name] = {"rounds": rounds, "short": [], "long": []}
         for name, result in results.items():
             ours = SAME_AS.get(name, "Amy")
             measured[name]["bytes"] = compared(result, results.get(ours, results["Amy"]))

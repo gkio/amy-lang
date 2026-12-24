@@ -458,41 +458,40 @@ and `sonic-rs` were set up for speed as their documentation says.
 their time divided by Amy's. Cycles for each byte, on one core. [All results](benchmarks/jsonfmt/RESULTS.md), and
 [how they were measured](benchmarks/jsonfmt/README.md).
 
-| Each entry on a line of its own | twitter | citm_catalog | canada |
-| --- | ---: | ---: | ---: |
-| Amy | **1.39** | **0.88** | **2.74** |
-| yyjson (C), which makes a tree | 1.71 (1.22×) | 1.45 (1.65×) | 3.98 (1.45×) |
-| sonic-rs (Rust), which makes a tree | 3.63 (2.60×) | 3.34 (3.81×) | 12.66 ² |
-| jsonxf (Rust), which checks nothing | 2.45 (1.76×) | 3.04 (3.44×) | 6.32 (2.31×) |
-| tidwall/pretty (Go), which checks nothing | 3.11 (2.23×) | 3.05 (3.45×) | 7.95 (2.90×) |
-| JJPWRGEM (Rust) | 6.21 (4.47×) | 5.09 (5.76×) | 10.35 (3.78×) |
-| Zig, `std.json.Scanner` | 7.21 (5.18×) | 4.74 (5.36×) | 8.92 (3.25×) |
-| Oxc (Rust) | 10.78 (7.75×) | 7.49 (8.47×) | 20.83 (7.60×) |
-| Go, `json.Indent` | 14.73 (10.59×) | 12.82 (14.49×) | 19.89 (7.26×) |
-| Biome (Rust) | 45.79 (32.92×) | 35.90 (40.59×) | 103.45 (37.75×) |
+| Each entry on a line of its own | twitter | twitter, random spaces | citm_catalog | canada |
+| --- | ---: | ---: | ---: | ---: |
+| Amy | **1.31** | **1.44** | **1.05** | **2.54** |
+| yyjson (C), which makes a tree | 1.66 (1.27×) | 4.67 (3.25×) | 1.43 (1.35×) | 3.92 (1.54×) |
+| sonic-rs (Rust), which makes a tree | 3.54 (2.71×) | 6.35 (4.43×) | 3.23 (3.06×) | 12.26 ² |
+| jsonxf (Rust), which checks nothing | 2.43 (1.86×) | 5.48 (3.81×) | 3.00 (2.86×) | 6.25 (2.46×) |
+| tidwall/pretty (Go), which checks nothing | 2.96 (2.26×) | 6.25 (4.34×) | 3.00 (2.86×) | 7.85 (3.09×) |
+| JJPWRGEM (Rust) | 6.03 (4.61×) | 8.85 (6.15×) | 5.01 (4.77×) | 10.19 (4.01×) |
+| Zig, `std.json.Scanner` | 7.12 (5.45×) | 11.15 (7.75×) | 4.71 (4.49×) | 8.76 (3.45×) |
+| Oxc (Rust) | 10.62 (8.12×) | 15.67 (10.88×) | 7.33 (6.98×) | 20.63 (8.12×) |
+| Go, `json.Indent` | 14.45 (11.05×) | 17.99 ¹ | 12.58 (11.98×) | 19.68 (7.74×) |
+| Biome (Rust) | 44.31 (33.90×) | 69.77 ¹ | 35.02 (33.34×) | 95.28 (37.50×) |
 
-| As much on a line as fits into 80 columns | twitter | citm_catalog | canada |
-| --- | ---: | ---: | ---: |
-| Amy | **1.50** | **1.13** | **2.72** |
-| Oxc (Rust) | 13.08 (8.71×) | 10.60 (9.37×) | 38.01 (14.00×) |
-| Amy, with the rules of Biome | **1.50** | **1.13** | **2.71** |
-| Biome (Rust) | 47.84 (31.98×) | 38.00 (33.66×) | 120.70 (44.49×) |
+| As much on a line as fits into 80 columns | twitter | twitter, random spaces | citm_catalog | canada |
+| --- | ---: | ---: | ---: | ---: |
+| Amy | **1.49** | **6.58** | **1.13** | **2.70** |
+| Oxc (Rust) | 12.75 (8.57×) | 19.45 (2.96×) | 10.21 (9.07×) | 37.57 (13.91×) |
+| Amy, with the rules of Biome | **1.48** | **6.55** | **1.12** | **2.70** |
+| Biome (Rust) | 44.74 (30.14×) | 71.39 (10.89×) | 37.16 (33.05×) | 113.59 (42.13×) |
 
 The commands, from start to end, at 80 columns:
 
 | | tiny, 0.3 KB | twitter, 0.6 MB | canada, 2.3 MB | large, 29 MB |
 | --- | ---: | ---: | ---: | ---: |
-| Amy | 4.8 ms, 1 MiB | 5.1 ms, 2 MiB | 6.6 ms, 8 MiB | 16.9 ms, 59 MiB |
-| Oxfmt | 46.9 ms (9.8×), 19 MiB | 50.7 ms (9.9×), 25 MiB | 78.9 ms (12.0×), 66 MiB | 243.1 ms, 354 MiB ² |
-| Biome | 12.7 ms (2.6×), 12 MiB | 28.2 ms (5.3×), 21 MiB | 151.5 ms (22.8×), 98 MiB | 1454.2 ms, 612 MiB ² |
-| Prettier | 77.8 ms (16.3×), 29 MiB | 205.2 ms (40.1×), 141 MiB | 633.1 ms (96.0×), 322 MiB | 5302.7 ms, 2686 MiB ² |
+| Amy | 3.6 ms, 1 MiB | 4.1 ms, 2 MiB | 5.4 ms, 8 MiB | 15.9 ms, 59 MiB |
+| Oxfmt | 44.4 ms (12.3×), 18 MiB | 48.3 ms (11.9×), 25 MiB | 74.8 ms (13.8×), 65 MiB | 232.5 ms, 354 MiB ² |
+| Biome | 11.7 ms (3.2×), 12 MiB | 26.4 ms (6.2×), 21 MiB | 137.1 ms (24.0×), 98 MiB | 1290.0 ms, 612 MiB ² |
+| Prettier | 72.5 ms (20.1×), 28 MiB | 196.1 ms (48.3×), 141 MiB | 608.3 ms (111.9×), 321 MiB | 5000.6 ms, 2685 MiB ² |
 
-² also writes some numbers in another way. Texts from 1 MB on are cut into parts that all processors format at once: of the
-16.9 ms for `large`, formatting takes 5.9, and 25.4 on one processor.
+¹ writes another layout, ² also writes some numbers in another way. Texts from 1 MB on are cut into parts that all
+processors format at once: of the 15.9 ms for `large`, formatting takes 5.7, and 24.7 on one processor.
 
-**Where it is behind.** yyjson needs 9 to 18 % less time if spaces or the lengths of texts are random. jsonxf and
-tidwall/pretty, which check nothing, need up to 23 % less for some made files. And Biome and Oxfmt format many files in one
-process: 300 small ones take them 30 and 65 ms, and starting `amyjsonfmt` 300 times takes a second.
+**Where it is behind.** Biome and Oxfmt format many files in one process: 300 small ones take them 27 and 61 ms, and
+starting `amyjsonfmt` 300 times takes 854. In memory, no other program needs less time for any of the 24 files.
 
 ## Messages and failures
 

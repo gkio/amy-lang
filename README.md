@@ -507,7 +507,7 @@ That is 1.1 to 3.3 GB a second on one core. Writing is measured [as well](BENCHM
 half of the cycles of the best Rust library for texts and objects, and 18 % less for numbers.
 
 [A formatter for JSON](examples/jsonfmt/README.md) that is written in Amy and has the layout of Oxfmt takes
-1.50 cycles for a byte of `twitter`, Oxc 13.08 and Biome 47.84 ([more](BENCHMARKS.md#formatting-json)).
+1.49 cycles for a byte of `twitter`, Oxc 12.75 and Biome 44.74 ([more](BENCHMARKS.md#formatting-json)).
 
 ### Web server
 
