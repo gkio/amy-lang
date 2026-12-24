@@ -1,4 +1,4 @@
-# Amy is 1.36× faster than before
+# Amy is 1.01× slower than before
 
 <p align="center">
   <picture>
@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <i>Shorter is better. AMD EPYC 9V74 80-Core Processor, 24 December 2026, 15 runs each, before and now in turns.<br>
-  Before is <code>d5b5d03</code>, now is <code>0cfd03f</code>.</i>
+  <i>Shorter is better. AMD EPYC 9V45 96-Core Processor, 24 December 2026, 15 runs each, before and now in turns.<br>
+  Before is <code>0cfd03f</code>, now is <code>71089cd</code>.</i>
 </p>
 
 ## Against Bun, Rust, Blood, Go and Zig
@@ -17,7 +17,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../docs/images/compare-average-dark.svg">
-    <img alt="Bars with how long each language takes, where Amy is 1: Bun 4.46, Rust 2.81, Blood 2.00, Go 3.48 and Zig 1.93. The table below has the same numbers." src="../docs/images/compare-average-light.svg">
+    <img alt="Bars with how long each language takes, where Amy is 1: Bun 4.09, Rust 2.60, Blood 1.93, Go 3.23 and Zig 1.94. The table below has the same numbers." src="../docs/images/compare-average-light.svg">
   </picture>
 </p>
 
@@ -40,14 +40,14 @@
 
 | | Before | Now | | Bun | Rust | Blood | Go | Zig |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| Building 3 million texts | 185 ms | 72.1 ms | 2.56× faster | 531 ms | 279 ms | 171 ms | 408 ms | 221 ms |
-| Counting words | 135 ms | 58.5 ms | 2.31× faster | 280 ms | 208 ms | 175 ms | 262 ms | 211 ms |
-| Searching and replacing | 274 ms | 170 ms | 1.61× faster | 277 ms | 410 ms | 163 ms | 278 ms | 662 ms |
-| Printing 2 million lines | 58.7 ms | 45.2 ms | 1.30× faster | 2909 ms | 1624 ms | 126 ms | 1974 ms | 53.9 ms |
-| Calling functions | 104 ms | 90.6 ms | 1.15× faster | 251 ms | 104 ms | 160 ms | 197 ms | 104 ms |
-| Finding primes | 220 ms | 208 ms | 1.06× faster | 467 ms | 247 ms | 226 ms | 298 ms | 341 ms |
-| Multiplying matrices | 89.4 ms | 85.6 ms | 1.04× faster | 384 ms | 576 ms | 733 ms | 595 ms | 350 ms |
-| Sorting numbers | 430 ms | 418 ms | 1.03× faster | 758 ms | 408 ms | 443 ms | 497 ms | 400 ms |
-| Arithmetic | 112 ms | 113 ms | same | 422 ms | 113 ms | 177 ms | 181 ms | 113 ms |
+| Printing 2 million lines | 39.4 ms | 36.3 ms | 1.08× faster | 2146 ms | 1254 ms | 88.3 ms | 1714 ms | 54.8 ms |
+| Sorting numbers | 394 ms | 388 ms | no clear change | 622 ms | 375 ms | 410 ms | 431 ms | 416 ms |
+| Searching and replacing | 142 ms | 141 ms | no clear change | 239 ms | 331 ms | 142 ms | 250 ms | 529 ms |
+| Counting words | 49.7 ms | 49.1 ms | no clear change | 230 ms | 175 ms | 167 ms | 213 ms | 178 ms |
+| Arithmetic | 98.8 ms | 98.8 ms | same | 410 ms | 98.8 ms | 156 ms | 180 ms | 99.3 ms |
+| Calling functions | 80.4 ms | 80.5 ms | same | 190 ms | 80.6 ms | 137 ms | 143 ms | 76.9 ms |
+| Multiplying matrices | 64.4 ms | 66.1 ms | 1.03× slower | 263 ms | 385 ms | 512 ms | 357 ms | 241 ms |
+| Building 3 million texts | 60.0 ms | 65.6 ms | 1.09× slower | 429 ms | 209 ms | 135 ms | 312 ms | 236 ms |
+| Finding primes | 160 ms | 176 ms | 1.10× slower | 294 ms | 182 ms | 178 ms | 198 ms | 253 ms |
 
 </details>
