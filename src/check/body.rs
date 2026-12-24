@@ -125,6 +125,7 @@ impl Checker<'_> {
                 Ok(node(K::Block(code), ty, span))
             })?,
             StmtKind::Return(value) => self.return_(value, usize::MAX, span)?,
+            StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() && self.f.jump.is_some() => self.jump(matches!(kind, StmtKind::Continue), span)?,
             StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() => {
                 return err(span, "not inside a loop that can be left early; `for...in` is none");
             }
@@ -150,10 +151,10 @@ impl Checker<'_> {
 
     /// `return value`. The groups of tasks after the first `done` have come to the end of their blocks.
     fn return_(&mut self, value: Option<Id<Expr>>, done: usize, span: Span) -> Res<E> {
-        let ret = self.f.ret;
+        let ret = self.f.jump.as_ref().map_or(self.f.ret, |jump| jump.ret);
         let value = match value {
             // `x => count(x)` can be passed where nothing uses what it returns.
-            Some(value) if self.f.outer.is_some() && self.types.head(ret) == VOID => {
+            Some(value) if self.f.outer.is_some() && self.f.jump.is_none() && self.types.head(ret) == VOID => {
                 let value = self.expr(value, None)?;
                 let mut code = vec![value];
                 code.extend(self.end_groups(0, done, span)?);
@@ -164,10 +165,7 @@ impl Checker<'_> {
             None if self.types.unify(ret, VOID) => None,
             None => return err(span, format!("expected a return value of type {}", self.show(ret))),
         };
-        if self.f.groups.is_empty() {
-            return Ok(node(K::Return(value.map(Box::new)), NEVER, span));
-        }
-        self.return_from_groups(value, done, span)
+        self.leave_function(value, done, span)
     }
 
     /// Whether `e` is one of several values that have names already, which of them only being known when it runs.
@@ -186,7 +184,7 @@ impl Checker<'_> {
     }
 
     /// Declares `name` and gives it the value `init`.
-    fn binding(&mut self, bind: Bind, name: Id<Expr>, ty: Ty, mut init: E, span: Span) -> Res<E> {
+    pub(super) fn binding(&mut self, bind: Bind, name: Id<Expr>, ty: Ty, mut init: E, span: Span) -> Res<E> {
         let (name, at) = self.declared(name);
         // `never` is also what a function has that failed to check, which is reported already.
         if ty == VOID || (ty == NEVER && self.errors.is_empty()) {
@@ -238,6 +236,9 @@ impl Checker<'_> {
     /// Goes through the entries. The map stays borrowed, so the body cannot change it.
     fn for_entries(&mut self, key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block, span: Span) -> Res<E> {
         let mut code = Vec::new();
+        if self.may_be_lazy(map) {
+            return err(self.ast().exprs[map].span, "a generator and a chain have no keys; write `for (const value of ...)`");
+        }
         let mut map = self.expr(map, None)?;
         self.forget_changed(span);
         let before = self.f.known.clone();
@@ -340,6 +341,9 @@ impl Checker<'_> {
 
     /// Counts through the items. The array stays borrowed, so the body cannot resize it.
     fn for_of(&mut self, bind: Bind, name: Id<Expr>, iter: Id<Expr>, body: Block, span: Span) -> Res<E> {
+        if let Some(done) = self.for_each(bind, name, iter, body, span)? {
+            return Ok(done);
+        }
         let mut code = Vec::new();
         let array = self.expr(iter, None)?;
         let mut array = self.unfixed(array);

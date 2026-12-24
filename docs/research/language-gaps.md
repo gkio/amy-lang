@@ -169,6 +169,53 @@ on 16 cores.
 Rust's own hash is SipHash, which is slower and harder to attack than Amy's; other crates are faster. JavaScript finds an object only
 by that same object, so a text is the usual way there. A number, `x * 200 + y`, would be faster in all of them.
 
+## 6. Iterators
+
+**Decision.** Generators as in JavaScript, which work as [Go's iterators](https://github.com/golang/go/issues/61405): the body of the loop
+becomes a function that the generator calls with each value, and `false` from it means "no more". And lazy chains,
+`xs.values().map(f).filter(g)`, with the names and the order of
+[JavaScript's iterator helpers](https://github.com/tc39/proposal-iterator-helpers).
+
+- **Not a value.** A chain that can be kept needs a type for each step, or an allocation. Nothing here needs one. The compiler writes the
+  steps into the loop instead.
+- **Errors go around the generator**, not through it. In the first version, they went through it. A `try` around a `yield` then
+  took the errors of the loop, which JavaScript and Go do not allow. Now they are kept outside of it, like the value of a `return`.
+  This also made the generators simpler: none of them has a version for loops that can fail.
+- **Eager chains stay eager.** `xs.map(f).filter(g)` runs all of `f` first. Whoever prints in `f`, or changes something that `g`
+  reads, would see another order. That the functions have no effects is not proven anywhere, so nothing is rewritten.
+
+**Not done.**
+
+- A generator in a variable, with `next()`: two of them at once, as for merging, need a stack or a state machine each.
+- A generator that goes through itself and changes the values on the way. Each depth would be a function of its own. It is refused with
+  a message that says so.
+- `yield` in an interface, and `for (const x of either.walk())` where `either` is a union.
+- `flatMap`, `drop`, `some`, `find` and others of the helpers: a loop with `break` does the same.
+
+**What it costs.** Three operations (`map`, `filter`, `reduce`) on numbers. Load 6 to 11, five runs of each in turn, CPU time in ms.
+`benchmarks/chains` has the programs.
+
+| | 10,000,000 items, 5 rounds: least | median | peak | 100 items, 1,000,000 rounds: least | median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Amy, loop written by hand | 247 | 329 | 77.2 MiB | 81 | 144 |
+| Amy, `xs.values().map(f)…` | 212 | 226 | 77.2 MiB | 102 | 138 |
+| Amy, `function*` through `function*` | 219 | 263 | 77.2 MiB | 100 | 119 |
+| Amy, `xs.map(f)…`, as before | 1184 | 1323 | 191.9 MiB | 257 | 294 |
+| Rust, iterators | 228 | 436 | 78.1 MiB | 85 | 212 |
+| Go, `iter.Seq` | 641 | 840 | 78.5 MiB | 197 | 253 |
+| Bun, arrays | 2219 | 6839 | 522.3 MiB | 5636 | 8549 |
+| Bun, iterator helpers | 3436 | 8178 | 263.1 MiB | 6582 | 7847 |
+
+The first three are the same within what the load of the machine makes of them. The loop by hand and the two generators, one through the
+other, have the same machine code, and the chain differs only in which registers it uses. In 1,000 rounds of 100 items, all three make
+3 allocations of 832 bytes together, and the eager chain 2,003 of 1,792,832 bytes **[C]**. Go had iterators that were slower when
+[a function returned them](https://github.com/golang/go/issues/69411). Here, `function*` is that function, and is
+compiled for each loop.
+
+**Checked.** 17 cases, also with the sanitizers and in `amy test`. The generated programs loop over generators and chains with `break`,
+`return`, errors, groups of tasks and nested loops in them, and are compared with the same programs with ordinary loops. This found
+that the second `return` in a body crashed the compiler.
+
 ## 7. Interfaces
 
 **Decision.** The first two of the three steps in the issue.

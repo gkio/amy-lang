@@ -133,6 +133,19 @@ function greet<T extends Named>(who: T): string { return `Hello, ${who.name()}` 
 print(greet(5))     // Hello, number 5
 ```
 
+**A generator hands out values one by one**, and a chain of steps goes through them without storing anything in between. Both cost
+what a loop written by hand costs.
+
+```ts
+function* powers(): Generator<i64> {
+  let n = 1
+  while (true) { yield n; n *= 2 }
+}
+
+print(powers().filter(n => n > 10).take(3).toArray())     // [16, 32, 64]
+for (const n of powers()) if (n > 1000) { print(n); break }     // 1024
+```
+
 **Memory is freed when its owner goes out of scope.** Text can be used wherever you like. For arrays and structs, the
 compiler stops you from using what may be gone:
 

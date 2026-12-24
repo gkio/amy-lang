@@ -26,6 +26,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check/constant.rs` | tables that functions share, and defaults of fields |
 | `check/foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
 | `check/group.rs`, `check/send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
+| `check/iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
 | `check/whole.rs` | equality, hashes and copies of whole values |
 | `check/limit.rs` | interfaces, and the check of functions where they are written |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
@@ -168,6 +169,12 @@ frame turns out small. The code for `amy test` does the same.
 **Equality and hashes are methods in Amy.** `core.amy` has `_same`, `_hash` and `_keep` for arrays, for `T | null` and for all other
 types. The body of the last ones is made in `whole.rs`, which calls the same methods for each part. So they are ordinary
 functions, compiled for each type that needs them, and only a type that contains itself makes one call itself.
+
+**A generator is a function that calls the loop.** The parser gives `function*` one more parameter, and `yield x` becomes a call of it,
+after which the generator returns if nobody wants more. The body of the loop is a closure for that parameter (`iterate.rs`), as in
+[Go](https://github.com/golang/go/blob/e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0/src/cmd/compile/internal/rangefunc/rewrite.go). `return`
+and errors in it are stored in variables around the loop, which goes on with them once the generator is back. Borrows, drops and
+captured variables need no rules of their own. A chain is not a value: its steps are written into the body of the loop.
 
 **Interfaces only exist while checking.** An interface is a struct whose methods have no bodies. A function that only has type
 parameters with `extends` is checked like for any other type, with that struct in the place of each, once everything else is done

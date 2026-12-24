@@ -21,7 +21,7 @@ use crate::types::{Ty, BOOL, NEVER, T, U8, VOID};
 pub(super) struct Closure {
     /// Index into `Checker::instances`.
     pub function: usize,
-    signature: FnType,
+    pub signature: FnType,
     /// Whether an error can leave it.
     fails: bool,
     /// The outer variables it uses, and where it changes them.
@@ -106,11 +106,16 @@ fn first_use(e: &E, l: L) -> Option<Span> {
 impl Checker<'_> {
     /// Checks an argument for a parameter that is a function.
     pub(super) fn function_argument(&mut self, id: Id<Expr>, wanted: FnType) -> Res<E> {
-        let Expr { span, .. } = self.ast().exprs[id];
         if self.is_function(id) {
             return self.closure(id, wanted);
         }
         let e = self.expr(id, None)?;
+        self.fitting(e, id, wanted)
+    }
+
+    /// The function `e`, which is written as `id`, if it can be called as `wanted`.
+    pub(super) fn fitting(&mut self, e: E, id: Id<Expr>, wanted: FnType) -> Res<E> {
+        let Expr { span, .. } = self.ast().exprs[id];
         let (given, fails) = match *self.types.kind(e.ty) {
             T::Closure(closure, _) if e.is_place() => (self.kept_ty(&self.closures[closure].signature.clone()), self.closures[closure].fails),
             T::Function(..) => (e.ty, false),
@@ -280,16 +285,23 @@ impl Checker<'_> {
     /// Checks an arrow function, or the name of a declared one, which becomes an arrow function that calls it.
     pub(super) fn closure(&mut self, id: Id<Expr>, signature: FnType) -> Res<E> {
         let Expr { kind, span } = self.ast().exprs[id];
+        self.closure_of(span, signature, &mut |c, signature| match kind {
+            ExprKind::Arrow(arrow) => c.arrow_body(&c.ast().arrows[arrow], signature, span),
+            _ => c.call_declared(id, signature, span),
+        })
+    }
+
+    /// Makes a function whose parameters and code `check` returns. What that uses from around it is captured.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn closure_of(&mut self, span: Span, signature: FnType, check: &mut dyn FnMut(&mut Self, &FnType) -> Res<(Vec<L>, E)>) -> Res<E> {
         let mut frame = Frame::new(signature.ret);
         std::mem::swap(&mut self.f, &mut frame);
         self.f.outer = Some(Box::new(Outer { frame, captures: Vec::new(), span, kept: signature.how == Use::Kept }));
         self.f.fails = signature.error.is_some();
-        let body = match kind {
-            ExprKind::Arrow(arrow) => self.arrow_body(&self.ast().arrows[arrow], &signature, span),
-            _ => self.call_declared(id, &signature, span),
-        };
+        let body = check(self, &signature);
         let Outer { frame, captures, .. } = *self.f.outer.take().expect("set above");
         let mut inner = std::mem::replace(&mut self.f, frame);
+        self.jumped = inner.jump.take();
         let (mut params, code) = body?;
         if self.types.borrows(signature.ret) {
             // A caller assumes that it borrows nothing from the variables around it.
@@ -299,8 +311,8 @@ impl Checker<'_> {
         self.forget_changed(span);
         let mut borrows = Vec::new();
         for c in &captures {
-            // One that takes a variable over says where it uses that.
-            let at = if signature.how == Use::Kept { first_use(&code, c.local).unwrap_or(span) } else { span };
+            // One that takes a variable over says where it uses that. So does a loop, whose body does not look like a function.
+            let at = if signature.how == Use::Kept || self.jumped.is_some() { c.changed.or_else(|| first_use(&code, c.local)).unwrap_or(span) } else { span };
             let place = self.place_of(c.outer, at);
             if signature.how == Use::Kept && self.types.borrows(place.ty) {
                 let name = inner.locals[c.local].name;
@@ -394,7 +406,7 @@ impl Checker<'_> {
     }
 
     /// Declares a parameter of a function that is a value.
-    fn declare_passed(&mut self, name: Name, ty: Ty, mode: Mode, span: Span) -> L {
+    pub(super) fn declare_passed(&mut self, name: Name, ty: Ty, mode: Mode, span: Span) -> L {
         let ty = self.passed(ty, mode);
         self.declare(name, ty, if mode == Mode::Own { Binding::Let } else { Binding::Fixed }, span)
     }
@@ -502,7 +514,7 @@ impl Checker<'_> {
     }
 
     /// Calls a function that is a value.
-    pub(super) fn call_value(&mut self, callee: E, args: List<Expr>, span: Span) -> Res<E> {
+    pub(super) fn call_value(&mut self, callee: E, args: Vec<Arg>, span: Span) -> Res<E> {
         let mut named = &callee;
         while let K::Deref(inner) | K::Member(inner, _) = &named.k {
             named = inner;
@@ -521,7 +533,7 @@ impl Checker<'_> {
             }
             return err(callee.span, format!("{shown} is not a function"));
         };
-        let given = args.ids().len();
+        let given = args.len();
         if given != params.len() {
             return err(span, format!("{shown} takes {} arguments, but {given} were given", params.len()));
         }
@@ -532,8 +544,15 @@ impl Checker<'_> {
         if let Callee::Kept = target {
             checked.extend(function.take());
         }
-        for (arg, (ty, mode)) in args.ids().zip(params) {
-            checked.push(self.argument(arg, Err(mode), ty)?);
+        for (arg, (ty, mode)) in args.into_iter().zip(params) {
+            checked.push(match arg {
+                Arg::Made(arg) => {
+                    let arg = self.coerce(arg, ty)?;
+                    self.pass(arg, mode)?
+                }
+                Arg::Written(arg) => self.argument(arg, Err(mode), ty)?,
+                Arg::Default(_) | Arg::Body(_) => unreachable!("the call of a value has neither"),
+            });
         }
         checked.extend(function);
         let call = node(K::Call(target, checked), ret, span);
@@ -543,7 +562,7 @@ impl Checker<'_> {
     // ---- outer variables ----
 
     /// Runs `f` as if in the function around the current one.
-    fn outside<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(super) fn outside<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let mut outer = self.f.outer.take().expect("only inside of an arrow function");
         std::mem::swap(&mut self.f, &mut outer.frame);
         let r = f(self);

@@ -1,5 +1,6 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
 use super::{node, Checker, Decl, Item};
+use std::rc::Rc;
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Intrinsic, E, K};
 use crate::intern::Name;
@@ -21,6 +22,8 @@ pub(super) enum Arg {
     Made(E),
     /// The default of a parameter, in the module that declares it.
     Default(Id<Expr>),
+    /// The body of the loop over a generator.
+    Body(Rc<super::iterate::Plan>),
 }
 
 impl Checker<'_> {
@@ -35,7 +38,7 @@ impl Checker<'_> {
             && let Some(l) = self.local(name)
         {
             let function = self.known_place(l, None, at)?;
-            return self.call_value(function, args, span);
+            return self.call_value(function, written(args), span);
         }
         let target = match kind {
             ExprKind::Ident(name) => match self.lookup(name) {
@@ -63,10 +66,13 @@ impl Checker<'_> {
                         self.group_called(l, &mut call, name)?;
                         return Ok(call);
                     }
+                    if let Some(result) = self.chain_end(base, name, args, span)? {
+                        return Ok(result);
+                    }
                     let base = self.expr(base, None)?;
                     if self.holds_function(&base, name) {
                         let function = self.field(base, name, at)?;
-                        return self.call_value(function, args, span);
+                        return self.call_value(function, written(args), span);
                     }
                     if self.members_have(base.ty, name, at)? {
                         return self.call_members(base, name, at, span, &mut |c, target| c.apply(target, explicit, written(args), hint, span));
@@ -76,7 +82,7 @@ impl Checker<'_> {
             },
             _ => {
                 let function = self.expr(callee, None)?;
-                return self.call_value(function, args, span);
+                return self.call_value(function, written(args), span);
             }
         };
         self.apply(target, explicit, written(args), hint, span)
@@ -313,7 +319,7 @@ impl Checker<'_> {
         self.apply(target, List::default(), written(args), None, span)
     }
 
-    fn static_method(&self, id: usize, targs: Vec<Ty>, name: Name, at: Span) -> Res<Target> {
+    pub(super) fn static_method(&self, id: usize, targs: Vec<Ty>, name: Name, at: Span) -> Res<Target> {
         let owner = self.structs[id].decl.name;
         match self.find_method(self.structs[id].methods.clone(), name) {
             Some(decl) if self.is_static(decl) => {
@@ -411,7 +417,7 @@ impl Checker<'_> {
         self.decls[decl].func.params.first().is_none_or(|p| p.ty.is_some())
     }
 
-    fn fresh(&mut self, n: usize) -> Vec<Ty> {
+    pub(super) fn fresh(&mut self, n: usize) -> Vec<Ty> {
         (0..n).map(|_| self.types.var(false)).collect()
     }
 
@@ -446,6 +452,9 @@ impl Checker<'_> {
         if func.body.is_none() && !self.is_abstract(id) && !self.in_unsafe() && !checked_by_hand(self) {
             return err(span, format!("`{}` is an extern function; call it inside `unsafe {{ }}`", func.name));
         }
+        if func.generator && !matches!(args.last(), Some(Arg::Body(_))) {
+            return err(span, super::iterate::UNUSED);
+        }
         let explicit = explicit.ids().map(|t| self.ty(self.ast().types[t])).collect::<Res<Vec<_>>>()?;
         if let Some(t) = explicit.iter().find(|t| self.types.borrows(**t)) {
             return err(span, self.only_borrows(*t));
@@ -471,6 +480,9 @@ impl Checker<'_> {
             }
         }
         let mut params = func.params.iter().zip(signature.types.iter().copied());
+        let mut args = args;
+        // It comes after all defaults, so it does not count.
+        let body = if func.generator { params.next_back().and(args.pop()) } else { None };
         let mut checked = Vec::new();
         if let Some(receiver) = receiver {
             let (this, _) = params.next().unwrap();
@@ -485,7 +497,6 @@ impl Checker<'_> {
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
         }
-        let mut args = args;
         let rest = args.split_off(given.min(most));
         let args = args.into_iter().chain(defaults.skip(given.min(most) - least).map(Arg::Default));
         let mut functions = Vec::new();
@@ -509,16 +520,22 @@ impl Checker<'_> {
                 Arg::Default(value) if matches!(ast.exprs[value].kind, ExprKind::Arrow(_)) => {
                     self.apart(self.decls[id].module, |c| c.value(value, ty))?
                 }
+                Arg::Body(_) => unreachable!("taken before"),
                 Arg::Default(value) => {
                     let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty))?;
                     self.pass_to(param, value)?
                 }
             });
         }
+        if let Some(body) = body {
+            functions.push((checked.len(), body));
+            checked.push(node(K::Void, VOID, span));
+        }
         for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions.iter().cloned()).enumerate() {
             let function = match arg {
                 Arg::Written(arg) => self.function_argument(arg, wanted)?,
                 Arg::Default(arrow) => self.apart(self.decls[id].module, |c| c.function_argument(arrow, wanted))?,
+                Arg::Body(plan) => self.body_function(&plan, wanted)?,
                 Arg::Made(_) => return err(span, format!("`{}` takes a function, so it can only be called; call it in a new function: `x => ...`", func.name)),
             };
             targs[hidden + i] = function.ty;
@@ -617,7 +634,7 @@ impl Checker<'_> {
     }
 }
 
-fn written(args: List<Expr>) -> Vec<Arg> {
+pub(super) fn written(args: List<Expr>) -> Vec<Arg> {
     args.ids().map(Arg::Written).collect()
 }
 

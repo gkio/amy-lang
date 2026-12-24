@@ -1,0 +1,26 @@
+// Groups in the body end with it.
+import { Group } from "tasks";
+function* ids(n: i64): Generator<i64> { for (let i = 0; i < n; i++) yield i; }
+function work(n: i64): i64 { let sum = 0; for (let i = 0; i <= n; i++) sum += i; return sum; }
+function first(least: i64): i64 {
+  for (const n of ids(100)) {
+    const group = new Group();
+    const a = group.task(() => work(n));
+    const b = group.task(() => work(n + 1));
+    if (a.join() + b.join() > least) return n;
+  }
+  return -1;
+}
+for (const n of ids(4)) {
+  const group = new Group();
+  const a = group.task(() => work(n));
+  if (n == 1) continue;
+  if (n == 3) break;
+  print(a.join());
+}
+print(first(20));
+print("done");
+//= 0
+//= 3
+//= 4
+//= done

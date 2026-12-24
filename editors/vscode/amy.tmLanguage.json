@@ -81,7 +81,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(?:(extern)\\s+)?(function)\\s+([A-Za-z_$][\\w$]*)",
+          "match": "\\b(?:(extern)\\s+)?(function\\*?)\\s+([A-Za-z_$][\\w$]*)",
           "captures": {
             "1": { "name": "storage.modifier.amy" },
             "2": { "name": "storage.type.function.amy" },
@@ -114,7 +114,7 @@
         { "name": "support.type.primitive.amy", "match": "\\b(?:i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|never)\\b(?![(:])" },
         { "name": "support.function.amy", "match": "\\b(?:print|panic|parseInt|parseFloat|__\\w+)(?=(?:<[\\w$\\s,|<>\\[\\]]*>)?\\()" },
         { "name": "keyword.control.import.amy", "match": "\\b(?:import|export)\\b" },
-        { "name": "keyword.control.amy", "match": "\\b(?:break|case|catch|continue|default|else|for|if|match|return|switch|throw|try|while)\\b" },
+        { "name": "keyword.control.amy", "match": "\\b(?:break|case|catch|continue|default|else|for|if|match|return|switch|throw|try|while|yield)\\b" },
         { "name": "keyword.control.unsafe.amy", "match": "\\bunsafe\\b" },
         { "name": "keyword.operator.expression.as.amy", "match": "\\bas\\b" },
         { "name": "keyword.operator.expression.instanceof.amy", "match": "\\binstanceof\\b" },

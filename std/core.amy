@@ -965,6 +965,10 @@ extend string[] {
 }
 
 extend<T> T[] {
+  /// The items one after the other. `xs.values().map(f).filter(g)` runs all functions for one item before the next, and stores
+  /// nothing in between.
+  *values(): Generator<T> { for (const item of this) yield item; }
+
   forEach(visit: (item: T, index: i64) => void) {
     for (let i = 0; i < this.length; i++) visit(this[i], i);
   }

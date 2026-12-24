@@ -27,7 +27,7 @@ pub fn parse_partly(tokens: &Tokens) -> Module {
 }
 
 fn module(tokens: &Tokens, partly: bool) -> Res<Module> {
-    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, case: None, ast: Ast::default() };
+    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, generator: false, case: None, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.part(|p| p.item(&mut m))?;
@@ -45,6 +45,8 @@ struct Parser<'a> {
     depth: u32,
     /// Set by a `return` with a value in the function being parsed.
     returns_value: bool,
+    /// Whether this is in a `function*`, and not in an arrow function in there.
+    generator: bool,
     /// Set by a `throw` or `try` in the function being parsed that no `catch` handles.
     fails: bool,
     /// In a `case` and not in a loop within it, how many blocks are open there.
@@ -350,8 +352,9 @@ impl Parser<'_> {
             return self.end_statement();
         }
         if self.eat(Function) {
+            let generator = self.eat(Star);
             let name = self.ident()?;
-            m.funcs.push(self.func(name, None, exported, true)?);
+            m.funcs.push(self.func_or_generator(name, None, exported, true, generator)?);
         } else if self.eat(Struct) {
             m.structs.push(self.structure(exported, false)?);
         } else if self.is_word("ref") && self.next_is(Struct) {
@@ -543,9 +546,10 @@ impl Parser<'_> {
 
     /// `name()`, `mut name()`, `own name()` or `static name()`, in a type that is `exported` or not.
     fn method(&mut self, exported: bool) -> Res<Func> {
-        if !self.next_is_ident() && !self.next_is(New) {
+        if self.is(Star) || !self.next_is_ident() && !self.next_is(New) && !self.next_is(Star) {
+            let generator = self.eat(Star);
             let name = self.field_name()?;
-            return self.func(name, Some(Mode::Borrow), exported && !name.text().starts_with('_'), true);
+            return self.func_or_generator(name, Some(Mode::Borrow), exported && !name.text().starts_with('_'), true, generator);
         }
         let this = if self.eat_word("mut") {
             Some(Mode::Mut)
@@ -557,13 +561,21 @@ impl Parser<'_> {
             self.unexpected("`mut`, `own`, `static` or a method name")?;
             None
         };
+        let generator = self.eat(Star);
         let name = self.field_name()?;
-        self.func(name, this, exported && !name.text().starts_with('_'), true)
+        self.func_or_generator(name, this, exported && !name.text().starts_with('_'), true, generator)
+    }
+
+    fn func(&mut self, name: Name, this: Option<Mode>, exported: bool, has_body: bool) -> Res<Func> {
+        self.func_or_generator(name, this, exported, has_body, false)
     }
 
     /// The rest of a function whose name was just read.
-    fn func(&mut self, name: Name, this: Option<Mode>, exported: bool, has_body: bool) -> Res<Func> {
+    fn func_or_generator(&mut self, name: Name, this: Option<Mode>, exported: bool, has_body: bool, generator: bool) -> Res<Func> {
         let span = self.tokens.list[self.pos - 1].span;
+        if generator && matches!(name.text(), "drop" | "format") {
+            self.mistake(span, format!("`{name}` runs where nobody asks for values, so it cannot be a generator"))?;
+        }
         let tparams = self.type_params()?;
         self.expect(LParen)?;
         // The method of an interface has no body either, but C has nothing to do with it.
@@ -599,19 +611,62 @@ impl Parser<'_> {
         if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
             self.mistake(late.span, "this parameter needs a default too, because the one before it has one")?;
         }
-        let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
+        let mut ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
         let throws = has_body && self.eat_word("throws");
         let error = if throws && !self.is(LBrace) { Some(self.ident()?) } else { None };
         (self.returns_value, self.fails) = (false, false);
         let before = self.ast.changed.len();
-        let body = if has_body { Some(self.block()?) } else { None };
+        let outer = std::mem::replace(&mut self.generator, generator);
+        let mut body = if has_body { Some(self.block()?) } else { None };
+        self.generator = outer;
         for p in &mut params {
             p.replaced = foreign || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
         }
         if self.fails && exported && !throws {
             self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;
         }
-        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, exported, span })
+        if generator && let Some(block) = body {
+            let item = match ret {
+                Some(TyExpr { kind: TyKind::Name(of, args), .. }) if of.text() == "Generator" && args.ids().len() == 1 => self.ast.types[args][0],
+                _ => {
+                    let at = ret.map_or(span, |ret| ret.span);
+                    self.mistake(at, "a `function*` says what it yields, as in `function* count(): Generator<i64>`")?;
+                    TyExpr { kind: TyKind::Name(Name::new("i64"), List::default()), span: at }
+                }
+            };
+            let bool = TyExpr { kind: TyKind::Name(Name::new("bool"), List::default()), span: item.span };
+            let signature = Signature { params: self.ast.types.add_list(vec![item]), ret: self.ast.types.add(bool), error: None };
+            let ty = TyExpr { kind: TyKind::Fn(self.ast.signatures.add(signature)), span: item.span };
+            params.push(Param { name: Name::new(GIVE), mode: Mode::Borrow, ty: Some(ty), default: None, replaced: false, span, at: span });
+            let mut stmts = self.ast.stmts[block].to_vec();
+            stmts.push(self.return_bool(true, span));
+            body = Some(self.ast.stmts.add_list(stmts));
+            (ret, self.returns_value) = (Some(bool), true);
+        }
+        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, generator, exported, span })
+    }
+
+    fn return_bool(&mut self, value: bool, span: Span) -> Stmt {
+        let value = self.ast.exprs.add(Expr { kind: ExprKind::Bool(value), span });
+        Stmt { kind: StmtKind::Return(Some(value)), span }
+    }
+
+    /// `yield x` leaves the generator if nobody wants more. `yield* xs` does that for each of several.
+    fn yield_(&mut self) -> Res<StmtKind> {
+        let lo = self.span();
+        self.bump();
+        let all = self.eat(Star);
+        let value = self.expr_id()?;
+        let span = self.since(lo);
+        let give = self.ast.exprs.add(Expr { kind: ExprKind::Ident(Name::new(GIVE)), span });
+        if all {
+            return Ok(StmtKind::ForOf { bind: Bind::Const, name: give, iter: value, body: List::default() });
+        }
+        let args = self.ast.exprs.add_list(vec![self.ast.exprs[value]]);
+        let call = self.ast.exprs.add(Expr { kind: ExprKind::Call(give, args), span });
+        let stop = self.ast.exprs.add(Expr { kind: ExprKind::Unary(UnOp::Not, call), span });
+        let then = self.return_bool(false, span);
+        Ok(StmtKind::If(stop, self.ast.stmts.add_list(vec![then]), List::default()))
     }
 
     fn param(&mut self, typed: bool) -> Res<Param> {
@@ -925,12 +980,22 @@ impl Parser<'_> {
             self.binding(bind)?
         } else if self.eat(Return) {
             if self.is(Semi) || self.at_boundary() {
-                StmtKind::Return(None)
+                let at = self.tokens.list[self.pos - 1].span;
+                if self.generator { self.return_bool(true, at).kind } else { StmtKind::Return(None) }
             } else {
                 let value = self.expr_id()?;
+                if self.generator {
+                    self.mistake(self.ast.exprs[value].span, "a `function*` hands out its values with `yield`; `return` only ends it")?;
+                }
                 self.returns_value = true;
                 StmtKind::Return(Some(value))
             }
+        } else if self.generator && self.is_word("yield") {
+            self.yield_()?
+        } else if self.is_word("yield") && !self.at(1).nl && matches!(self.at(1).tok, Tok::Ident(_) | Tok::Str(_) | Tok::Int(_) | Tok::Float(_) | Tok::TemplateOpen) {
+            let (span, kind) = (self.span(), self.yield_()?);
+            self.mistake(span, "`yield` can only be in a `function*` itself, and not in a function in there")?;
+            kind
         } else if self.eat(Break) {
             if let Some(open) = self.case {
                 return self.break_case(open);
@@ -1106,6 +1171,7 @@ impl Parser<'_> {
         self.expect(Arrow)?;
         // What happens in here belongs to the arrow, not to the function around it.
         let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take());
+        let generator = std::mem::take(&mut self.generator);
         let body = if self.is(LBrace) {
             self.block()?
         } else {
@@ -1116,6 +1182,7 @@ impl Parser<'_> {
         };
         let returns_value = self.returns_value;
         (self.returns_value, self.fails, self.case) = outer;
+        self.generator = generator;
         let arrow = self.ast.arrows.add(crate::ast::Arrow { params, ret, body, returns_value });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))
     }
@@ -1138,6 +1205,15 @@ impl Parser<'_> {
         self.next_is(next) && self.at(0).span.hi == self.at(1).span.lo
     }
 
+    /// Whether a line starts here with `*all(): Generator<i64>`, and not with a multiplication that belongs to the line before,
+    /// which is the default of a field. In JavaScript that needs a `;` in between.
+    fn starts_generator(&self) -> bool {
+        let is = |i, tok| self.at(i).tok == tok;
+        self.is(Star) && self.at(0).nl && (2..100).take_while(|i| ![LBrace, Semi].iter().any(|end| is(*i, Tok::Sym(*end)))).any(|i| {
+            is(i, Tok::Sym(RParen)) && is(i + 1, Tok::Sym(Colon)) && matches!(self.at(i + 2).tok, Tok::Ident(name) if name.text() == "Generator")
+        })
+    }
+
     fn binary(&mut self, min: u8) -> Res<Expr> {
         let lo = self.span();
         let mut left = self.cast()?;
@@ -1155,7 +1231,7 @@ impl Parser<'_> {
             let shift = sym == Gt && self.joined(Gt);
             let op = if shift { Some((9, Infix::Bin(BinOp::Shr))) } else { infix(sym) };
             let Some((strength, op)) = op else { break };
-            if strength < min {
+            if strength < min || self.starts_generator() {
                 break;
             }
             self.pos += 1 + shift as usize;

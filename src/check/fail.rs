@@ -19,26 +19,33 @@ impl Checker<'_> {
     }
 
     /// The local for an error that arises here, and the code that leaves with it.
-    fn leave(&mut self, span: Span) -> Res<(L, E)> {
-        if !self.f.fails && self.f.catches == 0 {
-            let msg = match self.f.outer {
-                Some(_) => "an error cannot leave a function that is passed on; handle it in there",
-                None => "this function fails only if the one it was given does; write `throws` without a type to throw errors of its own",
-            };
-            self.mistake(span, msg)?;
-        }
-        self.f.failed |= self.f.catches == 0;
+    pub(super) fn leave(&mut self, span: Span) -> Res<(L, E)> {
+        self.require_way_out(span)?;
+        // The body of a loop over a generator leaves with it as with a `return`.
+        let after_loop = self.f.jump.is_some() && self.f.catches == 0;
         self.f.failing += 1;
-        self.f.failed |= self.f.catches == 0;
+        self.f.failed |= self.f.catches == 0 && !after_loop;
         let l = self.f.error.unwrap_or_else(|| self.error_local(span));
         self.f.error = Some(l);
-        let throw = node(K::Throw(l), NEVER, span);
         let mut code = self.fail_groups(l, span)?;
+        let throw = if after_loop { self.throw_after_loop(l, span)? } else { node(K::Throw(l), NEVER, span) };
         if code.is_empty() {
             return Ok((l, throw));
         }
         code.push(throw);
         Ok((l, node(K::Block(code), NEVER, span)))
+    }
+
+    fn require_way_out(&mut self, span: Span) -> Res<()> {
+        if self.f.fails || self.f.catches > 0 {
+            return Ok(());
+        }
+        let msg = match self.f.outer {
+            Some(_) if self.f.jump.is_some() => return self.outside(|c| c.require_way_out(span)),
+            Some(_) => "an error cannot leave a function that is passed on; handle it in there",
+            None => "this function fails only if the one it was given does; write `throws` without a type to throw errors of its own",
+        };
+        self.mistake(span, msg)
     }
 
     fn error_local(&mut self, span: Span) -> L {

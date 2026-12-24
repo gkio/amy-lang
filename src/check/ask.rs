@@ -24,6 +24,16 @@ pub struct Offer {
     pub kind: Kind,
 }
 
+/// What can follow a generator, which `iterate.rs` knows.
+const CHAIN: [&str; 6] = [
+    "map(change: (item: T, index: i64) => U): Generator<U>",
+    "filter(test: (item: T, index: i64) => bool): Generator<T>",
+    "take(count: i64): Generator<T>",
+    "reduce(combine: (result: U, item: T, index: i64) => U, start: U): U",
+    "toArray(): T[]",
+    "forEach(visit: (item: T, index: i64) => void): void",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Variable,
@@ -507,6 +517,8 @@ impl Checker<'_> {
             e.members.iter().enumerate().map(|(i, (name, _))| Offer { name: *name, text: format!("{}.{name} = {i}", e.name), kind: Kind::Member }).collect()
         } else if let Some(id) = self.struct_name(base) {
             self.methods(self.structs[id].methods.clone(), self.structs[id].module, true)
+        } else if self.may_be_lazy(base) {
+            CHAIN.iter().map(|text| Offer { name: Name::new(&text[..text.find('(').expect("all are methods")]), text: format!("Generator<T>.{text}"), kind: Kind::Method }).collect()
         } else {
             let Ok(base) = self.expr(base, None) else { return };
             self.members(self.types.payload(base.ty))
@@ -619,6 +631,7 @@ impl Checker<'_> {
         let this = func.params.first().filter(|p| p.ty.is_none());
         let place = match owner {
             Owner::None if func.body.is_none() => "extern function ".into(),
+            Owner::None if func.generator => "function* ".into(),
             Owner::None => "function ".into(),
             Owner::Struct(id) => format!("{}.", self.struct_as_written(id)),
             Owner::Extend(e) => format!("{}.", written(ast, e.target)),
@@ -628,12 +641,17 @@ impl Checker<'_> {
             (None, Owner::None) => "",
             (None, _) => "static ",
         };
-        let params = func.params.iter().filter_map(|p| {
+        let given = func.params.len() - usize::from(func.generator);
+        let params = func.params[..given].iter().filter_map(|p| {
             let default = p.default.map_or(String::new(), |id| format!(" = {}", literal(ast, id)));
             Some(format!("{}{}: {}{default}", mode(p.mode), p.name, written(ast, p.ty?)))
         });
         let params = params.chain(func.variadic.then(|| "...".into())).collect::<Vec<_>>().join(", ");
-        let ret = func.ret.map(|t| written(ast, t)).or_else(|| if func.returns_value { self.found_return(decl) } else { Some("void".into()) });
+        let yielded = func.params.last().filter(|_| func.generator).and_then(|give| give.ty).map(|ty| {
+            let TyKind::Fn(signature) = ty.kind else { unreachable!("the parser made it one") };
+            format!("Generator<{}>", written(ast, ast.types[ast.signatures[signature].params][0]))
+        });
+        let ret = yielded.or_else(|| func.ret.map(|t| written(ast, t))).or_else(|| if func.returns_value { self.found_return(decl) } else { Some("void".into()) });
         let ret = ret.map_or(String::new(), |ret| format!(": {ret}"));
         let throws = match func.error {
             Some(error) => format!(" throws {error}"),

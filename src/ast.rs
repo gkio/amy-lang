@@ -119,9 +119,15 @@ pub struct Func {
     pub fails: bool,
     /// The type parameter that says whether it really does, as in `throws E`: not if that is `never`.
     pub error: Option<Name>,
+    /// `function*`: its last parameter is the function that it calls with each value, `GIVE`, and it returns whether that
+    /// always wanted more.
+    pub generator: bool,
     pub exported: bool,
     pub span: Span,
 }
+
+/// What a generator hands its values to.
+pub const GIVE: &str = "(give)";
 
 pub struct Param {
     pub name: Name,

@@ -233,7 +233,12 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(56) {
+        let code = match self.rng.below(61) {
+            56 => format!("for (const {r} of boxesOf(list)) {{ list = []; n += look({r}); }}"),
+            57 => format!("for (const {r} of list.values().filter(b => look(b) > 0)) {{ list.push(Box.new(n)); n += look({r}); }}"),
+            58 => format!("for (const {r} of freshOnes(n)) runs.push(() => look({r}));"),
+            59 => format!("for (const {r} of freshOnes(n)) take({r});"),
+            60 => format!("let {r} = Box.new(n); for (const {r}i of upTo(2)) take({r});"),
             54 => format!("n += each(holder.boxes, {r} => {{ holder.boxes = []; return look({r}); }});"),
             55 => format!("const {r} = () => {{ holder.sum += 1; return holder.sum; }}; n += {r}() + holder.sum; n += {r}();"),
             43 => format!("let {r} = Box.new(n); runs.push(() => {r}.get()); n += look({r});"),
@@ -825,12 +830,25 @@ impl Gen {
             }
             14 | 15 => {
                 let name = self.name("i");
+                // The body of a loop over a generator is a function, which cannot move what is around it.
+                let lazy = self.rng.below(2) == 0;
                 let of_list = self.rng.below(3) == 0;
                 if of_list {
-                    write!(self.code, "for (const {name} of list) ").unwrap();
+                    let lists = ["boxesOf(list)", "list.values()", "list.values().filter(b => look(b) % 2 == 0)", "list.values().take(1)"];
+                    let from = if lazy { lists[self.rng.below(lists.len())] } else { "list" };
+                    write!(self.code, "for (const {name} of {from}) ").unwrap();
                     self.refs.push(Ref { name: name.clone(), from: "list".into(), mutable: false });
+                } else if lazy && self.rng.below(3) == 0 {
+                    write!(self.code, "for (const {name} of freshOnes(n)) ").unwrap();
+                    self.refs.push(Ref { name: name.clone(), from: "nothing".into(), mutable: false });
+                } else if lazy {
+                    write!(self.code, "for (const {name} of upTo(3)) ").unwrap();
                 } else {
                     write!(self.code, "for (let {name} = 0; {name} < 3; {name}++) ").unwrap();
+                }
+                let outside = self.outside;
+                if lazy {
+                    self.outside = self.boxes.len();
                 }
                 self.loops.push(self.boxes.len());
                 self.list_users += of_list as usize;
@@ -838,6 +856,7 @@ impl Gen {
                 self.block(depth);
                 self.in_case = in_case;
                 self.list_users -= of_list as usize;
+                self.outside = outside;
                 self.loops.pop();
                 self.refs.retain(|r| r.name != name);
                 for b in &mut self.boxes {
@@ -950,6 +969,10 @@ function runAll(runs: (() => i64)[]): i64 {
   for (const run of runs) sum = (sum * 7 + run()) % 100003;
   return sum;
 }
+// Loops over these are functions behind the scenes, but do the same as those over the list and over numbers.
+function* boxesOf(list: Box<i64>[]): Generator<Box<i64>> { const last = Box.new(list.length); for (const b of list) yield b; look(last); }
+function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i; }
+function* freshOnes(n: i64): Generator<Box<i64>> { for (const i of upTo(3)) { const b = Box.new(n + i); try { check(n + i); yield b; } catch { yield Box.new(i); } } }
 struct Cell { value: i64 }
 // 0 unless both are the same cell, which is what the optimizer is told cannot be.
 function touch(mut a: Cell, b: Cell): i64 { __noInline(); const before = b.value; a.value += 1; return b.value - before; }
@@ -1052,6 +1075,14 @@ fn check(seed: u64, threads: bool) {
         assert!(!functions.is_empty(), "seed {seed}: nothing is left, and still:\n{errors}");
     };
     assert_eq!(errors, "");
+    let (source, twin) = (std::fs::read_to_string(&file).unwrap(), dir.join("loops.amy"));
+    let plain = [("of boxesOf(list))", "of list)"), ("of list.values())", "of list)"), ("of upTo(3))", "of [0, 1, 2])")];
+    std::fs::write(&twin, plain.iter().fold(source, |source, (lazy, loop_)| source.replace(lazy, loop_))).unwrap();
+    let ((ok, out, _), (twin_ok, twin_out, errors)) = (amy(&["run"], &file), amy(&["run"], &twin));
+    assert!(ok && twin_ok, "seed {seed}: ordinary loops do not run:\n{errors}");
+    if certain {
+        assert_eq!(out, twin_out, "seed {seed}: loops over generators do something else than those over arrays");
+    }
     assert!(functions.len() > FUNCTIONS / 8, "seed {seed}: only {} functions were accepted", functions.len());
     compare(seed, &file, certain);
     if threads {

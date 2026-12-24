@@ -1,0 +1,31 @@
+struct A { x: i64, *walk(): Generator<i64> { yield this.x } }
+struct B { y: i64, *walk(): Generator<i64> { yield this.y } }
+type Either = A | B
+function* count(n: i64): Generator<i64> { yield n }
+function* wrong(n: i64): Generator<string> { yield n }
+function* star(n: i64): Generator<i64> { yield* n }
+function* stars(): Generator<string> { yield* count(3) }
+function* texts(xs: string[]): Generator<i64> { yield* xs }
+function a() { for (const x of wrong(1)) print(x) }
+function b() { for (const x of star(1)) print(x) }
+function c() { for (const x of stars()) print(x) }
+function d() { for (const x of texts(["a"])) print(x) }
+function e(any: Either) { for (const x of any.walk()) print(x) }
+function f() { for (const x of count(1, 2)) print(x) }
+function g() { for (const x of [1].values().filter(x => x + 1)) print(x) }
+function h() { print([1].values().map(x => x, 3).toArray()) }
+function i() { print([1].values().reduce((a, b) => `${a}`, 0)) }
+function j() { print([1].values().take("a").toArray()) }
+function k(xs: Generator<i64>) {}
+a(); b(); c(); d(); e({ x: 1 } as A); f(); g(); h(); i(); j()
+//! 5: expected string, found i64
+//! 6: `yield*` hands on the values of a generator or an array, and this is i64
+//! 7: this yields i64, and not string
+//! 8: expected i64, found string
+//! 13: which `walk` this is depends on what the value is; find that out with `switch` first
+//! 14: `count` takes 1 arguments, but 2 were given
+//! 15: expected bool, found integer
+//! 16: `map` takes 1 arguments, but 2 were given
+//! 17: expected i64, found string
+//! 18: expected i64, found string
+//! 19: unknown type `Generator`

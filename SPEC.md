@@ -752,6 +752,73 @@ function describe<T>(value: T): string {
 The compiler repeats the body for every field, so each can have another type, and nothing is looked up while the program
 runs. For now, `break` and `continue` do not work directly in such a loop.
 
+### Generators
+
+A `function*` hands out values one after the other with `yield`. A `for...of` asks for them.
+
+```ts
+function* upTo(end: i64): Generator<i64> {
+  for (let i = 0; i < end; i++) yield i
+}
+
+struct Tree {
+  value: i64
+  left: Tree[] = []
+  right: Tree[] = []
+
+  *walk(): Generator<i64> {
+    for (const tree of this.left) yield* tree.walk()
+    yield this.value
+    for (const tree of this.right) yield* tree.walk()
+  }
+}
+
+for (const n of upTo(100)) {
+  if (n == 3) break
+  print(n)
+}
+const tree: Tree = { value: 2, left: [{ value: 1 }], right: [{ value: 3 }] }
+for (const n of tree.walk()) print(n)
+```
+
+`yield* other` hands on all values of another generator or of an array. The result type is always `Generator<T>`. `return` ends the
+generator, and takes no value.
+
+`break`, `continue`, `return` and errors in the loop do what they do in any other loop. If the loop ends early, the `yield` where the
+generator is does not come back: what the generator owns is freed, and nothing else in it runs. A `try` in the generator does not
+see the errors of the loop. The values are borrowed until the next round, unless they are plain data.
+
+**Different from JavaScript:** a generator is no object. It runs in the loop itself, so nothing is allocated, and it costs as much as
+a loop written by hand. There is no `next()`, it cannot be kept in a variable or passed on, and it only runs where something asks for
+its values:
+
+```ts
+function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i }
+const later = upTo(3)   // error: a generator and a chain only run when something asks for their values
+```
+
+A generator that goes through itself can only hand on the values with `yield*`, as `walk` does, and not change them on the way. The
+body of a loop over a generator can use and change the variables around it, but not give them away, and cannot return a borrow.
+
+### Chains
+
+`xs.values()` is the generator of the items of an array. On any generator, these can follow:
+
+| | |
+| --- | --- |
+| `map(f)`, `filter(test)`, `take(n)` | a step: another chain, which can go on or be looped over |
+| `toArray()`, `reduce(f, start)`, `forEach(f)` | goes through all values at once |
+
+```ts
+const names = ["ann", "bo", "christopher"]
+print(names.values().map(name => name.length).filter(n => n > 2).toArray())   // [3, 11]
+for (const name of names.values().filter(name => name.length == 2)) print(name)
+```
+
+Every value goes through all steps before the next one starts, and `take` ends the whole chain, as in JavaScript. So nothing is stored in
+between. `xs.map(f).filter(g)` on the array itself does all of the first step, and then all of the second, and makes an array for
+each. That is what it means in JavaScript too, so the compiler leaves it as it is.
+
 ## Errors
 
 `throw` leaves a function because something did not work. Whoever calls such a function has to say what happens then.

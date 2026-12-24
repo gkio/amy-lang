@@ -1,0 +1,103 @@
+// Generators in structs, with functions, of any type, and lists of fixed length.
+struct Counter {
+  total: i64;
+  seen: string[];
+  *upTo(n: i64): Generator<i64> { for (let i = this.total; i < n; i++) yield i; }
+  mut takeAll(limit: i64) {
+    const start: Counter = { total: 0, seen: [] };
+    for (const n of start.upTo(limit)) {
+      this.total += n;
+      this.seen.push(`${n}`);
+    }
+  }
+  mut *drain(): Generator<string> {
+    while (this.seen.length > 0) {
+      const last = this.seen.pop() ?? "";
+      yield last;
+    }
+  }
+  static *twice<T>(xs: T[]): Generator<T> { yield* xs; yield* xs; }
+}
+function* mapped<T, U>(xs: T[], change: (x: T) => U): Generator<U> { for (const x of xs) yield change(x); }
+function* pairs<K, V>(own keys: K[], values: V[]): Generator<K> { for (const k of keys) { if (values.length > 0) yield k; } }
+function* range(from: i64, to: i64, step: i64 = 1): Generator<i64> { for (let i = from; i < to; i += step) yield i; }
+let c: Counter = { total: 0, seen: [] };
+c.takeAll(4);
+print(`${c.total} ${c.seen}`);
+for (const text of c.drain()) { print(text); if (text == "2") break; }
+print(c.seen.length);
+for (const x of Counter.twice(["a", "b"])) print(x);
+for (const s of mapped([1, 2, 3], x => `<${x}>`)) print(s);
+let offset = 10;
+for (const s of mapped<i64, i64>([1, 2, 3], x => x + offset)) print(s);
+for (const k of pairs(["x", "y"], [1])) print(k);
+for (const i of range(0, 10, 4)) print(i);
+print(range(1, 5).toArray());
+let grid: i64[][] = [];
+for (const r of range(0, 3)) {
+  let row: i64[] = [];
+  for (const c of range(0, 3)) row.push(r * c);
+  grid.push(row);
+}
+print(grid);
+let fixed: i64[4] = [1, 2, 3, 4];
+print(fixed.values().map(n => n * n).reduce((a, b) => a + b, 0));
+let text: string | null = null;
+for (const n of range(0, 3)) { if (text == null) text = `first ${n}`; }
+print(text ?? "none");
+//= 6 [0, 1, 2, 3]
+//= 3
+//= 2
+//= 2
+//= a
+//= b
+//= a
+//= b
+//= <1>
+//= <2>
+//= <3>
+//= 11
+//= 12
+//= 13
+//= x
+//= y
+//= 0
+//= 4
+//= 8
+//= [1, 2, 3, 4]
+//= [[0, 0, 0], [0, 1, 2], [0, 2, 4]]
+//= 30
+//= first 0
+struct Tree {
+  value: i64;
+  left: Tree[];
+  right: Tree[];
+
+  *walk(): Generator<i64> {
+    for (const tree of this.left) yield* tree.walk();
+    yield this.value;
+    for (const tree of this.right) yield* tree.walk();
+  }
+
+}
+
+function leaf(value: i64): Tree { return { value, left: [], right: [] }; }
+
+const tree: Tree = { value: 4, left: [{ value: 2, left: [leaf(1)], right: [leaf(3)] }], right: [leaf(5)] };
+for (const n of tree.walk()) print(n);
+for (const n of tree.walk()) {
+  if (n == 3) break;
+  print(`again ${n}`);
+}
+const big = tree.walk().filter(n => n > 2).map(n => n * 10).toArray();
+print(big);
+print(tree.walk().reduce((sum, n) => sum + n, 0));
+//= 1
+//= 2
+//= 3
+//= 4
+//= 5
+//= again 1
+//= again 2
+//= [30, 40, 50]
+//= 15

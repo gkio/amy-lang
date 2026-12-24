@@ -20,6 +20,7 @@
 //!
 //! Text is copied where these rules would refuse the program: nobody can tell a copy of a text from the text.
 //! If that only shows later, as when a moved text is used again, the next attempt copies it.
+use super::iterate::ITEM;
 use super::group::Work;
 use super::{node, Checker, Implied};
 use crate::hir::{Binding, Callee, Intrinsic, Local, E, K, L};
@@ -656,6 +657,9 @@ impl Pass<'_, '_> {
             K::Deref(b) => {
                 let K::Local(l) = b.k else { return err(e.span, "this value is borrowed and cannot be moved") };
                 let Local { name, binding, .. } = self.locals[l];
+                if binding == Binding::Captured && self.locals.iter().any(|l| l.name.text() == ITEM) {
+                    return err(e.span, format!("the body of a loop over a generator can run again, so it cannot give `{name}` away; make a copy instead"));
+                }
                 if binding == Binding::Captured {
                     return err(e.span, format!("`{name}` belongs to the function around this one and cannot be moved here"));
                 }

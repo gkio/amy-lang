@@ -15,6 +15,7 @@ mod keep;
 mod own;
 mod part;
 mod send;
+mod iterate;
 mod limit;
 mod whole;
 
@@ -245,6 +246,10 @@ struct Checker<'a> {
     filling: Vec<Span>,
     prepare: Option<usize>,
     extends: Vec<Group<&'a Extend>>,
+    /// The names of all methods that are generators.
+    generators: Set<Name>,
+    /// How the body of the last loop over a generator can be left.
+    jumped: Option<iterate::Jump>,
     shapes: Shapes,
     externs: Vec<Extern>,
     extern_ids: Map<usize, usize>,
@@ -404,6 +409,8 @@ struct Frame {
     constant: bool,
     /// Only in an arrow function.
     outer: Option<Box<Outer>>,
+    /// Only in the body of a loop over a generator, which is a function as well.
+    jump: Option<iterate::Jump>,
     /// While a question is answered, the expressions the check got to.
     seen: Set<Span>,
     /// And the members that it looked up for the answer.
@@ -416,7 +423,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default(), looked: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, jump: None, seen: Set::default(), looked: Set::default() }
     }
 }
 
@@ -473,6 +480,8 @@ impl<'a> Checker<'a> {
             filling: Vec::new(),
             prepare: None,
             extends: Vec::new(),
+            generators: Set::default(),
+            jumped: None,
             shapes: Shapes::default(),
             externs: Vec::new(),
             extern_ids: Map::default(),
@@ -762,6 +771,7 @@ impl<'a> Checker<'a> {
         }
         let first = self.decls.len();
         let module = self.module;
+        self.generators.extend(methods.iter().filter(|m| m.generator).map(|m| m.name));
         self.decls.extend(methods.iter().map(|func| Decl { func, module, owner, lends: false }));
         first..self.decls.len()
     }
@@ -1346,7 +1356,11 @@ impl<'a> Checker<'a> {
                 // A function that only calls another one is a new type each time, which that other one is not.
                 let inner = if let T::Ref(inner) | T::Mut(inner) = *self.types.kind(t) { inner } else { t };
                 let calls = if let T::Closure(id, _) = self.types.kind(inner) { self.closures[*id].calls } else { None };
-                let hint = calls.map_or(format!(", such as {}", self.show(t)), |name| format!("; pass `{name}` itself"));
+                let hint = match calls {
+                    Some(name) if name.text() == GIVE => "; a generator that goes through itself has to hand on the values with `yield*`, unchanged".into(),
+                    Some(name) => format!("; pass `{name}` itself"),
+                    None => format!(", such as {}", self.show(t)),
+                };
                 return err(span, format!("this keeps creating larger types without end{hint}"));
             }
             if let T::Struct(MAP, args) = self.types.kind(t)
