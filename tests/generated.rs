@@ -97,3 +97,19 @@ fn memory_is_used_again() {
     let (once, often) = (*peaks(&once).iter().min().unwrap(), *peaks(&often).iter().max().unwrap());
     assert!(often * 4 < once * 5, "{often} instead of {once}");
 }
+
+/// What goes through a text byte by byte expects a long one, since only that takes time.
+#[test]
+fn long_texts_are_expected_where_bytes_are_read() {
+    let ir = |name: &str, body: &str| {
+        let code = format!("struct Scanner {{\n  text: string\n  count(): i64 {{\n    {body}\n  }}\n}}\nconst scanner: Scanner = {{ text: \"a b\".repeat(20) }}\nprint(scanner.count())\n");
+        let output = amy().arg("ir").arg(source(name, &code)).output().unwrap();
+        let ir = String::from_utf8(output.stdout).unwrap();
+        let functions = ir.split("\n}\n").map(|f| f[f.find("define ").unwrap_or(0)..].to_string());
+        functions.into_iter().find(|f| f.lines().next().is_some_and(|l| l.contains("\"Scanner.count"))).expect("the method is there")
+    };
+    let scans = ir("scans", "let n = 0\n    for (let i = 0; i < this.text.length; i++) if (this.text[i] == 32) n += 1\n    return n");
+    assert!(scans.contains("!prof !7"), "{scans}");
+    let asks = ir("asks", "return this.text.length");
+    assert!(asks.contains("!prof !5") && !asks.contains("!prof !7"), "{asks}");
+}
