@@ -25,6 +25,20 @@ fn build(name: &str, code: &str) -> PathBuf {
     program
 }
 
+/// The most memory that a command has at any time.
+#[expect(clippy::zombie_processes, reason = "`wait4` waits for it")]
+fn peak(command: &mut Command) -> i64 {
+    unsafe extern "C" {
+        fn wait4(process: i32, status: *mut i32, options: i32, usage: *mut [i64; 18]) -> i32;
+    }
+    let child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let (id, mut status, mut usage) = (child.id() as i32, 0, [0; 18]);
+    // Safe: a `struct rusage` has this size, and nobody else waits for the child.
+    assert_eq!(unsafe { wait4(id, &mut status, 0, &mut usage) }, id);
+    // Two times come first, of 16 bytes each.
+    usage[4]
+}
+
 /// Functions of a program may have the names of what the compiler adds, and as many as it adds.
 #[test]
 fn names_are_not_taken() {
@@ -53,4 +67,13 @@ fn a_reader_may_stop_early() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", output.status);
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+/// A mistake that asks for ever more functions is found before there are many.
+#[test]
+fn endless_types_are_found_early() {
+    let cases = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
+    let small = peak(amy().arg("ir").arg(source("small", "print(1)\n")));
+    let endless = peak(amy().arg("ir").arg(cases.join("fail_generic_fan.amy")));
+    assert!(endless < 3 * small, "{endless} instead of {small}");
 }
