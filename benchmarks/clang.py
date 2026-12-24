@@ -96,10 +96,10 @@ def make(way, source, recorded, program):
 
 
 def cycles(program, arguments):
-    """How many cycles and instructions a run takes, and what it prints."""
+    """How many cycles, instructions and bytes of memory a run takes, and what it prints."""
     ran = subprocess.run(["/usr/bin/time", "-l", program, *map(str, arguments)], check=True, capture_output=True, text=True)
     find = lambda words: int(re.search(rf"(\d+)\s+{words}", ran.stderr)[1])
-    return find("cycles elapsed"), find("instructions retired"), ran.stdout
+    return find("cycles elapsed"), find("instructions retired"), find("maximum resident"), ran.stdout
 
 
 def main():
@@ -129,7 +129,7 @@ def main():
         # Something else on the computer only ever adds cycles.
         least = {way: [min(values) for values in zip(*runs[way])] for way in ways}
         median = {way: statistics.median(run[0] for run in runs[way]) for way in ways}
-        results[name] = {way: {"cycles": least[way][0], "median": median[way], "instructions": least[way][1], "bytes": built[way].stat().st_size} for way in ways}
+        results[name] = {way: {"cycles": least[way][0], "median": median[way], "instructions": least[way][1], "memory": least[way][2], "bytes": built[way].stat().st_size} for way in ways}
         cells = [f"{least[first][0] / 1e6:,.0f} M"] + [f"{least[way][0] / least[first][0] - 1:+.1%} ({median[way] / median[first] - 1:+.1%})" for way in list(ways)[1:]]
         print(f"| {name} | {' | '.join(cells)} |", flush=True)
     del results["built"]

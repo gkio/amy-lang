@@ -16,6 +16,8 @@ const KEPT: Duration = Duration::from_secs(5 * 24 * 60 * 60);
 /// Where `object.rs` can run object files, there is no need to make executables of them. The sanitizer needs one.
 const IN_MEMORY: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
+pub const NO_HOME: &str = "there is no home directory to keep programs in, set XDG_CACHE_HOME";
+
 /// Turns IR into programs, or finds those it made before.
 pub struct Programs {
     mode: Mode,
@@ -30,7 +32,7 @@ pub struct Programs {
 
 impl Programs {
     pub fn new(mode: Mode) -> Result<Programs, String> {
-        let folder = folder().ok_or_else(|| look::error("there is no home directory to keep programs in, set XDG_CACHE_HOME"))?;
+        let folder = folder().ok_or_else(|| look::error(NO_HOME))?;
         // Several threads of a process can build at the same time.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let unfinished = folder.join(format!("unfinished.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));

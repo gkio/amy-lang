@@ -4,7 +4,7 @@ mod watch;
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
-use amy_driver::{Input, cache, clang};
+use amy_driver::{Input, cache, clang, recorded};
 use amy_driver::loader::Loads;
 use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -26,6 +26,8 @@ const USAGE: &str = "usage:
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
   amy bench <file.amy> [args...]   say which of two functions is faster, for programs that import `bench`
   amy build <file.amy> [-o <out>]  compile to a native binary
+  amy record <file.amy> [args...]  run, and keep what the program does often. `amy record --more` adds to it
+  amy build --recorded <file.amy>  the same as `build`, but made for what was recorded, which often makes it faster
   amy ir <file.amy>                print the generated LLVM IR
   amy profile help                 say what a program spends time and memory on, as JSON for coding agents
   amy lsp                          answer an editor on standard input and output
@@ -61,6 +63,10 @@ fn main() -> ExitCode {
         ["bench", file, ref rest @ ..] => amy_profiler::bench(file, rest),
         ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["build", "--recorded", file] => build_recorded(file, &PathBuf::from(file).with_extension("")),
+        ["build", "--recorded", file, "-o", output] => build_recorded(file, Path::new(output)),
+        ["record", "--more", file, ref rest @ ..] => record(file, rest, true),
+        ["record", file, ref rest @ ..] if !file.starts_with('-') => record(file, rest, false),
         ["profile", ref rest @ ..] => Ok(amy_profiler::main(rest)),
         ["lsp"] | ["lsp", "--stdio"] => Ok(amy_lsp::serve()),
         // Not for people: one of the processes that work for the one above.
@@ -93,6 +99,16 @@ fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, Strin
 fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
     let Generated { ir, libraries, .. } = compile(file, mode, &mut Vec::new())?;
     clang::finish(clang::start(&mut clang::command(mode), output, &libraries)?, &ir)
+}
+
+fn build_recorded(file: &str, output: &Path) -> Result<ExitCode, String> {
+    recorded::build(file, &compile(file, Mode::Fast, &mut Vec::new())?, output)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn record(file: &str, args: &[&str], more: bool) -> Result<ExitCode, String> {
+    let ended = recorded::record(&compile(file, Mode::Fast, &mut Vec::new())?, args, more)?;
+    Ok(ExitCode::from(ended.code().map_or(1, |code| code as u8)))
 }
 
 fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
