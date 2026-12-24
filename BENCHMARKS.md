@@ -566,15 +566,15 @@ each round; [the other tables](benchmarks/jsparse/README.md#results) have it wit
 
 | Time | typescript.js, 8.2 MB | checker.ts, 3.1 MB | lib.dom.d.ts, 2.4 MB | cal.com.tsx, 1.1 MB | react.js, 72 KB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Amy | **13.64 ms** | **4.65 ms** | **1.42 ms** | **2.04 ms** | 84.9 µs |
-| SWC Next (Rust) | 14.11 ms (1.03×) | 4.76 ms (1.02×) | 1.57 ms (1.11×) | 2.17 ms (1.06×) | **80.7 µs** (0.95×) |
-| Yuku (Zig) | 18.24 ms (1.34×) | 6.24 ms (1.34×) | 2.36 ms (1.66×) | 3.60 ms (1.76×) | 120.3 µs (1.42×) |
-| Oxc (Rust) | 22.22 ms (1.63×) | 6.39 ms (1.37×) | 2.55 ms (1.80×) | 2.69 ms (1.32×) | 116.0 µs (1.37×) |
-| SWC (Rust) | 43.97 ms (3.22×) | 13.87 ms (2.98×) | 4.88 ms (3.44×) | 6.72 ms (3.29×) | 301.0 µs (3.55×) |
+| Amy | **13.79 ms** | **4.75 ms** | **1.44 ms** | **2.07 ms** | **82.4 µs** |
+| SWC Next (Rust) | 14.73 ms (1.07×) | 4.98 ms (1.05×) | 1.61 ms (1.12×) | 2.25 ms (1.09×) | 82.9 µs (1.01×) |
+| Yuku (Zig) | 18.83 ms (1.37×) | 6.64 ms (1.40×) | 2.51 ms (1.74×) | 3.78 ms (1.83×) | 125.3 µs (1.52×) |
+| Oxc (Rust) | 23.29 ms (1.69×) | 6.76 ms (1.42×) | 2.62 ms (1.82×) | 2.78 ms (1.34×) | 117.7 µs (1.43×) |
+| SWC (Rust) | 47.37 ms (3.44×) | 15.28 ms (3.22×) | 5.27 ms (3.66×) | 7.36 ms (3.56×) | 303.6 µs (3.68×) |
 
 | Most memory, without the text | typescript.js | checker.ts | lib.dom.d.ts | cal.com.tsx | react.js |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Amy | **9.7 MiB** | **3.4 MiB** | **1.7 MiB** | **1.6 MiB** | **0.2 MiB** |
+| Amy | **9.7 MiB** | **3.5 MiB** | **1.7 MiB** | **1.6 MiB** | **0.2 MiB** |
 | SWC Next | 20.1 MiB | 6.5 MiB | 3.1 MiB | 4.1 MiB | 0.4 MiB |
 | Yuku | 45.2 MiB | 15.0 MiB | 6.9 MiB | 7.1 MiB | 0.5 MiB |
 | Oxc | 40.4 MiB | 12.4 MiB | 5.8 MiB | 6.2 MiB | 0.5 MiB |
@@ -590,16 +590,14 @@ That is 12.6 bytes for each of the 806,042 nodes of `typescript.js`, against 26 
 | Oxc | 202 ms (1.31×) | 45.4 MiB | 2210 ms (1.40×) | 53.3 MiB |
 | SWC | 545 ms (3.54×) | 75.8 MiB | 6038 ms (3.83×) | 54.9 MiB |
 
-**Where it is behind.** SWC Next needs 5 % less time for `react.js`. Amy needs 8 % fewer instructions for it and guesses fewer
-conditions wrongly, but its calculations wait longer for one another: 7 % of its cycles against 2 %. The rest is the measurement: a small file that is
-parsed 400 times is learned by heart by the processor, which helps those most who ask the most conditions. With the text of `react.js` twice in
-one file, SWC Next needs 2.19 times as long and Amy 2.02 times, and with eight copies Amy is 9 % ahead. It is also ahead by 27 % when a new
-process parses `react.js` as its first file.
+**Where it is not ahead.** For `react.js`, SWC Next needs the same time: the difference is smaller than what two runs differ by. A small file that is
+parsed 400 times is learned by heart by the processor, which helps those most who ask the most conditions. When a new process parses it as
+its first file, Amy is ahead by 26 %. The times for whole projects are from an earlier run, before Amy needed 1 to 3 % fewer cycles.
 
 **What the times leave out.** Every parser finds some errors only in a second pass, which is not in the table. Of 4,802 wrong programs
 of Test262, parsing alone refuses 2,711 with Amy, 2,798 with SWC Next, 2,931 with Yuku, 2,909 with Oxc and 3,121 with SWC. With
 [`check`](apps/jsparse/README.md#what-is-wrong) behind it, Amy refuses 4,584, or 4,602 if it is told which of them are modules, and needs
-1.75 times as long: 23.94 ms for `typescript.js`. The second passes of the others were not measured; they also find names that are declared
+1.5 to 1.7 times as long: 21.00 ms for `typescript.js`. The second passes of the others were not measured; they also find names that are declared
 twice, which `check` does not.
 
 **The trees are right.** All 39 of acorn-jsx, all 47,812 of Test262 and 10,311 of 10,315 of TypeScript's own tests are the same as those of

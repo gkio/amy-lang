@@ -22,57 +22,58 @@ other order. The tables have the median of these, with half the distance between
 
 ## Results
 
-Apple M1 Max, 24 December 2026. [What they mean](../../BENCHMARKS.md#parsing-javascript-and-typescript).
+Apple M1 Max, 24 December 2026. [What they mean](../../BENCHMARKS.md#parsing-javascript-and-typescript). The two tables for whole projects
+are from an earlier run, before the last changes to the parser, which save it 1 to 3 % of its cycles and `check` 30 %.
 
 #### Parsing, with memory kept from the round before
 
 |  | `typescript.js`, 8.21 MB | `checker.ts`, 3.10 MB | `lib.dom.d.ts`, 2.35 MB | `cal.com.tsx`, 1.06 MB | `react.js`, 0.07 MB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Amy | 13.62 ms ±1 % | 4.65 ms ±0 % | 1.41 ms ±0 % | 2.04 ms ±0 % | 84.5 µs ±1 % |
-| Amy with `check` | 23.89 ms ±0 % | 8.15 ms ±1 % | 2.49 ms ±1 % | 3.64 ms ±0 % | 164.0 µs ±0 % |
-| SWC Next | 14.00 ms ±2 % | 4.78 ms ±0 % | 1.56 ms ±0 % | 2.16 ms ±0 % | 80.2 µs ±1 % |
-| Yuku | 15.38 ms ±0 % | 5.28 ms ±0 % | 1.98 ms ±0 % | 3.12 ms ±0 % | 96.1 µs ±0 % |
-| Oxc | 21.74 ms ±1 % | 6.39 ms ±0 % | 2.55 ms ±0 % | 2.69 ms ±0 % | 116.3 µs ±1 % |
-| SWC | 43.75 ms ±1 % | 13.84 ms ±0 % | 4.88 ms ±0 % | 6.72 ms ±0 % | 300.5 µs ±0 % |
+| Amy | 13.77 ms ±1 % | 4.74 ms ±1 % | 1.45 ms ±1 % | 2.06 ms ±1 % | 84.9 µs ±2 % |
+| Amy with `check` | 20.98 ms ±1 % | 7.43 ms ±1 % | 2.26 ms ±1 % | 3.44 ms ±1 % | 140.4 µs ±3 % |
+| SWC Next | 14.54 ms ±1 % | 5.01 ms ±1 % | 1.62 ms ±1 % | 2.24 ms ±1 % | 86.2 µs ±5 % |
+| Yuku | 15.84 ms ±2 % | 5.56 ms ±0 % | 2.02 ms ±1 % | 3.26 ms ±2 % | 98.8 µs ±3 % |
+| Oxc | 22.33 ms ±1 % | 6.80 ms ±1 % | 2.62 ms ±1 % | 2.81 ms ±1 % | 120.0 µs ±3 % |
+| SWC | 47.99 ms ±2 % | 15.28 ms ±1 % | 5.22 ms ±1 % | 7.16 ms ±3 % | 306.5 µs ±1 % |
 
 #### Parsing, with new memory for each round
 
 |  | `typescript.js`, 8.21 MB | `checker.ts`, 3.10 MB | `lib.dom.d.ts`, 2.35 MB | `cal.com.tsx`, 1.06 MB | `react.js`, 0.07 MB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Amy | 13.64 ms ±1 % | 4.65 ms ±1 % | 1.42 ms ±0 % | 2.04 ms ±0 % | 84.9 µs ±1 % |
-| Amy with `check` | 23.94 ms ±0 % | 8.16 ms ±0 % | 2.48 ms ±0 % | 3.65 ms ±1 % | 165.0 µs ±0 % |
-| SWC Next | 14.11 ms ±0 % | 4.76 ms ±0 % | 1.57 ms ±0 % | 2.17 ms ±0 % | 80.7 µs ±6 % |
-| Yuku | 18.24 ms ±2 % | 6.24 ms ±0 % | 2.36 ms ±0 % | 3.60 ms ±1 % | 120.3 µs ±1 % |
-| Oxc | 22.22 ms ±0 % | 6.39 ms ±0 % | 2.55 ms ±0 % | 2.69 ms ±0 % | 116.0 µs ±2 % |
-| SWC | 43.97 ms ±3 % | 13.87 ms ±0 % | 4.88 ms ±0 % | 6.72 ms ±1 % | 301.0 µs ±0 % |
+| Amy | 13.79 ms ±1 % | 4.75 ms ±1 % | 1.44 ms ±1 % | 2.07 ms ±2 % | 82.4 µs ±2 % |
+| Amy with `check` | 21.00 ms ±1 % | 7.50 ms ±1 % | 2.23 ms ±3 % | 3.43 ms ±1 % | 140.9 µs ±2 % |
+| SWC Next | 14.73 ms ±1 % | 4.98 ms ±1 % | 1.61 ms ±2 % | 2.25 ms ±1 % | 82.9 µs ±1 % |
+| Yuku | 18.83 ms ±1 % | 6.64 ms ±1 % | 2.51 ms ±1 % | 3.78 ms ±2 % | 125.3 µs ±3 % |
+| Oxc | 23.29 ms ±1 % | 6.76 ms ±1 % | 2.62 ms ±1 % | 2.78 ms ±2 % | 117.7 µs ±2 % |
+| SWC | 47.37 ms ±2 % | 15.28 ms ±1 % | 5.27 ms ±1 % | 7.36 ms ±2 % | 303.6 µs ±1 % |
 
 #### The first file of a new process
 
 |  | `typescript.js`, 8.21 MB | `checker.ts`, 3.10 MB | `lib.dom.d.ts`, 2.35 MB | `cal.com.tsx`, 1.06 MB | `react.js`, 0.07 MB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Amy | 14.44 ms ±1 % | 5.03 ms ±1 % | 1.56 ms ±2 % | 2.25 ms ±1 % | 157.8 µs ±5 % |
-| Amy with `check` | 24.71 ms ±2 % | 8.45 ms ±1 % | 2.66 ms ±1 % | 3.87 ms ±1 % | 258.8 µs ±2 % |
-| SWC Next | 15.48 ms ±1 % | 5.36 ms ±0 % | 1.84 ms ±1 % | 2.67 ms ±2 % | 217.2 µs ±4 % |
-| Yuku | 18.21 ms ±1 % | 6.44 ms ±1 % | 2.52 ms ±1 % | 3.86 ms ±1 % | 235.9 µs ±4 % |
-| Oxc | 24.25 ms ±2 % | 7.27 ms ±1 % | 3.00 ms ±2 % | 3.30 ms ±1 % | 287.9 µs ±6 % |
-| SWC | 50.20 ms ±4 % | 15.48 ms ±3 % | 5.52 ms ±1 % | 7.86 ms ±1 % | 496.2 µs ±3 % |
+| Amy | 14.54 ms ±1 % | 5.06 ms ±2 % | 1.68 ms ±4 % | 2.31 ms ±2 % | 163.7 µs ±3 % |
+| Amy with `check` | 21.78 ms ±1 % | 7.75 ms ±2 % | 2.44 ms ±1 % | 3.62 ms ±2 % | 240.0 µs ±3 % |
+| SWC Next | 16.06 ms ±2 % | 5.63 ms ±1 % | 1.94 ms ±2 % | 2.75 ms ±3 % | 222.2 µs ±4 % |
+| Yuku | 19.03 ms ±2 % | 6.75 ms ±2 % | 2.59 ms ±5 % | 3.98 ms ±2 % | 256.9 µs ±5 % |
+| Oxc | 25.41 ms ±1 % | 7.79 ms ±2 % | 3.15 ms ±3 % | 3.51 ms ±7 % | 291.6 µs ±1 % |
+| SWC | 53.02 ms ±1 % | 16.90 ms ±1 % | 5.75 ms ±3 % | 8.33 ms ±2 % | 501.3 µs ±2 % |
 
 #### Freeing the tree
 
 |  | `typescript.js`, 8.21 MB | `checker.ts`, 3.10 MB | `lib.dom.d.ts`, 2.35 MB | `cal.com.tsx`, 1.06 MB | `react.js`, 0.07 MB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Amy | 0.5 µs | 0.2 µs | 0.1 µs | 0.1 µs | 0.1 µs |
-| Amy with `check` | 1.1 µs | 0.4 µs | 0.1 µs | 0.1 µs | 0.1 µs |
-| SWC Next | 2.7 µs | 0.7 µs | 0.3 µs | 0.3 µs | 0.2 µs |
-| Yuku | 362.7 µs ±6 % | 118.9 µs ±6 % | 74.0 µs ±1 % | 60.3 µs ±4 % | 6.7 µs ±2 % |
-| Oxc | 62.6 µs ±6 % | 1.4 µs | 0.7 µs | 0.8 µs | 0.2 µs |
-| SWC | 8.10 ms ±1 % | 2.41 ms ±0 % | 551.8 µs ±1 % | 1.05 ms ±2 % | 52.6 µs ±0 % |
+| Amy | 1.8 µs | 0.8 µs | 0.2 µs | 0.2 µs | 0.1 µs |
+| Amy with `check` | 2.7 µs | 1.2 µs | 0.4 µs | 0.6 µs | 0.1 µs |
+| SWC Next | 3.5 µs | 2.0 µs | 0.6 µs | 0.6 µs | 0.2 µs |
+| Yuku | 381.9 µs ±2 % | 133.9 µs ±5 % | 83.2 µs ±3 % | 66.6 µs ±5 % | 6.7 µs ±3 % |
+| Oxc | 90.1 µs ±16 % | 2.7 µs | 1.4 µs | 1.3 µs | 0.2 µs |
+| SWC | 8.45 ms ±3 % | 2.60 ms ±3 % | 587.3 µs ±2 % | 1.13 ms ±2 % | 53.5 µs ±1 % |
 
 #### The most memory, without the text
 
 |  | `typescript.js`, 8.21 MB | `checker.ts`, 3.10 MB | `lib.dom.d.ts`, 2.35 MB | `cal.com.tsx`, 1.06 MB | `react.js`, 0.07 MB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Amy | 9.7 MiB | 3.4 MiB | 1.7 MiB | 1.6 MiB | 0.2 MiB |
+| Amy | 9.7 MiB | 3.5 MiB | 1.7 MiB | 1.6 MiB | 0.2 MiB |
 | Amy with `check` | 10.0 MiB | 3.6 MiB | 1.7 MiB | 1.7 MiB | 0.2 MiB |
 | SWC Next | 20.1 MiB | 6.5 MiB | 3.1 MiB | 4.1 MiB | 0.4 MiB |
 | Yuku | 45.2 MiB | 15.0 MiB | 6.9 MiB | 7.1 MiB | 0.5 MiB |

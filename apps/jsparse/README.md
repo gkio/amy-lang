@@ -86,7 +86,7 @@ Names, numbers and texts stay as they were written. `unescaped(source)` from `ch
 
 It stops at the first mistake. `check` goes through the finished tree and finds what depends on something further away:
 strict code, `break` without a loop, `await` where nothing can wait, private names, regular expressions, and where TypeScript
-allows its modifiers and declarations. It needs three quarters of the time of `parse`. Bundlers and others who trust their
+allows its modifiers and declarations. It needs 50 to 70 % of the time of `parse`. Bundlers and others who trust their
 programs can leave it out.
 
 **Not covered:** what needs scopes, such as a name that is declared twice, and what needs types. Of the 4,802 wrong programs in
