@@ -435,7 +435,7 @@ amy record --more app.amy large.json     # adds another run
 amy build --recorded app.amy -o app
 ```
 
-Formatting JSON takes up to a quarter fewer cycles then, and reading it a tenth. But some programs with a single busy loop get slower,
+Formatting JSON takes up to a quarter fewer cycles then. But some programs get slower, mostly those with a single busy loop,
 so [measure](BENCHMARKS.md#another-clang-and-recorded-runs) with `amy profile compare`. After a change of the program, the recording does not fit any
 more: `amy build --recorded` says so and builds nothing. It also has to run in the same folder. It needs `llvm-profdata`, which comes with Xcode, or on Linux with the package
 `llvm`. A program that is stopped, as with Ctrl+C, leaves nothing recorded.
