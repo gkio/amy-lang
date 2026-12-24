@@ -616,7 +616,7 @@ Light tasks: 131,176 → 147,792 (`main`: 143,696), since time limits are part o
 **The compiler** has 5,224,560 → 6,253,432 bytes (`main`: 5,738,312). To check a program and write its IR, it needs about 0.5 MiB more than `main`: 12.8 → 13.3 MiB and 128 → 140 ms for `examples/calls`, 7.3 → 8.0 MiB and 36 → 38 ms for `hello`.
 
 **On a quiet computer.** `benchmarks/compare.py` ran in CI (AMD EPYC, 15 runs in turns) with `0cfd03f` and `71089cd`, which has this work and some more of `main`. On
-average, programs are 1.01× slower: `lines` is 1.08× faster, `sieve` 1.10×, `strings` 1.09× and `matrix` 1.03× slower, and the other five have no clear change. The three loops
-in which `sieve` spends its time have the same machine code at the same places with `4c1041c` and with `54a1d44`, so they are not the reason. It is not known.
+average, programs are 1.01× slower: `lines` is 1.08× faster, `sieve` 1.10×, `strings` 1.09× and `matrix` 1.03× slower, and the other five have no clear change. The LLVM IR
+of `sieve` and `strings` themselves is the same as before, and only library functions around them changed. The reason is not known, see [#42](https://github.com/gkio/amy-lang/issues/42).
 
 **macOS.** CI runs all tests on an ARM processor there, and all pass since `71089cd`. **Not run:** Linux on ARM.
