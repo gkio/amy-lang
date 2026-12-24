@@ -73,6 +73,7 @@ amy run hello.amy
 
 | Command | |
 | --- | --- |
+| `amy -e 'print(2 + 3)'` | run a snippet once and print `5`. Relative imports start in the current directory. Arguments after the code go to `args()`. |
 | `amy run file.amy [args]` | compile if anything changed, and run: about 50 ms after a change, 8 ms without one |
 | `amy watch file.amy [args]` | run again whenever a file of the program changes; does not optimize, to start sooner |
 | `amy test [file or folder]` | [run tests](#tests-in-amy): a file, or every `*.test.amy` in a folder and those inside it |

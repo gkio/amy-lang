@@ -4,7 +4,7 @@ mod watch;
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
-use amy_driver::{cache, clang};
+use amy_driver::{Input, cache, clang};
 use amy_driver::loader::Loads;
 use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -19,6 +19,7 @@ use std::process::ExitCode;
 static HEAP: heap::Heap = heap::Heap;
 
 const USAGE: &str = "usage:
+  amy -e <code> [args...]          run Amy code once without a source file
   amy run <file.amy> [args...]     compile if anything changed, and run
   amy watch <file.amy> [args...]   run, and again whenever a file of the program changes. It compiles
                                    without optimizing, to start sooner
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
     let mode = match args.get(1) {
+        _ if args.first() == Some(&"-e") => Mode::Fast,
         Some(&"--sanitize") => Mode::Sanitized,
         Some(&"--sanitize=thread") => Mode::Races,
         _ => Mode::Fast,
@@ -50,7 +52,8 @@ fn main() -> ExitCode {
         // Not for people: how `run` and `watch` start what they compiled.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["load", ref program @ ..] if !program.is_empty() => object::run(program).map(|never| match never {}),
-        ["run", file, ref rest @ ..] => run(file, mode, rest).map(|never| match never {}),
+        ["-e", text, ref rest @ ..] => run(Input::Eval(text), mode, rest).map(|never| match never {}),
+        ["run", file, ref rest @ ..] => run(Input::File(file), mode, rest).map(|never| match never {}),
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
         ["test"] => amy_test_runner::test(None, soon),
         ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
@@ -82,7 +85,7 @@ fn main() -> ExitCode {
 }
 
 fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
-    on_big_stack(|| amy_driver::compile(file, mode, loads))
+    on_big_stack(|| amy_driver::compile(Input::File(file), mode, loads))
 }
 
 fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
@@ -90,8 +93,8 @@ fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
     clang::finish(clang::start(&mut clang::command(mode), output, &libraries)?, &ir)
 }
 
-fn run(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
-    let compiled = compile(file, mode, &mut Vec::new())?;
+fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
+    let compiled = on_big_stack(|| amy_driver::compile(input, mode, &mut Vec::new()))?;
     let mut program = cache::Programs::new(mode)?.program(&compiled)?;
     // Returns only if the program cannot take the place of this process.
     let error = program.args(args).exec();

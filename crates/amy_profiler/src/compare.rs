@@ -173,7 +173,7 @@ fn executable(program: &str, place: &Path) -> Result<(PathBuf, u64), Failure> {
         let bytes = std::fs::read(&path).map_err(|e| Failure::usage(format!("cannot read {program}: {e}")))?;
         return Ok((path, cache::hash(&bytes)));
     }
-    let generated = amy_common::stack::on_big_stack(|| amy_driver::compile(program, Mode::Fast, &mut Vec::new())).map_err(|report| Failure::new(Kind::Build, report))?;
+    let generated = amy_common::stack::on_big_stack(|| amy_driver::compile(amy_driver::Input::File(program), Mode::Fast, &mut Vec::new())).map_err(|report| Failure::new(Kind::Build, report))?;
     folder("runs")?;
     compiled(clang::start(&mut clang::command(Mode::Fast), place, &generated.libraries).map_err(Failure::tool)?, &generated.ir)?;
     Ok((place.into(), cache::hash(&generated.ir)))

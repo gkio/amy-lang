@@ -10,10 +10,18 @@ use amy_codegen::{Mode, Generated};
 use crate::loader::{Loader, Loads};
 use std::path::Path;
 
-/// Compiles the program starting at `path` to LLVM IR, or returns the full error report.
-pub fn compile(path: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
+pub enum Input<'a> {
+    File(&'a str),
+    Eval(&'a str),
+}
+
+/// Compiles the program to LLVM IR, or returns the full error report.
+pub fn compile(input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     let mut loader = Loader::default();
-    let entry = loader.load(Path::new(path));
+    let entry = match input {
+        Input::File(path) => loader.load(Path::new(path)),
+        Input::Eval(text) => loader.eval(text).map_err(|d| loader.report(&d)),
+    };
     loads.append(&mut loader.loads);
     let files = loader.files(&[Entry::whole(entry?)], false)?;
     Ok(amy_codegen::generate(&files.check()?, files.sources, mode))
