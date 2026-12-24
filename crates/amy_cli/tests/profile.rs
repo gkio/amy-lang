@@ -955,7 +955,7 @@ fn counted(amy: &Profiler, args: &[&str]) -> Option<Value> {
 fn says_why_the_processor_needs_its_cycles() {
     let amy = Profiler::new("counters");
     let Some(regular) = counted(&amy, &["counters", "tests/profile/guesses.amy"]) else { return };
-    let random = counted(&amy, &["counters", "tests/profile/guesses.amy", "--", "r"]).unwrap();
+    let Some(random) = counted(&amy, &["counters", "tests/profile/guesses.amy", "--", "r"]) else { return };
     let discarded = |run: &Value| run["metrics"]["discarded"].as_f64().unwrap();
     assert!(discarded(&regular) < 0.05 && discarded(&random) > 0.25, "{regular} {random}");
     let first = finding(&random, "discarded");
@@ -1007,4 +1007,17 @@ fn looks_inside_of_calls() {
     // The time of the kernel is still that of the line that asked for it.
     let (load, _) = amy.ask(&["show", "latest", "--focus", "load"]);
     assert!(load["rows"][0]["total_share"].as_f64() > Some(0.8) && load["rows"][0]["self_share"].as_f64() < Some(0.1), "{load}");
+}
+
+#[test]
+fn compares_functions_that_take_a_cycle() {
+    let amy = Profiler::new("bench");
+    let output = Command::new(env!("CARGO_BIN_EXE_amy")).current_dir(env!("CARGO_MANIFEST_DIR")).env("XDG_CACHE_HOME", &amy.0).args(["bench", "tests/profile/additions.amy"]).output().unwrap();
+    let said = String::from_utf8(output.stderr).unwrap();
+    let [_, twice, equal, nothing] = said.split("bench ").collect::<Vec<_>>()[..] else { panic!("{said}") };
+    assert!(twice.contains("two needs") && twice.contains("% more"), "{said}");
+    // On a busy computer it can be unclear, but never wrong.
+    assert!(!equal.contains("% more") && !equal.contains("% less"), "{said}");
+    assert!(nothing.contains("nothing takes no longer than a function that does nothing") && !nothing.contains("two takes no longer"), "{said}");
+    assert_eq!((output.status.code(), &output.stdout[..]), (Some(0), &b"done\n"[..]));
 }

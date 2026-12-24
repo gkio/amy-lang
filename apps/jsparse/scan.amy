@@ -141,7 +141,7 @@ export struct Parser {
 
   /// Looks at the next part of the text.
   mut fill(at: i64) {
-    __rarely()
+    __apart()
     const base = at & ~63
     const left = this.size - base
     this.base = base
@@ -595,7 +595,7 @@ export struct Parser {
 
   /// Stops at the first error: everything behind it is taken as the end of the text, so that all functions return soon.
   mut fail(message: string, at: i64) {
-    __rarely()
+    __apart()
     if (this.tree.problem == null) this.tree.problem = { message, at }
     this.token = Token.End
     this.start = this.size

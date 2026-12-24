@@ -9,6 +9,11 @@ pub const MODULES: &[(&str, &str)] = &[
     ("audio/system", include_str!("audio/system.linux.amy")),
     #[cfg(not(target_os = "linux"))]
     ("audio/system", include_str!("audio/system.macos.amy")),
+    ("bench", include_str!("bench.amy")),
+    #[cfg(target_os = "linux")]
+    ("bench/system", include_str!("bench/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("bench/system", include_str!("bench/system.macos.amy")),
     ("cleanup", include_str!("cleanup.amy")),
     ("cleanup/registry", include_str!("cleanup/registry.amy")),
     ("clock", include_str!("clock.amy")),
@@ -46,6 +51,30 @@ pub const MODULES: &[(&str, &str)] = &[
     ("channels", include_str!("channels.amy")),
     ("net", include_str!("net.amy")),
     ("net/sockets", include_str!("net/sockets.amy")),
+    ("ui", include_str!("ui.amy")),
+    ("ui/edit", include_str!("ui/edit.amy")),
+    ("ui/events", include_str!("ui/events.amy")),
+    #[cfg(target_os = "linux")]
+    ("ui/fonts", include_str!("ui/fonts.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/fonts", include_str!("ui/fonts.macos.amy")),
+    #[cfg(target_os = "linux")]
+    ("ui/gpu", include_str!("ui/gpu.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/gpu", include_str!("ui/gpu.macos.amy")),
+    ("ui/image", include_str!("ui/image.amy")),
+    ("ui/layout", include_str!("ui/layout.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/objc", include_str!("ui/objc.macos.amy")),
+    ("ui/paint", include_str!("ui/paint.amy")),
+    ("ui/state", include_str!("ui/state.amy")),
+    #[cfg(target_os = "linux")]
+    ("ui/system", include_str!("ui/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/system", include_str!("ui/system.macos.amy")),
+    ("ui/text", include_str!("ui/text.amy")),
+    ("ui/theme", include_str!("ui/theme.amy")),
+    ("ui/tree", include_str!("ui/tree.amy")),
     ("threads", include_str!("threads.amy")),
     ("threads/light", include_str!("threads/light.amy")),
     ("threads/pool", include_str!("threads/pool.amy")),

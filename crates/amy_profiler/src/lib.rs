@@ -3,6 +3,7 @@
 //! It is made for programs that read it, such as coding agents. Each command prints one JSON object of a bounded size
 //! and keeps the rest, so that more questions need no new run. `docs/profiler.md` explains it, and `help.rs` is what
 //! all names and numbers are defined by.
+mod bench;
 mod check;
 mod collect;
 mod compare;
@@ -28,6 +29,7 @@ mod tables;
 #[cfg(target_os = "macos")]
 mod xctrace;
 
+pub use bench::bench;
 use collect::{Collect, Input, Output};
 use recording::Recording;
 use serde_json::{Value, json};

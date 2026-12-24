@@ -1,0 +1,12 @@
+//! The smallest program with a window: `amy run examples/ui/counter.amy`.
+import { button, row, text, window } from "ui"
+
+let count = 0
+
+try window("Counter") {
+  text(`Count: ${count}`)
+  row {
+    if (button("Add one")) count++
+    if (button("Reset")) count = 0
+  }
+}

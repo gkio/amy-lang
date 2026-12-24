@@ -25,7 +25,7 @@ A crate uses only crates from lines below its own, which `cargo` makes sure of:
 | Crate | Job |
 | --- | --- |
 | `amy_cli` | the command `amy`, `amy watch`, and in `crates/amy_cli/tests/` all tests that run the command |
-| `amy_lsp`, `amy_profiler`, `amy_test_runner` | what `amy lsp`, `amy profile` and `amy test` do. They do not know each other |
+| `amy_lsp`, `amy_profiler`, `amy_test_runner` | what `amy lsp`, `amy profile` with `amy bench`, and `amy test` do. They do not know each other |
 | `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` |
 | `amy_driver` | reads files and their imports, runs the steps, calls `clang`, keeps built programs |
 | `amy_codegen` | typed tree to LLVM IR |
@@ -42,6 +42,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | --- | --- |
 | **`amy_driver`** `loader.rs`, `clang.rs` | loads files and their imports; calls `clang` |
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
+| `recorded.rs` | keeps what programs did with `amy record`, for `amy build --recorded` |
 | `object.rs` | runs object files from memory on Macs with Apple's processors |
 | **`amy_cli`** `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
 | **`amy_test_runner`** `lib.rs` | compiles test files, runs them and starts again after a crash |
@@ -138,6 +139,13 @@ do the work, as more would only wait as well.
 the results so far. The compiler adds a call at the end of the file that sends this. Messages go the same way as what tests
 print, so both stay in order, and start with a random number that the runner made up. Text of a test that looks like a
 message is therefore only text. What ends too early counts as failed.
+
+**A budget is counted by the program itself, and only if it has one.** `t.within` in `std/test.amy` calls `amy_counts`, which does nothing.
+But where the checker sees this call, the code generator puts a call of `spend` in front of every `malloc`, `realloc`, `memcpy` and the
+like, and gives each small value memory of its own instead of a share of a page. `within` has a type parameter, so
+without a use it is not there, and neither is the call: all other programs stay the same, byte for byte. With a limit, the
+counter starts that far below a fixed number. So one atomic addition both counts and tells exactly one thread that it was the first
+over the limit, and that thread notes its calls. The report finds the line in the same way as for a failure.
 
 **LLVM is told what it cannot see.** Every read of the address or length of an array carries a tag, and so does
 every access to a number in an array or a struct. LLVM then knows that changing a number cannot change a
@@ -363,7 +371,8 @@ threads of a program share one list of what addresses are for.
   not, it wakes another one, which waits for the sockets from then on. Once it has found something, it asks every 0.1 ms, until nothing was
   wrong for a while. Go does the same. Short requests next to three that calculate for 3 ms each wait for 0.5 ms at most in 99 of 100 cases.
   With sockets for each thread, that was 3 ms, since a request had to wait if it belonged to a busy one. The watcher also looks at the clocks of
-  busy threads, and hands the task that a calculating one has woken to a free thread. While all threads sleep, so does this one. A
+  busy threads, and hands the task that a calculating one has woken to a free thread. While all threads sleep, so does this one, until
+  one of them wakes up or a new one is started: that one may calculate without ever having slept. A
   request that comes then has to wake it as well, which takes 3 to 7 µs of processor time.
 - *Sleeping.* A thread without tasks looks 40 times if the last thing it took from another was a new task, since more often
   follow, and else twice. Then it says that it sleeps, looks once more, and waits in `epoll` or
@@ -494,6 +503,16 @@ A page belongs to one thread, so programs that start threads use `malloc`.
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals
 and parts of strings need no copy.
 
+**Windows are described anew after each event.** `std/ui` is written in Amy, down to the calls of the system. `state.amy`
+runs the body of the window, which fills a flat list of nodes, and compares nothing: a pass over the settings panel takes
+3.5 µs on an M1 Max (`benchmarks/ui/pass.amy`), of 8,300 between two pictures at 120 Hz. `layout.amy` gives each node a place in four walks over the list,
+without knowing anything about fonts or screens. `paint.amy` turns nodes into quads of 80 bytes: boxes, letters, lines
+and shadows are all the same to the graphics processor, so one call draws them. If the quads are the same as before, no
+picture is made. What has to survive a pass, such as how far something is scrolled, is in slots that are found by the
+place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu` and `system` are the only files that differ
+between systems. On macOS they call Core Text, Metal and AppKit through `objc_msgSend`, so there is no C or Objective-C
+to build, and a program without `window` links none of it.
+
 **JSON goes straight into values.** `JSON.parse` is written in Amy, in `std/json.amy`, once for each kind of type.
 `for...in` repeats its body for every field, so every struct gets a reader of its own. It expects the fields in the order
 in which they are declared, and only looks further where that is wrong. A value starts as zeros, which already are an
@@ -517,11 +536,12 @@ text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 an
 sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons. `amy_words` finds all
 bytes that a name can have, with two lookups; [`jsparse`](apps/jsparse) reads names with it.
 
-**What is seldom needed stands apart.** `__rarely()` as the first statement keeps a function out of its callers and lets it
+**What is seldom needed stands apart.** `__apart()` as the first statement keeps a function out of its callers and lets it
 save nearly all registers itself (`preserve_mostcc`), so that a loop with such a call in it does not have to. A condition in
 front of such a call counts as seldom true, and what it leads to is put out of the way. `push` grows an array like this. The
 function is not `cold` for LLVM: the first `push` to a new array always calls it, and then all code around that would be cold
-too, which cost a sieve 15 %. `__inline()` always builds a function in, and `__noInline()` never does. Only `std/` and
+too, which cost a sieve 15 %. `__rare()` does make a function `cold`, for what is hardly ever called at all, such as making the
+error of a wrong JSON text: LLVM then takes every way to it for a rare one, wherever the call stands. `__inline()` always builds a function in, and `__noInline()` never does. Only `std/` and
 programs that have measured a gain should say any of these.
 
 **Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline

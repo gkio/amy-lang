@@ -1,0 +1,15 @@
+//! How long it takes to describe the settings panel again, and to find a place for everything in it. No window is opened.
+import { now } from "clock"
+import { Screen } from "ui"
+import { Settings, settings } from "../../examples/ui/settings"
+
+const ROUNDS = 20000
+let state: Settings = {}
+let screen = new Screen(560, 620)
+screen.show(() => settings(mut state))
+const start = now()
+for (let i = 0; i < ROUNDS; i++) {
+  screen.resize(560 + i % 2, 620)
+  screen.show(() => settings(mut state))
+}
+print(`${(now() - start) / ROUNDS} ns for each of ${screen.passes()} passes`)

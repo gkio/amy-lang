@@ -63,6 +63,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
       - name: Install hyperfine and Blood
         run: |
           get() {
@@ -75,6 +76,11 @@ jobs:
           mkdir -p target/blood && tar -xzf "$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz" -C target/blood
       - run: python3 benchmarks/compare_test.py
       - run: python3 benchmarks/compare.py "$BEFORE"
+        env:
+          BEFORE: ${{ needs.last.outputs.before }}
+      - run: python3 benchmarks/instructions.py --page "$BEFORE" | tee "$GITHUB_STEP_SUMMARY"
+        # Fails if the first of the two does.
+        shell: bash
         env:
           BEFORE: ${{ needs.last.outputs.before }}
       - uses: actions/upload-artifact@v7

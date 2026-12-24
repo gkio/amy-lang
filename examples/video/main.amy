@@ -1,0 +1,34 @@
+//! A small video editor. Give it the clips: `amy run main.amy beach.mp4 city.mp4`, see `media/build.sh`. The export goes
+//! to `export.mp4`.
+import { animate, wake, window } from "ui"
+import { args, quit } from "process"
+import { Group } from "tasks"
+import { editor } from "./editor"
+import { Files, decoded, stop } from "./media"
+import { Editor } from "./state"
+
+const paths = args()
+if (paths.length == 0) {
+  printError("usage: main <clip.mp4> ...")
+  quit(2)
+}
+let state = new Editor({ number: 60, of: 1 })
+let files = new Files(state.rate, 1920, 1080)
+try {
+  for (const path of paths) state.project.files.push(files.open(path))
+  const group = new Group()
+  // Whenever something was decoded, the window looks at it.
+  group.thread(() => { while (decoded()) wake() })
+  window("Video editor", () => {
+    state.playhead = files.follow(state.project, state.playhead, state.playing)
+    if (state.playing && state.playhead >= state.project.length()) state.playing = false
+    if (state.playing) animate()
+    files.listen(state.project.files)
+    if (state.exports) files.save(mut state)
+    editor(mut state, mut files)
+  }, { width: 1280, height: 800 })
+  stop()
+} catch (error) {
+  printError(error)
+  quit(1)
+}

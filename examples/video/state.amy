@@ -1,0 +1,83 @@
+//! What the editor knows besides the project: what is chosen, where the playhead is, how the window is divided. And what it
+//! needs from whoever decodes the files.
+import { Pen } from "ui"
+import { floor, max, min } from "math"
+import { Clip, Project, between } from "./edits"
+import { Rate } from "./time"
+
+/// Draws what files show. Tests have one of their own, so they need neither files nor a decoder.
+export interface Media {
+  /// A small picture of a frame, or nothing until there is one.
+  mut thumbnail(pen: Pen, file: i64, frame: i64, x: f64, y: f64, width: f64, height: f64): void
+  /// The loudest sound between two frames, from 0 to 1.
+  loudness(file: i64, from: i64, to: i64): f64
+  /// The newest picture of the timeline. Returns which frame that is, or -1.
+  mut picture(pen: Pen, x: f64, y: f64, width: f64, height: f64): i64
+  /// The size of a title in points of the video, and the title itself.
+  mut titleSize(text: string): [f64, f64]
+  mut title(pen: Pen, x: f64, y: f64, width: f64, height: f64): void
+}
+
+export enum Drag { None, Scrub, TrimStart, TrimEnd, Clip, Title, TitleStart, TitleEnd }
+
+export struct Editor {
+  project: Project
+  rate: Rate
+  /// The size of the video.
+  size: [f64, f64] = [1920.0, 1080.0]
+  playhead: i64 = 0
+  playing: bool = false
+  /// The clip with this identity, -1 for the title, or 0.
+  chosen: i64 = 0
+  search: string = ""
+  /// The file that is chosen in the list.
+  file: i64 = -1
+
+  // The parts of the window.
+  bin: f64 = 250.0
+  inspector: f64 = 230.0
+  lower: f64 = 290.0
+  design: i64 = 0
+
+  // The timeline: points for each frame, how far it is scrolled, and how wide it is.
+  scale: f64 = 2.0
+  left: f64 = 0.0
+  width: f64 = 0.0
+
+  // What the pointer holds, where it took it, and what that was like before.
+  drag: Drag = Drag.None
+  grip: f64 = 0.0
+  gripY: f64 = 0.0
+  moved: bool = false
+  before: Clip
+  title: [f64, f64] = [0.0, 0.0]
+  snapped: i64 = -1
+
+  /// Whether somebody wants the video as a file, and what became of it.
+  exports: bool = false
+  message: string = ""
+
+  static new(rate: Rate): Editor { return { project: new Project(), rate, before: { id: 0, file: 0, from: 0, length: 0 } } }
+
+  /// `at` is what stays where it is, in points from the start of the timeline.
+  mut zoom(by: f64, at: f64) {
+    const old = this.scale
+    this.scale = max(0.005, min(old * by, 24.0))
+    this.left = (this.left + at) / old * this.scale - at
+  }
+}
+
+/// Moves the playhead, and stops playing.
+export function go(mut editor: Editor, frame: i64) {
+  editor.playing = false
+  editor.playhead = between(frame, 0, editor.project.length())
+}
+
+/// Which part of something from `left` to `right` is at `x`: 1 for its start, 2 for its end, 3 for the middle, or 0.
+/// `after` is how far behind its end still counts.
+export function edge(x: f64, left: f64, right: f64, after: f64): i64 {
+  if (x < left || x >= right + after) return 0
+  const near = min(8.0, (right - left) / 4.0)
+  if (x < left + near) return 1
+  return x >= right - near ? 2 : 3
+}

@@ -25,8 +25,9 @@ import pictures
 RUNS = int(os.environ.get("RUNS", "15"))
 # Other languages are much slower than a change of Amy is large, so a few runs are enough.
 OTHER_RUNS = 3
-# Less than 2 % can also come from where the code ends up in memory.
+# Less than 2 % can also come from where things end up in memory.
 THRESHOLD = 0.02
+VERSIONS = ("before", "now", "amy")
 # How to ask for the version of the other languages.
 LANGUAGES = {"bun": "bun --version", "rust": "rustc --version", "blood": "blood --version", "go": "go version", "zig": "zig version"}
 COMPILER = ["crates", "std", "Cargo.toml", "Cargo.lock", ":!crates/*/tests/*"]
@@ -62,11 +63,23 @@ def build_before(commit):
     if not compiler.exists():
         # Not inside this folder, where cargo would take it for a part of this workspace.
         with tempfile.TemporaryDirectory() as source:
-            run("tar", "-x", "-C", source, input=run("git", "archive", commit))
+            # `-m` makes the files new. With the time of the commit, cargo would take them for those of an earlier build.
+            run("tar", "-x", "-m", "-C", source, input=run("git", "archive", commit))
             run("cargo", "build", "--release", "--quiet", "--locked", "--target-dir", out / "cargo", cwd=source)
         compiler.parent.mkdir(exist_ok=True)
         shutil.copy(out / "cargo/release/amy", compiler)
     return compiler
+
+
+def aligned():
+    """The environment with a clang that starts functions and loops at multiples of 64 bytes.
+
+    Otherwise a change of one function moves all code after it, and that alone made `sieve` 15 % slower on one processor and
+    `matrix` 17 % faster on another (#42)."""
+    clang = out / "aligned"
+    clang.write_text(f'#!/bin/sh\nexec {shlex.quote(os.environ.get("AMY_CLANG", "clang"))} "$@" -falign-loops=64 -mllvm -align-all-functions=6\n')
+    clang.chmod(0o755)
+    return {**os.environ, "AMY_CLANG": str(clang)}
 
 
 def version(language):
@@ -91,25 +104,29 @@ def build_other(language, source, program):
             run("blood", "build", "--lto", "thin", "-o", program, cwd=project, env={**os.environ, "HOME": project})
 
 
-def build(name, before, now):
-    """The commands that run one program, after checking that all print the same."""
+def build(name, before, now, alike):
+    """The commands that run one program, after checking that all print the same.
+
+    `before` and `now` have aligned code, from `alike`, and are only for each other. `amy` is what `amy build` makes now, for comparing it
+    with other languages."""
     source = root / f"benchmarks/{name}/{name}"
     # The same file name for all, since a program for macOS contains its name: equal programs are then equal byte for byte.
     others = [language for language, ask in LANGUAGES.items() if shutil.which(ask.split()[0])]
-    built = {who: out / who / name for who in ("before", "now")}
+    built = {who: out / who / name for who in VERSIONS}
     built |= {language: out / f"{language}-{version(language)}" / name for language in others if language != "bun"}
     for program in built.values():
         program.parent.mkdir(exist_ok=True)
-    run(now, "build", f"{source}.amy", "-o", built["now"])
+    run(now, "build", f"{source}.amy", "-o", built["amy"])
+    run(now, "build", f"{source}.amy", "-o", built["now"], env=alike)
     try:
-        run(before, "build", f"{source}.amy", "-o", built["before"])
+        run(before, "build", f"{source}.amy", "-o", built["before"], env=alike)
     except subprocess.CalledProcessError:
         print(f"{name}: left out, since the earlier Amy cannot compile it")
         return None
     for language in others:
         if language != "bun":
             build_other(language, source.with_suffix(".rs" if language == "rust" else f".{language}"), built[language])
-    commands = {who: [str(built[who])] if who in built else ["bun", f"{source}.js"] for who in ("before", "now", *others)}
+    commands = {who: [str(built[who])] if who in built else ["bun", f"{source}.js"] for who in (*VERSIONS, *others)}
     if (make := source.with_name("input.py")).exists():
         text = out / f"{name}.txt"
         if not text.exists():
@@ -129,7 +146,7 @@ def measure(programs):
     for turn in range(RUNS):
         print(f"\rRound {turn + 1} of {RUNS}", end="", flush=True)
         others = turn * OTHER_RUNS % RUNS < OTHER_RUNS
-        order = [(name, who) for name, commands in programs.items() for who in commands if others or who in ("before", "now")]
+        order = [(name, who) for name, commands in programs.items() for who in commands if others or who in VERSIONS]
         if turn % 2:
             order.reverse()
         with tempfile.NamedTemporaryFile(suffix=".json") as file:
@@ -178,8 +195,8 @@ def headline(rows):
 
 
 def averages(rows):
-    """How much longer the other languages take than Amy now, also as a geometric mean."""
-    return {language: statistics.geometric_mean(row["times"][language] / row["times"]["now"] for row in rows)
+    """How much longer the other languages take than Amy, also as a geometric mean."""
+    return {language: statistics.geometric_mean(row["times"][language] / row["times"]["amy"] for row in rows)
             for language in LANGUAGES if language in rows[0]["times"]}
 
 
@@ -211,7 +228,7 @@ def page(rows, before, now):
     ratios = listed([f"{name} {ratio:.2f}" for name, ratio in zip(names, others.values())])
     versioned = [f"{language.title()} {version(language)}" for language in others]
     table = "\n".join(f"| {row['title']} | " + " | ".join(show(row["times"][who]) for who in ("before", "now")) + f" | {row['verdict']} | "
-                      + " | ".join(show(row["times"][language]) for language in others) + " |" for row in rows)
+                      + " | ".join(show(row["times"][who]) for who in ("amy", *others)) + " |" for row in rows)
     today = date.today()
     return f"""# {headline(rows)}
 
@@ -219,17 +236,18 @@ def page(rows, before, now):
 
 <p align="center">
   <i>Shorter is better. {processor()}, {today.day} {today:%B %Y}, {RUNS} runs each, before and now in turns.<br>
-  Before is <code>{before}</code>, now is {now}.</i>
+  Before is <code>{before}</code>, now is {now}.<br>
+  Both have functions and loops at multiples of 64 bytes, so that code which only moved does not count as a change.</i>
 </p>
 
 ## Against {listed(names)}
 
 {picture("compare-average", f"Bars with how long each language takes, where Amy is 1: {ratios}.")}
 
-{picture("compare-languages", f"Bars with the time of each program in Amy, in Amy before, and in {listed(names)}.")}
+{picture("compare-languages", f"Bars with the time of each program in Amy and in {listed(names)}.")}
 
 <p align="center">
-  <i>Shorter is better, and each program has its own scale.<br>
+  <i>Shorter is better, and each program has its own scale. This is Amy as <code>amy build</code> makes it.<br>
   {listed(versioned)} ran {min(OTHER_RUNS, RUNS)} times each.<br>
   The average is a geometric mean of these programs and not a general ranking.
   <a href="../BENCHMARKS.md#rules">Not every language does the same checks.</a></i>
@@ -238,8 +256,8 @@ def page(rows, before, now):
 <details>
 <summary>The same numbers as a table</summary>
 
-| | Before | Now | | {" | ".join(names)} |
-| --- | ---: | ---: | --- |{" ---: |" * len(others)}
+| | Before | Now | | Amy | {" | ".join(names)} |
+| --- | ---: | ---: | --- | ---: |{" ---: |" * len(others)}
 {table}
 
 </details>
@@ -252,7 +270,8 @@ def main():
     print(f"Building Amy as it is now and as it was in {before}")
     with ThreadPoolExecutor(4) as pool:
         compilers = [job.result() for job in (pool.submit(build_before, before), pool.submit(build_now))]
-        built = list(pool.map(lambda name: build(name, *compilers), pictures.BENCHMARKS))
+        alike = aligned()
+        built = list(pool.map(lambda name: build(name, *compilers, alike), pictures.BENCHMARKS))
     programs = {name: commands for name, commands in zip(pictures.BENCHMARKS, built) if commands}
     times = measure(programs)
     rows = sorted((compare(name, times[name], programs[name]) for name in programs), key=lambda row: row["ratio"])

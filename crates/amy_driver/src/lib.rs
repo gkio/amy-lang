@@ -1,6 +1,7 @@
 //! Runs the steps from a source file to a program.
 pub mod cache;
 pub mod clang;
+pub mod recorded;
 pub mod loader;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod object;

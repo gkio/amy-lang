@@ -1,0 +1,9 @@
+import { compare } from "bench"
+
+function one(n: i64): i64 { return n + 7 }
+function two(n: i64): i64 { return (n + 7) ^ 3 }
+
+compare("one", one, "two", two)
+compare("one", one, "other", n => n + 9)
+compare("nothing", n => n, "two", two)
+print("done")

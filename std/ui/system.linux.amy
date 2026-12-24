@@ -1,0 +1,8 @@
+//! Windows of Linux. `system.macos.amy` has the same functions for macOS.
+// ponytail: only says that they are missing; everything that needs no window works.
+
+export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, width: f64, height: f64): Ptr<Error> throws {
+  throw new Error("Amy cannot open windows on Linux yet", "ENOSYS");
+}
+
+export function wakeAll() {}

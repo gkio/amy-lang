@@ -1,0 +1,7 @@
+//! Shows the settings panel: `amy run examples/ui/panel.amy`.
+import { window } from "ui"
+import { Settings, settings } from "./settings"
+
+let state: Settings = {}
+try window("Settings", { width: 560 }) { settings(mut state) }
+print(`Goodbye, ${state.name}!`)

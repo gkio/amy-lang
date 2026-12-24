@@ -165,5 +165,5 @@ Percentages are the cycles for `typescript.js` compared with those of SWC Next, 
 | Building more functions into others in general | 3 to 10 % less time, but a program of 820 instead of 358 KB: not taken |
 | Letting LLVM know from a run which way each condition goes | 82 to 91 % in four files, 76 % in `react.js`: Amy cannot do that yet, see [#31](https://github.com/gkio/amy-lang/issues/31) |
 
-What helped in the language itself, for all programs: `amy_words`, `__rarely()` and `__inline()`, see
+What helped in the language itself, for all programs: `amy_words`, `__apart()` and `__inline()`, see
 [ARCHITECTURE.md](../../ARCHITECTURE.md).

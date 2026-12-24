@@ -187,7 +187,10 @@ export function isPlain(from: Ptr<u8>, size: i64, start: i64, end: i64): bool {
     const isInteger = others == 0 && length > sign
     const isDecimal = (others & others - 1) == 0 && part[sign + (point & 31)] == "." && point > 0 && sign + point + 1 < length
     // Nothing comes after a 0 at the start but a point.
-    if ((isInteger || isDecimal) && (part[sign] != "0" || (digits & 2) == 0 || length == sign + 1)) return true
+    const isWrong = part[sign] == "0" && (digits & 2) != 0 && length != sign + 1
+    // Calculated, since LLVM would ask about each kind on its own. Where integers and decimals alternate, the processor
+    // cannot guess the answers to that.
+    if (((isInteger as i64 | isDecimal as i64) & ~(isWrong as i64)) != 0) return true
   }
   const checked = try endOfPlain(from, size, start) catch -1
   return checked == end

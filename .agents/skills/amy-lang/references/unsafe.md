@@ -16,7 +16,8 @@ export function checksum(text: string): u64 {
 
 | | |
 | --- | --- |
-| `extern function name(a: i32, b: Ptr<u8>): i64` | declares it. Numbers, `bool`, enums and pointers go in and out, no structs. `void` for nothing |
+| `extern function name(a: i32, b: Ptr<u8>): i64` | declares it. Numbers, `bool`, enums, pointers and an `extern struct` go in and out. `void` for nothing |
+| `extern struct Point { x: i32, y: i32 }` | has its fields where C has them. C gets a copy, or for a parameter `mut p: Point` the address, as for `Point *p`. In it: numbers, `bool`, pointers, `T[4]` and other such structs |
 | `extern function printf(format: Ptr<u8>, ...): i32` | any number of arguments; give each its type: `25 as i32` for `%d`, an `i64` for `%lld` |
 | `extern function abs as magnitude(n: i32): i32` | calls it `magnitude` here; so one function of C can be declared with several types |
 | `extern library "z"`, `extern framework "AudioToolbox"` | only the name; the linker also looks into `LIBRARY_PATH` |
@@ -28,7 +29,7 @@ export function checksum(text: string): u64 {
   `const path = "/tmp/x\0"`, `const bytes = path.bytes()`, then `__address(bytes[0])`.
 - **A buffer that C fills** is an array with items, not only with room: `push` zeros first, then pass `__address(buffer[0])` and
   `buffer.length`.
-- **A struct for C** needs its fields sorted from large to small, because Amy stores them like that. Pass its address.
+- **A struct for C** has to be an `extern struct`: others store their largest fields first. Nothing compares it with the one in C.
 - **Errors**: C says by its result that it failed. Then, before anything else, `throw systemError("cannot open", path)` from
   `"system"`: it finds the reason itself, as in `cannot open x.txt: No such file or directory` with the code `ENOENT`.
 - **Free what C gives you** in `mut drop()` of a struct that holds the pointer. A struct with a `Ptr` cannot go to another thread.
@@ -43,7 +44,24 @@ print(xs)                                              // [1, 2, 3]
 
 A function for C can use no variables around it. Pass a pointer through the `data` parameter that C libraries have for this.
 
-Bytes to text, for example after decoding:
+## Libraries for C
+
+An `extern function` with a body is one that C can call by its name:
+
+```ts
+extern struct Point { x: i32, y: i32 }
+extern function turned(p: Point): Point { return { x: -p.y, y: p.x } }
+
+print(turned({ x: 3, y: 4 }).x)                        // -4
+```
+
+It takes and returns what C functions can, and cannot fail. `amy build --library shapes.amy` makes `libshapes.so`, or
+`libshapes.dylib` on macOS, of all such functions in the file and in what it imports. That file has no statements at the top
+level. There is no header: declare the functions in C yourself.
+
+## Bytes to text
+
+For example after decoding:
 
 ```ts
 function textOf(bytes: u8[]): string {

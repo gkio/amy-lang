@@ -337,7 +337,7 @@ export struct Tree {
     if (size >= LONG) this.addLong(node, end)
   }
   mut addLong(node: i64, end: i64) {
-    __rarely()
+    __apart()
     this.long.push({ node: node as u32, end: end as u32 })
   }
   /// Forgets all nodes from this one on.

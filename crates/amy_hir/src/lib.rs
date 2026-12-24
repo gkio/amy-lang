@@ -121,9 +121,11 @@ pub enum Intrinsic {
     Address,
     /// Keeps the enclosing function out of its callers.
     NoInline,
-    /// The same, and callers expect not to need it. It leaves nearly all registers as they are, so they do not have to
-    /// save what they keep there.
-    Rarely,
+    /// The same, and says that the enclosing function is hardly ever called, so that its callers are made for the other ways.
+    Rare,
+    /// For what a busy caller needs now and then, and sometimes always the first time. It leaves nearly all registers as they
+    /// are, so that callers do not have to save what they keep there, and a condition in front of a call is seldom true.
+    Apart,
     /// Puts the enclosing function into all of its callers.
     Inline,
     /// The address of the function that a call would run, for another thread. The arguments only say which one it is.

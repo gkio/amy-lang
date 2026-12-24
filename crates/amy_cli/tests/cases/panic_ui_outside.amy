@@ -1,0 +1,11 @@
+import { Screen, button, text } from "ui"
+
+function body() { if (button("Go")) print("gone") }
+
+let screen = new Screen(100, 100)
+screen.show(() => body())
+screen.click("Go")
+screen.show(() => body())
+//= gone
+text("nowhere")
+//! 10: `text` only works in the body of a window

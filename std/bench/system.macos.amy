@@ -1,0 +1,12 @@
+//! What macOS counts. `system.linux.amy` has the same function for Linux.
+extern function getpid(): i32;
+extern function proc_pid_rusage(process: i32, version: i32, information: Ptr<i64>): i32;
+
+/// The cycles that this process has needed so far, or 0 if the processor does not say, as in a virtual machine.
+export function cycles(): i64 {
+  let information: i64[] = [];
+  // `struct rusage_info_v4` is 37 numbers long.
+  for (let i = 0; i < 64; i++) information.push(0);
+  unsafe { proc_pid_rusage(getpid(), 4, __address(information[0])); }
+  return information[32];
+}

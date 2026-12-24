@@ -16,6 +16,15 @@ it is now, next to Bun, Rust, Blood, Go and Zig. [`benchmarks/COMPARE.md`](bench
 slower each became. It compares with the last commit, or with the one that you name: `benchmarks/compare.py f599fa6`. On
 main, GitHub does that after each merge that passed CI, on one of its Linux computers.
 
+For before and now, clang puts functions and loops at multiples of 64 bytes. Otherwise a change of one function moves the
+code after it, and that alone made finding primes 11 to 15 % slower on some processors ([#42](https://github.com/gkio/amy-lang/issues/42)).
+Next to other languages, Amy is what `amy build` makes, without that.
+
+`benchmarks/instructions.py` does the same with the number of instructions, also for reading and writing JSON. That number hardly
+depends on the computer, so it shows changes that times hide. GitHub adds it to the page. The change that made reading JSON
+slower in [#16](https://github.com/gkio/amy-lang/issues/16) only shows on a Mac: +14 % for `citm_catalog` there and nothing on
+Linux, so run it on both.
+
 ## Rules
 
 - The same algorithm in every language, written the way it normally would be there. Where an expert would write it
@@ -1005,6 +1014,67 @@ Bun needs the least memory: it does all on one core, while Amy compiles on all o
 **What Amy's time goes to.** With a single test, about 1 ms to find it and to start the process that runs it, 1.5 for reading the standard
 library, 2 for checking, 2 for making machine code, and the rest for starting and ending processes. Most of that is for the standard library that
 a test needs, not for the test. Every thread does it again, which is why 1,000 tests do not take much longer in one file than in 100.
+
+## Another clang, and recorded runs
+
+`benchmarks/clang.py` builds the same programs in other ways and compares their processor cycles: with LLVM 22.1.8 from
+Homebrew in place of Apple's clang 21, with a [recorded run](README.md#faster-with-a-recorded-run), and with both. The least
+of 9 runs in turns on an M1 Max. A difference below 2 % says nothing: the same program measured twice differs by as much.
+What was recorded is other input than what is measured, where a program takes any: other JSON files, other texts, other
+TypeScript.
+
+| | Cycles | LLVM 22 | Recorded | Both | Size | Size, recorded |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Calling functions | 372 M | same | same | **−8.7 %** | 53 KB | 53 KB |
+| Arithmetic | 424 M | same | same | same | 53 KB | 53 KB |
+| Finding primes | 586 M | same | +6.4 % | +25.3 % | 52 KB | 36 KB |
+| Sorting numbers | 1,171 M | same | same | same | 53 KB | 52 KB |
+| Multiplying matrices | 142 M | same | +10.9 % | same | 52 KB | 52 KB |
+| Building texts | 116 M | same | **−27.8 %** | **−27.4 %** | 52 KB | 52 KB |
+| Printing lines | 100 M | same | **−2.7 %** | **−3.5 %** | 34 KB | 34 KB |
+| Searching and replacing | 188 M | same | +7.9 % | same | 52 KB | 52 KB |
+| Counting words | 60 M | +15.2 % | **−2.2 %** | +14.5 % | 34 KB | 34 KB |
+| Reading `twitter` | 152 M | **−5.7 %** | +8.6 % | +6.4 % | 491 KB | 725 KB |
+| Writing `twitter` | 64 M | same | **−5.9 %** | **−6.2 %** | 491 KB | 725 KB |
+| Reading `citm_catalog` | 236 M | same | **−3.5 %** | **−4.3 %** | 167 KB | 217 KB |
+| Writing `citm_catalog` | 90 M | same | same | same | 167 KB | 217 KB |
+| Reading `canada` | 306 M | same | **−9.1 %** | **−3.7 %** | 119 KB | 103 KB |
+| Writing `canada` | 234 M | same | **−8.5 %** | **−8.5 %** | 119 KB | 103 KB |
+| Formatting `twitter-irregular` | 152 M | same | **−15.6 %** | **−13.9 %** | 155 KB | 154 KB |
+| Formatting `twitter-irregular`, 80 columns | 681 M | same | same | same | 155 KB | 154 KB |
+| Formatting `github_events` | 107 M | same | **−15.0 %** | **−14.5 %** | 155 KB | 154 KB |
+| Formatting `github_events`, 80 columns | 167 M | same | **−28.8 %** | **−27.4 %** | 155 KB | 154 KB |
+| Formatting `instruments` | 165 M | **−2.4 %** | **−17.0 %** | **−16.6 %** | 155 KB | 154 KB |
+| Formatting `instruments`, 80 columns | 192 M | same | **−15.1 %** | **−14.9 %** | 155 KB | 154 KB |
+| Formatting `gsoc-2018` | 100 M | same | **−5.2 %** | **−6.0 %** | 155 KB | 154 KB |
+| Formatting `gsoc-2018`, 80 columns | 108 M | +2.5 % | **−2.9 %** | **−4.2 %** | 155 KB | 154 KB |
+| Formatting `numbers` | 235 M | same | **−11.5 %** | **−12.3 %** | 155 KB | 154 KB |
+| Formatting `numbers`, 80 columns | 631 M | same | same | **−2.3 %** | 155 KB | 154 KB |
+| Formatting `random` | 218 M | **−2.3 %** | **−9.9 %** | **−10.7 %** | 155 KB | 154 KB |
+| Formatting `random`, 80 columns | 334 M | same | **−20.8 %** | **−18.1 %** | 155 KB | 154 KB |
+| Finding calls in TypeScript | 1,449 M | same | **−7.1 %** | **−7.4 %** | 317 KB | 335 KB |
+| Sorting on all cores | 3,005 M | same | same | same | 72 KB | 55 KB |
+
+**Which clang.** Apple's, for now. On average both need the same, and counting words takes longer with LLVM 22. Before the
+last change of Amy, LLVM 22 read JSON up to 8 % faster. That was its optimizer, not how it makes machine code: with Apple's
+optimizer and the code generator of LLVM 22, the gain was gone. Amy now tells LLVM that errors in JSON are rare, and Apple's
+clang gains 6 % from that. `AMY_CLANG` chooses another clang.
+
+**Recorded runs** save 6.7 % on average and need the same memory. Formatting JSON gains most, up to a quarter. Finding primes,
+multiplying matrices, searching texts and reading `twitter` get slower. They are worth a try for programs that decide much,
+such as a parser, and not for a single loop that calculates. So they stay something to ask for: `amy record`, then
+`amy build --recorded`. No other number on this page uses them.
+
+**Why `numbers` had become slower.** At first, recordings made formatting that file 24 % slower, and LLVM 22 made it 34 %
+slower. `amy profile run --collect branches` showed why: 173 instead of 110 million wrong guesses, four of five at one line.
+It asks whether a number is an integer or a decimal, and those alternate there without any order. LLVM had made two branches
+of that. Now the line calculates, which saves 24 % of the cycles with Apple's clang and 43 % with LLVM 22.
+
+**Hints in the library.** The ten branches of `std/` that run most and nearly always go the same way got a hint for LLVM. On
+input that was not recorded, nothing became faster, and searching texts took 20 % longer, so none was kept. What did help is
+a word on the two functions that make the errors of JSON: LLVM then keeps the ways to them apart. Reading `twitter` and
+`citm_catalog` needs 6 % fewer cycles, `canada` 1 %. Programs that read no JSON are the same as before. The one with all
+types of `twitter` grows from 453 to 503 KB, and building it takes a sixth longer.
 
 ## Not measured yet
 

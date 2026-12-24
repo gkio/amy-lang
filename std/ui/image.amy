@@ -1,0 +1,76 @@
+//! Pictures that a program makes. Their points are shared by the program, by what a window shows, and by the graphics
+//! processor. The last one of them that lets go frees them.
+
+export struct Pixels {
+  /// Four bytes for each point: blue, green, red and opacity, with the colors multiplied by the opacity.
+  points: Ptr<u8>
+  /// Or a picture that belongs to the system, such as one of a video: a CVPixelBuffer on macOS.
+  surface: Ptr<u8>
+  release: Ptr<u8>
+  width: i64
+  height: i64
+  /// Grows with each change.
+  version: i64
+  users: i64
+  /// Where the graphics processor has it.
+  place: i64
+}
+
+extern function amy_call as amy_release(code: Ptr<u8>, surface: Ptr<u8>, unused: Ptr<u8>): void;
+
+export function hold(pixels: Ptr<Pixels>) { unsafe { pixels[0].users += 1; } }
+
+export function letGo(pixels: Ptr<Pixels>) {
+  unsafe {
+    pixels[0].users -= 1;
+    if (pixels[0].users > 0) return;
+    if (pixels[0].surface != null) amy_release(pixels[0].release, pixels[0].surface, null);
+    free(pixels[0].points);
+    free(pixels as Ptr<u8>);
+  }
+}
+
+/// A picture to draw. Give it new points as often as you like: the next picture of the window has them.
+export struct Image {
+  width: i64
+  height: i64
+  _pixels: Ptr<Pixels>
+
+  /// One that is transparent at first.
+  static new(width: i64, height: i64): Image {
+    if (width < 1 || height < 1 || width > 16384 || height > 16384) panic(`an image cannot be ${width}x${height} large`);
+    unsafe {
+      const pixels = malloc(__size<Pixels>()) as Ptr<Pixels>;
+      if (pixels == null) panic("out of memory");
+      __write(pixels[0], { points: null, surface: null, release: null, width: width, height: height, version: 0, users: 1, place: 0 });
+      return { width: width, height: height, _pixels: pixels };
+    }
+  }
+
+  /// Changes all points. Each has four bytes: blue, green, red and opacity, with the colors multiplied by the opacity.
+  mut set(points: u8[]) {
+    const size = this.width * this.height * 4;
+    if (points.length != size) panic(`an image of ${this.width}x${this.height} needs ${size} bytes, and not ${points.length}`);
+    unsafe {
+      mut own = this._pixels[0];
+      if (own.points == null) own.points = malloc(size);
+      if (own.points == null) panic("out of memory");
+      memcpy(own.points, points._items, size);
+      own.version += 1;
+    }
+  }
+
+  /// Shows a picture of the system without a copy, such as one of a video: a CVPixelBuffer with an IOSurface on macOS,
+  /// as BGRA or 420f. The image takes it over, and calls the function at `release` with it once nobody needs it any more.
+  mut take(surface: Ptr<u8>, release: Ptr<u8>) {
+    unsafe {
+      mut own = this._pixels[0];
+      if (own.surface != null) amy_release(own.release, own.surface, null);
+      own.surface = surface;
+      own.release = release;
+      own.version += 1;
+    }
+  }
+
+  mut drop() { letGo(this._pixels); }
+}

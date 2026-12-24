@@ -47,6 +47,10 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
             if run.collect == Collect::Kernel && stacks.is_empty() && used.user + used.system > ENOUGH * 1_000_000 {
                 lost = true;
                 spots.push(json!({ "what": "no-samples", "fact": "the program was at work, but nobody saw it; another program can be in the way, such as Instruments" }));
+            // Virtual machines of macOS only say where the program was.
+            } else if run.collect == Collect::Kernel && used.system > ENOUGH * 1_000_000 && !frames.iter().any(|frame| frame.layer() == "kernel") {
+                lost = true;
+                spots.push(json!({ "what": "no-samples", "fact": "the system worked for the program, but does not say on what, as in a virtual machine" }));
             }
             // Seen on the Macs of GitHub, which are virtual. Without this, it would look as if no call took long.
             if run.collect == Collect::Kernel && !stacks.is_empty() && !frames.iter().any(|frame| frame.layer() == "kernel") && used.system > ENOUGH * 1_000_000 {

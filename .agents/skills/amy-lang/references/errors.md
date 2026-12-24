@@ -24,6 +24,8 @@ first message, run again. `...` stands for a name or a type here.
 | `this method only borrows this` | you give away a field of `this`. Declare the method `own`, or return a copy |
 | `... ends with this function, so a borrow of it cannot be returned` | return the value itself: remove `ref` |
 | `this value would be freed before it is used; store it in a variable first` | give the temporary text or array a name with `const` |
+| `a ... only borrows, so it can be a variable, a parameter or a result, but nothing can keep it` | a `ref struct` cannot go into an array, a map or another struct. Store an index, or a copy of the text |
+| `` cannot change `x`: it is a constant that functions share `` | pass it as a parameter, or copy what is in it into a variable |
 
 ## Null and types
 
@@ -43,6 +45,7 @@ first message, run again. `...` stands for a name or a type here.
 | `nothing in ... has exactly these fields` | the object fits no member of the `type`: check the names, or add `as Member` |
 | `this switch has no case for ...` | add it, or a `default` |
 | `... contains itself, so it would have infinite size` | put `T \| null` or an array in between |
+| `` `...` is an interface, and no type of its own `` | `function show<T extends Named>(x: T)`. For a list of several types, `type Any = Cat \| Dog` |
 
 ## Errors and `try`
 
@@ -71,6 +74,7 @@ first message, run again. `...` stands for a name or a type here.
 | `cannot change ...: the function here has its own copy` | the function was made before the change: make it after that, or pass the value as a parameter |
 | `expected (integer, i64) => unknown, found (i64) => i64` | `xs.map(f)` with `f` in a variable: `xs.map(x => f(x))` |
 | `... is private to the module that declares it` | names with `_`. A struct with such a field needs a function in its own file that makes it |
+| `... only runs with the program` | constants that functions use are made while compiling: no files, clock or printing there. Make it in the statements, and pass it on |
 
 ## Tasks
 
@@ -95,6 +99,8 @@ first message, run again. `...` stands for a name or a type here.
 | `cannot loop over string` | `for (const byte of text.bytes())`, or an index |
 | `... takes no function, so no block can follow it` | a `{` after a call in the same line belongs to the call; for a block of its own, begin a new line |
 | `... is an extern function; call it inside unsafe { }` | [unsafe.md](unsafe.md) |
+| `C does not know where the fields of ... are` | declare it as `extern struct` |
+| `C has no values of type string` | pass the address of its bytes, see [unsafe.md](unsafe.md) |
 
 ## While running
 

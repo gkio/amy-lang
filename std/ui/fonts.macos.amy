@@ -1,0 +1,257 @@
+//! Shapes and draws letters with Core Text, which knows the fonts of macOS, all scripts, and what to take for a letter
+//! that a font does not have. `fonts.linux.amy` has the same functions for Linux.
+import { classOf, constant, release, retain } from "ui/objc";
+import { floor, max } from "math";
+import { GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
+
+extern framework "AppKit";
+extern framework "CoreText";
+extern framework "CoreGraphics";
+extern framework "CoreFoundation";
+extern function objc_msgSend as systemFont(to: Ptr<u8>, what: Ptr<u8>, size: f64, weight: f64): Ptr<u8>;
+extern function sel_registerName(name: Ptr<u8>): Ptr<u8>;
+extern function CFStringCreateWithBytes(allocator: Ptr<u8>, bytes: Ptr<u8>, length: i64, encoding: u32, external: bool): Ptr<u8>;
+extern function CFStringGetLength(text: Ptr<u8>): i64;
+extern function CFDictionaryCreate(allocator: Ptr<u8>, keys: Ptr<Ptr<u8>>, values: Ptr<Ptr<u8>>, count: i64, keyed: Ptr<u8>, valued: Ptr<u8>): Ptr<u8>;
+extern function CFDictionaryGetValue(dictionary: Ptr<u8>, key: Ptr<u8>): Ptr<u8>;
+extern function CFAttributedStringCreate(allocator: Ptr<u8>, text: Ptr<u8>, attributes: Ptr<u8>): Ptr<u8>;
+extern function CFArrayGetCount(array: Ptr<u8>): i64;
+extern function CFArrayGetValueAtIndex(array: Ptr<u8>, at: i64): Ptr<u8>;
+extern function CFEqual(a: Ptr<u8>, b: Ptr<u8>): bool;
+extern function dlsym(library: i64, name: Ptr<u8>): Ptr<u8>;
+extern function CTTypesetterCreateWithAttributedString(text: Ptr<u8>): Ptr<u8>;
+extern function CTTypesetterSuggestLineBreak(typesetter: Ptr<u8>, start: i64, width: f64): i64;
+extern function CTTypesetterCreateLine(typesetter: Ptr<u8>, start: i64, length: i64): Ptr<u8>;
+extern function CTLineGetGlyphRuns(line: Ptr<u8>): Ptr<u8>;
+extern function CTLineGetTypographicBounds(line: Ptr<u8>, ascent: Ptr<f64>, descent: Ptr<f64>, leading: Ptr<f64>): f64;
+extern function CTLineGetTrailingWhitespaceWidth(line: Ptr<u8>): f64;
+extern function CTRunGetGlyphCount(run: Ptr<u8>): i64;
+extern function CTRunGetAttributes(run: Ptr<u8>): Ptr<u8>;
+extern function CTRunGetStatus(run: Ptr<u8>): u32;
+extern function CTRunGetGlyphs(run: Ptr<u8>, from: i64, count: i64, into: Ptr<u16>): void;
+extern function CTRunGetPositions(run: Ptr<u8>, from: i64, count: i64, into: Ptr<f64>): void;
+extern function CTRunGetAdvances(run: Ptr<u8>, from: i64, count: i64, into: Ptr<f64>): void;
+extern function CTRunGetStringIndices(run: Ptr<u8>, from: i64, count: i64, into: Ptr<i64>): void;
+extern function CTFontGetAscent(font: Ptr<u8>): f64;
+extern function CTFontGetDescent(font: Ptr<u8>): f64;
+extern function CTFontGetSymbolicTraits(font: Ptr<u8>): u32;
+extern function CTFontGetBoundingRectsForGlyphs(font: Ptr<u8>, orientation: u32, glyphs: Ptr<u16>, rects: Ptr<f64>, count: i64): f64;
+extern function CTFontDrawGlyphs(font: Ptr<u8>, glyphs: Ptr<u16>, places: Ptr<f64>, count: i64, context: Ptr<u8>): void;
+extern function CGBitmapContextCreate(points: Ptr<u8>, width: i64, height: i64, bits: i64, row: i64, colors: Ptr<u8>, info: u32): Ptr<u8>;
+extern function CGColorSpaceCreateWithName(name: Ptr<u8>): Ptr<u8>;
+extern function CGContextTranslateCTM(context: Ptr<u8>, x: f64, y: f64): void;
+extern function CGContextScaleCTM(context: Ptr<u8>, x: f64, y: f64): void;
+extern function CGContextSetAllowsFontSubpixelPositioning(context: Ptr<u8>, yes: bool): void;
+extern function CGContextSetShouldSubpixelPositionFonts(context: Ptr<u8>, yes: bool): void;
+extern function CGContextSetAllowsFontSubpixelQuantization(context: Ptr<u8>, yes: bool): void;
+extern function CGContextSetShouldSubpixelQuantizeFonts(context: Ptr<u8>, yes: bool): void;
+extern function CGContextRelease(context: Ptr<u8>): void;
+
+/// A font at a size that the program asked for, with what lines of it need.
+struct Look { size: f64, bold: bool, mono: bool, font: Ptr<u8>, attributes: Ptr<u8>, lineHeight: f64, baseline: f64 }
+
+export struct Fonts {
+  looks: Look[] = []
+  /// Every font that a glyph came from, also those that the system chose for letters that ours do not have.
+  fonts: Ptr<u8>[] = []
+  fontKey: Ptr<u8>
+  colors: Ptr<u8>
+  /// Room for what the system tells about a run, and for the points of a glyph.
+  glyphs: u16[] = []
+  places: f64[] = []
+  widths: f64[] = []
+  letters: i64[] = []
+  bytes: i64[] = []
+  points: u8[] = []
+}
+
+export function newFonts(): Fonts {
+  unsafe { return { fontKey: constant("kCTFontAttributeName\0"), colors: CGColorSpaceCreateWithName(constant("kCGColorSpaceSRGB\0")) }; }
+}
+
+export function closeFonts(mut fonts: Fonts) {
+  for (const look of fonts.looks) { release(look.font); release(look.attributes); }
+  for (const font of fonts.fonts) release(font);
+  release(fonts.colors);
+  fonts.looks.clear();
+  fonts.fonts.clear();
+}
+
+function lookFor(mut fonts: Fonts, wanted: Ptr<Shaping>): i64 {
+  unsafe {
+    const size = wanted[0].size;
+    for (let i = 0; i < fonts.looks.length; i++) {
+      const known = fonts.looks[i];
+      if (known.size == size && known.bold == wanted[0].bold && known.mono == wanted[0].mono) return i;
+    }
+    const name = wanted[0].mono ? "monospacedSystemFontOfSize:weight:\0" : "systemFontOfSize:weight:\0";
+    // 0.3 is semibold, which is what macOS uses for titles.
+    const font = retain(systemFont(classOf("NSFont\0"), sel_registerName(name._bytes._items), size, wanted[0].bold ? 0.3 : 0.0));
+    let key = fonts.fontKey;
+    let value = font;
+    const attributes = CFDictionaryCreate(null, __address(key), __address(value), 1, dlsym(-2, "kCFTypeDictionaryKeyCallBacks\0"._bytes._items), dlsym(-2, "kCFTypeDictionaryValueCallBacks\0"._bytes._items));
+    const lineHeight = floor(size * 1.45 + 0.5);
+    const ascent = CTFontGetAscent(font);
+    fonts.looks.push({
+      size: size, bold: wanted[0].bold, mono: wanted[0].mono, font: font, attributes: attributes, lineHeight: lineHeight,
+      baseline: (lineHeight - ascent - CTFontGetDescent(font)) / 2.0 + ascent,
+    });
+    return fonts.looks.length - 1;
+  }
+}
+
+/// The number of a font. The system may give the same font several addresses.
+function numberOf(mut fonts: Fonts, font: Ptr<u8>): i64 {
+  unsafe {
+    for (let i = 0; i < fonts.fonts.length; i++) if (fonts.fonts[i] == font) return i;
+    for (let i = 0; i < fonts.fonts.length; i++) if (CFEqual(fonts.fonts[i], font)) return i;
+    fonts.fonts.push(retain(font));
+    return fonts.fonts.length - 1;
+  }
+}
+
+export function shape(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
+  unsafe {
+    mut fonts = (wanted[0].fonts as Ptr<Fonts>)[0];
+    mut paragraph = into[0];
+    const look = lookFor(fonts, wanted);
+    paragraph.lineHeight = fonts.looks[look].lineHeight;
+    paragraph.baseline = fonts.looks[look].baseline;
+    const text = CFStringCreateWithBytes(null, wanted[0].text, wanted[0].length, 0x08000100, false);
+    const count = text == null ? 0 : CFStringGetLength(text);
+    if (count == 0) {
+      paragraph.lines.push({ from: 0, to: 0, first: 0, last: 0, width: 0.0 });
+      release(text);
+      return;
+    }
+    countBytes(fonts, wanted[0].text, wanted[0].length);
+    const styled = CFAttributedStringCreate(null, text, fonts.looks[look].attributes);
+    const typesetter = CTTypesetterCreateWithAttributedString(styled);
+    let from = 0;
+    while (from < count) {
+      // It also ends lines where the text does.
+      let length = CTTypesetterSuggestLineBreak(typesetter, from, wanted[0].room);
+      if (length < 1) length = 1;
+      const line = CTTypesetterCreateLine(typesetter, from, length);
+      addLine(fonts, paragraph, line, wanted, from, from + length, from + length == count);
+      release(line);
+      from += length;
+    }
+    // After a last line break, there is one more line.
+    if (wanted[0].text[wanted[0].length - 1] == "\n") {
+      paragraph.lines.push({ from: wanted[0].length, to: wanted[0].length, first: paragraph.glyphs.length, last: paragraph.glyphs.length, width: 0.0 });
+    }
+    release(typesetter);
+    release(styled);
+    release(text);
+    if (wanted[0].room > 100000000.0) findLeast(paragraph, wanted[0].text, wanted[0].length);
+  }
+}
+
+/// The system counts in units of 16 bits: this finds the byte that each of them begins with.
+function countBytes(mut fonts: Fonts, text: Ptr<u8>, length: i64) {
+  fonts.bytes.clear();
+  unsafe {
+    for (let i = 0; i < length; i++) {
+      if ((text[i] & 0xc0) == 0x80) continue;
+      fonts.bytes.push(i);
+      if (text[i] >= 0xf0) fonts.bytes.push(i);
+    }
+  }
+  fonts.bytes.push(length);
+}
+
+function addLine(mut fonts: Fonts, mut paragraph: Paragraph, line: Ptr<u8>, wanted: Ptr<Shaping>, from: i64, to: i64, last: bool) {
+  unsafe {
+    const first = paragraph.glyphs.length;
+    const y = paragraph.lines.length as f64 * paragraph.lineHeight;
+    const runs = CTLineGetGlyphRuns(line);
+    const many = CFArrayGetCount(runs);
+    for (let r = 0; r < many; r++) {
+      const run = CFArrayGetValueAtIndex(runs, r);
+      const count = CTRunGetGlyphCount(run);
+      const font = numberOf(fonts, CFDictionaryGetValue(CTRunGetAttributes(run), fonts.fontKey));
+      const back = (CTRunGetStatus(run) & 1) != 0;
+      while (fonts.glyphs.length < count) fonts.glyphs.push(0);
+      while (fonts.letters.length < count) fonts.letters.push(0);
+      while (fonts.places.length < count * 2) fonts.places.push(0.0);
+      while (fonts.widths.length < count * 2) fonts.widths.push(0.0);
+      CTRunGetGlyphs(run, 0, count, fonts.glyphs._items);
+      CTRunGetPositions(run, 0, count, fonts.places._items);
+      CTRunGetAdvances(run, 0, count, fonts.widths._items);
+      CTRunGetStringIndices(run, 0, count, fonts.letters._items);
+      for (let i = 0; i < count; i++) {
+        const at = fonts.bytes[fonts.letters[i]];
+        // A line break is no letter.
+        if (wanted[0].text[at] == "\n") continue;
+        paragraph.glyphs.push({
+          id: fonts.glyphs[i] as i64, font: font, x: fonts.places[i * 2], y: y - fonts.places[i * 2 + 1], width: fonts.widths[i * 2], at: at, back: back,
+        });
+      }
+    }
+    let end = fonts.bytes[to];
+    if (end > fonts.bytes[from] && wanted[0].text[end - 1] == "\n") end -= 1;
+    let width = CTLineGetTypographicBounds(line, null, null, null);
+    // Spaces at the end of a line that goes on do not count.
+    if (!last) width -= CTLineGetTrailingWhitespaceWidth(line);
+    paragraph.lines.push({ from: fonts.bytes[from], to: end, first: first, last: paragraph.glyphs.length, width: width });
+    paragraph.width = max(paragraph.width, width);
+  }
+}
+
+/// The widest part that no line can break. Scripts without spaces can be broken nearly everywhere.
+function findLeast(mut paragraph: Paragraph, text: Ptr<u8>, length: i64) {
+  let word = 0.0;
+  for (let i = 0; i < paragraph.glyphs.length; i++) {
+    const glyph = paragraph.glyphs[i];
+    unsafe {
+      const first = text[glyph.at];
+      if (first == " " || first >= 0xe3 && first < 0xf0) word = 0.0;
+      if (first != " ") word += glyph.width;
+    }
+    paragraph.least = max(paragraph.least, word);
+  }
+}
+
+/// Draws one glyph into the room for it, which the next one takes.
+export function draw(wanted: Ptr<GlyphWanted>, into: Ptr<Picture>) {
+  unsafe {
+    mut fonts = (wanted[0].fonts as Ptr<Fonts>)[0];
+    const font = fonts.fonts[wanted[0].font];
+    const scale = wanted[0].scale;
+    const colored = (CTFontGetSymbolicTraits(font) & 0x2000) != 0;
+    let glyph = wanted[0].id as u16;
+    let rect = [0.0, 0.0, 0.0, 0.0];
+    CTFontGetBoundingRectsForGlyphs(font, 0, __address(glyph), rect._items, 1);
+    if (rect[2] <= 0.0 || rect[3] <= 0.0) return;
+    const shift = wanted[0].quarter as f64 / 4.0;
+    // One more point on each side, for soft edges.
+    const left = floor(rect[0] * scale + shift) - 1.0;
+    const bottom = floor(rect[1] * scale) - 1.0;
+    const width = (floor((rect[0] + rect[2]) * scale + shift) + 2.0 - left) as i64;
+    const height = (floor((rect[1] + rect[3]) * scale) + 2.0 - bottom) as i64;
+    const row = colored ? width * 4 : width;
+    const room = row * height;
+    fonts.points.clear();
+    fonts.points.reserve(room);
+    for (let i = 0; i < room; i++) fonts.points.push(0);
+    // Only how much of a point is covered, or red, green, blue and opacity with the colors multiplied by it.
+    const context = CGBitmapContextCreate(fonts.points._items, width, height, 8, row, colored ? fonts.colors : null, colored ? 1 : 7);
+    if (context == null) return;
+    CGContextSetAllowsFontSubpixelPositioning(context, true);
+    CGContextSetShouldSubpixelPositionFonts(context, true);
+    CGContextSetAllowsFontSubpixelQuantization(context, false);
+    CGContextSetShouldSubpixelQuantizeFonts(context, false);
+    CGContextTranslateCTM(context, shift - left, -bottom);
+    CGContextScaleCTM(context, scale, scale);
+    let place = [0.0, 0.0];
+    CTFontDrawGlyphs(font, __address(glyph), place._items, 1, context);
+    CGContextRelease(context);
+    into[0].points = fonts.points._items;
+    into[0].width = width;
+    into[0].height = height;
+    into[0].colored = colored;
+    into[0].left = left as i64;
+    into[0].top = -(bottom as i64) - height;
+  }
+}

@@ -1,0 +1,219 @@
+//! Changing a text with the keyboard: where the cursor is, what is chosen, and how to get back what was there before.
+//! The text itself belongs to the program. This only keeps what the program does not need to know.
+
+export struct Editor {
+  /// Between which bytes the cursor is, and where what is chosen begins or ends.
+  cursor: i64 = 0
+  anchor: i64 = 0
+  /// What an input method shows but has not written yet, and where the cursor is in it.
+  composing: string = ""
+  composingAt: i64 = 0
+  /// Where the cursor would like to be when it goes up and down, or below 0.
+  wish: f64 = -1.0
+  /// How far the text is moved to the left, so that the cursor can be seen.
+  shift: f64 = 0.0
+  done: Change[] = []
+  undone: Change[] = []
+  /// Whether the next letter belongs to the last change, so that both go at once.
+  joins: bool = false
+}
+
+/// What was at `at` before, and what is there now.
+struct Change { at: i64, before: string, after: string }
+
+/// The most changes that can be taken back.
+const REMEMBERED = 200;
+
+export enum Move { Letter, Word, Line, All }
+
+extend Editor {
+  start(): i64 { return this.cursor < this.anchor ? this.cursor : this.anchor; }
+  end(): i64 { return this.cursor < this.anchor ? this.anchor : this.cursor; }
+
+  /// Puts the cursor somewhere. With `keep`, everything up to there is chosen.
+  mut place(at: i64, keep: bool) {
+    this.cursor = at;
+    if (!keep) this.anchor = at;
+    this.joins = false;
+    this.wish = -1.0;
+  }
+
+  /// The program can change the text at any time.
+  mut fit(text: string) {
+    if (this.cursor > text.length) this.cursor = text.length;
+    if (this.anchor > text.length) this.anchor = text.length;
+    while (this.cursor > 0 && isInside(text, this.cursor)) this.cursor -= 1;
+    while (this.anchor > 0 && isInside(text, this.anchor)) this.anchor -= 1;
+  }
+
+  /// Puts `added` in place of what is chosen.
+  mut write(mut text: string, added: string) {
+    const from = this.start();
+    const to = this.end();
+    if (from == to && added == "") return;
+    const single = from == to && added.length > 0 && added != " " && added != "\n";
+    const last = this.done.length - 1;
+    let joined = false;
+    if (single && this.joins && last >= 0) {
+      if (this.done[last].at + this.done[last].after.length == from) {
+        this.done[last].after += added;
+        joined = true;
+      }
+    }
+    if (!joined) {
+      if (this.done.length >= REMEMBERED) {
+        let kept: Change[] = [];
+        for (let i = this.done.length / 2; i < this.done.length; i++) kept.push({ at: this.done[i].at, before: this.done[i].before, after: this.done[i].after });
+        this.done = kept;
+      }
+      this.done.push({ at: from, before: text.slice(from, to), after: added });
+    }
+    this.undone.clear();
+    replace(mut text, from, to, added);
+    this.place(from + added.length, false);
+    this.joins = single;
+  }
+
+  mut undo(mut text: string): bool {
+    const change = this.done.pop();
+    if (change == null) return false;
+    replace(mut text, change.at, change.at + change.after.length, change.before);
+    this.place(change.at + change.before.length, false);
+    this.undone.push(change);
+    return true;
+  }
+
+  mut redo(mut text: string): bool {
+    const change = this.undone.pop();
+    if (change == null) return false;
+    replace(mut text, change.at, change.at + change.before.length, change.after);
+    this.place(change.at + change.after.length, false);
+    this.done.push(change);
+    return true;
+  }
+
+  /// Moves the cursor back or on. Without `keep`, what is chosen is left at its end first.
+  mut move(text: string, how: Move, on: bool, keep: bool) {
+    if (!keep && this.cursor != this.anchor && how == Move.Letter) { this.place(on ? this.end() : this.start(), false); return; }
+    this.place(target(text, this.cursor, how, on), keep);
+  }
+
+  /// Deletes what is chosen, or what a move would go over.
+  mut delete(mut text: string, how: Move, on: bool) {
+    if (this.cursor == this.anchor) this.anchor = target(text, this.cursor, how, on);
+    this.write(mut text, "");
+  }
+
+  /// Chooses the word around a place.
+  mut chooseWord(text: string, at: i64) {
+    let from = at;
+    let to = at;
+    const word = at < text.length && isWord(text, at) || at == text.length && at > 0 && isWord(text, before(text, at));
+    while (from > 0 && isWord(text, before(text, from)) == word) from = before(text, from);
+    while (to < text.length && isWord(text, to) == word) to = after(text, to);
+    this.place(to, false);
+    this.anchor = from;
+  }
+}
+
+function replace(mut text: string, from: i64, to: i64, added: string) {
+  let changed = "";
+  changed.push(text.slice(0, from));
+  changed.push(added);
+  changed.push(text.slice(to, text.length));
+  text = changed;
+}
+
+function target(text: string, at: i64, how: Move, on: bool): i64 {
+  switch (how) {
+    case Move.Letter: return on ? after(text, at) : before(text, at);
+    case Move.Word: {
+      let to = at;
+      if (on) {
+        while (to < text.length && !isWord(text, to)) to = after(text, to);
+        while (to < text.length && isWord(text, to)) to = after(text, to);
+      } else {
+        while (to > 0 && !isWord(text, before(text, to))) to = before(text, to);
+        while (to > 0 && isWord(text, before(text, to))) to = before(text, to);
+      }
+      return to;
+    }
+    case Move.Line: {
+      let to = at;
+      if (on) while (to < text.length && text[to] != "\n") to++;
+      else while (to > 0 && text[to - 1] != "\n") to--;
+      return to;
+    }
+    case Move.All: return on ? text.length : 0;
+  }
+}
+
+function isInside(text: string, at: i64): bool { return at < text.length && (text[at] & 0xc0) == 0x80; }
+
+/// Everything that is not ASCII counts as part of a word, except for the punctuation of Chinese and Japanese.
+function isWord(text: string, at: i64): bool {
+  const byte = text[at];
+  if (byte >= 0x80) return !(byte == 0xe3 && at + 1 < text.length && text[at + 1] == 0x80 || byte == 0xe2);
+  return byte >= "a" && byte <= "z" || byte >= "A" && byte <= "Z" || byte >= "0" && byte <= "9" || byte == "_";
+}
+
+/// The number of the character at `at`.
+function character(text: string, at: i64): i64 {
+  const byte = text[at] as i64;
+  if (byte < 0x80 || at + 1 >= text.length) return byte;
+  const second = (text[at + 1] & 0x3f) as i64;
+  if (byte < 0xe0 || at + 2 >= text.length) return ((byte & 0x1f) << 6) | second;
+  const third = (text[at + 2] & 0x3f) as i64;
+  if (byte < 0xf0 || at + 3 >= text.length) return ((byte & 0x0f) << 12) | (second << 6) | third;
+  return ((byte & 0x07) << 18) | (second << 12) | (third << 6) | (text[at + 3] & 0x3f) as i64;
+}
+
+/// Whether a character only changes the one before it: accents, colors of skin, and what chooses between two looks.
+function joins(c: i64): bool {
+  return c >= 0x300 && c <= 0x36f || c >= 0xfe00 && c <= 0xfe0f || c >= 0x1f3fb && c <= 0x1f3ff || c >= 0x20d0 && c <= 0x20ff
+    || c >= 0x0591 && c <= 0x05c7 || c >= 0x064b && c <= 0x0652 || c >= 0x0e31 && c <= 0x0e3a || c >= 0x0e47 && c <= 0x0e4e
+    || c >= 0x093a && c <= 0x094d && c != 0x093d || c >= 0x3099 && c <= 0x309a || c >= 0xe0020 && c <= 0xe007f;
+}
+const JOINER = 0x200d;
+function isFlag(c: i64): bool { return c >= 0x1f1e6 && c <= 0x1f1ff; }
+
+/// Where what people see as one letter ends: with its accents, and with all parts of an emoji.
+export function after(text: string, at: i64): i64 {
+  if (at >= text.length) return text.length;
+  const first = character(text, at);
+  let to = skip(text, at);
+  if (first == 13 && to < text.length && text[to] == "\n") return to + 1;
+  if (isFlag(first) && to < text.length && isFlag(character(text, to))) return skip(text, to);
+  while (to < text.length) {
+    const next = character(text, to);
+    if (next == JOINER && skip(text, to) < text.length) to = skip(text, skip(text, to));
+    else if (joins(next)) to = skip(text, to);
+    else break;
+  }
+  return to;
+}
+
+/// Where the one before begins. Goes back to something that surely begins a letter, and on from there.
+export function before(text: string, at: i64): i64 {
+  if (at <= 0) return 0;
+  let from = back(text, at);
+  for (let i = 0; i < 40 && from > 0 && text[from] >= 0x80; i++) from = back(text, from);
+  while (true) {
+    const next = after(text, from);
+    if (next >= at) return from;
+    from = next;
+  }
+  return 0;
+}
+
+function skip(text: string, at: i64): i64 {
+  let to = at + 1;
+  while (isInside(text, to)) to++;
+  return to;
+}
+
+function back(text: string, at: i64): i64 {
+  let from = at - 1;
+  while (from > 0 && isInside(text, from)) from--;
+  return from;
+}

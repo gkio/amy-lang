@@ -80,8 +80,10 @@ amy run hello.amy
 | `amy watch file.amy [args]` | run again whenever a file of the program changes; does not optimize, to start sooner |
 | `amy test [file or folder]` | [run tests](#tests-in-amy): a file, or every `*.test.amy` in a folder and those inside it |
 | `amy build file.amy -o out` | make an executable that needs nothing else |
+| `amy record file.amy [args]` | run, and keep what the program does often, so that `amy build --recorded file.amy` can [make it faster](#faster-with-a-recorded-run) |
 | `amy ir file.amy` | show the generated LLVM IR |
 | `amy profile run file.amy` | [say what is slow](#profiler) and which line causes it, as JSON for coding agents |
+| `amy bench file.amy` | [say which of two functions is faster](#which-of-two-is-faster), also if they take less than a nanosecond |
 | `amy lsp` | answer an editor while you type |
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks, and `--sanitize=thread` data races.
@@ -185,7 +187,8 @@ error cannot change `rows` here
     │               ^^^^^^^
 ```
 
-Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
+Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be
+stored in arrays, maps and ordinary structs, only in a `ref struct`, which nothing can keep.
 
 **Functions are values.** One that is only passed on uses the variables around it directly and costs nothing. One that is
 stored or returned takes them along:
@@ -322,6 +325,23 @@ warn  Using cached scores
 error Could not save scores
 ```
 
+**A window**, drawn by the graphics processor. The body runs again whenever something happened, so there is no state to
+keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen.
+[`examples/video`](examples/video/main.amy) is a small video editor. Only on macOS so far:
+
+```ts
+import { button, row, text, window } from "ui"
+
+let count = 0
+try window("Counter") {
+  text(`Count: ${count}`)
+  row {
+    if (button("Add one")) count++
+    if (button("Reset")) count = 0
+  }
+}
+```
+
 **A game for the terminal**, with everything from the library. To build it, Linux needs the package `libasound2-dev`.
 [`dungeon.amy`](examples/dungeon.amy) is a larger one, with sprites and a replay:
 
@@ -429,6 +449,41 @@ no more than that line. Nothing is kept on the disk, and there is nothing to con
 
 [SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions, and what goes
 to C and back.
+
+### Which of two is faster
+
+```ts
+import { compare } from "bench"
+
+const words = ["a", "list", "of", "words"]
+
+compare("join", n => words.join(" "), "template", n => `${words[0]} ${words[1]} ${words[2]} ${words[3]}`)
+```
+
+`amy bench file.amy` runs both millions of times in turns and says what a call of each needs, how much that varies, and how sure
+the difference is:
+
+```
+bench join and template words.amy:5:1
+  join      30.0 cycles a call, 9.89 ns (half of 101 batches of 131072 calls: 30.0 to 30.2)
+  template  23.0 cycles a call, 7.58 ns (half of 101 batches of 131072 calls: 23.0 to 23.1)
+  template needs 23.3 % less (-23.3 % to -23.3 %, 95 % sure)
+```
+
+### Faster with a recorded run
+
+LLVM does not know what a program does often. Show it, with input like that of every day:
+
+```sh
+amy record app.amy small.json            # runs it, and keeps which way its branches went
+amy record --more app.amy large.json     # adds another run
+amy build --recorded app.amy -o app
+```
+
+Formatting JSON takes up to a quarter fewer cycles then. But some programs get slower, mostly those with a single busy loop,
+so [measure](BENCHMARKS.md#another-clang-and-recorded-runs) with `amy profile compare`. After a change of the program, the recording does not fit any
+more: `amy build --recorded` says so and builds nothing. It also has to run in the same folder. It needs `llvm-profdata`, which comes with Xcode, or on Linux with the package
+`llvm`. A program that is stopped, as with Ctrl+C, leaves nothing recorded.
 
 ## Profiler
 

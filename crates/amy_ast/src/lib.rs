@@ -47,6 +47,8 @@ pub struct Library {
 pub struct Import {
     pub names: Vec<(Name, Span)>,
     pub path: Name,
+    /// Whether those who import this file can have the names too: `export { a } from "./b"`.
+    pub exported: bool,
     pub span: Span,
 }
 

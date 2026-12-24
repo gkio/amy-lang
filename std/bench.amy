@@ -1,0 +1,108 @@
+//! Compares two functions, also those that take less than a nanosecond, for `amy bench`.
+//!
+//!     import { compare } from "bench"
+//!
+//!     compare("one", n => n + 1, "two", n => (n + 1) ^ 3)
+//!
+//! `crates/amy_profiler/src/bench.rs` reads what this measured, and judges.
+import { now } from "clock";
+import { cycles } from "bench/system";
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>;
+extern function strlen(text: Ptr<u8>): i64;
+/// The same number, but LLVM does not know that. So it cannot work out a result while it compiles.
+extern function amy_hide(n: i64): i64;
+/// Does nothing. LLVM has to expect that this reads the value and everything that belongs to it.
+extern function amy_keep(value: Ptr<u8>): void;
+
+/// What one of the functions needed, for each time that it was measured.
+struct Side {
+  name: string
+  calls: i64
+  nanoseconds: i64[]
+  cycles: i64[]
+  /// Whether each call waits for the one before.
+  chained: bool
+}
+
+/// The two functions, then two that do nothing: one that is chained, and one that is not.
+struct Compared { place: string, sides: Side[] }
+
+/// Runs both functions again and again in turns, and has `amy bench` say which one is faster.
+///
+/// A function gets a number and returns a result. If that is an `i64`, it is the number for the next call, which has to
+/// wait for it. Otherwise the number is a different one for each call. Whatever else a function uses should be made before,
+/// outside of it, since everything inside is measured.
+export function compare<A, B>(first: string, a: (n: i64) => A, second: string, b: (n: i64) => B, place: string = __caller) {
+  let mark = "";
+  unsafe {
+    const text = getenv("AMY_BENCH\0"._bytes._items);
+    if (text == null) panic("this program compares functions; run it with `amy bench`");
+    mark = __text(text, strlen(text)).clone();
+  }
+  let sides = [start(first, a), start(second, b), start("", n => n), start("", n => false)];
+  // About 2 seconds, but some for each. An odd number has one in the middle.
+  const each = sides[0].nanoseconds[0] + sides[1].nanoseconds[0] + 1;
+  let pairs = 1000000000 / each;
+  if (pairs < 5) pairs = 5;
+  if (pairs > 50) pairs = 50;
+  pairs = pairs * 2 + 1;
+  for (mut side of sides) { side.nanoseconds = []; side.cycles = []; }
+  for (let i = 0; i < pairs; i++) {
+    // What gets slower or faster over time is the same for both this way.
+    if (i % 2 == 0) { measure(mut sides[0], a); measure(mut sides[1], b); }
+    else { measure(mut sides[1], b); measure(mut sides[0], a); }
+    measure(mut sides[2], n => n);
+    measure(mut sides[3], n => false);
+  }
+  print(mark + JSON.stringify<Compared>({ place, sides }));
+}
+
+/// Finds out how many calls take a millisecond. The clock is too coarse for less, and asking for the cycles takes about 1500
+/// of them.
+function start<T>(name: string, work: (n: i64) => T): Side {
+  let side: Side = { name, calls: 8, nanoseconds: [], cycles: [], chained: work(1)._chained() };
+  while (true) {
+    side.nanoseconds = [];
+    side.cycles = [];
+    measure(mut side, work);
+    if (side.nanoseconds[0] >= 1000000 || side.calls >= 1 << 40) return side;
+    side.calls *= 2;
+  }
+  return side;
+}
+
+function measure<T>(mut side: Side, work: (n: i64) => T) {
+  __noInline();
+  const rounds = side.calls / 8;
+  const before = cycles();
+  const start = now();
+  let n = 1;
+  // Several in each round, since the loop takes as long as the smallest functions.
+  for (let i = 0; i < rounds; i++) {
+    n = work(n)._next(n);
+    n = work(n)._next(n);
+    n = work(n)._next(n);
+    n = work(n)._next(n);
+    n = work(n)._next(n);
+    n = work(n)._next(n);
+    n = work(n)._next(n);
+    n = work(n)._next(n);
+  }
+  side.nanoseconds.push(now() - start);
+  side.cycles.push(cycles() - before);
+}
+
+extend i64 {
+  _next(n: i64): i64 { unsafe { return amy_hide(this); } }
+  _chained(): bool { return true; }
+}
+extend<T> T {
+  _chained(): bool { return false; }
+  _next(n: i64): i64 {
+    unsafe {
+      amy_keep(__address(this) as Ptr<u8>);
+      return amy_hide(n + 1);
+    }
+  }
+}

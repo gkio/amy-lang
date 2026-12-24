@@ -387,6 +387,9 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
     ("amy_calls", CALLS),
     ("amy_window", WINDOW),
+    // The assembly is empty, but LLVM does not look into it.
+    ("amy_hide", "define internal i64 @amy_hide(i64 %n) alwaysinline ATTRIBUTES {\n  %hidden = call i64 asm sideeffect \"\", \"=r,0\"(i64 %n)\n  ret i64 %hidden\n}\n"),
+    ("amy_keep", "define internal void @amy_keep(ptr %value) alwaysinline ATTRIBUTES {\n  call void asm sideeffect \"\", \"r,~{memory}\"(ptr %value)\n  ret void\n}\n"),
     ("amy_aside", "@amy.aside = internal global [131072 x i8] zeroinitializer, align 16\ndefine internal ptr @amy_aside() alwaysinline ATTRIBUTES { ret ptr @amy.aside }\n"),
     ("amy_onMac", "define internal i1 @amy_onMac() alwaysinline ATTRIBUTES { ret i1 MAC }\n"),
     ("amy_minimum", "declare double @llvm.minimum.f64(double, double)\ndefine internal double @amy_minimum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.minimum.f64(double %a, double %b)\n  ret double %n\n}\n"),
@@ -398,6 +401,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
     ("amy_counts", "define internal void @amy_counts() alwaysinline ATTRIBUTES { ret void }\n"),
     ("amy_spent", "@amy.spent = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_spent() alwaysinline ATTRIBUTES { ret ptr @amy.spent }\n"),
+    ("amy_ui", "@amy.ui = internal global ptr null\ndefine internal ptr @amy_ui() alwaysinline ATTRIBUTES { ret ptr @amy.ui }\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
     // For what C may do on another thread. Those that change something order everything around them.
@@ -423,7 +427,7 @@ const OPTIONAL: &[(&str, &str)] = &[
 ];
 
 /// Those of them that `amy_native` has itself.
-const IN_MEMORY: [&str; 6] = ["amy_frame", "amy_calls", "amy_addOverflows", "amy_subOverflows", "amy_mulOverflows", "amy_mulOverflowsUnsigned"];
+const IN_MEMORY: [&str; 8] = ["amy_frame", "amy_calls", "amy_hide", "amy_keep", "amy_addOverflows", "amy_subOverflows", "amy_mulOverflows", "amy_mulOverflowsUnsigned"];
 const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @amy_places() nounwind {\n  %places = call ptr @amy_unpack(ptr @amy.places)\n  ret ptr %places\n}\n";
 
 /// Goes on where another stack was left, and leaves this one the same way, until somebody comes back to it. Both are
@@ -1729,28 +1733,28 @@ done:
         symbol
     }
 
-    /// What a function says about building it into its callers: `NoInline`, `Rarely`, `Inline`, or nothing.
+    /// What a function says about building it into its callers: `NoInline`, `Rare`, `Apart`, `Inline`, or nothing.
     fn wish(&self, id: usize) -> Option<Intrinsic> {
         let mut e = &self.p.functions[id].code;
         while let K::Block(all) | K::Seq(all, _) = &e.k {
             e = all.first()?;
         }
         match e.k {
-            K::Intrinsic(wish @ (Intrinsic::NoInline | Intrinsic::Rarely | Intrinsic::Inline), ..) => Some(wish),
+            K::Intrinsic(wish @ (Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Apart | Intrinsic::Inline), ..) => Some(wish),
             _ => None,
         }
     }
 
-    /// Whether the first thing this does is to call a function that says `__rarely()`, maybe through a small one like
+    /// Whether the first thing this does is to call a function that says `__apart()`, maybe through a small one like
     /// `_grow`. Only a condition in front of that is seldom true. The function cannot be `cold` itself: the first `push`
     /// always calls it, and LLVM would take everything around that for cold as well.
-    fn is_rare(&self, e: &E) -> bool {
+    fn is_seldom(&self, e: &E) -> bool {
         let (mut e, mut calls) = (e, 0);
         loop {
             e = match &e.k {
                 K::Block(all) | K::Seq(all, _) if !all.is_empty() => &all[0],
                 K::Let(_, Some(value)) | K::Return(Some(value)) => value,
-                K::Call(Callee::Fn(id), _) if self.wish(*id) == Some(Intrinsic::Rarely) => return true,
+                K::Call(Callee::Fn(id), _) if self.wish(*id) == Some(Intrinsic::Apart) => return true,
                 K::Call(Callee::Fn(id), _) if calls < 2 => {
                     calls += 1;
                     &self.p.functions[*id].code
@@ -1762,7 +1766,7 @@ done:
 
     /// How a function is called, if that is special. Every call has to say the same as the function.
     fn convention(&self, id: usize) -> &'static str {
-        if self.wish(id) == Some(Intrinsic::Rarely) { " preserve_mostcc" } else { "" }
+        if self.wish(id) == Some(Intrinsic::Apart) { " preserve_mostcc" } else { "" }
     }
 
     fn want(&mut self, function: Wanted) {
@@ -2120,7 +2124,7 @@ done:
         let params = params.join(", ");
         let Code { returned, slots, body, frame: memory, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
-        // optimises those for size. So only what ends the program may have it.
+        // optimises those for size. So only what ends the program may have it, and what is never on a busy way.
         let inlining = match f.ret {
             // Of its own, it would be one more call in a trace.
             _ if id.is_none() => "alwaysinline ",
@@ -2128,6 +2132,7 @@ done:
             _ if self.only_reports() => "noinline minsize optsize ",
             _ => match id.and_then(|id| self.wish(id)) {
                 Some(Intrinsic::Inline) => "alwaysinline ",
+                Some(Intrinsic::Rare) => "cold noinline ",
                 Some(_) => "noinline ",
                 None => "",
             },
@@ -2729,7 +2734,7 @@ done:
                 format!("@forC.{id}")
             }
             K::Keep(id, closure) => self.keep(*id, closure),
-            K::Intrinsic(Intrinsic::NoInline | Intrinsic::Rarely | Intrinsic::Inline, ..) => String::new(),
+            K::Intrinsic(Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Apart | Intrinsic::Inline, ..) => String::new(),
             K::IsNull(a) => {
                 let a = self.value(a);
                 self.op(format_args!("icmp eq ptr {a}, null"))
@@ -3671,7 +3676,7 @@ done:
         }
         let cond = self.value(cond);
         let [yes, no] = ["then", "else"].map(|l| self.name(l));
-        let hint = if self.is_rare(then) { self.hint(UNLIKELY) } else { "" };
+        let hint = if self.is_seldom(then) { self.hint(UNLIKELY) } else { "" };
         emit!(self, "br i1 {cond}, label %{yes}, label %{no}{hint}");
         self.label(yes);
         let a = self.value_or_write(then, into);

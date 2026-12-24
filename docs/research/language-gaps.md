@@ -440,7 +440,8 @@ it is a function, which took 1,603 to 1,435 ms here, and 45 benchmarks from 2,33
 
 **Checked.** 240 structs of 1 to 40 bytes with mixed fields, arrays and structs inside, on x86-64 Linux against `clang`: arguments, also with no registers left, results,
 callbacks, functions with a name, pointers and arrays of them; optimised and with the sanitizer. For x86-64 and ARM, on Linux and macOS, the types are compared with those
-that `clang` gives LLVM. **Not run:** ARM and macOS, because there was no such machine. `structs.rs` runs there too.
+that `clang` gives LLVM. CI runs `structs.rs` on macOS with an ARM processor
+too. Its first run there found two mistakes: a program did not find a library that it was linked with, and what a library printed was lost when the program ended. **Not run:** Linux on ARM.
 
 **Not done.** Headers, in either direction: nobody has asked for bindings yet, and a wrong one would be worse than none. Static libraries, `union`, bit fields, packed structs. Windows.
 
@@ -614,4 +615,8 @@ Light tasks: 131,176 → 147,792 (`main`: 143,696), since time limits are part o
 
 **The compiler** has 5,224,560 → 6,253,432 bytes (`main`: 5,738,312). To check a program and write its IR, it needs about 0.5 MiB more than `main`: 12.8 → 13.3 MiB and 128 → 140 ms for `examples/calls`, 7.3 → 8.0 MiB and 36 → 38 ms for `hello`.
 
-**Not run:** macOS and ARM.
+**On a quiet computer.** `benchmarks/compare.py` ran in CI (AMD EPYC, 15 runs in turns) with `0cfd03f` and `71089cd`, which has this work and some more of `main`. On
+average, programs are 1.01× slower: `lines` is 1.08× faster, `sieve` 1.10×, `strings` 1.09× and `matrix` 1.03× slower, and the other five have no clear change. The LLVM IR
+of `sieve` and `strings` themselves is the same as before, and only library functions around them changed. The reason is not known, see [#42](https://github.com/gkio/amy-lang/issues/42).
+
+**macOS.** CI runs all tests on an ARM processor there, and all pass since `71089cd`. **Not run:** Linux on ARM.

@@ -1,0 +1,37 @@
+//! What a system tells a window, the same on all of them.
+
+export enum What {
+  Move, Down, Up, Leave, Wheel, Zoom, Key, KeyUp, Text, Compose, Resize, Activate, Deactivate, Appearance, Close, Wake,
+  /// A screen reader presses, chooses the focus, or changes a slider by one step.
+  Press, Focus, More, Less
+}
+
+export enum Key {
+  Other, Enter, Space, Tab, Escape, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown
+}
+
+export struct Event {
+  what: What
+  x: f64 = 0.0
+  y: f64 = 0.0
+  /// How far a wheel turned, or how much larger two fingers made something.
+  dx: f64 = 0.0
+  dy: f64 = 0.0
+  /// Which button: 0 is the left one. And how often it was pressed in a row.
+  button: i64 = 0
+  clicks: i64 = 1
+  key: Key = Key.Other
+  shift: bool = false
+  control: bool = false
+  alt: bool = false
+  command: bool = false
+  repeated: bool = false
+  /// What was typed, or the letter of a key.
+  text: string = ""
+  /// Where the cursor is in what an input method shows.
+  at: i64 = 0
+  /// Of what a screen reader means.
+  id: i64 = 0
+  /// When it happened, in nanoseconds of `now`.
+  time: i64 = 0
+}

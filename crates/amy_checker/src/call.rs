@@ -231,14 +231,15 @@ impl Checker<'_> {
             "__address" => (Address, false, 1),
             "__view" | "__text" => (Address, false, 2),
             "__noInline" => (NoInline, false, 0),
-            "__rarely" => (Rarely, false, 0),
+            "__rare" => (Rare, false, 0),
+            "__apart" => (Apart, false, 0),
             "__inline" => (Inline, false, 0),
             "__threaded" => (Threaded, false, 0),
             "__code" => (Code, false, 1),
             "__codeHere" => (CodeHere, false, 1),
             _ => return err(span, format!("`{name}` is not a function")),
         };
-        if !matches!(kind, Size | NeedsDrop | NoInline | Rarely | Inline | Threaded) && !self.in_unsafe() {
+        if !matches!(kind, Size | NeedsDrop | NoInline | Rare | Apart | Inline | Threaded) && !self.in_unsafe() {
             return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));
         }
         if let ("__view" | "__text", [items, length]) = (name.text(), &args.ids().collect::<Vec<_>>()[..]) {
@@ -262,7 +263,7 @@ impl Checker<'_> {
             let ty = self.ty(self.ast().types[ty])?;
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), if kind == Size { I64 } else { BOOL }, span));
         }
-        if let NoInline | Rarely | Inline | Zero = kind {
+        if let NoInline | Rare | Apart | Inline | Zero = kind {
             let ty = if kind == Zero { hint.unwrap_or(VOID) } else { VOID };
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), ty, span));
         }

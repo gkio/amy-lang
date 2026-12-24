@@ -1,0 +1,10 @@
+// Plain values of the library can be changed like one's own. `fail_private_length.amy` shows what cannot.
+import { Theme, dark } from "ui"
+
+let own = dark()
+own.radius = 12.0
+own.accent = 0xff0000
+function widen(mut theme: Theme) { theme.gap *= 2.0 }
+widen(mut own)
+print(`${own.radius} ${own.accent} ${own.gap}`)
+//= 12 16711680 16

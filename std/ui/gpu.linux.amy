@@ -1,0 +1,12 @@
+//! Graphics of Linux. `gpu.macos.amy` has the same functions for macOS.
+import { Painter, PictureWanted, Spot } from "ui/paint";
+import { Picture } from "ui/text";
+
+export struct Gpu { calls: i64 = 0 }
+export function openGpu(): Gpu throws { throw new Error("Amy cannot draw on Linux yet", "ENOSYS"); }
+export function closeGpu(mut gpu: Gpu) {}
+export function nameOf(gpu: Gpu): string { return "none"; }
+export function renew(at: Ptr<Gpu>, by: Ptr<Painter>) {}
+export function put(picture: Ptr<Picture>, spot: Ptr<Spot>) {}
+export function load(at: Ptr<Gpu>, wanted: Ptr<PictureWanted>) {}
+export function drawApart(mut gpu: Gpu, painter: Painter, width: i64, height: i64, color: i64): u8[] { return []; }

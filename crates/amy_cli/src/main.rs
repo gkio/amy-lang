@@ -4,7 +4,7 @@ mod watch;
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
-use amy_driver::{Input, cache, clang};
+use amy_driver::{Input, cache, clang, recorded};
 use amy_driver::loader::Loads;
 use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -24,7 +24,10 @@ const USAGE: &str = "usage:
   amy watch <file.amy> [args...]   run, and again whenever a file of the program changes. It compiles
                                    without optimizing, to start sooner
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
+  amy bench <file.amy> [args...]   say which of two functions is faster, for programs that import `bench`
   amy build <file.amy> [-o <out>]  compile to a native binary
+  amy record <file.amy> [args...]  run, and keep what the program does often. `amy record --more` adds to it
+  amy build --recorded <file.amy>  the same as `build`, but made for what was recorded, which often makes it faster
   amy build --library <file.amy>   compile to a library for C, with the `extern` functions written there
   amy ir <file.amy>                print the generated LLVM IR
   amy profile help                 say what a program spends time and memory on, as JSON for coding agents
@@ -58,6 +61,10 @@ fn main() -> ExitCode {
     if library {
         args.remove(1);
     }
+    let recorded = args.get(1) == Some(&"--recorded") && args[0] == "build";
+    if recorded {
+        args.remove(1);
+    }
     // For programs that are compiled more often than they run for long.
     let soon = if mode == Mode::Fast { Mode::Quick } else { mode };
     let result = match args[..] {
@@ -69,8 +76,11 @@ fn main() -> ExitCode {
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
         ["test"] => amy_test_runner::test(None, soon),
         ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
-        ["build", file] => build(file, mode, cpu, library, &output(file, library)).map(|()| ExitCode::SUCCESS),
-        ["build", file, "-o", output] => build(file, mode, cpu, library, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["bench", file, ref rest @ ..] => amy_profiler::bench(file, rest),
+        ["build", file] => build(file, mode, cpu, library, recorded, &output(file, library)).map(|()| ExitCode::SUCCESS),
+        ["build", file, "-o", output] => build(file, mode, cpu, library, recorded, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["record", "--more", file, ref rest @ ..] => record(file, rest, true),
+        ["record", file, ref rest @ ..] if !file.starts_with('-') => record(file, rest, false),
         ["profile", ref rest @ ..] => Ok(amy_profiler::main(rest)),
         ["lsp"] | ["lsp", "--stdio"] => Ok(amy_lsp::serve()),
         // Not for people: one of the processes that work for the one above.
@@ -109,16 +119,24 @@ fn output(file: &str, library: bool) -> PathBuf {
     }
 }
 
-fn build(file: &str, mode: Mode, cpu: Option<&str>, library: bool, output: &Path) -> Result<(), String> {
+fn build(file: &str, mode: Mode, cpu: Option<&str>, library: bool, recorded: bool, output: &Path) -> Result<(), String> {
     let (compiled, mut clang) = if library {
         (on_big_stack(|| amy_driver::compile_library(file, mode))?, clang::library(mode, output))
     } else {
         (compile(file, mode, &mut Vec::new())?, clang::command(mode))
     };
+    if recorded {
+        clang.arg(recorded::flag(file, &compiled)?);
+    }
     let Generated { ir, libraries, .. } = compiled;
     // On ARM, `-march` takes the version of the architecture.
     clang.args(cpu.map(|name| format!("{}={name}", if cfg!(target_arch = "aarch64") { "-mcpu" } else { "-march" })));
     clang::finish(clang::start(&mut clang, output, &libraries)?, &ir)
+}
+
+fn record(file: &str, args: &[&str], more: bool) -> Result<ExitCode, String> {
+    let ended = recorded::record(&compile(file, Mode::Fast, &mut Vec::new())?, args, more)?;
+    Ok(ExitCode::from(ended.code().map_or(1, |code| code as u8)))
 }
 
 fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String> {

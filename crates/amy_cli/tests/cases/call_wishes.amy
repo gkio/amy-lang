@@ -5,7 +5,7 @@ extern function bsearch(key: Ptr<i64>, items: Ptr<i64>, count: i64, size: i64, c
 struct Task { work: (x: i64) => i64 }
 
 function seldom(n: i64, text: string): string {
-  __rarely()
+  __apart()
   return n == 0 ? text : `${text}${seldom(n - 1, "a")}`
 }
 function always(a: i64, b: f64): f64 {
@@ -13,17 +13,17 @@ function always(a: i64, b: f64): f64 {
   return a as f64 + b
 }
 function failing(n: i64): i64 throws {
-  __rarely()
+  __apart()
   if (n > 2) throw new Error("too large")
   return n * 2
 }
 function twice(x: i64): i64 {
-  __rarely()
+  __apart()
   return x * 2
 }
 function apply(x: i64, f: (x: i64) => i64): i64 { return f(x) }
 function compare(a: Ptr<i64>, b: Ptr<i64>): i32 {
-  __rarely()
+  __apart()
   unsafe { return (a[0] - b[0]) as i32 }
 }
 
@@ -50,7 +50,7 @@ try {
 print(apply(4, twice))
 //= 8
 const offset = args4()
-const task: Task = { work: x => { __rarely(); return x + offset } }
+const task: Task = { work: x => { __apart(); return x + offset } }
 print(task.work(3))
 //= 7
 function args4(): i64 { return 4 }
