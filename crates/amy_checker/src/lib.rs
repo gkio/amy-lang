@@ -111,6 +111,8 @@ pub struct Program {
     /// The functions that end the program with a message, the second one if an index is wrong.
     pub panic: usize,
     pub outside: usize,
+    /// What has to run first for the program to say that its stack is full.
+    pub watch: usize,
     /// Whether the program can have more than one thread: anything takes the address of a function for another thread,
     /// which is how the standard library starts them, or C can call its functions.
     pub starts_threads: bool,
@@ -212,7 +214,7 @@ impl Entry {
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
 pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
     let mut implied = Set::default();
-    let (c, [report, flush, finish, take_box, free_box, panic, outside], mains) = loop {
+    let (c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
         let (mut c, needed, mains) = timed("round of checking*", round, || {
             let mut c = Checker::new(modules.iter().collect(), sources, implied.clone());
@@ -235,7 +237,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads })
+    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, starts_threads })
 }
 
 struct Checker<'a> {
@@ -541,7 +543,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks everything. Returns the functions that every program needs, and those that run.
-    fn run(&mut self, entries: &[Entry], tests: Option<usize>) -> ([usize; 7], Vec<Function>) {
+    fn run(&mut self, entries: &[Entry], tests: Option<usize>) -> ([usize; 8], Vec<Function>) {
         self.declare_items(0, entries);
         let needed = self.needed();
         self.test = tests.map(|tests| {
@@ -552,8 +554,8 @@ impl<'a> Checker<'a> {
     }
 
     /// The functions that every program needs.
-    fn needed(&mut self) -> [usize; 7] {
-        ["reportError", "flush", "finish", "takeBox", "freeBox", "panic", "outside"].map(|name| self.core(name))
+    fn needed(&mut self) -> [usize; 8] {
+        ["reportError", "flush", "finish", "takeBox", "freeBox", "panic", "outside", "watchStack"].map(|name| self.core(name))
     }
 
     /// Checks the statements that run, and then the instances from `next` on.

@@ -66,7 +66,7 @@ extern function amy_runtime(): Ptr<Ptr<Threads>>;
 extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
 
 /// As much stack as the first thread has, so that a recursion that works there works anywhere. The system provides
-/// memory only for what is used.
+/// memory only for what is used. The upper end of it is for when the rest is full.
 const STACK = 8388608;
 /// What lies below a stack. Whoever runs into it stops there, and does not change what belongs to somebody else. This
 /// is one page of a Mac and four of most other computers.
@@ -458,7 +458,7 @@ function newThread(pool: Ptr<Pool>, run: Ptr<u8>, task: Ptr<Child>): Ptr<Worker>
     if (worker == null) { freeStack(stack, STACK); return null; }
     worker[0].task = task;
     worker[0].stack = stack;
-    if (startOn(stack, STACK, __address(worker[0].thread), run, worker as Ptr<u8>)) return worker;
+    if (startOn(stack, withoutAside(STACK), __address(worker[0].thread), run, worker as Ptr<u8>)) return worker;
     // Others may know the worker by now, so it stays. Without a stack, it is no thread.
     worker[0].stack = null;
     freeStack(stack, STACK);
@@ -505,6 +505,7 @@ function callForTask(pool: Ptr<Pool>, unused: Ptr<u8>) {
 function serve(me: Ptr<Worker>): Ptr<u8> {
   unsafe {
     const pool = me[0].pool;
+    setAside(__address(me[0].stack[STACK - ASIDE]), false);
     amy_setMine(pool[0].key, me);
     let tries = 0;
     let crumbs = 0;
@@ -853,6 +854,7 @@ export function startApart(child: Ptr<Child>, unused: Ptr<u8>) {
 function serveOne(me: Ptr<Worker>): Ptr<u8> {
   unsafe {
     const pool = me[0].pool;
+    setAside(__address(me[0].stack[STACK - ASIDE]), false);
     amy_setMine(pool[0].key, me);
     while (true) {
       amy_store(__address(me[0].task[0].taker), me as i64);

@@ -514,7 +514,7 @@ function insert(mut tree: Tree | null, name: string) {
 
 A tree owns its parts: one that goes away frees them, and `tree.left = null` frees that half. Nothing can be part of two
 trees, or of itself. A list can have any length. A tree that is more than some hundred thousand levels deep other than
-by the last of its fields runs out of stack when it is freed.
+by the last of its fields ends the program when it is freed, since [the stack is full](#panics).
 - A field can have a default, which stands in wherever the field is left out:
 
 ```ts
@@ -1094,8 +1094,24 @@ error Index 3 is outside an array of length 3
 - An error that is caught and thrown again lists the calls of both times. After many times, only their number is given.
   `made at` says where it was made if that is another line than the `throw`.
 - Running out of memory, an array or a map that would be too large, and a failure while reporting another one are
-  reported with the message alone. A signal ends the program without a report, for example when functions call each
-  other so deeply that the stack is full.
+  reported with the message alone. A signal ends the program without a report, for example after an invalid access in
+  `unsafe`.
+- Functions that call each other so deeply that the stack is full are reported as well, and the program ends with 101:
+
+  ```text
+  error Too many calls inside of each other: the stack of 8 MB is full
+    main.amy:4:10
+    4 │ return depth(n - 1) + below.length
+      │        ^^^^^^^^^^^^
+
+    at depth  main.amy:4:10  130408 times
+    at main   main.amy:7:7
+  ```
+
+  The list has the functions that lead to themselves and what called these, and can lack what called those. What `atEnd`
+  was told to do is done, but if the stack got full while the program asked for memory, it may not get any. If that
+  stops it, or it takes more than 2 seconds or some 40 KB of stack, the message comes alone. With `--sanitize`, the
+  report is the one of the sanitizer. A thread that C started has none: there, a signal ends the program.
 - Colours are used if standard error is a terminal, unless `NO_COLOR` is set and not empty, or `TERM` is `dumb` or
   missing.
 - Characters that could give a terminal orders are written as in `\u{1b}`, and further lines of a message are indented.
@@ -1211,7 +1227,7 @@ keep all others waiting. If something takes long, start it with `group.thread` a
 others. `group.run` is not enough for that: if no thread is free, whoever joins calculates.
 
 A light task has a stack of 256 KiB, of which only what it used takes memory: a waiting one needs about 17 KB on macOS and
-5 KB on Linux. One that needs more than 256 KiB ends the program, as with any other thread. So does starting more than the
+5 KB on Linux. One that needs more than 256 KiB ends the program with [a report](#panics), as with any other thread. So does starting more than the
 system has room for. Linux allows about half as many waiting tasks as `/proc/sys/vm/max_map_count` says, which is 32,000
 or 500,000 on most computers. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library
 that keeps something for each thread does.
