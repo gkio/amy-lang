@@ -10,6 +10,7 @@ extern framework "CoreGraphics";
 extern function MTLCreateSystemDefaultDevice(): Ptr<u8>;
 extern framework "CoreVideo";
 extern function CVPixelBufferGetIOSurface(buffer: Ptr<u8>): Ptr<u8>;
+extern function CVPixelBufferGetPlaneCount(buffer: Ptr<u8>): i64;
 extern function objc_msgSend as surfaceTexture(to: Ptr<u8>, what: Ptr<u8>, how: Ptr<u8>, surface: Ptr<u8>, plane: i64): Ptr<u8>;
 extern function CGColorSpaceCreateWithName(name: Ptr<u8>): Ptr<u8>;
 extern function objc_msgSend as putTexture(to: Ptr<u8>, what: Ptr<u8>, region: Ptr<Region>, level: i64, bytes: Ptr<u8>, row: i64): void;
@@ -27,8 +28,9 @@ struct Region { x: i64, y: i64, z: i64 = 0, width: i64, height: i64, depth: i64 
 
 /// So many pictures can be on their way to the screen.
 const AHEAD = 3;
-/// MTLPixelFormat: one byte for how much is covered, and four for colors.
+/// MTLPixelFormat: one byte for how much is covered, two for the tint of a video, and four for colors.
 const COVERED = 10;
+const TINT = 30;
 const COLORS = 80;
 
 /// `Quad` in "ui/paint" has the same fields. A box, its border and its shadow are computed from the distance to its
@@ -62,7 +64,7 @@ static float outside(float2 p, float2 middle, float radius) {
 }
 static float2 erf2(float2 x) { float2 s = sign(x), a = abs(x); x = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a; x *= x; return s - s / (x * x); }
 
-fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0)]], texture2d<float> letters [[texture(0)]], texture2d<float> emoji [[texture(1)]], texture2d<float> picture [[texture(2)]]) {
+fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0)]], texture2d<float> letters [[texture(0)]], texture2d<float> emoji [[texture(1)]], texture2d<float> picture [[texture(2)]], texture2d<float> tint [[texture(3)]]) {
   const device Quad &q = quads[in.quad];
   if (q.kind == 1) return over(color(q.color), letters.read(uint2(in.uv)).r);
   if (q.kind == 2) return emoji.read(uint2(in.uv)) * color(q.color).a;
@@ -92,12 +94,18 @@ fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0
   }
   constexpr sampler smooth(filter::linear, address::clamp_to_edge);
   float cover = q.radius > 0.0 ? saturate(0.5 - outside(p, middle, q.radius)) : 1.0;
-  return picture.sample(smooth, in.uv) * color(q.color).a * cover;
+  float4 seen = picture.sample(smooth, in.uv);
+  if (q.b == 1) {
+    // How light a point of a video is, and its tint in half as many points: BT.709, from 0 to 255.
+    float2 cbcr = tint.sample(smooth, in.uv).rg - 0.5;
+    seen = float4(saturate(seen.r + float3(1.5748 * cbcr.y, -0.1873 * cbcr.x - 0.4681 * cbcr.y, 1.8556 * cbcr.x)), 1.0);
+  }
+  return seen * color(q.color).a * cover;
 }
 `;
 
-/// A picture of the program, the texture for it, and when that was drawn last.
-struct Shown { pixels: Ptr<Pixels>, texture: Ptr<u8>, version: i64, used: i64 }
+/// A picture of the program, the texture for it, that for its tint if it is a video, and when it was drawn last.
+struct Shown { pixels: Ptr<Pixels>, texture: Ptr<u8>, tint: Ptr<u8> = null, version: i64, used: i64 }
 /// After so many pictures of the window without it, a texture goes.
 const PATIENCE = 300;
 
@@ -133,7 +141,7 @@ export function openGpu(): Gpu throws {
 
 export function closeGpu(mut gpu: Gpu) {
   for (let i = 0; i < AHEAD; i++) { finish(gpu, i); release(gpu.buffers[i]); gpu.buffers[i] = null; }
-  for (const shown of gpu.pictures) { release(shown.texture); letGo(shown.pixels); }
+  for (const shown of gpu.pictures) { release(shown.texture); release(shown.tint); letGo(shown.pixels); }
   gpu.pictures.clear();
   release(gpu.letters);
   release(gpu.emoji);
@@ -238,21 +246,34 @@ export function load(at: Ptr<Gpu>, wanted: Ptr<PictureWanted>) {
     gpu.pictures[place].used = gpu.now;
     if (gpu.pictures[place].version != pixels[0].version || gpu.pictures[place].texture == null) {
       let texture: Ptr<u8> = null;
+      let tint: Ptr<u8> = null;
       const width = pixels[0].width;
       const height = pixels[0].height;
       if (pixels[0].surface != null) {
-        const how = describeTexture(classOf("MTLTextureDescriptor\0"), selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0"), COLORS, width, height, 0);
-        texture = surfaceTexture(gpu.device, selector("newTextureWithDescriptor:iosurface:plane:\0"), how, CVPixelBufferGetIOSurface(pixels[0].surface), 0);
+        const planes = CVPixelBufferGetPlaneCount(pixels[0].surface);
+        texture = planeOf(gpu.device, pixels[0].surface, planes == 2 ? COVERED : COLORS, width, height, 0);
+        if (planes == 2) tint = planeOf(gpu.device, pixels[0].surface, TINT, width / 2, height / 2, 1);
       } else if (pixels[0].points != null) {
         texture = newTexture(gpu, COLORS, width, height, 1);
         const region: Region = { x: 0, y: 0, width: width, height: height };
         putTexture(texture, selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"), __address(region), 0, pixels[0].points, width * 4);
       }
       release(gpu.pictures[place].texture);
+      release(gpu.pictures[place].tint);
       gpu.pictures[place].texture = texture;
+      gpu.pictures[place].tint = tint;
       gpu.pictures[place].version = pixels[0].version;
     }
     if (gpu.pictures[place].texture != null) wanted[0].place = place;
+    wanted[0].tinted = gpu.pictures[place].tint != null;
+  }
+}
+
+/// A texture that shares the memory of a picture of the system.
+function planeOf(device: Ptr<u8>, surface: Ptr<u8>, format: i64, width: i64, height: i64, plane: i64): Ptr<u8> {
+  unsafe {
+    const how = describeTexture(classOf("MTLTextureDescriptor\0"), selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0"), format, width, height, 0);
+    return surfaceTexture(device, selector("newTextureWithDescriptor:iosurface:plane:\0"), how, CVPixelBufferGetIOSurface(surface), plane);
   }
 }
 
@@ -265,7 +286,9 @@ function prune(mut gpu: Gpu) {
       const gone = gpu.pictures[i].pixels[0].users == 1;
       if (!gone && gpu.now - gpu.pictures[i].used < PATIENCE) continue;
       release(gpu.pictures[i].texture);
+      release(gpu.pictures[i].tint);
       gpu.pictures[i].texture = null;
+      gpu.pictures[i].tint = null;
       if (!gone) continue;
       letGo(gpu.pictures[i].pixels);
       gpu.pictures.swap(i, gpu.pictures.length - 1);
@@ -318,9 +341,13 @@ export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width
       setTexture(encoder, textures, gpu.letters, 0);
       setTexture(encoder, textures, gpu.emoji, 1);
       setTexture(encoder, textures, gpu.emoji, 2);
+      setTexture(encoder, textures, gpu.emoji, 3);
       for (let i = 0; i < painter.batches.length; i++) {
         const batch = painter.batches[i];
-        if (batch.picture >= 0) setTexture(encoder, textures, gpu.pictures[batch.picture].texture, 2);
+        if (batch.picture >= 0) {
+          setTexture(encoder, textures, gpu.pictures[batch.picture].texture, 2);
+          if (gpu.pictures[batch.picture].tint != null) setTexture(encoder, textures, gpu.pictures[batch.picture].tint, 3);
+        }
         // Two triangles in a strip for each quad.
         drawMany(encoder, selector("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:\0"), 4, 0, 4, batch.count, batch.first);
         gpu.calls += 1;

@@ -38,7 +38,7 @@ outside of it, change them where a control returns `true`, and never store contr
 | `list(count, height, index => { })` | any number of rows, each `height` high; only those that can be seen are described |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
-| `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity |
+| `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
 | `canvas(pen => { }, style, label)` | a place to draw on, see [below](#drawing) |
 | `shortcut("main+shift+z"): bool` | `true` once if no control had a use for the key. `main` is the command key of macOS; `space`, `left`, `delete`, `home` ... |
 | `look(theme)`, `themed(theme) { }`, `theme()` | the look of the whole window or of a part, and the one that is valid here |

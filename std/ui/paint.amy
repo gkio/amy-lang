@@ -34,8 +34,9 @@ export struct Quad {
   a: i32, b: i32, c: i32
 }
 
-/// Asks the graphics processor for a picture, and `place` for where it is.
-export struct PictureWanted { pixels: Ptr<Pixels>, place: i64 = -1 }
+/// Asks the graphics processor for a picture. `place` says where it is, and `tinted` that its colors are in a texture of
+/// their own.
+export struct PictureWanted { pixels: Ptr<Pixels>, place: i64 = -1, tinted: bool = false }
 
 /// Quads that need the same picture.
 export struct Batch { first: i64, count: i64, picture: i64 }
@@ -422,6 +423,6 @@ function paintPicture(mut painter: Painter, pixels: Ptr<Pixels>, mark: Mark, x: 
     x: round(x * scale) as f32, y: round(y * scale) as f32, width: round(mark.width * scale) as f32, height: round(mark.height * scale) as f32,
     left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
     u: mark.u as f32, v: mark.v as f32, uWidth: mark.uWidth as f32, vHeight: mark.vHeight as f32, color: bytes(mark.color), border: 0,
-    radius: (mark.radius * scale) as f32, thick: 0.0, kind: PICTURE as i32, a: version(pixels), b: 0, c: 0,
+    radius: (mark.radius * scale) as f32, thick: 0.0, kind: PICTURE as i32, a: version(pixels), b: wanted.tinted ? 1 : 0, c: 0,
   }, wanted.place);
 }

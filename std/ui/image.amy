@@ -60,9 +60,9 @@ export struct Image {
     }
   }
 
-  /// Shows a picture of the system without a copy: a CVPixelBuffer with an IOSurface on macOS. The image takes it over,
-  /// and calls the function at `release` with it once nobody needs it any more.
-  mut _take(surface: Ptr<u8>, release: Ptr<u8>) {
+  /// Shows a picture of the system without a copy, such as one of a video: a CVPixelBuffer with an IOSurface on macOS,
+  /// as BGRA or 420f. The image takes it over, and calls the function at `release` with it once nobody needs it any more.
+  mut take(surface: Ptr<u8>, release: Ptr<u8>) {
     unsafe {
       mut own = this._pixels[0];
       if (own.surface != null) amy_release(own.release, own.surface, null);
