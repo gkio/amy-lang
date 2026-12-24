@@ -222,12 +222,14 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["admin"]}
 ```ts
 import { serve } from "http"
 
-let server = try serve(8080)
-while (true) {
-  const request = server.next()
-  server.respond(request, `You asked for ${request.path()}`)
-}
+const server = try serve(8080)
+try server.answer(request => {
+  if (request.path() == "/") return { body: "Hello" }
+  return { body: `There is no ${request.path()}`, status: 404 }
+})
 ```
+
+It answers many requests at the same time. One that waits, for a channel or another server, keeps no other waiting.
 
 **A failure says where it was** and which calls led there, also in an optimized program whose source is gone:
 
@@ -542,7 +544,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Sound** | up to 32 at once, from memory | reading sound files, recording |
 | **C libraries** | functions with any number of arguments, functions for C, linking | passing structs, making bindings from headers |
 | **Network** | a server for HTTP/1.1, connections over TCP | HTTPS, time limits, requests to others, IPv6 |
-| **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels; no data races | an HTTP server on several threads, waiting for one of several channels |
+| **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels; no data races | waiting for one of several channels |
 | **Tools** | `run`, `watch`, `test`, `build`, `profile`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |
 

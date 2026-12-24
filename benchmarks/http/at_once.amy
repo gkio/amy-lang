@@ -1,0 +1,4 @@
+import { serve } from "http";
+
+const server = try serve(8108);
+try server.answer(request => request.path() == "/hello" ? { body: "Hello, World!" } : { body: "Not found", status: 404 });

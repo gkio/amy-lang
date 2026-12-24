@@ -1444,7 +1444,7 @@ impl Gen<'_> {
 
     /// Whether code of the program can run on several threads.
     fn has_threads(&self) -> bool {
-        self.p.starts_threads || self.p.externs.iter().any(|e| e.name.text() == "pthread_create")
+        self.p.starts_threads
     }
 
     /// The attribute of functions that can be on the way to a failure.

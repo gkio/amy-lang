@@ -9,7 +9,7 @@
 //! The lock of the pool is for what happens rarely: starting and waking threads, waiting for long, and errors.
 import { isFirstThread, now, processors, ownMemory } from "threads/system";
 
-extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<Worker>): i32;
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
 extern function pthread_attr_init(attributes: Ptr<u8>): i32;
 extern function pthread_attr_setstack(attributes: Ptr<u8>, stack: Ptr<u8>, size: i64): i32;
@@ -420,6 +420,20 @@ export function freeWorker(worker: Ptr<Worker>) {
 /// The thread that calls this, once there is a pool.
 export function thisWorker(): Ptr<Worker> { unsafe { return amy_mine((amy_runtime()[0] as Ptr<Pool>)[0].key); } }
 
+/// Starts a thread on a stack from `newStack`, and puts its number where `thread` says. Returns whether the system had one.
+/// A stack that the system makes stays for later threads, which looks like memory that was forgotten.
+export function startOn(stack: Ptr<u8>, size: i64, thread: Ptr<i64>, run: Ptr<u8>, argument: Ptr<u8>): bool {
+  unsafe {
+    let space = noSpace();
+    const attributes = __address(space) as Ptr<u8>;
+    pthread_attr_init(attributes);
+    pthread_attr_setstack(attributes, stack, size);
+    const failed = pthread_create(thread, attributes, run, argument) != 0;
+    pthread_attr_destroy(attributes);
+    return !failed;
+  }
+}
+
 /// Starts a thread, which calls the function at `run`. Returns null if there is none to be had. The lock is held.
 function newThread(pool: Ptr<Pool>, run: Ptr<u8>, task: Ptr<Child>): Ptr<Worker> {
   unsafe {
@@ -429,13 +443,7 @@ function newThread(pool: Ptr<Pool>, run: Ptr<u8>, task: Ptr<Child>): Ptr<Worker>
     if (worker == null) { freeStack(stack, STACK); return null; }
     worker[0].task = task;
     worker[0].stack = stack;
-    let space = noSpace();
-    const attributes = __address(space) as Ptr<u8>;
-    pthread_attr_init(attributes);
-    pthread_attr_setstack(attributes, stack, STACK);
-    const failed = pthread_create(__address(worker[0].thread), attributes, run, worker) != 0;
-    pthread_attr_destroy(attributes);
-    if (!failed) return worker;
+    if (startOn(stack, STACK, __address(worker[0].thread), run, worker as Ptr<u8>)) return worker;
     // Others may know the worker by now, so it stays. Without a stack, it is no thread.
     worker[0].stack = null;
     freeStack(stack, STACK);

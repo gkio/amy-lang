@@ -14,9 +14,20 @@ async fn answer(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Inf
     Ok(response)
 }
 
-/// One thread, like the other servers.
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+/// One thread, like the other servers, unless `WORKERS` says how many.
+fn main() {
+    let mut runtime = match std::env::var("WORKERS") {
+        Ok(workers) => {
+            let mut several = tokio::runtime::Builder::new_multi_thread();
+            several.worker_threads(workers.parse().unwrap());
+            several
+        }
+        Err(_) => tokio::runtime::Builder::new_current_thread(),
+    };
+    runtime.enable_io().build().unwrap().block_on(serve());
+}
+
+async fn serve() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8103").await.unwrap();
     loop {
         let (stream, _) = listener.accept().await.unwrap();

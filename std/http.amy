@@ -1,11 +1,17 @@
-//! An HTTP/1.1 server. One thread serves all connections: it waits until some have sent something,
-//! hands their requests to the program one by one, and sends what the program answers.
+//! An HTTP/1.1 server. There are two ways to answer requests, which read and write them with the same functions.
 //!
-//! Idle connections have no buffers. The server has one for reading and one for writing, and a
-//! connection only keeps what was cut off: the start of a request, or the rest of an answer.
+//! With `next` and `respond`, one thread serves all connections: it waits until some have sent something, hands their
+//! requests to the program one by one, and sends what the program answers. Idle connections have no buffers. The server
+//! has one for reading and one for writing, and a connection only keeps what was cut off: the start of a request, or the
+//! rest of an answer.
+//!
+//! With `answer`, each connection has a light task, and the program answers many requests at the same time.
 
 import { Watcher, watcher } from "http/system";
+import { Listener, Socket, watched } from "net";
 import { File, openEar } from "net/sockets";
+import { Group, sleep } from "tasks";
+import { shouldStop } from "threads/pool";
 
 extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
 extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
@@ -35,11 +41,13 @@ struct Head {
 }
 
 export struct Request {
+  /// What the connection has sent, where this request starts in it, and where its parts are from there.
   _text: string
+  _start: i64
   _head: Head
   _number: i64
 
-  method(): ref string { return this._text.slice(0, this._head.methodEnd); }
+  method(): ref string { return this._part(0, this._head.methodEnd); }
 
   /// The path as it was sent, without the query and with escapes such as `%20`.
   path(): ref string {
@@ -56,19 +64,29 @@ export struct Request {
 
   /// The value of a header, whatever the case of its name. The first one if there are several.
   header(name: string): ref string | null {
+    const text = this._part(0, this._head.body);
     let at = this._head.fields;
-    while (at < this._head.body - 2) {
-      const end = this._text.indexOf("\r\n", at) ?? this._head.body;
-      const colon = this._text.indexOf(":", at) ?? end;
-      if (sameName(this._text.slice(at, colon), name)) return this._text.slice(colon + 1, end).trim();
+    while (at < text.length - 2) {
+      const end = text.indexOf("\r\n", at) ?? text.length;
+      const colon = text.indexOf(":", at) ?? end;
+      if (sameName(text.slice(at, colon), name)) return text.slice(colon + 1, end).trim();
       at = end + 2;
     }
     return null;
   }
 
-  body(): ref string { return this._text.slice(this._head.body, this._head.end); }
+  body(): ref string { return this._part(this._head.body, this._head.end); }
 
-  _target(): ref string { return this._text.slice(this._head.methodEnd + 1, this._head.targetEnd); }
+  _target(): ref string { return this._part(this._head.methodEnd + 1, this._head.targetEnd); }
+
+  _part(from: i64, to: i64): ref string { return this._text.slice(this._start + from, this._start + to); }
+}
+
+/// What a request is answered with.
+export struct Answer {
+  body: string
+  status: i64 = 200
+  type: string = "text/plain; charset=utf-8"
 }
 
 function refuse(status: i64): Head {
@@ -222,39 +240,31 @@ export struct Server {
       this._done += head.end;
       this._number++;
       this._waiting = true;
-      return { _text: text, _head: head, _number: this._number };
+      return { _text: text, _start: 0, _head: head, _number: this._number };
     }
   }
 
   /// Answers the request that `next` returned last.
   mut respond(request: Request, body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8") {
     if (!this._waiting || request._number != this._number) panic("this request has been answered already");
-    if (status < 200 || status > 999) panic("not the status of an answer");
-    if (!isText(type)) panic("a content type cannot contain line breaks");
+    requireValid(status, type);
     this._answer(body, status, type, request.method() == "HEAD");
+  }
+
+  /// Answers every request with what `handler` returns for it, instead of `next` and `respond`. Each connection has a
+  /// light task, so this can answer many requests at the same time, and those of one connection in their order. If
+  /// `handler` fails, the error is printed, and the answer has the status 500. This goes on until the group of the
+  /// task it runs in is cancelled. Then the connections are closed, after the answers that `handler` is busy with.
+  own answer<E>(handler: (request: Request) => Answer throws E) throws {
+    let ear = listenerOf(mut this);
+    const group = new Group();
+    while (true) group.task(socket => { talk(mut socket, handler); }, try nextClient(mut ear));
   }
 
   /// `headOnly` leaves out the body, but not its length.
   mut _answer(body: string, status: i64, type: string, headOnly: bool) {
     this._waiting = false;
-    const closing = this._connections[this._socket()].closing;
-    mut out = this._answers;
-    out.push("HTTP/1.1 ");
-    status.format(mut out);
-    out.push(" ");
-    out.push(reason(status));
-    out.push("\r\nDate: ");
-    out.push(this._date);
-    // These two never have a body, and saying otherwise confuses clients.
-    const empty = status == 204 || status == 304;
-    if (!empty) {
-      out.push("\r\nContent-Type: ");
-      out.push(type);
-      out.push("\r\nContent-Length: ");
-      body.length.format(mut out);
-    }
-    out.push(closing ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
-    if (!empty && !headOnly) out.push(body);
+    writeAnswer(mut this._answers, this._date, body, status, type, headOnly, this._connections[this._socket()].closing);
   }
 
   _socket(): i64 { return this._watcher.socket(this._at); }
@@ -401,6 +411,119 @@ export struct Server {
     if (this._busy) this._send();
     unsafe { for (let i = 0; i < this._connections.length; i++) if (this._connections[i].open) close(i as i32); }
   }
+}
+
+// ---- many requests at the same time ----
+
+/// Takes the socket that connections arrive at from a server.
+function listenerOf(mut server: Server): Listener {
+  if (server._connections.length > 0) panic("this server has handed out requests with `next` already");
+  unsafe {
+    const file: File = { number: server._listener.number };
+    server._watcher.change(file.number, false, false);
+    server._listener.number = -1;
+    return { port: server.port, _socket: watched(file) };
+  }
+}
+
+/// Waits for the next connection. If there are too many already, one of them has to end first.
+function nextClient(mut ear: Listener): Socket throws {
+  while (true) {
+    try { return try ear.accept(); } catch (error) {
+      if (!["EMFILE", "ENFILE", "ENOBUFS", "ENOMEM"].includes(error.code)) throw error;
+    }
+    try sleep(100);
+  }
+}
+
+/// Answers all requests of one connection. When it breaks, or the server ends, nobody is left to tell.
+function talk<E>(mut socket: Socket, handler: (request: Request) => Answer throws E) {
+  try { try answerAll(mut socket, handler); } catch (gone) {}
+}
+
+function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E) throws {
+  let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0 };
+  let answers = "";
+  let second = 0;
+  let date = "";
+  while (true) {
+    request._head = readHead(request._text.slice(request._start, request._text.length));
+    const status = request._head.status;
+    // The client may wait for these before it sends the rest.
+    if (answers.length > 0 && (status == 0 || answers.length > largestHead())) {
+      try socket.write(answers);
+      answers._clear();
+    }
+    if (status == 0) {
+      dropStart(mut request._text, request._start);
+      request._start = 0;
+      if (try socket.read(mut request._text) == 0) return;
+      continue;
+    }
+
+    const answer = status == 200 ? answerOf(request, handler) : { body: reason(status), status: status, type: "text/plain" };
+    unsafe {
+      const now = time(null);
+      if (now != second) { second = now; date = dateText(now); }
+    }
+    // Whoever stops the server lets the requests that it has begun with get their answers.
+    const keep = request._head.keep && !shouldStop();
+    writeAnswer(mut answers, date, answer.body, answer.status, answer.type, status == 200 && request.method() == "HEAD", !keep);
+    request._start += request._head.end;
+    if (!keep) break;
+  }
+
+  try socket.write(answers);
+  // Closing at once would make the system throw away answers that are still on their way if the client goes on sending.
+  socket.finish();
+  while (true) {
+    request._text._clear();
+    if (try socket.read(mut request._text) == 0) return;
+  }
+}
+
+function answerOf<E>(request: Request, handler: (request: Request) => Answer throws E): Answer {
+  try {
+    const answer = try handler(request);
+    requireValid(answer.status, answer.type);
+    return answer;
+  } catch (error) {
+    if (!shouldStop()) printError(error);
+    return { body: "", status: 500, type: "text/plain" };
+  }
+}
+
+/// Removes the first bytes of a text, and keeps its memory for what comes next.
+function dropStart(mut text: string, count: i64) {
+  if (count == 0) return;
+  if (count == text.length) text._clear(); else text = text.slice(count, text.length).clone();
+}
+
+// ---- answers ----
+
+function requireValid(status: i64, type: string) {
+  if (status < 200 || status > 999) panic("not the status of an answer");
+  if (!isText(type)) panic("a content type cannot contain line breaks");
+}
+
+/// `headOnly` leaves out the body, but not its length. `closing` says that this is the last answer.
+function writeAnswer(mut out: string, date: string, body: string, status: i64, type: string, headOnly: bool, closing: bool) {
+  out.push("HTTP/1.1 ");
+  status.format(mut out);
+  out.push(" ");
+  out.push(reason(status));
+  out.push("\r\nDate: ");
+  out.push(date);
+  // These two never have a body, and saying otherwise confuses clients.
+  const empty = status == 204 || status == 304;
+  if (!empty) {
+    out.push("\r\nContent-Type: ");
+    out.push(type);
+    out.push("\r\nContent-Length: ");
+    body.length.format(mut out);
+  }
+  out.push(closing ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
+  if (!empty && !headOnly) out.push(body);
 }
 
 /// A time in seconds since 1970 as HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.

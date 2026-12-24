@@ -1,19 +1,21 @@
 //! Sends requests to a server: `load <port> <connections> <seconds> [requests per second]`.
 //!
+//! `THREADS` is how many threads send without a rate, 4 unless it says otherwise.
+//!
 //! Without a rate, it sends the next request when the last one is answered, and prints how many were answered per
 //! second. With one, it prints how many microseconds an answer took: the P50, P90, P99 and P99.9.
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-const THREADS: usize = 4;
 const REQUEST: &[u8] = b"GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: load\r\nAccept: */*\r\n\r\n";
 
 fn main() {
     let args: Vec<u64> = std::env::args().skip(1).map(|a| a.parse().unwrap()).collect();
     match args[..] {
         [port, connections, seconds] => {
-            let answered: Vec<u64> = on_threads(THREADS, |_| flood(port, connections as usize / THREADS, seconds));
+            let threads = std::env::var("THREADS").map_or(4, |n| n.parse().unwrap());
+            let answered: Vec<u64> = on_threads(threads, |_| flood(port, connections as usize / threads, seconds));
             println!("{}", answered.iter().sum::<u64>() / seconds);
         }
         [port, connections, seconds, rate] => {

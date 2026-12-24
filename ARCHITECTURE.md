@@ -239,10 +239,15 @@ stacks for the next tasks.
   the order in which a program without tasks would do the work, so a tree of tasks needs as many stacks as it is deep, not
   as it is wide. After 61 changes a thread looks at the clock and the sockets, and after 16 such rounds it begins with its
   oldest task, so nothing waits for ever.
-- *Sleeping.* A thread without tasks looks 40 times, says that it sleeps, looks once more, and then waits in `epoll` or
-  `kqueue`. If another one looks as well, it looks twice, unless new tasks keep coming. Otherwise idle threads take tasks that were
-  just woken, which would have gone on sooner where they were. Whoever starts a task first puts it where others look, and then asks whether somebody sleeps. So one of the two
-  sees the other. An earlier version looked before it said so. With one thread and sanitizers, that hung.
+- *Who looks when a thread is busy.* Each thread waits for its own sockets and moments, and looks at them between tasks.
+  While a task calculates, one more thread does that for it: it asks every 10 ms which threads have not looked since the
+  last time. A request next to a long calculation took as long as that, 2.35 s in a test, and takes 0.5 ms now. While
+  all threads sleep, so does this one.
+- *Sleeping.* A thread without tasks looks 40 times if the last thing it took from another was a new task, since more often
+  follow, and else twice. Then it says that it sleeps, looks once more, and waits in `epoll` or
+  `kqueue`. Looking longer cost a web server on eight threads 3 µs more for each request, and idle threads took tasks that were
+  just woken, which would have gone on sooner where they were. Whoever starts a task first puts it where others look, and
+  then asks whether somebody sleeps. So one of the two sees the other. An earlier version looked before it said so. With one thread and sanitizers, that hung.
 - *Locks.* Channels and lists of tasks have locks of one number. They are held for a few instructions, and never while
   a task changes. With those of the system, eight tasks on one thread that send to one took 1.4 times as long. Whoever waits for
   one asks after twice as long each time. When they asked without a break, the lock went to another processor for almost every
@@ -251,6 +256,11 @@ stacks for the next tasks.
   takes 0.2 µs.
 - *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself
   orders nothing. A race between two tasks on one thread would be hidden otherwise.
+
+**The web server is written twice only where it waits.** `next` waits for all connections at once and keeps the state of
+each in a list. `answer` has a light task for each, so its state is in ordinary variables. Reading a request, writing an
+answer and refusing what is malformed are the same functions. `answer` sends all answers that are ready together, before it
+waits for more requests. A connection begins with room for 2 KiB, which doubles whenever a read fills it.
 
 **The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to
