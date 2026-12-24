@@ -155,3 +155,101 @@ test("the pointer meets what is turned where it can be seen", t => {
   }
   t.is(state.count, 1)
 })
+
+test("rows of less than 1fr are as high as in a browser", t => {
+  // Asked of Chrome: 75 and in it 56.25, and 50 and in it twice 12.5.
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css("window { padding: 0; gap: 0 } .f { display: grid; width: 90px; align-self: start } .f > block { overflow: hidden; min-height: 0 }")
+    block(() => { block(() => block(() => {}, { height: 100.0 })) }, { class: "f", css: "grid-template-rows: 0.75fr" })
+    block(() => { for (const high of [100.0, 60.0]) block(() => block(() => {}, { height: high })) }, { class: "f", gap: 0.0, css: "grid-template-rows: 0.25fr 0.25fr" })
+  })
+  t.is(`${screen}`, "window  0 0 400x300\n  block  0 0 90x75\n    block  0 0 90x56.3\n      block  0 0 90x100\n  block  0 75 90x50\n    block  0 75 90x12.5\n      block  0 75 90x100\n    block  0 87.5 90x12.5\n      block  0 87.5 90x60")
+})
+
+test("text looks as the sheet says", t => {
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css("window { padding: 0; gap: 0 } text { font-size: 10px; line-height: 10px } .two { width: 50px; -webkit-line-clamp: 2; overflow: hidden }")
+    text("straße ΣΑΣ", { css: "text-transform: uppercase" })
+    text("ÉCOLE ΣΑΣ", { css: "text-transform: lowercase" })
+    text("one two", { css: "text-transform: capitalize" })
+    text("aaaa bbbb cccc dddd eeee", { class: "two" })
+  })
+  const seen = `${screen}`
+  for (const each of ["\"STRASSE ΣΑΣ\"", "\"école σας\"", "\"One Two\"", "50x20"]) t.is(seen.includes(each) ? each : seen, each)
+})
+
+// ---- what moves ----
+
+struct Moving { open: bool = false, far: bool = false }
+
+function moving(state: Moving) {
+  css(`
+    window { padding: 0; gap: 0 }
+    .a { width: 100px; height: 20px; transition: width 1s linear, height 1s linear 0.5s }
+    .open { width: 200px; height: 40px }
+    .far { width: 400px }
+    .list { width: 100px; height: 20px; font-size: 10px; transition: font-size 1s linear }
+    .open.list { font-size: 20px }
+    @keyframes slide { from { margin-left: 0 } to { margin-left: 100px } }
+    .slide { width: 10px; height: 10px; animation: slide 2s linear 1s 2 alternate both }
+  `)
+  const open = state.open ? " open" : ""
+  block(() => {}, { class: `a${open}${state.far ? " far" : ""}` })
+  block(() => { text("abcd") }, { class: `list${open}` })
+  block(() => {}, { class: "slide" })
+}
+
+test("transitions begin, turn back, go elsewhere and end", t => {
+  let state: Moving = {}
+  let screen = new Screen(600, 400)
+  screen.wait(0.0)
+  screen.show(() => moving(state))
+  let seen = ""
+  // Whether it opens, whether it goes far, how long that takes, and then: the box, the text, and where the animation is.
+  for (const [open, far, seconds, box, letters, slide] of [
+    [true, false, 0.0, "100x20", "20x15", "block  0 "], [true, false, 0.25, "125x20", "25x18.8", "block  0 "], [true, false, 0.5, "175x25", "35x26.3", "block  0 "],
+    // Back takes only as long as it took to get here.
+    [false, false, 0.0, "175x25", "35x26.3", "block  0 "], [false, false, 0.25, "150x25", "30x22.5", "block  0 "],
+    [false, true, 0.0, "150x25", "30x22.5", "block  0 "], [false, true, 0.5, "275x20", "20x15", "block  25 "], [false, true, 0.5, "400x20", "20x15", "block  50 "],
+    [false, true, 2.0, "400x20", "20x15", "block  50 "], [false, true, 2.0, "400x20", "20x15", "block  0 "],
+  ] as [bool, bool, f64, string, string, string][]) {
+    state.open = open
+    state.far = far
+    screen.wait(seconds)
+    screen.show(() => moving(state))
+    seen = `${screen}`
+    const lines = seen.split("\n")
+    const wanted = `${box}, ${letters}, ${slide}`
+    t.is(lines[1].endsWith(` 0 0 ${box}`) && seen.includes(` ${letters}\n`) && lines[lines.length - 1].trim().startsWith(slide) ? wanted : seen, wanted)
+  }
+})
+
+test("without time nothing moves, and everything is where it ends", t => {
+  let state: Moving = {}
+  let screen = new Screen(600, 400)
+  screen.show(() => moving(state))
+  state.open = true
+  screen.show(() => moving(state))
+  t.ok(`${screen}`.includes("0 0 200x40"))
+})
+
+test("an input of one line stays one line high, whatever is in it", t => {
+  let long = "a text that is much longer than the input is wide"
+  for (const sheet of [false, true]) {
+    let screen = new Screen(200, 100)
+    screen.show(() => { if (sheet) css(""); input(mut long, "", 1, { width: 100.0 }) })
+    t.ok(`${screen}`.endsWith("16 16 100x33"))
+  }
+})
+
+test("a row that says `display: flex` is one of a browser", t => {
+  let screen = new Screen(100, 100)
+  screen.show(() => {
+    css("window { padding: 0 } .flex { display: flex } .flex > block { width: 60px; height: 10px }")
+    row(() => { block(() => {}); block(() => {}) }, { class: "flex" })
+  })
+  // Both are made smaller. A row of Amy would go on below, and have a gap.
+  t.ok(`${screen}`.endsWith("50 0 50x10"))
+})

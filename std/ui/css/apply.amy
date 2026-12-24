@@ -1,11 +1,10 @@
 //! Makes what the sheets say about a node into what it is like: units become points, and words what they stand for.
 import { SYSTEM, Sum, Value, What, sumOf } from "ui/css/value";
 import { INHERIT, INITIAL, Prop, REVERT, Said, UNSET } from "ui/css/property";
-import { Css } from "ui/css/sheet";
+import { Css, resolve } from "ui/css/sheet";
 import { word } from "ui/css/scan";
 import {
-  AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, LIMITS, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE,
-} from "ui/css/style";
+  AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, LIMITS, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE, NO_OFFSET } from "ui/css/style";
 import { Theme } from "ui/theme";
 import { max } from "math";
 
@@ -55,6 +54,8 @@ export function pointsIn(css: Css, value: Value, em: f64): f64 {
   if (value.what == What.Px) return value.a;
   return resolved(css, sumOf(css.pool, value), em, 0.0);
 }
+/// Percentages are of the size of the letters.
+function lineSize(css: Css, value: Value, em: f64): f64 { return resolved(css, sumOf(css.pool, value), em, em); }
 export function resolved(css: Css, sum: Sum, em: f64, base: f64): f64 {
   if (sum.op == 0) { const size = flat(css, sum, em); return size.points + size.part * base; }
   const [a, b] = [resolved(css, css.pool.sums[sum.a], em, base), resolved(css, css.pool.sums[sum.b], em, base)];
@@ -112,7 +113,7 @@ export function inherit(mut own: Styled, outer: Styled) {
   own.names = outer.names;
 }
 
-function isInherited(prop: Prop): bool {
+export function isInherited(prop: Prop): bool {
   switch (prop) {
     case Prop.Visibility: case Prop.Color: case Prop.Accent: case Prop.Cursor: case Prop.Caret: case Prop.Events: case Prop.FontSize: case Prop.Family: case Prop.FontWeight:
     case Prop.FontStyle: case Prop.LineHeight: case Prop.Spacing: case Prop.TextAlign: case Prop.TextTransform: case Prop.WhiteSpace: case Prop.TextShadow: case Prop.ReadingDirection: return true;
@@ -121,14 +122,14 @@ function isInherited(prop: Prop): bool {
 }
 
 /// Declarations that others depend on: they have to be put first.
-export function isEarly(prop: Prop): bool { return prop == Prop.FontSize || prop == Prop.ReadingDirection; }
+export function isEarly(prop: Prop): bool { return prop == Prop.FontSize || prop == Prop.ReadingDirection || prop == Prop.Display; }
 
 /// The number of a side in arrays, for the one after `first`, whose order is that of CSS: top, right, bottom, left.
-function side(prop: Prop, first: Prop, flips: bool): i64 {
+export function side(prop: Prop, first: Prop, flips: bool): i64 {
   const at = (prop as i64 - first as i64 + 1) % 4;
   return flips && at % 2 == 0 ? 2 - at : at;
 }
-function corner(prop: Prop, flips: bool): i64 {
+export function corner(prop: Prop, flips: bool): i64 {
   const at = prop as i64 - Prop.CornerTopLeft as i64;
   return flips ? at ^ 1 : at;
 }
@@ -147,7 +148,18 @@ export function put(css: Css, mut limits: Limit[], said: Said, mut own: Styled, 
   }
   const em = own.fontSize;
   switch (prop) {
-    case Prop.Display: own.display = value.n;
+    case Prop.Display: {
+      own.display = value.n;
+      // Whoever says it means what a browser does then, and not what the function would do with what is in it.
+      if (own.native && value.n != NONE) {
+        own.native = false;
+        own.direction = initial.direction;
+        own.wrap = initial.wrap;
+        own.gap = initial.gap;
+        own.items = initial.items;
+        own.content = initial.content;
+      }
+    }
     case Prop.Position: own.position = value.n;
     case Prop.Top: case Prop.Right: case Prop.Bottom: case Prop.Left: own.inset[side(prop, Prop.Top, flips)] = sizeOf(css, limits, value, em);
     case Prop.ZIndex: { own.z = value.what == What.Word ? 0 : value.a as i64; own.layered = value.what != What.Word; }
@@ -226,6 +238,9 @@ export function put(css: Css, mut limits: Limit[], said: Said, mut own: Styled, 
     case Prop.TextTransform: own.letters = value.n;
     case Prop.Lines: own.lines = value.a as i64;
     case Prop.LineColor: own.lineColor = value.n;
+    case Prop.LineStyle: own.lineStyle = value.n;
+    case Prop.LineThick: own.lineThick = value.what == What.Word ? -1.0 : lineSize(css, value, em);
+    case Prop.LineOffset: own.lineOffset = value.what == What.Word ? NO_OFFSET : lineSize(css, value, em);
     case Prop.TextShadow: own.textShadows = spanOf(value);
     case Prop.TextOverflow: own.dots = value.n == ELLIPSIS;
     case Prop.WhiteSpace: own.whiteSpace = value.n;
@@ -236,12 +251,26 @@ export function put(css: Css, mut limits: Limit[], said: Said, mut own: Styled, 
     case Prop.TransitionDuration: own.transitionTime = spanOf(value);
     case Prop.TransitionDelay: own.transitionDelay = spanOf(value);
     case Prop.TransitionEase: own.transitionEase = spanOf(value);
-    case Prop.Animation: own.animation = spanOf(value);
+    case Prop.Animation: { own.animation = spanOf(value); for (let i = 0; i < 6; i++) own.playing[i] = own.animation; own.paused = false; }
+    case Prop.AnimationName: own.animation = spanOf(value);
+    case Prop.AnimationTime: case Prop.AnimationDelay: case Prop.AnimationEase: case Prop.AnimationCount: case Prop.AnimationWay: case Prop.AnimationFill: own.playing[prop as i64 - Prop.AnimationTime as i64] = spanOf(value);
     case Prop.AnimationState: own.paused = value.n != word("running");
     case Prop.ContainerType: own.container = value.n;
     case Prop.ContainerName: own.containerName = value.n;
     default: {}
   }
+}
+
+/// Puts one declaration into a style, if it is `early` as asked, together with what `var()` in it stands for.
+export function declare(mut css: Css, mut limits: Limit[], initial: Styled, mut into: Styled, outer: Styled, usual: Styled, at: i64, early: bool) {
+  const said = css.said[at];
+  if (said.prop == Prop.Custom) return;
+  if (said.prop == Prop.Later) {
+    const span = css.spans[resolve(css, at, into.names)];
+    for (let i = span.from; i < span.to; i++) if (isEarly(css.said[i].prop) == early) put(css, limits, css.said[i], into, outer, usual, initial);
+    return;
+  }
+  if (isEarly(said.prop) == early) put(css, limits, said, into, outer, usual, initial);
 }
 
 /// Copies one property from another node.
@@ -325,6 +354,9 @@ export function take(prop: Prop, flips: bool, mut own: Styled, from: Styled) {
     case Prop.TextTransform: own.letters = from.letters;
     case Prop.Lines: own.lines = from.lines;
     case Prop.LineColor: own.lineColor = from.lineColor;
+    case Prop.LineStyle: own.lineStyle = from.lineStyle;
+    case Prop.LineThick: own.lineThick = from.lineThick;
+    case Prop.LineOffset: own.lineOffset = from.lineOffset;
     case Prop.TextShadow: own.textShadows = from.textShadows;
     case Prop.TextOverflow: own.dots = from.dots;
     case Prop.WhiteSpace: own.whiteSpace = from.whiteSpace;
@@ -335,7 +367,9 @@ export function take(prop: Prop, flips: bool, mut own: Styled, from: Styled) {
     case Prop.TransitionDuration: own.transitionTime = from.transitionTime;
     case Prop.TransitionDelay: own.transitionDelay = from.transitionDelay;
     case Prop.TransitionEase: own.transitionEase = from.transitionEase;
-    case Prop.Animation: own.animation = from.animation;
+    case Prop.Animation: { own.animation = from.animation; own.playing = from.playing; own.paused = from.paused; }
+    case Prop.AnimationName: own.animation = from.animation;
+    case Prop.AnimationTime: case Prop.AnimationDelay: case Prop.AnimationEase: case Prop.AnimationCount: case Prop.AnimationWay: case Prop.AnimationFill: { const i = prop as i64 - Prop.AnimationTime as i64; own.playing[i] = from.playing[i]; }
     case Prop.AnimationState: own.paused = from.paused;
     case Prop.ContainerType: own.container = from.container;
     case Prop.ContainerName: own.containerName = from.containerName;

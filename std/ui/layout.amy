@@ -175,7 +175,8 @@ function findHeights(mut nodes: Node[], letters: string, mut texts: Texts) {
     let low = 0.0;
     if (node.shape == Shape.Text) {
       const room = node.width - node.left - node.right;
-      if (texts.items[node.paragraph].width > room + 0.001) {
+      // What is too long for an input of one line is moved along in it.
+      if (texts.items[node.paragraph].width > room + 0.001 && (node.wrap || node.role != Role.Input)) {
         nodes[i].paragraph = texts.find(letters.slice(node.from, node.to), node.size, node.bold, node.mono, max(room, 1.0));
       }
       height = texts.items[nodes[i].paragraph].height();

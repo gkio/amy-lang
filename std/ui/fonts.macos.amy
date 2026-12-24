@@ -1,14 +1,19 @@
 //! Shapes and draws letters with Core Text, which knows the fonts of macOS, all scripts, and what to take for a letter
 //! that a font does not have. `fonts.linux.amy` has the same functions for Linux.
-import { classOf, constant, release, retain } from "ui/objc";
+import { classOf, constant, release, retain, send, send1, textFor } from "ui/objc";
+import { SMALL, changed } from "ui/css/letters";
 import { floor, max } from "math";
-import { GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
+import { Face, GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
 
 extern framework "AppKit";
 extern framework "CoreText";
 extern framework "CoreGraphics";
 extern framework "CoreFoundation";
 extern function objc_msgSend as systemFont(to: Ptr<u8>, what: Ptr<u8>, size: f64, weight: f64): Ptr<u8>;
+extern function objc_msgSend as withFamily(to: Ptr<u8>, what: Ptr<u8>, name: Ptr<u8>, traits: i64, weight: i64, size: f64): Ptr<u8>;
+extern function objc_msgSend as withSize(to: Ptr<u8>, what: Ptr<u8>, like: Ptr<u8>, size: f64): Ptr<u8>;
+extern function objc_msgSend as convert(to: Ptr<u8>, what: Ptr<u8>, font: Ptr<u8>, trait: i64): Ptr<u8>;
+extern function CFNumberCreate(allocator: Ptr<u8>, type: i64, value: Ptr<f64>): Ptr<u8>;
 extern function sel_registerName(name: Ptr<u8>): Ptr<u8>;
 extern function CFStringCreateWithBytes(allocator: Ptr<u8>, bytes: Ptr<u8>, length: i64, encoding: u32, external: bool): Ptr<u8>;
 extern function CFStringGetLength(text: Ptr<u8>): i64;
@@ -48,7 +53,7 @@ extern function CGContextSetShouldSubpixelQuantizeFonts(context: Ptr<u8>, yes: b
 extern function CGContextRelease(context: Ptr<u8>): void;
 
 /// A font at a size that the program asked for, with what lines of it need.
-struct Look { size: f64, bold: bool, mono: bool, font: Ptr<u8>, attributes: Ptr<u8>, lineHeight: f64, baseline: f64 }
+struct Look { size: f64, bold: bool, mono: bool, face: i64, font: Ptr<u8>, attributes: Ptr<u8>, lineHeight: f64, baseline: f64 }
 
 export struct Fonts {
   looks: Look[] = []
@@ -77,23 +82,57 @@ export function closeFonts(mut fonts: Fonts) {
   fonts.fonts.clear();
 }
 
+function systemOne(mono: bool, size: f64, weight: f64): Ptr<u8> {
+  const name = mono ? "monospacedSystemFontOfSize:weight:\0" : "systemFontOfSize:weight:\0";
+  unsafe { return systemFont(classOf("NSFont\0"), sel_registerName(name._bytes._items), size, weight); }
+}
+
+/// What the system calls the weights of CSS from 100 to 900, for its own fonts and for families.
+const WEIGHTS = [-0.8, -0.6, -0.4, 0.0, 0.23, 0.3, 0.4, 0.56, 0.62];
+const FAMILY_WEIGHTS = [2, 3, 4, 5, 6, 8, 9, 10, 11];
+const ITALIC = 1;
+
+/// The first of the families that this computer has.
+function faceFont(face: Ptr<Face>, mono: bool, size: f64): Ptr<u8> {
+  unsafe {
+    const own = face[0];
+    const step = max(floor(own.weight / 100.0 + 0.5), 1.0) as i64 - 1;
+    const at = step > 8 ? 8 : step;
+    const manager = send(classOf("NSFontManager\0"), "sharedFontManager\0");
+    let font: Ptr<u8> = null;
+    for (const name of own.families.split("\n")) {
+      if (name == "monospace") font = systemOne(true, size, WEIGHTS[at]);
+      else if (name == "system-ui") font = systemOne(false, size, WEIGHTS[at]);
+      else if (name == "ui-serif" || name == "ui-rounded") {
+        const like = send1(send(systemOne(false, size, WEIGHTS[at]), "fontDescriptor\0"), "fontDescriptorWithDesign:\0", constant(name == "ui-serif" ? "NSFontDescriptorSystemDesignSerif\0" : "NSFontDescriptorSystemDesignRounded\0"));
+        if (like != null) font = withSize(classOf("NSFont\0"), sel_registerName("fontWithDescriptor:size:\0"._bytes._items), like, size);
+      } else         font = withFamily(manager, sel_registerName("fontWithFamily:traits:weight:size:\0"._bytes._items), textFor(name), own.italic ? ITALIC : 0, FAMILY_WEIGHTS[at], size);
+      if (font != null) break;
+    }
+    if (font == null) font = systemOne(mono, size, WEIGHTS[at]);
+    return own.italic ? convert(manager, sel_registerName("convertFont:toHaveTrait:\0"._bytes._items), font, ITALIC) : font;
+  }
+}
+
 function lookFor(mut fonts: Fonts, wanted: Ptr<Shaping>): i64 {
   unsafe {
     const size = wanted[0].size;
     for (let i = 0; i < fonts.looks.length; i++) {
       const known = fonts.looks[i];
-      if (known.size == size && known.bold == wanted[0].bold && known.mono == wanted[0].mono) return i;
+      if (known.size == size && known.bold == wanted[0].bold && known.mono == wanted[0].mono && known.face == wanted[0].faceNumber) return i;
     }
-    const name = wanted[0].mono ? "monospacedSystemFontOfSize:weight:\0" : "systemFontOfSize:weight:\0";
     // 0.3 is semibold, which is what macOS uses for titles.
-    const font = retain(systemFont(classOf("NSFont\0"), sel_registerName(name._bytes._items), size, wanted[0].bold ? 0.3 : 0.0));
-    let key = fonts.fontKey;
-    let value = font;
-    const attributes = CFDictionaryCreate(null, __address(key), __address(value), 1, dlsym(-2, "kCFTypeDictionaryKeyCallBacks\0"._bytes._items), dlsym(-2, "kCFTypeDictionaryValueCallBacks\0"._bytes._items));
+    const font = retain(wanted[0].face == null ? systemOne(wanted[0].mono, size, wanted[0].bold ? 0.3 : 0.0) : faceFont(wanted[0].face, wanted[0].mono, size));
+    let spacing = wanted[0].face == null ? 0.0 : wanted[0].face[0].spacing;
+    const kern = CFNumberCreate(null, 13, __address(spacing));
+    let keys: Ptr<u8>[2] = [fonts.fontKey, constant("kCTKernAttributeName\0")];
+    let values: Ptr<u8>[2] = [font, kern];
+    const attributes = CFDictionaryCreate(null, __address(keys[0]), __address(values[0]), spacing == 0.0 ? 1 : 2, dlsym(-2, "kCFTypeDictionaryKeyCallBacks\0"._bytes._items), dlsym(-2, "kCFTypeDictionaryValueCallBacks\0"._bytes._items));
+    release(kern);
     const lineHeight = floor(size * 1.45 + 0.5);
     const ascent = CTFontGetAscent(font);
     fonts.looks.push({
-      size: size, bold: wanted[0].bold, mono: wanted[0].mono, font: font, attributes: attributes, lineHeight: lineHeight,
+      size: size, bold: wanted[0].bold, mono: wanted[0].mono, face: wanted[0].faceNumber, font: font, attributes: attributes, lineHeight: lineHeight,
       baseline: (lineHeight - ascent - CTFontGetDescent(font)) / 2.0 + ascent,
     });
     return fonts.looks.length - 1;

@@ -32,6 +32,8 @@ export const PRE = word("pre");
 export const REPEAT = word("repeat");
 /// The color of the text.
 export const CURRENT = -2;
+/// For `text-underline-offset: auto`.
+export const NO_OFFSET = -1000000.0;
 
 /// The values of `justify-content`, `align-self` and the like. With `SAFE`, nothing goes out at the start.
 export const AT_AUTO = 0;
@@ -169,12 +171,17 @@ export struct Styled {
   lineHeight: Size
   spacing: f64 = 0.0
   mono: bool = false
+  /// The number of its `Face`, if it needs one.
+  face: i64 = 0
   textAlign: i64
   letters: i64
   whiteSpace: i64
   /// 1 is a line under it, 2 one through it, and 4 one over it.
   lines: i64 = 0
   lineColor: i64 = -1
+  lineStyle: i64 = 0
+  lineThick: f64 = -1.0
+  lineOffset: f64 = NO_OFFSET
   dots: bool = false
   mostLines: i64 = 0
   /// Whether it is read from right to left.
@@ -187,8 +194,14 @@ export struct Styled {
   transitionTime: Span
   transitionDelay: Span
   transitionEase: Span
+  /// Which animations, and for them: times, delays, curves, how often, in which direction, and what is before and after.
   animation: Span
+  playing: Span[6]
   paused: bool = false
+  /// While something moves: a number that changes with what the layout has to know, or -1 for its own, and one that
+  /// changes with what is taken over by everything inside.
+  like: i64 = -1
+  heirs: i64 = 0
 
   // Whether `@container` asks for its size.
   container: i64
@@ -213,7 +226,7 @@ export function plain(): Styled {
     from: [line, line], to: [line, line], pointer: AUTO, borders: [CURRENT, CURRENT, CURRENT, CURRENT], strokes: none, corners: zeros, images: empty,
     places: empty, sizes: empty, again: REPEAT, shadows: empty, textShadows: empty, transform: empty, filter: empty, backdrop: empty, move: [zero, zero],
     scale: [1.0, 1.0], origin: [half, half], outline: CURRENT, outlineWidth: 3.0, outlineStyle: NONE, family: empty, lineHeight: auto, textAlign: START, letters: NONE, whiteSpace: NORMAL,
-    lineColor: CURRENT, transition: empty, transitionTime: empty, transitionDelay: empty, transitionEase: empty, animation: empty, container: NORMAL,
+    lineColor: CURRENT, transition: empty, transitionTime: empty, transitionDelay: empty, transitionEase: empty, animation: empty, playing: [empty, empty, empty, empty, empty, empty], container: NORMAL,
   };
 }
 

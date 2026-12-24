@@ -237,7 +237,11 @@ export function bytes(color: i64): u32 {
   return (((color >> 16) & 255) | (color & 0xff00) | ((color & 255) << 16) | ((255 - ((color >> 24) & 255)) << 24)) as u32;
 }
 
+/// What is narrower has no size: `0%` is a very small number, so that it is not taken for no share at all.
+export const NOTHING = 1.0e-9;
+
 export function box(mut painter: Painter, x: f64, y: f64, width: f64, height: f64, look: Look, clip: Clip) {
+  if (width < NOTHING || height < NOTHING) return;
   const scale = painter.scale;
   // Edges are where points begin, so that they are sharp.
   const left = round(x * scale);
@@ -264,7 +268,7 @@ export function shadow(mut painter: Painter, node: Node, clip: Clip, isDark: boo
   }, -1);
 }
 
-function line(mut painter: Painter, x: f64, y: f64, toX: f64, toY: f64, thick: f64, color: i64, clip: Clip) {
+export function line(mut painter: Painter, x: f64, y: f64, toX: f64, toY: f64, thick: f64, color: i64, clip: Clip) {
   const scale = painter.scale;
   const around = thick * scale / 2.0 + 1.0;
   const left = min(x, toX) * scale - around;
@@ -280,13 +284,14 @@ function line(mut painter: Painter, x: f64, y: f64, toX: f64, toY: f64, thick: f
 // ---- letters ----
 
 /// Draws a paragraph. `lean` says where its lines are in `width`.
-/// Its lines are `apart` from each other, if that is not up to the font. `blur` is how soft it is, for shadows.
-export function letters(mut painter: Painter, paragraph: Paragraph, x: f64, y: f64, width: f64, lean: f64, color: i64, clip: Clip, apart: f64 = -1.0, blur: f64 = 0.0) {
+/// Its lines are `apart` from each other, if that is not up to the font. `blur` is how soft it is, for shadows. It ends
+/// after line `until`, and what is too long after `stop`.
+export function letters(mut painter: Painter, paragraph: Paragraph, x: f64, y: f64, width: f64, lean: f64, color: i64, clip: Clip, apart: f64 = -1.0, blur: f64 = 0.0, until: i64 = 1000000000, stop: f64 = 0.0) {
   const scale = painter.scale;
   const high = apart < 0.0 ? paragraph.lineHeight : apart;
   // In quarters of a point. More than 200 points cannot be told from nothing.
   const soft = (min(blur * scale, 200.0) * 4.0 + 0.5) as i64;
-  for (let number = 0; number < paragraph.lines.length; number++) {
+  for (let number = 0; number < paragraph.lines.length && number < until; number++) {
     const top = y + number as f64 * high;
     if (top - paragraph.lineHeight >= clip.bottom) break;
     if (top + high + paragraph.lineHeight <= clip.top) continue;
@@ -295,6 +300,7 @@ export function letters(mut painter: Painter, paragraph: Paragraph, x: f64, y: f
     const base = round((top + (high - paragraph.lineHeight) / 2.0 + paragraph.baseline) * scale);
     for (let i = row.first; i < row.last; i++) {
       const glyph = paragraph.glyphs[i];
+      if (stop > 0.0 && glyph.x + glyph.width > stop && isCut(paragraph, number, until, width)) break;
       const at = (from + glyph.x) * scale;
       // Letters can begin at every quarter of a point across, which keeps their distances even.
       let whole = floor(at);
@@ -310,6 +316,11 @@ export function letters(mut painter: Painter, paragraph: Paragraph, x: f64, y: f
       }, -1);
     }
   }
+}
+
+/// Whether a line does not fit, or is the last one that can be seen, but not the last one.
+export function isCut(paragraph: Paragraph, line: i64, until: i64, width: f64): bool {
+  return paragraph.lines[line].width > width + 0.5 || line == until - 1 && until < paragraph.lines.length;
 }
 
 /// Where a glyph is in the texture. The system draws it if it is not there yet.

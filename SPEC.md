@@ -1787,7 +1787,7 @@ hold for what is inside.
 
 **Style sheets** are CSS: `css(".primary:hover { background: var(--accent) }")` in the body, and `class`, `id` or `css` in a `Style`. The names
 of the functions are the types, and the colors and sizes of the theme are custom properties. Selectors, the cascade, units,
-colors, flexbox, grid, positions, `@media` and `@container` work as in a browser. There are no floats, tables, columns or
+colors, flexbox, grid, positions, transitions, animations, `@media` and `@container` work as in a browser. There are no floats, tables, columns or
 generated content, and each text is a box of its own. The code for it is only in programs that call `css`.
 
 **The keyboard**: Tab and Shift-Tab go through everything that can be used, in the order of the body. Space presses when it

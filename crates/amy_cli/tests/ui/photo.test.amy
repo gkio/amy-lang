@@ -69,3 +69,13 @@ test("a sheet paints gradients, edges, shadows, and what is turned, transparent 
     t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
   }
 })
+
+test("a box of 0% is not seen", t => {
+  let screen = new Screen(100, 60)
+  screen.show(() => {
+    css("window { padding: 0; background: #fff } .bar { height: 20px; background: #000 } .round { border-radius: 4px 9px }")
+    block({ class: "bar", css: "width: 0%" }) {}
+    block({ class: "bar round", css: "width: 0%" }) {}
+  })
+  try { t.is(ink(screen.photo(2.0), 0, 0, 200, 120), 0) } catch (error) { t.ok(error.code == "ENODEV" || error.code == "ENOSYS") }
+})

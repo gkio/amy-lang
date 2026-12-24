@@ -701,7 +701,8 @@ function intrinsicSizes(mut flow: Flow, grid: Grid, axis: i64) {
           if (crosses(flow, grid, i, axis, For.Content)) makeRoom(flow, a, b, base, contentSize(flow, grid, i, axis, false), For.Content, cap, flex, false);
         } else if (step == 2) {
           const most = crosses(flow, grid, i, axis, For.Most);
-          if (!most && !crosses(flow, grid, i, axis, For.Auto)) continue;
+          // Rows are never as high as they like only because nobody said how high they are.
+          if (!most && (axis == 1 || !crosses(flow, grid, i, axis, For.Auto))) continue;
           let size = lower(contentSize(flow, grid, i, axis, true), longest(flow, grid, i, axis));
           if (flex) size = scaled(flow, a, b, size);
           makeRoom(flow, a, b, base, size, most ? For.Most : For.Auto, most ? Cap.None : Cap.Fit, flex, true);
@@ -883,9 +884,15 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
 
   // Percentages are of a size that is known only now, and what is in a column can depend on how high its row is.
   grid.inner = [max(size[0] - f.sum[0], 0.0), max(size[1] - f.sum[1], 0.0)];
-  let [parts, partsDown] = [false, false];
+  let [parts, partsDown, shares] = [false, false, 0.0];
   for (let i = grid.at[0]; i < grid.to[0]; i++) if (ofPart(flow.lanes[i])) parts = true;
-  for (let i = grid.at[1]; i < grid.to[1]; i++) if (ofPart(flow.lanes[i])) partsDown = true;
+  for (let i = grid.at[1]; i < grid.to[1]; i++) {
+    const lane = flow.lanes[i];
+    if (ofPart(lane)) partsDown = true;
+    if (lane.highKind == SHARE) shares += lane.share;
+  }
+  // Rows with less than `1fr` together take their part of the height that they made.
+  if (shares > 0.0 && shares < 1.0) partsDown = true;
   let again = loose[0] && parts;
   let changed = false;
   if (again) forget(flow, grid, true); else { changed = contentChanged(flow, grid, 0); again = changed; }

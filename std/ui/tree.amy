@@ -193,6 +193,10 @@ export struct Slot {
   row: i64 = -1
   /// How it was for the rules of a sheet: whether the pointer is over it, and so on.
   state: i64 = 0
+  /// The number of its computed style and the pass of that, and of what moves it, or -1.
+  look: i64 = -1
+  dressed: i64 = -1
+  mover: i64 = -1
 }
 
 /// A node that is open: what comes next goes into it.
