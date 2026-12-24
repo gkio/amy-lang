@@ -61,13 +61,17 @@ pub const METRICS: &[(&str, &str, &str, &str)] = &[
     ("ir_lines", "count", EXACT, "Lines of LLVM IR of a function before LLVM optimizes it, and builds others into it."),
     ("queued_ms", "ms", EXACT, "How long threads were ready to run but had no processor, summed over them. Large on a busy computer or with more busy threads than processors. On macOS with the profiler's own; on Linux missing where the kernel does not keep schedstat."),
     ("profiler_cpu_ms", "ms", DERIVED, "Processor time of the profiler that could be told apart. It is not in cpu_ms, but calls it watches still get slower."),
-    ("samples", "count", EXACT, "How often a thread was seen running."),
+    ("samples", "count", EXACT, "How often a thread was seen running. With `branches` and `misses`, of how many events the place is known; between two of them is always the same number of others."),
     ("instructions", "count", EXACT, "Instructions of the whole process, with loading and the profiler."),
     ("cycles", "count", EXACT, "Processor cycles of the whole process, with loading and the profiler."),
     ("useful", "ratio", SAMPLED, "With `--collect counters`: the part of what the processor could have done at once that it did for the program. useful, discarded, processing and delivery add up to 1. Only outside of the kernel."),
     ("discarded", "ratio", SAMPLED, "The part that it did and threw away, because it had guessed the way of a branch and was wrong."),
     ("processing", "ratio", SAMPLED, "The part in which instructions waited: for memory, for a result, or for a unit that was busy."),
     ("delivery", "ratio", SAMPLED, "The part in which there were no instructions to do, because they did not come fast enough. Also after a wrong guess, until those of the right way are there."),
+    ("wrong_guesses", "count", EXACT, "With `--collect branches`: how often the processor guessed the way of a branch and was wrong, which costs it 10 to 20 cycles each. Per place an estimate from samples."),
+    ("load_misses", "count", EXACT, "With `--collect misses`: reads whose data was not in the first cache, L1. The next one costs about 15 cycles, memory some hundreds. Per place an estimate from samples."),
+    ("store_misses", "count", EXACT, "The same for writes, which cost less, since nothing waits for them until too many do."),
+    ("tlb_misses", "count", EXACT, "Reads and writes of a page of memory whose place the processor had to look up, since it was not among the last ones it used. Per place an estimate from samples."),
     ("counted_cycles", "count", EXACT, "Cycles outside of the kernel, from the first statement of the program to its end. What the counters say is about these."),
     ("allocations", "count", EXACT, "New blocks. With one thread, values of up to 1 KiB share blocks of 64 KiB, and only `--collect memory` sees each of them. Per place an estimate unless `--collect memory`."),
     ("allocated_bytes", "bytes", EXACT, "Sizes asked for, summed; a reallocation counts with its whole new size. Traffic: most of it may be free again. Per place an estimate unless `--collect memory`."),
@@ -261,6 +265,8 @@ pub struct Unused {
     pub alternative: &'static str,
     pub experiment: &'static str,
     pub remedy: &'static str,
+    /// What `--collect` takes to find the lines of it.
+    pub lines: Option<&'static str>,
 }
 
 pub const UNUSED: &[Unused] = &[
@@ -268,15 +274,17 @@ pub const UNUSED: &[Unused] = &[
         name: "discarded",
         hypothesis: "a branch depends on data that has no pattern, so the processor guesses wrong",
         alternative: "calls whose target changes from one to the next",
-        experiment: "with sorted or regular data, this share falls. `--collect time` names the loops",
-        remedy: "code without branches, or first an index of where things are and then a loop over it, as in examples/jsonfmt/index.amy",
+        experiment: "`--collect branches` names the lines. With sorted or regular data, this share falls",
+        remedy: NO_BRANCHES,
+        lines: Some("branches"),
     },
     Unused {
         name: "processing",
         hypothesis: "it waits for memory, since the data is larger than the caches or is read in no order",
         alternative: "each step needs the result of the one before, or slow instructions such as divisions",
-        experiment: "with a tenth of the data and ten times the rounds, this share falls if it is the memory",
+        experiment: "`--collect misses` names the lines that wait for memory; if there are few misses, it is the other",
         remedy: "smaller or denser data, or another order of reading it",
+        lines: Some("misses"),
     },
     Unused {
         name: "delivery",
@@ -284,6 +292,60 @@ pub const UNUSED: &[Unused] = &[
         alternative: "wrong guesses, after which it has to begin anew, if `discarded` is large as well",
         experiment: "`--focus asm:FUNCTION` shows how much code the loop has, after `--collect time` has named it",
         remedy: "less code in the loop: move what is rare out of it. If `discarded` is large, that comes first",
+        lines: None,
+    },
+];
+
+const NO_BRANCHES: &str = "code without branches, or first an index of where things are and then a loop over it, as in examples/jsonfmt/index.amy";
+
+/// Something that slows an instruction down, and what to do about it.
+pub struct Slowed {
+    pub kind: &'static str,
+    pub metric: &'static str,
+    /// About how many cycles one costs if it is expensive, to tell what cannot matter.
+    pub cycles: f64,
+    pub hypothesis: &'static str,
+    pub alternative: &'static str,
+    pub experiment: &'static str,
+    pub remedy: &'static str,
+}
+
+pub const SLOWED: &[Slowed] = &[
+    Slowed {
+        kind: "wrong-guesses",
+        metric: "wrong_guesses",
+        cycles: 20.0,
+        hypothesis: "the condition on this line depends on data that has no pattern",
+        alternative: "a call whose target changes, or a condition of a line next to it",
+        experiment: "with sorted or regular data, the number falls; `--focus asm:FUNCTION` shows the branches",
+        remedy: NO_BRANCHES,
+    },
+    Slowed {
+        kind: "cache-misses",
+        metric: "load_misses",
+        cycles: 300.0,
+        hypothesis: "it reads far away from what was read before",
+        alternative: "it reads in order, but more than fits into the cache, which costs little",
+        experiment: "only if `processing` is large with `--collect counters`, the program waits for these",
+        remedy: "smaller or denser data, or another order of reading it",
+    },
+    Slowed {
+        kind: "tlb-misses",
+        metric: "tlb_misses",
+        cycles: 30.0,
+        hypothesis: "it goes from page to page and uses little of each",
+        alternative: "memory that is used for the first time",
+        experiment: "with a tenth of the data, the number for each read falls",
+        remedy: "touch fewer pages: keep next to each other what is used at the same time",
+    },
+    Slowed {
+        kind: "store-misses",
+        metric: "store_misses",
+        cycles: 100.0,
+        hypothesis: "it writes far away from what was used before",
+        alternative: "it fills new memory in order, which costs little",
+        experiment: "only if `processing` is large with `--collect counters`, the program waits for these",
+        remedy: "write over memory that was in use a moment ago, instead of new memory",
     },
 ];
 
@@ -356,6 +418,10 @@ const FINDINGS: &[(&str, &str)] = &[
     ("discarded", "the processor threw away much of its work after wrong guesses of branches"),
     ("processing", "the processor often waited for memory or a result"),
     ("delivery", "the processor often had no instructions to do"),
+    ("wrong-guesses", "where the processor guessed the way of a branch and was wrong"),
+    ("cache-misses", "where data was read that was not in the first cache"),
+    ("store-misses", "where data was written that was not in the first cache"),
+    ("tlb-misses", "where pages were used whose place the processor had to look up"),
     ("superlinear", "with `grow`: grew faster than the input. First the program's own loops and functions, the one ahead that will run most; then those of the library that no loop of the program explains"),
     ("phase", "wall time of one part of compiling"),
     ("build", "compiling took longer than the program"),
@@ -475,7 +541,9 @@ fn everything(amy: &str) -> Value {
             "time": "where the time goes: about 1000 samples per second, and calls that wait. Costs 3 to 5 %, up to 50 % with many allocations or reads; cpu_ms is without that",
             "memory": "every allocation, free and copy with its call stack. Up to 8 times slower, so its times mean little",
             "counts": "how often each function and loop runs, exactly: also for programs too short to sample. Costs 2 % to 3 times the time",
-            "counters": "why the processor needs its cycles: useful work, wrong guesses of branches, memory, or instructions that come too late. Does not slow the program down, but takes about 6 seconds more. `help this_system` says whether it works here",
+            "counters": "why the processor needs its cycles: useful work, wrong guesses of branches, memory, or instructions that come too late. Does not slow the program down, but takes about 6 seconds more, as do the next two. `help this_system` says whether they work here",
+            "branches": "which lines have the wrong guesses",
+            "misses": "which lines wait for memory",
         },
         "options": {
             "--collect": "what to look at, see collect. Default: time",
@@ -523,7 +591,7 @@ fn everything(amy: &str) -> Value {
             "LLVM merges and moves instructions, so a line can get some of the cost of its neighbours. A place without a number is an instruction that LLVM made from several lines. Functions built into others are told apart.",
             "Time in the kernel counts for the function that called it. Page faults are not told apart.",
             "Calls that the system's libraries make themselves are not watched, nor are functions with a variable number of arguments.",
-            "Which lines have the cache misses and wrong guesses of branches is not measured, only how much of the whole they are, with `--collect counters`.",
+            "For wrong guesses and cache misses, the processor names the instruction but not who called its function. So a function of the library or the system stands alone there, unless it was built into its caller; `--collect time` names the callers.",
             "A program that starts another process is watched alone.",
             "For `build`, clang itself is a closed box but for its own report, which makes it about 4 % slower. The compiler makes the object file and the executable in two steps here and in one for `amy build`.",
         ],

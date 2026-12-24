@@ -1,7 +1,7 @@
 //! Puts a run into words: the recording that is kept, and the overview of it.
 use super::collect::{Built, Collect, Effort, Output, Ran};
 use super::dwarf::Places;
-use super::help::{OVERVIEW, SCHEMA};
+use super::help::{OVERVIEW, SCHEMA, UNUSED};
 use super::object::Image;
 use super::raw::{Moment, Raw};
 use super::recording::{Cost, Recording, ms, resolve, whole};
@@ -53,6 +53,9 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
                     spots.push(json!({ "what": "no-counters", "fact": why }));
                 }
                 None => {}
+            }
+            if run.collect != Collect::Counters {
+                put("samples", whole(stacks.iter().map(|row| row.cost.get("samples")).sum()));
             }
             if raw.end.is_none() {
                 spots.push(stopped());
@@ -282,7 +285,7 @@ pub fn overview(recording: &Recording, amy: &str) -> Value {
     let mut said = Value::Object(said);
     // None of anything is not worth the room.
     if let Some(metrics) = said["metrics"].as_object_mut() {
-        let always = ["elapsed_ms", "cpu_ms", "samples", "allocations", "live_at_exit_bytes", "useful", "discarded", "processing", "delivery"];
+        let always = ["elapsed_ms", "cpu_ms", "samples", "allocations", "live_at_exit_bytes", "useful", "discarded", "processing", "delivery", "wrong_guesses", "load_misses", "store_misses", "tlb_misses"];
         metrics.retain(|name, value| always.contains(&&**name) || *value != json!(0) && *value != json!(0.0));
     }
     if info["kind"] == "run" && info["collect"] == "time" && recording.total().get("samples") >= ENOUGH {
@@ -401,7 +404,13 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
                 next.push(compile);
             }
         }
-        "memory" | "counts" | "counters" => collect("what this costs in time".into(), "time"),
+        "counters" => {
+            if let Some(what) = findings.iter().find_map(|finding| UNUSED.iter().find(|unused| finding["kind"] == unused.name)?.lines) {
+                collect("which lines that is".into(), what);
+            }
+            collect("which functions the time goes to".into(), "time");
+        }
+        "memory" | "counts" | "branches" | "misses" => collect("what this costs in time".into(), "time"),
         _ if info["kind"] == "build" => {
             next.push(json!({ "why": "the slowest files, functions and passes", "argv": [amy, "profile", "show", run, "--focus", "compiled"], "runs_program": false }));
             next.push(json!({ "why": "what the program itself costs", "argv": [amy, "profile", "run", program], "runs_program": true }));

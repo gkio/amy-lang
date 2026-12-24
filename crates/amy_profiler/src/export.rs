@@ -21,12 +21,12 @@ pub fn export(recording: &Recording, path: &str) -> Result<&'static str, Failure
     written.map(|()| name).map_err(|e| Failure::usage(format!("cannot write {path}: {e}")))
 }
 
-/// `main;work;malloc 120`, with microseconds of processor time, or allocated bytes.
+/// `main;work;malloc 120`, with microseconds of processor time, or what else the run is about.
 fn collapsed(recording: &Recording) -> String {
-    let memory = recording.info["collect"] == "memory";
+    let metric = recording.main_cost();
     let mut text = String::new();
     for row in &recording.stacks {
-        let value = if memory { row.cost.get("allocated_bytes") } else { row.cost.get("cpu_ms") / 1000 };
+        let value = row.cost.get(metric) / if metric == "cpu_ms" { 1000 } else { 1 };
         if value > 0 {
             let names: Vec<String> = row.frames.iter().rev().map(|frame| recording.frames[*frame].function.replace([';', '\n'], ",")).collect();
             text.push_str(&format!("{} {value}\n", names.join(";")));
@@ -101,7 +101,7 @@ fn pprof(recording: &Recording) -> Vec<u8> {
         let line = Message::default().number(1, function).number(2, frame.line.into()).number(3, frame.column.into());
         profile = profile.bytes(4, &Message::default().number(1, i as u64 + 1).bytes(4, &line.0).0);
     }
-    let first = text(if recording.info["collect"] == "memory" { "allocated_bytes" } else { "cpu" });
+    let first = text(recording.main_cost().trim_end_matches("_ms"));
     let elapsed = recording.info["metrics"]["elapsed_ms"].as_f64().unwrap_or(0.0);
     for text in &texts {
         profile = profile.bytes(6, text.as_bytes());

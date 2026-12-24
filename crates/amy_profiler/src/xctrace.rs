@@ -2,13 +2,14 @@
 //! administrator, which only Apple's own programs can.
 use super::collect::Collect;
 use super::outside::Seen;
+use super::raw::{EVENTS, Stack, Values};
 use super::system::{Notice, asked_to_end};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, TryLockError};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -64,16 +65,23 @@ impl Drop for Watcher {
     }
 }
 
+/// The events that `xctrace` has places of, and where those are in `EVENTS`.
+const PLACED: [(&str, usize); 4] = [("discarded_branch", 0), ("l1d_load_miss", 1), ("l1d_store_miss", 2), ("l1d_tlb_miss", 3)];
+
+const COUNTED: &str = "MetricAggregationForProcess";
+
 /// The instrument that sees what is wanted, its settings as `xctrace record --show-recording-options` prints them, and the
-/// table that has the result.
-fn plan(collect: Collect) -> (&'static str, Value, &'static str) {
+/// table that has the places, if there are any.
+fn plan(collect: Collect) -> (&'static str, Value, Option<&'static str>) {
     let counting = |mode: &str| json!({
         "allEventsAndFormulas": [], "configurationType": { "guided": {} }, "countingLevel": "EL0", "pmiEventAliasOrMnemonic": "", "pmiThreshold": 1000000, "processBucketSize": 10, "sampleByTime": true,
         "selectedCountingMode": { "analysisMode": "bottleneck", "countingMode": mode }, "selectedCountingModeDisplayName": mode,
         "useDebuggingInformation": false, "useHighFrequencyForGuidedMode": false, "useHighFrequencyForManualMode": false,
     });
     match collect {
-        Collect::Counters => ("CPU Counters", counting("bottlenecks"), "MetricAggregationForProcess"),
+        Collect::Counters => ("CPU Counters", counting("bottlenecks"), None),
+        Collect::Branches => ("CPU Counters", counting("discarded_sampling"), Some("SamplingModeSamples")),
+        Collect::Misses => ("CPU Counters", counting("l1d_miss_sampling"), Some("SamplingModeSamples")),
         Collect::Time | Collect::Memory | Collect::Counts => unreachable!("the program sees these itself"),
     }
 }
@@ -122,30 +130,94 @@ impl Watcher {
         if !self.trace.exists() {
             return Err(self.failure("wrote nothing"));
         }
-        let (_, _, table) = plan(self.collect);
+        let (_, _, places) = plan(self.collect);
+        // Each takes seconds, and both can go on at the same time.
+        let places = places.map(|table| self.export(table)).transpose()?;
+        let mut seen = counted(self.collect, self.export(COUNTED)?)?;
+        if let Some(table) = places {
+            seen.stacks = placed(table, &seen)?;
+        }
+        Ok(seen)
+    }
+
+    fn export(&self, table: &str) -> Result<Table, String> {
         let mut export = Command::new("xcrun");
         export.args(["xctrace", "export", "--xpath", &format!("/trace-toc/run/data/table[@schema=\"{table}\"]"), "--input"]).arg(&self.trace);
-        let mut export = export.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("cannot run xctrace: {e}"))?;
-        let seen = read(self.collect, BufReader::with_capacity(1 << 16, export.stdout.take().expect("it is a pipe")));
-        let _ = export.kill();
-        let _ = export.wait();
-        seen
+        let export = export.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let mut export = export.map_err(|e| format!("cannot run xctrace: {e}"))?;
+        let text = BufReader::with_capacity(1 << 16, export.stdout.take().expect("it is a pipe"));
+        Ok(Table { export, text })
     }
 }
 
-fn read(collect: Collect, table: impl BufRead) -> Result<Seen, String> {
+/// A table while it is written.
+struct Table {
+    export: Child,
+    text: BufReader<ChildStdout>,
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        let _ = self.export.kill();
+        let _ = self.export.wait();
+    }
+}
+
+impl Read for Table {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.text.read(buffer)
+    }
+}
+
+impl BufRead for Table {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.text.fill_buf()
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.text.consume(count);
+    }
+}
+
+fn unreadable(e: std::io::Error) -> String {
+    format!("cannot read what xctrace wrote: {e}")
+}
+
+/// Where events were seen. The processor stops at one in many, with the same number between any two, so each stands for
+/// its part of all. It says which instruction that was, but not who called the function.
+fn placed(table: impl BufRead, seen: &Seen) -> Result<Vec<Stack>, String> {
+    let mut places: BTreeMap<u64, [u64; EVENTS.len()]> = BTreeMap::new();
+    rows(table, |row| {
+        let event = row.get("pmi-event").and_then(|event| PLACED.iter().find(|(name, _)| *name == event.text));
+        if let (Some((_, event)), Some(at)) = (event, row.get("pc").and_then(|at| at.text.parse().ok())) {
+            places.entry(at).or_default()[*event] += 1;
+        }
+    }).map_err(unreadable)?;
+    let mut samples = [0; EVENTS.len()];
+    places.values().for_each(|here| samples.iter_mut().zip(here).for_each(|(all, here)| *all += here));
+    Ok(places.into_iter().map(|(at, here)| {
+        let mut values = Values { samples: here.iter().sum(), ..Values::default() };
+        for (event, name) in EVENTS.iter().enumerate().filter(|(event, _)| samples[*event] > 0) {
+            values.events[event] = (seen.totals.get(name).copied().unwrap_or(0.0) * here[event] as f64 / samples[event] as f64).round() as u64;
+        }
+        Stack { at: Some(at), values, ..Stack::default() }
+    }).collect())
+}
+
+fn counted(collect: Collect, table: impl BufRead) -> Result<Seen, String> {
     let mut slices = Slices::default();
-    rows(table, |row| slices.add(row)).map_err(|e| format!("cannot read what xctrace wrote: {e}"))?;
+    rows(table, |row| slices.add(row)).map_err(unreadable)?;
     let slices = slices.finish();
     if slices.is_empty() {
         return Err("nothing was counted: another program has the counters, such as Instruments, or this is a virtual machine without any".into());
     }
-    let mut seen = Seen::default();
-    match collect {
-        Collect::Counters => seen.totals = shares(&slices),
-        Collect::Time | Collect::Memory | Collect::Counts => {}
-    }
-    Ok(seen)
+    let sum = |name: &str| slices.iter().filter_map(|slice| slice.get(name)).sum::<f64>();
+    let totals = match collect {
+        Collect::Counters => shares(&slices),
+        // Those that this kind of recording has. The others were not counted, which is not the same as none.
+        _ => PLACED.iter().filter(|(name, _)| slices.iter().any(|slice| slice.contains_key(*name))).map(|(name, event)| (EVENTS[*event], sum(name))).chain([("counted_cycles", sum("cycle"))]).collect(),
+    };
+    Ok(Seen { totals, ..Seen::default() })
 }
 
 /// The values of each piece of time, by their names.
@@ -172,7 +244,7 @@ impl Slices {
 
 /// What the processor did with its cycles. The shares of a piece of time are only in proportion to each other: their sum
 /// is as large as the number of measurements in it. A piece with more cycles counts more.
-fn shares(slices: &[HashMap<String, f64>]) -> std::collections::BTreeMap<&'static str, f64> {
+fn shares(slices: &[HashMap<String, f64>]) -> BTreeMap<&'static str, f64> {
     let (mut parts, mut all) = ([0.0; 4], 0.0);
     for slice in slices {
         let here = SHARES.map(|name| slice.get(name).copied().unwrap_or(0.0));
@@ -254,7 +326,8 @@ fn rows(mut table: impl BufRead, mut each: impl FnMut(&Row)) -> std::io::Result<
             "row" => each(&Row { columns: &columns, values: &element.inside }),
             _ => {
                 let element = same.unwrap_or_else(|| Rc::new(element));
-                if let Some(id) = id {
+                // Each row has a time of its own that nobody asks for again, and there can be millions.
+                if let Some(id) = id.filter(|_| element.kind != "sample-time") {
                     known.insert(id, element.clone());
                 }
                 // Only what is in a row matters. The table around it would keep them all.
@@ -288,15 +361,25 @@ mod tests {
 
     #[test]
     fn shares_count_by_cycles() {
-        let seen = read(Collect::Counters, TABLE.as_bytes()).unwrap();
+        let seen = counted(Collect::Counters, TABLE.as_bytes()).unwrap();
         // A quarter of 100 cycles and all of 300, and the rest.
         let expected = [("counted_cycles", 400.0), ("delivery", 0.0), ("discarded", 0.1875), ("processing", 0.0), ("useful", 0.8125)];
         assert_eq!(seen.totals.into_iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]
+    fn samples_stand_for_all_events() {
+        let row = |event: &str, at: u64| format!("<row><sample-time id=\"{at}\">1</sample-time><string>{event}</string><uint64>{at}</uint64></row>\n");
+        let table = format!("<node><schema><col><mnemonic>timestamp</mnemonic></col><col><mnemonic>pmi-event</mnemonic></col><col><mnemonic>pc</mnemonic></col></schema>{}</node>", [row("discarded_branch", 4096), row("discarded_cond_branch", 4096), row("discarded_branch", 8192), row("discarded_branch", 4096)].concat());
+        let seen = Seen { totals: BTreeMap::from([("wrong_guesses", 30000.0)]), ..Seen::default() };
+        let stacks = placed(table.as_bytes(), &seen).unwrap();
+        // Conditions are branches as well and must not count twice.
+        assert_eq!(stacks.iter().map(|stack| (stack.at.unwrap(), stack.values.samples, stack.values.events)).collect::<Vec<_>>(), [(4096, 2, [20000, 0, 0, 0]), (8192, 1, [10000, 0, 0, 0])]);
+    }
+
+    #[test]
     fn nothing_counted_is_not_none() {
         let empty = &TABLE[..TABLE.find("<row>").unwrap()];
-        assert!(read(Collect::Counters, empty.as_bytes()).unwrap_err().contains("nothing was counted"));
+        assert!(counted(Collect::Counters, empty.as_bytes()).unwrap_err().contains("nothing was counted"));
     }
 }

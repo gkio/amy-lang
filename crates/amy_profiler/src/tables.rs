@@ -1,5 +1,5 @@
 //! Works out from the stacks of a recording who caused which cost, and what stands out.
-use super::help::{DERIVED, EXACT, OPERATIONS, SAMPLED, UNUSED, Unused};
+use super::help::{DERIVED, EXACT, OPERATIONS, SAMPLED, SLOWED, Slowed, UNUSED, Unused};
 use super::recording::{Cost, Frame, Recording, Row, shown};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -188,8 +188,7 @@ impl Recording {
             own: Cost,
             children: BTreeMap<(&'a str, &'a str), usize>,
         }
-        let memory = self.info["collect"] == "memory";
-        let metric = if memory { "allocated_bytes" } else { "cpu_ms" };
+        let metric = self.main_cost();
         let mut nodes = vec![Node::default()];
         for row in &self.stacks {
             let mut at = 0;
@@ -223,10 +222,13 @@ impl Recording {
             }
             let Node { total, own, .. } = &nodes[at];
             let mut row = json!({ "id": format!("tn{}", rows.len() + 1), "depth": depth, "function": names.join(" > "), "total_share": rounded(total.get(metric) as f64 / all as f64) });
-            if memory {
-                (row["allocated_bytes"], row["allocations"]) = (shown(metric, total.get(metric)), shown("allocations", total.get("allocations")));
-            } else {
+            if metric == "cpu_ms" {
                 (row["total_ms"], row["self_ms"]) = (shown(metric, total.get(metric)), shown(metric, own.get(metric)));
+            } else {
+                row[metric] = shown(metric, total.get(metric));
+            }
+            if metric == "allocated_bytes" {
+                row["allocations"] = shown("allocations", total.get("allocations"));
             }
             rows.push(row);
             open.extend(below(at).into_iter().map(|found| (depth + 1, found)));
@@ -261,6 +263,7 @@ impl Recording {
             Some("memory") => self.memory(),
             Some("counts") => self.counts(),
             Some("counters") => self.counters(),
+            Some("branches" | "misses") => self.events(),
             _ => self.time(),
         };
         // What a program cost that did not do its work says little.
@@ -457,6 +460,41 @@ impl Recording {
         large.into_iter().map(finding).collect()
     }
 
+    /// Where the processor guessed wrong or did not find what it needed close by.
+    fn events(&self) -> Vec<Value> {
+        let (causes, cycles, samples) = (self.causes(), self.metric("counted_cycles"), self.total().get("samples"));
+        let mut findings = Vec::new();
+        // The first of these is what the run is about, and the one to name if there are few of all.
+        let counted: Vec<_> = SLOWED.iter().filter(|slowed| !self.info["metrics"][slowed.metric].is_null()).collect();
+        let rate = |slowed: &Slowed| format!("one in {:.0} cycles", cycles / self.metric(slowed.metric).max(1.0));
+        for slowed in counted.iter().filter(|slowed| self.metric(slowed.metric) * slowed.cycles >= WORTHWHILE * cycles) {
+            if samples < ENOUGH {
+                findings.push(json!({
+                    "kind": "unresolved", "metric": slowed.metric, "value": self.info["metrics"][slowed.metric], "method": EXACT,
+                    "fact": format!("{}, but only {samples} samples, and {ENOUGH} are needed to say where", rate(slowed)), "check": "give it more work",
+                }));
+                continue;
+            }
+            let mut places: Vec<_> = causes.iter().enumerate().map(|(i, caused)| (i, caused, caused.cost.get(slowed.metric) as f64 / self.metric(slowed.metric))).collect();
+            places.sort_by(|a, b| b.2.total_cmp(&a.2));
+            for (i, caused, share) in places.into_iter().take(2).filter(|(.., share)| *share >= 2.0 * WORTHWHILE) {
+                let mut finding = self.finding(slowed.kind, i, caused, slowed.metric, share, SAMPLED);
+                (finding["fact"], finding["hypothesis"], finding["or"]) = (json!(rate(slowed)), json!(slowed.hypothesis), json!(slowed.alternative));
+                (finding["check"], finding["try"]) = (json!(slowed.experiment), json!(slowed.remedy));
+                findings.push(finding);
+            }
+        }
+        if let Some(first) = counted.first().filter(|_| findings.is_empty()) {
+            return vec![json!({
+                "kind": "nothing", "metric": first.metric, "value": self.info["metrics"][first.metric], "method": EXACT,
+                "fact": format!("{}, which is too rare to cost much", rate(first)), "check": "`--collect counters` says what else keeps the processor",
+            })];
+        }
+        let count = |finding: &Value| finding["value"].as_f64().unwrap_or(0.0);
+        findings.sort_by(|a, b| count(b).total_cmp(&count(a)));
+        findings
+    }
+
     fn finding(&self, kind: &str, number: usize, caused: &Caused, metric: &str, share: f64, method: &str) -> Value {
         let Cause { operation, function, via, .. } = &caused.cause;
         let what = OPERATIONS.iter().find(|o| o.name == *operation).expect("each operation is in the table");
@@ -507,8 +545,8 @@ impl Recording {
 
 impl Cost {
     /// What rows are sorted by.
-    fn order(&self) -> [u64; 6] {
-        ["cpu_ms", "allocated_bytes", "wait_ms", "io_ms", "copied_bytes", "frees"].map(|name| self.get(name))
+    fn order(&self) -> [u64; 10] {
+        ["cpu_ms", "allocated_bytes", "wait_ms", "io_ms", "copied_bytes", "frees", "wrong_guesses", "load_misses", "tlb_misses", "store_misses"].map(|name| self.get(name))
     }
 }
 

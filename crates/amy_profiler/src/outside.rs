@@ -2,6 +2,7 @@
 //! before its first statement until this is ready, see `held` in `runtime.c`. What the system offers for it is in
 //! `xctrace.rs`.
 use super::collect::Collect;
+use super::raw::Stack;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -9,6 +10,8 @@ use std::path::Path;
 #[derive(Default, Debug)]
 pub struct Seen {
     pub totals: BTreeMap<&'static str, f64>,
+    /// Where it was, as far as places were looked at.
+    pub stacks: Vec<Stack>,
 }
 
 #[cfg(target_os = "macos")]

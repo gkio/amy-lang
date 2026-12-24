@@ -35,10 +35,12 @@ pub enum Collect {
     Memory,
     Counts,
     Counters,
+    Branches,
+    Misses,
 }
 
 impl Collect {
-    pub const ALL: [Collect; 4] = [Collect::Time, Collect::Memory, Collect::Counts, Collect::Counters];
+    pub const ALL: [Collect; 6] = [Collect::Time, Collect::Memory, Collect::Counts, Collect::Counters, Collect::Branches, Collect::Misses];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -46,12 +48,14 @@ impl Collect {
             Collect::Memory => "memory",
             Collect::Counts => "counts",
             Collect::Counters => "counters",
+            Collect::Branches => "branches",
+            Collect::Misses => "misses",
         }
     }
 
     /// Whether another program looks, see `outside.rs`.
     pub fn is_outside(self) -> bool {
-        self == Collect::Counters
+        matches!(self, Collect::Counters | Collect::Branches | Collect::Misses)
     }
 }
 
@@ -187,9 +191,9 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
     cache::delete_unused(&folder);
     let start = Instant::now();
     let mode = match collect {
-        Collect::Time | Collect::Counters => Mode::Profiled,
         Collect::Memory => Mode::Traced,
         Collect::Counts => Mode::Counted,
+        _ => Mode::Profiled,
     };
     let (made, phases) = amy_common::stack::on_big_stack(|| {
         recorded(|| -> Result<_, String> {
@@ -298,8 +302,11 @@ pub fn run(built: &Built, args: &[&str], collect: Collect, limit: Duration, inpu
         command.env("AMY_PROFILE_HOLD", "1");
     }
     let (used, timed_out, dropped_output) = watch(&mut command, limit, output, held)?;
-    let seen = watcher.map(Watcher::end);
-    let noted = fs::read(raw).ok().and_then(|bytes| Raw::read(&bytes));
+    let mut seen = watcher.map(Watcher::end);
+    let mut noted = fs::read(raw).ok().and_then(|bytes| Raw::read(&bytes));
+    if let (Some(Ok(seen)), Some(noted)) = (&mut seen, &mut noted) {
+        noted.stacks = std::mem::take(&mut seen.stacks);
+    }
     let _ = fs::remove_file(raw);
     Ok(Ran { used, timed_out, raw: noted, seen, dropped_output })
 }

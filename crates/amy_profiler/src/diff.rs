@@ -134,8 +134,7 @@ fn rows(a: &Recording, b: &Recording, limit: usize, said: &mut Value) {
     let (table, metric) = match (a.info["kind"].as_str(), a.info["collect"].as_str()) {
         (Some("build"), _) => ("phases", "self_ms"),
         (_, Some("counts")) => ("counts", "runs"),
-        (_, Some("memory")) => ("operations", "allocated_bytes"),
-        _ => ("operations", "cpu_ms"),
+        _ => ("operations", a.main_cost()),
     };
     // By key: the cost and the samples.
     let program = |recording: &Recording| amy_common::source::shown(Path::new(recording.info["program"].as_str().unwrap_or_default()));
@@ -167,7 +166,7 @@ fn rows(a: &Recording, b: &Recording, limit: usize, said: &mut Value) {
         let mut row = changed(x, y);
         row["key"] = json!(key);
         row["in"] = json!(if !after.contains_key(key) { "base" } else if !before.contains_key(key) { "candidate" } else { "both" });
-        if metric == "cpu_ms" {
+        if ["cpu_ms", "wrong_guesses", "load_misses"].contains(&metric) {
             // Two counts of samples that differ by less can be the same.
             row["beyond_sampling_noise"] = json!((n - m).abs() > 1.96 * (n + m).sqrt() && n + m >= 10.0);
         }
