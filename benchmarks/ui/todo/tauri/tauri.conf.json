@@ -1,0 +1,8 @@
+{
+  "productName": "todo-tauri",
+  "version": "0.1.0",
+  "identifier": "dev.amy.bench.todo",
+  "build": { "frontendDist": "../web" },
+  "app": { "windows": [], "security": { "csp": null } },
+  "bundle": { "active": false, "icon": [] }
+}
