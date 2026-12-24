@@ -21,7 +21,7 @@ const TO_WRITE: Duration = Duration::from_secs(600);
 const SHARES: [&str; 4] = ["useful", "discarded", "processing", "delivery"];
 
 /// Why it cannot work here.
-pub fn missing() -> Option<String> {
+pub fn missing(_: Collect) -> Option<String> {
     let found = Command::new("xcrun").args(["--find", "xctrace"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let missing = !found.is_ok_and(|status| status.success());
     missing.then(|| "this needs `xctrace`, which comes with Xcode but not with its command line tools".into())

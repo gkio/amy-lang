@@ -509,18 +509,28 @@ impl Recording {
     }
 
     /// Which parts of the kernel took the most. An extension that it asks, such as the one that checks whether something is
-    /// allowed, has all that is done for it.
+    /// allowed, has all that is done for it. Otherwise it is the functions where the ways part.
     fn parts_of_kernel(&self, caused: &Caused) -> Value {
-        let mut parts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
-        for number in &caused.stacks {
+        // The outermost first.
+        let stacks: Vec<(Vec<&Frame>, u64)> = caused.stacks.iter().map(|number| {
             let row = &self.stacks[*number];
-            let kernel: Vec<&Frame> = self.stack(row).into_iter().take_while(|frame| frame.layer() == "kernel").collect();
-            let outermost = |fits: fn(&Frame) -> bool| kernel.iter().rev().find(|frame| fits(frame));
-            let part = outermost(|frame| frame.file != KERNEL).or_else(|| outermost(|frame| !frame.function.starts_with('('))).or(kernel.last());
-            if let Some(part) = part {
-                *parts.entry((&part.file, &part.function)).or_default() += row.cost.get("cpu_ms");
+            let mut kernel: Vec<&Frame> = self.stack(row).into_iter().take_while(|frame| frame.layer() == "kernel").collect();
+            kernel.reverse();
+            (kernel, row.cost.get("cpu_ms"))
+        }).collect();
+        let all: u64 = stacks.iter().map(|(_, cpu)| cpu).sum();
+        let at = |depth: usize| {
+            let mut parts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+            for (kernel, cpu) in &stacks {
+                if let Some(part) = kernel.iter().find(|frame| frame.file != KERNEL).or(kernel.get(depth)).or(kernel.last()) {
+                    *parts.entry((&part.file, &part.function)).or_default() += cpu;
+                }
             }
-        }
+            parts
+        };
+        let deepest = stacks.iter().map(|(kernel, _)| kernel.len()).max().unwrap_or(1) - 1;
+        let parts = |depth: usize| at(depth).into_values().max().unwrap_or(0) * 10 < all * 9;
+        let parts = at((0..deepest).find(|depth| parts(*depth)).unwrap_or(deepest));
         let mut parts: Vec<_> = parts.into_iter().collect();
         parts.sort_by_key(|(_, cpu)| std::cmp::Reverse(*cpu));
         let share = |cpu: u64| rounded(cpu as f64 / caused.cost.get("cpu_ms").max(1) as f64);
@@ -646,7 +656,7 @@ fn operation(inside: &[&Frame]) -> &'static str {
             "malloc" | "calloc" => "allocation",
             "free" => "release",
             "memcpy" | "memmove" | "platform_memmove" => "copy",
-            "read" | "write" | "writev" | "recv" | "send" | "open" | "close" | "pread" | "fstat" | "stat" => "input-output",
+            "read" | "write" | "writev" | "recv" | "send" | "open" | "openat" | "close" | "pread" | "fstat" | "stat" => "input-output",
             "accept" | "poll" | "select" | "sleep" | "kevent" | "epoll_wait" | "pthread_join" | "pthread_cond_wait" => "wait",
             "pthread_mutex_lock" | "pthread_mutex_unlock" => "lock",
             _ => "system",

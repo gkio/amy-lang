@@ -1,4 +1,7 @@
 //! What `amy profile` asks the system, without a library for it. Everything unsafe of it is here.
+#[cfg(target_os = "linux")]
+pub mod events;
+
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char};
 use std::ffi::{c_int, c_long, c_void};

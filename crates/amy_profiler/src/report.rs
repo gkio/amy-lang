@@ -388,7 +388,7 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
         next.push(json!({ "why": format!("{why} {id}"), "argv": [amy, "profile", "show", run, "--focus", id], "runs_program": false }));
     }
     let few = |spot: &Value| spot["what"] == "few-samples";
-    if repeated.is_null() && (kind("unresolved") || info["blind_spots"].as_array().is_some_and(|spots| spots.iter().any(few))) {
+    if text("collect") == "time" && repeated.is_null() && (kind("unresolved") || info["blind_spots"].as_array().is_some_and(|spots| spots.iter().any(few))) {
         next.push(json!({ "why": format!("more samples, and whether it is always the same; only if it can run many times{again}"), "argv": [amy, "profile", "run", "--repeat", "20", program], "runs_program": true }));
     }
     let mut collect = |why: String, what: &str| next.push(json!({ "why": why + again, "argv": [amy, "profile", "run", "--collect", what, program], "runs_program": true }));
@@ -402,11 +402,11 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
                 collect("exact number of calls and loop rounds".into(), "counts");
             }
             let computes = findings.iter().find(|f| f["kind"] == "cpu").is_some_and(|f| f["operation"] == "compute");
-            if computes && outside::missing().is_none() {
+            if computes && outside::missing(Collect::Counters).is_none() {
                 collect("why the processor needs so many cycles: wrong guesses, memory, or code".into(), "counters");
             }
             let metric = |name: &str| info["metrics"][name].as_f64().unwrap_or(0.0);
-            if kind("cpu") && metric("system_cpu_ms") > 0.3 * metric("cpu_ms") && outside::missing().is_none() {
+            if kind("cpu") && metric("system_cpu_ms") > 0.3 * metric("cpu_ms") && outside::missing(Collect::Kernel).is_none() {
                 collect("what the system does inside of the calls".into(), "kernel");
             }
             if kind("unresolved") && !kind("build") {

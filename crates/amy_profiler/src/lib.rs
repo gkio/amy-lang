@@ -14,6 +14,8 @@ mod grow;
 mod help;
 mod object;
 mod outside;
+#[cfg(target_os = "linux")]
+mod perf;
 mod raw;
 mod recording;
 mod remarks;
@@ -224,7 +226,7 @@ fn run(args: &Arguments, amy: &str) -> Result<Value, Failure> {
     let wanted = args.get("--collect").unwrap_or("time");
     let collect = Collect::ALL.into_iter().find(|collect| collect.name() == wanted);
     let collect = collect.ok_or_else(|| Failure::usage(format!("--collect takes {}, not {wanted:?}", Collect::ALL.map(Collect::name).join(", "))))?;
-    if let Some(why) = collect.is_outside().then(outside::missing).flatten() {
+    if let Some(why) = collect.is_outside().then(|| outside::missing(collect)).flatten() {
         return Err(Failure { kind: Kind::Tool, message: format!("{why}. The program did not run"), hint: "`--collect time` works without".into() });
     }
     let limit = Duration::from_secs_f64(args.number("--timeout", 60.0, 86400.0)?);

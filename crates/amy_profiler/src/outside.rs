@@ -1,6 +1,6 @@
 //! Looks at a program from outside, for what it cannot see of itself, such as what the processor counts. The program waits
-//! before its first statement until this is ready, see `held` in `runtime.c`. What the system offers for it is in
-//! `xctrace.rs`.
+//! before its first statement until this is ready, see `held` in `runtime.c`. What the systems offer for it is in
+//! `xctrace.rs` and `perf.rs`.
 use super::collect::Collect;
 use super::raw::Stack;
 use std::collections::BTreeMap;
@@ -14,32 +14,14 @@ pub struct Seen {
     pub stacks: Vec<Stack>,
 }
 
+#[cfg(target_os = "linux")]
+use super::perf as system;
 #[cfg(target_os = "macos")]
 use super::xctrace as system;
-#[cfg(not(target_os = "macos"))]
-mod system {
-    use super::*;
-
-    pub struct Watcher;
-
-    pub fn missing() -> Option<String> {
-        Some("on this system, nothing is there yet that reads the counters of the processor".into())
-    }
-
-    impl Watcher {
-        pub fn begin(_: Collect, _: u32, _: &Path) -> Result<Watcher, String> {
-            Err(missing().unwrap_or_default())
-        }
-
-        pub fn end(self) -> Result<Seen, String> {
-            Err(missing().unwrap_or_default())
-        }
-    }
-}
 
 /// Why this computer cannot do it, as far as that is known before trying.
-pub fn missing() -> Option<String> {
-    system::missing()
+pub fn missing(collect: Collect) -> Option<String> {
+    system::missing(collect)
 }
 
 pub struct Watcher(system::Watcher);

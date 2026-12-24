@@ -92,6 +92,10 @@ fn finds_the_caller_that_is_expensive() {
 #[test]
 #[cfg(target_os = "linux")]
 fn each_thread_has_a_timer() {
+    // Only kernels with CHECKPOINT_RESTORE have it. That of Docker on a Mac has not.
+    if !Path::new("/proc/self/timers").exists() {
+        return eprintln!("skipped: this kernel does not list the timers of a process");
+    }
     let amy = Profiler::new("timers");
     let program = amy.0.join("timers.amy");
     let code = r#"import { readFile } from "fs"
@@ -944,9 +948,11 @@ fn tells_apart_what_was_not_close_by() {
 fn looks_inside_of_calls() {
     let amy = Profiler::new("kernel");
     let Some(run) = counted(&amy, &["kernel", "tests/profile/opens.amy", "--", "tests/profile/opens.amy"]) else { return };
-    let first = finding(&run, "kernel");
-    assert_eq!((first["call"].as_str(), first["requested_by"]["function"].as_str(), first["operation"].as_str()), (Some("open"), Some("load"), Some("input-output")), "{run}");
-    let inside = first["inside"].as_array().unwrap();
+    // Linux has another name for it.
+    let opens = |finding: &&Value| finding["kind"] == "kernel" && (finding["call"] == "open" || finding["call"] == "openat");
+    let open = run["findings"].as_array().unwrap().iter().find(opens).unwrap_or_else(|| panic!("{run}"));
+    assert_eq!((open["requested_by"]["function"].as_str(), open["operation"].as_str()), (Some("load"), Some("input-output")), "{run}");
+    let inside = open["inside"].as_array().unwrap();
     let all: f64 = inside.iter().map(|part| part["share"].as_f64().unwrap()).sum();
     assert!(inside.iter().all(|part| part["part"].as_str().unwrap().starts_with("system:kernel")) && (0.5..1.01).contains(&all), "{run}");
     // The time of the kernel is still that of the line that asked for it.
