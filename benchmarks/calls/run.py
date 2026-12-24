@@ -19,7 +19,7 @@ out = root / "target/bench"
 out.mkdir(parents=True, exist_ok=True)
 
 subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=root, check=True)
-amy = [str(root / "target/release/amy"), "build", str(root / "examples/calls/main.amy"), "-o", str(out / "calls")]
+amy = [str(root / "target/release/amy"), "build", str(root / "apps/calls/main.amy"), "-o", str(out / "calls")]
 subprocess.run(amy, check=True)
 # The programs themselves, not the scripts that start them with Node.
 [go] = folder.glob("node_modules/@typescript/typescript-*/lib/tsc")

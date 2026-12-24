@@ -4,9 +4,9 @@
 //! last line says how many texts were cut.
 import { readFile } from "fs"
 import { args } from "process"
-import { expand } from "../../examples/jsonfmt/expand"
-import { Style, format } from "../../examples/jsonfmt/parallel"
-import { wrap } from "../../examples/jsonfmt/wrap"
+import { expand } from "../../apps/jsonfmt/expand"
+import { Style, format } from "../../apps/jsonfmt/parallel"
+import { wrap } from "../../apps/jsonfmt/wrap"
 
 const words = args()
 const layout = words[0]

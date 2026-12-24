@@ -15,7 +15,8 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `crates/` | the compiler and its tools, in the crates below |
 | `std/` | the standard library, written in Amy. It is a crate too, `amy_std`, so that the compiler has it built in |
 | `editors/` | the extension for VS Code |
-| `examples/` | programs in Amy |
+| `apps/` | programs in Amy that people use: a formatter for JSON, and one that shows what a function uses |
+| `examples/` | short programs that show the language |
 | `benchmarks/` | Amy against other languages, with the results that [BENCHMARKS.md](BENCHMARKS.md) shows |
 | `docs/` | the language server, the profiler, and what was learned from others |
 
@@ -415,7 +416,7 @@ and costs up to 13 %.
 
 **With random lengths, it is better not to guess at all.** `amy_same`, `amy_marks` and `amy_between` ask 64 bytes at once
 whether they are some byte, one of four or in a range, and answer with a bit for each. From those,
-[`index.amy`](examples/jsonfmt/index.amy) computes where every part of a text starts, without a branch that depends on the
+[`index.amy`](apps/jsonfmt/index.amy) computes where every part of a text starts, without a branch that depends on the
 text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 answers into one number, and Amy's own
 sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons.
 

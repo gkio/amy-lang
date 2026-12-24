@@ -4,7 +4,7 @@
 `benchmarks/http/run.py`, `scale.py` and `mixed.py` web servers, `benchmarks/tasks/run.py`
 [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON,
 `benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/log/run.py` messages
-and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), `benchmarks/game/run.py`
+and failures, `benchmarks/calls/run.py` a [larger program](apps/calls/README.md), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
@@ -458,7 +458,7 @@ and `sonic-rs` were set up for speed as their documentation says.
 
 ## Formatting JSON
 
-[amyjsonfmt](examples/jsonfmt/README.md) puts new spaces and lines into a JSON text and changes nothing else.
+[amyjsonfmt](apps/jsonfmt/README.md) puts new spaces and lines into a JSON text and changes nothing else.
 `benchmarks/jsonfmt/run.py` compares it with formatters and libraries that write the same bytes: the number in brackets is
 their time divided by Amy's. Cycles for each byte, on one core. [All results](benchmarks/jsonfmt/RESULTS.md), and
 [how they were measured](benchmarks/jsonfmt/README.md).

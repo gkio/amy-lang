@@ -1,4 +1,4 @@
-//! The JSON formatter in examples/jsonfmt. `benchmarks/jsonfmt/check.py` compares it with other programs on many more texts.
+//! The JSON formatter in apps/jsonfmt. `benchmarks/jsonfmt/check.py` compares it with other programs on many more texts.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -10,7 +10,7 @@ fn root() -> PathBuf {
 fn build(name: &str, flags: &[&str]) -> PathBuf {
     let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
-    let output = amy.arg("build").args(flags).arg(root().join("examples/jsonfmt/main.amy")).arg("-o").arg(&program).output().unwrap();
+    let output = amy.arg("build").args(flags).arg(root().join("apps/jsonfmt/main.amy")).arg("-o").arg(&program).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     program
 }
@@ -113,7 +113,7 @@ fn formats_sanitized() {
 fn formats_at_once() {
     let start = || {
         let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
-        amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).arg("run").arg(root().join("examples/jsonfmt/main.amy"));
+        amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).arg("run").arg(root().join("apps/jsonfmt/main.amy"));
         amy
     };
     for (options, text, expected) in GOOD {

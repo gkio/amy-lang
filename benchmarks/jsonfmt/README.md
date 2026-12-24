@@ -1,6 +1,6 @@
 # Formatting JSON
 
-`run.py` compares [amyjsonfmt](../../examples/jsonfmt) with other formatters and libraries, `check.py` compares what they
+`run.py` compares [amyjsonfmt](../../apps/jsonfmt) with other formatters and libraries, `check.py` compares what they
 write.
 
 ```sh

@@ -154,7 +154,7 @@ def build():
     sh("cargo", "build", "--release", "--quiet", "--locked", cwd=root)
     amy = root / "target/release/amy"
     sh(amy, "build", here / "bench.amy", "-o", out / "amy")
-    sh(amy, "build", root / "examples/jsonfmt/main.amy", "-o", out / "amyjsonfmt")
+    sh(amy, "build", root / "apps/jsonfmt/main.amy", "-o", out / "amyjsonfmt")
     environment = {**os.environ, "RUSTFLAGS": "-C target-cpu=native"}
     # JJPWRGEM uses what is not in a stable Rust yet.
     for folder, toolchain, binary in (("oxc", "+1.100.1", "oxc-bench"), ("biome", "+1.100.1", "biome-bench"), ("rust", "+nightly-2026-08-23", "jsonfmt-bench")):

@@ -98,9 +98,9 @@ code --install-extension ../../target/amy.vsix
 
 ### More
 
-There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server,
-`dungeon.amy` is a game for the terminal, [`jsonfmt`](examples/jsonfmt/README.md) formats JSON, and
-[`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses.
+There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server, and
+`dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps): [`jsonfmt`](apps/jsonfmt/README.md)
+formats JSON, and [`calls`](apps/calls/README.md) shows what a function in a TypeScript project uses.
 
 ## A tour
 
@@ -507,7 +507,7 @@ Reading three files that JSON libraries are often compared with, in cycles for e
 That is 1.1 to 3.3 GB a second on one core. Writing is measured [as well](BENCHMARKS.md#json): there, Amy needs less than
 half of the cycles of the best Rust library for texts and objects, and 18 % less for numbers.
 
-[A formatter for JSON](examples/jsonfmt/README.md) that is written in Amy and has the layout of Oxfmt takes
+[A formatter for JSON](apps/jsonfmt/README.md) that is written in Amy and has the layout of Oxfmt takes
 1.49 cycles for a byte of `twitter`, Oxc 12.75 and Biome 44.74 ([more](BENCHMARKS.md#formatting-json)).
 
 ### Web server
@@ -542,7 +542,7 @@ If all of them write exactly the same message, Amy needs 0.53 µs and the others
 
 ### A larger program
 
-[What does a function use?](examples/calls/README.md) is 2,400 lines of Amy. It reads the 4,821 files of VS Code and connects
+[What does a function use?](apps/calls/README.md) is 2,400 lines of Amy. It reads the 4,821 files of VS Code and connects
 their functions in 0.52 s, on one core and with 69 MiB. TypeScript 7, in Go, takes 0.49 s only to read and parse them, on several
 cores and with 956 MiB. `tsrs`, in Rust, does that in 0.18 s with 513 MiB.
 

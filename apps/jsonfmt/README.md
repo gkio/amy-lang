@@ -4,7 +4,7 @@ Formats JSON, written in Amy. It changes the spaces between the parts of a text 
 order, also those that occur twice, and numbers and texts stay as they were written.
 
 ```sh
-amy build examples/jsonfmt/main.amy -o amyjsonfmt
+amy build apps/jsonfmt/main.amy -o amyjsonfmt
 amyjsonfmt data.json                 # each entry on a line of its own, as JSON.stringify(value, null, 2)
 amyjsonfmt --width 80 data.json      # as much on a line as fits, as Oxfmt does
 amyjsonfmt --biome 80 data.json      # the same with the rules of Biome
