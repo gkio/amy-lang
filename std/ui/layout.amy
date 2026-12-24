@@ -219,7 +219,11 @@ function findHeights(mut nodes: Node[], letters: string, mut texts: Texts) {
 function findPlaces(mut nodes: Node[], mut clips: Clip[], mut slots: Slot[]) {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
-    if (node.shape == Shape.Text || node.shape == Shape.Canvas) continue;
+    if (node.shape == Shape.Text) continue;
+    if (node.shape == Shape.Canvas) {
+      if (node.end > i + 1) placeParts(nodes, i, clips);
+      continue;
+    }
     let clip = node.clip;
     let moved = 0.0;
     let inner = node.height;
@@ -242,6 +246,22 @@ function findPlaces(mut nodes: Node[], mut clips: Clip[], mut slots: Slot[]) {
     const height = max(inner - node.top - node.bottom, 0.0);
     if (node.shape == Shape.Row) placeRow(nodes, i, clip, x, y, width, height);
     else placeColumn(nodes, i, clip, x, y, width, height);
+  }
+}
+
+/// The parts of a canvas say themselves where they are.
+function placeParts(mut nodes: Node[], canvas: i64, mut clips: Clip[]) {
+  const node = nodes[canvas];
+  const outer = clips[node.clip];
+  clips.push({
+    left: max(outer.left, node.x), top: max(outer.top, node.y),
+    right: min(outer.right, node.x + node.width), bottom: min(outer.bottom, node.y + node.height),
+  });
+  for (let child = canvas + 1; child < node.end; child = nodes[child].end) {
+    nodes[child].x = node.x + nodes[child].left;
+    nodes[child].y = node.y + nodes[child].top;
+    nodes[child].width = nodes[child].givenWidth;
+    nodes[child].clip = clips.length - 1;
   }
 }
 

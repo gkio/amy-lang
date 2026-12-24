@@ -1,6 +1,6 @@
 //! What a window shows, as a list of nodes: each comes before what is in it, and says where that ends. The body of a
 //! window describes all of it anew whenever something happened. What has to stay is in slots, which are found by identity.
-import { Theme } from "ui/theme";
+import { Pixels, letGo } from "ui/image";
 
 export enum Shape { Column, Row, Text, Canvas }
 
@@ -13,6 +13,9 @@ export enum Align { Auto, Start, Center, End, Stretch }
 
 /// Where things are along it, if there is room left.
 export enum Justify { Start, Center, End, Between }
+
+/// What the pointer looks like. With `Auto`, it is a line over an input, and an arrow otherwise.
+export enum Pointer { Auto, Arrow, Hand, Text, Cross, Sideways, UpDown }
 
 export struct Node {
   id: i64 = 0
@@ -67,6 +70,9 @@ export struct Node {
   checked: bool = false
   value: f64 = 0.0
   theme: i64 = 0
+  pointer: Pointer = Pointer.Auto
+  /// A thin line that people pull at. It is easier to hit than it looks, and not drawn as a slider.
+  handle: bool = false
   /// The name for screen readers, if it is not the text: another part of the text of the tree.
   nameFrom: i64 = 0
   nameTo: i64 = 0
@@ -110,7 +116,7 @@ export struct Mark {
   mono: bool = false
   from: i64 = 0
   to: i64 = 0
-  /// Which picture, and the part of it from 0 to 1.
+  /// Which picture of the tree, and the part of it from 0 to 1.
   picture: i64 = -1
   u: f64 = 0.0
   v: f64 = 0.0
@@ -131,6 +137,18 @@ export struct Tree {
   letters: string = ""
   marks: Mark[] = []
   clips: Clip[] = []
+  /// The pictures that its marks show. The tree holds them, since the program may drop them right after.
+  pictures: Ptr<Pixels>[] = []
+
+  mut clear() {
+    this.nodes.clear();
+    this.letters.clear();
+    this.marks.clear();
+    for (const picture of this.pictures) letGo(picture);
+    this.pictures.clear();
+  }
+
+  mut drop() { this.clear(); }
 }
 
 /// What stays from one time to the next for whatever has this identity.
@@ -151,13 +169,16 @@ export struct Slot {
   height: f64 = 0.0
   /// Of an input, the number of its editor, or -1.
   editor: i64 = -1
+  /// Of a list, the number of the row that has the keyboard, or -1. It is described even if it cannot be seen.
+  row: i64 = -1
 }
 
 /// A node that is open: what comes next goes into it.
 export struct Open {
   node: i64
-  /// What identities in here begin with.
+  /// What identities in here begin with, and those of a `key`, which are the same in all rows of a list.
   seed: i64
+  keys: i64
   size: f64
   bold: bool
   mono: bool

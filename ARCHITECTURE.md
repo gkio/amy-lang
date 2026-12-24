@@ -502,8 +502,8 @@ A page belongs to one thread, so programs that start threads use `malloc`.
 and parts of strings need no copy.
 
 **Windows are described anew after each event.** `std/ui` is written in Amy, down to the calls of the system. `state.amy`
-runs the body of the window, which fills a flat list of nodes, and compares nothing: a pass over the settings panel is
-faster than finding out what of it could be left out. `layout.amy` gives each node a place in four walks over the list,
+runs the body of the window, which fills a flat list of nodes, and compares nothing: a pass over the settings panel takes
+3.5 µs on an M1 Max (`benchmarks/ui/pass.amy`), of 8,300 between two pictures at 120 Hz. `layout.amy` gives each node a place in four walks over the list,
 without knowing anything about fonts or screens. `paint.amy` turns nodes into quads of 80 bytes: boxes, letters, lines
 and shadows are all the same to the graphics processor, so one call draws them. If the quads are the same as before, no
 picture is made. What has to survive a pass, such as how far something is scrolled, is in slots that are found by the

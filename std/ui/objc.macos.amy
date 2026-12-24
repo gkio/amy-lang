@@ -1,6 +1,12 @@
 //! Calls Objective-C, which the windows, letters and graphics of macOS speak. Every method is called through the one
-//! function `objc_msgSend`, so it is declared once for each kind of arguments. Structs such as a rectangle are passed as
-//! the numbers in them, as processors of Apple do it.
+//! function `objc_msgSend`, so it is declared once for each kind of arguments.
+// ponytail: Intel Macs return a rectangle through another function, so this is only for processors of Apple.
+
+/// CGPoint, CGSize, CGRect and NSRange
+export extern struct Point { x: f64, y: f64 }
+export extern struct Size { width: f64, height: f64 }
+export extern struct Rect { x: f64, y: f64, width: f64, height: f64 }
+export extern struct Range { from: i64, length: i64 }
 
 extern library "objc";
 extern framework "CoreFoundation";
@@ -13,15 +19,16 @@ extern function objc_msgSend as ask3(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: 
 extern function objc_msgSend as ask4(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>, c: Ptr<u8>, d: Ptr<u8>): Ptr<u8>;
 extern function objc_msgSend as askNumber(to: Ptr<u8>, what: Ptr<u8>, a: i64): Ptr<u8>;
 extern function objc_msgSend as askNumbers(to: Ptr<u8>, what: Ptr<u8>, a: i64, b: i64): Ptr<u8>;
-extern function objc_msgSend as askRect(to: Ptr<u8>, what: Ptr<u8>, x: f64, y: f64, width: f64, height: f64): Ptr<u8>;
-extern function objc_msgSend as askSize(to: Ptr<u8>, what: Ptr<u8>, width: f64, height: f64): Ptr<u8>;
+extern function objc_msgSend as askRect(to: Ptr<u8>, what: Ptr<u8>, rect: Rect): Ptr<u8>;
+extern function objc_msgSend as askSize(to: Ptr<u8>, what: Ptr<u8>, size: Size): Ptr<u8>;
 extern function objc_msgSend as askFloat(to: Ptr<u8>, what: Ptr<u8>, a: f64): Ptr<u8>;
 extern function objc_msgSend as number(to: Ptr<u8>, what: Ptr<u8>): i64;
 extern function objc_msgSend as number1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): i64;
 extern function objc_msgSend as float(to: Ptr<u8>, what: Ptr<u8>): f64;
 extern function objc_msgSend as yes(to: Ptr<u8>, what: Ptr<u8>): bool;
 extern function objc_msgSend as yes1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): bool;
-extern function objc_msgSend as readStruct(to: Ptr<u8>, what: Ptr<u8>, into: Ptr<f64>, size: i64): void;
+extern function objc_msgSend as rect(to: Ptr<u8>, what: Ptr<u8>): Rect;
+extern function objc_msgSend as point(to: Ptr<u8>, what: Ptr<u8>): Point;
 
 extern function objc_autoreleasePoolPush(): Ptr<u8>;
 extern function objc_autoreleasePoolPop(pool: Ptr<u8>): void;
@@ -45,10 +52,12 @@ export function send4(to: Ptr<u8>, what: string, a: Ptr<u8>, b: Ptr<u8>, c: Ptr<
 export function sendNumber(to: Ptr<u8>, what: string, a: i64): Ptr<u8> { unsafe { return askNumber(to, selector(what), a); } }
 export function sendNumbers(to: Ptr<u8>, what: string, a: i64, b: i64): Ptr<u8> { unsafe { return askNumbers(to, selector(what), a, b); } }
 export function sendFloat(to: Ptr<u8>, what: string, a: f64): Ptr<u8> { unsafe { return askFloat(to, selector(what), a); } }
-export function sendSize(to: Ptr<u8>, what: string, width: f64, height: f64): Ptr<u8> { unsafe { return askSize(to, selector(what), width, height); } }
-export function sendRect(to: Ptr<u8>, what: string, x: f64, y: f64, width: f64, height: f64): Ptr<u8> { unsafe { return askRect(to, selector(what), x, y, width, height); } }
+export function sendSize(to: Ptr<u8>, what: string, width: f64, height: f64): Ptr<u8> { unsafe { return askSize(to, selector(what), { width, height }); } }
+export function sendRect(to: Ptr<u8>, what: string, x: f64, y: f64, width: f64, height: f64): Ptr<u8> { unsafe { return askRect(to, selector(what), { x, y, width, height }); } }
 export function getNumber(from: Ptr<u8>, what: string): i64 { unsafe { return number(from, selector(what)); } }
 export function getFloat(from: Ptr<u8>, what: string): f64 { unsafe { return float(from, selector(what)); } }
+export function getRect(from: Ptr<u8>, what: string): Rect { unsafe { return rect(from, selector(what)); } }
+export function getPoint(from: Ptr<u8>, what: string): Point { unsafe { return point(from, selector(what)); } }
 export function isTrue(from: Ptr<u8>, what: string): bool { unsafe { return yes(from, selector(what)); } }
 export function isTrue1(from: Ptr<u8>, what: string, a: Ptr<u8>): bool { unsafe { return yes1(from, selector(what), a); } }
 
@@ -61,11 +70,6 @@ export function chars(name: string): Ptr<u8> {
 export function selector(name: string): Ptr<u8> { unsafe { return sel_registerName(chars(name)); } }
 export function classOf(name: string): Ptr<u8> { unsafe { return objc_getClass(chars(name)); } }
 export function make(name: string): Ptr<u8> { return send(send(classOf(name), "alloc\0"), "init\0"); }
-
-/// Reads a property that is a struct of `count` numbers, which no function here could return.
-export function getStruct(from: Ptr<u8>, name: string, into: Ptr<f64>, count: i64) {
-  unsafe { readStruct(send1(from, "valueForKey:\0", textFor(name)), selector("getValue:size:\0"), into, count * 8); }
-}
 
 /// A text of the system, which it frees by itself at the end of the event.
 export function textFor(text: string): Ptr<u8> {

@@ -4,9 +4,11 @@ import { floor, max, min, round } from "math";
 import { Ui, barPlace, barSize, scrolls } from "ui/state";
 import { GlyphWanted, Paragraph, Picture, amy_draw } from "ui/text";
 import { Theme, fade, mix } from "ui/theme";
+import { Pixels } from "ui/image";
 import { Clip, Mark, MarkKind, Node, Role, Shape } from "ui/tree";
 
 extern function amy_call as amy_renew(code: Ptr<u8>, gpu: Ptr<u8>, painter: Ptr<Painter>): void;
+extern function amy_call as amy_load(code: Ptr<u8>, gpu: Ptr<u8>, wanted: Ptr<PictureWanted>): void;
 extern function amy_call as amy_put(code: Ptr<u8>, picture: Ptr<Picture>, spot: Ptr<Spot>): void;
 
 export const BOX = 0;
@@ -32,6 +34,9 @@ export struct Quad {
   a: i32, b: i32, c: i32
 }
 
+/// Asks the graphics processor for a picture, and `place` for where it is.
+export struct PictureWanted { pixels: Ptr<Pixels>, place: i64 = -1 }
+
 /// Quads that need the same picture.
 export struct Batch { first: i64, count: i64, picture: i64 }
 
@@ -51,11 +56,12 @@ export struct Painter {
   /// The two textures.
   shelves: Shelf[]
   full: bool = false
-  /// The functions of the system that draw a glyph, make both textures, and put a glyph there, and what they need. Null
-  /// if nothing is to be seen.
+  /// The functions of the system that draw a glyph, make both textures, put a glyph there, and take a picture, and what
+  /// they need. Null if nothing is to be seen.
   draw: Ptr<u8> = null
   renew: Ptr<u8> = null
   put: Ptr<u8> = null
+  load: Ptr<u8> = null
   fonts: Ptr<u8> = null
   gpu: Ptr<u8> = null
   scale: f64 = 0.0
@@ -150,7 +156,7 @@ function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
     box(painter, node.x, node.y, node.width, node.height, { color: color, border: border, thick: writing ? 2.0 : border < 0 ? 0.0 : node.borderWidth, radius: node.radius }, clip);
   }
   if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(painter, node, theme, clip);
-  else if (node.role == Role.Slider) paintSlider(painter, node, theme, clip);
+  else if (node.role == Role.Slider && !node.handle) paintSlider(painter, node, theme, clip);
   if (node.shape == Shape.Text) {
     if (node.role == Role.Input) paintInput(ui, painter, node, theme, clip, focused);
     else letters(painter, ui.texts.items[node.paragraph], node.x + node.left, node.y + node.top, node.width - node.left - node.right, centers(ui, node), node.color, clip);
@@ -384,6 +390,8 @@ function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: Clip) {
     left: max(outer.left, node.x), top: max(outer.top, node.y), right: min(outer.right, node.x + node.width), bottom: min(outer.bottom, node.y + node.height),
   };
   for (let i = node.marksFrom; i < node.marksTo; i++) {
+    // An `image` fills its node, whatever size that got.
+    if (ui.trees[1].marks[i].width < 0.0) { ui.trees[1].marks[i].width = node.width; ui.trees[1].marks[i].height = node.height; }
     const mark = ui.trees[1].marks[i];
     const own: Clip = {
       left: max(clip.left, node.x + mark.clipLeft), top: max(clip.top, node.y + mark.clipTop),
@@ -398,16 +406,22 @@ function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: Clip) {
     else if (mark.kind == MarkKind.Text) {
       const at = ui.texts.find(ui.trees[1].letters.slice(mark.from, mark.to), mark.size, mark.bold, mark.mono, 1000000000.0);
       letters(painter, ui.texts.items[at], x, y, 0.0, 0.0, mark.color, own);
-    } else paintPicture(painter, mark, x, y, own);
+    } else paintPicture(painter, ui.trees[1].pictures[mark.picture], mark, x, y, own);
   }
 }
 
-function paintPicture(mut painter: Painter, mark: Mark, x: f64, y: f64, clip: Clip) {
+/// Goes into the quad, so that a picture with new points makes a difference.
+function version(pixels: Ptr<Pixels>): i32 { unsafe { return (pixels[0].version & 0xffffff) as i32; } }
+
+function paintPicture(mut painter: Painter, pixels: Ptr<Pixels>, mark: Mark, x: f64, y: f64, clip: Clip) {
   const scale = painter.scale;
+  const wanted: PictureWanted = { pixels: pixels };
+  unsafe { if (painter.load != null) amy_load(painter.load, painter.gpu, __address(wanted)); }
+  if (wanted.place < 0) return;
   push(painter, {
     x: round(x * scale) as f32, y: round(y * scale) as f32, width: round(mark.width * scale) as f32, height: round(mark.height * scale) as f32,
     left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
     u: mark.u as f32, v: mark.v as f32, uWidth: mark.uWidth as f32, vHeight: mark.vHeight as f32, color: bytes(mark.color), border: 0,
-    radius: (mark.radius * scale) as f32, thick: 0.0, kind: PICTURE as i32, a: 0, b: 0, c: 0,
-  }, mark.picture);
+    radius: (mark.radius * scale) as f32, thick: 0.0, kind: PICTURE as i32, a: version(pixels), b: 0, c: 0,
+  }, wanted.place);
 }

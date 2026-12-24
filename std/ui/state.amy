@@ -6,7 +6,7 @@ import { Event, Key, What } from "ui/events";
 import { heightFor, layOut } from "ui/layout";
 import { Texts } from "ui/text";
 import { Theme, light } from "ui/theme";
-import { Node, Open, Role, Shape, Slot, Slots, Tree, join } from "ui/tree";
+import { Node, Open, Pointer, Role, Shape, Slot, Slots, Tree, join } from "ui/tree";
 import { max, min } from "math";
 
 /// Where the window is that is being described, or null.
@@ -93,6 +93,8 @@ export struct Ui {
   /// Where it was in the order, for when it is gone.
   focusPlace: i64 = 0
   reveal: bool = false
+  /// Whether something scrolled after it was described, so that a list may show other rows.
+  rolled: bool = false
   /// What an input wants to have in the clipboard, or from there.
   copied: string = ""
   hasCopied: bool = false
@@ -139,7 +141,7 @@ export function add(mut ui: Ui, shape: Shape, role: Role, place: string): i64 {
 /// Makes a node the one that everything goes into, until `close`.
 export function open(mut ui: Ui, node: i64) {
   const own = ui.trees[0].nodes[node];
-  ui.opens.push({ node: node, seed: own.id, size: own.size, bold: own.bold, mono: own.mono, color: own.color, theme: own.theme });
+  ui.opens.push({ node: node, seed: own.id, keys: own.id, size: own.size, bold: own.bold, mono: own.mono, color: own.color, theme: own.theme });
 }
 
 export function close(mut ui: Ui) {
@@ -177,9 +179,7 @@ function describe(ui: Ptr<Ui>) {
     own.pass += 1;
     own.again = false;
     own.counts.passes += 1;
-    own.trees[0].nodes.clear();
-    own.trees[0].letters.clear();
-    own.trees[0].marks.clear();
+    own.trees[0].clear();
     own.themes.clear();
     own.themes.push(own.given);
     own.lively = false;
@@ -217,7 +217,9 @@ export function settle(ui: Ptr<Ui>) {
       if (own.error != null || own.closed) return;
       if (own.again) continue;
       arrange(own);
-      if (!resized(own)) break;
+      const rolled = own.rolled;
+      own.rolled = false;
+      if (!resized(own) && !rolled) break;
     }
     own.again = false;
     own.stale = true;
@@ -233,7 +235,8 @@ export function arrange(mut ui: Ui) {
   keepFocus(ui);
   if (ui.reveal) {
     ui.reveal = false;
-    if (showNode(ui, ui.slots.find(ui.focus))) layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
+    ui.rolled = showNode(ui, ui.slots.find(ui.focus));
+    if (ui.rolled) layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
   }
   ui.over = ui.inside() ? find(ui, ui.x, ui.y) : 0;
 }
@@ -311,8 +314,9 @@ export function update(ui: Ptr<Ui>) {
     if (own.again) settle(ui);
     let at = 0;
     while (at < own.events.length && own.error == null && !own.closed) {
-      // Of several moves in a row, only the last one matters. Nothing else is left out.
-      if (own.events[at].what == What.Move && at + 1 < own.events.length && own.events[at + 1].what == What.Move) { at += 1; continue; }
+      // Of several moves or sizes in a row, only the last one matters. Nothing else is left out.
+      const what = own.events[at].what;
+      if ((what == What.Move || what == What.Wake || what == What.Resize) && at + 1 < own.events.length && own.events[at + 1].what == what) { at += 1; continue; }
       const event = take(own, at);
       at += 1;
       own.counts.events += 1;
@@ -375,6 +379,16 @@ function accept(mut ui: Ui, own event: Event): bool {
 
 function touches(role: Role): bool { return role == Role.Area || role == Role.Slider; }
 
+/// What the pointer should look like where it is.
+export function pointerOf(ui: Ui): Pointer {
+  if (ui.bar) return Pointer.Arrow;
+  const node = ui.nodeOf(ui.held != 0 ? ui.held : ui.over);
+  if (node < 0) return Pointer.Arrow;
+  const own = ui.trees[1].nodes[node];
+  if (own.pointer == Pointer.Auto) return own.role == Role.Input ? Pointer.Text : Pointer.Arrow;
+  return own.pointer;
+}
+
 function acts(node: Node): bool {
   return !node.disabled && (node.role == Role.Button || node.role == Role.Checkbox || node.role == Role.Radio || node.role == Role.Option
     || node.role == Role.Input || touches(node.role));
@@ -384,14 +398,16 @@ function acts(node: Node): bool {
 function find(ui: Ui, x: f64, y: f64): i64 {
   const nodes = ui.trees[1].nodes;
   for (let i = nodes.length - 1; i > 0; i--) {
-    if (acts(nodes[i]) && contains(ui, i, x, y)) return nodes[i].id;
+    // The parts of a canvas are for the keyboard. What the pointer does there is up to the canvas.
+    if (acts(nodes[i]) && nodes[nodes[i].parent].shape != Shape.Canvas && contains(ui, i, x, y)) return nodes[i].id;
   }
   return 0;
 }
 
 function contains(ui: Ui, node: i64, x: f64, y: f64): bool {
   const own = ui.trees[1].nodes[node];
-  if (x < own.x || y < own.y || x >= own.x + own.width || y >= own.y + own.height) return false;
+  const more = own.handle ? 4.0 : 0.0;
+  if (x < own.x - more || y < own.y - more || x >= own.x + own.width + more || y >= own.y + own.height + more) return false;
   const clip = ui.trees[1].clips[own.clip];
   return x >= clip.left && y >= clip.top && x < clip.right && y < clip.bottom;
 }
@@ -460,7 +476,7 @@ function pressPointer(mut ui: Ui, own event: Event): bool {
   const role = ui.trees[1].nodes[node].role;
   if (role == Role.Area) {
     if (ui.held == 0) ui.held = id;
-    if (ui.trees[1].nodes[node].focusable) focusOn(ui, id, false);
+    focusOn(ui, ui.trees[1].nodes[node].focusable ? id : 0, false);
     return tell(ui, id, event);
   }
   if (event.button != 0) return false;
@@ -635,6 +651,8 @@ function pressKey(mut ui: Ui, own event: Event): bool {
   if (role == Role.Input) {
     ui.typed.push(copyOf(event));
     ui.touchedAt = ui.time;
+    // Nobody else gets the keys that change text, wherever in the body they are asked for.
+    if (changesText(ui, node, event)) return true;
   } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter) && acts(ui.trees[1].nodes[node]) && !touches(role)) {
     ui.showFocus = true;
     ui.stale = true;
@@ -654,6 +672,18 @@ function pressKey(mut ui: Ui, own event: Event): bool {
   ui.press = event;
   ui.pressed = true;
   return true;
+}
+
+/// Whether an input has a use for a key, as `command` has.
+function changesText(ui: Ui, node: i64, event: Event): bool {
+  const main = ui.apple ? event.command : event.control;
+  switch (event.key) {
+    case Key.Left: case Key.Right: case Key.Home: case Key.End: case Key.Backspace: case Key.Delete: return true;
+    case Key.Up: case Key.Down: case Key.Enter: return ui.trees[1].nodes[node].wrap;
+    case Key.Other: return !main || event.text == "a" || event.text == "c" || event.text == "x" || event.text == "v" || event.text == "z" || event.text == "y";
+    case Key.Space: return !main;
+    default: return false;
+  }
 }
 
 function copyOf(event: Event): Event {
@@ -768,8 +798,6 @@ export function edit(mut ui: Ui, at: i64, mut text: string, several: bool): bool
     }
     const before = text.length;
     if (command(ui, at, mut text, event, several)) {
-      // It is used up, so nobody else gets it.
-      ui.pressed = false;
       ui.again = true;
       if (before != text.length || event.command || event.control) changed = true;
     }

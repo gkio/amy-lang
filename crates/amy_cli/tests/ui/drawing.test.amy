@@ -1,0 +1,152 @@
+//! Lists, canvases, pictures and keys, as `controls.test.amy` does it for the rest.
+import { Image, Key, Pen, Pointer, Screen, button, canvas, image, input, key, list, option, row, shortcut, splitter, text } from "ui"
+import { test } from "test"
+
+struct Files { names: string[], search: string = "", chosen: string = "", described: i64 = 0 }
+
+function files(mut state: Files) {
+  input(mut state.search, "Search")
+  const found = state.names.filter(name => name.includes(state.search))
+  list(found.length, 20, index => {
+    const name = found[index]
+    state.described += 1
+    key(name) { if (option(name, name == state.chosen, () => text(name))) state.chosen = name }
+  })
+}
+
+function showFiles(mut screen: Screen, mut state: Files) { screen.show(() => files(mut state)) }
+
+test("a list describes only what can be seen, and the keyboard goes through all of it", t => {
+  let state: Files = { names: [] }
+  for (let i = 0; i < 10000; i++) state.names.push(`clip ${i}`)
+  let screen = new Screen(300, 200)
+  showFiles(mut screen, mut state)
+  state.described = 0
+  screen.click("clip 1")
+  showFiles(mut screen, mut state)
+  t.is(state.chosen, "clip 1")
+  // Twice, since a click makes the window look again.
+  t.ok(state.described < 40)
+  for (let i = 0; i < 30; i++) { screen.type(Key.Down); showFiles(mut screen, mut state); }
+  t.is(state.chosen, "clip 31")
+  t.is(screen.focused(), "clip 31")
+  const place = screen.place("clip 31")
+  t.ok(place.y > 0.0 && place.y + place.height <= 200.0)
+
+  // Who has the keyboard keeps it while it is out of sight.
+  screen.moveTo(100, 150)
+  screen.turnWheel(1000000)
+  showFiles(mut screen, mut state)
+  t.ok(screen.has("clip 9999"))
+  t.is(screen.focused(), "clip 31")
+  screen.type(Key.Down)
+  showFiles(mut screen, mut state)
+  t.is(state.chosen, "clip 32")
+
+  // What was chosen stays, also if it has another place now.
+  screen.click("Search")
+  screen.write("32")
+  showFiles(mut screen, mut state)
+  t.is(state.chosen, "clip 32")
+  t.is(screen.focused(), "Search")
+  screen.moveTo(100, 150)
+  screen.turnWheel(-1000000)
+  showFiles(mut screen, mut state)
+  screen.click("clip 132")
+  screen.type(Key.Up)
+  showFiles(mut screen, mut state)
+  t.is(state.chosen, "clip 32")
+})
+
+struct Board { at: f64 = 10.0, grip: f64 = -1.0, presses: i64 = 0, zoom: f64 = 1.0, wide: f64 = 100.0, played: i64 = 0, name: string = "", cut: i64 = 0 }
+
+function board(mut state: Board) {
+  input(mut state.name, "Name")
+  if (shortcut("space")) state.played += 1
+  if (shortcut("main+shift+k")) state.cut += 1
+  row({ gap: 0, wrap: false }) {
+    canvas((pen: Pen) => {
+      pen.look(Pointer.Cross)
+      if (pen.pressed) state.grip = pen.x - state.at
+      if (pen.held && pen.moved) state.at = pen.x - state.grip
+      state.zoom *= 1.0 + pen.zoom
+      pen.box(state.at, 10, 40, 20, { color: 0xff0000 })
+      if (pen.part("Clip", state.at, 10, 40, 20)) state.presses += 1
+    }, { width: state.wide, height: 60 }, "Timeline")
+    splitter("Width", mut state.wide, 50, 200)
+    canvas((pen: Pen) => pen.text(`${pen.width}`, 0, 0, { color: 0 }), { height: 60 }, "Rest")
+  }
+}
+
+function showBoard(mut screen: Screen, mut state: Board) { screen.show(() => board(mut state)) }
+
+test("a canvas is dragged, zoomed and pressed, and its parts are known by name", t => {
+  let state: Board = {}
+  let screen = new Screen(400, 200)
+  showBoard(mut screen, mut state)
+  const place = screen.place("Clip")
+  screen.moveTo(place.x + 5.0, place.y + 5.0)
+  screen.press()
+  // Far outside, and in two steps: whoever holds something keeps it.
+  screen.moveTo(place.x + 20.0, place.y + 300.0)
+  screen.moveTo(place.x + 25.0, place.y + 300.0)
+  screen.release()
+  showBoard(mut screen, mut state)
+  t.is(state.at, 30.0)
+  t.is(screen.place("Clip").x, place.x + 20.0)
+  t.is(state.presses, 0)
+  screen.moveTo(place.x, place.y)
+  screen.pinch(0.5)
+  showBoard(mut screen, mut state)
+  t.is(state.zoom, 1.5)
+
+  // The keyboard and screen readers press the part itself.
+  screen.type(Key.Tab)
+  screen.type(Key.Tab)
+  showBoard(mut screen, mut state)
+  t.is(screen.focused(), "Clip")
+  screen.type(Key.Enter)
+  showBoard(mut screen, mut state)
+  t.is(state.presses, 1)
+})
+
+test("a line between two parts is pulled, and stops at its limits", t => {
+  let state: Board = {}
+  let screen = new Screen(400, 200)
+  showBoard(mut screen, mut state)
+  const line = screen.place("Width")
+  // It is one point wide, but easier to hit.
+  screen.moveTo(line.x - 3.0, line.y + 5.0)
+  screen.press()
+  screen.moveTo(line.x + 27.0, line.y + 5.0)
+  showBoard(mut screen, mut state)
+  t.is(state.wide, 127.0)
+  t.is(screen.place("Rest").x, line.x + 28.0)
+  screen.moveTo(1000, line.y)
+  screen.release()
+  showBoard(mut screen, mut state)
+  t.is(state.wide, 200.0)
+})
+
+test("a shortcut works where no control has a use for the key", t => {
+  let state: Board = {}
+  let screen = new Screen(400, 200)
+  showBoard(mut screen, mut state)
+  screen.type(Key.Space)
+  screen.type(Key.Other, true, true, false, "k")
+  showBoard(mut screen, mut state)
+  t.is(state.played, 1)
+  t.is(state.cut, 1)
+  screen.click("Name")
+  screen.type(Key.Space)
+  screen.write(" ")
+  showBoard(mut screen, mut state)
+  t.is(state.played, 1)
+  t.is(state.name, " ")
+  // A click on a canvas takes the keyboard away from the input.
+  screen.moveTo(300, 100)
+  screen.click("Rest")
+  screen.type(Key.Space)
+  showBoard(mut screen, mut state)
+  t.is(state.played, 2)
+})

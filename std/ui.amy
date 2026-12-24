@@ -16,17 +16,19 @@
 //! Whatever needs to be recognized, such as the button that has the keyboard, is known by the place in the source, the
 //! blocks around it, and its number if a place is used several times. In lists that change, give each item a `key`.
 import { What } from "ui/events";
+import { hold } from "ui/image";
 import { Ui, add, amy_ui, arrange, close, current, edit, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
 import { closeFonts, draw, newFonts, shape } from "ui/fonts";
-import { closeGpu, drawApart, nameOf, openGpu, put, renew } from "ui/gpu";
+import { closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { newPainter, paint } from "ui/paint";
-import { runWindow } from "ui/system";
-import { shapePlain } from "ui/text";
-import { join } from "ui/tree";
+import { runWindow, wakeAll } from "ui/system";
+import { NO_LIMIT, shapePlain } from "ui/text";
+import { Mark, MarkKind, join } from "ui/tree";
 import { floor, max, min } from "math";
 export { Key } from "ui/events";
+export { Image } from "ui/image";
 export { Theme, dark, fade, highContrast, light, mix } from "ui/theme";
-export { Align, Justify, Role, Shape } from "ui/tree";
+export { Align, Justify, Pointer, Role, Shape } from "ui/tree";
 
 /// What a block, a text or a control should look like. What is left out is up to the theme, or to what is around it.
 /// Sizes are in points, which are as large on every screen. A color is a number like `0x3b82f6`.
@@ -63,6 +65,8 @@ export struct Style {
   bold: bool | null = null
   mono: bool | null = null
   disabled: bool = false
+  /// What the pointer looks like over it, if it can be used.
+  pointer: Pointer = Pointer.Auto
 }
 
 // ---- windows ----
@@ -84,6 +88,10 @@ export function closeWindow() { unsafe { current("closeWindow")[0].closed = true
 
 /// Runs the body again for the next picture, as often as the screen shows one. Say it as long as something moves.
 export function animate() { unsafe { current("animate")[0].lively = true; } }
+
+/// Runs the bodies of all windows again. Unlike everything else here, it can be called from any thread: when a task has
+/// something new to show.
+export function wake() { wakeAll(); }
 
 /// What draws the window, such as "Metal, Apple M4 Pro".
 export function graphics(): string { unsafe { return current("graphics")[0].gpu.clone(); } }
@@ -123,7 +131,8 @@ export function key<K, E>(value: K, body: () => void throws E, place: string = _
   unsafe {
     mut ui = current("key")[0];
     const outer = top(ui);
-    ui.opens.push({ node: outer.node, seed: join(join(outer.seed, 7), value._hash() as i64), size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
+    const seed = join(join(outer.keys, 7), value._hash() as i64);
+    ui.opens.push({ node: outer.node, seed, keys: seed, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
     try body();
     ui.opens.pop();
   }
@@ -135,7 +144,7 @@ export function themed<E>(theme: Theme, body: () => void throws E, place: string
     mut ui = current("themed")[0];
     const outer = top(ui);
     ui.themes.push(theme);
-    ui.opens.push({ node: outer.node, seed: outer.seed, size: theme.size, bold: outer.bold, mono: outer.mono, color: theme.text, theme: ui.themes.length - 1 });
+    ui.opens.push({ node: outer.node, seed: outer.seed, keys: outer.keys, size: theme.size, bold: outer.bold, mono: outer.mono, color: theme.text, theme: ui.themes.length - 1 });
     try body();
     ui.opens.pop();
   }
@@ -204,6 +213,7 @@ function apply(mut ui: Ui, node: i64, style: Style) {
   own.size = style.size ?? own.size;
   own.bold = style.bold ?? own.bold;
   own.mono = style.mono ?? own.mono;
+  own.pointer = style.pointer;
   if (style.disabled) disable(ui, node);
 }
 
@@ -406,6 +416,357 @@ export function space(place: string = __caller) {
   }
 }
 
+// ---- lists ----
+
+/// Something that can be chosen, with whatever is in it. Returns true once each time that it was. The arrow keys go from
+/// one to the next in the same block. `label` is its name for screen readers.
+export function option<E>(label: string, chosen: bool, body: () => void throws E, style: Style | null = null, place: string = __caller): bool throws E {
+  unsafe {
+    mut ui = current("option")[0];
+    const node = add(ui, Shape.Row, Role.Option, place);
+    const theme = themeOf(ui);
+    mut own = ui.trees[0].nodes[node];
+    own.left = 8.0;
+    own.right = 8.0;
+    own.top = 4.0;
+    own.bottom = 4.0;
+    own.gap = theme.gap;
+    own.wrap = false;
+    own.radius = theme.radius;
+    own.focusable = true;
+    own.checked = chosen;
+    own.background = chosen ? fade(theme.accent, theme.dark ? 0.35 : 0.18) : -1;
+    own.hover = chosen ? own.background : fade(theme.text, 0.06);
+    if (style != null) apply(ui, node, style);
+    name(ui, node, label);
+    const hit = takeHit(ui, node);
+    open(ui, node);
+    try body();
+    end();
+    return hit;
+  }
+}
+
+/// As many rows as you like, each `height` high, of which only those that can be seen are described. It scrolls. What is
+/// in a row belongs to its number, or to the `key` in it.
+export function list<E>(count: i64, height: f64, item: (index: i64) => void throws E, style: Style | null = null, place: string = __caller): void throws E {
+  begin(Shape.Column, style, place);
+  let [from, to, kept] = [0, 0, -1];
+  unsafe {
+    mut ui = current("list")[0];
+    mut own = ui.trees[0].nodes[top(ui).node];
+    own.scroll = true;
+    own.role = Role.List;
+    own.gap = 0.0;
+    if (own.grow < 0.0 && own.givenHeight < 0.0) own.grow = 1.0;
+    mut slot = ui.slots.items[own.slot];
+    // One more on each side, so that the arrow keys find the next one.
+    from = max(floor(min(slot.scroll, count as f64 * height - slot.height) / height) - 1.0, 0.0) as i64;
+    to = min(floor((slot.scroll + max(slot.height, height)) / height) + 2.0, count as f64) as i64;
+    kept = ui.focus != 0 && slot.row < count ? slot.row : -1;
+    slot.row = -1;
+  }
+  // The row with the keyboard and those next to it come before or after what can be seen, or are a part of it.
+  const first = kept > 0 ? kept - 1 : 0;
+  const last = kept < 0 ? 0 : kept + 2 < count ? kept + 2 : count;
+  let at = 0;
+  if (first < from) at = try listRows(at, first, last, height, item);
+  at = try listRows(at, from, to, height, item);
+  if (last > to) at = try listRows(at, first, last, height, item);
+  filler((count - at) as f64 * height);
+  end();
+}
+
+/// Describes the rows from `from` to `to` that were not there yet, after room for those that are left out. `at` is the next
+/// one, and so is what it returns.
+function listRows<E>(at: i64, from: i64, to: i64, height: f64, item: (index: i64) => void throws E): i64 throws E {
+  if (to <= at) return at;
+  const start = from > at ? from : at;
+  filler((start - at) as f64 * height);
+  for (let i = start; i < to; i++) try listRow(i, height, item);
+  return to;
+}
+
+function listRow<E>(index: i64, height: f64, item: (index: i64) => void throws E): void throws E {
+  unsafe {
+    mut ui = current("list")[0];
+    const outer = top(ui);
+    const node = add(ui, Shape.Row, Role.None, "row");
+    ui.trees[0].nodes[node].givenHeight = height;
+    ui.trees[0].nodes[node].wrap = false;
+    ui.opens.push({ node: node, seed: join(outer.seed, index), keys: outer.seed, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
+    try item(index);
+    end();
+    if (ui.focus == 0) return;
+    for (let i = node + 1; i < ui.trees[0].nodes.length; i++) {
+      if (ui.trees[0].nodes[i].id == ui.focus) ui.slots.items[ui.trees[0].nodes[outer.node].slot].row = index;
+    }
+  }
+}
+
+function filler(height: f64) {
+  if (height <= 0.0) return;
+  unsafe {
+    mut ui = current("list")[0];
+    const node = add(ui, Shape.Column, Role.None, "filler");
+    ui.trees[0].nodes[node].givenHeight = height;
+  }
+}
+
+/// A line between two parts that people can pull. Changes `size`, the width of the part before it in a row, or its height
+/// in a block, and returns whether it did just now. With `back`, the part after it has that size.
+export function splitter(label: string, mut size: f64, from: f64, to: f64, back: bool = false, place: string = __caller): bool {
+  unsafe {
+    mut ui = current("splitter")[0];
+    const sideways = ui.trees[0].nodes[top(ui).node].shape == Shape.Row;
+    const node = add(ui, Shape.Canvas, Role.Slider, place);
+    const theme = themeOf(ui);
+    name(ui, node, label);
+    mut own = ui.trees[0].nodes[node];
+    const id = own.id;
+    own.focusable = true;
+    own.handle = true;
+    own.background = theme.border;
+    own.hover = theme.accent;
+    own.pressed = theme.accent;
+    own.pointer = sideways ? Pointer.Sideways : Pointer.UpDown;
+    own.align = Align.Stretch;
+    if (sideways) own.givenWidth = 1.0; else own.givenHeight = 1.0;
+    const before = size;
+    if (ui.touched == id) {
+      const what = ui.touch.what;
+      const last = ui.nodeOf(id);
+      const sign = back ? -1.0 : 1.0;
+      if (what == What.More || what == What.Less) size += what == What.More ? 16.0 : -16.0;
+      else if (what == What.Move && ui.held == id && last >= 0) {
+        const old = ui.trees[1].nodes[last];
+        size += sign * (sideways ? ui.x - old.x : ui.y - old.y);
+      }
+      size = max(from, min(to, size));
+      if (size != before) ui.again = true;
+    }
+    ui.trees[0].nodes[node].value = to == from ? 0.0 : (size - from) / (to - from);
+    return size != before;
+  }
+}
+
+// ---- drawing ----
+
+/// How a box, a line or text on a canvas looks. Colors are numbers; without one, there is nothing.
+export struct Paint { color: i64 = -1, border: i64 = -1, thick: f64 = 1.0, radius: f64 = 0.0, size: f64 = 12.0, bold: bool = false, mono: bool = false }
+
+/// What draws on a canvas, and what the pointer does there. Places count from its upper left corner.
+export struct Pen {
+  width: f64
+  height: f64
+  /// Where the pointer is, whether it is over the canvas, and whether its button is held since it was pressed here.
+  x: f64
+  y: f64
+  over: bool
+  held: bool
+  /// What happened just now: true in one pass only.
+  pressed: bool = false
+  moved: bool = false
+  released: bool = false
+  /// Which button, and how often it was pressed in a row.
+  button: i64 = 0
+  clicks: i64 = 0
+  shift: bool = false
+  alt: bool = false
+  /// The command key of macOS, or the control key elsewhere.
+  main: bool = false
+  /// How far the wheel turned, or two fingers moved, and how much larger they made something: 0.1 for a tenth.
+  wheelX: f64 = 0.0
+  wheelY: f64 = 0.0
+  zoom: f64 = 0.0
+  _left: f64 = 0.0
+  _top: f64 = 0.0
+  _right: f64
+  _bottom: f64
+
+  box(x: f64, y: f64, width: f64, height: f64, paint: Paint) {
+    this._mark({ kind: MarkKind.Box, x: x, y: y, width: width, height: height, color: paint.color, radius: paint.radius, size: paint.thick, border: paint.border });
+  }
+
+  line(x: f64, y: f64, toX: f64, toY: f64, paint: Paint) {
+    this._mark({ kind: MarkKind.Line, x: x, y: y, width: toX, height: toY, color: paint.color, size: paint.thick });
+  }
+
+  /// `x` and `y` are the upper left corner of the text, which stays on one line.
+  text(content: string, x: f64, y: f64, paint: Paint) {
+    unsafe {
+      mut ui = current("text")[0];
+      const from = ui.trees[0].letters.length;
+      ui.trees[0].letters.push(content);
+      this._mark({ kind: MarkKind.Text, x: x, y: y, width: 0.0, height: 0.0, color: paint.color, size: paint.size, bold: paint.bold, mono: paint.mono, from: from, to: from + content.length });
+    }
+  }
+
+  /// What the pointer looks like over the canvas.
+  look(pointer: Pointer) {
+    unsafe {
+      mut ui = current("look")[0];
+      ui.trees[0].nodes[top(ui).node].pointer = pointer;
+    }
+  }
+
+  /// How wide a text would be.
+  widthOf(content: string, paint: Paint): f64 {
+    unsafe {
+      mut ui = current("widthOf")[0];
+      const at = ui.texts.find(content, paint.size, paint.bold, paint.mono, NO_LIMIT);
+      return ui.texts.items[at].width;
+    }
+  }
+
+  /// `opacity` goes from 0 to 1.
+  image(image: Image, x: f64, y: f64, width: f64, height: f64, radius: f64 = 0.0, opacity: f64 = 1.0) {
+    unsafe {
+      mut ui = current("image")[0];
+      hold(image._pixels);
+      ui.trees[0].pictures.push(image._pixels);
+      const number = ui.trees[0].pictures.length - 1;
+      this._mark({ kind: MarkKind.Picture, x: x, y: y, width: width, height: height, color: fade(0xffffff, opacity), radius: radius, picture: number });
+    }
+  }
+
+  /// Makes a part of the canvas known to the keyboard and to screen readers: Tab goes to it. Returns true if it was
+  /// pressed by one of them. What the pointer does there is up to the program.
+  part(label: string, x: f64, y: f64, width: f64, height: f64, chosen: bool = false, place: string = __caller): bool {
+    unsafe {
+      mut ui = current("part")[0];
+      const node = add(ui, Shape.Canvas, Role.Button, place);
+      name(ui, node, label);
+      mut own = ui.trees[0].nodes[node];
+      own.left = x;
+      own.top = y;
+      own.givenWidth = max(width, 0.0);
+      own.givenHeight = max(height, 0.0);
+      own.radius = 4.0;
+      own.focusable = true;
+      own.checked = chosen;
+      return takeHit(ui, node);
+    }
+  }
+
+  /// Everything that is drawn in the body only shows inside of a part of the canvas.
+  clip<E>(x: f64, y: f64, width: f64, height: f64, body: (pen: Pen) => void throws E): void throws E {
+    const inner: Pen = {
+      width: this.width, height: this.height, x: this.x, y: this.y, over: this.over, held: this.held, _left: max(this._left, x),
+      _top: max(this._top, y), _right: min(this._right, x + width), _bottom: min(this._bottom, y + height),
+    };
+    try body(inner);
+  }
+
+  _mark(own mark: Mark) {
+    unsafe {
+      mut ui = current("pen")[0];
+      mark.clipLeft = this._left;
+      mark.clipTop = this._top;
+      mark.clipRight = this._right;
+      mark.clipBottom = this._bottom;
+      ui.trees[0].marks.push(mark);
+    }
+  }
+}
+
+/// A place to draw on, where the program itself decides what a press or a drag means. It is as wide as there is room, and
+/// 150 high unless `style` says something else. `label` is its name for screen readers.
+export function canvas<E>(draw: (pen: Pen) => void throws E, style: Style | null = null, label: string = "", place: string = __caller): void throws E {
+  let pen: Pen = { width: 0.0, height: 0.0, x: 0.0, y: 0.0, over: false, held: false, _right: 0.0, _bottom: 0.0 };
+  let node = 0;
+  unsafe {
+    mut ui = current("canvas")[0];
+    node = add(ui, Shape.Canvas, Role.Area, place);
+    ui.trees[0].nodes[node].givenHeight = 150.0;
+    if (style != null) {
+      if (style.grow != null) ui.trees[0].nodes[node].givenHeight = -1.0;
+      apply(ui, node, style);
+    }
+    if (label != "") name(ui, node, label);
+    const id = ui.trees[0].nodes[node].id;
+    // It is drawn for the size that it had. If that turns out to be another one, this happens again.
+    const slot = ui.slots.items[ui.trees[0].nodes[node].slot];
+    const last = ui.nodeOf(id);
+    pen.width = slot.width;
+    pen.height = slot.height;
+    pen._right = slot.width;
+    pen._bottom = slot.height;
+    pen.over = ui.over == id;
+    pen.held = ui.held == id;
+    if (last >= 0) { pen.x = ui.x - ui.trees[1].nodes[last].x; pen.y = ui.y - ui.trees[1].nodes[last].y; }
+    if (ui.touched == id) {
+      const event = ui.touch;
+      pen.pressed = event.what == What.Down;
+      pen.released = event.what == What.Up;
+      pen.moved = event.what == What.Move;
+      pen.button = event.button;
+      pen.clicks = event.clicks;
+      pen.shift = event.shift;
+      pen.alt = event.alt;
+      pen.main = ui.apple ? event.command : event.control;
+      if (event.what == What.Wheel) { pen.wheelX = event.dx; pen.wheelY = event.dy; }
+      if (event.what == What.Zoom) pen.zoom = event.dy;
+      // What it did may matter to something that was described before it.
+      if (event.what != What.Move || pen.held) ui.again = true;
+    }
+    ui.trees[0].nodes[node].marksFrom = ui.trees[0].marks.length;
+    open(ui, node);
+  }
+  if (pen.width > 0.0 && pen.height > 0.0) try draw(pen);
+  unsafe {
+    mut ui = current("canvas")[0];
+    close(ui);
+    ui.trees[0].nodes[node].marksTo = ui.trees[0].marks.length;
+  }
+}
+
+/// A picture, as large as it is, or as `style` says. `label` says what it shows.
+export function image(picture: Image, label: string, style: Style | null = null, place: string = __caller) {
+  unsafe {
+    mut ui = current("image")[0];
+    const node = add(ui, Shape.Canvas, Role.Image, place);
+    ui.trees[0].nodes[node].givenWidth = picture.width as f64;
+    ui.trees[0].nodes[node].givenHeight = picture.height as f64;
+    if (style != null) apply(ui, node, style);
+    name(ui, node, label);
+    const own = ui.trees[0].nodes[node];
+    hold(picture._pixels);
+    ui.trees[0].pictures.push(picture._pixels);
+    // It fills its box, whatever size that gets.
+    ui.trees[0].marks.push({ kind: MarkKind.Picture, x: 0.0, y: 0.0, width: -1.0, height: -1.0, color: 0xffffff, radius: own.radius, picture: ui.trees[0].pictures.length - 1 });
+    ui.trees[0].nodes[node].marksTo = ui.trees[0].marks.length;
+    ui.trees[0].nodes[node].marksFrom = ui.trees[0].marks.length - 1;
+  }
+}
+
+// ---- keys ----
+
+/// Whether a key was pressed that no control has a use for: `shortcut("space")`, `shortcut("shift+left")`. `main` is the
+/// command key on macOS, and the control key elsewhere: `shortcut("main+z")`. True once for each press.
+export function shortcut(keys: string): bool {
+  unsafe {
+    mut ui = current("shortcut")[0];
+    if (!ui.pressed) return false;
+    const event = ui.press;
+    let [shift, alt, main] = [false, false, false];
+    let rest = keys;
+    while (true) {
+      if (rest.startsWith("shift+")) { shift = true; rest = rest.slice(6, rest.length); }
+      else if (rest.startsWith("alt+")) { alt = true; rest = rest.slice(4, rest.length); }
+      else if (rest.startsWith("main+")) { main = true; rest = rest.slice(5, rest.length); }
+      else break;
+    }
+    if (event.shift != shift || event.alt != alt || (ui.apple ? event.command : event.control) != main) return false;
+    if (event.key == Key.Other ? event.text != rest : keyNames[event.key as i64] != rest) return false;
+    ui.pressed = false;
+    ui.again = true;
+    return true;
+  }
+}
+/// In the order of `Key`.
+const keyNames = ["", "enter", "space", "tab", "escape", "backspace", "delete", "left", "right", "up", "down", "home", "end", "pageup", "pagedown"];
+
 // ---- without a window ----
 
 /// Shows a body without a window or a screen, for tests. All letters have the same width there, so it looks the same on
@@ -459,6 +820,7 @@ export struct Screen {
       painter.draw = __codeHere(draw(null, null));
       painter.renew = __codeHere(renew(null, null));
       painter.put = __codeHere(put(null, null));
+      painter.load = __codeHere(load(null, null));
       ui[0].texts.shape = __codeHere(shape(null, null));
       ui[0].texts.fonts = painter.fonts;
       ui[0].texts.forget(true);
@@ -485,6 +847,9 @@ export struct Screen {
     this.press();
     this.release();
   }
+
+  /// Zooms with two fingers where the pointer is: 0.1 makes everything a tenth larger.
+  mut pinch(by: f64) { this._ui.events.push({ what: What.Zoom, x: this._x, y: this._y, dy: by }); }
 
   /// Moves the pointer, and presses and releases its button.
   mut moveTo(x: f64, y: f64) { this._pointer(What.Move, x, y); }

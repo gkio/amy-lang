@@ -1,8 +1,8 @@
 //! Shapes and draws letters with Core Text, which knows the fonts of macOS, all scripts, and what to take for a letter
 //! that a font does not have. `fonts.linux.amy` has the same functions for Linux.
-import { classOf, constant, release, retain, send } from "ui/objc";
+import { classOf, constant, release, retain } from "ui/objc";
 import { floor, max } from "math";
-import { Glyph, GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
+import { GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
 
 extern framework "AppKit";
 extern framework "CoreText";

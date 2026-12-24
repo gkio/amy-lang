@@ -1,12 +1,16 @@
 //! Draws quads with Metal. `gpu.linux.amy` has the same functions for Linux.
-import { chars, classOf, constant, finishClass, getFloat, getNumber, isTrue, make, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendNumbers, sendRect, sendSize, textFor, textOf } from "ui/objc";
-import { Painter, Quad, Spot } from "ui/paint";
+import { classOf, constant, make, release, retain, selector, send, send1, sendNumber, sendNumbers, sendRect, textFor, textOf } from "ui/objc";
+import { Pixels, hold, letGo } from "ui/image";
+import { Painter, PictureWanted, Quad, Spot } from "ui/paint";
 import { Picture } from "ui/text";
 
 extern framework "Metal";
 extern framework "QuartzCore";
 extern framework "CoreGraphics";
 extern function MTLCreateSystemDefaultDevice(): Ptr<u8>;
+extern framework "CoreVideo";
+extern function CVPixelBufferGetIOSurface(buffer: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as surfaceTexture(to: Ptr<u8>, what: Ptr<u8>, how: Ptr<u8>, surface: Ptr<u8>, plane: i64): Ptr<u8>;
 extern function CGColorSpaceCreateWithName(name: Ptr<u8>): Ptr<u8>;
 extern function objc_msgSend as putTexture(to: Ptr<u8>, what: Ptr<u8>, region: Ptr<Region>, level: i64, bytes: Ptr<u8>, row: i64): void;
 extern function objc_msgSend as getTexture(to: Ptr<u8>, what: Ptr<u8>, bytes: Ptr<u8>, row: i64, region: Ptr<Region>, level: i64): void;
@@ -92,6 +96,11 @@ fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0
 }
 `;
 
+/// A picture of the program, the texture for it, and when that was drawn last.
+struct Shown { pixels: Ptr<Pixels>, texture: Ptr<u8>, version: i64, used: i64 }
+/// After so many pictures of the window without it, a texture goes.
+const PATIENCE = 300;
+
 export struct Gpu {
   device: Ptr<u8>
   queue: Ptr<u8>
@@ -103,8 +112,9 @@ export struct Gpu {
   rooms: i64[]
   works: Ptr<u8>[]
   turn: i64 = 0
-  /// The textures of pictures that the program made.
-  pictures: Ptr<u8>[] = []
+  pictures: Shown[] = []
+  /// Counts pictures of the window.
+  now: i64 = 0
   /// For measuring.
   calls: i64 = 0
 }
@@ -123,6 +133,8 @@ export function openGpu(): Gpu throws {
 
 export function closeGpu(mut gpu: Gpu) {
   for (let i = 0; i < AHEAD; i++) { finish(gpu, i); release(gpu.buffers[i]); gpu.buffers[i] = null; }
+  for (const shown of gpu.pictures) { release(shown.texture); letGo(shown.pixels); }
+  gpu.pictures.clear();
   release(gpu.letters);
   release(gpu.emoji);
   release(gpu.pipeline);
@@ -207,6 +219,61 @@ export function put(picture: Ptr<Picture>, spot: Ptr<Spot>) {
   }
 }
 
+/// Finds the texture of a picture, and makes a new one if its points changed. The old one is there until nothing is
+/// drawn with it any more.
+export function load(at: Ptr<Gpu>, wanted: Ptr<PictureWanted>) {
+  unsafe {
+    mut gpu = at[0];
+    const pixels = wanted[0].pixels;
+    let place = pixels[0].place;
+    if (place >= gpu.pictures.length || gpu.pictures[place].pixels != pixels) {
+      place = gpu.pictures.length;
+      for (let i = 0; i < gpu.pictures.length; i++) if (gpu.pictures[i].pixels == pixels) place = i;
+      if (place == gpu.pictures.length) {
+        hold(pixels);
+        gpu.pictures.push({ pixels: pixels, texture: null, version: -1, used: 0 });
+      }
+      pixels[0].place = place;
+    }
+    gpu.pictures[place].used = gpu.now;
+    if (gpu.pictures[place].version != pixels[0].version || gpu.pictures[place].texture == null) {
+      let texture: Ptr<u8> = null;
+      const width = pixels[0].width;
+      const height = pixels[0].height;
+      if (pixels[0].surface != null) {
+        const how = describeTexture(classOf("MTLTextureDescriptor\0"), selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0"), COLORS, width, height, 0);
+        texture = surfaceTexture(gpu.device, selector("newTextureWithDescriptor:iosurface:plane:\0"), how, CVPixelBufferGetIOSurface(pixels[0].surface), 0);
+      } else if (pixels[0].points != null) {
+        texture = newTexture(gpu, COLORS, width, height, 1);
+        const region: Region = { x: 0, y: 0, width: width, height: height };
+        putTexture(texture, selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"), __address(region), 0, pixels[0].points, width * 4);
+      }
+      release(gpu.pictures[place].texture);
+      gpu.pictures[place].texture = texture;
+      gpu.pictures[place].version = pixels[0].version;
+    }
+    if (gpu.pictures[place].texture != null) wanted[0].place = place;
+  }
+}
+
+/// Lets go of pictures that the program dropped, and of textures that were not drawn for long.
+function prune(mut gpu: Gpu) {
+  gpu.now += 1;
+  if (gpu.now % 60 != 0) return;
+  for (let i = gpu.pictures.length - 1; i >= 0; i--) {
+    unsafe {
+      const gone = gpu.pictures[i].pixels[0].users == 1;
+      if (!gone && gpu.now - gpu.pictures[i].used < PATIENCE) continue;
+      release(gpu.pictures[i].texture);
+      gpu.pictures[i].texture = null;
+      if (!gone) continue;
+      letGo(gpu.pictures[i].pixels);
+      gpu.pictures.swap(i, gpu.pictures.length - 1);
+      gpu.pictures.pop();
+    }
+  }
+}
+
 /// Waits until nothing is drawn from a buffer any more. That is over long before its turn comes again, unless the
 /// graphics processor cannot keep up.
 function finish(mut gpu: Gpu, turn: i64) {
@@ -231,7 +298,7 @@ export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width
     }
     if (size > 0) memcpy(send(gpu.buffers[turn], "contents\0"), painter.quads._items as Ptr<u8>, size);
 
-    const work = send(gpu.queue, "commandBufferWithUnretainedReferences\0");
+    const work = send(gpu.queue, "commandBuffer\0");
     gpu.works[turn] = retain(work);
     const pass = send(classOf("MTLRenderPassDescriptor\0"), "renderPassDescriptor\0");
     const target = sendNumber(send(pass, "colorAttachments\0"), "objectAtIndexedSubscript:\0", 0);
@@ -253,13 +320,14 @@ export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width
       setTexture(encoder, textures, gpu.emoji, 2);
       for (let i = 0; i < painter.batches.length; i++) {
         const batch = painter.batches[i];
-        if (batch.picture >= 0) setTexture(encoder, textures, gpu.pictures[batch.picture], 2);
+        if (batch.picture >= 0) setTexture(encoder, textures, gpu.pictures[batch.picture].texture, 2);
         // Two triangles in a strip for each quad.
         drawMany(encoder, selector("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:\0"), 4, 0, 4, batch.count, batch.first);
         gpu.calls += 1;
       }
     }
     send(encoder, "endEncoding\0");
+    prune(gpu);
     return work;
   }
 }

@@ -26,6 +26,7 @@ outside of it, change them where a control returns `true`, and never store contr
 | `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0 }`; 0 is as high as its content |
 | `closeWindow()`, `graphics()` | closes it from the body; what draws it: `"Metal, Apple M4 Pro"` |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
+| `wake()` | runs it again too, and is the only one that any thread can call: when a task has something new to show |
 | `block(style) { }`, `row(style) { }` | things below each other, or beside each other; a row that is full goes on below |
 | `scroll(style) { }` | a block that takes the height that is left and scrolls. The window itself does so as well |
 | `key(value) { }` | what is in it belongs to `value`: use it for each item of a list that can change |
@@ -34,6 +35,12 @@ outside of it, change them where a control returns `true`, and never store contr
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
 | `slider(label, mut value, from = 0.0, to = 1.0)` | the value is an `f64` |
 | `input(mut text, hint = "", lines = 1)` | a line of text, or several |
+| `list(count, height, index => { })` | any number of rows, each `height` high; only those that can be seen are described |
+| `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
+| `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
+| `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity |
+| `canvas(pen => { }, style, label)` | a place to draw on, see [below](#drawing) |
+| `shortcut("main+shift+z"): bool` | `true` once if no control had a use for the key. `main` is the command key of macOS; `space`, `left`, `delete`, `home` ... |
 | `look(theme)`, `themed(theme) { }`, `theme()` | the look of the whole window or of a part, and the one that is valid here |
 | `light()`, `dark()`, `highContrast(isDark)` | each returns a `Theme`: change its fields. Without `look`, a window looks as the system does |
 | `mix(a, b, share)`, `fade(color, opacity)` | colors are numbers: `0x3b82f6` |
@@ -50,9 +57,58 @@ function card(title: string, body: () => void) {
 ```
 
 A `Style` has `padding`, `paddingX`, `paddingY`, `gap`, `width`, `height`, `minWidth`, `minHeight`, `grow`, `align` (`Align`: `Auto`,
-`Start`, `Center`, `End`, `Fill`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
-`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`. The last ones about text also hold
+`Start`, `Center`, `End`, `Stretch`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
+`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `pointer`. The ones about text also hold
 for everything inside. Sizes are in points, which are as large on every screen.
+
+```ts
+import { input, key, list, option, text } from "ui"
+
+struct Files { names: string[], search: string = "", chosen: string = "" }
+
+function files(state: Files) {
+  input(mut state.search, "Search")
+  const found = state.names.filter(name => name.includes(state.search))
+  list(found.length, 28, index => {
+    const name = found[index]
+    // With `key`, a row is known by its name, wherever the search puts it.
+    key(name) { if (option(name, name == state.chosen, () => text(name))) state.chosen = name }
+  })
+}
+```
+
+## Drawing
+
+A `canvas` draws whatever it likes, and decides itself what a press or a drag means. It is as wide as there is room, and 150
+high unless the style says something else.
+
+```ts
+import { Pen, Pointer, canvas, theme } from "ui"
+
+struct Clip { from: f64, length: f64, grip: f64 = 0.0 }
+
+function track(clip: Clip) {
+  canvas((pen: Pen) => {
+    const over = pen.x >= clip.from && pen.x < clip.from + clip.length
+    if (over || pen.held) pen.look(Pointer.Hand)
+    if (pen.pressed) clip.grip = pen.x - clip.from
+    if (pen.held && pen.moved) clip.from = pen.x - clip.grip
+    pen.box(clip.from, 4, clip.length, 40, { color: theme().accent, radius: 6 })
+    pen.text("Clip", clip.from + 8.0, 14, { color: theme().onAccent, size: 12 })
+    if (pen.part("Clip", clip.from, 4, clip.length, 40)) print("pressed with the keyboard, or by a screen reader")
+  }, { height: 48 }, "Track")
+}
+```
+
+- **What happened** is only `true` in one pass: `pressed`, `moved`, `released`. `held` stays `true` from the press until the
+  release, also outside of the canvas. `x`, `y`, `over`, `button`, `clicks`, `shift`, `alt`, `main`, `wheelX`, `wheelY`, and `zoom`
+  for two fingers. `width` and `height` are its size.
+- **To draw**: `box`, `line`, `text`, `image(picture, x, y, width, height, radius, opacity)`, `clip(x, y, width, height, pen => { })` for
+  a part of it, `widthOf(text, paint)`. A `Paint` has `color`, `border`, `thick`, `radius`, `size`, `bold`, `mono`.
+- **Name its parts** with `part(label, x, y, width, height, chosen)`: Tab goes to them, and screen readers and tests find them.
+  What the pointer does there is still up to you.
+- Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
+- `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
 
 ## What often goes wrong
 
@@ -84,7 +140,7 @@ test("counts", t => {
 ```
 
 `print(screen)` shows everything in it with its place. `click(label, which = 0)`, `type(key, shift, main, word, text)` where `main` is
-the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`,
+the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`, `pinch(by)`,
 `resize(width, height)`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
 the same width everywhere. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
 `Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`.

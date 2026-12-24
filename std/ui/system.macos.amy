@@ -6,12 +6,12 @@
 import { nanoseconds } from "clock/system";
 import { Event, Key, What } from "ui/events";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
-import { Gpu, closeGpu, connect, drawInto, nameOf, openGpu, put, renew } from "ui/gpu";
-import { classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getStruct, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, send4, sendFloat, sendNumber, sendNumbers, sendRect, sendSize, textFor, textOf } from "ui/objc";
+import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
+import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
 import { Painter, newPainter, paint } from "ui/paint";
-import { Ui, newUi, settle, update, wantedHeight } from "ui/state";
+import { Ui, newUi, pointerOf, settle, update, wantedHeight } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
-import { Node, Role } from "ui/tree";
+import { Pointer, Role } from "ui/tree";
 import { max, min } from "math";
 
 extern framework "AppKit";
@@ -19,15 +19,14 @@ extern framework "QuartzCore";
 extern library "objc";
 /// objc_super
 struct Super { me: Ptr<u8>, parent: Ptr<u8> }
-extern function objc_msgSend as openWindow(to: Ptr<u8>, what: Ptr<u8>, x: f64, y: f64, width: f64, height: f64, style: i64, backing: i64, later: i64): Ptr<u8>;
+extern function objc_msgSend as openWindow(to: Ptr<u8>, what: Ptr<u8>, content: Rect, style: i64, backing: i64, later: i64): Ptr<u8>;
 extern function objc_msgSend as nextEvent(to: Ptr<u8>, what: Ptr<u8>, kinds: i64, until: Ptr<u8>, mode: Ptr<u8>, take: i64): Ptr<u8>;
-extern function objc_msgSend as trackPointer(to: Ptr<u8>, what: Ptr<u8>, x: f64, y: f64, width: f64, height: f64, options: i64, owner: Ptr<u8>, more: Ptr<u8>): Ptr<u8>;
-extern function objc_msgSend as otherEvent(to: Ptr<u8>, what: Ptr<u8>, x: f64, y: f64, kind: i64, flags: i64, time: f64, window: i64, context: Ptr<u8>, subtype: i64, a: i64, b: i64): Ptr<u8>;
-extern function objc_msgSendSuper as sizeAbove(to: Ptr<Super>, what: Ptr<u8>, width: f64, height: f64): void;
+extern function objc_msgSend as trackPointer(to: Ptr<u8>, what: Ptr<u8>, rect: Rect, options: i64, owner: Ptr<u8>, more: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as onMainThread(to: Ptr<u8>, what: Ptr<u8>, does: Ptr<u8>, with: Ptr<u8>, waits: bool): void;
+extern function objc_msgSendSuper as sizeAbove(to: Ptr<Super>, what: Ptr<u8>, size: Size): void;
 extern function object_getInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, into: Ptr<Ptr<u8>>): Ptr<u8>;
 extern function object_setInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, value: Ptr<u8>): Ptr<u8>;
 extern function class_addIvar(class: Ptr<u8>, name: Ptr<u8>, size: i64, alignment: i64, types: Ptr<u8>): bool;
-extern function dlsym(library: i64, name: Ptr<u8>): Ptr<u8>;
 extern function pthread_main_np(): i32;
 extern function getenv(name: Ptr<u8>): Ptr<u8>;
 extern function NSAccessibilityPostNotification(element: Ptr<u8>, what: Ptr<u8>): void;
@@ -54,6 +53,7 @@ export struct Window {
   shown: bool = false
   /// Whether its title bar is dark: 1 or 0, and -1 at first.
   shade: i64 = -1
+  pointer: Pointer = Pointer.Auto
   /// The event of a key while an input method looks at it.
   key: Ptr<u8> = null
   /// What screen readers know the parts of the window by, once one has asked.
@@ -84,6 +84,7 @@ export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, width: f6
     own.painter.draw = __codeHere(draw(null, null));
     own.painter.renew = __codeHere(renew(null, null));
     own.painter.put = __codeHere(put(null, null));
+    own.painter.load = __codeHere(load(null, null));
     own.ui.gpu = nameOf(own.gpu);
     open(window, title, width, height);
     while (own.ui.error == null && !own.ui.closed) wait(window, app);
@@ -142,14 +143,13 @@ function open(window: Ptr<Window>, title: string, width: f64, height: f64) {
     own.ui.time = nanoseconds();
     own.ui.before = own.ui.time;
     // Without a height, everything can be seen at first, if the screen is high enough.
-    let screen = [0.0, 0.0, 1280.0, 800.0];
     const main = send(classOf("NSScreen\0"), "mainScreen\0");
-    if (main != null) getStruct(main, "visibleFrame", screen._items, 4);
-    const high = min(height > 0.0 ? height : wantedHeight(__address(own.ui), width), screen[3] - 40.0);
-    own.ui.width = min(width, screen[2]);
+    const screen: Rect = main == null ? { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 } : getRect(main, "visibleFrame\0");
+    const high = min(height > 0.0 ? height : wantedHeight(__address(own.ui), width), screen.height - 40.0);
+    own.ui.width = min(width, screen.width);
     own.ui.height = high;
     // It has a title, and can be closed, minimized and resized.
-    own.window = openWindow(send(classOf("NSWindow\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), 0.0, 0.0, own.ui.width, high, 15, 2, 0);
+    own.window = openWindow(send(classOf("NSWindow\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), { x: 0.0, y: 0.0, width: own.ui.width, height: high }, 15, 2, 0);
     sendNumber(own.window, "setReleasedWhenClosed:\0", 0);
     send1(own.window, "setTitle:\0", textFor(title));
     sendSize(own.window, "setContentMinSize:\0", 200.0, 100.0);
@@ -162,8 +162,8 @@ function open(window: Ptr<Window>, title: string, width: f64, height: f64) {
     send1(own.layer, "setContentsGravity:\0", constant("kCAGravityTopLeft\0"));
     send1(own.view, "setLayer:\0", own.layer);
     sendNumber(own.view, "setWantsLayer:\0", 1);
-    // The pointer is followed in the visible part, while this window has the keyboard: 1, 2, 32 and 512.
-    const area = trackPointer(send(classOf("NSTrackingArea\0"), "alloc\0"), selector("initWithRect:options:owner:userInfo:\0"), 0.0, 0.0, 0.0, 0.0, 547, own.view, null);
+    // The pointer is followed in the visible part, while this window has the keyboard: 1, 2, 4, 32 and 512.
+    const area = trackPointer(send(classOf("NSTrackingArea\0"), "alloc\0"), selector("initWithRect:options:owner:userInfo:\0"), { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 551, own.view, null);
     send1(own.view, "addTrackingArea:\0", area);
     release(area);
     send1(own.window, "setContentView:\0", own.view);
@@ -260,6 +260,7 @@ function step(window: Ptr<Window>) {
     update(ui);
     exchange(own);
     if (ui[0].error != null || ui[0].closed) return;
+    pointAs(own, false);
     if (ui[0].stale || ui[0].moving) show(window);
     if (own.spoken && passes != ui[0].counts.passes) announce(window);
   }
@@ -320,6 +321,22 @@ function shadeTitle(mut window: Window) {
   send1(window.window, "setAppearance:\0", send1(classOf("NSAppearance\0"), "appearanceNamed:\0", constant(shade == 1 ? "NSAppearanceNameDarkAqua\0" : "NSAppearanceNameAqua\0")));
 }
 
+function pointAs(mut window: Window, again: bool) {
+  const wanted = pointerOf(window.ui);
+  if (wanted == window.pointer && !again || !window.ui.active) return;
+  window.pointer = wanted;
+  let name = "arrowCursor\0";
+  switch (wanted) {
+    case Pointer.Hand: name = "pointingHandCursor\0";
+    case Pointer.Text: name = "IBeamCursor\0";
+    case Pointer.Cross: name = "crosshairCursor\0";
+    case Pointer.Sideways: name = "resizeLeftRightCursor\0";
+    case Pointer.UpDown: name = "resizeUpDownCursor\0";
+    default: {}
+  }
+  send(send(classOf("NSCursor\0"), name), "set\0");
+}
+
 /// Copies and pastes what an input asked for.
 function exchange(mut window: Window) {
   if (!window.ui.hasCopied && !window.ui.wantsPaste) return;
@@ -368,6 +385,7 @@ function makeClasses() {
     const pointer = __codeHere(onPointer(null, null, null));
     for (const name of ["mouseDown:\0", "mouseUp:\0", "mouseDragged:\0", "mouseMoved:\0", "mouseEntered:\0", "mouseExited:\0", "rightMouseDown:\0", "rightMouseUp:\0",
       "rightMouseDragged:\0", "otherMouseDown:\0", "otherMouseUp:\0", "otherMouseDragged:\0", "scrollWheel:\0", "magnifyWithEvent:\0"]) method(view, name, "v@:@\0", pointer);
+    method(view, "cursorUpdate:\0", "v@:@\0", __codeHere(onCursor(null, null, null)));
     method(view, "keyDown:\0", "v@:@\0", __codeHere(onKey(null, null, null)));
     method(view, "keyUp:\0", "v@:@\0", __codeHere(onKeyUp(null, null, null)));
     method(view, "performKeyEquivalent:\0", "c@:@\0", __codeHere(onShortcut(null, null, null)));
@@ -395,12 +413,9 @@ function makeClasses() {
     method(view, "validAttributesForMarkedText\0", "@@:\0", __codeHere(noAttributes(null, null)));
     method(view, "attributedSubstringForProposedRange:actualRange:\0", "@@:{_NSRange=QQ}^{_NSRange=QQ}\0", __codeHere(noText(null, null, 0, 0, null)));
     method(view, "characterIndexForPoint:\0", "Q@:{CGPoint=dd}\0", __codeHere(nowhere(null, null, 0.0, 0.0)));
-    // These return structs, which no function here can. So the system asks `answer` with an object for the result.
-    const forward = dlsym(-2, "_objc_msgForward\0"._bytes._items);
-    method(view, "markedRange\0", "{_NSRange=QQ}@:\0", forward);
-    method(view, "selectedRange\0", "{_NSRange=QQ}@:\0", forward);
-    method(view, "firstRectForCharacterRange:actualRange:\0", "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}\0", forward);
-    method(view, "forwardInvocation:\0", "v@:@\0", __codeHere(answer(null, null, null)));
+    method(view, "markedRange\0", "{_NSRange=QQ}@:\0", __codeHere(ui_markedRange(null, null)));
+    method(view, "selectedRange\0", "{_NSRange=QQ}@:\0", __codeHere(ui_selectedRange(null, null)));
+    method(view, "firstRectForCharacterRange:actualRange:\0", "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}\0", __codeHere(ui_firstRect(null, null, 0, 0, null)));
 
     method(view, "accessibilityChildren\0", "@@:\0", __codeHere(partsOf(null, null)));
     method(view, "accessibilityFocusedUIElement\0", "@@:\0", __codeHere(focusedPart(null, null)));
@@ -415,6 +430,8 @@ function makeClasses() {
     method(part, "isAccessibilityFocused\0", "c@:\0", __codeHere(isPartFocused(null, null)));
     method(part, "isAccessibilitySelectorAllowed:\0", "c@::\0", __codeHere(canPart(null, null, null)));
     finishClass(part);
+    // The application is there as long as the program, so that any thread can ask it.
+    method(classOf("NSApplication\0"), "amyWake\0", "v@:\0", __codeHere(onWake(null, null)));
   }
 }
 
@@ -439,11 +456,10 @@ function onPointer(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
     const window = windowOf(me);
     if (window == null) return;
     const kind = getNumber(event, "type\0");
-    let place = [0.0, 0.0];
-    getStruct(event, "locationInWindow", place._items, 2);
+    const place = getPoint(event, "locationInWindow\0");
     const flags = getNumber(event, "modifierFlags\0");
     let made: Event = {
-      what: What.Move, x: place[0], y: window[0].ui.height - place[1], shift: (flags >> 17 & 1) == 1, control: (flags >> 18 & 1) == 1,
+      what: What.Move, x: place.x, y: window[0].ui.height - place.y, shift: (flags >> 17 & 1) == 1, control: (flags >> 18 & 1) == 1,
       alt: (flags >> 19 & 1) == 1, command: (flags >> 20 & 1) == 1, time: timeOf(event),
     };
     // NSEventType: 1 to 4 are the left and right button, 25 and 26 others, 9 leaves, 22 is the wheel, and 30 two fingers.
@@ -467,6 +483,37 @@ function onPointer(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
       if (made.what == What.Down) send(send(window[0].view, "inputContext\0"), "discardMarkedText\0");
     }
     window[0].ui.events.push(made);
+  }
+}
+
+/// The system asks what the pointer should look like when it comes back.
+function onCursor(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
+  unsafe { const window = windowOf(me); if (window != null) pointAs(window[0], true); }
+}
+
+/// Tells all windows from any thread that something is new.
+export function wakeAll() {
+  unsafe {
+    const app = constant("NSApp\0");
+    if (app == null) return;
+    const pool = openPool();
+    onMainThread(app, selector("performSelectorOnMainThread:withObject:waitUntilDone:\0"), selector("amyWake\0"), null, false);
+    closePool(pool);
+  }
+}
+
+function onWake(app: Ptr<u8>, what: Ptr<u8>) {
+  unsafe {
+    const windows = send(app, "windows\0");
+    const count = getNumber(windows, "count\0");
+    for (let i = 0; i < count; i++) {
+      const view = send(sendNumber(windows, "objectAtIndex:\0", i), "contentView\0");
+      if (view == null || !isTrue1(view, "isKindOfClass:\0", classOf("AmyView\0"))) continue;
+      const window = windowOf(view);
+      if (window == null) continue;
+      window[0].ui.events.push({ what: What.Wake });
+      if (!window[0].runs) step(window);
+    }
   }
 }
 
@@ -617,48 +664,53 @@ function isComposing(me: Ptr<u8>, what: Ptr<u8>): bool {
   unsafe { const window = windowOf(me); return window != null && composing(window[0].ui) >= 0; }
 }
 
-/// Tells an input method where the text is that it works on, and where to show its choices.
-function answer(me: Ptr<u8>, what: Ptr<u8>, call: Ptr<u8>) {
+/// The node of the input that has the keyboard, or -1.
+function writingIn(window: Ptr<Window>): i64 {
+  unsafe { return window != null && isWriting(window[0].ui) ? window[0].ui.nodeOf(window[0].ui.focus) : -1; }
+}
+
+/// Which part of the text is chosen, and which one an input method still works on. These three have names for C, because
+/// only such functions can return a struct as C does.
+extern function ui_selectedRange(me: Ptr<u8>, what: Ptr<u8>): Range { return rangeIn(windowOf(me), false); }
+extern function ui_markedRange(me: Ptr<u8>, what: Ptr<u8>): Range { return rangeIn(windowOf(me), true); }
+
+function rangeIn(window: Ptr<Window>, composed: bool): Range {
+  unsafe {
+    const node = writingIn(window);
+    if (node < 0) return { from: NOWHERE, length: 0 };
+    const ui = window[0].ui;
+    const own = ui.trees[1].nodes[node];
+    const text = ui.trees[1].letters.slice(own.from, own.to);
+    const editor = ui.editors[ui.slots.items[own.slot].editor];
+    const from = own.checked ? 0 : unitsOf(text, editor.start());
+    if (composed) return editor.composing == "" ? { from: NOWHERE, length: 0 } : { from, length: unitsOf(editor.composing, editor.composing.length) };
+    return { from, length: own.checked ? 0 : unitsOf(text, editor.end()) - from };
+  }
+}
+
+/// Where the cursor is on the screen, which counts from below. An input method shows its choices there.
+extern function ui_firstRect(me: Ptr<u8>, what: Ptr<u8>, from: i64, length: i64, actual: Ptr<u8>): Rect {
   unsafe {
     const window = windowOf(me);
-    const asked = send(call, "selector\0");
-    let range = [NOWHERE, 0];
-    let rect = [0.0, 0.0, 0.0, 0.0];
-    const node = window == null ? -1 : window[0].ui.nodeOf(window[0].ui.focus);
-    if (node >= 0 && window[0].ui.trees[1].nodes[node].role == Role.Input) {
-      const ui = window[0].ui;
-      const own = ui.trees[1].nodes[node];
-      const text = ui.trees[1].letters.slice(own.from, own.to);
-      const editor = ui.editors[ui.slots.items[own.slot].editor];
-      const start = own.checked ? 0 : editor.start();
-      if (asked == selector("selectedRange\0")) {
-        range[0] = unitsOf(text, start);
-        range[1] = own.checked ? 0 : unitsOf(text, editor.end()) - range[0];
-      } else if (editor.composing != "") {
-        range[0] = unitsOf(text, start);
-        range[1] = unitsOf(editor.composing, editor.composing.length);
-      }
-      if (asked == selector("firstRectForCharacterRange:actualRange:\0") && own.paragraph >= 0) {
-        const paragraph = ui.texts.items[own.paragraph];
-        let frame = [0.0, 0.0, 0.0, 0.0];
-        getStruct(window[0].window, "frame", frame._items, 4);
-        const line = paragraph.lineOf(start) as f64;
-        // The screen counts from below.
-        rect[0] = frame[0] + own.x + own.left + paragraph.xOf(start) - editor.shift;
-        rect[1] = frame[1] + ui.height - own.y - own.top - (line + 1.0) * paragraph.lineHeight;
-        rect[2] = 1.0;
-        rect[3] = paragraph.lineHeight;
-      }
-    }
-    const isRect = asked == selector("firstRectForCharacterRange:actualRange:\0");
-    send1(call, "setReturnValue:\0", isRect ? rect._items as Ptr<u8> : range._items as Ptr<u8>);
+    const node = writingIn(window);
+    if (node < 0) return { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    const ui = window[0].ui;
+    const own = ui.trees[1].nodes[node];
+    const editor = ui.editors[ui.slots.items[own.slot].editor];
+    const paragraph = ui.texts.items[own.paragraph];
+    const frame = getRect(window[0].window, "frame\0");
+    const start = own.checked ? 0 : editor.start();
+    return {
+      x: frame.x + own.x + own.left + paragraph.xOf(start) - editor.shift,
+      y: frame.y + ui.height - own.y - own.top - (paragraph.lineOf(start) + 1) as f64 * paragraph.lineHeight, width: 1.0, height: paragraph.lineHeight,
+    };
   }
 }
 
 function onSize(me: Ptr<u8>, what: Ptr<u8>, width: f64, height: f64) {
   unsafe {
     const above: Super = { me: me, parent: classOf("NSView\0") };
-    sizeAbove(__address(above), what, width, height);
+    sizeAbove(__address(above), what, { width, height });
     const window = windowOf(me);
     if (window == null || window[0].layer == null) return;
     mut own = window[0];
@@ -741,6 +793,7 @@ function partName(role: Role): string {
     case Role.Input: return "AXTextField";
     case Role.Image: return "AXImage";
     case Role.List: return "AXList";
+    case Role.Option: return "AXButton";
     case Role.Area: return "AXGroup";
     default: return "AXStaticText";
   }
@@ -785,6 +838,7 @@ function partFor(window: Ptr<Window>, at: i64): Ptr<u8> {
     send1(part, "setAccessibilityLabel:\0", name);
     sendNumber(part, "setAccessibilityEnabled:\0", node.disabled ? 0 : 1);
     const numbers = classOf("NSNumber\0");
+    if (node.role == Role.Option || node.role == Role.Button) sendNumber(part, "setAccessibilitySelected:\0", node.checked ? 1 : 0);
     if (node.role == Role.Checkbox || node.role == Role.Radio) send1(part, "setAccessibilityValue:\0", sendNumber(numbers, "numberWithInteger:\0", node.checked ? 1 : 0));
     else if (node.role == Role.Slider) {
       send1(part, "setAccessibilityValue:\0", sendFloat(numbers, "numberWithDouble:\0", node.value));
@@ -792,9 +846,8 @@ function partFor(window: Ptr<Window>, at: i64): Ptr<u8> {
       send1(part, "setAccessibilityMaxValue:\0", sendFloat(numbers, "numberWithDouble:\0", 1.0));
     } else if (node.role == Role.Input) send1(part, "setAccessibilityValue:\0", node.checked ? textFor("") : text);
     else if (node.role == Role.Text || node.role == Role.Heading) send1(part, "setAccessibilityValue:\0", text);
-    let frame = [0.0, 0.0, 0.0, 0.0];
-    getStruct(own.window, "frame", frame._items, 4);
-    sendRect(part, "setAccessibilityFrame:\0", frame[0] + node.x, frame[1] + own.ui.height - node.y - node.height, node.width, node.height);
+    const frame = getRect(own.window, "frame\0");
+    sendRect(part, "setAccessibilityFrame:\0", frame.x + node.x, frame.y + own.ui.height - node.y - node.height, node.width, node.height);
     return part;
   }
 }
