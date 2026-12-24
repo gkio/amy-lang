@@ -5,3 +5,47 @@ export const nameAt = 21;
 /// Where `stat` puts the time of the last change, in seconds and then nanoseconds, and the size, counted in 8 bytes.
 export const modifiedAt = 6;
 export const sizeAt = 12;
+
+// ---- watching, with kqueue ----
+
+extern function kqueue(): i32;
+extern function kevent(queue: i32, changes: Ptr<i64>, changed: i32, events: Ptr<i64>, room: i32, time: Ptr<i64>): i32;
+extern function open(path: Ptr<u8>, flags: i32): i32;
+extern function close(file: i32): i32;
+extern function getrlimit(kind: i32, limit: Ptr<i64>): i32;
+extern function setrlimit(kind: i32, limit: Ptr<i64>): i32;
+
+export function newQueue(): i32 {
+  // Every watched file is an open one, and only 256 are allowed to start with. 8 is RLIMIT_NOFILE.
+  let limit: i64[2];
+  unsafe {
+    if (getrlimit(8, __address(limit[0])) == 0 && limit[0] < 10240) {
+      limit[0] = limit[1] < 10240 ? limit[1] : 10240;
+      setrlimit(8, __address(limit[0]));
+    }
+    return kqueue();
+  }
+}
+
+/// Watches the file or folder that has this name now. Returns what to close when that is over, or -1.
+export function watchPath(queue: i32, name: Ptr<u8>, old: i32): i32 {
+  unsafe {
+    // Closing it ends the watching. The name may mean another file by now.
+    if (old >= 0) close(old);
+    // O_EVTONLY: does not keep a volume from being ejected.
+    const file = open(name, 0x8000);
+    if (file < 0) return -1;
+    // ident; EVFILT_VNODE, EV_ADD | EV_CLEAR and what to tell of: delete, write, extend, attrib, rename; data; udata.
+    let change: i64[4];
+    change[0] = file as i64;
+    change[1] = 0xfffc | 0x21 << 16 | 0x2f << 32;
+    if (kevent(queue, __address(change[0]), 1, null, 0, null) < 0) { close(file); return -1; }
+    return file;
+  }
+}
+
+export function forgetEvents(queue: i32) {
+  let events: i64[64];
+  let now: i64[2];
+  unsafe { while (kevent(queue, null, 0, __address(events[0]), 16, __address(now[0])) == 16) {} }
+}

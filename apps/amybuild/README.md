@@ -47,9 +47,9 @@ requests for `localhost` or `127.0.0.1`.
 A changed module gets a new URL (`?v=1`), and so does every module between it and the one that accepts it. That way the
 browser never has two instances of one module by accident.
 
-The server asks every 5 ms for size and time of each file that a browser has asked for, and reads it only if they differ.
-With 1,000 files that is a quarter of one processor core; larger projects need the system to say what changed (kqueue,
-inotify).
+The system tells the server that a file has changed (kqueue on macOS, inotify on Linux), and the server then asks for size
+and time of each file that a browser has asked for, and reads those that differ. A file that is empty or gone is looked at a
+second time, since an editor may be writing it. With 1,000 files, an idle server uses 2 % of one processor core.
 
 ## Measured
 

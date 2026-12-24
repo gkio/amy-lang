@@ -1,6 +1,6 @@
 //! The files below one folder: what they import, what a browser gets for them, and what a change of one means.
 
-import { fileInfo, openFile, readFolder } from "fs"
+import { FileWatcher, fileInfo, openFile, readFolder, watchFiles } from "fs"
 import { Graph, Change, Type } from "./graph"
 import { Found, Ref, scanPage, scanScript, scanStyle } from "./scan"
 import { decode, isExternal, joinPath, textOf, urlOf } from "./url"
@@ -49,6 +49,9 @@ export struct Project {
   buffer: string = ""
   /// A file has changed and was seen only once, so it has to be looked at again soon.
   unsettled: bool = false
+  watcher: FileWatcher
+  /// The system refused to watch something, so only asking finds changes there.
+  deaf: bool = false
 
   /// The answer for the path of a request.
   mut get(request: string): Page {
@@ -91,7 +94,9 @@ export struct Project {
         if (this.states[id].unresolved && !gone && this.analyze(id)) this.apply(id, mut change)
         continue
       }
-      const settled = this.states[id].pending && this.states[id].nextGone == gone && (gone || this.states[id].next == this.buffer)
+      // A file that is gone or empty may be one that an editor is writing, so that has to be seen twice.
+      const settled = !gone && this.buffer.length > 0
+        || this.states[id].pending && this.states[id].nextGone == gone && (gone || this.states[id].next == this.buffer)
       if (!settled) {
         this.states[id].pending = true
         this.unsettled = true
@@ -101,6 +106,8 @@ export struct Project {
       }
       this.states[id].pending = false
       this.states[id].gone = gone
+      // Another file may have taken its place.
+      if (!gone) this.watch(id)
       if (gone) {
         if (this.graph.modules[id].importers.length > 0 || this.graph.modules[id].entry) {
           this.errors.set(id, `${this.graph.modules[id].path} was deleted`)
@@ -136,7 +143,17 @@ export struct Project {
     return id
   }
 
+  /// Before reading, so that no change falls between.
+  mut watch(id: i64) {
+    const file = this.states[id].file.clone()
+    let slash = file.length - 1
+    while (file[slash] != "/") slash--
+    if (!this.watcher.add(file.slice(0, slash))) this.deaf = true
+    if (!this.watcher.add(file) && fileInfo(file) != null) this.deaf = true
+  }
+
   mut load(id: i64) {
+    this.watch(id)
     const info = fileInfo(this.states[id].file)
     if (info != null) {
       this.states[id].size = info.size
@@ -251,7 +268,7 @@ export function openProject(folder: string): Project throws {
     if (real == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
     const root = __text(real, strlen(real)).clone()
     free(real)
-    return { root, graph: { ids: new Map() }, errors: new Map() }
+    return { root, graph: { ids: new Map() }, errors: new Map(), watcher: try watchFiles() }
   }
 }
 

@@ -1,7 +1,7 @@
 //! Files.
 import { systemError } from "system";
 import { lastError, forgetError } from "system/errors";
-import { kindAt, nameAt, modifiedAt, sizeAt } from "fs/system";
+import { kindAt, nameAt, modifiedAt, sizeAt, newQueue, watchPath, forgetEvents } from "fs/system";
 
 extern function open(path: Ptr<u8>, flags: i32): i32;
 extern function creat(path: Ptr<u8>, mode: i32): i32;
@@ -12,6 +12,7 @@ extern function close(file: i32): i32;
 extern function access(path: Ptr<u8>, mode: i32): i32;
 extern function unlink(path: Ptr<u8>): i32;
 extern function stat(path: Ptr<u8>, to: Ptr<i64>): i32;
+extern function poll(files: Ptr<i64>, count: i64, milliseconds: i32): i32;
 extern function opendir(path: Ptr<u8>): Ptr<u8>;
 extern function readdir(folder: Ptr<u8>): Ptr<u8>;
 extern function closedir(folder: Ptr<u8>): i32;
@@ -129,6 +130,58 @@ export function fileInfo(path: string): FileInfo | null {
   }
   unsafe { if (stat(__address(name[0]), __address(found[0])) != 0) return null; }
   return { size: found[sizeAt], modified: found[modifiedAt] * 1000000000 + found[modifiedAt + 1] };
+}
+
+/// Has the system say when files change, so that a program does not have to keep asking. It says only that something
+/// happened; `fileInfo` says to what.
+export struct FileWatcher {
+  _queue: i32
+  _watched: Map<string, i32>
+
+  /// Watches what has this name now, a file or a folder. For a folder: what is added, removed or renamed in it. Another
+  /// program may put a new file in the place of an old one, so call this again after a change. False if the system
+  /// refuses, for example because there is no such file or too many are watched.
+  mut add(path: string): bool {
+    let watch: i32 = -1;
+    try {
+      const name = cText(path);
+      unsafe { watch = watchPath(this._queue, name._bytes._items, this._watched.get(path) ?? -1); }
+    } catch {}
+    if (watch < 0) this._watched.delete(path); else this._watched.set(path.clone(), watch);
+    return watch >= 0;
+  }
+
+  /// What to wait with. It can be used by another thread than the one that adds files.
+  signal(): ChangeSignal { return { _queue: this._queue }; }
+
+  mut drop() {
+    unsafe {
+      // On Linux these are not files.
+      for (const [_, watch] of this._watched) if (watch > 0) close(watch);
+      close(this._queue);
+    }
+  }
+}
+
+/// Belongs to a `FileWatcher` and is good as long as that is.
+export struct ChangeSignal {
+  _queue: i32
+
+  /// Waits until something that is watched changes, at most this long. True if something did.
+  wait(milliseconds: i64): bool {
+    // The number of the file, and POLLIN.
+    let files: i64[1];
+    files[0] = this._queue as i64 | 1 << 32;
+    unsafe { if (poll(__address(files[0]), 1, milliseconds as i32) <= 0) return false; }
+    forgetEvents(this._queue);
+    return true;
+  }
+}
+
+export function watchFiles(): FileWatcher throws {
+  const queue = newQueue();
+  if (queue < 0) throw systemError("cannot watch", "files");
+  return { _queue: queue, _watched: new Map() };
 }
 
 /// Deletes a file.

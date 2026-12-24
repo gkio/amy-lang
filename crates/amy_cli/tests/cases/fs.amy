@@ -1,4 +1,4 @@
-import { exists, fileInfo, openFile, readFile, remove, writeFile } from "fs"
+import { exists, fileInfo, watchFiles, openFile, readFile, remove, writeFile } from "fs"
 const path = "/tmp/amy-fs-case.txt";
 
 try writeFile(path, "one\ntwo\n");
@@ -52,6 +52,23 @@ print((try readFile(path)) == text);
 }
 //= 262144 true
 //= true
+
+// The system says that a watched file changed, and nothing while it does not.
+{
+  let watcher = try watchFiles();
+  print(watcher.add(path));
+  print(watcher.add("/tmp/amy-no-such-file"));
+  const signal = watcher.signal();
+  print(signal.wait(0));
+  try writeFile(path, "changed");
+  print(signal.wait(5000));
+  print(signal.wait(0));
+}
+//= true
+//= false
+//= false
+//= true
+//= false
 
 try remove(path);
 print(exists(path));

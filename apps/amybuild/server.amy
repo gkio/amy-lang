@@ -4,7 +4,6 @@
 import { Channel, Sender } from "channels"
 import { Mutex } from "shared"
 import { Socket, listen } from "net"
-import { sleep } from "clock"
 import { Group } from "tasks"
 import { client } from "./client"
 import { Change } from "./graph"
@@ -14,10 +13,12 @@ import { acceptKey, textFrame } from "./websocket"
 struct Update { boundary: string, path: string, url: string }
 struct Message { type: string, path: string = "", message: string = "", updates: Update[] = [], disposed: string[] = [] }
 
-/// How often the files are looked at, in milliseconds.
-// ponytail: reads every file that was served, which is nothing for hundreds and too slow for 100,000. Then `std` needs to
-// say what changed (kqueue, inotify).
-const EVERY = 5
+/// How long to wait, in milliseconds, for the system to say that a file changed. Looking anyway covers what it does not
+/// tell, and often if it refused to watch something.
+// ponytail: a look asks about every file that was served, which is nothing for hundreds. For 100,000, the system has to
+// say which one changed.
+const PATIENCE = 100
+const DEAF_PATIENCE = 5
 
 /// The project, and the pages that want to hear about it.
 struct Hub {
@@ -169,13 +170,14 @@ export function serve(own project: Project, port: i64) throws {
   print(`amybuild serves ${project.root} at http://localhost:${ear.port}`)
   const hub = new Mutex({ project } as Hub)
   const group = new Group()
+  const signal = hub.use(state => state.project.watcher.signal())
   group.thread(() => {
-    let wait = EVERY
+    let wait = PATIENCE
     while (true) {
-      sleep(wait)
+      signal.wait(wait)
       wait = hub.use(state => {
         state.look()
-        return state.project.unsettled ? 1 : EVERY
+        return state.project.unsettled ? 1 : state.project.deaf ? DEAF_PATIENCE : PATIENCE
       })
     }
   })

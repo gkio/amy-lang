@@ -5,3 +5,24 @@ export const nameAt = 19;
 /// Where `stat` puts the time of the last change, in seconds and then nanoseconds, and the size, counted in 8 bytes.
 export const modifiedAt = 11;
 export const sizeAt = 6;
+
+// ---- watching, with inotify ----
+
+extern function inotify_init1(flags: i32): i32;
+extern function inotify_add_watch(queue: i32, path: Ptr<u8>, kinds: u32): i32;
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64;
+
+/// IN_NONBLOCK | IN_CLOEXEC.
+export function newQueue(): i32 { unsafe { return inotify_init1(0x80800); } }
+
+/// Watches the file or folder that has this name now. Returns 0, or -1 if the system does not.
+export function watchPath(queue: i32, name: Ptr<u8>, old: i32): i32 {
+  // Modify, attrib, close after writing, moved, create and delete, of it or in it. For a name that is watched already,
+  // this changes nothing, and the system lets go of files that are gone.
+  unsafe { return inotify_add_watch(queue, name, 0xfce) < 0 ? -1 : 0; }
+}
+
+export function forgetEvents(queue: i32) {
+  let events: u8[4096];
+  unsafe { while (read(queue, __address(events[0]), 4096) > 0) {} }
+}
