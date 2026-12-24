@@ -28,6 +28,20 @@ function full(i: i64): bool { return FULL[i] }
 print([full(0), full(1), full(2), full(3), full(4)])
 print([hash(0), hash(1), hash(2), hash(3)]); print(LARGEST)
 
+// The lowest bit that is 1, for every place that it can have, and the way to visit all of them.
+const NONE = (0 as u64).trailingZeros()
+print([NONE, (0 as u64).trailingZeros(), (1 as u64).trailingZeros(), (40 as u64).trailingZeros(), (~(0 as u64)).trailingZeros()])
+let misplaced = 0
+for (let i = 0; i < 64; i++) if (((1 as u64) << i as u64).trailingZeros() != i) misplaced++
+print(misplaced)
+function places(bits: u64): i64[] {
+  let mask = bits
+  const out: i64[] = []
+  while (mask != 0) { out.push(mask.trailingZeros()); mask &= mask - 1 }
+  return out
+}
+print(places(40)); print(places(0)); print(places((1 as u64) << 63 | 1))
+
 // All pairs of 8 bits, compared with numbers that have room for everything.
 function within(n: i64, from: i64, to: i64): i64 { return n < from ? from : n > to ? to : n }
 let wrong = 0
@@ -62,4 +76,9 @@ print(wrong)
 //= [true, true, true, true, false]
 //= [32, 2654436793, 4202775617, 2324620564]
 //= 255
+//= [64, 64, 0, 3, 0]
+//= 0
+//= [3, 5]
+//= []
+//= [0, 63]
 //= 0

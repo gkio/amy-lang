@@ -128,7 +128,8 @@ All for `f64`: `PI`, `E`, `sqrt`, `pow(x, y)`, `hypot(x, y)`, `exp`, `log` (natu
 
 For integers use `?:`, as in `a < b ? a : b`. To get one: `floor(x) as i64`. Whole numbers wrap around: `a.checkedAdd(b)`, `checkedSub` and
 `checkedMul` return `null` instead, `saturatingAdd`, `saturatingSub` and `saturatingMul` the largest or smallest number. Bits: `countOnes()`,
-`rotateLeft(places)`, `rotateRight(places)`.
+`rotateLeft(places)`, `rotateRight(places)`, and on a `u64` `trailingZeros()`: the position of the lowest bit that is 1, or 64 for 0.
+To visit only the bits that are 1: `while (mask != 0) { use(mask.trailingZeros()); mask &= mask - 1 }`.
 
 ## `"clock"`
 

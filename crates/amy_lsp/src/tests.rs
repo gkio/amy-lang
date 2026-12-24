@@ -406,6 +406,7 @@ fn completion_offers_members() {
     completes("print(`${\"a\".$0}`)", &["length"]);
     // Its module comes without an import, and not only once the whole name is there.
     completes("[1, 2].$[p$0$]", &["parallelMap"]);
+    completes("function f(mask: u64) { mask.$[tr$0$] }", &["trailingZeros"]);
     completes(&format!("{SHAPE}function f(s: Shape) {{ switch (s) {{ case Circle: print(s.$0"), &["radius"]);
     completes(&format!("{SHAPE}function f(s: Shape) {{ switch (s) {{ case Circle: print(1); default: s.$0 }} }}"), &["side"]);
     completes(&format!("{SHAPE}function f(s: Shape) {{ if (s instanceof Square) {{ s.$0 }} }}"), &["side"]);

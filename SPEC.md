@@ -61,6 +61,7 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - Shifts use the amount modulo the width of the type.
 - `n.countOnes()` is how many bits are 1. `n.rotateLeft(places)` and `n.rotateRight(places)` let the bits that leave on one side come back
   on the other, for any number of places.
+- `n.trailingZeros()` on a `u64` is the position of its lowest bit that is 1, counted from 0, as an `i64`. For 0 it is 64.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
 - It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
@@ -80,6 +81,7 @@ print((255 as u8) + 1)           // 0
 print((255 as u8).checkedAdd(1)) // null
 print((255 as u8).saturatingAdd(1)) // 255
 print((129 as u8).rotateLeft(1)) // 3
+print((40 as u64).trailingZeros()) // 3
 if (1) print("one")              // error: expected bool, found integer
 ```
 
