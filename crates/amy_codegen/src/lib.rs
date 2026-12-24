@@ -115,6 +115,44 @@ define internal i64 @amy_marks(ptr %text, i8 %bits, i8 %a, i8 %b, i8 %c, i8 %d) 
   ret i64 %mask
 }
 declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>)
+; Which of 64 bytes can be in a word: letters of ASCII, digits, `_` and `$`. Two lookups say to which kinds the halves of a byte
+; can belong: 0 to 9, `A` to `O`, `P` to `Z`, `_` and `$`. It is one of those if both have a kind in common.
+define internal i64 @amy_words(ptr %text) alwaysinline nounwind {
+  %t0 = getelementptr inbounds i8, ptr %text, i64 0
+  %b0 = load <16 x i8>, ptr %t0, align 1
+  %l0 = and <16 x i8> %b0, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %h0 = lshr <16 x i8> %b0, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>
+  %x0 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 5, i8 7, i8 7, i8 7, i8 23, i8 7, i8 7, i8 7, i8 7, i8 7, i8 6, i8 2, i8 2, i8 2, i8 2, i8 10>, <16 x i8> %l0)
+  %y0 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 0, i8 0, i8 16, i8 1, i8 2, i8 12, i8 2, i8 4, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>, <16 x i8> %h0)
+  %k0 = and <16 x i8> %x0, %y0
+  %t1 = getelementptr inbounds i8, ptr %text, i64 16
+  %b1 = load <16 x i8>, ptr %t1, align 1
+  %l1 = and <16 x i8> %b1, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %h1 = lshr <16 x i8> %b1, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>
+  %x1 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 5, i8 7, i8 7, i8 7, i8 23, i8 7, i8 7, i8 7, i8 7, i8 7, i8 6, i8 2, i8 2, i8 2, i8 2, i8 10>, <16 x i8> %l1)
+  %y1 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 0, i8 0, i8 16, i8 1, i8 2, i8 12, i8 2, i8 4, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>, <16 x i8> %h1)
+  %k1 = and <16 x i8> %x1, %y1
+  %t2 = getelementptr inbounds i8, ptr %text, i64 32
+  %b2 = load <16 x i8>, ptr %t2, align 1
+  %l2 = and <16 x i8> %b2, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %h2 = lshr <16 x i8> %b2, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>
+  %x2 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 5, i8 7, i8 7, i8 7, i8 23, i8 7, i8 7, i8 7, i8 7, i8 7, i8 6, i8 2, i8 2, i8 2, i8 2, i8 10>, <16 x i8> %l2)
+  %y2 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 0, i8 0, i8 16, i8 1, i8 2, i8 12, i8 2, i8 4, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>, <16 x i8> %h2)
+  %k2 = and <16 x i8> %x2, %y2
+  %t3 = getelementptr inbounds i8, ptr %text, i64 48
+  %b3 = load <16 x i8>, ptr %t3, align 1
+  %l3 = and <16 x i8> %b3, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %h3 = lshr <16 x i8> %b3, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>
+  %x3 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 5, i8 7, i8 7, i8 7, i8 23, i8 7, i8 7, i8 7, i8 7, i8 7, i8 6, i8 2, i8 2, i8 2, i8 2, i8 10>, <16 x i8> %l3)
+  %y3 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 0, i8 0, i8 16, i8 1, i8 2, i8 12, i8 2, i8 4, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>, <16 x i8> %h3)
+  %k3 = and <16 x i8> %x3, %y3
+  %k01 = shufflevector <16 x i8> %k0, <16 x i8> %k1, <32 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
+  %k23 = shufflevector <16 x i8> %k2, <16 x i8> %k3, <32 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
+  %kinds = shufflevector <32 x i8> %k01, <32 x i8> %k23, <64 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31, i32 32, i32 33, i32 34, i32 35, i32 36, i32 37, i32 38, i32 39, i32 40, i32 41, i32 42, i32 43, i32 44, i32 45, i32 46, i32 47, i32 48, i32 49, i32 50, i32 51, i32 52, i32 53, i32 54, i32 55, i32 56, i32 57, i32 58, i32 59, i32 60, i32 61, i32 62, i32 63>
+  %found = icmp ne <64 x i8> %kinds, zeroinitializer
+  %mask = call i64 @amy.mask(<64 x i1> %found)
+  ret i64 %mask
+}
 ";
 #[cfg(not(target_arch = "aarch64"))]
 const MASK: &str = "
@@ -142,6 +180,22 @@ define internal i64 @amy_marks(ptr %text, i8 %bits, i8 %a, i8 %b, i8 %c, i8 %d) 
   %a.or.b = or <64 x i1> %is.a, %is.b
   %c.or.d = or <64 x i1> %is.c, %is.d
   %any = or <64 x i1> %a.or.b, %c.or.d
+  %mask = call i64 @amy.mask(<64 x i1> %any)
+  ret i64 %mask
+}
+; Which of 64 bytes can be in a word: letters of ASCII, digits, `_` and `$`.
+define internal i64 @amy_words(ptr %text) alwaysinline nounwind {
+  %bytes = load <64 x i8>, ptr %text, align 1
+  %small = or <64 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %letter.away = sub <64 x i8> %small, <i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97, i8 97>
+  %letter = icmp ult <64 x i8> %letter.away, <i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26>
+  %digit.away = sub <64 x i8> %bytes, <i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48, i8 48>
+  %digit = icmp ult <64 x i8> %digit.away, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %line = icmp eq <64 x i8> %bytes, <i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95>
+  %dollar = icmp eq <64 x i8> %bytes, <i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36, i8 36>
+  %a = or <64 x i1> %letter, %digit
+  %b = or <64 x i1> %line, %dollar
+  %any = or <64 x i1> %a, %b
   %mask = call i64 @amy.mask(<64 x i1> %any)
   ret i64 %mask
 }
@@ -852,8 +906,6 @@ struct Code {
     /// Kept apart from the body because LLVM only promotes slots allocated on entry.
     slots: String,
     body: String,
-    /// Whether the function should stay out of its callers.
-    no_inline: bool,
     names: u32,
     /// The label instructions are currently being added under.
     block: String,
@@ -1503,6 +1555,23 @@ done:
         symbol
     }
 
+    /// What a function says about building it into its callers: `NoInline`, `Rarely`, `Inline`, or nothing.
+    fn wish(&self, id: usize) -> Option<Intrinsic> {
+        let mut e = &self.p.functions[id].code;
+        while let K::Block(all) | K::Seq(all, _) = &e.k {
+            e = all.first()?;
+        }
+        match e.k {
+            K::Intrinsic(wish @ (Intrinsic::NoInline | Intrinsic::Rarely | Intrinsic::Inline), ..) => Some(wish),
+            _ => None,
+        }
+    }
+
+    /// How a function is called, if that is special. Every call has to say the same as the function.
+    fn convention(&self, id: usize) -> &'static str {
+        if self.wish(id) == Some(Intrinsic::Rarely) { " preserve_mostcc" } else { "" }
+    }
+
     fn want(&mut self, function: Wanted) {
         if self.known.insert(function) {
             self.wanted.push(function);
@@ -1566,7 +1635,7 @@ done:
         let (ext, ret) = (self.extension(f.ret), self.ll(f.ret));
         let (params, args) = (params.join(", "), args.join(", "));
         let (result, returned) = if ret == "void" { ("", "") } else { ("%result = ", " %result") };
-        writeln!(self.module, "define internal{ext} {ret} @forC.{id}({params}) {}{FRAME} {{\n  %none = alloca i64\n  {result}call {ret} {function}({args})\n  ret {ret}{returned}\n}}", self.attributes).unwrap();
+        writeln!(self.module, "define internal{ext} {ret} @forC.{id}({params}) {}{FRAME} {{\n  %none = alloca i64\n  {result}call{} {ret} {function}({args})\n  ret {ret}{returned}\n}}", self.attributes, self.convention(id)).unwrap();
     }
 
     /// Generates what a kept function needs besides its code: `@kept.N`, which its callers call with the block that it is,
@@ -1574,7 +1643,7 @@ done:
     /// nothing in it, the block itself, a constant that needs no drop.
     fn kept_function(&mut self, id: usize) {
         self.want(Wanted::Function(id));
-        let (program, function) = (self.p, self.symbol(id));
+        let (program, function, convention) = (self.p, self.symbol(id), self.convention(id));
         let f = &program.functions[id];
         let (taken, params) = f.params.split_last().expect("what it took comes last");
         let taken = borrowed(program, f.locals[*taken].ty);
@@ -1601,10 +1670,10 @@ done:
         args.push(format!("ptr {inside}"));
         let (returned, args) = (self.returned(f.ret, false), args.join(", "));
         if returned == "void" {
-            emit!(self, "call void {function}({args})");
+            emit!(self, "call{convention} void {function}({args})");
             emit!(self, "ret void");
         } else {
-            let result = self.op(format_args!("call {returned} {function}({args})"));
+            let result = self.op(format_args!("call{convention} {returned} {function}({args})"));
             emit!(self, "ret {returned} {result}");
         }
         given.push("ptr %block".into());
@@ -1720,7 +1789,7 @@ done:
             self.exit(f.ret);
         }
         let params = params.join(", ");
-        let Code { returned, slots, body, no_inline, .. } = &self.code;
+        let Code { returned, slots, body, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
         // optimises those for size. So only what ends the program may have it.
         let inlining = match f.ret {
@@ -1728,11 +1797,16 @@ done:
             _ if id.is_none() => "alwaysinline ",
             NEVER => "cold noinline ",
             _ if self.only_reports() => "noinline minsize optsize ",
-            _ if *no_inline => "noinline ",
-            _ => "",
+            _ => match id.and_then(|id| self.wish(id)) {
+                Some(Intrinsic::Rarely) => "cold noinline ",
+                Some(Intrinsic::Inline) => "alwaysinline ",
+                Some(_) => "noinline ",
+                None => "",
+            },
         };
         let frame = self.frame(id.map(Wanted::Function));
-        self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, &described, " {\nentry:\n", slots, body, "}\n"]);
+        let convention = id.map_or("", |id| self.convention(id));
+        self.module.extend(["\ndefine internal", convention, " ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, &described, " {\nentry:\n", slots, body, "}\n"]);
     }
 
     /// Starts to say of all code that it belongs to this function, and returns what the definition has to say.
@@ -2311,10 +2385,7 @@ done:
                 format!("@forC.{id}")
             }
             K::Keep(id, closure) => self.keep(*id, closure),
-            K::Intrinsic(Intrinsic::NoInline, ..) => {
-                self.code.no_inline = true;
-                String::new()
-            }
+            K::Intrinsic(Intrinsic::NoInline | Intrinsic::Rarely | Intrinsic::Inline, ..) => String::new(),
             K::IsNull(a) => {
                 let a = self.value(a);
                 self.op(format_args!("icmp eq ptr {a}, null"))
@@ -3107,9 +3178,10 @@ done:
         let K::Call(callee, args) = &call.k else { unreachable!("only for calls") };
         let ret = call.ty;
         let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
-        let (mut tail, mut place) = ("", String::new());
+        let (mut tail, mut place, mut convention) = ("", String::new(), "");
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
+                convention = self.convention(*id);
                 self.want(Wanted::Function(*id));
                 (tail, place) = self.traced(call, *id, args, into);
                 (self.symbol(*id), false, self.p.functions[*id].fails)
@@ -3156,13 +3228,13 @@ done:
         let extension = if external { self.extension(ret) } else { "" };
         let returned = self.returned(ret, fails);
         if returned == "void" {
-            self.line(&[tail, "call void ", &symbol, "(", &list, ")", &place]);
+            self.line(&[tail, "call", convention, " void ", &symbol, "(", &list, ")", &place]);
             if ret == NEVER {
                 self.terminate(format_args!("unreachable"));
             }
             return String::new();
         }
-        self.made(&[tail, "call", extension, " ", &returned, " ", &symbol, "(", &list, ")", &place])
+        self.made(&[tail, "call", convention, extension, " ", &returned, " ", &symbol, "(", &list, ")", &place])
     }
 
     fn value_or_write(&mut self, e: &E, into: Option<&str>) -> String {

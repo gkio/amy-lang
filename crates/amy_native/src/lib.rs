@@ -333,6 +333,7 @@ helpers! {
     };
     "amy_same": |text, byte| mask(text, |found| u64::from(found) == byte);
     "amy_marks": |text, bits, a, b, c, d| mask(text, |byte| [a, b, c, d].contains(&(u64::from(byte) | bits)));
+    "amy_words": |text| mask(text, |byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$');
     "amy_between": |text, first, last| mask(text, |byte| byte.wrapping_sub(first as u8) <= (last as u8).wrapping_sub(first as u8));
     "amy_digits": |number| {
         let digits = [number, number + 8].map(|half| format!("{:08}", unsafe { *(half as *const u64) }));

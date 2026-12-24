@@ -289,6 +289,25 @@ impl Pass<'_, '_> {
         *e = node(K::Call(Callee::Fn(copy), vec![borrow]), ty, span);
     }
 
+    /// Passes on what is at a place. With `last`, nothing can use it or what it is a part of afterwards.
+    fn give(&mut self, e: &mut E, last: bool) -> Res<()> {
+        self.place(e)?;
+        if !self.needs_drop(e.ty) {
+            return Ok(());
+        }
+        let text = self.is_text(e.ty);
+        if text && self.c.implied.contains(&Implied::Copied(e.span)) {
+            self.copy(e);
+            return Ok(());
+        }
+        match self.take(e, last) {
+            Ok(rest) => self.then(e, rest),
+            Err(_) if text => self.copy(e),
+            Err(failed) => return Err(failed),
+        }
+        Ok(())
+    }
+
     fn declare(&mut self, l: L) {
         self.owned.push(l);
     }
@@ -298,21 +317,7 @@ impl Pass<'_, '_> {
     /// Walks `e` as a value that passes to whoever uses it.
     fn value(&mut self, e: &mut E) -> Res<()> {
         if e.is_place() {
-            self.place(e)?;
-            if !self.needs_drop(e.ty) {
-                return Ok(());
-            }
-            let text = self.is_text(e.ty);
-            if text && self.c.implied.contains(&Implied::Copied(e.span)) {
-                self.copy(e);
-                return Ok(());
-            }
-            match self.take(e) {
-                Ok(rest) => self.then(e, rest),
-                Err(_) if text => self.copy(e),
-                Err(failed) => return Err(failed),
-            }
-            return Ok(());
+            return self.give(e, false);
         }
         match &mut e.k {
             K::Borrow(..) => self.borrow(e)?,
@@ -506,7 +511,7 @@ impl Pass<'_, '_> {
                 self.copy(e);
             } else if self.needs_drop(e.ty) {
                 self.taken.push(e.span);
-                self.take(e).map_err(|mut failed| {
+                self.take(e, false).map_err(|mut failed| {
                     if let K::Deref(_) = e.k {
                         let name = self.locals[root].name;
                         failed.msg += &if text {
@@ -611,16 +616,17 @@ impl Pass<'_, '_> {
         l
     }
 
-    /// Moves the value out of a place. Returns what drops the rest of a larger value that it was a part of.
-    fn take(&mut self, e: &E) -> Res<Vec<E>> {
+    /// Moves the value out of a place. Returns what drops the rest of a larger value that it was a part of. A text leaves
+    /// that only if it is the `last` that anyone wants of it, and is copied otherwise.
+    fn take(&mut self, e: &E, last: bool) -> Res<Vec<E>> {
         match &e.k {
             K::Local(l) => {
                 self.writable(e, "move")?;
                 self.flow.moved.push((*l, e.span));
                 Ok(Vec::new())
             }
-            K::Field(whole, i) if !self.is_text(e.ty) && !self.c.shapes.drops.contains_key(&whole.ty) => {
-                let outer = self.take(whole)?;
+            K::Field(whole, i) if (last || !self.is_text(e.ty)) && !self.c.shapes.drops.contains_key(&whole.ty) => {
+                let outer = self.take(whole, last)?;
                 let mut rest = Vec::new();
                 for (j, (_, ty)) in self.c.shapes.fields[&whole.ty].iter().enumerate() {
                     if j != *i && self.needs_drop(*ty) {
@@ -631,8 +637,8 @@ impl Pass<'_, '_> {
                 Ok(rest)
             }
             // Without the value, nothing is left of the whole but the box it was in.
-            K::Member(whole, i) if !self.is_text(e.ty) || self.is_text(whole.ty) => {
-                let outer = self.take(whole)?;
+            K::Member(whole, i) if last || !self.is_text(e.ty) || self.is_text(whole.ty) => {
+                let outer = self.take(whole, last)?;
                 let boxed = self.c.shapes.is_boxed(whole.ty, *i);
                 let free = boxed.then(|| node(K::Free(again(e).into()), VOID, e.span));
                 Ok(free.into_iter().chain(outer).collect())
@@ -929,7 +935,7 @@ impl Pass<'_, '_> {
         let mut args = args.into_iter().map(Box::new);
         let mut next = || args.next().expect("the checker counts arguments");
         e.k = match kind {
-            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Zero | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
+            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Rarely | Intrinsic::Inline | Intrinsic::Zero | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
             Intrinsic::Code | Intrinsic::CodeHere => unreachable!("handled above"),
             Intrinsic::NeedsDrop => K::Bool(self.needs_drop(ty)),
             Intrinsic::Read => next().k,
@@ -1431,7 +1437,7 @@ impl Pass<'_, '_> {
                 self.loans = loans;
             }
             Some(value) => {
-                self.value(value)?;
+                if value.is_place() { self.give(value, true)? } else { self.value(value)? }
                 if self.is_borrow(value.ty) {
                     let mut loans = self.borrowed(value);
                     while let Some(Loan { path, .. }) = loans.pop() {

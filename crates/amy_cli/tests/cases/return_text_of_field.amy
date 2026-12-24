@@ -1,0 +1,38 @@
+// What a function returns of a struct that ends with it moves out of the struct, also if it is a text. Nobody could tell a
+// copy from it, except by its cost.
+struct Page { title: string, text: string, lines: string[], note: string | null }
+struct Book { first: Page, name: string }
+
+function textOf(own page: Page): string { return page.text }
+function noteOf(own page: Page): string | null { return page.note }
+function firstOf(own book: Book): string { return book.first.text }
+// Here something else still wants the text, or the struct belongs to the caller.
+function twice(own page: Page): string { const text = page.text; return text + page.text }
+function look(page: Page): string { return page.text }
+function either(own page: Page, first: bool): string {
+  if (first) return page.title
+  for (const line of page.lines) if (line == "b") return page.text
+  return page.title
+}
+
+function long(letter: string): string { return letter.repeat(100) }
+function page(): Page { return { title: long("t"), text: long("x"), lines: ["a", "b"], note: long("n") } }
+function placeOf(text: string): i64 { unsafe { return __address(text.bytes()[0]) as i64 } }
+
+const one = page()
+const place = placeOf(one.text)
+print(placeOf(textOf(one)) == place)
+//= true
+const book: Book = { first: page(), name: long("b") }
+const inBook = placeOf(book.first.text)
+print(placeOf(firstOf(book)) == inBook)
+//= true
+print((noteOf(page()) ?? "") == long("n"))
+//= true
+print(twice(page()).length)
+//= 200
+const kept = page()
+print(look(kept) == kept.text)
+//= true
+print(`${either(page(), true) == long("t")} ${either(page(), false) == long("x")}`)
+//= true true

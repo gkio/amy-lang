@@ -103,7 +103,7 @@ pub enum Callee {
 
 /// What the code generator offers as functions of C, since it takes special instructions. They do nothing that anybody else
 /// could notice.
-pub const SPECIAL_NAMES: [&str; 11] = ["amy_same", "amy_marks", "amy_between", "amy_foresee", "amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
+pub const SPECIAL_NAMES: [&str; 12] = ["amy_same", "amy_marks", "amy_words", "amy_between", "amy_foresee", "amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
 
 /// The primitives unsafe code is built on, applied to a type or a place.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,6 +121,11 @@ pub enum Intrinsic {
     Address,
     /// Keeps the enclosing function out of its callers.
     NoInline,
+    /// The same, and callers expect not to need it. It leaves nearly all registers as they are, so they do not have to
+    /// save what they keep there.
+    Rarely,
+    /// Puts the enclosing function into all of its callers.
+    Inline,
     /// The address of the function that a call would run, for another thread. The arguments only say which one it is.
     Code,
     /// The same, if having the address is no reason to expect other threads.

@@ -835,7 +835,8 @@ impl<'a> Reader<'a> {
 
     /// Returns false for a function that is an instruction here.
     fn definition(&mut self, f: &mut Function) -> Option<bool> {
-        while self.word(b"internal") || self.word(b"zeroext") {}
+        // No code from here relies on a function to keep more registers than others do, so that needs nothing special.
+        while self.word(b"internal") || self.word(b"preserve_mostcc") || self.word(b"zeroext") {}
         let signed = self.word(b"signext");
         let result = self.ty()?;
         let symbol = self.global_name()?;
@@ -1259,7 +1260,7 @@ impl<'a> Reader<'a> {
 
     /// A call after the word itself. Without a result, `name` is empty.
     fn call(&mut self, f: &mut Function, name: &'a [u8]) -> Option<()> {
-        while self.word(b"zeroext") || self.word(b"signext") {}
+        while self.word(b"preserve_mostcc") || self.word(b"zeroext") || self.word(b"signext") {}
         let ty = self.ty()?;
         self.spaces();
         let fixed = if self.peek() == b'(' {

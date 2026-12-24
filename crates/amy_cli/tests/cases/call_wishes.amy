@@ -1,0 +1,60 @@
+// What a function wishes for its callers changes neither what it does nor how it can be called: directly, as a value, from a
+// function that is kept, and from C.
+extern function bsearch(key: Ptr<i64>, items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): Ptr<i64>
+
+struct Task { work: (x: i64) => i64 }
+
+function seldom(n: i64, text: string): string {
+  __rarely()
+  return n == 0 ? text : `${text}${seldom(n - 1, "a")}`
+}
+function always(a: i64, b: f64): f64 {
+  __inline()
+  return a as f64 + b
+}
+function failing(n: i64): i64 throws {
+  __rarely()
+  if (n > 2) throw new Error("too large")
+  return n * 2
+}
+function twice(x: i64): i64 {
+  __rarely()
+  return x * 2
+}
+function apply(x: i64, f: (x: i64) => i64): i64 { return f(x) }
+function compare(a: Ptr<i64>, b: Ptr<i64>): i32 {
+  __rarely()
+  unsafe { return (a[0] - b[0]) as i32 }
+}
+
+// All of these are in use across the calls, in registers that a call may keep.
+let sum = 0
+let share = 0.5
+for (let i = 0; i < 5; i++) {
+  const before = sum * 3 + i
+  share += always(i, share)
+  sum += seldom(i, "b").length + before
+}
+print(`${sum} ${share}`)
+//= 565 42
+
+try {
+  print(failing(2))
+  print(failing(3))
+} catch (e) {
+  print(e.message)
+}
+//= 4
+//= too large
+
+print(apply(4, twice))
+//= 8
+const offset = args4()
+const task: Task = { work: x => { __rarely(); return x + offset } }
+print(task.work(3))
+//= 7
+function args4(): i64 { return 4 }
+
+const items = [1, 3, 7]
+unsafe { print(bsearch(__address(items[2]), __address(items[0]), 3, 8, compare)[0]) }
+//= 7

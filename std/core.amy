@@ -767,7 +767,7 @@ struct Memory<T> { items: Ptr<T>, room: i64 }
 /// Takes and returns plain values, not the array: with its address passed to a function that is
 /// not inlined, every push would have to read the array back from memory.
 function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
-  __noInline();
+  __rarely();
   const size = __size<T>();
   // Doubling keeps the total work of many pushes proportional to their number.
   let more = room * 2;
