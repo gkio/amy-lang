@@ -40,6 +40,8 @@ struct Checker {
   at: i64
   /// The names with a `#` of all classes around this, and for each class where its own begin.
   privates: string[]
+  /// The names that are compared with each other. It is here so that their memory is used again.
+  names: i64[]
   classes: Class[]
   problem: Problem | null
 }
@@ -50,7 +52,7 @@ export function check(tree: Tree, language: Language): Problem | null {
   const old = tree.problem
   if (old != null) return { message: old.message, at: old.at }
   const root = tree.root()
-  let checker: Checker = { typescript: language >= Language.TypeScript, declarations: language == Language.Declarations, frames: [], around: [], at: root, privates: [], classes: [], problem: null }
+  let checker: Checker = { typescript: language >= Language.TypeScript, declarations: language == Language.Declarations, frames: [], around: [], at: root, privates: [], names: [], classes: [], problem: null }
   const strict = tree.has(root, MODULE) || hasUseStrict(tree, tree.nodes[root].first as i64)
   checker.frames.push({ first: 0, strict, ambient: language == Language.Declarations, await: tree.has(root, MODULE) })
   for (let node = root; node > 0 && checker.problem == null; node--) checker.visit(tree, node)
@@ -232,10 +234,11 @@ extend Checker {
           if (pattern == Kind.ObjectPattern || pattern == Kind.ArrayPattern) this.fail(tree, "this needs a name", part)
         }
       case Kind.Catch:
-        if (tree.parts(node).length < 2) return
-        let names: i64[] = []
-        addNames(tree, tree.firstPart(node), names)
-        this.unique(tree, names)
+        // Only the block.
+        if (tree.before(node, node - 1) == 0) return
+        this.names.clear()
+        addNames(tree, tree.firstPart(node), this.names)
+        this.unique(tree)
 
       case Kind.Assign:
         const operator = flags as i64
@@ -321,17 +324,9 @@ extend Checker {
     return false
   }
 
-  mut unique(tree: Tree, names: i64[]): void {
-    for (let i = 1; i < names.length; i++) {
-      const it = tree.nodes[names[i]]
-      const first = tree.text[it.start as i64]
-      for (let j = 0; j < i; j++) {
-        const other = tree.nodes[names[j]]
-        // Nearly all differ in their length or first letter already.
-        if (((it.flags | other.flags) & ESCAPED) == 0 && (it.size != other.size || tree.text[other.start as i64] != first)) continue
-        if (nameOf(tree, names[j]) == nameOf(tree, names[i])) return this.fail(tree, "this name is there twice", names[i] > names[j] ? names[i] : names[j])
-      }
-    }
+  mut unique(tree: Tree): void {
+    const second = doubled(tree, this.names)
+    if (second != 0) this.fail(tree, "this name is there twice", second)
   }
 
   // Statements
@@ -450,9 +445,9 @@ extend Checker {
     if (frame.ambient || !(frame.strict || !isSimple || kind == Kind.Arrow || frame.superMember)) return
     // A single one can have several names in it as well, but not if it is only a name.
     if (count < 2 && (count == 0 || tree.kind(end) == Kind.Name)) return
-    let names: i64[] = []
-    for (let part = end; part != name; part = tree.before(node, part)) addNames(tree, part, names)
-    this.unique(tree, names)
+    this.names.clear()
+    for (let part = end; part != name; part = tree.before(node, part)) addNames(tree, part, this.names)
+    this.unique(tree)
   }
 
   /// Forgets the names with a `#` of all classes that this node is not in.
@@ -568,6 +563,21 @@ function needsAround(kind: Kind, typescript: bool): bool {
     case Kind.Variables: case Kind.Declarator: case Kind.Arrow: return typescript
     default: return true
   }
+}
+
+/// The second of two equal names, or 0.
+function doubled(tree: Tree, names: i64[]): i64 {
+  for (let i = 1; i < names.length; i++) {
+    const it = tree.nodes[names[i]]
+    const first = tree.text[it.start as i64]
+    for (let j = 0; j < i; j++) {
+      const other = tree.nodes[names[j]]
+      // Nearly all differ in their length or first letter already.
+      if (((it.flags | other.flags) & ESCAPED) == 0 && (it.size != other.size || tree.text[other.start as i64] != first)) continue
+      if (nameOf(tree, names[j]) == nameOf(tree, names[i])) return names[i] > names[j] ? names[i] : names[j]
+    }
+  }
+  return 0
 }
 
 function nameOf(tree: Tree, node: i64): string { return tree.has(node, ESCAPED) ? unescaped(tree.source(node)) : tree.source(node) }

@@ -880,12 +880,13 @@ extend Parser {
   mut checkMixed(token: Token, first: i64): void {
     const right = this.here() - 1
     if (this.tree.problem != null) return
-    const left = this.tree.nodes[right].first as i64 - 1
-    for (const node of [left, right]) {
-      if (node < first || this.tree.kind(node) != Kind.Logical) continue
-      const inner = this.tree.flags(node)
-      if (inner != token as u8 && (inner == Token.Coalesce as u8 || token == Token.Coalesce)) this.fail("put parentheses around one of them, since `??` is as strong as `||` and `&&`", this.tree.start(node))
-    }
+    this.checkMixedWith(token, this.tree.nodes[right].first as i64 - 1, first)
+    this.checkMixedWith(token, right, first)
+  }
+  mut checkMixedWith(token: Token, node: i64, first: i64): void {
+    if (node < first || this.tree.kind(node) != Kind.Logical) return
+    const inner = this.tree.flags(node)
+    if (inner != token as u8 && (inner == Token.Coalesce as u8 || token == Token.Coalesce)) this.fail("put parentheses around one of them, since `??` is as strong as `||` and `&&`", this.tree.start(node))
   }
 
   /// `const` in `as const` is a type with that name.
