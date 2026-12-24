@@ -113,6 +113,8 @@ pub struct Types {
     trail: Vec<usize>,
     /// The structs declared as `ref struct`.
     pub ref_structs: Vec<usize>,
+    /// The interfaces. A type parameter that extends one is a struct of it, with an argument to tell it from others.
+    pub interfaces: Vec<usize>,
 }
 
 /// What there was at some point.
@@ -124,7 +126,7 @@ pub struct Mark {
 
 impl Types {
     pub fn new() -> Self {
-        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new(), ref_structs: Vec::new() };
+        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new(), ref_structs: Vec::new(), interfaces: Vec::new() };
         for (_, kind) in NAMED {
             t.add(kind.clone());
         }
@@ -192,6 +194,11 @@ impl Types {
             T::Option(inner) => self.is_borrow(*inner),
             T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
         }
+    }
+
+    /// Whether it stands for any type that has the methods of an interface.
+    pub fn is_abstract(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Struct(id, _) if self.interfaces.contains(id))
     }
 
     /// Whether a value of type `t` holds or may hold borrows. Besides a borrow itself, that is a `ref struct`.
@@ -409,6 +416,7 @@ impl Types {
             T::Fixed(item, length) if matches!(self.kind(*item), T::Option(_)) => format!("({})[{length}]", show(item)),
             T::Fixed(item, length) => format!("{}[{length}]", show(item)),
             T::Struct(STRING, _) => "string".into(),
+            t @ T::Struct(id, _) if self.interfaces.contains(id) => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) if args.is_empty() => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) => format!("{}<{}>", name(t), list(args)),
             t @ T::Enum(_) => name(t),

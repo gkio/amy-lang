@@ -1,0 +1,23 @@
+struct Circle { radius: f64, area(): f64 { return 3.0 * this.radius * this.radius } grow(by: f64) { this.radius += by } name(): string { return "circle" } }
+struct Square { side: f64, label: string = "a label that needs memory of its own", area(): f64 { return this.side * this.side } grow(by: f64) { this.side += by } name(): string { return this.label } }
+type Shape = Circle | Square
+const shapes: Shape[] = [{ radius: 1.0 }, { side: 2.0 }]
+let sum = 0.0
+for (const shape of shapes) sum += shape.area()
+print(sum)
+//= 7
+shapes[1].grow(1.0)
+for (const shape of shapes) shape.grow(1.0)
+print(`${shapes[0].area()} ${shapes[1].area()}`)
+//= 12 16
+print(shapes.map(s => s.name().length))
+//= [6, 36]
+function make(big: bool): Shape { return big ? { side: 9.0 } as Square : { radius: 1.0 } as Circle }
+print(make(true).area() + make(false).area())
+//= 84
+let calls = 0
+function by(mut calls: i64): f64 { calls += 1; return 0.5 }
+const one = make(false)
+one.grow(by(mut calls))
+print(`${calls} ${one.area()}`)
+//= 1 6.75

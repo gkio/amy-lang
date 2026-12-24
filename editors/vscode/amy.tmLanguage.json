@@ -103,9 +103,11 @@
       ]
     },
     "words": {
-      "comment": "The first six patterns are names everywhere else, so they look at what follows.",
+      "comment": "The first eight patterns are names everywhere else, so they look at what follows.",
       "patterns": [
         { "name": "storage.type.amy", "match": "^\\s*extend(?=\\s*<|\\s+[A-Za-z_$])" },
+        { "name": "storage.type.amy", "match": "^\\s*(?:export\\s+)?interface(?=\\s+[A-Za-z_$])" },
+        { "name": "storage.modifier.amy", "match": "\\bextends(?=\\s+[A-Za-z_$])" },
         { "name": "storage.modifier.amy", "match": "\\b(?:mut|own|static)(?=\\s+[A-Za-z_$])" },
         { "name": "storage.modifier.amy", "match": "\\bref(?=\\s+[A-Za-z_$(])" },
         { "name": "keyword.control.import.amy", "match": "\\bfrom(?=\\s*[\"'])" },

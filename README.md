@@ -122,6 +122,17 @@ const shapes: Shape[] = [{ radius: 1.0 }, { side: 2.0 }]
 print(shapes.map(shape => area(shape)).join(" and "))     // 3.14 and 4
 ```
 
+**A generic function can say what it needs**, and is then checked where it is written. Having the methods is enough. It is
+compiled for each type, so the calls cost nothing extra.
+
+```ts
+interface Named { name(): string }
+extend i64 { name(): string { return `number ${this}` } }
+
+function greet<T extends Named>(who: T): string { return `Hello, ${who.name()}` }
+print(greet(5))     // Hello, number 5
+```
+
 **Memory is freed when its owner goes out of scope.** Text can be used wherever you like. For arrays and structs, the
 compiler stops you from using what may be gone:
 

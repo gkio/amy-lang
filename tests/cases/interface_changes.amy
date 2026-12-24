@@ -1,0 +1,23 @@
+interface Counter { mut add(n: i64): void, get(): i64 }
+struct Sum { of: i64 = 0
+  add(n: i64) { this.of += n }
+  get(): i64 { return this.of } }
+struct Product { of: i64 = 1, all: i64[] = []
+  add(n: i64) { this.of *= n; this.all.push(n) }
+  get(): i64 { return this.of + this.all.length } }
+struct Nothing { x: i64 = 0
+  add(n: i64) {}
+  get(): i64 { return -1 } }
+function fill<T extends Counter>(counter: T, items: i64[]): i64 {
+  for (const n of items) counter.add(n)
+  return counter.get()
+}
+const sum: Sum = {}
+print(fill(sum, [1, 2, 3]))
+//= 6
+print(sum.of)
+//= 6
+print(fill({} as Product, [2, 3, 4]))
+//= 27
+print(fill({} as Nothing, [2]))
+//= -1

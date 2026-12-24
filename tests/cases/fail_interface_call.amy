@@ -1,0 +1,37 @@
+interface Shape { area(): f64 }
+struct Circle { radius: f64
+  area(): f64 { return 3.0 * this.radius * this.radius } }
+struct Square { side: f64, label: string = "a label that needs memory of its own"
+  area(): f64 { return this.side * this.side } }
+struct Cat { x: i64 }
+struct Dog { x: i64
+  area(): i64 { return 1 } }
+struct Cow { x: i64
+  area(): f64 throws { throw new Error("x") } }
+struct Hen { x: i64
+  area(): f64 { this.x += 1; return 1.0 } }
+struct Pig { x: i64
+  static area(): f64 { return 1.0 } }
+struct Owl { x: i64
+  area(n: i64): f64 { return 1.0 } }
+type Any = Circle | Cat
+struct Zoo<T extends Shape> { all: T[] = [] }
+function f<T extends Shape>(x: T): f64 { return x.area() }
+function q1() { print(f({ x: 1 } as Cat)) }
+function q2() { print(f({ x: 1 } as Dog)) }
+function q3() { print(f({ x: 1 } as Cow)) }
+function q4() { print(f({ x: 1 } as Hen)) }
+function q5() { print(f({ x: 1 } as Pig)) }
+function q6() { print(f({ x: 1 } as Owl)) }
+function q7() { print(f(5)) }
+function q8() { print(f({ x: 1 } as Cat as Any)) }
+function q0() { const zoo: Zoo<Cat> = {} }
+//! 20: Cat cannot be the `T` that extends `Shape`: it has no method `area(): f64`
+//! 21: Dog cannot be the `T` that extends `Shape`: its `area(): i64` is not `area(): f64`
+//! 22: Cow cannot be the `T` that extends `Shape`: its `area` can fail; if that is right, add `throws` to the interface
+//! 23: Hen cannot be the `T` that extends `Shape`: its `area` changes what it is called on; if that is right, write `mut area` in the interface
+//! 24: Pig cannot be the `T` that extends `Shape`: its `static area(): f64` is not `area(): f64`
+//! 25: Owl cannot be the `T` that extends `Shape`: its `area(n: i64): f64` is not `area(): f64`
+//! 26: i64 cannot be the `T` that extends `Shape`: it has no method `area(): f64`
+//! 27: Any cannot be the `T` that extends `Shape`: it can be Cat, and it has no method `area(): f64`
+//! 28: Cat cannot be the `T` that extends `Shape`: it has no method `area(): f64`

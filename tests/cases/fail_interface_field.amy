@@ -1,0 +1,3 @@
+interface B { size: i64 }
+//! 1: an interface only has methods, as in `area(): f64`
+//? one report

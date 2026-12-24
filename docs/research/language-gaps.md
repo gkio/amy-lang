@@ -157,3 +157,29 @@ on 16 cores.
 
 Rust's own hash is SipHash, which is slower and harder to attack than Amy's; other crates are faster. JavaScript finds an object only
 by that same object, so a text is the usual way there. A number, `x * 200 + y`, would be faster in all of them.
+
+## 7. Interfaces
+
+**Decision.** The first two of the three steps in the issue.
+
+1. **A method that all members of a union have** can be called on the union. The compiler writes the `switch`. The results have to
+   have one type. `own` methods are refused: they would leave a union whose content is gone.
+2. **`T extends Shape`**, met by having the methods, [as in Go](https://github.com/golang/go/blob/e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0/doc/go_spec.html#L1607).
+   The body is checked where it is written, as in Rust and Swift. Then it is compiled for each type, as before.
+3. **`Shape[]` for any types at all: not done.** It needs a table of functions for each value. No program here has types that
+   `type Either = A | B` cannot list. Plugins would.
+
+**Which bodies are checked where they are written.** Those whose type parameters all have `extends`. With `<T extends Shape, N>`,
+nothing says what an `N` can do, and refusing `n + n` would take away what generics can do today. So these are checked for each use
+as before, and only the call is compared with the interface. The same goes for functions that take a function; that can change
+once functions can be stored (section 1), because then a type stands for any function.
+
+**Not done:** interfaces with type parameters or fields, one interface that extends another, `extends` with a union, and `this` as a
+type, which `compare(other: this)` needs. Nothing in the library or the examples needs them yet.
+
+**What it costs.** Nothing while running. `total` with `T extends Shape` and one written for `Square[]` give the same machine code
+instruction by instruction, 33,400 bytes both, and so do a method called on a union and one called in a `switch`. 86 older programs give the
+same functions in LLVM IR as before.
+
+**Checked.** 26 cases, also with the sanitizers and in `amy test`. Comparing the older programs found a mistake of the first
+version: with an enum as key, the map kept a number of 8 bytes in a place for 1. `whole_keys.amy` does not compile with it. A case of section 5 had it, and now compiles again.

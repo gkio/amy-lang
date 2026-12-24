@@ -1,0 +1,3 @@
+interface D { drop(): void }
+//! 1: `drop` runs by itself, so no interface needs it
+//? one report

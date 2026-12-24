@@ -600,10 +600,51 @@ print(shapes[0].radius)                       // error: this can be Circle or Sq
 - `extend Shape { ... }` adds methods to all of them. Such a method can change what is in `this`, but not make it a
   different `Shape`, since the call would not show that. A function with a `mut` parameter can.
 - If a member is a `type` as well, a first `switch` finds that, and a second one what it is.
+- A method that all members have can be called on the union: `shape.area()` calls that of whichever it is. It has to return the
+  same for all of them. One that takes over its value (`own`) needs a `switch` first.
 - A value takes as much memory as its largest member and a byte that says which it is, rounded up as for a struct.
 
 Unlike in TypeScript, the members keep their names while the program runs, so there is no need for a field like
 `kind: "circle"`.
+
+## Interfaces
+
+An `interface` lists methods. `T extends Shape` says that a type parameter can be any type that has them:
+
+```ts
+interface Shape { area(): f64 }
+struct Circle { radius: f64
+  area(): f64 { return 3.0 * this.radius * this.radius }
+}
+struct Square { side: f64
+  area(): f64 { return this.side * this.side }
+}
+
+function total<T extends Shape>(shapes: T[]): f64 {
+  let sum = 0.0
+  for (const shape of shapes) sum += shape.area()
+  return sum
+}
+
+type Either = Circle | Square
+const both: Either[] = [{ radius: 1.0 }, { side: 2.0 }]
+print(total([{ side: 3.0 } as Square]))    // 9
+print(total(both))                         // 7
+```
+
+- No type says which interfaces it has. As in TypeScript, having the methods is enough, also those of an `extend` block. A
+  union has them if each member does.
+- The methods have to take and return exactly what the interface says. If one changes what it is called on, the interface
+  says so with `mut`, as in `mut add(n: i64): void`; if one takes it over, with `own`. A method that only looks at its value fits both.
+  An interface method with `throws` also fits one that cannot fail.
+- If all type parameters of a function extend an interface, its body is checked where it is written, for all types at once. It can
+  use the methods of the interface, and otherwise move, lend and drop such values, but not compare or print them. Without
+  `extends`, a body is checked for each type it is used with, as before; `interface Any {}` asks for that check without
+  asking for a method. A function that takes a function is also only checked for the types it is used with.
+- The function is compiled for each type, so a call costs the same as one written for that type.
+- An interface is no type of its own, unlike in TypeScript: there is no `Shape[]`. For values of different types in one array,
+  list them: `type Either = Circle | Square`.
+- It has no fields, no type parameters and no `static` methods.
 
 ## Control flow
 

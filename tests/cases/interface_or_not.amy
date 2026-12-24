@@ -1,0 +1,14 @@
+interface Shape { area(): f64 }
+struct Circle { radius: f64
+  area(): f64 { return 3.0 * this.radius * this.radius } }
+struct Square { side: f64, label: string = "a label that needs memory of its own"
+  area(): f64 { return this.side * this.side } }
+function largest<T>(xs: T[]): T { let best = xs[0]; for (const x of xs) { if (x > best) best = x } return best }
+print(largest([3, 9, 2]))
+//= 9
+function pair<T extends Shape, N>(shape: T, n: N): string { return `${shape.area()} ${n + n}` }
+print(pair({ side: 3.0 } as Square, 4))
+//= 9 8
+const interface = 5
+print(interface)
+//= 5

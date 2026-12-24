@@ -26,6 +26,8 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check/constant.rs` | tables that functions share, and defaults of fields |
 | `check/foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
 | `check/group.rs`, `check/send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
+| `check/whole.rs` | equality, hashes and copies of whole values |
+| `check/limit.rs` | interfaces, and the check of functions where they are written |
 | `check/own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `check/inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
@@ -166,6 +168,11 @@ frame turns out small. The code for `amy test` does the same.
 **Equality and hashes are methods in Amy.** `core.amy` has `_same`, `_hash` and `_keep` for arrays, for `T | null` and for all other
 types. The body of the last ones is made in `whole.rs`, which calls the same methods for each part. So they are ordinary
 functions, compiled for each type that needs them, and only a type that contains itself makes one call itself.
+
+**Interfaces only exist while checking.** An interface is a struct whose methods have no bodies. A function that only has type
+parameters with `extends` is checked like for any other type, with that struct in the place of each, once everything else is done
+(`limit.rs`). What this makes is thrown away. For the types it is called with, it is checked and compiled as if nothing had
+been said, so a mistake in the first check could hide an error, but not make a program unsafe.
 
 **No drop flags.** If a value is moved in one branch, the compiler drops it at the end of the other. So
 at every point it is known whether a variable holds a value, and nothing has to be remembered while

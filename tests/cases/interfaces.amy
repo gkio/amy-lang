@@ -1,0 +1,14 @@
+interface Shape { area(): f64 }
+struct Circle { radius: f64
+  area(): f64 { return 3.0 * this.radius * this.radius } }
+struct Square { side: f64, label: string = "a label that needs memory of its own"
+  area(): f64 { return this.side * this.side } }
+function total<T extends Shape>(shapes: T[]): f64 { return shapes.reduce((sum, s) => sum + s.area(), 0.0) }
+type Either = Circle | Square
+print(total([{ radius: 1.0 } as Circle, { radius: 2.0 } as Circle]))
+//= 15
+print(total([{ side: 2.0 } as Square]))
+//= 4
+const both: Either[] = [{ radius: 1.0 }, { side: 2.0 }]
+print(total(both))
+//= 7

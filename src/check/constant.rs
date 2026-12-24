@@ -164,7 +164,12 @@ impl<'a> Checker<'a> {
         let T::Struct(id, targs) = self.types.kind(record).clone() else { unreachable!("a record is a struct") };
         let Group { decl, module, .. } = self.structs[id];
         let Field { name, ty, default, .. } = decl.fields[field];
-        let Some(value) = default else { return err(span, format!("`{name}` is missing")) };
+        let Some(value) = default else {
+            if name.text() == "(hidden)" {
+                return err(span, "nobody knows the fields of this type, only the methods of its interface");
+            }
+            return err(span, format!("`{name}` is missing"));
+        };
         let written = self.modules[module].module.ast.exprs[value].span;
         if self.filling.contains(&written) {
             return err(written, format!("the default of `{name}` would contain itself"));
@@ -173,7 +178,7 @@ impl<'a> Checker<'a> {
         // It belongs to the struct, so it sees nothing of the function that leaves it out.
         let visible = std::mem::take(&mut self.f.visible);
         let outer = self.f.outer.take();
-        let env = decl.tparams.iter().copied().zip(targs).collect();
+        let env = decl.tparams.iter().map(|p| p.name).zip(targs).collect();
         let value = self.within(module, env, |c| {
             let ty = c.ty(ty)?;
             c.value(value, ty)
@@ -189,7 +194,7 @@ impl<'a> Checker<'a> {
         if decl.fields.iter().all(|field| field.default.is_none()) {
             return Ok(());
         }
-        let env: Vec<_> = decl.tparams.iter().copied().zip(targs.iter().copied()).collect();
+        let env: Vec<_> = decl.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
         let user = std::mem::replace(&mut self.f, Frame { constant: true, ..Frame::new(VOID) });
         let checked = self.within(module, env, |c| {
             for Field { ty, default, .. } in &decl.fields {

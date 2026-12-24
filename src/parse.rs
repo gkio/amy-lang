@@ -363,6 +363,9 @@ impl Parser<'_> {
             self.expect(LBrace)?;
             let members = self.list(RBrace, Self::placed)?;
             m.enums.push(crate::ast::Enum { name, members, exported, span });
+        } else if self.is_word("interface") && self.next_is_ident() {
+            self.bump();
+            m.structs.push(self.interface(exported)?);
         } else if self.is_word("type") && self.next_is_ident() {
             self.bump();
             m.unions.push(self.union(exported)?);
@@ -373,7 +376,7 @@ impl Parser<'_> {
             m.exported.push(name);
             m.main.push(stmt);
         } else if exported {
-            self.unexpected("`function`, `struct`, `enum`, `type` or `const` after `export`")?;
+            self.unexpected("`function`, `struct`, `interface`, `enum`, `type` or `const` after `export`")?;
         } else if self.is_word("extend") && (self.next_is_ident() || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
             self.bump();
             m.extends.push(self.extend()?);
@@ -442,7 +445,56 @@ impl Parser<'_> {
                 self.end_statement()?;
             }
         }
-        Ok(crate::ast::Struct { name, borrows, tparams, fields, methods, exported, span })
+        Ok(crate::ast::Struct { name, interface: false, borrows, tparams, fields, methods, exported, span })
+    }
+
+    fn interface(&mut self, exported: bool) -> Res<crate::ast::Struct> {
+        let (span, name) = (self.span(), self.ident()?);
+        if self.is(Lt) || self.peek() == Tok::TypeArgs {
+            self.mistake(self.span(), "an interface cannot have type parameters")?;
+            self.type_params()?;
+        }
+        self.expect(LBrace)?;
+        let mut methods = Vec::<Func>::new();
+        while !self.eat(RBrace) && !self.cut {
+            let at = self.span();
+            if self.next_is(Colon) {
+                self.mistake(at, "an interface only has methods, as in `area(): f64`")?;
+            }
+            let this = if self.next_is_ident() && self.eat_word("mut") {
+                Mode::Mut
+            } else if self.next_is_ident() && self.eat_word("own") {
+                Mode::Own
+            } else {
+                Mode::Borrow
+            };
+            if !self.next_is(LParen) && self.is_word("static") {
+                self.mistake(at, "an interface has no `static` methods: they are called on a type, and which one it is depends on the caller")?;
+                self.bump();
+            }
+            let name = self.field_name()?;
+            if name.text() == "drop" {
+                self.mistake(at, "`drop` runs by itself, so no interface needs it")?;
+            }
+            let mut method = self.func(name, Some(this), false, false)?;
+            if self.eat_word("throws") {
+                method.fails = true;
+            }
+            if self.is(LBrace) {
+                self.mistake(self.span(), "an interface only says what a method takes and returns; its body is in each type that has it")?;
+                self.block()?;
+            }
+            if methods.iter().any(|m| m.name == name) {
+                self.mistake(at, format!("`{name}` is already in this interface"))?;
+            }
+            methods.push(method);
+            if !self.eat(Comma) {
+                self.end_statement()?;
+            }
+        }
+        let text = TyExpr { kind: TyKind::Name(Name::new("string"), List::default()), span };
+        let fields = vec![Field { name: Name::new("(hidden)"), ty: text, default: None, span }];
+        Ok(crate::ast::Struct { name, interface: true, borrows: false, tparams: Vec::new(), fields, methods, exported, span })
     }
 
     fn union(&mut self, exported: bool) -> Res<Union> {
@@ -478,8 +530,15 @@ impl Parser<'_> {
         Ok(Extend { tparams, target, methods })
     }
 
-    fn type_params(&mut self) -> Res<Vec<Name>> {
-        if self.eat_angle() { self.list(Gt, Self::ident) } else { Ok(Vec::new()) }
+    fn type_params(&mut self) -> Res<Vec<TypeParam>> {
+        if !self.eat_angle() {
+            return Ok(Vec::new());
+        }
+        self.list(Gt, |p| {
+            let name = p.ident()?;
+            let limit = if p.eat_word("extends") { Some((p.span(), p.ident()?)) } else { None };
+            Ok(TypeParam { name, limit: limit.map(|(at, name)| (name, at)) })
+        })
     }
 
     /// `name()`, `mut name()`, `own name()` or `static name()`, in a type that is `exported` or not.
@@ -507,6 +566,8 @@ impl Parser<'_> {
         let span = self.tokens.list[self.pos - 1].span;
         let tparams = self.type_params()?;
         self.expect(LParen)?;
+        // The method of an interface has no body either, but C has nothing to do with it.
+        let foreign = !has_body && this.is_none();
         let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, replaced: false, span, at: span });
         let mut params: Vec<Param> = this.into_iter().collect();
         let mut dots = None;
@@ -522,11 +583,11 @@ impl Parser<'_> {
             p.param(true).map(Some)
         })?.into_iter().flatten());
         match dots {
-            Some(dots) if has_body => self.mistake(dots, "only `extern` functions can take any number of arguments")?,
+            Some(dots) if !foreign => self.mistake(dots, "only `extern` functions can take any number of arguments")?,
             Some(dots) if params.is_empty() => self.mistake(dots, "C needs a parameter before `...`")?,
             _ => {}
         }
-        if !has_body {
+        if foreign {
             for ty in params.iter_mut().filter_map(|p| p.ty.as_mut()) {
                 ty.kind = match ty.kind {
                     TyKind::Fn(signature) => TyKind::ForC(signature, false),
@@ -545,7 +606,7 @@ impl Parser<'_> {
         let before = self.ast.changed.len();
         let body = if has_body { Some(self.block()?) } else { None };
         for p in &mut params {
-            p.replaced = !has_body || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
+            p.replaced = foreign || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
         }
         if self.fails && exported && !throws {
             self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;

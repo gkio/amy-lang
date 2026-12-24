@@ -47,11 +47,22 @@ pub struct Import {
     pub span: Span,
 }
 
+/// `T` or `T extends Shape`.
+#[derive(Clone, Copy)]
+pub struct TypeParam {
+    pub name: Name,
+    /// The interface that says what it can do.
+    pub limit: Option<(Name, Span)>,
+}
+
 pub struct Struct {
     pub name: Name,
+    /// `interface Shape { ... }`: only the methods matter, and they have no bodies. The one field is there so that nothing takes
+    /// a value for one that can be copied or left alone.
+    pub interface: bool,
     /// `ref struct`: its fields borrow what they are given, so nothing can keep it for longer than that.
     pub borrows: bool,
-    pub tparams: Vec<Name>,
+    pub tparams: Vec<TypeParam>,
     pub fields: Vec<Field>,
     pub methods: Vec<Func>,
     pub exported: bool,
@@ -79,7 +90,7 @@ pub struct Enum {
 /// `type Shape = Circle | Square`: one of several types.
 pub struct Union {
     pub name: Name,
-    pub tparams: Vec<Name>,
+    pub tparams: Vec<TypeParam>,
     pub members: Vec<TyExpr>,
     pub exported: bool,
     pub span: Span,
@@ -87,14 +98,14 @@ pub struct Union {
 
 /// `extend<T> T[] { ... }`: methods on an existing type.
 pub struct Extend {
-    pub tparams: Vec<Name>,
+    pub tparams: Vec<TypeParam>,
     pub target: TyExpr,
     pub methods: Vec<Func>,
 }
 
 pub struct Func {
     pub name: Name,
-    pub tparams: Vec<Name>,
+    pub tparams: Vec<TypeParam>,
     /// Methods carry `this` as their first parameter.
     pub params: Vec<Param>,
     pub ret: Option<TyExpr>,

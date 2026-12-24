@@ -15,6 +15,7 @@ mod keep;
 mod own;
 mod part;
 mod send;
+mod limit;
 mod whole;
 
 use crate::ast::*;
@@ -516,6 +517,7 @@ impl<'a> Checker<'a> {
         self.functions(&mut next);
         self.look_at_unused();
         self.functions(&mut next);
+        self.definitions();
         mains
     }
 
@@ -663,6 +665,9 @@ impl<'a> Checker<'a> {
                 if s.borrows {
                     self.types.ref_structs.push(self.structs.len());
                 }
+                if s.interface {
+                    self.types.interfaces.push(self.structs.len());
+                }
                 self.structs.push(Group { decl: s, module: id, methods });
             }
             for e in &m.extends {
@@ -722,7 +727,11 @@ impl<'a> Checker<'a> {
             }
         }
         for id in decls..self.decls.len() {
-            if self.decls[id].func.body.is_none() {
+            self.check_limits(id);
+            if self.is_abstract(id) {
+                let result = self.signature(id, &[]);
+                self.errors.extend(result.err());
+            } else if self.decls[id].func.body.is_none() {
                 let result = self.within(self.decls[id].module, Vec::new(), |c| c.external(id));
                 self.errors.extend(result.err());
             } else if self.tparams(id).is_empty() {
@@ -781,17 +790,22 @@ impl<'a> Checker<'a> {
         if let T::Struct(id, _) = self.types.kind(t) { Some(self.structs[*id].module) } else { None }
     }
 
-    /// Type parameters of a function, those of its struct or `extend` block first. For every parameter that is a
-    /// function there is one more at the end, which stands for the closure that is passed.
-    fn tparams(&self, decl: usize) -> Vec<Name> {
-        let Decl { func, owner, .. } = self.decls[decl];
-        let outer: &[Name] = match owner {
+    /// The type parameters that a function was written with, those of its struct or `extend` block first.
+    fn written_tparams(&self, owner: Owner<'a>, func: &'a Func) -> impl Iterator<Item = &'a TypeParam> + use<'a> {
+        let outer: &'a [TypeParam] = match owner {
             Owner::None => &[],
             Owner::Struct(id) => &self.structs[id].decl.tparams,
             Owner::Extend(e) => &e.tparams,
         };
+        outer.iter().chain(&func.tparams)
+    }
+
+    /// Type parameters of a function, those of its struct or `extend` block first. For every parameter that is a
+    /// function there is one more at the end, which stands for the closure that is passed.
+    fn tparams(&self, decl: usize) -> Vec<Name> {
+        let Decl { func, owner, .. } = self.decls[decl];
         let functions = func.params.iter().filter(|p| p.takes_function()).map(|_| Name::new(FUNCTION));
-        outer.iter().chain(&func.tparams).copied().chain(functions).collect()
+        self.written_tparams(owner, func).map(|p| p.name).chain(functions).collect()
     }
 
     fn name(&self, decl: usize) -> String {
@@ -854,6 +868,9 @@ impl<'a> Checker<'a> {
     fn function(&mut self, id: usize) {
         let state = std::mem::replace(&mut self.instances[id].state, State::InProgress);
         let State::Unchecked(decl, targs) = state else { unreachable!("checked twice") };
+        if self.is_abstract(decl) {
+            return;
+        }
         let env: Vec<_> = self.tparams(decl).into_iter().zip(targs).collect();
         let user = self.instances[id].user;
         let caller = (std::mem::replace(&mut self.f, Frame::new(VOID)), std::mem::replace(&mut self.user, user));
@@ -863,7 +880,7 @@ impl<'a> Checker<'a> {
         self.instances[id].state = match checked {
             Ok(function) => State::Done(Box::new(function)),
             Err(mut e) => {
-                if !env.is_empty() {
+                if !env.is_empty() && !env.iter().all(|(_, t)| self.types.is_abstract(*t)) {
                     let named = env.iter().filter(|(n, _)| n.text() != FUNCTION);
                     let with: Vec<_> = named.map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
                     let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
@@ -921,7 +938,7 @@ impl<'a> Checker<'a> {
             }
             params.push(local);
             // One for any type at all, as `own input: I = 0`, says what the type is if nothing else does.
-            let open = matches!(p.ty, Some(TyExpr { kind: TyKind::Name(name, _), .. }) if func.tparams.contains(&name));
+            let open = matches!(p.ty, Some(TyExpr { kind: TyKind::Name(name, _), .. }) if func.tparams.iter().any(|p| p.name == name));
             if let Some(default) = p.default.filter(|_| !p.takes_function() && !open) {
                 // Each call checks it again, but a mistake should show without one.
                 self.value(default, wanted)?;
@@ -1052,6 +1069,10 @@ impl<'a> Checker<'a> {
                 return err(span, format!("cannot infer `{param}`; write it out, as in `{name}<...>(...)`"));
             }
         }
+        let Decl { func, owner, module, .. } = self.decls[decl];
+        for (param, t) in self.written_tparams(owner, func).zip(&targs) {
+            self.require_methods(param, module, *t, span)?;
+        }
         Ok(targs)
     }
 
@@ -1155,6 +1176,10 @@ impl<'a> Checker<'a> {
 
     fn show(&self, t: Ty) -> String {
         let name = |t: &T| match t {
+            T::Struct(id, _) if self.structs[*id].decl.interface => {
+                let of = self.targs.iter().find(|(_, ty)| self.types.kind(*ty) == t).map(|(name, _)| *name);
+                of.unwrap_or(self.structs[*id].decl.name).to_string()
+            }
             T::Struct(id, _) => self.structs[*id].decl.name.to_string(),
             T::Union(id, _) => self.unions[*id].0.name.to_string(),
             T::Enum(id) => self.enums[*id].name.to_string(),
@@ -1258,6 +1283,9 @@ impl<'a> Checker<'a> {
             (Some(ty), _) => Ok(ty),
             (None, Some(Item::Struct(id))) => {
                 self.require_writable(id, t.span)?;
+                if self.structs[id].decl.interface {
+                    return err(t.span, format!("`{name}` is an interface, and no type of its own; use it for a type parameter, as in `<T extends {name}>`, or list the types, as in `type Either = A | B`"));
+                }
                 Ok(self.types.add(T::Struct(id, args)))
             }
             (None, Some(Item::Union(id))) => Ok(self.types.add(T::Union(id, args))),
@@ -1285,7 +1313,7 @@ impl<'a> Checker<'a> {
             T::Fixed(item, _) => return Ok(Arc::new([(member, item)])),
             _ => return Ok(Arc::new([])),
         };
-        let env = tparams.iter().copied().zip(args).collect();
+        let env = tparams.iter().map(|p| p.name).zip(args).collect();
         let borrows = self.types.borrows(t);
         let fields = self.within(module, env, |c| {
             fields.into_iter().map(|(name, t)| Ok((name, if borrows { c.borrowed_ty(t)? } else { c.ty(t)? }))).collect::<Res<Vec<_>>>()
@@ -1335,6 +1363,12 @@ impl<'a> Checker<'a> {
                 return err(span, format!("{} can be {} in two ways, so nothing could tell which", self.show(t), self.show(*twice)));
             }
             self.shapes.fields.insert(t, fields);
+            if let T::Struct(id, targs) = self.types.kind(t).clone() {
+                let Group { decl, module, .. } = self.structs[id];
+                for (param, t) in decl.tparams.iter().zip(targs) {
+                    self.require_methods(param, module, t, span)?;
+                }
+            }
             if let T::Struct(id, targs) = self.types.kind(t).clone()
                 && let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop"))
             {

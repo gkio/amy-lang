@@ -155,6 +155,7 @@ impl Checker<'_> {
         let parts: Vec<Ty> = match self.types.kind(t).clone() {
             T::Bool | T::Int { .. } | T::Enum(_) | T::Never | T::Var(_) => return Ok(None),
             T::Struct(STRING, _) => return Ok(None),
+            T::Struct(..) if self.types.is_abstract(t) => return Ok(Some(format!("{} can be a type that has something in it that cannot be compared", self.show(t)))),
             T::Float(_) if key => return Ok(Some(format!("{} has NaN, which is not even equal to itself", self.show(t)))),
             T::Float(_) => return Ok(None),
             T::Ptr(_) if !key => return Ok(None),

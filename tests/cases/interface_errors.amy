@@ -1,0 +1,11 @@
+interface Source { next(): string throws }
+struct Good { x: i64
+  next(): string { return "good" } }
+struct Bad { x: i64
+  next(): string throws { throw new Error("bad") } }
+function read<T extends Source>(source: T): string { return try source.next() catch "nothing" }
+function both<A extends Source, B extends Source>(a: A, b: B): string throws { return `${try a.next()} ${try b.next()}` }
+print(read({ x: 1 } as Good) + read({ x: 1 } as Bad))
+//= goodnothing
+print(try both({ x: 1 } as Good, { x: 2 } as Good))
+//= good good

@@ -109,8 +109,8 @@ pub(super) fn parameters(module: &Module) -> Vec<Enum> {
     let Module { funcs, structs, extends, .. } = module;
     let methods = structs.iter().flat_map(|s| &s.methods).chain(extends.iter().flat_map(|e| &e.methods));
     let names = funcs.iter().chain(methods).flat_map(|f| &f.tparams).chain(structs.iter().flat_map(|s| &s.tparams)).chain(extends.iter().flat_map(|e| &e.tparams));
-    let names: Set<_> = names.collect();
-    names.into_iter().map(|name| Enum { name: *name, members: Vec::new(), exported: false, span: Span::default() }).collect()
+    let names: Set<_> = names.map(|p| p.name).collect();
+    names.into_iter().map(|name| Enum { name, members: Vec::new(), exported: false, span: Span::default() }).collect()
 }
 
 impl<'a> Question<'a> {
@@ -385,7 +385,7 @@ impl Checker<'_> {
         let used: Set<_> = self.instance_ids.keys().map(|(decl, _)| *decl).collect();
         for decl in 0..self.decls.len() {
             let Decl { func, module, .. } = self.decls[decl];
-            if module != self.module || func.body.is_none() || used.contains(&decl) {
+            if module != self.module || func.body.is_none() || used.contains(&decl) || self.limits(decl).is_some() {
                 continue;
             }
             // What takes a function is generic as well. Nothing is known of that function.
@@ -440,7 +440,7 @@ impl Checker<'_> {
         }
         for (id, Group { decl, module, .. }) in self.structs.iter().enumerate() {
             found.push((decl.span, Found::Item(Item::Struct(id))));
-            for field in decl.fields.iter().filter(|field| self.is_about(field.span)) {
+            for field in decl.fields.iter().filter(|field| !decl.interface && self.is_about(field.span)) {
                 let text = format!("{}.{}: {}", self.struct_as_written(id), field.name, written(&self.modules[*module].module.ast, field.ty));
                 found.push((field.span, Found::Known(text, Some(field.span))));
             }
@@ -523,19 +523,26 @@ impl Checker<'_> {
             offers.push(Offer { name: Name::new("length"), text: LENGTH.into(), kind: Kind::Field });
         }
         for (name, field) in self.fields(ty).iter().flat_map(|fields| fields.iter()) {
-            if self.home(ty).is_some_and(|home| self.can_see(*name, home)) {
+            if self.home(ty).is_some_and(|home| self.can_see(*name, home)) && !self.types.is_abstract(ty) {
                 offers.push(Offer { name: *name, text: format!("{}.{name}: {}", self.show(ty), self.show(*field)), kind: Kind::Field });
             }
         }
         if let T::Struct(id, _) = *self.types.kind(ty) {
             offers.extend(self.methods(self.structs[id].methods.clone(), self.structs[id].module, false));
         }
+        // What all types of a union have can be called on it.
+        if self.types.is_union(ty)
+            && let Some((_, first)) = self.fields(ty).ok().and_then(|members| members.first().copied())
+        {
+            let shared = self.members(first).into_iter().filter(|offer| offer.kind == Kind::Method);
+            offers.extend(shared.filter(|offer| self.members_have(ty, offer.name, Span::default()).unwrap_or(false)).collect::<Vec<_>>());
+        }
         // As in `method`.
         let ty = if matches!(self.types.kind(ty), T::Enum(_)) || self.types.is_int_var(ty) { I64 } else { ty };
         for i in 0..self.extends.len() {
             let (extend, module) = (self.extends[i].decl, self.extends[i].module);
             let before = self.types.snapshot();
-            let env = extend.tparams.iter().map(|name| (*name, self.types.var(false))).collect();
+            let env = extend.tparams.iter().map(|p| (p.name, self.types.var(false))).collect();
             if self.within(module, env, |c| c.ty(extend.target)).is_ok_and(|target| self.types.unify(target, ty)) {
                 offers.extend(self.methods(self.extends[i].methods.clone(), module, false));
             }
@@ -589,7 +596,8 @@ impl Checker<'_> {
     }
 
     fn struct_head(&self, id: usize) -> String {
-        format!("{} {}", if self.structs[id].decl.borrows { "ref struct" } else { "struct" }, self.struct_as_written(id))
+        let decl = self.structs[id].decl;
+        format!("{} {}", if decl.interface { "interface" } else if decl.borrows { "ref struct" } else { "struct" }, self.struct_as_written(id))
     }
 
     fn union_as_written(&self, id: usize) -> String {
@@ -635,6 +643,14 @@ impl Checker<'_> {
         format!("{how}{place}{}{}({params}){ret}{throws}", func.name, params_as_written(&func.tparams))
     }
 
+    /// The same for a method, without the type that has it.
+    pub(super) fn method_head(&self, decl: usize) -> String {
+        let (head, name) = (self.head(decl), self.decls[decl].func.name);
+        let Some((before, after)) = head.split_once(&format!(".{name}")) else { return head };
+        let how = ["mut ", "own ", "static "].into_iter().find(|how| before.starts_with(how)).unwrap_or("");
+        format!("{how}{name}{after}")
+    }
+
     /// What a function returns that does not say it, if that was found out.
     fn found_return(&self, decl: usize) -> Option<String> {
         let first = if self.tparams(decl).is_empty() {
@@ -647,8 +663,8 @@ impl Checker<'_> {
     }
 }
 
-fn params_as_written(names: &[Name]) -> String {
-    let names: Vec<_> = names.iter().map(|name| name.text()).collect();
+fn params_as_written(params: &[TypeParam]) -> String {
+    let names: Vec<_> = params.iter().map(|p| p.limit.map_or(p.name.to_string(), |(limit, _)| format!("{} extends {limit}", p.name))).collect();
     if names.is_empty() { String::new() } else { format!("<{}>", names.join(", ")) }
 }
 
