@@ -1,4 +1,11 @@
 import { serve } from "http";
 
+/// About 3 ms of work, for `mixed.py`. The other servers have the same.
+function calculate(): u64 {
+  let x: u64 = 88172645463325252;
+  for (let i = 0; i < 1500000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
+  return x >> 1;
+}
+
 const server = try serve(8108);
-try server.answer(request => request.path() == "/hello" ? { body: "Hello, World!" } : { body: "Not found", status: 404 });
+try server.answer(request => request.path() == "/hello" ? { body: "Hello, World!" } : request.path() == "/slow" ? { body: `${calculate()}` } : { body: "Not found", status: 404 });

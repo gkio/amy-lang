@@ -419,12 +419,11 @@ fn waits_in_many_answers_at_once() {
     server.stop();
 }
 
-/// A thread that calculates does not look at its connections, so another one has to. This one goes on until there is a file,
+/// A thread that calculates does not look at the connections, so another one has to. This one goes on until there is a file,
 /// which comes after all other answers.
 #[test]
 fn others_go_on_while_one_calculates() {
     let end = Path::new(env!("CARGO_TARGET_TMPDIR")).join("http-busy-end");
-    let _ = std::fs::remove_file(&end);
     let server = Server::start("busy", AT_ONCE);
     let mut before: Vec<_> = (0..10).map(|_| BufReader::new(server.connect())).collect();
     let ask = |stream: &mut BufReader<TcpStream>| {
@@ -432,15 +431,20 @@ fn others_go_on_while_one_calculates() {
         assert_eq!(read_answer(stream).1, "GET /a [] -");
     };
     before.iter_mut().for_each(ask);
-    let mut busy = BufReader::new(server.connect());
-    write!(busy.get_mut(), "GET /busy?{} HTTP/1.1\r\nHost: x\r\n\r\n", end.display()).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    for _ in 0..5 {
-        before.iter_mut().for_each(ask);
-        ask(&mut BufReader::new(server.connect()));
+    // With a new connection, several threads have something to do. If all sleep, one that was there wakes only the thread
+    // that waits for all of them.
+    for mut busy in [BufReader::new(server.connect()), before.pop().unwrap()] {
+        let _ = std::fs::remove_file(&end);
+        std::thread::sleep(Duration::from_millis(100));
+        write!(busy.get_mut(), "GET /busy?{} HTTP/1.1\r\nHost: x\r\n\r\n", end.display()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..5 {
+            before.iter_mut().for_each(ask);
+            ask(&mut BufReader::new(server.connect()));
+        }
+        std::fs::write(&end, "").unwrap();
+        assert_eq!(read_answer(&mut busy).1, "done");
     }
-    std::fs::write(&end, "").unwrap();
-    assert_eq!(read_answer(&mut busy).1, "done");
     server.stop();
 }
 

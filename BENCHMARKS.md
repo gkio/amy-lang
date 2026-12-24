@@ -1,7 +1,7 @@
 # Benchmarks
 
 `benchmarks/run.sh` measures nine programs, `benchmarks/start/run.py` how long a program takes to start,
-`benchmarks/http/run.py` web servers, `benchmarks/tasks/run.py` [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON, `benchmarks/log/run.py` messages
+`benchmarks/http/run.py`, `scale.py` and `mixed.py` web servers, `benchmarks/tasks/run.py` [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON, `benchmarks/log/run.py` messages
 and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
@@ -248,28 +248,45 @@ put Amy first, `oha` Bun, and two rounds of the same server differ by more than 
 
 `benchmarks/http/scale.py`: the same load for servers that use several threads, each on its own port, seven rounds in turns. `server.answer`
 has a [light task](SPEC.md#light-tasks) for each connection, and `server.next` is the server above. Processor time and memory are those of the whole process.
-Idle connections are 300. Measured on 2026-12-24 with hyper 1.13.1 on Tokio 1.55.0, Go 1.26.4 and Bun 1.5.0, load average 9.
+Idle connections are 300. Measured on 2026-12-24 with hyper 1.13.1 on Tokio 1.55.0, Go 1.26.4 and Bun 1.5.0, load average 5.
 
 | Threads | Server | Requests per second | Processor time per request | P50 | P99 | Memory | Per idle connection |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | Amy, `next` | 92,296 | 9.7 µs | 0.20 ms | 0.54 ms | 1.8 MB | 0.4 KB |
-| | Rust, hyper | 82,504 | 11.6 µs | 0.21 ms | 0.55 ms | 4.1 MB | 18.9 KB |
-| | Amy, `answer` | 81,240 | 12.1 µs | 0.20 ms | 0.52 ms | 3.1 MB | 19.7 KB |
-| | Bun | 74,040 | 13.3 µs | 0.20 ms | 0.52 ms | 25.8 MB | 9.0 KB |
-| | Go | 69,488 | 14.8 µs | 0.21 ms | 0.58 ms | 15.8 MB | 23.8 KB |
-| 4 | Amy, `answer` | 80,968 | 19.8 µs | 0.20 ms | 0.56 ms | 3.7 MB | 19.9 KB |
-| | Rust, hyper | 79,096 | 21.6 µs | 0.20 ms | 0.54 ms | 4.5 MB | 18.9 KB |
-| | Go | 73,912 | 33.2 µs | 0.21 ms | 0.63 ms | 18.1 MB | 24.5 KB |
-| 8 | Amy, `answer` | 82,688 | 20.9 µs | 0.20 ms | 0.57 ms | 4.2 MB | 19.8 KB |
-| | Rust, hyper | 80,888 | 23.8 µs | 0.20 ms | 0.55 ms | 4.6 MB | 18.9 KB |
-| | Go | 68,608 | 50.6 µs | 0.23 ms | 0.68 ms | 20.3 MB | 25.4 KB |
+| 1 | Amy, `next` | 110,536 | 8.0 µs | 0.38 ms | 2.96 ms | 1.7 MB | 0.3 KB |
+| | Rust, hyper | 100,296 | 9.8 µs | 0.43 ms | 3.05 ms | 4.1 MB | 18.7 KB |
+| | Amy, `answer` | 92,792 | 11.4 µs | 0.43 ms | 3.92 ms | 3.1 MB | 19.7 KB |
+| | Go | 89,368 | 12.4 µs | 0.43 ms | 1.81 ms | 15.7 MB | 23.9 KB |
+| | Bun | 84,872 | 11.8 µs | 0.42 ms | 1.96 ms | 25.8 MB | 9.0 KB |
+| 4 | Amy, `answer` | 81,760 | 19.1 µs | 0.24 ms | 1.70 ms | 3.8 MB | 19.7 KB |
+| | Rust, hyper | 80,008 | 21.3 µs | 0.26 ms | 0.87 ms | 4.5 MB | 18.7 KB |
+| | Go | 74,384 | 32.3 µs | 0.30 ms | 1.56 ms | 18.1 MB | 24.2 KB |
+| 8 | Rust, hyper | 85,320 | 22.6 µs | 0.39 ms | 3.77 ms | 4.6 MB | 18.7 KB |
+| | Amy, `answer` | 85,120 | 20.5 µs | 0.37 ms | 3.19 ms | 4.3 MB | 19.7 KB |
+| | Go | 73,072 | 50.5 µs | 0.51 ms | 2.38 ms | 20.2 MB | 25.7 KB |
 
 **More threads do not answer more of these requests.** Each asks for so little that the system on its way through the
 loopback is the limit, in every language, while the program that makes the load has 85 % of its time left. Threads pay off when an
 answer takes some calculation, and then keep the others from waiting for it. Without that, `next` on one thread is the fastest and needs least.
 
-**Where Amy loses:** `answer` needs 4 % more processor time than hyper on one thread, and 25 % more than `next`. Bun needs half the memory for an
-idle connection, and `next` a fiftieth.
+**Short requests next to calculations.** `benchmarks/http/mixed.py`: 16 connections ask for a short answer every 5 ms while three others
+ask for one calculation of 3 ms after the other. Seven rounds of one second in turns, the median, load average 6.
+
+| Threads | Server | P50 of a short request | P99 | Calculations per second |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Amy, `answer` | 0.17 ms | 0.49 ms | 962 |
+| | Rust, hyper | 1.57 ms | 2.92 ms | 799 |
+| | Go | 0.18 ms | 0.52 ms | 961 |
+| 8 | Amy, `answer` | 0.17 ms | 0.50 ms | 963 |
+| | Rust, hyper | 1.56 ms | 2.85 ms | 807 |
+| | Go | 0.18 ms | 0.52 ms | 962 |
+
+With `hyper`, a short request often waits for a calculation, although threads are free: the one that waits for all sockets may be the
+one that calculates. Its authors ask programs to move such work to other threads with `spawn_blocking`. In Amy and Go, another thread
+takes over the sockets.
+
+**Where Amy loses:** on one thread, `answer` needs 3 to 16 % more processor time than `hyper`, depending on the run, and 1.4 times as much as
+`next`. Bun needs half the memory for an idle connection, and `next` a fiftieth. How long the slowest answers take changes more between runs
+than between servers.
 
 ## Work on several threads
 
@@ -307,48 +324,48 @@ A program normally starts goroutines and not threads in Go, so that row is empty
 `benchmarks/light/run.py` compares [light tasks](SPEC.md#light-tasks) and channels with goroutines, Tokio, and `async`
 functions in Bun and Node.js: seven rounds in turns, the median. Bun and Node.js have one thread for all of this. Skynet is a
 [published benchmark](https://github.com/atemerev/skynet): a task starts ten others and adds up what they send, six levels deep, so
-that a million of them each send a number. Measured on 2026-12-24 with Amy 43f7eb4 and the changes that came with this section, Tokio 1.55.0
+that a million of them each send a number. Measured on 2026-12-24 with Amy 0acadda and the change after it, Tokio 1.55.0
 on rustc 1.100.0, Go 1.26.4, Bun 1.5.0 and Node.js 26.10.0, while other programs were running as well.
 
 | Time | Threads | Amy | Tokio | Go | Bun | Node.js |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Start a task and wait for its result, ns | 1 | 95.7 | 281 | 624 | 54.2 | 168 |
-| | 4 | 120 | 256 | 288 | | |
-| | 8 | 130 | 256 | 340 | | |
-| Two tasks, a value there and back, ns | 1 | 100 | 245 | 218 | 197 | 314 |
-| | 4 | 99.2 | 197 | 254 | | |
-| | 8 | 98.5 | 198 | 255 | | |
-| Eight tasks send to one, ns per value | 1 | 17.6 | 113 | 25.8 | 142 | 204 |
-| | 4 | 25.1 | 137 | 51.1 | | |
-| | 8 | 34.1 | 136 | 72.9 | | |
-| Skynet, ms | 1 | 163 | 469 | 527 | 400 | 566 |
-| | 4 | 43.7 | 327 | 330 | | |
-| | 8 | 26.9 | 407 | 291 | | |
-| 64 connections, there and back, µs | 1 | 13.8 | 13.0 | 14.6 | 15.1 | 17.5 |
-| | 4 | 12.2 | 11.9 | 12.5 | | |
-| | 8 | 14.6 | 12.3 | 15.4 | | |
-| Memory of a waiting task, KB | 8 | 17.1 | 0.26 | 2.85 | 1.32 | 2.12 |
+| Start a task and wait for its result, ns | 1 | 90.3 | 280 | 633 | 55.7 | 168 |
+| | 4 | 96.9 | 255 | 289 | | |
+| | 8 | 114 | 259 | 337 | | |
+| Two tasks, a value there and back, ns | 1 | 101 | 248 | 221 | 199 | 317 |
+| | 4 | 100 | 200 | 257 | | |
+| | 8 | 100 | 201 | 262 | | |
+| Eight tasks send to one, ns per value | 1 | 17.5 | 105 | 25.4 | 136 | 199 |
+| | 4 | 24.7 | 129 | 50.1 | | |
+| | 8 | 33.2 | 135 | 69.3 | | |
+| Skynet, ms | 1 | 167 | 475 | 534 | 381 | 590 |
+| | 4 | 51.9 | 645 | 738 | | |
+| | 8 | 32.8 | 372 | 337 | | |
+| 64 connections, there and back, µs | 1 | 10.2 | 12.0 | 10.8 | 12.1 | 14.8 |
+| | 4 | 10.0 | 10.4 | 11.3 | | |
+| | 8 | 10.8 | 11.2 | 13.9 | | |
+| Memory of a waiting task, KB | 8 | 17.1 | 0.26 | 2.84 | 1.33 | 2.11 |
 
 What all threads needed together says more about a computer that has other things to do as well:
 
 | Processor time | Threads | Amy | Tokio | Go | Bun | Node.js |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Start a task and wait for its result, ns | 1 | 198 | 232 | 636 | 141 | 378 |
-| | 4 | 524 | 564 | 855 | | |
-| | 8 | 802 | 618 | 1,113 | | |
-| Two tasks, a value there and back, ns | 1 | 108 | 163 | 228 | 329 | 481 |
-| | 4 | 108 | 319 | 362 | | |
-| | 8 | 107 | 320 | 365 | | |
-| Eight tasks send to one, ns per value | 1 | 20.2 | 53.8 | 28.8 | 187 | 253 |
-| | 4 | 87.3 | 189 | 94.4 | | |
-| | 8 | 153 | 313 | 177 | | |
-| Skynet, ms | 1 | 165 | 289 | 530 | 604 | 977 |
-| | 4 | 177 | 1,080 | 1,022 | | |
-| | 8 | 203 | 2,652 | 1,648 | | |
-| 64 connections, there and back, µs | 1 | 13.7 | 12.9 | 14.6 | 15.5 | 18.1 |
-| | 4 | 33.2 | 31.3 | 36.9 | | |
-| | 8 | 48.2 | 37.9 | 73.1 | | |
-| Start a task that waits, µs | 8 | 28.6 | 4.06 | 3.81 | 3.30 | 5.95 |
+| Start a task and wait for its result, ns | 1 | 192 | 234 | 648 | 149 | 369 |
+| | 4 | 428 | 567 | 855 | | |
+| | 8 | 719 | 648 | 1,093 | | |
+| Two tasks, a value there and back, ns | 1 | 109 | 163 | 231 | 334 | 490 |
+| | 4 | 108 | 323 | 369 | | |
+| | 8 | 108 | 325 | 383 | | |
+| Eight tasks send to one, ns per value | 1 | 20.0 | 50.6 | 28.3 | 173 | 244 |
+| | 4 | 85.2 | 182 | 92.7 | | |
+| | 8 | 148 | 317 | 167 | | |
+| Skynet, ms | 1 | 170 | 297 | 538 | 591 | 1,044 |
+| | 4 | 197 | 1,168 | 1,329 | | |
+| | 8 | 203 | 2,057 | 1,323 | | |
+| 64 connections, there and back, µs | 1 | 10.2 | 11.9 | 10.8 | 12.6 | 15.4 |
+| | 4 | 28.0 | 27.8 | 34.7 | | |
+| | 8 | 32.9 | 33.2 | 64.3 | | |
+| Start a task that waits, µs | 8 | 45.2 | 6.29 | 6.94 | 6.28 | 8.81 |
 
 **Where Amy loses:**
 
@@ -356,15 +373,14 @@ What all threads needed together says more about a computer that has other thing
   takes at least one page, which is 16 KB on this computer and 4 KB on Linux, where a waiting task needs 5.1 KB, and one of Go 3.1.
   Getting that page from the system and giving it back is also most of the time that such a task takes to start and end. Go moves
   small stacks to larger ones, and Tokio has objects instead of stacks.
-- *64 connections on eight threads.* Tokio is 16 % faster and needs 21 % less processor time. Each thread of Amy waits for its own
-  sockets, so all of them keep going to sleep and waking up: that is 37 % of the processor time. In Tokio, one waits for all.
-- *Processor time of starting tasks on eight threads* is 1.3 times that of Tokio: threads without work look for some.
+- *Processor time of starting tasks on eight threads* is 1.1 times that of Tokio: threads without work look for some.
 - *Bun starts tasks fastest.* Its tasks begin as function calls on the same thread.
 
 `amy profile` found what made several threads slow. Before that, Skynet took 124 ms on eight threads, longer than on four:
 71 % of the processor time went to asking whether another thread looks for work, in a way that took that number away from all
 other processors. Starting tasks took 251 ns on four threads, since those without work asked the system for news of sockets that they did
-not have, and came back for each task.
+not have, and came back for each task. And on eight threads, 64 connections took 19 % longer than with Tokio: each thread waited for its own
+sockets, and going to sleep and waking up was 37 % of the processor time. Now one thread waits for all of them.
 
 ## JSON
 
