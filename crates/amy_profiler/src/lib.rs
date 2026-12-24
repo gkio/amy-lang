@@ -4,7 +4,9 @@
 //! and keeps the rest, so that more questions need no new run. `docs/profiler.md` explains it, and `help.rs` is what
 //! all names and numbers are defined by.
 mod bench;
+mod cause;
 mod check;
+mod code;
 mod collect;
 mod compare;
 mod compile;
@@ -17,6 +19,7 @@ mod object;
 mod outside;
 #[cfg(target_os = "linux")]
 mod perf;
+mod program;
 mod raw;
 mod recording;
 mod remarks;
@@ -80,7 +83,7 @@ const FLAGS: &[(&str, &[&str])] = &[
     ("show", &["--focus", "--limit", "--offset", "--sort", "--match"]),
     ("diff", &["--limit"]),
     ("check", TRIAL),
-    ("compare", TRIAL),
+    ("compare", &["--runs", "--threshold", "--timeout", "--stdin", "--before"]),
     ("grow", &["--times", "--timeout", "--stdin"]),
     ("export", &[]),
     ("help", &[]),
@@ -176,9 +179,11 @@ pub fn main(args: &[&str]) -> ExitCode {
         }
         "compare" | "check" => {
             let trial = compare::Trial {
-                programs: args.two()?,
+                programs: match args.get("--before") { Some(_) => [args.one("program")?; 2], None => args.two()? },
+                compiler: args.get("--before"),
                 args: args.program,
-                runs: args.number("--runs", 15.0, 200.0)?.max(5.0) as usize,
+                // Fewer than 5 could never prove anything.
+                runs: match args.number("--runs", 15.0, 200.0)? as usize { 0 if command == "compare" => 0, runs => runs.max(5) },
                 threshold: args.number("--threshold", 2.0, 100.0)? / 100.0,
                 limit: Duration::from_secs_f64(args.number("--timeout", 60.0, 86400.0)?),
                 input: args.get("--stdin").map_or(Input::Nothing, Input::File),
@@ -298,7 +303,7 @@ fn grow(args: &Arguments, amy: &str) -> Result<Value, Failure> {
 
 /// These come first, in this order, so that whoever reads knows what the rest is about. The others are sorted.
 const FIRST: &[&str] = &[
-    "schema", "kind", "id", "run", "status", "message", "hint", "verdict", "decided_by", "meaning", "work", "input", "small", "large", "base", "candidate", "a", "b", "program", "collect", "run_cache", "start_with", "commands", "target", "repeated", "build", "improved", "worse", "changed", "metrics", "cpu_share", "findings", "more_findings", "blind_spots", "focus", "row", "finding", "operation", "function",
+    "schema", "kind", "id", "run", "status", "message", "hint", "verdict", "decided_by", "meaning", "work", "input", "cause", "code", "parts", "counts", "small", "large", "base", "candidate", "a", "b", "program", "collect", "run_cache", "start_with", "commands", "target", "repeated", "build", "improved", "worse", "changed", "metrics", "cpu_share", "findings", "more_findings", "blind_spots", "focus", "row", "finding", "operation", "function",
     "metric", "value", "of", "ratio", "share", "share_95", "samples", "requested_by", "via", "done_in", "called_from", "at", "why", "argv",
 ];
 

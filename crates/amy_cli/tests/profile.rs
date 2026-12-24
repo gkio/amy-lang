@@ -884,6 +884,41 @@ fn finds_what_grows_faster_than_the_input() {
 }
 
 /// The four answers that a change can get, and that it stops at once if there is nothing to measure.
+/// One program from two compilers, which here are the same one, and a change of one function.
+#[test]
+fn says_why_it_takes_longer() {
+    let amy = Profiler::new("cause");
+    let old = "tests/profile/callers.amy";
+    let this = env!("CARGO_BIN_EXE_amy");
+    let (help, _) = amy.ask(&["help", "all"]);
+    let (said, status) = amy.ask(&["compare", old, "--before", this]);
+    assert_eq!((said["cause"]["what"].as_str(), said["verdict"].as_str(), said["runs_each"].as_u64(), status), (Some("same-code"), Some("unchanged"), Some(0), 0), "{said}");
+
+    // One more step in a loop. How long that takes is lost on a busy computer, but not how many instructions it is.
+    let text = fs::read_to_string(old).unwrap();
+    let more = amy.0.join("more.amy");
+    fs::write(&more, text.replace("print(", "if (spin(20000001) == -1) print(\"never\");\nprint(")).unwrap();
+    let more = more.to_str().unwrap();
+    let (code, _) = amy.ask(&["compare", old, more, "--runs", "0"]);
+    assert_eq!((code["cause"]["what"].as_str(), &code["first_run_ms"], code["code"]["same"].as_u64() > Some(5)), (Some("not-measured"), &Value::Null, true), "{code}");
+    assert!(!code["code"]["changed"].as_array().unwrap().is_empty(), "{code}");
+    let (said, _) = amy.ask(&["compare", old, more, "--runs", "7"]);
+    assert_eq!(said["code"], code["code"]);
+    let parts: Vec<Vec<f64>> = said["parts"].as_object().unwrap().values().map(|pair| pair.as_array().unwrap().iter().map(|part| part.as_f64().unwrap()).collect()).collect();
+    let elapsed = said["metrics"].as_array().unwrap().iter().find(|row| row["metric"] == "elapsed_ms").unwrap();
+    for (which, name) in ["a", "b"].into_iter().enumerate() {
+        assert!((parts.iter().map(|pair| pair[which]).sum::<f64>() - elapsed[name].as_f64().unwrap()).abs() < 0.01, "{said}");
+    }
+    if help["this_system"]["instructions_and_cycles"] == true {
+        assert_eq!(said["cause"]["what"], "more-work", "{said}");
+        let function = &said["cause"]["functions"][0];
+        assert!(function["function"] == "spin" || function["built_in"].as_array().unwrap().iter().any(|name| name == "spin"), "{said}");
+    }
+    for name in said["parts"].as_object().unwrap().keys().chain(said["counts"].as_object().unwrap().keys()).map(String::as_str).chain(said["metrics"].as_array().unwrap().iter().map(|row| row["metric"].as_str().unwrap())) {
+        assert!(help["metrics"].get(name).is_some(), "{name} has no meaning");
+    }
+}
+
 #[test]
 fn checks_a_change() {
     let amy = Profiler::new("check");

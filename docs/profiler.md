@@ -20,7 +20,9 @@ amy profile build program.amy                    # what each step of compiling c
 amy profile check old.amy new.amy -- arg1        # after a change: same output? faster? less work? what is slowest now?
 amy profile grow program.amy -- few.txt -- many.txt   # which loops grow faster than the input
 amy profile diff wc-1 wc-2                       # where two recorded runs differ
-amy profile compare old.amy new.amy -- arg1      # is it faster? ordinary builds, in turns, with statistics
+amy profile compare old.amy new.amy -- arg1      # is it faster, and why? ordinary builds, in turns, with statistics
+amy profile compare app.amy --before path/to/amy # the same program from two compilers
+amy profile compare old.amy new.amy --runs 0     # only which functions have other machine code; runs nothing
 amy profile export latest base.json              # a baseline to commit; later `diff base.json latest`
 amy profile export latest stacks.pb              # for pprof, Perfetto and Speedscope; stacks.txt for flame graphs
 amy profile help                                 # every name, number, unit, status and limit, as JSON
@@ -67,6 +69,34 @@ The answer holds for this input. `grow` says more about others: it runs a progra
 how often everything ran. `power` is 1 for what grows with the input and 2 for what grows with its square; from 1.3 on, it is
 a finding. How much larger the second input is, it sees by the bytes that the program read, or `--times N` says so. Counts
 are exact, so this also works on a busy computer.
+
+## Why is it slower?
+
+`compare` first compares the machine code, function by function, as clang writes it. If all functions are the same, nothing runs but
+the first time, and nothing can be slower. `code` says how many functions are the same, larger or smaller, and which calls came or
+went: `outside` is a check of an index, `malloc` new memory.
+
+One build is one sample of all places that code can have in memory, and those alone change the time of some programs by more than 10 %.
+So each round links both programs anew, with a little room of a random size before each function. What is left is what the change did.
+
+`parts` splits the time of the usual run into `start_ms`, `own_code_ms`, `kernel_ms` and `waiting_ms`, which add up to `elapsed_ms`.
+`counts` has what each asks the system for. `cause` is the one reason that fits:
+
+| `cause.what` | Means |
+| --- | --- |
+| `same-code` | both are the same, so nothing was measured |
+| `layout` | what takes the time did not change and does as much as before; it only stands elsewhere. The verdict is `unchanged`, whatever the times say |
+| `more-work`, `less-work` | 0.1 % more or fewer instructions; `functions` says where, `built_in` which functions of the source are in there |
+| `other-instructions` | as many instructions, but others, which cost more or less |
+| `kernel` | calls of the system, or memory that is used for the first time |
+| `waiting` | time without work |
+| `busy-computer` | others used the processor. Measure again |
+| `undecided` | the times differ too much from round to round |
+| `none` | the code differs, and that does not matter |
+
+Instructions are counted by the processor: on Macs always, with those of the kernel, on Linux where the computer lets programs ask, without
+the kernel. Virtual machines mostly do not. Then `blind_spots` says so, and only the code tells more work from a move.
+Two executables have no text to compare and only one place each.
 
 ## In CI
 

@@ -162,13 +162,13 @@ fn once(path: &Path, make: impl FnOnce(&Path) -> Result<(), Failure>) -> Result<
     Ok(false)
 }
 
-fn redirected(collect: Collect) -> Vec<&'static str> {
+pub fn redirected(collect: Collect) -> Vec<&'static str> {
     let copies = if collect == Collect::Memory { COPIES } else { &[] };
     OBSERVED.iter().chain(copies).copied().collect()
 }
 
 /// The object file of `runtime.c`.
-fn observer(folder: &Path, collect: Collect) -> Result<PathBuf, Failure> {
+pub fn observer(folder: &Path, collect: Collect) -> Result<PathBuf, Failure> {
     let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
     clang.args(["-O2", "-c", "-fno-stack-protector", "-fno-omit-frame-pointer", "-Wno-parentheses", "-x", "c"]);
     // Otherwise they are functions of another library, and their time would count as the program's.
@@ -334,6 +334,7 @@ pub fn watch(command: &mut Command, limit: Duration, output: &Output, held: Opti
     });
     system::outlive_signals();
     let mut start = Instant::now();
+    let counters = system::Counters::next();
     let child = command.spawn().map_err(|e| Failure::tool(format!("cannot run the program: {e}")))?;
     let ready = held.filter(|_| system::stopped(&child)).map(|ready| ready(&child));
     if let Some(Err(failure)) = ready {
@@ -377,6 +378,7 @@ pub fn watch(command: &mut Command, limit: Duration, output: &Output, held: Opti
     }
     let elapsed = start.elapsed().as_nanos() as u64;
     let mut used = system::collect(&child).map_err(Failure::tool)?;
+    counters.add_to(&mut used);
     // The system counts from the start, also while the program waited for someone to look.
     used.elapsed = used.elapsed.filter(|_| !waited).or(Some(elapsed));
     Ok((used, timed_out, dropped))

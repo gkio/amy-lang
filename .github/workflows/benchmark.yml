@@ -74,7 +74,7 @@ jobs:
           get blood-0.0.22-linux-x86_64.tar.gz anomalyco/blood/releases/download/v0.0.22 f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
           sudo dpkg -i "$RUNNER_TEMP/hyperfine_2.0.0_amd64.deb"
           mkdir -p target/blood && tar -xzf "$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz" -C target/blood
-      - run: python3 benchmarks/compare_test.py
+      - run: python3 benchmarks/compare_test.py && python3 benchmarks/instructions_test.py
       - run: python3 benchmarks/compare.py "$BEFORE"
         env:
           BEFORE: ${{ needs.last.outputs.before }}

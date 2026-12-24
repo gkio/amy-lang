@@ -116,6 +116,8 @@ amy profile check old.amy app.amy -- arg1              # after a change: same ou
 2. Change one thing.
 3. `check`. Only that says whether it helped, since it runs ordinary builds in turns. `verdict` is `improved`, `regressed` or
    unclear; status 30 is worse, and 31 means that the output differs.
+   `amy profile compare` has the reason in `cause`: more work and in which function, the kernel, waiting, or `layout`, which
+   means that code only moved. `--runs 0` says what changed in the machine code, `--before AMY` compares two compilers.
 4. Again from 1, until nothing stands out. Report the numbers before and after: `elapsed_ms`, `peak_resident_bytes`.
 
 Compare `allocations`, `allocated_bytes`, `copied_bytes` and `peak_live_bytes` between two runs with `--collect memory`:

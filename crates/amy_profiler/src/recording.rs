@@ -177,6 +177,39 @@ pub fn resolve(raw: &Raw, image: &Image, linked: Option<&Image>, places: &Places
     (frames, stacks, own)
 }
 
+/// A function of the machine code, and what a program did while it was in there.
+pub struct Holder {
+    pub symbol: String,
+    /// The part of the processor time, with what it asked the system for.
+    pub share: f64,
+    /// The functions of the source that this time was in, since others are built into it. The one with the most first.
+    pub inside: Vec<String>,
+}
+
+/// The functions of the machine code by the time in them, the largest first.
+pub fn holders(raw: &Raw, image: &Image, linked: Option<&Image>, places: &Places) -> Vec<Holder> {
+    let moved = linked.map(|linked| linked.moved(image));
+    let mut resolver = Resolver { raw, image, places, slide: raw.main.wrapping_sub(linked.unwrap_or(image).main), moved, known: HashMap::new() };
+    let mut found: HashMap<&str, HashMap<String, u64>> = HashMap::new();
+    for stack in raw.stacks.iter().filter(|stack| stack.values.cpu > 0) {
+        if resolver.is_profiler(stack) {
+            continue;
+        }
+        let addresses = stack.at.into_iter().chain(stack.returns.iter().map(|back| back - 1));
+        let Some((symbol, address)) = addresses.filter(|address| !resolver.is_own(*address)).find_map(|address| Some((image.function(resolver.inside(address))?, address))) else { continue };
+        let source = resolver.at(address).first().map_or(String::new(), |frame| frame.function.clone());
+        *found.entry(symbol).or_default().entry(source).or_default() += stack.values.cpu;
+    }
+    let all: u64 = found.values().flat_map(HashMap::values).sum();
+    let mut holders: Vec<Holder> = found.into_iter().map(|(symbol, inside)| {
+        let mut inside: Vec<(String, u64)> = inside.into_iter().collect();
+        inside.sort_by(|a, b| (b.1, &a.0).cmp(&(a.1, &b.0)));
+        Holder { symbol: symbol.into(), share: inside.iter().map(|(_, cpu)| cpu).sum::<u64>() as f64 / all.max(1) as f64, inside: inside.into_iter().map(|(name, _)| name).collect() }
+    }).collect();
+    holders.sort_by(|a, b| b.share.total_cmp(&a.share));
+    holders
+}
+
 /// Adds up the costs of stacks that are the same.
 #[derive(Default)]
 pub struct Sum {

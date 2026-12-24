@@ -61,6 +61,13 @@ impl<'a> Image<'a> {
         (address < start + size).then_some(name)
     }
 
+    /// The same for a file of either kind, without what macOS puts before each name.
+    pub fn function(&self, address: u64) -> Option<&str> {
+        let (all, prefix) = if self.code.is_empty() { (&self.functions, "") } else { (&self.code, "_") };
+        let (start, size, name) = all[all.partition_point(|(start, ..)| *start <= address).checked_sub(1)?];
+        (address - start < size).then(|| name.strip_prefix(prefix).unwrap_or(name))
+    }
+
     fn section(&mut self, name: &str, bytes: Cow<'a, [u8]>) {
         match name {
             "debug_abbrev" => self.abbreviations = bytes,
