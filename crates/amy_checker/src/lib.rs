@@ -95,6 +95,8 @@ pub struct Program {
     pub libraries: Vec<Vec<Library>>,
     /// What has to run before `main`, if C can call functions of the program: that may happen on any thread.
     pub prepare: Option<usize>,
+    /// The functions that C can call by these names.
+    pub for_c: Vec<(Name, usize)>,
     pub shapes: Shapes,
     /// What each file does by itself that runs.
     pub mains: Vec<Function>,
@@ -122,6 +124,8 @@ pub struct Shapes {
     /// Structs that contain themselves by way of a choice. In every choice, these are stored in a box: memory of their
     /// own, of which the choice only holds the address.
     pub recursive: Set<Ty>,
+    /// Structs whose fields stay in the order in which they are written, as in C.
+    pub for_c: Set<Ty>,
     /// For types with a `drop` method, the function it became.
     pub drops: Map<Ty, usize>,
     /// Whether each of these types needs dropping. Remembered, since a small type can contain the
@@ -228,7 +232,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads })
+    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads })
 }
 
 struct Checker<'a> {
@@ -259,6 +263,7 @@ struct Checker<'a> {
     /// Where the defaults are written that are being filled in, to notice one that needs itself.
     filling: Vec<Span>,
     prepare: Option<usize>,
+    for_c: Vec<(Name, usize)>,
     extends: Vec<Group<&'a Extend>>,
     /// The names of all methods that are generators.
     generators: Set<Name>,
@@ -503,6 +508,7 @@ impl<'a> Checker<'a> {
             tables: Vec::new(),
             filling: Vec::new(),
             prepare: None,
+            for_c: Vec::new(),
             extends: Vec::new(),
             generators: Set::default(),
             jumped: None,
@@ -775,6 +781,9 @@ impl<'a> Checker<'a> {
                 self.errors.extend(result.err());
             } else if self.decls[id].func.body.is_none() {
                 let result = self.within(self.decls[id].module, Vec::new(), |c| c.external(id));
+                self.errors.extend(result.err());
+            } else if self.decls[id].func.for_c {
+                let result = self.within(self.decls[id].module, Vec::new(), |c| c.named_for_c(id));
                 self.errors.extend(result.err());
             } else if self.tparams(id).is_empty() {
                 self.instance(id, Vec::new(), Span::default());
@@ -1151,11 +1160,8 @@ impl<'a> Checker<'a> {
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
         let by_value = signature.types.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
-        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Function(..))) {
-            // Fields are reordered, and C has its own rules for passing structs in registers.
-            return err(func.span, "extern functions cannot take or return structs, nor return functions");
-        }
-        let params = func.params.iter().zip(&signature.types).map(|(p, t)| self.passed(*t, p.mode)).collect();
+        // C gets a struct of its own, and not where this one is.
+        let params = func.params.iter().zip(&signature.types).map(|(p, t)| if p.mode != Mode::Mut && self.is_for_c(*t) { *t } else { self.passed(*t, p.mode) }).collect();
         self.extern_ids.insert(decl, self.externs.len());
         // The standard library knows when it waits, and what only takes and returns fractions is mathematics.
         let standard = self.modules[self.decls[decl].module].standard;
@@ -1169,7 +1175,9 @@ impl<'a> Checker<'a> {
             pure: standard && mathematics,
             module: self.decls[decl].module,
         });
-        Ok(())
+        // Whoever calls it finds it above, and has nothing to add to what is wrong here.
+        self.require_types_for_c(func, &signature.types, ret)?;
+        signature.types.iter().chain([&ret]).try_for_each(|t| self.complete(*t, func.span))
     }
 
     /// Solves the remaining type variables and validates what depended on them.
@@ -1441,6 +1449,10 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let fields = self.fields(t)?;
+            if self.is_for_c(t) {
+                self.require_fields_for_c(t, &fields)?;
+                self.shapes.for_c.insert(t);
+            }
             for part in fields.iter().map(|(_, field)| field).chain(self.types.kind(t).parts()) {
                 // Without a field for it, as for the error of a task that cannot fail, nothing is stored.
                 if ![NEVER, VOID].contains(part) || fields.iter().any(|(_, field)| self.types.mentions(*field, *part)) {

@@ -84,7 +84,7 @@ fn size_align(types: &Types, shapes: &Shapes, done: &mut Map<Ty, Layout>, t: Ty)
         }
         _ => {
             let sizes: Vec<_> = shapes.fields[&t].iter().map(|(_, f)| size_align(types, shapes, done, *f)).collect();
-            structure(&sizes)
+            structure(&sizes, shapes.for_c.contains(&t))
         }
     };
     let result = (layout.size, layout.align);
@@ -93,15 +93,17 @@ fn size_align(types: &Types, shapes: &Shapes, done: &mut Map<Ty, Layout>, t: Ty)
 }
 
 /// Lays out a struct whose fields have these sizes and alignments.
-fn structure(sizes: &[(u64, u64)]) -> Layout {
+fn structure(sizes: &[(u64, u64)], in_order: bool) -> Layout {
     // Widest alignment first leaves no gaps between fields. The sort is stable, so fields of
     // equal alignment stay in the order they were written.
     let mut order: Vec<_> = (0..sizes.len()).collect();
-    order.sort_by_key(|i| std::cmp::Reverse(sizes[*i].1));
-    let (mut end, mut offsets) = (0, vec![0; sizes.len()]);
+    if !in_order {
+        order.sort_by_key(|i| std::cmp::Reverse(sizes[*i].1));
+    }
+    let (mut end, mut offsets) = (0u64, vec![0; sizes.len()]);
     for i in order {
-        offsets[i] = end;
-        end += sizes[i].0;
+        offsets[i] = end.next_multiple_of(sizes[i].1);
+        end = offsets[i] + sizes[i].0;
     }
     let align = sizes.iter().map(|s| s.1).max().unwrap_or(1);
     // Never zero, so that every item of an array has an address of its own.

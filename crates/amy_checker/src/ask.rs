@@ -627,7 +627,7 @@ impl Checker<'_> {
 
     fn struct_head(&self, id: usize) -> String {
         let decl = self.structs[id].decl;
-        format!("{} {}", if decl.interface { "interface" } else if decl.borrows { "ref struct" } else { "struct" }, self.struct_as_written(id))
+        format!("{} {}", if decl.interface { "interface" } else if decl.borrows { "ref struct" } else if decl.for_c { "extern struct" } else { "struct" }, self.struct_as_written(id))
     }
 
     fn union_as_written(&self, id: usize) -> String {

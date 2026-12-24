@@ -405,3 +405,41 @@ be measured (34 against 35 ms for a program that prints one word). The compiler 
 
 **Not done.** Division: it only fails for 0 and for the smallest number by -1, which a condition says as well. Leading and trailing zeros: nothing
 needed them.
+
+## 12. Structs to and from C, and libraries for C
+
+**Decision.** `extern struct` has the layout of C, as [in Zig](https://github.com/ziglang/zig/blob/18ce961fca33704095d3d09ddbc34703164812d0/doc/langref.html.in#L2363). An
+`extern function` that has a body is one that C can call by its name, and `amy build --library` makes a shared library of them. `extern` already meant "C knows this".
+
+LLVM does not know C's rules for passing structs, so `crates/amy_codegen/src/abi.rs` has them: 150 lines for x86-64 (System V) and ARM (AAPCS64, and what
+Apple does with the stack). It says for each struct which registers it takes, or that it goes on the stack, or by address. Declarations, calls, functions that C gets the
+address of and those with a name all ask it. Rust does the same in
+[x86_64.rs](https://github.com/rust-lang/rust/blob/9431e4e320dee2ca9b1ddc393113a8d41d673ad5/compiler/rustc_target/src/callconv/x86_64.rs#L50) and
+[aarch64.rs](https://github.com/rust-lang/rust/blob/9431e4e320dee2ca9b1ddc393113a8d41d673ad5/compiler/rustc_target/src/callconv/aarch64.rs#L20-L79).
+
+**Found on the way.**
+
+- Before, calling a C function with a struct ended the compiler with `no entry found for key`. Such a function is now known to its callers although its declaration
+  is wrong, so there is one message, at the type.
+- An enum has one byte in Amy and usually four in C, so it cannot be a field.
+- Constant tables were written without the gaps of C, which gave wrong numbers.
+- What can fail, and what other threads may see, was worked out from the statements of the program. A library has none, so functions with a name count too.
+- `amy test` without LLVM took both halves of `{ f64, f64 }` from the wrong registers. It leaves such programs to `clang`.
+- The table that says where a failure was has addresses in it. In a library, the system adjusts them when it loads it (`-z notext`).
+
+**What it costs.** 100,000,000 rounds of three calls, of 16, 32 and 16 bytes, to functions that `clang` compiled (CPU ms, least / median):
+
+| | |
+| --- | ---: |
+| structs, from Amy | 1,566 / 1,702 |
+| structs, from C | 1,556 / 1,654 |
+| the way around it: their addresses | 1,222 / 1,353 |
+
+So it costs what it costs in C. Amy asks before each call of C whether something printed has to be written first. The writing itself was copied to each call as well; now
+it is a function, which took 1,603 to 1,435 ms here, and 45 benchmarks from 2,339,840 to 2,312,816 bytes. Except for that, 169 older programs give the same LLVM IR.
+
+**Checked.** 240 structs of 1 to 40 bytes with mixed fields, arrays and structs inside, on x86-64 Linux against `clang`: arguments, also with no registers left, results,
+callbacks, functions with a name, pointers and arrays of them; optimised and with the sanitizer. For x86-64 and ARM, on Linux and macOS, the types are compared with those
+that `clang` gives LLVM. **Not run:** ARM and macOS, because there was no such machine. `structs.rs` runs there too.
+
+**Not done.** Headers, in either direction: nobody has asked for bindings yet, and a wrong one would be worse than none. Static libraries, `union`, bit fields, packed structs. Windows.

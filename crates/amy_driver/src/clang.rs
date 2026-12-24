@@ -34,6 +34,17 @@ pub fn command(mode: Mode) -> Command {
     clang
 }
 
+/// The same for a library that programs load when they start, or later.
+pub fn library(mode: Mode) -> Command {
+    let mut clang = command(mode);
+    clang.args(["-shared", "-fPIC"]);
+    if cfg!(target_os = "linux") {
+        // The table of calls again. A library can always be anywhere, so here it is adjusted.
+        clang.arg("-Wl,-z,notext");
+    }
+    clang
+}
+
 /// What the linker has to be told about them. On macOS, the program itself says it.
 pub fn link_arguments(libraries: &[String]) -> Vec<String> {
     let told = if cfg!(target_os = "macos") { &[] } else { libraries };

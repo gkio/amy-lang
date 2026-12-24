@@ -1,0 +1,21 @@
+struct Point { x: i64 }
+extern function getpid(): i32
+extern function getpid(): i32 { return 1 }
+extern function main() {}
+extern function amy_start() {}
+extern function twice(x: i64): i64 { return x * 2 }
+extern function generic<T>(x: i64): i64 { return x }
+extern function takes(f: (x: i64) => i64): i64 { return f(1) }
+extern function changes(mut x: i64) { x = 1 }
+extern function unsaid(x: i64) { return x }
+extern function point(p: Point): i64 { return p.x }
+extern function text(): string { return "" }
+//! 3: `getpid` is already defined
+//! 4: there is a `main` for C already, and a program can only have one; choose another name
+//! 5: there is a `amy_start` for C already
+//! 7: C has no type parameters, so a function for it cannot have any
+//! 8: C cannot pass a function to one of Amy
+//! 9: C cannot lend anything; take a `Ptr`, and change what it points to in `unsafe`
+//! 10: C has to know what `unsaid` returns, so write its type after the parameters
+//! 11: C does not know where the fields of Point are
+//! 12: C has no values of type string

@@ -52,7 +52,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `closure.rs` | arrow functions, and which outer variables they use |
 | `constant.rs` | tables that functions share, and defaults of fields |
 | `evaluate.rs` | runs functions while compiling, for tables that they make |
-| `foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
+| `foreign.rs` | what goes to C and comes back, functions with a name for C, and the functions for `atEnd` |
 | `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
 | `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
@@ -66,6 +66,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`amy_common`** `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
 | `phases.rs` | how long each step of the compiler takes, for `amy profile build` |
 | **`amy_codegen`** `lib.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
+| `abi.rs` | how C passes structs on each processor |
 | `places.rs` | what a program knows about its source, for reports of failures |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
@@ -495,7 +496,9 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   compares what it says: a call too few, or one that never happened, is a mistake.
 - **Terminals, C and panics.** Terminals are tested on pseudo-terminals, which show what a program wrote and in what state it left them, after every way
 to end. The numbers for each system are compared with what its C headers say. Panics are tested in processes of their own.
-What goes between Amy and C is compared with the same calls made by C, in `crates/amy_cli/tests/foreign`. `sin` and the like are
+What goes between Amy and C is compared with the same calls made by C, in `crates/amy_cli/tests/foreign`. `structs.rs` makes six structs
+of every size from 1 to 40 bytes and sends them both ways: as arguments and results, in functions that C calls, and through pointers. For
+the systems where the tests do not run, it compares the types in `abi.rs` with those in the LLVM IR of `clang`. `sin` and the like are
 compared with results that `crates/amy_cli/tests/math/reference.py` computes with 420 digits. No test plays a sound.
 
 Floating-point numbers are checked separately: `crates/amy_cli/tests/floats.rs` prints tens of thousands of them, chosen

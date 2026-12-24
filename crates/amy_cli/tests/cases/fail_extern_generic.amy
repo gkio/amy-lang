@@ -1,0 +1,2 @@
+extern struct Pair<T> { a: T, b: T }
+//! 1: C has no type parameters, so an `extern struct` cannot have any

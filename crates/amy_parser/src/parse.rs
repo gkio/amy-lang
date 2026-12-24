@@ -345,6 +345,12 @@ impl Parser<'_> {
             m.funcs.push(self.func(name, None, exported, false)?);
             return self.end_statement();
         }
+        if self.is_word("extern") && self.next_is(Struct) {
+            self.bump();
+            self.bump();
+            m.structs.push(self.structure(exported, false, true)?);
+            return self.end_statement();
+        }
         if !exported && self.is_word("extern") && self.next_is_ident() {
             self.bump();
             m.libraries.extend(self.library()?);
@@ -355,11 +361,11 @@ impl Parser<'_> {
             let name = self.ident()?;
             m.funcs.push(self.func_or_generator(name, None, exported, true, generator)?);
         } else if self.eat(Struct) {
-            m.structs.push(self.structure(exported, false)?);
+            m.structs.push(self.structure(exported, false, false)?);
         } else if self.is_word("ref") && self.next_is(Struct) {
             self.bump();
             self.bump();
-            m.structs.push(self.structure(exported, true)?);
+            m.structs.push(self.structure(exported, true, false)?);
         } else if self.eat(Enum) {
             let (span, name) = (self.span(), self.ident()?);
             self.expect(LBrace)?;
@@ -429,10 +435,13 @@ impl Parser<'_> {
         Ok(amy_ast::Import { names, path, span: self.since(lo) })
     }
 
-    fn structure(&mut self, exported: bool, borrows: bool) -> Res<amy_ast::Struct> {
+    fn structure(&mut self, exported: bool, borrows: bool, for_c: bool) -> Res<amy_ast::Struct> {
         let span = self.span();
         let name = self.ident()?;
         let tparams = self.type_params()?;
+        if for_c && !tparams.is_empty() {
+            self.mistake(span, "C has no type parameters, so an `extern struct` cannot have any")?;
+        }
         self.expect(LBrace)?;
         let (mut fields, mut methods) = (Vec::new(), Vec::new());
         while !self.eat(RBrace) && !self.cut {
@@ -449,7 +458,7 @@ impl Parser<'_> {
                 self.end_statement()?;
             }
         }
-        Ok(amy_ast::Struct { name, interface: false, borrows, tparams, fields, methods, exported, span })
+        Ok(amy_ast::Struct { name, interface: false, borrows, for_c, tparams, fields, methods, exported, span })
     }
 
     fn interface(&mut self, exported: bool) -> Res<amy_ast::Struct> {
@@ -498,7 +507,7 @@ impl Parser<'_> {
         }
         let text = TyExpr { kind: TyKind::Name(Name::new("string"), List::default()), span };
         let fields = vec![Field { name: Name::new("(hidden)"), ty: text, default: None, span }];
-        Ok(amy_ast::Struct { name, interface: true, borrows: false, tparams: Vec::new(), fields, methods, exported, span })
+        Ok(amy_ast::Struct { name, interface: true, borrows: false, for_c: false, tparams: Vec::new(), fields, methods, exported, span })
     }
 
     fn union(&mut self, exported: bool) -> Res<Union> {
@@ -600,7 +609,12 @@ impl Parser<'_> {
             Some(dots) if params.is_empty() => self.mistake(dots, "C needs a parameter before `...`")?,
             _ => {}
         }
-        if foreign {
+        let mut ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
+        let for_c = foreign && (self.is(LBrace) || self.is_word("throws"));
+        if for_c && let Some(dots) = dots {
+            self.mistake(dots, "only a function that is written in C can take any number of arguments")?;
+        }
+        if foreign && !for_c {
             for ty in params.iter_mut().filter_map(|p| p.ty.as_mut()) {
                 ty.kind = match ty.kind {
                     TyKind::Fn(signature) => TyKind::ForC(signature, false),
@@ -612,7 +626,7 @@ impl Parser<'_> {
         if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
             self.mistake(late.span, "this parameter needs a default too, because the one before it has one")?;
         }
-        let mut ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
+        let has_body = has_body || for_c;
         let throws = has_body && self.eat_word("throws");
         let error = if throws && !self.is(LBrace) { Some(self.ident()?) } else { None };
         (self.returns_value, self.fails) = (false, false);
@@ -621,9 +635,11 @@ impl Parser<'_> {
         let mut body = if has_body { Some(self.block()?) } else { None };
         self.generator = outer;
         for p in &mut params {
-            p.replaced = foreign || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
+            p.replaced = foreign && !for_c || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
         }
-        if self.fails && exported && !throws {
+        if for_c && (self.fails || throws) {
+            self.mistake(span, format!("C cannot handle an error of `{name}`; handle it here with `catch`, and return something that says so"))?;
+        } else if self.fails && exported && !throws {
             self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;
         }
         if generator && let Some(block) = body {
@@ -644,7 +660,7 @@ impl Parser<'_> {
             body = Some(self.ast.stmts.add_list(stmts));
             (ret, self.returns_value) = (Some(bool), true);
         }
-        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, generator, exported, span })
+        Ok(Func { name, tparams, params, ret, body, for_c, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, generator, exported, span })
     }
 
     fn return_bool(&mut self, value: bool, span: Span) -> Stmt {

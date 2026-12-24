@@ -1253,9 +1253,30 @@ extern function getpid(): i32
 unsafe { print(getpid() > 0) }
 ```
 
-C functions can take and return numbers and pointers, but not structs.
-Amy stores the largest fields of a struct first, whatever their order in the source. C keeps the order in
-the source, so a struct that C reads through a pointer needs its fields sorted from large to small.
+C functions can take and return numbers, pointers and the structs of the next section.
+
+### Structs of C
+
+Amy stores the largest fields of a struct first, whatever their order in the source. An `extern struct` keeps its fields
+where C has them, so C can take one, return one, and read it through a pointer:
+
+```ts
+extern struct Division { quotient: i32, rest: i32 }           // what C calls `div_t`
+extern function div(a: i32, b: i32): Division
+
+unsafe {
+  const { quotient, rest } = div(47, 10)
+  print(`${quotient} rest ${rest}`)                           // 4 rest 7
+}
+```
+
+- Its fields can be numbers, `bool`, pointers, other structs of this kind, and arrays of a fixed length of all these. Not
+  an enum, which is one byte here and usually four in C.
+- C gets a copy. For a parameter `mut p: Point`, it gets the address instead, as for `Point *p`.
+- In Amy, it is a struct like any other: it can have methods, be compared, and be the key of a map. It cannot have a
+  `drop` or type parameters, and it takes more room than others if its fields leave gaps.
+- Bit fields, `union`, and structs that C has `packed` or aligned do not exist here. Nothing compares the declaration with
+  the one in C: a wrong one reads memory that means nothing.
 
 ### Any number of arguments
 
@@ -1309,6 +1330,24 @@ unsafe {
 - C may call it on a thread of its own. `print` and maps work there, and a panic ends the program, as anywhere. Nothing
   checks that both threads do not use the same data at the same time. Whether the function may wait or allocate is up to
   the library: one that fills a sound buffer must do neither.
+
+### Functions with a name for C
+
+An `extern` function that is written here is one that C can call by its name:
+
+```ts
+extern struct Point { x: i32, y: i32 }
+extern function turned(p: Point): Point { return { x: -p.y, y: p.x } }
+
+print(turned({ x: 3, y: 4 }).x)                               // -4: here it is a function like any other
+```
+
+It takes and returns what C functions can, without `mut`, says what it returns, and cannot fail: C does not know errors. A
+program has one function of each name, together with the C library. What is said above about threads counts here too.
+
+`amy build --library shapes.amy` makes `libshapes.so`, or `libshapes.dylib` on macOS, with all functions of this kind in
+that file and those it imports. Programs link with it or load it later. A library has no statements that run, only
+constants. A panic in it ends the whole program. There is no header yet: declare the functions in C yourself.
 
 ### Libraries
 

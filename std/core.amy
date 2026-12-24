@@ -1847,14 +1847,18 @@ function flush() {
 }
 
 function writeOutput() {
+  unsafe { if (amy_output()[0].text.length > 0) writeText(); }
+}
+
+/// Apart, since this is asked before every call of a C function, and nearly always there is nothing.
+function writeText() {
+  __noInline();
   unsafe {
     mut text = amy_output()[0].text;
-    if (text.length > 0) {
-      writeAll(1, text._bytes);
-      text._clear();
-      // Not before it is written. Whoever sees this may go on to write something itself.
-      if (__threaded()) amy_store(__address(amy_output()[0].waiting), 0);
-    }
+    writeAll(1, text._bytes);
+    text._clear();
+    // Not before it is written. Whoever sees this may go on to write something itself.
+    if (__threaded()) amy_store(__address(amy_output()[0].waiting), 0);
   }
 }
 

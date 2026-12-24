@@ -1,4 +1,4 @@
 extern function each(f: (text: string) => void): void
 unsafe { each(text => {}) }
-//! 1: C cannot pass a value of type string to a function
+//! 1: C has no values of type string, only numbers, pointers
 //? one report

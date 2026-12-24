@@ -83,6 +83,11 @@ impl Default for Translator {
     }
 }
 
+/// Whether there is more than one part, and a float among them.
+fn has_floats(ty: Type) -> bool {
+    ty.parts().len() > 1 && ty.parts().iter().any(|part| part.is_float())
+}
+
 /// Whether numbers of this type need all of a register.
 fn is_wide(scalar: Scalar) -> bool {
     scalar.size() == 8
@@ -504,6 +509,8 @@ impl Translator {
             }
             // Those who jump here did it.
             Instruction::Join { .. } => {}
+            // ponytail: only structs of C come back like this. Whoever wants them here has to look at what has which register.
+            Instruction::Call { ty, callee: Callee::Symbol(Symbol::External(_)), .. } if has_floats(ty) => return Err("several floats from C"),
             Instruction::Call { to, ty, callee, arguments, fixed, place } => {
                 self.call(f, m, callee, arguments, fixed);
                 self.calls.extend(place.map(|place| (m.code.len() as u32, place)));
@@ -592,6 +599,7 @@ impl Translator {
                 }
                 m.leave();
             }
+            Instruction::Return(_) if f.from_c.as_ref().is_some_and(|c| has_floats(c.result)) => return Err("several floats for C"),
             Instruction::Return(values) => {
                 self.moves.clear();
                 for (at, register) in (values.0..values.0 + values.1).zip(RESULTS) {

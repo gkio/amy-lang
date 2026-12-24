@@ -65,6 +65,8 @@ pub struct Struct {
     pub interface: bool,
     /// `ref struct`: its fields borrow what they are given, so nothing can keep it for longer than that.
     pub borrows: bool,
+    /// `extern struct`: its fields are in memory as C has them, so that C can read it and get one.
+    pub for_c: bool,
     pub tparams: Vec<TypeParam>,
     pub fields: Vec<Field>,
     pub methods: Vec<Func>,
@@ -112,8 +114,10 @@ pub struct Func {
     /// Methods carry `this` as their first parameter.
     pub params: Vec<Param>,
     pub ret: Option<TyExpr>,
-    /// Absent for `extern` functions.
+    /// Absent for `extern` functions that are written in C.
     pub body: Option<Block>,
+    /// `extern` with a body: C can call it by its name.
+    pub for_c: bool,
     /// Whether it takes any number of arguments after those, as `printf` does. Only `extern` functions can.
     pub variadic: bool,
     /// Whether some `return` carries a value. If none does, no inference is needed.

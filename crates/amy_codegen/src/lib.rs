@@ -1,4 +1,5 @@
 //! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
+pub mod abi;
 pub mod debug;
 mod mode;
 pub mod places;
@@ -12,6 +13,7 @@ use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
 use amy_hir::{Callee, Function, Intrinsic, E, K, L};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
+use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
 use amy_checker::layout::{layouts, scalar, sharing, Layout};
 use crate::places::Places;
@@ -397,6 +399,20 @@ stop:
 finish:
 ";
 
+/// What a library does when a program loads it, and when that ends or lets go of it.
+const LIBRARY: &str = "
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @amy.open, ptr null }]
+@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @amy.close, ptr null }]
+define internal void @amy.open(i32 %count, ptr %arguments) nounwind {
+  store ptr %arguments, ptr @amy.arguments
+  ret void
+}
+define internal void @amy.close() nounwind {
+  call void @amy.finish()
+  ret void
+}
+";
+
 /// The entry point of a sanitized program, which also checks that everything was freed.
 const SANITIZED_MAIN: &str = "
 declare i64 @__sanitizer_get_current_allocated_bytes()
@@ -443,20 +459,34 @@ pub struct Observed {
 }
 
 pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
-    module(program, sources, mode, false).generated
+    module(program, sources, mode, Kind::Program).generated
+}
+
+/// The same for a library, which runs nothing by itself.
+pub fn generate_library(program: &Program, sources: &Sources, mode: Mode) -> Generated {
+    module(program, sources, mode, Kind::Library).generated
 }
 
 /// Like `generate`, for the modes that `amy profile` has.
 pub fn observed(program: &Program, sources: &Sources, mode: Mode) -> Observed {
-    module(program, sources, mode, false)
+    module(program, sources, mode, Kind::Program)
 }
 
 /// The same for `amy_native`, which has some functions of its own instead of what only LLVM knows.
 pub fn generate_for_memory(program: &Program, sources: &Sources, mode: Mode) -> Generated {
-    module(program, sources, mode, true).generated
+    module(program, sources, mode, Kind::InMemory).generated
 }
 
-fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> Observed {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Program,
+    Library,
+    /// A program that `amy_native` puts together.
+    InMemory,
+}
+
+fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Observed {
+    let in_memory = kind == Kind::InMemory;
     let layouts = layouts(&program.types, &program.shapes);
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
@@ -513,6 +543,11 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
     for (main, name) in program.mains.iter().zip(&names) {
         g.function(None, main, &format!("@amy.main{name}"));
     }
+    // Nothing in memory can find them by their names.
+    for (name, id) in program.for_c.iter().filter(|_| !in_memory) {
+        g.declared.insert(name.to_string());
+        g.function_for_c(*id, name.text(), "");
+    }
     let finish = g.symbol(program.finish);
     g.want(Wanted::Function(program.finish));
     // `debug.rs` goes through it line by line.
@@ -535,7 +570,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
                 Wanted::Function(id) => g.function(Some(id), &program.functions[id], &g.symbol(id)),
                 Wanted::Drop(ty) => g.drop_function(ty, false),
                 Wanted::DropBox(ty) => g.drop_function(ty, true),
-                Wanted::ForC(id) => g.function_for_c(id),
+                Wanted::ForC(id) => g.function_for_c(id, &format!("forC.{id}"), " internal"),
                 Wanted::Kept(id) => g.kept_function(id),
                 Wanted::Any(_) => unreachable!("only `stops` asks for it"),
                 Wanted::Table(id) => g.table(id),
@@ -570,7 +605,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
                 g.declare("ioctl", "i32 @ioctl(i32, i64, ...)");
             }
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
-            let own = cfg!(target_os = "linux") && !in_memory;
+            // A library that is loaded later has no such place.
+            let own = cfg!(target_os = "linux") && kind == Kind::Program;
             let definition = match *name {
                 "amy_mine" if own => OWN_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
@@ -583,14 +619,19 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
             g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks));
         }
     }
-    let main = if mode == Mode::Sanitized { SANITIZED_MAIN } else { MAIN };
+    let main = match kind {
+        Kind::Library => LIBRARY,
+        _ if mode == Mode::Sanitized => SANITIZED_MAIN,
+        _ => MAIN,
+    };
     let main = main.replace("PANIC", &g.symbol(program.panic));
     // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
     let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
     let stop = if g.called.contains("amy_runtime") { STOP_THREADS } else { "" };
     let main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
     let prepare = prepare.map(|id| format!("  call ptr {}()\n", g.symbol(id))).unwrap_or_default();
-    let mut main = main.replacen("  %status = ", &format!("{prepare}  %status = "), 1);
+    let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
+    let mut main = main.replacen(before, &format!("{prepare}{before}"), 1);
     if mode.is_observed() {
         // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
         const PAGE: usize = 16 << 10;
@@ -598,6 +639,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
         writeln!(g.module, "@amy.counts = internal global [{counts} x i8] zeroinitializer, align {PAGE}\ndeclare void @amy_profile_begin(ptr, ptr, i64)\ndeclare void @amy_profile_end()").unwrap();
         let begin = format!("  call void @amy_profile_begin(ptr @main, ptr @amy.counts, i64 {counts})\n  store ptr %arguments");
         main = main.replacen("  store ptr %arguments", &begin, 1).replacen("  ret i32 %status", "  call void @amy_profile_end()\n  ret i32 %status", 1);
+    }
+    if kind == Kind::Library {
+        g.module.push_str(&main);
     }
     for name in names {
         g.module.push_str(&main.replace("NUMBER", &name));
@@ -843,7 +887,8 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
     while let Some(id) = next.pop() {
         next.extend(callers.get(&id).into_iter().flatten().filter(|caller| stops.insert(**caller)));
     }
-    let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
+    // C starts with some, and what drops a value is not in the code yet.
+    let mut next: Vec<Wanted> = program.shapes.drops.values().chain(called_by_c(program)).map(|id| Wanted::Function(*id)).collect();
     for main in &program.mains {
         visit(&main.code, &mut |e| {
             match &e.k {
@@ -860,6 +905,11 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
         }
     }
     (stops, calls, ordinary)
+}
+
+/// The functions that C can call by their names, at any time.
+fn called_by_c(program: &Program) -> impl Iterator<Item = &usize> {
+    program.for_c.iter().map(|(_, id)| id)
 }
 
 /// The functions that lead to one whose address is taken, which is how the standard library starts work on other
@@ -890,7 +940,7 @@ fn hands_over(program: &Program) -> Set<usize> {
     let mains = program.mains.iter().flat_map(|main| look(main).1);
     let functions: Vec<_> = program.functions.iter().map(look).collect();
     // What drops a value is not in the code yet, so all of it counts.
-    let mut reached: Vec<usize> = mains.chain(program.shapes.drops.values().copied()).collect();
+    let mut reached: Vec<usize> = mains.chain(program.shapes.drops.values().chain(called_by_c(program)).copied()).collect();
     let mut known: Set<usize> = reached.iter().copied().collect();
     while let Some(id) = reached.pop() {
         reached.extend(functions[id].1.iter().filter(|called| known.insert(**called)));
@@ -1361,11 +1411,21 @@ done:
     }
 
     fn external(&mut self, e: &Extern) {
-        let mut params: Vec<_> = e.params.iter().map(|t| format!("{}{}", self.ll(*t), self.extension(*t))).collect();
+        let (ways, result) = self.ways(&e.params, e.ret);
+        let mut params = Vec::new();
+        if let Some(Way::Address) = result {
+            params.push(self.returned_to(e.ret));
+        }
+        for (t, way) in e.params.iter().zip(ways) {
+            match way {
+                Some(way) => params.extend(self.passed_as(*t, &way)),
+                None => params.push(format!("{}{}", self.ll(*t), self.extension(*t))),
+            }
+        }
         if e.variadic {
             params.push("...".into());
         }
-        let (ext, ret) = (self.extension(e.ret), self.ll(e.ret));
+        let (ext, ret) = (self.extension(e.ret), result.map_or_else(|| self.ll(e.ret).into(), |way| way.returned()));
         // So LLVM can use an instruction instead, and leaves out what it knows already.
         let about = if e.pure { " nounwind willreturn memory(none)" } else { "" };
         // LLVM writes out copies of a known size, and then nobody can count them.
@@ -1394,24 +1454,150 @@ done:
     /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
     /// expects nothing of what it gets and says what it returns. An arrow function also wants the variables around it,
     /// of which there are none.
-    fn function_for_c(&mut self, id: usize) {
+    fn function_for_c(&mut self, id: usize, name: &str, linkage: &str) {
         self.want(Wanted::Function(id));
         let function = self.symbol(id);
         let f = &self.p.functions[id];
-        let (mut params, mut args) = (Vec::new(), Vec::new());
-        for (i, l) in f.params.iter().enumerate() {
-            let ty = f.locals[*l].ty;
-            if self.p.types.is_borrow(ty) {
+        // A struct may only be borrowed. If the function changes it, then only what C passed.
+        let types: Vec<_> = f.params.iter().map(|l| f.locals[*l].ty).map(|t| if let T::Ref(inner) | T::Mut(inner) = *self.p.types.kind(t) { inner } else { t }).collect();
+        let given: Vec<_> = types.iter().filter(|t| !self.is_around(**t)).copied().collect();
+        let (ways, result) = self.ways(&given, f.ret);
+        let mut ways = ways.into_iter();
+        let (mut params, mut args, mut body) = (Vec::new(), Vec::new(), String::from("  %none = alloca i64\n"));
+        match &result {
+            Some(Way::Address) => params.push(format!("{} %ret", self.returned_to(f.ret))),
+            Some(_) => body.push_str(&format!("  %ret = {}\n", self.room(f.ret))),
+            None => {}
+        }
+        if result.is_some() {
+            args.push("ptr %ret".into());
+        }
+        for (i, ty) in types.into_iter().enumerate() {
+            if self.is_around(ty) {
                 args.push("ptr %none".into());
                 continue;
             }
-            params.push(format!("{} %{i}", self.ll(ty)));
-            args.push(format!("{} %{i}", self.ll(ty)));
+            match ways.next().expect("one for each that is given") {
+                None => {
+                    params.push(format!("{} %{i}", self.ll(ty)));
+                    args.push(format!("{} %{i}", self.ll(ty)));
+                }
+                Some(way) => {
+                    let parts = self.passed_as(ty, &way);
+                    if let Way::Registers(at) = &way {
+                        body.push_str(&format!("  %s{i} = {}\n", self.room(ty)));
+                        for (n, (part, at)) in parts.iter().zip(at).enumerate() {
+                            let part = part.trim_end_matches(abi::ALIGNED);
+                            body.push_str(&format!("  %a{i}.{n} = getelementptr inbounds i8, ptr %s{i}, i64 {}\n  store {part} %p{i}.{n}, ptr %a{i}.{n}\n", at.at));
+                        }
+                        params.extend(parts.iter().enumerate().map(|(n, part)| format!("{part} %p{i}.{n}")));
+                    } else {
+                        params.push(format!("{} %s{i}", parts[0]));
+                    }
+                    args.push(format!("ptr %s{i}"));
+                }
+            }
         }
-        let (ext, ret) = (self.extension(f.ret), self.ll(f.ret));
         let (params, args) = (params.join(", "), args.join(", "));
-        let (result, returned) = if ret == "void" { ("", "") } else { ("%result = ", " %result") };
-        writeln!(self.module, "define internal{ext} {ret} @forC.{id}({params}) {}{FRAME} {{\n  %none = alloca i64\n  {result}call {ret} {function}({args})\n  ret {ret}{returned}\n}}", self.attributes).unwrap();
+        let (ext, mut ret) = (self.extension(f.ret), self.ll(f.ret).to_string());
+        let end = match result {
+            Some(way) => {
+                ret = way.returned();
+                let load = if ret == "void" { String::new() } else { format!("  %result = load {ret}, ptr %ret\n") };
+                format!("  call void {function}({args})\n{load}")
+            }
+            None => format!("  {}call {ret} {function}({args})\n", if ret == "void" { "" } else { "%result = " }),
+        };
+        let returned = if ret == "void" { "" } else { " %result" };
+        writeln!(self.module, "define{linkage}{ext} {ret} @{name}({params}) {}{FRAME} {{\n{body}{end}  ret {ret}{returned}\n}}", self.attributes).unwrap();
+    }
+
+    /// Whether this is what a function has of the variables around it, and nothing that C passes.
+    fn is_around(&self, t: Ty) -> bool {
+        matches!(self.p.types.kind(t), T::Closure(..))
+    }
+
+    /// How C passes these to a function that returns a `ret`: only structs have a way of their own.
+    fn ways(&self, params: &[Ty], ret: Ty) -> (Vec<Option<Way>>, Option<Way>) {
+        let is_struct = |t: &Ty| self.p.shapes.for_c.contains(t);
+        let result = is_struct(&ret).then(|| abi::result(Rules::HERE, &self.leaves(ret), self.size(ret)));
+        let mut left = Left::new(matches!(result, Some(Way::Address)));
+        let ways = params.iter().map(|t| {
+            if is_struct(t) {
+                return Some(abi::argument(Rules::HERE, &self.leaves(*t), self.size(*t), &mut left));
+            }
+            left.take(self.p.types.is_float(*t));
+            None
+        });
+        (ways.collect(), result)
+    }
+
+    /// The numbers in a struct for C, if it is small enough that they matter.
+    fn leaves(&self, t: Ty) -> Vec<Leaf> {
+        let mut leaves = Vec::new();
+        if self.size(t) <= abi::MOST {
+            self.add_leaves(t, 0, &mut leaves);
+        }
+        leaves
+    }
+
+    fn add_leaves(&self, t: Ty, at: u64, leaves: &mut Vec<Leaf>) {
+        let Some(layout) = self.layout(t) else {
+            return leaves.push(Leaf { at, size: self.size(t), float: self.p.types.is_float(t) });
+        };
+        if let T::Fixed(item, length) = *self.p.types.kind(t) {
+            return (0..length).for_each(|i| self.add_leaves(item, at + i * self.size(item), leaves));
+        }
+        for ((_, field), offset) in self.p.shapes.fields[&t].iter().zip(&layout.offsets) {
+            self.add_leaves(*field, at + offset, leaves);
+        }
+    }
+
+    /// The types of the parameters for a struct that goes this way.
+    fn passed_as(&self, t: Ty, way: &Way) -> Vec<String> {
+        let Layout { size, align, .. } = self.layout(t).expect("only structs have a way");
+        way.parameters(Rules::HERE, *size, *align)
+    }
+
+    /// The parameter for the address of a result.
+    fn returned_to(&self, t: Ty) -> String {
+        let Layout { size, align, .. } = self.layout(t).expect("only structs have a way");
+        format!("ptr sret([{size} x i8]) align {align}")
+    }
+
+    /// Memory for a struct on its way in or out of registers, of which a part can be larger than what is left of it.
+    fn room(&self, t: Ty) -> String {
+        format!("alloca [{} x i8], align 8", self.size(t).next_multiple_of(8))
+    }
+
+    /// Passes the struct at `address` to C this way.
+    fn pass_struct(&mut self, t: Ty, way: &Way, address: &str) -> String {
+        // C can change what it gets, also where that is only an address. LLVM makes the copy for the stack.
+        let copied = !matches!(way, Way::Stack);
+        let from = if copied { self.copy_for_c(t, address) } else { address.to_string() };
+        let mut list = Vec::new();
+        for (n, part) in self.passed_as(t, way).into_iter().enumerate() {
+            let Way::Registers(parts) = way else {
+                list.push(format!("{part} {from}"));
+                continue;
+            };
+            let at = self.offset(&from, parts[n].at);
+            let value = self.op(format_args!("load {}, ptr {at}", part.trim_end_matches(abi::ALIGNED)));
+            list.push(format!("{part} {value}"));
+        }
+        list.join(", ")
+    }
+
+    fn copy_for_c(&mut self, t: Ty, address: &str) -> String {
+        let copy = self.room_for_c(t);
+        self.store(t, address, &copy, "");
+        copy
+    }
+
+    fn room_for_c(&mut self, t: Ty) -> String {
+        let (name, room) = (self.name("%t"), self.room(t));
+        self.code.slots.extend(["  ", &name, " = ", &room, "\n"]);
+        name
     }
 
     /// Generates what a kept function needs besides its code: `@kept.N`, which its callers call with the block that it is,
@@ -1799,7 +1985,12 @@ done:
                 let offsets = &self.layouts[&e.ty].offsets;
                 let mut order: Vec<_> = values.iter().map(|(i, value)| (offsets[*i], value)).collect();
                 order.sort_by_key(|(offset, _)| *offset);
-                let parts = order.into_iter().map(|(_, value)| (self.size(value.ty), self.constant(value))).collect();
+                let (mut parts, mut end) = (Vec::new(), 0);
+                for (offset, value) in order {
+                    // Only a struct for C has gaps.
+                    parts.extend([gap(offset - end), (self.size(value.ty), self.constant(value))]);
+                    end = offset + self.size(value.ty);
+                }
                 self.filled(parts, self.size(e.ty))
             }
             K::Null if self.layout(e.ty).is_some() => self.filled(Vec::new(), self.size(e.ty)),
@@ -2998,6 +3189,7 @@ done:
         let ret = call.ty;
         let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
         let (mut tail, mut place) = ("", String::new());
+        let (mut ways, mut result) = (Vec::new(), None);
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
                 self.want(Wanted::Function(*id));
@@ -3013,6 +3205,9 @@ done:
                     self.want(Wanted::Function(self.p.flush));
                     emit!(self, "call void {flush}()");
                 }
+                let (passed, returned) = self.ways(&external.params, ret);
+                ways = external.params.iter().copied().zip(passed).collect();
+                result = returned;
                 let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
                 (if external.variadic { format!("({}, ...) @{}", fixed.join(", "), external.name) } else { format!("@{}", external.name) }, true, false)
             }
@@ -3029,10 +3224,18 @@ done:
             }
             Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };
-        let mut list = into.map_or(String::new(), |to| ["ptr ", to].concat());
-        for (ty, extension, value) in values {
+        let mut list = match (into, &result) {
+            (Some(to), None) => ["ptr ", to].concat(),
+            (Some(to), Some(Way::Address)) => format!("{} {to}", self.returned_to(ret)),
+            _ => String::new(),
+        };
+        for (i, (ty, extension, value)) in values.into_iter().enumerate() {
             let before = if list.is_empty() { "" } else { ", " };
-            if ty == VIEW {
+            if let Some((of, Some(way))) = ways.get(i) {
+                let Passed::Whole(address) = value else { unreachable!("only views have two halves") };
+                let passed = self.pass_struct(*of, way, &address);
+                list.extend([before, &passed]);
+            } else if ty == VIEW {
                 let (items, length) = match value {
                     Passed::Whole(view) => self.halves(&view),
                     Passed::Halves(items, length) => (items, length),
@@ -3044,6 +3247,12 @@ done:
             }
         }
         let extension = if external { self.extension(ret) } else { "" };
+        if let (Some(way @ Way::Registers(_)), Some(to)) = (&result, into) {
+            let (returned, room) = (way.returned(), self.room_for_c(ret));
+            let value = self.op(format_args!("call {returned} {symbol}({list})"));
+            emit!(self, "store {returned} {value}, ptr {room}");
+            return self.store(ret, &room, to, "");
+        }
         let returned = self.returned(ret, fails);
         if returned == "void" {
             self.line(&[tail, "call void ", &symbol, "(", &list, ")", &place]);
