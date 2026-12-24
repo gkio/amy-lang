@@ -27,3 +27,15 @@ Profile it with `amy profile` and get its memory as low as you can. Works for Am
    repeats. Undo what did not help.
 
 Report the numbers before and after, also when nothing could be gained. `amy profile help` explains every name.
+
+## Testing
+
+Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.
+
+- Prefer small, meaningful tests over exhaustive coverage.
+- Do not add redundant, trivial, or speculative tests.
+- Run relevant tests once after the change and the full suite once before finishing.
+- Do not rerun passing tests unless relevant code has changed.
+- For complex bugs or risky changes, test as thoroughly as necessary.
+
+Stop when correctness is established. More tests do not necessarily mean better code. Required profiling and performance checks still apply.
