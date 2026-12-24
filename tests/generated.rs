@@ -113,3 +113,21 @@ fn long_texts_are_expected_where_bytes_are_read() {
     let asks = ir("asks", "return this.text.length");
     assert!(asks.contains("!prof !5") && !asks.contains("!prof !7"), "{asks}");
 }
+
+/// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the
+/// readers of JSON, that took up to a quarter longer.
+#[cfg(target_os = "macos")]
+#[test]
+fn readers_stay_in_one_piece() {
+    let fields: String = (0..12).map(|i| format!("  text{i}: string\n  number{i}: i64\n  list{i}: f64[]\n")).collect();
+    let code = format!("import {{ args }} from \"process\"\nstruct Part {{\n{fields}}}\nstruct Whole {{\n{fields}  parts: Part[]\n}}\nconst whole = try JSON.parse<Whole>(args()[0])\nprint(whole.parts.length)\n");
+    let output = Command::new("otool").arg("-tV").arg(build("readers", &code)).output().unwrap();
+    let code = String::from_utf8(output.stdout).unwrap();
+    // A line without a space at its start is the name of what follows.
+    let mut readers = code.split("\n_").filter(|f| f.starts_with("_readJson")).peekable();
+    assert!(readers.peek().is_some());
+    for reader in readers {
+        let outlined = reader.matches("OUTLINED_FUNCTION").count();
+        assert!(outlined * 50 < reader.lines().count(), "{outlined} calls in\n{reader}");
+    }
+}
