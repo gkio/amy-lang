@@ -182,7 +182,11 @@ fn answers_requests(server: Server) {
     let lines: Vec<&str> = head.lines().collect();
     assert_eq!(lines[0], "HTTP/1.1 201 Created");
     let told = lines[1].strip_prefix("Date: ").unwrap();
-    assert!([before, date()].iter().any(|date| date == told), "{told}");
+    // On a busy computer, seconds can pass between asking for the date and the answer.
+    let (after, day) = (date(), 24 * 60 * 60);
+    let second = |date: &str| date[17..25].split(':').fold(0, |all, part| all * 60 + part.parse::<u32>().unwrap());
+    let since = |date: &str| (second(date) + day - second(&before)) % day;
+    assert!([&before, &after].iter().any(|date| date[..16] == told[..16]) && told.len() == after.len() && since(told) <= since(&after), "{before}, {told}, {after}");
     assert_eq!(lines[2..], ["Content-Type: text/html", "Content-Length: 27", "Connection: keep-alive", ""]);
     assert_eq!(body, "GET /a/b [c=d&e] some value");
 

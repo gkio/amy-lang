@@ -5,9 +5,10 @@ use amy_common::source::{Position, Span};
 use amy_driver::{cache, clang};
 use amy_driver::loader::{self, Loader};
 use super::outside::{Seen, Watcher};
-use super::raw::{COPIES, OBSERVED, Raw};
+use super::raw::{COPIES, OBSERVED, Raw, SIGNALS};
 use super::system::{self, Ending, Used};
-use super::{Failure, Kind, object};
+use super::{Failure, Kind, object, path};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -32,7 +33,9 @@ const PATIENCE: Duration = Duration::from_secs(3);
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Collect {
     Time,
+    Path,
     Memory,
+    Waste,
     Counts,
     Counters,
     Branches,
@@ -41,18 +44,25 @@ pub enum Collect {
 }
 
 impl Collect {
-    pub const ALL: [Collect; 7] = [Collect::Time, Collect::Memory, Collect::Counts, Collect::Counters, Collect::Branches, Collect::Misses, Collect::Kernel];
+    pub const ALL: [Collect; 9] = [Collect::Time, Collect::Path, Collect::Memory, Collect::Waste, Collect::Counts, Collect::Counters, Collect::Branches, Collect::Misses, Collect::Kernel];
 
     pub fn name(self) -> &'static str {
         match self {
             Collect::Time => "time",
+            Collect::Path => "path",
             Collect::Memory => "memory",
+            Collect::Waste => "waste",
             Collect::Counts => "counts",
             Collect::Counters => "counters",
             Collect::Branches => "branches",
             Collect::Misses => "misses",
             Collect::Kernel => "kernel",
         }
+    }
+
+    /// Whether each allocation and copy is noted, and not only some of them.
+    pub fn is_exact(self) -> bool {
+        matches!(self, Collect::Memory | Collect::Waste)
     }
 
     /// Whether another program looks, see `outside.rs`.
@@ -104,6 +114,8 @@ pub struct Built {
     pub object: PathBuf,
     executable: PathBuf,
     pub counters: Vec<Counted>,
+    /// Why the compiler copies texts of the program, by their places.
+    pub copied: Value,
     pub effort: Effort,
     /// Whether `clang` had nothing to do.
     pub cached: bool,
@@ -162,13 +174,14 @@ fn once(path: &Path, make: impl FnOnce(&Path) -> Result<(), Failure>) -> Result<
     Ok(false)
 }
 
-fn redirected(collect: Collect) -> Vec<&'static str> {
-    let copies = if collect == Collect::Memory { COPIES } else { &[] };
-    OBSERVED.iter().chain(copies).copied().collect()
+pub fn redirected(collect: Collect) -> Vec<&'static str> {
+    let copies = if collect.is_exact() { COPIES } else { &[] };
+    let signals = if collect == Collect::Path { SIGNALS } else { &[] };
+    OBSERVED.iter().chain(copies).chain(signals).copied().collect()
 }
 
 /// The object file of `runtime.c`.
-fn observer(folder: &Path, collect: Collect) -> Result<PathBuf, Failure> {
+pub fn observer(folder: &Path, collect: Collect) -> Result<PathBuf, Failure> {
     let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
     clang.args(["-O2", "-c", "-fno-stack-protector", "-fno-omit-frame-pointer", "-Wno-parentheses", "-x", "c"]);
     // Otherwise they are functions of another library, and their time would count as the program's.
@@ -177,8 +190,14 @@ fn observer(folder: &Path, collect: Collect) -> Result<PathBuf, Failure> {
     }
     // Clang makes calls of these out of loops, and on Linux those would be observed as well.
     clang.args(["-fno-builtin-memcpy", "-fno-builtin-memmove"]);
-    if collect == Collect::Memory {
+    if collect.is_exact() {
         clang.arg("-DAMY_COPIES");
+    }
+    if collect == Collect::Waste {
+        clang.arg("-DAMY_WASTE");
+    }
+    if collect == Collect::Path {
+        clang.arg("-DAMY_PATH");
     }
     let path = folder.join(format!("observer-{:016x}.o", cache::hash(&(RUNTIME, format!("{clang:?}")))));
     once(&path, |unfinished| {
@@ -194,6 +213,7 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
     let start = Instant::now();
     let mode = match collect {
         Collect::Memory => Mode::Traced,
+        Collect::Waste => Mode::Sized,
         Collect::Counts => Mode::Counted,
         _ => Mode::Profiled,
     };
@@ -203,7 +223,16 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
             let files = timed("load*", |_| String::new(), || loader.whole(Path::new(program)))?;
             let effort = Effort::of(&files);
             let source = cache::hash(&files.texts().collect::<Vec<_>>());
-            let observed = files.compile(mode, amy_codegen::observed)?;
+            let observed = files.compile(mode, |program, sources, mode| {
+                let mut observed = amy_codegen::observed(program, sources, mode);
+                if collect == Collect::Path {
+                    observed.generated.ir = path::watched(&observed.generated.ir, |id| {
+                        let span = program.functions.get(id)?.code.span;
+                        sources.is_standard(span).then(|| sources.position(span).path.to_string())
+                    });
+                }
+                observed
+            })?;
             let place = |span: &Option<Span>| span.map_or((String::new(), 0, 0), |span| {
                 let Position { path, row, column } = files.sources.position(span);
                 (if files.sources.is_standard(span) { format!("{}{path}", amy_codegen::debug::STANDARD) } else { path.into() }, row as u32, column as u32)
@@ -212,10 +241,18 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
                 let (file, line, column) = place(span);
                 Counted { kind, function: function.clone(), file, line, column }
             });
-            Ok((counters.collect::<Vec<_>>(), observed.functions, observed.generated, effort, source))
+            let copied = observed.copied.iter().filter(|(span, _)| !files.sources.is_standard(*span)).map(|(span, why)| {
+                let at = |span: Span| {
+                    let Position { path, row, column } = files.sources.position(span);
+                    format!("{path}:{row}:{column}")
+                };
+                (at(*span), json!({ "reason": why.reason, "other": why.other.map(at), "can_borrow": why.can_borrow }))
+            });
+            let copied: Value = copied.collect::<serde_json::Map<_, _>>().into();
+            Ok((counters.collect::<Vec<_>>(), copied, observed.functions, observed.generated, effort, source))
         })
     });
-    let (counters, functions, generated, mut effort, source) = made.map_err(|report| Failure::new(Kind::Build, report))?;
+    let (counters, copied, functions, generated, mut effort, source) = made.map_err(|report| Failure::new(Kind::Build, report))?;
     (effort.functions, effort.ir_bytes, effort.phases) = (functions, generated.ir.len(), phases);
 
     let mut clang = clang::command(mode);
@@ -252,7 +289,7 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
         quietly(clang.args(clang::link_arguments(&generated.libraries))).map(drop)
     })?;
     effort.elapsed = (start.elapsed() - apart).as_nanos() as u64;
-    Ok(Built { object, executable, counters, effort, cached, source })
+    Ok(Built { object, executable, counters, copied, effort, cached, source })
 }
 
 impl Built {
@@ -292,7 +329,7 @@ pub struct Ran {
 pub fn run(built: &Built, args: &[&str], collect: Collect, limit: Duration, input: Input, output: &Output, raw: &Path) -> Result<Ran, Failure> {
     let mut command = Command::new(&built.executable);
     command.args(args).stdin(input.open()?).env("AMY_PROFILE", raw);
-    command.env("AMY_PROFILE_RATE", if collect == Collect::Memory { 0 } else { RATE }.to_string());
+    command.env("AMY_PROFILE_RATE", if collect.is_exact() { 0 } else { RATE }.to_string());
     let mut watcher = None;
     let mut look = |child: &Child| {
         let failed = |why| Failure { kind: Kind::Tool, message: format!("{why}. The program did not run"), hint: "`--collect time` works without".into() };
@@ -308,6 +345,12 @@ pub fn run(built: &Built, args: &[&str], collect: Collect, limit: Duration, inpu
     let mut noted = fs::read(raw).ok().and_then(|bytes| Raw::read(&bytes));
     if let (Some(Ok(seen)), Some(noted)) = (&mut seen, &mut noted) {
         noted.stacks = std::mem::take(&mut seen.stacks);
+    }
+    if let Some(noted) = noted.as_mut().filter(|_| collect == Collect::Path) {
+        noted.way = path::back(noted);
+        for (stack, spent) in noted.way.iter().flat_map(|way| &way.spent) {
+            noted.stacks[*stack].values.path = *spent;
+        }
     }
     let _ = fs::remove_file(raw);
     Ok(Ran { used, timed_out, raw: noted, seen, dropped_output })
@@ -334,6 +377,7 @@ pub fn watch(command: &mut Command, limit: Duration, output: &Output, held: Opti
     });
     system::outlive_signals();
     let mut start = Instant::now();
+    let counters = system::Counters::next();
     let child = command.spawn().map_err(|e| Failure::tool(format!("cannot run the program: {e}")))?;
     let ready = held.filter(|_| system::stopped(&child)).map(|ready| ready(&child));
     if let Some(Err(failure)) = ready {
@@ -377,6 +421,7 @@ pub fn watch(command: &mut Command, limit: Duration, output: &Output, held: Opti
     }
     let elapsed = start.elapsed().as_nanos() as u64;
     let mut used = system::collect(&child).map_err(Failure::tool)?;
+    counters.add_to(&mut used);
     // The system counts from the start, also while the program waited for someone to look.
     used.elapsed = used.elapsed.filter(|_| !waited).or(Some(elapsed));
     Ok((used, timed_out, dropped))

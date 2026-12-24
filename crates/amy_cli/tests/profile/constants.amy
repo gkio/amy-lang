@@ -1,0 +1,10 @@
+// Needs no memory for its texts, since all their parts are known while compiling.
+const name = "a name that is itself longer than eight bytes"
+let kept: string[] = []
+let total = 0
+for (let round = 0; round < 20; round++) {
+  kept.clear()
+  for (let i = 0; i < 100000; i++) kept.push(`an order with a rather long name ${name}`)
+  for (const k of kept) total += k.length
+}
+print(total)

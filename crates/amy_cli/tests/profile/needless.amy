@@ -1,0 +1,27 @@
+struct Order { id: i64, name: string, tags: string[] }
+function total(orders: Order[]): i64 {
+  let sum = 0;
+  for (const o of orders) sum += o.id + o.tags.length;
+  return sum;
+}
+function again(orders: Order[]): Order[] {
+  let copy: Order[] = [];
+  for (const o of orders) {
+    let tags: string[] = [];
+    for (const t of o.tags) tags.push(t);
+    copy.push({ id: o.id, name: o.name, tags });
+  }
+  return copy;
+}
+let kept: Order[] = [];
+let sum = 0;
+for (let i = 0; i < 20000; i++) {
+  let tags: string[] = [];
+  tags.push(`a tag that is long enough to need memory of its own ${i}`);
+  kept.push({ id: i, name: `an order with a rather long name ${i}`, tags });
+}
+for (let r = 0; r < 5; r++) {
+  const copy = again(kept);
+  sum += total(copy);
+}
+print(sum);

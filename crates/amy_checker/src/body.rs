@@ -1202,39 +1202,96 @@ impl Checker<'_> {
         Ok(node(K::Seq(code, text.into()), STR, span))
     }
 
-    /// Appends the parts of a template to a text.
-    pub(super) fn template(&mut self, start: E, parts: List<Expr>, span: Span) -> Res<E> {
-        let mut text = start;
-        for (i, id) in parts.ids().enumerate() {
-            let part = self.expr(id, None)?;
+    /// The values of some expressions, one after the other.
+    pub(super) fn exprs(&mut self, ids: impl IntoIterator<Item = Id<Expr>>) -> Res<Vec<E>> { ids.into_iter().map(|id| self.expr(id, None)).collect() }
+
+    /// Makes a text of the parts of a template.
+    fn template(&mut self, parts: Vec<E>, span: Span) -> Res<E> {
+        let mut text = node(K::Str(Name::new("")), STR, span);
+        let mut parts = parts.into_iter();
+        while let Some(part) = parts.next() {
             // Constants become one text while compiling, so memory is only needed from the first other part on.
-            if matches!((&text.k, &part.k), (K::Str(_), K::Str(_))) || !matches!(text.k, K::Str(_)) {
-                text = self.concat(text, part, span)?;
-                continue;
+            if let (K::Str(_), false) = (&text.k, matches!(part.k, K::Str(_))) {
+                text = self.with_room(text, parts.as_slice(), span)?;
             }
-            text = self.with_room(text, parts.ids().skip(i + 1), span)?;
             text = self.concat(text, part, span)?;
         }
         Ok(text)
     }
 
+    /// Whether the library writes a part of a template itself. That can neither fail nor do anything else.
+    pub(super) fn is_plain_part(&mut self, part: &E) -> bool {
+        matches!(self.types.kind(part.ty), T::Bool | T::Int { .. } | T::Float(_)) || part.ty == STR || self.types.is_int_var(part.ty)
+    }
+
+    /// What `value` is put together from, if it certainly is a text: the parts of a template, or of `"a" + b`.
+    pub(super) fn text_parts(&self, value: Id<Expr>) -> Option<Vec<Id<Expr>>> {
+        match self.ast().exprs[value].kind {
+            ExprKind::Str(_) => Some(vec![value]),
+            ExprKind::Template(parts) => Some(parts.ids().collect()),
+            ExprKind::Binary(BinOp::Add, a, b) => {
+                let mut parts = self.text_parts(a)?;
+                parts.extend(self.text_parts(b).unwrap_or(vec![b]));
+                Some(parts)
+            }
+            _ => None,
+        }
+    }
+
+    /// What `value` adds behind `place`, if it is `place + a + b`.
+    fn added_parts(&self, place: Id<Expr>, value: Id<Expr>) -> Option<Vec<Id<Expr>>> {
+        let ExprKind::Binary(BinOp::Add, a, b) = self.ast().exprs[value].kind else { return None };
+        let mut parts = if self.same_path(place, a) { Vec::new() } else { self.added_parts(place, a)? };
+        parts.extend(self.text_parts(b).unwrap_or(vec![b]));
+        Some(parts)
+    }
+
+    /// Whether both are the same variable, or the same field of one.
+    fn same_path(&self, a: Id<Expr>, b: Id<Expr>) -> bool {
+        match (self.ast().exprs[a].kind, self.ast().exprs[b].kind) {
+            (ExprKind::Ident(a), ExprKind::Ident(b)) => a == b,
+            (ExprKind::This, ExprKind::This) => true,
+            (ExprKind::Member(a, name), ExprKind::Member(b, other)) => name == other && self.same_path(a, b),
+            _ => false,
+        }
+    }
+
+    /// `text += \`...\`` or `text.push(\`...\`)`. Once all parts have their values, they can go right behind the text, and nobody
+    /// can tell that from making another text of them first. A part that is borrowed from `text` becomes a copy.
+    pub(super) fn append_parts(&mut self, text: E, parts: Vec<Id<Expr>>, span: Span) -> Res<E> {
+        let parts = self.exprs(parts)?;
+        if !is_path(&text) || !parts.iter().all(|part| self.is_plain_part(part)) {
+            let value = self.template(parts, span)?;
+            return self.call_method(value, "format", vec![text], span);
+        }
+        let mut joined: Vec<E> = Vec::new();
+        for part in parts {
+            match (joined.last_mut().map(|last| &mut last.k), &part.k) {
+                (Some(K::Str(a)), K::Str(b)) => *a = Name::new((a.text().to_string() + b.text()).leak()),
+                _ => joined.push(part),
+            }
+        }
+        let (mut code, mut writes) = (Vec::new(), Vec::new());
+        // Otherwise a new text would grow with nearly every part.
+        if joined.len() > 1 && let Some(room) = room_for(0, 0, &joined) {
+            writes.push(self.call_core("expectMore", vec![text.clone(), node(K::Int(room), I64, span)], span)?);
+        }
+        for part in joined {
+            let part = if let K::Str(_) = part.k { part } else { self.keep(part, Binding::Const, &mut code) };
+            writes.push(self.call_method(part, "format", vec![text.clone()], span)?);
+        }
+        code.extend(writes);
+        Ok(node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span))
+    }
+
     /// What a template starts with, before a part that is no constant and the `rest`. If its fixed parts alone are too long to
     /// be stored in place, it gets memory for all of it at once. It would otherwise get as much as the first part needs, and
     /// then twice that.
-    fn with_room(&mut self, start: E, rest: impl Iterator<Item = Id<Expr>>, span: Span) -> Res<E> {
-        const MOST_INSIDE: usize = 23;
-        /// Most numbers are not longer. More would waste memory in most texts.
-        const OTHER: usize = 6;
+    fn with_room(&mut self, start: E, rest: &[E], span: Span) -> Res<E> {
         let K::Str(first) = start.k else { unreachable!("only a constant has no memory yet") };
-        let (mut fixed, mut others) = (first.text().len(), 1);
-        for part in rest {
-            if let ExprKind::Str(text) = self.ast().exprs[part].kind { fixed += text.text().len() } else { others += 1 }
-        }
-        if fixed <= MOST_INSIDE {
-            return Ok(start);
-        }
+        let Some(room) = room_for(first.text().len(), 1, rest) else { return Ok(start) };
         let mut code = Vec::new();
-        let room = node(K::Int((fixed + others * OTHER) as i128), I64, span);
+        let room = node(K::Int(room), I64, span);
         let made = self.call_core("textWithRoom", vec![room], span)?;
         let text = self.keep(made, Binding::Let, &mut code);
         if !first.text().is_empty() {
@@ -1352,8 +1409,8 @@ impl Checker<'_> {
             ExprKind::Null => node(K::Null, NULL, span),
             ExprKind::Str(text) => node(K::Str(text), STR, span),
             ExprKind::Template(parts) => {
-                let start = node(K::Str(Name::new("")), STR, span);
-                self.template(start, parts, span)?
+                let parts = self.exprs(parts.ids())?;
+                self.template(parts, span)?
             }
             ExprKind::Array(items) => {
                 let part = self.only(part, |types, t| matches!(types.kind(t), T::Struct(ARRAY | TUPLE, _)));
@@ -1820,6 +1877,14 @@ impl Checker<'_> {
         self.require_variable(place)?;
         self.look(place);
         let Some(op) = op else {
+            // `text = text + a` would copy all of it each time, and so take the square of the time in a loop.
+            if let Some(parts) = self.added_parts(place, value) {
+                let mut text = self.expr(place, None)?;
+                if text.ty == STR {
+                    self.require_mutable(&mut text, false)?;
+                    return self.append_parts(text, parts, span);
+                }
+            }
             let named = self.named(place);
             let mut target = match named {
                 Some(l) => self.place_of(l, self.ast().exprs[place].span),
@@ -1840,6 +1905,9 @@ impl Checker<'_> {
         let mut target = self.expr(place, None)?;
         self.require_mutable(&mut target, false)?;
         if op == BinOp::Add && target.ty == STR {
+            if let Some(parts) = self.text_parts(value) {
+                return self.append_parts(target, parts, span);
+            }
             let value = self.expr(value, None)?;
             return self.call_method(value, "format", vec![target], span);
         }
@@ -1854,6 +1922,18 @@ impl Checker<'_> {
         }
         Ok(node(K::OpAssign(op, a, b), VOID, span))
     }
+}
+
+/// How many bytes a text of these parts probably needs, if it cannot be stored in place: `fixed` ones, `others` whose length is
+/// not known yet, and `rest`.
+fn room_for(mut fixed: usize, mut others: usize, rest: &[E]) -> Option<i128> {
+    const MOST_INSIDE: usize = 23;
+    /// Most numbers are not longer. More would waste memory in most texts.
+    const OTHER: usize = 6;
+    for part in rest {
+        if let K::Str(text) = part.k { fixed += text.text().len() } else { others += 1 }
+    }
+    (fixed > MOST_INSIDE).then_some((fixed + others * OTHER) as i128)
 }
 
 /// What is known on two ways that meet.

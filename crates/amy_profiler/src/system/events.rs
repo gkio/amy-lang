@@ -106,7 +106,31 @@ impl Count {
     }
 }
 
+/// What every processor can count, unless it is a virtual one.
+pub const INSTRUCTIONS: Wanted = Wanted { kind: 0, event: 1, every: 0, kernel: false };
+pub const CYCLES: Wanted = Wanted { kind: 0, event: 0, every: 0, kernel: false };
+
 impl Event {
+    /// Counts for the next process that this thread starts, with all its threads, from its first instruction on. The number is
+    /// complete once that has ended.
+    pub fn of_next(wanted: Wanted) -> Result<Event> {
+        // Off for this process (0), taken over by those that it starts (1), and on as soon as they become another program (12).
+        let flags = 1 | 1 << 1 | 1 << 6 | 1 << 12 | if wanted.kernel { 0 } else { 1 << 5 };
+        let attributes = Attributes { kind: wanted.kind, size: size_of::<Attributes>() as u32, event: wanted.event, reading: 3, flags, ..Attributes::default() };
+        Event::of(&attributes, 0, -1, -1).map(|file| Event { file, ring: None })
+    }
+
+    fn of(attributes: &Attributes, process: u32, cpu: i32, group: i32) -> Result<File> {
+        const CLOSE_ON_EXEC: c_long = 8;
+        // SAFETY: the structure has the size that it says.
+        let file = unsafe { syscall(PERF_EVENT_OPEN, attributes as *const Attributes, process as c_long, cpu as c_long, group as c_long, CLOSE_ON_EXEC) };
+        if file < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: the file was just opened, and nobody else has it.
+        Ok(unsafe { File::from_raw_fd(file as c_int) })
+    }
+
     /// Counts for a process and the threads that it will have, while one of them is on the processor `cpu`; -1 is any, which
     /// has no samples. 0 is this process. Some events are only there as members of a group with another.
     pub fn open(wanted: Wanted, process: u32, cpu: i32, group: Option<&Event>) -> Result<Event> {
@@ -117,14 +141,7 @@ impl Event {
             (attributes.has, attributes.registers, attributes.stack) = (HAS, if ARM { 1 << 30 } else { 0 }, if ARM { 0 } else { 8 });
         }
         let group = group.map_or(-1, |event| event.file.as_raw_fd());
-        const CLOSE_ON_EXEC: c_long = 8;
-        // SAFETY: the structure has the size that it says.
-        let file = unsafe { syscall(PERF_EVENT_OPEN, &attributes as *const Attributes, process as c_long, cpu as c_long, group as c_long, CLOSE_ON_EXEC) };
-        if file < 0 {
-            return Err(Error::last_os_error());
-        }
-        // SAFETY: the file was just opened, and nobody else has it.
-        let file = unsafe { File::from_raw_fd(file as c_int) };
+        let file = Event::of(&attributes, process, cpu, group)?;
         let ring = (wanted.every > 0 && cpu >= 0).then(|| Ring::of(&file)).transpose()?;
         Ok(Event { file, ring })
     }
@@ -206,6 +223,15 @@ mod tests {
         // Half of the time, something else was counted.
         assert_eq!(on(3, 30).and(on(2, 20)).whole(), Some(10.0));
         assert_eq!(on(0, 0).and(on(0, 0)).whole(), None);
+    }
+
+    #[test]
+    fn counts_a_process_that_is_not_there_yet() {
+        // Page faults, which a virtual computer has too. A container can forbid to ask.
+        let Ok(mut faults) = Event::of_next(Wanted { kind: 1, event: 2, every: 0, kernel: true }) else { return };
+        assert_eq!(faults.count().unwrap().count, 0);
+        assert!(std::process::Command::new("true").status().unwrap().success());
+        assert!(faults.count().unwrap().count > 10);
     }
 
     #[test]

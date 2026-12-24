@@ -28,6 +28,7 @@
 
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <signal.h>
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
@@ -76,11 +77,18 @@ extern __typeof__(pthread_mutex_lock) __real_pthread_mutex_lock;
 extern __typeof__(pthread_mutex_unlock) __real_pthread_mutex_unlock;
 extern __typeof__(pthread_cond_wait) __real_pthread_cond_wait;
 extern __typeof__(pthread_cond_timedwait) __real_pthread_cond_timedwait;
+#ifdef AMY_PATH
+extern __typeof__(pthread_cond_signal) __real_pthread_cond_signal;
+extern __typeof__(pthread_cond_broadcast) __real_pthread_cond_broadcast;
+#endif
 extern __typeof__(exit) __real_exit;
 extern __typeof__(_exit) __real__exit;
 #ifdef AMY_COPIES
 extern __typeof__(memcpy) __real_memcpy;
 extern __typeof__(memmove) __real_memmove;
+// Clang calls these for large structs as well. The linker would lead such a call to the functions here, which then wait for a
+// lock that their own thread has.
+__asm__(".set memcpy, __real_memcpy\n.set memmove, __real_memmove");
 #endif
 #endif
 
@@ -95,7 +103,7 @@ typedef _Atomic uint64_t shared;
 
 enum { MAGIC, PID, BEGIN, END, MAIN, OWN_CPU, TICKS, INTERVAL, RATE, LOST_STACKS, LOST_THREADS, LOST_BLOCKS, CUT_STACKS, THREADS_USED,
        ADDRESSES_USED, LIVE, PEAK, PEAK_AT, UNKNOWN_FREES, COUNTS_SIZE, FAILED, OWN_CODE, OWN_CODE_END, OWN_SYSTEM, OWN_SWITCHES,
-       OWN_FORCED, MOMENTS_USED, UNSEEN, UNSEEN_WALL, MOMENTS = 64, HEADER = 2048 };
+       OWN_FORCED, MOMENTS_USED, UNSEEN, UNSEEN_WALL, NOTES_USED, STACK_SIZE, MOMENTS = 64, HEADER = 2048 };
 
 // What there was by a moment, from the beginning. There are always enough of them and never too many.
 enum { WHEN, CPU_BY_THEN, BUSY_BY_THEN, LIVE_THEN, ALLOCATED_BY_THEN, MOMENT = 8, MOST_MOMENTS = 128 };
@@ -105,14 +113,23 @@ enum { WHEN, CPU_BY_THEN, BUSY_BY_THEN, LIVE_THEN, ALLOCATED_BY_THEN, MOMENT = 8
 // the signal that asks where the thread is. `LATEST` is the processor time of the last sample until it is shared out, and
 // `LATEST_STACK` where that was. The last three are copies that `stacks` does not have yet: of which stack, how many,
 // and their bytes. `SHARED_BY` is how many threads had this place, one after the other. `LATEST_UNSEEN` is the part of
-// `LATEST` in which nobody knows where the thread was.
+// `LATEST` in which nobody knows where the thread was. The last four are for `note`: the light task that the thread is busy with, or 0,
+// the one that stands for the thread itself, what the next call waits for, and whether it brings news from outside.
 enum { ID, STARTED, ENDED, CPU, SAMPLES, ALLOCATIONS, ALLOCATED, FREES, REALLOCATIONS, COPIES, COPIED, READS, READ_BYTES, WRITES,
        WRITTEN, IO_TIME, WAITS, WAITED, LOCKS, LOCKS_WAITED, LOCK_TIME, UNTIL, RANDOM, LOW, HIGH, CPU_BEFORE, DOING, QUEUED, ASKED,
-       LATEST, LATEST_STACK, COPY_STACK, COPY_CALLS, COPY_BYTES, SHARED_BY, LATEST_UNSEEN, THREAD = 40 };
+       LATEST, LATEST_STACK, COPY_STACK, COPY_CALLS, COPY_BYTES, SHARED_BY, LATEST_UNSEEN, TASK, OWN_TASK, AWAITED, NEWS, THREAD = 40 };
 
 // Of each stack. Numbers of allocations count in parts of 256, since each one that is recorded can stand for others.
 enum { HASH, PLACE, CPU_SAMPLES, CPU_TIME, ALLOCS, ALLOC_BYTES, HELD, HELD_BYTES, HELD_AT_PEAK, MOVES, MOVED_BYTES, FREED, FREED_BYTES,
-       CALLS, CALL_BYTES, CALL_TIME, RECORDED, FIRST_TIME, WALL, TEMPORARY, FREED_ELSEWHERE, OTHERS_WAITED, STACK = 24 };
+       CALLS, CALL_BYTES, CALL_TIME, RECORDED, FIRST_TIME, WALL, TEMPORARY, FREED_ELSEWHERE, OTHERS_WAITED,
+       // Only with `AMY_WASTE`, in the order of `WASTE` in `raw.rs`.
+       UNUSED, UNTOUCHED, NEVER_USED, OVERSIZED, ENDED_ARRAYS, WHOLE_COPIES, WHOLE_BYTES, NEEDLESS, NEEDLESS_BYTES, MOVABLE, MOVABLE_BYTES, NEEDLESS_AT_PEAK,
+       ENTRIES, LOST_ENTRIES, MORE_ENTRIES, MORE_HELD,
+#ifdef AMY_WASTE
+       STACK = 40 };
+#else
+       STACK = 24 };
+#endif
 
 // What a stack ends with, if that is a call to the system instead of an address.
 enum { MALLOC = 1, CALLOC, REALLOC, FREE, MEMCPY, MEMMOVE, READ, WRITE, WRITEV, RECV, SEND, ACCEPT, POLL, SLEEP, EVENTS, JOIN, LOCK, WAIT, UNLOCK, SELECT };
@@ -243,7 +260,7 @@ static u64 *register_thread(void) {
   // What the process did before that is not the program's. What others did here before stays.
   me[CPU_BEFORE] = own_cpu() - me[CPU];
   if (!me[STARTED]) me[STARTED] = now();
-  me[DOING] = me[ASKED] = 0;
+  me[DOING] = me[ASKED] = me[TASK] = me[OWN_TASK] = me[AWAITED] = me[NEWS] = 0;
   me[SHARED_BY]++;
   atomic_store((shared *)&me[ENDED], 0);
   pthread_setspecific(key, me);
@@ -406,6 +423,48 @@ static shared *caller(u64 *me, u64 what, void *frame) {
 }
 #define CALLER(me, what) caller(me, what, __builtin_frame_address(0))
 
+// ---- who waits for whom ----
+
+#ifdef AMY_PATH
+// What threads and light tasks waited for and who ended that, for `path.rs`, which goes back from the end. If there is more
+// than fits, the oldest is gone. A cause is always noted before what it leads to, so its number is lower.
+// `BEGAN`: does what was `OFFERED`. `WAITED`: for a call. `ENDED_WAIT`: of whoever waits for this signal, lock or thread. `PARKED`:
+// a light task did, until `MADE_READY`. `JOINED`: waited for a task or a group, until the last one was `OVER`.
+enum { SEEN = 1, BEGAN, OFFERED, WAITED_FOR, ENDED_WAIT, PARKED, MADE_READY, JOINED, OVER, CAME_TO_END };
+enum { NOTES = 1 << 19, NOTED = 0, BEFORE, WHO, WHAT, WHERE, NOTE_SIZE };
+static shared (*notes)[NOTE_SIZE];
+
+// `key` is what the note is about, and `before` when it began.
+static void note(u64 *me, u64 what, u64 key, u64 before, shared *stack) {
+  if (!notes || me == NOBODY) return;
+  shared *note = notes[atomic_fetch_add_explicit(&file->header[NOTES_USED], 1, memory_order_relaxed) % NOTES];
+  // ponytail: when over 256 threads come and go, one can have the number of another that is gone; then the way can lead to that one.
+  u64 who = me[TASK] ? me[TASK] : (me - file->threads[0]) / THREAD + 1;
+  u64 values[] = {now(), before, who, key, (u64)(stack - file->stacks[0]) / STACK << 8 | what};
+  for (int i = 0; i < NOTE_SIZE; i++) atomic_store_explicit(&note[i], values[i], memory_order_relaxed);
+}
+#define NOTE_THAT(me, what, key, before) note(me, what, (u64)(key), before, caller(me, 0, __builtin_frame_address(0)))
+
+// Calls of these are put into the library for tasks, see `path.rs`.
+u64 amy_path_now(void) { return now(); }
+void amy_path_note(u64 what, void *key, u64 before) {
+  if (!file) return;
+  u64 *me = mine();
+  // A socket or the clock has made it ready, and not what this thread did before.
+  NOTE_THAT(me, what, key, what == MADE_READY ? me[NEWS] : before);
+}
+void amy_path_news(u64 are) { if (file) mine()[NEWS] = are; }
+void amy_path_change(void *from, void *to) {
+  if (!file) return;
+  u64 *me = mine();
+  if (!me[OWN_TASK]) me[OWN_TASK] = (u64)from;
+  me[TASK] = (u64)to == me[OWN_TASK] ? 0 : (u64)to;
+}
+#else
+#define note(me, what, key, before, stack)
+#define NOTE_THAT(me, what, key, before)
+#endif
+
 static void sampled(u64 *thread, u64 pc, u64 link, u64 frame, u64 low, u64 high, u64 time) {
   u64 addresses[DEPTH];
   int cut = 0;
@@ -418,6 +477,7 @@ static void sampled(u64 *thread, u64 pc, u64 link, u64 frame, u64 low, u64 high,
   add(&stack[CPU_SAMPLES], 1);
   add(&stack[CPU_TIME], time);
   if (!thread) return;
+  note(thread, SEEN, 0, 0, stack);
   thread[SAMPLES]++, thread[CPU] += time;
   thread[LATEST_STACK] = (stack - file->stacks[0]) / STACK;
   atomic_fetch_add((shared *)&thread[LATEST], time);
@@ -676,6 +736,20 @@ struct Block {
   u64 address, size;
   // Who allocated it, and how many allocations that thread had made by then.
   uint32_t stack, weight, thread, born;
+#ifdef AMY_WASTE
+  struct Origin {
+    // Tells blocks apart that had the same address, and stays the same when a block grows.
+    u64 number;
+    // The block that this one was filled from: the number of the copy, how many bytes, their hash, how much the other one used,
+    // and which stack asked.
+    u64 from, from_number, copy, copied, hash, from_used, stack;
+    // The same for the last copy that was made of this one.
+    u64 given_copy, given, given_hash, given_used;
+    // The last look at all blocks that saw this one, how much of it had memory and was free, the most that its array had used
+    // by then, and the most since the look before.
+    u64 seen, free, used, lately;
+  } origin;
+#endif
 };
 // Which recorded allocations are not freed yet, in parts, so that threads rarely meet at a lock.
 static struct Part {
@@ -759,6 +833,267 @@ static struct Block forget(u64 address) {
   return found;
 }
 
+#ifdef AMY_WASTE
+// ---- waste: room that no array used, and copies that nobody needed ----
+
+// Each block has this behind it: how many bytes of it are in use and were at most, the size of an item, and how many bytes
+// were in use once and then not any more. Arrays and maps write it themselves, see `amy_use` in `amy_codegen`. In any other
+// block, the first two are negative, and in one of a map, `item` is.
+struct Use { int64_t now, most, item, lost; };
+#define BEHIND sizeof(struct Use)
+
+typedef struct Use __attribute__((aligned(1))) AnyUse;
+
+static struct Use use_of(u64 address, u64 size) {
+  struct Use use;
+  __builtin_memcpy_inline(&use, (void *)(address + size), BEHIND);
+  return use;
+}
+
+static inline void *unused(void *memory, u64 size) {
+  if (memory) *(AnyUse *)((char *)memory + size) = (struct Use){-1, -1, 0, 0};
+  return memory;
+}
+
+static u64 hash_of(u64 address, u64 size) {
+  u64 hash = size, at = 0;
+  for (; at + 8 <= size; at += 8) hash = (hash ^ *(u64 __attribute__((aligned(1))) *)(address + at)) * 0x9e3779b97f4a7c15ull, hash ^= hash >> 32;
+  for (; at < size; at++) hash = (hash ^ *(uint8_t *)(address + at)) * 0x9e3779b97f4a7c15ull;
+  return hash | 1;
+}
+
+// Calls for the block at this address with its part locked, so that it stays, if there is one.
+#define WITH_BLOCK(block, at, what)                                                      \
+  if (atomic_load_explicit(alike(at), memory_order_relaxed)) {                           \
+    struct Part *part = part_of(at);                                                     \
+    u64 mask = part->room - 1, i = spread(at) >> 20 & mask;                              \
+    while (part->room && part->blocks[i].address && part->blocks[i].address != at) i = i + 1 & mask; \
+    if (part->room && part->blocks[i].address) {                                         \
+      struct Block *block = &part->blocks[i];                                            \
+      what;                                                                              \
+    }                                                                                    \
+    let_go(part);                                                                        \
+  }
+
+// The last copies of originals that ended and had not changed since. One that ended long ago gives its place to another.
+enum { ENDED_ORIGINALS = 1 << 16 };
+static shared ended_originals[ENDED_ORIGINALS];
+
+static void note_copy(u64 to, u64 from, u64 size, u64 stack) {
+  struct Origin origin = {0};
+  if (!size || to == from || !atomic_load_explicit(alike(to), memory_order_relaxed)) return;
+  WITH_BLOCK(source, from, ({
+    struct Use use = use_of(from, source->size);
+    if (use.now >= (int64_t)size) {
+      static shared copies;
+      origin = (struct Origin){.from = from, .from_number = source->origin.number, .copy = atomic_fetch_add(&copies, 1) + 1, .copied = size, .hash = hash_of(from, size), .from_used = use.now, .stack = stack};
+      source->origin.given_copy = origin.copy, source->origin.given = size, source->origin.given_hash = origin.hash, source->origin.given_used = use.now;
+    }
+  }));
+  if (!origin.from) return;
+  WITH_BLOCK(copy, to, ({
+    origin.number = copy->origin.number, origin.seen = copy->origin.seen, origin.free = copy->origin.free, origin.used = copy->origin.used, origin.lately = copy->origin.lately;
+    origin.given_copy = copy->origin.given_copy, origin.given = copy->origin.given, origin.given_hash = copy->origin.given_hash, origin.given_used = copy->origin.given_used;
+    copy->origin = origin;
+    add(&file->stacks[stack][WHOLE_COPIES], 1), add(&file->stacks[stack][WHOLE_BYTES], size);
+  }));
+}
+
+static shared looks, looked_at;
+
+// Before the memory of an array goes, or at the end of the program: how much of it was never used, and whether it had to be
+// a copy.
+static void ends(struct Block block, uint32_t thread) {
+  struct Origin origin = block.origin;
+  struct Use use = use_of(block.address, block.size);
+  if (use.now < 0) return;
+  shared *stack = file->stacks[block.stack];
+  if (use.item) add(&stack[ENTRIES], use.now / llabs(use.item)), add(&stack[LOST_ENTRIES], use.lost / llabs(use.item));
+  // Maps have a rule of their own for how much room they take, and nobody can change it.
+  if (use.item < 0) return;
+  int at_peak = origin.seen && origin.seen == atomic_load(&looks);
+  // An array that doubles when it is full has up to half of its room left. One that is empty at the peak, but was not shortly
+  // before or later, is a buffer and needs its room.
+  u64 most = (u64)use.most > origin.used ? use.most : origin.used, used = (u64)use.most > origin.lately ? use.most : origin.lately;
+  add(&stack[ENDED_ARRAYS], 1);
+  if (block.size > 2 * most) add(&stack[OVERSIZED], 1), add(&stack[NEVER_USED], block.size - most);
+  if (at_peak && block.size > 2 * used) add(&stack[UNUSED], origin.free < block.size - used ? origin.free : block.size - used);
+  if (origin.given) {
+    int same = origin.given_used == (u64)use.now && hash_of(block.address, origin.given) == origin.given_hash;
+    if (same) atomic_store(&ended_originals[origin.given_copy % ENDED_ORIGINALS], origin.given_copy);
+  }
+  // What another thread gives back was sent there.
+  if (!origin.from || block.thread != thread) return;
+  int there = 0, same = 0;
+  WITH_BLOCK(source, origin.from, ({
+    there = source->origin.number == origin.from_number;
+    same = there && source->thread == thread && use_of(source->address, source->size).now == (int64_t)origin.from_used && hash_of(origin.from, origin.copied) == origin.hash;
+  }));
+  shared *copier = file->stacks[origin.stack];
+  if (there) {
+    if (!same || (u64)use.now != origin.copied || hash_of(block.address, origin.copied) != origin.hash) return;
+    add(&copier[NEEDLESS], 1), add(&copier[NEEDLESS_BYTES], origin.copied);
+    if (at_peak) add(&copier[NEEDLESS_AT_PEAK], block.size);
+  } else {
+    // Only the last copy, and only one of the whole: any other was followed by one more look at the original.
+    if (origin.copied != origin.from_used || atomic_load(&ended_originals[origin.copy % ENDED_ORIGINALS]) != origin.copy) return;
+    add(&copier[MOVABLE], 1), add(&copier[MOVABLE_BYTES], origin.copied);
+  }
+}
+
+// Bytes of whole pages that nobody touched, so that they have no memory.
+static u64 untouched(u64 from, u64 to) {
+  u64 page = getpagesize(), count = 0;
+#ifdef __APPLE__
+  int there[256];
+#else
+  unsigned char there[256];
+#endif
+  from = (from + page - 1) / page * page, to = to / page * page;
+  for (u64 pages; from < to; from += pages * page) {
+    pages = (to - from) / page < 256 ? (to - from) / page : 256;
+#ifdef __APPLE__
+    // To `mincore`, new pages are there already.
+    mach_vm_size_t asked = pages;
+    if (mach_vm_page_range_query(mach_task_self(), from, pages * page, (mach_vm_address_t)there, &asked) || asked != pages) break;
+#else
+    if (mincore((void *)from, pages * page, there)) break;
+#endif
+    for (u64 i = 0; i < pages; i++) count += !there[i];
+  }
+  return count * page;
+}
+
+static void for_all_blocks(void (*what)(struct Block *, u64), u64 with) {
+  for (u64 i = 0; i < 64; i++) {
+    struct Part *part = &parts[i];
+    while (atomic_flag_test_and_set_explicit(&part->held, memory_order_acquire)) sched_yield();
+    for (u64 at = 0; at < part->room; at++)
+      if (part->blocks[at].address) what(&part->blocks[at], with);
+    let_go(part);
+  }
+}
+
+static void weigh(struct Block *block, u64 look) {
+  block->origin.seen = look;
+  shared *stack = file->stacks[block->stack];
+  struct Use use = use_of(block->address, block->size);
+  u64 end = block->address + block->size, without = untouched(block->address + (use.now < 0 ? 0 : use.now), end);
+  add(&stack[UNTOUCHED], without);
+  if (use.now < 0 || use.item < 0) return;
+  block->origin.free = block->size - use.now - without;
+  block->origin.lately = use.most;
+  if ((u64)use.most > block->origin.used) block->origin.used = use.most;
+  // From here on, the most that it still needs.
+  ((AnyUse *)end)->most = use.now;
+}
+
+// Called before anything is freed. If the program never held more than now, this is what it holds at its peak, unless that
+// is hardly more than the last time.
+static void look_at_peak(int at_end) {
+  u64 peak = atomic_load(&file->header[PEAK]), last = atomic_load(&looked_at);
+  if (atomic_load(&file->header[LIVE]) < peak || peak < last + (at_end ? 1 : last / 32 + 4096) || atomic_flag_test_and_set(&picturing)) return;
+  atomic_store(&looked_at, peak);
+  u64 used = atomic_load(&allocators_used), look = atomic_fetch_add(&looks, 1) + 1;
+  for (u64 i = 0; i < MAX_STACKS; i++) atomic_store_explicit(&file->stacks[i][NEEDLESS_AT_PEAK], 0, memory_order_relaxed);
+  for (u64 i = 0; i < used && i < MAX_STACKS; i++) {
+    shared *stack = file->stacks[atomic_load(&allocators[i])];
+    atomic_store(&stack[UNUSED], 0), atomic_store(&stack[UNTOUCHED], 0);
+  }
+  for_all_blocks(weigh, look);
+  atomic_flag_clear(&picturing);
+}
+
+// Looks at regular distances, for which the clock is how much the program has allocated: how many entries the arrays and maps
+// of each stack have, how many bytes it holds, and how many arrays and maps there are.
+enum { MARKS = 16, SERIES = 3 };
+static u64 marks[MARKS][SERIES][MAX_STACKS];
+static u64 marked, distance = 1 << 16;
+static shared clock_bytes, next_mark = 1 << 16;
+static atomic_flag marking;
+static void count_entries(struct Block *block, u64 mark) {
+  struct Use use = use_of(block->address, block->size);
+  if (use.now > 0 && use.item) marks[mark][0][block->stack] += use.now / llabs(use.item), marks[mark][2][block->stack]++;
+}
+
+static u64 stacks_known(void) {
+  u64 used = atomic_load(&allocators_used);
+  return used < MAX_STACKS ? used : MAX_STACKS;
+}
+
+static void mark(u64 size) {
+  if (atomic_fetch_add_explicit(&clock_bytes, size, memory_order_relaxed) + size < atomic_load_explicit(&next_mark, memory_order_relaxed)) return;
+  if (atomic_flag_test_and_set(&marking)) return;
+  u64 used = stacks_known();
+  if (marked == MARKS) {
+    // Every second one is enough from now on.
+    for (u64 i = 0; i < MARKS / 2; i++)
+      for (u64 j = 0; j < used; j++)
+        for (u64 of = 0, stack = atomic_load(&allocators[j]); of < SERIES; of++) marks[i][of][stack] = marks[2 * i + 1][of][stack];
+    marked /= 2, distance *= 2;
+  }
+  for (u64 i = 0; i < used; i++) {
+    u64 stack = atomic_load(&allocators[i]);
+    marks[marked][0][stack] = marks[marked][2][stack] = 0, marks[marked][1][stack] = atomic_load(&file->stacks[stack][HELD_BYTES]);
+  }
+  for_all_blocks(count_entries, marked++);
+  atomic_store(&next_mark, atomic_load(&clock_bytes) + distance);
+  atomic_flag_clear(&marking);
+}
+
+// What never got less, and still got more in nearly every distance of the second half, in which the program also did much that
+// is gone again. A program that only builds something large allocates little more than that.
+static void judge_growth(void) {
+  enum { ENOUGH = 10 };
+  u64 used = stacks_known(), half = marked / 2, all = 0;
+  if (marked < MARKS / 2) return;
+  for (u64 i = 0; i < used; i++) {
+    u64 stack = atomic_load(&allocators[i]);
+    for (u64 of = 0; of < 2; of++) {
+      u64 rises = 0, before = 0, falls = 0;
+      for (u64 at = 0; at < marked; at++) {
+        u64 now = marks[at][of][stack];
+        falls += now < before, rises += at > half && now > before, before = now;
+      }
+      if (falls || !rises) continue;
+      u64 more = before - marks[half][of][stack];
+      if (of) {
+        atomic_store(&file->stacks[stack][MORE_HELD], more), all += more;
+        continue;
+      }
+      // Memory grows in steps, but entries do not. More arrays of the same size are no array that grows.
+      u64 had = marks[half][0][stack], were = marks[half][2][stack], are = marks[marked - 1][2][stack];
+      if (rises * 4 < (marked - 1 - half) * 3 || !were || are > were && more * were < 2 * (are - were) * had) continue;
+      atomic_store(&file->stacks[stack][MORE_ENTRIES], more);
+    }
+  }
+  if (all * ENOUGH > distance * (marked - 1 - half))
+    for (u64 i = 0; i < used; i++) atomic_store(&file->stacks[atomic_load(&allocators[i])][MORE_ENTRIES], 0);
+}
+
+// Blocks that are never freed end with the program. Each is judged by itself, without the lock of its part.
+static struct Block *left;
+static u64 left_count;
+static void collect_left(struct Block *block, u64 room) { if (left_count < room) left[left_count++] = *block; }
+static void end_all(u64 *me) {
+  judge_growth();
+  look_at_peak(1);
+  u64 room = 0;
+  for (u64 i = 0; i < 64; i++) room += parts[i].used;
+  if (!room) return;
+  left = mmap(NULL, room * sizeof(struct Block), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (left == MAP_FAILED) return;
+  for_all_blocks(collect_left, room);
+  uint32_t thread = (me - file->threads[0]) / THREAD;
+  for (u64 i = 0; i < left_count; i++) ends(left[i], thread);
+}
+#else
+#define BEHIND 0
+#define unused(memory, size) memory
+#define note_copy(to, from, size, stack) (void)stack
+#define mark(size) (void)0
+#endif
+
 static u64 bytes_of(struct Block block) { return block.size * block.weight / WHOLE; }
 
 static void picture(u64 held) {
@@ -799,7 +1134,7 @@ static void release(u64 *me, struct Block block, void *frame) {
 
 // `before` is the size of the block that this one takes the place of, or `NEW`.
 #define NEW (~0ull)
-static __attribute__((noinline)) void record(u64 *me, u64 what, void *frame, void *memory, u64 size, u64 weight, u64 before, int moved) {
+static __attribute__((noinline)) void record(u64 *me, u64 what, void *frame, void *memory, u64 size, u64 weight, u64 before, int moved, const struct Block *was) {
   // Something that is not watched, such as a library, gave this memory back before.
   struct Block gone = forget((u64)memory);
   if (gone.address) release(me, gone, NULL), add(&file->header[UNKNOWN_FREES], 1);
@@ -813,7 +1148,15 @@ static __attribute__((noinline)) void record(u64 *me, u64 what, void *frame, voi
   add(&stack[ALLOC_BYTES], size * weight / WHOLE);
   if (before != NEW) add(&stack[MOVES], weight);
   if (before != NEW && moved) add(&stack[MOVED_BYTES], (before < size ? before : size) * weight / WHOLE);
-  hold((struct Block){(u64)memory, size, number, weight, (me - file->threads[0]) / THREAD, me[ALLOCATIONS]});
+  struct Block block = {(u64)memory, size, number, weight, (me - file->threads[0]) / THREAD, me[ALLOCATIONS]};
+#ifdef AMY_WASTE
+  static shared numbers;
+  // It was full, so all of its room was needed.
+  if (was) block.origin = was->origin, block.origin.free = block.origin.used = block.origin.lately = 0;
+  else block.origin.number = atomic_fetch_add(&numbers, 1) + 1;
+#endif
+  hold(block);
+  mark(size);
 }
 
 // The points at which one is recorded have distances of `rate` bytes on average. What an allocation has beyond a point
@@ -844,7 +1187,7 @@ static inline u64 due(u64 *me, u64 size) {
 static inline void *taken(u64 *me, u64 what, void *frame, void *memory, u64 size) {
   me[ALLOCATIONS]++, me[ALLOCATED] += size;
   u64 weight = memory ? due(me, size) : 0;
-  if (weight) record(me, what, frame, memory, size, weight, NEW, 0);
+  if (weight) record(me, what, frame, memory, size, weight, NEW, 0, NULL);
   return memory;
 }
 
@@ -859,26 +1202,33 @@ static inline void *taken(u64 *me, u64 what, void *frame, void *memory, u64 size
   NOTE(me, 0)
 
 void *OWN(malloc)(size_t size) {
-  if (!file) return REAL(malloc)(size);
+  if (!file) return unused(REAL(malloc)(size + BEHIND), size);
   u64 *me = mine();
-  DURING(me, MALLOC, void *memory = REAL(malloc)(size));
+  DURING(me, MALLOC, void *memory = REAL(malloc)(size + BEHIND));
+  unused(memory, size);
   return taken(me, MALLOC, __builtin_frame_address(0), memory, size);
 }
 
 void *OWN(calloc)(size_t count, size_t size) {
-  if (!file) return REAL(calloc)(count, size);
+#ifdef AMY_WASTE
+  if (size && count > (~0ull >> 1) / size) return NULL;
+  size *= count, count = 1;
+#endif
+  if (!file) return unused(REAL(calloc)(count, size + BEHIND), size);
   // If this is too much for a number, there is no memory either.
   u64 *me = mine();
-  DURING(me, CALLOC, void *memory = REAL(calloc)(count, size));
+  DURING(me, CALLOC, void *memory = REAL(calloc)(count, size + BEHIND));
+  unused(memory, size);
   return taken(me, CALLOC, __builtin_frame_address(0), memory, count * size);
 }
 
 void *OWN(realloc)(void *memory, size_t size) {
-  if (!file) return REAL(realloc)(memory, size);
+  if (!file) return unused(REAL(realloc)(memory, size + BEHIND), size);
   u64 *me = mine();
   void *frame = __builtin_frame_address(0);
   if (!memory) {
-    DURING(me, MALLOC, void *result = REAL(realloc)(NULL, size));
+    DURING(me, MALLOC, void *result = REAL(realloc)(NULL, size + BEHIND));
+    unused(result, size);
     return taken(me, MALLOC, frame, result, size);
   }
   me[REALLOCATIONS]++, me[ALLOCATED] += size;
@@ -889,13 +1239,19 @@ void *OWN(realloc)(void *memory, size_t size) {
   // many others would otherwise do so for as many large ones once it has grown.
   u64 weight = due(me, size);
   u64 before = old.address ? old.size : weight ? malloc_size(memory) : 0;
-  DURING(me, REALLOC, void *result = REAL(realloc)(memory, size));
+#ifdef AMY_WASTE
+  struct Use use = old.address ? use_of(old.address, old.size) : (struct Use){-1, -1, 0, 0};
+#endif
+  DURING(me, REALLOC, void *result = REAL(realloc)(memory, size + BEHIND));
+#ifdef AMY_WASTE
+  if (result) *(AnyUse *)((char *)result + size) = use;
+#endif
   if (!result && size) {
     if (old.address) remember(old);
     return NULL;
   }
   if (old.address) release(me, old, NULL);
-  if (result && weight) record(me, REALLOC, frame, result, size, weight, before, result != memory);
+  if (result && weight) record(me, REALLOC, frame, result, size, weight, before, result != memory, old.address ? &old : NULL);
   return result;
 }
 
@@ -903,15 +1259,21 @@ void OWN(free)(void *memory) {
   if (!file || !memory) return REAL(free)(memory);
   u64 *me = mine();
   me[FREES]++;
+#ifdef AMY_WASTE
+  look_at_peak(0);
+#endif
   struct Block block = forget((u64)memory);
+#ifdef AMY_WASTE
+  if (block.address) ends(block, (me - file->threads[0]) / THREAD);
+#endif
   if (block.address) release(me, block, __builtin_frame_address(0));
   else if (!rate) add(&file->header[UNKNOWN_FREES], 1);
   DURING(me, FREE, REAL(free)(memory));
 }
 
 #ifdef AMY_COPIES
-static inline void copied(u64 what, void *frame, u64 size) {
-  if (!file) return;
+static inline u64 copied(u64 what, void *frame, u64 size) {
+  if (!file) return 0;
   u64 *me = mine();
   me[COPIES]++, me[COPIED] += size;
   // There can be very many, and threads that write to the same place wait for each other. So each keeps its own until it
@@ -919,7 +1281,7 @@ static inline void copied(u64 what, void *frame, u64 size) {
   u64 stack = (caller(me, what, frame) - file->stacks[0]) / STACK;
   if (me == NOBODY) {
     add(&file->stacks[stack][CALLS], 1), add(&file->stacks[stack][CALL_BYTES], size);
-    return;
+    return stack;
   }
   if (stack != me[COPY_STACK]) {
     shared *before = file->stacks[me[COPY_STACK]];
@@ -929,15 +1291,18 @@ static inline void copied(u64 what, void *frame, u64 size) {
     me[COPY_STACK] = stack;
   }
   me[COPY_CALLS]++, me[COPY_BYTES] += size;
+  return stack;
 }
 
 void *OWN(memcpy)(void *to, const void *from, size_t size) {
-  copied(MEMCPY, __builtin_frame_address(0), size);
+  u64 stack = copied(MEMCPY, __builtin_frame_address(0), size);
+  if (file) note_copy((u64)to, (u64)from, size, stack);
   return REAL(memcpy)(to, from, size);
 }
 
 void *OWN(memmove)(void *to, const void *from, size_t size) {
-  copied(MEMMOVE, __builtin_frame_address(0), size);
+  u64 stack = copied(MEMMOVE, __builtin_frame_address(0), size);
+  if (file) note_copy((u64)to, (u64)from, size, stack);
   return REAL(memmove)(to, from, size);
 }
 #endif
@@ -955,8 +1320,18 @@ static void called(u64 *me, u64 what, void *frame, u64 begin, int64_t bytes, int
   if (size && bytes > 0) add(&stack[CALL_BYTES], bytes);
   add(&stack[CALL_TIME], time);
   if (me == file->threads[0]) add(&stack[FIRST_TIME], time);
+#ifdef AMY_PATH
+  // Short ones are part of the work.
+  if (me[AWAITED] || time > 20000) note(me, WAITED_FOR, me[AWAITED], begin, stack);
+  me[AWAITED] = 0;
+#endif
   errno = before;
 }
+#ifdef AMY_PATH
+#define AWAITS(what) if (file) mine()[AWAITED] = (u64)(what)
+#else
+#define AWAITS(what)
+#endif
 
 #define WATCHED(type, what, call, count, size)                                \
   u64 *me = mine(), begin = now();                                            \
@@ -1045,15 +1420,31 @@ unsigned OWN(sleep)(unsigned time) {
   struct timespec more = {time, 0}, *left = NULL;
   WATCHED(unsigned, SLEEP, SLEEP_FOR(more, left) ? (unsigned)(more.tv_sec + (more.tv_nsec >= 500000000)) : 0, WAITS, 0);
 }
-int OWN(pthread_join)(pthread_t thread, void **result_) { CALLED(int, JOIN, REAL(pthread_join)(thread, result_), WAITS, 0); }
+int OWN(pthread_join)(pthread_t thread, void **result_) {
+  // Threads of the library without work end when it tells them to, so what they did last is not what this waits for.
+  AWAITS(mine()[NEWS] ? 0 : (u64)thread);
+  CALLED(int, JOIN, REAL(pthread_join)(thread, result_), WAITS, 0);
+}
 static inline void gives_back(u64 *me, const pthread_mutex_t *lock, void *frame);
 int OWN(pthread_cond_wait)(pthread_cond_t *signal, pthread_mutex_t *lock) {
   if (file) gives_back(mine(), lock, __builtin_frame_address(0));
+  AWAITS(signal);
   CALLED(int, WAIT, REAL(pthread_cond_wait)(signal, lock), WAITS, 0);
 }
+#ifdef AMY_PATH
+int OWN(pthread_cond_signal)(pthread_cond_t *signal) {
+  if (file) NOTE_THAT(mine(), ENDED_WAIT, signal, 0);
+  return REAL(pthread_cond_signal)(signal);
+}
+int OWN(pthread_cond_broadcast)(pthread_cond_t *signal) {
+  if (file) NOTE_THAT(mine(), ENDED_WAIT, signal, 0);
+  return REAL(pthread_cond_broadcast)(signal);
+}
+#endif
 #ifdef __APPLE__
 int OWN(pthread_cond_timedwait_relative_np)(pthread_cond_t *signal, pthread_mutex_t *lock, const struct timespec *time) {
   if (file) gives_back(mine(), lock, __builtin_frame_address(0));
+  AWAITS(signal);
   CALLED(int, WAIT, REAL(pthread_cond_timedwait_relative_np)(signal, lock, time), WAITS, 0);
 }
 int OWN(kevent)(int queue, const struct kevent *changes, int changed, struct kevent *events, int room, const struct timespec *time) {
@@ -1064,6 +1455,7 @@ int OWN(kevent)(int queue, const struct kevent *changes, int changed, struct kev
 #else
 int OWN(pthread_cond_timedwait)(pthread_cond_t *signal, pthread_mutex_t *lock, const struct timespec *until) {
   if (file) gives_back(mine(), lock, __builtin_frame_address(0));
+  AWAITS(signal);
   CALLED(int, WAIT, REAL(pthread_cond_timedwait)(signal, lock, until), WAITS, 0);
 }
 int OWN(epoll_wait)(int queue, struct epoll_event *events, int room, int time) {
@@ -1123,7 +1515,9 @@ static inline void gives_back(u64 *me, const pthread_mutex_t *mutex, void *frame
   struct Contended *lock = of_lock(mutex);
   if (!atomic_load_explicit(&lock->waiting, memory_order_relaxed)) return;
   u64 owed = settle(lock, 0, 0);
-  add(&caller(me, UNLOCK, frame)[OTHERS_WAITED], owed);
+  shared *stack = caller(me, UNLOCK, frame);
+  add(&stack[OTHERS_WAITED], owed);
+  note(me, ENDED_WAIT, (u64)mutex, 0, stack);
 }
 
 int OWN(pthread_mutex_lock)(pthread_mutex_t *lock) {
@@ -1143,6 +1537,7 @@ int OWN(pthread_mutex_lock)(pthread_mutex_t *lock) {
   add(&stack[CALLS], 1);
   add(&stack[CALL_TIME], time);
   if (me == file->threads[0]) add(&stack[FIRST_TIME], time);
+  note(me, WAITED_FOR, (u64)lock, begin, stack);
   return result;
 }
 
@@ -1158,15 +1553,19 @@ struct Start {
 
 static void *run_thread(void *it) {
   struct Start start = *(struct Start *)it;
+  NOTE_THAT(mine(), BEGAN, it, 0);
   REAL(free)(it);
   mine();
-  return start.run(start.argument);
+  void *result = start.run(start.argument);
+  NOTE_THAT(mine(), ENDED_WAIT, pthread_self(), 0);
+  return result;
 }
 
 int OWN(pthread_create)(pthread_t *thread, const pthread_attr_t *attributes, void *(*run)(void *), void *argument) {
   struct Start *start = file ? REAL(malloc)(sizeof(struct Start)) : NULL;
   if (!start) return REAL(pthread_create)(thread, attributes, run, argument);
   *start = (struct Start){run, argument};
+  NOTE_THAT(mine(), OFFERED, start, 0);
   int result = REAL(pthread_create)(thread, attributes, run_thread, start);
   if (result) REAL(free)(start);
   return result;
@@ -1200,6 +1599,9 @@ void amy_profile_begin(void *main, void *counts, u64 counts_size) {
   unsetenv("AMY_PROFILE_HOLD");
   parent = getppid();
   u64 size = (sizeof(struct File) + PAGE - 1) / PAGE * PAGE;
+#ifdef AMY_PATH
+  counts_size = NOTES * NOTE_SIZE * sizeof(u64); // There are no other counts in such a program.
+#endif
   if (target < 0 || ftruncate(target, size + counts_size)) return;
 #ifndef __APPLE__
   // If there is no room on the disk, the first use of a page would end the program.
@@ -1207,7 +1609,13 @@ void amy_profile_begin(void *main, void *counts, u64 counts_size) {
 #endif
   struct File *mapped = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, target, 0);
   if (mapped == MAP_FAILED || pthread_key_create(&key, thread_ended)) return;
+#ifdef AMY_PATH
+  notes = mmap(NULL, counts_size, PROT_READ | PROT_WRITE, MAP_SHARED, target, size);
+  if (notes == MAP_FAILED) return;
+  counts = notes;
+#else
   if (counts_size && mmap(counts, counts_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, target, size) == MAP_FAILED) return;
+#endif
 #ifndef __APPLE__
   // Without this, the signal of the first timer would end the program.
   if (sigaction(LOOK, &asking, NULL)) return;
@@ -1220,6 +1628,7 @@ void amy_profile_begin(void *main, void *counts, u64 counts_size) {
   atomic_store(&file->header[INTERVAL], INTERVAL_NS);
   atomic_store(&file->header[RATE], rate);
   atomic_store(&file->header[COUNTS_SIZE], counts_size);
+  atomic_store(&file->header[STACK_SIZE], STACK);
   // From the first function here to the last. Clang puts static ones after the first that uses them.
   atomic_store(&file->header[OWN_CODE], (u64)OWN(malloc));
   atomic_store(&file->header[OWN_CODE_END], (u64)OWN(_exit) + 64);
@@ -1248,12 +1657,16 @@ void amy_profile_end(void) {
   if (held) atomic_store(&held->header[END], now());
   if (!file || atomic_exchange(&over, 1)) return;
   u64 *me = mine();
+  NOTE_THAT(me, CAME_TO_END, 0, 0);
   thread_ended(me);
   SET_SELF(me); // What it still does is not one more thread.
   u64 used = atomic_load(&file->header[THREADS_USED]);
   for (u64 i = 0; i < used && i < MAX_THREADS; i++)
     if (!file->threads[i][ENDED]) add_queued(file->threads[i]);
   atomic_store(&file->header[END], now());
+#ifdef AMY_WASTE
+  end_all(me);
+#endif
   // `amy load` gives the memory of this code back once the program is over, so nobody may be in it by then.
 #ifndef __APPLE__
   signal(LOOK, SIG_IGN); // Threads that go on still have their timers.

@@ -119,6 +119,8 @@ pub struct Program {
     pub outside: usize,
     /// What has to run first for the program to say that its stack is full.
     pub watch: usize,
+    /// Why the compiler copies the texts at these places.
+    pub copied: Vec<(Span, Why)>,
     /// Whether the program can have more than one thread: anything takes the address of a function for another thread,
     /// which is how the standard library starts them, or C can call its functions.
     pub starts_threads: bool,
@@ -222,6 +224,7 @@ impl Entry {
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
 pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
     let mut implied = Set::default();
+    let mut copied = Map::default();
     let (c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
         let (mut c, needed, mains) = timed("round of checking*", round, || {
@@ -229,6 +232,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
             let (needed, mains) = c.run(entries, tests);
             (c, needed, mains)
         });
+        copied.extend(std::mem::take(&mut c.copied));
         match c.outcome() {
             Ok(errors) if errors.is_empty() => break (c, needed, mains),
             Ok(errors) => return Err(errors),
@@ -245,7 +249,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, starts_threads })
+    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, copied: copied.into_iter().collect(), starts_threads })
 }
 
 struct Checker<'a> {
@@ -304,6 +308,7 @@ struct Checker<'a> {
     implied: Set<Implied>,
     /// What this attempt adds to that.
     found: Set<Implied>,
+    copied: Map<Span, Why>,
     /// Types that `complete` is done with.
     completed: Vec<bool>,
     starts_threads: bool,
@@ -330,6 +335,16 @@ enum Implied {
     Fails(Span),
     /// A function uses the array or struct declared here, so it is a table.
     Table(Span),
+}
+
+/// Why the compiler copies a text that the program only names.
+#[derive(Clone, Copy)]
+pub struct Why {
+    pub reason: &'static str,
+    /// The other place that is to blame, if one is.
+    pub other: Option<Span>,
+    /// Whether whoever gets the copy could borrow the text instead, without a change of what the program does.
+    pub can_borrow: bool,
 }
 
 /// `const limit = 100` outside of functions.
@@ -544,6 +559,7 @@ impl<'a> Checker<'a> {
             endless: None,
             implied,
             found: Set::default(),
+            copied: Map::default(),
             completed: Vec::new(),
             starts_threads: false,
             links: Vec::new(),
@@ -620,6 +636,15 @@ impl<'a> Checker<'a> {
         let new = !self.implied.contains(&implied);
         if new {
             self.found.insert(implied);
+        }
+        new
+    }
+
+    /// The same for a text that has to be a copy.
+    fn imply_copy(&mut self, implied: Implied, reason: &'static str, other: Span, can_borrow: bool) -> bool {
+        let new = self.imply(implied);
+        if new {
+            self.copied.entry(implied.span()).or_insert(Why { reason, other: Some(other), can_borrow });
         }
         new
     }

@@ -24,7 +24,7 @@
 use super::iterate::ITEM;
 use super::body::WHOLE;
 use super::group::Work;
-use super::{node, Checker, Implied};
+use super::{node, Checker, Implied, Why};
 use amy_ast::intern::{Map, Name};
 use amy_common::source::{err, Diag, Res, Span};
 use amy_hir::{Binding, Callee, Intrinsic, Local, E, K, L};
@@ -320,7 +320,11 @@ impl Pass<'_, '_> {
         }
         match self.take(e, last) {
             Ok(rest) => self.then(e, rest),
-            Err(_) if text => self.copy(e),
+            Err(_) if text => {
+                let why = Why { reason: "it is given away here, but belongs to something that keeps it", other: None, can_borrow: true };
+                self.c.copied.entry(e.span).or_insert(why);
+                self.copy(e);
+            }
             Err(failed) => return Err(failed),
         }
         Ok(())
@@ -596,14 +600,19 @@ impl Pass<'_, '_> {
     }
 
     /// Whether the move of `l` at `at` becomes a copy, as it can if that is a text.
-    fn copied_instead(&mut self, l: L, at: Span) -> bool {
-        let implied = if self.taken.contains(&at) { Implied::Taken(at) } else { Implied::Copied(at) };
-        self.is_text(self.locals[l].ty) && self.c.imply(implied)
+    fn copied_instead(&mut self, l: L, at: Span, used: Span) -> bool {
+        if !self.is_text(self.locals[l].ty) {
+            false
+        } else if self.taken.contains(&at) {
+            self.c.imply_copy(Implied::Taken(at), "a function that is kept takes it along, and it is used again", used, false)
+        } else {
+            self.c.imply_copy(Implied::Copied(at), "it is given away here and used again", used, true)
+        }
     }
 
     fn has_value(&mut self, l: L, span: Span) -> Res<()> {
         match self.flow.moved.iter().find(|(m, _)| *m == l).copied() {
-            Some((_, at)) if !self.copied_instead(l, at) => {
+            Some((_, at)) if !self.copied_instead(l, at, span) => {
                 let msg = format!("`{}` no longer has a value here", self.locals[l].name);
                 Err(Diag { span, msg, note: Some((at, "it was moved here")) })
             }
@@ -615,7 +624,7 @@ impl Pass<'_, '_> {
     fn is_there(&mut self, path: &Path, span: Span) -> Res<()> {
         let Some((gone, at)) = self.flow.parts.iter().find(|(gone, _)| gone.overlaps(path)).cloned() else { return Ok(()) };
         // Only a text that a pattern names twice is moved out of anything.
-        if self.locals[path.root].name.text() == WHOLE && self.c.imply(Implied::Copied(at)) {
+        if self.locals[path.root].name.text() == WHOLE && self.c.imply_copy(Implied::Copied(at), "a pattern names it twice", span, true) {
             return Ok(());
         }
         let msg = if gone.contains(path) {
@@ -811,8 +820,11 @@ impl Pass<'_, '_> {
         let Some(loan) = self.conflict(path, |_| true).cloned() else { return Ok(()) };
         // If what borrows is a text, it can have a copy instead.
         let copied = match loan.holder {
-            Some(l) => self.borrows_text(self.locals[l].ty) && self.c.imply(Implied::Copied(self.locals[l].span)),
-            None => self.c.imply(Implied::Copied(loan.span)),
+            Some(l) if !self.borrows_text(self.locals[l].ty) => false,
+            holder => {
+                let place = holder.map_or(loan.span, |l| self.locals[l].span);
+                self.c.imply_copy(Implied::Copied(place), "what it is a part of can change while it is in use", at, false)
+            }
         };
         if copied {
             return Ok(());
@@ -929,7 +941,7 @@ impl Pass<'_, '_> {
             let a = &self.loans[i];
             let later = self.loans[i + 1..].iter().find(|b| a.exclusive && a.path.overlaps(&b.path));
             if let Some((a, b)) = later.map(|b| (a.span, b.clone())) {
-                if !b.exclusive && self.c.imply(Implied::Copied(b.span)) {
+                if !b.exclusive && self.c.imply_copy(Implied::Copied(b.span), "the same call can change what it is a part of", a, false) {
                     continue;
                 }
                 let msg = format!("`{}` is passed twice, and the function changes it", self.locals[b.path.root].name);
@@ -1200,7 +1212,7 @@ impl Pass<'_, '_> {
     /// `outer`. If `of` is a borrowed text, a copy made at that place will.
     fn outlives(&mut self, loans: &[Loan], outer: usize, span: Span, of: (Ty, Span)) -> Res<()> {
         let ends = loans.iter().any(|loan| self.owned[outer..].contains(&loan.path.root) && self.needs_drop(self.locals[loan.path.root].ty));
-        if ends && !(self.borrows_text(of.0) && self.c.imply(Implied::Copied(of.1))) {
+        if ends && !(self.borrows_text(of.0) && self.c.imply_copy(Implied::Copied(of.1), "what it is a part of ends before it does", span, false)) {
             return err(span, "this value would be freed before it is used; store it in a variable first");
         }
         Ok(())
@@ -1352,7 +1364,7 @@ impl Pass<'_, '_> {
         let Some((path, at)) = self.gone_only(all, flow).into_iter().find(|(path, _)| ends(path)) else {
             return Ok(());
         };
-        if self.borrows_text(way.ty) && self.c.imply(Implied::Copied(way.span)) {
+        if self.borrows_text(way.ty) && self.c.imply_copy(Implied::Copied(way.span), "another way through the code gives away what it is a part of", at, false) {
             return Ok(());
         }
         let msg = format!("this borrows `{}`, which ends here, because the other way moves it", self.name_of(&path));
@@ -1539,7 +1551,7 @@ impl Pass<'_, '_> {
         let entry = &self.loops.last().unwrap().entry;
         let moved: Vec<_> = self.flow.moved.iter().filter(|(l, _)| !entry.moved.iter().any(|(m, _)| m == l)).copied().collect();
         for (l, at) in moved {
-            if !self.copied_instead(l, at) {
+            if !self.copied_instead(l, at, at) {
                 let msg = format!("`{}` is moved inside a loop, so the next round would not have it", self.locals[l].name);
                 return err(at, msg);
             }

@@ -15,7 +15,7 @@ import {
   freeStack, freeStacks, freeWorker, giveBlock, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, startOn, takeBlock, thisWorker,
   usePool, wake, workers,
 } from "threads/pool";
-import { closePoller, ended, newEvents, newPoller, poll, readable, sourceOf, wakePoller, watch, writable } from "threads/poller";
+import { closePoller, doze, ended, newEvents, newPoller, poll, readable, sourceOf, wakePoller, watch, writable } from "threads/poller";
 import { now } from "threads/system";
 
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
@@ -958,7 +958,7 @@ function watchOver(lights: Ptr<Lights>): Ptr<u8> {
         next = now() + pause;
       }
       const left = untilThen(next, busy == null ? 0 : amy_peek(__address(busy[0].first)));
-      if (guards) tell(lights[0].events, poll(lights[0].sockets, lights[0].events, left)); else usleep((left / 1000) as u32);
+      if (guards) tell(lights[0].events, poll(lights[0].sockets, lights[0].events, left)); else doze(lights[0].poller, lights[0].events, left);
       if (busy != null) tellTime(busy);
       if (now() < next) continue;
       let found = false;

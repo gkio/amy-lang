@@ -49,7 +49,7 @@ UTF-8. `length` and all positions count **bytes**, `text[i]` is a `u8`, and a li
 `text[i] == "a"`, `b >= "0" && b <= "9"`. The bytes cannot be changed one by one.
 
 `+` joins text with a number, a `bool` or anything else that can be printed. `text += part` on a `let` adds to the end
-without copying the rest; `text = text + part` copies everything each time.
+without copying the rest, and so do `text = text + part` and ``text += `a ${b}` ``, which make no other text first.
 
 Escapes: `\n \r \t \0 \\ \" \' \x1b \u{1f600}`. Not `\u0041` and not `\b`.
 

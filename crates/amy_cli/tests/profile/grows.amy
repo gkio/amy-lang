@@ -1,0 +1,12 @@
+import { args } from "process"
+struct Session { user: string, seen: i64 }
+let sessions = new Map<string, Session>()
+let total = 0
+const rounds = parseInt(args()[0]) ?? 0
+for (let round = 0; round < rounds; round++) {
+  let lines: string[] = []
+  for (let i = 0; i < 200; i++) lines.push(`request ${round} number ${i} with some more text around it`)
+  sessions.set(`session ${round}`, { user: `a user with a rather long name ${round}`, seen: round })
+  for (const l of lines) total += l.length
+}
+print(total + sessions.size)

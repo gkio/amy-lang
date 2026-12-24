@@ -95,7 +95,7 @@ fn plan(collect: Collect) -> (&'static str, Value, Option<&'static str>) {
         Collect::Branches => ("CPU Counters", counting("discarded_sampling"), Some("SamplingModeSamples")),
         Collect::Kernel => ("Time Profiler", json!({ "contextSwitchSampling": false, "highFrequencySampling": false, "recordKernelStacks": true, "recordWaitingThreads": false }), Some("time-profile")),
         Collect::Misses => ("CPU Counters", counting("l1d_miss_sampling"), Some("SamplingModeSamples")),
-        Collect::Time | Collect::Memory | Collect::Counts => unreachable!("the program sees these itself"),
+        Collect::Time | Collect::Path | Collect::Memory | Collect::Waste | Collect::Counts => unreachable!("the program sees these itself"),
     }
 }
 

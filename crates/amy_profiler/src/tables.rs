@@ -1,5 +1,6 @@
 //! Works out from the stacks of a recording who caused which cost, and what stands out.
 use super::help::{DERIVED, EXACT, OPERATIONS, SAMPLED, SLOWED, Slowed, UNUSED, Unused};
+use super::path::PATH;
 use super::recording::{Cost, Frame, KERNEL, Recording, Row, shown};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -69,7 +70,7 @@ impl Recording {
         row.frames.iter().map(|frame| &self.frames[*frame]).collect()
     }
 
-    fn cause(&self, row: &Row) -> (Cause, Option<usize>) {
+    pub fn cause(&self, row: &Row) -> (Cause, Option<usize>) {
         let stack = self.stack(row);
         let asked = stack.iter().position(|frame| frame.layer() == "application");
         // Those of the library that keep threads or start the program ask for themselves.
@@ -267,6 +268,8 @@ impl Recording {
         let mut findings = match self.info["collect"].as_str() {
             _ if self.info["kind"] == "build" => super::compile::findings(&self.info),
             Some("memory") => self.memory(),
+            Some("waste") => self.waste_findings(),
+            Some("path") => self.path(),
             Some("counts") => self.counts(),
             Some("counters") => self.counters(),
             Some("branches" | "misses") => self.events(),
@@ -378,6 +381,32 @@ impl Recording {
         }
         if unknown {
             findings.push(unresolved(samples, elapsed));
+        }
+        findings
+    }
+
+    /// What decided when the program ended, and what worked next to that.
+    fn path(&self) -> Vec<Value> {
+        let (causes, elapsed, cpu) = (self.causes(), self.metric("elapsed_ms"), self.total().get("cpu_ms"));
+        let share = |caused: &Caused| caused.cost.get("path_ms") as f64 / 1e6 / elapsed;
+        let mut findings: Vec<Value> = causes.iter().enumerate().filter(|(_, caused)| share(caused) >= WORTHWHILE).map(|(i, caused)| {
+            let mut finding = self.finding("on-the-way", i, caused, "path_ms", share(caused), SAMPLED);
+            finding["of"] = json!("elapsed_ms");
+            for name in PATH.into_iter().filter(|name| caused.cost.get(name) > 0) {
+                finding[name] = shown(name, caused.cost.get(name));
+            }
+            finding
+        }).collect();
+        for (i, caused) in causes.iter().enumerate() {
+            let [worked, there] = ["cpu_ms", "path_work_ms"].map(|name| caused.cost.get(name));
+            if worked > ENOUGH * 1_000_000 && worked * 10 > cpu && there * 10 < worked {
+                let mut finding = self.finding("beside", i, caused, "cpu_ms", worked as f64 / cpu as f64, SAMPLED);
+                finding["fact"] = json!("hardly anything waited for this, so the program does not end sooner if it takes less");
+                for name in ["hypothesis", "or", "check"] {
+                    finding.as_object_mut().expect("made as one").remove(name);
+                }
+                findings.push(finding);
+            }
         }
         findings
     }
@@ -622,8 +651,8 @@ impl Recording {
 
 impl Cost {
     /// What rows are sorted by.
-    fn order(&self) -> [u64; 10] {
-        ["cpu_ms", "allocated_bytes", "wait_ms", "io_ms", "copied_bytes", "frees", "wrong_guesses", "load_misses", "tlb_misses", "store_misses"].map(|name| self.get(name))
+    fn order(&self) -> [u64; 11] {
+        ["path_ms", "cpu_ms", "allocated_bytes", "wait_ms", "io_ms", "copied_bytes", "frees", "wrong_guesses", "load_misses", "tlb_misses", "store_misses"].map(|name| self.get(name))
     }
 }
 

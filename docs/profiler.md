@@ -11,6 +11,8 @@ leaves the computer.
 amy profile run program.amy -- arg1 "arg 2"      # compile, run once, overview with ranked findings
 amy profile show latest --focus F1               # lines, callers, stacks and possible causes of the first finding
 amy profile run --collect memory program.amy     # every allocation, free, copy, and who held what at the peak
+amy profile run --collect waste program.amy      # which copies and which room in arrays nobody needed, by line
+amy profile run --collect path program.amy       # with threads or tasks: what the end of the program waited for
 amy profile run --collect counts program.amy     # exact calls and loop rounds; for short programs
 amy profile run --collect counters program.amy   # why the processor needs its cycles: wrong guesses, memory, code
 amy profile run --collect branches program.amy   # which lines have the wrong guesses; `misses` for the cache and the TLB
@@ -20,7 +22,10 @@ amy profile build program.amy                    # what each step of compiling c
 amy profile check old.amy new.amy -- arg1        # after a change: same output? faster? less work? what is slowest now?
 amy profile grow program.amy -- few.txt -- many.txt   # which loops grow faster than the input
 amy profile diff wc-1 wc-2                       # where two recorded runs differ
-amy profile compare old.amy new.amy -- arg1      # is it faster? ordinary builds, in turns, with statistics
+amy profile compare old.amy new.amy -- arg1      # is it faster, and why? ordinary builds, in turns, with statistics
+amy profile compare app.amy --before path/to/amy # the same program from two compilers
+amy profile compare old.amy new.amy --runs 0     # only which functions have other machine code; runs nothing
+amy profile without checks,frees,copies,allocations,growth app.amy -- arg1 # what each of these takes at most
 amy profile export latest base.json              # a baseline to commit; later `diff base.json latest`
 amy profile export latest stacks.pb              # for pprof, Perfetto and Speedscope; stacks.txt for flame graphs
 amy profile help                                 # every name, number, unit, status and limit, as JSON
@@ -68,6 +73,59 @@ how often everything ran. `power` is 1 for what grows with the input and 2 for w
 a finding. How much larger the second input is, it sees by the bytes that the program read, or `--times N` says so. Counts
 are exact, so this also works on a busy computer.
 
+## Why is it slower?
+
+`compare` first compares the machine code, function by function, as clang writes it. If all functions are the same, nothing runs but
+the first time, and nothing can be slower. `code` says how many functions are the same, larger or smaller, and which calls came or
+went: `outside` is a check of an index, `malloc` new memory.
+
+One build is one sample of all places that code can have in memory, and those alone change the time of some programs by more than 10 %.
+So each round links both programs anew, with a little room of a random size before each function. What is left is what the change did.
+
+`parts` splits the time of the usual run into `start_ms`, `own_code_ms`, `kernel_ms` and `waiting_ms`, which add up to `elapsed_ms`.
+`counts` has what each asks the system for. `cause` is the one reason that fits:
+
+| `cause.what` | Means |
+| --- | --- |
+| `same-code` | both are the same, so nothing was measured |
+| `layout` | what takes the time did not change and does as much as before; it only stands elsewhere. The verdict is `unchanged`, whatever the times say |
+| `more-work`, `less-work` | 0.1 % more or fewer instructions; `functions` says where, `built_in` which functions of the source are in there |
+| `other-instructions` | as many instructions, but others, which cost more or less |
+| `kernel` | calls of the system, or memory that is used for the first time |
+| `waiting` | time without work |
+| `busy-computer` | others used the processor. Measure again |
+| `undecided` | the times differ too much from round to round |
+| `none` | the code differs, and that does not matter |
+
+Instructions are counted by the processor: on Macs always, with those of the kernel, on Linux where the computer lets programs ask, without
+the kernel. Virtual machines mostly do not. Then `blind_spots` says so, and only the code tells more work from a move.
+Two executables have no text to compare and only one place each.
+
+## What would it gain?
+
+`amy profile without checks,frees,copies,allocations,growth app.amy` builds the program once more for each cost, without it,
+and runs both in turns. So it says before any work how much there is to win. `at_most_ms` and `share` are that: clang can
+often leave out more once a cost is gone, so no change of the program gains more, and what several take does not add up.
+
+| Cost | What the other build does not do |
+| --- | --- |
+| `checks` | look whether an index is inside of its array |
+| `frees` | find all that a value owns when it ends, and give it back. A `drop` of the program still runs |
+| `copies` | copy texts of more than 23 bytes: the copy looks at the original |
+| `allocations` | find free memory: it takes the next bytes of a large block |
+| `growth` | move arrays and texts that are full: one run notes how large each gets, and the next asks for that at once |
+
+| `verdict` | Means |
+| --- | --- |
+| `found` | clearly faster without it |
+| `nothing` | not faster, or the machine code is the same, and then nothing ran |
+| `unclear` | the times differ too much, or new pages (`new_pages_ms`) take more than was saved: without frees, all memory is new |
+| `refused` | the program prints something else without it, ends with an error, or asks for more than 4 GB when it gives nothing back |
+
+Nobody else can make such programs: they are changed in the LLVM IR of this one command, and deleted at once. `amy build` has no
+such option, since a program without checks is wrong as soon as an index is. Copies and allocations are compared with a
+program that frees nothing either. So use a program that runs for some 100 ms, and no more input than it needs for that.
+
 ## In CI
 
 Keep a recording as a file, commit it, and compare each change with it:
@@ -105,7 +163,11 @@ To set a limit for one function instead of a whole program, use [`t.within`](../
 | Why does a call of the system take so long? | the findings after `--collect kernel`: `call`, and what is `inside` of it |
 | Do the threads share the work? | `threads`, `timeline` (`parallelism`); finding `uneven` |
 | Who holds the lock that others wait for? | finding `holding` |
+| Which of the threads and tasks has to get faster? | `lines` and the findings after `--collect path`: `path_ms`; `beside` does not |
 | What allocates, and is it kept, or gone at once? | `operations` after `--collect memory`: `temporary_allocations`, `peak_live_bytes`, `freed_elsewhere` |
+| What would be gained without checks, frees or copies? | `without` |
+| Which memory and which copies did nobody need? | `waste` after `--collect waste`: `enough`, `why` and `saves` |
+| Will it run out of memory after a week? | finding `only-grows` after `--collect waste`: the container, `entries`, `lost_entries`, `bytes_each` |
 | Why is one run slower than the others? | `trials` after `--repeat`, then `diff TYPICAL WORST` |
 | What did LLVM not do, and why? | `remarks`, `asm:FUNCTION` |
 | Will it stay fast with more input? | `grow` |
@@ -143,6 +205,20 @@ memory, so a crash or a kill loses nothing.
   in the object file, which LLVM never sees, so it optimizes as always. `time` counts all allocations and records one in
   about 64 KiB of them, `memory` records all. Values of up to 1 KiB share blocks of 64 KiB in programs with one thread:
   `time` and `counts` leave that as it is and only see the blocks, `memory` gives each value a block of its own.
+- **Waste.** Like `memory`, but each array and text also writes behind its block how much of it it uses, so nothing has to be
+  filled with a pattern, and pages that nobody touched stay without memory. At a peak and when an owner ends, room is
+  weighed: one that uses at least half of it is what doubling leaves, and one that is filled again later is a buffer. For each copy of a whole text or array of plain data, the
+  runtime keeps a hash and the length of the original. When one of the two ends, it looks whether they are still the
+  same: if the copy ends first and neither changed, a borrow was enough; if the original ends first and did not change, a
+  move was. This says what happened in one run and not what is always so.
+  At up to 16 moments, equally far apart by how much the program allocated, it also looks how many entries arrays and maps
+  have. A container that never had fewer and still gets more in the second half is one that only grows, if the program
+  allocates ten times as much as stays. Without that, it is a program that makes something large, which is no finding.
+- **Path.** Threads and light tasks note what they waited for, and who ended that: a task that is over, a value in a channel, a
+  signal, a lock given back. From the end of the program, the way goes back along these notes to its beginning: through what
+  one did, then to whoever it had waited for last, and so on. Each moment belongs to one line, so `path_ms` of all lines adds
+  up to `elapsed_ms`: `path_work_ms` where it worked, `path_outside_ms` where it waited for the clock, a file or a connection, and
+  `path_ready_ms` where it could go on but had no thread yet. Once something on it is faster, another way can be the longest one.
 - **Counts.** The compiler adds a counter to each function and loop. A run always gives the same numbers.
 - **From outside.** For `counters`, `branches`, `misses` and `kernel`, the program stops before its first statement
   until somebody else watches it: Xcode's `xctrace` on a Mac, which may read the counters of the processor without the
@@ -177,8 +253,15 @@ These interfere, so each run has one of them.
   can be necessary. Virtual machines often have no counters. `counters` needs a processor of Intel with `topdown-retiring`
   in `/sys/bus/event_source/devices/cpu/events`. So far, only `kernel` has run on Linux, on Arm; the other three have been
   tested without real counters. A place can be some instructions after the one that did it.
-- Who woke whom is not recorded. `waits` says where a thread waited, `holding` who kept a lock.
+- `waste` sees copies that have a block of their own: no texts of up to 23 bytes. It does not see that an original was read
+  after it was copied, unless that was one more copy, so `move` says what to check. What a thread gives back that another one
+  made counts as needed. Blocks of other kinds are only asked for pages that nobody touched.
+- `without` knows copies of texts, not of arrays or structs, and frees of `std/`, not of libraries in C. In programs with
+  threads, `growth` is refused, since nobody knows which array grows first.
+- Only `path` knows who woke whom. `waits` says where a thread waited, `holding` who kept a lock.
   Of the time that several wait, each place that gives the lock back answers for the part since the last one did.
+- `path` keeps the last 500,000 notes, and says how far back these go. A program that waits all the time, such as two tasks that
+  send each other a million values, takes up to three times as long with it.
 - A program can have any number of threads, but no more than 256 rows: later threads go on with the rows of ended ones.
   If more than that run at once, the others share one more row and have no samples. The status is `partial` then.
 - Only this process is profiled, not those that it starts or forks.

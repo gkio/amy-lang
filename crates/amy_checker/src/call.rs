@@ -70,7 +70,16 @@ impl Checker<'_> {
                     if let Some(result) = self.chain_end(base, name, args, span)? {
                         return Ok(result);
                     }
-                    let base = self.expr(base, None)?;
+                    let mut base = self.expr(base, None)?;
+                    if base.ty == STR
+                        && name.text() == "push"
+                        && let [only] = args.ids().collect::<Vec<_>>()[..]
+                        && !matches!(self.ast().exprs[only].kind, ExprKind::Str(_))
+                        && let Some(parts) = self.text_parts(only)
+                    {
+                        self.require_mutable(&mut base, true)?;
+                        return self.append_parts(base, parts, span);
+                    }
                     if self.holds_function(&base, name) {
                         let function = self.field(base, name, at)?;
                         return self.call_value(function, written(args), span);
@@ -187,11 +196,10 @@ impl Checker<'_> {
 
     /// Prints a template without making a text of it first.
     fn print_template(&mut self, parts: List<Expr>, span: Span) -> Res<E> {
-        let parts = parts.ids().map(|part| self.expr(part, None)).collect::<Res<Vec<_>>>()?;
+        let parts = self.exprs(parts.ids())?;
         let mut code = Vec::new();
-        // The library writes these itself. That can neither fail nor print anything else, so once all have their values,
-        // they can go right behind the lines before.
-        if parts.iter().all(|part| matches!(self.types.kind(part.ty), T::Bool | T::Int { .. } | T::Float(_)) || part.ty == STR || self.types.is_int_var(part.ty)) {
+        // Once all have their values, they can go right behind the lines before.
+        if parts.iter().all(|part| self.is_plain_part(part)) {
             let mut writes = Vec::new();
             for part in parts {
                 let part = if let K::Str(_) = part.k { part } else { self.keep(part, Binding::Const, &mut code) };

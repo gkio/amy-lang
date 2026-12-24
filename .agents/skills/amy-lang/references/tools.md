@@ -109,6 +109,9 @@ cp app.amy old.amy                                     # keep the version before
 amy profile run app.amy -- arg1                        # which lines take the time: `findings`, the largest first
 amy profile show latest --focus F1                     # callers and possible causes of the first; runs nothing
 amy profile run --collect memory app.amy -- arg1       # allocations, copies, what was held at the peak
+amy profile run --collect waste app.amy -- arg1        # which of it nobody needed, by line, and what a fix saves
+amy profile run --collect path app.amy -- arg1         # with threads or tasks: what the end of the program waited for
+amy profile without checks,frees,copies app.amy -- a   # how much could be gained at most, before you change anything
 amy profile check old.amy app.amy -- arg1              # after a change: same output? faster? less work?
 ```
 
@@ -116,7 +119,10 @@ amy profile check old.amy app.amy -- arg1              # after a change: same ou
 2. Change one thing.
 3. `check`. Only that says whether it helped, since it runs ordinary builds in turns. `verdict` is `improved`, `regressed` or
    unclear; status 30 is worse, and 31 means that the output differs.
-4. Again from 1, until nothing stands out. Report the numbers before and after: `elapsed_ms`, `peak_resident_bytes`.
+   `amy profile compare` has the reason in `cause`: more work and in which function, the kernel, waiting, or `layout`, which
+   means that code only moved. `--runs 0` says what changed in the machine code, `--before AMY` compares two compilers.
+4. Try the input that your change could make slower: empty, very short, one item, nothing that passes a test. Undo what did not help.
+5. Again from 1, until nothing stands out. Report the numbers before and after: `elapsed_ms`, `peak_resident_bytes`.
 
 Compare `allocations`, `allocated_bytes`, `copied_bytes` and `peak_live_bytes` between two runs with `--collect memory`:
 `amy profile diff app-1 app-2`. Times and `peak_resident_bytes` mean nothing there, only in `check`.
@@ -125,6 +131,15 @@ For CI, `amy profile export latest base.json` saves a run, and `amy profile diff
 it needs more, 31 if arguments, input, output, settings or computer differ. With `--collect memory` and one thread, one more is
 too many.
 
+How to read the answers:
+
+- `waste`: `enough` says what would have done, `borrow` or `move`, and `why` what made the compiler copy. That is what happened in
+  this run, so look whether it always is. `untouched` is no waste. The finding `nothing` means: stop looking for memory here.
+- `path`: `path_ms` of all lines adds up to `elapsed_ms`. In `path_work_ms` it worked, in `path_outside_ms` it waited for the clock, a
+  file or a connection, in `path_ready_ms` it could go on but had no thread. Making something faster that is `beside` gains nothing.
+- `without`: `found` is the most that a cost can be, not what you will win. `unclear` and `nothing`: leave that cost alone.
+- `check` and `compare`: `inconclusive` or `busy-computer` is no result. Wait until the computer is quiet, and never run two at once.
+
 The line is known, but not why it is slow? Go by what you see:
 
 | What you see | `--collect` | Says | What helps |
@@ -132,6 +147,9 @@ The line is known, but not why it is slow? Go by what you see:
 | the line calculates | `counters` | how the processor spends its cycles: `useful`, `discarded`, `processing`, `delivery` | the rows below |
 | `discarded` is large | `branches` | which line it guesses wrong | calculate instead of `if`, or first collect the indexes of what matters |
 | `processing` is large | `misses` | which line waits for memory | smaller items (`u16` instead of `i64`), going through them in order |
+| `peak_live_bytes` or `copies` are large | `waste` | which copies could be a borrow or a move, and why the compiler made them; which arrays have more than twice the room they use | `ref`, `own`, `Array.withRoom(n)`, no array for one item |
+| it has threads or tasks, and `parallelism` is low | `path` | what the end waited for, by line: `path_ms`; `beside` is what nobody waited for | make that line faster or divide it; more threads if `path_ready_ms` is large |
+| memory rises as long as it runs | `waste` | the container that only gets more entries, and the bytes for each: `only-grows` | a limit, or `delete` what is over |
 | `useful` is large | `counts` | how often each loop runs | only less work |
 | `system_cpu_ms` is large | `kernel` | what the system does inside of a call such as `open` | only fewer calls |
 
@@ -148,14 +166,14 @@ real computer: containers and virtual machines often have no such counters.
 | `amy profile show latest --focus lines`, `functions`, `waits`, `threads` | tables of the last run |
 | `amy profile help`, `amy profile help copied_bytes` | what a word, a number or a status means |
 
-`check`, `grow` and `--repeat` run the program many times: not for programs that change something outside. A server does not
+`check`, `compare`, `without`, `grow` and `--repeat` run the program many times: not for programs that change something outside. A server does not
 end by itself: `--timeout 10`.
 
 ## What costs time and memory
 
 | Looks harmless | Instead |
 | --- | --- |
-| `out = out + part` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
+| `out = part + out` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
 | a text that is stored in a struct or an array: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own |

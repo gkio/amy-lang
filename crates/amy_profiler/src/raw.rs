@@ -1,5 +1,6 @@
 //! Reads what `runtime.c` wrote. The numbers here are the same as there, and both change together.
 use super::object::number;
+use super::path::{Note, PATH, Way};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -8,12 +9,16 @@ const PAGE: usize = 16 << 10;
 const HEADER: usize = 2048;
 const THREAD: usize = 40;
 const MAX_THREADS: usize = 256;
+/// How many numbers a stack has, without those of `WASTE`. The file says how many it has there.
 const STACK: usize = 24;
+const WASTE_AT: usize = 22;
 const MAX_STACKS: usize = (1 << 15) + 1;
 const MAX_ADDRESSES: usize = 1 << 20;
 /// Where the moments begin, and how many numbers each has.
 const MOMENTS: usize = 64;
 const MOMENT: usize = 8;
+/// How many numbers a note has.
+const NOTE: usize = 5;
 const MAGIC: u64 = u64::from_le_bytes(*b"AMYPROF1");
 /// Marks an address that could be where the function returns to.
 const MAYBE: u64 = 1 << 63;
@@ -43,9 +48,17 @@ pub const OBSERVED: &[&str] = &["malloc", "calloc", "realloc", "free", "read", "
     "execvp",
 ];
 pub const COPIES: &[&str] = &["memcpy", "memmove"];
+/// Who ends the waits of others, with `--collect path`.
+pub const SIGNALS: &[&str] = &["pthread_cond_signal", "pthread_cond_broadcast"];
 
 /// What the processor can say of an instruction that it slowed down, by the names in `help.rs`.
 pub const EVENTS: [&str; 4] = ["wrong_guesses", "load_misses", "store_misses", "tlb_misses"];
+
+/// What a stack has after everything else, with `--collect waste`. The same order as in `runtime.c`.
+pub const WASTE: [&str; 16] = [
+    "unused_bytes", "untouched_bytes", "never_used_bytes", "oversized_blocks", "ended_blocks", "whole_copies", "whole_copy_bytes", "needless_copies", "needless_copy_bytes",
+    "movable_copies", "movable_copy_bytes", "needless_at_peak_bytes", "entries", "lost_entries", "growing_entries", "growing_bytes",
+];
 
 /// Times are in nanoseconds.
 #[derive(Default, Debug)]
@@ -80,6 +93,11 @@ pub struct Raw {
     pub threads: Vec<Thread>,
     pub stacks: Vec<Stack>,
     pub counts: Vec<u64>,
+    /// With `--collect path`, in the order in which they were made, and whether there were more before.
+    pub notes: Vec<Note>,
+    pub notes_lost: bool,
+    /// What `path::back` made of them.
+    pub way: Option<Way>,
     pub moments: Vec<Moment>,
 }
 
@@ -165,6 +183,10 @@ pub struct Values {
     /// Allocations that were given back at once, and by another thread, in parts of 256.
     pub temporary: u64,
     pub freed_elsewhere: u64,
+    /// See `WASTE`.
+    pub waste: [u64; WASTE.len()],
+    /// See `PATH`.
+    pub path: [u64; PATH.len()],
     /// How long others waited for a lock until it was given back here.
     pub others_waited: u64,
     /// How many of each of `EVENTS`. Only someone outside of the program can see these, see `outside.rs`.
@@ -180,7 +202,8 @@ impl Raw {
         }
         // The last row is for all threads that have none of their own.
         let after = HEADER + (MAX_THREADS + 1) * THREAD;
-        let [threads, stacks, addresses] = [HEADER, after, after + MAX_STACKS * STACK];
+        let stack_size = at(30)? as usize;
+        let [threads, stacks, addresses] = [HEADER, after, after + MAX_STACKS * stack_size];
         let end = ((addresses + MAX_ADDRESSES) * 8).next_multiple_of(PAGE);
         let mut raw = Raw {
             begin: at(2)?,
@@ -214,15 +237,19 @@ impl Raw {
                 waited: n(17)?, locks: n(18)?, locks_waited: n(19)?, lock_time: n(20)?, queued: n(27)?.checked_sub(1), shared_by: n(34)?,
             });
         }
-        for i in 0..MAX_STACKS {
-            let n = |field: usize| at(stacks + i * STACK + field);
+        let mut places = vec![None; MAX_STACKS];
+        for (i, stored) in places.iter_mut().enumerate() {
+            let n = |field: usize| at(stacks + i * stack_size + field);
             let place = n(1)?;
             let [copies, copied] = copies.remove(&i).unwrap_or_default();
-            let values = Values {
+            let mut values = Values {
                 samples: n(2)?, cpu: n(3)?, allocations: n(4)?, allocated: n(5)?, held_bytes: n(7)?, held_at_peak: n(8)?, moves: n(9)?,
                 moved: n(10)?, freed: n(11)?, calls: n(13)? + copies, call_bytes: n(14)? + copied, call_time: n(15)?, recorded: n(16)?, first_time: n(17)?,
-                wall: n(18)?, temporary: n(19)?, freed_elsewhere: n(20)?, others_waited: n(21)?, events: Default::default(),
+                wall: n(18)?, temporary: n(19)?, freed_elsewhere: n(20)?, others_waited: n(21)?, waste: Default::default(), path: Default::default(), events: Default::default(),
             };
+            for (i, value) in values.waste.iter_mut().enumerate().filter(|_| stack_size > STACK) {
+                *value = n(WASTE_AT + i)?;
+            }
             if place == 0 && values.samples + values.recorded + values.calls + values.freed == 0 {
                 continue;
             }
@@ -247,6 +274,7 @@ impl Raw {
                 }
             }
             stack.returns = found;
+            *stored = Some(raw.stacks.len());
             raw.stacks.push(stack);
         }
         spread(raw.unseen, raw.stacks.iter_mut().map(|stack| &mut stack.values.cpu).collect());
@@ -256,6 +284,20 @@ impl Raw {
             raw.moments.push(Moment { when: n(0)?, cpu: n(1)?, busy: n(2)?, live: n(3)?, allocated: n(4)? });
         }
         raw.counts = bytes.get(end..end + at(19)? as usize)?.as_chunks::<8>().0.iter().map(|count| u64::from_le_bytes(*count)).collect();
+        // Those have the place of the counts. If there were more than fit, the oldest is in the middle.
+        let (used, room) = (at(29)? as usize, raw.counts.len() / NOTE);
+        if used > 0 && room > 0 {
+            // For what has no stack in the file.
+            let nowhere = raw.stacks.len();
+            raw.stacks.push(Stack::default());
+            let note = |i: usize| {
+                let [time, before, who, key, what] = raw.counts[i % room * NOTE..][..NOTE] else { unreachable!("as many as asked for") };
+                Note { time, before, who, key, what: what & 0xff, stack: places.get((what >> 8) as usize).copied().flatten().unwrap_or(nowhere) }
+            };
+            // Whoever makes one takes its number first, so the last ones can be empty.
+            let notes = (used.saturating_sub(room)..used).map(note).filter(|note| note.what != 0).collect();
+            (raw.notes, raw.notes_lost, raw.counts) = (notes, used > room, Vec::new());
+        }
         Some(raw)
     }
 }
@@ -277,7 +319,7 @@ mod tests {
     fn unseen_time_belongs_to_all() {
         let mut file = vec![0; (HEADER + (MAX_THREADS + 1) * THREAD + MAX_STACKS * STACK + MAX_ADDRESSES) * 8 + PAGE];
         let mut put = |place: usize, value: u64| file[place * 8..][..8].copy_from_slice(&value.to_le_bytes());
-        for (place, value) in [(0, MAGIC), (27, 500), (28, 100)] {
+        for (place, value) in [(0, MAGIC), (27, 500), (28, 100), (30, STACK as u64)] {
             put(place, value);
         }
         let stacks = HEADER + (MAX_THREADS + 1) * THREAD;

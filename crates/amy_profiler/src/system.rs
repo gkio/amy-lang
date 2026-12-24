@@ -87,6 +87,8 @@ pub struct Used {
     pub resident: u64,
     /// Whether it had less than that, and nobody knows how much.
     pub small: bool,
+    /// The most that the system charged it for: memory of its own that it wrote to, also what is compressed.
+    pub footprint: Option<u64>,
     pub instructions: Option<u64>,
     pub cycles: Option<u64>,
     /// How often a thread made room for others: because it waited, and because it had to.
@@ -144,7 +146,7 @@ pub const SMALL: &str = "Linux does not tell the peak of a program that needs le
 /// Waits for a process and says what it used. Nothing may have waited for it before.
 pub fn collect(child: &Child) -> Result<Used, String> {
     let process = child.id() as c_int;
-    let Counted { elapsed, instructions, cycles, queued, fast_share, energy } = counted(process);
+    let Counted { elapsed, footprint, instructions, cycles, queued, fast_share, energy } = counted(process);
     let (mut status, mut usage) = (0, Usage::default());
     loop {
         // SAFETY: both are of the size that the system expects.
@@ -162,13 +164,14 @@ pub fn collect(child: &Child) -> Result<Used, String> {
     let resident = usage.resident();
     // On Linux, a process starts with the peak of the one that started it.
     let small = cfg!(target_os = "linux") && resident <= own_peak();
-    Ok(Used { ending, elapsed, user: nanoseconds(usage.user), system: nanoseconds(usage.system), resident, small, instructions, cycles, switches: usage.switches.map(|n| n as u64), faults: usage.faults.map(|n| n as u64), fast_share, energy, queued })
+    Ok(Used { ending, elapsed, user: nanoseconds(usage.user), system: nanoseconds(usage.system), resident, small, footprint, instructions, cycles, switches: usage.switches.map(|n| n as u64), faults: usage.faults.map(|n| n as u64), fast_share, energy, queued })
 }
 
 /// What only some systems count. Times are in nanoseconds.
 #[derive(Default)]
 struct Counted {
     elapsed: Option<u64>,
+    footprint: Option<u64>,
     instructions: Option<u64>,
     cycles: Option<u64>,
     queued: Option<u64>,
@@ -184,13 +187,14 @@ fn counted(process: c_int) -> Counted {
     if [6, 4].iter().all(|flavor| unsafe { proc_pid_rusage(process, *flavor, information.as_mut_ptr()) } != 0) {
         return Counted::default();
     }
-    let [start, end, instructions, cycles, runnable] = [10, 11, 31, 32, 36].map(|at| information[at]);
+    let [start, end, footprint, instructions, cycles, runnable] = [10, 11, 30, 31, 32, 36].map(|at| information[at]);
     let some = |number| Some(number).filter(|number| *number > 0);
     // Those that run are runnable too.
     let queued = runnable.saturating_sub(information[2] + information[3]);
     let (cpu, fast) = (information[2] + information[3], information[38] + information[39]);
     Counted {
         elapsed: end.checked_sub(start).map(in_nanoseconds),
+        footprint: some(footprint),
         instructions: some(instructions),
         cycles: some(cycles),
         queued: Some(in_nanoseconds(queued)),
@@ -199,9 +203,46 @@ fn counted(process: c_int) -> Counted {
     }
 }
 
+/// Whether this computer counts instructions and cycles.
+pub fn counts() -> bool {
+    #[cfg(target_os = "linux")]
+    return Counters::next().events.is_some();
+    #[cfg(not(target_os = "linux"))]
+    cfg!(target_os = "macos")
+}
+
+/// Everything else that is known here comes from `Counters`.
 #[cfg(not(target_os = "macos"))]
-fn counted(_: c_int) -> Counted {
-    Counted::default()
+fn counted(process: c_int) -> Counted {
+    // Of the first thread: how long it ran, how long it waited for a processor, and how often.
+    let first = std::fs::read_to_string(format!("/proc/{process}/schedstat")).ok();
+    let queued = first.and_then(|text| text.split_whitespace().nth(1)?.parse().ok());
+    Counted { queued, ..Counted::default() }
+}
+
+/// Counts what a process does that is not started yet. On macOS, the system does that for every process.
+pub struct Counters {
+    #[cfg(target_os = "linux")]
+    events: Option<[events::Event; 2]>,
+}
+
+impl Counters {
+    /// For the next process that this thread starts. Many computers have none to give, above all virtual ones.
+    pub fn next() -> Counters {
+        #[cfg(target_os = "linux")]
+        return Counters { events: events::Event::of_next(events::INSTRUCTIONS).and_then(|one| Ok([one, events::Event::of_next(events::CYCLES)?])).ok() };
+        #[cfg(not(target_os = "linux"))]
+        Counters {}
+    }
+
+    /// Adds what the process did, which has to be over. Only what it did itself, without the kernel.
+    pub fn add_to(self, _used: &mut Used) {
+        #[cfg(target_os = "linux")]
+        if let Some(events) = self.events {
+            let [instructions, cycles] = events.map(|mut event| event.count().ok().and_then(events::Count::whole).map(|count| count as u64).filter(|count| *count > 0));
+            (_used.instructions, _used.cycles) = (instructions, cycles);
+        }
+    }
 }
 
 /// The clock of Apple's processors counts in units of its own.

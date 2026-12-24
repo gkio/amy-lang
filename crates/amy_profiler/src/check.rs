@@ -2,6 +2,7 @@
 //! whether it does less, and what takes the time now.
 use super::collect::Collect;
 use super::compare::{self, Trial};
+use super::help::OVERVIEW;
 use super::{Failure, diff, record, report};
 use serde_json::{Value, json};
 
@@ -80,6 +81,8 @@ pub fn check(trial: &Trial, amy: &str) -> Result<Value, Failure> {
     said["findings"].as_array_mut().into_iter().flatten().for_each(report::shorten);
     said["recorded"] = json!({ "old": before, "new": after, "findings": now });
     said["next"] = json!(next);
+    // `compare --runs 0` lists all functions that changed, so the least important ones give way first.
+    while said.to_string().len() > OVERVIEW && said["code"]["changed"].as_array_mut().is_some_and(|rows| rows.len() > 1 && rows.pop().is_some()) {}
     Ok(said)
 }
 

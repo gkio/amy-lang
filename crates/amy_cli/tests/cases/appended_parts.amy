@@ -1,0 +1,58 @@
+// The parts of a text go right behind the one that they are added to. Nobody may see that: each part has the value from before,
+// also if it is borrowed from that text, and an error in one leaves the text as it was.
+struct Page { title: string, body: string, size: i64 }
+struct Point { x: i64, y: i64
+  format(mut out: string) { out += `(${this.x}, ${this.y})`; }
+}
+function twice(text: string): string { return text.repeat(2); }
+function half(n: i64): i64 throws { if (n % 2 == 1) throw new Error(`odd: ${n}`); return n / 2; }
+function write(mut page: Page, item: string) { page.body += `<li title="${page.title}">${item} of ${page.body.length}</li>`; }
+
+let text = "a text with memory of its own";
+text += `|${text}|${text.length}`;
+const view = text.slice(0, 6);
+text.push(`|${view}|${text.slice(2, 6)}|${twice(text.slice(0, 2))}|`);
+print(text);
+text = text + text.length + (1 + 2) + "x" + `y${text.slice(0, 1)}` + view;
+text += "b" + 1 + 1.5 + true + text.length;
+text.push("c" + text.slice(0, 2));
+const old = text;
+text = text + "!";
+text = "<" + text;
+print(old);
+print(text);
+
+let page: Page = { title: "one", body: "", size: 3 };
+for (const item of ["a", "bc"]) write(mut page, item);
+page.title = page.title + "-" + page.size;
+print(`${page.title} ${page.body}`);
+
+let kept = "start";
+try { kept += `, before ${kept.length} ${try half(4)} ${try half(3)}, after`; } catch (e) { print(`${e.message}, ${kept}`); }
+const p: Point = { x: 1, y: 2 };
+kept += ` ${p} of ${kept}`;
+kept = kept + p + p.x;
+kept.push(``);
+print(kept);
+
+let maybe: string | null = "there";
+if (maybe != null) { maybe += ` and ${maybe} again ${maybe.length}`; maybe = maybe + "?" + maybe.length; print(maybe); }
+let list = ["x", "y"];
+let at = 0;
+list[at] += `${list[1]}${at} long enough for memory of its own`;
+print(list[0]);
+let small = "";
+const add = (n: i64) => { small += `<${n}${small.length}>`; };
+add(1); add(22);
+let n = 1;
+n = n + 2 + 3;
+print(small + n);
+//= a text with memory of its own|a text with memory of its own|29|a text|text|a a |
+//= a text with memory of its own|a text with memory of its own|29|a text|text|a a |803xyaa textb11.5true92ca 
+//= <a text with memory of its own|a text with memory of its own|29|a text|text|a a |803xyaa textb11.5true92ca !
+//= one-3 <li title="one">a of 0</li><li title="one">bc of 27</li>
+//= odd: 3, start
+//= start (1, 2) of start(1, 2)1
+//= there and there again 5?23
+//= xy0 long enough for memory of its own
+//= <10><224>6

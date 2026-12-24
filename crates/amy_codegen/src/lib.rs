@@ -8,11 +8,11 @@ mod powers;
 pub use mode::Mode;
 use amy_ast::{BinOp, Library, UnOp};
 use amy_ast::intern::{Map, Set};
-use amy_checker::{Extern, Program};
+use amy_checker::{Extern, Program, Why};
 use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
 use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
-use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
+use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, MAP, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
 use amy_checker::layout::{layouts, scalar, sharing, Layout};
@@ -419,6 +419,63 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_pointer", "define internal ptr @amy_pointer(i64 %n) alwaysinline ATTRIBUTES {\n  %p = inttoptr i64 %n to ptr\n  ret ptr %p\n}\n"),
     ("amy_publish", PUBLISH),
     ("amy_checks", "define internal i64 @amy_checks() alwaysinline ATTRIBUTES { ret i64 CHECKS }\n"),
+    // For `amy profile --collect waste`, which has four numbers behind each block: how many bytes of it the array uses, the most that
+    // it did, the size of an item, which is negative in a map, and how many bytes were in use and then not any more. To LLVM
+    // they are outside of the block, so without `volatile` it would leave them out.
+    ("amy_use", "define internal void @amy_holds(ptr %behind, i64 %used, i64 %item) alwaysinline ATTRIBUTES {
+  %had = load volatile i64, ptr %behind, align 1
+  store volatile i64 %used, ptr %behind, align 1
+  %most.at = getelementptr i8, ptr %behind, i64 8
+  %most = load volatile i64, ptr %most.at, align 1
+  %is.more = icmp sgt i64 %used, %most
+  %more = select i1 %is.more, i64 %used, i64 %most
+  store volatile i64 %more, ptr %most.at, align 1
+  %item.at = getelementptr i8, ptr %behind, i64 16
+  store volatile i64 %item, ptr %item.at, align 1
+  %less = sub i64 %had, %used
+  %is.less = icmp sgt i64 %less, 0
+  %gone = select i1 %is.less, i64 %less, i64 0
+  %lost.at = getelementptr i8, ptr %behind, i64 24
+  %before = load volatile i64, ptr %lost.at, align 1
+  %lost = add i64 %before, %gone
+  store volatile i64 %lost, ptr %lost.at, align 1
+  ret void
+}
+
+define internal void @amy_use(ptr %array, i64 %size) alwaysinline ATTRIBUTES {
+  %room.at = getelementptr i8, ptr %array, i64 16
+  %room = load i64, ptr %room.at
+  %is.there = icmp sgt i64 %room, 0
+  br i1 %is.there, label %note, label %done
+note:
+  %items = load ptr, ptr %array
+  %length.at = getelementptr i8, ptr %array, i64 8
+  %length = load i64, ptr %length.at
+  %used = mul i64 %length, %size
+  %bytes = mul i64 %room, %size
+  %behind = getelementptr i8, ptr %items, i64 %bytes
+  call void @amy_holds(ptr %behind, i64 %used, i64 %size)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @amy_useMap(ptr %entries, i64 %mask, i64 %count, i64 %size) alwaysinline ATTRIBUTES {
+  %is.there = icmp sgt i64 %mask, 0
+  br i1 %is.there, label %note, label %done
+note:
+  %places = add i64 %mask, 1
+  %room = lshr i64 %places, 1
+  %used = mul i64 %count, %size
+  %bytes = mul i64 %room, %size
+  %behind = getelementptr i8, ptr %entries, i64 %bytes
+  %kind = sub i64 0, %size
+  call void @amy_holds(ptr %behind, i64 %used, i64 %kind)
+  br label %done
+done:
+  ret void
+}
+"),
     ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_settle", "define internal void @amy_settle() alwaysinline ATTRIBUTES {\n  fence seq_cst\n  ret void\n}\n"),
     ("amy_relax", RELAX),
@@ -706,6 +763,8 @@ pub struct Observed {
     pub generated: Generated,
     pub counters: Vec<Counter>,
     pub functions: usize,
+    /// Why the compiler copies the texts at these places.
+    pub copied: Vec<(Span, Why)>,
 }
 
 pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
@@ -745,7 +804,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         Mode::Sanitized => "nounwind sanitize_address",
         Mode::Races => "nounwind sanitize_thread",
         // Who called whom is read from the chain of frames.
-        Mode::Profiled | Mode::Traced | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
+        Mode::Profiled | Mode::Traced | Mode::Sized | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
     };
     let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasGrown", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
     let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
@@ -921,7 +980,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     }
     let libraries = g.libraries();
     let ir = g.debug.take().map(|debug| debug.finish(&g.module)).unwrap_or(g.module);
-    Observed { generated: Generated { ir, libraries, places }, counters: g.counters, functions: g.known.len() }
+    Observed { generated: Generated { ir, libraries, places }, counters: g.counters, functions: g.known.len(), copied: program.copied.clone() }
 }
 
 struct Gen<'a> {
@@ -1681,7 +1740,7 @@ done:
         writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
 {give_back}  ret void
 }}").unwrap();
-        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && !self.mode.checks() && self.mode != Mode::Traced && self.p.spend.is_none()).unwrap();
+        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && !self.mode.checks() && !self.mode.shows_memory() && self.p.spend.is_none()).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
     }
 
@@ -1800,7 +1859,7 @@ done:
         // So LLVM can use an instruction instead, and leaves out what it knows already.
         let about = if e.pure { " nounwind willreturn memory(none)" } else { "" };
         // LLVM writes out copies of a known size, and then nobody can count them.
-        let about = if self.mode == Mode::Traced && ["memcpy", "memmove"].contains(&e.name.text()) { " nobuiltin" } else { about };
+        let about = if self.mode.shows_memory() && ["memcpy", "memmove"].contains(&e.name.text()) { " nobuiltin" } else { about };
         self.declare(e.name.text(), &format!("{ext} {ret} @{}({}){about}", e.name, params.join(", ")));
     }
 
@@ -2786,7 +2845,9 @@ done:
                 if let K::Replace(..) = e.k {
                     self.drop_at(ty, &address, e.span);
                 }
-                self.store(ty, &value, &address, self.tag(place))
+                self.store(ty, &value, &address, self.tag(place));
+                self.note_use(place, &address);
+                String::new()
             }
             K::OpAssign(_, place, _) if self.small(place).is_some() => {
                 let small = self.small(place).expect("just looked").to_string();
@@ -2800,7 +2861,9 @@ done:
                 let x = self.op(format_args!("load {ty}, ptr {address}{tag}"));
                 let y = self.value(value);
                 let result = self.binary(*op, &x, &y, value, e.span);
-                self.store(place.ty, &result, &address, tag)
+                self.store(place.ty, &result, &address, tag);
+                self.note_use(place, &address);
+                String::new()
             }
             K::If(cond, then, other) => self.branch(cond, then, other, e.ty, None),
             K::Loop { cond, step, body } => {
@@ -3146,6 +3209,42 @@ done:
         }
         let length = self.op(format_args!("add i64 {length}, 1"));
         emit!(self, "store i64 {length}, ptr {length_at}{}", self.hint(HEADER));
+        self.note_array(&array, size);
+    }
+
+    /// Has an array say how much it uses, once its length or room at `address` changed.
+    fn note_use(&mut self, place: &E, address: &str) {
+        if self.mode == Mode::Sized
+            && let K::Field(array, i @ 1..) = &place.k
+            && let T::Struct(ARRAY, item) = self.p.types.kind(array.ty)
+        {
+            let (size, array) = (self.size(item[0]), self.op(format_args!("getelementptr i8, ptr {address}, i64 -{}", i * 8)));
+            self.note_array(&array, size);
+        }
+        // How many entries a map has. They change after its memory did.
+        if self.mode == Mode::Sized
+            && let K::Field(map, 0) = &place.k
+            && let T::Struct(MAP, _) = self.p.types.kind(map.ty)
+        {
+            let fields = self.p.shapes.fields[&map.ty].iter().map(|(name, ty)| (name.text(), *ty)).collect::<Vec<_>>();
+            let at = |wanted: &str| fields.iter().position(|(name, _)| *name == wanted).expect("std/core.amy has it");
+            let (entries, mask, offsets) = (at("_entries"), at("_mask"), self.layout(map.ty).expect("it is a struct").offsets.clone());
+            let T::Ptr(entry) = *self.p.types.kind(fields[entries].1) else { unreachable!("they are behind an address") };
+            let field = |g: &mut Self, i: usize, ty: &str| {
+                let at = g.op(format_args!("getelementptr i8, ptr {address}, i64 {}", offsets[i] as i64 - offsets[0] as i64));
+                g.op(format_args!("load {ty}, ptr {at}"))
+            };
+            let (items, mask, count) = (field(self, entries, "ptr"), field(self, mask, "i64"), field(self, 0, "i64"));
+            self.called.insert("amy_use");
+            emit!(self, "call void @amy_useMap(ptr {items}, i64 {mask}, i64 {count}, i64 {})", self.size(entry));
+        }
+    }
+
+    fn note_array(&mut self, array: &str, size: u64) {
+        if self.mode == Mode::Sized {
+            self.called.insert("amy_use");
+            emit!(self, "call void @amy_use(ptr {array}, i64 {size})");
+        }
     }
 
     /// Whether the values are numbers for LLVM, so that no address or length can be stored as one.
@@ -3224,6 +3323,9 @@ done:
                     for (i, value) in fields {
                         let field = self.field(to, e.ty, *i);
                         self.write(value, &field);
+                    }
+                    if let T::Struct(ARRAY, item) = self.p.types.kind(e.ty) {
+                        self.note_array(to, self.size(item[0]));
                     }
                     return String::new();
                 }
