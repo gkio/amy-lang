@@ -60,7 +60,7 @@ function contentOf(mut flow: Flow, node: i64, room: f64, place: bool): f64[3] {
     mut texts = flow.texts[0];
     let whole = flow.work[node].whole;
     if (whole < 0) {
-      whole = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, NO_LIMIT);
+      whole = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, NO_LIMIT, style.face);
       flow.work[node].whole = whole;
     }
     let at = whole;
@@ -70,7 +70,8 @@ function contentOf(mut flow: Flow, node: i64, room: f64, place: bool): f64[3] {
     let width = full;
     if (free && room < full) {
       width = limited(room) ? max(room, least) : least;
-      at = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, max(width, 1.0));
+      // What is too long for an input of one line is moved along in it.
+      if (own.wrap || own.role != Role.Input) at = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, max(width, 1.0), style.face);
       if (room < least) width = least;
     }
     if (place) flow.work[node].paragraph = at;
@@ -970,7 +971,8 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
     const era = join(flow.era, texts.era);
     for (let i = 0; i < count; i++) {
       const node = nodeOf(flow, i);
-      let key = join(join(era, flow.looks[i]), node.shape as i64 << 8 | node.role as i64 << 2 | (node.focusable ? 2 : 0) | (node.wrap ? 1 : 0));
+      const like = styleOf(flow.styles, flow.looks, i).like;
+      let key = join(join(era, like < 0 ? flow.looks[i] : like), node.shape as i64 << 8 | node.role as i64 << 2 | (node.focusable ? 2 : 0) | (node.wrap ? 1 : 0));
       if (node.shape == Shape.Text) key = join(key, flow.letters[0].slice(node.from, node.to)._hash() as i64);
       flow.keys.push(key);
     }

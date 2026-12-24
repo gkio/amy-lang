@@ -34,7 +34,7 @@ outside of it, change them where a control returns `true`, and never store contr
 | `button(label): bool` | `true` once for each press |
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
 | `slider(label, mut value, from = 0.0, to = 1.0)` | the value is an `f64` |
-| `input(mut text, hint = "", lines = 1)` | a line of text, or several |
+| `input(mut text, hint = "", lines = 1): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
 | `list(count, height, index => { })` | any number of rows, each `height` high; only those that can be seen are described |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
@@ -106,16 +106,20 @@ try window("Cards") {
 - The theme is in `var(--background)`, `--surface`, `--field`, `--text`, `--muted`, `--accent`, `--on-accent`, `--border`, `--focus`,
   `--size`, `--gap`, `--margin`, `--padding`, `--padding-y`, `--radius`, `--border-width`. A rule that sets one of the colors changes
   the controls below it.
+- A `block` or `row` for which a rule says `display` is laid out as a browser does it: `display: flex` alone is a row without a gap that
+  does not go on below.
 - Mistakes are said once, with the line: ``css: line 3: there is no property `colour`; did you mean `color`?``
 
 | | |
 | --- | --- |
 | Selectors | all combinators and attributes for `id` and `class`; `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `:disabled`, `:checked`, `:root`, `:empty`, `:first-child` ... `:nth-last-of-type(2n+1 of .a)`, `:is()`, `:where()`, `:not()`, `:has()`; nesting with `&` |
-| At-rules | `@media`, `@container`, `@supports`, `@layer` |
+| At-rules | `@media`, `@container`, `@supports`, `@layer`, `@keyframes` |
 | Layout | `block`, `flex`, `grid`, `contents`, `none`; `position` with `sticky` and `fixed`; margins that collapse, `aspect-ratio`, `min-content` ..., `calc()`, `min()`, `max()`, `clamp()`, `order`, `z-index`, `overflow` |
-| Look | gradients of all kinds, several backgrounds, their places and sizes; every border style, also different on each side; round corners with two radii; several shadows, also `inset`; outlines, `opacity`, `transform`, `translate`, `rotate`, `scale`; `overflow: hidden` with round corners; `text-shadow`, `text-decoration`, `line-height`, `accent-color`, `caret-color`, `cursor` |
+| Look | gradients of all kinds, several backgrounds, their places and sizes; every border style, also different on each side; round corners with two radii; several shadows, also `inset`; outlines, `opacity`, `transform`, `translate`, `rotate`, `scale`; `overflow: hidden` with round corners; `accent-color`, `caret-color`, `cursor` |
+| Text | `font-family`, `font-size`, `font-weight`, `font-style`, `letter-spacing`, `line-height`, `text-transform`, `text-align`, `white-space`, `text-overflow`, `line-clamp`, `text-shadow`, `text-decoration` with its style, thickness and offset |
+| Motion | `transition` and `animation` with all their parts, `cubic-bezier()`, `steps()`, `linear()`; nothing moves if the system asks for less motion |
 | Values | all units but those of containers (`cqw`), all color spaces, `color-mix()`, `light-dark()`, relative colors, `var()` with a fallback, `inherit`, `initial`, `unset`, `revert` |
-| Read, but without effect yet | `transition`, `animation`, `filter`, `backdrop-filter`, `letter-spacing`, `text-transform`, `font-style`, families besides `monospace`, `text-overflow`; `opacity` counts for each thing in a box, not for all of it at once |
+| Read, but without effect yet | `filter`, `backdrop-filter`; `opacity` counts for each thing in a box, not for all of it at once |
 | Not there | floats, tables, columns, `::before` and other generated content, `writing-mode`, scrolling sideways; each text is a box of its own, so nothing flows around it |
 
 ## Drawing
@@ -184,6 +188,7 @@ test("counts", t => {
 the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`, `pinch(by)`,
 `resize(width, height)`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
 the same width everywhere. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
-`Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`.
+`Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`. Nothing moves by itself in a test: transitions are at their
+end at once. After a first `wait(0.0)`, time goes on only with `wait(seconds)`, and the next `show` is that much later.
 
 With `AMY_UI_BACKGROUND=1`, windows do not take the keyboard, for scripts that open them.

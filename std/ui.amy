@@ -203,7 +203,7 @@ function apply(mut ui: Ui, node: i64, style: Style) {
   own.grow = style.grow ?? own.grow;
   own.align = style.align;
   own.justify = style.justify;
-  own.wrap = style.wrap;
+  own.wrap = own.wrap && style.wrap;
   if (style.scroll) own.scroll = true;
   const background = style.background;
   if (background != null) { own.background = background; own.hover = -1; own.pressed = -1; }
@@ -870,6 +870,14 @@ export struct Screen {
       arrange(ui[0]);
       return photo;
     }
+  }
+
+  /// Lets time go by. Before the first call nothing moves by itself: whatever changes is there at once, and an animation
+  /// is at its end. From then on it takes as long as in a window, so begin with `screen.wait(0)`. `show` shows the result.
+  mut wait(seconds: f64) {
+    this._ui.still = false;
+    this._ui.before = this._ui.time;
+    this._ui.time += (seconds * 1000000000.0) as i64;
   }
 
   /// Clicks on what has this label or name. If there are several, `which` counts them from 0.

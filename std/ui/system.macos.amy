@@ -256,7 +256,8 @@ function step(window: Ptr<Window>) {
     ui[0].before = own.runs ? ui[0].time : now - 8333333;
     ui[0].time = now;
     const passes = ui[0].counts.passes;
-    if (ui[0].lively) ui[0].again = true;
+    // What nobody sees does not move.
+    if (ui[0].lively && (!own.shown || (getNumber(own.window, "occlusionState\0") & 2) != 0)) ui[0].again = true;
     update(ui);
     exchange(own);
     if (ui[0].error != null || ui[0].closed) return;

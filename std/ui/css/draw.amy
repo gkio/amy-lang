@@ -6,10 +6,11 @@ import { Light, colorOf, lightOf, mixIn, Space } from "ui/css/color";
 import { Flow, NO, has, pointsOf, styleOf } from "ui/css/box";
 import { pointsIn, shown, sizeOf } from "ui/css/apply";
 import { word } from "ui/css/scan";
-import { AUTO, CURRENT, HIDDEN, NONE, NO_SIZE, POINTS, SOLID, Styled, VISIBLE, copyOf } from "ui/css/style";
+import { AUTO, CURRENT, HIDDEN, NONE, NO_OFFSET, NO_SIZE, POINTS, SOLID, Styled, VISIBLE, copyOf } from "ui/css/style";
 import { ImageKind, Picture, Shade, Stop, Value, What } from "ui/css/value";
-import { Look, Painter, box, bytes, colorNow, letters, paintInput, paintMarks, paintSlider, paintTick, push, ring, shadow } from "ui/paint";
+import { Look, NOTHING, Painter, box, bytes, colorNow, isCut, letters, line, paintInput, paintMarks, paintSlider, paintTick, push, ring, shadow } from "ui/paint";
 import { Ui } from "ui/state";
+import { NO_LIMIT, Paragraph } from "ui/text";
 import { Theme } from "ui/theme";
 import { Clip, Node, Role, Shape } from "ui/tree";
 import { ceil, cos, floor, log, max, min, pow, round, sin, sqrt } from "math";
@@ -38,7 +39,8 @@ function addShell(mut painter: Painter, shell: Shell) {
 /// The outer edge of a node.
 function shellOf(flow: Flow, node: Node, style: Styled, scale: f64): Shell {
   const [left, top] = [round(node.x * scale), round(node.y * scale)];
-  const [right, bottom] = [max(round((node.x + node.width) * scale), left + 1.0), max(round((node.y + node.height) * scale), top + 1.0)];
+  // What has a size can be seen, however small it is, and what has none cannot.
+  const [right, bottom] = [max(round((node.x + node.width) * scale), left + (node.width < NOTHING ? 0.0 : 1.0)), max(round((node.y + node.height) * scale), top + (node.height < NOTHING ? 0.0 : 1.0))];
   let made: Shell = { left, top, right, bottom, across: [0.0, 0.0, 0.0, 0.0], down: [0.0, 0.0, 0.0, 0.0], round: false, same: true };
   for (let i = 0; i < 4; i++) {
     const size = style.corners[i];
@@ -81,6 +83,8 @@ function grown(shell: Shell, left: f64, top: f64, right: f64, bottom: f64): Shel
 }
 
 function quad(mut painter: Painter, shell: Shell, clip: Clip, kind: i64, color: u32, border: u32, at: i64) {
+  // The soft edges of it would still be seen.
+  if (shell.right <= shell.left || shell.bottom <= shell.top) return;
   const scale = painter.scale;
   push(painter, {
     x: shell.left as f32, y: shell.top as f32, width: (shell.right - shell.left) as f32, height: (shell.bottom - shell.top) as f32,
@@ -191,7 +195,7 @@ function drawNode(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, at: 
   const edge = writing ? theme.focus : style.borders[1];
   if (plain && (even || !lined || writing)) {
     // One quad, as without a sheet.
-    if (color >= 0 || (lined || writing) && edge >= 0) box(painter, node.x, node.y, node.width, node.height, { color, border: lined || writing ? edge : -1, thick: writing ? 2.0 : line[0], radius: shell.across[0] / painter.scale }, clip);
+    if (color >= 0 || (lined || writing) && edge >= 0) box(painter, node.x, node.y, node.width, node.height, { color, border: (lined || writing) && edge != color ? edge : -1, thick: writing ? 2.0 : line[0], radius: shell.across[0] / painter.scale }, clip);
   } else {
     if (color >= 0) drawFrame(painter, shell, clip, color, style, false);
     drawImages(flow, painter, node, style, theme, shell, clip);
@@ -415,24 +419,72 @@ function drawText(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, styl
   const usual = ui.texts.items[node.paragraph].lineHeight;
   const high = style.lineHeight.by == POINTS ? style.lineHeight.points + style.lineHeight.part * style.fontSize : usual;
   const [x, y, width] = [node.x + node.left, node.y + node.top, node.width - node.left - node.right];
-  const inside: Clip = style.mostLines > 0 || style.dots ? { left: max(clip.left, node.x), top: max(clip.top, node.y), right: min(clip.right, node.x + node.width), bottom: min(clip.bottom, node.y + node.height) } : clip;
+  const count = ui.texts.items[node.paragraph].lines.length;
+  const until = style.mostLines > 0 ? style.mostLines : count;
+  // Three points stand for what is left out: at the end of the last line, or of each one that is too long.
+  let stop = 0.0;
+  let points = -1;
+  if (until < count || style.dots && ui.texts.items[node.paragraph].width > width + 0.5) {
+    points = ui.texts.find("…", style.fontSize, style.weight >= 600.0, style.mono, NO_LIMIT, style.face);
+    stop = max(width - ui.texts.items[points].width, 0.001);
+  }
   for (let i = style.textShadows.to - 1; i >= style.textShadows.from; i--) unsafe {
     const shade = flow.css[0].pool.shades[i];
     const [right, down, blur, _] = shadeOf(flow, shade, style.fontSize);
     const color = shade.color == CURRENT ? style.color : shown(theme, shade.color);
-    letters(painter, ui.texts.items[node.paragraph], x + right, y + down, width, node.lean, color, clip, high, blur / 2.0);
+    letters(painter, ui.texts.items[node.paragraph], x + right, y + down, width, node.lean, color, clip, high, blur / 2.0, until, stop);
   }
-  letters(painter, ui.texts.items[node.paragraph], x, y, width, node.lean, style.color, inside, high);
-  if (style.lines == 0) return;
+  letters(painter, ui.texts.items[node.paragraph], x, y, width, node.lean, style.color, clip, high, 0.0, until, stop);
   const paragraph = ui.texts.items[node.paragraph];
-  const thick = max(floor(style.fontSize / 10.0 + 0.5), 1.0);
-  for (let i = 0; i < paragraph.lines.length; i++) {
-    const line = paragraph.lines[i];
-    const left = x + max(floor((width - line.width) * node.lean), 0.0);
-    const base = y + i as f64 * high + (high - usual) / 2.0 + paragraph.baseline;
-    const look: Look = { color: style.lineColor >= 0 ? style.lineColor : style.color };
-    if ((style.lines & 1) != 0) box(painter, left, base + ceil(thick / 2.0), line.width, thick, look, inside);
-    if ((style.lines & 2) != 0) box(painter, left, base - style.fontSize * 0.3 - thick / 2.0, line.width, thick, look, inside);
-    if ((style.lines & 4) != 0) box(painter, left, base - style.fontSize * 0.95, line.width, thick, look, inside);
+  if (points >= 0) for (let i = 0; i < min(until as f64, count as f64) as i64; i++) if (isCut(paragraph, i, until, width)) {
+    letters(painter, ui.texts.items[points], x + lineEnd(ui.trees[1].letters.slice(node.from, node.to), paragraph, i, stop), y + i as f64 * high, width, 0.0, style.color, clip, high);
   }
+  if (style.lines == 0) return;
+  const thick = style.lineThick >= 0.0 ? style.lineThick : max(floor(style.fontSize * painter.scale / 10.0) / painter.scale, 1.0);
+  const color = style.lineColor >= 0 ? style.lineColor : style.color;
+  for (let i = 0; i < paragraph.lines.length && i < until; i++) {
+    const line = paragraph.lines[i];
+    const long = points >= 0 && isCut(paragraph, i, until, width) ? width : line.width;
+    const left = x + max(floor((width - long) * node.lean), 0.0);
+    const base = y + i as f64 * high + (high - usual) / 2.0 + paragraph.baseline;
+    if ((style.lines & 1) != 0) stroke(painter, style, left, base + (style.lineOffset == NO_OFFSET ? ceil(thick / 2.0) : style.lineOffset), long, thick, color, clip);
+    if ((style.lines & 2) != 0) stroke(painter, style, left, base - style.fontSize * 0.3 - thick / 2.0, long, thick, color, clip);
+    if ((style.lines & 4) != 0) stroke(painter, style, left, base - style.fontSize - thick / 2.0, long, thick, color, clip);
+  }
+}
+
+/// A line under a text, through it or over it.
+function stroke(mut painter: Painter, style: Styled, x: f64, y: f64, long: f64, thick: f64, color: i64, clip: Clip) {
+  const look: Look = { color };
+  if (style.lineStyle == word("wavy")) {
+    const step = thick * 1.5;
+    for (let i = 0; i as f64 * step < long; i++) {
+      const from = i as f64 * step;
+      line(painter, x + from, y + sin(from / thick * 0.8) * thick * 1.2, x + min(from + step, long), y + sin((from + step) / thick * 0.8) * thick * 1.2, thick, color, clip);
+    }
+    return;
+  }
+  if (style.lineStyle == word("dotted") || style.lineStyle == word("dashed")) {
+    let own = copyOf(style);
+    own.border = [0.0, thick, 0.0, 0.0];
+    own.borders = [color, color, color, color];
+    own.strokes = [style.lineStyle, style.lineStyle, style.lineStyle, style.lineStyle];
+    const scale = painter.scale;
+    const [left, top] = [round(x * scale), round(y * scale)];
+    drawFrame(painter, { left, top, right: left + round(long * scale), bottom: top + max(round(thick * scale), 1.0), across: [0.0, 0.0, 0.0, 0.0], down: [0.0, 0.0, 0.0, 0.0], round: false, same: true }, clip, -1, own, true);
+    return;
+  }
+  box(painter, x, y, long, thick, look, clip);
+  if (style.lineStyle == word("double")) box(painter, x, y + thick * 2.0, long, thick, look, clip);
+}
+
+/// Where the letters of a line end that are before `stop`.
+function lineEnd(text: string, paragraph: Paragraph, line: i64, stop: f64): f64 {
+  let end = 0.0;
+  for (let i = paragraph.lines[line].first; i < paragraph.lines[line].last; i++) {
+    const glyph = paragraph.glyphs[i];
+    if (glyph.x + glyph.width > stop) break;
+    if (text[glyph.at] != 32) end = glyph.x + glyph.width;
+  }
+  return end;
 }

@@ -1,6 +1,6 @@
 //! What people do with a window, and what the program notices of it.
 import { test } from "test"
-import { Align, Key, Screen, Style, block, button, checkbox, heading, input, key, radio, row, scroll, slider, space, text } from "ui"
+import { Align, Key, Screen, Style, block, button, checkbox, heading, input, key, radio, row, scroll, shortcut, slider, space, text } from "ui"
 
 struct Counter { count: i64 = 0, presses: i64 = 0 }
 
@@ -216,4 +216,23 @@ test("texts that come and go do not change what the others look like", t => {
     if (screen.cursor() != cursor) wrong++
   }
   t.is(wrong, 0)
+})
+
+struct Form { text: string = "", sent: string = "", changes: i64 = 0 }
+
+function form(state: Form) {
+  if (input(mut state.text, "Task")) state.changes++
+  if (shortcut("enter")) { state.sent = state.text; state.text = "" }
+}
+
+test("letters change an input, and only Enter sends it", t => {
+  const state: Form = {}
+  let screen = new Screen(300, 100)
+  screen.show(() => form(state))
+  screen.click("Task")
+  for (const letter of ["a", "b"]) { screen.write(letter); screen.show(() => form(state)) }
+  t.is(`${state.text} ${state.sent} ${state.changes}`, "ab  2")
+  screen.type(Key.Enter)
+  screen.show(() => form(state))
+  t.is(`${state.text} ${state.sent} ${state.changes}`, " ab 2")
 })
