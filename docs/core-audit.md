@@ -40,6 +40,8 @@ Parts that depend on the computer:
 - `--sanitize=thread` needs a library that some Linux systems do not have.
 - Linux on arm64 was not tested. Windows is not supported.
 
+## Rows
+
 ### Values and expressions
 
 | | Feature | Expected | Source | In Amy | Tests | `-O3` | Sanitized | `amy test` | Result | Observed, issue |
