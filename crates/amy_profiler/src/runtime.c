@@ -428,33 +428,39 @@ static void sampled(u64 *thread, u64 pc, u64 link, u64 frame, u64 low, u64 high,
 // Shares the time since the last look among the threads that ran, so that what runs alone gets all of it, and what runs
 // next to others a part. Also notes from time to time how far the program is. Only the thread that looks calls this.
 static void share_out(void) {
-  static u64 last, next, every = 1000000, cpu, busy;
+  static u64 last, next, every = 1000000, cpu, busy, idle;
   u64 current = now(), gone = current - (last ? last : atomic_load(&file->header[BEGIN])), sum = 0;
   u64 used = atomic_load(&file->header[THREADS_USED]);
   if (used > MAX_THREADS) used = MAX_THREADS;
   last = current;
-  static u64 ran[MAX_THREADS], unseen[MAX_THREADS];
+  static u64 ran[MAX_THREADS], unseen[MAX_THREADS], late[MAX_THREADS];
   for (u64 i = 0; i < used; i++) {
     u64 *thread = file->threads[i];
     unseen[i] = atomic_exchange((shared *)&thread[LATEST_UNSEEN], 0);
     ran[i] = atomic_exchange((shared *)&thread[LATEST], 0);
-    // One that was not seen for a while has more than there was time. The rest counts in the next round.
+    // One that was not seen for a while has more than there was time. It was at work while nobody seemed to be, as when a
+    // virtual machine pauses only its processor. What is more than that counts in the next round.
+    late[i] = 0;
     if (ran[i] > gone) {
-      u64 rest = ran[i] - gone, unseen_rest = rest < unseen[i] ? rest : unseen[i];
+      u64 rest = ran[i] - gone;
+      late[i] = rest < idle ? rest : idle;
+      idle -= late[i], rest -= late[i];
+      u64 unseen_rest = rest < unseen[i] ? rest : unseen[i];
       add((shared *)&thread[LATEST], rest), add((shared *)&thread[LATEST_UNSEEN], unseen_rest);
       ran[i] = gone, unseen[i] -= unseen_rest;
     }
-    if (unseen[i] > ran[i]) unseen[i] = ran[i];
-    cpu += ran[i], sum += ran[i];
+    if (unseen[i] > ran[i] + late[i]) unseen[i] = ran[i] + late[i];
+    cpu += ran[i] + late[i], sum += ran[i], busy += late[i];
   }
   for (u64 i = 0; i < used; i++) {
     if (!ran[i]) continue;
-    u64 wall = sum > gone ? (u64)((__uint128_t)ran[i] * gone / sum) : ran[i];
-    u64 unseen_wall = (u64)((__uint128_t)wall * unseen[i] / ran[i]);
+    u64 wall = late[i] + (sum > gone ? (u64)((__uint128_t)ran[i] * gone / sum) : ran[i]);
+    u64 unseen_wall = (u64)((__uint128_t)wall * unseen[i] / (ran[i] + late[i]));
     add(&file->stacks[file->threads[i][LATEST_STACK]][WALL], wall - unseen_wall);
     add(&file->header[UNSEEN_WALL], unseen_wall);
   }
   busy += sum > gone ? gone : sum;
+  idle += sum > gone ? 0 : gone - sum;
   if (current < next) return;
   next = current + every;
   u64 count = atomic_load(&file->header[MOMENTS_USED]);

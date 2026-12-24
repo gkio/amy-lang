@@ -53,10 +53,25 @@ pub fn load(run: &str) -> Result<(Recording, PathBuf), Failure> {
         return Err(Failure { kind: Kind::Usage, message: format!("there is no run {run:?}"), hint });
     }
     let folder = runs.join(name);
+    Ok((read(&folder.join(REPORT), name)?, folder))
+}
+
+/// The recording of a run, or the one that `export` wrote to a file whose name ends in `.json`. No run has a name like
+/// that.
+pub fn load_or_read(run: &str) -> Result<Recording, Failure> {
+    if !run.ends_with(".json") {
+        return load(run).map(|(recording, _)| recording);
+    }
+    let mut recording = read(Path::new(run), run)?;
+    recording.info["run"] = run.into();
+    Ok(recording)
+}
+
+fn read(path: &Path, name: &str) -> Result<Recording, Failure> {
     let damaged = || Failure { kind: Kind::Tool, message: format!("the report of {name} is damaged or was made by another version"), hint: "run the program again".into() };
-    let text = fs::read(folder.join(REPORT)).map_err(|e| Failure::tool(format!("cannot read the report of {name}: {e}")))?;
+    let text = fs::read(path).map_err(|e| Failure::tool(format!("cannot read the report of {name}: {e}")))?;
     let recording = serde_json::from_slice::<Value>(&text).ok().filter(|all| all["schema"] == super::help::SCHEMA).and_then(Recording::from_json);
-    Ok((recording.ok_or_else(damaged)?, folder))
+    recording.ok_or_else(damaged)
 }
 
 fn names(runs: &Path) -> Vec<String> {

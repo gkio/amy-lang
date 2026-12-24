@@ -1190,10 +1190,13 @@ fn check(seed: u64, threads: bool) {
             source += code;
             ends.push(source.lines().count());
         }
+        // Through an array, since `clang` builds a function that is called in one place into its caller. With all of them in
+        // one, that took most of the time of this test.
+        source += "let calls: ((i: i64) => i64)[] = [];\nconst ids: i64[] = [];\n";
         for (id, _) in &functions {
-            writeln!(source, "let r{id} = 0;\nfor (let i = 0; i < 12; i++) r{id} = r{id} * 31 + (try f{id}(i, Box.new(i)) catch -7);").unwrap();
-            writeln!(source, "print(`f{id} ${{r{id}}}`);").unwrap();
+            writeln!(source, "calls.push(i => try f{id}(i, Box.new(i)) catch -7); ids.push({id});").unwrap();
         }
+        source += "for (let at = 0; at < ids.length; at++) {\n  let sum = 0;\n  for (let i = 0; i < 12; i++) sum = sum * 31 + calls[at](i);\n  print(`f${ids[at]} ${sum}`);\n}\n";
         std::fs::write(&file, source).unwrap();
         let (ok, _, errors) = amy(&["ir"], &file);
         if ok {
@@ -1217,8 +1220,13 @@ fn check(seed: u64, threads: bool) {
     let (source, twin) = (std::fs::read_to_string(&file).unwrap(), dir.join("loops.amy"));
     let plain = [("of boxesOf(list))", "of list)"), ("of list.values())", "of list)"), ("of upTo(3))", "of [0, 1, 2])")];
     std::fs::write(&twin, plain.iter().fold(source, |source, (lazy, loop_)| source.replace(lazy, loop_))).unwrap();
-    let ((ok, out, _), (twin_ok, twin_out, errors)) = (amy(&["run"], &file), amy(&["run"], &twin));
-    assert!(ok && twin_ok, "seed {seed}: ordinary loops do not run:\n{errors}");
+    // Without `clang`, which takes most of the time of this test. `compare` runs the program with it.
+    let [out, twin_out] = [&file, &twin].map(|file| {
+        let (_, out, errors) = amy(&["test"], file);
+        let lines: Vec<_> = out.lines().filter(|line| line.starts_with('f')).map(String::from).collect();
+        assert_eq!(lines.len(), functions.len(), "seed {seed}, program {}: does not run to its end:\n{errors}", file.display());
+        lines
+    });
     if certain {
         assert_eq!(out, twin_out, "seed {seed}: loops over generators do something else than those over arrays");
     }

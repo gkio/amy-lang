@@ -48,6 +48,11 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
                 lost = true;
                 spots.push(json!({ "what": "no-samples", "fact": "the program was at work, but nobody saw it; another program can be in the way, such as Instruments" }));
             }
+            // Seen on the Macs of GitHub, which are virtual. Without this, it would look as if no call took long.
+            if run.collect == Collect::Kernel && !stacks.is_empty() && !frames.iter().any(|frame| frame.layer() == "kernel") && used.system > ENOUGH * 1_000_000 {
+                lost = true;
+                spots.push(json!({ "what": "no-samples", "fact": "the program was seen, but not what the kernel did for it; some virtual machines do not show that" }));
+            }
             for (name, count) in [("voluntary_switches", used.switches[0]), ("involuntary_switches", used.switches[1]), ("page_faults", used.faults[0]), ("disk_page_faults", used.faults[1])] {
                 put(name, whole(count));
             }
@@ -318,6 +323,12 @@ pub fn overview(recording: &Recording, amy: &str) -> Value {
         }
         if said.to_string().len() < OVERVIEW {
             return said;
+        }
+        // What was found is worth more than a choice of commands. The last one may be how to see all findings.
+        let last = usize::from(said.get("more_findings").is_some());
+        if let Some(next) = said["next"].as_array_mut().filter(|next| findings.len() <= 3 && next.len() > 2) {
+            next.remove(next.len() - 1 - last);
+            continue;
         }
         if findings.len() <= 1 {
             break;

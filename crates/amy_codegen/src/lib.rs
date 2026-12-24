@@ -396,6 +396,8 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_mulOverflows", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
     ("amy_mulOverflowsUnsigned", "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflowsUnsigned(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
+    ("amy_counts", "define internal void @amy_counts() alwaysinline ATTRIBUTES { ret void }\n"),
+    ("amy_spent", "@amy.spent = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_spent() alwaysinline ATTRIBUTES { ret ptr @amy.spent }\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
     // For what C may do on another thread. Those that change something order everything around them.
@@ -610,6 +612,14 @@ define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
 
 /// The function returning the table that `powers_of_ten` makes. Few programs need it.
 const POWERS: &str = "amy_powersOfTen";
+
+/// What counts as an allocation or a copy for the budget of a test: the number that `spend` in `std/test.amy` has for it.
+/// The last argument of each is a size.
+const SPENDING: [(&str, usize); 6] = [("malloc", 0), ("calloc", 0), ("realloc", 0), ("aligned_alloc", 0), ("memcpy", 1), ("memmove", 1)];
+
+fn spending(name: &str) -> Option<usize> {
+    SPENDING.iter().find(|(function, _)| *function == name).map(|(_, kind)| *kind)
+}
 
 /// The entry point of the file with this number, instead of NUMBER.
 const MAIN: &str = "
@@ -1122,6 +1132,12 @@ fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Call
                 K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
                 _ => {}
             }
+            // With a budget, an allocation has to say where it is, as a failure does.
+            match (&e.k, program.spend) {
+                (K::Call(Callee::Extern(id), _), Some(spend)) if spending(program.externs[*id].name.text()).is_some() => called.push(Wanted::Function(spend)),
+                (K::Keep(..) | K::Choice(..), Some(_)) => called.push(Wanted::Function(program.take_box)),
+                _ => {}
+            }
         });
         calls.insert(id, called);
     }
@@ -1236,7 +1252,8 @@ fn hands_over(program: &Program) -> Set<usize> {
     fn visit(e: &E, takes: &mut bool, calls: &mut Vec<usize>, kept: &dyn Fn(Ty) -> Vec<usize>) {
         match &e.k {
             K::Code(_, true) | K::ForC(..) => *takes = true,
-            K::Call(Callee::Fn(id), _) => calls.push(*id),
+            // `amy test` hands the body of a test to `run` in this way, which calls it.
+            K::Call(Callee::Fn(id), _) | K::Code(id, false) => calls.push(*id),
             K::Call(Callee::Kept, args) => calls.extend(kept(args[0].ty)),
             // This only runs if there are threads, so it is no reason to have them.
             K::If(cond, _, other) if matches!(cond.k, K::Intrinsic(Intrinsic::Threaded, ..)) => return visit(other, takes, calls, kept),
@@ -1660,7 +1677,7 @@ done:
         writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
 {give_back}  ret void
 }}").unwrap();
-        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && !self.mode.checks() && self.mode != Mode::Traced).unwrap();
+        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && !self.mode.checks() && self.mode != Mode::Traced && self.p.spend.is_none()).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
     }
 
@@ -2016,8 +2033,7 @@ done:
         if self.p.shapes.fields[&closure.ty].is_empty() {
             return format!("@keptBlock.{id}");
         }
-        self.want(Wanted::Function(self.p.take_box));
-        let block = self.op(format_args!("call ptr {}(i64 {})", self.symbol(self.p.take_box), TAKEN + self.size(closure.ty)));
+        let block = self.take_box(TAKEN + self.size(closure.ty), closure.span);
         emit!(self, "store ptr @kept.{id}, ptr {block}");
         let drop = self.offset(&block, 8);
         emit!(self, "store ptr @dropKept.{id}, ptr {drop}");
@@ -3341,12 +3357,18 @@ done:
         String::new()
     }
 
+    /// Memory for a box, for what is written at `span`.
+    fn take_box(&mut self, size: u64, span: Span) -> String {
+        self.want(Wanted::Function(self.p.take_box));
+        let place = if self.p.spend.is_some() { self.place(span, true) } else { String::new() };
+        self.op(format_args!("call ptr {}(i64 {size}){place}", self.symbol(self.p.take_box)))
+    }
+
     /// Puts a value in a new box, and the address of that at `to`.
     fn box_value(&mut self, value: &E, to: &str) -> String {
         // An error on the way to the value leaves before there is a box to free.
         let ready = value.can_fail().then(|| self.value(value));
-        self.want(Wanted::Function(self.p.take_box));
-        let new = self.op(format_args!("call ptr {}(i64 {})", self.symbol(self.p.take_box), self.size(value.ty)));
+        let new = self.take_box(self.size(value.ty), value.span);
         match ready {
             Some(ready) => self.store(value.ty, &ready, &new, ""),
             None => self.write(value, &new),
@@ -3569,6 +3591,11 @@ done:
                     let flush = self.symbol(self.p.flush);
                     self.want(Wanted::Function(self.p.flush));
                     emit!(self, "call void {flush}()");
+                }
+                if let (Some(spend), Some(kind), Some((_, _, Passed::Whole(size)))) = (self.p.spend, spending(external.name.text()), values.last()) {
+                    self.want(Wanted::Function(spend));
+                    let place = self.place(call.span, false);
+                    emit!(self, "call void {}(i64 {kind}, i64 {size}){place}", self.symbol(spend));
                 }
                 let (passed, returned) = self.ways(&external.params, ret);
                 ways = external.params.iter().copied().zip(passed).collect();

@@ -277,7 +277,9 @@ impl Checker<'_> {
 
     fn is_about(&self, at: Span) -> bool {
         self.question.as_ref().is_some_and(|q| match q.about {
-            About::Name(cursor) | About::Gap(cursor) => (at.lo..=at.hi).contains(&cursor),
+            // A name that is missing has a place without text.
+            About::Name(cursor) => at.lo < at.hi && (at.lo..=at.hi).contains(&cursor),
+            About::Gap(cursor) => (at.lo..=at.hi).contains(&cursor),
             About::All(from, to) => from <= at.lo && at.lo < at.hi && at.hi <= to,
         })
     }

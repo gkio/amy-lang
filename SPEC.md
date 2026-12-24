@@ -1797,10 +1797,41 @@ written, and a test can use the variables around it and change them. `t` cannot 
 | --- | --- |
 | `t.is(actual, expected)` | checks that `actual == expected`; does not compile for types without `==`, such as `Map` |
 | `t.ok(condition)` | checks that a `bool` is true |
+| `t.within(budget, work, warmUps = 1)` | checks how much memory `work` asks for and how often it copies |
 
 A failed check does not end its test, unlike in most languages: Amy cannot leave a function from inside another one. Of each test,
 the first five are shown. A test also fails if an error leaves it and if it checks nothing. Two tests can have the same
 name; both run and count.
+
+`t.within` keeps a function from getting expensive again. A `Budget` has at most so many `allocations` and `copies`; what is
+left out has no limit:
+
+```ts
+import { test } from "test"
+
+function add(mut list: i64[], n: i64) {
+  list.clear()
+  list.push(n)
+}
+
+test("needs no memory once the list has room", t => {
+  let list: i64[] = []
+  t.within({ allocations: 0, copies: 0 }, () => add(mut list, 1))
+})
+```
+
+`work` runs `warmUps` times without being counted and then once more. From then until it returns, everything counts that the
+program does, in the functions that `work` calls and in all threads:
+
+- An allocation is each request for memory, also for a single small value, and each time an array or text has to grow.
+- A copy is one of more than 16 bytes. Moving a value is none.
+- What the functions of C libraries do inside does not count.
+- Starting a task needs memory too, and how much depends on what others gave back in time. So with threads, leave some room.
+
+If it is too much, the test fails with the limit, the actual number, and the line that was the first one over it. Each limit is
+a check. A budget inside of the work of another one is a panic. If an error leaves `work`, what it needed until then is checked
+as well. Tests are not optimized, so `amy build` can need less, but not more. Only programs with a `t.within` count anything;
+ordinary programs are the same as without it.
 
 A panic, a crash or `quit` ends the program. The test that did it fails, even with status 0, the file is reported as
 incomplete, and the next file runs. The same goes for an error between two tests. A file that does not compile or cannot be read

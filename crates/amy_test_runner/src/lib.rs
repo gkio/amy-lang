@@ -440,6 +440,7 @@ fn run(mut running: Running, mut next: usize, begun: bool, found: &[Found], repo
             }
             Event::Begin { name, place } => report.begin(&name, &place)?,
             Event::Differ { place, quoted, expected, actual } => report.differ(&place, quoted, &expected, &actual)?,
+            Event::Overspent { place, kind, most, made, at, function } => report.overspent(&place, kind, most, made, &at, &function)?,
             Event::Threw(message) => report.threw(&message)?,
             Event::Done { checks } => report.done(&found[next - 1].path, checks)?,
             Event::Complete => {

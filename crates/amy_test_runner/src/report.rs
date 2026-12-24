@@ -96,10 +96,22 @@ impl Report {
         if !self.fails()? {
             return Ok(());
         }
-        let (place, code) = place.rsplit_once('\n').unwrap_or((place, ""));
-        let (place, code) = (self.paint(MUTED, &harmless(place.as_bytes())), harmless(code.as_bytes()));
+        let check = self.check(place);
         let [expected, actual] = [expected, actual].map(|text| self.value(text, quoted));
-        self.print(&format!("    {place}\n    {code}\n\n    Expected   {expected}\n    Actual     {actual}\n\n"))
+        self.print(&format!("{check}    Expected   {expected}\n    Actual     {actual}\n\n"))
+    }
+
+    /// The limits of a budget, by their numbers in `std/test.amy`.
+    pub fn overspent(&mut self, place: &str, kind: usize, most: usize, made: usize, at: &str, function: &str) -> Result<()> {
+        let [one, many] = *[["allocation", "allocations"], ["copy", "copies"]].get(kind).ok_or_else(nonsense)?;
+        if !self.fails()? {
+            return Ok(());
+        }
+        let check = self.check(place);
+        let count = |n: usize| format!("{n} {}", if n == 1 { one } else { many });
+        let limit = if most == 0 { format!("no {many}") } else { format!("at most {}", count(most)) };
+        let over = if at.is_empty() { "nowhere in the program's own files".into() } else { format!("{} in {}", harmless(at.as_bytes()), harmless(function.as_bytes())) };
+        self.print(&format!("{check}    Expected   {limit}\n    Actual     {}\n    Exceeded   {over}\n\n", count(made)))
     }
 
     pub fn threw(&mut self, message: &Text) -> Result<()> {
@@ -225,6 +237,12 @@ impl Report {
             self.open = true;
         }
         Ok(true)
+    }
+
+    /// Where a check is, and below it how it is written.
+    fn check(&self, place: &str) -> String {
+        let (place, code) = place.rsplit_once('\n').unwrap_or((place, ""));
+        format!("    {}\n    {}\n\n", self.paint(MUTED, &harmless(place.as_bytes())), harmless(code.as_bytes()))
     }
 
     /// Says something about the running test as a whole.
