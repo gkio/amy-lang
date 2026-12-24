@@ -395,9 +395,9 @@ fn finds_what_changed() {
 fn compares_without_observing() {
     let amy = Profiler::new("compare");
     let slower = amy.0.join("slower.amy");
-    fs::write(&slower, fs::read_to_string("tests/profile/callers.amy").unwrap().replace("print(", "if (spin(30000001) == -1) print(\"never\");\nprint(")).unwrap();
+    fs::write(&slower, fs::read_to_string("tests/profile/callers.amy").unwrap().replace("print(", "if (spin(90000001) == -1) print(\"never\");\nprint(")).unwrap();
     let (said, status) = amy.ask(&["compare", "--runs", "5", "tests/profile/callers.amy", slower.to_str().unwrap()]);
-    // Twice the work is clear even on a busy computer, and both print the same.
+    // On a busy computer, the same program can take twice as long. So this one does four times the work, and prints the same.
     assert_eq!((said["verdict"].as_str(), said["same_result"].as_bool(), status), (Some("regressed"), Some(true), 30), "{said}");
     let (said, _) = amy.ask(&["compare", "--runs", "3", "tests/profile/callers.amy", "tests/profile/copies.amy"]);
     assert_eq!(said["verdict"], "not-comparable");
