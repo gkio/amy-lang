@@ -1,0 +1,5 @@
+// Also in a program without tasks.
+import { Mutex } from "shared";
+const total = new Mutex(1);
+total.use(sum => { total.use(n => { n += sum; }); });
+//! 4: this task already uses the value of this mutex, and would wait for itself

@@ -1,0 +1,56 @@
+// What several tasks change belongs to a mutex, which lets one in at a time.
+import { Mutex } from "shared";
+import { Group, sleep } from "tasks";
+
+function count(words: string[], seen: Mutex<Map<string, i64>>) {
+  for (const word of words) seen.use(map => { map.set(word, (map.get(word) ?? 0) + 1); });
+}
+
+const seen = new Mutex(new Map<string, i64>());
+{
+  const group = new Group();
+  for (let i = 0; i < 100; i++) group.task(() => count(["a", "b", "a"], seen));
+  group.thread(() => count(["c"], seen));
+}
+for (const word of ["a", "b", "c"]) print(`${word} ${seen.use(map => map.get(word) ?? 0)}`);
+
+// Its result comes out, and an error does too. Then the next one can use what is there.
+const list = new Mutex(["one"]);
+print(list.use(words => { words.push("two"); return words.length; }));
+try {
+  try list.use(words => {
+    words.push("three");
+    if (words.length == 3) throw new Error("that is enough");
+  });
+} catch (e) { print(e.message); }
+print(list.use(words => words.join(" ")));
+
+// Tasks also wait for each other if the one that has it waits for something else.
+const steps = new Mutex(0);
+{
+  const group = new Group();
+  for (let i = 0; i < 4; i++) try group.task(() => try steps.use(n => { const before = n; try sleep(1); n = before + 1; }));
+}
+print(steps.use(n => n));
+
+// One mutex can be used inside of another.
+print(list.use(words => steps.use(n => n + words.length)));
+
+// Its value goes away with it.
+struct Loud { name: string, mut drop() { print(`${this.name} is gone`); } }
+{
+  const loud = new Mutex<Loud>({ name: "first" });
+  loud.use(value => { value = { name: "second" }; });
+  print("both were here");
+}
+//= a 200
+//= b 100
+//= c 1
+//= 2
+//= that is enough
+//= one two three
+//= 4
+//= 7
+//= first is gone
+//= both were here
+//= second is gone

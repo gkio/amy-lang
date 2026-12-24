@@ -71,7 +71,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
-| **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels and `net` are built on them |
+| **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels, `net` and `shared.amy` with its mutex are built on them |
 | `*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 
 ## Decisions
@@ -371,6 +371,12 @@ waits for more requests. A connection begins with room for 2 KiB, which doubles 
 **The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to
 outlive the tasks.
+
+**A mutex belongs to a task, not to a thread.** It is one number: the address of the task that has it, or 0, and 1 more if others wait. Taking
+it when it is free and giving it back are one instruction each. So it stays with a light task that goes on elsewhere, and a task that asks for what
+it has already is found out. Those who wait are in a list whose parts are on their stacks, and wait like those at a channel. Whoever comes while it is free takes it at
+once, because waking the next one takes longer than most need it for; one that has waited for a millisecond gets it handed over, as in Go. `run` tasks may not use it: a
+thread that waits for such a task helps out with others, and one of those could want what this thread has.
 
 **No threads, no cost.** The runtime is compiled only into programs that reach it. There is no generated thread-local storage on
 macOS, because programs that are run from memory cannot have any; there, each thread finds its own data with

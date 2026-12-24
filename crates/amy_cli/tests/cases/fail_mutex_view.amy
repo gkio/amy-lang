@@ -1,0 +1,7 @@
+// Nor as something that borrows it.
+import { Mutex } from "shared";
+ref struct View { of: string[] }
+function look(of: string[]): View { return { of }; }
+const list = new Mutex(["a"]);
+const view = list.use(words => look(words));
+//! 6: a View only borrows

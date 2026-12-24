@@ -443,3 +443,49 @@ callbacks, functions with a name, pointers and arrays of them; optimised and wit
 that `clang` gives LLVM. **Not run:** ARM and macOS, because there was no such machine. `structs.rs` runs there too.
 
 **Not done.** Headers, in either direction: nobody has asked for bindings yet, and a wrong one would be worse than none. Static libraries, `union`, bit fields, packed structs. Windows.
+
+## 13. A mutex and atomics
+
+**Decision.** `new Mutex(value)` owns what it protects, as [in Rust](https://github.com/rust-lang/rust/blob/9431e4e320dee2ca9b1ddc393113a8d41d673ad5/library/std/src/sync/poison/mutex.rs#L14),
+and `use(work)` lends it to a function, as `withLock` does [in Swift](https://github.com/swiftlang/swift-evolution/blob/d0aae69cad105358714847c79c2d4be5f16019fb/proposals/0433-mutex.md?plain=1#L102-L123).
+No new rule keeps the value inside: what a function borrows cannot leave it already, not as a result, in a variable, as a `ref struct` or with a task. Both are in `std/shared.amy`, 190 lines of Amy.
+
+- **Not poisoned after an error.** In Rust, a mutex is poisoned when a thread panics with it. A panic ends an Amy program, and an error is an ordinary result.
+- **Not for `run` and `parallelMap`.** A thread that waits for a task helps out with other tasks meanwhile. If it holds a mutex and one of those wants it, both wait for ever. That
+  [happens with Rayon](https://github.com/rayon-rs/rayon/issues/592). Channels have the same rule here. An `Atomic` never waits, so it is allowed.
+- **Not first come, first served.** After a millisecond it is, as in [Go](https://github.com/golang/go/blob/e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0/src/internal/sync/mutex.go#L44-L66).
+- **No `Arc`.** Tasks end with their group, so they can borrow it.
+- **Atomics have one order,** the strictest. On x86-64, `load` costs what an ordinary one does.
+
+**Two gaps in the language showed up.** `new Mutex(1)` needed `<i64>`, although a call of a function would not have; now its arguments say it. And a function without a result could not be
+passed where a type parameter stands for the result. It can if that is only passed on, as `use` does. For `map` it stays a mistake.
+
+**A lone light task paid for others that were not there.** After 128 turns, a task lets others go on. If there was none, the count did not begin again, so from then on it looked for others each time. One line
+in `takeTurn` fixes it, for channels and connections too. Sending and receiving a value in one task: 76.5 / 81.1 → 19.9 / 35.1 ns (least / median). A mutex nobody else wants: 43.7 / 50.8 → 18.0 / 21.7 ns.
+
+**What it costs.** ns for each use, least / median of the time that passes. `lock` adds 1 to a number; `cache` counts texts in a map with 1,000 keys. The computer was busy with other work, which the medians show.
+
+| | Amy, light task | Amy, thread | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lock`, 1 task | 17.3 / 23.3 | 15.8 / 23.9 | 14.4 / 19.8 | 15.3 / 26.1 | 34.0 / 61.0 |
+| `lock`, 4 tasks | 22.3 / 36.6 | 22.6 / 35.6 | 21.6 / 37.7 | 30.3 / 45.4 | 77.0 / 158.3 |
+| `lock`, 16 tasks | 25.6 / 55.3 | 32.1 / 54.3 | 34.7 / 62.1 | 37.9 / 65.1 | 149.0 / 1,293.5 |
+| `lock`, 2,000 tasks | 39.2 / 80.3 | | | 51.0 / 99.6 | |
+| `Atomic`, 1 task | | 7.3 / 9.3 | 7.4 / 10.2 | 8.2 / 12.8 | 15.7 / 25.7 |
+| `Atomic`, 4 tasks | | 12.5 / 16.4 | 11.6 / 19.0 | 13.9 / 19.1 | 33.7 / 86.1 |
+
+| | Amy | `ask` | Rust | Go |
+| --- | ---: | ---: | ---: | ---: |
+| `cache`, 1 task | 69.3 / 115.6 | 234.0 / 313.9 | 165.4 / 222.5 | 188.7 / 402.5 |
+| `cache`, 8 tasks | 89.5 / 127.5 | 311.4 / 495.7 | 204.2 / 275.8 | 285.7 / 729.1 |
+
+These are whole programs, so with few uses the start of Bun counts. A mutex that nobody else wants takes 1 to 3 ns longer than in Rust: each use first asks which task this is, which is how it finds out about a
+second use in the same one.
+
+`ask` is the way without a mutex: a task that owns the map, and a channel for each answer. Bun cannot share a map between threads, only numbers. Executables: `cache` 84 KB, `ask` 101 KB. Memory: 1.4 to 1.6 MiB in Amy, 2.1 in Rust, 2.0 to 7.4 in Go, 28 to 47 in Bun; with 2,000 tasks 9.6 in Amy and 7.0 in Go.
+The mutex itself is one allocation.
+
+**Checked.** `tests/threads/shared.amy` in 180 schedules, ordinary, with the memory sanitizer and with the thread sanitizer: 13 tasks at one mutex that also wait while they have it, errors, a cancelled group,
+two tasks that always want it again, and that of two that each store and then load, one sees the other. The generator of `ownership_fuzz.rs` makes mutexes too.
+
+**Not done.** `tryUse`, locks for many readers, conditions, atomics of other types: nothing needed them. A mutex for the whole program: it would have to be made before the program runs.

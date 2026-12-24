@@ -1,0 +1,7 @@
+// The threads that share the processors must not wait for each other.
+import { Mutex } from "shared";
+import { Group } from "tasks";
+const total = new Mutex(0);
+const group = new Group();
+group.run(() => total.use(sum => { sum += 1; }));
+//! 6: `run` is for work that never waits, and this gives it a mutex

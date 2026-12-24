@@ -629,7 +629,8 @@ for (const [name, age] of ages) ages.delete(name)   // error: cannot change `age
 | `map.has(key)`, `map.delete(key)` | whether the key is there; `delete` removes it |
 | `map.forEach(f)`, `map.clear()` | call `f(value, key)` for every key; remove all |
 
-`new Map()` is enough where the type is known, as in `const ages: Map<string, i64> = new Map()`.
+`new Map()` is enough where the type is known, as in `const ages: Map<string, i64> = new Map()`. The arguments of `new` can say it
+too: `new Mutex(1)` is a `Mutex<i64>`.
 
 What `get` and `getOrInsert` return can be changed where it is, which looks for the key only once. While it is used for
 that, the map cannot be used, since adding a key can move the values. A key never changes.
@@ -1221,6 +1222,53 @@ while (true) {
 - `run` and `parallelMap` refuse functions that use a channel or a connection. The threads they share are for
   calculating, and all of them could end up waiting.
 - If all tasks wait for each other, the program hangs. Nothing finds that out.
+
+### Shared values
+
+A value that several tasks change belongs to a `Mutex`, which lets one of them in at a time:
+
+```ts
+import { Mutex } from "shared"
+import { Group } from "tasks"
+
+const seen = new Mutex(new Map<string, i64>())
+{
+  const group = new Group()
+  for (let i = 0; i < 10; i++) group.task(() => seen.use(map => { map.set("a", (map.get("a") ?? 0) + 1) }))
+}
+print(seen.use(map => map.get("a") ?? 0))      // 10
+```
+
+`mutex.use(work)` waits until nobody else uses the value, calls `work` with it and returns the result.
+
+- There is no other way to the value, and it cannot leave `work`. To take something out of it, return a copy or a number.
+- The next one gets in however `work` ends, also with an error. The value is then as `work` left it.
+- `work` may wait, for example for a connection. Others that want the value wait as well, so keep it short.
+- Using a mutex inside of its own `use` ends the program with a message, because it would wait for itself.
+- Two tasks that each have what the other wants wait for ever. If one needs several, always take them in the same order.
+- Someone who just comes can be faster than those who wait. After a millisecond, those who wait come first.
+- Cancelling a group does not end this wait, as it does with `receive`: nobody has the value for long.
+- As with channels, `run` and `parallelMap` refuse functions that use a mutex.
+
+An `Atomic` is a number that each task changes in one step. It never waits, so every task can use it:
+
+```ts
+import { Atomic } from "shared"
+
+const done = new Atomic(0)
+print([1, 2, 3].parallelMap(x => { done.add(1); return x * 2 }))
+print(done.load())                             // 3
+```
+
+| | |
+| --- | --- |
+| `load()` | the number |
+| `store(value)` | another one |
+| `add(more)` | adds and returns what was there before; goes on at the other end if it gets too large |
+| `exchange(value)` | stores a number and returns the one from before |
+
+All tasks see all changes of all atomics in the same order. In JavaScript, `Atomics` does this for shared arrays, which nothing
+protects otherwise. A constant that functions use cannot be either of the two, since it is made while compiling: pass it to them.
 
 ### Connections
 

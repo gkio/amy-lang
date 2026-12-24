@@ -1,0 +1,7 @@
+// Nor with a task that could go on after it.
+import { Mutex } from "shared";
+import { Group } from "tasks";
+const list = new Mutex(["a"]);
+const group = new Group();
+list.use(words => { group.task(() => print(words.length)); });
+//! 6: only the function that makes `group` can use it

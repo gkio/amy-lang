@@ -1,0 +1,6 @@
+// It has one owner, like everything else.
+import { Mutex } from "shared";
+const total = new Mutex(0);
+let taken = total;
+total.use(sum => { sum += 1; });
+//! 5: `total` no longer has a value here

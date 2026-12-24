@@ -307,6 +307,14 @@ impl Checker<'_> {
                 self.look_at_type(named);
                 wanted
             }
+            // `new Mutex(1)`: its arguments say the rest.
+            (TyKind::Name(name, given), _)
+                if given.ids().next().is_none() && args.ids().next().is_some() && let Some(Item::Struct(id)) = self.lookup(name) && !self.structs[id].decl.tparams.is_empty() =>
+            {
+                self.look_at_type(named);
+                let targs = self.structs[id].decl.tparams.iter().map(|_| self.types.var(false)).collect();
+                self.types.add(T::Struct(id, targs))
+            }
             _ => self.ty(named)?,
         };
         let T::Struct(id, targs) = self.types.kind(ty).clone() else {

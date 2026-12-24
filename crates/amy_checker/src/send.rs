@@ -37,8 +37,8 @@ impl Checker<'_> {
         // The threads that share the processors must not wait for each other's tasks: all of them could.
         let shared = ["run", "parallelMap"].contains(&func.name.text()).then(|| func.name.text());
         for (t, way) in targs.iter().zip(ways) {
-            if let (Some(name), true) = (shared, self.has_end(*t)) {
-                let msg = format!("`{name}` is for work that never waits, and this gives it an end of a channel or a connection; use `task` or `thread`");
+            if let (Some(name), true) = (shared, self.holds(*t, &|c, t| matches!(t, T::Struct(id, _) if c.is_end(*id) || c.is_shared(*id, "Mutex")))) {
+                let msg = format!("`{name}` is for work that never waits, and this gives it a mutex, a connection or an end of a channel; use `task` or `thread`");
                 return Err(Diag::new(span, msg));
             }
             if let T::Closure(id, _) = *self.types.kind(*t) {
@@ -76,28 +76,30 @@ impl Checker<'_> {
         self.modules[self.structs[id].module].standard && ["Channel", "Sender", "Socket"].contains(&self.structs[id].decl.name.text())
     }
 
-    /// Whether a value of type `t` is or has such an end, so that somebody can wait until it goes away.
-    pub(super) fn has_end(&self, t: Ty) -> bool {
-        self.holds(t, false)
+    /// Whether the struct `id` is this one of the library, which lets several threads change what it has.
+    fn is_shared(&self, id: usize, name: &str) -> bool {
+        self.modules[self.structs[id].module].standard && self.structs[id].decl.name.text() == name
     }
 
-    /// The same, or whether nobody can tell because it is or has a function that is kept.
+    /// Whether a value of type `t` is or has such an end, so that somebody can wait until it goes away. Nobody can tell if
+    /// it is or has a function that is kept.
     pub(super) fn may_have_end(&self, t: Ty) -> bool {
-        self.holds(t, true)
+        self.holds(t, &|c, t| matches!(t, T::Function(..)) || matches!(t, T::Struct(id, _) if c.is_end(*id)))
     }
 
-    fn holds(&self, t: Ty, function: bool) -> bool {
-        fn search(c: &Checker, t: Ty, function: bool, seen: &mut HashSet<Ty>) -> bool {
+    /// Whether a value of type `t` is or has one that `wanted` is true for.
+    fn holds(&self, t: Ty, wanted: &dyn Fn(&Checker, &T) -> bool) -> bool {
+        fn search(c: &Checker, t: Ty, wanted: &dyn Fn(&Checker, &T) -> bool, seen: &mut HashSet<Ty>) -> bool {
             match c.types.kind(t) {
-                T::Function(..) => function,
-                T::Struct(id, _) if c.is_end(*id) => true,
-                T::Struct(ARRAY | STRING | MAP, args) => args.iter().any(|arg| search(c, *arg, function, seen)),
-                T::Ref(inner) | T::Mut(inner) | T::Option(inner) => search(c, *inner, function, seen),
-                T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Closure(..) if seen.insert(t) => c.shapes.fields.get(&t).is_some_and(|fields| fields.iter().any(|(_, field)| search(c, *field, function, seen))),
+                kind if wanted(c, kind) => true,
+                T::Struct(ARRAY | STRING | MAP, args) => args.iter().any(|arg| search(c, *arg, wanted, seen)),
+                T::Struct(id, args) if c.is_shared(*id, "Mutex") => args.iter().any(|arg| search(c, *arg, wanted, seen)),
+                T::Ref(inner) | T::Mut(inner) | T::Option(inner) => search(c, *inner, wanted, seen),
+                T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Closure(..) if seen.insert(t) => c.shapes.fields.get(&t).is_some_and(|fields| fields.iter().any(|(_, field)| search(c, *field, wanted, seen))),
                 _ => false,
             }
         }
-        search(self, t, function, &mut HashSet::new())
+        search(self, t, wanted, &mut HashSet::new())
     }
 
     /// Why no other thread may use a value of type `t`, if that is so.
@@ -111,8 +113,8 @@ impl Checker<'_> {
             // Whoever gets a borrow reads it while its owner may do so as well.
             T::Ref(inner) => self.stays(inner, Shared, seen),
             T::Mut(inner) => self.stays(inner, way, seen),
-            // What goes through a channel changes hands, and a lock protects the rest of it.
-            T::Struct(id, args) if self.is_end(id) => args.into_iter().find_map(|arg| self.stays(arg, Moved, seen)),
+            // What goes through a channel changes hands, and a lock protects the rest of it. With a mutex, all of it does.
+            T::Struct(id, args) if self.is_end(id) || self.is_shared(id, "Mutex") || self.is_shared(id, "Atomic") => args.into_iter().find_map(|arg| self.stays(arg, Moved, seen)),
             T::Function(..) => Some("nothing shows what a function that is kept has taken with it; pass that, and write the function in there".into()),
             // These have a `Ptr`, but to memory of their own that only changes when they do.
             T::Struct(ARRAY | STRING | MAP, args) => args.into_iter().find_map(|arg| self.stays(arg, way, seen)),

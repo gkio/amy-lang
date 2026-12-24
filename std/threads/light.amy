@@ -247,7 +247,7 @@ export function releaseShortly(lock: Ptr<i64>) { unsafe { amy_store(lock, 0); } 
 /// Passes some time before the try after the number `tries`. Threads that ask all the time slow down the one that has the
 /// lock, and each time it goes to another one costs more than what it is for. If they step back, whoever has it can take
 /// it a hundred times in a row. With four threads at one channel, a value took 440 ns before, and takes 50.
-function waitShortly(tries: i64) {
+export function waitShortly(tries: i64) {
   unsafe {
     if (tries < PATIENCE) {
       const pauses = 8 << (tries < DOUBLED ? tries : DOUBLED);
@@ -1097,6 +1097,8 @@ export function takeTurn(me: Ptr<Worker>) {
     } else light[0].kept = amy_peek(__address(light[0].soon)) != 0;
     light[0].turns -= 1;
     if (light[0].turns > 0) return;
+    // Also if it is the only one and goes on at once. Otherwise it would look for others each time from now on.
+    light[0].turns = TURNS;
     // Those that wait for a socket get one too.
     light[0].round = ROUND;
     append(light, me as Ptr<Fiber>);

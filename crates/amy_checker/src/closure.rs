@@ -52,8 +52,8 @@ pub(super) struct FnType {
 pub(super) enum Use {
     /// Whoever it is passed to only calls it.
     Passed,
-    /// The same, under the name of a `const`. As nothing asks for a value then, it may return none.
-    Named,
+    /// The same, but it may return nothing: it has the name of a `const`, or whoever calls it only passes its result on.
+    Any,
     /// A task runs it. Then it uses the numbers around it as they are when it starts, and may return nothing.
     Task,
     /// Somebody owns it.
@@ -219,7 +219,7 @@ impl Checker<'_> {
             Some(signature) => signature,
             None => self.own_signature(id)?,
         };
-        self.closure(id, FnType { how: Use::Named, ..signature })
+        self.closure(id, FnType { how: Use::Any, ..signature })
     }
 
     /// A function where a value is wanted: somebody will own it.
@@ -395,7 +395,8 @@ impl Checker<'_> {
             params.push(local);
         }
         let code = self.block(arrow.body, span)?;
-        if signature.how == Use::Task && code.ty != NEVER {
+        if may_return_nothing {
+            // Unless something else said what it returns.
             self.types.unify(signature.ret, VOID);
         }
         let gives_value = self.types.head(signature.ret) != VOID;

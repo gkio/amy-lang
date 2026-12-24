@@ -409,7 +409,7 @@ fn completion_offers_members() {
     completes(&format!("{SHAPE}function f(s: Shape) {{ switch (s) {{ case Circle: print(1); default: s.$0 }} }}"), &["side"]);
     completes(&format!("{SHAPE}function f(s: Shape) {{ if (s instanceof Square) {{ s.$0 }} }}"), &["side"]);
     // The fields only when it is known which one it is.
-    assert!(offers(&format!("{SHAPE}function f(s: Shape) {{ s.$0 }}")).iter().all(|offer| offer["label"] == "toString"));
+    assert!(offers(&format!("{SHAPE}function f(s: Shape) {{ s.$0 }}")).iter().all(|offer| ["toString", "equals", "hash"].iter().any(|all| offer["label"] == *all)));
     let both = "struct A { x: i64\n get(): i64 { return 1 }\n own_() {} }\nstruct B { y: i64\n get(): i64 { return 2 } }\ntype AB = A | B\n";
     completes(&format!("{both}function f(v: AB) {{ v.$0 }}"), &["get"]);
     completes("interface Shape { area(): f64 }\nfunction f<T extends Shape>(shape: T) { shape.$0 }", &["area"]);

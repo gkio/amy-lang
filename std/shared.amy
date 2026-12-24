@@ -1,0 +1,194 @@
+//! Values that several tasks use and change. Only whoever has its turn gets to see what a `Mutex` protects, and an
+//! `Atomic` has a number that each task changes in one step.
+import { now } from "threads/system";
+import { amy_load, amy_peek, amy_replace, amy_store, amy_add, amy_swap, amy_pause, usePool, Worker } from "threads/pool";
+import { DONE, claim, finishWait, holdShortly, releaseShortly, resume, startWait, takeTurn, waitShortly } from "threads/light";
+
+/// Like `amy_load`, and all threads agree on the order of everything that was changed or read this way.
+extern function amy_look(number: Ptr<i64>): i64;
+
+/// A value that one task at a time may use:
+///
+///     const seen = new Mutex(new Map<string, i64>());
+///     group.task(() => seen.use(map => { map.set("a", 1); }));
+///
+/// The value belongs to it, so there is no way around `use`, and nobody can forget to let the next one in.
+export struct Mutex<T> {
+  _guarded: Ptr<Guarded<T>>
+
+  static new(own value: T): Mutex<T> {
+    unsafe {
+      const guarded = malloc(__size<Guarded<T>>()) as Ptr<Guarded<T>>;
+      if (guarded == null) panic("out of memory");
+      __write(guarded[0], { door: { owner: 0, lock: 0, first: null, last: null }, value: value });
+      return { _guarded: guarded };
+    }
+  }
+
+  /// Calls `work` with the value once no other task uses it, and returns its result. An error in `work` lets the next one
+  /// in as well. Waiting for the value goes on if the group of the task is cancelled: whoever has it is about to finish.
+  /// Doing this inside of `work` with the same mutex ends the program, since it would wait for itself.
+  use<R, E>(work: (mut value: T) => R throws E): R throws E {
+    unsafe {
+      const door = __address(this._guarded[0].door);
+      const turn: Turn = { door: door, me: enter(door) };
+      return try work(mut this._guarded[0].value);
+    }
+  }
+
+  mut drop() {
+    unsafe {
+      __drop(this._guarded[0].value);
+      free(this._guarded as Ptr<u8>);
+    }
+  }
+}
+
+struct Guarded<T> { door: Door, value: T }
+
+/// Who may use a value, and who waits for it.
+struct Door {
+  /// The `Worker` of the task that has it, or 0, and 1 more if others wait. A light task that goes on elsewhere still has it.
+  owner: i64
+  /// Protects the queue.
+  lock: i64
+  first: Ptr<Waiting>
+  last: Ptr<Waiting>
+}
+
+/// A task that waits, on its stack.
+struct Waiting {
+  worker: Ptr<Worker>
+  wait: i64
+  next: Ptr<Waiting>
+  /// Whether it has waited for so long that it gets the value, instead of being told that it can try again.
+  overdue: bool
+}
+
+/// Lets the next one in, in whatever way the function ends that has this.
+struct Turn {
+  door: Ptr<Door>
+  me: Ptr<Worker>
+
+  mut drop() { leave(this.door, this.me); }
+}
+
+/// How often a task looks again before it waits, which takes about a microsecond. Most have the value for less than that.
+const LOOKS = 5;
+/// Whoever comes while the value is free takes it, also before those that wait and first have to wake up. That is several
+/// times faster than taking turns. After so many nanoseconds, one that waits comes first. Go does the same.
+const LONG = 1000000;
+
+function enter(door: Ptr<Door>): Ptr<Worker> {
+  unsafe {
+    if (!__threaded()) {
+      if (door[0].owner != 0) refuse();
+      door[0].owner = 1;
+      return null;
+    }
+    const me = usePool();
+    takeTurn(me);
+    amy_pause();
+    if (amy_replace(__address(door[0].owner), 0, me as i64) == 0) waitAt(door, me);
+    return me;
+  }
+}
+
+function leave(door: Ptr<Door>, me: Ptr<Worker>) {
+  unsafe {
+    if (!__threaded()) { door[0].owner = 0; return; }
+    amy_pause();
+    if (amy_replace(__address(door[0].owner), me as i64, 0) == 0) callNext(door);
+  }
+}
+
+function refuse(): never { panic("this task already uses the value of this mutex, and would wait for itself"); }
+
+function waitAt(door: Ptr<Door>, me: Ptr<Worker>) {
+  __noInline();
+  unsafe {
+    const owner = __address(door[0].owner);
+    const mine = me as i64;
+    let since = 0;
+    while (true) {
+      for (let i = 0; i < LOOKS; i++) {
+        const at = amy_peek(owner);
+        if ((at & -2) == mine) refuse();
+        if (at >> 1 == 0 && amy_replace(owner, at, mine | at) == 1) return;
+        // Others wait already, so this is not one of the short ones.
+        if ((at & 1) != 0) break;
+        waitShortly(i);
+      }
+      holdShortly(__address(door[0].lock));
+      // Either it is free by now, or whoever has it learns that somebody waits.
+      let at = amy_load(owner);
+      while (at >> 1 != 0 && (at & 1) == 0 && amy_replace(owner, at, at | 1) == 0) at = amy_load(owner);
+      if (at >> 1 == 0) {
+        const taken = amy_replace(owner, at, mine | at) == 1;
+        releaseShortly(__address(door[0].lock));
+        if (taken) return;
+        continue;
+      }
+      const first = since == 0;
+      if (first) since = now();
+      // While it has no group, nobody cancels the wait.
+      const group = me[0].group;
+      me[0].group = null;
+      const wait = startWait(me);
+      let own: Waiting = { worker: me, wait: wait, next: null, overdue: !first && now() - since > LONG };
+      const waiting = __address(own);
+      if (door[0].first == null) { door[0].first = waiting; door[0].last = waiting; }
+      else if (first) { door[0].last[0].next = waiting; door[0].last = waiting; }
+      else { waiting[0].next = door[0].first; door[0].first = waiting; }
+      releaseShortly(__address(door[0].lock));
+      finishWait(me, wait);
+      me[0].group = group;
+      if (waiting[0].overdue) return;
+    }
+  }
+}
+
+/// Lets the first one go on that waits.
+function callNext(door: Ptr<Door>) {
+  __noInline();
+  unsafe {
+    holdShortly(__address(door[0].lock));
+    const next = door[0].first;
+    door[0].first = next[0].next;
+    const more = door[0].first == null ? 0 : 1;
+    amy_store(__address(door[0].owner), next[0].overdue ? next[0].worker as i64 | more : more);
+    releaseShortly(__address(door[0].lock));
+    // It stays where it is until it is told.
+    const worker = next[0].worker;
+    claim(worker, next[0].wait, DONE);
+    resume(worker);
+  }
+}
+
+/// A number that several tasks change, each time in one step. All of them see all changes in the same order.
+///
+///     const done = new Atomic<i64>(0);
+///     group.run(() => { done.add(1); });
+export struct Atomic<T> {
+  _number: Ptr<T>
+
+  static new(value: T): Atomic<T> {
+    unsafe {
+      const number = malloc(__size<T>()) as Ptr<T>;
+      if (number == null) panic("out of memory");
+      __write(number[0], value);
+      return { _number: number };
+    }
+  }
+
+  mut drop() { unsafe { __drop(this._number[0]); free(this._number as Ptr<u8>); } }
+}
+
+extend Atomic<i64> {
+  load(): i64 { unsafe { return amy_look(this._number); } }
+  store(value: i64) { unsafe { amy_swap(this._number, value); } }
+  /// Adds `more` and returns what was there before.
+  add(more: i64): i64 { unsafe { return amy_add(this._number, more); } }
+  /// Stores a number and returns the one from before.
+  exchange(value: i64): i64 { unsafe { return amy_swap(this._number, value); } }
+}

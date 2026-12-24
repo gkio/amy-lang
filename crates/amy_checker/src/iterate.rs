@@ -591,7 +591,7 @@ impl<'a> Checker<'a> {
             None => node(K::Int(0), I64, span),
         });
         let params = args.iter().map(|arg| (arg.ty, Mode::Borrow)).collect();
-        let wanted = FnType { params, ret, error: None, how: Use::Named };
+        let wanted = FnType { params, ret, error: None, how: Use::Any };
         let callee = match function.kept {
             Some(name) => {
                 let value = self.variable(name, span);

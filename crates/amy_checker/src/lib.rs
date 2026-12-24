@@ -1107,7 +1107,11 @@ impl<'a> Checker<'a> {
             for p in &func.params {
                 if let (true, Some(TyExpr { kind: TyKind::Fn(signature), span })) = (p.takes_function(), p.ty) {
                     let how = if c.work(id) == Some(Work::Starts) { Use::Task } else { Use::Passed };
-                    functions.push(c.fn_type(signature, span, how)?);
+                    let mut function = c.fn_type(signature, span, how)?;
+                    if how == Use::Passed && ret == Some(function.ret) && matches!(c.types.kind(function.ret), T::Var(_)) {
+                        function.how = Use::Any;
+                    }
+                    functions.push(function);
                 }
             }
             Ok(Parameters { types: c.declared_params(id)?, functions, ret })

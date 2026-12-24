@@ -1,0 +1,23 @@
+// A number that several tasks change, each time in one step.
+import { Atomic } from "shared";
+import { Group } from "tasks";
+
+const done = new Atomic(0);
+{
+  const group = new Group();
+  for (let i = 0; i < 50; i++) group.run(() => { done.add(2); });
+  group.thread(() => { done.add(1); });
+}
+print(done.load());
+print([1, 2, 3].parallelMap(x => { done.add(x); return x * 2; }));
+print(done.add(3));
+print(done.exchange(-1));
+done.store(9223372036854775807);
+// It goes on at the other end.
+done.add(1);
+print(done.load());
+//= 101
+//= [2, 4, 6]
+//= 107
+//= 110
+//= -9223372036854775808

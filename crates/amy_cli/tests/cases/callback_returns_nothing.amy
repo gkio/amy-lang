@@ -1,0 +1,11 @@
+// If a function only passes on what the one it got returns, that can be nothing.
+function run<R, E>(work: () => R throws E): R throws E { return try work(); }
+run(() => { print("nothing"); });
+print(run(() => 2));
+function fails(): i64 throws { return try run(() => { throw new Error("only an error"); return 1; }); }
+try { print(try fails()); } catch (e) { print(e.message); }
+try { try run(() => { throw new Error("no result"); }); } catch (e) { print(e.message); }
+//= nothing
+//= 2
+//= only an error
+//= no result

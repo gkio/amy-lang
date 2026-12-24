@@ -633,6 +633,33 @@ impl Gen {
         may
     }
 
+    /// A box that belongs to a mutex, which lets it be changed from arrow functions and by several tasks.
+    fn guarded(&mut self) {
+        let (value, guard, item) = (self.owned(1), self.name("x"), self.name("c"));
+        writeln!(self.code, "const {guard} = new Mutex({value});").unwrap();
+        for _ in 0..1 + self.rng.below(3) {
+            let (copy, can_fail) = (self.name("m"), std::mem::take(&mut self.can_fail));
+            let (a, _) = self.look();
+            self.can_fail = can_fail;
+            writeln!(self.code, "const {copy} = n;").unwrap();
+            let code = match self.rng.below(5) {
+                0 => format!("n += {guard}.use({item} => {{ {item} = Box.new(look({a}) + {copy}); return look({item}); }});"),
+                1 => format!("n += take({guard}.use({item} => Box.new(look({item}) + look({a})))) ? 1 : 2;"),
+                2 if self.outside == 0 && self.can_fail => format!("n += try {guard}.use({item} => {{ put(mut {item}, Box.new(look({a}))); try check({copy}); return {item}.get(); }});"),
+                3 if self.threads => {
+                    // In any order, the sum is the same.
+                    let (group, kinds) = (self.name("g"), ["task", "thread"]);
+                    let mut start = || format!("{group}.{}(() => {guard}.use({item} => {{ {item}.set({item}.get() + look({a}) + {copy}); }}));", kinds[self.rng.below(2)]);
+                    format!("{{\nconst {group} = new Group();\n{}\n{}\n}}", start(), start())
+                }
+                // The error leaves it as it is by then.
+                _ => format!("n += (try {guard}.use({item} => {{ {item}.set({item}.get() + look({a})); try check({copy}); return {item}.get(); }}) catch 1);"),
+            };
+            writeln!(self.code, "{code}").unwrap();
+        }
+        writeln!(self.code, "n += {guard}.use({item} => look({item}));").unwrap();
+    }
+
     /// Maps the list on several threads.
     fn parallel(&mut self) {
         let (item, copy, can_fail) = (self.name("c"), self.name("m"), std::mem::take(&mut self.can_fail));
@@ -824,7 +851,8 @@ impl Gen {
             return self.trap();
         }
         match self.rng.below(24) {
-            20 | 21 => return self.lent(),
+            20 => return self.lent(),
+            21 if depth <= 4 => return self.guarded(),
             22 | 23 => return self.view(),
             0 | 1 => return self.nullable(),
             2 => return self.empty(),
@@ -976,8 +1004,9 @@ impl Gen {
 }
 
 /// One value on the heap, behind a pointer that has to stay on its thread, or in an array that does not.
-const BOX: &str = "import { Box } from \"./memory\";\n";
-const BOX_FOR_THREADS: &str = r#"import { Group } from "tasks";
+const BOX: &str = "import { Mutex } from \"shared\";\nimport { Box } from \"./memory\";\n";
+const BOX_FOR_THREADS: &str = r#"import { Mutex } from "shared";
+import { Group } from "tasks";
 struct Box<T> {
   items: T[]
   static new(own value: T): Box<T> { return { items: [value] }; }
