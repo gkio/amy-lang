@@ -2,17 +2,25 @@
 const text = "{}"
 const first = text[0]
 const closing: u8 = first == "{" ? "}" : "]"
-print(closing) //= 125
+print(closing)
+//= 125
 const other: u8 = first == "[" ? "]" : first == "(" ? ")" : "}"
-print(other) //= 125
-print("{" == first) //= true
-print("}" != first) //= true
+print(other)
+//= 125
+print("{" == first)
+//= true
+print("}" != first)
+//= true
 const either = text.length == 2 ? "a" : first
-print(either) //= 97
+print(either)
+//= 97
 
 function closes(open: u8): u8 { return open == "{" ? "}" : "]" }
-print(closes("[")) //= 93
-print(closes(first)) //= 125
+print(closes("["))
+//= 93
+print(closes(first))
+//= 125
 
 // Where nothing asks for a byte, it stays text.
-print(text.length == 2 ? "a" : "b") //= a
+print(text.length == 2 ? "a" : "b")
+//= a

@@ -2,11 +2,16 @@
 function format(n: i64): i64 throws { if (n < 0) throw new Error("negative"); return n }
 function drop(n: i64) throws { if (n < 0) throw new Error("gone") }
 
-print(try format(1)) //= 1
-try { print(format(-1)) } catch (e) { print(e) } //= negative
-try { drop(-1) } catch (e) { print(e) } //= gone
+print(try format(1))
+//= 1
+try { print(format(-1)) } catch (e) { print(e) }
+//= negative
+try { drop(-1) } catch (e) { print(e) }
+//= gone
 
 // The same for functions that are passed on.
 function twice<E>(n: i64, format: (n: i64) => i64 throws E): i64 throws E { return try format(try format(n)) }
-print(twice(2, n => n * 3)) //= 18
-print(try twice(-2, n => try format(n)) catch 0) //= 0
+print(twice(2, n => n * 3))
+//= 18
+print(try twice(-2, n => try format(n)) catch 0)
+//= 0
