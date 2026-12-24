@@ -127,7 +127,6 @@ def machine():
         return done.stdout.strip() if done.returncode == 0 else "unknown"
     mac = platform.system() == "Darwin"
     changes = said("git", "status", "--short", "--untracked-files=all")
-    home = os.path.expanduser("~")
     return {
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "system": f"{platform.system()} {platform.release()} {platform.machine()}",
@@ -146,7 +145,7 @@ def machine():
         "bun": said("bun", "--version"),
         "node": said("node", "--version"),
         "commands": {tool: " ".join(command).replace(str(root), ".") for tool, command in COMMAND.items()},
-        "go cache": str(out / "go-cache").replace(home, "~"),
+        "go cache": str((out / "go-cache").relative_to(root)),
         "order": ORDER,
     }
 

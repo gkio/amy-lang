@@ -634,36 +634,52 @@ A new project, in milliseconds:
 
 | | Amy | Rust | Go | Bun | Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 test | **13.1** (13–13) | 545 (536–545) | 402 (395–464) | 19.1 (18–21) | 126 (124–130) |
-| 1,000 tests, 1 file | **22.3** (21–24) | 1916 (1902–2075) | 818 (797–823) | 34.0 (33–39) | 314 (307–327) |
-| 1,000 tests, 100 files | **22.5** (22–24) | 1875 (1860–1898) | 765 (757–824) | 41.9 (40–46) | 1366 (1356–1507) |
+| 1 test | **14.5** (12–27) | 634 (521–686) | 465 (377–512) | 22.8 (17–27) | 150 (117–157) |
+| 1,000 tests, 1 file | **22.7** (20–36) | 1,822 (1,761–2,065) | 756 (713–914) | 30.2 (30–62) | 270 (257–333) |
+| 1,000 tests, 100 files | **23.2** (22–25) | 1,839 (1,812–1,874) | 761 (736–845) | 41.0 (40–42) | 1,314 (1,309–1,413) |
+| 10,000 tests, 100 files | **54.9** (51–75) | 12,698 (11,934–12,908) | 4,235 (4,050–4,467) | 183 (172–199) | 2,086 (2,035–2,221) |
+| 1,000 tests, 1 fails | **22.2** (21–24) | 1,802 (1,708–1,905) | 751 (721–825) | 30.1 (28–34) | 267 (260–272) |
 
 Nothing changed:
 
 | | Amy | Rust | Go | Bun | Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 test | **12.5** (12–13) | 35.7 (33–45) | 286 (259–359) | 18.1 (17–36) | 125 (122–132) |
-| 1,000 tests, 1 file | **21.5** (21–23) | 53.3 (48–69) | 295 (280–367) | 27.6 (27–29) | 271 (264–315) |
-| 1,000 tests, 100 files | **23.5** (22–25) | 48.8 (46–54) | 286 (280–294) | 41.1 (39–45) | 1369 (1312–1449) |
+| 1 test | **12.6** (11–17, p95 14) | 35.0 (33–43, p95 39) | 263 (253–329, p95 320) | 18.3 (16–21, p95 21) | 125 (119–167, p95 135) |
+| 1,000 tests, 1 file | **21.2** (20–30, p95 29) | 52.0 (49–84, p95 73) | 286 (273–375, p95 371) | 27.7 (26–40, p95 37) | 269 (259–368, p95 345) |
+| 1,000 tests, 100 files | **23.3** (21–25, p95 25) | 50.3 (48–64, p95 59) | 300 (279–391, p95 383) | 42.1 (38–46, p95 45) | 1,322 (1,255–1,698, p95 1603) |
+| 10,000 tests, 100 files | **54.7** (51–63, p95 61) | 206 (196–222, p95 221) | 515 (490–576, p95 575) | 131 (122–137, p95 135) | 2,100 (1,969–2,425, p95 2297) |
+| 1,000 tests, 1 fails | **21.2** (20–22, p95 22) | 49.0 (43–55, p95 52) | 285 (270–391, p95 373) | 26.8 (25–33, p95 30) | 268 (262–284, p95 272) |
 
 One test changed:
 
 | | Amy | Rust | Go | Bun | Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 test | **12.4** (12–17) | 405 (375–430) | 412 (401–416) | 17.6 (17–19) | 135 (130–153) |
-| 1,000 tests, 1 file | **21.8** (21–23) | 991 (965–1032) | 746 (742–844) | 30.5 (29–31) | 273 (265–280) |
-| 1,000 tests, 100 files | **21.8** (21–23) | 881 (850–935) | 757 (736–825) | 41.3 (41–45) | 1377 (1339–1422) |
+| 1 test | **12.5** (12–20) | 372 (357–452) | 410 (395–476) | 18.2 (17–24) | 126 (118–130) |
+| 1,000 tests, 1 file | **21.5** (21–25) | 972 (943–1,043) | 759 (731–916) | 31.3 (29–38) | 267 (264–325) |
+| 1,000 tests, 100 files | **23.4** (22–26) | 885 (833–990) | 778 (741–859) | 41.6 (41–54) | 1,348 (1,288–1,532) |
+| 10,000 tests, 100 files | **54.7** (52–58) | 4,104 (4,033–4,793) | 4,109 (3,994–4,278) | 131 (125–139) | 2,035 (1,954–2,100) |
+| 1,000 tests, 1 fails | **21.7** (21–25) | 960 (902–1,037) | 763 (705–796) | 29.5 (28–34) | 268 (254–276) |
 
 A file changed that all others use:
 
 | | Amy | Rust | Go | Bun | Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1,000 tests, 100 files | **24.0** (22–24) | 851 (848–908) | 618 (605–628) | 41.3 (40–45) | 1337 (1316–1370) |
+| 1,000 tests, 100 files | **23.8** (22–29) | 895 (856–1,014) | 629 (613–674) | 41.9 (40–50) | 1,393 (1,309–1,483) |
+| 10,000 tests, 100 files | **54.4** (51–70) | 4,232 (3,944–4,319) | 4,069 (3,877–4,304) | 135 (123–153) | 2,118 (1,912–2,363) |
 
-**These numbers are from the short version**, on a laptop on battery that other programs also used (load 12 to 20 with 10 cores): 3 runs of new
-projects, 10 without a change and 5 after edits. They are medians, with the fastest and slowest run in brackets. The tools take turns in
-an order that changes each round, so all had the same conditions. In every row, Amy's slowest run was faster than the fastest of all
-others.
+100,000 tests, first run and later ones:
+
+| | Amy | Rust | Go | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100,000 tests, 1,000 files | **387** / **389** | not done after 60 s | 44,500 / 2,723 | 1,733 / 1,148 | 21,226 / 19,033 |
+| 100,000 tests, 100,000 files | **4,410** / **4,449** | – | – | not done after 60 s | not done after 60 s |
+
+These are medians in milliseconds of 10 runs of new projects, 10 after edits and 30 without a change, with the fastest and slowest in
+brackets; of 100,000 tests, 1 run and then 3. The computer was a laptop with 10 cores that other programs also used (load 9 to 17). The
+tools take turns in an order that changes each round, so all had the same conditions.
+
+Amy has the best median in every row. Bun is always second: it takes 1.3 to 1.8 times as long with up to 1,000 tests, and 2.4 to
+3.3 times with 10,000. With 1 test, and with 1,000 in one file, some runs of Bun were faster than the slowest of Amy.
 
 **How it was measured.** From starting the command to its end, with everything that a person at the terminal waits for:
 finding files, checking, compiling, running and printing. Every run has to report the right number of passed and failed tests.
@@ -677,15 +693,27 @@ without a change to a source file.
 - Amy, Rust and Go check types. Bun and Node remove them without looking, and find such mistakes when a line runs, if at all.
 - Amy, Go and Bun run tests one after another here. Rust runs them on all cores, and Node a process for each file.
 
+- Of 100,000 tests, a tool gets 60 seconds. Rust and Go were not tried with 100,000 files, as nobody would write one package that way.
+
 **Where Amy is not the fastest.** Rust and Go keep executables. Run directly, without asking `cargo` or `go` whether they are up to
-date, 1,000 tests take 10 ms in Go and 23 in Rust. Amy keeps nothing and compiles all of it each time, which takes about 22.
+date, those need, in milliseconds:
+
+| | Amy, with compiling | Rust | Go |
+| --- | ---: | ---: | ---: |
+| 1 test | 12.6 | **4.9** | 5.5 |
+| 1,000 tests, 1 file | 21.2 | 32.0 | **11.6** |
+| 1,000 tests, 100 files | 23.3 | 24.3 | **11.3** |
+| 10,000 tests, 100 files | 54.7 | 176 | **47.0** |
+
+Rust with `--release` compiles for longer and is no faster to run here: 5.0 s for a new project of 1,000 tests in 1 file, 4.7 s after an
+edit, and 51 ms without a change.
 
 **Memory and disk**, for 1,000 tests in 1 file and in 100, in MiB:
 
 | | Amy | Rust | Go | Bun | Node |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Memory, new project | 33 / 49 | 315 / 318 | 182 / 181 | **23** / **22** | 217 / 845 |
-| Memory, nothing changed | 33 / 49 | 25 / 25 | 123 / 123 | **21** / **22** | 215 / 835 |
+| Memory, new project | 33 / 49 | 322 / 316 | 174 / 181 | **23** / **22** | 214 / 836 |
+| Memory, nothing changed | 33 / 50 | 25 / 25 | 123 / 123 | **21** / **22** | 214 / 831 |
 | Kept on the disk | **0** / **0** | 35 / 40 | 5 / 5 | 0.2 / 0 | **0** / **0** |
 | Added by 20 edits | **0** / **0** | 79 / 119 | 104 / 104 | 3.7 / 0 | **0** / **0** |
 
