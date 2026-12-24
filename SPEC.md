@@ -53,7 +53,8 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 `+ - * / %`, `& | ^ ~ << >>`, `< <= > >=`, `=== !==` (`==` and `!=` mean the same), `&& || !`, `?:`,
 `??`, and assignments such as `+=` and `++`. They bind as in JavaScript.
 
-- Both operands need the same type. A literal takes the type of the other side.
+- If one side has a type whose values all fit in that of the other, as with `u8` and `i64`, it converts by itself. Any other two types,
+  such as `i32` and `u32`, need an `as`. A literal takes the type of the other side.
 - Integers wrap around on overflow. `/` rounds towards zero, and dividing by zero is a
   [panic](#panics).
 - Where that would be a mistake, `a.checkedAdd(b)` is null if there is no room for the result, and `a.saturatingAdd(b)` the largest or
@@ -350,7 +351,8 @@ Memory is managed without a garbage collector or reference counts. Arrays, strin
 out of scope, the value is freed. All other values, such as numbers and plain structs, are copied.
 
 **None of this concerns text.** A string can be used as often and wherever you like. Where the rules below would
-not allow it, the compiler makes a copy, and nobody can tell a copy of a text from the text. For everything else:
+not allow it, the compiler makes a copy, and nobody can tell a copy of a text from the text. Only a function that is kept cannot
+take a text that its parameter borrows: say `own` there, or `clone()` it first. For everything else:
 
 - `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.
 - `const b = a` borrows it instead.
@@ -578,6 +580,9 @@ print([1, 2, 3].last())
 
 A type can be printed and used in templates if it has a method `format(mut out: string)`.
 
+An `extend` for a certain type goes before one for more types, such as `extend<T> T[]`, if it is written first. A method that nobody could
+call, because the type already has one with its name, is an error. That also goes for methods in other files and in the library.
+
 ## Enums
 
 ```ts
@@ -588,7 +593,7 @@ print(favorite as i64)           // 2
 ```
 
 The members count from 0, and one with a lower number is `<` one with a higher. As in JavaScript, a member is printed as
-its number, and can be used where a number is expected. A number is not a member, though: `const c: Color = 2` is an
+its number, and can be used where a number is expected. It has the methods of a number too, and those of an `extend Color { ... }`. A number is not a member, though: `const c: Color = 2` is an
 error. An enum takes one byte, so it can have up to 256 members.
 
 ## Printing
@@ -614,11 +619,11 @@ no such item.
 | `xs.push(x)`, `xs.pop()` | add or remove at the end; `pop` returns `T \| null` |
 | `xs.at(i)` | the item, or `null`; negative positions count from the end |
 | `xs.slice(from, to)` | borrows a part, without copying |
-| `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`; whether there is one |
+| `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`, also if `from` is past the end; whether there is one. NaN is equal to nothing, so it is never found |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
 | `xs.fill(x)` | gives every item the value `x`, for numbers and other plain data as fast as memory can be written; strings are copied |
 | `xs.join(separator = ",")` | a string of all items |
-| `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it |
+| `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it. The result has to be of a type that goes below 0, so for `u8[]` write `a as i64 - b as i64` |
 | `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
 | `xs.filter(test)` | copies of the items that pass, which have to be strings or plain data |
 | `xs.reduce(f, start)` | combines all items with `f(result, item, index)` |
@@ -713,7 +718,7 @@ and has two bytes.
 | `s.slice(from, to)`, `s.bytes()` | borrows a part, or the bytes |
 | `s.clear()` | empties it, and keeps the memory for new text |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
-| `s.indexOf(part, from = 0)` | the first place of `part`, or `null` |
+| `s.indexOf(part, from = 0)` | the first place of `part`, or `null`, also if `from` is past the end |
 | `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.split(separator)` | copies of the parts, as a `string[]` |
 | `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string |
@@ -894,7 +899,7 @@ function fizz(i: i64): string {
 - One with a condition may not run, so it does not count as the `case` for anything. The condition cannot change the value that the
   `switch` looks at.
 - `error: this `switch` has no `case` for every `Node { left: Node, right: Node }`` names something that was forgotten, and a `case`
-  that can never run is an error as well.
+  that can never run is an error as well, such as a second one for the same number or text.
 
 There has to be a `case` for everything that an enum, a `bool`, a `T | null` or one of several types can be, or a
 `default`. So a new member shows every place that has to handle it. A `break` can be written as the last statement of a

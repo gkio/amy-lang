@@ -1,0 +1,41 @@
+// docs/core-audit.md: A12, A14, A18 to A20, A29, A32, A38. Finding and choosing items.
+const none: i64[] = []
+const xs = [5, 3, 5, 8]
+print(`${xs.indexOf(5)} ${xs.indexOf(5, 1)} ${xs.indexOf(8)} ${xs.indexOf(9)} ${xs.indexOf(5, 4)} ${xs.indexOf(5, 9)}`)
+//= 0 2 3 null null null
+print(`${none.indexOf(1)} ${none.includes(1)} ${none.filter(x => true)}`)
+//= null false []
+const floats = [0.0 / 0.0, -0.0]
+print(`${floats.indexOf(0.0 / 0.0)} ${floats.includes(0.0 / 0.0)} ${floats.indexOf(0.0)}`)
+//= null false 1
+print(`${xs.filter(x => true)} ${xs.filter(x => false)} ${xs.filter(x => x == 5)} ${xs.filter((x, i) => i % 2 == 1)}`)
+//= [5, 3, 5, 8] [] [5, 5] [3, 8]
+let calls = ""
+let largest = 0
+const kept = xs.filter((x, i) => {
+  calls += `${i}:${x} `
+  if (x > largest) largest = x
+  return x == largest
+})
+print(`${calls}${largest} ${kept}`)
+//= 0:5 1:3 2:5 3:8 8 [5, 5, 8]
+kept.push(1)
+kept[0] = 0
+print(`${xs} ${kept}`)
+//= [5, 3, 5, 8] [0, 5, 8, 1]
+// An order that contradicts itself loses nothing.
+const mixed: i64[] = []
+for (let i = 0; i < 500; i++) mixed.push(i * 7919 % 500)
+let turn = 0
+mixed.sort((a, b) => { turn = (turn * 31 + 7) % 101; return turn - 50 })
+mixed.sort((a, b) => a - b)
+print(mixed.every((x, i) => x == i))
+//= true
+none.reserve(-5)
+const roomless: i64[] = Array.withRoom(-1)
+print(`${none.length} ${roomless} ${"ab".repeat(-1).length}`)
+//= 0 [] 0
+let taken = ""
+for (const n of [0, -1, 2, 9]) taken += `${xs.values().map(x => x * 2).take(n).toArray()} `
+print(taken)
+//= [] [] [10, 6] [10, 6, 10, 16] 

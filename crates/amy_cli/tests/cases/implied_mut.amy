@@ -51,8 +51,8 @@ print(make().move(4))
 
 const points: Point[] = [{ x: 1, y: 1 }, { x: 2, y: 2 }]
 for (const p of points) p.x *= 10
-const second = points[1]
-second.y = 5
+const other = points[1]
+other.y = 5
 print(`${points[0].x} ${points[1].x} ${points[1].y}`)
 //= 10 20 5
 

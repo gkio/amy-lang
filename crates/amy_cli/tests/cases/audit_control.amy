@@ -1,0 +1,50 @@
+// docs/core-audit.md: C1, C2, C4, C12, C19, C24. Which way a program goes.
+function grade(n: i64): string {
+  if (n > 9) return "high"
+  else if (n > 4) { return "middle" }
+  else return "low"
+}
+print(`${grade(10)} ${grade(9)} ${grade(5)} ${grade(4)}`)
+//= high middle middle low
+function dangling(a: bool, b: bool): string {
+  let said = "-"
+  if (a) if (b) said = "both"; else said = "only a"
+  return said
+}
+print(`${dangling(true, true)} ${dangling(true, false)} ${dangling(false, true)}`)
+//= both only a -
+const seen: i64[] = []
+const note = (n: i64): i64 => { seen.push(n); return n }
+const sign = (n: i64): i64 => n < 0 ? note(-1) : n == 0 ? note(0) : note(1)
+print(`${sign(-5)} ${sign(0)} ${sign(5)} ${seen}`)
+//= -1 0 1 [-1, 0, 1]
+function rounds(n: i64): i64 {
+  let left = n
+  let count = 0
+  while (left > 0) { left--; count++ }
+  return count
+}
+print(`${rounds(0)} ${rounds(1)} ${rounds(1000)}`)
+//= 0 1 1000
+let pairs = ""
+for (let i = 0; i < 4; i++) {
+  if (i == 1) continue
+  for (const j of [0, 1, 2, 3]) {
+    if (j == 1) continue
+    if (j == 3) break
+    pairs += `${i}${j} `
+  }
+  let k = 0
+  while (true) { k++; if (k == i) break; if (k > 5) break }
+  if (i == 2) break
+}
+print(pairs)
+//= 00 02 20 22 
+function early(): i64 {
+  for (;;) {
+    return 1
+    print("never")
+  }
+}
+print(early())
+//= 1

@@ -1,0 +1,32 @@
+// docs/core-audit.md: V2, V12, V27, V31, V32. Values, operators and the order in which things happen.
+print(0xff + 0xFF + 0b1010 + 0o17 + 1_000_000)
+//= 1000535
+print(`${-7.5 % 2.0} ${7.5 % -2.0} ${5.0 % (0.0 / 0.0)}`)
+//= -1.5 1.5 NaN
+print(`${1 === 1} ${"a" !== "a"} ${[1, 2] === [1, 2]}`)
+//= true false true
+const smallest: i8 = -128
+let running: i8 = -128
+print(`${-smallest} ${-running} ${smallest - 1}`)
+//= -128 -128 127
+
+const order: string[] = []
+const step = (name: string, value: i64): i64 => {
+  order.push(name.clone())
+  return value
+}
+function all(a: i64, b: i64, c: i64): i64 { return a * 100 + b * 10 + c }
+print(step("a", 1) + step("b", 2) * step("c", 3))
+//= 7
+print(all(step("d", 1), step("e", 2), step("f", 3)))
+//= 123
+const table = [[1, 2], [3, 4]]
+print(table[step("g", 1)][step("h", 0)])
+//= 3
+table[step("i", 0)][step("j", 1)] += step("k", 40)
+print(`${table} ${step("l", 1)}${step("m", 2)}`)
+//= [[1, 42], [3, 4]] 12
+print(step("n", 0) == 1 && step("no", 1) == 1 || step("o", 1) == 1)
+//= true
+print(order.join(""))
+//= abcdefghijklmno

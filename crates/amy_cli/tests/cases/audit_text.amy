@@ -1,0 +1,23 @@
+// docs/core-audit.md: T13, T18, T19. Where something is in a text, counted in bytes.
+const fruit = "banana"
+print(`${fruit.indexOf("an")} ${fruit.indexOf("an", 1)} ${fruit.indexOf("an", 2)} ${fruit.indexOf("na", 4)}`)
+//= 1 1 3 4
+print(`${fruit.indexOf("x")} ${fruit.indexOf("bananas")} ${fruit.indexOf("an", 4)} ${fruit.indexOf("banana")}`)
+//= null null null 0
+print(`${fruit.indexOf("")} ${fruit.indexOf("", 6)} ${"".indexOf("")} ${"".indexOf("a")}`)
+//= 0 6 0 null
+print(`${fruit.indexOf("a", 5)} ${fruit.indexOf("a", 6)} ${fruit.indexOf("a", 7)} ${fruit.indexOf("", 7)} ${fruit.indexOf("ana", 99)}`)
+//= 5 null null null null
+// `é` has two bytes, `😀` four, and `e` with an accent after it is another text.
+const mixed = "é😀 e\u{301}é"
+print(`${mixed.length} ${mixed.indexOf("😀")} ${mixed.indexOf("é")} ${mixed.indexOf("é", 1)} ${mixed.indexOf("e")}`)
+//= 12 2 0 10 7
+// Half a character is no text, but nothing goes wrong.
+const half = mixed.slice(1, 3)
+print(`${half.length} ${half[0]} ${half.indexOf("é")} ${half == "é"}`)
+//= 2 169 null false
+// A long text goes another way than a short one.
+let long = "ab".repeat(1000)
+long.push("abc")
+print(`${long.indexOf("abc")} ${long.indexOf("c")} ${long.indexOf("ba", 1998)} ${long.indexOf("ca")}`)
+//= 2000 2002 1999 null

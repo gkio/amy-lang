@@ -102,7 +102,8 @@ impl Lexer {
         Lexer {
             source,
             bytes: source.text.as_bytes(),
-            pos: 0,
+            // Some editors mark a file as UTF-8 this way.
+            pos: if source.text.starts_with('\u{feff}') { 3 } else { 0 },
             // Code averages a token per three or four bytes; guessing low costs one regrowth.
             out: Tokens { list: Vec::with_capacity(source.text.len() / 4 + 1), numbers: Vec::new() },
             holes: Vec::new(),

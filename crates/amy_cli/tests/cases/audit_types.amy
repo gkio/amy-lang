@@ -1,0 +1,19 @@
+// docs/core-audit.md: M21, F30. An `extend` for one type goes before one for all, and an enum can have methods.
+enum Level { Low, High }
+extend Level {
+  name(): string { switch (this) { case Level.Low: return "low"; case Level.High: return "high" } }
+  mut raise() { this = Level.High }
+}
+extend i64 { name(): string { return "number" } }
+extend i64[] { name(): string { return "numbers" } }
+extend<T> T[] { name(): string { return `${this.length} items` } }
+let level = Level.Low
+print(`${level.name()} ${(level as i64).name()} ${[level, level].name()} ${[1].name()} ${level}`)
+//= low number 2 items numbers 0
+level.raise()
+print([level, Level.Low].map(l => l.name()))
+//= [high, low]
+interface Named { name(): string }
+function show<T extends Named>(value: T): string { return `<${value.name()}>` }
+print(show(level) + show(5) + show(["a"]))
+//= <high><number><1 items>

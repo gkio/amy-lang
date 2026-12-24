@@ -19,7 +19,7 @@ impl Checker<'_> {
         let first = entry.from == 0;
         let (mut code, mut shared) = (Vec::new(), Vec::new());
         for (number, stmt) in (0..).zip(values) {
-            let let_ = self.stmt_node(**stmt)?;
+            let let_ = self.top_level(stmt)?;
             let span = stmt.span;
             let (StmtKind::Let { bind: Bind::Const, .. }, K::Let(l, Some(init))) = (&stmt.kind, &let_.k) else { return self.in_one_piece(span) };
             let (l, is_place) = (*l, init.is_place());

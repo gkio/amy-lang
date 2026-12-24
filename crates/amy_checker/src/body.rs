@@ -1,6 +1,6 @@
 //! Statements and expressions.
 use super::{node, Checker, Decl, Implied, Item, Known, MAX_LEAVES};
-use super::pattern::Shape;
+use super::pattern::{Plain, Shape};
 use amy_ast::*;
 use amy_hir::{Binding, Callee, Local, E, K, L};
 use amy_ast::intern::Name;
@@ -31,12 +31,15 @@ impl Checker<'_> {
             let mut ty = VOID;
             let mut code = Vec::new();
             let groups = c.f.groups.len();
+            let start = c.f.visible.len();
             for (i, stmt) in block.ids().enumerate() {
+                let new = c.f.visible.len();
                 let stmt = c.ast().stmts[stmt];
                 let e = c.statement(stmt.span, |c| match stmt.kind {
                     StmtKind::Return(value) if i + 1 == block.ids().len() => c.return_(value, groups, stmt.span),
                     _ => c.stmt_node(stmt),
                 })?;
+                c.require_new(start, new)?;
                 if e.ty == NEVER {
                     ty = NEVER;
                 }
@@ -194,6 +197,19 @@ impl Checker<'_> {
             },
             _ => false,
         }
+    }
+
+    /// Checks that what is visible from `new` on has names that nothing else in the block has, which starts at `block`.
+    pub(super) fn require_new(&mut self, block: usize, new: usize) -> Res<()> {
+        for i in new..self.f.visible.len() {
+            let Local { name, span, .. } = self.f.locals[self.f.visible[i]];
+            // The compiler's own names are no words.
+            let is_word = name.text() != "_" && !name.text().starts_with('(');
+            if is_word && self.f.visible[block..i].iter().any(|l| self.f.locals[*l].name == name) {
+                self.mistake(span, format!("`{name}` is already defined"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Declares the names in a pattern. Each is what a declaration of its own would make of its part, so `const` borrows and
@@ -402,6 +418,7 @@ impl Checker<'_> {
         }
         let entry = self.borrow(entry, changes);
         let K::Local(entry) = self.keep(entry, Binding::Fixed, &mut round).k else { unreachable!() };
+        let outer = self.f.visible.len();
         for (i, (name, at)) in [(key, key_at), (value, value_at)].into_iter().enumerate() {
             let whole = self.place_of(entry, at);
             let ty = self.fields(whole.ty)?[i].1;
@@ -418,6 +435,7 @@ impl Checker<'_> {
             round.push(whole);
             self.unpack(Bind::Const, name, self.place_of(l, at), &mut round)?;
         }
+        self.require_new(outer, outer)?;
         round.push(self.block(body, span)?);
         self.f.loops.pop();
         self.f.known = before;
@@ -720,7 +738,7 @@ impl Checker<'_> {
         let (all, before) = (self.tags(ty), self.f.known.clone());
         let looks_inside = cases.any(|case| self.looks_inside(case, ty));
         let mut rows: Vec<Shape> = self.excluded(l).iter().map(|tag| Shape::Tag(*tag, Shape::Any.into())).collect();
-        let (mut ways, mut ends, mut default) = (Vec::new(), Vec::new(), None);
+        let (mut ways, mut ends, mut default, mut values) = (Vec::new(), Vec::new(), None, Vec::new());
         for arm in arms {
             if arm.cases.is_empty() {
                 if default.replace(arm).is_some() {
@@ -732,7 +750,7 @@ impl Checker<'_> {
             let mut fits: Option<(E, Known)> = None;
             let mut names = Vec::new();
             for case in &arm.cases {
-                let label = if looks_inside { self.case(l, case, &mut rows, &mut names) } else { self.label(l, &case.label) };
+                let label = if looks_inside { self.case(l, case, &mut rows, &mut names) } else { self.label(l, &case.label, &mut values) };
                 let unknown = (node(K::Void, NEVER, span), self.f.known.clone(), self.f.known.clone());
                 let (test, yes, no) = self.go_on(label, unknown)?;
                 fits = Some(match fits {
@@ -809,16 +827,23 @@ impl Checker<'_> {
         Ok(body)
     }
 
-    /// Whether the value of a local fits a label, and what is known where it does and where it does not.
-    fn label(&mut self, l: L, label: &Label) -> Res<(E, Known, Known)> {
+    /// Whether the value of a local fits a label, and what is known where it does and where it does not. `values` are the
+    /// numbers and texts that have a `case` already.
+    fn label(&mut self, l: L, label: &Label, values: &mut Vec<Shape>) -> Res<(E, Known, Known)> {
         let at = match label {
             Label::Value(id) => self.ast().exprs[*id].span,
             Label::Type(written) => written.span,
             _ => unreachable!("only a pattern"),
         };
         let place = self.known_place(l, None, at)?;
-        let (tag, test, span) = self.simple(self.place_of(l, at), place, label)?;
-        let Some(tag) = tag else { return Ok((test, self.f.known.clone(), self.f.known.clone())) };
+        let (shape, test, span) = self.simple(self.place_of(l, at), place, label)?;
+        let Shape::Tag(tag, _) = shape else {
+            if values.contains(&shape) {
+                self.mistake(span, "there is already a `case` for this, so this one never runs")?;
+            }
+            values.extend(matches!(shape, Shape::Value(Some(_))).then_some(shape));
+            return Ok((test, self.f.known.clone(), self.f.known.clone()));
+        };
         if self.excluded(l).contains(&tag) {
             self.mistake(span, "this cannot be the case any more, so it never runs")?;
         }
@@ -826,13 +851,13 @@ impl Checker<'_> {
         Ok((test, yes, no))
     }
 
-    /// Whether the value at `whole` fits a label that does not look into it, and the number of what it then is, if that has
-    /// one. `place` is the part of it that it is known to be.
-    pub(super) fn simple(&mut self, whole: E, place: E, label: &Label) -> Res<(Option<usize>, E, Span)> {
+    /// Whether the value at `whole` fits a label that does not look into it, and what that asks of it. `place` is the part of it that it is known to be.
+    pub(super) fn simple(&mut self, whole: E, place: E, label: &Label) -> Res<(Shape, E, Span)> {
+        let tagged = |tag| Shape::Tag(tag, Shape::Any.into());
         Ok(match (self.label_type(label), *label) {
             (Some(written), _) | (None, Label::Type(written)) => {
                 let tag = self.type_tag(whole.ty, written)?;
-                (Some(tag), self.has_tag(E { span: written.span, ..whole }, tag, written.span)?, written.span)
+                (tagged(tag), self.has_tag(E { span: written.span, ..whole }, tag, written.span)?, written.span)
             }
             (None, Label::Value(id)) => {
                 let Expr { kind, span } = self.ast().exprs[id];
@@ -840,15 +865,18 @@ impl Checker<'_> {
                     ExprKind::Null if self.types.nullable(whole.ty).is_none() => {
                         return err(span, format!("{} is never null", self.show(whole.ty)));
                     }
-                    ExprKind::Null => (Some(0), self.has_tag(whole, 0, span)?, span),
+                    ExprKind::Null => (tagged(0), self.has_tag(whole, 0, span)?, span),
                     _ => {
                         let value = self.expr(id, Some(place.ty))?;
-                        let tag = match value.k {
-                            K::Int(i) if matches!(self.types.kind(value.ty), T::Enum(_)) => Some(i as usize + 1),
-                            K::Bool(b) => Some(b as usize + 1),
-                            _ => None,
+                        let shape = match value.k {
+                            K::Int(i) if matches!(self.types.kind(value.ty), T::Enum(_)) => tagged(i as usize + 1),
+                            K::Bool(b) => tagged(b as usize + 1),
+                            K::Int(n) => Shape::Value(Some(Plain::Int(n))),
+                            K::Float(n) => Shape::Value(Some(Plain::Float(n))),
+                            K::Str(text) => Shape::Value(Some(Plain::Text(text))),
+                            _ => Shape::Value(None),
                         };
-                        (tag, self.operate(BinOp::Eq, place, value, span)?, span)
+                        (shape, self.operate(BinOp::Eq, place, value, span)?, span)
                     }
                 }
             }
@@ -1698,7 +1726,8 @@ impl Checker<'_> {
         let ty = a.ty;
         Ok(match (op, a.k) {
             // Folded so that `-128` is range-checked as one literal.
-            (UnOp::Neg, K::Int(n)) => node(K::Int(-n), ty, span),
+            // The smallest number stays what it is, as it does when the program runs.
+            (UnOp::Neg, K::Int(n)) => node(K::Int(if n < 0 && !self.types.is_int_var(ty) && n == self.types.int_range(ty).0 { n } else { -n }), ty, span),
             (UnOp::Neg, K::Float(n)) => node(K::Float(-n), ty, span),
             (_, k) => node(K::Un(op, node(k, ty, a.span).into()), ty, span),
         })

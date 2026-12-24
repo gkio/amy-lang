@@ -56,7 +56,7 @@ Escapes: `\n \r \t \0 \\ \" \' \x1b \u{1f600}`. Not `\u0041` and not `\b`.
 ## Variables and constants
 
 `const` cannot get another value, but what is in it can change: `const xs = [1]`, then `xs.push(2)` is fine. `let` can do
-both. Each needs a value. A name can be declared once per block.
+both. Each needs a value. A name can be declared once per block, and one outside of functions only once per file, with functions, types and imports. An inner block can use it again.
 
 A `const` outside of functions whose value is known when compiling is a **constant**: numbers, text, members of enums, and
 arrays and structs of these. Functions can use it, it can be exported, and nothing can change it. Functions cannot see
@@ -196,7 +196,7 @@ const pair: Pair<string, i64> = { first: "a", second: 1 }
 - `mut` before a method that changes `this` is needed for exported structs, and good style for all.
 - `own` before a method takes `this` over: it can change `this`, and give its fields away. `mut drop() { }` runs when the value is freed; it cannot be called or fail.
 - A struct can contain itself behind `T | null` or in an array: `struct Node { value: i64, next: Node | null }`.
-- `extend i64 { isEven(): bool { return this % 2 == 0 } }` adds methods to any type, also `extend<T> T[] { ... }`.
+- `extend i64 { isEven(): bool { return this % 2 == 0 } }` adds methods to any type, also `extend<T> T[] { ... }` and `extend Color { ... }` for an enum. A name that the type already has as a method, also from another file or the library, is an error.
 - `==` compares what is in structs, arrays, unions and tuples.
 - `for (const key in value)` goes through the fields: `key` is the name, `value[key]` the field.
 

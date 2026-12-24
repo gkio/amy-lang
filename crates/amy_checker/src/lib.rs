@@ -131,6 +131,8 @@ pub struct Shapes {
     /// Structs that contain themselves by way of a choice. In every choice, these are stored in a box: memory of their
     /// own, of which the choice only holds the address.
     pub recursive: Set<Ty>,
+    /// Structs that contain themselves without that, which is a mistake. Nothing may ask how large they are.
+    endless: Vec<Ty>,
     /// Structs whose fields stay in the order in which they are written, as in C.
     pub for_c: Set<Ty>,
     /// For types with a `drop` method, the function it became.
@@ -704,6 +706,7 @@ impl<'a> Checker<'a> {
     fn declare_items(&mut self, first: usize, entries: &[Entry]) {
         let run: Set<usize> = entries.iter().map(|entry| entry.file).collect();
         let (structs, unions, constants, decls) = (self.structs.len(), self.unions.len(), self.constants.len(), self.decls.len());
+        let extends = self.extends.len();
         for id in first..self.modules.len() {
             let loaded: &'a Loaded = self.modules[id];
             self.module = id;
@@ -788,6 +791,10 @@ impl<'a> Checker<'a> {
                 self.errors.extend(result.err());
             }
         }
+        for id in extends..self.extends.len() {
+            let result = self.check_hidden(id);
+            self.errors.extend(result.err());
+        }
         for id in decls..self.decls.len() {
             self.check_limits(id);
             if self.is_abstract(id) {
@@ -831,10 +838,40 @@ impl<'a> Checker<'a> {
         first..self.decls.len()
     }
 
+    /// Reports the methods of an `extend` that nobody could call, because the type has others with their names.
+    fn check_hidden(&mut self, extend: usize) -> Res<()> {
+        let Group { decl, module, ref methods } = self.extends[extend];
+        if self.modules[module].standard {
+            return Ok(());
+        }
+        // Types that nothing else fits stand for the type parameters.
+        let any = std::iter::successors(Some(VOID), |t| Some(self.types.add(T::Ptr(*t)))).skip(1).take(decl.tparams.len()).collect::<Vec<_>>();
+        let env = decl.tparams.iter().map(|p| p.name).zip(any).collect();
+        for method in methods.clone() {
+            let Func { name, span, .. } = self.decls[method].func;
+            let found = self.within(module, Vec::clone(&env), |c| {
+                let ty = c.ty(decl.target)?;
+                c.find(ty, *name, *span)
+            })?;
+            if let Some((other, _)) = found
+                && other != method
+            {
+                let mut e = Diag::new(*span, format!("this type already has a method `{name}`, which would run instead of this one"));
+                if !self.modules[self.decls[other].module].standard {
+                    e.note = Some((self.decls[other].func.span, "this is the other one"));
+                }
+                self.errors.push(e);
+            }
+        }
+        Ok(())
+    }
+
     fn define(&mut self, name: Name, item: Item, exported: bool, span: Span) {
         let scope = &mut self.scopes[self.module];
-        if scope.insert(name, Named { item, exported }).is_some() {
+        if scope.contains_key(&name) {
             self.errors.push(Diag::new(span, format!("`{name}` is already defined")));
+        } else {
+            scope.insert(name, Named { item, exported });
         }
     }
 
@@ -895,7 +932,7 @@ impl<'a> Checker<'a> {
     fn is_constant(&self, stmt: &Stmt) -> bool {
         let StmtKind::Let { name, .. } = stmt.kind else { return false };
         match self.lookup(self.declared(name).0) {
-            Some(Item::Const(id)) => self.constants[id].kind != constant::Kind::Table || self.constants[id].table.is_some(),
+            Some(Item::Const(id)) if self.constants[id].span == stmt.span => self.constants[id].kind != constant::Kind::Table || self.constants[id].table.is_some(),
             _ => false,
         }
     }
@@ -911,7 +948,7 @@ impl<'a> Checker<'a> {
             _ => {
                 let mut code = Vec::new();
                 for stmt in statements {
-                    let e = self.statement(stmt.span, |c| c.stmt_node(*stmt))?;
+                    let e = self.top_level(stmt)?;
                     add_statement(&mut code, stmt.kind, e);
                 }
                 code
@@ -926,6 +963,22 @@ impl<'a> Checker<'a> {
             code.push(self.tell(tests, "complete", Vec::new(), Vec::new(), VOID));
         }
         self.finish(Vec::new(), node(K::Block(code), ty, Span::default()))
+    }
+
+    /// A statement of the current file that is outside of functions.
+    fn top_level(&mut self, stmt: &Stmt) -> Res<E> {
+        let outer = self.f.visible.len();
+        let e = self.statement(stmt.span, |c| c.stmt_node(*stmt))?;
+        self.require_new(0, outer)?;
+        // Functions see what the file declares wherever that is written, so nothing else can have such a name.
+        for l in self.f.visible[outer..].to_vec() {
+            let Local { name, span, .. } = self.f.locals[l];
+            let other = self.scopes[self.module].get(&name);
+            if other.is_some_and(|other| !matches!(other.item, Item::Const(id) if self.constants[id].span == stmt.span)) {
+                self.mistake(span, format!("`{name}` is already defined"))?;
+            }
+        }
+        Ok(e)
     }
 
     /// A call of a function that the module for tests has for the compiler.
@@ -1515,9 +1568,17 @@ impl<'a> Checker<'a> {
         }
         self.shapes.recursive.extend(recursive);
         // In the order found, so a cycle is reported on the type that led into it.
-        let infinite = found.iter().find(|t| self.contains(**t, **t, &mut Vec::new()));
-        if let Some(t) = infinite {
-            return err(span, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
+        let infinite = found.iter().find(|t| self.contains(**t, **t, &mut Vec::new())).copied();
+        self.shapes.endless.extend(infinite);
+        // What it is made of is recorded all the same, so whatever holds one finds it here.
+        let inside = |t: &&Ty| found.iter().any(|of| of == *t || self.contains(*of, **t, &mut Vec::new()));
+        if let Some(t) = self.shapes.endless.iter().find(inside) {
+            let at = match self.types.kind(*t) {
+                T::Struct(id, args) if args.is_empty() => self.structs[*id].decl.span,
+                T::Union(id, args) if args.is_empty() => self.unions[*id].0.span,
+                _ => span,
+            };
+            return err(at, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
         }
         let too_large = |t: &&Ty| matches!(self.types.kind(**t), T::Fixed(..)) && layout::size(&self.types, &self.shapes, **t) > MAX_FIXED;
         if let Some(t) = found.iter().find(too_large) {

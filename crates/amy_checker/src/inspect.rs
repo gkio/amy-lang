@@ -3,7 +3,7 @@ use super::{node, Checker};
 use amy_ast::intern::Name;
 use amy_common::source::{Res, Span};
 use amy_hir::{E, K, L};
-use amy_hir::types::{BOOL, I64, STR, T, VOID};
+use amy_hir::types::{BOOL, I64, STR, T, TUPLE, VOID};
 
 impl Checker<'_> {
     /// `__parts()` in a method that shows `this` in `to`: the calls that somebody would write for a type like that.
@@ -14,6 +14,18 @@ impl Checker<'_> {
         let ty = self.place_of(this, span).ty;
         let mut code = Vec::new();
         match self.types.kind(ty).clone() {
+            T::Struct(TUPLE, parts) => {
+                for (i, part) in parts.iter().enumerate() {
+                    code.push(self.write(to, "_next", vec![number(i), text("")], span)?);
+                    let value = node(K::Field(self.place_of(this, span).into(), i), *part, span);
+                    let to = self.place_of(to, span);
+                    code.push(self.call_method(value, "_show", vec![to], span)?);
+                }
+                code.push(self.write(to, "_close", vec![number(parts.len()), text(""), text("]")], span)?);
+                let opened = self.write(to, "_open", vec![text("["), number(parts.len()), text("]")], span)?;
+                let (parts, none) = (node(K::Block(code), VOID, span), node(K::Void, VOID, span));
+                code = vec![node(K::If(opened.into(), parts.into(), none.into()), VOID, span)];
+            }
             T::Struct(id, _) => {
                 let fields = self.fields(ty)?;
                 // Others may not use these either, and who inspects a value is not known here.

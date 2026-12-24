@@ -36,7 +36,7 @@ Very large and small ones look as in JavaScript: `1e+21`, `1e-7`. `parseFloat` r
 | `xs.map((x, i) => ...)`, `xs.forEach((x, i) => ...)` | |
 | `xs.filter((x, i) => ...)` | copies, so only for text and types without memory of their own |
 | `xs.reduce((sum, x, i) => ..., start)` | `start` is needed |
-| `xs.sort((a, b) => ...)` | in place and stable, returns nothing; the result is a number below 0 if `a` comes first. `string[]` can do without a function |
+| `xs.sort((a, b) => ...)` | in place and stable, returns nothing; the result is a number below 0 if `a` comes first. `string[]` can do without a function. For `u8[]` and other unsigned items write `a as i64 - b as i64` |
 | `xs.join(separator = ",")` | |
 | `xs.swap(i, j)`, `xs.fill(x)`, `xs.clear()`, `xs.reserve(more)` | `clear` keeps the memory; `fill` only changes items that exist |
 | `Array.withRoom(n)` | empty, with memory for `n` items: `const xs: i64[] = Array.withRoom(1000)` |

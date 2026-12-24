@@ -50,7 +50,7 @@ impl From<Number> for K {
 
 impl<'a> Checker<'a> {
     /// Finds the constants among the statements of the current module, which is or is not the file to run.
-    pub(super) fn declare_constants(&mut self, runs: bool) {
+    pub(super) fn declare_constants(&mut self, mut runs: bool) {
         let m = &self.modules[self.module].module;
         for stmt in &m.main {
             if let StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } = stmt.kind {
@@ -64,9 +64,9 @@ impl<'a> Checker<'a> {
                     continue;
                 }
             }
-            if !runs {
+            // One is enough, but the constants after it are there all the same.
+            if !std::mem::replace(&mut runs, true) {
                 self.errors.push(Diag::new(stmt.span, "only the file being run can have top-level statements, except for constants"));
-                return;
             }
         }
     }

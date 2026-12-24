@@ -1,0 +1,96 @@
+// docs/core-audit.md: X1 to X6. Several features at once.
+import { atEnd } from "cleanup"
+
+function place(xs: i64[], limit: i64, wanted: i64): string {
+  const large = xs.filter(x => x > limit)
+  const at = large.indexOf(wanted)
+  return at == null ? `${wanted} is not in ${large}` : `${wanted} is at ${at} of ${large}`
+}
+print(place([4, 9, 2, 7], 3, 7))
+//= 7 is at 2 of [4, 9, 7]
+print(place([4, 9, 2, 7], 3, 2))
+//= 2 is not in [4, 9, 7]
+
+// Leaves by `return`, by an error and at the end, with texts and arrays of its own each time.
+function find(words: string[], skip: string, wanted: string): string throws {
+  const done = atEnd(wanted, wanted => print(`done with ${wanted}`))
+  const lengths = words.map(word => word.length).filter(n => n != skip.length)
+  if (lengths.length == 0) return `nothing but ${skip}`
+  const joined = words.map(word => word + "!").join(" ")
+  const at = joined.indexOf(wanted)
+  if (at == null) throw new Error(`no ${wanted} in ${joined}`)
+  return `${wanted} at ${at}, ${lengths}`
+}
+for (const wanted of ["b!", "z"]) {
+  try { print(find(["a", "bb", "ab"], "x", wanted)) } catch (e) { print(e.message) }
+}
+//= done with b!
+//= b! at 4, [2, 2]
+//= done with z
+//= no z in a! bb! ab!
+print(try find(["a"], "x", "a") catch "failed")
+//= done with a
+//= nothing but x
+
+const groups = new Map<string, i64[]>()
+for (const [name, points] of [["ann", 3], ["bob", 9], ["ann", 1], ["cy", 4], ["bob", 5]] as [string, i64][]) {
+  groups.getOrInsert(name, []).push(points)
+}
+const totals: [string, i64][] = []
+for (const [name, points] of groups) totals.push([name.clone(), points.reduce((a, b) => a + b, 0)])
+totals.sort((a, b) => b[1] - a[1])
+for (const [name, total] of totals) {
+  const points = groups.get(name)
+  if (points != null) print(`${name} ${total} ${points}`)
+}
+//= bob 14 [9, 5]
+//= ann 4 [3, 1]
+//= cy 4 [4]
+
+struct Text { text: string }
+struct Number { value: i64 }
+type Cell = Text | Number
+function sum(cells: Map<string, Cell>, stop: string): i64 {
+  let total = 0
+  for (const [name, cell] of cells) {
+    if (name == stop) return -total
+    switch (cell) {
+      case Text:
+        if (cell.text == "") continue
+        total += cell.text.length
+      case Number { value } if (value > 100): total += 100
+      case Number: total += cell.value
+    }
+    total *= 10
+  }
+  return total
+}
+const cells = new Map<string, Cell>()
+cells.set("a", { value: 2 } as Number)
+cells.set("b", { text: "" } as Text)
+cells.set("c", { text: "xyz" } as Text)
+cells.set("d", { value: 500 } as Number)
+print(`${sum(cells, "")} ${sum(cells, "d")} ${sum(cells, "a")}`)
+//= 3300 -230 0
+
+interface Shape { area(): i64 }
+struct Square { side: i64
+  area(): i64 { return this.side * this.side } }
+function most<T extends Shape, E>(shapes: T[], check: (area: i64) => void throws E): i64 throws E {
+  let best = 0
+  for (const shape of shapes) {
+    try check(shape.area())
+    if (shape.area() > best) best = shape.area()
+  }
+  return best
+}
+const squares: Square[] = [{ side: 2 }, { side: 5 }, { side: 3 }]
+let checked = 0
+print(most(squares, area => { checked += area }))
+//= 25
+try {
+  print(most(squares, area => { checked++; if (area > 20) throw new Error(`${area} is too large`) }))
+} catch (e) { print(e.message) }
+//= 25 is too large
+print(checked)
+//= 40

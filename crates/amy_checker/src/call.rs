@@ -1,6 +1,6 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
 use super::fail::CANNOT_FAIL;
-use super::{node, Checker, Decl, Item, Owner, COUNTS};
+use super::{node, Checker, Decl, Group, Item, Owner, COUNTS};
 use std::rc::Rc;
 use amy_ast::*;
 use amy_hir::{Binding, Callee, Intrinsic, E, K};
@@ -221,6 +221,14 @@ impl Checker<'_> {
         {
             return self.of_whole(name.text(), args, span);
         }
+        if let ("__order", Some(ty), true) = (name.text(), targs.ids().next(), self.modules[self.module].standard) {
+            let ty = self.ty(self.ast().types[ty])?;
+            if !self.types.is_signed(ty) && !matches!(self.types.kind(ty), T::Struct(..)) || self.types.is_abstract(ty) {
+                let ty = self.show(ty);
+                return err(span, format!("`compare` returns a {ty} here, which is never below 0; return an i64, as in `a as i64 - b as i64`"));
+            }
+            return Ok(node(K::Void, VOID, span));
+        }
         let (kind, wants_type, wants) = match name.text() {
             "__size" => (Size, true, 0),
             "__needsDrop" => (NeedsDrop, true, 0),
@@ -345,7 +353,7 @@ impl Checker<'_> {
 
     /// The method `name` of a type, and the type arguments of what it is declared in. An enum has those of a number.
     pub(super) fn find(&mut self, ty: Ty, name: Name, at: Span) -> Res<Option<(usize, Vec<Ty>)>> {
-        let ty = if matches!(self.types.kind(ty), T::Enum(_)) && !is_for_enums(name) { I64 } else { self.types.head(ty) };
+        let ty = if self.is_number(ty, name)? { I64 } else { self.types.head(ty) };
         let mut found = None;
         if let T::Struct(id, mut targs) = self.types.kind(ty).clone() {
             // The argument of an interface only tells two parameters apart.
@@ -353,7 +361,7 @@ impl Checker<'_> {
             found = self.find_method(self.structs[id].methods.clone(), name).map(|decl| (decl, targs));
         }
         // A private method does not hide one with the same name that can be called here.
-        let private = found.take_if(|(decl, _)| self.require_visible(name, self.decls[*decl].module, at).is_err());
+        let mut private = found.take_if(|(decl, _)| self.require_visible(name, self.decls[*decl].module, at).is_err());
         for i in 0..self.extends.len() {
             if found.is_some() {
                 break;
@@ -361,12 +369,30 @@ impl Checker<'_> {
             let Some(decl) = self.find_method(self.extends[i].methods.clone(), name) else { continue };
             let before = self.types.snapshot();
             if let Some(targs) = self.extended(i, ty)? {
-                found = Some((decl, targs));
+                if self.require_visible(name, self.decls[decl].module, at).is_ok() {
+                    found = Some((decl, targs));
+                } else {
+                    private.get_or_insert((decl, targs));
+                }
             } else {
                 self.types.rollback(before);
             }
         }
         Ok(found.or(private))
+    }
+
+    /// Whether `ty` is an enum whose method `name` is that of a number, as neither the library nor an `extend` of the enum has one.
+    fn is_number(&mut self, ty: Ty, name: Name) -> Res<bool> {
+        if !matches!(self.types.kind(ty), T::Enum(_)) || is_for_enums(name) {
+            return Ok(false);
+        }
+        for i in 0..self.extends.len() {
+            let Group { decl, ref methods, .. } = self.extends[i];
+            if decl.tparams.is_empty() && self.find_method(methods.clone(), name).is_some() && self.extended(i, ty)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The type arguments with which an `extend` is for `ty`, if it is.
@@ -385,7 +411,7 @@ impl Checker<'_> {
     pub(super) fn method(&mut self, mut base: E, mut name: Name, at: Span) -> Res<Target> {
         // A map keeps what it was given, and not what stands in for it.
         let itself = matches!(name.text(), "_keep" | "_told");
-        if matches!(self.types.kind(base.ty), T::Enum(_)) && !is_for_enums(name) {
+        if self.is_number(base.ty, name)? {
             base = node(K::Cast(base.into()), I64, at);
         }
         if !itself {

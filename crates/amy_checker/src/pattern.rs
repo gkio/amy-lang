@@ -5,8 +5,8 @@
 //!
 //! Whether something is forgotten is found out as in "Warnings for pattern matching" by Luc Maranget, which Rust and
 //! OCaml use as well: the cases are the rows of a table, and a column is replaced by those for its parts until nothing is
-//! left to look into. A `case` with a condition can always fail to fit, and so can one with a number or a text, so
-//! neither counts.
+//! left to look into. A `case` with a condition can always fail to fit, so it does not count. One with a number or a text
+//! only leaves nothing of that.
 use super::body::both;
 use super::{node, Checker, Item, Known};
 use amy_ast::*;
@@ -27,8 +27,15 @@ pub(super) enum Shape {
     Tag(usize, Box<Shape>),
     /// Something of every part of a struct or a tuple.
     Parts(Vec<Shape>),
-    /// To be a certain number or text, which are too many to list.
-    Value,
+    /// To be a certain number or text, if it is known here. These are too many to list.
+    Value(Option<Plain>),
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum Plain {
+    Int(i128),
+    Float(f64),
+    Text(Name),
 }
 
 impl Shape {
@@ -38,16 +45,6 @@ impl Shape {
             Shape::Any => true,
             Shape::Parts(parts) => parts.iter().all(Shape::fits_all),
             _ => false,
-        }
-    }
-
-    /// Whether what it asks can be told from the types alone.
-    fn is_known(&self) -> bool {
-        match self {
-            Shape::Any => true,
-            Shape::Tag(_, inner) => inner.is_known(),
-            Shape::Parts(parts) => parts.iter().all(Shape::is_known),
-            Shape::Value => false,
         }
     }
 }
@@ -118,11 +115,14 @@ impl Checker<'_> {
 
     /// Declares the names in a pattern that fits.
     pub(super) fn name_parts(&mut self, names: &[(Id<Expr>, E)]) -> Res<Vec<E>> {
+        let outer = self.f.visible.len();
         let declare = |(name, place): &(Id<Expr>, E)| {
             let ty = self.types.resolve(place.ty);
             self.binding(Bind::Const, *name, ty, place.clone(), self.ast().exprs[*name].span)
         };
-        names.iter().map(declare).collect()
+        let code = names.iter().map(declare).collect::<Res<_>>()?;
+        self.require_new(outer, outer)?;
+        Ok(code)
     }
 
     /// Takes a pattern apart for the value at `place`. `inner` tells whether a name alone can be a new one.
@@ -177,9 +177,9 @@ impl Checker<'_> {
                 Ok(Shape::Tag(tag, inside.into()))
             }
             Label::Type(_) | Label::Value(_) => {
-                let (tag, test, _) = self.simple(place.clone(), place, label)?;
+                let (shape, test, _) = self.simple(place.clone(), place, label)?;
                 fit.tests.push(test);
-                Ok(tag.map_or(Shape::Value, |tag| Shape::Tag(tag, Shape::Any.into())))
+                Ok(shape)
             }
         }
     }
@@ -236,7 +236,7 @@ impl Checker<'_> {
 
     /// A value of type `t` that none of the `rows` fits, but `wanted` does, as a program would write it.
     pub(super) fn left_out(&mut self, rows: &[Shape], t: Ty, wanted: &Shape, span: Span) -> Res<Option<String>> {
-        let rows: Vec<Vec<Shape>> = rows.iter().filter(|row| row.is_known()).map(|row| vec![row.clone()]).collect();
+        let rows: Vec<Vec<Shape>> = rows.iter().map(|row| vec![row.clone()]).collect();
         let mut tables = 0;
         let found = self.gap(rows, &[t], vec![wanted.clone()], &mut tables)?;
         if tables > MOST_TABLES {
@@ -300,7 +300,11 @@ impl Checker<'_> {
             return Ok(Some([vec![first], after].concat()));
         }
         // Nothing looks into the first value.
-        let rows = rows.into_iter().map(|row| row[1..].to_vec()).collect();
+        let fits = |row: &Vec<Shape>| match &row[0] {
+            Shape::Value(value) => value.is_some() && row[0] == wanted[0],
+            _ => true,
+        };
+        let rows = rows.into_iter().filter(fits).map(|row| row[1..].to_vec()).collect();
         let found = self.gap(rows, types_after, wanted[1..].to_vec(), tables)?;
         Ok(found.map(|found| [vec!["_".to_string()], found].concat()))
     }

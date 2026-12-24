@@ -1,0 +1,53 @@
+// docs/core-audit.md: F2, F13, F17, F20, F29, F37. Functions inside functions, and which name means what.
+print(isEven(10))
+//= true
+function isEven(n: i64): bool { return n == 0 ? true : isOdd(n - 1) }
+function isOdd(n: i64): bool { return n == 0 ? false : isEven(n - 1) }
+
+// Arrow functions three deep see and change what is around them.
+function count(limit: i64): string {
+  let total = 0
+  let log = ""
+  const each = (n: i64) => {
+    const inner = (m: i64) => {
+      const last = () => { total += n * m; log += `${n}${m} ` }
+      if (m <= n) last()
+    }
+    for (let m = 1; m <= limit; m++) inner(m)
+  }
+  for (let n = 1; n <= limit; n++) each(n)
+  return `${total} ${log}`
+}
+print(count(3))
+//= 25 11 21 22 31 32 33 
+// Each kept function has the variables of its own round.
+function counters(): ((n: i64) => string)[] {
+  const made: ((n: i64) => string)[] = []
+  for (let i = 0; i < 3; i++) {
+    const name = `${i}:`
+    made.push(n => name + (n + i * 10))
+  }
+  return made
+}
+print(counters().map(f => f(1)))
+//= [0:1, 1:11, 2:21]
+// A name in an inner block hides the one outside only until the block ends.
+const f = (n: i64): i64 => n + 1
+{
+  const f = (n: i64): i64 => n * 100
+  print(f(2))
+//= 200
+}
+print(f(2))
+//= 3
+struct Button {
+  label: string
+  press: i64
+  press(): string { return `${this.label} ${this.press}` }
+}
+const button: Button = { label: "ok", press: 7 }
+print(`${button.press()} ${button.press + 1}`)
+//= ok 7 8
+function hides(isEven: i64, Button: string): string { return `${isEven} ${Button}` }
+print(hides(1, "b"))
+//= 1 b

@@ -219,6 +219,7 @@ export struct String {
 
   /// Where `part` first starts, looking from position `from`, or `null` if it is not there.
   indexOf(part: string, from: i64 = 0): i64 | null {
+    if (from > this.length) return null;
     const rest = this.slice(from, this.length);
     if (part.length == 0) return from;
     if (part.length > rest.length) return null;
@@ -1095,7 +1096,10 @@ extend<T> T[] {
 extend<T> T[] {
   /// Sorts in place. `compare` returns less than 0 if `a` has to come first, and more if `b` has to. Items for which it
   /// returns 0 keep their order.
-  mut sort<N>(compare: (a: T, b: T) => N) { sortBy(mut this, compare); }
+  mut sort<N>(compare: (a: T, b: T) => N) {
+    __order<N>();
+    sortBy(mut this, compare);
+  }
 }
 
 function sortBy<T, N>(mut xs: T[], compare: (a: T, b: T) => N) {

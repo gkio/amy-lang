@@ -373,6 +373,11 @@ impl Parser<'_> {
             let (span, name) = (self.span(), self.ident()?);
             self.expect(LBrace)?;
             let members = self.list(RBrace, Self::placed)?;
+            for (i, (member, at)) in members.iter().enumerate() {
+                if members[..i].iter().any(|(other, _)| other == member) {
+                    self.mistake(*at, format!("`{name}` already has a member `{member}`"))?;
+                }
+            }
             m.enums.push(amy_ast::Enum { name, members, exported, span });
         } else if self.is_word("interface") && self.next_is_ident() {
             self.bump();
@@ -449,10 +454,13 @@ impl Parser<'_> {
         let (mut fields, mut methods) = (Vec::new(), Vec::new());
         while !self.eat(RBrace) && !self.cut {
             if !self.next_is(Colon) {
-                methods.push(self.method(exported)?);
+                self.add_method(&mut methods, exported)?;
                 continue;
             }
             let (span, name) = (self.span(), self.field_name()?);
+            if fields.iter().any(|field: &Field| field.name == name) {
+                self.mistake(span, format!("this struct already has a field `{name}`"))?;
+            }
             self.expect(Colon)?;
             let ty = self.ty()?;
             let default = if self.eat(Eq) { Some(self.expr_id()?) } else { None };
@@ -541,17 +549,31 @@ impl Parser<'_> {
         self.expect(LBrace)?;
         let mut methods = Vec::new();
         while !self.eat(RBrace) && !self.cut {
-            methods.push(self.method(true)?);
+            self.add_method(&mut methods, true)?;
         }
         Ok(Extend { tparams, target, methods })
+    }
+
+    fn add_method(&mut self, methods: &mut Vec<Func>, exported: bool) -> Res<()> {
+        let method = self.method(exported)?;
+        if methods.iter().any(|other| other.name == method.name) {
+            self.mistake(method.span, format!("there is already a method `{}` here", method.name))?;
+        }
+        methods.push(method);
+        Ok(())
     }
 
     fn type_params(&mut self) -> Res<Vec<TypeParam>> {
         if !self.eat_angle() {
             return Ok(Vec::new());
         }
+        let mut names = Vec::new();
         self.list(Gt, |p| {
-            let name = p.ident()?;
+            let (name, at) = p.placed()?;
+            if names.contains(&name) {
+                p.mistake(at, format!("there is already a type parameter `{name}`"))?;
+            }
+            names.push(name);
             let limit = if p.eat_word("extends") { Some((p.span(), p.ident()?)) } else { None };
             Ok(TypeParam { name, limit: limit.map(|(at, name)| (name, at)) })
         })
@@ -626,6 +648,7 @@ impl Parser<'_> {
                 };
             }
         }
+        self.require_different(&params)?;
         if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
             self.mistake(late.span, "this parameter needs a default too, because the one before it has one")?;
         }
@@ -712,6 +735,15 @@ impl Parser<'_> {
         };
         let default = if self.eat(Eq) { Some(self.default(mode)?) } else { None };
         Ok(Param { name, mode, ty, default, replaced: false, span, at })
+    }
+
+    fn require_different(&self, params: &[Param]) -> Res<()> {
+        for (i, p) in params.iter().enumerate() {
+            if params[..i].iter().any(|other| other.name == p.name) {
+                self.mistake(p.at, format!("there is already a parameter `{}`", p.name))?;
+            }
+        }
+        Ok(())
     }
 
     /// Only literals: a call that leaves an argument out should not run hidden code. Functions run where they are called.
@@ -1350,6 +1382,7 @@ impl Parser<'_> {
         let lo = self.span();
         let (params, ret) = if self.eat(LParen) {
             let params = self.list(RParen, |p| p.param(false))?;
+            self.require_different(&params)?;
             (params, if self.eat(Colon) { Some(self.ty()?) } else { None })
         } else {
             (vec![self.param(false)?], None)

@@ -1,0 +1,71 @@
+// docs/core-audit.md: S1 to S4, S7, S8, S9, S15, S18 to S21. Every kind of value that a `switch` takes.
+function number(n: i64): string {
+  switch (n) {
+    default: return "other"
+    case -1: return "minus one"
+    case 0:
+    case 1: return "small"
+    case 9223372036854775807: return "largest"
+  }
+}
+print(`${number(-1)}, ${number(0)}, ${number(1)}, ${number(2)}, ${number(9223372036854775807)}`)
+//= minus one, small, small, other, largest
+function word(s: string): i64 {
+  switch (s) {
+    case "": return 0
+    case "é": return 1
+    case "a\nb": return 2
+    default: return 3
+  }
+}
+print(`${word("")} ${word("\u{e9}")} ${word("a" + "\nb")} ${word("e")}`)
+//= 0 1 2 3
+function truth(b: bool): string { switch (b) { case true: return "yes"; case false: return "no" } }
+print(truth(1 < 2) + truth(2 < 1))
+//= yesno
+enum Light { Red, Amber, Green }
+function next(light: Light): Light {
+  switch (light) {
+    case Light.Red: return Light.Green
+    case Light.Green: return Light.Amber
+    case Light.Amber: return Light.Red
+  }
+}
+print(next(next(next(Light.Red))) == Light.Red)
+//= true
+function float(x: f64): string {
+  switch (x) {
+    case 0.0: return "zero"
+    case 0.0 / 0.0: return "not a number"
+    case 1.0 / 0.0: return "infinite"
+    default: return "other"
+  }
+}
+print(`${float(-0.0)}, ${float(0.0 / 0.0)}, ${float(1e308 * 10.0)}, ${float(0.5)}`)
+//= zero, other, infinite, other
+// No case goes on into the next one, and `break` leaves only the inner `switch`.
+let calls = 0
+const subject = (): i64 => { calls++; return 2 }
+let path = ""
+switch (subject()) {
+  case 1: path += "1"
+  case 2:
+    const part = "two"
+    switch (part) {
+      case "two":
+        path += "in "
+        break
+      default: path += "wrong "
+    }
+    path += `out ${part}`
+  case 3:
+    const part = 3
+    path += `${part}`
+}
+print(path)
+//= in out two
+switch (subject()) { default: print("always") }
+//= always
+switch (subject()) {}
+print(calls)
+//= 3
