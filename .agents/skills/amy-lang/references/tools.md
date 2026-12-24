@@ -137,6 +137,7 @@ The line is known, but not why it is slow? Go by what you see:
 | `discarded` is large | `branches` | which line it guesses wrong | calculate instead of `if`, or first collect the indexes of what matters |
 | `processing` is large | `misses` | which line waits for memory | smaller items (`u16` instead of `i64`), going through them in order |
 | `peak_live_bytes` or `copies` are large | `waste` | which copies could be a borrow or a move, and why the compiler made them; which arrays have more than twice the room they use | `ref`, `own`, `Array.withRoom(n)`, no array for one item |
+| it has threads or tasks, and `parallelism` is low | `path` | what the end waited for, by line: `path_ms`; `beside` is what nobody waited for | make that line faster or divide it; more threads if `path_ready_ms` is large |
 | memory rises as long as it runs | `waste` | the container that only gets more entries, and the bytes for each: `only-grows` | a limit, or `delete` what is over |
 | `useful` is large | `counts` | how often each loop runs | only less work |
 | `system_cpu_ms` is large | `kernel` | what the system does inside of a call such as `open` | only fewer calls |
@@ -161,7 +162,7 @@ end by itself: `--timeout 10`.
 
 | Looks harmless | Instead |
 | --- | --- |
-| `out = out + part` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
+| `out = part + out` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
 | a text that is stored in a struct or an array: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own |

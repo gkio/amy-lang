@@ -313,6 +313,11 @@ function textWithRoom(room: i64): string {
   return text;
 }
 
+/// Makes room for `count` more bytes at once. The compiler asks for it before it adds several parts.
+function expectMore(mut text: string, count: i64) {
+  unsafe { if ((__address(text) as Ptr<u8[]>)[0]._room < text.length + count) text._outside(count); }
+}
+
 // ---- maps ----
 
 /// Values that are found by a key, which is text or a whole number. Keeps the keys in the order they were added.
