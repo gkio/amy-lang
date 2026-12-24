@@ -1,0 +1,27 @@
+// The way out is written before the task that can fail, but taken after it. The error must not get lost.
+import { Atomic } from "shared";
+import { Group, sleep } from "tasks";
+
+function late(): i64 throws {
+  const failed = new Atomic(0);
+  const group = new Group();
+  for (let i = 0; i < 2; i++) {
+    if (i == 1) { while (failed.load() == 0) {} return 7; }
+    group.task(() => { try { try sleep(60000); } catch (e) { failed.store(1); } });
+    try group.task(() => { throw new Error("from the task"); });
+  }
+  return 0;
+}
+try { print(try late()); } catch (e) { print(e); }
+
+function early(end: bool): i64 throws {
+  const group = new Group();
+  if (end) return 7;
+  try group.task(() => { throw new Error("not in time"); });
+  return 0;
+}
+print(try early(true));
+try { print(try early(false)); } catch (e) { print(e); }
+//= from the task
+//= 7
+//= not in time

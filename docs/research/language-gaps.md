@@ -560,7 +560,8 @@ around each wait.
 - **`next` has none.** It waits for all connections at once and would need a time for each. `answer` is the one for clients that nobody knows.
 
 What it costs: 130 / 155 ns for each wait, in a request that takes about 50 µs of processor time here, and 7,950 instead of 7,620 bytes for a connection that waits. A server with `answer` has 134,360 instead of 121,840 bytes, because
-time limits are in it now. The number of requests per second did not differ beyond noise, which was 30 % on this computer.
+time limits are in it now. To compile it takes 70 / 107 instead of 109 / 134 ms, since a group that can fail no longer needs a second round of checking, unless something
+leaves its block further up. The number of requests per second did not differ beyond noise, which was 30 % on this computer.
 
 `busy-server.amy` counted with a channel and a task, since nothing else could be shared. It has a `Mutex` now, and 9 lines less.
 
@@ -611,6 +612,6 @@ differences of less than a third say nothing here. No program that existed befor
 **Size of programs** that use nothing new, in bytes: `hello` 16,528 → 16,656, `sort` 31,552 → 31,648, `text` 44,160 → 44,256, `tasks` 67,112 → 67,192, `calls` 286,320 → 298,984. `main` alone has 298,944 for the last one.
 Light tasks: 131,176 → 147,792 (`main`: 143,696), since time limits are part of how they wait.
 
-**The compiler** has 5,224,560 → 6,253,368 bytes (`main`: 5,738,312). To check a program and write its IR, it needs about 0.5 MiB more than `main`: 12.8 → 13.3 MiB and 128 → 140 ms for `examples/calls`, 7.3 → 8.0 MiB and 36 → 38 ms for `hello`.
+**The compiler** has 5,224,560 → 6,253,432 bytes (`main`: 5,738,312). To check a program and write its IR, it needs about 0.5 MiB more than `main`: 12.8 → 13.3 MiB and 128 → 140 ms for `examples/calls`, 7.3 → 8.0 MiB and 36 → 38 ms for `hello`.
 
 **Not run:** macOS and ARM.
