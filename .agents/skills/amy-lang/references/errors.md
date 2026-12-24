@@ -93,6 +93,7 @@ first message, run again. `...` stands for a name or a type here.
 | `expected an expression, found ...` | spread, a regular expression, `function` or `if` as a value |
 | `only the file being run can have top-level statements` | move the statements out of the imported file |
 | `cannot loop over string` | `for (const byte of text.bytes())`, or an index |
+| `... takes no function, so no block can follow it` | a `{` after a call in the same line belongs to the call; for a block of its own, begin a new line |
 | `... is an extern function; call it inside unsafe { }` | [unsafe.md](unsafe.md) |
 
 ## While running

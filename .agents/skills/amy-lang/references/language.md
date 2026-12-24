@@ -125,6 +125,10 @@ function adder(by: i64): (x: i64) => i64 { return x => x + by }
 print(adder(2)(3))                             // 5
 ```
 
+**A block after a call** is one more argument, for a function that takes one without parameters. `row({ gap: 4 }) { count++ }`
+is `row(() => { count++ }, { gap: 4 })`, and `row { }` is `row(() => { })`. The call has to be a statement of its own, or
+stand after `try`, and the `{` has to be in the same line. `return` leaves only the block.
+
 - One that is kept cannot change what it took, and an error cannot leave it. Put a counter in a struct with a `mut` method.
 - `return` leaves only the arrow function, and `break` cannot leave it. To stop early, use `for`, `find` or `some`.
 - To return an object from an arrow, say which struct: `x => { return { x } as Point }`.

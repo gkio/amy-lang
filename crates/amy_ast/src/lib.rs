@@ -110,6 +110,8 @@ pub struct Extend {
 
 pub struct Func {
     pub name: Name,
+    /// What C calls it. The same as `name`, except after `extern function a as b`.
+    pub symbol: Name,
     pub tparams: Vec<TypeParam>,
     /// Methods carry `this` as their first parameter.
     pub params: Vec<Param>,
@@ -319,6 +321,8 @@ pub struct Arrow {
     pub body: Block,
     /// Whether its body returns a value somewhere.
     pub returns_value: bool,
+    /// Whether it is the block after a call, as in `row { ... }`, and not among the arguments.
+    pub follows: bool,
 }
 
 #[derive(Clone, Copy)]

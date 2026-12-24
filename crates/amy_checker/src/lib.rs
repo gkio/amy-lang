@@ -1174,11 +1174,11 @@ impl<'a> Checker<'a> {
         let standard = self.modules[self.decls[decl].module].standard;
         let mathematics = by_value.chain([ret]).all(|t| self.types.is_float(t));
         self.externs.push(Extern {
-            name: func.name,
+            name: func.symbol,
             params,
             ret,
             variadic: func.variadic,
-            noticeable: !standard && !mathematics && !QUIET.contains(&func.name.text()) && !SPECIAL_NAMES.contains(&func.name.text()),
+            noticeable: !standard && !mathematics && !QUIET.contains(&func.symbol.text()) && !SPECIAL_NAMES.contains(&func.symbol.text()),
             pure: standard && mathematics,
             module: self.decls[decl].module,
         });

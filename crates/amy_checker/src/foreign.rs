@@ -92,9 +92,9 @@ impl Checker<'_> {
     /// Checks an `extern` function that is written here, which C calls by its name.
     pub(super) fn named_for_c(&mut self, decl: usize) -> Res<()> {
         let func = self.decls[decl].func;
-        let name = func.name;
+        let name = func.symbol;
         // ponytail: does not know every function of the C library. The linker takes this one for all callers then, as in C.
-        let taken = |(id, other): (usize, &Decl)| id != decl && other.func.name == name && matches!(other.owner, Owner::None) && (other.func.body.is_none() || other.func.for_c);
+        let taken = |(id, other): (usize, &Decl)| id != decl && other.func.symbol == name && matches!(other.owner, Owner::None) && (other.func.body.is_none() || other.func.for_c);
         if name.text() == "main" || name.text().starts_with("amy_") || self.decls.iter().enumerate().any(taken) {
             return err(func.span, format!("there is a `{name}` for C already, and a program can only have one; choose another name"));
         }

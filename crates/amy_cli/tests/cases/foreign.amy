@@ -31,3 +31,12 @@ unsafe {
   print(missing == null)
   //= true
 }
+
+// One function of C can have several names here, each with types of its own.
+extern function snprintf as sizeOfNumber(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+extern function labs as magnitude(n: i64): i64
+unsafe {
+  const format = "%lld\0".bytes()
+  print(sizeOfNumber(null, 0, __address(format[0]), magnitude(-12345)))
+  //= 5
+}
