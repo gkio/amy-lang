@@ -6,7 +6,7 @@ import { Event, Key, What } from "ui/events";
 import { heightFor, layOut } from "ui/layout";
 import { Texts } from "ui/text";
 import { Theme, light } from "ui/theme";
-import { Node, Open, Pointer, Role, Shape, Slot, Slots, Tree, join } from "ui/tree";
+import { Node, Open, Pointer, Role, Shape, Slot, Slots, Tree, Turn, join } from "ui/tree";
 import { max, min } from "math";
 
 /// Where the window is that is being described, or null.
@@ -38,10 +38,6 @@ export function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
   }
   return own;
 }
-
-/// How a node and all that is in it is turned and moved: x becomes `a * x + c * y + e`, and y `b * x + d * y + f`. The
-/// clip is that of what is around it, and `up` is the turn around it, or -1.
-export struct Turn { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, left: f64, top: f64, right: f64, bottom: f64, up: i64 = -1 }
 
 /// How often things happened, for measuring.
 export struct Counts { passes: i64 = 0, layouts: i64 = 0, paints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
@@ -102,6 +98,11 @@ export struct Ui {
   /// Whether it holds the bar of something that scrolls, and where.
   bar: bool = false
   grip: f64 = 0.0
+  /// What the value of a slider was before it was dragged.
+  gripFrom: f64 = 0.0
+  /// The first (-1) or last (1) option of its list is chosen once that is there.
+  leap: i64 = 0
+  leapIn: i64 = 0
   /// Whether a key holds it.
   byKey: bool = false
   /// What was pressed: the next pass tells whoever it is.
@@ -247,6 +248,7 @@ export function settle(ui: Ptr<Ui>) {
       // Right before the nodes get their texts: this gives other numbers to those that are left.
       own.texts.prune();
       arrange(own);
+      if (own.leap != 0) { endLeap(own); continue; }
       const rolled = own.rolled;
       own.rolled = false;
       if (!resized(own) && !rolled && !restate(ui)) break;
@@ -287,6 +289,8 @@ function resized(mut ui: Ui): bool {
     const node = ui.trees[1].nodes[i];
     if (node.shape != Shape.Canvas && !node.scroll) continue;
     mut slot = ui.slots.items[node.slot];
+    slot.x = node.x;
+    slot.y = node.y;
     if (slot.width != node.width || slot.height != node.height) {
       slot.width = node.width;
       slot.height = node.height;
@@ -410,7 +414,7 @@ function accept(mut ui: Ui, own event: Event): bool {
     case What.Focus:
       focusOn(ui, event.id, true);
       return true;
-    case What.More: case What.Less:
+    case What.More: case What.Less: case What.Least: case What.Most: case What.Back:
       ui.touched = event.id;
       ui.touch = event;
       return true;
@@ -435,12 +439,12 @@ function acts(node: Node): bool {
 }
 
 /// What can be used at a place of the window, or 0. The last one is on top.
-function find(ui: Ui, x: f64, y: f64): i64 {
+export function find(ui: Ui, x: f64, y: f64): i64 {
   const nodes = ui.trees[1].nodes;
   for (let k = nodes.length - 1; k > 0; k--) {
     const i = ui.order.length > 0 ? ui.order[k] : k;
-    // The parts of a canvas are for the keyboard. What the pointer does there is up to the canvas.
-    if (acts(nodes[i]) && nodes[nodes[i].parent].shape != Shape.Canvas && contains(ui, i, x, y)) return nodes[i].id;
+    // The parts of a canvas are for the keyboard, but for sliders. What the pointer does there is up to the canvas.
+    if (acts(nodes[i]) && (nodes[nodes[i].parent].shape != Shape.Canvas || nodes[i].role == Role.Slider) && contains(ui, i, x, y)) return nodes[i].id;
   }
   return 0;
 }
@@ -542,7 +546,7 @@ function pressPointer(mut ui: Ui, own event: Event): bool {
     clickText(ui, node, event);
     return true;
   }
-  if (role == Role.Option) focusOn(ui, id, false);
+  if (role == Role.Option || role == Role.Slider) focusOn(ui, id, false);
   return tell(ui, id, event);
 }
 
@@ -669,7 +673,7 @@ function keepFocus(mut ui: Ui) {
   let found = false;
   const nodes = ui.trees[1].nodes;
   for (let i = 0; i < nodes.length && !found; i++) {
-    if (!nodes[i].focusable || nodes[i].disabled || !nodes[i].seen) continue;
+    if (!canFocus(nodes[i])) continue;
     if (nodes[i].id == ui.focus) found = true; else place += 1;
   }
   if (ui.focus == 0) return;
@@ -679,13 +683,28 @@ function keepFocus(mut ui: Ui) {
 function nextFocus(mut ui: Ui, back: bool): bool {
   let ids: i64[] = [];
   let now = -1;
-  for (const node of ui.trees[1].nodes) {
-    if (!node.focusable || node.disabled || !node.seen) continue;
+  // How many come before what had the keyboard and is gone, and among how many `keepFocus` counted it.
+  let [before, place] = [0, 0];
+  let [group, stop, of] = [-1, -1, Role.None];
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) {
+    const node = ui.trees[1].nodes[i];
+    if (!canFocus(node)) continue;
+    place += 1;
+    // Several choices are one stop. The arrow keys go from one to the other.
+    if (node.role == Role.Radio || node.role == Role.Option) {
+      if (group < 0 || i >= ui.trees[1].nodes[group].end || of != node.role) {
+        of = node.role;
+        group = groupOf(ui.trees[1].nodes, i);
+        stop = stopOf(ui, group, of);
+      }
+      if (i != stop) continue;
+    }
     if (node.id == ui.focus) now = ids.length;
+    if (place <= ui.focusPlace) before += 1;
     ids.push(node.id);
   }
   if (ids.length == 0) return false;
-  if (now < 0) now = ui.focusPlace == 0 ? (back ? 0 : -1) : (back ? ui.focusPlace : ui.focusPlace - 1);
+  if (now < 0) now = back ? before : before - 1;
   const next = ids[(now + (back ? -1 : 1) + ids.length) % ids.length];
   focusOn(ui, next, true);
   // Of an input, all text is chosen, so that typing replaces it.
@@ -708,7 +727,7 @@ function pressKey(mut ui: Ui, own event: Event): bool {
     ui.touchedAt = ui.time;
     // Nobody else gets the keys that change text, wherever in the body they are asked for.
     if (changesText(ui, node, event)) return true;
-  } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter) && acts(ui.trees[1].nodes[node]) && !touches(role)) {
+  } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter && role != Role.Checkbox && role != Role.Radio) && acts(ui.trees[1].nodes[node]) && !touches(role)) {
     ui.showFocus = true;
     ui.stale = true;
     if (event.key == Key.Enter) { ui.hit = ui.focus; return true; }
@@ -717,13 +736,28 @@ function pressKey(mut ui: Ui, own event: Event): bool {
     ui.byKey = true;
     return false;
   } else if (node >= 0 && role == Role.Slider && plain) {
-    if (event.key == Key.Left || event.key == Key.Down) { event.what = What.Less; return tell(ui, ui.focus, event); }
-    if (event.key == Key.Right || event.key == Key.Up) { event.what = What.More; return tell(ui, ui.focus, event); }
+    // As in https://ui-sdk.dev/docs/components/slider: with Shift, or with the keys for a page, ten steps at once.
+    event.dy = event.shift || event.key == Key.PageUp || event.key == Key.PageDown ? 10.0 : 1.0;
+    switch (event.key) {
+      case Key.Left: case Key.Down: case Key.PageDown: event.what = What.Less;
+      case Key.Right: case Key.Up: case Key.PageUp: event.what = What.More;
+      case Key.Home: event.what = What.Least;
+      case Key.End: event.what = What.Most;
+      default: {}
+    }
+    if (event.what != What.Key) return tell(ui, ui.focus, event);
   } else if (node >= 0 && (role == Role.Option || role == Role.Radio) && plain) {
     if (event.key == Key.Up || event.key == Key.Left) return choose(ui, node, -1);
     if (event.key == Key.Down || event.key == Key.Right) return choose(ui, node, 1);
+    if (role == Role.Option && (event.key == Key.Home || event.key == Key.End)) return leapTo(ui, node, event.key == Key.Home ? -1 : 1);
   }
-  if (event.key == Key.Escape && ui.held != 0) { release(ui); return true; }
+  if (event.key == Key.Escape && ui.held != 0) {
+    const id = ui.held;
+    release(ui);
+    event.what = What.Back;
+    if (ui.nodeOf(id) >= 0 && ui.trees[1].nodes[ui.nodeOf(id)].role == Role.Slider) tell(ui, id, event);
+    return true;
+  }
   ui.press = event;
   ui.pressed = true;
   return true;
@@ -748,24 +782,76 @@ function copyOf(event: Event): Event {
   };
 }
 
+/// The block in which one of several choices is: the nearest that scrolls, or that has another one of the same kind.
+function groupOf(nodes: Node[], of: i64): i64 {
+  let block = nodes[of].parent;
+  while (block > 0 && !nodes[block].scroll) {
+    for (let i = block + 1; i < nodes[block].end; i++) if (i != of && nodes[i].role == nodes[of].role) return block;
+    block = nodes[block].parent;
+  }
+  return block < 0 ? 0 : block;
+}
+
+/// Which of several choices the Tab key goes to: the one that has the keyboard, or the chosen one, or the first.
+function stopOf(ui: Ui, group: i64, role: Role): i64 {
+  const nodes = ui.trees[1].nodes;
+  let [first, chosen] = [-1, -1];
+  for (let i = group + 1; i < nodes[group].end; i++) {
+    if (nodes[i].role != role || !canFocus(nodes[i])) continue;
+    if (nodes[i].id == ui.focus) return i;
+    if (first < 0) first = i;
+    if (chosen < 0 && nodes[i].checked) chosen = i;
+  }
+  return chosen < 0 ? first : chosen;
+}
+
+function canFocus(node: Node): bool { return node.focusable && !node.disabled && node.seen; }
+
+/// Goes to the first or last option of a list, also if that was not described yet because it cannot be seen.
+function leapTo(mut ui: Ui, from: i64, by: i64): bool {
+  const list = groupOf(ui.trees[1].nodes, from);
+  scrollTo(ui, list, by < 0 ? 0.0 : ui.trees[1].nodes[list].content);
+  ui.leap = by;
+  ui.leapIn = ui.trees[1].nodes[list].id;
+  return true;
+}
+
+/// Chooses the option at the end of the list that `leapTo` scrolled, now that it is there.
+function endLeap(mut ui: Ui) {
+  const by = ui.leap;
+  ui.leap = 0;
+  const nodes = ui.trees[1].nodes;
+  let list = 0;
+  while (list < nodes.length && nodes[list].id != ui.leapIn) list += 1;
+  if (list == nodes.length) return;
+  let found = -1;
+  for (let i = list + 1; i < nodes[list].end && (by > 0 || found < 0); i++) if (nodes[i].role == Role.Option && canFocus(nodes[i])) found = i;
+  if (found < 0) return;
+  ui.hit = nodes[found].id;
+  focusOn(ui, ui.hit, true);
+}
+
 /// Goes to the next one of the same kind in the same block, and presses it.
 function choose(mut ui: Ui, from: i64, by: i64): bool {
   const nodes = ui.trees[1].nodes;
   const role = nodes[from].role;
   let block = nodes[from].parent;
-  let last = -1;
-  let next = -1;
+  let [first, last, next] = [-1, -1, -1];
   let seen = false;
   // Each may be in a row or `key` of its own, so this looks through the block that has several.
   while (block >= 0 && next < 0) {
+    first = -1;
     last = -1;
     seen = false;
     for (let i = block + 1; i < nodes[block].end && next < 0; i++) {
       if (nodes[i].role != role || nodes[i].disabled) continue;
       if (i == from) { seen = true; if (by < 0) next = last; } else if (by > 0 && seen) next = i;
+      if (first < 0) first = i;
       last = i;
     }
-    if (next < 0 && (nodes[block].scroll || role == Role.Radio && last >= 0 && last != from)) return true;
+    // After the last radio button comes the first.
+    if (next < 0 && role == Role.Radio && first != last) next = by > 0 ? first : last;
+    if (next < 0 && nodes[block].scroll) return true;
     block = nodes[block].parent;
   }
   if (next < 0) return true;

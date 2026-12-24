@@ -1,0 +1,19 @@
+[package]
+name = "todo-slint"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+slint = "1.19.1"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

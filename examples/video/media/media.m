@@ -66,7 +66,7 @@ static NSMutableDictionary *surface_of(int32_t width, int32_t height) {
 
 // ---- files ----
 
-enum { THUMBNAILS = 512, WAVES = 200 };
+enum { THUMBNAILS = 512, WAVES = 200, LANES = 32 };
 
 @interface Thumbnail : NSObject
 @property(nonatomic) CVPixelBufferRef picture;
@@ -122,8 +122,8 @@ Media *media_open(const char *path, MediaRate timeline, MediaInfo *info, char *e
         AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
         AVAssetTrack *sound = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
 #pragma clang diagnostic pop
-        if (!video) {
-            fail(error, room, @"there is no video in it", nil);
+        if (!video && !sound) {
+            fail(error, room, @"there is no video and no sound in it", nil);
             return NULL;
         }
         Media *media = calloc(1, sizeof(Media));
@@ -131,7 +131,7 @@ Media *media_open(const char *path, MediaRate timeline, MediaInfo *info, char *e
         atomic_init(&media->users, 1);
         media->timeline = timeline;
         media->asset = CFBridgingRetain(asset);
-        media->video = CFBridgingRetain(video);
+        media->video = video ? CFBridgingRetain(video) : NULL;
         media->sound = sound ? CFBridgingRetain(sound) : NULL;
         media->thumbnails = CFBridgingRetain([NSMutableDictionary new]);
         media->wanted = CFBridgingRetain([NSMutableOrderedSet new]);
@@ -143,9 +143,9 @@ Media *media_open(const char *path, MediaRate timeline, MediaInfo *info, char *e
         generator.requestedTimeToleranceBefore = CMTimeMake(1, 4);
         generator.requestedTimeToleranceAfter = CMTimeMake(1, 4);
         media->generator = CFBridgingRetain(generator);
-        CMTime each = video.minFrameDuration;
+        CMTime each = video ? video.minFrameDuration : kCMTimeInvalid;
         media->info = (MediaInfo){
-            .frames = frame_at(video.timeRange.duration, timeline),
+            .frames = frame_at((video ?: sound).timeRange.duration, timeline),
             .rate = CMTIME_IS_NUMERIC(each) && each.value > 0 ? (MediaRate){ each.timescale, each.value } : (MediaRate){ 0, 1 },
             .width = (int32_t)video.naturalSize.width, .height = (int32_t)video.naturalSize.height, .sound = sound != nil,
         };
@@ -370,6 +370,55 @@ static AVMutableVideoComposition *lay_out(AVMutableComposition *all, const Media
     return layout;
 }
 
+// ---- several lanes at the same time ----
+
+// Lanes below `seen` have a track for their pictures, and every lane has one for its sound. `ids` gets those of the sound.
+static AVMutableComposition *weave(const MediaPart *parts, int64_t count, int64_t lanes, int64_t seen, MediaRate rate, AVMutableVideoComposition *layout, int32_t width, int32_t height, CMPersistentTrackID *ids) {
+    AVMutableComposition *all = [AVMutableComposition composition];
+    NSMutableArray *layers = [NSMutableArray new];
+    int64_t end = 0;
+    for (int64_t i = 0; i < count; i++) end = MAX(end, parts[i].at + parts[i].length);
+    for (int64_t lane = 0; lane < lanes; lane++) {
+        AVMutableCompositionTrack *video = nil, *sound = nil;
+        AVMutableVideoCompositionLayerInstruction *layer = nil;
+        ids[lane] = kCMPersistentTrackID_Invalid;
+        for (int64_t i = 0; i < count; i++) {
+            MediaPart part = parts[i];
+            if (part.lane != lane || !part.media || part.length <= 0) continue;
+            CMTimeRange range = CMTimeRangeFromTimeToTime(at(part.from, rate), at(part.from + part.length, rate));
+            CMTime start = at(part.at, rate);
+            AVAssetTrack *picture = (__bridge AVAssetTrack *)part.media->video, *heard = (__bridge AVAssetTrack *)part.media->sound;
+            if (lane < seen && picture) {
+                if (!video) {
+                    video = [all addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
+                    layer = [AVMutableVideoCompositionLayerInstruction videoCompositionLayerInstructionWithAssetTrack:video];
+                    [layers addObject:layer];
+                }
+                CMTime last = CMTimeRangeGetEnd(video.timeRange);
+                if (CMTIME_COMPARE_INLINE(last, <, start)) [video insertEmptyTimeRange:CMTimeRangeFromTimeToTime(last, start)];
+                [video insertTimeRange:range ofTrack:picture atTime:start error:nil];
+                [layer setTransform:CGAffineTransformConcat(fit(part.media, width, height), CGAffineTransformMakeTranslation(0, lane * height)) atTime:start];
+            }
+            CMTimeRange there = heard ? CMTimeRangeGetIntersection(range, heard.timeRange) : kCMTimeRangeZero;
+            if (CMTIMERANGE_IS_EMPTY(there)) continue;
+            if (!sound) {
+                sound = [all addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+                ids[lane] = sound.trackID;
+            }
+            CMTime last = CMTimeRangeGetEnd(sound.timeRange);
+            if (CMTIME_COMPARE_INLINE(last, <, start)) [sound insertEmptyTimeRange:CMTimeRangeFromTimeToTime(last, start)];
+            [sound insertTimeRange:there ofTrack:heard atTime:start error:nil];
+        }
+    }
+    AVMutableVideoCompositionInstruction *instruction = [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+    instruction.timeRange = CMTimeRangeMake(kCMTimeZero, at(end, rate));
+    instruction.layerInstructions = layers;
+    layout.instructions = @[ instruction ];
+    layout.frameDuration = at(1, rate);
+    layout.renderSize = CGSizeMake(width, height * seen);
+    return all;
+}
+
 // ---- the preview ----
 
 struct MediaPlayer {
@@ -380,6 +429,10 @@ struct MediaPlayer {
     int64_t wanted, sought, shown;
     bool seeking, plays, fresh;
     int64_t pictures, seeks;
+    // Which track of the video that plays has the sound of a lane, and how loud it is.
+    CMPersistentTrackID ids[LANES];
+    double loud[LANES];
+    int64_t lanes;
 };
 
 static AVPlayer *player_of(MediaPlayer *player) { return (__bridge AVPlayer *)player->player; }
@@ -425,6 +478,20 @@ static void seek_on(MediaPlayer *own) {
     }];
 }
 
+static void show(MediaPlayer *own, AVPlayerItem *item, int32_t height) {
+    if (own->output) CFRelease(own->output);
+    NSMutableDictionary *kind = surface_of(own->width, height);
+    kind[(id)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    AVPlayerItemVideoOutput *output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:kind];
+    output.suppressesPlayerRendering = YES;
+    own->output = CFBridgingRetain(output);
+    [item addOutput:output];
+    [player_of(own) replaceCurrentItemWithPlayerItem:item];
+    own->sought = own->shown = -1;
+    own->seeking = false;
+    if (own->plays) media_player_play(own, 1); else seek_on(own);
+}
+
 void media_player_set(MediaPlayer *own, const MediaPiece *pieces, int64_t count) {
     @autoreleasepool {
         NSError *why = nil;
@@ -438,18 +505,49 @@ void media_player_set(MediaPlayer *own, const MediaPiece *pieces, int64_t count)
             other = other || place.b != 0 || place.a <= 0 || fabs(place.tx) >= 0.5 || fabs(place.ty) >= 0.5;
         }
         if (item && other) item.videoComposition = lay_out(all, pieces, count, own->rate, own->width, own->height);
-        if (own->output) CFRelease(own->output);
-        NSMutableDictionary *kind = surface_of(own->width, own->height);
-        kind[(id)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
-        AVPlayerItemVideoOutput *output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:kind];
-        output.suppressesPlayerRendering = YES;
-        own->output = CFBridgingRetain(output);
-        [item addOutput:output];
-        [player_of(own) replaceCurrentItemWithPlayerItem:item];
-        own->sought = own->shown = -1;
-        own->seeking = false;
-        if (own->plays) media_player_play(own, 1); else seek_on(own);
+        own->lanes = 0;
+        show(own, item, own->height);
     }
+}
+
+static void mix(MediaPlayer *own) {
+    AVMutableAudioMix *all = [AVMutableAudioMix audioMix];
+    NSMutableArray *each = [NSMutableArray new];
+    for (int64_t i = 0; i < own->lanes; i++) {
+        if (own->ids[i] == kCMPersistentTrackID_Invalid) continue;
+        AVMutableAudioMixInputParameters *one = [AVMutableAudioMixInputParameters audioMixInputParameters];
+        one.trackID = own->ids[i];
+        [one setVolume:(float)own->loud[i] atTime:kCMTimeZero];
+        [each addObject:one];
+    }
+    all.inputParameters = each;
+    player_of(own).currentItem.audioMix = all;
+}
+
+void media_player_lanes(MediaPlayer *own, const MediaPart *parts, int64_t count, int64_t lanes, int64_t seen) {
+    @autoreleasepool {
+        own->lanes = MIN(lanes, LANES);
+        AVMutableVideoComposition *layout = [AVMutableVideoComposition videoComposition];
+        AVMutableComposition *all = weave(parts, count, own->lanes, seen, own->rate, layout, own->width, own->height, own->ids);
+        AVPlayerItem *item = all.tracks.count > 0 ? [AVPlayerItem playerItemWithAsset:[all copy]] : nil;
+        if (((AVMutableVideoCompositionInstruction *)layout.instructions.firstObject).layerInstructions.count > 0) item.videoComposition = layout;
+        show(own, item, own->height * (int32_t)seen);
+        mix(own);
+    }
+}
+
+void media_player_loud(MediaPlayer *own, const double *loud, int64_t lanes) {
+    @autoreleasepool {
+        for (int64_t i = 0; i < MIN(lanes, LANES); i++) own->loud[i] = loud[i];
+        mix(own);
+    }
+}
+
+double media_player_time(MediaPlayer *own) {
+    if (!own->plays || player_of(own).timeControlStatus != AVPlayerTimeControlStatusPlaying) return (double)own->wanted;
+    double frame = CMTimeGetSeconds(player_of(own).currentTime) * (double)own->rate.number / (double)own->rate.of;
+    own->wanted = MAX((int64_t)frame, own->wanted);
+    return MAX(frame, (double)own->wanted);
 }
 
 void media_player_seek(MediaPlayer *own, int64_t frame) {

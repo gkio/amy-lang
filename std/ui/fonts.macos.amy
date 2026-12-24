@@ -24,6 +24,7 @@ extern function CFArrayGetCount(array: Ptr<u8>): i64;
 extern function CFArrayGetValueAtIndex(array: Ptr<u8>, at: i64): Ptr<u8>;
 extern function CFEqual(a: Ptr<u8>, b: Ptr<u8>): bool;
 extern function dlsym(library: i64, name: Ptr<u8>): Ptr<u8>;
+extern function dlopen(path: Ptr<u8>, how: i32): Ptr<u8>;
 extern function CTTypesetterCreateWithAttributedString(text: Ptr<u8>): Ptr<u8>;
 extern function CTTypesetterSuggestLineBreak(typesetter: Ptr<u8>, start: i64, width: f64): i64;
 extern function CTTypesetterCreateLine(typesetter: Ptr<u8>, start: i64, length: i64): Ptr<u8>;
@@ -71,7 +72,12 @@ export struct Fonts {
 }
 
 export function newFonts(): Fonts {
-  unsafe { return { fontKey: constant("kCTFontAttributeName\0"), colors: CGColorSpaceCreateWithName(constant("kCGColorSpaceSRGB\0")) }; }
+  unsafe {
+    // The linker leaves AppKit out of a program that opens no window, because nothing calls a function of it. Without it
+    // there is no NSFont, and all text would be Helvetica with 12 points.
+    dlopen("/System/Library/Frameworks/AppKit.framework/AppKit\0"._bytes._items, 1);
+    return { fontKey: constant("kCTFontAttributeName\0"), colors: CGColorSpaceCreateWithName(constant("kCGColorSpaceSRGB\0")) };
+  }
 }
 
 export function closeFonts(mut fonts: Fonts) {

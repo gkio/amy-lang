@@ -1,0 +1,270 @@
+//! The stage: all lanes on top of each other as the video shows them, and a frame around the chosen clip to move, scale and
+//! turn it.
+import { Pen, Pointer, canvas, fade } from "ui"
+import { PI, abs, atan2, cos, hypot, max, min, round, sin, tan } from "math"
+import { Look, chase, mixed } from "./motion"
+import { Clip, Kind, Prop } from "./scene"
+import { Hold, Media, Studio, TITLES, timecode } from "./state"
+import { ACCENT, diamond } from "./timeline"
+
+/// How large the letters of a title are, in points of the video.
+const LETTERS = 104.0
+
+/// Where the video is on the stage, and how many points one of its own has there.
+struct Frame { x: f64, y: f64, width: f64, height: f64, scale: f64 }
+
+/// How a clip is turned on the stage, to find places on it. Its middle is 0, 0.
+struct Place { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64
+  static new(frame: Frame, look: Look): Place {
+    const [sine, cosine] = [sin(look.angle * PI / 180.0), cos(look.angle * PI / 180.0)]
+    const [across, down] = [tan(look.skewX * PI / 180.0), tan(look.skewY * PI / 180.0)]
+    return {
+      a: (cosine - sine * down) * look.scale, b: (sine + cosine * down) * look.scale, c: (cosine * across - sine) * look.scale, d: (sine * across + cosine) * look.scale,
+      e: frame.x + frame.width / 2.0 + look.x * frame.scale, f: frame.y + frame.height / 2.0 + look.y * frame.scale,
+    }
+  }
+  at(x: f64, y: f64): [f64, f64] { return [this.a * x + this.c * y + this.e, this.b * x + this.d * y + this.f] }
+  /// Whether a place of the stage is on it.
+  has(x: f64, y: f64, wide: f64, high: f64): bool {
+    const size = this.a * this.d - this.b * this.c
+    if (abs(size) < 0.000001) return false
+    const [right, under] = [x - this.e, y - this.f]
+    return abs((this.d * right - this.c * under) / size) <= wide / 2.0 && abs((this.a * under - this.b * right) / size) <= high / 2.0
+  }
+}
+
+export function stage<M extends Media>(mut state: Studio, mut media: M) {
+  canvas((pen: Pen) => {
+    const [side, above, below] = [mixed(8.0, 30.0, state.open.at), mixed(8.0, 42.0, state.open.at), mixed(66.0, 88.0, state.open.at)]
+    const scale = max(min((pen.width - side * 2.0) / state.scene.width, (pen.height - above - below) / state.scene.height), 0.01)
+    const [width, height] = [state.scene.width * scale, state.scene.height * scale]
+    const frame: Frame = { x: round((pen.width - width) / 2.0), y: round(above + (pen.height - above - below - height) / 2.0), width, height, scale }
+    names(state, pen, frame)
+    pen.box(frame.x, frame.y, width, height, { color: 0x000000 })
+    for (let lane = state.scene.lanes.length - 1; lane >= 0; lane--) {
+      const index = state.scene.on(lane, state.moment)
+      if (index >= 0) draw(state, mut media, pen, frame, state.scene.clips[index])
+    }
+    grab(mut state, pen, frame)
+    trail(state, pen, frame)
+    chosen(mut state, pen, frame)
+    chip(state, pen, frame)
+  }, { class: "canvas" }, "Preview")
+}
+
+function names(state: Studio, pen: Pen, frame: Frame) {
+  if (state.open.at < 0.02) return
+  const y = frame.y - 24.0
+  const paint = (color: i64) => fade(color, state.open.at)
+  pen.line(frame.x + 2.0, y + 3.0, frame.x + 11.0, y + 8.0, { color: paint(0x9a9aa0), thick: 1.3 })
+  pen.line(frame.x + 11.0, y + 8.0, frame.x + 2.0, y + 13.0, { color: paint(0x9a9aa0), thick: 1.3 })
+  pen.line(frame.x + 2.0, y + 13.0, frame.x + 2.0, y + 3.0, { color: paint(0x9a9aa0), thick: 1.3 })
+  pen.text("Trailer Edit 1.0", frame.x + 19.0, y, { color: paint(0xa6a6ab), size: 12 })
+  const all = timecode(state.scene.length(), state.scene.rate, false)
+  pen.text(all, frame.x + frame.width - pen.widthOf(all, { size: 11, mono: true }), y + 1.0, { color: paint(0x77777c), size: 11, mono: true })
+}
+
+/// How large a clip is before it is scaled, in points of the stage.
+function sizeOf(state: Studio, pen: Pen, frame: Frame, clip: Clip): [f64, f64] {
+  if (clip.text < 0) return [frame.width, frame.height]
+  // Measured at one size only, so that a title does not get other widths while it grows.
+  const wide = pen.widthOf(state.scene.texts[clip.text], { size: 100, bold: true }) * LETTERS / 100.0
+  return [(wide + 24.0) * frame.scale, LETTERS * 1.2 * frame.scale]
+}
+
+function draw<M extends Media>(state: Studio, mut media: M, pen: Pen, frame: Frame, clip: Clip) {
+  if (state.scene.lanes[clip.lane].kind == Kind.Sound) return
+  const look = state.scene.posed(clip, state.moment)
+  const [middleX, middleY] = [frame.x + frame.width / 2.0, frame.y + frame.height / 2.0]
+  pen.clip(frame.x, frame.y, frame.width, frame.height, inside => {
+    if (clip.text >= 0) { letters(state, inside, frame, clip, look); return }
+    const moved = state.scene.animated(clip, state.moment)
+    const [wide, high] = [frame.width, frame.height]
+    // Its own animation happens inside of what the keyframes do.
+    inside.turned({ x: middleX + look.x * frame.scale, y: middleY + look.y * frame.scale, scaleX: look.scale, scaleY: look.scale, angle: look.angle, skewX: look.skewX, skewY: look.skewY }, outer => {
+      outer.turned({ x: moved.x * frame.scale - wide / 2.0, y: moved.y * frame.scale - high / 2.0, scaleX: moved.scale, scaleY: moved.scale, angle: moved.angle, skewX: moved.skewX, skewY: moved.skewY, aboutX: wide / 2.0, aboutY: high / 2.0 }, picture => {
+        media.layer(picture, clip.lane - TITLES, wide, high, max(0.0, min(look.opacity * moved.opacity, 1.0)))
+      })
+    })
+  })
+}
+
+/// Each letter comes on its own, a little after the one before it.
+function letters(state: Studio, pen: Pen, frame: Frame, clip: Clip, look: Look) {
+  const text = state.scene.texts[clip.text]
+  // Letters are made for a few sizes, and scaled to those in between.
+  const sharp = look.scale > 2.0 ? 4.0 : look.scale > 1.0 ? 2.0 : 1.0
+  const size = round(LETTERS * frame.scale * sharp)
+  const high = size * 1.2
+  const each = LETTERS * frame.scale / size
+  const wide = pen.widthOf(text, { size, bold: true })
+  const apart = min(1.3, 14.0 / max(text.length as f64, 1.0))
+  pen.turned({
+    x: frame.x + frame.width / 2.0 + look.x * frame.scale, y: frame.y + frame.height / 2.0 + look.y * frame.scale,
+    scaleX: look.scale * each, scaleY: look.scale * each, angle: look.angle, skewX: look.skewX, skewY: look.skewY,
+  }, line => {
+    let x = -wide / 2.0
+    let number = 0.0
+    for (let i = 0; i < text.length; ) {
+      const first = text[i]
+      const end = i + (first < 128 ? 1 : first < 224 ? 2 : first < 240 ? 3 : 4)
+      const letter = text.slice(i, end)
+      const own = pen.widthOf(letter, { size, bold: true })
+      const moved = state.scene.animated(clip, state.moment, number * apart)
+      const solid = max(0.0, min(moved.opacity * look.opacity, 1.0))
+      if (letter != " " && solid > 0.004) {
+        line.turned({ x: x + own / 2.0 + moved.x * frame.scale / each, y: moved.y * frame.scale / each, scaleX: moved.scale, scaleY: moved.scale, angle: moved.angle, skewX: moved.skewX, skewY: moved.skewY }, one => {
+          one.text(letter, -own / 2.0 + size * 0.03, -high / 2.0 + size * 0.04, { color: fade(0x000000, 0.45 * solid), size, bold: true })
+          one.text(letter, -own / 2.0, -high / 2.0, { color: fade(0xffffff, solid), size, bold: true })
+        })
+      }
+      x += own
+      number += 1.0
+      i = end
+    }
+  })
+}
+
+/// The corners of a clip as the frame around it shows them, and the handle to turn it.
+function cornersOf(place: Place, wide: f64, high: f64): f64[] {
+  const made: f64[] = []
+  for (const [x, y] of [[-0.5, -0.5] as [f64, f64], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]) { const [right, down] = place.at(x * wide, y * high); made.push(right); made.push(down) }
+  return made
+}
+
+function visible(state: Studio): i64 {
+  const index = state.index()
+  if (index < 0) return -1
+  const clip = state.scene.clips[index]
+  return state.scene.lanes[clip.lane].kind != Kind.Sound && state.moment >= clip.at as f64 && state.moment < (clip.at + clip.length) as f64 ? index : -1
+}
+
+/// What a press and a drag do on the stage.
+function grab(mut state: Studio, pen: Pen, frame: Frame) {
+  if (pen.pressed && pen.button == 0) {
+    state.hold = Hold.None
+    const index = visible(state)
+    if (index >= 0 && state.corners.length == 8) {
+      const [topX, topY] = handle(state.corners)
+      if (hypot(pen.x - topX, pen.y - topY) < 10.0) state.hold = Hold.Turn
+      for (let i = 0; i < 8; i += 2) if (hypot(pen.x - state.corners[i], pen.y - state.corners[i + 1]) < 10.0) state.hold = Hold.Size
+    }
+    if (state.hold == Hold.None) {
+      let found = 0
+      for (let lane = state.scene.lanes.length - 1; lane >= 0; lane--) {
+        const at = state.scene.on(lane, state.moment)
+        if (at < 0 || state.scene.lanes[lane].kind == Kind.Sound) continue
+        const clip = state.scene.clips[at]
+        const [wide, high] = sizeOf(state, pen, frame, clip)
+        if (new Place(frame, state.scene.posed(clip, state.moment)).has(pen.x, pen.y, wide, high)) found = clip.id
+      }
+      state.choose(found)
+      if (found != 0) state.hold = Hold.Place
+      if (pen.clicks == 2) state.play()
+    }
+    state.gripX = pen.x
+    state.gripY = pen.y
+    state.moved = false
+    if (state.index() >= 0) state.before = state.scene.posed(state.scene.clips[state.index()], state.moment)
+  }
+  const index = visible(state)
+  if (pen.held && pen.moved && index >= 0 && state.hold != Hold.None) {
+    if (!state.moved && hypot(pen.x - state.gripX, pen.y - state.gripY) < 3.0) return
+    if (!state.moved) { state.moved = true; state.playing = false; state.scene.remember() }
+    const before = state.before
+    const at = state.frameOf(state.chosen)
+    const middle = new Place(frame, before)
+    if (state.hold == Hold.Place) {
+      let [x, y] = [before.x + (pen.x - state.gripX) / frame.scale, before.y + (pen.y - state.gripY) / frame.scale]
+      if (pen.shift) { if (abs(x - before.x) > abs(y - before.y)) y = before.y; else x = before.x }
+      if (state.magnet && abs(x * frame.scale) < 6.0) x = 0.0
+      if (state.magnet && abs(y * frame.scale) < 6.0) y = 0.0
+      state.scene.set(state.chosen, Prop.X, at, round(x))
+      state.scene.set(state.chosen, Prop.Y, at, round(y))
+    } else if (state.hold == Hold.Size) {
+      const far = max(hypot(state.gripX - middle.e, state.gripY - middle.f), 1.0)
+      state.scene.set(state.chosen, Prop.Scale, at, max(before.scale * hypot(pen.x - middle.e, pen.y - middle.f) / far, 0.05))
+    } else {
+      let turned = before.angle + (atan2(pen.y - middle.f, pen.x - middle.e) - atan2(state.gripY - middle.f, state.gripX - middle.e)) * 180.0 / PI
+      if (turned > 180.0) turned -= 360.0
+      if (turned < -180.0) turned += 360.0
+      if (pen.shift || state.magnet && abs(turned - round(turned / 45.0) * 45.0) < 3.0) turned = round(turned / 15.0) * 15.0
+      state.scene.set(state.chosen, Prop.Angle, at, round(turned))
+    }
+  }
+  if (pen.released) { state.hold = Hold.None; state.moved = false }
+  const shown = state.hold == Hold.Size || state.hold == Hold.Turn ? Pointer.Cross : state.hold == Hold.Place && state.moved ? Pointer.Hand : Pointer.Auto
+  if (shown != Pointer.Auto) pen.look(shown)
+}
+
+/// The handle to turn a clip, above the middle of its upper edge.
+function handle(corners: f64[]): [f64, f64] {
+  const [x, y] = [(corners[0] + corners[2]) / 2.0, (corners[1] + corners[3]) / 2.0]
+  const [across, down] = [corners[2] - corners[0], corners[3] - corners[1]]
+  const far = max(hypot(across, down), 0.001)
+  return [x + down / far * 20.0, y - across / far * 20.0]
+}
+
+function chosen(mut state: Studio, pen: Pen, frame: Frame) {
+  const index = visible(state)
+  const holds = state.hold == Hold.Place && state.moved && index >= 0
+  const look = index < 0 ? {} as Look : state.scene.posed(state.scene.clips[index], state.moment)
+  state.go(chase(mut state.guideX, holds && look.x == 0.0 ? 1.0 : 0.0, state.seconds, 30.0, 1.0, 0.004))
+  state.go(chase(mut state.guideY, holds && look.y == 0.0 ? 1.0 : 0.0, state.seconds, 30.0, 1.0, 0.004))
+  if (state.guideX.at > 0.0) pen.box(frame.x + frame.width / 2.0 - 0.5, frame.y, 1.0, frame.height, { color: fade(0xff3b6b, min(state.guideX.at, 1.0)) })
+  if (state.guideY.at > 0.0) pen.box(frame.x, frame.y + frame.height / 2.0 - 0.5, frame.width, 1.0, { color: fade(0xff3b6b, min(state.guideY.at, 1.0)) })
+  if (index < 0 || state.open.at < 0.02) { state.corners.clear(); return }
+  const clip = state.scene.clips[index]
+  const place = new Place(frame, look)
+  const [wide, high] = sizeOf(state, pen, frame, clip)
+  let now = cornersOf(place, wide, high)
+  // It comes from the clip that was chosen before.
+  if (state.oldCorners.length == 8 && state.frame.at < 1.0) for (let i = 0; i < 8; i++) now[i] = mixed(state.oldCorners[i], now[i], state.frame.at)
+  const color = fade(ACCENT, state.open.at)
+  const white = fade(0xffffff, state.open.at)
+  for (let i = 0; i < 8; i += 2) pen.line(now[i], now[i + 1], now[(i + 2) % 8], now[(i + 3) % 8], { color, thick: 1.5 })
+  const [topX, topY] = handle(now)
+  pen.line((now[0] + now[2]) / 2.0, (now[1] + now[3]) / 2.0, topX, topY, { color, thick: 1.2 })
+  pen.box(topX - 4.5, topY - 4.5, 9.0, 9.0, { color: white, border: color, thick: 1.5, radius: 4.5 })
+  for (let i = 0; i < 8; i += 2) pen.turned({ x: now[i], y: now[i + 1], angle: look.angle }, corner => corner.box(-4.5, -4.5, 9.0, 9.0, { color: white, border: color, thick: 1.5, radius: 1.5 }))
+  const [x, y] = [(now[0] + now[4]) / 2.0, (now[1] + now[5]) / 2.0]
+  for (const [ink, thick] of [[white, 3.0] as [i64, f64], [color, 1.4]]) {
+    pen.line(x - 7.0, y, x - 3.5, y, { color: ink, thick })
+    pen.line(x + 3.5, y, x + 7.0, y, { color: ink, thick })
+    pen.line(x, y - 7.0, x, y - 3.5, { color: ink, thick })
+    pen.line(x, y + 3.5, x, y + 7.0, { color: ink, thick })
+    pen.box(x - 3.5, y - 3.5, 7.0, 7.0, { border: ink, thick, radius: 3.5 })
+  }
+  state.corners = now
+}
+
+/// The way that keyframes let a clip go: a dot for each frame, so it can be seen where it is slow.
+function trail(state: Studio, pen: Pen, frame: Frame) {
+  const index = visible(state)
+  if (index < 0 || state.playing || state.open.at < 0.5) return
+  const clip = state.scene.clips[index]
+  let [from, to] = [clip.length, -1]
+  for (const key of state.scene.keys) {
+    if (key.clip != clip.id || key.at < 0 || key.prop != Prop.X && key.prop != Prop.Y) continue
+    if (key.at < from) from = key.at
+    if (key.at > to) to = key.at
+  }
+  if (to <= from) return
+  const spot = (at: f64): [f64, f64] => [frame.x + frame.width / 2.0 + state.scene.value(clip.id, Prop.X, at) * frame.scale, frame.y + frame.height / 2.0 + state.scene.value(clip.id, Prop.Y, at) * frame.scale]
+  for (let i = from; i <= to && i - from < 400; i++) { const [x, y] = spot(i as f64); pen.box(x - 1.5, y - 1.5, 3.0, 3.0, { color: fade(0xffffff, 0.75), radius: 1.5 }) }
+  for (const key of state.scene.keys) if (key.clip == clip.id && key.at >= 0 && (key.prop == Prop.X || key.prop == Prop.Y)) { const [x, y] = spot(key.at as f64); diamond(pen, x, y, 4.0, 0xffffff, ACCENT) }
+}
+
+/// What is chosen, or while it is held, what changes.
+function chip(state: Studio, pen: Pen, frame: Frame) {
+  const index = visible(state)
+  if (index < 0 || state.open.at < 0.02) return
+  const look = state.scene.posed(state.scene.clips[index], state.moment)
+  let words = state.scene.clips[index].text >= 0 ? "Title" : `${state.scene.width as i64} × ${state.scene.height as i64}`
+  if (state.moved && state.hold == Hold.Place) words = `X ${look.x as i64}   Y ${look.y as i64}`
+  else if (state.moved && state.hold == Hold.Size) words = `${round(look.scale * 100.0) as i64} %`
+  else if (state.moved && state.hold == Hold.Turn) words = `${look.angle as i64}°`
+  const wide = pen.widthOf(words, { size: 11, bold: true }) + 12.0
+  pen.box(frame.x + (frame.width - wide) / 2.0, frame.y + frame.height + 8.0, wide, 17.0, { color: fade(ACCENT, state.open.at), radius: 4.0 })
+  pen.text(words, frame.x + (frame.width - wide) / 2.0 + 6.0, frame.y + frame.height + 10.0, { color: fade(0xffffff, state.open.at), size: 11, bold: true })
+}

@@ -1,0 +1,54 @@
+//! Icons as lines, 18 points wide and high.
+import { Pen, block, button, canvas } from "ui"
+
+export enum Icon { Play, Pause, Magnet, Split, Trash, Title, Key, Focus, Undo, Redo, Search, Plus, Minus, Back, Folder, Sound, Film, Repeat, Left, Center, Right, Top, Middle, Bottom, Motion }
+
+/// Goes from place to place. Two numbers below zero lift the pen.
+function path(pen: Pen, x: f64, y: f64, places: f64[], color: i64, thick: f64 = 1.4) {
+  for (let i = 2; i + 1 < places.length; i += 2) {
+    if (places[i] < 0.0 || places[i - 2] < 0.0) continue
+    pen.line(x + places[i - 2], y + places[i - 1], x + places[i], y + places[i + 1], { color, thick })
+  }
+}
+
+export function icon(pen: Pen, kind: Icon, x: f64, y: f64, color: i64) {
+  const ring = (left: f64, top: f64, width: f64, height: f64, radius: f64) => pen.box(x + left, y + top, width, height, { border: color, thick: 1.4, radius })
+  const bar = (left: f64, top: f64, width: f64, height: f64) => pen.box(x + left, y + top, width, height, { color, radius: 1.5 })
+  switch (kind) {
+    case Icon.Play: path(pen, x, y, [5.0, 3.5, 14.5, 9.0, 5.0, 14.5, 5.0, 3.5], color)
+    case Icon.Pause: { bar(5.0, 4.0, 2.5, 10.0); bar(10.5, 4.0, 2.5, 10.0) }
+    case Icon.Magnet: path(pen, x, y, [4.0, 4.0, 4.0, 10.0, 5.5, 13.0, 9.0, 14.5, 12.5, 13.0, 14.0, 10.0, 14.0, 4.0, 10.8, 4.0, 10.8, 10.0, 9.0, 11.3, 7.2, 10.0, 7.2, 4.0, 4.0, 4.0, -1.0, -1.0, 4.0, 7.0, 7.2, 7.0, -1.0, -1.0, 10.8, 7.0, 14.0, 7.0], color, 1.3)
+    case Icon.Split: path(pen, x, y, [9.0, 2.5, 9.0, 15.5, -1.0, -1.0, 6.5, 4.5, 3.0, 4.5, 3.0, 13.5, 6.5, 13.5, -1.0, -1.0, 11.5, 4.5, 15.0, 4.5, 15.0, 13.5, 11.5, 13.5], color)
+    case Icon.Trash: path(pen, x, y, [3.5, 5.0, 14.5, 5.0, -1.0, -1.0, 5.0, 5.0, 5.8, 15.0, 12.2, 15.0, 13.0, 5.0, -1.0, -1.0, 7.0, 5.0, 7.4, 3.0, 10.6, 3.0, 11.0, 5.0], color)
+    case Icon.Title: path(pen, x, y, [4.0, 5.5, 4.0, 3.8, 14.0, 3.8, 14.0, 5.5, -1.0, -1.0, 9.0, 3.8, 9.0, 14.2, -1.0, -1.0, 7.0, 14.2, 11.0, 14.2], color)
+    case Icon.Key: path(pen, x, y, [9.0, 3.5, 14.5, 9.0, 9.0, 14.5, 3.5, 9.0, 9.0, 3.5], color)
+    case Icon.Focus: path(pen, x, y, [3.5, 7.0, 3.5, 3.5, 7.0, 3.5, -1.0, -1.0, 11.0, 3.5, 14.5, 3.5, 14.5, 7.0, -1.0, -1.0, 14.5, 11.0, 14.5, 14.5, 11.0, 14.5, -1.0, -1.0, 7.0, 14.5, 3.5, 14.5, 3.5, 11.0], color)
+    case Icon.Undo: path(pen, x, y, [6.5, 3.5, 3.5, 6.5, 6.5, 9.5, -1.0, -1.0, 3.5, 6.5, 11.0, 6.5, 13.8, 8.0, 14.6, 10.5, 13.8, 13.0, 11.0, 14.5, 7.0, 14.5], color)
+    case Icon.Redo: path(pen, x, y, [11.5, 3.5, 14.5, 6.5, 11.5, 9.5, -1.0, -1.0, 14.5, 6.5, 7.0, 6.5, 4.2, 8.0, 3.4, 10.5, 4.2, 13.0, 7.0, 14.5, 11.0, 14.5], color)
+    case Icon.Search: { ring(2.5, 2.5, 10.5, 10.5, 5.25); path(pen, x, y, [11.6, 11.6, 15.5, 15.5], color) }
+    case Icon.Plus: path(pen, x, y, [9.0, 3.5, 9.0, 14.5, -1.0, -1.0, 3.5, 9.0, 14.5, 9.0], color)
+    case Icon.Minus: path(pen, x, y, [3.5, 9.0, 14.5, 9.0], color)
+    case Icon.Back: path(pen, x, y, [11.0, 4.0, 6.0, 9.0, 11.0, 14.0], color)
+    case Icon.Folder: { pen.box(x + 1.5, y + 3.0, 7.0, 6.0, { color, radius: 1.8 }); pen.box(x + 1.5, y + 5.0, 15.0, 10.0, { color, radius: 1.8 }) }
+    case Icon.Sound: path(pen, x, y, [3.0, 7.5, 3.0, 10.5, -1.0, -1.0, 6.0, 5.0, 6.0, 13.0, -1.0, -1.0, 9.0, 3.0, 9.0, 15.0, -1.0, -1.0, 12.0, 6.0, 12.0, 12.0, -1.0, -1.0, 15.0, 7.5, 15.0, 10.5], color)
+    case Icon.Film: ring(2.5, 5.5, 13.0, 7.0, 1.6)
+    case Icon.Repeat: path(pen, x, y, [3.5, 8.5, 3.5, 5.5, 14.0, 5.5, -1.0, -1.0, 11.8, 3.3, 14.0, 5.5, 11.8, 7.7, -1.0, -1.0, 14.5, 9.5, 14.5, 12.5, 4.0, 12.5, -1.0, -1.0, 6.2, 10.3, 4.0, 12.5, 6.2, 14.7], color)
+    case Icon.Left: { path(pen, x, y, [2.5, 2.0, 2.5, 16.0], color, 1.2); bar(4.5, 7.0, 11.0, 4.0) }
+    case Icon.Center: { path(pen, x, y, [9.0, 2.0, 9.0, 16.0], color, 1.2); bar(3.5, 7.0, 11.0, 4.0) }
+    case Icon.Right: { path(pen, x, y, [15.5, 2.0, 15.5, 16.0], color, 1.2); bar(2.5, 7.0, 11.0, 4.0) }
+    case Icon.Top: { path(pen, x, y, [2.0, 2.5, 16.0, 2.5], color, 1.2); bar(7.0, 4.5, 4.0, 11.0) }
+    case Icon.Middle: { path(pen, x, y, [2.0, 9.0, 16.0, 9.0], color, 1.2); bar(7.0, 3.5, 4.0, 11.0) }
+    case Icon.Bottom: { path(pen, x, y, [2.0, 15.5, 16.0, 15.5], color, 1.2); bar(7.0, 2.5, 4.0, 11.0) }
+    case Icon.Motion: { bar(10.5, 6.0, 5.0, 6.0); path(pen, x, y, [2.0, 6.5, 8.0, 6.5, -1.0, -1.0, 4.0, 9.0, 8.0, 9.0, -1.0, -1.0, 2.0, 11.5, 8.0, 11.5], color) }
+  }
+}
+
+/// A button that shows an icon. Its label is for screen readers and tests.
+export function tool(label: string, kind: Icon, on: bool = false, off: bool = false, look: string = ""): bool {
+  let pressed = false
+  block(() => {
+    if (button(label, { class: `tool ${look} ${on ? "on" : ""}`, disabled: off })) pressed = true
+    canvas((pen: Pen) => icon(pen, kind, 0.0, 0.0, off ? 0x4c4c50 : on ? 0xffffff : 0xb9b9be), { class: "icon" })
+  }, { class: "with-icon" })
+  return pressed
+}

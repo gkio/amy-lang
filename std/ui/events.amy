@@ -2,8 +2,10 @@
 
 export enum What {
   Move, Down, Up, Leave, Wheel, Zoom, Key, KeyUp, Text, Compose, Resize, Activate, Deactivate, Appearance, Close, Wake,
-  /// A screen reader presses, chooses the focus, or changes a slider by one step.
-  Press, Focus, More, Less
+  /// A screen reader presses, chooses the focus, or changes a slider by one step. Keys change it by `dy` steps.
+  Press, Focus, More, Less,
+  /// A slider goes to one of its ends, or back to where it was before it was dragged.
+  Least, Most, Back
 }
 
 export enum Key {

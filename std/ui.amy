@@ -18,13 +18,13 @@
 import { What } from "ui/events";
 import { hold } from "ui/image";
 import { Ui, add, amy_ui, arrange, close, current, edit, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
-import { closeFonts, draw, newFonts, shape } from "ui/fonts";
-import { closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
-import { newPainter, paint } from "ui/paint";
+import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
+import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
+import { Painter, newPainter, paint } from "ui/paint";
 import { runWindow, wakeAll } from "ui/system";
 import { NO_LIMIT, shapePlain } from "ui/text";
-import { Mark, MarkKind, join } from "ui/tree";
-import { floor, max, min } from "math";
+import { Mark, MarkKind, Turn, join } from "ui/tree";
+import { PI, abs, cos, floor, max, min, round, sin, tan } from "math";
 export { css } from "ui/css/engine";
 export { Key } from "ui/events";
 export { Image } from "ui/image";
@@ -76,14 +76,16 @@ export struct Style {
 
 // ---- windows ----
 
-/// `height` is as large as everything in the window needs if it is left out.
-export struct WindowOptions { width: f64 = 480.0, height: f64 = 0.0 }
+/// `height` is as large as everything in the window needs if it is left out. Without `bar`, the content goes up to the upper
+/// edge: the first 38 points are what people pull the window by, wherever no control is, and its buttons are on their first
+/// 78 points.
+export struct WindowOptions { width: f64 = 480.0, height: f64 = 0.0, bar: bool = true }
 
 /// Shows a window until it is closed. The body describes what is in it, and runs again whenever something happened.
 export function window<E>(title: string, body: () => void throws E, options: WindowOptions | null = null): void throws {
   unsafe {
     const wanted: WindowOptions = {};
-    const error = try runWindow(__code(run(null, body)), __address(body) as Ptr<u8>, title, options == null ? wanted.width : options.width, options == null ? 0.0 : options.height);
+    const error = try runWindow(__code(run(null, body)), __address(body) as Ptr<u8>, title, options == null ? wanted.width : options.width, options == null ? 0.0 : options.height, options == null || options.bar);
     if (error != null) throw unboxError(error);
   }
 }
@@ -350,8 +352,9 @@ function tick(mut ui: Ui, role: Role, label: string, checked: bool, style: Style
   return node;
 }
 
-/// A number between two others. Changes `value`, and returns whether it did just now.
-export function slider(label: string, mut value: f64, from: f64 = 0.0, to: f64 = 1.0, style: Style | null = null, place: string = __caller): bool {
+/// A number between two others. Changes `value`, and returns whether it did just now. With `step`, only every such number
+/// can be reached. If it is higher than it is wide, it goes from the bottom to the top.
+export function slider(label: string, mut value: f64, from: f64 = 0.0, to: f64 = 1.0, step: f64 = 0.0, style: Style | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("slider")[0];
     const node = add(ui, Shape.Canvas, Role.Slider, place);
@@ -360,24 +363,54 @@ export function slider(label: string, mut value: f64, from: f64 = 0.0, to: f64 =
     own.minWidth = 80.0;
     own.focusable = true;
     if (style != null) apply(ui, node, style);
+    if (ui.trees[0].nodes[node].givenWidth >= 0.0) ui.trees[0].nodes[node].minWidth = 0.0;
     name(ui, node, label);
-    const id = ui.trees[0].nodes[node].id;
-    const before = value;
-    if (ui.touched == id) {
-      const what = ui.touch.what;
-      if (what == What.More || what == What.Less) value += (to - from) * (what == What.More ? 0.05 : -0.05);
-      else if ((what == What.Move || what == What.Down) && (ui.held == id)) {
-        const last = ui.nodeOf(id);
-        if (last >= 0) {
-          const old = ui.trees[1].nodes[last];
-          value = from + (to - from) * (ui.x - old.x - 8.0) / max(old.width - 16.0, 1.0);
-        }
-      }
-      value = max(from, min(to, value));
-      if (value != before) ui.again = true;
+    return slide(ui, node, mut value, from, to, step, 8.0);
+  }
+}
+
+/// What a slider does, whatever it looks like. At its limits, its knob is `inset` away from the ends. This is the slider
+/// of https://ui-sdk.dev/docs/components/slider: a press beside the knob brings it there, a knob that is taken beside
+/// its middle does not jump, and the Escape key puts it back.
+function slide(mut ui: Ui, node: i64, mut value: f64, from: f64, to: f64, step: f64, inset: f64): bool {
+  const own = ui.trees[0].nodes[node];
+  const before = value;
+  if (ui.touched == own.id && !own.disabled && to > from) {
+    const slot = ui.slots.items[own.slot];
+    const what = ui.touch.what;
+    const upright = slot.height > slot.width;
+    const room = max((upright ? slot.height : slot.width) - inset * 2.0, 1.0);
+    const at = upright ? slot.y + slot.height - inset - ui.y : ui.x - slot.x - inset;
+    const knob = (value - from) / (to - from) * room;
+    if (what == What.Down) {
+      ui.gripFrom = value;
+      const taken = abs(at - knob) <= 8.0;
+      ui.grip = taken ? at - knob : 0.0;
+      if (!taken) value = from + at / room * (to - from);
+    } else if (what == What.Move) { if (ui.held == own.id) value = from + (at - ui.grip) / room * (to - from) }
+    else value = turned(ui, value, from, to, step > 0.0 ? step : (to - from) / 100.0);
+    if (value != before && value != ui.gripFrom && step > 0.0) {
+      // Dividing by 10 is exact where adding up tenths is not.
+      const parts = round(1.0 / step);
+      const steps = round((value - from) / step);
+      value = abs(parts * step - 1.0) < 0.000000001 ? (from * parts + steps) / parts : from + steps * step;
     }
-    ui.trees[0].nodes[node].value = to == from ? 0.0 : (value - from) / (to - from);
-    return value != before;
+    value = max(from, min(to, value));
+    if (value != before) ui.again = true;
+  }
+  ui.trees[0].nodes[node].value = to <= from ? 0.0 : (value - from) / (to - from);
+  return value != before;
+}
+
+/// The value of a slider after what a key or a screen reader did.
+function turned(ui: Ui, value: f64, from: f64, to: f64, step: f64): f64 {
+  switch (ui.touch.what) {
+    case What.More: return value + step * max(ui.touch.dy, 1.0);
+    case What.Less: return value - step * max(ui.touch.dy, 1.0);
+    case What.Least: return from;
+    case What.Most: return to;
+    case What.Back: return ui.gripFrom;
+    default: return value;
   }
 }
 
@@ -569,8 +602,9 @@ export function splitter(label: string, mut size: f64, from: f64, to: f64, back:
       const what = ui.touch.what;
       const last = ui.nodeOf(id);
       const sign = back ? -1.0 : 1.0;
-      if (what == What.More || what == What.Less) size += what == What.More ? 16.0 : -16.0;
-      else if (what == What.Move && ui.held == id && last >= 0) {
+      if (what == What.Down) ui.gripFrom = size;
+      else if (what != What.Move) size = turned(ui, size, from, to, 16.0);
+      else if (ui.held == id && last >= 0) {
         const old = ui.trees[1].nodes[last];
         size += sign * (sideways ? ui.x - old.x : ui.y - old.y);
       }
@@ -586,6 +620,10 @@ export function splitter(label: string, mut size: f64, from: f64, to: f64, back:
 
 /// How a box, a line or text on a canvas looks. Colors are numbers; without one, there is nothing.
 export struct Paint { color: i64 = -1, border: i64 = -1, thick: f64 = 1.0, radius: f64 = 0.0, size: f64 = 12.0, bold: bool = false, mono: bool = false }
+
+/// How a part of a canvas is drawn: scaled, slanted and turned around the place `aboutX`, `aboutY`, and then moved by `x` and
+/// `y`. Angles are in degrees.
+export struct Pose { x: f64 = 0.0, y: f64 = 0.0, scaleX: f64 = 1.0, scaleY: f64 = 1.0, angle: f64 = 0.0, skewX: f64 = 0.0, skewY: f64 = 0.0, aboutX: f64 = 0.0, aboutY: f64 = 0.0 }
 
 /// What draws on a canvas, and what the pointer does there. Places count from its upper left corner.
 export struct Pen {
@@ -615,6 +653,7 @@ export struct Pen {
   _top: f64 = 0.0
   _right: f64
   _bottom: f64
+  _turn: i64 = -1
 
   box(x: f64, y: f64, width: f64, height: f64, paint: Paint) {
     this._mark({ kind: MarkKind.Box, x: x, y: y, width: width, height: height, color: paint.color, radius: paint.radius, size: paint.thick, border: paint.border });
@@ -651,14 +690,15 @@ export struct Pen {
     }
   }
 
-  /// `opacity` goes from 0 to 1.
-  image(image: Image, x: f64, y: f64, width: f64, height: f64, radius: f64 = 0.0, opacity: f64 = 1.0) {
+  /// `opacity` goes from 0 to 1. `part` is what to show of the picture, whose own size counts as 1: all of it if it is left out.
+  image(image: Image, x: f64, y: f64, width: f64, height: f64, radius: f64 = 0.0, opacity: f64 = 1.0, part: Place | null = null) {
     unsafe {
       mut ui = current("image")[0];
       hold(image._pixels);
       ui.trees[0].pictures.push(image._pixels);
       const number = ui.trees[0].pictures.length - 1;
-      this._mark({ kind: MarkKind.Picture, x: x, y: y, width: width, height: height, color: fade(0xffffff, opacity), radius: radius, picture: number });
+      const seen: Place = part == null ? { x: 0.0, y: 0.0, width: 1.0, height: 1.0 } : part;
+      this._mark({ kind: MarkKind.Picture, x: x, y: y, width: width, height: height, color: fade(0xffffff, opacity), radius: radius, picture: number, u: seen.x, v: seen.y, uWidth: seen.width, vHeight: seen.height });
     }
   }
 
@@ -667,17 +707,20 @@ export struct Pen {
   part(label: string, x: f64, y: f64, width: f64, height: f64, chosen: bool = false, place: string = __caller): bool {
     unsafe {
       mut ui = current("part")[0];
-      const node = add(ui, Shape.Canvas, Role.Button, place);
-      name(ui, node, label);
-      mut own = ui.trees[0].nodes[node];
-      own.left = x;
-      own.top = y;
-      own.givenWidth = max(width, 0.0);
-      own.givenHeight = max(height, 0.0);
-      own.radius = 4.0;
-      own.focusable = true;
-      own.checked = chosen;
+      const node = onCanvas(ui, Role.Button, label, x, y, width, height, place);
+      ui.trees[0].nodes[node].checked = chosen;
       return takeHit(ui, node);
+    }
+  }
+
+  /// What `slider` does without how it looks, also for the pointer: the program draws it where `value` is, from the left
+  /// to the right, or from the bottom to the top if it is higher than wide. Returns whether `value` changed.
+  slider(label: string, mut value: f64, from: f64, to: f64, step: f64, x: f64, y: f64, width: f64, height: f64, place: string = __caller): bool {
+    unsafe {
+      mut ui = current("slider")[0];
+      const node = onCanvas(ui, Role.Slider, label, x, y, width, height, place);
+      ui.trees[0].nodes[node].handle = true;
+      return slide(ui, node, mut value, from, to, step, 0.0);
     }
   }
 
@@ -685,8 +728,41 @@ export struct Pen {
   clip<E>(x: f64, y: f64, width: f64, height: f64, body: (pen: Pen) => void throws E): void throws E {
     const inner: Pen = {
       width: this.width, height: this.height, x: this.x, y: this.y, over: this.over, held: this.held, _left: max(this._left, x),
-      _top: max(this._top, y), _right: min(this._right, x + width), _bottom: min(this._bottom, y + height),
+      _top: max(this._top, y), _right: min(this._right, x + width), _bottom: min(this._bottom, y + height), _turn: this._turn,
     };
+    try body(inner);
+  }
+
+  /// Everything that is drawn in the body is turned, scaled and moved. Its places count as if it was not, also that of the
+  /// pointer.
+  turned<E>(pose: Pose, body: (pen: Pen) => void throws E): void throws E {
+    const [sine, cosine] = [sin(pose.angle * PI / 180.0), cos(pose.angle * PI / 180.0)];
+    const [across, down] = [tan(pose.skewX * PI / 180.0), tan(pose.skewY * PI / 180.0)];
+    const [a, b] = [(cosine - sine * down) * pose.scaleX, (sine + cosine * down) * pose.scaleX];
+    const [c, d] = [(cosine * across - sine) * pose.scaleY, (sine * across + cosine) * pose.scaleY];
+    const [e, f] = [pose.x + pose.aboutX - a * pose.aboutX - c * pose.aboutY, pose.y + pose.aboutY - b * pose.aboutX - d * pose.aboutY];
+    const size = a * d - b * c;
+    // Something without a size cannot be seen, and has no place for the pointer.
+    if (size > -0.000001 && size < 0.000001) return;
+    const [right, under] = [this.x - e, this.y - f];
+    let inner: Pen = {
+      width: this.width, height: this.height, x: (d * right - c * under) / size, y: (a * under - b * right) / size, over: this.over, held: this.held,
+      _left: -1000000.0, _top: -1000000.0, _right: 1000000.0, _bottom: 1000000.0,
+    };
+    unsafe {
+      mut ui = current("turned")[0];
+      let made: Turn = { a, b, c, d, e, f, left: this._left, top: this._top, right: this._right, bottom: this._bottom };
+      if (this._turn >= 0) {
+        // ponytail: a clip between two turns does not count. Cut in the inner one instead.
+        const up = ui.trees[0].turns[this._turn];
+        made = {
+          a: up.a * a + up.c * b, b: up.b * a + up.d * b, c: up.a * c + up.c * d, d: up.b * c + up.d * d,
+          e: up.a * e + up.c * f + up.e, f: up.b * e + up.d * f + up.f, left: up.left, top: up.top, right: up.right, bottom: up.bottom,
+        };
+      }
+      inner._turn = ui.trees[0].turns.length;
+      ui.trees[0].turns.push(made);
+    }
     try body(inner);
   }
 
@@ -697,9 +773,24 @@ export struct Pen {
       mark.clipTop = this._top;
       mark.clipRight = this._right;
       mark.clipBottom = this._bottom;
+      mark.turn = this._turn;
       ui.trees[0].marks.push(mark);
     }
   }
+}
+
+/// Something on a canvas that people can use.
+function onCanvas(mut ui: Ui, role: Role, label: string, x: f64, y: f64, width: f64, height: f64, place: string): i64 {
+  const node = add(ui, Shape.Canvas, role, place);
+  name(ui, node, label);
+  mut own = ui.trees[0].nodes[node];
+  own.left = x;
+  own.top = y;
+  own.givenWidth = max(width, 0.0);
+  own.givenHeight = max(height, 0.0);
+  own.radius = 4.0;
+  own.focusable = true;
+  return node;
 }
 
 /// A place to draw on, where the program itself decides what a press or a drag means. It is as wide as there is room, and
@@ -719,14 +810,14 @@ export function canvas<E>(draw: (pen: Pen) => void throws E, style: Style | null
     const id = ui.trees[0].nodes[node].id;
     // It is drawn for the size that it had. If that turns out to be another one, this happens again.
     const slot = ui.slots.items[ui.trees[0].nodes[node].slot];
-    const last = ui.nodeOf(id);
     pen.width = slot.width;
     pen.height = slot.height;
     pen._right = slot.width;
     pen._bottom = slot.height;
     pen.over = ui.over == id;
     pen.held = ui.held == id;
-    if (last >= 0) { pen.x = ui.x - ui.trees[1].nodes[last].x; pen.y = ui.y - ui.trees[1].nodes[last].y; }
+    pen.x = ui.x - slot.x;
+    pen.y = ui.y - slot.y;
     if (ui.touched == id) {
       const event = ui.touch;
       pen.pressed = event.what == What.Down;
@@ -812,6 +903,10 @@ export struct Screen {
   _ui: Ui
   _x: f64 = 0.0
   _y: f64 = 0.0
+  /// What draws photos if there are many, and the function that frees it. Only `real` names that one: a test without photos
+  /// needs no graphics of the system.
+  _kit: Ptr<Kit> = null
+  _close: Ptr<u8> = null
 
   static new(width: i64, height: i64): Screen {
     unsafe {
@@ -844,33 +939,31 @@ export struct Screen {
   mut photo(scale: f64 = 1.0): Photo throws {
     unsafe {
       const ui = __address(this._ui);
-      let fonts = newFonts();
-      let gpu = try openGpu();
-      let painter = newPainter();
-      painter.fonts = __address(fonts) as Ptr<u8>;
-      painter.gpu = __address(gpu) as Ptr<u8>;
-      painter.draw = __codeHere(draw(null, null));
-      painter.renew = __codeHere(renew(null, null));
-      painter.put = __codeHere(put(null, null));
-      painter.load = __codeHere(load(null, null));
-      ui[0].texts.shape = __codeHere(shape(null, null));
-      ui[0].texts.fonts = painter.fonts;
-      ui[0].texts.forget(true);
+      const kit = this._kit == null ? try openKit() : this._kit;
+      if (this._kit == null) useFonts(ui, kit);
       ui[0].scale = scale;
       arrange(ui[0]);
-      paint(ui[0], painter);
+      paint(ui[0], kit[0].painter);
       const width = (ui[0].width * scale) as i64;
       const height = (ui[0].height * scale) as i64;
-      const photo: Photo = { width: width, height: height, points: drawApart(gpu, painter, width, height, ui[0].themes[0].background), gpu: nameOf(gpu) };
-      closeGpu(gpu);
-      closeFonts(fonts);
-      ui[0].texts.shape = __codeHere(shapePlain(null, null));
-      ui[0].texts.fonts = null;
-      ui[0].texts.forget(true);
-      arrange(ui[0]);
+      const photo: Photo = { width: width, height: height, points: drawApart(kit[0].gpu, kit[0].painter, width, height, ui[0].themes[0].background), gpu: nameOf(kit[0].gpu) };
+      if (this._kit == null) { useFonts(ui, null); arrange(ui[0]); closeKit(kit as Ptr<u8>, null); }
       return photo;
     }
   }
+
+  /// From now on letters are as wide as on this computer, and photos are quick: for films, and to look at something while it
+  /// moves. Fails if there is no graphics processor.
+  mut real() throws {
+    unsafe {
+      if (this._kit != null) return;
+      this._kit = try openKit();
+      this._close = __codeHere(closeKit(null, null));
+      useFonts(__address(this._ui), this._kit);
+    }
+  }
+
+  mut drop() { unsafe { if (this._kit != null) amy_close(this._close, this._kit as Ptr<u8>, null); } }
 
   /// Lets time go by. Before the first call nothing moves by itself: whatever changes is there at once, and an animation
   /// is at its end. From then on it takes as long as in a window, so begin with `screen.wait(0)`. `show` shows the result.
@@ -982,6 +1075,46 @@ export struct Screen {
       return { x: node.x + node.width / 2.0, y: node.y + node.height / 2.0, left: node.x, top: node.y, width: node.width, height: node.height };
     }
     panic(`nothing on the screen is called "${label}"`);
+  }
+}
+
+/// What draws a photo.
+struct Kit { fonts: Fonts, gpu: Gpu, painter: Painter }
+
+function openKit(): Ptr<Kit> throws {
+  unsafe {
+    let gpu = try openGpu();
+    const kit = takeBox(__size<Kit>()) as Ptr<Kit>;
+    __write(kit[0], { fonts: newFonts(), gpu: gpu, painter: newPainter() });
+    mut own = kit[0].painter;
+    own.fonts = __address(kit[0].fonts) as Ptr<u8>;
+    own.gpu = __address(kit[0].gpu) as Ptr<u8>;
+    own.draw = __codeHere(draw(null, null));
+    own.renew = __codeHere(renew(null, null));
+    own.put = __codeHere(put(null, null));
+    own.load = __codeHere(load(null, null));
+    return kit;
+  }
+}
+
+extern function amy_call as amy_close(code: Ptr<u8>, kit: Ptr<u8>, unused: Ptr<u8>): void;
+
+function closeKit(own: Ptr<u8>, unused: Ptr<u8>) {
+  unsafe {
+    const kit = own as Ptr<Kit>;
+    closeGpu(kit[0].gpu);
+    closeFonts(kit[0].fonts);
+    __drop(kit[0]);
+    freeBox(own, __size<Kit>());
+  }
+}
+
+/// The letters of the computer, or without them those that are all as wide.
+function useFonts(ui: Ptr<Ui>, kit: Ptr<Kit>) {
+  unsafe {
+    ui[0].texts.shape = kit == null ? __codeHere(shapePlain(null, null)) : __codeHere(shape(null, null));
+    ui[0].texts.fonts = kit == null ? null : __address(kit[0].fonts) as Ptr<u8>;
+    ui[0].texts.forget(true);
   }
 }
 

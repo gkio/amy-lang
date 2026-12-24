@@ -9,7 +9,7 @@ import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
 import { Painter, newPainter, paint } from "ui/paint";
-import { Ui, newUi, pointerOf, settle, update, wantedHeight } from "ui/state";
+import { Ui, find, newUi, pointerOf, settle, update, wantedHeight } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
 import { Pointer, Role } from "ui/tree";
 import { max, min } from "math";
@@ -58,6 +58,8 @@ export struct Window {
   key: Ptr<u8> = null
   /// What screen readers know the parts of the window by, once one has asked.
   spoken: bool = false
+  /// Without it, the content goes up to the edge, and the window is pulled by whatever is there.
+  bar: bool = true
   parts: Map<i64, Ptr<u8>>
   told: i64 = 0
   /// How long a picture took, from the event until everything was handed to the graphics processor.
@@ -67,7 +69,7 @@ export struct Window {
 // ---- opening and closing ----
 
 /// Shows a window until it is closed, or until its body fails. The caller has set `code` and `body` of the window.
-export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, width: f64, height: f64): Ptr<Error> throws {
+export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, width: f64, height: f64, bar: bool): Ptr<Error> throws {
   unsafe {
     if (pthread_main_np() == 0) throw new Error("macOS only allows windows on the first thread of a program", "ETHREAD");
     const pool = openPool();
@@ -86,6 +88,7 @@ export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, width: f6
     own.painter.put = __codeHere(put(null, null));
     own.painter.load = __codeHere(load(null, null));
     own.ui.gpu = nameOf(own.gpu);
+    own.bar = bar;
     open(window, title, width, height);
     while (own.ui.error == null && !own.ui.closed) wait(window, app);
     const error = own.ui.error;
@@ -149,7 +152,17 @@ function open(window: Ptr<Window>, title: string, width: f64, height: f64) {
     own.ui.width = min(width, screen.width);
     own.ui.height = high;
     // It has a title, and can be closed, minimized and resized.
-    own.window = openWindow(send(classOf("NSWindow\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), { x: 0.0, y: 0.0, width: own.ui.width, height: high }, 15, 2, 0);
+    own.window = openWindow(send(classOf("NSWindow\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), { x: 0.0, y: 0.0, width: own.ui.width, height: high }, own.bar ? 15 : 15 | 32768, 2, 0);
+    if (!own.bar) {
+      // An empty toolbar of the flat kind puts the buttons into the middle of 38 points.
+      const tools = make("NSToolbar\0");
+      send1(own.window, "setToolbar:\0", tools);
+      release(tools);
+      sendNumber(own.window, "setToolbarStyle:\0", 4);
+      sendNumber(own.window, "setTitlebarAppearsTransparent:\0", 1);
+      sendNumber(own.window, "setTitleVisibility:\0", 1);
+      sendNumber(own.window, "setTitlebarSeparatorStyle:\0", 1);
+    }
     sendNumber(own.window, "setReleasedWhenClosed:\0", 0);
     send1(own.window, "setTitle:\0", textFor(title));
     sendSize(own.window, "setContentMinSize:\0", 200.0, 100.0);
@@ -482,6 +495,11 @@ function onPointer(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
       // On macOS, a click with the control key is one of the right button.
       if (made.button == 0 && made.control) made.button = 1;
       if (made.what == What.Down) send(send(window[0].view, "inputContext\0"), "discardMarkedText\0");
+    }
+    if (!window[0].bar && made.what == What.Down && made.button == 0 && made.y < 38.0 && find(window[0].ui, made.x, made.y) == 0) {
+      if (made.clicks == 2) send1(window[0].window, "performZoom:\0", null);
+      else send1(window[0].window, "performWindowDragWithEvent:\0", event);
+      return;
     }
     window[0].ui.events.push(made);
   }

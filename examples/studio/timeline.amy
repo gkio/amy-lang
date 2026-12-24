@@ -1,0 +1,264 @@
+//! The timeline: a ruler, the lanes with their clips, and the playhead. It draws only what can be seen.
+import { Pen, Pointer, canvas, fade } from "ui"
+import { abs, floor, max, min, pow, round } from "math"
+import { chase } from "./motion"
+import { Clip, Kind, Scene } from "./scene"
+import { Hold, Media, RULER, Seen, Studio, laneHeight, laneTop, timecode } from "./state"
+
+export const ACCENT = 0x0d8bff
+const LEFT = 8.0
+/// How close to an edge the pointer takes it, or something snaps to it.
+const NEAR = 7.0
+const THUMBNAIL = 42.0
+
+export function timeline<M extends Media>(mut state: Studio, mut media: M) {
+  canvas((pen: Pen) => {
+    state.width = pen.width
+    travel(mut state, pen)
+    drag(mut state, pen)
+    ruler(state, pen)
+    lanes(state, pen)
+    // What somebody holds is above all others.
+    for (let round = 0; round < 2; round++) for (let i = 0; i < state.seen.length; i++) if ((state.seen[i].clip.id == state.chosen) == (round == 1)) clip(mut state, mut media, pen, i)
+    playhead(state, pen)
+  }, { class: "timeline" }, "Timeline")
+}
+
+function placeOf(state: Studio, frame: f64): f64 { return LEFT + frame * state.scale.at - state.scroll.at }
+function frameAt(state: Studio, x: f64): f64 { return max((x - LEFT + state.scroll.at) / state.scale.at, 0.0) }
+
+/// Scrolls and zooms. Fingers move it directly, and everything else lets it glide.
+function travel(mut state: Studio, pen: Pen) {
+  const zoom = pen.zoom + (pen.main ? -pen.wheelY / 200.0 : 0.0)
+  if (zoom != 0.0) state.zoom(1.0 + zoom, pen.x - LEFT, false)
+  else if (pen.wheelX != 0.0 || pen.wheelY != 0.0) { state.anchor = -1.0; state.scrollTo = state.scroll.at + pen.wheelX + pen.wheelY; state.scroll = { at: state.scrollTo } }
+  const most = max(state.scene.length() as f64 * state.scaleTo + 260.0 - pen.width, 0.0)
+  const zooms = chase(mut state.scale, state.scaleTo, state.seconds, 22.0, 1.0, 0.0005)
+  if (state.anchor >= 0.0) {
+    state.scroll = { at: max(state.anchor * state.scale.at - state.anchorAt, 0.0) }
+    state.scrollTo = state.scroll.at
+    if (!zooms) state.anchor = -1.0
+  } else {
+    // While it plays, the playhead turns the page.
+    const head = placeOf(state, state.moment)
+    if (state.playing && (head > pen.width * 0.9 || head < 0.0)) state.scrollTo = state.scroll.at + head - pen.width * 0.12
+    state.scrollTo = max(0.0, min(state.scrollTo, most))
+    state.go(chase(mut state.scroll, state.scrollTo, state.seconds, 12.0, 1.0, 0.05))
+  }
+  state.go(zooms)
+}
+
+/// What is at a place: how it can be held, the clip, and the frame of a keyframe.
+function under(state: Studio, x: f64, y: f64): [Hold, i64, i64] {
+  if (y < RULER) return [Hold.Scrub, 0, 0]
+  const chosen = state.index()
+  if (chosen >= 0) {
+    const clip = state.scene.clips[chosen]
+    const middle = laneTop(state.scene, clip.lane) + laneHeight(state.scene.lanes[clip.lane].kind) - 8.0
+    if (abs(y - middle) < 7.0) for (const key of state.scene.keys) if (key.clip == clip.id && key.at >= 0 && key.at <= clip.length && abs(x - placeOf(state, (clip.at + key.at) as f64)) < 6.0) return [Hold.Key, clip.id, key.at]
+  }
+  for (const clip of state.scene.clips) {
+    const top = laneTop(state.scene, clip.lane)
+    const [left, right] = [placeOf(state, clip.at as f64), placeOf(state, (clip.at + clip.length) as f64)]
+    if (y < top || y >= top + laneHeight(state.scene.lanes[clip.lane].kind) || x < left || x >= right) continue
+    const near = min(NEAR, (right - left) / 4.0)
+    return [x < left + near ? Hold.Start : x >= right - near ? Hold.End : Hold.Move, clip.id, 0]
+  }
+  return [Hold.None, 0, 0]
+}
+
+function drag(mut state: Studio, pen: Pen) {
+  const [kind, id, key] = under(state, pen.x, pen.y)
+  const shown = pen.held ? state.hold : pen.over ? kind : Hold.None
+  if (shown == Hold.Start || shown == Hold.End) pen.look(Pointer.Sideways)
+  else if (shown == Hold.Key) pen.look(Pointer.Hand)
+  if (pen.pressed && pen.button == 0) {
+    state.hold = kind
+    state.gripX = pen.x
+    state.gripY = pen.y
+    state.moved = false
+    state.heldKey = key
+    if (kind != Hold.Scrub) state.choose(id)
+    if (kind == Hold.None) state.seek(floor(frameAt(state, pen.x)))
+    if (kind == Hold.Key) state.seek((state.scene.clips[state.index()].at + key) as f64)
+    state.home = state.scene.clips.map(clip => clip)
+  }
+  if (pen.held && state.hold == Hold.Scrub) { state.seek(floor(frameAt(state, pen.x))); state.head = { at: state.moment } }
+  if (pen.held && pen.moved && state.hold != Hold.Scrub && state.hold != Hold.None) pull(mut state, pen)
+  if (pen.released) { state.hold = Hold.None; state.moved = false; state.snapped = -1.0; state.scene.settle() }
+}
+
+/// The closest cut or playhead, if one is near.
+function snap(mut state: Studio, frame: i64): i64 {
+  let [best, least] = [frame, NEAR]
+  const look = (at: i64) => {
+    const away = state.scale.at * abs((at - frame) as f64)
+    if (away < least) { least = away; best = at }
+  }
+  if (!state.magnet) return frame
+  look(0)
+  look(state.now())
+  for (const clip of state.home) if (clip.id != state.chosen) { look(clip.at); look(clip.at + clip.length) }
+  if (least < NEAR) { state.snapped = best as f64; state.snappedAt = best as f64 }
+  return best
+}
+
+/// Moves or trims what is held. Everything starts from where it was at first, so others come back once there is room again.
+function pull(mut state: Studio, pen: Pen) {
+  if (!state.moved && abs(pen.x - state.gripX) < 3.0 && abs(pen.y - state.gripY) < 3.0) return
+  const by = round((pen.x - state.gripX) / state.scale.at) as i64
+  const index = state.index()
+  if (index < 0) return
+  if (!state.moved) { state.moved = true; state.scene.remember("drag") }
+  state.snapped = -1.0
+  if (state.hold == Hold.Key) {
+    const length = state.scene.clips[index].length
+    const wanted = floor(frameAt(state, pen.x)) as i64 - state.scene.clips[index].at
+    const to = wanted < 0 ? 0 : wanted >= length ? length - 1 : wanted
+    if (state.scene.keys.some(key => key.clip == state.chosen && key.at == to)) return
+    for (mut key of state.scene.keys) if (key.clip == state.chosen && key.at == state.heldKey) key.at = to
+    state.heldKey = to
+    state.seek((state.scene.clips[index].at + to) as f64)
+    return
+  }
+  for (const clip of state.home) { const at = state.scene.find(clip.id); if (at >= 0) state.scene.clips[at] = clip }
+  const before = state.scene.clips[index]
+  if (state.hold == Hold.Start) {
+    const most = before.at + before.length - 2
+    let at = snap(mut state, before.at + by)
+    if (before.source >= 0 && at < before.at - before.from) at = before.at - before.from
+    at = at < 0 ? 0 : at > most ? most : at
+    state.scene.clips[index].at = at
+    state.scene.clips[index].from = before.from + at - before.at
+    state.scene.clips[index].length = before.length + before.at - at
+  } else if (state.hold == Hold.End) {
+    const end = snap(mut state, before.at + before.length + by)
+    const length = state.fitting(index, end - before.at)
+    state.scene.clips[index].length = length
+  } else {
+    const from = snap(mut state, before.at + by)
+    const to = from == before.at + by ? snap(mut state, from + before.length) - before.length : from
+    state.scene.clips[index].at = to
+    for (let lane = 0; lane < state.scene.lanes.length; lane++) {
+      const top = laneTop(state.scene, lane)
+      if (pen.y >= top && pen.y < top + laneHeight(state.scene.lanes[lane].kind) + 2.0 && state.scene.lanes[lane].kind == state.scene.lanes[before.lane].kind) state.scene.clips[index].lane = lane
+    }
+  }
+  state.scene.settleLane(index)
+}
+
+// ---- drawing ----
+
+function ruler(state: Studio, pen: Pen) {
+  const second = state.scene.rate
+  let step = 1.0
+  for (const next of [1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0]) { step = next; if (next * second * state.scale.at >= 96.0) break }
+  const small = step * second / 10.0
+  for (let i = floor(frameAt(state, 0.0) / small) as i64; placeOf(state, i as f64 * small) < pen.width; i++) {
+    const x = placeOf(state, i as f64 * small)
+    const long = i % 10 == 0
+    pen.box(x, long ? 27.0 : 32.0, 1.0, long ? 9.0 : 4.0, { color: long ? 0x47474b : 0x36363a })
+    if (long) {
+      const words = i == 0 ? "0" : timecode((i as f64 * small) as i64, second, false)
+      pen.text(words, i == 0 ? x : x - pen.widthOf(words, { size: 11, mono: true }) / 2.0, 11.0, { color: 0x6c6c71, size: 11, mono: true })
+    }
+  }
+}
+
+function lanes(state: Studio, pen: Pen) {
+  for (let i = 0; i < state.scene.lanes.length; i++) pen.box(0.0, laneTop(state.scene, i), pen.width, laneHeight(state.scene.lanes[i].kind), { color: 0xf8ffffff })
+}
+
+function clip<M extends Media>(mut state: Studio, mut media: M, pen: Pen, number: i64) {
+  const seen = state.seen[number]
+  const kind = state.scene.lanes[seen.clip.lane].kind
+  const high = laneHeight(kind)
+  const x = placeOf(state, seen.at.at)
+  const wide = max(seen.length.at * state.scale.at - 1.5, 2.0)
+  if (x > pen.width + 20.0 || x + wide < -20.0) return
+  const [there, lift] = [seen.there.at, seen.lift.at]
+  if (there == 1.0 && lift == 0.0) { drawClip(mut state, mut media, pen, seen, kind, x, seen.top.at, wide, high); return }
+  const size = max(0.7 + 0.3 * there, 0.05)
+  pen.turned({ y: -3.0 * lift, scaleX: size, scaleY: size * (1.0 + 0.05 * lift), aboutX: x + wide / 2.0, aboutY: seen.top.at + high / 2.0 }, moved => {
+    if (lift > 0.0) for (let i = 1; i < 5; i++) moved.box(x - i as f64 * 2.0, seen.top.at + 6.0 - i as f64, wide + i as f64 * 4.0, high + i as f64 * 3.0, { color: fade(0x000000, 0.13 * min(lift, 1.0)), radius: 7.0 })
+    drawClip(mut state, mut media, moved, seen, kind, x, seen.top.at, wide, high)
+  })
+}
+
+function drawClip<M extends Media>(mut state: Studio, mut media: M, pen: Pen, seen: Seen, kind: Kind, x: f64, top: f64, wide: f64, high: f64) {
+  const own = seen.clip
+  const chosen = own.id == state.chosen
+  const solid = max(0.0, min(seen.there.at, 1.0))
+  const mute = state.scene.lanes[own.lane].mute
+  const base = kind == Kind.Title ? 0x5b35b5 : kind == Kind.Video ? 0x0f3f8f : 0x044b32
+  const wave = mute ? 0x5d6470 : kind == Kind.Video ? 0x74a5ff : 0x10bb87
+  pen.box(x, top, wide, high, { color: fade(mute ? 0x2c3038 : base, solid), radius: 5.0 })
+  const scale = state.scale.at
+  pen.clip(x + 0.5, top, wide - 1.0, high, inside => {
+    if (kind == Kind.Video) {
+      // Thumbnails stay at their frames of the file, whatever is cut away before them.
+      const step = THUMBNAIL / scale
+      const [from, to] = [max(own.from as f64, own.from as f64 - x / scale), own.from as f64 + min(wide, state.width - x) / scale]
+      const last = state.scene.sources[own.source].frames - 1
+      inside.clip(x + 2.0, top + 19.0, wide - 4.0, 24.0, strip => {
+        for (let i = floor(from / step); i * step < to; i += 1.0) {
+          const frame = (i * step) as i64
+          media.thumbnail(strip, own.source, frame > last ? last : frame, x + (i * step - own.from as f64) * scale, top + 19.0, THUMBNAIL, 24.0)
+        }
+      })
+    }
+    if (own.source >= 0) {
+      const room = kind == Kind.Video ? 15.0 : 22.0
+      const end = min(wide, state.width - x)
+      for (let at = max(floor(-x / 2.0) * 2.0, 0.0); at < end; at += 2.0) {
+        const from = own.from as f64 + at / scale
+        const loud = pow(media.heard(own.source, from, from + 2.0 / scale), 0.7) * room
+        inside.box(x + at, top + high - max(loud, 1.0), 2.0, max(loud, 1.0), { color: fade(wave, solid) })
+      }
+    }
+    marks(state, inside, own, x, top, wide, high)
+    const name = state.scene.name(own)
+    inside.text(kind == Kind.Title ? `T  ${name}` : name, max(x, 0.0) + 6.0, top + 3.5, { color: fade(0xffffff, 0.92 * solid), size: 11 })
+  })
+  if (chosen) {
+    pen.box(x, top, wide, high, { border: ACCENT, thick: 2.0, radius: 5.0 })
+    keys(state, pen, own, x, top + high - 8.0, wide)
+  }
+  if (state.scene.find(own.id) >= 0 && pen.part(state.scene.name(own), x, top, wide, high, chosen)) state.choose(own.id)
+}
+
+/// Shows for how long a clip comes and goes.
+function marks(state: Studio, pen: Pen, clip: Clip, x: f64, top: f64, wide: f64, high: f64) {
+  const short = min(state.scene.short * state.scale.at, wide / 2.0)
+  const y = top + high - 3.0
+  const line = (from: f64, to: f64, dot: f64) => {
+    pen.line(from, y, to, y, { color: 0xffffff, thick: 1.6 })
+    pen.box(dot - 2.5, y - 2.5, 5.0, 5.0, { color: 0xffffff, radius: 2.5 })
+  }
+  if (clip.enter > 0) line(x + 4.0, x + short, x + short)
+  if (clip.leave > 0) line(x + wide - short, x + wide - 4.0, x + wide - short)
+}
+
+function keys(state: Studio, pen: Pen, clip: Clip, x: f64, y: f64, wide: f64) {
+  const now = state.frameOf(clip.id)
+  for (let i = 0; i < state.scene.keys.length; i++) {
+    const key = state.scene.keys[i]
+    if (key.clip != clip.id || key.at < 0 || key.at > clip.length) continue
+    const at = x + key.at as f64 * state.scale.at
+    diamond(pen, at, y, 4.2, key.at == now ? ACCENT : 0xffffff, 0x101012)
+  }
+}
+
+export function diamond(pen: Pen, x: f64, y: f64, size: f64, color: i64, edge: i64) {
+  pen.turned({ x, y, angle: 45.0 }, turned => turned.box(-size, -size, size * 2.0, size * 2.0, { color, border: edge, thick: 1.0, radius: 1.0 }))
+}
+
+function playhead(state: Studio, pen: Pen) {
+  if (state.snap.at > 0.0) { const x = placeOf(state, state.snappedAt); pen.box(x - 0.5, RULER, 1.0, (pen.height - RULER) * min(state.snap.at, 1.0), { color: fade(0xffd60a, min(state.snap.at, 1.0)) }) }
+  const x = placeOf(state, state.head.at)
+  if (x < -8.0 || x > pen.width + 8.0) return
+  pen.box(x - 1.75, 12.0, 3.5, pen.height, { color: 0x101012 })
+  pen.box(x - 0.75, 12.0, 1.5, pen.height, { color: ACCENT })
+  pen.box(x - 5.0, 3.0, 10.0, 9.0, { color: ACCENT, radius: 3.0 })
+  pen.turned({ x, y: 11.0, angle: 45.0 }, tip => tip.box(-3.5, -3.5, 7.0, 7.0, { color: ACCENT, radius: 1.5 }))
+}

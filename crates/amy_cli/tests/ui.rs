@@ -16,7 +16,7 @@ fn amy(args: &[&str]) -> (String, Option<i32>) {
 
 #[test]
 fn people_can_use_the_controls() {
-    for folder in ["crates/amy_cli/tests/ui", "examples/ui", "examples/video"] {
+    for folder in ["crates/amy_cli/tests/ui", "examples/ui", "examples/video", "examples/studio"] {
         let (said, status) = amy(&["test", folder]);
         assert_eq!(status, Some(0), "{said}");
     }
@@ -33,7 +33,7 @@ fn windows_open_and_close() {
     }
     // The frameworks of macOS keep memory for the next window, so there is always something that was not freed.
     let said = said.strip_suffix("error some memory was not freed\n").unwrap_or(&said);
-    assert_eq!(said, "true\n30\nEBODY: the body failed\n", "{status:?}");
+    assert_eq!(said, "true\ntrue\n30\nEBODY: the body failed\n", "{status:?}");
 }
 
 /// Only programs that open a window need the graphics of the system.

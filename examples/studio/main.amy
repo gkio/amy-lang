@@ -1,0 +1,121 @@
+//! A video editor with motion: `amy run main.amy clip.mp4 ... sound.m4a ...`. `footage.sh` gets some from an open film and
+//! starts it with them.
+import { Pen, animate, wake, window } from "ui"
+import { now } from "clock"
+import { args, quit } from "process"
+import { Group } from "tasks"
+import { File } from "../video/edits"
+import { Files, Layer, decoded, stop } from "../video/media"
+import { Kind, Lane, Prop, Scene, Source } from "./scene"
+import { CURVES } from "./motion"
+import { Hold, Studio, TITLES } from "./state"
+import { studio } from "./studio"
+
+/// How many lanes show pictures, right after those with titles.
+const SEEN = 2
+
+struct Reel { files: Files
+  mut thumbnail(pen: Pen, file: i64, frame: i64, x: f64, y: f64, width: f64, height: f64) { this.files.thumbnail(pen, file, frame, x, y, width, height) }
+  heard(file: i64, from: f64, to: f64): f64 { return this.files.heard(file, from, to) }
+  mut layer(pen: Pen, lane: i64, width: f64, height: f64, opacity: f64) { this.files.layer(pen, lane, SEEN, width, height, opacity) }
+}
+
+/// Puts a clip on a lane if there is a file with this name. Returns its number, or 0.
+function place(scene: Scene, name: string, lane: i64, at: i64, from: i64, length: i64, enter: i64 = 0, leave: i64 = 0, loop: i64 = 0): i64 {
+  for (let i = 0; i < scene.sources.length; i++) if (scene.sources[i].name == name) return scene.add({ id: 0, lane, source: i, at, from, length, enter, leave, loop })
+  return 0
+}
+function title(scene: Scene, text: string, at: i64, length: i64, enter: i64, leave: i64): i64 {
+  scene.texts.push(text)
+  return scene.add({ id: 0, lane: 0, text: scene.texts.length - 1, at, length, enter, leave })
+}
+
+/// A short trailer out of the clips of `footage.sh`. All other videos go one after the other.
+function begin(scene: Scene) {
+  const opening = place(scene, "skyline", 2, 0, 0, 120)
+  if (opening == 0) {
+    let at = 0
+    for (let i = 0; i < scene.sources.length; i++) {
+      if (scene.sources[i].kind != Kind.Video) continue
+      scene.add({ id: 0, lane: 2, source: i, at, length: scene.sources[i].frames })
+      at += scene.sources[i].frames
+    }
+    return
+  }
+  place(scene, "bridge", 2, 120, 30, 132, 0, 0, 1)
+  place(scene, "face", 2, 252, 20, 96, 9, 0, 0)
+  place(scene, "dome", 2, 348, 30, 120, 4, 0, 1)
+  place(scene, "mech", 2, 468, 60, 150, 0, 1, 0)
+  const lab = place(scene, "lab", 1, 156, 24, 84, 5, 6)
+  place(scene, "robot", 1, 290, 90, 56, 9, 9, 5)
+  const battle = place(scene, "battle", 1, 400, 120, 90, 8, 2)
+  place(scene, "voice", 3, 126, 40, 210)
+  place(scene, "voice", 3, 372, 300, 170)
+  place(scene, "riser", 4, 40, 0, 80)
+  place(scene, "impact", 4, 252, 20, 90)
+  place(scene, "impact", 4, 466, 60, 110)
+  place(scene, "score", 5, 0, 0, 618)
+  title(scene, "TEARS OF STEEL", 26, 84, 5, 1)
+  title(scene, "40 YEARS LATER", 262, 72, 2, 3)
+  title(scene, "COMING SOON", 500, 104, 7, 4)
+  // The camera goes slowly closer to the start of the rocket.
+  scene.put(opening, Prop.Scale, 0, 1.0)
+  scene.put(opening, Prop.Scale, 112, 1.35)
+  // A small picture that flies from one corner to the other, and turns on its way.
+  for (const [at, x, y, scale, angle] of [[8, -390.0, -190.0, 0.34, -7.0] as [i64, f64, f64, f64, f64], [38, 380.0, -170.0, 0.4, 5.0], [66, 330.0, 170.0, 0.46, -3.0]]) {
+    scene.put(lab, Prop.X, at, x)
+    scene.put(lab, Prop.Y, at, y)
+    scene.put(lab, Prop.Scale, at, scale)
+    scene.put(lab, Prop.Angle, at, angle)
+  }
+  for (const [at, x, scale] of [[0, 330.0, 0.46] as [i64, f64, f64], [30, -330.0, 0.42], [60, 0.0, 1.0]]) { scene.put(battle, Prop.X, at, x); scene.put(battle, Prop.Scale, at, scale) }
+  for (mut key of scene.keys) if (key.clip == lab && key.at == 8) key.curve = CURVES[4]
+}
+
+const paths = args()
+if (paths.length == 0) {
+  printError("usage: main <clip.mp4 or sound.m4a> ...")
+  quit(2)
+}
+let reel: Reel = { files: new Files({ number: 24, of: 1 }, 1280, 720) }
+try {
+  let files: File[] = []
+  let sources: Source[] = []
+  for (const path of paths) {
+    const file = reel.files.open(path)
+    sources.push({ name: file.name.slice(0, file.name.indexOf(".") ?? file.name.length), frames: file.frames, kind: path.endsWith(".mp4") || path.endsWith(".mov") ? Kind.Video : Kind.Sound })
+    files.push(file)
+  }
+  let lanes: Lane[] = [{ name: "Titles", kind: Kind.Title }, { name: "B-Roll", kind: Kind.Video }, { name: "A-Roll", kind: Kind.Video }, { name: "Voice", kind: Kind.Sound }, { name: "Effects", kind: Kind.Sound }, { name: "Score", kind: Kind.Sound, loud: -6.0 }]
+  let scene = new Scene(lanes, sources)
+  begin(scene)
+  let state = new Studio(scene)
+  let version = -1
+  let layers: Layer[] = []
+  let last = now()
+  const group = new Group()
+  // Whenever something was decoded, the window looks at it.
+  group.thread(() => { while (decoded()) wake() })
+  window("Amy Studio", () => {
+    const time = now()
+    state.tick((time - last) as f64 / 1000000000.0)
+    last = time
+    // While somebody pulls a clip, the player keeps what it has.
+    if (version != state.scene.version && !(state.moved && (state.hold == Hold.Move || state.hold == Hold.Start || state.hold == Hold.End))) {
+      version = state.scene.version
+      layers.clear()
+      for (const clip of state.scene.clips) if (clip.source >= 0) layers.push({ file: clip.source, lane: clip.lane - TITLES, at: clip.at, from: clip.from, length: clip.length })
+      layers.sort((a, b) => a.at - b.at)
+    }
+    const loud: f64[] = []
+    for (let i = TITLES; i < state.scene.lanes.length; i++) loud.push(state.loud(i))
+    state.heard(reel.files.show(layers, version, loud, SEEN, state.moment, state.playing))
+    reel.files.listen(files)
+    studio(mut state, mut reel)
+    if (state.moves) animate()
+  }, { width: 1440, height: 900, bar: false })
+  stop()
+} catch (error) {
+  printError(error)
+  quit(1)
+}

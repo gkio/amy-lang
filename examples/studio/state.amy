@@ -1,0 +1,294 @@
+//! What the editor knows besides the scene, what people can do, and what is on its way to somewhere.
+import { Pen } from "ui"
+import { max, min, pow } from "math"
+import { Look, SMOOTH, Spring, along, chase, mixed } from "./motion"
+import { Clip, Kind, Prop, Scene } from "./scene"
+
+/// Shows and measures files. Tests have one of their own, so they need neither files nor a decoder.
+export interface Media {
+  /// A small picture of a frame, or nothing until there is one.
+  mut thumbnail(pen: Pen, file: i64, frame: i64, x: f64, y: f64, width: f64, height: f64): void
+  /// The loudest sound between two moments, from 0 to 1.
+  heard(file: i64, from: f64, to: f64): f64
+  /// The newest picture of a lane, in a box.
+  mut layer(pen: Pen, lane: i64, width: f64, height: f64, opacity: f64): void
+}
+
+export enum Hold { None, Scrub, Move, Start, End, Key, Place, Size, Turn }
+
+/// A clip as the timeline shows it: on its way to where it is, or going, once the scene does not have it any more.
+export struct Seen { clip: Clip, at: Spring, length: Spring, top: Spring, there: Spring, lift: Spring }
+/// A value that changes by itself for a moment, such as after a press on "center".
+struct Tween { clip: i64, prop: Prop, from: f64, to: f64, share: f64 = 0.0 }
+export struct Meter { level: f64 = 0.0, peak: f64 = 0.0, since: f64 = 0.0 }
+
+export const LEFT = 274.0
+export const RIGHT = 284.0
+export const LOWER = 332.0
+/// The lanes with titles come first. Those of the player begin after them.
+export const TITLES = 1
+
+export struct Studio {
+  scene: Scene
+  /// Where the playhead is, also between two frames. It is shown at `head`, which is quick to follow.
+  moment: f64 = 0.0
+  head: Spring
+  playing: bool = false
+  repeats: bool = false
+  /// Playing stops here, if it is not negative.
+  until: f64 = -1.0
+  chosen: i64 = 0
+
+  // The panels. Each is as open as its spring says, from 0 to 1.
+  focus: bool = false
+  open: Spring
+  tab: i64 = 0
+  folder: i64 = -1
+  search: string = ""
+  part: i64 = 0
+  /// The tile under the pointer, and since when.
+  hovered: i64 = -1
+  hoveredFor: f64 = 0.0
+
+  // The timeline: points for each frame, and how far it is scrolled. `anchor` is the frame that stays at `anchorAt`.
+  scale: Spring
+  scaleTo: f64 = 1.75
+  scroll: Spring
+  scrollTo: f64 = 0.0
+  anchor: f64 = -1.0
+  anchorAt: f64 = 0.0
+  width: f64 = 0.0
+  seen: Seen[] = []
+  magnet: bool = true
+  /// What something snaps to now, or -1, and what that was last.
+  snapped: f64 = -1.0
+  snappedAt: f64 = 0.0
+  snap: Spring
+
+  // What the pointer holds, where it took it, and what was there before.
+  hold: Hold = Hold.None
+  gripX: f64 = 0.0
+  gripY: f64 = 0.0
+  moved: bool = false
+  home: Clip[] = []
+  before: Look
+  heldKey: i64 = 0
+  /// The value that a field had when it was taken.
+  start: f64 = 0.0
+
+  // The stage: the frame around the chosen clip, on its way from the last one.
+  corners: f64[] = []
+  oldCorners: f64[] = []
+  framed: i64 = 0
+  frame: Spring
+  guideX: Spring
+  guideY: Spring
+  curve: Spring[] = []
+
+  master: f64 = 0.0
+  mute: bool = false
+  meters: Meter[] = []
+  _tweens: Tween[] = []
+
+  /// How long the last picture was ago, all of them together, and whether something moves.
+  seconds: f64 = 0.0
+  clock: f64 = 0.0
+  moves: bool = false
+
+  static new(own scene: Scene): Studio {
+    let own: Studio = { scene, open: { at: 1.0 }, scale: { at: 1.75 }, head: {}, scroll: {}, snap: {}, before: {}, frame: { at: 1.0 }, guideX: {}, guideY: {} }
+    for (let i = 0; i < 4; i++) own.curve.push({ at: i == 3 ? 1.0 : 0.0 })
+    for (let i = 0; i <= own.scene.lanes.length; i++) own.meters.push({})
+    for (const clip of own.scene.clips) own.seen.push(shown(own.scene, clip, 1.0))
+    return own
+  }
+
+  // ---- time ----
+
+  /// Once for each picture, before anything is drawn.
+  mut tick(seconds: f64) {
+    this.seconds = min(seconds, 0.05)
+    this.clock += this.seconds
+    this.hoveredFor += this.seconds
+    this.moves = false
+    this._tween()
+    this._follow()
+    const open = this.focus ? 0.0 : 1.0
+    this.go(chase(mut this.open, open, this.seconds, 16.0, 1.0, 0.0005))
+    if (this.playing) { this.head = { at: this.moment }; this.moves = true } else this.go(chase(mut this.head, this.moment, this.seconds, 70.0))
+    if (this.framed != this.chosen) { this.framed = this.chosen; this.oldCorners = this.corners.map(each => each); this.frame = {} }
+    this.go(chase(mut this.frame, 1.0, this.seconds, 24.0, 1.0, 0.001))
+    this.go(chase(mut this.snap, this.snapped >= 0.0 ? 1.0 : 0.0, this.seconds, 30.0, 1.0, 0.004))
+  }
+  /// Something still moves, so there has to be another picture.
+  mut go(moves: bool) { if (moves) this.moves = true }
+
+  mut _tween() {
+    for (let i = this._tweens.length - 1; i >= 0; i--) {
+      this._tweens[i].share += this.seconds / 0.32
+      const tween = this._tweens[i]
+      this.scene.set(tween.clip, tween.prop, this.frameOf(tween.clip), mixed(tween.from, tween.to, along(SMOOTH, tween.share)))
+      this.moves = true
+      if (tween.share >= 1.0) { this._tweens.swap(i, this._tweens.length - 1); this._tweens.pop() }
+    }
+  }
+
+  /// Sends the clips of the timeline to where they are now.
+  mut _follow() {
+    for (const clip of this.scene.clips) if (!this.seen.some(each => each.clip.id == clip.id)) this.seen.push(shown(this.scene, clip, 0.0))
+    for (let i = this.seen.length - 1; i >= 0; i--) {
+      const index = this.scene.find(this.seen[i].clip.id)
+      if (index >= 0) this.seen[i].clip = this.scene.clips[index]
+      const clip = this.seen[i].clip
+      const held = clip.id == this.chosen && this.moved
+      // What is held is there almost at once, and the others make room without a hurry.
+      const pace = held ? 70.0 : 22.0
+      mut own = this.seen[i]
+      let moves = chase(mut own.at, clip.at as f64, this.seconds, pace, 1.0, 0.02)
+      if (chase(mut own.length, clip.length as f64, this.seconds, held ? 90.0 : 26.0, 1.0, 0.02)) moves = true
+      if (chase(mut own.top, laneTop(this.scene, clip.lane), this.seconds, 26.0)) moves = true
+      if (chase(mut own.there, index >= 0 ? 1.0 : 0.0, this.seconds, index >= 0 ? 24.0 : 30.0, index >= 0 ? 0.62 : 1.0, 0.002)) moves = true
+      if (chase(mut own.lift, held && this.hold == Hold.Move ? 1.0 : 0.0, this.seconds, 26.0, 0.7, 0.002)) moves = true
+      if (moves) this.moves = true
+      if (index < 0 && this.seen[i].there.at <= 0.01) { this.seen.swap(i, this.seen.length - 1); this.seen.pop() }
+    }
+  }
+
+  /// The frame that the playhead is in, and the same counted from the start of a clip.
+  now(): i64 { return this.moment as i64 }
+  frameOf(clip: i64): i64 { const index = this.scene.find(clip); return index < 0 ? 0 : this.now() - this.scene.clips[index].at }
+  /// The chosen clip, or -1.
+  index(): i64 { return this.scene.find(this.chosen) }
+
+  mut seek(moment: f64) { this.playing = false; this.until = -1.0; this.moment = max(0.0, min(moment, this.scene.length() as f64)) }
+  mut play() {
+    if (!this.playing && this.moment >= this.scene.length() as f64 - 1.0) this.moment = 0.0
+    this.playing = !this.playing && this.scene.length() > 0
+    this.until = -1.0
+  }
+  /// What the player heard last.
+  mut heard(moment: f64) {
+    if (!this.playing) return
+    this.moment = max(moment, 0.0)
+    if (this.until >= 0.0 && this.moment >= this.until) { this.moment = this.until; this.playing = false; this.until = -1.0; return }
+    if (this.moment < this.scene.length() as f64) return
+    if (this.repeats) { this.playing = false; this.moment = 0.0; this.playing = true } else this.playing = false
+  }
+
+  // ---- what people do ----
+
+  mut choose(clip: i64) { if (this.chosen != clip) { this.chosen = clip; this.scene.settle() } }
+  mut undo() { this._tweens.clear(); this.scene.undo() }
+  mut redo() { this._tweens.clear(); this.scene.redo() }
+  mut remove() {
+    if (this.index() < 0) return
+    this.scene.remember()
+    this.scene.remove(this.chosen)
+    this.chosen = 0
+  }
+  /// Cuts the chosen clip if the playhead is in it, or else whatever is there.
+  mut split() {
+    const at = this.now()
+    let made = this.scene.split(this.chosen, at)
+    for (let lane = 0; lane < this.scene.lanes.length && made < 0; lane++) { const index = this.scene.on(lane, this.moment); if (index >= 0) made = this.scene.split(this.scene.clips[index].id, at) }
+    if (made < 0) return
+    const index = this.scene.find(made)
+    this.seen.push(shown(this.scene, this.scene.clips[index], 1.0))
+    // The two halves jump apart for a moment.
+    const last = this.seen.length - 1
+    this.seen[last].at.speed = 90.0
+    for (let i = 0; i < last; i++) if (this.seen[i].clip.at + this.seen[i].clip.length > at && this.seen[i].clip.lane == this.scene.clips[index].lane && this.seen[i].clip.at < at) { this.seen[i].length = { at: (at - this.seen[i].clip.at) as f64, speed: -90.0 } }
+    this.choose(made)
+  }
+  /// Puts a file at the playhead, on the lane that fits.
+  mut insert(source: i64) {
+    const kind = this.scene.sources[source].kind
+    let lane = -1
+    for (let i = 0; i < this.scene.lanes.length; i++) if (this.scene.lanes[i].kind == kind && (lane < 0 || this.scene.on(lane, this.moment) >= 0)) lane = i
+    this._insert({ id: 0, lane, source, at: this.now(), length: this.scene.sources[source].frames < 96 ? this.scene.sources[source].frames : 96 })
+  }
+  mut title(text: string) {
+    const number = this.scene.texts.length
+    this.scene.texts.push(text.clone())
+    this._insert({ id: 0, lane: 0, text: number, at: this.now(), length: 72, enter: 5, leave: 1 })
+  }
+  mut _insert(clip: Clip) {
+    if (clip.lane < 0) return
+    this.scene.remember()
+    this.chosen = this.scene.add(clip)
+    this.scene.settleLane(this.index())
+    if (this.moment < this.scene.clips[this.index()].at as f64) this.seek(this.scene.clips[this.index()].at as f64)
+  }
+  /// Lets a value of the chosen clip glide to another one.
+  mut glide(prop: Prop, to: f64) {
+    const index = this.index()
+    if (index < 0) return
+    this.scene.remember()
+    this._tweens = this._tweens.filter(tween => tween.clip != this.chosen || tween.prop != prop)
+    this._tweens.push({ clip: this.chosen, prop, from: this.scene.value(this.chosen, prop, this.moment - this.scene.clips[index].at as f64), to })
+  }
+  /// Gives the chosen clip an animation, and shows it at once. `part` is 0 for coming, 1 for going and 2 for as long as it is there.
+  mut give(part: i64, animation: i64) {
+    const index = this.index()
+    if (index < 0) return
+    this.scene.remember()
+    mut clip = this.scene.clips[index]
+    if (part == 0) clip.enter = animation
+    else if (part == 1) clip.leave = animation
+    else clip.loop = animation
+    const { at, length } = this.scene.clips[index]
+    const short = min(this.scene.short, length as f64 / 2.0)
+    this.moment = part == 1 ? (at + length) as f64 - short - 4.0 : at as f64
+    this.until = part == 0 ? at as f64 + short + 6.0 : part == 1 ? (at + length) as f64 - 0.01 : (at + length) as f64 - 0.01
+    this.playing = true
+  }
+  /// Longer or shorter by some frames, as far as its file goes.
+  mut stretch(by: i64) {
+    const index = this.index()
+    if (index < 0) return
+    this.scene.remember("length")
+    this.scene.clips[index].length = this.fitting(index, this.scene.clips[index].length + by)
+    this.scene.settleLane(index)
+  }
+  fitting(index: i64, length: i64): i64 {
+    const clip = this.scene.clips[index]
+    const most = clip.source < 0 ? 100000 : this.scene.sources[clip.source].frames - clip.from
+    return length < 2 ? 2 : length > most ? most : length
+  }
+
+  /// How loud a lane is, from 0 to 1 or a little more, with the master.
+  loud(lane: i64): f64 {
+    const own = this.scene.lanes[lane]
+    return own.mute || this.mute ? 0.0 : gain(own.loud + this.master)
+  }
+
+  /// `at` stays where it is, in points from the left.
+  mut zoom(by: f64, at: f64, glides: bool) {
+    this.scaleTo = max(0.08, min(this.scaleTo * by, 40.0))
+    this.anchor = (this.scroll.at + at) / this.scale.at
+    this.anchorAt = at
+    if (!glides) this.scale = { at: this.scaleTo }
+  }
+}
+
+function shown(scene: Scene, clip: Clip, there: f64): Seen {
+  return { clip, at: { at: clip.at as f64 }, length: { at: clip.length as f64 }, top: { at: laneTop(scene, clip.lane) }, there: { at: there }, lift: {} }
+}
+
+export const RULER = 37.0
+export function laneHeight(kind: Kind): f64 { return kind == Kind.Title ? 26.0 : kind == Kind.Video ? 62.0 : 43.0 }
+export function laneTop(scene: Scene, lane: i64): f64 {
+  let top = RULER
+  for (let i = 0; i < lane; i++) top += laneHeight(scene.lanes[i].kind) + 2.0
+  return top
+}
+
+/// 0 decibels are 1, and 6 less are half of it.
+export function gain(decibels: f64): f64 { return decibels <= -42.0 ? 0.0 : pow(10.0, decibels / 20.0) }
+
+export function timecode(frame: i64, rate: f64, frames: bool = true): string {
+  const each = rate as i64
+  const seconds = frame / each
+  return `${two(seconds / 60)}:${two(seconds % 60)}${frames ? `:${two(frame % each)}` : ""}`
+}
+function two(n: i64): string { return n < 10 ? `0${n}` : `${n}` }

@@ -3,11 +3,14 @@ import { Image, Pen } from "ui"
 import { Clip, File, Project } from "./edits"
 import { Editor } from "./state"
 import { Rate } from "./time"
+import { max } from "math"
 
 extern library "amymedia"
 extern struct MediaRate { number: i64, of: i64 }
 extern struct MediaInfo { frames: i64, rate: MediaRate, width: i32, height: i32, sound: i32 }
 extern struct Piece { media: Ptr<u8>, from: i64, length: i64 }
+/// A piece on one of several lanes, which are seen and heard at the same time.
+extern struct Part { media: Ptr<u8>, lane: i64, at: i64, from: i64, length: i64 }
 extern struct Letters { points: Ptr<u8>, width: i64, height: i64, from: i64, length: i64, x: f64, y: f64 }
 extern function media_open(path: Ptr<u8>, timeline: MediaRate, info: Ptr<MediaInfo>, error: Ptr<u8>, room: i64): Ptr<u8>
 extern function media_close(media: Ptr<u8>): void
@@ -19,6 +22,9 @@ extern function media_player_set(player: Ptr<u8>, pieces: Ptr<Piece>, count: i64
 extern function media_player_seek(player: Ptr<u8>, frame: i64): void
 extern function media_player_play(player: Ptr<u8>, yes: i32): void
 extern function media_player_now(player: Ptr<u8>): i64
+extern function media_player_lanes(player: Ptr<u8>, parts: Ptr<Part>, count: i64, lanes: i64, seen: i64): void
+extern function media_player_loud(player: Ptr<u8>, loud: Ptr<f64>, lanes: i64): void
+extern function media_player_time(player: Ptr<u8>): f64
 extern function media_player_picture(player: Ptr<u8>, frame: Ptr<i64>): Ptr<u8>
 extern function media_letters(text: Ptr<u8>, size: f64, width: Ptr<i64>, height: Ptr<i64>): Ptr<u8>
 extern function media_free(points: Ptr<u8>): void
@@ -27,6 +33,9 @@ extern function media_export_state(running: Ptr<u8>, progress: Ptr<f64>, error: 
 extern function media_release(picture: Ptr<u8>): void
 extern function media_wait(): i32
 extern function media_stop(): void
+
+/// A piece of a file on a lane, for `Files.show`.
+export struct Layer { file: i64, lane: i64, at: i64, from: i64, length: i64 }
 
 /// Waits until something was decoded. Returns false once `stop` was called.
 export function decoded(): bool { unsafe { return media_wait() != 0 } }
@@ -54,6 +63,7 @@ export struct Files {
   _version: i64 = -1
   _wanted: i64 = -1
   _plays: bool = false
+  _loud: f64[] = []
   _letters: string = ""
   _title: Image
   /// The points of the title, which the export blends in as well.
@@ -101,6 +111,50 @@ export struct Files {
       if (picture != null) { this._picture.take(picture, __codeHere(letGo(null, null))); this._shown = frame }
       return this._plays ? media_player_now(this._player) : playhead
     }
+  }
+
+  /// As `follow`, for pieces on several lanes. The first `seen` of them show their pictures, one below the other in one that
+  /// is so many times as high. `loud` has how loud each lane is, from 0 to 1. The moment can be between two frames.
+  mut show(layers: Layer[], version: i64, loud: f64[], seen: i64, moment: f64, playing: bool): f64 {
+    unsafe {
+      const rate: MediaRate = { number: this._rate.number, of: this._rate.of }
+      const playhead = moment as i64
+      if (this._player == null) {
+        this._player = media_player(rate, this._size[0] as i32, this._size[1] as i32)
+        this._picture = new Image(this._size[0], this._size[1] * seen)
+      }
+      if (this._version != version) {
+        this._version = version
+        const parts = layers.map(layer => { return { media: this._open[layer.file], lane: layer.lane, at: layer.at, from: layer.from, length: layer.length } as Part })
+        media_player_lanes(this._player, parts.length == 0 ? null : __address(parts[0]), parts.length, loud.length, seen)
+        this._wanted = -1
+      }
+      if (this._loud != loud) { this._loud = loud.map(each => each); media_player_loud(this._player, __address(loud[0]), loud.length) }
+      if (this._wanted != playhead && !this._plays) { this._wanted = playhead; media_player_seek(this._player, playhead) }
+      if (this._plays != playing) { this._plays = playing; media_player_play(this._player, playing ? 1 : 0) }
+      let frame = 0
+      const picture = media_player_picture(this._player, __address(frame))
+      if (picture != null) { this._picture.take(picture, __codeHere(letGo(null, null))); this._shown = frame }
+      return this._plays ? media_player_time(this._player) : moment
+    }
+  }
+
+  /// The picture of one of the lanes that `show` puts below each other.
+  layer(pen: Pen, lane: i64, seen: i64, width: f64, height: f64, opacity: f64) {
+    if (this._shown < 0) return
+    // Half a point less above and below, so that nothing of the next one mixes in.
+    const edge = 0.5 / (this._size[1] * seen) as f64
+    pen.image(this._picture, 0.0, 0.0, width, height, 0.0, opacity, { x: 0.0, y: lane as f64 / seen as f64 + edge, width: 1.0, height: 1.0 / seen as f64 - 2.0 * edge })
+  }
+
+  /// The loudest sound between two moments, which can be between frames.
+  heard(file: i64, from: f64, to: f64): f64 {
+    const waves = this._waves[file]
+    const each = WAVES as f64 * this._rate.of as f64 / this._rate.number as f64
+    let most = 0.0 as f32
+    const last = max(to * each, from * each + 1.0) as i64
+    for (let i = max(from * each, 0.0) as i64; i < last && i < waves.length; i++) if (waves[i] > most) most = waves[i]
+    return most as f64
   }
 
   _pieces(clips: Clip[]): Piece[] { return clips.map(clip => { return { media: this._open[clip.file], from: clip.from, length: clip.length } as Piece }) }

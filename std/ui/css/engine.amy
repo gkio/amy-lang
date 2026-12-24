@@ -20,11 +20,11 @@ import {
 import { Value, What, color, sumOf } from "ui/css/value";
 import { append } from "ui/css/property";
 import { Painter } from "ui/paint";
-import { Job, Task, Turn, Ui, contains, current } from "ui/state";
+import { Job, Task, Ui, contains, current } from "ui/state";
 import { Face, Texts } from "ui/text";
 import { Theme, mix, opacity } from "ui/theme";
 import { placeParts } from "ui/layout";
-import { Align, Justify, Node, Pointer, Role, Shape, join } from "ui/tree";
+import { Align, Justify, Node, Pointer, Role, Shape, Turn, join } from "ui/tree";
 import { atan2, cos, max, min, sin, sqrt, tan } from "math";
 
 /// So much text of sheets and inline styles is kept before everything is read anew, and so many computed styles.
@@ -295,14 +295,17 @@ function themeIn(mut own: Dresser, scope: i64, outer: Theme): i64 {
   return own.themes.length - 1;
 }
 
-/// The color that something of one theme has in another.
-function recolored(old: Theme, now: Theme, color: i64): i64 {
-  const lay = (theme: Theme): i64[] => [
+/// The colors that controls take from their theme, in an order that is the same for all.
+function paletteOf(theme: Theme): i64[10] {
+  return [
     theme.surface, theme.field, theme.text, theme.muted, theme.accent, theme.onAccent, theme.border, theme.background,
     mix(theme.surface, theme.text, theme.dark ? 0.09 : 0.05), mix(theme.surface, theme.text, theme.dark ? 0.18 : 0.12),
   ];
+}
+
+/// The color that something of one theme has in another.
+function recolored(from: i64[10], to: i64[10], color: i64): i64 {
   if (color < 0) return color;
-  const [from, to] = [lay(old), lay(now)];
   for (let i = 0; i < from.length; i++) if (from[i] == (color & 0xffffff)) return to[i] | (color & ~0xffffff);
   return color;
 }
@@ -482,7 +485,8 @@ function retheme(mut own: Dresser, mut ui: Ui, i: i64, scope: i64) {
   const now = ui.themes.length;
   ui.themes.push(own.themes[made]);
   own.keys.push(key);
-  const [from, to] = [ui.themes[old], ui.themes[now]];
+  const from = paletteOf(ui.themes[old]);
+  const to = paletteOf(ui.themes[now]);
   for (let k = i; k < ui.trees[1].nodes[i].end; k++) {
     mut node = ui.trees[1].nodes[k];
     if (node.theme != old) continue;

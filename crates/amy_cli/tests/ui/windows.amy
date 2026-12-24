@@ -1,5 +1,10 @@
 //! Opens real windows, one after another. Each draws some pictures and closes by itself. The last one fails.
-import { animate, button, checkbox, closeWindow, graphics, input, row, scroll, text, window } from "ui"
+import { Pen, Screen, animate, button, canvas, checkbox, closeWindow, graphics, input, row, scroll, text, window } from "ui"
+
+// Before anything else loads the fonts of the system: a screen without a window has them too.
+let screen = new Screen(100, 100)
+try screen.real()
+screen.show(() => canvas((pen: Pen) => print(pen.widthOf("Amy", { size: 40 }) > pen.widthOf("Amy", { size: 20 }) * 1.8)))
 
 let drawn = 0
 let name = "Ada 日本"
