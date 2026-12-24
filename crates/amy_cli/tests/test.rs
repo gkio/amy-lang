@@ -564,8 +564,9 @@ const name = \"a name that is too long to be stored in place\"
 function constant(): string { return `an order with a rather long name ${name}` }
 function fails(n: i64) throws { if (n > 0) throw new Error(\"stop\") }
 
+// Three tasks need 600, so the group has started all of them by then, and only a task can be the one that needs too much.
 test(\"threads\", t => {
-  t.within({ allocations: 400 }, () => {
+  t.within({ allocations: 700 }, () => {
     const group = new Group()
     for (let i = 0; i < 4; i++) group.run(i => lists(200), i)
   })
