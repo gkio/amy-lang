@@ -1,7 +1,7 @@
 //! Statements and expressions.
-use super::{node, Checker, Implied, Item, Known};
+use super::{node, Checker, Decl, Implied, Item, Known, MAX_LEAVES};
 use crate::ast::*;
-use crate::hir::{Binding, Local, E, K, L};
+use crate::hir::{Binding, Callee, Local, E, K, L};
 use crate::intern::Name;
 use crate::parse::CALLER;
 use crate::pool::{Id, List};
@@ -184,7 +184,7 @@ impl Checker<'_> {
         if ty == VOID || (ty == NEVER && self.errors.is_empty()) {
             return err(span, format!("`{name}` would hold no value"));
         }
-        let changed = bind == Bind::Const && self.implied.contains(&Implied::Changed(span));
+        let changed = bind == Bind::Const && self.is_changed(span);
         if changed && self.chooses(&init) {
             return err(span, format!("`{name}` is one of several values, and later changed; change the one you mean directly"));
         }
@@ -193,8 +193,10 @@ impl Checker<'_> {
             self.link(span, &init);
         }
         if borrows {
-            self.require_mutable(&init, changed)?;
+            self.require_mutable(&mut init, changed)?;
             init = self.borrow(init, true);
+        } else if changed && self.types.is_borrow(ty) {
+            self.lend_out(&mut init)?;
         }
         let binding = match bind {
             Bind::Const => Binding::Const,
@@ -204,7 +206,7 @@ impl Checker<'_> {
         if matches!(self.types.kind(ty), T::Closure(..)) {
             return err(span, "a function that was passed in can only be called or passed on");
         }
-        let ty = if borrows { init.ty } else { ty };
+        let ty = if borrows || self.types.is_borrow(ty) { init.ty } else { ty };
         if bind == Bind::Let && self.types.is_borrow(ty) {
             return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
         }
@@ -231,7 +233,16 @@ impl Checker<'_> {
             // The loop is the only user of this map, and keeps it until it is done.
             map = self.keep(map, Binding::Let, &mut code);
         }
-        let map = self.borrow(map, false);
+        let (key_at, value_at) = (self.declared(key).1, self.declared(value).1);
+        self.link(value_at, &map);
+        let changes = self.is_changed(value_at);
+        if self.is_changed(key_at) {
+            return err(key_at, "a map finds a value by its key, so the key cannot change; delete it and set another one");
+        }
+        if changes {
+            self.require_mutable(&mut map, true)?;
+        }
+        let map = self.borrow(map, changes);
         let K::Local(map) = self.keep(map, Binding::Fixed, &mut code).k else { unreachable!() };
         let int = |n| node(K::Int(n), I64, span);
         let first = self.of_map(map, "_next", int(0), span)?;
@@ -244,10 +255,20 @@ impl Checker<'_> {
         let step = node(K::Assign(position().into(), next.into()), VOID, span);
         self.f.loops.push(false);
         let mut round = Vec::new();
-        for (name, part) in [(key, "_keyAt"), (value, "_valueAt")] {
-            let (_, span) = self.declared(name);
-            let part = self.of_map(map, part, position(), span)?;
-            round.push(self.binding(Bind::Const, name, part.ty, part, span)?);
+        let mut entry = self.of_map(map, "_entryAt", position(), span)?;
+        if changes {
+            self.require_mutable(&mut entry, true)?;
+        }
+        let entry = self.borrow(entry, changes);
+        let K::Local(entry) = self.keep(entry, Binding::Fixed, &mut round).k else { unreachable!() };
+        for (i, (name, at)) in [(key, key_at), (value, value_at)].into_iter().enumerate() {
+            let whole = self.place_of(entry, at);
+            let ty = self.fields(whole.ty)?[i].1;
+            let mut part = node(K::Field(whole.into(), i), self.types.head(ty), at);
+            if i == 1 && changes {
+                part = self.borrow(part, true);
+            }
+            round.push(self.binding(Bind::Const, name, part.ty, part, at)?);
         }
         round.push(self.block(body, span)?);
         self.f.loops.pop();
@@ -319,9 +340,9 @@ impl Checker<'_> {
         if bind == Bind::Const {
             self.link(span, &array);
         }
-        let changes = bind == Bind::Mut || bind == Bind::Const && self.implied.contains(&Implied::Changed(span));
+        let changes = bind == Bind::Mut || bind == Bind::Const && self.is_changed(span);
         if changes {
-            self.require_mutable(&array, true)?;
+            self.require_mutable(&mut array, true)?;
         }
         let view = self.borrow(array, changes);
         let K::Local(view) = self.keep(view, Binding::Fixed, &mut code).k else { unreachable!() };
@@ -694,7 +715,7 @@ impl Checker<'_> {
         let ty = self.types.head(ty);
         let value = node(K::Member(choice.into(), i), ty, span);
         Ok(match *self.types.kind(ty) {
-            T::Ref(target) => node(K::Deref(value.into()), target, span),
+            T::Ref(target) | T::Mut(target) => node(K::Deref(value.into()), target, span),
             _ => value,
         })
     }
@@ -722,21 +743,149 @@ impl Checker<'_> {
 
     /// A returned value. For a function that returns a borrow, borrows the place given.
     fn returned(&mut self, id: Id<Expr>, ret: Ty) -> Res<E> {
-        let borrowed = |c: &Self, t| if let T::Ref(inner) = *c.types.kind(t) { Some(inner) } else { None };
+        let borrowed = |c: &Self, t| if let T::Ref(inner) | T::Mut(inner) = *c.types.kind(t) { Some(inner) } else { None };
         if let Some(inner) = borrowed(self, ret) {
             let e = self.value(id, inner)?;
-            return Ok(self.borrow(e, false));
+            return self.lend_place(e);
         }
         if let Some(inner) = self.types.nullable(ret).and_then(|t| borrowed(self, t)) {
-            let e = self.expr(id, Some(inner))?;
+            let mut e = self.expr(id, Some(inner))?;
+            if self.types.is_borrow(e.ty) && self.f.lends.is_some() {
+                self.lend_out(&mut e)?;
+            }
             if e.ty == NULL || e.ty == NEVER || self.types.is_borrow(e.ty) {
                 return self.coerce(e, ret);
             }
             let e = self.coerce(e, inner)?;
-            let e = self.borrow(e, false);
+            let e = self.lend_place(e)?;
             return self.coerce(e, ret);
         }
         self.value(id, ret)
+    }
+
+    /// Borrows what a function returns a borrow of, for changing it if this version of the function is for that.
+    fn lend_place(&mut self, mut e: E) -> Res<E> {
+        let changes = self.f.lends.is_some();
+        if changes {
+            self.require_each_mutable(&mut e)?;
+        }
+        Ok(self.borrow(e, changes))
+    }
+
+    /// Like `require_mutable`, for every value that `e` chooses from.
+    fn require_each_mutable(&mut self, e: &mut E) -> Res<()> {
+        match &mut e.k {
+            K::If(_, a, b) => {
+                self.require_each_mutable(a)?;
+                self.require_each_mutable(b)
+            }
+            K::Seq(_, result) if !result.is_place() => self.require_each_mutable(result),
+            _ if e.ty == NEVER => Ok(()),
+            _ => self.require_mutable(e, true),
+        }
+    }
+
+    // ---- changing what a function returned ----
+
+    /// Turns `e`, a borrow that a function returned or `null`, into one through which the value can be changed.
+    ///
+    /// `const player = players.get("Ann")` only looks at a value. If the program changes something in it, the call becomes
+    /// one of another version of `get`. That is checked as if it said `mut` for `this`, and so is what is passed to it. So
+    /// a constant cannot be changed this way, and the map counts as changed as long as the variable is used.
+    fn lend_out(&mut self, e: &mut E) -> Res<()> {
+        match &mut e.k {
+            K::Call(Callee::Pending { decl, targs }, args) => {
+                for targ in targs.iter_mut() {
+                    *targ = self.types.resolve(*targ);
+                }
+                let ret = self.types.resolve(e.ty);
+                let (ret, part) = self.lent(ret);
+                if self.types.has_vars(part) {
+                    return err(e.span, "cannot tell what this is yet, so it cannot be changed here");
+                }
+                for (arg, param) in args.iter_mut().zip(&self.decls[*decl].func.params) {
+                    let T::Ref(of) = *self.types.kind(arg.ty) else { continue };
+                    let of = self.types.resolve(of);
+                    if param.mode != Mode::Borrow || !self.lends_from(of, part)? {
+                        continue;
+                    }
+                    let K::Borrow(place, _) = std::mem::replace(&mut arg.k, K::Void) else { unreachable!("arguments are borrowed where they are passed") };
+                    let mut place = *place;
+                    // What was made for this call is nobody else's.
+                    if place.is_place() || self.chooses(&place) {
+                        self.require_mutable(&mut place, true)?;
+                    }
+                    *arg = self.borrow(place, true);
+                }
+                *decl = self.lending(*decl);
+                e.ty = ret;
+            }
+            K::Check(value, ..) | K::Choice(_, value) | K::Seq(_, value) => {
+                self.lend_out(value)?;
+                e.ty = self.lent(e.ty).0;
+            }
+            K::If(_, a, b) => {
+                self.lend_out(a)?;
+                self.lend_out(b)?;
+                e.ty = self.lent(e.ty).0;
+            }
+            // The value of an entry in a loop over a map.
+            K::Borrow(_, true) => {}
+            // `null`, or something that never has a value.
+            K::Null => e.ty = self.lent(e.ty).0,
+            _ if e.ty == NEVER => {}
+            K::Local(l) if self.may_imply(*l) => {}
+            _ => return err(e.span, "cannot change a borrowed value"),
+        }
+        Ok(())
+    }
+
+    /// The version of a function for callers that change what it returns.
+    fn lending(&mut self, decl: usize) -> usize {
+        if let Some(id) = self.lending.get(&decl) {
+            return *id;
+        }
+        self.decls.push(Decl { lends: true, ..self.decls[decl] });
+        self.lending.insert(decl, self.decls.len() - 1);
+        self.decls.len() - 1
+    }
+
+    /// The type that a function returns if its caller changes what it returns a borrow of, instead of `ret`. Also returns
+    /// what is borrowed.
+    pub(super) fn lent(&mut self, ret: Ty) -> (Ty, Ty) {
+        match *self.types.kind(ret) {
+            T::Ref(part) | T::Mut(part) => (self.types.add(T::Mut(part)), part),
+            T::Option(inner) => {
+                let (inner, part) = self.lent(inner);
+                (self.types.option(inner), part)
+            }
+            _ => (ret, ret),
+        }
+    }
+
+    /// Whether what a function returns can be a part of a parameter that it only borrows. That only depends on their types:
+    /// `map.get(key)` returns no part of `key`.
+    pub(super) fn lends_from(&mut self, param: Ty, part: Ty) -> Res<bool> {
+        if !self.may_change(param) || matches!(self.types.kind(param), T::Closure(..)) {
+            return Ok(false);
+        }
+        let (mut found, mut next) = (vec![param], 0);
+        while let Some(&t) = found.get(next) {
+            if t == part {
+                return Ok(true);
+            }
+            next += 1;
+            let fields = self.fields(t)?;
+            for inner in fields.iter().map(|(_, field)| field).chain(self.types.kind(t).parts()) {
+                if !found.contains(inner) {
+                    found.push(*inner);
+                }
+            }
+            if found.len() > MAX_LEAVES {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn value(&mut self, id: Id<Expr>, want: Ty) -> Res<E> {
@@ -770,7 +919,10 @@ impl Checker<'_> {
 
     /// `a ?? b`: the value of `a`, or `b` where that is null.
     fn coalesce(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
-        let a = self.expr(a, None)?;
+        let mut a = self.expr(a, None)?;
+        if self.is_changed(a.span) && self.types.is_borrow(a.ty) {
+            self.lend_out(&mut a)?;
+        }
         if self.types.nullable(a.ty).is_none() {
             return err(a.span, format!("{} is never null", self.show(a.ty)));
         }
@@ -1119,11 +1271,11 @@ impl Checker<'_> {
 
     /// Checks that `e` may be replaced or, if `within`, that something in it may be changed. The second is what
     /// any name of an object allows in JavaScript, so a parameter or `const` need not announce it.
-    pub(super) fn require_mutable(&mut self, e: &E, within: bool) -> Res<()> {
+    pub(super) fn require_mutable(&mut self, e: &mut E, within: bool) -> Res<()> {
         if self.question.is_some() {
             return Ok(());
         }
-        match &e.k {
+        match &mut e.k {
             K::Field(base, _) => {
                 // Safe code relies on these, such as on the length of an array.
                 let home = self.home(base.ty).expect("only structs have fields");
@@ -1140,35 +1292,52 @@ impl Checker<'_> {
             K::Local(l) if self.f.locals[*l].binding == Binding::Let => Ok(()),
             K::Local(l) if self.f.locals[*l].binding == Binding::Captured => self.change_captured(*l, within, e.span),
             // Known already, it holds a value of its own; otherwise the next attempt finds out.
-            K::Local(l) if within && (self.implied.contains(&Implied::Changed(self.f.locals[*l].span)) || self.may_imply(*l)) => Ok(()),
+            K::Local(l) if within && (self.is_changed(self.f.locals[*l].span) || self.may_imply(*l)) => Ok(()),
             K::Local(l) => {
                 err(e.span, format!("cannot change `{}`; declare it with `let`", self.f.locals[*l].name))
             }
-            K::Deref(b) => match (&b.k, self.types.kind(b.ty).clone()) {
-                (K::Local(l), T::Mut(_)) if !within && self.f.locals[*l].binding == Binding::Const => {
-                    err(e.span, format!("cannot replace `{}`, only change what is in it", self.f.locals[*l].name))
+            K::Deref(b) => {
+                let borrow = self.types.kind(b.ty).clone();
+                // The variable with the borrow, which can be one that was null.
+                let holder = match &b.k {
+                    K::Local(l) => Some(*l),
+                    K::Member(whole, _) if let K::Local(l) = whole.k => Some(l),
+                    _ => None,
+                };
+                match (holder, borrow) {
+                    (Some(l), T::Mut(_)) if !within && self.f.locals[l].binding == Binding::Const => {
+                        err(e.span, format!("cannot replace `{}`, only change what is in it", self.f.locals[l].name))
+                    }
+                    (_, T::Mut(_)) => Ok(()),
+                    (Some(l), _) if within && self.may_imply(l) => Ok(()),
+                    (Some(l), _) if self.f.locals[l].name.text() == "this" => {
+                        err(e.span, "this method must be declared `mut` to change `this`")
+                    }
+                    (Some(l), _) => {
+                        err(e.span, format!("`{}` is borrowed; declare it as `mut` to change it", self.f.locals[l].name))
+                    }
+                    _ if let K::Table(table) = b.k => {
+                        let name = self.table_name(table);
+                        err(e.span, format!("cannot change `{name}`: it is a constant that functions share; pass them a variable instead"))
+                    }
+                    _ => self.lend_out(b),
                 }
-                (_, T::Mut(_)) => Ok(()),
-                (K::Local(l), _) if within && self.may_imply(*l) => Ok(()),
-                (K::Local(l), _) if self.f.locals[*l].name.text() == "this" => {
-                    err(e.span, "this method must be declared `mut` to change `this`")
-                }
-                (K::Local(l), _) => {
-                    err(e.span, format!("`{}` is borrowed; declare it as `mut` to change it", self.f.locals[*l].name))
-                }
-                (K::Table(table), _) => {
-                    let name = self.table_name(*table);
-                    err(e.span, format!("cannot change `{name}`: it is a constant that functions share; pass them a variable instead"))
-                }
-                _ => err(e.span, "cannot change a borrowed value"),
-            },
+            }
             _ => err(e.span, "this is a temporary value, so changing it has no effect"),
         }
     }
 
     /// Notes that something in the value of a local is changed, if the program could have said so.
     fn may_imply(&mut self, l: L) -> bool {
-        self.unsaid(l) && self.imply(Implied::Changed(self.f.locals[l].span))
+        let span = self.f.locals[l].span;
+        // What a parameter is passed as is the same for both versions of a function, unless its result comes from there.
+        let lent = self.f.lends.is_some_and(|params| l >= params);
+        self.unsaid(l) && self.imply(if lent { Implied::Lent(span) } else { Implied::Changed(span) })
+    }
+
+    /// Whether something in the value of what is declared at `span` is changed through it.
+    fn is_changed(&self, span: Span) -> bool {
+        self.implied.contains(&Implied::Changed(span)) || self.f.lends.is_some() && self.implied.contains(&Implied::Lent(span))
     }
 
     /// Whether a local could have been declared `mut`, but was not.
@@ -1304,11 +1473,11 @@ impl Checker<'_> {
         self.look(place);
         let Some(op) = op else {
             let named = self.named(place);
-            let target = match named {
+            let mut target = match named {
                 Some(l) => self.place_of(l, self.ast().exprs[place].span),
                 None => self.expr(place, None)?,
             };
-            self.require_mutable(&target, false)?;
+            self.require_mutable(&mut target, false)?;
             let value = self.value(value, target.ty)?;
             self.f.known.retain(|(l, _)| Some(*l) != named);
             if self.is_present(&value) {
@@ -1316,8 +1485,8 @@ impl Checker<'_> {
             }
             return Ok(node(K::Assign(target.into(), value.into()), VOID, span));
         };
-        let target = self.expr(place, None)?;
-        self.require_mutable(&target, false)?;
+        let mut target = self.expr(place, None)?;
+        self.require_mutable(&mut target, false)?;
         if op == BinOp::Add && target.ty == STR {
             let value = self.expr(value, None)?;
             return self.call_method(value, "format", vec![target], span);

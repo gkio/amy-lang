@@ -222,6 +222,8 @@ struct Checker<'a> {
     named: Map<Name, Ty>,
     scopes: Vec<Map<Name, Named>>,
     decls: Vec<Decl<'a>>,
+    /// For functions whose result is changed somewhere, the version for that. Both are in `decls`.
+    lending: Map<usize, usize>,
     structs: Vec<Group<&'a Struct>>,
     enums: Vec<&'a Enum>,
     /// With the module that declares each.
@@ -268,6 +270,8 @@ struct Checker<'a> {
 enum Implied {
     /// Something in the value of the parameter or variable declared here is changed through it.
     Changed(Span),
+    /// The same, but only in the version of the function that lends its result for changing.
+    Lent(Span),
     /// The text used here, or held by the variable declared here, has to be a copy.
     Copied(Span),
     /// A task of the group made here can fail.
@@ -314,6 +318,8 @@ struct Decl<'a> {
     func: &'a Func,
     module: usize,
     owner: Owner<'a>,
+    /// Whether this is the version of a function for callers that change what it returns a borrow of. See `lending`.
+    lends: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +371,8 @@ struct Frame {
     /// For each enclosing loop, whether a `break` leaves it.
     loops: Vec<bool>,
     in_unsafe: bool,
+    /// If the caller changes what this function returns a borrow of: how many parameters it has.
+    lends: Option<usize>,
     known: Known,
     /// Variables of a `for...in`, with the field that each is the name of.
     keys: Vec<(L, Name)>,
@@ -395,7 +403,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default(), looked: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default(), looked: Set::default() }
     }
 }
 
@@ -442,6 +450,7 @@ impl<'a> Checker<'a> {
             named: Types::named().collect(),
             scopes: Vec::new(),
             decls: Vec::new(),
+            lending: Map::default(),
             structs: Vec::new(),
             enums: Vec::new(),
             unions: Vec::new(),
@@ -633,7 +642,7 @@ impl<'a> Checker<'a> {
             let m = &loaded.module;
             for func in &m.funcs {
                 self.define(func.name, Item::Func(self.decls.len()), func.exported, func.span);
-                self.decls.push(Decl { func, module: id, owner: Owner::None });
+                self.decls.push(Decl { func, module: id, owner: Owner::None, lends: false });
             }
             for s in &m.structs {
                 let index = self.structs.len();
@@ -728,7 +737,7 @@ impl<'a> Checker<'a> {
         }
         let first = self.decls.len();
         let module = self.module;
-        self.decls.extend(methods.iter().map(|func| Decl { func, module, owner }));
+        self.decls.extend(methods.iter().map(|func| Decl { func, module, owner, lends: false }));
         first..self.decls.len()
     }
 
@@ -851,10 +860,13 @@ impl<'a> Checker<'a> {
                     let with: Vec<_> = named.map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
                     let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
                     e.msg += &format!(" (in `{}`{with})", self.name(decl));
-                    // The library is right, so the types it was called with are not.
-                    if self.modules[self.decls[decl].module].standard && user != Span::default() {
-                        e.span = user;
-                    }
+                }
+                if self.decls[decl].lends && e.note.is_none() && !self.modules[self.decls[decl].module].standard {
+                    e.note = Some((user, "this call is there to change what the function returns"));
+                }
+                // The library is right, so what it was called with or for is not.
+                if (!env.is_empty() || self.decls[decl].lends) && self.modules[self.decls[decl].module].standard && user != Span::default() {
+                    e.span = user;
                 }
                 self.errors.push(e);
                 State::Failed
@@ -863,8 +875,9 @@ impl<'a> Checker<'a> {
     }
 
     fn function_body(&mut self, decl: usize) -> Res<Function> {
-        let func = self.decls[decl].func;
+        let Decl { func, lends, .. } = self.decls[decl];
         let targs: Vec<_> = self.targs.iter().map(|(_, t)| *t).collect();
+        self.f.lends = lends.then_some(func.params.len());
         self.f.fails = self.can_fail(decl, &targs);
         let fails = self.f.fails;
         let types = self.declared_params(decl)?;
@@ -873,19 +886,24 @@ impl<'a> Checker<'a> {
             None if !func.returns_value => VOID,
             None => self.types.var(false),
         };
+        let lent = if lends { Some(self.lent(self.f.ret)) } else { None };
+        self.f.ret = lent.map_or(self.f.ret, |(ret, _)| ret);
         if fails && self.f.ret == NEVER {
             self.mistake(func.span, "a function that can fail may return, so its result cannot be `never`")?;
         }
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(types) {
-            let mode = self.mode(p, ty);
+            let mode = match lent {
+                Some((_, part)) if p.mode == Mode::Borrow && self.lends_from(ty, part)? => Mode::Mut,
+                _ => self.mode(p, ty),
+            };
             let (wanted, ty) = (ty, self.passed(ty, mode));
             let binding = match p.mode {
                 Mode::Own => Binding::Let,
                 Mode::Mut => Binding::Fixed,
                 Mode::Borrow => Binding::Const,
             };
-            if mode != p.mode && func.exported {
+            if mode != p.mode && func.exported && !lends {
                 let how = if p.ty.is_none() { format!("`mut {}(...)`", func.name) } else { format!("`mut {}`", p.name) };
                 self.errors.push(Diag::new(p.span, format!("`{}` changes `{}`, and others can call it, so it has to say so: {how}", func.name, p.name)));
             }

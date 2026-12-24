@@ -1,0 +1,6 @@
+extend<K, V> Map<K, V> { firstKey(): ref K { for (const [key, _] of this) return key; panic("empty") } }
+const m = new Map<string, i64>()
+m.set("a", 1)
+m.firstKey() += "x"
+//! 1: a map finds a value by its key, so the key cannot change; delete it and set another one
+//? one report

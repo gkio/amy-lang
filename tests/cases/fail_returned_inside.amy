@@ -1,0 +1,7 @@
+struct P { xs: i64[] }
+function same(p: P): ref P { return p }
+function kept(p: P): ref P { const q = same(p); if (p.xs.length > 9) return p; return q }
+const p: P = { xs: [] }
+kept(p).xs.push(3)
+//! 3: cannot use `p` here
+//? one report

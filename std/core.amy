@@ -332,6 +332,28 @@ export struct Map<K, V> {
         if (this._isAt(at, hash, key)) { this._entries[this._position(at)].value = value; return; }
         at = (at + 1) & this._mask;
       }
+      this._add(at, hash, key, value);
+    }
+  }
+
+  /// The value for `key`. If there is none, adds `value` first. Looks for the key only once.
+  mut getOrInsert(key: K, own value: V): ref V {
+    if (this._used * 2 >= this._mask) this._rebuild();
+    const hash = key._hash();
+    unsafe {
+      let at = this._first(hash);
+      while (this._places[at] != 0) {
+        if (this._isAt(at, hash, key)) return this._entries[this._position(at)].value;
+        at = (at + 1) & this._mask;
+      }
+      this._add(at, hash, key, value);
+      return this._entries[this._used - 1].value;
+    }
+  }
+
+  /// Adds an entry for a key that is not there, whose place is `at`.
+  mut _add(at: i64, hash: u64, key: K, own value: V) {
+    unsafe {
       __write(this._entries[this._used], { key: key._keep(), value: value });
       this._used += 1;
       this.size += 1;
@@ -385,8 +407,7 @@ export struct Map<K, V> {
 
   /// Whether there is an entry `i`, for loops, which count with `_next`.
   _holds(i: i64): bool { return i < this._used; }
-  _keyAt(i: i64): ref K { unsafe { return this._entries[i].key; } }
-  _valueAt(i: i64): ref V { unsafe { return this._entries[i].value; } }
+  _entryAt(i: i64): ref Entry<K, V> { unsafe { return this._entries[i]; } }
 
   /// The place that leads to the entry of `key`, or -1.
   _find(key: K): i64 {

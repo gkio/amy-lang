@@ -1,0 +1,90 @@
+// What `get` returns can be changed where it is, and so can the values in a loop.
+struct Player { health: i64, items: string[] }
+const players = new Map<string, Player>()
+players.set("Ann", { health: 10, items: [] })
+players.set("Bo", { health: 5, items: ["rope"] })
+const ann = players.get("Ann")
+if (ann != null) {
+  ann.health -= 1
+  ann.items.push("lamp")
+}
+for (const [name, player] of players) print(`${name} ${player.health} ${player.items}`)
+//= Ann 9 [lamp]
+//= Bo 5 [rope]
+for (const [name, player] of players) {
+  player.health *= 2
+  player.items.push(name)
+}
+for (const [name, player] of players) print(`${name} ${player.health} ${player.items}`)
+//= Ann 18 [lamp, Ann]
+//= Bo 10 [rope, Bo]
+
+// A function that is given the map can do the same, and so can an arrow function.
+function hurt(players: Map<string, Player>, name: string, by: i64): bool {
+  const player = players.get(name)
+  if (player == null) return false
+  player.health -= by
+  return true
+}
+print(`${hurt(players, "Bo", 7)} ${hurt(players, "Cy", 7)}`)
+//= true false
+const names = ["Bo", "Cy", "Bo"]
+names.forEach(name => { const player = players.get(name); if (player != null) player.health -= 1 })
+print(players.get("Bo") == null ? "gone" : "there")
+//= there
+for (const [_, player] of players) print(player.health)
+//= 18
+//= 1
+
+// `getOrInsert` adds a value only if there is none.
+const places = new Map<string, i64[]>()
+const words = "to be or not to be".split(" ")
+for (let i = 0; i < words.length; i++) places.getOrInsert(words[i], []).push(i)
+print(places)
+//= {to: [0, 4], be: [1, 5], or: [2], not: [3]}
+const counts = new Map<string, i64>()
+for (const word of words) counts.getOrInsert(word, 0) += 1
+print(counts)
+//= {to: 2, be: 2, or: 1, not: 1}
+
+// The one that it was given and did not need is freed.
+struct Loud { name: string, mut drop() { print(`drop ${this.name}`) } }
+function insertTwice() {
+  const map = new Map<i64, Loud>()
+  map.getOrInsert(1, { name: "first" })
+  map.getOrInsert(1, { name: "second" })
+  print("end")
+}
+insertTwice()
+//= drop second
+//= end
+//= drop first
+
+// Returns the value if it is there and adds it otherwise.
+function player(players: Map<string, Player>, name: string): ref Player {
+  const found = players.get(name)
+  if (found != null) return found
+  return players.getOrInsert(name, { health: 100, items: [] })
+}
+player(players, "Cy").health -= 1
+player(players, "Cy").health -= 1
+print(player(players, "Cy").health)
+//= 98
+
+// Grows, shrinks and moves its values while they change.
+const lists = new Map<i64, i64[]>()
+for (let i = 0; i < 5000; i++) lists.getOrInsert(i % 1000, []).push(i)
+for (let i = 0; i < 1000; i += 2) lists.delete(i)
+for (let i = 0; i < 2000; i++) lists.getOrInsert(i, []).push(-i)
+let sum = 0
+for (const [key, list] of lists) for (const x of list) sum += x + key
+print(`${lists.size} ${sum}`)
+//= 2000 7500000
+
+const inner = new Map<string, Map<string, i64>>()
+inner.getOrInsert("a", new Map()).set("x", 1)
+inner.getOrInsert("a", new Map()).set("y", 2)
+const a = inner.get("a")
+if (a != null) a.delete("x")
+print(inner)
+//= {a: {y: 2}}

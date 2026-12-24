@@ -1,0 +1,79 @@
+// What a function returns with `ref` can be changed, if what it was called with can. The function does not have to say so.
+struct Point { x: i64, tags: string[] }
+extend<T> T[] {
+  final(): ref T { return this[this.length - 1] }
+  search(wanted: (item: T) => bool): ref T | null { for (const item of this) if (wanted(item)) return item; return null }
+}
+function pick(a: Point, b: Point, first: bool): ref Point { return first ? a : b }
+
+const points: Point[] = [{ x: 1, tags: [] }, { x: 2, tags: ["a"] }]
+points.final().x = 20
+print(points[1].x)
+//= 20
+const found = points.search(p => p.x == 1)
+if (found != null) { found.x += 6; found.tags.push("t") }
+print(`${points[0].x} ${points[0].tags}`)
+//= 7 [t]
+const a: Point = { x: 1, tags: [] }
+const b: Point = { x: 2, tags: [] }
+const picked = pick(a, b, false)
+picked.x = 9
+pick(a, b, true).tags.push("z")
+print(`${a.x} ${a.tags} ${b.x}`)
+//= 1 [z] 9
+const rows = [[1], [2, 3]]
+rows.final().push(4)
+rows.final()[0] = 7
+print(rows)
+//= [[1], [7, 3, 4]]
+
+// Text and numbers are replaced where they are.
+const names = ["a text that needs memory of its own", "b"]
+names.final() += "!"
+names.final() = names.final() + "?"
+print(names)
+//= [a text that needs memory of its own, b!?]
+const numbers = [1, 2, 3]
+numbers.final() *= 5
+print(numbers)
+//= [1, 2, 15]
+
+// Two borrows at once are fine as long as nothing changes.
+const left = points.final()
+const right = points.final()
+print(left.x + right.x)
+//= 40
+
+// A function changes what it has to for its own sake as before.
+function noted(point: Point, log: string[]): ref Point { const same = log; same.push("noted"); return point }
+const log: string[] = []
+noted(a, log).x = 2
+print(`${a.x} ${log}`)
+//= 2 [noted]
+
+// Through a method, through a function that calls itself, and out of one that can fail.
+struct Game { players: Map<string, Point>, nobody: Point
+  find(name: string): ref Point { const found = this.players.get(name); if (found != null) return found; return this.nobody }
+  hit(name: string) { this.find(name).x -= 1 }
+}
+const game: Game = { players: new Map(), nobody: { x: 50, tags: [] } }
+game.players.set("a", { x: 5, tags: [] })
+game.hit("a")
+game.hit("b")
+print(`${game.find("a").x} ${game.nobody.x}`)
+//= 4 49
+function deepest(rows: i64[][][], i: i64): ref i64[] { if (i == 0) return rows[0][0]; return deepest(rows, i - 1) }
+const cube = [[[1]]]
+deepest(cube, 3).push(2)
+print(cube)
+//= [[[1, 2]]]
+function need(points: Point[], x: i64): ref Point { for (const p of points) if (p.x == x) return p; throw new Error(`no ${x}`) }
+function change(points: Point[]) {
+  (try need(points, 20)).x = 21
+  const again = try need(points, 21)
+  again.x += 1
+  const missing = try need(points, 21)
+  missing.x = 0
+}
+try { change(points) } catch (e) { print(`${e.message}, ${points.final().x}`) }
+//= no 21, 22

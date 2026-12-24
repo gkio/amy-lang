@@ -1,0 +1,5 @@
+function size(xs: i64[]): ref i64 { return xs.length }
+const xs = [1]
+size(xs) = 500
+//! 1: only the methods of i64[] can change this
+//? one report

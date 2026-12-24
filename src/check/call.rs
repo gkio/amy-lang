@@ -436,7 +436,7 @@ impl Checker<'_> {
             return self.pass_to_c(id, want, types, null);
         }
         let span = self.ast().exprs[id].span;
-        let e = self.expr(id, Some(want))?;
+        let mut e = self.expr(id, Some(want))?;
         if param.is_none_or(|p| self.mode(p, e.ty) != Mode::Mut) {
             if marked {
                 return err(span, "this parameter is not `mut`");
@@ -458,7 +458,7 @@ impl Checker<'_> {
         }
         // What was made for this call is nobody else's.
         if marked || e.is_place() || self.chooses(&e) {
-            self.require_mutable(&e, !marked)?;
+            self.require_mutable(&mut e, !marked)?;
         }
         Ok(if marked { self.borrow(e, true) } else { self.lend(e, true) })
     }
@@ -477,14 +477,14 @@ impl Checker<'_> {
         self.pass(e, mode)
     }
 
-    pub(super) fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
+    pub(super) fn pass(&mut self, mut e: E, mode: Mode) -> Res<E> {
         let ty = self.passed(e.ty, mode);
         let exclusive = matches!(self.types.kind(ty), T::Mut(_));
         // Both can change without being replaced, and one made for this call is nobody else's.
         let within = self.is_object(e.ty) || matches!(self.types.kind(e.ty), T::Closure(..));
         let new = within && !e.is_place() && !self.chooses(&e);
         if exclusive && !new {
-            self.require_mutable(&e, within)?;
+            self.require_mutable(&mut e, within)?;
         }
         Ok(if ty == e.ty { e } else { self.lend(e, exclusive) })
     }

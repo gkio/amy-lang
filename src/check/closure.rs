@@ -320,8 +320,8 @@ impl Checker<'_> {
         let i = self.captures().iter().position(|c| c.local == l).expect("every such local has an entry");
         let outer = self.captures()[i].outer;
         self.outside(|c| {
-            let place = c.place_of(outer, span);
-            c.require_mutable(&place, within)
+            let mut place = c.place_of(outer, span);
+            c.require_mutable(&mut place, within)
         })?;
         self.f.outer.as_mut().unwrap().captures[i].changed.get_or_insert(span);
         Ok(())

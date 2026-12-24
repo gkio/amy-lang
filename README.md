@@ -535,7 +535,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
 | **Memory** | owners and borrows, checked when compiling; constant tables; `atEnd` for what has to be undone also after a panic | borrows stored in structs |
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
-| **Collections** | arrays, `Map`, sorting | sets; changing in place what `map.get` returns |
+| **Collections** | arrays, `Map`, sorting | sets |
 | **JSON** | into and out of known types | reading enums; `A \| B` |
 | **Messages** | levels, any value as text, where a failure was and what called it | levels other than `debug` cannot be turned off; the cause of an error |
 | **Files** | whole files, folders | reading and writing in parts |

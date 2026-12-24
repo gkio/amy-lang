@@ -141,6 +141,14 @@ the digits of a float, the call gets a variable of its own.
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
 annotations. It keeps the rules short, and every function can be checked on its own.
 
+**A function that returns a borrow exists twice if need be.** `players.get("Ann")` borrows the map for looking, and
+nothing in it can be changed. If the program then changes the player, the call becomes one of another version of `get`,
+which is checked as if it said `mut` for `this`. Nobody writes it, as nobody writes that a parameter is changed. Rust has
+`get` and `get_mut` for this, and every library writes both. What is borrowed `mut` in the second version depends on
+types: a parameter that cannot contain what is returned, such as the key, stays as it is. `Implied::Lent` keeps what is
+only true in that version apart, so a program that changes nothing gets the same code as before. An error in there names
+the call that wanted to change something.
+
 **No drop flags.** If a value is moved in one branch, the compiler drops it at the end of the other. So
 at every point it is known whether a variable holds a value, and nothing has to be remembered while
 the program runs.

@@ -597,7 +597,7 @@ impl Checker<'_> {
 
     /// A function or method as it was declared, without its body. If it does not say what it returns, that is added.
     fn head(&self, decl: usize) -> String {
-        let Decl { func, module, owner } = self.decls[decl];
+        let Decl { func, module, owner, .. } = self.decls[decl];
         let ast = &self.modules[module].module.ast;
         let mode = |mode| match mode {
             Mode::Borrow => "",

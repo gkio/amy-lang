@@ -248,6 +248,18 @@ function longer(a: string, b: string): ref string { return a.length > b.length ?
 print(longer("one", "three"))
 ```
 
+If what it was called with can be changed, so can the result, and the function says nothing about that:
+
+```ts
+extend<T> T[] { final(): ref T { return this[this.length - 1] } }
+const scores = [[1], [2]]
+scores.final().push(3)
+print(scores)                    // [[1], [2, 3]]
+const last = scores.final()
+print(scores.length)             // error: cannot use `scores` here
+last.push(4)
+```
+
 Borrows are kept in variables and never stored in fields or arrays.
 
 ## Structs
@@ -383,11 +395,28 @@ for (const [name, age] of ages) ages.delete(name)   // error: cannot change `age
 | `map.size` | number of keys |
 | `map.set(key, value)` | adds the key, or replaces its value |
 | `map.get(key)` | borrows the value, or `null` |
+| `map.getOrInsert(key, value)` | borrows the value; if there is none, adds this one first |
 | `map.has(key)`, `map.delete(key)` | whether the key is there; `delete` removes it |
 | `map.forEach(f)`, `map.clear()` | call `f(value, key)` for every key; remove all |
 
-`new Map()` is enough where the type is known, as in `const ages: Map<string, i64> = new Map()`. What `get` returns, and
-the names in a loop, cannot be used to change a value yet: call `set`.
+`new Map()` is enough where the type is known, as in `const ages: Map<string, i64> = new Map()`.
+
+What `get` and `getOrInsert` return can be changed where it is, which looks for the key only once. While it is used for
+that, the map cannot be used, since adding a key can move the values. A key never changes.
+
+```ts
+struct Player { health: i64 }
+const players = new Map<string, Player>()
+players.set("Ann", { health: 10 })
+const ann = players.get("Ann")
+if (ann != null) ann.health -= 1                          // Ann has 9
+for (const [name, player] of players) player.health += 1  // and 10 again
+players.getOrInsert("Bo", { health: 5 }).health += 1      // Bo has 6
+
+const bo = players.getOrInsert("Bo", { health: 5 })
+players.delete("Bo")             // error: cannot use `players` here
+bo.health = 0
+```
 
 ## Strings
 

@@ -1,0 +1,5 @@
+function grow(m: Map<i64, string>): string { for (let i = 0; i < 1000; i++) m.set(i, "a"); return "b" }
+const m = new Map<i64, string>()
+m.getOrInsert(-1, "a") = grow(m)
+//! 3: cannot change `m` here
+//? one report

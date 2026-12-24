@@ -220,7 +220,7 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(30) {
+        let code = match self.rng.below(38) {
             25 => "if (any instanceof Pair) { any = n; n += look(any.right); }".into(),
             26 => format!("if (any instanceof Pair) {{ for (let {r} = 0; {r} < 2; {r}++) {{ n += look(any.right); settle(mut any, Box.new(n)); }} }}"),
             27 => format!("if (any instanceof Pair) {{ mut {r}: Any | null = any; {r} = n; n += look(any.right); }}"),
@@ -229,6 +229,14 @@ impl Gen {
             24 => format!("let {r} = [[Box.new(n)]]; n += look({r}[0][remadeRows(mut {r})]);"),
             20 => format!("const {r} = list[0]; {r}.set(1); renew(mut list, n); {r}.set(2);"),
             21 => format!("const {r} = list[0]; {r}.set(1); n += look(list[0]); {r}.set(2);"),
+            30 => format!("const {r} = map.get(n % 5); map.set(n % 7, Box.new(n)); if ({r} != null) {r}.set(n);"),
+            31 => format!("const {r} = map.getOrInsert(n % 5, Box.new(n)); map.delete(n % 5); {r}.set(n);"),
+            32 => format!("const {r} = map.getOrInsert(n % 5, Box.new(n)); map.getOrInsert(n % 7, Box.new(n)).set(1); n += look({r});"),
+            33 => format!("for (const [_, {r}] of map) {{ map.set(n % 7, Box.new(n)); {r}.set(n); }}"),
+            34 => format!("const {r} = firstOf(list); renew(mut list, n); {r}.set(n);"),
+            35 => format!("firstOf(list) = renew(mut list, n);"),
+            36 => format!("const {r} = found(list, n); const {r}b = found(list, n); if ({r} != null && {r}b != null) {{ {r}.set(n); n += look({r}b); }}"),
+            37 => format!("map.getOrInsert(n % 5, Box.new(n)) = refresh(map, n);"),
             22 => format!("const {r} = cells[0]; n += touch({r}, cells[0]);"),
             23 => format!("for (const {r} of cells) n += touch({r}, cells[0]);"),
             14 => format!("const {r} = list[0]; n += once(() => {{ renew(mut list, n); return look({r}); }});"),
@@ -520,11 +528,42 @@ impl Gen {
         writeln!(self.code, "{code}\nif (words.length > 20 || text.length + note.length > 200) {{ words = [`${{n}}`]; text = words[0]; note = text; }}").unwrap();
     }
 
+    /// Changes what a function returned a borrow of, in the list or in a map.
+    fn lent(&mut self) {
+        let of_map = self.rng.below(2) == 0;
+        if self.list_users > 0 && !self.wild() {
+            return writeln!(self.code, "n += look(map.get(n % 7) ?? list[0]);").unwrap();
+        }
+        self.changes(if of_map { "map" } else { "list" });
+        let r = self.name("r");
+        let code = match (of_map, self.rng.below(6)) {
+            (true, 0) => format!("map.set(n % 7, {});", self.owned(1)),
+            (true, 1) => "map.delete(n % 7);".into(),
+            (true, 2) => format!("map.getOrInsert(n % 7, {}).set(n);", self.owned(1)),
+            (true, 3) => format!("for (const [{r}k, {r}] of map) {r}.set({r}.get() + {r}k);"),
+            (true, 4) => format!("const {r} = map.get(n % 7);\nif ({r} != null) {r}.set({r}.get() + n);"),
+            (true, _) => {
+                // One that is only looked at, and so can be used for longer.
+                let value = self.owned(1);
+                self.refs.push(Ref { name: r.clone(), from: "map".into(), mutable: false });
+                format!("const {r} = map.getOrInsert(n % 7, {value});")
+            }
+            (false, 0) => "firstOf(list).set(n);".into(),
+            (false, 1) => format!("firstOf(list) = {};", self.owned_beside_list()),
+            (false, 2) => format!("const {r} = found(list, n);\nif ({r} != null) {r}.set({r}.get() + n);"),
+            (false, 3) => format!("const {r} = firstOf(list);\nconst {r}b = {r};\n{r}b.set(n);\nn += look({r});"),
+            (false, 4) => format!("put(mut firstOf(list), {});", self.owned_beside_list()),
+            (false, _) => format!("const {r} = firstOf(list);\nn += twice(() => {{ {r}.set(n); return {r}.get(); }});"),
+        };
+        writeln!(self.code, "{code}").unwrap();
+    }
+
     fn statement(&mut self, depth: usize) {
         if self.rng.below(60) == 0 {
             return self.trap();
         }
-        match self.rng.below(20) {
+        match self.rng.below(22) {
+            20 | 21 => return self.lent(),
             0 | 1 => return self.nullable(),
             2 => return self.empty(),
             3 => {
@@ -691,6 +730,12 @@ function refilled(list: Box<i64>[], n: i64): Box<i64> {
 }
 function raise(a: Cell, b: Cell): i64 { return touch(a, b); }
 function store(words: string[], a: string, own b: string): i64 { words.push(a); words.push(b); return words.length; }
+function firstOf(list: Box<i64>[]): ref Box<i64> { return list[0]; }
+function found(list: Box<i64>[], n: i64): ref Box<i64> | null {
+  for (const b of list) if (b.get() % 2 == n % 2) return b;
+  return null;
+}
+function refresh(map: Map<i64, Box<i64>>, n: i64): Box<i64> { map.clear(); for (let i = 0; i < 20; i++) map.set(i, Box.new(n)); return Box.new(n); }
 function renewed(mut list: Box<i64>[]): i64 { list = [Box.new(1)]; return 0; }
 function remadeRows(mut rows: Box<i64>[][]): i64 { rows = [[Box.new(1)]]; return 0; }
 function maybe(n: i64, own b: Box<i64>): Box<i64> | null { return n % 3 == 0 ? null : b; }
@@ -772,7 +817,7 @@ fn function(id: usize, rng: &mut Rng, threads: bool, certain: bool) -> String {
         groups: 0,
         failing: false,
     };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\n").unwrap();
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\nconst map = new Map<i64, Box<i64>>();\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }
