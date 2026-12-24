@@ -1271,7 +1271,7 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 
 ## Not implemented
 
-These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
+These do not exist yet: sets, comparing whole structs or arrays,
 destructuring, `finally`, tasks without a group, waiting for one of several channels, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

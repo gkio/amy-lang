@@ -98,6 +98,16 @@ code --install-extension ../../target/amy.vsix
 
 [Language server](docs/language-server.md) has the setup for other editors, and what to do if something does not work.
 
+### With a coding agent
+
+No model has learned Amy, so there is a [skill](.agents/skills/amy-lang/SKILL.md) that teaches it: the language, the library, the
+tools, and what to do about each message of the compiler. A link keeps it as new as this folder:
+
+```sh
+ln -s "$PWD/.agents/skills/amy-lang" ~/.claude/skills/amy-lang     # Claude Code
+ln -s "$PWD/.agents/skills/amy-lang" ~/.agents/skills/amy-lang     # Codex
+```
+
 ### More
 
 There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server,

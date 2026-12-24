@@ -4,7 +4,8 @@
 //! means a single mistake must not surface twice. Programs that compile also run sanitized, which
 //! fails on invalid memory accesses and leaks, and as a test file, for which Amy makes the machine code
 //! itself. Those named `sanitize_*` have such a mistake on purpose and run only sanitized.
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -128,6 +129,48 @@ fn cases() {
     assert!(failures.is_empty(), "{} of {} failed\n\n{}", failures.len(), paths.len(), failures.join("\n"));
 }
 
+/// The files of the skill that teaches coding agents Amy.
+fn skill_files() -> Vec<PathBuf> {
+    let skill = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agents/skills/amy-lang");
+    let references = std::fs::read_dir(skill.join("references")).unwrap().map(|e| e.unwrap().path());
+    std::iter::once(skill.join("SKILL.md")).chain(references).collect()
+}
+
+/// Agents are told that what the skill does not name does not exist, so it has to name all that a program can import.
+#[test]
+fn skill_names_the_library() {
+    let skill: String = skill_files().iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
+    let words: HashSet<&str> = skill.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+    let mut missing = Vec::new();
+    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "amy") {
+            continue;
+        }
+        // Whether the line is in a struct that others can use, or in `extend`.
+        let mut open = false;
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            if line.starts_with(|c: char| c.is_ascii_lowercase()) {
+                open = line.starts_with("export struct") || line.starts_with("extend");
+            }
+            // `export function name(`, `export struct Name {`, `export const NAME =`
+            let exported = line.strip_prefix("export ").map(|rest| rest.strip_prefix("extern ").unwrap_or(rest)).and_then(|rest| rest.split(' ').nth(1));
+            // `  mut name(...) {`
+            let method = line.strip_prefix("  ").filter(|_| open && line.contains(" {")).map(|rest| {
+                ["mut ", "own ", "static "].iter().find_map(|word| rest.strip_prefix(word)).unwrap_or(rest)
+            });
+            let Some(name) = exported.or(method.filter(|rest| rest.contains(['(', '<']))) else { continue };
+            let name = name.split(['(', '<']).next().unwrap().trim_end_matches(':');
+            let public = !name.is_empty() && name.chars().all(char::is_alphanumeric);
+            // What Amy calls `string` is a struct with this name in the library.
+            if public && !words.contains(if name == "String" { "string" } else { name }) {
+                missing.push(format!("{}: {name}", path.display()));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "`.agents/skills/amy-lang` does not name:\n{}", missing.join("\n"));
+}
+
 /// The code blocks in the documentation are programs too. A line marked `// error: text` has to be
 /// rejected with that text, and nothing else may be. After "In `shop/cart.amy`:", the next one is in that file, so that
 /// others can import it.
@@ -136,13 +179,14 @@ fn documentation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("documentation");
     let mut failures = Vec::new();
-    for document in ["README.md", "SPEC.md"] {
-        let text = std::fs::read_to_string(root.join(document)).unwrap();
+    let skill = skill_files().into_iter().map(|path| path.strip_prefix(&root).unwrap().to_string_lossy().into_owned());
+    for document in ["README.md", "SPEC.md"].map(String::from).into_iter().chain(skill) {
+        let text = std::fs::read_to_string(root.join(&document)).unwrap();
         let parts: Vec<_> = text.split("```ts\n").collect();
         for (i, pair) in parts.windows(2).enumerate() {
             let source = pair[1].split("```").next().unwrap();
             let name = pair[0].trim_end().strip_suffix(".amy`:").and_then(|before| before.rsplit('`').next());
-            let file = folder.join(name.map_or(format!("{document}-{i}.amy"), |name| format!("{name}.amy")));
+            let file = folder.join(name.map_or(format!("{}-{i}.amy", document.replace('/', "-")), |name| format!("{name}.amy")));
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, source).unwrap();
             let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("ir").arg(&file).output().unwrap();

@@ -1,0 +1,53 @@
+# Calling C
+
+Inside `unsafe { }` the compiler checks neither addresses nor lengths, and a mistake there can break any other part of the
+program. Keep it in small functions with safe parameters, and run them with `amy test --sanitize`.
+
+```ts
+extern library "z"                                     // links libz; without this line, the C library is there
+extern function crc32(old: u64, bytes: Ptr<u8>, length: u32): u64
+
+export function checksum(text: string): u64 {
+  const bytes = text.bytes()
+  if (bytes.length == 0) return 0                      // an empty array has no item 0 to point at
+  unsafe { return crc32(0, __address(bytes[0]), bytes.length as u32) }
+}
+```
+
+| | |
+| --- | --- |
+| `extern function name(a: i32, b: Ptr<u8>): i64` | declares it. Numbers, `bool`, enums and pointers go in and out, no structs. `void` for nothing |
+| `extern function printf(format: Ptr<u8>, ...): i32` | any number of arguments; give each its type: `25 as i32` for `%d`, an `i64` for `%lld` |
+| `extern library "z"`, `extern framework "AudioToolbox"` | only the name; the linker also looks into `LIBRARY_PATH` |
+| `Ptr<T>` | an address, may be `null`; `p[i]` reads and writes it, `p as Ptr<u8>` changes its type |
+| `__address(x)` | the address of a variable, a field or an item. It is good until that moves: not after a `push` |
+| `__text(pointer, length)` | borrows memory as text. Add `.clone()` to keep it |
+
+- **Text for C** ends with `\0` and needs a variable that lives as long as C uses it:
+  `const path = "/tmp/x\0"`, `const bytes = path.bytes()`, then `__address(bytes[0])`.
+- **A buffer that C fills** is an array with items, not only with room: `push` zeros first, then pass `__address(buffer[0])` and
+  `buffer.length`.
+- **A struct for C** needs its fields sorted from large to small, because Amy stores them like that. Pass its address.
+- **Errors**: C says by its result that it failed. Then, before anything else, `throw systemError("cannot open", path)` from
+  `"system"`: it finds the reason itself, as in `cannot open x.txt: No such file or directory` with the code `ENOENT`.
+- **Free what C gives you** in `mut drop()` of a struct that holds the pointer. A struct with a `Ptr` cannot go to another thread.
+
+```ts
+extern function qsort(items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): void
+
+const xs = [3, 1, 2]
+unsafe { qsort(__address(xs[0]), xs.length, 8, (a, b) => { unsafe { return a[0] < b[0] ? -1 : 1 } }) }
+print(xs)                                              // [1, 2, 3]
+```
+
+A function for C can use no variables around it. Pass a pointer through the `data` parameter that C libraries have for this.
+
+Bytes to text, for example after decoding:
+
+```ts
+function textOf(bytes: u8[]): string {
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+print(textOf([104, 105]))                              // hi
+```
