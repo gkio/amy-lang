@@ -1,0 +1,51 @@
+//! The whole window. `media` shows and measures the files.
+import { block, css, dark, look, row, shortcut, theme } from "ui"
+import { LEFT, LOWER, Media, RIGHT, Studio } from "./state"
+import { allKeys, bar, details, heads, library, mixer, tools } from "./panels"
+import { stage } from "./stage"
+import { timeline } from "./timeline"
+import { SHEET } from "./sheet"
+
+export function studio<M extends Media>(mut state: Studio, mut media: M) {
+  let own = dark()
+  own.accent = 0x0d8bff
+  own.focus = 0x0d8bff
+  own.background = 0x171516
+  look(own)
+  css(SHEET)
+  keys(mut state)
+  const open = state.open.at
+  bar(mut state)
+  row(() => {
+    // What is in a panel keeps its width while the panel closes over it.
+    block(() => block(() => { if (open > 0.0) library(mut state, mut media) }, { class: "in", width: LEFT }), { class: "side left", width: LEFT * open })
+    block(() => { stage(mut state, mut media); tools(mut state) }, { class: "stage" })
+    block(() => block(() => { if (open > 0.0) details(mut state) }, { class: "in", width: RIGHT }), { class: "side right", width: RIGHT * open })
+  }, { class: "middle" })
+  if (open > 0.0) row(() => {
+    block(() => heads(mut state), { class: "side left", width: LEFT })
+    timeline(mut state, mut media)
+    block(() => mixer(mut state, media), { class: "side right", width: RIGHT })
+  }, { class: "lower", height: LOWER * open })
+}
+
+/// What works wherever the keyboard is, unless somebody writes.
+function keys(mut state: Studio) {
+  if (shortcut("space")) state.play()
+  if (shortcut("left")) state.seek((state.now() - 1) as f64)
+  if (shortcut("right")) state.seek((state.now() + 1) as f64)
+  if (shortcut("shift+left")) state.seek((state.now() - 12) as f64)
+  if (shortcut("shift+right")) state.seek((state.now() + 12) as f64)
+  if (shortcut("home")) state.seek(0.0)
+  if (shortcut("end")) state.seek(state.scene.length() as f64)
+  if (shortcut("s")) state.split()
+  if (shortcut("k")) allKeys(mut state)
+  if (shortcut("t")) state.title("Your title")
+  if (shortcut("f")) state.focus = !state.focus
+  if (shortcut("escape")) { if (state.focus) state.focus = false; else state.choose(0) }
+  if (shortcut("backspace") || shortcut("delete")) state.remove()
+  if (shortcut("main+z")) state.undo()
+  if (shortcut("main+shift+z")) state.redo()
+  if (shortcut("main+=")) state.zoom(1.5, state.width / 2.0, true)
+  if (shortcut("main+-")) state.zoom(1.0 / 1.5, state.width / 2.0, true)
+}

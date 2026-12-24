@@ -44,6 +44,15 @@ void media_player_play(MediaPlayer *player, int32_t yes);
 int64_t media_player_now(MediaPlayer *player);
 // The newest picture as a CVPixelBuffer that belongs to the caller, or null if there is none since the last call.
 void *media_player_picture(MediaPlayer *player, int64_t *frame);
+// Instead of `media_player_set`: pieces on several lanes, which are seen and heard at the same time, each where it says.
+// Those of a lane come in their order and do not overlap. The first `seen` lanes show their pictures, one below the other in
+// one picture that is so many times as high: whoever shows it puts them together. There can be 32 lanes.
+typedef struct { Media *media; int64_t lane, at, from, length; } MediaPart;
+void media_player_lanes(MediaPlayer *player, const MediaPart *parts, int64_t count, int64_t lanes, int64_t seen);
+// How loud each lane is, from 0 to 1, also while it plays.
+void media_player_loud(MediaPlayer *player, const double *loud, int64_t lanes);
+// As `media_player_now`, but also where between two frames it is.
+double media_player_time(MediaPlayer *player);
 // How many frames were decoded, and how many seeks were answered.
 void media_player_counts(MediaPlayer *player, int64_t *pictures, int64_t *seeks);
 

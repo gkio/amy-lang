@@ -1,0 +1,411 @@
+//! Everything around the stage and the timeline: files, animations, details, the buttons and the mixer.
+import { Pen, Pointer, block, button, canvas, fade, input, key, row, text } from "ui"
+import { abs, floor, log, max, min, round } from "math"
+import { CURVES, CURVE_NAMES, Curve, ENTRIES, LOOPS, Look, along, chase, entry, loop } from "./motion"
+import { Kind, Prop } from "./scene"
+import { Hold, Media, RULER, Studio, TITLES, laneHeight, laneTop, timecode } from "./state"
+import { ACCENT, diamond } from "./timeline"
+import { Icon, icon, tool } from "./icons"
+
+// ---- above ----
+
+export function bar(mut state: Studio) {
+  row(() => {
+    text("Tears of Steel – Trailer", { class: "file" })
+    block(() => {}, { class: "gap" })
+    if (tool("Undo", Icon.Undo, false, !state.scene.canUndo())) state.undo()
+    if (tool("Redo", Icon.Redo, false, !state.scene.canRedo())) state.redo()
+    if (tool("Focus", Icon.Focus, state.focus, false, "soft")) state.focus = !state.focus
+  }, { class: "bar" })
+}
+
+export function tools(mut state: Studio) {
+  row(() => {
+    if (tool("Add title", Icon.Title, false, false, "big")) state.title("Your title")
+    if (tool("Add keyframes", Icon.Key, false, state.index() < 0, "big")) allKeys(mut state)
+    if (tool("Animations", Icon.Motion, state.tab == 1 && !state.focus, false, "big")) { state.tab = state.tab == 1 && !state.focus ? 0 : 1; state.focus = false }
+    block(() => {}, { class: "rule" })
+    if (tool("Loop", Icon.Repeat, state.repeats, false, "big soft")) state.repeats = !state.repeats
+    if (tool(state.playing ? "Stop" : "Play all", state.playing ? Icon.Pause : Icon.Play, false, false, "big")) state.play()
+  }, { class: "tools" })
+}
+
+/// A keyframe here for everything that a clip often changes.
+export function allKeys(mut state: Studio) {
+  const at = state.frameOf(state.chosen)
+  if (state.index() < 0) return
+  state.scene.remember()
+  for (const prop of [Prop.X, Prop.Y, Prop.Scale, Prop.Angle, Prop.Opacity]) if (state.scene.keyAt(state.chosen, prop, at) < 0) state.scene.toggle(state.chosen, prop, at)
+}
+
+// ---- left ----
+
+export function library<M extends Media>(mut state: Studio, mut media: M) {
+  row(() => {
+    if (button("Assets", { class: state.tab == 0 ? "tab on" : "tab" })) state.tab = 0
+    if (button("Motion", { class: state.tab == 1 ? "tab on" : "tab" })) state.tab = 1
+    block(() => {}, { class: "under", css: state.tab == 0 ? "left: 17px; width: 40px" : "left: 76px; width: 42px" })
+  }, { class: "tabs" })
+  if (state.tab == 1) { animations(mut state, mut media); return }
+  block(() => {
+    input(mut state.search, `Search in ${state.scene.sources.length} items`)
+    canvas((pen: Pen) => icon(pen, Icon.Search, 0.0, 0.0, 0x8c8c92), { class: "icon" })
+  }, { class: "find" })
+  if (state.folder >= 0 && state.search == "") {
+    row(() => { if (tool("Back to folders", Icon.Back)) state.folder = -1; text(state.folder == 0 ? "Video" : "Sound") }, { class: "crumb" })
+  }
+  if (state.folder < 0 && state.search == "") { folders(mut state); return }
+  const found: i64[] = []
+  for (let i = 0; i < state.scene.sources.length; i++) {
+    const source = state.scene.sources[i]
+    if (state.search != "" ? source.name.includes(state.search) : (source.kind == Kind.Video) == (state.folder == 0)) found.push(i)
+  }
+  let wanted = -1
+  key(`${state.folder} ${state.search}`) {
+    block(() => { for (const i of found) key(i) { if (file(mut state, mut media, i)) wanted = i } }, { class: "shelf" })
+  }
+  if (found.length == 0) text("Nothing has that name.", { class: "hint" })
+  if (wanted >= 0) state.insert(wanted)
+}
+
+function folders(mut state: Studio) {
+  block(() => {
+    for (let i = 0; i < 2; i++) {
+      const count = state.scene.sources.reduce((sum, source) => sum + ((source.kind == Kind.Video) == (i == 0) ? 1 : 0), 0)
+      block(() => {
+        canvas((pen: Pen) => {
+          if (pen.over) pen.box(0.0, 0.0, pen.width, pen.height, { color: 0xf0ffffff })
+          pen.turned({ x: pen.width / 2.0 - 9.0, y: pen.height / 2.0 - 9.0, scaleX: 1.75, scaleY: 1.75, aboutX: 9.0, aboutY: 9.0 }, large => icon(large, Icon.Folder, 0.0, 0.0, 0x808085))
+          if (pen.over) pen.look(Pointer.Hand)
+          if (pen.pressed || pen.part(i == 0 ? "Video" : "Sound", 0.0, 0.0, pen.width, pen.height)) state.folder = i
+        }, {}, i == 0 ? "Folder with videos" : "Folder with sounds")
+        text(`${count}`, { class: "number" })
+        text(i == 0 ? "Video" : "Sound", { class: "name" })
+      }, { class: "tile" })
+    }
+  }, { class: "shelf" })
+}
+
+/// Shows what is in a file wherever the pointer is over it, and returns whether somebody wants it.
+function file<M extends Media>(mut state: Studio, mut media: M, index: i64): bool {
+  let pressed = false
+  const source = state.scene.sources[index]
+  block(() => {
+    canvas((pen: Pen) => {
+      const share = pen.over ? max(0.0, min(pen.x / pen.width, 1.0)) : 0.35
+      const frame = ((source.frames - 1) as f64 * share) as i64
+      if (source.kind == Kind.Video) media.thumbnail(pen, index, frame, 0.0, 0.0, pen.width, pen.height)
+      else for (let x = 4.0; x < pen.width - 4.0; x += 3.0) {
+        const at = source.frames as f64 * (x - 4.0) / (pen.width - 8.0)
+        const high = max(media.heard(index, at, at + source.frames as f64 * 3.0 / pen.width) * (pen.height - 16.0), 2.0)
+        pen.box(x, (pen.height - high) / 2.0, 2.0, high, { color: pen.over && x < pen.x ? 0xffffff : 0x10bb87, radius: 1.0 })
+      }
+      if (pen.over) {
+        pen.look(Pointer.Hand)
+        pen.box(pen.x - 0.5, 0.0, 1.0, pen.height, { color: 0x30ffffff })
+        pen.box(pen.width - 22.0, pen.height - 22.0, 18.0, 18.0, { color: ACCENT, radius: 9.0 })
+        pen.turned({ x: pen.width - 22.0, y: pen.height - 22.0, scaleX: 0.75, scaleY: 0.75, aboutX: 9.0, aboutY: 9.0 }, small => icon(small, Icon.Plus, 0.0, 0.0, 0xffffff))
+      }
+      if (pen.pressed || pen.part(`Add ${source.name}`, 0.0, 0.0, pen.width, pen.height)) pressed = true
+    }, {}, source.name)
+    text(source.name, { class: "name" })
+  }, { class: "tile" })
+  return pressed
+}
+
+/// Tiles that show what an animation does while the pointer is over them. A press gives it to the chosen clip.
+function animations<M extends Media>(mut state: Studio, mut media: M) {
+  row(() => {
+    block(() => {}, { class: "thumb", css: state.part == 0 ? "left: 2px" : state.part == 1 ? "left: calc(2px + (100% - 4px) / 3)" : "left: calc(2px + (100% - 4px) / 3 * 2)" })
+    for (let i = 0; i < 3; i++) if (button(i == 0 ? "In" : i == 1 ? "Out" : "Loop", { class: state.part == i ? "part on" : "part" })) state.part = i
+  }, { class: "parts" })
+  const index = state.index()
+  if (index < 0) { text("Choose a clip or a title, then an animation for it.", { class: "hint" }) }
+  // The tiles show the chosen clip.
+  const source = index < 0 ? -1 : state.scene.clips[index].source
+  const frame = index < 0 ? 0 : state.scene.clips[index].from
+  const isTitle = index >= 0 && source < 0
+  const isVideo = source >= 0 && state.scene.sources[source].kind == Kind.Video
+  const now = index < 0 ? -1 : state.part == 0 ? state.scene.clips[index].enter : state.part == 1 ? state.scene.clips[index].leave : state.scene.clips[index].loop
+  const count = state.part == 2 ? LOOPS.length : ENTRIES.length
+  let wanted = -1
+  let over = -1
+  key(state.part) {
+    block(() => {
+      for (let i = 0; i < count; i++) {
+        const name = state.part == 2 ? LOOPS[i] : ENTRIES[i]
+        block(() => {
+          canvas((pen: Pen) => {
+            if (pen.over) { over = i; pen.look(Pointer.Hand); state.go(true) }
+            // It plays, rests for a moment, and starts again.
+            const beat = state.hoveredFor - floor(state.hoveredFor / 1.3) * 1.3
+            const share = state.hovered == i ? min(beat / 0.75, 1.0) : 1.0
+            const how = state.part == 2 ? state.hovered == i ? loop(i, state.hoveredFor, min(state.hoveredFor / 3.0, 1.0), pen.height * 2.0) : {} as Look : entry(i, state.part == 0 ? share : 1.0 - share, pen.width, pen.height)
+            const [wide, high] = [40.0, 24.0]
+            pen.turned({ x: pen.width / 2.0 + how.x, y: pen.height / 2.0 + how.y, scaleX: how.scale, scaleY: how.scale, angle: how.angle, skewX: how.skewX }, tile => {
+              const solid = max(0.0, min(how.opacity, 1.0))
+              tile.box(-wide / 2.0, -high / 2.0, wide, high, { color: fade(isTitle ? 0x5b35b5 : 0x2a6fdb, solid), radius: 3.0 })
+              if (isVideo && solid > 0.5) media.thumbnail(tile, source, frame, -wide / 2.0, -high / 2.0, wide, high)
+              else tile.text("Aa", -8.0, -8.0, { color: fade(0xffffff, solid), size: 13, bold: true })
+            })
+            if (now == i) pen.box(0.0, 0.0, pen.width, pen.height, { border: ACCENT, thick: 2.0, radius: 6.0 })
+            else if (pen.over) pen.box(0.0, 0.0, pen.width, pen.height, { border: 0xa0ffffff, thick: 1.0, radius: 6.0 })
+            if (pen.pressed || pen.part(name, 0.0, 0.0, pen.width, pen.height, now == i)) wanted = i
+          }, {}, `Animation ${name}`)
+          text(name, { class: "name" })
+        }, { class: "tile" })
+      }
+    }, { class: "shelf three" })
+  }
+  if (over != state.hovered) { state.hovered = over; state.hoveredFor = 0.0 }
+  if (wanted >= 0) state.give(state.part, wanted)
+}
+
+// ---- right ----
+
+export function details(mut state: Studio) {
+  const index = state.index()
+  row(() => {
+    text(index < 0 ? "Details" : state.scene.name(state.scene.clips[index]))
+    text(index < 0 ? "" : timecode(max(state.moment - state.scene.clips[index].at as f64, 0.0) as i64, state.scene.rate), { class: "quiet", mono: true })
+  }, { class: "title" })
+  if (index < 0) { text("Choose a clip on the timeline or on the stage. Space plays, S cuts, K sets keyframes, T adds a title, F hides everything else.", { class: "hint" }); return }
+  const isSound = state.scene.lanes[state.scene.clips[index].lane].kind == Kind.Sound
+  block(() => {
+    if (!isSound) aligns(mut state)
+    block(() => {
+      text("Time", { class: "head" })
+      if (state.scene.clips[index].text >= 0) line("Text", () => { const number = state.scene.clips[index].text; if (input(mut state.scene.texts[number], "Title")) state.scene.version++ })
+      line("Starts") { text(timecode(state.scene.clips[index].at, state.scene.rate), { class: "value", mono: true }) }
+      line("Lasts", () => {
+        text(timecode(state.scene.clips[index].length, state.scene.rate), { class: "value", mono: true })
+        row(() => {
+          if (tool("Shorter", Icon.Minus, false, false, "half")) state.stretch(-1)
+          if (tool("Longer", Icon.Plus, false, false, "half")) state.stretch(1)
+        }, { class: "pair" })
+      })
+    }, { class: "group" })
+    if (!isSound) {
+      block(() => {
+        text("Transform", { class: "head" })
+        line("Position") { field(mut state, "X", Prop.X, 1.0, 1.0, ""); field(mut state, "Y", Prop.Y, 1.0, 1.0, "") }
+        line("Scale") { field(mut state, "Scale", Prop.Scale, 100.0, 0.005, " %"); field(mut state, "Rotate", Prop.Angle, 1.0, 0.5, "°") }
+        line("Skew") { field(mut state, "Skew X", Prop.SkewX, 1.0, 0.3, "°"); field(mut state, "Skew Y", Prop.SkewY, 1.0, 0.3, "°") }
+        line("Opacity") { field(mut state, "Opacity", Prop.Opacity, 100.0, 0.005, " %") }
+      }, { class: "group" })
+      curves(mut state)
+    }
+  }, { class: "scrolls" })
+}
+
+function line(name: string, body: () => void) { row(() => { text(name, { class: "label" }); body() }, { class: "line" }) }
+
+function aligns(mut state: Studio) {
+  const [wide, high] = [state.scene.width, state.scene.height]
+  // As far as the edge of the video, if it was scaled, and never past it.
+  const index = state.index()
+  const size = state.scene.value(state.chosen, Prop.Scale, state.frameOf(state.chosen) as f64)
+  const isTitle = state.scene.clips[index].text >= 0
+  const [x, y] = [isTitle ? wide * 0.27 : wide * abs(1.0 - size) / 2.0, isTitle ? high * 0.36 : high * abs(1.0 - size) / 2.0]
+  row(() => {
+    if (tool("Align left", Icon.Left)) state.glide(Prop.X, -x)
+    if (tool("Align center", Icon.Center)) state.glide(Prop.X, 0.0)
+    if (tool("Align right", Icon.Right)) state.glide(Prop.X, x)
+    if (tool("Align top", Icon.Top)) state.glide(Prop.Y, -y)
+    if (tool("Align middle", Icon.Middle)) state.glide(Prop.Y, 0.0)
+    if (tool("Align bottom", Icon.Bottom)) state.glide(Prop.Y, y)
+  }, { class: "aligns" })
+}
+
+/// A number to pull, with a diamond that sets a keyframe. Pressed twice, it goes back to what is usual.
+function field(mut state: Studio, name: string, prop: Prop, unit: f64, step: f64, after: string) {
+  const at = state.frameOf(state.chosen)
+  const now = state.scene.value(state.chosen, prop, state.moment - (state.now() - at) as f64)
+  canvas((pen: Pen) => {
+    const onKey = pen.x > pen.width - 22.0
+    pen.box(0.0, 0.0, pen.width, pen.height, { color: pen.over || pen.held ? 0xe2ffffff : 0xedffffff, radius: 6.0 })
+    if (pen.over || pen.held) pen.look(onKey && !pen.held ? Pointer.Hand : Pointer.Sideways)
+    if (pen.pressed) {
+      if (onKey) { state.scene.remember(); state.scene.toggle(state.chosen, prop, at) }
+      else if (pen.clicks == 2) state.glide(prop, state.scene.usual(prop))
+      else { state.start = now; state.gripX = pen.x; state.scene.settle() }
+    }
+    if (pen.held && pen.moved && !onKey) {
+      state.scene.remember(name)
+      let next = state.start + (pen.x - state.gripX) * step * (pen.shift ? 5.0 : 1.0)
+      if (prop == Prop.Opacity) next = max(0.0, min(next, 1.0))
+      if (prop == Prop.Scale) next = max(next, 0.05)
+      state.scene.set(state.chosen, prop, at, unit == 1.0 ? round(next) : round(next * unit) / unit)
+    }
+    const short = name.length > 1 ? name.startsWith("Skew") ? name.slice(5, 6) : "" : name
+    if (short != "") pen.text(short, 9.0, 6.5, { color: 0x87878c, size: 12 })
+    pen.text(`${round(now * unit) as i64}${after}`, short == "" ? 9.0 : 25.0, 6.5, { color: 0xf1f1f3, size: 12 })
+    const isKey = state.scene.keyAt(state.chosen, prop, at) >= 0
+    diamond(pen, pen.width - 12.0, 14.0, 3.4, isKey ? ACCENT : 0xff000000, isKey ? ACCENT : state.scene.moves(state.chosen, prop) ? 0xd0d0d5 : onKey && pen.over ? 0xb0b0b5 : 0x5a5a5f)
+    if (pen.part(`${name} keyframe`, pen.width - 22.0, 3.0, 20.0, 22.0, isKey)) { state.scene.remember(); state.scene.toggle(state.chosen, prop, at) }
+  }, {}, name)
+}
+
+/// The curve between the keyframes around the playhead. Its two handles can be pulled.
+function curves(mut state: Studio) {
+  const at = state.moment - state.scene.clips[state.index()].at as f64
+  const between: i64[] = []
+  let [from, to] = [0, 1]
+  for (let i = 0; i < 7; i++) {
+    const [before, after] = state.scene.around(state.chosen, PROPS[i], at)
+    if (before < 0 || after < 0) continue
+    between.push(before)
+    from = state.scene.keys[before].at
+    to = state.scene.keys[after].at
+  }
+  if (between.length == 0) return
+  const now = state.scene.keys[between[0]].curve
+  block(() => {
+    text("Curve", { class: "head" })
+    canvas((pen: Pen) => {
+      const goal = [now.x1, now.y1, now.x2, now.y2]
+      for (let i = 0; i < 4; i++) state.go(chase(mut state.curve[i], goal[i], state.seconds, state.hold == Hold.Key ? 200.0 : 20.0, 1.0, 0.001))
+      const seen: Curve = { x1: state.curve[0].at, y1: state.curve[1].at, x2: state.curve[2].at, y2: state.curve[3].at }
+      const [left, bottom, wide, high] = [10.0, pen.height - 26.0, pen.width - 20.0, pen.height - 52.0]
+      const spot = (x: f64, y: f64): [f64, f64] => [left + x * wide, bottom - y * high]
+      pen.box(0.0, 0.0, pen.width, pen.height, { color: 0xf2ffffff, radius: 6.0 })
+      for (const y of [0.0, 1.0]) pen.box(left, bottom - y * high, wide, 1.0, { color: 0xe4ffffff })
+      const [ax, ay] = spot(seen.x1, seen.y1)
+      const [bx, by] = spot(seen.x2, seen.y2)
+      pen.line(left, bottom, ax, ay, { color: 0x6c6c72, thick: 1.0 })
+      pen.line(left + wide, bottom - high, bx, by, { color: 0x6c6c72, thick: 1.0 })
+      let [lastX, lastY] = [left, bottom]
+      for (let i = 1; i <= 48; i++) {
+        const [x, y] = spot(i as f64 / 48.0, along(seen, i as f64 / 48.0))
+        pen.line(lastX, lastY, x, y, { color: ACCENT, thick: 2.0 })
+        lastX = x
+        lastY = y
+      }
+      const share = (at - from as f64) / (to - from) as f64
+      const [x, y] = spot(share, along(seen, share))
+      pen.box(x - 4.0, y - 4.0, 8.0, 8.0, { color: 0xffffff, radius: 4.0 })
+      for (const [handleX, handleY] of [[ax, ay] as [f64, f64], [bx, by]]) pen.box(handleX - 4.0, handleY - 4.0, 8.0, 8.0, { color: 0x1b1b1d, border: 0xffffff, thick: 1.5, radius: 4.0 })
+      if (pen.over || pen.held) pen.look(Pointer.Hand)
+      if (pen.pressed) { state.hold = Hold.Key; state.heldKey = abs(pen.x - ax) + abs(pen.y - ay) < abs(pen.x - bx) + abs(pen.y - by) ? 0 : 1; state.scene.settle() }
+      if (pen.held) {
+        const [newX, newY] = [max(0.0, min((pen.x - left) / wide, 1.0)), max(-0.4, min((bottom - pen.y) / high, 1.4))]
+        bendKeys(mut state, between, state.heldKey == 0 ? { x1: newX, y1: newY, x2: now.x2, y2: now.y2 } : { x1: now.x1, y1: now.y1, x2: newX, y2: newY })
+      }
+      if (pen.released) state.hold = Hold.None
+    }, { class: "curve" }, "Curve")
+    row(() => { for (let i = 0; i < CURVES.length; i++) if (button(CURVE_NAMES[i], { class: CURVES[i] == now ? "chip on" : "chip" })) { state.scene.settle(); bendKeys(mut state, between, CURVES[i]) } }, { class: "chips" })
+  }, { class: "group" })
+}
+function bendKeys(mut state: Studio, keys: i64[], curve: Curve) { state.scene.remember("curve"); for (const i of keys) state.scene.keys[i].curve = curve }
+const PROPS = [Prop.X, Prop.Y, Prop.Scale, Prop.Angle, Prop.SkewX, Prop.SkewY, Prop.Opacity]
+
+// ---- below ----
+
+export function heads(mut state: Studio) {
+  row(() => {
+    if (tool(state.playing ? "Pause" : "Play", state.playing ? Icon.Pause : Icon.Play)) state.play()
+    if (tool("Snapping", Icon.Magnet, state.magnet, false, "soft")) state.magnet = !state.magnet
+    if (tool("Split", Icon.Split)) state.split()
+    if (tool("Delete", Icon.Trash, false, state.index() < 0)) state.remove()
+    text(timecode(state.now(), state.scene.rate), { class: "time" })
+  }, { class: "play" })
+  canvas((pen: Pen) => {
+    for (let i = 0; i < state.scene.lanes.length; i++) {
+      const lane = state.scene.lanes[i]
+      const [top, high] = [laneTop(state.scene, i) - RULER, laneHeight(lane.kind)]
+      const middle = top + high / 2.0
+      const color = lane.mute ? 0x5c5c61 : 0xe6e6ea
+      icon(pen, lane.kind == Kind.Title ? Icon.Title : lane.kind == Kind.Video ? Icon.Film : Icon.Sound, 14.0, middle - 9.0, lane.mute ? 0x5c5c61 : 0x9b9ba1)
+      pen.text(lane.name, 42.0, middle - 7.5, { color, size: 12 })
+      if (lane.kind == Kind.Title) continue
+      const over = pen.over && pen.y >= top && pen.y < top + high && pen.x > pen.width - 44.0
+      if (over) pen.look(Pointer.Hand)
+      pen.box(pen.width - 38.0, middle - 10.0, 22.0, 20.0, { color: lane.mute ? ACCENT : over ? 0xe2ffffff : 0xf0ffffff, radius: 5.0 })
+      pen.text("M", pen.width - 32.0, middle - 7.0, { color: lane.mute ? 0xffffff : 0x9b9ba1, size: 11, bold: true })
+      if (over && pen.pressed || pen.part(`Mute ${lane.name}`, pen.width - 38.0, middle - 10.0, 22.0, 20.0, lane.mute)) state.scene.lanes[i].mute = !lane.mute
+    }
+  }, { class: "heads" }, "Lanes")
+}
+
+/// Decibels go from 12 at the top to -42 at the bottom.
+const HIGH = 12.0
+const LOW = -42.0
+
+/// Three faders with how loud it is now, and the yellow line that says how loud it was.
+export function mixer<M extends Media>(mut state: Studio, media: M) {
+  const count = state.scene.lanes.length
+  let first = TITLES
+  while (first < count && state.scene.lanes[first].kind != Kind.Sound) first++
+  canvas((pen: Pen) => {
+    const each = pen.width / 3.0
+    let all = 0.0
+    for (let lane = TITLES; lane < count; lane++) {
+      const index = state.scene.on(lane, state.moment)
+      let loud = 0.0
+      if (index >= 0 && state.playing && state.scene.clips[index].source >= 0) {
+        const clip = state.scene.clips[index]
+        const at = clip.from as f64 + state.moment - clip.at as f64
+        loud = media.heard(clip.source, at, at + 1.0) * state.loud(lane)
+      }
+      all = min(all + loud * 0.8, 1.6)
+      level(mut state, lane, loud)
+    }
+    level(mut state, count, all)
+    for (let i = 0; i < 3; i++) {
+      const lane = i == 0 ? first : i == 1 ? count - 1 : count
+      fader(mut state, pen, lane, each * i as f64)
+    }
+  }, { class: "mixer" }, "Mixer")
+}
+
+/// Rises at once and falls slowly, so that the eye can follow. The peak waits before it falls.
+function level(mut state: Studio, index: i64, loud: f64) {
+  const seconds = state.seconds
+  mut meter = state.meters[index]
+  const share = loud <= 0.008 ? 0.0 : max(0.0, min((20.0 * log(loud) / 2.302585 - LOW) / (HIGH - LOW), 1.0))
+  meter.level = max(share, meter.level - seconds * 0.9)
+  meter.since += seconds
+  if (meter.level >= meter.peak) { meter.peak = meter.level; meter.since = 0.0 }
+  else if (meter.since > 0.7) meter.peak = max(meter.peak - seconds * 0.5, meter.level)
+  if (state.meters[index].level > 0.0 || state.meters[index].peak > 0.0) state.go(true)
+}
+
+function fader(mut state: Studio, pen: Pen, lane: i64, x: f64) {
+  const isMaster = lane == state.scene.lanes.length
+  const [value, mute] = [isMaster ? state.master : state.scene.lanes[lane].loud, isMaster ? state.mute : state.scene.lanes[lane].mute]
+  const name = isMaster ? "Master" : state.scene.lanes[lane].name.clone()
+  pen.box(x + 8.0, 9.0, 49.0, 27.0, { color: 0xedffffff, radius: 6.0 })
+  pen.text(value <= LOW ? "-∞ dB" : `${value as i64} dB`, x + 14.0, 15.0, { color: 0xf1f1f3, size: 12 })
+  const over = pen.over && pen.x >= x + 58.0 && pen.x < x + 87.0 && pen.y >= 9.0 && pen.y < 36.0
+  pen.box(x + 58.0, 9.0, 28.0, 27.0, { color: mute ? ACCENT : over ? 0xe2ffffff : 0xedffffff, radius: 6.0 })
+  pen.text("M", x + 67.0, 15.0, { color: 0xf1f1f3, size: 12 })
+  if (over && pen.pressed || pen.part(`Mute the sound of ${name}`, x + 58.0, 9.0, 28.0, 27.0, mute)) { if (isMaster) state.mute = !mute; else state.scene.lanes[lane].mute = !mute }
+  const [top, high] = [58.0, pen.height - 98.0]
+  const placeOf = (decibels: f64): f64 => top + (HIGH - decibels) / (HIGH - LOW) * high
+  for (let i = 0; i <= 36; i++) {
+    const long = i % 4 == 0
+    pen.box(x + (long ? 12.0 : 18.0), top + high * i as f64 / 36.0, long ? 12.0 : 6.0, 1.0, { color: long ? 0x88888d : 0x55555a })
+  }
+  for (let decibels = 12; decibels >= -36; decibels -= 6) {
+    const words = `${decibels}`
+    pen.text(words, x + 80.0 - pen.widthOf(words, { size: 10, mono: true }) / 2.0, placeOf(decibels as f64) - 6.0, { color: 0x77777c, size: 10, mono: true })
+  }
+  const meter = state.meters[lane]
+  pen.box(x + 35.0, top - 6.0, 22.0, high + 12.0, { color: 0xeeffffff, radius: 3.0 })
+  for (let side = 0; side < 2; side++) {
+    // ponytail: files say how loud both sides are together, so the right one only differs a little to look alive.
+    const now = max(meter.level - side as f64 * 0.018, 0.0)
+    const left = x + 36.0 + side as f64 * 10.5
+    const zero = (0.0 - LOW) / (HIGH - LOW)
+    pen.box(left, top + high * (1.0 - min(now, 0.6)), 9.5, high * min(now, 0.6) + 5.0, { color: now > 0.0 ? 0x2fbf83 : 0xff000000, radius: 1.5 })
+    if (now > 0.6) pen.box(left, top + high * (1.0 - min(now, zero)), 9.5, high * (min(now, zero) - 0.6) + 1.0, { color: 0xe7c34a, radius: 1.0 })
+    if (now > zero) pen.box(left, top + high * (1.0 - now), 9.5, high * (now - zero) + 1.0, { color: 0xff4d4d, radius: 1.0 })
+    if (meter.peak > 0.0) pen.box(left, top + high * (1.0 - max(meter.peak - side as f64 * 0.018, 0.0)), 9.5, 1.5, { color: 0xffe14a })
+  }
+  const slide = `Loudness of ${name}`
+  if (isMaster) pen.slider(slide, mut state.master, LOW, HIGH, 1.0, x + 6.0, top, 52.0, high)
+  else pen.slider(slide, mut state.scene.lanes[lane].loud, LOW, HIGH, 1.0, x + 6.0, top, 52.0, high)
+  const knob = placeOf(value)
+  pen.box(x + 8.0, knob - 4.0, 21.0, 8.0, { color: 0xffffff, radius: 2.5 })
+  pen.text(name, x + 47.0 - pen.widthOf(name, { size: 12 }) / 2.0, pen.height - 24.0, { color: 0xb0b0b5, size: 12 })
+}

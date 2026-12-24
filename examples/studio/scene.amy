@@ -1,0 +1,229 @@
+//! What is edited: clips on lanes, and keyframes for how they look. Knows neither windows nor files that can be read.
+//! Times are frames, counted from the start of the video, or for a keyframe from the start of its clip.
+import { max, min } from "math"
+import { Curve, Look, SMOOTH, along, entry, loop, mixed, over } from "./motion"
+
+export enum Kind { Title, Video, Sound }
+/// `loud` is in decibels: 0 is as it was recorded.
+export struct Lane { name: string, kind: Kind, loud: f64 = 0.0, mute: bool = false }
+/// Something that clips are made of. `frames` is how long it is.
+export struct Source { name: string, frames: i64, kind: Kind }
+
+/// `length` frames of a source from its frame `from`, or a title with the text number `text`. `enter`, `leave` and `loop`
+/// are numbers of animations.
+export struct Clip { id: i64, lane: i64, source: i64 = -1, text: i64 = -1, at: i64, from: i64 = 0, length: i64, enter: i64 = 0, leave: i64 = 0, loop: i64 = 0 }
+
+export enum Prop { X, Y, Scale, Angle, SkewX, SkewY, Opacity }
+/// Of a clip. What does not change has one at `STILL`. After a cut, some are before the start of their clip.
+export struct Key { clip: i64, prop: Prop, at: i64, value: f64, curve: Curve }
+
+export const STILL = -1000000000
+
+struct Version { clips: Clip[], keys: Key[], texts: string[] }
+
+const STEPS = 200
+
+export struct Scene {
+  lanes: Lane[] = []
+  sources: Source[] = []
+  clips: Clip[] = []
+  keys: Key[] = []
+  texts: string[] = []
+  /// Frames for each second, and the size of the video.
+  rate: f64 = 24.0
+  width: f64 = 1280.0
+  height: f64 = 720.0
+  /// How many frames an animation takes that lets a clip come or go.
+  short: f64 = 16.0
+  _past: Version[] = []
+  _future: Version[] = []
+  _doing: string = ""
+  _ids: i64 = 0
+  /// Goes up whenever clips are somewhere else, so that others know when to look again.
+  version: i64 = 0
+
+  static new(own lanes: Lane[], own sources: Source[]): Scene { return { lanes, sources } }
+
+  // ---- taking back ----
+
+  _now(): Version { return { clips: this.clips.map(clip => clip), keys: this.keys.map(key => key), texts: this.texts.map(text => text.clone()) } }
+  mut _put(own old: Version) { const { clips, keys, texts } = old; this.clips = clips.map(clip => clip); this.keys = keys.map(key => key); this.texts = texts.map(text => text.clone()); this.version++ }
+
+  /// Keeps what is there now. Changes with the same name after each other are one step, such as all moves of one drag.
+  mut remember(what: string = "") {
+    if (what != "" && what == this._doing) return
+    this._doing = what.clone()
+    this._past.push(this._now())
+    if (this._past.length > STEPS) { for (let i = 1; i < this._past.length; i++) this._past.swap(i - 1, i); this._past.pop() }
+    this._future.clear()
+  }
+  /// What comes next is a step of its own.
+  mut settle() { this._doing = "" }
+  canUndo(): bool { return this._past.length > 0 }
+  canRedo(): bool { return this._future.length > 0 }
+  mut undo() {
+    const last = this._past.pop()
+    this._doing = ""
+    if (last == null) return
+    this._future.push(this._now())
+    this._put(last)
+  }
+  mut redo() {
+    const next = this._future.pop()
+    this._doing = ""
+    if (next == null) return
+    this._past.push(this._now())
+    this._put(next)
+  }
+
+  // ---- clips ----
+
+  length(): i64 { return this.clips.reduce((most, clip) => clip.at + clip.length > most ? clip.at + clip.length : most, 0) }
+  find(id: i64): i64 {
+    for (let i = 0; i < this.clips.length; i++) if (this.clips[i].id == id) return i
+    return -1
+  }
+  /// The clip on a lane at a moment, or -1.
+  on(lane: i64, at: f64): i64 {
+    for (let i = 0; i < this.clips.length; i++) {
+      const clip = this.clips[i]
+      if (clip.lane == lane && at >= clip.at as f64 && at < (clip.at + clip.length) as f64) return i
+    }
+    return -1
+  }
+  name(clip: Clip): string { return clip.text >= 0 ? this.texts[clip.text].clone() : this.sources[clip.source].name.clone() }
+
+  mut add(clip: Clip): i64 {
+    this._ids++
+    let own = clip
+    own.id = this._ids
+    this.clips.push(own)
+    this.version++
+    return own.id
+  }
+
+  mut remove(id: i64) {
+    const index = this.find(id)
+    if (index < 0) return
+    this.clips.swap(index, this.clips.length - 1)
+    this.clips.pop()
+    this.keys = this.keys.filter(key => key.clip != id)
+    this.version++
+  }
+
+  /// Makes room for a clip that somebody holds: those before its middle stay and stop it, and those after it go on behind
+  /// it. Call it with the others where they were at first, and they come back once there is room again.
+  mut settleLane(index: i64) {
+    const held = this.clips[index]
+    const middle = held.at * 2 + held.length
+    let start = held.at < 0 ? 0 : held.at
+    for (const clip of this.clips) if (clip.id != held.id && clip.lane == held.lane && clip.at * 2 + clip.length <= middle && clip.at + clip.length > start) start = clip.at + clip.length
+    this.clips[index].at = start
+    const later: i64[] = []
+    for (let i = 0; i < this.clips.length; i++) if (i != index && this.clips[i].lane == held.lane && this.clips[i].at * 2 + this.clips[i].length > middle) later.push(i)
+    later.sort((a, b) => this.clips[a].at - this.clips[b].at)
+    let end = start + held.length
+    for (const i of later) {
+      if (this.clips[i].at < end) this.clips[i].at = end
+      end = this.clips[i].at + this.clips[i].length
+    }
+    this.version++
+  }
+
+  /// Cuts a clip in two. The keyframes stay where they are in the video. Returns the second one, or -1.
+  mut split(id: i64, moment: i64): i64 {
+    const index = this.find(id)
+    if (index < 0) return -1
+    const clip = this.clips[index]
+    const first = moment - clip.at
+    if (first <= 0 || first >= clip.length) return -1
+    this.remember()
+    this.clips[index].length = first
+    this.clips[index].leave = 0
+    let rest = clip
+    rest.at = moment
+    rest.from += first
+    rest.length -= first
+    rest.enter = 0
+    const made = this.add(rest)
+    const count = this.keys.length
+    for (let i = 0; i < count; i++) {
+      let key = this.keys[i]
+      if (key.clip != id) continue
+      key.clip = made
+      if (key.at != STILL) key.at -= first
+      this.keys.push(key)
+    }
+    return made
+  }
+
+  // ---- keyframes ----
+
+  usual(prop: Prop): f64 { return prop == Prop.Scale || prop == Prop.Opacity ? 1.0 : 0.0 }
+
+  /// Which keyframe of a clip is at a frame, or -1.
+  keyAt(clip: i64, prop: Prop, at: i64): i64 {
+    for (let i = 0; i < this.keys.length; i++) if (this.keys[i].clip == clip && this.keys[i].prop == prop && this.keys[i].at == at) return i
+    return -1
+  }
+  /// The keyframe before a moment and the one after it, or -1.
+  around(clip: i64, prop: Prop, at: f64): [i64, i64] {
+    let [before, after] = [-1, -1]
+    for (let i = 0; i < this.keys.length; i++) {
+      const key = this.keys[i]
+      if (key.clip != clip || key.prop != prop || key.at == STILL) continue
+      if (key.at as f64 <= at) { if (before < 0 || key.at > this.keys[before].at) before = i }
+      else if (after < 0 || key.at < this.keys[after].at) after = i
+    }
+    return [before, after]
+  }
+  moves(clip: i64, prop: Prop): bool { return this.keys.some(key => key.clip == clip && key.prop == prop && key.at != STILL) }
+
+  value(clip: i64, prop: Prop, at: f64): f64 {
+    const [before, after] = this.around(clip, prop, at)
+    if (before < 0 && after < 0) {
+      const still = this.keyAt(clip, prop, STILL)
+      return still < 0 ? this.usual(prop) : this.keys[still].value
+    }
+    if (before < 0) return this.keys[after].value
+    if (after < 0) return this.keys[before].value
+    const [a, b] = [this.keys[before], this.keys[after]]
+    return mixed(a.value, b.value, along(a.curve, (at - a.at as f64) / (b.at - a.at) as f64))
+  }
+
+  /// Changes a value: at this frame if it has keyframes, and else everywhere.
+  mut set(clip: i64, prop: Prop, at: i64, value: f64) { this.put(clip, prop, this.moves(clip, prop) ? at : STILL, value) }
+  mut put(clip: i64, prop: Prop, at: i64, value: f64) {
+    const found = this.keyAt(clip, prop, at)
+    if (found >= 0) { this.keys[found].value = value; return }
+    this.keys.push({ clip, prop, at, value, curve: SMOOTH })
+  }
+  /// Makes a keyframe here, or takes it away. The last one leaves its value behind.
+  mut toggle(clip: i64, prop: Prop, at: i64) {
+    const now = this.value(clip, prop, at as f64)
+    const found = this.keyAt(clip, prop, at)
+    if (found < 0) { this.put(clip, prop, at, now); return }
+    this.keys.swap(found, this.keys.length - 1)
+    this.keys.pop()
+    if (!this.moves(clip, prop)) this.put(clip, prop, STILL, now)
+  }
+
+  /// What keyframes say about a clip.
+  posed(clip: Clip, moment: f64): Look {
+    const at = moment - clip.at as f64
+    return {
+      x: this.value(clip.id, Prop.X, at), y: this.value(clip.id, Prop.Y, at), scale: this.value(clip.id, Prop.Scale, at), angle: this.value(clip.id, Prop.Angle, at),
+      skewX: this.value(clip.id, Prop.SkewX, at), skewY: this.value(clip.id, Prop.SkewY, at), opacity: this.value(clip.id, Prop.Opacity, at),
+    }
+  }
+  /// What its animations do to it. Of a title with many letters, each is a little `late`.
+  animated(clip: Clip, moment: f64, late: f64 = 0.0): Look {
+    const [at, all] = [moment - clip.at as f64, clip.length as f64]
+    const short = min(this.short, all / 2.0)
+    // Letters are small, so they do not come from as far as a whole picture.
+    const far = clip.text >= 0 ? 0.35 : 1.0
+    const coming = entry(clip.enter, (at - late) / short, this.width * far, this.height * far)
+    const going = entry(clip.leave, (all - at - late) / short, this.width * far, this.height * far)
+    return over(over(coming, going), clip.text >= 0 ? {} : loop(clip.loop, at / this.rate, min(max(at / all, 0.0), 1.0), this.height))
+  }
+}

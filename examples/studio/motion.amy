@@ -1,0 +1,106 @@
+//! What moves: springs for the window, curves between keyframes, and animations for clips. Knows neither windows nor files.
+import { E, PI, abs, cos, exp, max, min, pow, sin } from "math"
+
+// ---- springs ----
+
+/// Something on its way to somewhere. It keeps its speed if it is sent to another place meanwhile, so nothing ever jumps.
+export struct Spring { at: f64 = 0.0, speed: f64 = 0.0 }
+
+/// Goes on for so many seconds, and returns whether it still moves. `pace` is how quick it is: 20 takes about a third of a
+/// second. With a `calm` below 1 it goes too far at first, and comes back. It is exact, so it looks the same at 60 and at
+/// 120 pictures a second.
+export function chase(mut spring: Spring, goal: f64, seconds: f64, pace: f64 = 20.0, calm: f64 = 1.0, near: f64 = 0.01): bool {
+  const away = spring.at - goal
+  if (abs(away) < near && abs(spring.speed) < near * 10.0) { spring.at = goal; spring.speed = 0.0; return false }
+  if (calm >= 1.0) {
+    const less = exp(-pace * seconds)
+    const push = (spring.speed + pace * away) * seconds
+    spring.at = goal + (away + push) * less
+    spring.speed = (spring.speed - pace * push) * less
+    return true
+  }
+  const turns = pace * pow(1.0 - calm * calm, 0.5)
+  const less = exp(-calm * pace * seconds)
+  const side = (spring.speed + calm * pace * away) / turns
+  const [sine, cosine] = [sin(turns * seconds), cos(turns * seconds)]
+  spring.at = goal + less * (away * cosine + side * sine)
+  spring.speed = less * (side * turns * cosine - away * turns * sine) - calm * pace * less * (away * cosine + side * sine)
+  return true
+}
+
+// ---- curves ----
+
+/// How something goes from one keyframe to the next, as `cubic-bezier()` of CSS.
+export struct Curve { x1: f64, y1: f64, x2: f64, y2: f64 }
+export const SMOOTH: Curve = { x1: 0.45, y1: 0.0, x2: 0.15, y2: 1.0 }
+export const CURVES: Curve[] = [{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }, SMOOTH, { x1: 0.16, y1: 1.0, x2: 0.3, y2: 1.0 }, { x1: 0.7, y1: 0.0, x2: 0.84, y2: 0.0 }, { x1: 0.34, y1: 1.56, x2: 0.64, y2: 1.0 }]
+export const CURVE_NAMES = ["Linear", "Smooth", "Out", "In", "Over"]
+
+export function along(curve: Curve, share: f64): f64 {
+  if (share <= 0.0) return 0.0
+  if (share >= 1.0) return 1.0
+  // Halves 24 times: always finds it, whatever the curve looks like.
+  let [low, high, t] = [0.0, 1.0, share]
+  for (let i = 0; i < 24; i++) { if (bend(curve.x1, curve.x2, t) < share) low = t; else high = t; t = (low + high) / 2.0 }
+  return bend(curve.y1, curve.y2, t)
+}
+export function bend(a: f64, b: f64, t: f64): f64 { return ((1.0 - 3.0 * b + 3.0 * a) * t + 3.0 * b - 6.0 * a) * t * t + 3.0 * a * t }
+
+export function mixed(a: f64, b: f64, share: f64): f64 { return a + (b - a) * share }
+
+// ---- how a clip looks ----
+
+/// Places are in points of the video, from where it is usually. Angles are in degrees, and 1 is full size and all of it.
+export struct Look { x: f64 = 0.0, y: f64 = 0.0, scale: f64 = 1.0, angle: f64 = 0.0, skewX: f64 = 0.0, skewY: f64 = 0.0, opacity: f64 = 1.0 }
+
+export function over(a: Look, b: Look): Look {
+  return { x: a.x + b.x, y: a.y + b.y, scale: a.scale * b.scale, angle: a.angle + b.angle, skewX: a.skewX + b.skewX, skewY: a.skewY + b.skewY, opacity: a.opacity * b.opacity }
+}
+
+// ---- animations ----
+
+export const ENTRIES = ["None", "Fade", "Rise", "Drop", "Zoom", "Pop", "Spin", "Swing", "Slide", "Whip"]
+export const LOOPS = ["None", "Drift", "Pulse", "Sway", "Float", "Shake"]
+
+/// How something looks while it comes, from 0 for not there yet to 1 for there. Going away is the same, backwards.
+export function entry(kind: i64, share: f64, width: f64, height: f64): Look {
+  if (kind <= 0 || share >= 1.0) return {}
+  const at = max(share, 0.0)
+  const out = 1.0 - pow(1.0 - at, 4.0)
+  const seen = min(at * 2.5, 1.0)
+  switch (kind) {
+    case 1: return { opacity: along(SMOOTH, at) }
+    case 2: return { y: (1.0 - out) * height * 0.35, opacity: seen }
+    case 3: return { y: -(1.0 - fall(at)) * height * 0.9, opacity: seen }
+    case 4: return { scale: 1.0 + (1.0 - out) * 0.9, opacity: seen }
+    case 5: return { scale: max(rebound(at), 0.0), opacity: seen }
+    case 6: return { scale: 0.3 + 0.7 * out, angle: -(1.0 - out) * 200.0, opacity: seen }
+    case 7: return { angle: 38.0 * pow(1.0 - at, 2.0) * cos(at * PI * 3.0), y: -(1.0 - out) * height * 0.12, opacity: seen }
+    case 8: return { x: -(1.0 - out) * width, opacity: seen }
+    default: return { x: (1.0 - out) * width * 1.1, skewX: (1.0 - out) * 45.0, opacity: seen }
+  }
+}
+
+/// Falls, and jumps up three times.
+function fall(at: f64): f64 {
+  const n = 7.5625
+  if (at < 1.0 / 2.75) return n * at * at
+  if (at < 2.0 / 2.75) { const t = at - 1.5 / 2.75; return n * t * t + 0.75 }
+  if (at < 2.5 / 2.75) { const t = at - 2.25 / 2.75; return n * t * t + 0.9375 }
+  const t = at - 2.625 / 2.75
+  return n * t * t + 0.984375
+}
+/// Goes too far, and swings back.
+function rebound(at: f64): f64 { return 1.0 - pow(E, -6.5 * at) * cos(at * PI * 2.6) }
+
+/// What goes on for as long as a clip is there. `seconds` counts from its start, and `share` is how much of it is over.
+export function loop(kind: i64, seconds: f64, share: f64, height: f64): Look {
+  switch (kind) {
+    case 1: return { scale: 1.02 + 0.12 * share, x: height * 0.03 * (share - 0.5) }
+    case 2: return { scale: 1.0 + 0.045 * pow(max(sin(seconds * PI * 2.0), 0.0), 2.0) }
+    case 3: return { angle: 2.6 * sin(seconds * PI * 0.8), scale: 1.05 }
+    case 4: return { y: height * 0.022 * sin(seconds * PI * 0.9), scale: 1.04 }
+    case 5: return { x: height * 0.008 * sin(seconds * 61.0), y: height * 0.008 * sin(seconds * 47.0 + 1.0), angle: 0.5 * sin(seconds * 37.0), scale: 1.03 }
+    default: return {}
+  }
+}

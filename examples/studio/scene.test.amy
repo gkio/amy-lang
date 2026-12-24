@@ -1,0 +1,80 @@
+import { test } from "test"
+import { abs } from "math"
+import { CURVES, ENTRIES, Spring, along, chase, entry } from "./motion"
+import { Clip, Kind, Prop, Scene } from "./scene"
+
+function scene(): Scene {
+  const made = new Scene([{ name: "A", kind: Kind.Video }, { name: "B", kind: Kind.Video }], [{ name: "one", frames: 500, kind: Kind.Video }])
+  for (const at of [0, 100, 200]) made.add({ id: 0, lane: 0, source: 0, at, length: 80 })
+  return made
+}
+function shape(scene: Scene): string {
+  const all = scene.clips.map(clip => clip)
+  all.sort((a, b) => a.lane != b.lane ? a.lane - b.lane : a.at - b.at)
+  return all.map(clip => `${clip.id}@${clip.at}+${clip.length}`).join(" ")
+}
+
+function drag(scene: Scene, home: Clip[], to: i64) { scene.clips = home.map(clip => clip); scene.clips[0].at = to; scene.settleLane(0) }
+
+test("a spring arrives, and gets there the same way with any number of pictures", t => {
+  for (const calm of [1.0, 0.6]) {
+    let [few, many]: [Spring, Spring] = [{ at: 0.0 }, { at: 0.0 }]
+    for (let i = 0; i < 6; i++) chase(mut few, 100.0, 1.0 / 60.0, 20.0, calm)
+    for (let i = 0; i < 24; i++) chase(mut many, 100.0, 1.0 / 240.0, 20.0, calm)
+    t.ok(abs(few.at - many.at) < 0.001 && few.at > 50.0)
+    let steps = 0
+    while (chase(mut few, 100.0, 1.0 / 60.0, 20.0, calm) && steps < 200) steps++
+    t.is(few.at, 100.0)
+    t.ok(steps < 60)
+  }
+})
+
+test("curves and animations end where they should", t => {
+  for (const curve of CURVES) { t.is(along(curve, 0.0), 0.0); t.is(along(curve, 1.0), 1.0) }
+  t.ok(abs(along(CURVES[0], 0.3) - 0.3) < 0.0001)
+  for (let kind = 1; kind < ENTRIES.length; kind++) {
+    const near = entry(kind, 0.999, 1280.0, 720.0)
+    t.ok(abs(near.x) < 2.0 && abs(near.y) < 2.0 && abs(near.scale - 1.0) < 0.01 && abs(near.angle) < 1.0 && near.opacity > 0.99)
+  }
+})
+
+test("clips make room for one that is moved, and come back", t => {
+  const made = scene()
+  const home = made.clips.map(clip => clip)
+  drag(made, home, 90)
+  t.is(shape(made), "1@90+80 2@170+80 3@250+80")
+  drag(made, home, 105)
+  t.is(shape(made), "2@100+80 1@180+80 3@260+80")
+  drag(made, home, 300)
+  t.is(shape(made), "2@100+80 3@200+80 1@300+80")
+  drag(made, home, -20)
+  t.is(shape(made), "1@0+80 2@100+80 3@200+80")
+})
+
+test("a cut keeps the motion, and can be taken back", t => {
+  const made = scene()
+  made.put(1, Prop.X, 0, 0.0)
+  made.put(1, Prop.X, 40, 200.0)
+  const before = made.value(1, Prop.X, 30.0)
+  t.ok(before > 100.0 && before < 200.0)
+  const second = made.split(1, 20)
+  t.is(shape(made), "1@0+20 4@20+60 2@100+80 3@200+80")
+  t.is(made.value(second, Prop.X, 10.0), before)
+  made.undo()
+  t.is(shape(made), "1@0+80 2@100+80 3@200+80")
+  made.redo()
+  t.is(shape(made), "1@0+20 4@20+60 2@100+80 3@200+80")
+})
+
+test("a value without keyframes holds everywhere, and with them only here", t => {
+  const made = scene()
+  made.set(1, Prop.Scale, 10, 2.0)
+  t.is(made.value(1, Prop.Scale, 70.0), 2.0)
+  made.toggle(1, Prop.Scale, 10)
+  made.set(1, Prop.Scale, 30, 4.0)
+  t.is([made.value(1, Prop.Scale, 0.0), made.value(1, Prop.Scale, 10.0), made.value(1, Prop.Scale, 30.0), made.value(1, Prop.Scale, 79.0)], [2.0, 2.0, 4.0, 4.0])
+  made.toggle(1, Prop.Scale, 30)
+  made.toggle(1, Prop.Scale, 10)
+  t.ok(!made.moves(1, Prop.Scale))
+  t.is(made.value(1, Prop.Scale, 70.0), 2.0)
+})

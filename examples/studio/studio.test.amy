@@ -1,0 +1,42 @@
+import { Pen, Screen } from "ui"
+import { test } from "test"
+import { Kind, Lane, Scene, Source } from "./scene"
+import { Studio } from "./state"
+import { studio } from "./studio"
+
+/// Files that show nothing and are always as loud.
+struct Silent {
+  mut thumbnail(pen: Pen, file: i64, frame: i64, x: f64, y: f64, width: f64, height: f64) {}
+  heard(file: i64, from: f64, to: f64): f64 { return 0.5 }
+  mut layer(pen: Pen, lane: i64, width: f64, height: f64, opacity: f64) {}
+}
+
+struct Desk { screen: Screen, state: Studio, media: Silent = {}
+  static new(): Desk {
+    const lanes: Lane[] = [{ name: "Titles", kind: Kind.Title }, { name: "Video", kind: Kind.Video }, { name: "Voice", kind: Kind.Sound }, { name: "Score", kind: Kind.Sound }]
+    const sources: Source[] = [{ name: "sea", frames: 200, kind: Kind.Video }, { name: "song", frames: 400, kind: Kind.Sound }]
+    let scene = new Scene(lanes, sources)
+    scene.add({ id: 0, lane: 1, source: 0, at: 0, length: 100 })
+    scene.add({ id: 0, lane: 3, source: 1, at: 0, length: 300 })
+    let desk: Desk = { screen: new Screen(1440, 900), state: new Studio(scene) }
+    desk.show()
+    return desk
+  }
+  mut show() { this.screen.show(() => { this.state.tick(0.016); studio(mut this.state, mut this.media) }) }
+  mut moveTo(x: f64, y: f64) { this.screen.moveTo(x, y); this.show() }
+  mut press() { this.screen.press(); this.show() }
+  mut release() { this.screen.release(); this.show() }
+}
+
+test("a fader stays where it is let go", (t) => {
+  let desk = new Desk()
+  desk.moveTo(1175.0, 679.0)
+  desk.press()
+  desk.moveTo(1175.0, 760.0)
+  const wanted = desk.state.scene.lanes[2].loud
+  t.ok(wanted < -10.0 && wanted > -30.0)
+  desk.release()
+  t.is(desk.state.scene.lanes[2].loud, wanted)
+  desk.moveTo(700.0, 400.0)
+  t.is(desk.state.scene.lanes[2].loud, wanted)
+})
