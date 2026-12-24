@@ -1,0 +1,9 @@
+import { Group } from "tasks"
+let f: () => i64 = () => 1
+{
+  const group = new Group()
+  const task = group.run(() => f())
+  print(task.join())
+}
+//! 5: nothing shows what a function that is kept has taken with it
+//? one report

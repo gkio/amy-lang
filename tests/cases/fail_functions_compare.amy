@@ -1,0 +1,5 @@
+const f = () => 1
+const g = () => 1
+print(f == g)
+//! 3: functions cannot be compared
+//? one report

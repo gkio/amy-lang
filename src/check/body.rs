@@ -910,7 +910,11 @@ impl Checker<'_> {
             ExprKind::Ident(_) | ExprKind::This => match (self.named(id), kind) {
                 (Some(l), _) => {
                     self.require_no_group(l, span)?;
-                    self.known_place(l, hint, span)?
+                    let place = self.known_place(l, hint, span)?;
+                    match self.only(part, |types, t| matches!(types.kind(t), T::Function(..))) {
+                        Some(want) if let (T::Closure(..), T::Function(..)) = (self.types.kind(place.ty), self.types.kind(want)) => self.keep_named(place, want)?,
+                        _ => place,
+                    }
                 }
                 (None, ExprKind::Ident(name)) if let Some(Item::Const(constant)) = self.lookup(name) => {
                     self.use_constant(constant, span)?
@@ -1036,9 +1040,12 @@ impl Checker<'_> {
 
     pub(super) fn field(&mut self, base: E, name: Name, span: Span) -> Res<E> {
         self.require_one(&base)?;
-        let fields = self.fields(base.ty)?;
+        let (ty, fields) = (base.ty, self.fields(base.ty)?);
         let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
-            return err(span, format!("{} has no field `{name}`", self.show(base.ty)));
+            if self.method(base, name, span).is_ok() {
+                return err(span, format!("`{name}` is a method, which can only be called; for a function that does that, write `x => ....{name}(x)`"));
+            }
+            return err(span, format!("{} has no field `{name}`", self.show(ty)));
         };
         if let Some(home) = self.home(base.ty) {
             self.require_visible(name, home, span)?;

@@ -1,0 +1,6 @@
+struct Counter {
+  names: string[]
+  count(): () => i64 { return () => this.names.length }
+}
+//! 3: declare it `own` to take the value, or put what the function needs of `this` in a `const` first
+//? one report

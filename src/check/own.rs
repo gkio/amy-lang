@@ -507,9 +507,13 @@ impl Pass<'_, '_> {
             } else if self.needs_drop(e.ty) {
                 self.taken.push(e.span);
                 self.take(e).map_err(|mut failed| {
-                    let (name, only) = (self.locals[root].name, matches!(e.k, K::Deref(_)));
-                    if text && only {
-                        failed.msg += &format!(", or use a copy, as in `const copy = {name}.clone()`");
+                    if let K::Deref(_) = e.k {
+                        let name = self.locals[root].name;
+                        failed.msg += &if text {
+                            format!(", or use a copy, as in `const copy = {name}.clone()`")
+                        } else {
+                            format!(", or put what the function needs of `{name}` in a `const` first")
+                        };
                     }
                     failed
                 })?;

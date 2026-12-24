@@ -1360,6 +1360,9 @@ impl<'a> Checker<'a> {
         if e.ty == NEVER || self.types.unify(e.ty, want) {
             return Ok(e);
         }
+        if let T::Closure(..) = self.types.kind(want) {
+            return err(e.span, "functions cannot be compared, and a choice between two needs a type, as in `const f: (x: i64) => i64 = ...`");
+        }
         if let T::Closure(..) = self.types.kind(e.ty) {
             return self.keep_named(e, want);
         }

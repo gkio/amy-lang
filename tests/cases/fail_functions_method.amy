@@ -1,0 +1,4 @@
+let xs = [1]
+const push = xs.push
+//! 2: `push` is a method, which can only be called; for a function that does that, write `x => ....push(x)`
+//? one report

@@ -263,7 +263,7 @@ impl Checker<'_> {
             Some(wanted) if !self.types.unify(wanted, found) => {
                 err(span, format!("expected a function that throws {}, but this one throws {}", self.show(wanted), self.show(found)))
             }
-            None if fails => err(span, "an error cannot leave a function that is a value; handle it in there"),
+            None if fails => err(span, "an error cannot leave a function that is passed on; handle it in there"),
             _ => Ok(()),
         }
     }
@@ -410,6 +410,8 @@ impl Checker<'_> {
             }
         }
         let is_open = self.types.head(signature.ret) != VOID;
+        // Whether an error may leave depends on where this function goes, which is checked once its body is.
+        self.f.marked = true;
         let call = self.apply(Target { decl, targs: Vec::new(), receiver: None }, List::default(), args, is_open.then_some(signature.ret), span)?;
         if !is_open {
             let ret = node(K::Return(None), NEVER, span);

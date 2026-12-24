@@ -1,0 +1,4 @@
+function port(x: i64): i64 throws { if (x == 1) throw new Error("no"); return x }
+const f = port
+//! 2: an error cannot leave a function that is passed on; handle it in there
+//? one report
