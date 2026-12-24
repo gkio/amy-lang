@@ -1,0 +1,109 @@
+name: Benchmark
+# Measures Amy against the version that was measured last, and writes that into `benchmarks/COMPARE.md`, if a merge changed
+# the compiler or the library. On Linux, since half of all runs get no Mac. It waits for CI because `again.yml` starts the
+# job for the Mac again only while its commit is the newest of main, and the page is a commit too.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      before:
+        description: Compare with this commit instead of the one that was measured last
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}
+jobs:
+  last:
+    # Not for a pull request from the main branch of a fork.
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      before: ${{ steps.last.outputs.before }}
+      now: ${{ steps.last.outputs.now }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || 'main' }}
+          fetch-depth: 0
+      - id: last
+        env:
+          GIVEN: ${{ inputs.before }}
+        run: |
+          before=${GIVEN:-$(sed -n 's/.*now is <code>\([0-9a-f]*\)<.*/\1/p' benchmarks/COMPARE.md)}
+          if [ -z "$GIVEN" ] && git diff --quiet "$before" HEAD -- crates std Cargo.toml Cargo.lock ':!crates/*/tests/*'; then
+            echo "The compiler and the library are as they were in $before"
+          else
+            echo "before=$before" >> "$GITHUB_OUTPUT"
+            echo "now=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+  # Runs the compilers of others, so it cannot write to the repository.
+  measure:
+    needs: last
+    if: needs.last.outputs.before
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.last.outputs.now }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.26.4
+          cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install hyperfine and Blood
+        run: |
+          get() {
+            curl -sSfL --retry 3 -o "$RUNNER_TEMP/$1" "https://github.com/$2/$1"
+            echo "$3  $RUNNER_TEMP/$1" | sha256sum -c
+          }
+          get hyperfine_2.0.0_amd64.deb sharkdp/hyperfine/releases/download/v2.0.0 880ba127c51c7b9debde2d830fe27dedbfc92cf2885edd44f7dfbe2152f72afe
+          get blood-0.0.22-linux-x86_64.tar.gz anomalyco/blood/releases/download/v0.0.22 f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+          sudo dpkg -i "$RUNNER_TEMP/hyperfine_2.0.0_amd64.deb"
+          mkdir -p target/blood && tar -xzf "$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz" -C target/blood
+      - run: python3 benchmarks/compare_test.py
+      - run: python3 benchmarks/compare.py "$BEFORE"
+        env:
+          BEFORE: ${{ needs.last.outputs.before }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: page
+          path: |
+            benchmarks/COMPARE.md
+            docs/images/compare*.svg
+          if-no-files-found: error
+  publish:
+    needs: [last, measure]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - uses: actions/download-artifact@v8
+        with:
+          name: page
+      - env:
+          NOW: ${{ needs.last.outputs.now }}
+        run: |
+          # The next run compares with what the page says, so nothing gets lost.
+          if [ "$(git rev-parse HEAD)" != "$NOW" ]; then echo "main has gone on"; exit; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add benchmarks/COMPARE.md docs/images/compare*.svg
+          git commit -m "$(sed -n '1s/^# //p' benchmarks/COMPARE.md)"
+          git push
