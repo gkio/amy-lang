@@ -439,15 +439,14 @@ all at once, instead of reading a name and looking it up. Numbers: eight digits 
 **What the reader guesses.** It expects a new line to have as many spaces in front as its depth calls for, and compares
 them instead of counting. Then the processor can go on with what follows before it knows where the last part ended. The
 length of a text it cannot compare, but the processor can guess it: [`amy_foresee`](ARCHITECTURE.md#decisions) took
-`twitter` from 1.98 to 1.45.
+`twitter` from 1.98 to 1.45, and texts of random lengths, where most guesses are wrong, from 3.97 to 3.50.
 
 **How Amy writes.** Texts are copied and searched for characters to escape in one pass, 16 bytes at a time. There is always
 spare room at the end, so that a number or a short text needs a single check. The shortest digits of a number take one wide
 multiplication in almost all cases.
 
 **Where it is behind.** Memory: while reading, Amy has a copy of the text, so it needs more than `serde_json`: 8.0 instead
-of 4.8 MiB for `citm_catalog`, and 14.0 instead of 8.7 for `canada`. Bun needs 46 and 54 MiB, Node 67 and 77. And where the
-lengths of texts are random, guesses are wrong most of the time.
+of 4.8 MiB for `citm_catalog`, and 14.0 instead of 8.7 for `canada`. Bun needs 46 and 54 MiB, Node 67 and 77.
 
 **Not the same rules.** Amy accepts comments and a comma after the last item, the others here do not. `simdjson`, `sonic`
 and `sonic-rs` were set up for speed as their documentation says.

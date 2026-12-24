@@ -36,6 +36,7 @@ Cycles for a byte of twitter / citm_catalog / canada, each entry on its own line
 | Amy | `amy_foresee`: the processor goes on with the length it expects, and does not wait for the one it computes | 2.41 / 1.18 / 2.94 | 1.46 / 0.97 / 2.91 |
 | Formatter | The code for line breaks is not part of the loop, which then has more registers | 1.45 / 0.97 / 3.00 | 1.41 / 0.89 / 2.72 |
 | Amy | `JSON.parse` uses `amy_foresee` as well | 1.97 / 1.00 / 3.04 | 1.45 / 1.00 / 3.02 |
+| Formatter | Before cutting, each array is looked at once instead of once for each part | 64.7 MB allocated for citm_catalog | 13.3 MB, 1 % less time |
 
 Version 8 and yyjson ran the same number of instructions, 9 for each byte of twitter, but yyjson 5.5 of them in a cycle
 and Amy 3.1. In Amy, each part started where the last one ended, and that had to be computed: load, compare, move from

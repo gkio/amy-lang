@@ -53,12 +53,16 @@ function formatParts(text: string, style: Style, part: i64): Formatted[] | null 
   const starts = [0]
   const around: u8[][] = [[]]
   const open: i64[] = []
+  // Most cuts are in the same array, and one look at it is enough.
+  let long = -1
   for (let i = 0; i < outlines.length; i++) {
     if (outlines[i].closed > open.length) return null
     for (let n = 0; n < outlines[i].closed; n++) open.pop()
     for (const start of outlines[i].opened) open.push(start)
     if (open.length == 0) return null
-    if (canCut(text, open[open.length - 1], style)) {
+    const inner = open[open.length - 1]
+    if (inner == long || canCut(text, inner, style)) {
+      long = inner
       const closers: u8[] = [0]
       for (const start of open) closers.push(text[start] + 2)
       starts.push(guesses[i + 1])
