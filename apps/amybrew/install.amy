@@ -1,0 +1,316 @@
+//! `install`: one formula with everything that it needs, from bottles. Until all of it is unpacked, checked and ready, nothing
+//! that anybody else can see has changed, and brew can still do all of it instead.
+import { readFolder, writeFile, writeOutput } from "fs"
+import { Settings, systemNumber } from "./settings"
+import { Packages, packagesAge } from "./packages"
+import { Json, Type } from "./json"
+import { Answer, Look, leave, isPlainName, LEAVE } from "./answer"
+import { Formula, formulaOf, closureOf } from "./formula"
+import { Bottle, bottleOf, sizeOf, unpack, prepare } from "./bottle"
+import { fetch, copyOf } from "./fetch"
+import { survey } from "./installed"
+import { isDeprecated, isDisabled } from "./search"
+import { foldersIn, isFromCore, linkedVersion, receipt, LINKED, OPT } from "./cellar"
+import {
+  Part, Action, measure, readableSize, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries,
+  lockFormulae, workFolder, cleanWork,
+} from "./keg"
+import {
+  Kind, entryAt, targetAt, environment, isLink, isTerminal, isWritable, makeFolders, nameOf, folderOf, readKey, realPath, removeEmptyFolder,
+  removeFile, renamePath, setInterruptible, today, unixTime, wait, readFirstLine,
+} from "./unix"
+
+export struct Wishes { dry: bool = false, asks: bool = true, formula: bool = false }
+
+export function install(settings: Settings, packages: Packages, names: string[], wishes: Wishes): Answer throws {
+  if (names.length != 1 || !isPlainName(names[0])) throw leave("only one formula by its name is done here")
+  const name = names[0]
+  if (!packages.hasFormula(name)) throw leave(`there is no formula ${name}`)
+  if (packages.hasCask(name) && !wishes.formula) throw leave(`there is a cask ${name} too`)
+  if (settings.updateAfter >= 0 && packagesAge(settings) > settings.updateAfter) throw leave("brew updates itself first")
+  if (entryAt(`${settings.cellar}/${name}`).kind != Kind.None) return try alreadyThere(settings, packages, name)
+  if (cleanupIsDue(settings)) throw leave("brew cleans up after this")
+
+  const needs = try closureOf(settings, packages, name)
+  if (!wishes.dry) {
+    const all = [name]
+    for (const need of needs) all.push(need)
+    try lockFormulae(settings, all, `brew install ${name}`)
+  }
+  const bottles: Bottle[] = []
+  for (const need of needs) if (try isMissing(settings, packages, need)) bottles.push(try choose(settings, packages, need, false))
+  bottles.push(try choose(settings, packages, name, true))
+  for (const one of try survey(settings, packages)) {
+    if (one.needs.some(need => bottles.some(bottle => bottle.formula.name == need))) throw leave(`${one.name} lacks something that comes with this`)
+  }
+  try packages.check()
+
+  const look = Look.of(settings)
+  const asks = wishes.asks && bottles.length > 1 && isTerminal(0) && settings.terminal
+  if (wishes.dry || asks) {
+    try fetch(settings, bottles.map(bottle => copyOf(bottle.manifest)))
+    if (wishes.dry) return { out: try planText(settings, look, bottles) }
+    try writeOutput(try planText(settings, look, bottles))
+    if (!asked(look)) return { status: 1 }
+  }
+  printError(look.headline(`Fetching downloads for: ${name}`))
+  const downloads = bottles.map(bottle => copyOf(bottle.manifest))
+  for (const bottle of bottles) downloads.push(copyOf(bottle.file))
+  try fetch(settings, downloads)
+  printError(`${look.green("✔︎")} Bottle ${name} (${bottles[bottles.length - 1].formula.version})`)
+  for (const bottle of bottles) if (!bottle.asked) printError(`${look.green("✔︎")} Bottle ${bottle.formula.name} (${bottle.formula.version})`)
+
+  const work = try workFolder(settings)
+  let caveats = ""
+  try {
+    makeReady(settings, packages, bottles, work)
+    caveats = caveatsOf(settings, look, `${work}/${name}/${bottles[bottles.length - 1].formula.version}`, name)
+  } catch (e) {
+    cleanWork(work)
+    throw e
+  }
+  if (bottles.length > 1 && !asks) try writeOutput(try planText(settings, look, bottles))
+  setInterruptible(false)
+  try {
+    makeFixedFolders(settings)
+    if (bottles.length > 2) {
+      writeOutput(`${look.title(`Installing dependencies for ${name}:`)} ${sentence(bottles.map(bottle => bottle.formula.name).filter(other => other != name))}\n`)
+    }
+    for (const bottle of bottles) {
+      if (!bottle.asked) writeOutput(`${look.title(`Installing ${name} dependency: ${bottle.formula.name} (${bottle.formula.version})`)}\n`)
+      else if (bottles.length > 1) writeOutput(`${look.title(`Installing ${name}`)}\n`)
+      writeOutput(`${look.headline(`Pouring ${bottle.file.name}`)}\n`)
+      writeOutput(`${putInPlace(settings, bottle, work)}\n`)
+    }
+  } catch (e) {
+    cleanWork(work)
+    throw e
+  }
+  cleanWork(work)
+  return { out: caveats }
+}
+
+/// What brew says if the newest version is there and linked. Anything else is for brew.
+function alreadyThere(settings: Settings, packages: Packages, name: string): Answer throws {
+  const formula = try formulaOf(packages, name)
+  const version = formula.version
+  if (!isFromCore(settings, name) || linkedVersion(settings, OPT, name) != version) throw leave(`another ${name} is installed`)
+  if (!formula.entry.has("keg_only_args") && linkedVersion(settings, LINKED, name) != version) throw leave(`${name} is not linked`)
+  if (!(try receipt(settings, name, version)).isTrue("installed_on_request")) throw leave(`${name} came for something else, and is asked for now`)
+  return { errors: `Warning: ${name} ${version} is already installed and up-to-date.\nTo reinstall ${version}, run:\n  brew reinstall ${name}\n` }
+}
+
+function isMissing(settings: Settings, packages: Packages, name: string): bool throws {
+  if (entryAt(`${settings.cellar}/${name}`).kind == Kind.None) return true
+  // ponytail: brew also takes an older version if the bottle was built with it; add that if many commands are left to brew here
+  if (!isFromCore(settings, name) || linkedVersion(settings, OPT, name) != (try formulaOf(packages, name)).version) throw leave(`${name} is there in another version`)
+  return false
+}
+
+/// A cleanup that brew does once a month after an installation.
+function cleanupIsDue(settings: Settings): bool {
+  if (!settings.cleanup) return false
+  const mark = entryAt(`${settings.cache}/.cleaned`)
+  if (mark.kind == Kind.None) { try { writeFile(`${settings.cache}/.cleaned`, "") } catch (e) { } return false }
+  return unixTime() - mark.modified / 1000000000 > 30 * 86400
+}
+
+/// The bottle of a formula, if it is one that needs nothing but to be unpacked, linked and noted.
+function choose(settings: Settings, packages: Packages, name: string, asked: bool): Bottle throws {
+  const formula = try formulaOf(packages, name)
+  const entry = formula.entry
+  const about = packages.aboutFormula(name)
+  if (about == null || about.incompatible || isDeprecated(about, today()) || isDisabled(about, today())) throw leave(`${name} is deprecated, disabled or not for this Mac`)
+  for (const key of ["post_install_steps", "service_args", "service_run_args", "service_name_args", "service_run_kwargs", "pour_bottle_args"]) {
+    if (entry.has(key)) throw leave(`${name} has ${key}`)
+  }
+  if (asked && (entry.has("caveats") || entry.has("keg_only_args"))) throw leave(`brew has advice about ${name}`)
+  const cellar = entry.textAt("bottle_cellar")
+  if (cellar != "" && cellar != ":any" && cellar != ":any_skip_relocation" && cellar != settings.cellar) throw leave(`the bottle of ${name} only works in ${cellar}`)
+  try checkRequirements(settings, name, entry)
+  const conflicts = entry.place("conflicts")
+  if (conflicts >= 0) for (const one of entry.items[conflicts].items) {
+    const other = one.type == Type.Text ? one.text : one.items[0].text
+    if (isLink(`${settings.prefix}/${LINKED}/${other}`)) throw leave(`${name} conflicts with ${other}`)
+  }
+  for (const other of [name]) if (isLink(`${settings.prefix}/opt/${other}`) || isLink(`${settings.prefix}/${LINKED}/${other}`)) throw leave(`there are old links to ${other}`)
+  for (const other of entry.textsAt("oldnames")) {
+    if (entryAt(`${settings.cellar}/${other}`).kind != Kind.None || isLink(`${settings.prefix}/opt/${other}`)) throw leave(`${name} is there as ${other}`)
+  }
+  for (const other of entry.textsAt("aliases")) if (entryAt(`${settings.prefix}/opt/${other}`).kind != Kind.None) throw leave(`opt/${other} is taken`)
+  if (!isWritable(settings.cellar) && entryAt(settings.cellar).kind != Kind.None || !isWritable(settings.prefix)) throw leave(`${settings.prefix} belongs to somebody else`)
+  return try bottleOf(settings, formula, try closureOf(settings, packages, name), asked)
+}
+
+/// Requirements such as `{":macos": [":ventura"]}`. What is only needed to build does not matter.
+function checkRequirements(settings: Settings, name: string, entry: Json) throws {
+  const at = entry.place("stable_dependencies")
+  if (at < 0) return
+  for (const item of entry.items[at].items) {
+    const what = item.type == Type.Text ? item.text : item.keys[0]
+    if (!what.startsWith(":") || what == ":macos" && item.type == Type.Text) continue
+    if (item.type == Type.Text) throw leave(`${name} needs ${what}`)
+    const words = item.items[0].type == Type.Text ? [item.items[0].text] : item.items[0].items.map(word => word.text)
+    if (words.some(word => word == ":build")) continue
+    const system = systemNumber(words[0].slice(1, words[0].length))
+    const fits = what == ":macos" && system > 0 && settings.system >= system || what == ":maximum_macos" && system >= settings.system
+      || what == ":arch" && words.some(word => word == ":arm64")
+    if (!fits) throw leave(`${name} needs ${what} ${words.join(" ")}`)
+  }
+}
+
+/// Unpacks everything at the same time, and makes sure that all of it can go to its place.
+function makeReady(settings: Settings, packages: Packages, bottles: Bottle[], work: string) throws {
+  const running: i64[] = []
+  for (const bottle of bottles) running.push(try unpack(settings, bottle, work))
+  let failed = false
+  for (const id of running) if (wait(id) != 0) failed = true
+  if (failed) throw leave("a bottle could not be unpacked")
+  const brew = try brewVersion(settings)
+  const time = unixTime()
+  const taken = new Map<string, bool>()
+  for (const bottle of bottles) {
+    const name = bottle.formula.name
+    const root = `${work}/${name}/${bottle.formula.version}`
+    const parts = try prepare(settings, packages, bottle, root, time, brew)
+    if (bottle.kegOnly) continue
+    for (const step of try planLinks(settings, root, `${settings.cellar}/${name}/${bottle.formula.version}`, parts)) {
+      // Two of them can share a folder, but not a file.
+      if (step.action != Action.Link || targetAt(step.from.replaceAll(settings.cellar, work)).kind == Kind.Folder) continue
+      if (taken.has(step.path)) throw leave(`two formulae want ${step.path}`)
+      taken.set(step.path, true)
+    }
+  }
+}
+
+/// Such as 7.0.22-30-g56fb96c, from where brew keeps it.
+function brewVersion(settings: Settings): string throws {
+  const git = `${settings.repository}/.git`
+  const head = readFirstLine(`${git}/HEAD`)
+  const commit = head.startsWith("ref: ") ? readFirstLine(`${git}/${head.slice(5, head.length)}`) : head
+  const version = commit == "" ? "" : readFirstLine(`${git}/describe-cache/${commit}`)
+  if (version == "") throw leave("the version of brew is not known")
+  return version
+}
+
+/// Moves a keg to the Cellar and links it. If that fails, it is gone again.
+function putInPlace(settings: Settings, bottle: Bottle, work: string): string throws {
+  const name = bottle.formula.name
+  const version = bottle.formula.version
+  const keg = `${settings.cellar}/${name}/${version}`
+  try makeFolders(folderOf(keg))
+  try renamePath(`${work}/${name}/${version}`, keg)
+  const parts = try partsOf(keg)
+  try {
+    setLink(`${settings.prefix}/opt/${name}`, keg)
+    for (const alias of bottle.formula.entry.textsAt("aliases")) setLink(`${settings.prefix}/opt/${alias}`, keg)
+    if (!bottle.kegOnly) {
+      link(settings, planLinks(settings, keg, keg, parts))
+      setLink(`${settings.prefix}/${LINKED}/${name}`, keg)
+    }
+  } catch (e) {
+    try unlinkFiles(settings, keg, parts)
+    for (const folder of [OPT, LINKED]) for (const other of namesFor(`${settings.prefix}/${folder}`, keg)) try removeFile(`${settings.prefix}/${folder}/${other}`)
+    try renamePath(keg, `${work}/${name}/${version}`)
+    removeEmptyFolder(folderOf(keg))
+    throw new Error(`${name} could not be linked, and was taken away again: ${e.message}`, "LINK")
+  }
+  forgetLibraries(settings, keg)
+  return `${settings.emoji ? `${environment("HOMEBREW_INSTALL_BADGE") ?? "🍺"}  ` : ""}${keg}: ${measure(keg, parts)}`
+}
+
+// ---- What the user reads ----
+
+function planText(settings: Settings, look: Look, bottles: Bottle[]): string throws {
+  const last = bottles[bottles.length - 1]
+  let text = `${look.headline("Would install 1 formula:")}\n${last.formula.name} ${last.formula.version} (${readableSize(try sizeOf(settings, last))})\n`
+  const count = bottles.length - 1
+  if (count == 0) return text
+  text += `${look.headline(`Would install ${count} ${count == 1 ? "dependency" : "dependencies"} for ${last.formula.name}:`)}\n`
+  let width = 0
+  for (const bottle of bottles) if (!bottle.asked && bottle.formula.name.length > width) width = bottle.formula.name.length
+  for (const bottle of bottles) {
+    if (bottle.asked) continue
+    text += `${bottle.formula.name}${" ".repeat(width - bottle.formula.name.length)}${count == 1 ? " " : "  "}${bottle.formula.version}\n`
+  }
+  return text
+}
+
+/// Whether the user presses y.
+function asked(look: Look): bool {
+  print(look.headline("Do you want to proceed with the installation? [y/n]"))
+  while (true) {
+    const key = readKey()
+    if (key == "y" || key == "Y") return true
+    if (key == "n" || key == "N" || key == 27 || key < 5) return false
+    print("Invalid input. Please press 'y' to proceed, or 'n' to abort.")
+  }
+}
+
+function sentence(names: string[]): string {
+  let text = ""
+  for (let i = 0; i < names.length; i++) text += i == 0 ? names[i] : i + 1 == names.length ? ` and ${names[i]}` : `, ${names[i]}`
+  return text
+}
+
+/// What brew says about completions, and an error if a program would not be the one that the shell finds: brew explains that.
+function caveatsOf(settings: Settings, look: Look, root: string, name: string): string throws {
+  const path = (environment("PATH") ?? "").split(":")
+  for (const folder of ["bin", "sbin"]) for (const program of filesIn(`${root}/${folder}`)) {
+    for (const place of path) {
+      if (place == `${settings.prefix}/bin` || place == `${settings.prefix}/sbin`) break
+      if (isProgram(`${place}/${program}`)) throw leave(`${place}/${program} comes first`)
+    }
+  }
+  const shell = nameOf(environment("SHELL") ?? "")
+  const known = ["bash", "zsh", "fish", "pwsh"]
+  const shells = known.some(other => other == shell) ? [shell] : known
+  let text = ""
+  let some = false
+  for (const one of shells) {
+    const found = completionsFor(settings, root, one)
+    if (found == "") continue
+    some = true
+    if (path.some(place => isProgram(`${place}/${one}`))) text += found
+  }
+  // Without the variable, brew looks which shell has started it.
+  if (some && shell == "") throw leave("it is not known which shell the user has")
+  const lisp = `share/emacs/site-lisp/${name}`
+  if (filesIn(`${root}/${lisp}`).some(file => file.endsWith(".el") || file.endsWith(".elc"))) {
+    text += `Emacs Lisp files have been installed to:\n  ${settings.prefix}/share/emacs/site-lisp/${name}\n`
+  }
+  return text == "" ? "" : `${look.title("Caveats")}\n${text}`
+}
+
+function completionsFor(settings: Settings, root: string, shell: string): string {
+  const has = (folder: string) => filesIn(`${root}/${folder}`).length > 0
+  switch (shell) {
+    case "bash": return has("etc/bash_completion.d") ? `Bash completion has been installed to:\n  ${settings.prefix}/etc/bash_completion.d\n` : ""
+    case "pwsh": return has("share/pwsh/completions") ? `PowerShell completion has been installed to:\n  ${settings.prefix}/share/pwsh/completions\n` : ""
+    case "zsh": {
+      const files = filesIn(`${root}/share/zsh/site-functions`)
+      const what: string[] = []
+      if (files.some(file => file.startsWith("_"))) what.push("completions")
+      if (files.some(file => !file.startsWith("_"))) what.push("functions")
+      return what.length == 0 ? "" : `zsh ${what.join(" and ")} have been installed to:\n  ${settings.prefix}/share/zsh/site-functions\n`
+    }
+    default: {
+      const completions = has("share/fish/vendor_completions.d")
+      const functions = has("share/fish/vendor_functions.d")
+      if (!completions && !functions) return ""
+      let text = `fish ${completions ? "completions" : ""}${completions && functions ? " and " : ""}${functions ? "functions" : ""} have been installed to:\n`
+      if (completions) text += `  ${settings.prefix}/share/fish/vendor_completions.d\n`
+      if (functions) text += `  ${settings.prefix}/share/fish/vendor_functions.d\n`
+      return text
+    }
+  }
+}
+
+function filesIn(folder: string): string[] {
+  try { return readFolder(folder).map(entry => entry.name) } catch (e) { return [] }
+}
+
+function isProgram(path: string): bool {
+  const entry = targetAt(path)
+  return entry.kind == Kind.File && (entry.mode & 0o111) != 0
+}

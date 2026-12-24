@@ -1,0 +1,85 @@
+//! What a command says, and how it looks in a terminal. Nothing is written before the whole answer is known, so that a command
+//! can still be left to brew until its end.
+import { Settings } from "./settings"
+
+export struct Answer { out: string = "", errors: string = "", status: i64 = 0 }
+
+/// The code of an error that means: brew has to do this.
+export const LEAVE = "LEAVE"
+
+/// Leaves the whole command to brew. The reason is shown with `AMYBREW_EXPLAIN=1`.
+export function leave(reason: string): Error { return new Error(reason, LEAVE) }
+
+/// Whether a name can be looked up as it is. Paths, addresses, taps and capital letters are for brew.
+export function isPlainName(name: string): bool {
+  if (name == "" || name[0] == "-" || name[0] == ".") return false
+  for (const c of name.bytes()) {
+    if (!(c >= "a" && c <= "z" || c >= "0" && c <= "9" || c == "@" || c == "+" || c == "." || c == "_" || c == "-")) return false
+  }
+  return true
+}
+
+/// How brew paints. Without a terminal every method returns the text as it is.
+export struct Look {
+  color: bool
+  terminal: bool
+  emoji: bool
+  width: i64
+
+  static of(settings: Settings): Look {
+    return { color: settings.color, terminal: settings.terminal, emoji: settings.emoji, width: settings.width }
+  }
+
+  code(number: string): string { return this.color ? `\x1b[${number}m` : "" }
+  bold(text: string): string { return `${this.code("1")}${text}${this.code("0")}` }
+  green(text: string): string { return `${this.code("32")}${text}${this.code("0")}` }
+  yellow(text: string): string { return `${this.code("33")}${text}${this.code("0")}` }
+  red(text: string): string { return `${this.code("31")}${text}${this.code("0")}` }
+  headline(text: string): string { return `${this.code("34")}==>${this.code("0")} ${this.bold(text)}` }
+  /// The kind of headline that starts something new.
+  title(text: string): string { return `${this.code("32")}==>${this.code("0")} ${this.bold(text)}` }
+
+  /// A package with the marks that say whether it is installed and whether it still should be.
+  package(name: string, installed: bool, deprecated: bool, disabled: bool, incompatible: bool): string {
+    if (!this.terminal) return name
+    let text = name
+    if (installed) {
+      text = this.emoji ? `${this.code("1")}${name} ${this.green("✔")}${this.code("0")}`
+        : this.green(`${this.code("1")}${name} (installed)${this.code("0")}`)
+    }
+    return disabled ? `${text} ${this.red("(disabled)")}` : incompatible ? `${text} ${this.red("(incompatible)")}`
+      : deprecated ? `${text} ${this.yellow("(deprecated)")}` : text
+  }
+
+  /// The texts below each other in as many columns as fit.
+  columns(texts: string[]): string {
+    let most = 0
+    for (const text of texts) if (shownLength(text) > most) most = shownLength(text)
+    const fitting = this.terminal ? (this.width + 2) / (most + 2) : 1
+    if (texts.length == 0 || fitting < 2) return `${texts.join("\n")}\n`
+    const rows = (texts.length + fitting - 1) / fitting
+    const columns = (texts.length + rows - 1) / rows
+    const width = (this.width + 2) / columns - 2
+    let out = ""
+    for (let row = 0; row < rows; row++) {
+      for (let i = row; i < texts.length; i += rows) {
+        out += texts[i]
+        if (i + rows < texts.length) out += " ".repeat(width - shownLength(texts[i]) + 2)
+      }
+      out += "\n"
+    }
+    return out
+  }
+}
+
+/// How many characters are seen, without those that only change the colour.
+export function shownLength(text: string): i64 {
+  let count = 0
+  let hidden = false
+  for (const c of text.bytes()) {
+    if (c == 27) hidden = true
+    else if (hidden) { if (c == "m") hidden = false }
+    else if ((c & 0xc0) != 0x80) count += 1
+  }
+  return count
+}

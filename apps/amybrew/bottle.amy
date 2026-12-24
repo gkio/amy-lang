@@ -1,0 +1,263 @@
+//! A bottle: a formula that Homebrew has built. Makes one ready in a folder of its own, where it can still be thrown away.
+import { readFile, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Packages, packagesPath } from "./packages"
+import { Json, Type, parseJson, pretty, copyOf } from "./json"
+import { leave } from "./answer"
+import { Formula, formulaOf, needsOf, Use } from "./formula"
+import { Download } from "./fetch"
+import { relink, Linkage } from "./macho"
+import { Part, partsOf } from "./keg"
+import { versionOf } from "./version"
+import { Kind, entryAt, linkTarget, makeLink, removeFile, setMode, relativePath, folderOf, nameOf, start, isLink } from "./unix"
+
+/// Where Homebrew builds its bottles.
+const BUILT_IN = "/opt/homebrew"
+
+export struct Bottle {
+  formula: Formula
+  /// Whether the user asked for it, and not only something else.
+  asked: bool
+  /// Everything that it needs to run.
+  needs: string[]
+  file: Download
+  manifest: Download
+  kegOnly: bool
+}
+
+export function bottleOf(settings: Settings, own formula: Formula, own needs: string[], asked: bool): Bottle throws {
+  const entry = formula.entry
+  const rebuild = entry.numberAt("bottle_rebuild")
+  const tag = entry.has("bottle_tag") ? withoutColon(entry.textAt("bottle_tag")) : settings.tag
+  const name = formula.name
+  const place = `https://ghcr.io/v2/homebrew/core/${name.replaceAll("@", "/").replaceAll("+", "x")}`
+  const sum = entry.textAt("bottle_checksum")
+  const manifestSum = entry.textAt("bottle_manifest_checksum")
+  if (sum.length != 64 || manifestSum.length != 64) throw leave(`there is no bottle of ${name}`)
+  const version = rebuild > 0 ? `${formula.version}-${rebuild}` : formula.version
+  const file: Download = {
+    url: `${place}/blobs/sha256:${sum}`, sum, name: `${name}--${formula.version}.${tag}.bottle${rebuild > 0 ? `.${rebuild}` : ""}.tar.gz`,
+    link: `${name}--${formula.version}`,
+  }
+  const manifest: Download = {
+    url: `${place}/manifests/sha256:${manifestSum}`, sum: manifestSum, name: `${name}-${version}.bottle_manifest.json`,
+    link: `${name}_bottle_manifest--${version}`,
+  }
+  const kegOnly = entry.has("keg_only_args")
+  return { formula, asked, needs, file, manifest, kegOnly }
+}
+
+function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
+
+/// What Homebrew wrote about a bottle when it built it.
+struct Notes { tab: Json, supplement: Json, size: i64 }
+
+function notesOf(settings: Settings, bottle: Bottle): Notes throws {
+  const manifest = try parseJson(try readFile(bottle.manifest.path(settings)))
+  const at = manifest.place("annotations")
+  const tab = at < 0 ? "" : manifest.items[at].textAt("sh.brew.tab")
+  if (tab == "") throw leave(`the bottle of ${bottle.formula.name} does not say how it was built`)
+  const more = manifest.items[at].textAt("sh.brew.sbom.supplement")
+  return {
+    tab: try parseJson(tab), supplement: more == "" ? Json.object() : try parseJson(more),
+    size: parseInt(manifest.items[at].textAt("sh.brew.bottle.size")) ?? 0,
+  }
+}
+
+/// How many bytes the download has.
+export function sizeOf(settings: Settings, bottle: Bottle): i64 throws { return (try notesOf(settings, bottle)).size }
+
+/// Starts to unpack a bottle into a folder.
+export function unpack(settings: Settings, bottle: Bottle, folder: string): i64 throws {
+  return try start(["/usr/bin/tar", "--extract", "--no-same-owner", "--file", bottle.file.path(settings), "--directory", folder])
+}
+
+/// Gives an unpacked keg the paths of this Homebrew and the papers that brew wants to see. Leaves the command to brew if there is
+/// anything in it that only brew can do. `time` is when it is installed, in seconds since 1970, and `brew` the version of brew.
+export function prepare(settings: Settings, packages: Packages, bottle: Bottle, root: string, time: i64, brew: string): Part[] throws {
+  const name = bottle.formula.name
+  const home = `${settings.cellar}/${name}/${bottle.formula.version}`
+  if (entryAt(root).kind != Kind.Folder) throw leave(`the bottle of ${name} has another version in it`)
+  const notes = try notesOf(settings, bottle)
+  for (const key of ["built_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw leave(`the bottle of ${name} has its own ${key}`)
+  if (!notes.tab.has("changed_files") || !notes.tab.has("linkage_files")) throw leave(`the bottle of ${name} does not say which files have paths in them`)
+  if (entryAt(`${root}/.bottle`).kind != Kind.None) throw leave(`${name} has settings for etc or var`)
+  const parts = try partsOf(root)
+  for (const part of parts) {
+    if (part.entry.kind == Kind.Link) try turn(settings, root, home, part.path)
+    if (bottle.asked && !part.path.includes("/") && part.path.endsWith(".plist")) throw leave(`${name} has a service`)
+  }
+  for (const path of notes.tab.textsAt("changed_files")) try replaceText(settings, `${root}/${path}`)
+  if (bottle.formula.entry.has("bottle_cellar")) {
+    for (const path of notes.tab.textsAt("linkage_files")) try connect(settings, bottle, root, home, path)
+  }
+  try writePapers(settings, packages, bottle, notes, root, time, brew)
+  return try partsOf(root)
+}
+
+/// A link to a place in the Homebrew where the bottle was built, or in this one, becomes one that starts at its own folder.
+function turn(settings: Settings, root: string, home: string, path: string) throws {
+  const target = linkTarget(`${root}/${path}`) ?? ""
+  if (target.includes("@@HOMEBREW")) throw leave(`${path} leads to an unusual place`)
+  if (!target.startsWith("/")) return
+  const end = target.startsWith(`${BUILT_IN}/Cellar/`) ? `${settings.cellar}/${target.slice(BUILT_IN.length + 8, target.length)}`
+    : target.startsWith(`${BUILT_IN}/`) ? `${settings.prefix}/${target.slice(BUILT_IN.length + 1, target.length)}`
+    : target.startsWith(`${settings.prefix}/`) ? target : ""
+  if (end == "") return
+  try removeFile(`${root}/${path}`)
+  try makeLink(relativePath(folderOf(`${home}/${path}`), end), `${root}/${path}`)
+}
+
+function replaceText(settings: Settings, path: string) throws {
+  const entry = entryAt(path)
+  if (entry.kind != Kind.File) throw leave(`${path} is no file`)
+  const old = try readFile(path)
+  if (!old.includes("@@HOMEBREW_")) return
+  const text = filled(settings, old)
+  if (text.includes("@@HOMEBREW_")) throw leave(`${path} needs a path that only brew knows`)
+  try setMode(path, entry.mode | 0o200)
+  try writeFile(path, text)
+  try setMode(path, entry.mode)
+}
+
+function filled(settings: Settings, text: string): string {
+  return text.replaceAll("@@HOMEBREW_PREFIX@@", settings.prefix).replaceAll("@@HOMEBREW_CELLAR@@", settings.cellar)
+    .replaceAll("@@HOMEBREW_REPOSITORY@@", settings.repository).replaceAll("@@HOMEBREW_LIBRARY@@", `${settings.repository}/Library`)
+}
+
+/// Gives a program or library the paths of the libraries here, and makes sure that this is all that brew would do.
+function connect(settings: Settings, bottle: Bottle, root: string, home: string, path: string) throws {
+  const file = `${root}/${path}`
+  const entry = entryAt(file)
+  if (entry.kind != Kind.File || entry.links > 1) throw leave(`${path} is no file of its own`)
+  try setMode(file, entry.mode | 0o200)
+  const linkage = try relink(file, name => name.startsWith("@@HOMEBREW_") ? filled(settings, name) : null)
+  try setMode(file, entry.mode)
+  if (linkage.unsigned) throw leave(`${path} has an unusual signature`)
+  const name = bottle.formula.name
+  if (linkage.id != "" && !linkage.id.startsWith("/usr/lib/swift/libswift") && linkage.id != `${settings.prefix}/opt/${name}/${folderOf(path)}/${nameOf(linkage.id)}`) {
+    throw leave(`${path} has the name ${linkage.id}`)
+  }
+  for (const library of linkage.libraries) {
+    if (library.startsWith("@")) continue
+    if (!library.startsWith("/")) throw leave(`${path} loads ${library}`)
+    const owner = ownerOf(settings, library)
+    if (owner != "" && owner != name && !bottle.needs.some(need => need == owner)) throw leave(`${path} loads ${library}, which ${name} does not ask for`)
+  }
+  for (let i = 0; i < linkage.folders.length; i++) {
+    const folder = linkage.folders[i]
+    if (linkage.folders.indexOf(folder) != i) throw leave(`${path} looks into ${folder} twice`)
+    if (folder.startsWith(`${settings.cellar}/`) && !folder.startsWith(`${home}/`) || folder.startsWith("/tmp") || folder.startsWith("/private/tmp") && !folder.startsWith(settings.prefix)) {
+      throw leave(`${path} looks into ${folder}`)
+    }
+  }
+}
+
+/// The formula that a path in `opt` or in the Cellar belongs to, or "".
+function ownerOf(settings: Settings, path: string): string {
+  for (const folder of [`${settings.prefix}/opt/`, `${settings.cellar}/`]) {
+    if (path.startsWith(folder)) return path.slice(folder.length, path.indexOf("/", folder.length) ?? path.length)
+  }
+  return ""
+}
+
+/// The receipt, in the order of brew, and the list of everything in the package with who installed it.
+function writePapers(settings: Settings, packages: Packages, bottle: Bottle, notes: Notes, root: string, time: i64, brew: string) throws {
+  const entry = bottle.formula.entry
+  const paper = Json.object()
+  paper.set("homebrew_version", Json.of(notes.tab.textAt("homebrew_version")))
+  paper.set("used_options", Json.list())
+  paper.set("unused_options", Json.list())
+  paper.set("built_as_bottle", Json.bool(true))
+  paper.set("poured_from_bottle", Json.bool(true))
+  paper.set("loaded_from_api", Json.bool(true))
+  paper.set("loaded_from_internal_api", Json.bool(true))
+  paper.set("installed_on_request", Json.bool(bottle.asked))
+  for (const key of ["changed_files", "linkage_files", "binary_relocation_files"]) copyInto(paper, notes.tab, key)
+  paper.set("time", Json.number(time))
+  paper.set("source_modified_time", Json.number(notes.tab.numberAt("source_modified_time")))
+  copyInto(paper, notes.tab, "stdlib")
+  copyInto(paper, notes.tab, "compiler")
+  paper.set("aliases", listOf(entry.textsAt("aliases")))
+  paper.set("runtime_dependencies", try needsAsJson(settings, packages, bottle))
+  const versions = Json.object()
+  versions.set("stable", Json.of(versionOf(bottle.formula.version)))
+  versions.set("head", Json.nothing())
+  versions.set("version_scheme", Json.number(entry.numberAt("version_scheme")))
+  versions.set("compatibility_version", Json.nothing())
+  const source = Json.object()
+  source.set("spec", Json.of("stable"))
+  source.set("versions", versions)
+  source.set("path", Json.of(packagesPath(settings)))
+  source.set("tap_git_head", Json.nothing())
+  source.set("tap", Json.of("homebrew/core"))
+  paper.set("source", source)
+  paper.set("arch", Json.of("arm64"))
+  copyInto(paper, notes.tab, "built_on")
+  try writeFile(`${root}/INSTALL_RECEIPT.json`, pretty(paper))
+
+  const list = `${root}/sbom.spdx.json`
+  const there = entryAt(list)
+  if (there.kind != Kind.File) return
+  const sbom = try parseJson(try readFile(list))
+  const about = sbom.place("creationInfo")
+  if (about < 0) return
+  sbom.items[about].set("created", Json.of(timeText(time)))
+  sbom.items[about].set("creators", listOf([`Tool: https://github.com/Homebrew/brew@${brew}`]))
+  for (const key of ["documentDescribes", "packages", "relationships"]) {
+    const to = sbom.place(key)
+    const from = notes.supplement.place(key)
+    if (to < 0 || from < 0 || sbom.items[to].type != Type.List) continue
+    for (const item of notes.supplement.items[from].items) sbom.items[to].items.push(copyOf(item))
+  }
+  try setMode(list, there.mode | 0o200)
+  try writeFile(list, pretty(sbom))
+  try setMode(list, there.mode)
+}
+
+function copyInto(to: Json, from: Json, key: string) {
+  const at = from.place(key)
+  if (at >= 0) to.set(key, copyOf(from.items[at]))
+}
+
+function listOf(texts: string[]): Json {
+  const list = Json.list()
+  for (const text of texts) list.items.push(Json.of(text))
+  return list
+}
+
+/// What the receipt says about everything that is needed to run.
+function needsAsJson(settings: Settings, packages: Packages, bottle: Bottle): Json throws {
+  const direct = (try needsOf(settings, bottle.formula.entry)).map(need => need.name)
+  const list = Json.list()
+  for (const name of bottle.needs) {
+    const formula = try formulaOf(packages, name)
+    const item = Json.object()
+    item.set("full_name", Json.of(name))
+    item.set("version", Json.of(versionOf(formula.version)))
+    item.set("revision", Json.number(formula.entry.numberAt("revision")))
+    if (formula.entry.has("bottle_checksum")) item.set("bottle_rebuild", Json.number(formula.entry.numberAt("bottle_rebuild")))
+    item.set("pkg_version", Json.of(formula.version))
+    item.set("declared_directly", Json.bool(direct.some(other => other == name)))
+    if (formula.entry.has("compatibility_version")) item.set("compatibility_version", Json.number(formula.entry.numberAt("compatibility_version")))
+    list.items.push(item)
+  }
+  return list
+}
+
+/// Such as 2026-12-25T09:30:00Z.
+export function timeText(time: i64): string {
+  const day = time / 86400
+  const rest = time % 86400
+  // Years that start in March have their leap day at the end. An era has 400 years.
+  const z = day + 719468
+  const era = z / 146097
+  const ofEra = z % 146097
+  const year = (ofEra - ofEra / 1460 + ofEra / 36524 - ofEra / 146096) / 365
+  const ofYear = ofEra - (365 * year + year / 4 - year / 100)
+  const month = (5 * ofYear + 2) / 153
+  const calendar = month < 10 ? month + 3 : month - 9
+  return `${year + era * 400 + (calendar < 3 ? 1 : 0)}-${two(calendar)}-${two(ofYear - (153 * month + 2) / 5 + 1)}T${two(rest / 3600)}:${two(rest / 60 % 60)}:${two(rest % 60)}Z`
+}
+
+function two(number: i64): string { return number < 10 ? `0${number}` : number.toString() }

@@ -1,0 +1,86 @@
+//! Downloads into the cache of brew, under the names that brew gives them, so that each of the two finds what the other has.
+import { exists } from "fs"
+import { Settings } from "./settings"
+import { sha256, sha256OfText } from "./verify"
+import { run, makeFolders, makeLink, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
+
+/// `sum` is the SHA-256 that it has to have. `name` is how brew calls the file, and `link` the short name for it.
+export struct Download {
+  url: string
+  sum: string
+  name: string
+  link: string
+
+  path(settings: Settings): string { return `${settings.cache}/downloads/${sha256OfText(this.url)}--${this.name}` }
+}
+
+/// Loads what is not there yet, everything at the same time. Nothing gets its name before its sum is right.
+export function fetch(settings: Settings, downloads: Download[]) throws {
+  try makeFolders(`${settings.cache}/downloads`)
+  const missing: Download[] = []
+  for (const one of downloads) {
+    const path = one.path(settings)
+    if (exists(path)) {
+      if (try sha256(path) == one.sum) continue
+      // Somebody was interrupted, or the disk has lost something. It is loaded again.
+      try removeFile(path)
+    }
+    // An earlier download may have come to its end without getting its name.
+    if (isRight(settings, one)) { try renamePath(partOf(path), path); continue }
+    missing.push(copyOf(one))
+  }
+  if (missing.length > 0) {
+    // What is left of an interrupted download goes on where it was. If that does not work out, it starts again.
+    const status = try load(settings, missing)
+    if (status != 0 || missing.some(one => !isRight(settings, one))) {
+      for (const one of missing) if (!isRight(settings, one) && exists(partOf(one.path(settings)))) try removeFile(partOf(one.path(settings)))
+      const rest: Download[] = []
+      for (const one of missing) if (!isRight(settings, one)) rest.push(copyOf(one))
+      const again = try load(settings, rest)
+      if (again != 0) throw new Error("Download failed. Nothing was changed.", "DOWNLOAD")
+    }
+    for (const one of missing) {
+      const part = partOf(one.path(settings))
+      const sum = try sha256(part)
+      if (sum != one.sum) {
+        try removeFile(part)
+        throw new Error(`SHA-256 mismatch\nExpected: ${one.sum}\n  Actual: ${sum}\n     URL: ${one.url}\nNothing was changed.`, "SUM")
+      }
+      try renamePath(part, one.path(settings))
+    }
+  }
+  for (const one of downloads) try shorten(settings, one)
+}
+
+/// Brew takes files that end like this for unfinished ones, and deletes old ones.
+function partOf(path: string): string { return `${path}.amybrew.incomplete` }
+
+function isRight(settings: Settings, one: Download): bool {
+  try { return sha256(partOf(one.path(settings))) == one.sum } catch (e) { return false }
+}
+
+function load(settings: Settings, downloads: Download[]): i64 throws {
+  // One process for all, so that they share connections. The word after `Bearer` is what GitHub gives to everybody.
+  const words = [
+    "/usr/bin/curl", "--disable", "--fail", "--location", "--proto", "=https", "--silent", "--show-error", "--retry", "3",
+    "--connect-timeout", "15", "--parallel", "--parallel-max", "16", "--continue-at", "-",
+    "--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*", "--header", "Authorization: Bearer QQ==",
+  ]
+  for (const one of downloads) {
+    words.push("--output")
+    words.push(partOf(one.path(settings)))
+    words.push(one.url)
+  }
+  return try run(words)
+}
+
+/// The short name in the cache. Without it brew takes the file for something that nobody uses, and deletes it.
+function shorten(settings: Settings, one: Download) throws {
+  const link = `${settings.cache}/${one.link}`
+  const target = `downloads/${sha256OfText(one.url)}--${one.name}`
+  if (linkTarget(link) == target) return
+  if (entryAt(link).kind != Kind.None) try removeFile(link)
+  try makeLink(target, link)
+}
+
+export function copyOf(one: Download): Download { return { url: one.url, sum: one.sum, name: one.name, link: one.link } }

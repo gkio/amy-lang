@@ -1,0 +1,66 @@
+//! What a formula needs, as brew reads it from the packages.
+import { Settings, systemNumber } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type } from "./json"
+import { leave } from "./answer"
+
+/// A formula in the version that Homebrew offers. `version` has the revision, such as `1.25.0_2`.
+export struct Formula { name: string, version: string, entry: Json }
+
+export function formulaOf(packages: Packages, name: string): Formula throws {
+  const entry = try packages.formula(name)
+  if (entry == null) throw leave(`there is no formula ${name}`)
+  const revision = entry.numberAt("revision")
+  const version = entry.textAt("stable_version")
+  return { name: name.clone(), version: revision > 0 ? `${version}_${revision}` : version, entry }
+}
+
+export enum Use { Run, Build, Test }
+
+export struct Need { name: string, use: Use }
+
+/// The other formulae that a formula asks for itself, in brew's order. Something that macOS has is not among them.
+export function needsOf(settings: Settings, entry: Json): Need[] throws {
+  const needs: Need[] = []
+  const at = entry.place("stable_dependencies")
+  if (at >= 0) for (const item of entry.items[at].items) {
+    const name = item.type == Type.Text ? item.text : item.keys[0]
+    if (name.startsWith(":")) continue
+    needs.push({ name, use: item.type == Type.Text ? Use.Run : try useOf(item.items[0]) })
+  }
+  const from = entry.place("stable_uses_from_macos")
+  if (from >= 0) for (const item of entry.items[from].items) {
+    const what = item.items[0]
+    const since = item.items.length > 1 ? item.items[1].textAt(":since") : ""
+    // The system has it, unless it is older than the one that brought it.
+    if (since == "" || settings.system >= systemNumber(since.slice(1, since.length))) continue
+    needs.push({ name: what.type == Type.Text ? what.text : what.keys[0], use: what.type == Type.Text ? Use.Run : try useOf(what.items[0]) })
+  }
+  return needs
+}
+
+/// What `":build"` or `[":build", ":test"]` means.
+function useOf(tags: Json): Use throws {
+  const words = tags.type == Type.List ? tags.items.map(item => item.text) : [tags.text]
+  if (words.some(word => word == ":build")) return Use.Build
+  if (words.some(word => word == ":test")) return Use.Test
+  if (words.some(word => word != ":no_linkage" && word != ":recommended")) throw leave(`a dependency is ${words.join(" ")}`)
+  return Use.Run
+}
+
+/// Everything a formula needs to run, each before what needs it, as `Dependency.expand` of brew has it.
+export function closureOf(settings: Settings, packages: Packages, name: string): string[] throws {
+  const found: string[] = []
+  try collect(settings, packages, name, [], found)
+  return found
+}
+
+function collect(settings: Settings, packages: Packages, name: string, above: string[], found: string[]) throws {
+  const inside = above.map(other => other)
+  inside.push(name)
+  for (const need of try needsOf(settings, (try formulaOf(packages, name)).entry)) {
+    if (need.use != Use.Run || inside.some(other => other == need.name) || found.some(other => other == need.name)) continue
+    try collect(settings, packages, need.name, inside, found)
+    if (!found.some(other => other == need.name)) found.push(need.name.clone())
+  }
+}

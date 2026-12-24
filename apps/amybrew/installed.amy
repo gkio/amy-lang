@@ -1,0 +1,162 @@
+//! What is installed, why, and what it needs: who would miss a formula, and which formulae nobody needs any more.
+import { readFile, readFolder } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type, parseJson } from "./json"
+import { leave } from "./answer"
+import { needsOf, formulaOf, Use } from "./formula"
+import { comparePackages } from "./version"
+import { racks, receipt, tapOf, linkedVersion, foldersIn, caskVersion, OPT } from "./cellar"
+
+/// The version of a formula that others use.
+export struct Installed {
+  name: string
+  versions: string[]
+  version: string
+  /// Whether it is one of Homebrew's own, and not from another tap.
+  core: bool
+  /// `false` if it only came because something else needed it.
+  asked: bool
+  poured: bool
+  /// What its receipt says it needs, also through others.
+  needs: string[]
+  /// What it asks for itself, now or when it was installed.
+  direct: string[]
+  /// What it asks for to be built, and whether that is known for certain.
+  builds: string[]
+  certain: bool
+}
+
+/// Every installed formula, by name.
+export function survey(settings: Settings, packages: Packages): Installed[] throws {
+  const found: Installed[] = []
+  for (const rack of racks(settings)) {
+    const linked = linkedVersion(settings, OPT, rack.name)
+    let version = linked
+    if (version == "") for (const other of rack.versions) if (version == "" || comparePackages(other, version) > 0) version = other
+    const paper = try receipt(settings, rack.name, version)
+    const list = paper.place("runtime_dependencies")
+    if (list < 0 || paper.items[list].type != Type.List) throw leave(`${rack.name} was installed long ago, and does not say what it needs`)
+    const needs = paper.items[list].items.map(item => currentName(packages, lastPart(item.textAt("full_name"))))
+    const tap = tapOf(paper)
+    const core = (tap == "" || tap == "homebrew/core") && packages.hasFormula(rack.name)
+    const poured = paper.isTrue("poured_from_bottle")
+    const builds: string[] = []
+    const direct: string[] = []
+    const items = paper.items[list].items
+    for (let i = 0; i < items.length; i++) if (items[i].isTrue("declared_directly")) direct.push(needs[i])
+    if (core) for (const need of try needsOf(settings, (try formulaOf(packages, rack.name)).entry)) {
+      if (need.use == Use.Build) builds.push(need.name)
+      direct.push(need.name)
+    }
+    else for (const name of declared(settings, rack.name, version)) builds.push(name)
+    found.push({
+      name: rack.name, versions: rack.versions.map(other => other), version, core, asked: !saysNo(paper, "installed_on_request"), poured,
+      needs, direct, builds, certain: core,
+    })
+  }
+  return found
+}
+
+function saysNo(paper: Json, key: string): bool {
+  const at = paper.place(key)
+  return at >= 0 && paper.items[at].type == Type.Bool && !paper.isTrue(key)
+}
+
+function lastPart(name: string): string { return name.slice(name.length - name.split("/")[name.split("/").length - 1].length, name.length) }
+
+/// The name that a formula has today.
+function currentName(packages: Packages, name: string): string {
+  if (packages.hasFormula(name)) return name
+  const renamed = packages.target("formula_renames", name)
+  const alias = packages.target("formula_aliases", name)
+  return renamed != "" ? renamed : alias != "" ? alias : name
+}
+
+/// Everything that a formula of another tap mentions with `depends_on`, from the copy in its keg.
+function declared(settings: Settings, name: string, version: string): string[] {
+  const names: string[] = []
+  try {
+    for (const raw of readFile(`${settings.cellar}/${name}/${version}/.brew/${name}.rb`).split("\n")) {
+      const line = raw.trim()
+      const words = line.split("\"")
+      if (line.startsWith("depends_on \"") && words.length > 1) names.push(lastPart(words[1]))
+    }
+  } catch (e) { }
+  return names
+}
+
+/// The formulae that installed casks ask for.
+export function neededByCasks(settings: Settings, packages: Packages): string[] throws {
+  const names: string[] = []
+  for (const token of foldersIn(settings.caskroom)) {
+    const version = caskVersion(settings, token)
+    if (version == "") continue
+    const entry = try packages.cask(token)
+    if (entry != null) {
+      const at = entry.place("depends_on_args")
+      const list = at < 0 ? -1 : entry.items[at].place(":formula")
+      if (list >= 0) {
+        const value = entry.items[at].items[list]
+        if (value.type == Type.Text) names.push(lastPart(value.text))
+        for (const item of value.items) names.push(lastPart(item.text))
+      }
+    } else if (mentionsFormula(settings, token, version)) throw leave(`the cask ${token} may need a formula`)
+  }
+  return names
+}
+
+/// Whether the kept file of a cask from another tap says anything about a formula that it needs.
+function mentionsFormula(settings: Settings, token: string, version: string): bool {
+  const root = `${settings.caskroom}/${token}/.metadata/${version}`
+  for (const time of foldersIn(root)) {
+    try {
+      for (const file of readFolder(`${root}/${time}/Casks`)) {
+        const text = readFile(`${root}/${time}/Casks/${file.name}`)
+        if (text.includes("depends_on formula") || text.includes("\"depends_on\"") && text.includes("\"formula\"")) return true
+      }
+    } catch (e) { }
+  }
+  return false
+}
+
+/// What nobody needs and nobody asked for once some formulae are gone, as `Utils::Autoremove` of brew finds it.
+export function unneeded(all: Installed[], byCasks: string[], gone: string[]): string[] throws {
+  const places = new Map<string, i64>()
+  for (let i = 0; i < all.length; i++) places.set(all[i].name, i)
+  // How many need each one. What a cask asks for, it keeps with all that this needs.
+  const users: i64[] = all.map(one => 0)
+  for (const name of byCasks) {
+    const at = places.get(name)
+    if (at == null) continue
+    users[at] += 1
+    for (const need of all[at].needs) { const other = places.get(need); if (other != null) users[other] += 1 }
+  }
+  for (const one of all) if (!gone.some(name => name == one.name)) for (const at of usedBy(one, all, places)) users[at] += 1
+  const found: string[] = []
+  const left: bool[] = all.map(one => !gone.some(name => name == one.name))
+  let more = true
+  while (more) {
+    more = false
+    for (let i = 0; i < all.length; i++) {
+      if (!left[i] || all[i].asked || users[i] > 0) continue
+      if (all.some(other => !other.certain && !other.poured && other.builds.some(name => name == all[i].name))) {
+        throw leave(`${all[i].name} may be needed to build something`)
+      }
+      left[i] = false
+      more = true
+      found.push(all[i].name.clone())
+      for (const at of usedBy(all[i], all, places)) users[at] -= 1
+    }
+  }
+  found.sort()
+  return found
+}
+
+/// Where the formulae are that one needs: to run, and to be built if it or the other one was built here.
+function usedBy(one: Installed, all: Installed[], places: Map<string, i64>): i64[] {
+  const used: i64[] = []
+  for (const name of one.needs) { const at = places.get(name); if (at != null) used.push(at) }
+  for (const name of one.builds) { const at = places.get(name); if (at != null && (!one.poured || !all[at].poured)) used.push(at) }
+  return used
+}

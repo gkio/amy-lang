@@ -1,0 +1,102 @@
+//! What is installed. Nothing in here changes it.
+import { readFile, readFolder, exists } from "fs"
+import { Settings } from "./settings"
+import { Json, parseJson } from "./json"
+import { Kind, entryAt, isFolder, isLink, linkTarget, nameOf, folderOf, resolved } from "./unix"
+
+/// One formula with its installed versions, in the order of the folder.
+export struct Rack { name: string, versions: string[] }
+
+/// The folders in a folder, also those that a link leads to, in its order. None if it does not exist.
+export function foldersIn(path: string): string[] {
+  const names: string[] = []
+  try {
+    for (const entry of readFolder(path)) {
+      if (entry.isFolder || !entry.name.startsWith(".") && isFolder(`${path}/${entry.name}`)) names.push(entry.name)
+    }
+  } catch (e) { }
+  return names
+}
+
+/// Every rack with something installed, by name.
+export function racks(settings: Settings): Rack[] {
+  const found: Rack[] = []
+  for (const name of foldersIn(settings.cellar)) {
+    if (name.startsWith(".") || isLink(`${settings.cellar}/${name}`)) continue
+    const versions = foldersIn(`${settings.cellar}/${name}`)
+    if (versions.length > 0) found.push({ name, versions })
+  }
+  found.sort((a, b) => a.name < b.name ? -1 : 1)
+  return found
+}
+
+/// Whether a formula of Homebrew itself is installed, and not one with the same name from another tap.
+export function isFromCore(settings: Settings, name: string): bool {
+  for (const version of foldersIn(`${settings.cellar}/${name}`)) {
+    try {
+      const tap = tapOf(receipt(settings, name, version))
+      if (tap == "" || tap == "homebrew/core") return true
+    } catch (e) { }
+  }
+  return false
+}
+
+export function tapOf(receipt: Json): string {
+  const tap = valueAt(receipt, ["source", "tap"])
+  return tap == null ? "" : tap.text
+}
+
+/// The same for a cask.
+export function isCaskFromCore(settings: Settings, token: string): bool {
+  if (caskVersion(settings, token) == "") return false
+  const tap = tapOf(caskReceipt(settings, token))
+  return tap == "" || tap == "homebrew/cask"
+}
+
+export function caskReceipt(settings: Settings, token: string): Json {
+  try { return parseJson(try readFile(`${settings.caskroom}/${token}/.metadata/INSTALL_RECEIPT.json`)) } catch (e) { return Json.object() }
+}
+
+/// The installed version of a cask: the one with the newest file about it, or "".
+export function caskVersion(settings: Settings, token: string): string {
+  const root = `${settings.caskroom}/${token}/.metadata`
+  let newest = ""
+  let found = ""
+  for (const version of foldersIn(root)) {
+    for (const time of foldersIn(`${root}/${version}`)) {
+      const file = `${root}/${version}/${time}/Casks/${token}`
+      if (time <= newest || !exists(`${file}.json`) && !exists(`${file}.rb`)) continue
+      newest = time
+      found = version
+    }
+  }
+  return found
+}
+
+/// The version of a formula that a link in `opt`, `var/homebrew/linked` or `var/homebrew/pinned` leads to, or "".
+export function linkedVersion(settings: Settings, folder: string, name: string): string {
+  const path = `${settings.prefix}/${folder}/${name}`
+  if (linkTarget(path) == null) return ""
+  const keg = resolved(path)
+  return nameOf(folderOf(keg)) == name && isFolder(keg) ? nameOf(keg) : ""
+}
+
+export const OPT = "opt"
+export const LINKED = "var/homebrew/linked"
+export const PINNED = "var/homebrew/pinned"
+
+/// The receipt of an installed version. An object without anything if there is none.
+export function receipt(settings: Settings, name: string, version: string): Json throws {
+  const path = `${settings.cellar}/${name}/${version}/INSTALL_RECEIPT.json`
+  if (entryAt(path).kind == Kind.None) return Json.object()
+  return try parseJson(try readFile(path))
+}
+
+/// The value at a way through objects, such as `source.versions.version_scheme`, or `null`.
+export function valueAt(json: Json, way: string[], depth: i64 = 0): Json | null {
+  const at = json.place(way[depth])
+  if (at < 0) return null
+  const found = json.items[at]
+  if (depth + 1 == way.length) return { type: found.type, text: found.text }
+  return valueAt(found, way, depth + 1)
+}

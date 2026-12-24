@@ -1,0 +1,153 @@
+//! `uninstall`: takes formulae away, and what only they needed. Everything is decided before anything is changed.
+import { readFolder } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Answer, Look, leave, isPlainName } from "./answer"
+import { Installed, survey, neededByCasks, unneeded } from "./installed"
+import { caskVersion, linkedVersion, LINKED, OPT, PINNED, receipt } from "./cellar"
+import { isHead } from "./version"
+import {
+  partsOf, measure, linksTo, unlinkFiles, hasListedManuals, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
+} from "./keg"
+import { Kind, entryAt, targetAt, isWritable, isLink, removeFile, removeEmptyFolder, renamePath, setInterruptible, folderOf } from "./unix"
+
+/// What the user can do again after Ctrl-C is not in question here: from the first change on, everything is finished.
+export function uninstall(settings: Settings, packages: Packages, names: string[], dry: bool): Answer throws {
+  if (names.length == 0) throw leave("no formula is named")
+  for (let i = 0; i < names.length; i++) {
+    if (!isPlainName(names[i]) || names.indexOf(names[i]) != i) throw leave(`the name ${names[i]}`)
+    if (entryAt(`${settings.cellar}/${names[i]}`).kind != Kind.Folder) throw leave(`there is no formula ${names[i]} here`)
+    if (caskVersion(settings, names[i]) != "") throw leave(`there is a cask ${names[i]} too`)
+  }
+  if (!dry) try lockFormulae(settings, names, `brew uninstall ${names.join(" ")}`)
+  const all = try survey(settings, packages)
+  const byCasks = try neededByCasks(settings, packages)
+  for (const one of all) {
+    if (names.some(name => name == one.name)) continue
+    for (const name of names) {
+      if (one.needs.some(need => need == name)) throw leave(`${one.name} needs ${name}`)
+      if (one.builds.some(need => need == name)) throw leave(`${one.name} may need ${name} to be built`)
+    }
+  }
+  if (byCasks.some(need => names.some(name => name == need))) throw leave("a cask needs it")
+  try noStaleNeeds(all)
+  const more = settings.autoremove ? try unneeded(all, byCasks, names) : []
+  for (const name of names) try canRemove(settings, all, name)
+  for (const name of more) try canRemove(settings, all, name)
+
+  const look = Look.of(settings)
+  let answer: Answer = {}
+  const kind = more.length == 1 ? "formula" : "formulae"
+  if (dry) {
+    for (const name of names) {
+      const keg = `${settings.cellar}/${name}/${versionOf(all, name)}`
+      answer.out += `Would uninstall ${name} ${versionOf(all, name)}\n`
+      let folders: string[] = []
+      const parts = try partsOf(keg)
+      for (const link of linksTo(settings, keg, parts, mut folders)) answer.out += `${link}\n`
+    }
+    if (more.length > 0) answer.out += `${look.title(`Would autoremove ${more.length} unneeded ${kind}:`)}\n${more.join("\n")}\n`
+    return answer
+  }
+  try lockFormulae(settings, more, `brew uninstall ${names.join(" ")}`)
+  const work = try workFolder(settings)
+  setInterruptible(false)
+  for (const name of names) try remove(settings, packages, name, versionOf(all, name), work, mut answer)
+  if (more.length > 0) {
+    answer.out += `${look.title(`Autoremoving ${more.length} unneeded ${kind}:`)}\n${more.join("\n")}\n`
+    for (const name of more) try remove(settings, packages, name, versionOf(all, name), work, mut answer)
+    if (settings.hints) {
+      answer.out += "Software built outside Homebrew may have used these formulae.\nTo restore one, run `brew install <formula>`.\n"
+      answer.out += "Hide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).\n"
+    }
+  }
+  cleanWork(work)
+  return answer
+}
+
+function versionOf(all: Installed[], name: string): string {
+  for (const one of all) if (one.name == name) return one.version
+  return ""
+}
+
+/// Brew corrects receipts with needs that nobody has any more before it goes on.
+function noStaleNeeds(all: Installed[]) throws {
+  const direct = new Map<string, bool>()
+  for (const one of all) for (const need of one.direct) direct.set(need, true)
+  for (const one of all) for (const need of one.needs) {
+    if (!direct.has(need) && all.some(other => other.name == need)) throw leave(`${one.name} says that it needs ${need}, which nothing asks for`)
+  }
+}
+
+/// Leaves to brew what is not as brew and AmyBrew leave it after an installation.
+function canRemove(settings: Settings, all: Installed[], name: string) throws {
+  for (const one of all) {
+    if (one.name != name) continue
+    const keg = `${settings.cellar}/${name}/${one.version}`
+    if (!one.core) throw leave(`${name} is from another tap`)
+    if (one.versions.length != 1 || isHead(one.version)) throw leave(`${name} has several versions, or is built from the newest source`)
+    if (isLink(`${settings.prefix}/${PINNED}/${name}`)) throw leave(`${name} is pinned`)
+    if (linkedVersion(settings, OPT, name) != one.version) throw leave(`opt/${name} does not lead to it`)
+    const linked = `${settings.prefix}/${LINKED}/${name}`
+    if (isLink(linked) && linkedVersion(settings, LINKED, name) != one.version) throw leave(`${linked} leads elsewhere`)
+    const aliases = (try receipt(settings, name, one.version)).textsAt("aliases")
+    for (const other of namesFor(`${settings.prefix}/opt`, keg)) {
+      if (other != name && !other.startsWith(`${name}@`) && !aliases.some(alias => alias == other)) throw leave(`${other} is an old name of ${name}`)
+    }
+    if (!isWritable(settings.cellar) || !isWritable(`${settings.cellar}/${name}`) || !isWritable(keg)) throw leave(`${keg} belongs to somebody else`)
+    if (hasListedManuals(settings, try partsOf(keg))) throw leave("install-info has to remove a manual")
+    return
+  }
+  throw leave(`${name} is not as it should be`)
+}
+
+/// Takes one formula away. Its keg disappears at once, so that nobody ever finds half of it.
+function remove(settings: Settings, packages: Packages, name: string, version: string, work: string, mut answer: Answer) throws {
+  const keg = `${settings.cellar}/${name}/${version}`
+  const parts = try partsOf(keg)
+  answer.out += `Uninstalling ${keg}... (${measure(keg, parts)})\n`
+  try unlinkFiles(settings, keg, parts)
+  for (const folder of [OPT, LINKED]) {
+    for (const other of namesFor(`${settings.prefix}/${folder}`, keg)) try removeFile(`${settings.prefix}/${folder}/${other}`)
+    removeEmptyFolder(`${settings.prefix}/${folder}`)
+  }
+  try renamePath(keg, `${work}/${name}-${version}`)
+  removeEmptyFolder(folderOf(keg))
+  forgetLibraries(settings, keg)
+  tellOfSettings(settings, packages, name, mut answer)
+}
+
+/// What stays in `etc`.
+function tellOfSettings(settings: Settings, packages: Packages, name: string, mut answer: Answer) {
+  const etc = `${settings.prefix}/etc`
+  const own: string[] = []
+  if (entryAt(`${etc}/${name}`).kind != Kind.None) {
+    own.push(`${etc}/${name}`)
+    try { for (const part of partsOf(`${etc}/${name}`)) own.push(`${etc}/${name}/${part.path}`) } catch (e) { }
+  }
+  own.sort()
+  tell(`The following ${name} configuration files have`, own, mut answer)
+  const plain = name.slice(0, name.indexOf("@", 1) ?? name.length)
+  const similar: string[] = []
+  try {
+    for (const entry of readFolder(etc)) {
+      if (!entry.name.startsWith(plain) || own.some(path => path == `${etc}/${entry.name}`)) continue
+      const isFolder = targetAt(`${etc}/${entry.name}`).kind == Kind.Folder
+      if (!packages.hasFormula(isFolder ? entry.name : withoutEnd(entry.name))) similar.push(`${etc}/${entry.name}`)
+    }
+  } catch (e) { }
+  similar.sort()
+  tell(`The following may be ${name} configuration files and have`, similar, mut answer)
+}
+
+function tell(start: string, paths: string[], mut answer: Answer) {
+  if (paths.length == 0) return
+  answer.out += "\n"
+  answer.errors += `Warning: ${start} not been removed.\nIf desired, remove them manually with \`rm -rf\`:\n  ${paths.join("\n  ")}\n`
+}
+
+/// A name without what follows its last point.
+function withoutEnd(name: string): string {
+  for (let i = name.length - 1; i > 0; i--) if (name[i] == ".") return name.slice(0, i)
+  return name
+}
