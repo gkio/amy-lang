@@ -2,7 +2,7 @@
 // would do instead, as in Go and TypeScript. See trace.py for the format.
 use std::time::Instant;
 
-#[path = "../../../src/lsp/text.rs"]
+#[path = "../../../crates/amy_lsp/src/text.rs"]
 mod amy;
 
 trait Document: Sized {

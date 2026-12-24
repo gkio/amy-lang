@@ -1,0 +1,17 @@
+[package]
+name = "amy_profiler"
+description = "`amy profile`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_codegen.workspace = true
+amy_common.workspace = true
+amy_driver.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

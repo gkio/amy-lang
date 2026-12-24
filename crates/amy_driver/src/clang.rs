@@ -1,0 +1,76 @@
+//! `clang`, which turns LLVM IR into programs.
+use amy_codegen::Mode;
+use amy_common::look;
+use std::io::Write;
+use std::path::Path;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+/// The command that makes an executable from LLVM IR, without the files.
+pub fn command(mode: Mode) -> Command {
+    let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
+    clang.args(match mode {
+        Mode::Fast | Mode::Profiled | Mode::Traced | Mode::Counted => &["-O3"][..],
+        Mode::Quick => &["-O0", "-mllvm", "-global-isel=0"],
+        // Optimizing first would delete some of the invalid accesses the sanitizer is there to find.
+        Mode::Sanitized => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=address"],
+        Mode::Races => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=thread"],
+    });
+    if cfg!(target_os = "macos") {
+        // Of its own, the table of calls would take at least 16 KB.
+        clang.arg("-Wl,-rename_section,__LLVM_STACKMAPS,__llvm_stackmaps,__DATA_CONST,__stackmaps");
+        // Apple's version of LLVM moves what a program has several times into functions of their own, also out of the
+        // busiest loops. Reading JSON took up to a quarter longer.
+        clang.args(["-mllvm", "-enable-machine-outliner=never"]);
+    }
+    if cfg!(target_os = "linux") {
+        // LLVM's table of calls has addresses in it. Each start would have to adjust them in a program that can be
+        // anywhere, for which the system makes its code writable. Linkers other than GNU's refuse that.
+        clang.arg("-no-pie");
+    }
+    // The module names no target, so clang fills in the host's; that is what the flag accepts.
+    clang.arg("-Wno-override-module");
+    clang
+}
+
+/// What the linker has to be told about them. On macOS, the program itself says it.
+pub fn link_arguments(libraries: &[String]) -> Vec<String> {
+    let told = if cfg!(target_os = "macos") { &[] } else { libraries };
+    told.iter().map(|library| format!("-l{library}")).collect()
+}
+
+/// Starts `clang`, which then waits for the IR to make `output` from.
+pub fn start(clang: &mut Command, output: &Path, libraries: &[String]) -> Result<Child, String> {
+    // The linker takes from a library what it knows by then to be missing, so they come last.
+    let command = clang.args(["-x", "ir", "-", "-o"]).arg(output).args(link_arguments(libraries)).stdin(Stdio::piped()).stderr(Stdio::piped());
+    command.spawn().map_err(|e| look::error(&format!("cannot run `{}`: {e}", command.get_program().display())))
+}
+
+/// Gives `ir` to a started clang and waits until its output is complete.
+pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
+    let written = clang.stdin.take().expect("`start` makes a pipe").write_all(ir.as_bytes());
+    let output = clang.wait_with_output().map_err(|e| look::error(&format!("clang: {e}")))?;
+    if !output.status.success() || written.is_err() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(look::error(&format!("clang could not compile the generated code\n{said}")));
+    }
+    Ok(())
+}
+
+/// Makes an executable of an object file and returns its path. One that is there already is taken.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn link(object: &Path) -> Result<PathBuf, String> {
+    let object = object.canonicalize().map_err(|e| look::error(&format!("cannot read {}: {e}", object.display())))?;
+    let executable = object.with_extension("linked");
+    if !executable.exists() {
+        let unfinished = object.with_extension(std::process::id().to_string());
+        let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
+        let status = clang.arg(&object).arg("-o").arg(&unfinished).status().map_err(|e| look::error(&format!("cannot run clang: {e}")))?;
+        if !status.success() {
+            return Err(look::error(&format!("clang cannot make a program of {}", object.display())));
+        }
+        std::fs::rename(&unfinished, &executable).map_err(|e| look::error(&format!("cannot write {}: {e}", executable.display())))?;
+    }
+    Ok(executable)
+}

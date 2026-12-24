@@ -5,7 +5,7 @@ Snapshot 2026-12-23. Code links are pinned to the commit read. **[M]** = measure
 **The design in one paragraph.** Where a function is written decides what it is. Passed to an ordinary parameter, or named with `const`, it *borrows* the variables it uses, costs no allocation, and the function that receives it is compiled once per closure. Passed to an `own` parameter, or stored, returned or named with `let`, it is *kept*: it takes over what it uses and lives behind one pointer. Nobody writes a capture list: the compiler sees in the body what is read and what is changed.
 
 **Built, 24 December 2026:** all of the design, with every row of "Must compile" and "Must be rejected" as a test
-(`tests/cases/functions_design.amy` and `fail_functions_*.amy`). [SPEC.md](../../SPEC.md) says how it behaves. The rest of
+(`crates/amy_cli/tests/cases/functions_design.amy` and `fail_functions_*.amy`). [SPEC.md](../../SPEC.md) says how it behaves. The rest of
 this page is the design as it was before, so "today" in it means 23 December. What came out differently:
 
 - The rule for copied variables is part of the flow through the function, not a search for names (experiment 5).

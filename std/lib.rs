@@ -1,0 +1,65 @@
+//! The standard library, which is written in Amy and built into the compiler.
+
+/// The standard library, part of the compiler.
+pub const MODULES: &[(&str, &str)] = &[
+    ("core", include_str!("core.amy")),
+    ("audio", include_str!("audio.amy")),
+    ("audio/mixer", include_str!("audio/mixer.amy")),
+    #[cfg(target_os = "linux")]
+    ("audio/system", include_str!("audio/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("audio/system", include_str!("audio/system.macos.amy")),
+    ("cleanup", include_str!("cleanup.amy")),
+    ("cleanup/registry", include_str!("cleanup/registry.amy")),
+    ("clock", include_str!("clock.amy")),
+    #[cfg(target_os = "linux")]
+    ("clock/system", include_str!("clock/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("clock/system", include_str!("clock/system.macos.amy")),
+    ("fs", include_str!("fs.amy")),
+    #[cfg(target_os = "linux")]
+    ("fs/system", include_str!("fs/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("fs/system", include_str!("fs/system.macos.amy")),
+    ("http", include_str!("http.amy")),
+    #[cfg(target_os = "linux")]
+    ("http/system", include_str!("http/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("http/system", include_str!("http/system.macos.amy")),
+    ("json", include_str!("json.amy")),
+    ("log", include_str!("log.amy")),
+    ("math", include_str!("math.amy")),
+    ("process", include_str!("process.amy")),
+    ("system", include_str!("system.amy")),
+    ("tasks", include_str!("tasks.amy")),
+    ("terminal", include_str!("terminal.amy")),
+    #[cfg(target_os = "linux")]
+    ("terminal/system", include_str!("terminal/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("terminal/system", include_str!("terminal/system.macos.amy")),
+    #[cfg(target_os = "linux")]
+    ("system/errors", include_str!("system/errors.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("system/errors", include_str!("system/errors.macos.amy")),
+    ("test", include_str!("test.amy")),
+    ("channels", include_str!("channels.amy")),
+    ("net", include_str!("net.amy")),
+    ("net/sockets", include_str!("net/sockets.amy")),
+    ("threads", include_str!("threads.amy")),
+    ("threads/light", include_str!("threads/light.amy")),
+    ("threads/pool", include_str!("threads/pool.amy")),
+    #[cfg(target_os = "linux")]
+    ("threads/poller", include_str!("threads/poller.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("threads/poller", include_str!("threads/poller.macos.amy")),
+    #[cfg(target_os = "linux")]
+    ("threads/system", include_str!("threads/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("threads/system", include_str!("threads/system.macos.amy")),
+];
+
+/// What is in a file of the standard library, by the name that messages give it.
+pub fn text(path: &str) -> &'static str {
+    let name = path.strip_prefix("std/").and_then(|path| path.strip_suffix(".amy"));
+    MODULES.iter().find(|(known, _)| Some(*known) == name).map_or("", |(_, text)| text)
+}

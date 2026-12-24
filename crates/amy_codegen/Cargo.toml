@@ -1,0 +1,17 @@
+[package]
+name = "amy_codegen"
+description = "Typed tree to LLVM IR"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_ast.workspace = true
+amy_checker.workspace = true
+amy_common.workspace = true
+amy_hir.workspace = true
+
+[lints]
+workspace = true

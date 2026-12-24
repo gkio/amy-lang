@@ -1,0 +1,16 @@
+[package]
+name = "amy_checker"
+description = "Names, types and ownership: syntax tree to typed tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_ast.workspace = true
+amy_common.workspace = true
+amy_hir.workspace = true
+
+[lints]
+workspace = true

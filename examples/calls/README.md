@@ -50,7 +50,7 @@ prints every use in the project as `file:line:column -> file:line:column`.
 | left out, because they name the fields of a type | 78 |
 
 Of the 302, 246 lead to an `export import a = b`, and TypeScript says `b`; the others lead to a function in an object,
-and TypeScript to its declaration in the type of that object. `tests/calls` has a small project with the harder cases.
+and TypeScript to its declaration in the type of that object. `crates/amy_cli/tests/calls` has a small project with the harder cases.
 
 ## How fast is it?
 

@@ -97,7 +97,7 @@ program's, and the JSON is in the file.
 
 ## How it works
 
-`codegen.rs` adds debug information, which LLVM carries through inlining, and names everything the compiler adds:
+The code generator adds debug information, which LLVM carries through inlining, and names everything the compiler adds:
 `drop string[]`, `copyText`. Ordinary builds do not have it: their IR is the same as without the profiler, byte for
 byte. `profile/runtime.c` is compiled once and joins only profiled programs. It writes into a file that is mapped into
 memory, so a crash or a kill loses nothing.

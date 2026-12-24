@@ -80,7 +80,7 @@ for version, amy in compilers.items():
 
     def start():
         env = os.environ | {"XDG_CACHE_HOME": str(cache)}
-        return measured([amy, "run", str(main), str(root / "tests/calls/project"), "--list"], env=env)[1]["memory"], kept()
+        return measured([amy, "run", str(main), str(root / "crates/amy_cli/tests/calls/project"), "--list"], env=env)[1]["memory"], kept()
 
     first, size = start()
     again = [start() for _ in range(5)]

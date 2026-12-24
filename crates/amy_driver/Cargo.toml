@@ -1,0 +1,20 @@
+[package]
+name = "amy_driver"
+description = "Reads the files of a program, runs all steps, and calls clang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_ast.workspace = true
+amy_checker.workspace = true
+amy_codegen.workspace = true
+amy_common.workspace = true
+amy_parser.workspace = true
+amy_std.workspace = true
+amy_system.workspace = true
+
+[lints]
+workspace = true

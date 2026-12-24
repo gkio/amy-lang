@@ -1,0 +1,27 @@
+[package]
+name = "amy_cli"
+description = "The command `amy`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "amy"
+path = "src/main.rs"
+
+[dependencies]
+amy_codegen.workspace = true
+amy_common.workspace = true
+amy_driver.workspace = true
+amy_lsp.workspace = true
+amy_profiler.workspace = true
+amy_system.workspace = true
+amy_test_runner.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

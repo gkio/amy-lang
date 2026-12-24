@@ -1,11 +1,7 @@
-//! How fast one version of the compiler reads source text. run.py puts the folder of that version in for SOURCES.
-#![allow(dead_code)]
-#[path = "SOURCES/intern.rs"]
-mod intern;
-#[path = "SOURCES/lex.rs"]
-mod lex;
-#[path = "SOURCES/source.rs"]
-mod source;
+//! How fast one version of the compiler reads source text. run.py makes a package of this with the crates of that version.
+use amy_common::source::Sources;
+use amy_parser::lex;
+use std::path::Path;
 
 fn main() {
     // `new` for escapes that the version from before does not have.
@@ -19,7 +15,7 @@ fn main() {
             continue;
         }
         let text: &'static str = text.leak();
-        let source = source::Sources::default().add("text", text).unwrap();
+        let source = Sources::default().open(Path::new("text"), text).unwrap();
         let mut line = String::new();
         for i in 0..40 {
             let start = std::time::Instant::now();

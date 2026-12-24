@@ -102,7 +102,7 @@ From 1,000 edits on, all numbers stayed the same to the last digit, up to 10,000
 
 ## Only the texts
 
-Amy's code for texts and positions, [`src/lsp/text.rs`](../../src/lsp/text.rs), against small programs that do the same in Rust, Go and TypeScript on Bun.
+Amy's code for texts and positions, [`text.rs`](../../crates/amy_lsp/src/text.rs), against small programs that do the same in Rust, Go and TypeScript on Bun.
 Each replays the same edits: insert and delete, then turn a position in UTF-16 into an offset and back. `document/trace.py`
 works out the right answers without any of them, and every program checks all of them before it measures. **This says nothing about
 compilers**, and nothing about how fast programs written in Amy are: `amy lsp` is written in Rust.
@@ -142,13 +142,13 @@ The same 14 tests with 140 programs, once by calling the code and once through `
 | --- | ---: |
 | In process | 0.87 |
 | Through standard input and output, one server per program | 1.6 |
-| All tests of answers again, `cargo test lsp::tests` | 0.91 |
+| All tests of answers again, `cargo test -p amy_lsp tests::` | 0.91 |
 | The same after changing one of them | 1.9 |
 | All conversations again, `cargo test --test lsp` | 1.1 |
 | First build of the tests, from nothing | 5.3 |
 
-So new cases belong into [`src/lsp/tests.rs`](../../src/lsp/tests.rs), where most are one line, and conversations are for what only they can show.
-`AMY_SERVER=$PWD/target/debug/amy cargo test lsp::tests` sends the first kind through a server.
+So new cases belong into [`tests.rs`](../../crates/amy_lsp/src/tests.rs), where most are one line, and conversations are for what only they can show.
+`AMY_SERVER=$PWD/target/debug/amy cargo test -p amy_lsp tests::` sends the first kind through a server.
 
 ## Where this was measured
 
