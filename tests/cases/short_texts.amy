@@ -60,6 +60,22 @@ for (const count of [0, 1, 22, 23, 24, 25]) {
 //= 24 26 true é
 //= 25 27 true é
 
+// Copies of every length, to a text of its own and to the end of one, change nothing around them.
+let spoiled = 0;
+for (let length = 0; length <= 40; length++) {
+  const part = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH".slice(1, 1 + length);
+  const texts = ["<", part.clone(), ">"];
+  if (!same(texts[1], part.bytes()) || texts[0] != "<" || texts[2] != ">") spoiled++;
+  for (let before = 0; before < 40; before++) {
+    let text = "-".repeat(before);
+    text.push(part);
+    text.push("|");
+    if (text != `${"-".repeat(before)}${part}|` || text.slice(before, before + length) != part) spoiled++;
+  }
+}
+print(spoiled);
+//= 0
+
 // Passes on a text that is in a variable of the function that makes the call.
 function pass(text: string, left: i64): i64 {
   if (left == 0) return text.length * 1000 + text[0];

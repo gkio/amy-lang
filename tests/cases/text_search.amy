@@ -71,3 +71,21 @@ print((text + "ca").indexOf("a".repeat(100000) + "bca"));
 //= 2900000
 //= null
 //= 2900000
+
+// Splits at texts of one and of more bytes, and compares with `simple` as well. Texts of every length up to 200 have
+// parts that end at each place of the 64 bytes that `split` looks at.
+let apart = 0;
+for (let i = 0; i < 4000; i++) {
+  const text = letters(mut state, i % 200, (i % 9 + 1) as u64);
+  const separator = i % 4 == 3 ? "ab" : "a";
+  const parts = text.split(separator);
+  let from = 0;
+  for (let k = 0; k < parts.length; k++) {
+    const next = simple(text.slice(from, text.length), separator);
+    const to = next == null ? text.length : from + next;
+    if (parts[k] != text.slice(from, to) || (next == null) != (k == parts.length - 1)) apart++;
+    from = to + separator.length;
+  }
+}
+print(apart);
+//= 0

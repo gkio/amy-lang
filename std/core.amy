@@ -143,7 +143,7 @@ const MOST_INSIDE = 23;
 export struct String {
   _bytes: u8[]
 
-  mut push(text: string) { unsafe { memcpy(this._add(text.length), text._bytes._items, text.length); } }
+  mut push(text: string) { unsafe { copyBytes(this._add(text.length), text._bytes._items, text.length); } }
 
   /// Makes the text longer by `count` bytes, and returns where they are for the caller to fill in.
   mut _add(count: i64): Ptr<u8> {
@@ -238,6 +238,7 @@ export struct String {
   /// Copies of the parts between the places where `separator` occurs.
   split(separator: string): string[] {
     if (separator.length == 0) panic("cannot split at an empty string");
+    if (separator.length == 1) return splitAt(this, separator[0]);
     let parts: string[] = [];
     let from = 0;
     while (true) {
@@ -543,6 +544,29 @@ function fourBytes(bytes: Ptr<u8>, at: i64): u64 {
   return number;
 }
 
+/// Copies `count` bytes. Most texts are short, and for those a call of `memcpy` takes longer than the copy itself.
+function copyBytes(to: Ptr<u8>, from: Ptr<u8>, count: i64) {
+  unsafe {
+    if (count > 16) { memcpy(to, from, count); return; }
+    // The first and the last 8 or 4 bytes, which are partly the same ones.
+    if (count >= 8) {
+      const first = eightBytes(from, 0);
+      const last = eightBytes(from, count - 8);
+      memcpy(to, __address(first) as Ptr<u8>, 8);
+      memcpy(__address(to[count - 8]), __address(last) as Ptr<u8>, 8);
+    } else if (count >= 4) {
+      const first = fourBytes(from, 0) as u32;
+      const last = fourBytes(from, count - 4) as u32;
+      memcpy(to, __address(first) as Ptr<u8>, 4);
+      memcpy(__address(to[count - 4]), __address(last) as Ptr<u8>, 4);
+    } else if (count > 0) {
+      to[0] = from[0];
+      to[count / 2] = from[count / 2];
+      to[count - 1] = from[count - 1];
+    }
+  }
+}
+
 // ---- boxes ----
 
 /// Boxes hold the values that are stored apart from what they belong to, such as the nodes of a tree. They are small,
@@ -810,6 +834,31 @@ function searchSteadily(text: string, part: string): i64 | null {
     if (matched == part.length) return i + 1 - matched;
   }
   return null;
+}
+
+/// `text.split` at one byte. Looks at 64 bytes at once and not for each part anew, as most parts are short.
+function splitAt(text: string, byte: u8): string[] {
+  let parts: string[] = [];
+  let from = 0;
+  let at = 0;
+  for (; at + 64 <= text.length; at += 64) {
+    let found: u64 = 0;
+    unsafe {
+      const block = __address(text._bytes._items[at]);
+      found = amy_matches(block, block, byte, byte);
+    }
+    for (; found != 0; found &= found - 1) {
+      const to = at + trailingZeros(found);
+      parts.push(text.slice(from, to).clone());
+      from = to + 1;
+    }
+  }
+  for (; at < text.length; at++) if (text[at] == byte) {
+    parts.push(text.slice(from, at).clone());
+    from = at + 1;
+  }
+  parts.push(text.slice(from, text.length).clone());
+  return parts;
 }
 
 function isSpace(byte: u8): bool { return byte == " " || byte >= 9 && byte <= 13; }
