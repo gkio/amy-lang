@@ -29,6 +29,7 @@ dependencies = [
  "amy_profiler",
  "amy_system",
  "amy_test_runner",
+ "amy_tla",
  "serde_json",
 ]
 
@@ -128,6 +129,18 @@ dependencies = [
  "amy_driver",
  "amy_native",
  "amy_system",
+]
+
+[[package]]
+name = "amy_tla"
+version = "0.1.0"
+dependencies = [
+ "amy_ast",
+ "amy_checker",
+ "amy_codegen",
+ "amy_common",
+ "amy_driver",
+ "amy_hir",
 ]
 
 [[package]]

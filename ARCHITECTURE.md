@@ -18,14 +18,14 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `examples/` | programs in Amy |
 | `apps/` | larger ones that others can import: `jsparse`, a parser for JavaScript and TypeScript |
 | `benchmarks/` | Amy against other languages, with the results that [BENCHMARKS.md](BENCHMARKS.md) shows |
-| `docs/` | the language server, the profiler, and what was learned from others |
+| `docs/` | the language server, the profiler, `amy tla`, and what was learned from others |
 
 A crate uses only crates from lines below its own, which `cargo` makes sure of:
 
 | Crate | Job |
 | --- | --- |
 | `amy_cli` | the command `amy`, `amy watch`, and in `crates/amy_cli/tests/` all tests that run the command |
-| `amy_lsp`, `amy_profiler`, `amy_test_runner` | what `amy lsp`, `amy profile` with `amy bench`, and `amy test` do. They do not know each other |
+| `amy_lsp`, `amy_profiler`, `amy_test_runner`, `amy_tla` | what `amy lsp`, `amy profile` with `amy bench`, `amy test` and `amy tla` do. They do not know each other |
 | `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` |
 | `amy_driver` | reads files and their imports, runs the steps, calls `clang`, keeps built programs |
 | `amy_codegen` | typed tree to LLVM IR |
@@ -74,6 +74,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
 | `xctrace.rs`, `perf.rs` | what watches a program from outside, on macOS and Linux: counters of the processor and the inside of the kernel |
+| **`amy_tla`** | `amy tla`; [docs/tla.md](docs/tla.md) says how it works |
 | **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels, `net` and `shared.amy` with its mutex are built on them |
 | `*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 

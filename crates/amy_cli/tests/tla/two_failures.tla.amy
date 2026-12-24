@@ -1,0 +1,30 @@
+let a: i64 = 0
+let b: i64 = 0
+
+export function left() {
+  if (a < 3) {
+    a += 1
+  }
+}
+
+export function right() {
+  if (b < 3) {
+    b += 1
+  }
+}
+
+export function done(): bool {
+  return a == 3 && b == 3
+}
+
+export function smallA(): bool {
+  return a < 2
+}
+
+export function smallB(): bool {
+  return b < 3
+}
+
+export function positive(): bool {
+  return a >= 0 && b >= 0
+}

@@ -1,6 +1,6 @@
 ---
 name: amy-lang
-description: The Amy programming language - compiled, JavaScript syntax, static types, ownership instead of a garbage collector; files end in `.amy`, the command is `amy`. Use when writing, reading, reviewing, testing, debugging, profiling or translating `.amy` code, when an `amy` compiler error needs explaining, or when using `amy run`, `amy test`, `amy profile` or Amy's standard library.
+description: The Amy programming language - compiled, JavaScript syntax, static types, ownership instead of a garbage collector; files end in `.amy`, the command is `amy`. Use when writing, reading, reviewing, testing, debugging, profiling or translating `.amy` code, when an `amy` compiler error needs explaining, or when using `amy run`, `amy test`, `amy tla`, `amy profile` or Amy's standard library.
 ---
 
 # Amy
@@ -139,5 +139,5 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 | [ui.md](references/ui.md) | for desktop programs with a window |
 | [concurrency.md](references/concurrency.md) | for threads, tasks, channels, TCP, and any web server |
 | [errors.md](references/errors.md) | when a message of the compiler or a stopped program does not explain itself |
-| [tools.md](references/tools.md) | for tests, the profiler, `--sanitize`, `build`, editors and scripts that call `amy` |
+| [tools.md](references/tools.md) | for tests, checking every state with `amy tla`, the profiler, `--sanitize`, `build`, editors and scripts that call `amy` |
 | [unsafe.md](references/unsafe.md) | to call C, and to make a library for C |

@@ -1,0 +1,30 @@
+// A bounded queue: three different items go in, and come out in order. Nobody takes more than five.
+const item = [1, 2, 3]
+let queue: i64[] = []
+let received: i64[] = []
+
+export function produce(item: i64) {
+  if (queue.length < 4) {
+    queue.push(item)
+  }
+}
+
+export function consume() {
+  if (queue.length == 0 || received.length == 5) {
+    return
+  }
+  received.push(queue[0])
+  let rest: i64[] = []
+  for (let i = 1; i < queue.length; i += 1) {
+    rest.push(queue[i])
+  }
+  queue = rest
+}
+
+export function done(): bool {
+  return received.length == 5 && queue.length == 4
+}
+
+export function bounded(): bool {
+  return queue.length <= 4 && received.length <= 5
+}

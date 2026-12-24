@@ -1,0 +1,19 @@
+// Two clients add to a counter, each in one step.
+const who = [0, 1]
+let counter: i64 = 0
+let finished: bool[] = [false, false]
+
+export function add(who: i64) {
+  if (!finished[who]) {
+    counter += 1
+    finished[who] = true
+  }
+}
+
+export function done(): bool {
+  return finished[0] && finished[1]
+}
+
+export function nothingLost(): bool {
+  return !finished[0] || !finished[1] || counter == 2
+}

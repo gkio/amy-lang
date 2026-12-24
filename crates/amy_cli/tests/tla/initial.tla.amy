@@ -1,0 +1,15 @@
+let stock: i64 = -1
+
+export function add() {
+  if (stock < 3) {
+    stock += 1
+  }
+}
+
+export function done(): bool {
+  return stock == 3
+}
+
+export function enough(): bool {
+  return stock >= 0
+}

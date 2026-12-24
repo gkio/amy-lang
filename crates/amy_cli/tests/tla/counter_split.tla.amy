@@ -1,0 +1,40 @@
+// Two clients read a counter and write it back in separate steps.
+enum At { Idle, Read, Done }
+
+struct Client { at: At, seen: i64 }
+
+const who = [0, 1]
+let counter: i64 = 0
+let clients: Client[] = [{ at: At.Idle, seen: 0 }, { at: At.Idle, seen: 0 }]
+
+export function read(who: i64) {
+  if (clients[who].at == At.Idle) {
+    clients[who].seen = counter
+    clients[who].at = At.Read
+  }
+}
+
+export function write(who: i64) {
+  if (clients[who].at == At.Read) {
+    counter = clients[who].seen + 1
+    clients[who].at = At.Done
+  }
+}
+
+function finished(): i64 {
+  let count = 0
+  for (const client of clients) {
+    if (client.at == At.Done) {
+      count += 1
+    }
+  }
+  return count
+}
+
+export function done(): bool {
+  return finished() == 2
+}
+
+export function nothingLost(): bool {
+  return finished() < 2 || counter == 2
+}

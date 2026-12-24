@@ -1588,6 +1588,8 @@ extend f32 {
   }
 }
 extend u64 {
+  /// How many zero bits are to the right of the lowest bit that is 1, which is also the position of that bit. 64 for 0.
+  trailingZeros(): i64 { return trailingZeros(this); }
   format(mut out: string) {
     if (this < 100000000) pushDigits(mut out, this);
     else pushLong(mut out, this);

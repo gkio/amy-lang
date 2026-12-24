@@ -1,0 +1,19 @@
+[package]
+name = "amy_tla"
+description = "`amy tla`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+amy_ast.workspace = true
+amy_checker.workspace = true
+amy_codegen.workspace = true
+amy_common.workspace = true
+amy_driver.workspace = true
+amy_hir.workspace = true
+
+[lints]
+workspace = true

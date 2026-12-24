@@ -121,6 +121,18 @@ impl Loader {
         self.add(module, path.parent().unwrap_or(Path::new("")), source, false)
     }
 
+    /// Reads `text` as if it were in the file at `path`. `change` can still change what it means before anything checks it.
+    pub fn load_changed(&mut self, path: &Path, text: String, change: impl FnOnce(&mut Module) -> Result<(), Diag>) -> Result<usize, String> {
+        let load = |loader: &mut Self| {
+            loader.everywhere()?;
+            let source = loader.sources.open(path, text.leak()).map_err(|e| Diag::new(Span::default(), e.to_string()))?;
+            let mut module = lex::lex(source).and_then(|tokens| parse::parse(&tokens))?;
+            change(&mut module)?;
+            loader.add(module, path.parent().unwrap_or(Path::new("")), source, false)
+        };
+        load(self).map_err(|d| self.report(&d))
+    }
+
     /// What every program can use.
     fn everywhere(&mut self) -> Result<Vec<usize>, Diag> {
         amy_checker::EVERYWHERE.into_iter().map(|name| self.standard(name, Span::default())).collect()

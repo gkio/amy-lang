@@ -1,0 +1,183 @@
+// One long way through what numbers, conditions, loops and calls do. TLC, `amy tla` and the compiled program all go it.
+struct Pair { a: i64, b: u8 }
+
+struct Stack<T> {
+  items: T[] = []
+  limit: i64 = 2
+
+  isFull(): bool { return this.items.length >= this.limit }
+  push(item: T): bool {
+    if (this.isFull()) {
+      return false
+    }
+    this.items.push(item)
+    return true
+  }
+}
+
+extend i64 { isEven(): bool { return this % 2 == 0 } }
+
+function larger<T>(a: T, b: T): T {
+  return a > b ? a : b
+}
+
+enum Color { Red, Green, Blue }
+
+const table = [3, 1, 4, 1, 5]
+
+let tick: i64 = 0
+let small: i8 = 120
+let byte: u8 = 3
+let word: i16 = -32000
+let half: u16 = 65000
+let number: i32 = 7
+let wide: i64 = -17
+let flag: bool = false
+let maybe: i64 | null = null
+
+function first(items: i64[], above: i64): i64 | null {
+  for (const item of items) {
+    if (item > above) {
+      return item
+    }
+  }
+  return null
+}
+
+function sum(n: i64): i64 {
+  return n == 0 ? 0 : n + sum(n - 1)
+}
+
+function swap(mut a: i64, mut b: i64): bool {
+  if (a == b) {
+    return false
+  }
+  const kept = a
+  a = b
+  b = kept
+  return true
+}
+
+function loops(): i64 {
+  let total = 0
+  for (let i = 0; i < 10; i += 1) {
+    if (i % 3 == 1) {
+      continue
+    }
+    let j = i
+    while (true) {
+      j -= 2
+      if (j < 0) {
+        break
+      }
+      total += j
+    }
+    if (total > 40) {
+      break
+    }
+  }
+  return total
+}
+
+function structs(): i64 {
+  let pairs: Pair[] = [{ a: 1, b: 250 }, { a: 2, b: 2 }]
+  pairs[0].b += 10
+  pairs[1].a = pairs[0].b as i64
+  const copy = pairs[1]
+  pairs[1].a += 100
+  let other = pairs[0]
+  other.a = 1000
+  pairs.push(other)
+  return pairs[0].a + copy.a * 10 + pairs[1].a * 100 + pairs[2].a + pairs.length
+}
+
+function arrays(): i64 {
+  let items: i64[] = []
+  for (const n of table) {
+    items.push(n * 2)
+  }
+  const last = items.pop()
+  items[1] += 5
+  let found = 0
+  if (items.includes(7)) {
+    found += items.indexOf(8) ?? 100
+  }
+  const first = items[0]
+  const count = items.length
+  items.clear()
+  return (last ?? 0) * 10000 + first * 100 + found * 10 + count + items.length
+}
+
+function methods(): i64 {
+  const stack: Stack<i64> = {}
+  const bytes: Stack<u8> = { limit: 1 }
+  let pushed = 0
+  for (let i = 0; i < 4; i += 1) {
+    if (stack.push(i * i)) { pushed += 1 }
+    if (bytes.push(200 + (i as u8))) { pushed += 10 }
+  }
+  return pushed * 1000 + larger(stack.items[1], 0) * 100 + (larger(bytes.items[0], 7) as i64) + (pushed.isEven() ? 5 : 6)
+}
+
+function parts(): i64 {
+  const pair: Pair = { a: 3, b: 4 }
+  const { a, b: other } = pair
+  const both: [i64, u8] = [a * 10, other]
+  const [x, y] = both
+  let total = x + (y as i64)
+  if (pair == { a: 3, b: 4 } && pair != { a: 4, b: 4 }) {
+    total += 1000
+  }
+  const lists: i64[][] = [[1, 2], [1, 2, 3]]
+  if (lists[0] == [1, 2] && lists[0] != lists[1] && lists.includes([1, 2, 3])) {
+    total += 20000
+  }
+  switch (pair) {
+    case { a: 3, b: found } if (found > 9): total += 1
+    case { a: 3, b: found }: total += 300000 + (found as i64)
+    default: total = 0
+  }
+  return total
+}
+
+function color(n: i64): Color {
+  if (n > 0) {
+    return Color.Blue
+  }
+  return n == 0 ? Color.Green : Color.Red
+}
+
+export function next() {
+  tick += 1
+  if (tick == 1) { small += 10 }
+  if (tick == 2) { byte -= 5 }
+  if (tick == 3) { word -= 1000 }
+  if (tick == 4) { half += 1000 }
+  if (tick == 5) { small = -small }
+  if (tick == 6) { small = -128; small = -small }
+  if (tick == 7) { number = (wide / 5) as i32 }
+  if (tick == 8) { number = (wide % 5) as i32 }
+  if (tick == 9) { wide = 17 / -5 * 100 + 17 % -5 }
+  if (tick == 10) { small = -128; small = small / -1 }
+  if (tick == 11) { byte = 300 as u8; byte = byte * 7 }
+  if (tick == 12) { small = (byte as i64 + 100) as i8 }
+  if (tick == 13) { word = half as i16; half = (0 - 1) as u16 }
+  if (tick == 14) { flag = wide < 0 && 10 / wide == 0 || small == 0 }
+  if (tick == 15) { flag = !flag || !(byte > 3) }
+  if (tick == 16) { maybe = first(table, 3) }
+  if (tick == 17) { wide = maybe == null ? 0 : maybe * 11 }
+  if (tick == 18) { maybe = first(table, 5) }
+  if (tick == 19) { wide = sum(20) }
+  if (tick == 20) { let a = 5; if (swap(mut a, mut wide)) { wide += a } }
+  if (tick == 21) { wide = loops() }
+  if (tick == 22) { wide = structs() }
+  if (tick == 23) { wide = arrays() }
+  if (tick == 24) { wide = (color(3) as i64) * 100 + (color(0) as i64) * 10 + (color(-3) as i64) }
+  if (tick == 25) { wide = flag as i64 }
+  if (tick == 26) { wide = methods() }
+  if (tick == 27) { wide = parts() }
+}
+
+export function onTheWay(): bool {
+  return tick < 28
+}

@@ -1,0 +1,16 @@
+let first: bool = false
+let second: bool = false
+
+export function takeFirst() {
+  first = true
+}
+
+export function takeSecond() {
+  if (!first) {
+    second = true
+  }
+}
+
+export function fine(): bool {
+  return true
+}

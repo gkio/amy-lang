@@ -26,5 +26,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
         if: runner.os == 'Linux'
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # Without TLC, the tests of `amy tla` have nothing to run. Java is there already.
+      - run: cargo run --release --locked -- tla install
       - run: cargo test --release --locked --no-fail-fast
       - run: cargo run --release --locked -- run examples/wc.amy README.md SPEC.md

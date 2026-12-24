@@ -173,7 +173,7 @@ fn skill_names_the_library() {
 
 /// The code blocks in the documentation are programs too. A line marked `// error: text` has to be
 /// rejected with that text, and nothing else may be. After "In `shop/cart.amy`:", the next one is in that file, so that
-/// others can import it.
+/// others can import it. What ends in `.tla.amy` is a model for `amy tla`.
 #[test]
 fn documentation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -189,7 +189,13 @@ fn documentation() {
             let file = folder.join(name.map_or(format!("{}-{i}.amy", document.replace('/', "-")), |name| format!("{name}.amy")));
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, source).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_amy")).arg("ir").arg(&file).output().unwrap();
+            let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
+            if name.is_some_and(|name| name.ends_with(".tla")) {
+                amy.args(["tla", "export"]).arg(&file).arg(folder.join("specification"));
+            } else {
+                amy.arg("ir").arg(&file);
+            }
+            let output = amy.output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             let expected = source.lines().enumerate().find_map(|(at, line)| Some((at + 1, line.split_once("// error: ")?.1)));
             let right = match expected {

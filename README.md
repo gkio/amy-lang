@@ -84,6 +84,7 @@ amy run hello.amy
 | `amy ir file.amy` | show the generated LLVM IR |
 | `amy profile run file.amy` | [say what is slow](#profiler) and which line causes it, as JSON for coding agents |
 | `amy bench file.amy` | [say which of two functions is faster](#which-of-two-is-faster), also if they take less than a nanosecond |
+| `amy tla model.tla.amy` | [check every state](#every-state) that a model of your code can reach, with TLA+ |
 | `amy lsp` | answer an editor while you type |
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks, and `--sanitize=thread` data races.
@@ -484,6 +485,41 @@ Formatting JSON takes up to a quarter fewer cycles then. But some programs get s
 so [measure](BENCHMARKS.md#another-clang-and-recorded-runs) with `amy profile compare`. After a change of the program, the recording does not fit any
 more: `amy build --recorded` says so and builds nothing. It also has to run in the same folder. It needs `llvm-profdata`, which comes with Xcode, or on Linux with the package
 `llvm`. A program that is stopped, as with Ctrl+C, leaves nothing recorded.
+
+## Every state
+
+`amy tla` checks what you claim about functions in every state that a small model can reach, and shows the calls that break it.
+The model is Amy, and imports the real functions. In `stock.amy`:
+
+```ts
+export function ship(mut stock: i64) {
+  stock -= 1
+}
+```
+
+What can happen, and what has to be true, in `stock.tla.amy`:
+
+```ts
+import { ship } from "./stock"
+
+let stock: i64 = 1
+
+export function send() { ship(mut stock) }
+
+export function enoughStock(): bool { return stock >= 0 }
+```
+
+```text
+$ amy tla stock.tla.amy
+violation  enoughStock()  stock.tla.amy:7:17
+0  start   stock = 1
+1  send()  stock = 1 → 0   stock.amy:2:3
+2  send()  stock = 0 → -1  stock.amy:2:3
+   stock >= 0 is false
+```
+
+It uses [TLA+](https://lamport.azurewebsites.net/tla/tla.html): `amy tla install` downloads its checker, which needs Java.
+[docs/tla.md](docs/tla.md) says how to write a model, what it can have, and what a coding agent should do with the answer.
 
 ## Profiler
 

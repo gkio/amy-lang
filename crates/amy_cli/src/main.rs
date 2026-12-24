@@ -31,6 +31,7 @@ const USAGE: &str = "usage:
   amy build --library <file.amy>   compile to a library for C, with the `extern` functions written there
   amy ir <file.amy>                print the generated LLVM IR
   amy profile help                 say what a program spends time and memory on, as JSON for coding agents
+  amy tla <model.tla.amy>          check what a model claims in every state it can reach, with TLA+
   amy lsp                          answer an editor on standard input and output
 
   --sanitize, right after the command, makes the program report invalid memory accesses and
@@ -82,6 +83,7 @@ fn main() -> ExitCode {
         ["record", "--more", file, ref rest @ ..] => record(file, rest, true),
         ["record", file, ref rest @ ..] if !file.starts_with('-') => record(file, rest, false),
         ["profile", ref rest @ ..] => Ok(amy_profiler::main(rest)),
+        ["tla", ref rest @ ..] => Ok(amy_tla::main(rest)),
         ["lsp"] | ["lsp", "--stdio"] => Ok(amy_lsp::serve()),
         // Not for people: one of the processes that work for the one above.
         ["lsp", "--worker"] => Ok(on_big_stack(amy_lsp::work)),
