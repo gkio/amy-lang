@@ -118,7 +118,8 @@ There is more to run in [`examples`](examples): `wc.amy` counts words, `tree.amy
 is a web server, and `dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps):
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
-[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost.
+[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyBuild](apps/amybuild/README.md)
+serves a web app and shows edits in the browser without loading the page again.
 
 ## A tour
 
