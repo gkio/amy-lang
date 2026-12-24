@@ -388,7 +388,8 @@ With a wrong number in line 6:
   1 passed   1 failed   2 total   7 ms
 ```
 
-`t.is(actual, expected)` compares as `==` does, `t.ok(condition)` takes a `bool`. A test fails if one of its checks does, if an
+`t.is(actual, expected)` compares as `==` does, `t.ok(condition)` takes a `bool`, and
+`t.within({ allocations: 0, copies: 0 }, () => work())` fails with the line that [needs more](SPEC.md#tests). A test fails if one of its checks does, if an
 error leaves it, and if it checks nothing.
 
 ```sh
@@ -515,7 +516,7 @@ does. This is the first finding on a Linux server, shortened:
 | whether a change is right, faster and does less, and what is slowest now | `amy profile check old.amy new.amy` |
 | what gets slow with more input | `amy profile grow app.amy -- few.txt -- many.txt` |
 | only whether one of two programs is faster | `amy profile compare old.amy new.amy` |
-| what changed between two runs | `amy profile diff app-1 app-2` |
+| what changed between two runs, or since a saved one | `amy profile diff app-1 app-2`, [`diff base.json latest`](docs/profiler.md#in-ci) |
 | why compiling takes long, or the executable is large | `amy profile build app.amy` |
 | what a word, a unit or an exit status means | `amy profile help` |
 

@@ -474,3 +474,125 @@ fn stays_out_of_other_programs() {
     has(&ran, &["✔ a.test.amy › one", "error some memory was not freed", "  ✖ leak.test.amy\n    Its program failed after the last test, exit status: 101\n", "2 passed   1 file incomplete"]);
     assert_eq!(ran.status, Some(1));
 }
+
+/// Both ways of running count the same, name the line that was one too many, and are content once it is gone.
+#[test]
+fn budgets_count_what_work_needs() {
+    let project = Project::new("budgets");
+    let library = "export function add(mut list: i64[], n: i64) {
+  list.clear()
+  list.push(n)
+}
+
+export function chain(depth: i64): Node | null {
+  if (depth == 0) return null
+  return { next: chain(depth - 1) }
+}
+
+export struct Node { next: Node | null }
+";
+    let tests = "import { test } from \"test\"
+import { add, chain } from \"./work\"
+
+test(\"reuses\", t => {
+  let list: i64[] = []
+  t.within({ allocations: 0, copies: 0 }, () => add(mut list, 1))
+})
+
+test(\"at the limit\", t => {
+  t.within({ allocations: 3 }, () => { chain(3) })
+})
+
+test(\"one over\", t => {
+  t.within({ allocations: 3 }, () => { chain(4) })
+})
+";
+    project.write("work.test.amy", tests);
+    project.write("work.amy", library);
+    // Without a budget, nothing is there to count.
+    for (tests, counts) in [(tests.to_string(), true), (tests.replace("t.within({ allocations: 3 }, ", "call(").replace("t.within({ allocations: 0, copies: 0 }, ", "call(") + "function call(work: () => void) { work() }\n", false)] {
+        project.write("other.test.amy", &tests);
+        let ir = project.run(&["ir", "other.test.amy"]);
+        assert_eq!((ir.status, ir.out.contains("@amy.spent")), (Some(0), counts), "{}", ir.err);
+    }
+    fs::remove_file(project.folder.join("other.test.amy")).unwrap();
+    let over = "  ✖ one over
+    work.test.amy:14:3
+    t.within({ allocations: 3 }, () => { chain(4) })
+
+    Expected   at most 3 allocations
+    Actual     4 allocations
+    Exceeded   work.amy:8:10 in chain\n\n";
+    let injected = "    Expected   no allocations
+    Actual     1 allocation
+    Exceeded   work.amy:3:17 in add
+
+    work.test.amy:6:3
+    t.within({ allocations: 0, copies: 0 }, () => add(mut list, 1))
+
+    Expected   no copies
+    Actual     1 copy
+    Exceeded   work.amy:3:17 in add\n\n";
+    for args in [&["test"][..], &["test", "--sanitize"]] {
+        project.write("work.amy", library);
+        let ran = project.run(args);
+        assert_eq!((ran.out, &*ran.err, ran.status), (format!("  ✔ reuses\n  ✔ at the limit\n{over}  2 passed   1 failed   3 total   TIME\n"), "", Some(1)), "{args:?}");
+        project.write("work.amy", &library.replace("push(n)", "push(n + \"a text that is too long to be stored in place\".clone().length)"));
+        let ran = project.run(args);
+        assert!(ran.out.contains(injected) && ran.status == Some(1), "{args:?}\n{}", ran.out);
+    }
+}
+
+#[test]
+fn budgets_count_in_all_threads_until_the_work_ends() {
+    let project = Project::new("budget_threads");
+    project.tests(
+        "a.test.amy",
+        "import { Group } from \"tasks\"
+function lists(count: i64) { for (let i = 0; i < count; i++) [i].length }
+function fails(n: i64) throws { if (n > 0) throw new Error(\"stop\") }
+
+test(\"threads\", t => {
+  t.within({ allocations: 400 }, () => {
+    const group = new Group()
+    for (let i = 0; i < 4; i++) group.run(i => lists(200), i)
+  })
+})
+test(\"error\", t => { try t.within({ allocations: 0 }, () => { try fails(1) }) })
+test(\"after the error\", t => {
+  lists(5)
+  t.within({ allocations: 5 }, () => lists(5))
+})
+test(\"no limit\", t => { t.within({}, () => lists(5)) })
+test(\"inside\", t => { t.within({ copies: 0 }, () => t.within({ copies: 0 }, () => {})) })
+",
+    );
+    let ran = project.run(&["test"]);
+    has(&ran, &["Exceeded   a.test.amy:3:62 in lists", "An error left the test: stop", "✔ after the error", "It checked nothing", "this work is part of other work that has a budget"]);
+    assert_eq!(ran.status, Some(1));
+    // A task needs some memory itself, and how much depends on what others have given back.
+    let made = ran.out.split("Actual     ").nth(1).and_then(|rest| rest.split(' ').next()?.parse().ok());
+    assert!(made.is_some_and(|made: u32| (800..900).contains(&made)), "{}", ran.out);
+}
+
+/// The body of a test is only called by the library, and what it starts counts all the same.
+#[test]
+fn threads_of_a_test_can_print() {
+    let project = Project::new("printing_threads");
+    project.tests(
+        "a.test.amy",
+        "import { Group } from \"tasks\"
+function many() { for (let i = 0; i < 20000; i++) print(\"abcdefghij\") }
+
+test(\"prints\", t => {
+  {
+    const group = new Group()
+    for (let i = 0; i < 8; i++) group.thread(i => many(), i)
+  }
+  t.ok(true)
+})
+",
+    );
+    let ran = project.run(&["test"]);
+    assert_eq!((ran.out.lines().filter(|line| *line == "abcdefghij").count(), ran.status), (160_000, Some(0)));
+}

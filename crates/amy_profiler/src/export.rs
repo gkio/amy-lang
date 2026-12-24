@@ -1,5 +1,6 @@
 //! Writes the stacks of a run in formats that other programs read: that of pprof, which `go tool pprof`, Perfetto and
-//! Speedscope open, and one line for each stack, which all programs that draw flame graphs do.
+//! Speedscope open, and one line for each stack, which all programs that draw flame graphs do. Or all of it, for `diff`
+//! on another computer or after the run is forgotten here.
 use super::recording::{COSTS, Recording};
 use super::{Failure, Kind};
 use std::collections::HashMap;
@@ -11,14 +12,25 @@ pub fn export(recording: &Recording, path: &str) -> Result<&'static str, Failure
     let (name, bytes) = match Path::new(path).extension().and_then(|end| end.to_str()) {
         Some("pb") => ("pprof", pprof(recording)),
         Some("txt" | "folded" | "collapsed") => ("collapsed", collapsed(recording).into_bytes()),
-        _ => return Err(Failure { kind: Kind::Usage, message: format!("the end of {path:?} does not say what to write"), hint: "FILE.pb is for pprof, Perfetto and Speedscope, FILE.txt for flame graphs".into() }),
+        Some("json") => ("baseline", baseline(recording).into_bytes()),
+        _ => return Err(Failure { kind: Kind::Usage, message: format!("the end of {path:?} does not say what to write"), hint: "FILE.json is for `diff`, FILE.pb for pprof, Perfetto and Speedscope, FILE.txt for flame graphs".into() }),
     };
-    if recording.stacks.is_empty() {
+    if recording.stacks.is_empty() && name != "baseline" {
         return Err(Failure { kind: Kind::Usage, message: "this run has no stacks".into(), hint: "those of `run` have some, unless the program was too short; use --repeat".into() });
     }
     // What is there can be somebody's only copy.
     let written = std::fs::File::create_new(path).and_then(|mut file| file.write_all(&bytes));
     written.map(|()| name).map_err(|e| Failure::usage(format!("cannot write {path}: {e}")))
+}
+
+/// The whole recording, but for where files are on this computer, which is nobody else's business.
+fn baseline(recording: &Recording) -> String {
+    let mut all = recording.to_json();
+    all.as_object_mut().expect("a recording is one").remove("object");
+    if let Some(stdout) = all["target"]["stdout"].as_object_mut() {
+        stdout.remove("path");
+    }
+    format!("{all}\n")
 }
 
 /// `main;work;malloc 120`, with microseconds of processor time, or what else the run is about.

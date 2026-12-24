@@ -19,6 +19,9 @@ pub enum Event {
     Begin { name: Text, place: String },
     /// A check failed. `quoted` says that it compared texts.
     Differ { place: String, quoted: bool, expected: Text, actual: Text },
+    /// Work needed more than its budget: which kind of thing, how many it may need and did need, and where and in which
+    /// function the first one was that is too many.
+    Overspent { place: String, kind: usize, most: usize, made: usize, at: String, function: String },
     /// An error left the test.
     Threw(Text),
     Done { checks: u64 },
@@ -148,6 +151,7 @@ impl Running {
                 let (place, from) = (self.words()?, self.number()?);
                 Event::Differ { place, quoted: kind == b'S', expected: self.text(from)?, actual: self.text(from)? }
             }
+            b'B' => Event::Overspent { place: self.words()?, kind: self.number()?, most: self.number()?, made: self.number()?, at: self.words()?, function: self.words()? },
             b'E' => Event::Threw(self.text(0)?),
             b'D' => Event::Done { checks: self.number()? as u64 },
             b'C' => Event::Complete,

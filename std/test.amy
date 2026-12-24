@@ -9,6 +9,15 @@ extern function strlen(text: Ptr<u8>): i64;
 /// Call the function at `code`. The second is for one that can fail, and returns its error.
 extern function amy_call(code: Ptr<u8>, t: Ptr<Test>, captured: Ptr<u8>): void;
 extern function amy_try(code: Ptr<u8>, t: Ptr<Test>, captured: Ptr<u8>): Ptr<Error>;
+/// Makes the compiler call `spend`. Only a function with a type parameter can call this, since without a use, no such
+/// function is there. Of all others, the compiler looks at each.
+extern function amy_counts(): void;
+extern function amy_spent(): Ptr<Spent>;
+extern function amy_add(number: Ptr<i64>, more: i64): i64;
+extern function amy_swap(number: Ptr<i64>, value: i64): i64;
+extern function amy_load(number: Ptr<i64>): i64;
+extern function amy_store(number: Ptr<i64>, value: i64): void;
+extern function sched_yield(): i32;
 
 /// Runs a test at once. It fails if one of its checks does, if an error leaves it, and if it checks nothing.
 /// For `amy test`, the compiler makes this a call of `run`.
@@ -48,9 +57,134 @@ export struct Test {
     if (!condition) differ(place, false, "true", "false");
   }
 
+  /// Runs `work`, and checks that it stays within a budget. Before that, it runs `warmUps` times without being counted,
+  /// so that what is only needed once, or used again from then on, does not count.
+  ///
+  /// Everything counts that happens until `work` returns: in the functions that it calls, and in all threads.
+  within<E>(budget: Budget, work: () => void throws E, warmUps: i64 = 1, place: string = __caller) throws E {
+    for (let i = 0; i < warmUps; i++) try work();
+    unsafe { amy_counts(); }
+    let counting = new Counting(budget);
+    try work();
+    counting.stop();
+    unsafe { this._checks[0] += counting.report(place); }
+  }
+
   /// Nothing to free. But a value with this method cannot be copied, so none is left when its test is over.
   mut drop() {}
 }
+
+// ---- budgets ----
+
+/// The most that some work may need. What is left out has no limit.
+export struct Budget {
+  /// How often it gets memory: for a new value, or for one that grows. Unlike in other programs, small values do not
+  /// share blocks, so each of them counts.
+  allocations: i64 | null = null
+  /// How often it copies more than 16 bytes from one place in memory to another. Moving a value is not a copy.
+  copies: i64 | null = null
+}
+
+/// What is counted of one kind. There is one for each, and they are the program's, since any thread can add to them.
+struct Spent {
+  /// Less than `OVER` while there is no limit, or as long as it is kept.
+  count: i64
+  /// Where to note which calls led to the first one that is too many, and whether that is done.
+  trace: Ptr<i64[]>
+  noted: i64
+}
+
+/// No program gets here by counting. With a limit, the count starts that much below.
+const OVER = 4611686018427387904;
+const KINDS = 2;
+/// A shorter copy takes less time than a call of the function that copies.
+const LONGEST_FREE_COPY = 16;
+
+/// The compiler calls this before each allocation, which is kind 0, and each copy, kind 1, of programs that have a budget.
+function spend(kind: i64, size: i64) {
+  __noInline();
+  unsafe {
+    if (kind == 1 && size <= LONGEST_FREE_COPY) return;
+    mut spent = amy_spent()[kind];
+    // Only one gets this number, so nobody else writes there.
+    if (amy_add(__address(spent.count), 1) != OVER) return;
+    addCalls(mut spent.trace[0], amy_frame());
+    amy_store(__address(spent.noted), 1);
+  }
+}
+
+/// Counts for a budget until it is dropped, also if an error leaves the work.
+struct Counting {
+  /// For each kind the limit, or -1 if there is none, and how many there were.
+  _most: i64[]
+  _made: i64[]
+  _traces: i64[][]
+
+  static new(budget: Budget): Counting {
+    let counting: Counting = { _most: [budget.allocations ?? -1, budget.copies ?? -1], _made: [0, 0], _traces: [[], []] };
+    if ((budget.allocations ?? 0) < 0 || (budget.copies ?? 0) < 0) panic("a budget cannot be less than 0");
+    unsafe {
+      if (amy_spent()[0].trace != null) panic("this work is part of other work that has a budget");
+      for (let kind = 0; kind < KINDS; kind++) {
+        // `spend` must not need memory itself.
+        counting._traces[kind].reserve(MOST_CALLS * 2 + 2);
+        amy_spent()[kind].trace = __address(counting._traces[kind]);
+        amy_store(__address(amy_spent()[kind].noted), 0);
+      }
+      for (let kind = 0; kind < KINDS; kind++) {
+        if (counting._most[kind] >= 0) amy_store(__address(amy_spent()[kind].count), OVER - counting._most[kind]);
+      }
+    }
+    return counting;
+  }
+
+  mut stop() {
+    unsafe {
+      if (amy_spent()[0].trace == null) return;
+      for (let kind = 0; kind < KINDS; kind++) {
+        const count = amy_swap(__address(amy_spent()[kind].count), 0);
+        if (this._most[kind] < 0) continue;
+        this._made[kind] = count - (OVER - this._most[kind]);
+        // Another thread can still be writing that down.
+        if (count > OVER) while (amy_load(__address(amy_spent()[kind].noted)) == 0) sched_yield();
+      }
+      for (let kind = 0; kind < KINDS; kind++) amy_spent()[kind].trace = null;
+    }
+  }
+
+  /// Tells of each limit that was not kept. Returns how many there are.
+  report(place: string): i64 {
+    let limits = 0;
+    for (let kind = 0; kind < KINDS; kind++) {
+      if (this._most[kind] < 0) continue;
+      limits++;
+      if (this._made[kind] > this._most[kind]) overspent(place, kind, this._most[kind], this._made[kind], this._traces[kind]);
+    }
+    return limits;
+  }
+
+  mut drop() { this.stop(); }
+}
+
+/// Says where the first one was that is too many: at the call in the program's own files that led to it.
+function overspent(place: string, kind: i64, most: i64, made: i64, trace: i64[]) {
+  let calls: i64[] = [];
+  let found: i64[] = [];
+  for (let at = 0; trace[at] != 0; at += 2) addRun(mut calls, mut found, trace[at], trace[at + 1]);
+  const call = failedAt(calls);
+  let at = "";
+  if (call != 0) at = `${part(functionRow(call), "\t", 1)}:${part(callRow(call), "\t", 1)}:${part(callRow(call), "\t", 2)}`;
+  let line = message("B");
+  add(mut line, place);
+  add(mut line, kind.toString());
+  add(mut line, most.toString());
+  add(mut line, made.toString());
+  add(mut line, at);
+  add(mut line, call == 0 ? "" : part(functionRow(call), "\t", 2));
+  printLine(line);
+}
+
+// ---- messages ----
 
 extend string { _isText(): bool { return true; } }
 extend<T> T { _isText(): bool { return false; } }

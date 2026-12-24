@@ -26,6 +26,10 @@ Profile it with `amy profile` and get its memory as low as you can. Works for Am
 5. **It got better? Go back to step 2** and take the next largest cost. Stop only when further tries bring no gain that
    repeats. Undo what did not help.
 
+If a number has to stay that low, keep it so: with `t.within({ allocations: 0, copies: 0 }, () => work())` in a test for one function,
+or with `amy profile export RUN base.json` and later `amy profile diff base.json latest` for a whole program (30 is worse, 31
+cannot be compared).
+
 Report the numbers before and after, also when nothing could be gained. `amy profile help` explains every name.
 
 ## When something should get faster

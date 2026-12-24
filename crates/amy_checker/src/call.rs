@@ -1,6 +1,6 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
 use super::fail::CANNOT_FAIL;
-use super::{node, Checker, Decl, Item, Owner};
+use super::{node, Checker, Decl, Item, Owner, COUNTS};
 use std::rc::Rc;
 use amy_ast::*;
 use amy_hir::{Binding, Callee, Intrinsic, E, K};
@@ -573,6 +573,11 @@ impl Checker<'_> {
         for arg in rest {
             let Arg::Written(arg) = arg else { unreachable!("the compiler makes no such calls") };
             checked.push(self.extra_argument(arg)?);
+        }
+        // Only what has a budget calls this.
+        if self.spend.is_none() && func.name.text() == COUNTS && self.modules[self.decls[id].module].standard {
+            let spend = self.function_of(self.decls[id].module, "spend");
+            self.spend = Some(self.instance(spend, Vec::new(), Span::default()));
         }
         let ret = match signature.ret {
             Some(ret) => self.without_borrowed_number(ret),

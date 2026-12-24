@@ -139,6 +139,13 @@ the results so far. The compiler adds a call at the end of the file that sends t
 print, so both stay in order, and start with a random number that the runner made up. Text of a test that looks like a
 message is therefore only text. What ends too early counts as failed.
 
+**A budget is counted by the program itself, and only if it has one.** `t.within` in `std/test.amy` calls `amy_counts`, which does nothing.
+But where the checker sees this call, the code generator puts a call of `spend` in front of every `malloc`, `realloc`, `memcpy` and the
+like, and gives each small value memory of its own instead of a share of a page. `within` has a type parameter, so
+without a use it is not there, and neither is the call: all other programs stay the same, byte for byte. With a limit, the
+counter starts that far below a fixed number. So one atomic addition both counts and tells exactly one thread that it was the first
+over the limit, and that thread notes its calls. The report finds the line in the same way as for a failure.
+
 **LLVM is told what it cannot see.** Every read of the address or length of an array carries a tag, and so does
 every access to a number in an array or a struct. LLVM then knows that changing a number cannot change a
 length. LLVM also may not look up a row before a loop if a check in front of it can end the program. So a loop that
@@ -363,7 +370,8 @@ threads of a program share one list of what addresses are for.
   not, it wakes another one, which waits for the sockets from then on. Once it has found something, it asks every 0.1 ms, until nothing was
   wrong for a while. Go does the same. Short requests next to three that calculate for 3 ms each wait for 0.5 ms at most in 99 of 100 cases.
   With sockets for each thread, that was 3 ms, since a request had to wait if it belonged to a busy one. The watcher also looks at the clocks of
-  busy threads, and hands the task that a calculating one has woken to a free thread. While all threads sleep, so does this one. A
+  busy threads, and hands the task that a calculating one has woken to a free thread. While all threads sleep, so does this one, until
+  one of them wakes up or a new one is started: that one may calculate without ever having slept. A
   request that comes then has to wake it as well, which takes 3 to 7 µs of processor time.
 - *Sleeping.* A thread without tasks looks 40 times if the last thing it took from another was a new task, since more often
   follow, and else twice. Then it says that it sleeps, looks once more, and waits in `epoll` or
