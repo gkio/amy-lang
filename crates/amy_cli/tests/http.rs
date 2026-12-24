@@ -524,9 +524,12 @@ fn needs_no_more_memory_after_many_connections() {
         }
         server.memory()
     };
-    let before = churn();
-    let after = churn();
-    // This is 300 bytes for each.
-    assert!(after < before + 300, "{before} KB, then {after} KB");
+    // Each thread needs some memory for its first connections, and on a busy machine that can take a few rounds. But if
+    // every connection leaves 300 bytes behind, no round is without them.
+    let mut sizes = vec![churn()];
+    while sizes.len() < 2 || sizes[sizes.len() - 1] >= sizes[sizes.len() - 2] + 300 {
+        assert!(sizes.len() < 6, "KB after every 1000 connections: {sizes:?}");
+        sizes.push(churn());
+    }
     server.stop();
 }

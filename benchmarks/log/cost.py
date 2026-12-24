@@ -71,7 +71,7 @@ print("\n| `amy run` | Before | Now |\n| --- | ---: | ---: |")
 rows = {}
 for version, amy in compilers.items():
     folder, cache = out / f"calls-{version}", out / f"cache-{version}"
-    shutil.copytree(root / "examples/calls", folder)
+    shutil.copytree(root / "apps/calls", folder)
     main = folder / "main.amy"
 
     def kept():

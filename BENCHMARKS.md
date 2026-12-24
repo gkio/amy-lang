@@ -5,7 +5,7 @@
 [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON,
 `benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/jsparse/run.py` [parsing JavaScript and TypeScript](#parsing-javascript-and-typescript),
 `benchmarks/log/run.py` messages
-and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), `benchmarks/game/run.py`
+and failures, `benchmarks/calls/run.py` a [larger program](apps/calls/README.md), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
@@ -517,7 +517,7 @@ and `sonic-rs` were set up for speed as their documentation says.
 
 ## Formatting JSON
 
-[amyjsonfmt](examples/jsonfmt/README.md) puts new spaces and lines into a JSON text and changes nothing else.
+[amyjsonfmt](apps/jsonfmt/README.md) puts new spaces and lines into a JSON text and changes nothing else.
 `benchmarks/jsonfmt/run.py` compares it with formatters and libraries that write the same bytes: the number in brackets is
 their time divided by Amy's. Cycles for each byte, on one core. [All results](benchmarks/jsonfmt/RESULTS.md), and
 [how they were measured](benchmarks/jsonfmt/README.md).
@@ -554,8 +554,16 @@ The commands, from start to end, at 80 columns:
 ¹ writes another layout, ² also writes some numbers in another way. Texts from 1 MB on are cut into parts that all
 processors format at once: of the 15.9 ms for `large`, formatting takes 5.7, and 24.7 on one processor.
 
-**Where it is behind.** Biome and Oxfmt format many files in one process: 300 small ones take them 27 and 61 ms, and
-starting `amyjsonfmt` 300 times takes 854. In memory, no other program needs less time for any of the 24 files.
+Many files at once, formatted in place at 80 columns, with the most memory:
+
+| | 300 small files | 5000 small files | 24 files, 33.5 MB |
+| --- | ---: | ---: | ---: |
+| Amy | 9.9 ms, 2 MiB | 83.0 ms, 2 MiB | 19.9 ms, 48 MiB |
+| Amy, one thread | 18.8 ms (1.9×), 2 MiB | 247.3 ms (3.0×), 2 MiB | 72.7 ms (3.7×), 33 MiB |
+| Biome | 27.0 ms (2.7×), 17 MiB | 285.9 ms (3.4×), 45 MiB | 368.5 ms (18.5×), 548 MiB |
+| Oxfmt | 61.8 ms (6.2×), 26 MiB | 320.8 ms (3.9×), 29 MiB | 131.7 ms (6.6×), 467 MiB |
+
+In memory, no other program needs less time for any of the 24 files.
 
 ## Parsing JavaScript and TypeScript
 
