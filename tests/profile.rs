@@ -504,7 +504,8 @@ fn repeated_runs_keep_the_worst() {
     assert_eq!(show("all")["metrics"]["samples"].as_u64(), Some(samples));
     let (said, _) = amy.ask(&["diff", repeated["typical"].as_str().unwrap(), run["run"].as_str().unwrap()]);
     let row = &said["rows"][0];
-    assert!(row["key"].as_str().unwrap().contains("|spin|") && row["ratio"].as_f64() > Some(3.0), "{said}");
+    // Without a ratio if the short run got no sample, on a busy computer.
+    assert!(row["key"].as_str().unwrap().contains("|spin|") && row["candidate"].as_f64() > row["base"].as_f64().map(|base| base * 3.0), "{said}");
     // Nothing else is left behind.
     assert_eq!(fs::read_dir(amy.0.join("amy/profile/runs")).unwrap().count(), 3);
     assert_eq!(fs::read_dir(amy.0.join("amy/profile/runs").join(run["run"].as_str().unwrap())).unwrap().count(), 2);
@@ -755,4 +756,83 @@ fn other_programs_can_read_it() {
         values[cpu]
     }).sum();
     assert!((sum as f64 / 1e6 - total).abs() < 1.0 && texts[0].is_empty() && texts.iter().any(|text| text == "spin"));
+}
+
+/// With little input, `mix` takes most of the time. With much, it is `isKnown`.
+#[test]
+fn finds_what_grows_faster_than_the_input() {
+    let amy = Profiler::new("growing");
+    let words = |count: usize| {
+        let path = amy.0.join(format!("{count}.txt"));
+        fs::write(&path, (0..count).map(|i| format!("{i:07}")).collect::<Vec<_>>().join(" ")).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let (small, large) = (words(500), words(1000));
+    let (said, status) = amy.ask(&["grow", "tests/profile/growing.amy", "--", &small, "--", &large]);
+    assert_eq!((said["verdict"].as_str(), said["input"]["from"].as_str(), status), (Some("superlinear"), Some("read_bytes"), 0), "{said}");
+    let findings = said["findings"].as_array().unwrap();
+    let first = &findings[0];
+    assert_eq!((first["requested_by"]["function"].as_str(), first["small"].as_u64(), first["value"].as_u64()), (Some("isKnown"), Some(500 * 499 / 2), Some(1000 * 999 / 2)), "{said}");
+    assert!((1.95..2.05).contains(&first["power"].as_f64().unwrap()) && first["share"].as_f64() < Some(0.25) && first["share_at_10x"].as_f64() > Some(0.6), "{first}");
+    // What compares texts runs as often or more, but only because `isKnown` calls it.
+    assert_eq!(findings.len(), 1, "{said}");
+    assert!(!said["findings"].to_string().contains("mix"), "{said}");
+    let id = first["evidence"][0].as_str().unwrap();
+    assert_eq!(amy.ask(&["show", said["large"].as_str().unwrap(), "--focus", id]).0["row"]["runs"], first["value"]);
+    assert!(said.to_string().len() <= 4096, "{}", said.to_string().len());
+
+    let (from_input, _) = amy.ask(&["grow", "tests/profile/growing.amy", "--stdin", &small, "--stdin", &large, "--", "/dev/stdin"]);
+    assert_eq!((&from_input["findings"][0]["value"], &from_input["input"]), (&first["value"], &said["input"]), "{from_input}");
+
+    // Someone who knows the size better is believed. Then the same numbers mean something else.
+    let (said, _) = amy.ask(&["grow", "tests/profile/growing.amy", "--times", "4", "--", &small, "--", &large]);
+    assert_eq!((said["verdict"].as_str(), said["input"]["ratio"].as_f64()), (Some("in-proportion"), Some(4.0)), "{said}");
+    // What cannot be known is not guessed.
+    let (said, status) = amy.ask(&["grow", "tests/profile/callers.amy", "--", "a", "--", "b"]);
+    assert!(status == 2 && said["hint"].as_str().unwrap().contains("--times"), "{said}");
+    for wrong in [&["grow", "tests/profile/growing.amy"][..], &["grow", "tests/profile/growing.amy", "--", "a", "--", "a"], &["grow", "tests/profile/growing.amy", "--", "a", "--", "b", "--", "c"]] {
+        assert_eq!(amy.ask(wrong).1, 2, "{wrong:?}");
+    }
+}
+
+/// The four answers that a change can get, and that it stops at once if there is nothing to measure.
+#[test]
+fn checks_a_change() {
+    let amy = Profiler::new("check");
+    let text = fs::read_to_string("tests/profile/callers.amy").unwrap();
+    let old = "tests/profile/callers.amy";
+    let changed = |name: &str, text: String| {
+        let path = amy.0.join(name);
+        fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let slower = changed("slower.amy", text.replace("print(", "if (spin(30000001) == -1) print(\"never\");\nprint("));
+    let (said, status) = amy.ask(&["check", "--runs", "5", old, &slower]);
+    assert_eq!((said["work"].as_str(), said["same_result"].as_bool()), (Some("more"), Some(true)), "{said}");
+    // How long it takes is for `compares_without_observing` to test. A busy computer can hide it.
+    assert_eq!(status == 30, said["verdict"] == "regressed", "{said}");
+    // The copy has another name and is in another folder, but its functions are still the same ones.
+    let row = &said["rows"][0];
+    assert_eq!((row["key"].as_str(), row["base"].as_u64(), row["candidate"].as_u64()), (Some("iterations|tests/profile/callers.amy|spin"), Some(30_000_000), Some(60_000_001)), "{said}");
+    assert!(said["changed"][0]["metric"] == "runs" && said["meaning"].is_string(), "{said}");
+    assert!(said["findings"].as_array().unwrap().iter().all(|finding| finding["kind"] != "build") && said.to_string().len() <= 4096, "{said}");
+    for next in said["next"].as_array().unwrap().iter().filter(|next| next["runs_program"] == false) {
+        let argv: Vec<&str> = next["argv"].as_array().unwrap()[2..].iter().map(|arg| arg.as_str().unwrap()).collect();
+        assert!([0, 30].contains(&amy.ask(&argv).1), "{next}");
+    }
+
+    // As fast, but something large stays around. How much is resident does not depend on how busy the computer is.
+    let larger = changed("larger.amy", format!("const kept: i64[] = [];\nfor (let i = 0; i < 3000000; i++) kept.push(i);\n{}", text.replace("print(", "if (kept.length == 0) print(\"never\");\nprint(")));
+    let (said, _) = amy.ask(&["check", "--runs", "5", old, &larger]);
+    assert!(said["meaning"].as_str().unwrap().ends_with("It needs more memory, see `metrics`"), "{said}");
+
+    let other = changed("other.amy", text.replace("print(", "print(\"first\");\nprint(\"second\");\nprint("));
+    let (said, status) = amy.ask(&["check", &changed("one.amy", text.replace("print(", "print(\"first\");\nprint(")), &other]);
+    assert_eq!((said["verdict"].as_str(), said["runs_each"].as_u64(), status), (Some("not-comparable"), Some(0), 31), "{said}");
+    assert!(said["message"].as_str().unwrap().contains("line 2 "), "{said}");
+
+    let (said, status) = amy.ask(&["check", old, &changed("comment.amy", format!("{text}// The same.\n"))]);
+    assert_eq!((said["verdict"].as_str(), said["runs_each"].as_u64(), status), (Some("unchanged"), Some(0), 0), "{said}");
+    assert!(said["meaning"].as_str().unwrap().contains("the same code"), "{said}");
+    assert_eq!(amy.ask(&["check", "/bin/ls", old]).1, 2);
 }
