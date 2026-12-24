@@ -1,0 +1,270 @@
+//! Text that is ready to be measured and drawn. Shaping takes long, so what was shaped is kept as long as it is in use.
+//! The systems do the shaping: they know fonts, scripts, and what to take for a letter that a font does not have.
+
+/// A letter, or several that a font draws as one.
+export struct Glyph {
+  /// Its number in the font, and the number that the system gave to that.
+  id: i64
+  font: i64
+  /// Where it is, from the start of its line and of the paragraph's first.
+  x: f64
+  y: f64
+  width: f64
+  /// Which byte of the text it begins with.
+  at: i64
+  /// Whether it is read from right to left.
+  back: bool = false
+}
+
+export struct Line {
+  /// Its part of the text, and of the glyphs.
+  from: i64
+  to: i64
+  first: i64
+  last: i64
+  width: f64
+}
+
+export struct Paragraph {
+  key: i64
+  /// When it was used last.
+  used: i64 = 0
+  lines: Line[] = []
+  glyphs: Glyph[] = []
+  /// Of the longest line, and of the longest part that cannot be broken.
+  width: f64 = 0.0
+  least: f64 = 0.0
+  /// How far the lines are apart, and where letters stand in them.
+  lineHeight: f64 = 0.0
+  baseline: f64 = 0.0
+}
+
+/// What a system is asked to shape.
+export struct Shaping {
+  text: Ptr<u8>
+  length: i64
+  size: f64
+  bold: bool
+  mono: bool
+  /// Lines are not longer than this, unless a word is.
+  room: f64
+  /// What the function of the system knows about fonts.
+  fonts: Ptr<u8>
+}
+
+/// What a glyph looks like, as the system draws it.
+export struct Picture {
+  /// The rows of its points: one byte each, or four if it has colors of its own.
+  points: Ptr<u8>
+  width: i64 = 0
+  height: i64 = 0
+  colored: bool = false
+  /// From where the glyph stands to the upper left corner, in points.
+  left: i64 = 0
+  top: i64 = 0
+  /// For the function that takes it to the graphics processor.
+  gpu: Ptr<u8> = null
+}
+
+/// `quarter` says how far to the right it is, in quarters of a point.
+export struct GlyphWanted { font: i64, id: i64, quarter: i64, scale: f64, fonts: Ptr<u8> }
+
+export extern function amy_call as amy_shape(code: Ptr<u8>, wanted: Ptr<Shaping>, into: Ptr<Paragraph>): void;
+export extern function amy_call as amy_draw(code: Ptr<u8>, wanted: Ptr<GlyphWanted>, into: Ptr<Picture>): void;
+
+export const NO_LIMIT = 1000000000.0;
+/// So many passes after its last use, a paragraph goes.
+const PATIENCE = 120;
+
+export struct Texts {
+  items: Paragraph[] = []
+  places: Map<i64, i64>
+  /// The function of the system that shapes, and what it knows about fonts.
+  shape: Ptr<u8>
+  fonts: Ptr<u8> = null
+  /// Counts passes, for what is still in use.
+  now: i64 = 0
+  /// How many were shaped, for measuring.
+  shaped: i64 = 0
+
+  /// The number of the paragraph with this text and look.
+  mut find(text: string, size: f64, bold: bool, mono: bool, room: f64): i64 {
+    const look = (size * 64.0) as i64 * 4 + (bold ? 2 : 0) + (mono ? 1 : 0);
+    const key = (text._hash() as i64 ^ look * 0x1e3779b97f4a7c15) + (room * 8.0) as i64 * 0x3f58476d1ce4e5b9;
+    const known = this.places.get(key);
+    if (known != null) {
+      const at = known;
+      this.items[at].used = this.now;
+      return at;
+    }
+    let paragraph: Paragraph = { key: key, used: this.now };
+    const bytes = text._bytes;
+    unsafe {
+      const wanted: Shaping = { text: bytes._items, length: bytes.length, size: size, bold: bold, mono: mono, room: room, fonts: this.fonts };
+      amy_shape(this.shape, __address(wanted), __address(paragraph));
+    }
+    this.shaped += 1;
+    this.items.push(paragraph);
+    this.places.set(key, this.items.length - 1);
+    return this.items.length - 1;
+  }
+
+  /// Forgets what has not been used for long. Only between the passes, since nodes know the numbers.
+  mut prune() {
+    this.now += 1;
+    if (this.now % PATIENCE != 0) return;
+    let kept = 0;
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.now - this.items[i].used >= PATIENCE) continue;
+      if (kept != i) this.items.swap(kept, i);
+      kept += 1;
+    }
+    if (kept == this.items.length) return;
+    while (this.items.length > kept) this.items.pop();
+    this.forget(false);
+  }
+
+  /// Finds the places anew, or forgets everything, as after a change of the scale.
+  mut forget(all: bool) {
+    if (all) this.items.clear();
+    this.places.clear();
+    for (let i = 0; i < this.items.length; i++) this.places.set(this.items[i].key, i);
+  }
+}
+
+extend Paragraph {
+  height(): f64 { return this.lines.length as f64 * this.lineHeight; }
+
+  /// Which line the byte at `at` is in. The end of a line that goes on belongs to the next.
+  lineOf(at: i64): i64 {
+    let line = 0;
+    while (line + 1 < this.lines.length && this.lines[line + 1].from <= at) line++;
+    return line;
+  }
+
+  /// Where the letter at `at` begins, from the start of its line.
+  xOf(at: i64): f64 {
+    if (this.lines.length == 0) return 0.0;
+    const line = this.lines[this.lineOf(at)];
+    // Glyphs are in the order in which they are seen, so the last one before `at` can be anywhere.
+    let after = 0.0;
+    let last = -1;
+    for (let i = line.first; i < line.last; i++) {
+      const glyph = this.glyphs[i];
+      // Of several letters in one glyph, each gets the same part of it.
+      const next = this.endOf(line, i);
+      if (at >= glyph.at && at < next) {
+        const share = (at - glyph.at) as f64 / (next - glyph.at) as f64;
+        return glyph.x + (glyph.back ? 1.0 - share : share) * glyph.width;
+      }
+      if (next <= at && next > last) { last = next; after = glyph.back ? glyph.x : glyph.x + glyph.width; }
+    }
+    return at <= line.from && line.first < line.last && !this.glyphs[line.first].back ? 0.0 : after;
+  }
+
+  /// The byte after the last one that a glyph stands for.
+  endOf(line: Line, glyph: i64): i64 {
+    const at = this.glyphs[glyph].at;
+    if (!this.glyphs[glyph].back && glyph + 1 < line.last && !this.glyphs[glyph + 1].back) {
+      const next = this.glyphs[glyph + 1].at;
+      if (next > at) return next;
+    }
+    let end = line.to;
+    for (let i = line.first; i < line.last; i++) {
+      const other = this.glyphs[i].at;
+      if (other > at && other < end) end = other;
+    }
+    return end;
+  }
+
+  /// Between which letters a point is: the byte that the letter after it begins with.
+  at(x: f64, y: f64): i64 {
+    if (this.lines.length == 0) return 0;
+    let number = (y / this.lineHeight) as i64;
+    if (y < 0.0) number = 0;
+    if (number >= this.lines.length) number = this.lines.length - 1;
+    const line = this.lines[number];
+    for (let i = line.first; i < line.last; i++) {
+      const glyph = this.glyphs[i];
+      if (x >= glyph.x + glyph.width) continue;
+      const left = x < glyph.x + glyph.width / 2.0;
+      return left != glyph.back ? glyph.at : this.endOf(line, i);
+    }
+    if (line.first < line.last && this.glyphs[line.last - 1].back) return this.glyphs[line.last - 1].at;
+    return line.to;
+  }
+}
+
+// ---- without a system ----
+
+/// Shapes with letters that are all alike, for tests: 0.6 times as wide as their size, and 0.5 if they are not bold. So
+/// a layout is the same on every computer.
+export function shapePlain(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
+  unsafe {
+    const size = wanted[0].size;
+    const width = size * (wanted[0].bold ? 0.6 : 0.5);
+    mut paragraph = into[0];
+    paragraph.lineHeight = size * 1.5;
+    paragraph.baseline = size * 1.1;
+    const text = wanted[0].text;
+    const length = wanted[0].length;
+    let from = 0;
+    while (true) {
+      // The end of the line: after the last space that fits, or in a word that does not fit at all.
+      let to = from;
+      let good = -1;
+      let x = 0.0;
+      let word = 0.0;
+      while (to < length && text[to] != "\n") {
+        const wide = isStart(text[to]) ? width : 0.0;
+        if (text[to] == " ") { good = to + 1; word = 0.0; } else word += wide;
+        if (word > paragraph.least) paragraph.least = word;
+        if (x + wide > wanted[0].room + 0.01 && text[to] != " " && good > from) { to = good; break; }
+        x += wide;
+        to += 1;
+      }
+      const first = paragraph.glyphs.length;
+      x = 0.0;
+      let seen = 0.0;
+      for (let i = from; i < to; i++) {
+        if (!isStart(text[i])) continue;
+        paragraph.glyphs.push({ id: text[i] as i64, font: 0, x: x, y: paragraph.lines.length as f64 * paragraph.lineHeight, width: width, at: i });
+        x += width;
+        if (text[i] != " ") seen = x;
+      }
+      turnBack(paragraph, text, first);
+      // Spaces at the end of a line that goes on do not count.
+      const over = to >= length || text[to] == "\n";
+      if (over) seen = x;
+      paragraph.lines.push({ from: from, to: to, first: first, last: paragraph.glyphs.length, width: seen });
+      if (seen > paragraph.width) paragraph.width = seen;
+      if (to >= length) return;
+      from = text[to] == "\n" ? to + 1 : to;
+    }
+  }
+}
+
+/// Hebrew and Arabic are read from right to left: puts each word of them the other way around.
+// ponytail: single words, and not the whole order of Unicode, which the systems know.
+function turnBack(mut paragraph: Paragraph, text: Ptr<u8>, first: i64) {
+  unsafe {
+    for (let from = first; from < paragraph.glyphs.length; from++) {
+      let to = from;
+      while (to < paragraph.glyphs.length && text[paragraph.glyphs[to].at] >= 0xd6 && text[paragraph.glyphs[to].at] <= 0xdb) to += 1;
+      if (to == from) continue;
+      for (let i = 0; from + i < to; i++) {
+        const other = to - 1 - i;
+        if (from + i < other) {
+          paragraph.glyphs.swap(from + i, other);
+          const x = paragraph.glyphs[from + i].x;
+          paragraph.glyphs[from + i].x = paragraph.glyphs[other].x;
+          paragraph.glyphs[other].x = x;
+        }
+        paragraph.glyphs[from + i].back = true;
+      }
+      from = to;
+    }
+  }
+}
+
+function isStart(byte: u8): bool { return (byte & 0xc0) != 0x80; }

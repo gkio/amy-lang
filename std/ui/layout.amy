@@ -1,0 +1,351 @@
+//! Finds a place for every node. This knows nothing of windows or fonts, except how large a text is.
+//!
+//! Four times through the list: how wide things need to be, from the inside out, how wide they are, from the outside in,
+//! then the same for heights, which depend on where text wraps. Nothing here calls itself, so depth costs nothing.
+import { max, min, ceil } from "math";
+import { Texts, NO_LIMIT } from "ui/text";
+import { Align, Clip, Justify, Node, Shape, Slot } from "ui/tree";
+
+/// What a canvas is if nobody says.
+const CANVAS_WIDTH = 160.0;
+const CANVAS_HEIGHT = 120.0;
+/// The least of something that scrolls or takes what is left.
+const LEAST_HEIGHT = 48.0;
+
+export function layOut(mut nodes: Node[], letters: string, mut clips: Clip[], mut texts: Texts, mut slots: Slot[], width: f64, height: f64) {
+  if (nodes.length == 0) return;
+  findNeeds(nodes, letters, texts);
+  nodes[0].width = width;
+  findWidths(nodes);
+  findHeights(nodes, letters, texts);
+  nodes[0].height = height;
+  clips.clear();
+  clips.push({ left: 0.0, top: 0.0, right: width, bottom: height });
+  findPlaces(nodes, clips, slots);
+}
+
+/// How high everything would be in a window of this width.
+export function heightFor(mut nodes: Node[], letters: string, mut texts: Texts, width: f64): f64 {
+  if (nodes.length == 0) return 0.0;
+  findNeeds(nodes, letters, texts);
+  nodes[0].width = width;
+  findWidths(nodes);
+  findHeights(nodes, letters, texts);
+  return nodes[0].content;
+}
+
+/// Whether it takes all the width there is.
+function fills(node: Node): bool { return node.shape != Shape.Text; }
+
+/// Its share of what is left of a row, or of a column. In a row, blocks share it, unless they have a size.
+function weightInRow(node: Node): f64 {
+  if (node.givenWidth >= 0.0) return 0.0;
+  if (node.grow >= 0.0) return node.grow;
+  return node.shape == Shape.Column || node.shape == Shape.Canvas ? 1.0 : 0.0;
+}
+function weightInColumn(node: Node): f64 { return node.givenHeight >= 0.0 || node.grow < 0.0 ? 0.0 : node.grow; }
+
+function findNeeds(mut nodes: Node[], letters: string, mut texts: Texts) {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    let least = 0.0;
+    let ideal = 0.0;
+    const node = nodes[i];
+    if (node.shape == Shape.Text) {
+      const at = texts.find(letters.slice(node.from, node.to), node.size, node.bold, node.mono, NO_LIMIT);
+      nodes[i].paragraph = at;
+      // Rounded up, so that a text always fits into the width that it asks for.
+      least = ceil(texts.items[at].least);
+      ideal = ceil(texts.items[at].width);
+    } else if (node.shape == Shape.Canvas) {
+      ideal = CANVAS_WIDTH;
+    } else {
+      let count = 0;
+      for (let child = i + 1; child < node.end; child = nodes[child].end) {
+        count += 1;
+        if (node.shape == Shape.Row) {
+          ideal += nodes[child].ideal;
+          least = node.wrap ? max(least, nodes[child].least) : least + nodes[child].least;
+        } else {
+          least = max(least, nodes[child].least);
+          ideal = max(ideal, nodes[child].ideal);
+        }
+      }
+      if (node.shape == Shape.Row && count > 1) {
+        const gaps = (count - 1) as f64 * node.gap;
+        ideal += gaps;
+        if (!node.wrap) least += gaps;
+      }
+    }
+    const around = node.left + node.right;
+    least = max(least + around, node.minWidth);
+    ideal = max(ideal + around, least);
+    if (node.givenWidth >= 0.0) { least = node.givenWidth; ideal = node.givenWidth; }
+    nodes[i].least = least;
+    nodes[i].ideal = ideal;
+  }
+}
+
+function findWidths(mut nodes: Node[]) {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.shape == Shape.Text || node.shape == Shape.Canvas) continue;
+    const room = max(node.width - node.left - node.right, 0.0);
+    if (node.shape == Shape.Row) {
+      breakRow(nodes, i, room);
+      continue;
+    }
+    const fit = node.align == Align.Start || node.align == Align.Center || node.align == Align.End;
+    for (let child = i + 1; child < node.end; child = nodes[child].end) {
+      const ideal = nodes[child].ideal;
+      const all = nodes[child].givenWidth < 0.0 && (node.align == Align.Stretch || fills(nodes[child]) && !fit);
+      nodes[child].width = all ? room : min(ideal, room);
+    }
+  }
+}
+
+/// Puts the children of a row into lines, and shares what is left of each.
+function breakRow(mut nodes: Node[], row: i64, room: f64) {
+  const end = nodes[row].end;
+  const gap = nodes[row].gap;
+  const wrap = nodes[row].wrap;
+  let first = row + 1;
+  let line = 0;
+  while (first < end) {
+    let used = 0.0;
+    let next = first;
+    while (next < end) {
+      const child = nodes[next];
+      // Something that takes what is left can be as narrow as it has to. The others would like to be as wide as they are.
+      const wanted = min(weightInRow(child) > 0.0 ? child.least : child.ideal, wrap ? room : NO_LIMIT);
+      const more = next == first ? wanted : used + gap + wanted;
+      if (wrap && next != first && more > room + 0.001) break;
+      used = more;
+      nodes[next].line = line;
+      nodes[next].width = wanted;
+      next = child.end;
+    }
+    share(nodes, first, next, room - used);
+    first = next;
+    line += 1;
+  }
+}
+
+/// Gives `left` more room to those of a line that take what is left, so that they are equally wide, as far as they are
+/// not wider already. If it is less than nothing, texts get narrower.
+function share(mut nodes: Node[], first: i64, end: i64, left: f64) {
+  let weight = 0.0;
+  let room = left;
+  for (let child = first; child < end; child = nodes[child].end) {
+    const own = weightInRow(nodes[child]);
+    nodes[child].settled = own <= 0.0;
+    if (own > 0.0) { weight += own; room += nodes[child].width; }
+  }
+  if (left < 0.0) { shrink(nodes, first, end, -left); return; }
+  let again = weight > 0.0;
+  while (again) {
+    again = false;
+    for (let child = first; child < end; child = nodes[child].end) {
+      const own = weightInRow(nodes[child]);
+      if (nodes[child].settled || nodes[child].least <= room / weight * own) continue;
+      nodes[child].settled = true;
+      nodes[child].width = nodes[child].least;
+      room -= nodes[child].least;
+      weight -= own;
+      again = weight > 0.0;
+    }
+  }
+  for (let child = first; child < end; child = nodes[child].end) {
+    if (!nodes[child].settled) nodes[child].width = room / weight * weightInRow(nodes[child]);
+  }
+}
+
+/// Takes `more` away from what is wider than it has to be, each in proportion.
+function shrink(mut nodes: Node[], first: i64, end: i64, more: f64) {
+  let spare = 0.0;
+  for (let child = first; child < end; child = nodes[child].end) spare += max(nodes[child].width - nodes[child].least, 0.0);
+  if (spare <= 0.0) return;
+  const part = min(more / spare, 1.0);
+  for (let child = first; child < end; child = nodes[child].end) nodes[child].width -= max(nodes[child].width - nodes[child].least, 0.0) * part;
+}
+
+function findHeights(mut nodes: Node[], letters: string, mut texts: Texts) {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i];
+    let height = 0.0;
+    let low = 0.0;
+    if (node.shape == Shape.Text) {
+      const room = node.width - node.left - node.right;
+      if (texts.items[node.paragraph].width > room + 0.001) {
+        nodes[i].paragraph = texts.find(letters.slice(node.from, node.to), node.size, node.bold, node.mono, max(room, 1.0));
+      }
+      height = texts.items[nodes[i].paragraph].height();
+      low = height;
+    } else if (node.shape == Shape.Canvas) {
+      height = node.grow > 0.0 ? LEAST_HEIGHT : CANVAS_HEIGHT;
+      low = LEAST_HEIGHT;
+    } else if (node.shape == Shape.Row) {
+      let child = i + 1;
+      while (child < node.end) {
+        const line = nodes[child].line;
+        let most = 0.0;
+        let mostLow = 0.0;
+        for (; child < node.end && nodes[child].line == line; child = nodes[child].end) {
+          most = max(most, nodes[child].height);
+          mostLow = max(mostLow, nodes[child].low);
+        }
+        if (line > 0) { height += node.gap; low += node.gap; }
+        height += most;
+        low += mostLow;
+      }
+    } else {
+      for (let child = i + 1; child < node.end; child = nodes[child].end) {
+        if (child > i + 1) { height += node.gap; low += node.gap; }
+        const own = weightInColumn(nodes[child]) > 0.0 ? nodes[child].low : nodes[child].height;
+        height += own;
+        low += own;
+      }
+    }
+    const around = node.top + node.bottom;
+    height = max(height + around, node.minHeight);
+    low = max(low + around, node.minHeight);
+    nodes[i].content = height;
+    if (node.scroll) low = min(low, max(LEAST_HEIGHT, node.minHeight));
+    if (node.givenHeight >= 0.0) { height = node.givenHeight; low = height; }
+    nodes[i].height = height;
+    nodes[i].low = low;
+  }
+}
+
+function findPlaces(mut nodes: Node[], mut clips: Clip[], mut slots: Slot[]) {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.shape == Shape.Text) continue;
+    if (node.shape == Shape.Canvas) {
+      if (node.end > i + 1) placeParts(nodes, i, clips);
+      continue;
+    }
+    let clip = node.clip;
+    let moved = 0.0;
+    let inner = node.height;
+    if (node.scroll) {
+      inner = max(node.height, node.content);
+      nodes[i].content = inner;
+      // The end of what scrolls stays the end if the window grows.
+      moved = max(0.0, min(slots[node.slot].scroll, inner - node.height));
+      slots[node.slot].scroll = moved;
+      const outer = clips[clip];
+      clips.push({
+        left: max(outer.left, node.x), top: max(outer.top, node.y),
+        right: min(outer.right, node.x + node.width), bottom: min(outer.bottom, node.y + node.height),
+      });
+      clip = clips.length - 1;
+    }
+    const x = node.x + node.left;
+    const y = node.y + node.top - moved;
+    const width = max(node.width - node.left - node.right, 0.0);
+    const height = max(inner - node.top - node.bottom, 0.0);
+    if (node.shape == Shape.Row) placeRow(nodes, i, clip, x, y, width, height);
+    else placeColumn(nodes, i, clip, x, y, width, height);
+  }
+}
+
+/// The parts of a canvas say themselves where they are.
+function placeParts(mut nodes: Node[], canvas: i64, mut clips: Clip[]) {
+  const node = nodes[canvas];
+  const outer = clips[node.clip];
+  clips.push({
+    left: max(outer.left, node.x), top: max(outer.top, node.y),
+    right: min(outer.right, node.x + node.width), bottom: min(outer.bottom, node.y + node.height),
+  });
+  for (let child = canvas + 1; child < node.end; child = nodes[child].end) {
+    nodes[child].x = node.x + nodes[child].left;
+    nodes[child].y = node.y + nodes[child].top;
+    nodes[child].width = nodes[child].givenWidth;
+    nodes[child].clip = clips.length - 1;
+  }
+}
+
+function placeColumn(mut nodes: Node[], column: i64, clip: i64, x: f64, y: f64, width: f64, height: f64) {
+  const node = nodes[column];
+  let left = height;
+  let weight = 0.0;
+  let count = 0;
+  for (let child = column + 1; child < node.end; child = nodes[child].end) {
+    const own = weightInColumn(nodes[child]);
+    nodes[child].settled = own <= 0.0;
+    weight += own;
+    if (own <= 0.0) left -= nodes[child].height;
+    count += 1;
+  }
+  left -= (count - 1) as f64 * node.gap;
+  // Those that take what is left are equally high, except for those that have to be higher.
+  let again = weight > 0.0;
+  while (again) {
+    again = false;
+    for (let child = column + 1; child < node.end; child = nodes[child].end) {
+      const own = weightInColumn(nodes[child]);
+      if (nodes[child].settled || nodes[child].low <= left / weight * own) continue;
+      nodes[child].settled = true;
+      nodes[child].height = nodes[child].low;
+      left -= nodes[child].low;
+      weight -= own;
+      again = weight > 0.0;
+    }
+  }
+  const part = weight > 0.0 ? left / weight : 0.0;
+  if (weight > 0.0) left = 0.0;
+  let at = y + before(node.justify, left);
+  const between = node.gap + (node.justify == Justify.Between && count > 1 && left > 0.0 ? left / (count - 1) as f64 : 0.0);
+  for (let child = column + 1; child < node.end; child = nodes[child].end) {
+    if (!nodes[child].settled) nodes[child].height = part * weightInColumn(nodes[child]);
+    nodes[child].x = x + across(node.align, width - nodes[child].width);
+    nodes[child].y = at;
+    nodes[child].clip = clip;
+    nodes[child].lean = node.align == Align.Center ? 0.5 : node.align == Align.End ? 1.0 : 0.0;
+    at += nodes[child].height + between;
+  }
+}
+
+function placeRow(mut nodes: Node[], row: i64, clip: i64, x: f64, y: f64, width: f64, height: f64) {
+  const node = nodes[row];
+  let first = row + 1;
+  let top = y;
+  while (first < node.end) {
+    const line = nodes[first].line;
+    let high = 0.0;
+    let left = width;
+    let count = 0;
+    let end = first;
+    for (; end < node.end && nodes[end].line == line; end = nodes[end].end) {
+      high = max(high, nodes[end].height);
+      left -= nodes[end].width;
+      count += 1;
+    }
+    left -= (count - 1) as f64 * node.gap;
+    // A single line has all the height that its row has.
+    if (line == 0 && end >= node.end) high = height;
+    let at = x + before(node.justify, left);
+    const between = node.gap + (node.justify == Justify.Between && count > 1 && left > 0.0 ? left / (count - 1) as f64 : 0.0);
+    for (let child = first; child < end; child = nodes[child].end) {
+      const own = nodes[child];
+      const block = own.shape == Shape.Column || own.shape == Shape.Canvas;
+      const stretch = own.givenHeight < 0.0 && (node.align == Align.Stretch || node.align == Align.Auto && block);
+      if (stretch) nodes[child].height = high;
+      nodes[child].x = at;
+      nodes[child].y = top + (stretch ? 0.0 : across(node.align == Align.Auto ? Align.Center : node.align, high - own.height));
+      nodes[child].clip = clip;
+      at += nodes[child].width + between;
+    }
+    top += high + node.gap;
+    first = end;
+  }
+}
+
+function before(justify: Justify, left: f64): f64 {
+  if (left <= 0.0) return 0.0;
+  return justify == Justify.Center ? left / 2.0 : justify == Justify.End ? left : 0.0;
+}
+
+function across(align: Align, left: f64): f64 {
+  return align == Align.Center ? left / 2.0 : align == Align.End ? left : 0.0;
+}

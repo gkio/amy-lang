@@ -1,0 +1,8 @@
+//! Letters of Linux. `fonts.macos.amy` has the same functions for macOS.
+import { GlyphWanted, Paragraph, Picture, Shaping, shapePlain } from "ui/text";
+
+export struct Fonts { looks: i64 = 0 }
+export function newFonts(): Fonts { return {}; }
+export function closeFonts(mut fonts: Fonts) {}
+export function shape(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) { shapePlain(wanted, into); }
+export function draw(wanted: Ptr<GlyphWanted>, into: Ptr<Picture>) {}

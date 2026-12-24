@@ -1,0 +1,916 @@
+//! Windows of macOS. `system.linux.amy` has the same functions for Linux.
+//!
+//! AppKit calls the methods of our view for everything that happens. They only note it: `step` then handles it, and
+//! draws. While pictures follow each other, a display link does that once for each picture of the screen. Otherwise it
+//! stands still, and the program waits for the next event.
+import { nanoseconds } from "clock/system";
+import { Event, Key, What } from "ui/events";
+import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
+import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
+import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
+import { Painter, newPainter, paint } from "ui/paint";
+import { Ui, newUi, pointerOf, settle, update, wantedHeight } from "ui/state";
+import { dark, highContrast, light } from "ui/theme";
+import { Pointer, Role } from "ui/tree";
+import { max, min } from "math";
+
+extern framework "AppKit";
+extern framework "QuartzCore";
+extern library "objc";
+/// objc_super
+struct Super { me: Ptr<u8>, parent: Ptr<u8> }
+extern function objc_msgSend as openWindow(to: Ptr<u8>, what: Ptr<u8>, content: Rect, style: i64, backing: i64, later: i64): Ptr<u8>;
+extern function objc_msgSend as nextEvent(to: Ptr<u8>, what: Ptr<u8>, kinds: i64, until: Ptr<u8>, mode: Ptr<u8>, take: i64): Ptr<u8>;
+extern function objc_msgSend as trackPointer(to: Ptr<u8>, what: Ptr<u8>, rect: Rect, options: i64, owner: Ptr<u8>, more: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as onMainThread(to: Ptr<u8>, what: Ptr<u8>, does: Ptr<u8>, with: Ptr<u8>, waits: bool): void;
+extern function objc_msgSendSuper as sizeAbove(to: Ptr<Super>, what: Ptr<u8>, size: Size): void;
+extern function object_getInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, into: Ptr<Ptr<u8>>): Ptr<u8>;
+extern function object_setInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, value: Ptr<u8>): Ptr<u8>;
+extern function class_addIvar(class: Ptr<u8>, name: Ptr<u8>, size: i64, alignment: i64, types: Ptr<u8>): bool;
+extern function pthread_main_np(): i32;
+extern function getenv(name: Ptr<u8>): Ptr<u8>;
+extern function NSAccessibilityPostNotification(element: Ptr<u8>, what: Ptr<u8>): void;
+
+/// NSNotFound
+const NOWHERE = 0x7fffffffffffffff;
+/// The display link goes on for so many pictures after the last one that was new.
+const PATIENCE = 4;
+
+export struct Window {
+  ui: Ui
+  painter: Painter
+  fonts: Fonts
+  gpu: Gpu
+  window: Ptr<u8> = null
+  view: Ptr<u8> = null
+  layer: Ptr<u8> = null
+  /// Calls `tick` for each picture of the screen, unless it is paused.
+  link: Ptr<u8> = null
+  runs: bool = false
+  quiet: i64 = 0
+  /// Whether somebody pulls at an edge. Pictures have to come together with the frame of the window then.
+  resizing: bool = false
+  shown: bool = false
+  /// Whether its title bar is dark: 1 or 0, and -1 at first.
+  shade: i64 = -1
+  pointer: Pointer = Pointer.Auto
+  /// The event of a key while an input method looks at it.
+  key: Ptr<u8> = null
+  /// What screen readers know the parts of the window by, once one has asked.
+  spoken: bool = false
+  parts: Map<i64, Ptr<u8>>
+  told: i64 = 0
+  /// How long a picture took, from the event until everything was handed to the graphics processor.
+  last: i64 = 0
+}
+
+// ---- opening and closing ----
+
+/// Shows a window until it is closed, or until its body fails. The caller has set `code` and `body` of the window.
+export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, width: f64, height: f64): Ptr<Error> throws {
+  unsafe {
+    if (pthread_main_np() == 0) throw new Error("macOS only allows windows on the first thread of a program", "ETHREAD");
+    const pool = openPool();
+    const app = startApp(title);
+    const window = malloc(__size<Window>()) as Ptr<Window>;
+    if (window == null) panic("out of memory");
+    __write(window[0], { ui: newUi(__codeHere(shape(null, null))), painter: newPainter(), fonts: newFonts(), gpu: try openGpu(), parts: new Map() });
+    mut own = window[0];
+    own.ui.code = code;
+    own.ui.body = body;
+    own.ui.texts.fonts = __address(own.fonts) as Ptr<u8>;
+    own.painter.fonts = own.ui.texts.fonts;
+    own.painter.gpu = __address(own.gpu) as Ptr<u8>;
+    own.painter.draw = __codeHere(draw(null, null));
+    own.painter.renew = __codeHere(renew(null, null));
+    own.painter.put = __codeHere(put(null, null));
+    own.painter.load = __codeHere(load(null, null));
+    own.ui.gpu = nameOf(own.gpu);
+    open(window, title, width, height);
+    while (own.ui.error == null && !own.ui.closed) wait(window, app);
+    const error = own.ui.error;
+    own.ui.error = null;
+    close(window);
+    closePool(pool);
+    __drop(window[0]);
+    free(window as Ptr<u8>);
+    return error;
+  }
+}
+
+/// Tests and measurements set `AMY_UI_BACKGROUND`, so that their windows do not take the keyboard from anybody.
+function inBackground(): bool { unsafe { return getenv("AMY_UI_BACKGROUND\0"._bytes._items) != null; } }
+
+function startApp(title: string): Ptr<u8> {
+  const app = send(classOf("NSApplication\0"), "sharedApplication\0");
+  if (send(app, "mainMenu\0") != null) return app;
+  // It has a place in the Dock and a menu, although it is not in a bundle.
+  sendNumber(app, "setActivationPolicy:\0", inBackground() ? 1 : 0);
+  const bar = make("NSMenu\0");
+  const own = addMenu(bar, title);
+  addItem(own, `Hide ${title}`, "hide:\0", "h");
+  addItem(own, `Quit ${title}`, "terminate:\0", "q");
+  const windows = addMenu(bar, "Window");
+  addItem(windows, "Close", "performClose:\0", "w");
+  addItem(windows, "Minimize", "performMiniaturize:\0", "m");
+  addItem(windows, "Zoom", "performZoom:\0", "");
+  send1(app, "setMainMenu:\0", bar);
+  send1(app, "setWindowsMenu:\0", windows);
+  release(bar);
+  send(app, "finishLaunching\0");
+  return app;
+}
+
+function addMenu(bar: Ptr<u8>, title: string): Ptr<u8> {
+  const item = make("NSMenuItem\0");
+  const menu = send1(send(classOf("NSMenu\0"), "alloc\0"), "initWithTitle:\0", textFor(title));
+  send1(item, "setSubmenu:\0", menu);
+  send1(bar, "addItem:\0", item);
+  release(item);
+  release(menu);
+  return menu;
+}
+
+function addItem(menu: Ptr<u8>, title: string, action: string, key: string) {
+  send3(menu, "addItemWithTitle:action:keyEquivalent:\0", textFor(title), selector(action), textFor(key));
+}
+
+function open(window: Ptr<Window>, title: string, width: f64, height: f64) {
+  unsafe {
+    mut own = window[0];
+    makeClasses();
+    readLook(own.ui);
+    own.ui.time = nanoseconds();
+    own.ui.before = own.ui.time;
+    // Without a height, everything can be seen at first, if the screen is high enough.
+    const main = send(classOf("NSScreen\0"), "mainScreen\0");
+    const screen: Rect = main == null ? { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 } : getRect(main, "visibleFrame\0");
+    const high = min(height > 0.0 ? height : wantedHeight(__address(own.ui), width), screen.height - 40.0);
+    own.ui.width = min(width, screen.width);
+    own.ui.height = high;
+    // It has a title, and can be closed, minimized and resized.
+    own.window = openWindow(send(classOf("NSWindow\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), { x: 0.0, y: 0.0, width: own.ui.width, height: high }, 15, 2, 0);
+    sendNumber(own.window, "setReleasedWhenClosed:\0", 0);
+    send1(own.window, "setTitle:\0", textFor(title));
+    sendSize(own.window, "setContentMinSize:\0", 200.0, 100.0);
+    own.view = sendRect(send(classOf("AmyView\0"), "alloc\0"), "initWithFrame:\0", 0.0, 0.0, own.ui.width, high);
+    object_setInstanceVariable(own.view, "amy\0"._bytes._items, window as Ptr<u8>);
+    own.layer = make("CAMetalLayer\0");
+    connect(own.gpu, own.layer);
+    sendNumber(own.layer, "setOpaque:\0", 1);
+    // A picture that comes late stays where it is, instead of being stretched: kCAGravityTopLeft.
+    send1(own.layer, "setContentsGravity:\0", constant("kCAGravityTopLeft\0"));
+    send1(own.view, "setLayer:\0", own.layer);
+    sendNumber(own.view, "setWantsLayer:\0", 1);
+    // The pointer is followed in the visible part, while this window has the keyboard: 1, 2, 4, 32 and 512.
+    const area = trackPointer(send(classOf("NSTrackingArea\0"), "alloc\0"), selector("initWithRect:options:owner:userInfo:\0"), { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 551, own.view, null);
+    send1(own.view, "addTrackingArea:\0", area);
+    release(area);
+    send1(own.window, "setContentView:\0", own.view);
+    send1(own.window, "setDelegate:\0", own.view);
+    send1(send(classOf("NSApplication\0"), "sharedApplication\0"), "setDelegate:\0", own.view);
+    send1(own.window, "makeFirstResponder:\0", own.view);
+    send(own.window, "center\0");
+    fit(own);
+    own.link = retain(send2(own.view, "displayLinkWithTarget:selector:\0", own.view, selector("tick:\0")));
+    sendNumber(own.link, "setPaused:\0", 1);
+    send2(own.link, "addToRunLoop:forMode:\0", send(classOf("NSRunLoop\0"), "currentRunLoop\0"), constant("NSRunLoopCommonModes\0"));
+    settle(__address(own.ui));
+    // The body can close the window right away.
+    if (own.ui.error == null && !own.ui.closed) show(window);
+    if (inBackground()) { send(own.window, "orderFrontRegardless\0"); return; }
+    send1(own.window, "makeKeyAndOrderFront:\0", null);
+    sendNumber(send(classOf("NSApplication\0"), "sharedApplication\0"), "activateIgnoringOtherApps:\0", 1);
+  }
+}
+
+function close(window: Ptr<Window>) {
+  unsafe {
+    mut own = window[0];
+    send(own.link, "invalidate\0");
+    release(own.link);
+    object_setInstanceVariable(own.view, "amy\0"._bytes._items, null);
+    send1(own.window, "setDelegate:\0", null);
+    const app = send(classOf("NSApplication\0"), "sharedApplication\0");
+    if (send(app, "delegate\0") == own.view) send1(app, "setDelegate:\0", null);
+    for (const [id, part] of own.parts) {
+      object_setInstanceVariable(part, "amy\0"._bytes._items, null);
+      release(part);
+    }
+    send1(own.window, "orderOut:\0", null);
+    send(own.window, "close\0");
+    release(own.window);
+    closeGpu(own.gpu);
+    release(own.view);
+    release(own.layer);
+    closeFonts(own.fonts);
+    // The window only goes from the screen if the application hears about it once more.
+    while (pull(app, send(classOf("NSDate\0"), "distantPast\0"))) {}
+  }
+}
+
+/// Takes the look that people chose for their system.
+function readLook(mut ui: Ui) {
+  const app = send(classOf("NSApplication\0"), "sharedApplication\0");
+  const isDark = textOf(send(send(app, "effectiveAppearance\0"), "name\0")).includes("Dark");
+  const space = send(classOf("NSWorkspace\0"), "sharedWorkspace\0");
+  ui.given = isTrue(space, "accessibilityDisplayShouldIncreaseContrast\0") ? highContrast(isDark) : isDark ? dark() : light();
+  if (isTrue(space, "accessibilityDisplayShouldReduceMotion\0")) ui.given.fades = 0.0;
+}
+
+// ---- the loop ----
+
+/// Handles one event, or sleeps until there is one.
+function wait(window: Ptr<Window>, app: Ptr<u8>) {
+  unsafe {
+    mut own = window[0];
+    const pool = openPool();
+    const dates = classOf("NSDate\0");
+    const blinks = own.runs ? -1 : own.ui.blinksIn(nanoseconds());
+    const until = blinks < 0 ? send(dates, "distantFuture\0") : sendFloat(dates, "dateWithTimeIntervalSinceNow:\0", blinks as f64 / 1000000000.0);
+    if (!pull(app, until)) own.ui.stale = true;
+    // Everything that has happened by now belongs to the same picture.
+    while (own.ui.events.length > 0 && pull(app, send(dates, "distantPast\0"))) {}
+    if (!own.runs) step(window);
+    closePool(pool);
+  }
+}
+
+function pull(app: Ptr<u8>, until: Ptr<u8>): bool {
+  unsafe {
+    const event = nextEvent(app, selector("nextEventMatchingMask:untilDate:inMode:dequeue:\0"), -1, until, constant("NSDefaultRunLoopMode\0"), 1);
+    if (event == null) return false;
+    send1(app, "sendEvent:\0", event);
+    return true;
+  }
+}
+
+/// Handles what happened, and shows it.
+function step(window: Ptr<Window>) {
+  unsafe {
+    mut own = window[0];
+    const ui = __address(own.ui);
+    if (ui[0].busy || ui[0].closed || ui[0].error != null) return;
+    const now = nanoseconds();
+    // Nothing moved while the link stood still.
+    ui[0].before = own.runs ? ui[0].time : now - 8333333;
+    ui[0].time = now;
+    const passes = ui[0].counts.passes;
+    if (ui[0].lively) ui[0].again = true;
+    update(ui);
+    exchange(own);
+    if (ui[0].error != null || ui[0].closed) return;
+    pointAs(own, false);
+    if (ui[0].stale || ui[0].moving) show(window);
+    if (own.spoken && passes != ui[0].counts.passes) announce(window);
+  }
+}
+
+/// Once for each picture of the screen, while there is something to do.
+function tick(me: Ptr<u8>, what: Ptr<u8>, link: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    const frames = window[0].ui.counts.frames;
+    const pool = openPool();
+    step(window);
+    closePool(pool);
+    mut own = window[0];
+    if (frames != own.ui.counts.frames || own.ui.moving || own.ui.lively) own.quiet = 0; else own.quiet += 1;
+    if (own.quiet < PATIENCE) return;
+    own.runs = false;
+    sendNumber(own.link, "setPaused:\0", 1);
+  }
+}
+
+/// Paints the window, and gives the picture to the screen if it differs from the last one.
+function show(window: Ptr<Window>) {
+  unsafe {
+    mut own = window[0];
+    // Of a window that nobody sees, 2 is missing. It is painted once it is back.
+    if (own.shown && (getNumber(own.window, "occlusionState\0") & 2) == 0) return;
+    if (!paint(own.ui, own.painter) && own.shown && !own.resizing) return;
+    shadeTitle(own);
+    const drawable = send(own.layer, "nextDrawable\0");
+    if (drawable == null) { own.ui.stale = true; own.painter.before.clear(); return; }
+    const scale = own.ui.scale;
+    const work = drawInto(own.gpu, own.painter, send(drawable, "texture\0"), own.ui.width * scale, own.ui.height * scale, own.ui.themes[0].background);
+    if (own.resizing) {
+      // The picture is shown in the same moment as the new frame.
+      send(work, "commit\0");
+      send(work, "waitUntilScheduled\0");
+      send(drawable, "present\0");
+    } else {
+      send1(work, "presentDrawable:\0", drawable);
+      send(work, "commit\0");
+    }
+    own.shown = true;
+    own.ui.counts.frames += 1;
+    if (own.runs || own.link == null) return;
+    own.runs = true;
+    own.quiet = 0;
+    sendNumber(own.link, "setPaused:\0", 0);
+  }
+}
+
+/// Gives the title bar the look that the program has.
+function shadeTitle(mut window: Window) {
+  const shade = window.ui.themes[0].dark ? 1 : 0;
+  if (window.shade == shade) return;
+  window.shade = shade;
+  send1(window.window, "setAppearance:\0", send1(classOf("NSAppearance\0"), "appearanceNamed:\0", constant(shade == 1 ? "NSAppearanceNameDarkAqua\0" : "NSAppearanceNameAqua\0")));
+}
+
+function pointAs(mut window: Window, again: bool) {
+  const wanted = pointerOf(window.ui);
+  if (wanted == window.pointer && !again || !window.ui.active) return;
+  window.pointer = wanted;
+  let name = "arrowCursor\0";
+  switch (wanted) {
+    case Pointer.Hand: name = "pointingHandCursor\0";
+    case Pointer.Text: name = "IBeamCursor\0";
+    case Pointer.Cross: name = "crosshairCursor\0";
+    case Pointer.Sideways: name = "resizeLeftRightCursor\0";
+    case Pointer.UpDown: name = "resizeUpDownCursor\0";
+    default: {}
+  }
+  send(send(classOf("NSCursor\0"), name), "set\0");
+}
+
+/// Copies and pastes what an input asked for.
+function exchange(mut window: Window) {
+  if (!window.ui.hasCopied && !window.ui.wantsPaste) return;
+  const board = send(classOf("NSPasteboard\0"), "generalPasteboard\0");
+  const kind = constant("NSPasteboardTypeString\0");
+  if (window.ui.hasCopied) {
+    window.ui.hasCopied = false;
+    send(board, "clearContents\0");
+    send2(board, "setString:forType:\0", textFor(window.ui.copied), kind);
+  }
+  if (window.ui.wantsPaste) {
+    window.ui.wantsPaste = false;
+    const text = textOf(send1(board, "stringForType:\0", kind));
+    if (text == "") return;
+    window.ui.events.push({ what: What.Text, text: text });
+    unsafe { update(__address(window.ui)); }
+  }
+}
+
+/// Fits the layer to the view, whose size is in points of the program, while the layer needs those of the screen.
+function fit(mut window: Window) {
+  const scale = getFloat(window.window, "backingScaleFactor\0");
+  window.ui.scale = scale;
+  sendFloat(window.layer, "setContentsScale:\0", scale);
+  sendSize(window.layer, "setDrawableSize:\0", max(window.ui.width * scale, 1.0), max(window.ui.height * scale, 1.0));
+}
+
+// ---- what AppKit calls ----
+
+function windowOf(object: Ptr<u8>): Ptr<Window> {
+  unsafe {
+    let window: Ptr<u8> = null;
+    object_getInstanceVariable(object, "amy\0"._bytes._items, __address(window));
+    return window as Ptr<Window>;
+  }
+}
+
+function makeClasses() {
+  unsafe {
+    const view = newClass("AmyView\0", "NSView\0");
+    if (view == null) return;
+    class_addIvar(view, "amy\0"._bytes._items, 8, 3, "^v\0"._bytes._items);
+    const yes = __codeHere(always(null, null));
+    for (const name of ["acceptsFirstResponder\0", "isFlipped\0", "wantsUpdateLayer\0", "isOpaque\0"]) method(view, name, "c@:\0", yes);
+    method(view, "acceptsFirstMouse:\0", "c@:@\0", yes);
+    const pointer = __codeHere(onPointer(null, null, null));
+    for (const name of ["mouseDown:\0", "mouseUp:\0", "mouseDragged:\0", "mouseMoved:\0", "mouseEntered:\0", "mouseExited:\0", "rightMouseDown:\0", "rightMouseUp:\0",
+      "rightMouseDragged:\0", "otherMouseDown:\0", "otherMouseUp:\0", "otherMouseDragged:\0", "scrollWheel:\0", "magnifyWithEvent:\0"]) method(view, name, "v@:@\0", pointer);
+    method(view, "cursorUpdate:\0", "v@:@\0", __codeHere(onCursor(null, null, null)));
+    method(view, "keyDown:\0", "v@:@\0", __codeHere(onKey(null, null, null)));
+    method(view, "keyUp:\0", "v@:@\0", __codeHere(onKeyUp(null, null, null)));
+    method(view, "performKeyEquivalent:\0", "c@:@\0", __codeHere(onShortcut(null, null, null)));
+    method(view, "setFrameSize:\0", "v@:{CGSize=dd}\0", __codeHere(onSize(null, null, 0.0, 0.0)));
+    method(view, "viewWillStartLiveResize\0", "v@:\0", __codeHere(onResizeStart(null, null)));
+    method(view, "viewDidEndLiveResize\0", "v@:\0", __codeHere(onResizeEnd(null, null)));
+    method(view, "viewDidChangeBackingProperties\0", "v@:\0", __codeHere(onScale(null, null)));
+    method(view, "viewDidChangeEffectiveAppearance\0", "v@:\0", __codeHere(onAppearance(null, null)));
+    method(view, "tick:\0", "v@:@\0", __codeHere(tick(null, null, null)));
+
+    // The window and the application tell the view what happens to them.
+    method(view, "windowShouldClose:\0", "c@:@\0", __codeHere(onClose(null, null, null)));
+    method(view, "applicationShouldTerminate:\0", "Q@:@\0", __codeHere(onQuit(null, null, null)));
+    method(view, "windowDidBecomeKey:\0", "v@:@\0", __codeHere(onActive(null, null, null)));
+    method(view, "windowDidResignKey:\0", "v@:@\0", __codeHere(onInactive(null, null, null)));
+    method(view, "windowDidChangeOcclusionState:\0", "v@:@\0", __codeHere(onVisible(null, null, null)));
+
+    // Input methods: accents, Japanese, dictation, emoji.
+    follows(view, "NSTextInputClient\0");
+    method(view, "insertText:replacementRange:\0", "v@:@{_NSRange=QQ}\0", __codeHere(onText(null, null, null, 0, 0)));
+    method(view, "setMarkedText:selectedRange:replacementRange:\0", "v@:@{_NSRange=QQ}{_NSRange=QQ}\0", __codeHere(onCompose(null, null, null, 0, 0, 0, 0)));
+    method(view, "unmarkText\0", "v@:\0", __codeHere(onComposed(null, null)));
+    method(view, "hasMarkedText\0", "c@:\0", __codeHere(isComposing(null, null)));
+    method(view, "doCommandBySelector:\0", "v@::\0", __codeHere(onCommand(null, null, null)));
+    method(view, "validAttributesForMarkedText\0", "@@:\0", __codeHere(noAttributes(null, null)));
+    method(view, "attributedSubstringForProposedRange:actualRange:\0", "@@:{_NSRange=QQ}^{_NSRange=QQ}\0", __codeHere(noText(null, null, 0, 0, null)));
+    method(view, "characterIndexForPoint:\0", "Q@:{CGPoint=dd}\0", __codeHere(nowhere(null, null, 0.0, 0.0)));
+    method(view, "markedRange\0", "{_NSRange=QQ}@:\0", __codeHere(ui_markedRange(null, null)));
+    method(view, "selectedRange\0", "{_NSRange=QQ}@:\0", __codeHere(ui_selectedRange(null, null)));
+    method(view, "firstRectForCharacterRange:actualRange:\0", "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}\0", __codeHere(ui_firstRect(null, null, 0, 0, null)));
+
+    method(view, "accessibilityChildren\0", "@@:\0", __codeHere(partsOf(null, null)));
+    method(view, "accessibilityFocusedUIElement\0", "@@:\0", __codeHere(focusedPart(null, null)));
+    finishClass(view);
+
+    const part = newClass("AmyPart\0", "NSAccessibilityElement\0");
+    class_addIvar(part, "amy\0"._bytes._items, 8, 3, "^v\0"._bytes._items);
+    method(part, "accessibilityPerformPress\0", "c@:\0", __codeHere(onPartPress(null, null)));
+    method(part, "accessibilityPerformIncrement\0", "c@:\0", __codeHere(onPartMore(null, null)));
+    method(part, "accessibilityPerformDecrement\0", "c@:\0", __codeHere(onPartLess(null, null)));
+    method(part, "setAccessibilityFocused:\0", "v@:c\0", __codeHere(onPartFocus(null, null, false)));
+    method(part, "isAccessibilityFocused\0", "c@:\0", __codeHere(isPartFocused(null, null)));
+    method(part, "isAccessibilitySelectorAllowed:\0", "c@::\0", __codeHere(canPart(null, null, null)));
+    finishClass(part);
+    // The application is there as long as the program, so that any thread can ask it.
+    method(classOf("NSApplication\0"), "amyWake\0", "v@:\0", __codeHere(onWake(null, null)));
+  }
+}
+
+function always(me: Ptr<u8>, what: Ptr<u8>): bool { return true; }
+function noAttributes(me: Ptr<u8>, what: Ptr<u8>): Ptr<u8> { return send(classOf("NSArray\0"), "array\0"); }
+function noText(me: Ptr<u8>, what: Ptr<u8>, from: i64, length: i64, actual: Ptr<u8>): Ptr<u8> { return null; }
+function nowhere(me: Ptr<u8>, what: Ptr<u8>, x: f64, y: f64): i64 { return NOWHERE; }
+
+/// Notes that something happened. It is handled after the event, or before the next picture.
+function note(me: Ptr<u8>, own event: Event) {
+  unsafe {
+    const window = windowOf(me);
+    if (window != null) window[0].ui.events.push(event);
+  }
+}
+
+/// The time of an event, in the nanoseconds that everything here counts in.
+function timeOf(event: Ptr<u8>): i64 { return (getFloat(event, "timestamp\0") * 1000000000.0) as i64; }
+
+function onPointer(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    const kind = getNumber(event, "type\0");
+    const place = getPoint(event, "locationInWindow\0");
+    const flags = getNumber(event, "modifierFlags\0");
+    let made: Event = {
+      what: What.Move, x: place.x, y: window[0].ui.height - place.y, shift: (flags >> 17 & 1) == 1, control: (flags >> 18 & 1) == 1,
+      alt: (flags >> 19 & 1) == 1, command: (flags >> 20 & 1) == 1, time: timeOf(event),
+    };
+    // NSEventType: 1 to 4 are the left and right button, 25 and 26 others, 9 leaves, 22 is the wheel, and 30 two fingers.
+    if (kind == 1 || kind == 3 || kind == 25) made.what = What.Down;
+    else if (kind == 2 || kind == 4 || kind == 26) made.what = What.Up;
+    else if (kind == 9) made.what = What.Leave;
+    else if (kind == 30) { made.what = What.Zoom; made.dy = getFloat(event, "magnification\0"); }
+    else if (kind == 22) {
+      made.what = What.Wheel;
+      // Wheels count lines, and touch pads points.
+      const by = isTrue(event, "hasPreciseScrollingDeltas\0") ? 1.0 : 16.0;
+      made.dx = -getFloat(event, "scrollingDeltaX\0") * by;
+      made.dy = -getFloat(event, "scrollingDeltaY\0") * by;
+      if (made.dx == 0.0 && made.dy == 0.0) return;
+    }
+    if (made.what == What.Down || made.what == What.Up) {
+      made.button = getNumber(event, "buttonNumber\0");
+      made.clicks = getNumber(event, "clickCount\0");
+      // On macOS, a click with the control key is one of the right button.
+      if (made.button == 0 && made.control) made.button = 1;
+      if (made.what == What.Down) send(send(window[0].view, "inputContext\0"), "discardMarkedText\0");
+    }
+    window[0].ui.events.push(made);
+  }
+}
+
+/// The system asks what the pointer should look like when it comes back.
+function onCursor(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
+  unsafe { const window = windowOf(me); if (window != null) pointAs(window[0], true); }
+}
+
+/// Tells all windows from any thread that something is new.
+export function wakeAll() {
+  unsafe {
+    const app = constant("NSApp\0");
+    if (app == null) return;
+    const pool = openPool();
+    onMainThread(app, selector("performSelectorOnMainThread:withObject:waitUntilDone:\0"), selector("amyWake\0"), null, false);
+    closePool(pool);
+  }
+}
+
+function onWake(app: Ptr<u8>, what: Ptr<u8>) {
+  unsafe {
+    const windows = send(app, "windows\0");
+    const count = getNumber(windows, "count\0");
+    for (let i = 0; i < count; i++) {
+      const view = send(sendNumber(windows, "objectAtIndex:\0", i), "contentView\0");
+      if (view == null || !isTrue1(view, "isKindOfClass:\0", classOf("AmyView\0"))) continue;
+      const window = windowOf(view);
+      if (window == null) continue;
+      window[0].ui.events.push({ what: What.Wake });
+      if (!window[0].runs) step(window);
+    }
+  }
+}
+
+function keyOf(event: Ptr<u8>, what: What): Event {
+  const flags = getNumber(event, "modifierFlags\0");
+  const code = getNumber(event, "keyCode\0") & 0xffff;
+  let made: Event = {
+    what: what, shift: (flags >> 17 & 1) == 1, control: (flags >> 18 & 1) == 1, alt: (flags >> 19 & 1) == 1, command: (flags >> 20 & 1) == 1,
+    time: timeOf(event),
+  };
+  if (what == What.Key) made.repeated = isTrue(event, "isARepeat\0");
+  switch (code) {
+    case 36: case 76: made.key = Key.Enter;
+    case 49: made.key = Key.Space;
+    case 48: made.key = Key.Tab;
+    case 53: made.key = Key.Escape;
+    case 51: made.key = Key.Backspace;
+    case 117: made.key = Key.Delete;
+    case 123: made.key = Key.Left;
+    case 124: made.key = Key.Right;
+    case 125: made.key = Key.Down;
+    case 126: made.key = Key.Up;
+    case 115: made.key = Key.Home;
+    case 119: made.key = Key.End;
+    case 116: made.key = Key.PageUp;
+    case 121: made.key = Key.PageDown;
+    default: made.text = small(textOf(send(event, "charactersIgnoringModifiers\0")));
+  }
+  return made;
+}
+
+/// The letter without the shift key.
+function small(text: string): string {
+  let bytes: string = "";
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i];
+    bytes.push(byte >= "A" && byte <= "Z" ? letters.slice((byte - 65) as i64, (byte - 64) as i64) : text.slice(i, i + 1));
+  }
+  return bytes;
+}
+const letters = "abcdefghijklmnopqrstuvwxyz";
+
+function isWriting(ui: Ui): bool {
+  const node = ui.nodeOf(ui.focus);
+  return node >= 0 && ui.trees[1].nodes[node].role == Role.Input;
+}
+
+function onKey(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    // What came before may decide who gets this key.
+    if (window[0].ui.events.length > 0) step(window);
+    if (!isWriting(window[0].ui)) { note(me, keyOf(event, What.Key)); return; }
+    window[0].key = event;
+    send1(me, "interpretKeyEvents:\0", send1(classOf("NSArray\0"), "arrayWithObject:\0", event));
+    window[0].key = null;
+  }
+}
+
+function onKeyUp(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) { note(me, keyOf(event, What.KeyUp)); }
+
+/// Keys with the command key. The menu comes first.
+function onShortcut(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>): bool {
+  const app = send(classOf("NSApplication\0"), "sharedApplication\0");
+  if (isTrue1(send(app, "mainMenu\0"), "performKeyEquivalent:\0", event)) return true;
+  // 20 is the command key. Others that come here are for `keyDown:`.
+  if ((getNumber(event, "modifierFlags\0") >> 20 & 1) == 0) return false;
+  note(me, keyOf(event, What.Key));
+  return true;
+}
+
+/// A key that an input method has no use for, such as an arrow.
+function onCommand(me: Ptr<u8>, what: Ptr<u8>, name: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window != null && window[0].key != null) note(me, keyOf(window[0].key, What.Key));
+  }
+}
+
+function plainText(text: Ptr<u8>): string {
+  return textOf(isTrue1(text, "isKindOfClass:\0", classOf("NSAttributedString\0")) ? send(text, "string\0") : text);
+}
+
+/// Which byte of a text comes after so many units of 16 bits, which macOS counts in, and the other way around.
+function byteOf(text: string, units: i64): i64 {
+  let left = units;
+  let at = 0;
+  while (at < text.length && left > 0) {
+    left -= text[at] >= 0xf0 ? 2 : 1;
+    at += 1;
+    while (at < text.length && (text[at] & 0xc0) == 0x80) at += 1;
+  }
+  return at;
+}
+function unitsOf(text: string, end: i64): i64 {
+  let units = 0;
+  for (let i = 0; i < end; i++) if ((text[i] & 0xc0) != 0x80) units += text[i] >= 0xf0 ? 2 : 1;
+  return units;
+}
+
+/// Chooses what a text is to replace, such as the letter that gets an accent.
+function replace(mut ui: Ui, from: i64, length: i64) {
+  const node = ui.nodeOf(ui.focus);
+  if (from == NOWHERE || node < 0) return;
+  const own = ui.trees[1].nodes[node];
+  const editor = ui.slots.items[own.slot].editor;
+  if (editor < 0 || own.checked) return;
+  const start = byteOf(ui.trees[1].letters.slice(own.from, own.to), from);
+  const end = byteOf(ui.trees[1].letters.slice(own.from, own.to), from + length);
+  ui.editors[editor].place(start, false);
+  ui.editors[editor].place(end, true);
+}
+
+function onText(me: Ptr<u8>, what: Ptr<u8>, text: Ptr<u8>, from: i64, length: i64) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    replace(window[0].ui, from, length);
+    note(me, { what: What.Text, text: plainText(text) });
+  }
+}
+
+function onCompose(me: Ptr<u8>, what: Ptr<u8>, text: Ptr<u8>, from: i64, length: i64, replacesFrom: i64, replacesLength: i64) {
+  const shown = plainText(text);
+  const at = byteOf(shown, from + length);
+  note(me, { what: What.Compose, text: shown, at: at });
+  unsafe { const window = windowOf(me); if (window != null) step(window); }
+}
+
+function composing(ui: Ui): i64 {
+  const node = ui.nodeOf(ui.focus);
+  if (node < 0) return -1;
+  const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
+  return editor >= 0 && ui.editors[editor].composing != "" ? editor : -1;
+}
+
+function onComposed(me: Ptr<u8>, what: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    const editor = composing(window[0].ui);
+    if (editor >= 0) note(me, { what: What.Text, text: window[0].ui.editors[editor].composing.clone() });
+  }
+}
+
+function isComposing(me: Ptr<u8>, what: Ptr<u8>): bool {
+  unsafe { const window = windowOf(me); return window != null && composing(window[0].ui) >= 0; }
+}
+
+/// The node of the input that has the keyboard, or -1.
+function writingIn(window: Ptr<Window>): i64 {
+  unsafe { return window != null && isWriting(window[0].ui) ? window[0].ui.nodeOf(window[0].ui.focus) : -1; }
+}
+
+/// Which part of the text is chosen, and which one an input method still works on. These three have names for C, because
+/// only such functions can return a struct as C does.
+extern function ui_selectedRange(me: Ptr<u8>, what: Ptr<u8>): Range { return rangeIn(windowOf(me), false); }
+extern function ui_markedRange(me: Ptr<u8>, what: Ptr<u8>): Range { return rangeIn(windowOf(me), true); }
+
+function rangeIn(window: Ptr<Window>, composed: bool): Range {
+  unsafe {
+    const node = writingIn(window);
+    if (node < 0) return { from: NOWHERE, length: 0 };
+    const ui = window[0].ui;
+    const own = ui.trees[1].nodes[node];
+    const text = ui.trees[1].letters.slice(own.from, own.to);
+    const editor = ui.editors[ui.slots.items[own.slot].editor];
+    const from = own.checked ? 0 : unitsOf(text, editor.start());
+    if (composed) return editor.composing == "" ? { from: NOWHERE, length: 0 } : { from, length: unitsOf(editor.composing, editor.composing.length) };
+    return { from, length: own.checked ? 0 : unitsOf(text, editor.end()) - from };
+  }
+}
+
+/// Where the cursor is on the screen, which counts from below. An input method shows its choices there.
+extern function ui_firstRect(me: Ptr<u8>, what: Ptr<u8>, from: i64, length: i64, actual: Ptr<u8>): Rect {
+  unsafe {
+    const window = windowOf(me);
+    const node = writingIn(window);
+    if (node < 0) return { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    const ui = window[0].ui;
+    const own = ui.trees[1].nodes[node];
+    const editor = ui.editors[ui.slots.items[own.slot].editor];
+    const paragraph = ui.texts.items[own.paragraph];
+    const frame = getRect(window[0].window, "frame\0");
+    const start = own.checked ? 0 : editor.start();
+    return {
+      x: frame.x + own.x + own.left + paragraph.xOf(start) - editor.shift,
+      y: frame.y + ui.height - own.y - own.top - (paragraph.lineOf(start) + 1) as f64 * paragraph.lineHeight, width: 1.0, height: paragraph.lineHeight,
+    };
+  }
+}
+
+function onSize(me: Ptr<u8>, what: Ptr<u8>, width: f64, height: f64) {
+  unsafe {
+    const above: Super = { me: me, parent: classOf("NSView\0") };
+    sizeAbove(__address(above), what, { width, height });
+    const window = windowOf(me);
+    if (window == null || window[0].layer == null) return;
+    mut own = window[0];
+    if (own.ui.width == width && own.ui.height == height) return;
+    note(me, { what: What.Resize, x: width, y: height });
+    if (own.ui.busy) return;
+    const scale = own.ui.scale;
+    sendSize(own.layer, "setDrawableSize:\0", max(width * scale, 1.0), max(height * scale, 1.0));
+    step(window);
+  }
+}
+
+function onResizeStart(me: Ptr<u8>, what: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    window[0].resizing = true;
+    sendNumber(window[0].layer, "setPresentsWithTransaction:\0", 1);
+  }
+}
+function onResizeEnd(me: Ptr<u8>, what: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    window[0].resizing = false;
+    sendNumber(window[0].layer, "setPresentsWithTransaction:\0", 0);
+  }
+}
+
+function onScale(me: Ptr<u8>, what: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null || window[0].layer == null) return;
+    fit(window[0]);
+    window[0].ui.stale = true;
+    note(me, { what: What.Wake });
+  }
+}
+
+function onAppearance(me: Ptr<u8>, what: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    readLook(window[0].ui);
+    note(me, { what: What.Appearance });
+  }
+}
+
+function onClose(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>): bool {
+  note(me, { what: What.Close });
+  return false;
+}
+/// The program goes on after its window. So it is closed, and nothing else is ended.
+function onQuit(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>): i64 {
+  note(me, { what: What.Close });
+  return 0;
+}
+function onActive(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) { note(me, { what: What.Activate }); }
+function onInactive(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) { note(me, { what: What.Deactivate }); }
+function onVisible(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return;
+    window[0].ui.stale = true;
+    // The picture from before may be gone.
+    window[0].painter.before.clear();
+    if (!window[0].runs) step(window);
+  }
+}
+
+// ---- screen readers ----
+
+function partName(role: Role): string {
+  switch (role) {
+    case Role.Heading: return "AXHeading";
+    case Role.Button: return "AXButton";
+    case Role.Checkbox: return "AXCheckBox";
+    case Role.Radio: return "AXRadioButton";
+    case Role.Slider: return "AXSlider";
+    case Role.Input: return "AXTextField";
+    case Role.Image: return "AXImage";
+    case Role.List: return "AXList";
+    case Role.Option: return "AXButton";
+    case Role.Area: return "AXGroup";
+    default: return "AXStaticText";
+  }
+}
+
+/// All parts of the window that say or do something, in the order in which they are read.
+function partsOf(me: Ptr<u8>, what: Ptr<u8>): Ptr<u8> {
+  unsafe {
+    const all = send(classOf("NSMutableArray\0"), "array\0");
+    const window = windowOf(me);
+    if (window == null) return all;
+    mut own = window[0];
+    own.spoken = true;
+    for (let i = 0; i < own.ui.trees[1].nodes.length; i++) {
+      if (own.ui.trees[1].nodes[i].role == Role.None) continue;
+      const clip = own.ui.trees[1].clips[own.ui.trees[1].nodes[i].clip];
+      const node = own.ui.trees[1].nodes[i];
+      if (node.y + node.height <= clip.top - 2000.0 || node.y >= clip.bottom + 2000.0) continue;
+      send1(all, "addObject:\0", partFor(window, i));
+    }
+    return all;
+  }
+}
+
+/// The object for a node. It stays the same as long as the node is there.
+function partFor(window: Ptr<Window>, at: i64): Ptr<u8> {
+  unsafe {
+    mut own = window[0];
+    const node = own.ui.trees[1].nodes[at];
+    let part = own.parts.get(node.id) ?? null as Ptr<u8>;
+    if (part == null) {
+      part = make("AmyPart\0");
+      object_setInstanceVariable(part, "amy\0"._bytes._items, window as Ptr<u8>);
+      send1(part, "setAccessibilityParent:\0", own.view);
+      send1(part, "setAccessibilityRole:\0", textFor(partName(node.role)));
+      own.parts.set(node.id, part);
+    }
+    const letters = own.ui.trees[1].letters;
+    const text = textFor(letters.slice(node.from, node.to));
+    const name = node.nameTo > node.nameFrom ? textFor(letters.slice(node.nameFrom, node.nameTo)) : text;
+    send1(part, "setAccessibilityIdentifier:\0", textFor(`${node.id}`));
+    send1(part, "setAccessibilityLabel:\0", name);
+    sendNumber(part, "setAccessibilityEnabled:\0", node.disabled ? 0 : 1);
+    const numbers = classOf("NSNumber\0");
+    if (node.role == Role.Option || node.role == Role.Button) sendNumber(part, "setAccessibilitySelected:\0", node.checked ? 1 : 0);
+    if (node.role == Role.Checkbox || node.role == Role.Radio) send1(part, "setAccessibilityValue:\0", sendNumber(numbers, "numberWithInteger:\0", node.checked ? 1 : 0));
+    else if (node.role == Role.Slider) {
+      send1(part, "setAccessibilityValue:\0", sendFloat(numbers, "numberWithDouble:\0", node.value));
+      send1(part, "setAccessibilityMinValue:\0", sendFloat(numbers, "numberWithDouble:\0", 0.0));
+      send1(part, "setAccessibilityMaxValue:\0", sendFloat(numbers, "numberWithDouble:\0", 1.0));
+    } else if (node.role == Role.Input) send1(part, "setAccessibilityValue:\0", node.checked ? textFor("") : text);
+    else if (node.role == Role.Text || node.role == Role.Heading) send1(part, "setAccessibilityValue:\0", text);
+    const frame = getRect(own.window, "frame\0");
+    sendRect(part, "setAccessibilityFrame:\0", frame.x + node.x, frame.y + own.ui.height - node.y - node.height, node.width, node.height);
+    return part;
+  }
+}
+
+function focusedPart(me: Ptr<u8>, what: Ptr<u8>): Ptr<u8> {
+  unsafe {
+    const window = windowOf(me);
+    if (window == null) return me;
+    window[0].spoken = true;
+    const node = window[0].ui.nodeOf(window[0].ui.focus);
+    return node < 0 ? me : partFor(window, node);
+  }
+}
+
+/// Tells screen readers that something is different, and forgets the parts that are gone.
+function announce(window: Ptr<Window>) {
+  unsafe {
+    mut own = window[0];
+    let gone: i64[] = [];
+    for (const [id, part] of own.parts) if (own.ui.nodeOf(id) < 0) gone.push(id);
+    for (const id of gone) {
+      const part = own.parts.get(id) ?? null as Ptr<u8>;
+      object_setInstanceVariable(part, "amy\0"._bytes._items, null);
+      release(part);
+      own.parts.delete(id);
+    }
+    NSAccessibilityPostNotification(own.view, textFor("AXLayoutChanged"));
+    if (own.told == own.ui.focus) return;
+    own.told = own.ui.focus;
+    NSAccessibilityPostNotification(focusedPart(own.view, null), textFor("AXFocusedUIElementChanged"));
+  }
+}
+
+function tellPart(part: Ptr<u8>, what: What): bool {
+  unsafe {
+    const window = windowOf(part);
+    if (window == null) return false;
+    const id = parseInt(textOf(send(part, "accessibilityIdentifier\0"))) ?? 0;
+    window[0].ui.events.push({ what: what, id: id });
+    if (!window[0].runs) step(window);
+    return true;
+  }
+}
+/// What a part offers to do. Text has nothing.
+function canPart(part: Ptr<u8>, what: Ptr<u8>, action: Ptr<u8>): bool {
+  unsafe {
+    const window = windowOf(part);
+    if (window == null) return false;
+    const node = window[0].ui.nodeOf(parseInt(textOf(send(part, "accessibilityIdentifier\0"))) ?? 0);
+    const role = node < 0 ? Role.None : window[0].ui.trees[1].nodes[node].role;
+    if (action == selector("accessibilityPerformPress\0")) return role == Role.Button || role == Role.Checkbox || role == Role.Radio || role == Role.Option;
+    if (action == selector("accessibilityPerformIncrement\0") || action == selector("accessibilityPerformDecrement\0")) return role == Role.Slider;
+    if (action == selector("setAccessibilityFocused:\0")) return node >= 0 && window[0].ui.trees[1].nodes[node].focusable;
+    return true;
+  }
+}
+function onPartPress(part: Ptr<u8>, what: Ptr<u8>): bool { return tellPart(part, What.Press); }
+function onPartMore(part: Ptr<u8>, what: Ptr<u8>): bool { return tellPart(part, What.More); }
+function onPartLess(part: Ptr<u8>, what: Ptr<u8>): bool { return tellPart(part, What.Less); }
+function onPartFocus(part: Ptr<u8>, what: Ptr<u8>, yes: bool) { if (yes) tellPart(part, What.Focus); }
+function isPartFocused(part: Ptr<u8>, what: Ptr<u8>): bool {
+  unsafe {
+    const window = windowOf(part);
+    return window != null && window[0].ui.focus == (parseInt(textOf(send(part, "accessibilityIdentifier\0"))) ?? 0) && window[0].ui.focus != 0;
+  }
+}

@@ -1,0 +1,351 @@
+//! Draws quads with Metal. `gpu.linux.amy` has the same functions for Linux.
+import { classOf, constant, make, release, retain, selector, send, send1, sendNumber, sendNumbers, sendRect, textFor, textOf } from "ui/objc";
+import { Pixels, hold, letGo } from "ui/image";
+import { Painter, PictureWanted, Quad, Spot } from "ui/paint";
+import { Picture } from "ui/text";
+
+extern framework "Metal";
+extern framework "QuartzCore";
+extern framework "CoreGraphics";
+extern function MTLCreateSystemDefaultDevice(): Ptr<u8>;
+extern framework "CoreVideo";
+extern function CVPixelBufferGetIOSurface(buffer: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as surfaceTexture(to: Ptr<u8>, what: Ptr<u8>, how: Ptr<u8>, surface: Ptr<u8>, plane: i64): Ptr<u8>;
+extern function CGColorSpaceCreateWithName(name: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as putTexture(to: Ptr<u8>, what: Ptr<u8>, region: Ptr<Region>, level: i64, bytes: Ptr<u8>, row: i64): void;
+extern function objc_msgSend as getTexture(to: Ptr<u8>, what: Ptr<u8>, bytes: Ptr<u8>, row: i64, region: Ptr<Region>, level: i64): void;
+extern function objc_msgSend as describeTexture(to: Ptr<u8>, what: Ptr<u8>, format: i64, width: i64, height: i64, small: i64): Ptr<u8>;
+extern function objc_msgSend as setBuffer(to: Ptr<u8>, what: Ptr<u8>, buffer: Ptr<u8>, offset: i64, at: i64): void;
+extern function objc_msgSend as setBytes(to: Ptr<u8>, what: Ptr<u8>, bytes: Ptr<f32>, length: i64, at: i64): void;
+extern function objc_msgSend as setTexture(to: Ptr<u8>, what: Ptr<u8>, texture: Ptr<u8>, at: i64): void;
+extern function objc_msgSend as drawMany(to: Ptr<u8>, what: Ptr<u8>, kind: i64, first: i64, count: i64, many: i64, from: i64): void;
+extern function objc_msgSend as compile(to: Ptr<u8>, what: Ptr<u8>, source: Ptr<u8>, options: Ptr<u8>, error: Ptr<Ptr<u8>>): Ptr<u8>;
+extern function objc_msgSend as build(to: Ptr<u8>, what: Ptr<u8>, how: Ptr<u8>, error: Ptr<Ptr<u8>>): Ptr<u8>;
+
+/// MTLRegion
+struct Region { x: i64, y: i64, z: i64 = 0, width: i64, height: i64, depth: i64 = 1 }
+
+/// So many pictures can be on their way to the screen.
+const AHEAD = 3;
+/// MTLPixelFormat: one byte for how much is covered, and four for colors.
+const COVERED = 10;
+const COLORS = 80;
+
+/// `Quad` in "ui/paint" has the same fields. A box, its border and its shadow are computed from the distance to its
+/// edge, so that they are smooth at any size. Colors are multiplied by their opacity on the way out.
+const SHADERS = `
+#include <metal_stdlib>
+using namespace metal;
+struct Quad { float x, y, width, height, left, top, right, bottom, u, v, uWidth, vHeight; uint color, border; float radius, thick; int kind, a, b, c; };
+struct Point { float4 at [[position]]; float2 place, uv; uint quad [[flat]]; };
+
+vertex Point place(uint corner [[vertex_id]], uint number [[instance_id]], const device Quad *quads [[buffer(0)]], constant float2 &size [[buffer(1)]]) {
+  const device Quad &q = quads[number];
+  float around = q.kind == 3 ? q.thick * 1.5 : 0.0;
+  float2 from = float2(q.x, q.y) - around, to = float2(q.x + q.width, q.y + q.height) + around;
+  from = max(from, float2(q.left, q.top)); to = max(from, min(to, float2(q.right, q.bottom)));
+  float2 place = float2(corner & 1 ? to.x : from.x, corner & 2 ? to.y : from.y);
+  Point out;
+  out.at = float4(place / size * float2(2, -2) + float2(-1, 1), 0, 1);
+  out.place = place;
+  out.uv = float2(q.u, q.v) + (place - float2(q.x, q.y)) / float2(q.width, q.height) * float2(q.uWidth, q.vHeight);
+  out.quad = number;
+  return out;
+}
+
+static float4 color(uint c) { return float4(c & 255, c >> 8 & 255, c >> 16 & 255, c >> 24) / 255.0; }
+static float4 over(float4 c, float share) { return float4(c.rgb * c.a, c.a) * share; }
+/// How far a point is outside of a box with round corners.
+static float outside(float2 p, float2 middle, float radius) {
+  float2 d = abs(p) - middle + radius;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
+}
+static float2 erf2(float2 x) { float2 s = sign(x), a = abs(x); x = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a; x *= x; return s - s / (x * x); }
+
+fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0)]], texture2d<float> letters [[texture(0)]], texture2d<float> emoji [[texture(1)]], texture2d<float> picture [[texture(2)]]) {
+  const device Quad &q = quads[in.quad];
+  if (q.kind == 1) return over(color(q.color), letters.read(uint2(in.uv)).r);
+  if (q.kind == 2) return emoji.read(uint2(in.uv)) * color(q.color).a;
+  float2 middle = float2(q.width, q.height) / 2.0;
+  float2 p = in.place - float2(q.x, q.y) - middle;
+  if (q.kind == 0) {
+    float away = outside(p, middle, q.radius);
+    float cover = q.radius > 0.0 ? saturate(0.5 - away) : 1.0;
+    float4 inner = over(color(q.color), 1.0);
+    if (q.thick <= 0.0) return inner * cover;
+    float4 edge = over(color(q.border), 1.0);
+    float share = saturate(0.5 + away + q.thick);
+    float4 mixed = edge + inner * (1.0 - edge.a);
+    return mix(inner, mixed, share) * cover;
+  }
+  if (q.kind == 3) {
+    // A soft box, as wide as it is blurred across, and the corner by the distance.
+    float soft = q.thick * 0.5;
+    float2 low = erf2((p.x + float2(middle.x, -middle.x)) / (soft * 1.4142));
+    float2 high = erf2((p.y + float2(middle.y, -middle.y)) / (soft * 1.4142));
+    return over(color(q.color), (low.x - low.y) * (high.x - high.y) / 4.0);
+  }
+  if (q.kind == 4) {
+    float2 a = float2(q.u, q.v), b = float2(q.uWidth, q.vHeight) - a, d = in.place - a;
+    float away = length(d - b * saturate(dot(d, b) / max(dot(b, b), 0.0001))) - q.thick / 2.0;
+    return over(color(q.color), saturate(0.5 - away));
+  }
+  constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+  float cover = q.radius > 0.0 ? saturate(0.5 - outside(p, middle, q.radius)) : 1.0;
+  return picture.sample(smooth, in.uv) * color(q.color).a * cover;
+}
+`;
+
+/// A picture of the program, the texture for it, and when that was drawn last.
+struct Shown { pixels: Ptr<Pixels>, texture: Ptr<u8>, version: i64, used: i64 }
+/// After so many pictures of the window without it, a texture goes.
+const PATIENCE = 300;
+
+export struct Gpu {
+  device: Ptr<u8>
+  queue: Ptr<u8>
+  pipeline: Ptr<u8>
+  letters: Ptr<u8> = null
+  emoji: Ptr<u8> = null
+  /// Buffers for the quads, used in turns, and what is being drawn from them.
+  buffers: Ptr<u8>[]
+  rooms: i64[]
+  works: Ptr<u8>[]
+  turn: i64 = 0
+  pictures: Shown[] = []
+  /// Counts pictures of the window.
+  now: i64 = 0
+  /// For measuring.
+  calls: i64 = 0
+}
+
+export function openGpu(): Gpu throws {
+  unsafe {
+    const device = MTLCreateSystemDefaultDevice();
+    if (device == null) throw new Error("this Mac has no graphics processor that Metal can use", "ENODEV");
+    const pipeline = try makePipeline(device);
+    return {
+      device: device, queue: send(device, "newCommandQueue\0"), pipeline: pipeline, buffers: [null, null, null], rooms: [0, 0, 0],
+      works: [null, null, null],
+    };
+  }
+}
+
+export function closeGpu(mut gpu: Gpu) {
+  for (let i = 0; i < AHEAD; i++) { finish(gpu, i); release(gpu.buffers[i]); gpu.buffers[i] = null; }
+  for (const shown of gpu.pictures) { release(shown.texture); letGo(shown.pixels); }
+  gpu.pictures.clear();
+  release(gpu.letters);
+  release(gpu.emoji);
+  release(gpu.pipeline);
+  release(gpu.queue);
+  release(gpu.device);
+}
+
+/// What draws, for people who want to know: "Metal, Apple M4 Pro".
+export function nameOf(gpu: Gpu): string { return `Metal, ${textOf(send(gpu.device, "name\0"))}`; }
+
+function makePipeline(device: Ptr<u8>): Ptr<u8> throws {
+  unsafe {
+    let error: Ptr<u8> = null;
+    const library = compile(device, selector("newLibraryWithSource:options:error:\0"), textFor(SHADERS), null, __address(error));
+    if (library == null) throw new Error(`Metal cannot compile the shaders: ${textOf(send(error, "localizedDescription\0"))}`, "EGPU");
+    const place = send1(library, "newFunctionWithName:\0", textFor("place"));
+    const shade = send1(library, "newFunctionWithName:\0", textFor("shade"));
+    const how = make("MTLRenderPipelineDescriptor\0");
+    send1(how, "setVertexFunction:\0", place);
+    send1(how, "setFragmentFunction:\0", shade);
+    const target = sendNumber(send(how, "colorAttachments\0"), "objectAtIndexedSubscript:\0", 0);
+    sendNumber(target, "setPixelFormat:\0", COLORS);
+    sendNumber(target, "setBlendingEnabled:\0", 1);
+    // Ours, and what was there as far as it can be seen through ours: MTLBlendFactorOne and OneMinusSourceAlpha.
+    sendNumber(target, "setSourceRGBBlendFactor:\0", 1);
+    sendNumber(target, "setSourceAlphaBlendFactor:\0", 1);
+    sendNumber(target, "setDestinationRGBBlendFactor:\0", 5);
+    sendNumber(target, "setDestinationAlphaBlendFactor:\0", 5);
+    const pipeline = build(device, selector("newRenderPipelineStateWithDescriptor:error:\0"), how, __address(error));
+    release(how);
+    release(place);
+    release(shade);
+    release(library);
+    if (pipeline == null) throw new Error(`Metal cannot use the shaders: ${textOf(send(error, "localizedDescription\0"))}`, "EGPU");
+    return pipeline;
+  }
+}
+
+/// Connects the graphics processor with a layer of a window.
+export function connect(gpu: Gpu, layer: Ptr<u8>) {
+  unsafe {
+    send1(layer, "setDevice:\0", gpu.device);
+    sendNumber(layer, "setPixelFormat:\0", COLORS);
+    sendNumber(layer, "setMaximumDrawableCount:\0", AHEAD);
+    sendNumber(layer, "setFramebufferOnly:\0", 1);
+    const colors = CGColorSpaceCreateWithName(constant("kCGColorSpaceSRGB\0"));
+    send1(layer, "setColorspace:\0", colors);
+    release(colors);
+  }
+}
+
+function newTexture(gpu: Gpu, format: i64, width: i64, height: i64, usage: i64): Ptr<u8> {
+  unsafe {
+    const how = describeTexture(classOf("MTLTextureDescriptor\0"), selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0"), format, width, height, 0);
+    sendNumber(how, "setUsage:\0", usage);
+    return send1(gpu.device, "newTextureWithDescriptor:\0", how);
+  }
+}
+
+/// Makes new textures for letters. What is still being drawn needs the old ones until then.
+export function renew(at: Ptr<Gpu>, by: Ptr<Painter>) {
+  unsafe {
+    mut gpu = at[0];
+    for (let i = 0; i < AHEAD; i++) finish(gpu, i);
+    release(gpu.letters);
+    release(gpu.emoji);
+    const size = by[0].shelves[0].size;
+    gpu.letters = newTexture(gpu, COVERED, size, size, 1);
+    // Emoji come as red, green, blue and opacity.
+    const larger = by[0].shelves[1].size;
+    gpu.emoji = newTexture(gpu, 70, larger, larger, 1);
+  }
+}
+
+/// Puts a glyph where the painter found room for it.
+export function put(picture: Ptr<Picture>, spot: Ptr<Spot>) {
+  unsafe {
+    mut gpu = (picture[0].gpu as Ptr<Gpu>)[0];
+    const own = picture[0];
+    const region: Region = { x: spot[0].x, y: spot[0].y, width: own.width, height: own.height };
+    putTexture(own.colored ? gpu.emoji : gpu.letters, selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"), __address(region), 0, own.points, own.colored ? own.width * 4 : own.width);
+  }
+}
+
+/// Finds the texture of a picture, and makes a new one if its points changed. The old one is there until nothing is
+/// drawn with it any more.
+export function load(at: Ptr<Gpu>, wanted: Ptr<PictureWanted>) {
+  unsafe {
+    mut gpu = at[0];
+    const pixels = wanted[0].pixels;
+    let place = pixels[0].place;
+    if (place >= gpu.pictures.length || gpu.pictures[place].pixels != pixels) {
+      place = gpu.pictures.length;
+      for (let i = 0; i < gpu.pictures.length; i++) if (gpu.pictures[i].pixels == pixels) place = i;
+      if (place == gpu.pictures.length) {
+        hold(pixels);
+        gpu.pictures.push({ pixels: pixels, texture: null, version: -1, used: 0 });
+      }
+      pixels[0].place = place;
+    }
+    gpu.pictures[place].used = gpu.now;
+    if (gpu.pictures[place].version != pixels[0].version || gpu.pictures[place].texture == null) {
+      let texture: Ptr<u8> = null;
+      const width = pixels[0].width;
+      const height = pixels[0].height;
+      if (pixels[0].surface != null) {
+        const how = describeTexture(classOf("MTLTextureDescriptor\0"), selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:\0"), COLORS, width, height, 0);
+        texture = surfaceTexture(gpu.device, selector("newTextureWithDescriptor:iosurface:plane:\0"), how, CVPixelBufferGetIOSurface(pixels[0].surface), 0);
+      } else if (pixels[0].points != null) {
+        texture = newTexture(gpu, COLORS, width, height, 1);
+        const region: Region = { x: 0, y: 0, width: width, height: height };
+        putTexture(texture, selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:\0"), __address(region), 0, pixels[0].points, width * 4);
+      }
+      release(gpu.pictures[place].texture);
+      gpu.pictures[place].texture = texture;
+      gpu.pictures[place].version = pixels[0].version;
+    }
+    if (gpu.pictures[place].texture != null) wanted[0].place = place;
+  }
+}
+
+/// Lets go of pictures that the program dropped, and of textures that were not drawn for long.
+function prune(mut gpu: Gpu) {
+  gpu.now += 1;
+  if (gpu.now % 60 != 0) return;
+  for (let i = gpu.pictures.length - 1; i >= 0; i--) {
+    unsafe {
+      const gone = gpu.pictures[i].pixels[0].users == 1;
+      if (!gone && gpu.now - gpu.pictures[i].used < PATIENCE) continue;
+      release(gpu.pictures[i].texture);
+      gpu.pictures[i].texture = null;
+      if (!gone) continue;
+      letGo(gpu.pictures[i].pixels);
+      gpu.pictures.swap(i, gpu.pictures.length - 1);
+      gpu.pictures.pop();
+    }
+  }
+}
+
+/// Waits until nothing is drawn from a buffer any more. That is over long before its turn comes again, unless the
+/// graphics processor cannot keep up.
+function finish(mut gpu: Gpu, turn: i64) {
+  if (gpu.works[turn] == null) return;
+  send(gpu.works[turn], "waitUntilCompleted\0");
+  release(gpu.works[turn]);
+  gpu.works[turn] = null;
+}
+
+/// Draws all quads into a texture, and returns the work, which has to be committed.
+export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width: f64, height: f64, color: i64): Ptr<u8> {
+  unsafe {
+    gpu.turn = (gpu.turn + 1) % AHEAD;
+    const turn = gpu.turn;
+    finish(gpu, turn);
+    const size = painter.quads.length * __size<Quad>();
+    if (gpu.rooms[turn] < size) {
+      release(gpu.buffers[turn]);
+      gpu.rooms[turn] = size * 3 / 2 + 4096;
+      // Shared by both processors, and written only by this one: MTLResourceCPUCacheModeWriteCombined.
+      gpu.buffers[turn] = sendNumbers(gpu.device, "newBufferWithLength:options:\0", gpu.rooms[turn], 1);
+    }
+    if (size > 0) memcpy(send(gpu.buffers[turn], "contents\0"), painter.quads._items as Ptr<u8>, size);
+
+    const work = send(gpu.queue, "commandBuffer\0");
+    gpu.works[turn] = retain(work);
+    const pass = send(classOf("MTLRenderPassDescriptor\0"), "renderPassDescriptor\0");
+    const target = sendNumber(send(pass, "colorAttachments\0"), "objectAtIndexedSubscript:\0", 0);
+    send1(target, "setTexture:\0", texture);
+    // Clears before, and stores after.
+    sendNumber(target, "setLoadAction:\0", 2);
+    sendNumber(target, "setStoreAction:\0", 1);
+    sendRect(target, "setClearColor:\0", ((color >> 16) & 255) as f64 / 255.0, ((color >> 8) & 255) as f64 / 255.0, (color & 255) as f64 / 255.0, 1.0);
+    const encoder = send1(work, "renderCommandEncoderWithDescriptor:\0", pass);
+    if (size > 0) {
+      send1(encoder, "setRenderPipelineState:\0", gpu.pipeline);
+      setBuffer(encoder, selector("setVertexBuffer:offset:atIndex:\0"), gpu.buffers[turn], 0, 0);
+      setBuffer(encoder, selector("setFragmentBuffer:offset:atIndex:\0"), gpu.buffers[turn], 0, 0);
+      let area: f32[] = [width as f32, height as f32];
+      setBytes(encoder, selector("setVertexBytes:length:atIndex:\0"), area._items, 8, 1);
+      const textures = selector("setFragmentTexture:atIndex:\0");
+      setTexture(encoder, textures, gpu.letters, 0);
+      setTexture(encoder, textures, gpu.emoji, 1);
+      setTexture(encoder, textures, gpu.emoji, 2);
+      for (let i = 0; i < painter.batches.length; i++) {
+        const batch = painter.batches[i];
+        if (batch.picture >= 0) setTexture(encoder, textures, gpu.pictures[batch.picture].texture, 2);
+        // Two triangles in a strip for each quad.
+        drawMany(encoder, selector("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:\0"), 4, 0, 4, batch.count, batch.first);
+        gpu.calls += 1;
+      }
+    }
+    send(encoder, "endEncoding\0");
+    prune(gpu);
+    return work;
+  }
+}
+
+/// Draws a picture without a window, and returns its points as blue, green, red and opacity.
+export function drawApart(mut gpu: Gpu, painter: Painter, width: i64, height: i64, color: i64): u8[] {
+  unsafe {
+    // It is read, and drawn to.
+    const texture = newTexture(gpu, COLORS, width, height, 5);
+    const work = drawInto(gpu, painter, texture, width as f64, height as f64, color);
+    send(work, "commit\0");
+    send(work, "waitUntilCompleted\0");
+    let points: u8[] = [];
+    points.reserve(width * height * 4);
+    for (let i = 0; i < width * height * 4; i++) points.push(0);
+    const region: Region = { x: 0, y: 0, width: width, height: height };
+    getTexture(texture, selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:\0"), points._items, width * 4, __address(region), 0);
+    release(texture);
+    return points;
+  }
+}

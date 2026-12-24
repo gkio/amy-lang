@@ -1,0 +1,28 @@
+//! Opens real windows, one after another. Each draws some pictures and closes by itself. The last one fails.
+import { animate, button, checkbox, closeWindow, graphics, input, row, scroll, text, window } from "ui"
+
+let drawn = 0
+let name = "Ada 日本"
+for (let i = 0; i < 5; i++) {
+  let left = 6
+  try window(`Window ${i}`, { width: 300, height: 200 }) {
+    if (drawn == 0) print(graphics() != "")
+    drawn++
+    text(`${left} left, ${name}`)
+    input(mut name, "Name")
+    scroll { for (let n = 0; n < 20; n++) button(`Button ${n} 👨‍👩‍👧`) }
+    left--
+    if (left == 0) closeWindow(); else animate()
+  }
+}
+print(drawn)
+try window("At once") { closeWindow() }
+
+try {
+  window("Fails") {
+    if (button("Never")) print("pressed")
+    throw new Error("the body failed", "EBODY")
+  }
+} catch (error) {
+  print(`${error.code}: ${error.message}`)
+}

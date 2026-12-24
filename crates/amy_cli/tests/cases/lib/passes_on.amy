@@ -1,0 +1,4 @@
+export { double } from "./passed"
+import { hidden } from "./passed"
+
+export function six(): i64 { return hidden() * 2 }

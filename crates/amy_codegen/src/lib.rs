@@ -347,6 +347,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
     ("amy_counts", "define internal void @amy_counts() alwaysinline ATTRIBUTES { ret void }\n"),
     ("amy_spent", "@amy.spent = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_spent() alwaysinline ATTRIBUTES { ret ptr @amy.spent }\n"),
+    ("amy_ui", "@amy.ui = internal global ptr null\ndefine internal ptr @amy_ui() alwaysinline ATTRIBUTES { ret ptr @amy.ui }\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
     // For what C may do on another thread. Those that change something order everything around them.

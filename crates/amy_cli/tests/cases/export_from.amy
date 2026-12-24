@@ -1,0 +1,4 @@
+// A file can pass on names of others.
+import { double, six } from "./lib/passes_on"
+print(double(4) + six())
+//= 14

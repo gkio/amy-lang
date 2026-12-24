@@ -1,0 +1,200 @@
+//! What people do with a window, and what the program notices of it.
+import { test } from "test"
+import { Align, Key, Screen, Style, block, button, checkbox, heading, input, key, radio, row, scroll, slider, space, text } from "ui"
+
+struct Counter { count: i64 = 0, presses: i64 = 0 }
+
+function counter(mut state: Counter) {
+  text(`Count: ${state.count}`)
+  row {
+    if (button("Add one")) { state.count++; state.presses++ }
+    if (button("Reset")) state.count = 0
+  }
+}
+
+test("a click counts once, and shows at once", t => {
+  let state: Counter = {}
+  let screen = new Screen(300, 200)
+  screen.show(() => counter(mut state))
+  screen.click("Add one")
+  screen.click("Add one")
+  screen.show(() => counter(mut state))
+  t.is(state.count, 2)
+  t.ok(screen.has("Count: 2"))
+  // Drawing it again does nothing again.
+  screen.resize(200, 200)
+  screen.show(() => counter(mut state))
+  t.is(state.count, 2)
+  screen.click("Reset")
+  screen.show(() => counter(mut state))
+  t.ok(screen.has("Count: 0"))
+})
+
+test("letting go elsewhere is no click", t => {
+  let state: Counter = {}
+  let screen = new Screen(300, 200)
+  screen.show(() => counter(mut state))
+  const place = screen.place("Add one")
+  screen.moveTo(place.x + 5.0, place.y + 5.0)
+  screen.press()
+  screen.moveTo(290.0, 190.0)
+  screen.release()
+  screen.show(() => counter(mut state))
+  t.is(state.count, 0)
+  // Coming back before that is one.
+  screen.moveTo(place.x + 5.0, place.y + 5.0)
+  screen.press()
+  screen.moveTo(290.0, 190.0)
+  screen.moveTo(place.x + 6.0, place.y + 5.0)
+  screen.release()
+  screen.show(() => counter(mut state))
+  t.is(state.count, 1)
+  // Nor is it if Escape comes in between.
+  screen.press()
+  screen.type(Key.Escape)
+  screen.release()
+  screen.show(() => counter(mut state))
+  t.is(state.count, 1)
+})
+
+test("the keyboard reaches and presses everything", t => {
+  let state: Counter = {}
+  let screen = new Screen(300, 200)
+  screen.show(() => counter(mut state))
+  const step = (key: Key, shift: bool) => { screen.type(key, shift); screen.show(() => counter(mut state)) }
+  step(Key.Tab, false)
+  step(Key.Space, false)
+  step(Key.Enter, false)
+  step(Key.Tab, false)
+  step(Key.Tab, false)      // around to the first
+  step(Key.Enter, false)
+  step(Key.Tab, true)       // and back around to the last
+  t.is(screen.focused(), "Reset")
+  t.is(state.count, 3)
+})
+
+struct Item { id: i64, count: i64 = 0 }
+
+function items(items: Item[]) {
+  for (const item of items) key(item.id) {
+    row {
+      text(`${item.id}: ${item.count}`)
+      if (button("Add")) item.count++
+    }
+  }
+}
+
+test("the keyboard stays with an item that moves, also if all have the same label", t => {
+  let list: Item[] = [{ id: 1 }, { id: 2 }, { id: 3 }]
+  let screen = new Screen(300, 300)
+  screen.show(() => items(list))
+  screen.type(Key.Tab)
+  screen.type(Key.Tab)
+  screen.type(Key.Enter)
+  screen.show(() => items(list))
+  t.ok(screen.has("2: 1"))
+  list.swap(1, 2)
+  screen.type(Key.Enter)
+  screen.show(() => items(list))
+  t.ok(screen.has("2: 2") && screen.has("3: 0"))
+  screen.click("Add", 1)
+  screen.show(() => items(list))
+  t.ok(screen.has("3: 1"))
+  // Once it is gone, its neighbor is next.
+  list.pop()
+  screen.show(() => items(list))
+  t.is(screen.focused(), "")
+  screen.type(Key.Tab)
+  screen.type(Key.Enter)
+  screen.show(() => items(list))
+  t.ok(screen.has("1: 1"))
+})
+
+test("values change in place", t => {
+  let on = false
+  let size = 1
+  let volume = 0.5
+  let changes = 0
+  let screen = new Screen(400, 300)
+  const body = () => {
+    if (checkbox("Sound", mut on)) changes++
+    if (radio("Small", mut size, 1)) changes++
+    if (radio("Large", mut size, 2)) changes++
+    if (slider("Volume", mut volume, 0.0, 10.0)) changes++
+  }
+  screen.show(() => body())
+  screen.click("Sound")
+  screen.click("Large")
+  screen.click("Large")
+  screen.click("Volume")
+  screen.show(() => body())
+  const place = screen.place("Volume")
+  screen.press()
+  screen.moveTo(place.x + 2000.0, place.y)
+  screen.release()
+  screen.show(() => body())
+  t.ok(on)
+  t.is(size, 2)
+  t.is(volume, 10.0)
+  t.is(changes, 4)
+})
+
+function write(mut name: string) { input(mut name, "Name"); text(`Hello ${name}`) }
+
+test("text can be written, chosen, copied and taken back", t => {
+  let name = ""
+  let screen = new Screen(400, 200)
+  screen.show(() => write(mut name))
+  screen.click("Name")
+  screen.write("Ann")
+  screen.write(" ")
+  screen.write("Lee")
+  screen.show(() => write(mut name))
+  t.is(name, "Ann Lee")
+  screen.type(Key.Left, true, false, true)       // chooses the last word
+  screen.type(Key.Other, false, true, false, "x")
+  screen.show(() => write(mut name))
+  t.is(name, "Ann ")
+  t.is(screen.copied(), "Lee")
+  screen.type(Key.Other, false, true, false, "z")
+  screen.show(() => write(mut name))
+  t.is(name, "Ann Lee")
+  screen.type(Key.Other, true, true, false, "z")
+  screen.show(() => write(mut name))
+  t.is(name, "Ann ")
+  // A family is one letter, and so is an accent on its own.
+  screen.write("👨‍👩‍👧e\u{301}")
+  screen.type(Key.Backspace)
+  screen.show(() => write(mut name))
+  t.is(name, "Ann 👨‍👩‍👧")
+  screen.type(Key.Backspace)
+  // What an input method is still thinking about is shown, but is not there yet.
+  screen.compose("に", 3)
+  screen.show(() => write(mut name))
+  t.is(name, "Ann ")
+  screen.write("日")
+  screen.show(() => write(mut name))
+  t.ok(screen.has("Hello Ann 日"))
+})
+
+test("the cursor follows text from right to left", t => {
+  let name = "ab שלום"
+  let screen = new Screen(400, 200)
+  screen.show(() => write(mut name))
+  screen.type(Key.Tab)
+  screen.type(Key.End)
+  screen.show(() => write(mut name))
+  // Each letter is 7 wide. The word ends on its left, right after "ab ".
+  t.is(screen.cursor(), 21.0)
+  screen.type(Key.Left)
+  screen.show(() => write(mut name))
+  t.is(screen.cursor(), 28.0)
+  // A click on the right half of the first letter goes before it, which is on its right.
+  const place = screen.place("Name")
+  screen.moveTo(place.x + 8.0 + 47.0, place.y + 10.0)
+  screen.press()
+  screen.release()
+  screen.write("x")
+  screen.show(() => write(mut name))
+  t.is(name, "ab xשלום")
+})

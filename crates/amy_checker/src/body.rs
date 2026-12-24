@@ -1552,10 +1552,12 @@ impl Checker<'_> {
         }
         match &mut e.k {
             K::Field(base, _) => {
-                // Safe code relies on these, such as on the length of an array.
-                let home = self.home(base.ty).expect("only structs have fields");
-                let is_tuple = matches!(self.types.kind(base.ty), T::Struct(TUPLE, _));
-                if self.modules[home].standard && !self.trusted_by(home) && !is_tuple {
+                let T::Struct(id, _) = *self.types.kind(base.ty) else { unreachable!("only structs have fields") };
+                let home = self.structs[id].module;
+                // Safe code relies on these, such as on the length of an array. A struct without anything private is only
+                // some values that belong together, which anybody can change.
+                let keeps_order = || self.structs[id].decl.fields.iter().any(|field| field.name.text().starts_with('_'));
+                if self.modules[home].standard && !self.trusted_by(home) && id != TUPLE && keeps_order() {
                     let ty = self.show(base.ty);
                     return err(e.span, format!("only the methods of {ty} can change this"));
                 }

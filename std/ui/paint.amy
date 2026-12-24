@@ -1,0 +1,427 @@
+//! Turns a tree into what a graphics processor draws: a list of quads, in the order from back to front. All of them look
+//! the same to it, whether they are a box with round corners, a letter or a line, so one call can draw the whole window.
+import { floor, max, min, round } from "math";
+import { Ui, barPlace, barSize, scrolls } from "ui/state";
+import { GlyphWanted, Paragraph, Picture, amy_draw } from "ui/text";
+import { Theme, fade, mix } from "ui/theme";
+import { Pixels } from "ui/image";
+import { Clip, Mark, MarkKind, Node, Role, Shape } from "ui/tree";
+
+extern function amy_call as amy_renew(code: Ptr<u8>, gpu: Ptr<u8>, painter: Ptr<Painter>): void;
+extern function amy_call as amy_load(code: Ptr<u8>, gpu: Ptr<u8>, wanted: Ptr<PictureWanted>): void;
+extern function amy_call as amy_put(code: Ptr<u8>, picture: Ptr<Picture>, spot: Ptr<Spot>): void;
+
+export const BOX = 0;
+export const LETTER = 1;
+export const EMOJI = 2;
+export const SHADOW = 3;
+export const LINE = 4;
+export const PICTURE = 5;
+
+/// All numbers have 4 bytes, so that they are in this order in memory, which the shaders rely on. Places are in points
+/// of the screen.
+export struct Quad {
+  x: f32, y: f32, width: f32, height: f32
+  /// Nothing outside of this is drawn.
+  left: f32, top: f32, right: f32, bottom: f32
+  /// The part of a texture, or the ends of a line.
+  u: f32, v: f32, uWidth: f32, vHeight: f32
+  color: u32, border: u32
+  radius: f32
+  /// Of the border or line, or how soft a shadow is.
+  thick: f32
+  kind: i32
+  a: i32, b: i32, c: i32
+}
+
+/// Asks the graphics processor for a picture, and `place` for where it is.
+export struct PictureWanted { pixels: Ptr<Pixels>, place: i64 = -1 }
+
+/// Quads that need the same picture.
+export struct Batch { first: i64, count: i64, picture: i64 }
+
+/// Where a glyph is in the texture, and where it goes, from the place where the letter stands.
+export struct Spot { x: i64, y: i64, width: i64, height: i64, left: i64, top: i64, colored: bool }
+
+/// Letters that were drawn are kept in one texture for those of one color, and one for emoji. They are put next to each
+/// other in rows. If a texture is full, a new one begins, twice as large if a single picture of the window filled it.
+struct Shelf { size: i64, x: i64 = 0, y: i64 = 0, high: i64 = 0 }
+
+export struct Painter {
+  quads: Quad[] = []
+  batches: Batch[] = []
+  /// What was drawn last, to notice that nothing changed.
+  before: Quad[] = []
+  spots: Map<i64, Spot>
+  /// The two textures.
+  shelves: Shelf[]
+  full: bool = false
+  /// The functions of the system that draw a glyph, make both textures, put a glyph there, and take a picture, and what
+  /// they need. Null if nothing is to be seen.
+  draw: Ptr<u8> = null
+  renew: Ptr<u8> = null
+  put: Ptr<u8> = null
+  load: Ptr<u8> = null
+  fonts: Ptr<u8> = null
+  gpu: Ptr<u8> = null
+  scale: f64 = 0.0
+  /// How many glyphs the system drew, for measuring.
+  drawn: i64 = 0
+}
+
+export function newPainter(): Painter {
+  return { spots: new Map(), shelves: [{ size: 1024 }, { size: 512 }] };
+}
+
+/// Paints the last tree. Returns whether anything looks different than before.
+export function paint(mut ui: Ui, mut painter: Painter): bool {
+  ui.counts.paints += 1;
+  if (painter.scale != ui.scale) { painter.scale = ui.scale; restart(painter); }
+  for (let i = 0; i < 4; i++) {
+    painter.quads.clear();
+    painter.batches.clear();
+    painter.full = false;
+    ui.moving = false;
+    paintTree(ui, painter);
+    if (!painter.full) break;
+    // Letters of this very picture did not fit, so it starts again with more room.
+    for (let j = 0; j < 2; j++) if (painter.shelves[j].size < 4096) painter.shelves[j].size *= 2;
+    restart(painter);
+  }
+  ui.stale = false;
+  return changed(painter);
+}
+
+function restart(mut painter: Painter) {
+  painter.spots.clear();
+  for (let i = 0; i < painter.shelves.length; i++) painter.shelves[i] = { size: painter.shelves[i].size };
+  unsafe { if (painter.renew != null) amy_renew(painter.renew, painter.gpu, __address(painter)); }
+}
+
+function changed(mut painter: Painter): bool {
+  const count = painter.quads.length;
+  if (count == painter.before.length) {
+    if (count == 0) return false;
+    unsafe { if (memcmp(painter.quads._items as Ptr<u8>, painter.before._items as Ptr<u8>, count * __size<Quad>()) == 0) return false; }
+  }
+  painter.before.clear();
+  painter.before.reserve(count);
+  for (let i = 0; i < count; i++) painter.before.push(painter.quads[i]);
+  return true;
+}
+
+function paintTree(mut ui: Ui, mut painter: Painter) {
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) {
+    const node = ui.trees[1].nodes[i];
+    const clip = ui.trees[1].clips[node.clip];
+    // Whatever cannot be seen is left out, and with it everything inside, unless that can be elsewhere.
+    if (node.x >= clip.right || node.y >= clip.bottom || node.x + node.width <= clip.left || node.y + node.height <= clip.top) {
+      if (node.scroll) i = node.end - 1;
+      continue;
+    }
+    paintNode(ui, painter, node, clip);
+  }
+  // Bars and the ring of the keyboard are above everything.
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) {
+    const node = ui.trees[1].nodes[i];
+    if (!scrolls(node)) continue;
+    const held = ui.bar && ui.held == node.id;
+    const wide = held ? 8.0 : 5.0;
+    const bar: Look = { color: fade(ui.themes[node.theme].text, held ? 0.5 : 0.25), radius: wide / 2.0 };
+    box(painter, node.x + node.width - wide - 3.0, barPlace(node, ui.slots.items[node.slot].scroll) + 2.0, wide, barSize(node) - 4.0, bar, ui.trees[1].clips[node.clip]);
+  }
+}
+
+struct Look { color: i64 = -1, border: i64 = -1, thick: f64 = 0.0, radius: f64 = 0.0 }
+
+function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
+  const theme = ui.themes[node.theme];
+  if (node.shadow > 0.0) shadow(painter, node, clip, theme.dark);
+  let color = node.background;
+  if (node.hover >= 0 || node.pressed >= 0) {
+    const over = !node.disabled && ui.over == node.id && (ui.held == 0 || ui.held == node.id);
+    const held = ui.held == node.id && (ui.byKey || ui.over == node.id);
+    const hover = approach(ui, ui.slots.items[node.slot].hover, over ? 1.0 : 0.0, theme.fades);
+    const press = approach(ui, ui.slots.items[node.slot].press, held ? 1.0 : 0.0, theme.fades / 2.0);
+    ui.slots.items[node.slot].hover = hover;
+    ui.slots.items[node.slot].press = press;
+    if (node.hover >= 0) color = blend(color, node.hover, hover);
+    if (node.pressed >= 0) color = blend(color, node.pressed, press);
+  }
+  const focused = ui.focus == node.id && node.id != 0;
+  if (color >= 0 || node.border >= 0) {
+    // An input shows by its border that it has the keyboard, also after a click.
+    const writing = focused && node.role == Role.Input;
+    const border = writing ? theme.focus : node.border;
+    box(painter, node.x, node.y, node.width, node.height, { color: color, border: border, thick: writing ? 2.0 : border < 0 ? 0.0 : node.borderWidth, radius: node.radius }, clip);
+  }
+  if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(painter, node, theme, clip);
+  else if (node.role == Role.Slider && !node.handle) paintSlider(painter, node, theme, clip);
+  if (node.shape == Shape.Text) {
+    if (node.role == Role.Input) paintInput(ui, painter, node, theme, clip, focused);
+    else letters(painter, ui.texts.items[node.paragraph], node.x + node.left, node.y + node.top, node.width - node.left - node.right, centers(ui, node), node.color, clip);
+  } else if (node.shape == Shape.Canvas && node.marksTo > node.marksFrom) paintMarks(ui, painter, node, clip);
+  if (focused && ui.showFocus && ui.active && node.role != Role.Input) {
+    box(painter, node.x - 3.0, node.y - 3.0, node.width + 6.0, node.height + 6.0, { border: theme.focus, thick: 2.0, radius: node.radius + 3.0 }, grown(clip, 3.0));
+  }
+}
+
+function grown(clip: Clip, by: f64): Clip { return { left: clip.left - by, top: clip.top - by, right: clip.right + by, bottom: clip.bottom + by }; }
+
+/// Goes a step towards `to`, in as many milliseconds as a whole change takes.
+function approach(mut ui: Ui, now: f64, to: f64, all: f64): f64 {
+  if (now == to) return to;
+  if (ui.still || all <= 0.0) return to;
+  ui.moving = true;
+  const step = ui.elapsed() / all;
+  return now < to ? min(now + step, to) : max(now - step, to);
+}
+
+function blend(from: i64, to: i64, share: f64): i64 { return from < 0 ? (share <= 0.0 ? -1 : fade(to, share)) : mix(from, to, share); }
+
+/// Where the lines of a text are in its width: 0 for left, 0.5 in the middle.
+function centers(ui: Ui, node: Node): f64 { return node.role == Role.Button ? 0.5 : node.lean; }
+
+// ---- quads ----
+
+function push(mut painter: Painter, quad: Quad, picture: i64) {
+  const last = painter.batches.length - 1;
+  if (last >= 0 && (picture < 0 || painter.batches[last].picture < 0 || painter.batches[last].picture == picture)) {
+    painter.batches[last].count += 1;
+    if (picture >= 0) painter.batches[last].picture = picture;
+  } else painter.batches.push({ first: painter.quads.length, count: 1, picture: picture });
+  painter.quads.push(quad);
+}
+
+/// Red, green, blue and opacity, one byte each.
+function bytes(color: i64): u32 {
+  if (color < 0) return 0;
+  return (((color >> 16) & 255) | (color & 0xff00) | ((color & 255) << 16) | ((255 - ((color >> 24) & 255)) << 24)) as u32;
+}
+
+function box(mut painter: Painter, x: f64, y: f64, width: f64, height: f64, look: Look, clip: Clip) {
+  const scale = painter.scale;
+  // Edges are where points begin, so that they are sharp.
+  const left = round(x * scale);
+  const top = round(y * scale);
+  const right = max(round((x + width) * scale), left + 1.0);
+  const bottom = max(round((y + height) * scale), top + 1.0);
+  push(painter, {
+    x: left as f32, y: top as f32, width: (right - left) as f32, height: (bottom - top) as f32,
+    left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
+    u: 0.0, v: 0.0, uWidth: 0.0, vHeight: 0.0, color: bytes(look.color), border: bytes(look.border),
+    radius: min(look.radius * scale, min(right - left, bottom - top) / 2.0) as f32, thick: (look.thick <= 0.0 ? 0.0 : max(round(look.thick * scale), 1.0)) as f32,
+    kind: BOX as i32, a: 0, b: 0, c: 0,
+  }, -1);
+}
+
+function shadow(mut painter: Painter, node: Node, clip: Clip, isDark: bool) {
+  const scale = painter.scale;
+  const soft = node.shadow * scale;
+  push(painter, {
+    x: (node.x * scale) as f32, y: ((node.y + node.shadow * 0.35) * scale) as f32, width: (node.width * scale) as f32, height: (node.height * scale) as f32,
+    left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
+    u: 0.0, v: 0.0, uWidth: 0.0, vHeight: 0.0, color: bytes(fade(0x000000, isDark ? 0.55 : 0.18)), border: 0,
+    radius: (node.radius * scale) as f32, thick: soft as f32, kind: SHADOW as i32, a: 0, b: 0, c: 0,
+  }, -1);
+}
+
+function line(mut painter: Painter, x: f64, y: f64, toX: f64, toY: f64, thick: f64, color: i64, clip: Clip) {
+  const scale = painter.scale;
+  const around = thick * scale / 2.0 + 1.0;
+  const left = min(x, toX) * scale - around;
+  const top = min(y, toY) * scale - around;
+  push(painter, {
+    x: left as f32, y: top as f32, width: (max(x, toX) * scale + around - left) as f32, height: (max(y, toY) * scale + around - top) as f32,
+    left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
+    u: (x * scale) as f32, v: (y * scale) as f32, uWidth: (toX * scale) as f32, vHeight: (toY * scale) as f32, color: bytes(color), border: 0,
+    radius: 0.0, thick: (thick * scale) as f32, kind: LINE as i32, a: 0, b: 0, c: 0,
+  }, -1);
+}
+
+// ---- letters ----
+
+/// Draws a paragraph. `lean` says where its lines are in `width`.
+export function letters(mut painter: Painter, paragraph: Paragraph, x: f64, y: f64, width: f64, lean: f64, color: i64, clip: Clip) {
+  const scale = painter.scale;
+  for (let number = 0; number < paragraph.lines.length; number++) {
+    const top = y + number as f64 * paragraph.lineHeight;
+    if (top >= clip.bottom) break;
+    if (top + paragraph.lineHeight <= clip.top) continue;
+    const row = paragraph.lines[number];
+    const from = x + (lean > 0.0 ? max(floor((width - row.width) * lean), 0.0) : 0.0);
+    const base = round((top + paragraph.baseline) * scale);
+    for (let i = row.first; i < row.last; i++) {
+      const glyph = paragraph.glyphs[i];
+      const at = (from + glyph.x) * scale;
+      // Letters can begin at every quarter of a point across, which keeps their distances even.
+      let whole = floor(at);
+      let quarter = ((at - whole) * 4.0 + 0.5) as i64;
+      if (quarter == 4) { whole += 1.0; quarter = 0; }
+      const spot = find(painter, glyph.font, glyph.id, quarter);
+      if (spot.width == 0) continue;
+      push(painter, {
+        x: (whole + spot.left as f64) as f32, y: (base + round((glyph.y - number as f64 * paragraph.lineHeight) * scale) + spot.top as f64) as f32, width: spot.width as f32, height: spot.height as f32,
+        left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
+        u: spot.x as f32, v: spot.y as f32, uWidth: spot.width as f32, vHeight: spot.height as f32, color: bytes(color), border: 0,
+        radius: 0.0, thick: 0.0, kind: (spot.colored ? EMOJI : LETTER) as i32, a: 0, b: 0, c: 0,
+      }, -1);
+    }
+  }
+}
+
+/// Where a glyph is in the texture. The system draws it if it is not there yet.
+function find(mut painter: Painter, font: i64, id: i64, quarter: i64): Spot {
+  const key = (font << 34) | (id << 2) | quarter;
+  const known = painter.spots.get(key);
+  if (known != null) return known;
+  let picture: Picture = { points: null };
+  let spot: Spot = { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, colored: false };
+  unsafe {
+    if (painter.put != null) {
+      const wanted: GlyphWanted = { font: font, id: id, quarter: quarter, scale: painter.scale, fonts: painter.fonts };
+      amy_draw(painter.draw, __address(wanted), __address(picture));
+      painter.drawn += 1;
+      if (picture.width > 0) {
+        spot = room(painter, picture);
+        if (painter.full) return spot;
+        picture.gpu = painter.gpu;
+        amy_put(painter.put, __address(picture), __address(spot));
+      }
+    }
+  }
+  painter.spots.set(key, spot);
+  return spot;
+}
+
+/// Finds a place in a texture, with an empty point around it.
+function room(mut painter: Painter, picture: Picture): Spot {
+  mut shelf = painter.shelves[picture.colored ? 1 : 0];
+  if (shelf.x + picture.width + 1 > shelf.size) { shelf.y += shelf.high; shelf.x = 0; shelf.high = 0; }
+  if (shelf.y + picture.height + 1 > shelf.size || picture.width + 1 > shelf.size) {
+    painter.full = true;
+    return { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, colored: false };
+  }
+  const spot: Spot = { x: shelf.x, y: shelf.y, width: picture.width, height: picture.height, left: picture.left, top: picture.top, colored: picture.colored };
+  shelf.x += picture.width + 1;
+  if (picture.height + 1 > shelf.high) shelf.high = picture.height + 1;
+  return spot;
+}
+
+// ---- controls ----
+
+function paintTick(mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
+  const size = round(node.size * 1.1);
+  const x = node.x + 1.0;
+  const y = node.y + round((node.size * 1.45 + node.top + node.bottom - size) / 2.0);
+  const round = node.role == Role.Radio;
+  const color = node.disabled ? fade(theme.accent, 0.4) : theme.accent;
+  const edge = node.disabled ? fade(theme.border, 0.5) : mix(theme.border, theme.text, 0.25);
+  const radius = round ? size / 2.0 : min(theme.radius, 4.0);
+  box(painter, x, y, size, size, { color: node.checked ? color : theme.field, border: node.checked ? color : edge, thick: theme.borderWidth, radius: radius }, clip);
+  if (!node.checked) return;
+  if (round) {
+    const dot = size * 0.4;
+    box(painter, x + (size - dot) / 2.0, y + (size - dot) / 2.0, dot, dot, { color: theme.onAccent, radius: dot / 2.0 }, clip);
+    return;
+  }
+  const thick = size * 0.13;
+  line(painter, x + size * 0.25, y + size * 0.52, x + size * 0.43, y + size * 0.7, thick, theme.onAccent, clip);
+  line(painter, x + size * 0.43, y + size * 0.7, x + size * 0.76, y + size * 0.31, thick, theme.onAccent, clip);
+}
+
+function paintSlider(mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
+  const y = node.y + node.height / 2.0;
+  const width = node.width - 16.0;
+  const at = node.x + 8.0 + width * max(0.0, min(1.0, node.value));
+  box(painter, node.x, y - 2.0, node.width, 4.0, { color: mix(theme.border, theme.text, 0.1), radius: 2.0 }, clip);
+  box(painter, node.x, y - 2.0, at - node.x, 4.0, { color: node.disabled ? mix(theme.surface, theme.accent, 0.35) : theme.accent, radius: 2.0 }, clip);
+  const knob = theme.dark ? node.disabled ? mix(theme.surface, theme.text, 0.4) : theme.text : theme.surface;
+  box(painter, at - 8.0, y - 8.0, 16.0, 16.0, { color: knob, border: mix(theme.border, theme.text, node.disabled ? 0.0 : 0.3), thick: 1.0, radius: 8.0 }, clip);
+}
+
+function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, outer: Clip, focused: bool) {
+  const at = ui.slots.items[node.slot].editor;
+  const x = node.x + node.left;
+  const y = node.y + node.top;
+  const width = node.width - node.left - node.right;
+  const clip: Clip = {
+    left: max(outer.left, x - 2.0), top: max(outer.top, node.y), right: min(outer.right, x + width + 2.0), bottom: min(outer.bottom, node.y + node.height),
+  };
+  const paragraph = ui.texts.items[node.paragraph];
+  const hint = node.checked;
+  const start = ui.editors[at].start();
+  const composing = ui.editors[at].composing.length;
+  // What an input method shows is part of the text here.
+  const cursor = hint ? 0 : composing > 0 ? start + ui.editors[at].composingAt : ui.editors[at].cursor;
+  const cursorX = paragraph.xOf(cursor);
+  if (!node.wrap) {
+    // The cursor can always be seen, and no room is wasted at the end.
+    let shift = ui.editors[at].shift;
+    if (focused) { if (cursorX - shift > width) shift = cursorX - width; if (cursorX < shift) shift = cursorX; }
+    shift = max(0.0, min(shift, paragraph.width + 1.0 - width));
+    ui.editors[at].shift = shift;
+  }
+  const from = x - ui.editors[at].shift;
+  const end = ui.editors[at].end();
+  if (!hint && focused && composing == 0 && end > start) {
+    for (let number = paragraph.lineOf(start); number <= paragraph.lineOf(end); number++) {
+      const row = paragraph.lines[number];
+      const left = start <= row.from ? 0.0 : paragraph.xOf(start);
+      const right = end >= row.to ? row.width : paragraph.xOf(end);
+      box(painter, from + left, y + number as f64 * paragraph.lineHeight, max(right - left, 3.0), paragraph.lineHeight, { color: fade(theme.accent, ui.active ? 0.35 : 0.18), radius: 2.0 }, clip);
+    }
+  }
+  letters(painter, paragraph, from, y, width, 0.0, node.color, clip);
+  if (!focused || !ui.active) return;
+  const top = y + paragraph.lineOf(cursor) as f64 * paragraph.lineHeight;
+  if (composing > 0) {
+    const left = paragraph.xOf(start);
+    const right = paragraph.xOf(start + composing);
+    box(painter, from + left, top + paragraph.lineHeight - 2.0, max(right - left, 1.0), 1.0, { color: theme.text }, clip);
+  }
+  if (ui.cursorShows()) box(painter, from + cursorX - 0.5, top + 1.0, 1.5, paragraph.lineHeight - 2.0, { color: theme.accent }, clip);
+}
+
+// ---- what was drawn on a canvas ----
+
+function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: Clip) {
+  const clip: Clip = {
+    left: max(outer.left, node.x), top: max(outer.top, node.y), right: min(outer.right, node.x + node.width), bottom: min(outer.bottom, node.y + node.height),
+  };
+  for (let i = node.marksFrom; i < node.marksTo; i++) {
+    // An `image` fills its node, whatever size that got.
+    if (ui.trees[1].marks[i].width < 0.0) { ui.trees[1].marks[i].width = node.width; ui.trees[1].marks[i].height = node.height; }
+    const mark = ui.trees[1].marks[i];
+    const own: Clip = {
+      left: max(clip.left, node.x + mark.clipLeft), top: max(clip.top, node.y + mark.clipTop),
+      right: min(clip.right, node.x + mark.clipRight), bottom: min(clip.bottom, node.y + mark.clipBottom),
+    };
+    const x = node.x + mark.x;
+    const y = node.y + mark.y;
+    if (own.left >= own.right || own.top >= own.bottom) continue;
+    if (mark.kind == MarkKind.Line) { line(painter, x, y, node.x + mark.width, node.y + mark.height, mark.size, mark.color, own); continue; }
+    if (x >= own.right || y >= own.bottom || mark.kind != MarkKind.Text && (x + mark.width <= own.left || y + mark.height <= own.top)) continue;
+    if (mark.kind == MarkKind.Box) box(painter, x, y, mark.width, mark.height, { color: mark.color, border: mark.border, thick: mark.border < 0 ? 0.0 : mark.size, radius: mark.radius }, own);
+    else if (mark.kind == MarkKind.Text) {
+      const at = ui.texts.find(ui.trees[1].letters.slice(mark.from, mark.to), mark.size, mark.bold, mark.mono, 1000000000.0);
+      letters(painter, ui.texts.items[at], x, y, 0.0, 0.0, mark.color, own);
+    } else paintPicture(painter, ui.trees[1].pictures[mark.picture], mark, x, y, own);
+  }
+}
+
+/// Goes into the quad, so that a picture with new points makes a difference.
+function version(pixels: Ptr<Pixels>): i32 { unsafe { return (pixels[0].version & 0xffffff) as i32; } }
+
+function paintPicture(mut painter: Painter, pixels: Ptr<Pixels>, mark: Mark, x: f64, y: f64, clip: Clip) {
+  const scale = painter.scale;
+  const wanted: PictureWanted = { pixels: pixels };
+  unsafe { if (painter.load != null) amy_load(painter.load, painter.gpu, __address(wanted)); }
+  if (wanted.place < 0) return;
+  push(painter, {
+    x: round(x * scale) as f32, y: round(y * scale) as f32, width: round(mark.width * scale) as f32, height: round(mark.height * scale) as f32,
+    left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
+    u: mark.u as f32, v: mark.v as f32, uWidth: mark.uWidth as f32, vHeight: mark.vHeight as f32, color: bytes(mark.color), border: 0,
+    radius: (mark.radius * scale) as f32, thick: 0.0, kind: PICTURE as i32, a: version(pixels), b: 0, c: 0,
+  }, wanted.place);
+}

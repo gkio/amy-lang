@@ -1,0 +1,32 @@
+//! Where everything in the settings panel is, in a wide and in a narrow window. No screen is needed for this.
+import { test } from "test"
+import { Key, Screen } from "ui"
+import { Settings, settings } from "./settings"
+
+test("controls are beside their names if there is room, and below them otherwise", t => {
+  let state: Settings = {}
+  let screen = new Screen(560, 620)
+  screen.show(() => settings(mut state))
+  const wide = screen.place("Your name")
+  t.is(wide.x + wide.width, 528.0)
+  screen.resize(260, 500)
+  screen.show(() => settings(mut state))
+  const narrow = screen.place("Your name")
+  t.is(narrow.x, screen.place("Name").x)
+  t.ok(narrow.y > screen.place("How others see you").y)
+  // A label that is too long for one line gets a second one.
+  t.is(screen.place("Install updates by themselves").height, 48.0)
+})
+
+test("what is not visible can be scrolled to, and the keyboard does it by itself", t => {
+  let state: Settings = {}
+  let screen = new Screen(260, 300)
+  screen.show(() => settings(mut state))
+  t.ok(screen.place("Save").y > 300.0)
+  screen.type(Key.Tab, true)
+  screen.type(Key.Enter)
+  screen.show(() => settings(mut state))
+  const save = screen.place("Save")
+  t.ok(save.y >= 0.0 && save.y + save.height <= 300.0)
+  t.is(state.saved, 1)
+})

@@ -323,6 +323,23 @@ warn  Using cached scores
 error Could not save scores
 ```
 
+**A window**, drawn by the graphics processor. The body runs again whenever something happened, so there is no state to
+keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen. Only on
+macOS so far:
+
+```ts
+import { button, row, text, window } from "ui"
+
+let count = 0
+try window("Counter") {
+  text(`Count: ${count}`)
+  row {
+    if (button("Add one")) count++
+    if (button("Reset")) count = 0
+  }
+}
+```
+
 **A game for the terminal**, with everything from the library. To build it, Linux needs the package `libasound2-dev`.
 [`dungeon.amy`](examples/dungeon.amy) is a larger one, with sprites and a replay:
 

@@ -1,0 +1,866 @@
+//! What a window knows between two moments: the last tree, who has the keyboard, what the pointer holds. Events come in,
+//! and if one of them does something, the body describes the window again. All of this works without a system, so that
+//! tests can do everything that people do.
+import { Editor, Move } from "ui/edit";
+import { Event, Key, What } from "ui/events";
+import { heightFor, layOut } from "ui/layout";
+import { Texts } from "ui/text";
+import { Theme, light } from "ui/theme";
+import { Node, Open, Pointer, Role, Shape, Slot, Slots, Tree, join } from "ui/tree";
+import { max, min } from "math";
+
+/// Where the window is that is being described, or null.
+export extern function amy_ui(): Ptr<Ptr<Ui>>;
+extern function amy_call as amy_describe(code: Ptr<u8>, ui: Ptr<Ui>, body: Ptr<u8>): void;
+
+/// So often a window is described in a row, if each time something in it is done or has another size.
+const MOST_PASSES = 8;
+/// How far from the right edge of something that scrolls its bar can be taken.
+const BAR = 12.0;
+/// How long the cursor shows and does not show, and how long it blinks, in nanoseconds.
+export const BLINK = 530000000;
+export const BLINKS = 10600000000;
+
+/// How often things happened, for measuring.
+export struct Counts { passes: i64 = 0, layouts: i64 = 0, paints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
+
+export struct Ui {
+  /// The one that is being described, and the one that the window shows.
+  trees: Tree[]
+  slots: Slots
+  texts: Texts
+  themes: Theme[]
+  /// The look that a window begins with.
+  given: Theme
+  opens: Open[] = []
+  editors: Editor[] = []
+  /// The function that describes the window, with what it captured.
+  code: Ptr<u8> = null
+  body: Ptr<u8> = null
+  error: Ptr<Error> = null
+
+  width: f64
+  height: f64
+  scale: f64 = 1.0
+  active: bool = true
+  closed: bool = false
+  /// Whether the command key does what the control key does elsewhere.
+  apple: bool = true
+  /// Whether nothing should move by itself.
+  still: bool = false
+  /// When this is, in nanoseconds of `now`.
+  time: i64 = 0
+  /// When it was painted before that.
+  before: i64 = 0
+
+  events: Event[] = []
+  pass: i64 = 0
+  /// Whether it has to be described again, painted, and painted again soon because something moves.
+  again: bool = true
+  stale: bool = true
+  moving: bool = false
+  /// Set while the body runs, which can open a dialog with events of its own.
+  busy: bool = false
+  /// Whether the body wants to run again for the next picture.
+  lively: bool = false
+  /// What draws the window.
+  gpu: string = ""
+
+  // The pointer: where it is, what it is over, and what it holds.
+  x: f64 = -1.0
+  y: f64 = -1.0
+  over: i64 = 0
+  held: i64 = 0
+  /// Whether it holds the bar of something that scrolls, and where.
+  bar: bool = false
+  grip: f64 = 0.0
+  /// Whether a key holds it.
+  byKey: bool = false
+  /// What was pressed: the next pass tells whoever it is.
+  hit: i64 = 0
+  /// What happened to the canvas or slider under the pointer in this pass.
+  touched: i64 = 0
+  touch: Event
+  /// A key that nobody has used yet, for this pass.
+  press: Event
+  pressed: bool = false
+  /// What was typed, for the input with this identity.
+  typed: Event[] = []
+
+  // The keyboard.
+  focus: i64 = 0
+  showFocus: bool = false
+  /// Where it was in the order, for when it is gone.
+  focusPlace: i64 = 0
+  reveal: bool = false
+  /// Whether something scrolled after it was described, so that a list may show other rows.
+  rolled: bool = false
+  /// What an input wants to have in the clipboard, or from there.
+  copied: string = ""
+  hasCopied: bool = false
+  wantsPaste: bool = false
+  /// When the cursor of an input was last moved, so that it only blinks if it rests.
+  touchedAt: i64 = 0
+  counts: Counts
+}
+
+export function newUi(shape: Ptr<u8>): Ui {
+  return {
+    trees: [{}, {}], slots: { places: new Map() }, texts: { places: new Map(), shape: shape }, themes: [light()], given: light(),
+    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, counts: {},
+  };
+}
+
+// ---- describing ----
+
+/// The window that is being described. `who` asks, for the message if there is none.
+export function current(who: string): Ptr<Ui> {
+  unsafe {
+    const ui = amy_ui()[0];
+    if (ui == null) panic(`\`${who}\` only works in the body of a window`);
+    return ui;
+  }
+}
+
+export function top(ui: Ui): Open { return ui.opens[ui.opens.length - 1]; }
+export function themeOf(ui: Ui): Theme { return ui.themes[ui.opens[ui.opens.length - 1].theme]; }
+
+/// Adds a node, and returns its number. The caller fills it in.
+export function add(mut ui: Ui, shape: Shape, role: Role, place: string): i64 {
+  const open = top(ui);
+  const slot = ui.slots.take(open.seed, place._hash() as i64, ui.pass);
+  const at = ui.trees[0].nodes.length;
+  ui.slots.items[slot].node = at;
+  ui.trees[0].nodes.push({
+    id: ui.slots.items[slot].id, slot: slot, parent: open.node, end: at + 1, shape: shape, role: role,
+    size: open.size, bold: open.bold, mono: open.mono, color: open.color, theme: open.theme,
+  });
+  return at;
+}
+
+/// Makes a node the one that everything goes into, until `close`.
+export function open(mut ui: Ui, node: i64) {
+  const own = ui.trees[0].nodes[node];
+  ui.opens.push({ node: node, seed: own.id, keys: own.id, size: own.size, bold: own.bold, mono: own.mono, color: own.color, theme: own.theme });
+}
+
+export function close(mut ui: Ui) {
+  const open = ui.opens.pop();
+  if (open == null) return;
+  ui.trees[0].nodes[open.node].end = ui.trees[0].nodes.length;
+}
+
+/// Adds text to the tree, and returns where it begins. It ends where the text of the tree does.
+export function say(mut ui: Ui, node: i64, text: string) {
+  const from = ui.trees[0].letters.length;
+  ui.trees[0].letters.push(text);
+  ui.trees[0].nodes[node].from = from;
+  ui.trees[0].nodes[node].to = from + text.length;
+}
+
+export function name(mut ui: Ui, node: i64, text: string) {
+  const from = ui.trees[0].letters.length;
+  ui.trees[0].letters.push(text);
+  ui.trees[0].nodes[node].nameFrom = from;
+  ui.trees[0].nodes[node].nameTo = from + text.length;
+}
+
+/// Whether something was pressed since it was described last. True only once: the window is described again after it.
+export function takeHit(mut ui: Ui, node: i64): bool {
+  if (ui.hit != ui.trees[0].nodes[node].id || ui.hit == 0) return false;
+  ui.hit = 0;
+  ui.again = true;
+  return true;
+}
+
+function describe(ui: Ptr<Ui>) {
+  unsafe {
+    mut own = ui[0];
+    own.pass += 1;
+    own.again = false;
+    own.counts.passes += 1;
+    own.trees[0].clear();
+    own.themes.clear();
+    own.themes.push(own.given);
+    own.lively = false;
+    const theme = own.given;
+    own.trees[0].nodes.push({
+      id: 1, slot: own.slots.take(0, 1, own.pass), shape: Shape.Column, scroll: true, left: theme.margin, right: theme.margin,
+      top: theme.margin, bottom: theme.margin, gap: theme.gap, size: theme.size, color: theme.text,
+    });
+    own.slots.items[own.trees[0].nodes[0].slot].node = 0;
+    own.opens.clear();
+    open(own, 0);
+    const outer = amy_ui()[0];
+    amy_ui()[0] = ui;
+    own.busy = true;
+    amy_describe(own.code, ui, own.body);
+    own.busy = false;
+    amy_ui()[0] = outer;
+    close(own);
+    // Whoever this was for is gone.
+    own.hit = 0;
+    own.typed.clear();
+    own.touched = 0;
+    own.pressed = false;
+    own.trees.swap(0, 1);
+  }
+}
+
+/// Describes the window until nothing in it changes, and finds a place for everything.
+export function settle(ui: Ptr<Ui>) {
+  unsafe {
+    mut own = ui[0];
+    if (own.busy || own.error != null || own.closed) return;
+    for (let i = 0; i < MOST_PASSES; i++) {
+      describe(ui);
+      if (own.error != null || own.closed) return;
+      if (own.again) continue;
+      arrange(own);
+      const rolled = own.rolled;
+      own.rolled = false;
+      if (!resized(own) && !rolled) break;
+    }
+    own.again = false;
+    own.stale = true;
+    own.texts.prune();
+    if (own.slots.items.length > own.trees[1].nodes.length * 2 + 64) tidy(own);
+  }
+}
+
+/// Finds a place for everything in the last tree.
+export function arrange(mut ui: Ui) {
+  ui.counts.layouts += 1;
+  layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
+  keepFocus(ui);
+  if (ui.reveal) {
+    ui.reveal = false;
+    ui.rolled = showNode(ui, ui.slots.find(ui.focus));
+    if (ui.rolled) layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
+  }
+  ui.over = ui.inside() ? find(ui, ui.x, ui.y) : 0;
+}
+
+/// Whether something was drawn for another size than it has now.
+function resized(mut ui: Ui): bool {
+  let changed = false;
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) {
+    const node = ui.trees[1].nodes[i];
+    if (node.shape != Shape.Canvas && !node.scroll) continue;
+    mut slot = ui.slots.items[node.slot];
+    if (slot.width != node.width || slot.height != node.height) {
+      slot.width = node.width;
+      slot.height = node.height;
+      changed = changed || node.shape == Shape.Canvas || i > 0;
+    }
+  }
+  return changed;
+}
+
+function tidy(mut ui: Ui) {
+  ui.slots.prune(ui.pass);
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) ui.trees[1].nodes[i].slot = ui.slots.find(ui.trees[1].nodes[i].id);
+  // The root has an identity that no other can have, but its slot is found by another number.
+  if (ui.trees[1].nodes.length > 0) ui.trees[1].nodes[0].slot = ui.slots.find(join(0, 1));
+}
+
+/// The height that the window would need for everything in it.
+export function wantedHeight(ui: Ptr<Ui>, width: f64): f64 {
+  unsafe {
+    mut own = ui[0];
+    own.width = width;
+    describe(ui);
+    return heightFor(own.trees[1].nodes, own.trees[1].letters, own.texts, width);
+  }
+}
+
+// ---- events ----
+
+extend Ui {
+  /// The milliseconds since it was painted before, but not more than one picture takes on a slow screen.
+  elapsed(): f64 { return min((this.time - this.before) as f64 / 1000000.0, 34.0); }
+
+  /// The cursor of an input blinks, unless it was just moved. After a while it stays, so that nothing has to run.
+  cursorShows(): bool {
+    const rests = this.time - this.touchedAt;
+    return this.still || rests > BLINKS || rests % (2 * BLINK) < BLINK;
+  }
+
+  /// In how many nanoseconds the cursor of an input shows or hides, or -1 if none does.
+  blinksIn(now: i64): i64 {
+    const node = this.nodeOf(this.focus);
+    const rests = now - this.touchedAt;
+    if (node < 0 || this.trees[1].nodes[node].role != Role.Input || !this.active || rests > BLINKS) return -1;
+    return BLINK - rests % BLINK;
+  }
+
+  inside(): bool { return this.x >= 0.0 && this.y >= 0.0 && this.x < this.width && this.y < this.height; }
+
+  /// The node of the last tree with this identity, or -1.
+  nodeOf(id: i64): i64 {
+    if (id == 0) return -1;
+    const slot = this.slots.find(id);
+    if (slot < 0) return -1;
+    const node = this.slots.items[slot].node;
+    return node >= 0 && node < this.trees[1].nodes.length && this.trees[1].nodes[node].id == id ? node : -1;
+  }
+}
+
+/// Handles everything that happened. Afterwards `stale` says whether the window looks different.
+export function update(ui: Ptr<Ui>) {
+  unsafe {
+    mut own = ui[0];
+    if (own.busy) return;
+    if (own.again) settle(ui);
+    let at = 0;
+    while (at < own.events.length && own.error == null && !own.closed) {
+      // Of several moves or sizes in a row, only the last one matters. Nothing else is left out.
+      const what = own.events[at].what;
+      if ((what == What.Move || what == What.Wake || what == What.Resize) && at + 1 < own.events.length && own.events[at + 1].what == what) { at += 1; continue; }
+      const event = take(own, at);
+      at += 1;
+      own.counts.events += 1;
+      if (accept(own, event)) settle(ui);
+    }
+    own.events.clear();
+  }
+}
+
+function take(mut ui: Ui, at: i64): Event {
+  const event = ui.events[at];
+  return {
+    what: event.what, x: event.x, y: event.y, dx: event.dx, dy: event.dy, button: event.button, clicks: event.clicks, key: event.key,
+    shift: event.shift, control: event.control, alt: event.alt, command: event.command, repeated: event.repeated, text: event.text,
+    at: event.at, id: event.id, time: event.time,
+  };
+}
+
+/// Returns whether the window has to be described again.
+function accept(mut ui: Ui, own event: Event): bool {
+  switch (event.what) {
+    case What.Resize:
+      ui.width = event.x;
+      ui.height = event.y;
+      return true;
+    case What.Close:
+      ui.closed = true;
+      return false;
+    case What.Activate:
+    case What.Deactivate:
+      ui.active = event.what == What.Activate;
+      ui.stale = true;
+      if (!ui.active) release(ui);
+      return false;
+    case What.Appearance: case What.Wake: return true;
+    case What.Leave:
+      if (ui.held != 0) return false;
+      ui.x = -1.0;
+      ui.y = -1.0;
+      return hoverTo(ui, 0, event);
+    case What.Move: return movePointer(ui, event);
+    case What.Down: return pressPointer(ui, event);
+    case What.Up: return releasePointer(ui, event);
+    case What.Wheel: case What.Zoom: return turnWheel(ui, event);
+    case What.Key: return pressKey(ui, event);
+    case What.KeyUp: return releaseKey(ui, event);
+    case What.Text: case What.Compose: return typeText(ui, event);
+    case What.Press:
+      ui.hit = event.id;
+      return true;
+    case What.Focus:
+      focusOn(ui, event.id, true);
+      return true;
+    case What.More: case What.Less:
+      ui.touched = event.id;
+      ui.touch = event;
+      return true;
+  }
+}
+
+function touches(role: Role): bool { return role == Role.Area || role == Role.Slider; }
+
+/// What the pointer should look like where it is.
+export function pointerOf(ui: Ui): Pointer {
+  if (ui.bar) return Pointer.Arrow;
+  const node = ui.nodeOf(ui.held != 0 ? ui.held : ui.over);
+  if (node < 0) return Pointer.Arrow;
+  const own = ui.trees[1].nodes[node];
+  if (own.pointer == Pointer.Auto) return own.role == Role.Input ? Pointer.Text : Pointer.Arrow;
+  return own.pointer;
+}
+
+function acts(node: Node): bool {
+  return !node.disabled && (node.role == Role.Button || node.role == Role.Checkbox || node.role == Role.Radio || node.role == Role.Option
+    || node.role == Role.Input || touches(node.role));
+}
+
+/// What can be used at a place of the window, or 0. The last one is on top.
+function find(ui: Ui, x: f64, y: f64): i64 {
+  const nodes = ui.trees[1].nodes;
+  for (let i = nodes.length - 1; i > 0; i--) {
+    // The parts of a canvas are for the keyboard. What the pointer does there is up to the canvas.
+    if (acts(nodes[i]) && nodes[nodes[i].parent].shape != Shape.Canvas && contains(ui, i, x, y)) return nodes[i].id;
+  }
+  return 0;
+}
+
+function contains(ui: Ui, node: i64, x: f64, y: f64): bool {
+  const own = ui.trees[1].nodes[node];
+  const more = own.handle ? 4.0 : 0.0;
+  if (x < own.x - more || y < own.y - more || x >= own.x + own.width + more || y >= own.y + own.height + more) return false;
+  const clip = ui.trees[1].clips[own.clip];
+  return x >= clip.left && y >= clip.top && x < clip.right && y < clip.bottom;
+}
+
+/// Tells a canvas or slider what the pointer did.
+function tell(mut ui: Ui, id: i64, own event: Event): bool {
+  const node = ui.nodeOf(id);
+  if (node < 0 || !touches(ui.trees[1].nodes[node].role)) return false;
+  ui.touched = id;
+  ui.touch = event;
+  return true;
+}
+
+function hoverTo(mut ui: Ui, id: i64, own event: Event): bool {
+  const before = ui.over;
+  ui.over = id;
+  if (before != id) ui.stale = true;
+  // One that draws itself may show where the pointer is, or was.
+  if (id != before && before != 0) {
+    const old = ui.nodeOf(before);
+    if (old >= 0 && ui.trees[1].nodes[old].role == Role.Area && id == 0) { event.what = What.Leave; return tell(ui, before, event); }
+  }
+  const node = ui.nodeOf(id);
+  return node >= 0 && ui.trees[1].nodes[node].role == Role.Area && tell(ui, id, event);
+}
+
+function movePointer(mut ui: Ui, own event: Event): bool {
+  event.dx = ui.x < 0.0 ? 0.0 : event.x - ui.x;
+  event.dy = ui.y < 0.0 ? 0.0 : event.y - ui.y;
+  ui.x = event.x;
+  ui.y = event.y;
+  if (ui.held == 0) return hoverTo(ui, find(ui, event.x, event.y), event);
+  const node = ui.nodeOf(ui.held);
+  if (node < 0) return false;
+  if (ui.bar) return dragBar(ui, node);
+  const over = contains(ui, node, event.x, event.y) ? ui.held : 0;
+  if (over != ui.over) { ui.over = over; ui.stale = true; }
+  if (ui.trees[1].nodes[node].role == Role.Input) {
+    chooseTo(ui, node, true);
+    return false;
+  }
+  return tell(ui, ui.held, event);
+}
+
+function pressPointer(mut ui: Ui, own event: Event): bool {
+  ui.x = event.x;
+  ui.y = event.y;
+  if (!ui.inside()) return false;
+  if (ui.byKey) release(ui);
+  ui.showFocus = false;
+  ui.stale = true;
+  const scroller = barAt(ui, event.x, event.y);
+  if (scroller >= 0 && event.button == 0) {
+    const node = ui.trees[1].nodes[scroller];
+    const size = barSize(node);
+    const at = barPlace(node, ui.slots.items[node.slot].scroll);
+    ui.held = node.id;
+    ui.bar = true;
+    ui.grip = event.y >= at && event.y < at + size ? event.y - at : size / 2.0;
+    return dragBar(ui, scroller);
+  }
+  const id = find(ui, event.x, event.y);
+  const node = ui.nodeOf(id);
+  ui.over = id;
+  if (node < 0) { focusOn(ui, 0, false); return true; }
+  const role = ui.trees[1].nodes[node].role;
+  if (role == Role.Area) {
+    if (ui.held == 0) ui.held = id;
+    focusOn(ui, ui.trees[1].nodes[node].focusable ? id : 0, false);
+    return tell(ui, id, event);
+  }
+  if (event.button != 0) return false;
+  ui.held = id;
+  if (role == Role.Input) {
+    focusOn(ui, id, false);
+    if (ui.trees[1].nodes[node].disabled) return false;
+    clickText(ui, node, event);
+    return true;
+  }
+  if (role == Role.Option) focusOn(ui, id, false);
+  return tell(ui, id, event);
+}
+
+function releasePointer(mut ui: Ui, own event: Event): bool {
+  ui.x = event.x;
+  ui.y = event.y;
+  const id = ui.held;
+  if (id == 0 || ui.byKey) return false;
+  const bar = ui.bar;
+  ui.held = 0;
+  ui.bar = false;
+  ui.stale = true;
+  const over = find(ui, event.x, event.y);
+  ui.over = over;
+  const node = ui.nodeOf(id);
+  if (node < 0 || bar) return false;
+  if (touches(ui.trees[1].nodes[node].role)) return tell(ui, id, event);
+  // Whoever leaves a button before letting go does not want it any more.
+  if (over != id || event.button != 0 || ui.trees[1].nodes[node].role == Role.Input) return false;
+  ui.hit = id;
+  return true;
+}
+
+/// Lets go of everything without doing it.
+function release(mut ui: Ui) {
+  if (ui.held != 0) ui.stale = true;
+  ui.held = 0;
+  ui.bar = false;
+  ui.byKey = false;
+}
+
+// ---- scrolling ----
+
+export function barSize(node: Node): f64 { return max(24.0, node.height * node.height / node.content); }
+export function barPlace(node: Node, scroll: f64): f64 {
+  return node.y + (node.height - barSize(node)) * scroll / (node.content - node.height);
+}
+export function scrolls(node: Node): bool { return node.scroll && node.content > node.height + 0.5; }
+
+function barAt(ui: Ui, x: f64, y: f64): i64 {
+  const nodes = ui.trees[1].nodes;
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    if (scrolls(nodes[i]) && x >= nodes[i].x + nodes[i].width - BAR && contains(ui, i, x, y)) return i;
+  }
+  return -1;
+}
+
+function dragBar(mut ui: Ui, node: i64): bool {
+  const own = ui.trees[1].nodes[node];
+  const room = own.height - barSize(own);
+  const share = room <= 0.0 ? 0.0 : (ui.y - ui.grip - own.y) / room;
+  return scrollTo(ui, node, share * (own.content - own.height));
+}
+
+function scrollTo(mut ui: Ui, node: i64, to: f64): bool {
+  const own = ui.trees[1].nodes[node];
+  const place = max(0.0, min(to, own.content - own.height));
+  if (ui.slots.items[own.slot].scroll == place) return false;
+  ui.slots.items[own.slot].scroll = place;
+  return true;
+}
+
+function turnWheel(mut ui: Ui, own event: Event): bool {
+  ui.x = event.x;
+  ui.y = event.y;
+  let node = -1;
+  const nodes = ui.trees[1].nodes;
+  for (let i = nodes.length - 1; i >= 0 && node < 0; i--) if (contains(ui, i, event.x, event.y)) node = i;
+  for (; node >= 0; node = ui.trees[1].nodes[node].parent) {
+    const own = ui.trees[1].nodes[node];
+    if (own.role == Role.Area && !own.disabled) return tell(ui, own.id, event);
+    if (event.what == What.Wheel && event.dy != 0.0 && scrolls(own) && scrollTo(ui, node, ui.slots.items[own.slot].scroll + event.dy)) return true;
+  }
+  return false;
+}
+
+/// Scrolls everything around a slot's node so that it can be seen. Returns whether that changed something.
+function showNode(mut ui: Ui, slot: i64): bool {
+  if (slot < 0) return false;
+  const at = ui.slots.items[slot].node;
+  if (at < 0) return false;
+  let top = ui.trees[1].nodes[at].y;
+  let bottom = top + ui.trees[1].nodes[at].height;
+  let changed = false;
+  for (let i = ui.trees[1].nodes[at].parent; i >= 0; i = ui.trees[1].nodes[i].parent) {
+    const node = ui.trees[1].nodes[i];
+    if (!scrolls(node)) continue;
+    const edge = 8.0;
+    let by = 0.0;
+    if (bottom + edge > node.y + node.height) by = bottom + edge - node.y - node.height;
+    if (top - by - edge < node.y) by = top - edge - node.y;
+    const from = ui.slots.items[node.slot].scroll;
+    if (scrollTo(ui, i, from + by)) {
+      const moved = ui.slots.items[node.slot].scroll - from;
+      top -= moved;
+      bottom -= moved;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// ---- the keyboard ----
+
+export function focusOn(mut ui: Ui, id: i64, seen: bool) {
+  if (ui.focus != id) {
+    const old = ui.nodeOf(ui.focus);
+    if (old >= 0) {
+      const editor = ui.slots.items[ui.trees[1].nodes[old].slot].editor;
+      if (editor >= 0) ui.editors[editor].composing = "";
+    }
+  }
+  ui.focus = id;
+  ui.showFocus = seen && id != 0;
+  ui.reveal = ui.showFocus;
+  ui.stale = true;
+  ui.touchedAt = ui.time;
+}
+
+/// The place of what has the keyboard among everything that can have it. If that is gone, whatever comes to its place
+/// is next, so that the keyboard does not start from the top.
+function keepFocus(mut ui: Ui) {
+  let place = 0;
+  let found = false;
+  const nodes = ui.trees[1].nodes;
+  for (let i = 0; i < nodes.length && !found; i++) {
+    if (!nodes[i].focusable || nodes[i].disabled) continue;
+    if (nodes[i].id == ui.focus) found = true; else place += 1;
+  }
+  if (ui.focus == 0) return;
+  if (found) ui.focusPlace = place; else { ui.focus = 0; ui.showFocus = false; }
+}
+
+function nextFocus(mut ui: Ui, back: bool): bool {
+  let ids: i64[] = [];
+  let now = -1;
+  for (const node of ui.trees[1].nodes) {
+    if (!node.focusable || node.disabled) continue;
+    if (node.id == ui.focus) now = ids.length;
+    ids.push(node.id);
+  }
+  if (ids.length == 0) return false;
+  if (now < 0) now = ui.focusPlace == 0 ? (back ? 0 : -1) : (back ? ui.focusPlace : ui.focusPlace - 1);
+  const next = ids[(now + (back ? -1 : 1) + ids.length) % ids.length];
+  focusOn(ui, next, true);
+  // Of an input, all text is chosen, so that typing replaces it.
+  const node = ui.nodeOf(next);
+  const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
+  if (editor >= 0 && ui.trees[1].nodes[node].role == Role.Input) {
+    ui.editors[editor].place(0, false);
+    if (!ui.trees[1].nodes[node].checked) ui.editors[editor].place(ui.trees[1].nodes[node].to - ui.trees[1].nodes[node].from, true);
+  }
+  return true;
+}
+
+function pressKey(mut ui: Ui, own event: Event): bool {
+  const node = ui.nodeOf(ui.focus);
+  const role = node < 0 ? Role.None : ui.trees[1].nodes[node].role;
+  const plain = !event.control && !event.alt && !event.command;
+  if (event.key == Key.Tab && plain) return nextFocus(ui, event.shift);
+  if (role == Role.Input) {
+    ui.typed.push(copyOf(event));
+    ui.touchedAt = ui.time;
+    // Nobody else gets the keys that change text, wherever in the body they are asked for.
+    if (changesText(ui, node, event)) return true;
+  } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter) && acts(ui.trees[1].nodes[node]) && !touches(role)) {
+    ui.showFocus = true;
+    ui.stale = true;
+    if (event.key == Key.Enter) { ui.hit = ui.focus; return true; }
+    // As for the pointer, letting go counts.
+    ui.held = ui.focus;
+    ui.byKey = true;
+    return false;
+  } else if (node >= 0 && role == Role.Slider && plain) {
+    if (event.key == Key.Left || event.key == Key.Down) { event.what = What.Less; return tell(ui, ui.focus, event); }
+    if (event.key == Key.Right || event.key == Key.Up) { event.what = What.More; return tell(ui, ui.focus, event); }
+  } else if (node >= 0 && (role == Role.Option || role == Role.Radio) && plain) {
+    if (event.key == Key.Up || event.key == Key.Left) return choose(ui, node, -1);
+    if (event.key == Key.Down || event.key == Key.Right) return choose(ui, node, 1);
+  }
+  if (event.key == Key.Escape && ui.held != 0) { release(ui); return true; }
+  ui.press = event;
+  ui.pressed = true;
+  return true;
+}
+
+/// Whether an input has a use for a key, as `command` has.
+function changesText(ui: Ui, node: i64, event: Event): bool {
+  const main = ui.apple ? event.command : event.control;
+  switch (event.key) {
+    case Key.Left: case Key.Right: case Key.Home: case Key.End: case Key.Backspace: case Key.Delete: return true;
+    case Key.Up: case Key.Down: case Key.Enter: return ui.trees[1].nodes[node].wrap;
+    case Key.Other: return !main || event.text == "a" || event.text == "c" || event.text == "x" || event.text == "v" || event.text == "z" || event.text == "y";
+    case Key.Space: return !main;
+    default: return false;
+  }
+}
+
+function copyOf(event: Event): Event {
+  return {
+    what: event.what, key: event.key, shift: event.shift, control: event.control, alt: event.alt, command: event.command,
+    repeated: event.repeated, text: event.text, at: event.at, time: event.time,
+  };
+}
+
+/// Goes to the next one of the same kind in the same block, and presses it.
+function choose(mut ui: Ui, from: i64, by: i64): bool {
+  const nodes = ui.trees[1].nodes;
+  const role = nodes[from].role;
+  let block = nodes[from].parent;
+  let last = -1;
+  let next = -1;
+  let seen = false;
+  // Each may be in a row or `key` of its own, so this looks through the block that has several.
+  while (block >= 0 && next < 0) {
+    last = -1;
+    seen = false;
+    for (let i = block + 1; i < nodes[block].end && next < 0; i++) {
+      if (nodes[i].role != role || nodes[i].disabled) continue;
+      if (i == from) { seen = true; if (by < 0) next = last; } else if (by > 0 && seen) next = i;
+      last = i;
+    }
+    if (next < 0 && (nodes[block].scroll || role == Role.Radio && last >= 0 && last != from)) return true;
+    block = nodes[block].parent;
+  }
+  if (next < 0) return true;
+  focusOn(ui, ui.trees[1].nodes[next].id, true);
+  ui.hit = ui.focus;
+  return true;
+}
+
+function releaseKey(mut ui: Ui, own event: Event): bool {
+  if (!ui.byKey || event.key != Key.Space) return false;
+  const id = ui.held;
+  release(ui);
+  if (ui.focus != id || ui.nodeOf(id) < 0) return false;
+  ui.hit = id;
+  return true;
+}
+
+function typeText(mut ui: Ui, own event: Event): bool {
+  const node = ui.nodeOf(ui.focus);
+  if (node < 0 || ui.trees[1].nodes[node].role != Role.Input) return false;
+  ui.touchedAt = ui.time;
+  if (event.what == What.Compose) {
+    const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
+    if (editor < 0) return false;
+    ui.editors[editor].composing = event.text;
+    ui.editors[editor].composingAt = event.at;
+    return true;
+  }
+  ui.typed.push(event);
+  return true;
+}
+
+// ---- text that is being edited ----
+
+/// Which byte of the text of an input is at the pointer.
+function byteAt(ui: Ui, node: i64): i64 {
+  const own = ui.trees[1].nodes[node];
+  const editor = ui.slots.items[own.slot].editor;
+  if (editor < 0 || own.paragraph < 0) return 0;
+  return ui.texts.items[own.paragraph].at(ui.x - own.x - own.left + ui.editors[editor].shift, ui.y - own.y - own.top);
+}
+
+function chooseTo(mut ui: Ui, node: i64, keep: bool) {
+  const at = byteAt(ui, node);
+  const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
+  if (editor < 0) return;
+  ui.editors[editor].place(at, keep);
+  ui.stale = true;
+  ui.touchedAt = ui.time;
+}
+
+function clickText(mut ui: Ui, node: i64, event: Event) {
+  const own = ui.trees[1].nodes[node];
+  const editor = ui.slots.items[own.slot].editor;
+  if (editor < 0) return;
+  const text = ui.trees[1].letters.slice(own.from, own.to);
+  const at = byteAt(ui, node);
+  // What stands there while it is empty is no text.
+  if (own.checked) { ui.editors[editor].place(0, false); return; }
+  if (event.clicks == 2) ui.editors[editor].chooseWord(text, at);
+  else if (event.clicks > 2) { ui.editors[editor].place(0, false); ui.editors[editor].place(text.length, true); }
+  else ui.editors[editor].place(at, event.shift);
+}
+
+/// Does what was typed for an input with this text. Returns whether the text changed.
+export function edit(mut ui: Ui, at: i64, mut text: string, several: bool): bool {
+  let changed = false;
+  let events: Event[] = [];
+  while (true) {
+    const event = ui.typed.pop();
+    if (event == null) break;
+    events.push(event);
+  }
+  ui.editors[at].fit(text);
+  while (true) {
+    const event = events.pop();
+    if (event == null) break;
+    if (event.what == What.Text) {
+      const added = several ? event.text : event.text.replaceAll("\n", " ");
+      ui.editors[at].composing = "";
+      ui.editors[at].write(mut text, added);
+      changed = true;
+      ui.again = true;
+      continue;
+    }
+    const before = text.length;
+    if (command(ui, at, mut text, event, several)) {
+      ui.again = true;
+      if (before != text.length || event.command || event.control) changed = true;
+    }
+  }
+  return changed;
+}
+
+/// Does what a key means for text, and returns whether it means something.
+function command(mut ui: Ui, at: i64, mut text: string, event: Event, several: bool): bool {
+  const main = ui.apple ? event.command : event.control;
+  const how = (ui.apple ? event.alt : event.control) ? Move.Word : ui.apple && event.command ? Move.Line : Move.Letter;
+  mut editor = ui.editors[at];
+  switch (event.key) {
+    case Key.Left: case Key.Right:
+      editor.move(text, how, event.key == Key.Right, event.shift);
+      return true;
+    case Key.Home: case Key.End:
+      editor.move(text, main ? Move.All : Move.Line, event.key == Key.End, event.shift);
+      return true;
+    case Key.Up: case Key.Down:
+      if (!several) return false;
+      editor.move(text, main ? Move.All : Move.Line, event.key == Key.Down, event.shift);
+      return true;
+    case Key.Backspace: case Key.Delete:
+      editor.delete(mut text, how, event.key == Key.Delete);
+      return true;
+    case Key.Enter:
+      if (!several) return false;
+      editor.write(mut text, "\n");
+      return true;
+    case Key.Escape: case Key.Tab: case Key.PageUp: case Key.PageDown: return false;
+    default: {}
+  }
+  if (!main) return false;
+  switch (event.text) {
+    case "a":
+      editor.place(0, false);
+      editor.place(text.length, true);
+      return true;
+    case "c": case "x":
+      if (editor.cursor == editor.anchor) return true;
+      ui.copied = text.slice(editor.start(), editor.end());
+      ui.hasCopied = true;
+      if (event.text == "x") editor.write(mut text, "");
+      return true;
+    case "v":
+      ui.wantsPaste = true;
+      return true;
+    case "z":
+      if (event.shift) editor.redo(mut text); else editor.undo(mut text);
+      return true;
+    case "y":
+      editor.redo(mut text);
+      return true;
+    default: return false;
+  }
+}
+
+/// Keeps an error for later, and adds nothing to it.
+export function keepError(own error: Error): Ptr<Error> {
+  unsafe {
+    const box = takeBox(__size<Error>()) as Ptr<Error>;
+    __write(box[0], error);
+    return box;
+  }
+}

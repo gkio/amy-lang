@@ -1,0 +1,39 @@
+//! What the graphics processor draws, without a window. Computers without one pass over this.
+import { test } from "test"
+import { Photo, Screen, block, text } from "ui"
+
+/// Red, green and blue of a point.
+function color(photo: Photo, x: i64, y: i64): i64 {
+  const at = (y * photo.width + x) * 4
+  return photo.points[at + 2] as i64 << 16 | photo.points[at + 1] as i64 << 8 | photo.points[at] as i64
+}
+
+/// How many points of a part have ink on white.
+function ink(photo: Photo, left: i64, top: i64, right: i64, bottom: i64): i64 {
+  let count = 0
+  for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) if (color(photo, x, y) < 0x808080) count++
+  return count
+}
+
+test("boxes, corners and letters are where the layout says, at both scales", t => {
+  let screen = new Screen(200, 120)
+  screen.show(() => {
+    block({ background: 0x2266cc, radius: 10, height: 40 }) {}
+    block({ background: 0xffffff, height: 40 }) { text("Wi 日本", { color: 0x000000 }) }
+  })
+  for (const scale of [1, 2]) {
+    try {
+      const photo = screen.photo(scale as f64)
+      t.is(photo.width, 200 * scale)
+      t.is(color(photo, 100 * scale, 30 * scale), 0x2266cc)
+      // The corner is round, so it shows the background.
+      t.ok(color(photo, 16 * scale, 16 * scale) != 0x2266cc)
+      t.is(color(photo, 100 * scale, 58 * scale), color(photo, 2, 2))
+      const letters = ink(photo, 16 * scale, 64 * scale, 100 * scale, 90 * scale)
+      t.ok(letters > 40 * scale * scale)
+      t.is(ink(photo, 120 * scale, 64 * scale, 180 * scale, 90 * scale), 0)
+    } catch (error) {
+      t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
+    }
+  }
+})

@@ -333,8 +333,10 @@ impl Parser<'_> {
     // ---- items ----
 
     fn item(&mut self, m: &mut Module) -> Res<()> {
-        if self.is(Import) {
-            m.imports.push(self.import()?);
+        // `export { a } from "./b"` is an import that others can use as well.
+        let passes_on = self.is(Export) && self.next_is(LBrace);
+        if passes_on || self.is(Import) {
+            m.imports.push(self.import(passes_on)?);
             return self.end_statement();
         }
         let exported = self.eat(Export);
@@ -418,7 +420,7 @@ impl Parser<'_> {
         Ok(Some(amy_ast::Library { name, framework }))
     }
 
-    fn import(&mut self) -> Res<amy_ast::Import> {
+    fn import(&mut self, exported: bool) -> Res<amy_ast::Import> {
         let lo = self.span();
         self.bump();
         self.expect(LBrace)?;
@@ -433,7 +435,7 @@ impl Parser<'_> {
             Name::new("")
         };
         self.bump();
-        Ok(amy_ast::Import { names, path, span: self.since(lo) })
+        Ok(amy_ast::Import { names, path, exported, span: self.since(lo) })
     }
 
     fn structure(&mut self, exported: bool, borrows: bool, for_c: bool) -> Res<amy_ast::Struct> {

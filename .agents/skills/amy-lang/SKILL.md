@@ -136,6 +136,7 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 | --- | --- |
 | [language.md](references/language.md) | before the first larger program, and for unions, `null`, closures, generics, methods, errors |
 | [library.md](references/library.md) | before you call anything not shown here: strings, arrays, maps, JSON, files, log, math, time, terminal, sound |
+| [ui.md](references/ui.md) | for desktop programs with a window |
 | [concurrency.md](references/concurrency.md) | for threads, tasks, channels, TCP, and any web server |
 | [errors.md](references/errors.md) | when a message of the compiler or a stopped program does not explain itself |
 | [tools.md](references/tools.md) | for tests, the profiler, `--sanitize`, `build`, editors and scripts that call `amy` |

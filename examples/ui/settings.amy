@@ -1,0 +1,61 @@
+//! A settings panel: groups inside of each other, and a row that is used several times. `panel.amy` shows it.
+import { block, button, checkbox, dark, heading, input, light, look, radio, row, separator, slider, space, text, theme } from "ui"
+
+export struct Settings {
+  name: string = "Ada"
+  look: i64 = 0
+  volume: f64 = 0.6
+  sound: bool = true
+  updates: bool = true
+  beta: bool = false
+  saved: i64 = 0
+}
+
+/// A part of the panel with a title. What is in it is up to the caller.
+function group(title: string, body: () => void) {
+  block({ padding: 16, gap: 10, background: theme().surface, border: theme().border, radius: 10 }) {
+    text(title, { bold: true })
+    body()
+  }
+}
+
+/// A name on the left, and something to change on the right.
+function setting(name: string, hint: string, control: () => void) {
+  row({ gap: 16 }) {
+    block({ gap: 2, minWidth: 140 }) {
+      text(name)
+      if (hint != "") text(hint, { size: 12, color: theme().muted })
+    }
+    control()
+  }
+}
+
+export function settings(mut state: Settings) {
+  if (state.look == 1) look(light())
+  if (state.look == 2) look(dark())
+  heading("Settings")
+  group("Profile") {
+    setting("Name", "How others see you") { input(mut state.name, "Your name", 1, { width: 200 }) }
+  }
+  group("Look and sound") {
+    setting("Theme", "") {
+      row {
+        radio("System", mut state.look, 0)
+        radio("Light", mut state.look, 1)
+        radio("Dark", mut state.look, 2)
+      }
+    }
+    setting("Volume", `${(state.volume * 100.0 + 0.5) as i64} %`) { slider("Volume", mut state.volume, 0.0, 1.0, { width: 200, disabled: !state.sound }) }
+    checkbox("Play sounds", mut state.sound)
+    separator()
+    group("Updates") {
+      checkbox("Install updates by themselves", mut state.updates)
+      if (state.updates) checkbox("Also those that are not finished yet", mut state.beta)
+    }
+  }
+  row {
+    space()
+    if (button("Discard")) state = {}
+    if (button("Save", { background: theme().accent, color: theme().onAccent, border: theme().accent })) state.saved++
+  }
+}
