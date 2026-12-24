@@ -81,6 +81,11 @@ fn finds_the_caller_that_is_expensive() {
     let of = |name: &str| spin["called_from"].as_array().unwrap().iter().find(|row| row["at"].as_str().unwrap().starts_with(name)).map_or(0.0, |row| row["cpu_ms"].as_f64().unwrap());
     let part = of("heavy") / (of("heavy") + of("light"));
     assert!((0.8..=0.97).contains(&part), "heavy has {part} of the time instead of 0.9: {spin}");
+    // Which code that is, only the object file knows.
+    for what in ["ir", "asm"] {
+        let (code, status) = amy.ask(&["show", "latest", "--focus", &format!("{what}:spin")]);
+        assert!(status == 0 && code["lines"].as_array().is_some_and(|lines| !lines.is_empty()), "{code}");
+    }
 }
 
 /// On a busy computer, nobody comes in time to ask a thread where it is. So each has a timer that counts its own work.
