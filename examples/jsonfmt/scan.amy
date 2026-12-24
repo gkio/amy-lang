@@ -1,0 +1,115 @@
+//! Finds where the parts of a JSON text end, and says what is wrong with it.
+//!
+//! JSON is what RFC 8259 describes, in UTF-8, without a mark at the start. An error has the code `BAD_JSON` and says where
+//! it is.
+
+/// How deep objects and arrays can contain each other. Each level makes every line inside of it longer, so a small text
+/// could fill the memory without a limit.
+export const DEEPEST = 1024
+
+/// The byte at `at`, or 0 after the end, which no JSON contains.
+export function byteAt(text: string, at: i64): u8 { return at < text.length ? text[at] : 0 }
+
+function isDigit(byte: u8): bool { return byte >= "0" && byte <= "9" }
+
+export function skipSpace(text: string, start: i64): i64 {
+  let at = start
+  while (true) {
+    const byte = byteAt(text, at)
+    if (byte != " " && byte != "\n" && byte != "\r" && byte != "\t") return at
+    at += 1
+  }
+}
+
+/// Where the text, number or word that starts at `start` ends.
+export function endOfValue(text: string, start: i64): i64 throws {
+  const first = byteAt(text, start)
+  if (first == "\"") return try endOfText(text, start)
+  if (first == "-" || isDigit(first)) return try endOfNumber(text, start)
+  for (const word of ["true", "false", "null"]) {
+    const end = start + word.length
+    if (first == word[0] && end <= text.length && text.slice(start, end) == word) return end
+  }
+  throw unexpected(text, start, "a value")
+}
+
+function endOfNumber(text: string, start: i64): i64 throws {
+  let at = byteAt(text, start) == "-" ? start + 1 : start
+  if (byteAt(text, at) == "0") at += 1
+  else at = try endOfDigits(text, at)
+  if (byteAt(text, at) == ".") at = try endOfDigits(text, at + 1)
+  if ((byteAt(text, at) | 32) == "e") {
+    const sign = byteAt(text, at + 1)
+    at = try endOfDigits(text, sign == "+" || sign == "-" ? at + 2 : at + 1)
+  }
+  return at
+}
+
+function endOfDigits(text: string, start: i64): i64 throws {
+  let at = start
+  while (isDigit(byteAt(text, at))) at += 1
+  if (at == start) throw unexpected(text, at, "a digit")
+  return at
+}
+
+export function endOfText(text: string, start: i64): i64 throws {
+  let at = start + 1
+  while (true) {
+    const byte = byteAt(text, at)
+    if (byte == "\"") return at + 1
+    if (byte == "\\") at = try endOfEscape(text, at)
+    else if (byte < " ") throw unexpected(text, at, "`\"` at the end of a text")
+    else if (byte < 128) at += 1
+    else at = try endOfCharacter(text, at)
+  }
+}
+
+function endOfEscape(text: string, start: i64): i64 throws {
+  const kind = byteAt(text, start + 1)
+  if (kind != "u") {
+    if (kind == 0 || !"\"\\/bfnrt".includes(text.slice(start + 1, start + 2))) {
+      throw problem(text, start, "expected one of \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u")
+    }
+    return start + 2
+  }
+  for (let i = 2; i < 6; i++) {
+    const letter = byteAt(text, start + i) | 32
+    if (!isDigit(byteAt(text, start + i)) && (letter < "a" || letter > "f")) {
+      throw problem(text, start, "expected four hexadecimal digits after \\u")
+    }
+  }
+  return start + 6
+}
+
+/// Where a character of several bytes ends. Each has only one valid form: the shortest, for numbers up to 0x10ffff that
+/// are not halves of a pair.
+function endOfCharacter(text: string, start: i64): i64 throws {
+  const first = text[start]
+  const count = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : 2
+  const least: u8 = first == 0xe0 ? 0xa0 : first == 0xf0 ? 0x90 : 0x80
+  const most: u8 = first == 0xed ? 0x9f : first == 0xf4 ? 0x8f : 0xbf
+  const second = byteAt(text, start + 1)
+  let valid = first >= 0xc2 && first <= 0xf4 && second >= least && second <= most
+  for (let i = 2; i < count; i++) valid = valid && byteAt(text, start + i) >> 6 == 2
+  if (!valid) throw problem(text, start, "this is not UTF-8")
+  return start + count
+}
+
+/// An error that says what should be at this position.
+export function unexpected(text: string, at: i64, wanted: string): Error {
+  if (at >= text.length) return problem(text, at, `expected ${wanted}, found the end`)
+  const byte = text[at]
+  if (byte <= " " || byte >= 127) return problem(text, at, `expected ${wanted}, found byte ${byte}`)
+  return problem(text, at, `expected ${wanted}, found \`${text.slice(at, at + 1)}\``)
+}
+
+export function problem(text: string, at: i64, message: string): Error {
+  let line = 1
+  let column = 1
+  for (let i = 0; i < at; i++) {
+    if (text[i] == "\n") { line += 1; column = 1 }
+    // The other bytes of a character start with the bits 10.
+    else if (text[i] >> 6 != 2) column += 1
+  }
+  return new Error(`line ${line}, column ${column}: ${message}`, "BAD_JSON")
+}

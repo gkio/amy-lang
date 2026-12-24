@@ -1,0 +1,73 @@
+//! Changes the spaces between the parts of a JSON text and nothing else: keys stay in their order, also those that occur
+//! twice, and texts and numbers stay as they were written.
+import { DEEPEST, byteAt, endOfText, endOfValue, problem, skipSpace, unexpected } from "./scan"
+
+/// Every entry on a line of its own, two spaces further to the right than what contains it.
+export function expand(text: string): string throws {
+  let out = ""
+  // What ends each object and array around `at`.
+  const closers: u8[] = []
+  let at = skipSpace(text, 0)
+  while (true) {
+    // Here starts a value.
+    const first = byteAt(text, at)
+    if (first == "{" || first == "[") {
+      // In ASCII, `}` is two after `{`, and `]` two after `[`.
+      const closer = first + 2
+      const next = skipSpace(text, at + 1)
+      if (closers.length == DEEPEST) throw problem(text, at, `more than ${DEEPEST} objects and arrays in each other`)
+      if (byteAt(text, next) != closer) {
+        closers.push(closer)
+        out.push(text.slice(at, at + 1))
+        startLine(mut out, closers.length)
+        at = closer == "}" ? try copyKey(text, next, mut out) : next
+        continue
+      }
+      out.push(closer == "}" ? "{}" : "[]")
+      at = next + 1
+    } else {
+      const end = try endOfValue(text, at)
+      out.push(text.slice(at, end))
+      at = end
+    }
+    // Here ended one.
+    while (true) {
+      at = skipSpace(text, at)
+      if (closers.length == 0) {
+        if (at < text.length) throw unexpected(text, at, "nothing more")
+        out.push("\n")
+        return out
+      }
+      const closer = closers[closers.length - 1]
+      const next = byteAt(text, at)
+      if (next == ",") {
+        out.push(",")
+        startLine(mut out, closers.length)
+        at = skipSpace(text, at + 1)
+        if (closer == "}") at = try copyKey(text, at, mut out)
+        break
+      }
+      if (next != closer) throw unexpected(text, at, closer == "}" ? "`,` or `}`" : "`,` or `]`")
+      closers.pop()
+      startLine(mut out, closers.length)
+      out.push(text.slice(at, at + 1))
+      at += 1
+    }
+  }
+}
+
+function startLine(mut out: string, depth: i64) {
+  out.push("\n")
+  for (let i = 0; i < depth; i++) out.push("  ")
+}
+
+/// Copies a key and its colon. Returns where the value starts.
+function copyKey(text: string, start: i64, mut out: string): i64 throws {
+  if (byteAt(text, start) != "\"") throw unexpected(text, start, "a key in double quotes")
+  const end = try endOfText(text, start)
+  const colon = skipSpace(text, end)
+  if (byteAt(text, colon) != ":") throw unexpected(text, colon, "`:`")
+  out.push(text.slice(start, end))
+  out.push(": ")
+  return skipSpace(text, colon + 1)
+}

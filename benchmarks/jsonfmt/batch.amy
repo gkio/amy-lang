@@ -1,0 +1,25 @@
+//! Formats many texts in one process: `batch <layout> <width> <file>`, where the layout is `expand`, `width` or `biome`.
+//! The file has the length of each text on a line, and then the text. For each, this prints `ok` or `error` and the length
+//! of the result or message in the same way.
+import { readFile } from "fs"
+import { args } from "process"
+import { expand } from "../../examples/jsonfmt/expand"
+import { wrap } from "../../examples/jsonfmt/wrap"
+
+const words = args()
+const layout = words[0]
+const width = parseInt(words[1]) ?? 80
+const all = try readFile(words[2])
+let at = 0
+while (at < all.length) {
+  const start = (all.indexOf("\n", at) ?? 0) + 1
+  const end = start + (parseInt(all.slice(at, start - 1)) ?? 0)
+  const text = all.slice(start, end)
+  try {
+    const result = layout == "expand" ? expand(text) : wrap(text, width, layout == "width")
+    print(`ok ${result.length}\n${result}`)
+  } catch (e) {
+    print(`${e.code} ${e.message.length}\n${e}`)
+  }
+  at = end
+}
