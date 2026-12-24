@@ -33,16 +33,7 @@ Report the numbers before and after, also when nothing could be gained. `amy pro
 Measure, never guess. Each step says in `next` what to run after it.
 
 1. `amy profile run case.amy` says which line takes the time.
-2. Ask why, with the one that fits:
-
-   | What you see | Run with | It says |
-   | --- | --- | --- |
-   | the line computes | `--collect counters` | what the processor does with its cycles |
-   | `discarded` is large | `--collect branches` | which line has the wrong guesses |
-   | `processing` is large | `--collect misses` | which line waits for memory, cache and TLB apart |
-   | `useful` is large | `--collect counts` | how often each loop runs; only less work helps |
-   | `system_cpu_ms` is large | `--collect kernel` | what the system does inside of a call; only fewer calls help |
-
+2. Ask why, as `next` suggests. The skill `amy-lang` has the table of what to collect when, in `references/tools.md`.
 3. Change one thing. `amy profile check old.amy new.amy` says whether the output is the same, and whether it is faster
    and does less. Undo what did not help.
 4. After a change of the compiler or `std/`: `benchmarks/compare.py BEFORE` runs nine programs with both versions in
