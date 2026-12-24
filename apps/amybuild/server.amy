@@ -27,8 +27,8 @@ struct Hub {
   /// The problems that the pages show.
   told: string = ""
 
-  mut look() {
-    const change = this.project.poll()
+  mut look(changed: i64[]) {
+    const change = this.project.poll(changed)
     const problems = this.project.problems()
     if (problems != this.told) {
       this.told = problems.clone()
@@ -173,10 +173,11 @@ export function serve(own project: Project, port: i64) throws {
   const signal = hub.use(state => state.project.watcher.signal())
   group.thread(() => {
     let wait = PATIENCE
+    let changed: i64[] = []
     while (true) {
-      signal.wait(wait)
+      signal.wait(wait, mut changed)
       wait = hub.use(state => {
-        state.look()
+        state.look(changed)
         return state.project.unsettled ? 1 : state.project.deaf ? DEAF_PATIENCE : PATIENCE
       })
     }

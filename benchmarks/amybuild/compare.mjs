@@ -49,13 +49,14 @@ function makeApp(folder, size, tool) {
   }
 }
 
-const tools = {
+const all_tools = {
   amybuild: (folder, port) => [amybuild, ['dev', folder, '--port', port]],
   vite: (folder, port) => ['node', [path.join(packages, 'vite/bin/vite.js'), folder, '--port', port, '--strictPort', '--force', '--logLevel', 'warn']],
   rsbuild: (folder, port) => ['node', [path.join(packages, '@rsbuild/core/bin/rsbuild.js'), 'dev', '--port', port]],
   bun: (folder, port) => ['bun', ['./index.html', `--port=${port}`]],
 }
 
+const tools = Object.fromEntries(argument("--tools", Object.keys(all_tools).join()).split(",").map((name) => [name, all_tools[name]]))
 const freePort = () => new Promise((resolve) => {
   const server = net.createServer().listen(0, () => { const { port } = server.address(); server.close(() => resolve(port)) })
 })

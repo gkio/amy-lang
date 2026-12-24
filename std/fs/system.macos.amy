@@ -28,7 +28,7 @@ export function newQueue(): i32 {
 }
 
 /// Watches the file or folder that has this name now. Returns what to close when that is over, or -1.
-export function watchPath(queue: i32, name: Ptr<u8>, old: i32): i32 {
+export function watchPath(queue: i32, name: Ptr<u8>, old: i32, folder: bool): i32 {
   unsafe {
     // Closing it ends the watching. The name may mean another file by now.
     if (old >= 0) close(old);
@@ -44,8 +44,16 @@ export function watchPath(queue: i32, name: Ptr<u8>, old: i32): i32 {
   }
 }
 
-export function forgetEvents(queue: i32) {
+export function endWatch(watch: i32) { unsafe { close(watch); } }
+
+/// Adds what `watchPath` returned for each thing that has changed, and forgets the events.
+export function takeEvents(queue: i32, mut changed: i64[]) {
+  // Four words each, and the first is the file.
   let events: i64[64];
   let now: i64[2];
-  unsafe { while (kevent(queue, null, 0, __address(events[0]), 16, __address(now[0])) == 16) {} }
+  let count = 16;
+  while (count == 16) {
+    unsafe { count = kevent(queue, null, 0, __address(events[0]), 16, __address(now[0])); }
+    for (let i = 0; i < count; i++) changed.push(events[i * 4]);
+  }
 }

@@ -56,17 +56,21 @@ print((try readFile(path)) == text);
 // The system says that a watched file changed, and nothing while it does not.
 {
   let watcher = try watchFiles();
-  print(watcher.add(path));
+  const watch = watcher.add(path);
+  print(watch >= 0);
   print(watcher.add("/tmp/amy-no-such-file"));
   const signal = watcher.signal();
-  print(signal.wait(0));
+  let changed: i64[] = [];
+  print(signal.wait(0, mut changed));
   try writeFile(path, "changed");
-  print(signal.wait(5000));
-  print(signal.wait(0));
+  print(signal.wait(5000, mut changed));
+  print(changed.includes(watch));
+  print(signal.wait(0, mut changed));
 }
 //= true
+//= -1
 //= false
-//= false
+//= true
 //= true
 //= false
 

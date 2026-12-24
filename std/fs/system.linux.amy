@@ -15,14 +15,26 @@ extern function read(file: i32, to: Ptr<u8>, size: i64): i64;
 /// IN_NONBLOCK | IN_CLOEXEC.
 export function newQueue(): i32 { unsafe { return inotify_init1(0x80800); } }
 
-/// Watches the file or folder that has this name now. Returns 0, or -1 if the system does not.
-export function watchPath(queue: i32, name: Ptr<u8>, old: i32): i32 {
-  // Modify, attrib, close after writing, moved, create and delete, of it or in it. For a name that is watched already,
-  // this changes nothing, and the system lets go of files that are gone.
-  unsafe { return inotify_add_watch(queue, name, 0xfce) < 0 ? -1 : 0; }
+/// Watches the file or folder that has this name now. Returns its number, or -1 if the system does not.
+export function watchPath(queue: i32, name: Ptr<u8>, old: i32, folder: bool): i32 {
+  // Moved, created and deleted, of it or in it, and for a file also modified, attrib and closed after writing. A folder
+  // would otherwise tell of every change in every file. For a name that is watched already, this changes nothing, and the
+  // system lets go of files that are gone.
+  const kinds: u32 = folder ? 0xfc0 : 0xfce;
+  unsafe { return inotify_add_watch(queue, name, kinds); }
 }
 
-export function forgetEvents(queue: i32) {
-  let events: u8[4096];
-  unsafe { while (read(queue, __address(events[0]), 4096) > 0) {} }
+/// The system ends these itself.
+export function endWatch(watch: i32) {}
+
+/// Adds what `watchPath` returned for each thing that has changed, and forgets the events.
+export function takeEvents(queue: i32, mut changed: i64[]) {
+  // Each is the number, the kind, a cookie, the length of a name, and the name, which is that long.
+  let events: i32[1024];
+  while (true) {
+    let size = 0;
+    unsafe { size = read(queue, __address(events[0]) as Ptr<u8>, 4096); }
+    if (size <= 0) return;
+    for (let at = 0; at < size / 4; at += 4 + events[at + 3] as i64 / 4) changed.push(events[at] as i64);
+  }
 }

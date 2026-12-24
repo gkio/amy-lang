@@ -50,6 +50,9 @@ export struct Project {
   /// A file has changed and was seen only once, so it has to be looked at again soon.
   unsettled: bool = false
   watcher: FileWatcher
+  /// Which module the watcher means with a number, and the folders that it watches.
+  watches: Map<i64, i64>
+  folders: Map<string, i64>
   /// The system refused to watch something, so only asking finds changes there.
   deaf: bool = false
 
@@ -73,10 +76,20 @@ export struct Project {
   }
 
   /// Looks at every file that a browser has asked for, and says what the changes mean.
-  mut poll(): Change {
+  /// Looks at what the system says has changed, and at every file if it says more than that, or nothing.
+  mut poll(changed: i64[]): Change {
     let change: Change = {}
     this.unsettled = false
-    for (let id = 0; id < this.states.length; id++) {
+    let ids: i64[] = []
+    let all = changed.length == 0
+    for (const watch of changed) {
+      const id = this.watches.get(watch)
+      if (id == null) all = true
+      else if (!ids.includes(id)) ids.push(id)
+    }
+    const count = all ? this.states.length : ids.length
+    for (let i = 0; i < count; i++) {
+      const id = all ? i : ids[i]
       if (!this.states[id].loaded) continue
       const info = fileInfo(this.states[id].file)
       if (info != null && !this.states[id].gone && !this.states[id].pending && !this.states[id].unresolved && this.states[id].recheck == 0
@@ -148,8 +161,15 @@ export struct Project {
     const file = this.states[id].file.clone()
     let slash = file.length - 1
     while (file[slash] != "/") slash--
-    if (!this.watcher.add(file.slice(0, slash))) this.deaf = true
-    if (!this.watcher.add(file) && fileInfo(file) != null) this.deaf = true
+    const folder = file.slice(0, slash)
+    if (!this.folders.has(folder)) {
+      const watch = this.watcher.addFolder(folder)
+      if (watch < 0) this.deaf = true
+      else this.folders.set(folder.clone(), watch)
+    }
+    const watch = this.watcher.add(file)
+    if (watch >= 0) this.watches.set(watch, id)
+    else if (fileInfo(file) != null) this.deaf = true
   }
 
   mut load(id: i64) {
@@ -268,7 +288,7 @@ export function openProject(folder: string): Project throws {
     if (real == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
     const root = __text(real, strlen(real)).clone()
     free(real)
-    return { root, graph: { ids: new Map() }, errors: new Map(), watcher: try watchFiles() }
+    return { root, graph: { ids: new Map() }, errors: new Map(), watcher: try watchFiles(), watches: new Map(), folders: new Map() }
   }
 }
 
