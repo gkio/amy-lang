@@ -14,6 +14,7 @@ amy profile run --collect memory program.amy     # every allocation, free, copy,
 amy profile run --collect counts program.amy     # exact calls and loop rounds; for short programs
 amy profile run --collect counters program.amy   # why the processor needs its cycles: wrong guesses, memory, code
 amy profile run --collect branches program.amy   # which lines have the wrong guesses; `misses` for the cache and the TLB
+amy profile run --collect kernel program.amy     # what the system does inside of calls such as `open`
 amy profile run --repeat 20 program.amy          # for what is slow now and then: shows the worst run, and how it differs
 amy profile build program.amy                    # what each step of compiling costs; never runs the program
 amy profile check old.amy new.amy -- arg1        # after a change: same output? faster? less work? what is slowest now?
@@ -40,7 +41,8 @@ What a finding says:
 - `requested_by`: the line of the program that asked. `via`: what it called. `done_in`: where the work was done.
 - `try`: what helps if the hypothesis is right.
 - `operation`: what it was for. `implicit-copy`, `implicit-drop` and `growth` are costs that no line of the program names.
-- `layer`: who could change it: `application`, `library` (Amy's), `generated` (by the compiler), `system`.
+- `layer`: who could change it: `application`, `library` (Amy's), `generated` (by the compiler), `system`, and with
+  `--collect kernel` also `kernel`.
 - Findings of one kind never overlap, so their shares add up to at most 1.
 - `saves_at_most`: how much shorter the run would be if this cost nothing. While several threads run, time is shared
   among them, so what runs next to others saves less than its `cpu_ms`.
@@ -75,6 +77,7 @@ are exact, so this also works on a busy computer.
 | Did the program compute, or wait? For what? | `metrics` of the overview (`user_cpu_ms`, `system_cpu_ms`, `idle_ms`, `queued_ms`), `waits` |
 | Why does computing take so long? | `useful`, `discarded`, `processing` and `delivery` after `--collect counters` |
 | Which line does the processor guess wrong, or wait for memory at? | `lines` and the findings after `--collect branches` or `--collect misses` |
+| Why does a call of the system take so long? | the findings after `--collect kernel`: `call`, and what is `inside` of it |
 | Do the threads share the work? | `threads`, `timeline` (`parallelism`); finding `uneven` |
 | Who holds the lock that others wait for? | finding `holding` |
 | What allocates, and is it kept, or gone at once? | `operations` after `--collect memory`: `temporary_allocations`, `peak_live_bytes`, `freed_elsewhere` |
@@ -116,12 +119,15 @@ memory, so a crash or a kill loses nothing.
   about 64 KiB of them, `memory` records all. Values of up to 1 KiB share blocks of 64 KiB in programs with one thread:
   `time` and `counts` leave that as it is and only see the blocks, `memory` gives each value a block of its own.
 - **Counts.** The compiler adds a counter to each function and loop. A run always gives the same numbers.
-- **Counters.** The program stops before its first statement until Xcode's `xctrace` watches it, which may read the
-  counters of the processor without the rights of an administrator. The profiler does nothing inside of the program then,
-  so only the program is counted, and only outside of the kernel. `xctrace` counts for each millisecond, and one with
-  more cycles weighs more. For `branches` and `misses`, the processor stops at one in 10,000 of these events and says which
-  instruction it was. All of them are counted, so numbers of places are estimates and sums are exact. Its recording, of 10 MB and more, is deleted at once. The counters are there once for the whole
-  computer: a second `amy profile` waits for the first, but while Instruments has them, there is no answer.
+- **From outside.** For `counters`, `branches`, `misses` and `kernel`, the program stops before its first statement
+  until Xcode's `xctrace` watches it, which may read the counters of the processor without the rights of an
+  administrator. The profiler does nothing inside of the program then, so only the program is counted. The counters are
+  for what is outside of the kernel. `xctrace` counts for each millisecond, and one with more cycles weighs more. For
+  `branches` and `misses`, the processor stops at one in 10,000 of these events and says which instruction it was. All
+  of them are counted, so numbers of places are estimates and sums are exact. `kernel` has a sample for each millisecond
+  of work, with the functions of the kernel. Its recording, of 10 MB and more, is deleted at once. The counters are
+  there once for the whole computer: a second `amy profile` waits for the first, but while Instruments has them, there
+  is no answer.
 - **Build.** The steps of the compiler are timed in place. What clang does comes from its own `-ftime-trace`.
 
 These interfere, so each run has one of them.
@@ -134,10 +140,11 @@ These interfere, so each run has one of them.
   what ran only with the large input.
 - LLVM merges and moves instructions, so a line can carry the cost of its neighbours.
 - Fewer than 30 samples (30 ms of work) give no ranking but `unresolved`. Use `--collect counts` or more input.
-- Calls inside the system's own libraries are not seen.
-- `--collect counters` needs a Mac with Xcode; the command line tools are not enough. It takes about 6 seconds more than the
-  program, and longer for long ones. Virtual machines often have no counters. If it cannot work, the answer says why and
-  has no numbers.
+- Calls that the system's own libraries make themselves are only seen with `--collect kernel`, which names many functions of
+  the kernel, but not all: `(unnamed)`.
+- `counters`, `branches`, `misses` and `kernel` need a Mac with Xcode; the command line tools are not enough. They take
+  about 6 seconds more than the program, and longer for long ones. Virtual machines often have no counters. If they
+  cannot work, the answer says why and has no numbers.
 - `branches` and `misses` do not know who called a function. One of the library or the system stands alone there, unless
   it was built into its caller.
 - Who woke whom is not recorded. `waits` says where a thread waited, `holding` who kept a lock.

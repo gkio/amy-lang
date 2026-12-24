@@ -133,6 +133,8 @@ pub struct Stack {
     pub returns: Vec<u64>,
     /// Whether there are more that did not fit.
     pub cut: bool,
+    /// What the kernel was doing for all of that, the innermost first: functions, and the parts of it that they are of.
+    pub kernel: Vec<(String, String)>,
     pub values: Values,
 }
 

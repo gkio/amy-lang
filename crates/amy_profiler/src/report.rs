@@ -43,6 +43,11 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
             for (name, time) in [("cpu_ms", used.user + used.system), ("user_cpu_ms", used.user), ("system_cpu_ms", used.system)] {
                 put(name, ms(time));
             }
+            // One sample is a millisecond, so there is something wrong if a program works for so many and has none.
+            if run.collect == Collect::Kernel && stacks.is_empty() && used.user + used.system > ENOUGH * 1_000_000 {
+                lost = true;
+                spots.push(json!({ "what": "no-samples", "fact": "the program was at work, but nobody saw it; another program can be in the way, such as Instruments" }));
+            }
             for (name, count) in [("voluntary_switches", used.switches[0]), ("involuntary_switches", used.switches[1]), ("page_faults", used.faults[0]), ("disk_page_faults", used.faults[1])] {
                 put(name, whole(count));
             }
@@ -400,6 +405,10 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
             if computes && outside::missing().is_none() {
                 collect("why the processor needs so many cycles: wrong guesses, memory, or code".into(), "counters");
             }
+            let metric = |name: &str| info["metrics"][name].as_f64().unwrap_or(0.0);
+            if kind("cpu") && metric("system_cpu_ms") > 0.3 * metric("cpu_ms") && outside::missing().is_none() {
+                collect("what the system does inside of the calls".into(), "kernel");
+            }
             if kind("unresolved") && !kind("build") {
                 next.push(compile);
             }
@@ -410,7 +419,7 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
             }
             collect("which functions the time goes to".into(), "time");
         }
-        "memory" | "counts" | "branches" | "misses" => collect("what this costs in time".into(), "time"),
+        "memory" | "counts" | "branches" | "misses" | "kernel" => collect("what this costs in time".into(), "time"),
         _ if info["kind"] == "build" => {
             next.push(json!({ "why": "the slowest files, functions and passes", "argv": [amy, "profile", "show", run, "--focus", "compiled"], "runs_program": false }));
             next.push(json!({ "why": "what the program itself costs", "argv": [amy, "profile", "run", program], "runs_program": true }));

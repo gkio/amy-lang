@@ -80,6 +80,7 @@ impl Frame {
             SYSTEM => "system",
             GENERATED => "generated",
             file if file.starts_with(STANDARD) => "library",
+            file if file.starts_with(KERNEL) => "kernel",
             _ => "application",
         }
     }
@@ -100,6 +101,8 @@ impl Frame {
 
 /// Stands for the file of the system's functions.
 const SYSTEM: &str = "system";
+/// The same for those of the kernel. The name of a part of it can follow.
+pub const KERNEL: &str = "system:kernel";
 
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -302,6 +305,8 @@ impl Resolver<'_> {
         if stack.cut {
             steps.push(Frame { function: "(more)".into(), file: String::new(), line: 0, column: 0 });
         }
+        let kernel = stack.kernel.iter().map(|(name, part)| Frame { function: name.clone(), file: [KERNEL, part].join(if part.is_empty() { "" } else { "/" }), line: 0, column: 0 });
+        steps.splice(0..0, kernel);
         Some(steps)
     }
 }

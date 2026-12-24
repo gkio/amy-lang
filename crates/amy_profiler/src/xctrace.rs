@@ -81,6 +81,7 @@ fn plan(collect: Collect) -> (&'static str, Value, Option<&'static str>) {
     match collect {
         Collect::Counters => ("CPU Counters", counting("bottlenecks"), None),
         Collect::Branches => ("CPU Counters", counting("discarded_sampling"), Some("SamplingModeSamples")),
+        Collect::Kernel => ("Time Profiler", json!({ "contextSwitchSampling": false, "highFrequencySampling": false, "recordKernelStacks": true, "recordWaitingThreads": false }), Some("time-profile")),
         Collect::Misses => ("CPU Counters", counting("l1d_miss_sampling"), Some("SamplingModeSamples")),
         Collect::Time | Collect::Memory | Collect::Counts => unreachable!("the program sees these itself"),
     }
@@ -133,6 +134,9 @@ impl Watcher {
         let (_, _, places) = plan(self.collect);
         // Each takes seconds, and both can go on at the same time.
         let places = places.map(|table| self.export(table)).transpose()?;
+        if self.collect == Collect::Kernel {
+            return Ok(Seen { stacks: places.map_or(Ok(Vec::new()), timed)?, ..Seen::default() });
+        }
         let mut seen = counted(self.collect, self.export(COUNTED)?)?;
         if let Some(table) = places {
             seen.stacks = placed(table, &seen)?;
@@ -204,6 +208,32 @@ fn placed(table: impl BufRead, seen: &Seen) -> Result<Vec<Stack>, String> {
     }).collect())
 }
 
+/// Where the program was every millisecond, and the kernel for it.
+fn timed(table: impl BufRead) -> Result<Vec<Stack>, String> {
+    let mut stacks: BTreeMap<Vec<u64>, Stack> = BTreeMap::new();
+    rows(table, |row| {
+        let (Some(frames), Some(time)) = (row.get("stack").map(|stack| &stack.inside), row.number("weight")) else { return };
+        let addresses: Vec<u64> = frames.iter().map(|frame| frame.address).collect();
+        let stack = stacks.entry(addresses).or_insert_with_key(|addresses| {
+            // Only addresses of the kernel begin with ones.
+            let own = addresses.iter().position(|at| at >> 63 == 0).unwrap_or(addresses.len());
+            let mut kernel: Vec<(String, String)> = frames[..own].iter().map(|frame| {
+                let part = frame.inside.first().map_or("", |file| &file.name);
+                // One without a name has its address as one, which is another after each start.
+                let name = if frame.name.starts_with("0x") { "(unnamed)" } else { &frame.name };
+                (name.into(), if part.starts_with("kernel.") { "" } else { part }.into())
+            }).collect();
+            kernel.dedup();
+            // These have the call and not what is after it, which `returns` is about.
+            let returns = addresses[own..].iter().skip(1).map(|at| at + 1).collect();
+            Stack { at: addresses.get(own).copied(), returns, kernel, ..Stack::default() }
+        });
+        stack.values.samples += 1;
+        stack.values.cpu += time as u64;
+    }).map_err(unreadable)?;
+    Ok(stacks.into_values().collect())
+}
+
 fn counted(collect: Collect, table: impl BufRead) -> Result<Seen, String> {
     let mut slices = Slices::default();
     rows(table, |row| slices.add(row)).map_err(unreadable)?;
@@ -263,6 +293,9 @@ fn shares(slices: &[HashMap<String, f64>]) -> BTreeMap<&'static str, f64> {
 struct Element {
     kind: String,
     text: String,
+    /// Those of a function or a file.
+    name: String,
+    address: u64,
     inside: Vec<Rc<Element>>,
 }
 
@@ -306,12 +339,14 @@ fn rows(mut table: impl BufRead, mut each: impl FnMut(&Row)) -> std::io::Result<
             continue;
         } else if !tag.starts_with('/') {
             let (kind, attributes) = tag.split_once(' ').unwrap_or((tag, ""));
-            let (element, mut id) = (Element { kind: kind.into(), ..Element::default() }, None);
+            let (mut element, mut id) = (Element { kind: kind.into(), ..Element::default() }, None);
             let mut pieces = attributes.split('"');
             while let (Some(name), Some(value)) = (pieces.next(), pieces.next()) {
                 match name.trim().trim_end_matches('=') {
                     "id" => id = Some(value.into()),
                     "ref" => same = known.get(value).cloned(),
+                    "name" => element.name = plain(value),
+                    "addr" => element.address = u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap_or(0),
                     _ => {}
                 }
             }
@@ -375,6 +410,17 @@ mod tests {
         let stacks = placed(table.as_bytes(), &seen).unwrap();
         // Conditions are branches as well and must not count twice.
         assert_eq!(stacks.iter().map(|stack| (stack.at.unwrap(), stack.values.samples, stack.values.events)).collect::<Vec<_>>(), [(4096, 2, [20000, 0, 0, 0]), (8192, 1, [10000, 0, 0, 0])]);
+    }
+
+    #[test]
+    fn the_kernel_is_apart_from_the_program() {
+        let table = r#"<node><schema><col><mnemonic>weight</mnemonic></col><col><mnemonic>stack</mnemonic></col></schema>
+<row><weight id="1">1000000</weight><tagged-backtrace id="2"><frame id="3" name="eval" addr="0xfffffe0000000010"><binary id="4" name="com.apple.security.sandbox"/></frame><frame id="5" name="0xfffffe0000000020" addr="0xfffffe0000000020"><binary id="6" name="kernel.release.t6000"/></frame><frame id="7" name="0xfffffe0000000030" addr="0xfffffe0000000030"><binary ref="6"/></frame><frame id="8" name="__open" addr="0x19b000101"/><frame id="9" name="a&lt;b&gt;" addr="0x100000203"/></tagged-backtrace></row>
+<row><weight ref="1"/><tagged-backtrace ref="2"/></row></node>"#;
+        let stacks = timed(table.as_bytes()).unwrap();
+        let [stack] = &stacks[..] else { panic!("{stacks:?}") };
+        assert_eq!((stack.at, &stack.returns[..], stack.values.samples, stack.values.cpu), (Some(0x19b000101), &[0x100000204][..], 2, 2_000_000));
+        assert_eq!(stack.kernel, [("eval", "com.apple.security.sandbox"), ("(unnamed)", "")].map(|(name, part)| (name.to_string(), part.to_string())));
     }
 
     #[test]

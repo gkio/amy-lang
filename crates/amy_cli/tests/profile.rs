@@ -432,7 +432,7 @@ fn explains_every_name_it_uses() {
             let argv: Vec<&str> = next["argv"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
             assert_eq!(argv[..2], [env!("CARGO_BIN_EXE_amy"), "profile"]);
             // Not every computer lets its processor count. It takes long, so once is enough.
-            if let Some(what) = argv.iter().find(|arg| ["counters", "branches", "misses"].contains(arg)) {
+            if let Some(what) = argv.iter().find(|arg| ["counters", "branches", "misses", "kernel"].contains(arg)) {
                 assert!(!from_outside.insert(what.to_string()) || [0, 1, 13].contains(&amy.ask(&argv[2..]).1), "{next}");
                 continue;
             }
@@ -887,17 +887,14 @@ fn counted(amy: &Profiler, args: &[&str]) -> Option<Value> {
         all_is_explained(amy, &amy.ask(&["help", "all"]).0, &said);
         return Some(said);
     }
-    let why = if status == 13 { finding_of(&said["blind_spots"], "what", "no-counters")["fact"].as_str() } else { said["message"].as_str() };
+    let spot = |spot: &&Value| ["no-counters", "no-samples"].contains(&spot["what"].as_str().unwrap());
+    let why = if status == 13 { said["blind_spots"].as_array().unwrap().iter().find(spot).and_then(|spot| spot["fact"].as_str()) } else { said["message"].as_str() };
     assert!([1, 13].contains(&status) && why.is_some_and(|why| !why.is_empty()), "{said}");
     for name in ["useful", "discarded", "processing", "delivery", "wrong_guesses", "load_misses", "store_misses", "tlb_misses"] {
         assert!(said["metrics"][name].is_null(), "{said}");
     }
     eprintln!("skipped: {}", why.unwrap());
     None
-}
-
-fn finding_of<'a>(list: &'a Value, name: &str, value: &str) -> &'a Value {
-    list.as_array().unwrap().iter().find(|row| row[name] == value).unwrap_or_else(|| panic!("no {value}: {list}"))
 }
 
 /// Both runs do about the same, but with `r`, nothing says where the next word ends.
@@ -941,4 +938,18 @@ fn tells_apart_what_was_not_close_by() {
     }
     // Each of the ten million steps goes to another page.
     assert!(["load_misses", "tlb_misses"].iter().all(|name| (9e6..11e6).contains(&run["metrics"][name].as_f64().unwrap())), "{run}");
+}
+
+#[test]
+fn looks_inside_of_calls() {
+    let amy = Profiler::new("kernel");
+    let Some(run) = counted(&amy, &["kernel", "tests/profile/opens.amy", "--", "tests/profile/opens.amy"]) else { return };
+    let first = finding(&run, "kernel");
+    assert_eq!((first["call"].as_str(), first["requested_by"]["function"].as_str(), first["operation"].as_str()), (Some("open"), Some("load"), Some("input-output")), "{run}");
+    let inside = first["inside"].as_array().unwrap();
+    let all: f64 = inside.iter().map(|part| part["share"].as_f64().unwrap()).sum();
+    assert!(inside.iter().all(|part| part["part"].as_str().unwrap().starts_with("system:kernel")) && (0.5..1.01).contains(&all), "{run}");
+    // The time of the kernel is still that of the line that asked for it.
+    let (load, _) = amy.ask(&["show", "latest", "--focus", "load"]);
+    assert!(load["rows"][0]["total_share"].as_f64() > Some(0.8) && load["rows"][0]["self_share"].as_f64() < Some(0.1), "{load}");
 }

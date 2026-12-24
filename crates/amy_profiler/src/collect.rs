@@ -37,10 +37,11 @@ pub enum Collect {
     Counters,
     Branches,
     Misses,
+    Kernel,
 }
 
 impl Collect {
-    pub const ALL: [Collect; 6] = [Collect::Time, Collect::Memory, Collect::Counts, Collect::Counters, Collect::Branches, Collect::Misses];
+    pub const ALL: [Collect; 7] = [Collect::Time, Collect::Memory, Collect::Counts, Collect::Counters, Collect::Branches, Collect::Misses, Collect::Kernel];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -50,12 +51,13 @@ impl Collect {
             Collect::Counters => "counters",
             Collect::Branches => "branches",
             Collect::Misses => "misses",
+            Collect::Kernel => "kernel",
         }
     }
 
     /// Whether another program looks, see `outside.rs`.
     pub fn is_outside(self) -> bool {
-        matches!(self, Collect::Counters | Collect::Branches | Collect::Misses)
+        matches!(self, Collect::Counters | Collect::Branches | Collect::Misses | Collect::Kernel)
     }
 }
 
