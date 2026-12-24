@@ -754,7 +754,7 @@ impl<'a> Checker<'a> {
             for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {
                 for (name, span) in &import.names {
                     match self.scopes[*from].get(name) {
-                        Some(Named { item, exported: true }) => self.define(*name, *item, false, *span),
+                        Some(Named { item, exported: true }) => self.define(*name, *item, import.exported, *span),
                         found => {
                             let problem = if found.is_some() { "does not export" } else { "has no" };
                             let msg = format!("\"{}\" {problem} `{name}`", import.path);

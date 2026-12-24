@@ -216,7 +216,7 @@ impl Loader {
         self.loads.clear();
         self.open = Some(open);
         // Only for the names of what it imports, so nothing after the last of them matters, except functions of C.
-        let last = text.rfind("import").map_or(0, |last| text[last..].match_indices('"').nth(1).map_or(text.len(), |(quote, _)| last + quote + 1));
+        let last = text.rfind("import").max(text.rfind("export {")).map_or(0, |last| text[last..].match_indices('"').nth(1).map_or(text.len(), |(quote, _)| last + quote + 1));
         let end = if text.contains("extern") { text.len() } else { last };
         let module = parse::parse_partly(&lex::lex_partly(Source { text: &text[..end], base: 0, standard: false }, None));
         for import in &module.imports {

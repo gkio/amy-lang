@@ -1,0 +1,221 @@
+//! What a window shows, as a list of nodes: each comes before what is in it, and says where that ends. The body of a
+//! window describes all of it anew whenever something happened. What has to stay is in slots, which are found by identity.
+import { Theme } from "ui/theme";
+
+export enum Shape { Column, Row, Text, Canvas }
+
+/// What a node is for the keyboard and for screen readers.
+export enum Role { None, Text, Heading, Button, Checkbox, Radio, Slider, Input, List, Option, Image, Area }
+
+/// Where things are across the direction of their block. With `Auto`, blocks take all the room, and in a row, everything
+/// else is in the middle.
+export enum Align { Auto, Start, Center, End, Stretch }
+
+/// Where things are along it, if there is room left.
+export enum Justify { Start, Center, End, Between }
+
+export struct Node {
+  id: i64 = 0
+  /// Where its slot is.
+  slot: i64 = 0
+  parent: i64 = -1
+  /// The first node after it that is not in it.
+  end: i64 = 0
+  shape: Shape
+  role: Role = Role.None
+
+  // What it should be like. A size below 0 is up to the layout.
+  left: f64 = 0.0
+  right: f64 = 0.0
+  top: f64 = 0.0
+  bottom: f64 = 0.0
+  gap: f64 = 0.0
+  givenWidth: f64 = -1.0
+  givenHeight: f64 = -1.0
+  minWidth: f64 = 0.0
+  minHeight: f64 = 0.0
+  /// How much of the room that is left it takes. Below 0 is up to the layout.
+  grow: f64 = -1.0
+  align: Align = Align.Auto
+  justify: Justify = Justify.Start
+  wrap: bool = true
+  scroll: bool = false
+
+  // Its text: a part of the text of the tree, and how it looks.
+  from: i64 = 0
+  to: i64 = 0
+  size: f64 = 0.0
+  bold: bool = false
+  mono: bool = false
+  color: i64 = 0
+  /// Where its lines are in its width: 0 is left, and 1 is right.
+  lean: f64 = 0.0
+
+  // Its box. A color below 0 is none.
+  background: i64 = -1
+  hover: i64 = -1
+  pressed: i64 = -1
+  border: i64 = -1
+  borderWidth: f64 = 0.0
+  radius: f64 = 0.0
+  shadow: f64 = 0.0
+
+  // What can be done with it.
+  focusable: bool = false
+  disabled: bool = false
+  /// For what can be on or off, and for sliders, from 0 to 1.
+  checked: bool = false
+  value: f64 = 0.0
+  theme: i64 = 0
+  /// The name for screen readers, if it is not the text: another part of the text of the tree.
+  nameFrom: i64 = 0
+  nameTo: i64 = 0
+  /// What was drawn on it: a part of the marks of the tree.
+  marksFrom: i64 = 0
+  marksTo: i64 = 0
+
+  // What the layout found out.
+  least: f64 = 0.0
+  ideal: f64 = 0.0
+  low: f64 = 0.0
+  x: f64 = 0.0
+  y: f64 = 0.0
+  width: f64 = 0.0
+  height: f64 = 0.0
+  /// The line of its row.
+  line: i64 = 0
+  settled: bool = false
+  /// Of what is in it, for one that scrolls.
+  content: f64 = 0.0
+  paragraph: i64 = -1
+  clip: i64 = 0
+}
+
+/// The part of the window in which something can be seen.
+export struct Clip { left: f64, top: f64, right: f64, bottom: f64 }
+
+/// Something that was drawn on a canvas. Its place counts from the corner of that.
+export struct Mark {
+  kind: MarkKind
+  x: f64
+  y: f64
+  /// The size, or the other end of a line.
+  width: f64
+  height: f64
+  color: i64
+  radius: f64 = 0.0
+  /// How thick a line is, or how large text is.
+  size: f64 = 1.0
+  bold: bool = false
+  mono: bool = false
+  from: i64 = 0
+  to: i64 = 0
+  /// Which picture, and the part of it from 0 to 1.
+  picture: i64 = -1
+  u: f64 = 0.0
+  v: f64 = 0.0
+  uWidth: f64 = 1.0
+  vHeight: f64 = 1.0
+  border: i64 = -1
+  /// What clips it: the canvas, or a part of that. The place counts from the corner too.
+  clipLeft: f64 = 0.0
+  clipTop: f64 = 0.0
+  clipRight: f64 = 1000000000.0
+  clipBottom: f64 = 1000000000.0
+}
+
+export enum MarkKind { Box, Line, Text, Picture }
+
+export struct Tree {
+  nodes: Node[] = []
+  letters: string = ""
+  marks: Mark[] = []
+  clips: Clip[] = []
+}
+
+/// What stays from one time to the next for whatever has this identity.
+export struct Slot {
+  id: i64
+  /// When it was last there, and how many had the same identity then.
+  pass: i64
+  count: i64 = 0
+  /// Where its node is in the last tree that is complete, or -1.
+  node: i64 = -1
+  /// How far it is scrolled.
+  scroll: f64 = 0.0
+  /// How far it changed to the look under the pointer and to the one while pressed, from 0 to 1.
+  hover: f64 = 0.0
+  press: f64 = 0.0
+  /// The size it had, which is what drawing on it goes by.
+  width: f64 = 0.0
+  height: f64 = 0.0
+  /// Of an input, the number of its editor, or -1.
+  editor: i64 = -1
+}
+
+/// A node that is open: what comes next goes into it.
+export struct Open {
+  node: i64
+  /// What identities in here begin with.
+  seed: i64
+  size: f64
+  bold: bool
+  mono: bool
+  color: i64
+  theme: i64
+}
+
+/// One number out of two, so that a change of either changes all of it.
+export function join(a: i64, b: i64): i64 {
+  const n = (a ^ (b + 0x1e3779b97f4a7c15 + (a << 6) + ((a >> 2) & 0x3fffffffffffffff))) * 0x3f58476d1ce4e5b9;
+  return n ^ ((n >> 31) & 0x1ffffffff);
+}
+
+/// The identities of everything in a window. One is made of the place in the source, that of the block around it, and a
+/// number if there are several: the third row of a loop. `key` puts something else in place of that number.
+export struct Slots {
+  items: Slot[] = []
+  places: Map<i64, i64>
+
+  /// Finds the slot of what is described next, or makes one.
+  mut take(seed: i64, place: i64, pass: i64): i64 {
+    const base = join(seed, place);
+    let id = base;
+    while (true) {
+      const found = this.places.get(id);
+      if (found == null) {
+        this.places.set(id, this.items.length);
+        this.items.push({ id: id, pass: pass });
+        return this.items.length - 1;
+      }
+      const at = found;
+      mut slot = this.items[at];
+      if (slot.pass != pass) {
+        slot.pass = pass;
+        slot.count = 0;
+        return at;
+      }
+      // There is one already. The first of them counts the others.
+      if (id == base) {
+        slot.count += 1;
+        id = join(base, slot.count);
+      } else id = join(id, 1);
+    }
+    return 0;
+  }
+
+  find(id: i64): i64 { return this.places.get(id) ?? -1; }
+
+  /// Forgets what was not there in the last pass. Whoever knows the number of a slot has to look it up again.
+  mut prune(pass: i64) {
+    let kept = 0;
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].pass != pass) continue;
+      this.items[kept] = this.items[i];
+      kept += 1;
+    }
+    while (this.items.length > kept) this.items.pop();
+    this.places.clear();
+    for (let i = 0; i < kept; i++) this.places.set(this.items[i].id, i);
+  }
+}

@@ -1,0 +1,528 @@
+//! Windows with text, buttons and everything else that desktop programs need.
+//!
+//!     let count = 0
+//!     try window("Counter") {
+//!       text(`Count: ${count}`)
+//!       row {
+//!         if (button("Add one")) count++
+//!         if (button("Reset")) count = 0
+//!       }
+//!     }
+//!
+//! The body describes what the window shows. It runs again whenever something happened: a click, a key, a new size. So
+//! it uses variables, `if` and loops like any other code, and nobody has to say that something changed. While nothing
+//! happens, nothing runs.
+//!
+//! Whatever needs to be recognized, such as the button that has the keyboard, is known by the place in the source, the
+//! blocks around it, and its number if a place is used several times. In lists that change, give each item a `key`.
+import { What } from "ui/events";
+import { Ui, add, amy_ui, close, current, edit, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
+import { shapePlain } from "ui/text";
+import { join } from "ui/tree";
+import { floor, max, min } from "math";
+export { Key } from "ui/events";
+export { Theme, dark, fade, highContrast, light, mix } from "ui/theme";
+export { Align, Justify, Role, Shape } from "ui/tree";
+
+/// What a block, a text or a control should look like. What is left out is up to the theme, or to what is around it.
+/// Sizes are in points, which are as large on every screen. A color is a number like `0x3b82f6`.
+export struct Style {
+  /// Room inside of the edges: on all sides, or only beside and only above and below what is in it.
+  padding: f64 | null = null
+  paddingX: f64 | null = null
+  paddingY: f64 | null = null
+  /// Room between the things in a block or row.
+  gap: f64 | null = null
+  width: f64 | null = null
+  height: f64 | null = null
+  minWidth: f64 = 0.0
+  minHeight: f64 = 0.0
+  /// Takes this share of what is left: of the width in a row, and of the height otherwise.
+  grow: f64 | null = null
+  align: Align = Align.Auto
+  justify: Justify = Justify.Start
+  /// Whether a row goes on in the next line if it is full.
+  wrap: bool = true
+  /// Whether what does not fit can be scrolled to.
+  scroll: bool = false
+  background: i64 | null = null
+  /// Of something that can be pressed, under the pointer and while it is pressed.
+  hover: i64 | null = null
+  pressed: i64 | null = null
+  border: i64 | null = null
+  borderWidth: f64 | null = null
+  radius: f64 | null = null
+  shadow: f64 = 0.0
+  /// Text, also for everything inside.
+  color: i64 | null = null
+  size: f64 | null = null
+  bold: bool | null = null
+  mono: bool | null = null
+  disabled: bool = false
+}
+
+// ---- blocks ----
+
+/// Things below each other. It is as wide as it can be, and as high as what is in it.
+export function block<E>(body: () => void throws E, style: Style | null = null, place: string = __caller): void throws E {
+  begin(Shape.Column, style, place);
+  try body();
+  end();
+}
+
+/// Things beside each other. If there is no room for more, it goes on below.
+export function row<E>(body: () => void throws E, style: Style | null = null, place: string = __caller): void throws E {
+  begin(Shape.Row, style, place);
+  try body();
+  end();
+}
+
+/// A block that takes the height that is left, and scrolls if that is not enough.
+export function scroll<E>(body: () => void throws E, style: Style | null = null, place: string = __caller): void throws E {
+  begin(Shape.Column, style, place);
+  unsafe {
+    mut ui = current("scroll")[0];
+    const node = top(ui).node;
+    mut own = ui.trees[0].nodes[node];
+    own.scroll = true;
+    if (own.grow < 0.0) own.grow = 1.0;
+    try body();
+    end();
+  }
+}
+
+/// What is in here belongs to `value`, such as the number of a customer: it is recognized wherever in a list it is.
+export function key<K, E>(value: K, body: () => void throws E, place: string = __caller): void throws E {
+  unsafe {
+    mut ui = current("key")[0];
+    const outer = top(ui);
+    ui.opens.push({ node: outer.node, seed: join(join(outer.seed, 7), value._hash() as i64), size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
+    try body();
+    ui.opens.pop();
+  }
+}
+
+/// Everything in here has another look.
+export function themed<E>(theme: Theme, body: () => void throws E, place: string = __caller): void throws E {
+  unsafe {
+    mut ui = current("themed")[0];
+    const outer = top(ui);
+    ui.themes.push(theme);
+    ui.opens.push({ node: outer.node, seed: outer.seed, size: theme.size, bold: outer.bold, mono: outer.mono, color: theme.text, theme: ui.themes.length - 1 });
+    try body();
+    ui.opens.pop();
+  }
+}
+
+/// The look of the whole window, instead of the one that the system has. Say it at the start of the body.
+export function look(theme: Theme) {
+  unsafe {
+    mut ui = current("look")[0];
+    ui.themes[0] = theme;
+    if (ui.opens.length == 1) {
+      ui.opens[0].size = theme.size;
+      ui.opens[0].color = theme.text;
+      mut root = ui.trees[0].nodes[0];
+      root.gap = theme.gap;
+      root.left = theme.margin;
+      root.right = theme.margin;
+      root.top = theme.margin;
+      root.bottom = theme.margin;
+    }
+  }
+}
+
+/// The colors and sizes that things have here.
+export function theme(): Theme { unsafe { return themeOf(current("theme")[0]); } }
+
+function begin(shape: Shape, style: Style | null, place: string) {
+  unsafe {
+    mut ui = current(shape == Shape.Row ? "row" : "block")[0];
+    const node = add(ui, shape, Role.None, place);
+    ui.trees[0].nodes[node].gap = themeOf(ui).gap;
+    if (style != null) apply(ui, node, style);
+    open(ui, node);
+  }
+}
+
+function end() { unsafe { close(current("block")[0]); } }
+
+function apply(mut ui: Ui, node: i64, style: Style) {
+  const theme = ui.themes[ui.trees[0].nodes[node].theme];
+  mut own = ui.trees[0].nodes[node];
+  const beside = style.paddingX ?? style.padding;
+  const above = style.paddingY ?? style.padding;
+  if (beside != null) { own.left = beside; own.right = beside; }
+  if (above != null) { own.top = above; own.bottom = above; }
+  own.gap = style.gap ?? own.gap;
+  own.givenWidth = style.width ?? own.givenWidth;
+  own.givenHeight = style.height ?? own.givenHeight;
+  own.minWidth = max(own.minWidth, style.minWidth);
+  own.minHeight = max(own.minHeight, style.minHeight);
+  own.grow = style.grow ?? own.grow;
+  own.align = style.align;
+  own.justify = style.justify;
+  own.wrap = style.wrap;
+  if (style.scroll) own.scroll = true;
+  const background = style.background;
+  if (background != null) { own.background = background; own.hover = -1; own.pressed = -1; }
+  own.hover = style.hover ?? own.hover;
+  own.pressed = style.pressed ?? own.pressed;
+  const border = style.border;
+  if (border != null) { own.border = border; if (own.borderWidth == 0.0) own.borderWidth = theme.borderWidth; }
+  own.borderWidth = style.borderWidth ?? own.borderWidth;
+  own.radius = style.radius ?? own.radius;
+  own.shadow = max(own.shadow, style.shadow);
+  own.color = style.color ?? own.color;
+  own.size = style.size ?? own.size;
+  own.bold = style.bold ?? own.bold;
+  own.mono = style.mono ?? own.mono;
+  if (style.disabled) disable(ui, node);
+}
+
+/// It is still there, but paler, and nobody can use it.
+function disable(mut ui: Ui, node: i64) {
+  mut own = ui.trees[0].nodes[node];
+  own.disabled = true;
+  own.color = fade(own.color, 0.45);
+  if (own.background >= 0) own.background = fade(own.background, 0.6);
+  if (own.border >= 0) own.border = fade(own.border, 0.6);
+}
+
+// ---- text and controls ----
+
+/// Text, which wraps where the room ends.
+export function text(content: string, style: Style | null = null, place: string = __caller) {
+  unsafe {
+    mut ui = current("text")[0];
+    const node = add(ui, Shape.Text, Role.Text, place);
+    if (style != null) apply(ui, node, style);
+    say(ui, node, content);
+  }
+}
+
+/// Larger text above a part of the window. Screen readers can jump from one to the next.
+export function heading(content: string, style: Style | null = null, place: string = __caller) {
+  unsafe {
+    mut ui = current("heading")[0];
+    const node = add(ui, Shape.Text, Role.Heading, place);
+    mut own = ui.trees[0].nodes[node];
+    own.size = own.size * 1.35;
+    own.bold = true;
+    if (style != null) apply(ui, node, style);
+    say(ui, node, content);
+  }
+}
+
+/// Returns true once each time that it was pressed: with the pointer, or with Space or Enter if it has the keyboard.
+export function button(label: string, style: Style | null = null, place: string = __caller): bool {
+  unsafe {
+    mut ui = current("button")[0];
+    const node = add(ui, Shape.Text, Role.Button, place);
+    control(ui, node);
+    if (style != null) apply(ui, node, style);
+    say(ui, node, label);
+    return takeHit(ui, node);
+  }
+}
+
+/// The look that all controls begin with.
+function control(mut ui: Ui, node: i64) {
+  const theme = themeOf(ui);
+  mut own = ui.trees[0].nodes[node];
+  own.left = theme.padding;
+  own.right = theme.padding;
+  own.top = theme.paddingY;
+  own.bottom = theme.paddingY;
+  own.background = theme.surface;
+  own.hover = mix(theme.surface, theme.text, theme.dark ? 0.09 : 0.05);
+  own.pressed = mix(theme.surface, theme.text, theme.dark ? 0.18 : 0.12);
+  own.border = theme.border;
+  own.borderWidth = theme.borderWidth;
+  own.radius = theme.radius;
+  own.focusable = true;
+}
+
+/// Something that can be on or off. Changes `value`, and returns whether it did just now.
+export function checkbox(label: string, mut value: bool, style: Style | null = null, place: string = __caller): bool {
+  unsafe {
+    mut ui = current("checkbox")[0];
+    const node = tick(ui, Role.Checkbox, label, value, style, place);
+    if (!takeHit(ui, node)) return false;
+    value = !value;
+    ui.trees[0].nodes[node].checked = value;
+    return true;
+  }
+}
+
+/// One of several choices, of which `value` says which it is.
+export function radio<T>(label: string, mut value: T, choice: T, style: Style | null = null, place: string = __caller): bool {
+  unsafe {
+    mut ui = current("radio")[0];
+    const node = tick(ui, Role.Radio, label, value == choice, style, place);
+    if (!takeHit(ui, node) || value == choice) return false;
+    value = choice;
+    return true;
+  }
+}
+
+function tick(mut ui: Ui, role: Role, label: string, checked: bool, style: Style | null, place: string): i64 {
+  const theme = themeOf(ui);
+  const node = add(ui, Shape.Text, role, place);
+  mut own = ui.trees[0].nodes[node];
+  // The box, or circle, is painted in front of the text.
+  own.left = own.size * 1.65;
+  own.top = 3.0;
+  own.bottom = 3.0;
+  own.right = 4.0;
+  own.radius = theme.radius;
+  own.focusable = true;
+  own.checked = checked;
+  if (style != null) apply(ui, node, style);
+  say(ui, node, label);
+  return node;
+}
+
+/// A number between two others. Changes `value`, and returns whether it did just now.
+export function slider(label: string, mut value: f64, from: f64 = 0.0, to: f64 = 1.0, style: Style | null = null, place: string = __caller): bool {
+  unsafe {
+    mut ui = current("slider")[0];
+    const node = add(ui, Shape.Canvas, Role.Slider, place);
+    mut own = ui.trees[0].nodes[node];
+    own.givenHeight = 24.0;
+    own.minWidth = 80.0;
+    own.focusable = true;
+    if (style != null) apply(ui, node, style);
+    name(ui, node, label);
+    const id = ui.trees[0].nodes[node].id;
+    const before = value;
+    if (ui.touched == id) {
+      const what = ui.touch.what;
+      if (what == What.More || what == What.Less) value += (to - from) * (what == What.More ? 0.05 : -0.05);
+      else if ((what == What.Move || what == What.Down) && (ui.held == id)) {
+        const last = ui.nodeOf(id);
+        if (last >= 0) {
+          const old = ui.trees[1].nodes[last];
+          value = from + (to - from) * (ui.x - old.x - 8.0) / max(old.width - 16.0, 1.0);
+        }
+      }
+      value = max(from, min(to, value));
+      if (value != before) ui.again = true;
+    }
+    ui.trees[0].nodes[node].value = to == from ? 0.0 : (value - from) / (to - from);
+    return value != before;
+  }
+}
+
+/// A line of text that people can change, or several with `lines`. Returns whether they did just now. While it is empty,
+/// it shows `hint`, which is also its name for screen readers.
+export function input(mut value: string, hint: string = "", lines: i64 = 1, style: Style | null = null, place: string = __caller): bool {
+  unsafe {
+    mut ui = current("input")[0];
+    const node = add(ui, Shape.Text, Role.Input, place);
+    const theme = themeOf(ui);
+    control(ui, node);
+    mut own = ui.trees[0].nodes[node];
+    own.background = theme.field;
+    own.hover = -1;
+    own.pressed = -1;
+    own.minWidth = 160.0;
+    own.left = 8.0;
+    own.right = 8.0;
+    own.wrap = lines > 1;
+    if (lines > 1) own.minHeight = own.size * 1.4 * lines as f64 + own.top + own.bottom;
+    if (style != null) apply(ui, node, style);
+    const slot = ui.trees[0].nodes[node].slot;
+    if (ui.slots.items[slot].editor < 0) {
+      ui.slots.items[slot].editor = ui.editors.length;
+      ui.editors.push({});
+    }
+    const at = ui.slots.items[slot].editor;
+    const changed = ui.focus == ui.trees[0].nodes[node].id && edit(ui, at, mut value, lines > 1);
+    ui.editors[at].fit(value);
+    name(ui, node, hint);
+    const composing = ui.editors[at].composing;
+    if (composing != "") {
+      const from = ui.editors[at].start();
+      let shown = value.slice(0, from).clone();
+      shown += composing;
+      shown += value.slice(ui.editors[at].end(), value.length);
+      say(ui, node, shown);
+    } else if (value == "") {
+      say(ui, node, hint);
+      ui.trees[0].nodes[node].checked = true;
+      ui.trees[0].nodes[node].color = theme.muted;
+    } else say(ui, node, value);
+    return changed;
+  }
+}
+
+/// A thin line between two parts.
+export function separator(place: string = __caller) {
+  unsafe {
+    mut ui = current("separator")[0];
+    const node = add(ui, Shape.Canvas, Role.None, place);
+    const inRow = ui.trees[0].nodes[top(ui).node].shape == Shape.Row;
+    const color = themeOf(ui).border;
+    mut own = ui.trees[0].nodes[node];
+    if (inRow) { own.givenWidth = 1.0; own.minHeight = 16.0; } else own.givenHeight = 1.0;
+    own.background = color;
+  }
+}
+
+/// Takes the room that is left, so that what comes after it is at the end.
+export function space(place: string = __caller) {
+  unsafe {
+    mut ui = current("space")[0];
+    const node = add(ui, Shape.Column, Role.None, place);
+    ui.trees[0].nodes[node].grow = 1.0;
+  }
+}
+
+// ---- without a window ----
+
+/// Shows a body without a window or a screen, for tests. All letters have the same width there, so it looks the same on
+/// every computer.
+///
+///     let screen = new Screen(400, 300)
+///     screen.show(() => counter(state))
+///     screen.click("Add one")
+///     screen.show(() => counter(state))
+export struct Screen {
+  _ui: Ui
+  _x: f64 = 0.0
+  _y: f64 = 0.0
+
+  static new(width: i64, height: i64): Screen {
+    unsafe {
+      let ui = newUi(__codeHere(shapePlain(null, null)));
+      ui.width = width as f64;
+      ui.height = height as f64;
+      ui.still = true;
+      return { _ui: ui };
+    }
+  }
+
+  /// Does everything that was asked for since the last time, and shows the result.
+  mut show<E>(body: () => void throws E): void throws E {
+    unsafe {
+      const ui = __address(this._ui);
+      ui[0].code = __code(run(null, body));
+      ui[0].body = __address(body) as Ptr<u8>;
+      if (ui[0].events.length == 0) settle(ui); else update(ui);
+      ui[0].code = null;
+      if (__needsDrop<E>()) if (ui[0].error != null) {
+        const error = ui[0].error;
+        ui[0].error = null;
+        throw unboxError(error);
+      }
+    }
+  }
+
+  /// Clicks on what has this label or name. If there are several, `which` counts them from 0.
+  mut click(label: string, which: i64 = 0) {
+    const at = this._find(label, which);
+    this.moveTo(at.x, at.y);
+    this.press();
+    this.release();
+  }
+
+  /// Moves the pointer, and presses and releases its button.
+  mut moveTo(x: f64, y: f64) { this._pointer(What.Move, x, y); }
+  mut press(clicks: i64 = 1) { this._ui.events.push({ what: What.Down, x: this._x, y: this._y, clicks: clicks }); }
+  mut release() { this._pointer(What.Up, this._x, this._y); }
+  mut turnWheel(by: f64) { this._ui.events.push({ what: What.Wheel, x: this._x, y: this._y, dy: by }); }
+
+  /// Presses and releases a key. `text` is the letter of one that is not in `Key`.
+  mut type(key: Key, shift: bool = false, main: bool = false, word: bool = false, text: string = "") {
+    this._ui.events.push({ what: What.Key, key: key, shift: shift, command: main, alt: word, text: text });
+    this._ui.events.push({ what: What.KeyUp, key: key });
+  }
+
+  /// Writes text where the cursor is.
+  mut write(text: string) { this._ui.events.push({ what: What.Text, text: text }); }
+
+  /// Shows text that an input method has not written yet, with the cursor at a byte of it.
+  mut compose(text: string, at: i64) { this._ui.events.push({ what: What.Compose, text: text, at: at }); }
+
+  mut resize(width: i64, height: i64) { this._ui.events.push({ what: What.Resize, x: width as f64, y: height as f64 }); }
+
+  /// Whether something has this label, name or text.
+  has(label: string): bool {
+    for (let i = 0; i < this._ui.trees[1].nodes.length; i++) if (this._label(i) == label) return true;
+    return false;
+  }
+
+  /// Which part of the window something with this label or text has.
+  place(label: string, which: i64 = 0): Place { const at = this._find(label, which); return { x: at.left, y: at.top, width: at.width, height: at.height }; }
+
+  /// The label of what has the keyboard, or "".
+  focused(): string {
+    const node = this._ui.nodeOf(this._ui.focus);
+    return node < 0 ? "" : this._label(node).clone();
+  }
+
+  /// What was put into the clipboard last.
+  copied(): string { return this._ui.copied.clone(); }
+
+  /// How often the body ran.
+  passes(): i64 { return this._ui.counts.passes; }
+
+  /// Everything in the window as a screen reader gets it, and where it is: one line for each, with those inside of a
+  /// block further to the right.
+  format(mut out: string) {
+    const nodes = this._ui.trees[1].nodes;
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      let deep = 0;
+      for (let up = node.parent; up >= 0; up = nodes[up].parent) deep += 1;
+      if (i > 0) out += "\n";
+      out += "  ".repeat(deep);
+      out += node.role != Role.None ? roles[node.role as i64] : i == 0 ? "window" : shapes[node.shape as i64];
+      if (this._label(i) != "") out += ` "${this._label(i)}"`;
+      if (node.role == Role.Slider) out += ` ${floor(node.value * 100.0 + 0.5)}%`;
+      if (node.checked && node.role != Role.Input) out += " on";
+      if (node.disabled) out += " disabled";
+      if (node.id == this._ui.focus) out += " focused";
+      out += `  ${tenth(node.x)} ${tenth(node.y)} ${tenth(node.width)}x${tenth(node.height)}`;
+    }
+  }
+
+  mut _pointer(what: What, x: f64, y: f64) {
+    this._x = x;
+    this._y = y;
+    this._ui.events.push({ what: what, x: x, y: y });
+  }
+
+  _label(node: i64): ref string {
+    const own = this._ui.trees[1].nodes[node];
+    if (own.nameTo > own.nameFrom) return this._ui.trees[1].letters.slice(own.nameFrom, own.nameTo);
+    return this._ui.trees[1].letters.slice(own.from, own.to);
+  }
+
+  _find(label: string, which: i64): Found {
+    let left = which;
+    for (let i = 0; i < this._ui.trees[1].nodes.length; i++) {
+      if (this._label(i) != label) continue;
+      left -= 1;
+      if (left >= 0) continue;
+      const node = this._ui.trees[1].nodes[i];
+      return { x: node.x + node.width / 2.0, y: node.y + node.height / 2.0, left: node.x, top: node.y, width: node.width, height: node.height };
+    }
+    panic(`nothing on the screen is called "${label}"`);
+  }
+}
+
+export struct Place { x: f64, y: f64, width: f64, height: f64 }
+struct Found { x: f64, y: f64, left: f64, top: f64, width: f64, height: f64 }
+
+/// In the order of `Role` and of `Shape`.
+const roles = ["none", "text", "heading", "button", "checkbox", "radio", "slider", "input", "list", "option", "image", "area"];
+const shapes = ["block", "row", "text", "canvas"];
+
+function tenth(n: f64): f64 { return floor(n * 10.0 + 0.5) / 10.0; }
+
+/// Calls the body of a window.
+function run<E>(ui: Ptr<Ui>, body: () => void throws E) {
+  unsafe { try { body() } catch (error) { ui[0].error = keepError(error); } }
+}
