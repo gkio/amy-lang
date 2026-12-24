@@ -163,6 +163,7 @@ fn failures_say_where_they_were() {
     let program = build("failures", &["--sanitize"]);
     for (way, message, places) in [
         ("end", "error no luck", &["at fails", "failures.amy:6:", "thrown again", "at main"][..]),
+        ("late", "error no luck", &["at fails", "failures.amy:6:", "thrown again", "at main"]),
         ("join", "error no luck", &["at fails", "failures.amy:6:", "thrown again", "at Task.join", "at main"]),
         ("map", "error no luck", &["at fails", "failures.amy:6:", "thrown again", "at parallelMap", "at main"]),
         ("task", "error Index 6 is outside an array of length 3", &["at wrong", "failures.amy:5:", "at arrow function"]),

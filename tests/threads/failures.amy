@@ -8,6 +8,8 @@ function fails(n: i64): i64 throws { try sleep(1); if (n == 3) throw new Error("
 const way = args()[0];
 const group = new Group();
 if (way == "end") for (let i = 0; i < 6; i++) try group.task(() => try fails(i));
+// The group refuses another task once one has failed.
+if (way == "late") while (true) { try group.task(() => try fails(3)); try sleep(1); }
 if (way == "join") {
   const group = new Group();
   const task = try group.run(() => try fails(3));
