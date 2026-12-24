@@ -27,6 +27,8 @@ impl<'a> Checker<'a> {
             let (name, problem) = match stmt.kind {
                 StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } => match self.constancy(value) {
                     Ok(kind) => {
+                        // Only what stands in a place can be compared with `null` first and used afterwards.
+                        let kind = if ty.is_some_and(|ty| self.has_choices(ty)) { Kind::Table } else { kind };
                         let (name, at) = self.declared(name);
                         self.define(name, Item::Const(self.constants.len()), m.exported.contains(&name), stmt.span);
                         self.constants.push(Constant { name, at, span: stmt.span, module: self.module, ty, value, kind, table: None });
@@ -46,6 +48,15 @@ impl<'a> Checker<'a> {
             if !runs {
                 return;
             }
+        }
+    }
+
+    /// Whether a value of this type can be one of several: `T | null`, or a `type`.
+    fn has_choices(&self, ty: Id<TyExpr>) -> bool {
+        match self.ast().types[ty].kind {
+            TyKind::Null(_) => true,
+            TyKind::Name(name, _) => matches!(self.lookup(name), Some(Item::Union(_))),
+            _ => false,
         }
     }
 

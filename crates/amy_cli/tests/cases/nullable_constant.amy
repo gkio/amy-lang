@@ -1,0 +1,28 @@
+// A constant that can be one of several is narrowed like a variable.
+type Id = i64 | string
+const port: i64 | null = 80
+if (port != null) print(port + 1)
+//= 81
+const name: string | null = "ann"
+if (name != null && name.length == 3) print(name)
+//= ann
+const none: string | null = null
+print(none == null ? "none" : none + "!")
+//= none
+const id: Id = "seven"
+switch (id) { case i64: print(id + 1); case string: print(id + "!") }
+//= seven!
+if (id instanceof string) print(id.length)
+//= 5
+
+// Functions share it. As with anything that is not a variable of their own, they put it into one first.
+const limit: i64 | null = 5
+const owner: Id = 7
+function next(): i64 { const here = limit; return here == null ? 0 : here + 1 }
+function isNumber(): bool { const here = owner; return here instanceof i64 }
+print(next())
+//= 6
+print(limit ?? 0)
+//= 5
+print(isNumber())
+//= true
