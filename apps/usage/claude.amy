@@ -1,0 +1,171 @@
+//! The logs of Claude Code: a line of JSON for each part of an answer. What counts and what is a copy follows ccusage.
+import { Entry, Found, hash, numberOf, parseTime, totalOf } from "./entry"
+import { Lines } from "./lines"
+
+struct Split { ephemeral_5m_input_tokens: i64 | null, ephemeral_1h_input_tokens: i64 | null }
+struct Iteration {
+  type: string | null
+  model: string | null
+  input_tokens: i64 | null
+  output_tokens: i64 | null
+  cache_creation_input_tokens: i64 | null
+  cache_read_input_tokens: i64 | null
+  cache_creation: Split | null
+}
+struct Usage {
+  input_tokens: i64
+  output_tokens: i64
+  cache_creation_input_tokens: i64 | null
+  cache_read_input_tokens: i64 | null
+  cache_creation: Split | null
+  speed: string | null
+  iterations: Iteration[] | null
+}
+struct Message { id: string | null, model: string | null, usage: Usage | null }
+struct Fork { sessionId: string | null }
+struct Line {
+  timestamp: string | null
+  sessionId: string | null
+  requestId: string | null
+  isSidechain: bool | null
+  costUSD: f64 | null
+  forkedFrom: Fork | null
+  message: Message | null
+}
+
+/// Goes on where `before` ends. `session` is the one that the name of the file says.
+export function readClaude(mut lines: Lines, path: string, session: string, own before: Found): Found throws {
+  let found = before
+  found.end = try lines.withPart(path, found.end, `"usage":{`, text => {
+    // Other records can have such a field too, with other types around it.
+    try { add(JSON.parse<Line>(text), session, found.entries, found.models) } catch { }
+  })
+  return found
+}
+
+function add(line: Line, own: string, entries: Entry[], models: string[]) {
+  const message = line.message
+  if (message == null) return
+  const usage = message.usage
+  const stamp = line.timestamp
+  if (usage == null || stamp == null) return
+  const time = parseTime(stamp)
+  if (time == null) return
+  const session = line.sessionId ?? own
+  // A fork starts with the lines of its parent.
+  const fork = line.forkedFrom
+  if (fork != null) {
+    const parent = fork.sessionId ?? ""
+    if (parent != "" && parent != session) return
+  }
+  const iterations = usage.iterations
+  let write = 0
+  let writeHour = 0
+  let hasSplit = false
+  let isWhole = true
+  let known = 0
+  if (iterations != null) {
+    // The split at the top is only that of the first part of an answer.
+    for (const part of iterations) {
+      if ((part.type ?? "") != "message") continue
+      const split = part.cache_creation
+      if (split == null) { isWhole = false; continue }
+      write += split.ephemeral_5m_input_tokens ?? 0
+      writeHour += split.ephemeral_1h_input_tokens ?? 0
+      known += 1
+    }
+  }
+  if (known > 0 && isWhole) hasSplit = true
+  else {
+    const split = usage.cache_creation
+    write = 0
+    writeHour = 0
+    if (split != null) {
+      write = split.ephemeral_5m_input_tokens ?? 0
+      writeHour = split.ephemeral_1h_input_tokens ?? 0
+      hasSplit = true
+    }
+  }
+  const total = usage.cache_creation_input_tokens
+  if (total != null) {
+    writeHour = writeHour < total ? writeHour : total
+    write = total - writeHour
+  }
+  const name = message.model ?? "unknown"
+  const speed = usage.speed ?? ""
+  const id = message.id ?? ""
+  const request = line.requestId
+  const inSession = hash(session, hash(id))
+  const cost = line.costUSD
+  const entry: Entry = {
+    // Without a request, only a record of the same moment is the same.
+    // ponytail: ccusage also follows the chain of parents then; that is only for gateways that write no request.
+    key: id == "" ? 0 : request != null ? hash(request, hash(id)) : hash(stamp, inSession),
+    replay: id == "" ? 0 : inSession,
+    time,
+    cost: cost ?? -1.0,
+    input: usage.input_tokens as u32,
+    output: usage.output_tokens as u32,
+    read: (usage.cache_read_input_tokens ?? 0) as u32,
+    write: write as u32,
+    writeHour: writeHour as u32,
+    model: 0,
+    sidechain: line.isSidechain ?? false,
+    fast: speed == "fast",
+    detail: ((speed == "fast" ? 4 : speed != "" ? 2 : 0) + (hasSplit ? 1 : 0)) as u8,
+  }
+  // Errors and interruptions use nothing. So do the copies that compacting makes, which still list the old parts.
+  if (totalOf(entry) == 0) return
+  put(entries, entry, numberOf(models, name))
+  if (iterations == null) return
+  let advisor = 0
+  for (const part of iterations) {
+    const model = part.model
+    if (model == null) continue
+    if (model == "" || (part.type ?? "") != "advisor_message") continue
+    const split = part.cache_creation
+    const written = part.cache_creation_input_tokens
+    let hour = split == null ? 0 : split.ephemeral_1h_input_tokens ?? 0
+    let short = split == null ? 0 : split.ephemeral_5m_input_tokens ?? 0
+    if (written != null) {
+      hour = hour < written ? hour : written
+      short = written - hour
+    }
+    const more: Entry = {
+      key: entry.key == 0 ? 0 : hash(`advisor ${advisor}`, entry.key),
+      replay: entry.replay == 0 ? 0 : hash(`advisor ${advisor}`, entry.replay),
+      time,
+      input: (part.input_tokens ?? 0) as u32,
+      output: (part.output_tokens ?? 0) as u32,
+      read: (part.cache_read_input_tokens ?? 0) as u32,
+      write: short as u32,
+      writeHour: hour as u32,
+      model: 0,
+      sidechain: entry.sidechain,
+      fast: false,
+      detail: split == null ? 0 : 1,
+    }
+    put(entries, more, numberOf(models, model))
+    advisor += 1
+  }
+}
+
+/// An answer has a line for each of its parts, one after the other, and the last one is complete.
+function put(entries: Entry[], entry: Entry, model: i32) {
+  let own = entry
+  own.model = model
+  for (let i = entries.length - 1; i >= 0 && i >= entries.length - 4; i--) {
+    if (entry.key == 0 || entries[i].key != entry.key) continue
+    if (isBetter(own, entries[i])) entries[i] = own
+    return
+  }
+  entries.push(own)
+}
+
+/// Whether to keep `a` instead of `b`, if both are records of the same request.
+export function isBetter(a: Entry, b: Entry): bool {
+  if (a.sidechain != b.sidechain) return b.sidechain
+  const more = totalOf(a) - totalOf(b)
+  if (more != 0) return more > 0
+  return a.detail > b.detail
+}

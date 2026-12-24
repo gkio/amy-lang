@@ -1,0 +1,92 @@
+//! What one answer of a model used, and the small things that both kinds of logs need for it.
+
+/// One request. `key` and `replay` say which records are copies of each other, see `merge` in `logs.amy`.
+export struct Entry {
+  key: u64
+  /// The same message in the same session, whatever the request.
+  replay: u64
+  /// Milliseconds since 1970.
+  time: i64
+  /// Dollars that the log itself has, or below 0.
+  cost: f64 = -1.0
+  input: u32
+  output: u32
+  read: u32
+  /// Written to the cache for 5 minutes, and for an hour.
+  write: u32
+  writeHour: u32
+  /// A number of a name, first in its file and later in all files.
+  model: i32
+  file: i32 = 0
+  sidechain: bool
+  fast: bool
+  /// How much the record says besides the numbers. More is better if two are the same otherwise.
+  detail: u8
+}
+
+export function totalOf(e: Entry): i64 { return e.input as i64 + e.output + e.read + e.write + e.writeHour }
+
+/// What is in a log from some place on.
+export struct Found {
+  entries: Entry[] = []
+  /// `Entry.model` is an index of this.
+  models: string[] = []
+  /// How many bytes were read. A line that is not complete yet is left for the next time.
+  end: i64 = 0
+  /// Where the work was. Only the logs of Codex say it once for all.
+  cwd: string = ""
+  /// For Codex: which session this is, which one it was forked from, and when. 0 if there is none.
+  id: u64 = 0
+  parent: u64 = 0
+  forkedAt: i64 = 0
+  /// Which entries at the start can be copies from the parent: up to `ownFrom`. Those from `foreignFrom` on certainly are.
+  ownFrom: i64 = -1
+  foreignFrom: i64 = -1
+}
+
+/// FNV-1a. `start` continues a hash, so that "ab" + "c" and "a" + "bc" differ if a separator is hashed between them.
+export function hash(text: string, start: u64 = 0xcbf29ce484222325): u64 {
+  let h = start
+  for (const byte of text.bytes()) h = (h ^ byte as u64) * 0x100000001b3
+  return (h ^ 0xff) * 0x100000001b3
+}
+
+/// Days since 1970 of a date, after Howard Hinnant's `days_from_civil`.
+export function dayNumber(year: i64, month: i64, day: i64): i64 {
+  const y = month <= 2 ? year - 1 : year
+  const era = y / 400
+  const ofEra = y - era * 400
+  const ofYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+  return era * 146097 + ofEra * 365 + ofEra / 4 - ofEra / 100 + ofYear - 719468
+}
+
+function digits(text: string, from: i64, to: i64): i64 {
+  let n = 0
+  for (let i = from; i < to; i++) {
+    if (text[i] < "0" || text[i] > "9") return -1
+    n = n * 10 + (text[i] - "0") as i64
+  }
+  return n
+}
+
+/// Milliseconds of `2026-12-09T21:32:26.100Z`, or `null`. Both programs write their times like that, always in UTC.
+export function parseTime(text: string): i64 | null {
+  if (text.length < 20 || text[10] != "T" || text[text.length - 1] != "Z") return null
+  const year = digits(text, 0, 4)
+  const month = digits(text, 5, 7)
+  const day = digits(text, 8, 10)
+  const hour = digits(text, 11, 13)
+  const minute = digits(text, 14, 16)
+  const second = digits(text, 17, 19)
+  const millis = text.length >= 24 && text[19] == "." ? digits(text, 20, 23) : 0
+  if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || minute < 0 || second < 0 || millis < 0) return null
+  return ((dayNumber(year, month, day) * 24 + hour) * 60 + minute) * 60000 + second * 1000 + millis
+}
+
+/// Number of `name` in `names`, which gets it if it is new. There are only a few.
+export function numberOf(mut names: string[], name: string): i32 {
+  const known = names.indexOf(name)
+  if (known != null) return known as i32
+  names.push(name.clone())
+  return (names.length - 1) as i32
+}

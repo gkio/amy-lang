@@ -117,7 +117,8 @@ ln -s "$PWD/.agents/skills/amy-lang" ~/.agents/skills/amy-lang     # Codex
 There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server,
 `dungeon.amy` is a game for the terminal, [`jsonfmt`](examples/jsonfmt/README.md) formats JSON, and
 [`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses. [`jsparse`](apps/jsparse/README.md)
-reads JavaScript and TypeScript, for other programs to import.
+reads JavaScript and TypeScript, for other programs to import. [`amyusage`](apps/usage/README.md) adds up
+what Claude Code and Codex cost.
 
 ## A tour
 
