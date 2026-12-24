@@ -1,0 +1,26 @@
+// `T[4]` stores its items in place: in the variable, or in the struct. It needs no memory of its own.
+let buffer: u8[4096]
+print(`${buffer.length} ${buffer[4095]}`)
+//= 4096 0
+buffer[7] = 9
+buffer[8] += 3
+print(buffer.slice(6, 10))
+//= [0, 9, 3, 0]
+const squares: i64[4] = [0, 1, 4, 9]
+print(squares)
+//= [0, 1, 4, 9]
+let sum = 0
+for (const x of squares) sum += x
+for (let i = 0; i < squares.length; i++) sum += squares[i] * 100
+print(sum)
+//= 1414
+print(squares.map(x => x + 1))
+//= [1, 2, 5, 10]
+print(squares.indexOf(4) ?? -1)
+//= 2
+function total(xs: i64[]): i64 { return xs.reduce((s, x) => s + x, 0) }
+print(total(squares) + total([1, 2]))
+//= 17
+squares[2] = 40
+print(total(squares))
+//= 50

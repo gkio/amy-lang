@@ -1,0 +1,4 @@
+let cells: i64[8]
+print(cells[8])
+//! 2: there is no item 8 in i64[8], which starts with item 0
+//? one report

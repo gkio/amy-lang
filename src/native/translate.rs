@@ -126,6 +126,9 @@ impl Translator {
             self.memory.push(at);
         }
         m.enter();
+        // As LLVM does it for `PROBES`.
+        let memory: u32 = f.slots.iter().map(|(size, _)| size).sum();
+        (1..=memory / 4096).for_each(|page| m.touch(page));
         if let Some(FromC { parameters, .. }) = &f.from_c {
             self.take_from_c(m, parameters)?;
         }

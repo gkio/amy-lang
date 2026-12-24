@@ -5,7 +5,7 @@ use crate::hir::{Binding, Callee, Intrinsic, E, K};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, BOOL, I64, STR, T, U8, VOID};
+use crate::types::{ARRAY, Ty, BOOL, I64, STR, T, U8, VOID};
 
 /// What a call expression turned out to name.
 pub(super) struct Target {
@@ -235,6 +235,7 @@ impl Checker<'_> {
         if matches!(self.types.kind(base.ty), T::Enum(_)) && !name.text().starts_with("_show") {
             base = node(K::Cast(base.into()), I64, at);
         }
+        base = self.unfixed(base);
         // Otherwise the first `extend` of any integer type would decide what a literal is.
         if self.types.is_int_var(base.ty) {
             self.types.unify(base.ty, I64);
@@ -444,6 +445,7 @@ impl Checker<'_> {
             if marked {
                 return err(span, "this parameter is not `mut`");
             }
+            let e = if matches!(self.types.kind(want), T::Struct(ARRAY, _)) && param.is_none_or(|p| self.mode(p, e.ty) == Mode::Borrow) { self.unfixed(e) } else { e };
             let e = self.coerce(e, want)?;
             return match param {
                 Some(p) => self.pass_to(p, e),

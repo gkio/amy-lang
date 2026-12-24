@@ -1,0 +1,18 @@
+function fill(mut cells: i64[8], by: i64) { for (let i = 0; i < cells.length; i++) cells[i] = i * by }
+function last(cells: i64[8]): i64 { return cells[7] }
+function firstOf(cells: i64[8]): ref i64[] { return cells.slice(0, 2) }
+function make(n: i64): i64[8] { let cells: i64[8]; cells[0] = n; return cells }
+let cells: i64[8]
+fill(cells, 3)
+print(last(cells))
+//= 21
+print(firstOf(cells))
+//= [0, 3]
+print(make(5)[0] + make(6).length)
+//= 13
+print(cells.parallelMap(x => x + 1).length)
+//= 8
+struct Box<T> { items: T[2] }
+const box: Box<string> = { items: ["left", "right"] }
+print(box.items[1])
+//= right

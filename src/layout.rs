@@ -23,6 +23,11 @@ pub fn layouts(types: &Types, shapes: &Shapes) -> Map<Ty, Layout> {
     done
 }
 
+/// How many bytes a value of type `t` takes, all parts of which are recorded.
+pub fn size(types: &Types, shapes: &Shapes, t: Ty) -> u64 {
+    size_align(types, shapes, &mut Map::default(), t).0
+}
+
 /// The types of values that are in a union or a box, whole or as a part. Where one was, there can be one of another type
 /// next.
 pub fn sharing(types: &Types, shapes: &Shapes) -> Set<Ty> {
@@ -40,7 +45,7 @@ pub fn sharing(types: &Types, shapes: &Shapes) -> Set<Ty> {
 pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
     let size = match types.kind(t) {
         T::Void | T::Never => return Some((0, 1)),
-        T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => return None,
+        T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) => return None,
         T::Ref(inner) if types.is_slice(*inner) => return Some((16, 8)),
         T::Bool | T::Enum(_) => 1,
         T::Int { bits, .. } | T::Float(bits) => *bits as u64 / 8,
@@ -71,6 +76,11 @@ fn size_align(types: &Types, shapes: &Shapes, done: &mut Map<Ty, Layout>, t: Ty)
                 (size, align) = (size.max(member.0), align.max(member.1));
             }
             Layout { size: (size + 1).next_multiple_of(align), align, offsets: Vec::new(), tag: Some(size) }
+        }
+        // Its field is any one of its items.
+        T::Fixed(item, length) => {
+            let (size, align) = size_align(types, shapes, done, *item);
+            Layout { size: size * length, align, offsets: vec![0], tag: None }
         }
         _ => {
             let sizes: Vec<_> = shapes.fields[&t].iter().map(|(_, f)| size_align(types, shapes, done, *f)).collect();

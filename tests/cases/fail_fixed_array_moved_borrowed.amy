@@ -1,0 +1,7 @@
+const cells: string[1] = ["x".repeat(40)]
+const part = cells.slice(0, 1)
+function take(own c: string[1]) {}
+take(cells)
+print(part)
+//! 4: cannot move `cells` here
+//? one report

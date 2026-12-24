@@ -309,11 +309,16 @@ impl Pass<'_, '_> {
                 self.value(result)?;
             }
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) => {}
-            K::Struct(fields) => {
-                let last = fields.iter().rposition(|(_, e)| e.can_fail());
+            K::Struct(_) | K::Items(_) => {
+                let mut fields: Vec<&mut E> = match &mut e.k {
+                    K::Struct(fields) => fields.iter_mut().map(|(_, field)| field).collect(),
+                    K::Items(items) => items.iter_mut().collect(),
+                    _ => unreachable!(),
+                };
+                let last = fields.iter().rposition(|e| e.can_fail());
                 let (outer, busy) = (self.loans.len(), self.busy.len());
                 let mut saved = Vec::new();
-                for (i, (_, field)) in fields.iter_mut().enumerate() {
+                for (i, field) in fields.iter_mut().enumerate() {
                     self.value(field)?;
                     if last > Some(i) {
                         saved.extend(self.protect(field));
@@ -338,7 +343,6 @@ impl Pass<'_, '_> {
                 });
                 result?;
             }
-            K::Items(_) => unreachable!("only in tables, which nothing owns"),
             K::Let(..) => unreachable!("declarations are statements"),
             K::Drop(_) | K::Free(_) | K::Replace(..) => unreachable!("added after the walk"),
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => unreachable!("handled as places"),
@@ -699,6 +703,8 @@ impl Pass<'_, '_> {
             | K::Check(inner, ..) => {
                 self.sources(inner, holder);
             }
+            // An array of a fixed length, seen as any array.
+            K::View(items, _) if matches!(items.k, K::Borrow(..)) => self.sources(items, holder),
             // The same goes for a borrow made from one.
             K::View(..) | K::Intrinsic(..) => {}
             // What is in the program itself is never freed.

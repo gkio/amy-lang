@@ -150,6 +150,8 @@ pub struct TyExpr {
 pub enum TyKind {
     Name(Name, List<TyExpr>),
     Array(Id<TyExpr>),
+    /// `T[4]`: this many items, stored in place.
+    Fixed(Id<TyExpr>, u64),
     /// `T | null`
     Null(Id<TyExpr>),
     /// `ref T`: a borrow. Legal only in return types and local annotations.

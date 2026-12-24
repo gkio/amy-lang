@@ -672,6 +672,8 @@ struct Code {
     returned: String,
     /// Kept apart from the body because LLVM only promotes slots allocated on entry.
     slots: String,
+    /// How many bytes those take that hold more than one number.
+    frame: u64,
     body: String,
     /// Whether the function should stay out of its callers.
     no_inline: bool,
@@ -720,6 +722,10 @@ const HEADER: &str = ", !tbaa !3";
 const NUMBER: &str = ", !tbaa !4";
 /// Has a function link its frame to that of its caller, if it calls anything.
 const FRAME: &str = " \"frame-pointer\"=\"non-leaf\"";
+/// Has a function touch every page of its frame in turn, so that one without room for it ends there, and not somewhere
+/// beyond the page that guards the stack. Only arrays of a fixed length make a frame that large.
+const PROBES: &str = " \"probe-stack\"=\"inline-asm\"";
+const PAGE: u64 = 4096;
 /// The first way of a branch is hardly ever taken.
 const UNLIKELY: &str = ", !prof !5";
 const TAGS: &str = r#"
@@ -1402,7 +1408,7 @@ impl Gen<'_> {
             self.exit(f.ret);
         }
         let params = params.join(", ");
-        let Code { returned, slots, body, no_inline, .. } = &self.code;
+        let Code { returned, slots, body, no_inline, frame: memory, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
         // optimises those for size. So only what ends the program may have it.
         let inlining = match f.ret {
@@ -1414,7 +1420,8 @@ impl Gen<'_> {
             _ => "",
         };
         let frame = self.frame(id.map(Wanted::Function));
-        self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, &described, " {\nentry:\n", slots, body, "}\n"]);
+        let probes = if *memory > PAGE { PROBES } else { "" };
+        self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, probes, &described, " {\nentry:\n", slots, body, "}\n"]);
     }
 
     /// Starts to say of all code that it belongs to this function, and returns what the definition has to say.
@@ -1616,6 +1623,7 @@ impl Gen<'_> {
         let array = |items: &str, length: usize| ("<{ ptr, i64, i64 }>".into(), format!("<{{ ptr {items}, i64 {length}, i64 0 }}>"));
         match &e.k {
             K::Str(text) => array(&self.string(text.text()), text.text().len()),
+            K::Items(items) if items.is_empty() && matches!(self.p.types.kind(e.ty), T::Fixed(..)) => gap(self.size(e.ty)).1,
             K::Items(items) if items.is_empty() => array("null", 0),
             K::Items(items) => {
                 let parts: Vec<_> = items.iter().map(|item| self.constant(item)).collect();
@@ -1625,6 +1633,9 @@ impl Gen<'_> {
                 } else {
                     self.packed(parts)
                 };
+                if matches!(self.p.types.kind(e.ty), T::Fixed(..)) {
+                    return (ty, value);
+                }
                 array(&self.constant_at(&ty, &value, self.align(items[0].ty)), items.len())
             }
             K::Struct(values) => {
@@ -1713,7 +1724,7 @@ impl Gen<'_> {
             T::Float(32) => "float",
             T::Float(_) => "double",
             T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
-            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -1762,7 +1773,10 @@ impl Gen<'_> {
         let slots = &mut self.code.slots;
         slots.extend(["  ", name, " = alloca "]);
         match self.layouts.get(&ty) {
-            Some(l) => writeln!(slots, "[{} x i8], align {}", l.size, l.align).unwrap(),
+            Some(l) => {
+                self.code.frame += l.size;
+                writeln!(slots, "[{} x i8], align {}", l.size, l.align).unwrap()
+            }
             None => self.code.slots.extend([self.ll(ty), "\n"]),
         }
     }
@@ -2166,6 +2180,23 @@ impl Gen<'_> {
         let (program, in_box) = (self.p, boxed.then_some(ty));
         if program.types.is_choice(ty) {
             self.drop_choice("%p", ty, in_box);
+        } else if let T::Fixed(item, length) = *program.types.kind(ty) {
+            let [test, body, done] = ["test", "body", "done"].map(|l| self.name(l));
+            emit!(self, "%at = alloca i64");
+            emit!(self, "store i64 0, ptr %at");
+            emit!(self, "br label %{test}");
+            self.label(test.clone());
+            emit!(self, "%i = load i64, ptr %at");
+            emit!(self, "%more = icmp ult i64 %i, {length}");
+            emit!(self, "br i1 %more, label %{body}, label %{done}");
+            self.label(body);
+            emit!(self, "%next = add i64 %i, 1");
+            emit!(self, "store i64 %next, ptr %at");
+            emit!(self, "%item = getelementptr inbounds [{} x i8], ptr %p, i64 %i", self.size(item));
+            self.drop_at(item, "%item", Span::default());
+            emit!(self, "br label %{test}");
+            self.label(done);
+            self.end_drop(in_box);
         } else {
             if let Some(id) = program.shapes.drops.get(&ty) {
                 let drop = Wanted::Function(*id);
@@ -2454,6 +2485,18 @@ impl Gen<'_> {
                     }
                     return String::new();
                 }
+                K::Items(items) => {
+                    if items.is_empty() {
+                        self.declare("llvm.memset.p0.i64", "void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+                        let (size, align) = (self.size(e.ty), self.align(e.ty));
+                        emit!(self, "call void @llvm.memset.p0.i64(ptr align {align} {to}, i8 0, i64 {size}, i1 false)");
+                    }
+                    for (i, item) in (0..).zip(items) {
+                        let at = self.offset(to, i * self.size(item.ty));
+                        self.write(item, &at);
+                    }
+                    return String::new();
+                }
                 K::Null => return self.mark(e.ty, 0, to),
                 K::Choice(i, value) => {
                     if self.is_boxed(e.ty, *i) {
@@ -2640,6 +2683,14 @@ impl Gen<'_> {
             K::Index(base, i) => {
                 let (base, i) = if self.p.types.is_slice(base.ty) {
                     self.checked_index(base, i, e.span)
+                } else if let T::Fixed(_, length) = *self.p.types.kind(base.ty) {
+                    let (address, at) = (self.address(base), self.value(i));
+                    // The checker looked at an index that is known.
+                    if !matches!(i.k, K::Int(_)) {
+                        let outside = self.op(format_args!("icmp uge i64 {at}, {length}"));
+                        self.stop_if(&outside, self.p.outside, &format!("i64 {at}, i64 {length}, i1 false"), e.span);
+                    }
+                    (address, at)
                 } else {
                     (self.value(base), self.value(i))
                 };

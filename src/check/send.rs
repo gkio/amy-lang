@@ -83,7 +83,7 @@ impl Checker<'_> {
                 T::Struct(id, _) if c.is_end(*id) => true,
                 T::Struct(ARRAY | STRING | MAP, args) => args.iter().any(|arg| search(c, *arg, seen)),
                 T::Ref(inner) | T::Mut(inner) | T::Option(inner) => search(c, *inner, seen),
-                T::Struct(..) | T::Union(..) | T::Closure(..) if seen.insert(t) => c.shapes.fields.get(&t).is_some_and(|fields| fields.iter().any(|(_, field)| search(c, *field, seen))),
+                T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Closure(..) if seen.insert(t) => c.shapes.fields.get(&t).is_some_and(|fields| fields.iter().any(|(_, field)| search(c, *field, seen))),
                 _ => false,
             }
         }
@@ -108,7 +108,7 @@ impl Checker<'_> {
             T::Closure(id, _) if way == Shared && self.closures[id].exclusive() => Some("it changes a variable".into()),
             T::Option(inner) => self.stays(inner, way, seen),
             // Of a choice, these are the members.
-            T::Struct(..) | T::Union(..) | T::Closure(..) => {
+            T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Closure(..) => {
                 let fields = self.shapes.fields[&t].clone();
                 fields.iter().find_map(|(name, field)| {
                     let why = self.stays(*field, way, seen)?;

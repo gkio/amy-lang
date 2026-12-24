@@ -27,6 +27,8 @@ pub enum T {
     Mut(Ty),
     /// `T | null`.
     Option(Ty),
+    /// This many items, stored in place. It has no methods of its own: a borrow of it stands in for one of an array.
+    Fixed(Ty, u64),
     /// A struct declaration applied to type arguments.
     Struct(usize, Vec<Ty>),
     /// A union declaration applied to type arguments: one of several types.
@@ -46,7 +48,7 @@ impl T {
     /// The types this one is built from.
     pub fn parts(&self) -> &[Ty] {
         match self {
-            T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) => std::slice::from_ref(a),
+            T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) | T::Fixed(a, _) => std::slice::from_ref(a),
             T::Struct(_, args) | T::Union(_, args) | T::Closure(_, args) | T::ForC(args, _) => args,
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => &[],
         }
@@ -187,7 +189,7 @@ impl Types {
         match self.kind(t) {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
             T::Option(inner) => self.is_borrow(*inner),
-            T::Struct(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
+            T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
         }
     }
 
@@ -239,6 +241,7 @@ impl Types {
             T::Ref(a) => T::Ref(f(self, a)),
             T::Mut(a) => T::Mut(f(self, a)),
             T::Option(a) => T::Option(f(self, a)),
+            T::Fixed(a, length) => T::Fixed(f(self, a), length),
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Union(id, args) => T::Union(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
@@ -356,6 +359,7 @@ impl Types {
             | (T::Ref(x), T::Ref(y))
             | (T::Mut(x), T::Mut(y))
             | (T::Option(x), T::Option(y)) => self.unify(x, y),
+            (T::Fixed(x, n), T::Fixed(y, m)) => n == m && self.unify(x, y),
             (T::Struct(i, xs), T::Struct(j, ys)) | (T::Union(i, xs), T::Union(j, ys)) => {
                 i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
@@ -401,6 +405,8 @@ impl Types {
             T::Option(a) => format!("{} | null", show(a)),
             T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Option(_)) => format!("({})[]", show(&args[0])),
             T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
+            T::Fixed(item, length) if matches!(self.kind(*item), T::Option(_)) => format!("({})[{length}]", show(item)),
+            T::Fixed(item, length) => format!("{}[{length}]", show(item)),
             T::Struct(STRING, _) => "string".into(),
             t @ (T::Struct(_, args) | T::Union(_, args)) if args.is_empty() => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) => format!("{}<{}>", name(t), list(args)),

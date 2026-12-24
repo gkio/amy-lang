@@ -661,6 +661,8 @@ fn written(ast: &Ast, t: TyExpr) -> String {
         TyKind::Name(name, args) => format!("{name}<{}>", list(args)),
         TyKind::Array(item) if matches!(ast.types[item].kind, TyKind::Null(_)) => format!("({})[]", inner(item)),
         TyKind::Array(item) => format!("{}[]", inner(item)),
+        TyKind::Fixed(item, length) if matches!(ast.types[item].kind, TyKind::Null(_)) => format!("({})[{length}]", inner(item)),
+        TyKind::Fixed(item, length) => format!("{}[{length}]", inner(item)),
         TyKind::Null(value) => format!("{} | null", inner(value)),
         TyKind::Ref(target) => format!("ref {}", inner(target)),
         TyKind::Own(value) => format!("own {}", inner(value)),

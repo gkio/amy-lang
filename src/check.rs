@@ -19,6 +19,7 @@ mod send;
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
 use crate::intern::{Map, Name, Set};
+use crate::layout;
 use crate::pool::{Id, List};
 use crate::profile::phases::{recording, timed};
 use crate::source::{err, Diag, Res, Source, Sources, Span};
@@ -36,6 +37,8 @@ use std::sync::Arc;
 /// Stops generic code that instantiates itself with ever larger types. Hand-written types nest
 /// a few levels deep.
 const MAX_TYPE_DEPTH: u32 = 32;
+/// How many bytes an array of a fixed length can take, and so how many items it can have.
+const MAX_FIXED: u64 = 65536;
 
 /// Depth alone does not stop code that branches into two larger types at every level.
 const MAX_INSTANCES: usize = 1 << 16;
@@ -596,7 +599,7 @@ impl<'a> Checker<'a> {
     /// Whether `t` is an array, a struct of the program or a union, which can be one: something that two names can stand
     /// for in JavaScript.
     fn is_object(&self, t: Ty) -> bool {
-        matches!(self.types.kind(t), T::Struct(id, _) if *id != STRING) || self.types.is_union(t)
+        matches!(self.types.kind(t), T::Struct(id, _) if *id != STRING) || matches!(self.types.kind(t), T::Fixed(..)) || self.types.is_union(t)
     }
 
     fn in_unsafe(&self) -> bool {
@@ -961,7 +964,7 @@ impl<'a> Checker<'a> {
             Mode::Own => ty,
             Mode::Borrow => match *self.types.kind(ty) {
                 T::Closure(id, _) if self.closures[id].exclusive() => self.types.add(T::Mut(ty)),
-                T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => self.types.add(T::Ref(ty)),
+                T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) => self.types.add(T::Ref(ty)),
                 _ => ty,
             },
         }
@@ -1056,7 +1059,7 @@ impl<'a> Checker<'a> {
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
         let by_value = signature.types.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
-        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..))) {
+        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..))) {
             // Fields are reordered, and C has its own rules for passing structs in registers.
             return err(func.span, "extern functions cannot take or return structs");
         }
@@ -1183,7 +1186,7 @@ impl<'a> Checker<'a> {
             return Ok(self.types.option(inner));
         }
         let ty = self.ty(t)?;
-        let copied = !matches!(self.types.kind(ty), T::Struct(..) | T::Union(..)) || self.types.borrows(ty);
+        let copied = !matches!(self.types.kind(ty), T::Struct(..) | T::Fixed(..) | T::Union(..)) || self.types.borrows(ty);
         Ok(if copied && !open { ty } else { self.types.add(T::Ref(ty)) })
     }
 
@@ -1194,7 +1197,7 @@ impl<'a> Checker<'a> {
             self.types.resolve(inner);
         }
         let inner = self.types.head(inner);
-        if matches!(self.types.kind(inner), T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
+        if matches!(self.types.kind(inner), T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Var(_)) { t } else { self.types.option(inner) }
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -1212,6 +1215,13 @@ impl<'a> Checker<'a> {
             TyKind::Array(item) => {
                 let item = self.ty(self.ast().types[item])?;
                 return Ok(self.types.array(item));
+            }
+            TyKind::Fixed(item, length) => {
+                if !(1..=MAX_FIXED).contains(&length) {
+                    return err(t.span, format!("an array of a fixed length has 1 to {MAX_FIXED} items; use `[]` for others"));
+                }
+                let item = self.ty(self.ast().types[item])?;
+                return Ok(self.types.add(T::Fixed(item, length)));
             }
             TyKind::Null(inner) => {
                 let inner = self.ty(self.ast().types[inner])?;
@@ -1270,6 +1280,7 @@ impl<'a> Checker<'a> {
                 (args, module, &decl.tparams, decl.members.iter().map(|t| (member, *t)).collect())
             }
             T::Option(inner) => return Ok(Arc::new([(member, inner)])),
+            T::Fixed(item, _) => return Ok(Arc::new([(member, item)])),
             _ => return Ok(Arc::new([])),
         };
         let env = tparams.iter().copied().zip(args).collect();
@@ -1300,7 +1311,7 @@ impl<'a> Checker<'a> {
             {
                 return err(span, format!("the keys of a map are text or whole numbers, and not {}", self.show(args[0])));
             }
-            if !matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..)) {
+            if !matches!(self.types.kind(t), T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..)) {
                 found.extend(self.types.kind(t).parts());
                 continue;
             }
@@ -1346,6 +1357,11 @@ impl<'a> Checker<'a> {
         let infinite = found.iter().find(|t| self.contains(**t, **t, &mut Vec::new()));
         if let Some(t) = infinite {
             return err(span, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
+        }
+        let too_large = |t: &&Ty| matches!(self.types.kind(**t), T::Fixed(..)) && layout::size(&self.types, &self.shapes, **t) > MAX_FIXED;
+        if let Some(t) = found.iter().find(too_large) {
+            // A light task has four times as much stack.
+            return err(span, format!("{} takes more than 64 KiB, too much for a stack; use an array with `[]`", self.show(*t)));
         }
         for t in found {
             self.shapes.settle(t, &self.types);

@@ -74,3 +74,45 @@ time over it with `amy profile run --collect memory`. The times are from a compu
 
 The 3.14 MB are from making the source. Offsets have to be checked against the source again each time. In a first version
 that only looked at the length and the first byte of a token, LLVM removed the copies altogether.
+
+**Checked.** 25 cases, 8 generated programs of 400 functions with new traps, four of them with threads and the race
+detector.
+
+## 4. Arrays of a fixed length
+
+**Decision.** `T[4]`, stored in place, as in [Zig](https://github.com/ziglang/zig/blob/18ce961fca33704095d3d09ddbc34703164812d0/doc/langref.html.in#L2006)
+and [Swift](https://github.com/swiftlang/swift-evolution/blob/d0aae69cad105358714847c79c2d4be5f16019fb/proposals/0453-vector.md?plain=1#L60-L90).
+
+- **Without a value: zeros**, for numbers and `bool`. Tracking which items were filled is not possible with an index that is
+  only known when the program runs, and LLVM leaves out zeros that are overwritten.
+- **At most 64 KiB**, wherever it is. A light task has 256 KiB. The rule is the same for variables and fields, since a struct
+  can become a variable.
+- **Stack probes** for functions with more than 4 KiB of variables. The guard of a light task is 16 KiB, so a frame of 64 KiB
+  could reach beyond. Clang 23 makes them for x86-64 and arm64 Linux and for arm64 macOS; the last two were only looked at,
+  not run. A light task with 5 frames of 56,000 bytes ends with SIGSEGV, both with clang and in `amy test`.
+
+**Not done.** Methods that change it, such as `sort`: they work on the address, length and room of an array, and here there
+is no such record. Functions that are generic over a length. `for (mut x of cells)`: use an index.
+
+**A buffer of 24 bytes** for each of the numbers: `benchmarks/fixed`. Counted for 20,000 numbers with
+`amy profile run --collect memory`:
+
+| | Allocations | Bytes |
+| --- | ---: | ---: |
+| `u8[24]` | 2 | 32 |
+| `u8[]` | 20,002 | 480,032 |
+
+Three million numbers, ten runs of each in turn, on a computer with other work (load 10 to 45 on 16 cores). The least time is
+the one that other programs disturbed least.
+
+| | CPU time: least | median | Memory |
+| --- | ---: | ---: | ---: |
+| Rust, `[u8; 24]` | 105 ms | 172 ms | 11.0 MiB |
+| Amy, `u8[24]` | 116 ms | 269 ms | 11.0 MiB |
+| Go, `[24]byte` | 153 ms | 286 ms | 11.0 MiB |
+| Amy, `u8[]` | 202 ms | 329 ms | 11.0 MiB |
+| Bun, `Uint8Array` | 3,181 ms | 4,332 ms | 33.0 MiB |
+
+Rust, Go and Amy with `u8[24]` are too close for this computer to put them in order. With 30 million numbers, Amy had the least
+time (1,143 ms, Rust 1,575, Go 1,626; five runs). The numbers do not fit in 32 bits, so Bun divides floating-point numbers, and makes
+an object for each buffer.

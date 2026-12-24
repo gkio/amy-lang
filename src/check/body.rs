@@ -66,6 +66,7 @@ impl Checker<'_> {
                 let init = match (init, declared) {
                     (Some(init), Some(ty)) => Some(self.value(init, ty)?),
                     (Some(init), None) => Some(self.expr(init, None)?),
+                    (None, Some(ty)) if matches!(self.types.kind(ty), T::Fixed(..)) => Some(self.zeros(ty, span)?),
                     // Reading it before assignment must be ruled out by flow analysis first.
                     (None, _) => return err(span, "a variable needs an initial value"),
                 };
@@ -325,7 +326,8 @@ impl Checker<'_> {
     /// Counts through the items. The array stays borrowed, so the body cannot resize it.
     fn for_of(&mut self, bind: Bind, name: Id<Expr>, iter: Id<Expr>, body: Block, span: Span) -> Res<E> {
         let mut code = Vec::new();
-        let mut array = self.expr(iter, None)?;
+        let array = self.expr(iter, None)?;
+        let mut array = self.unfixed(array);
         self.forget_changed(span);
         let before = self.f.known.clone();
         let T::Struct(ARRAY, args) = self.types.kind(array.ty).clone() else {
@@ -980,8 +982,37 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// `[a, b]`: an array with just enough room, filled one by one.
+    /// What an array of a fixed length contains if nothing else is given.
+    fn zeros(&mut self, ty: Ty, span: Span) -> Res<E> {
+        let mut item = ty;
+        while let T::Fixed(inner, _) = *self.types.kind(item) {
+            item = inner;
+        }
+        if !matches!(self.types.kind(item), T::Bool | T::Int { .. } | T::Float(_)) {
+            return err(span, format!("only numbers and `bool` start as 0 and `false`; give the items of this {}", self.show(ty)));
+        }
+        Ok(node(K::Items(Vec::new()), ty, span))
+    }
+
+    /// A borrow of an array of a fixed length stands in for one of an array, so that has all the methods.
+    pub(super) fn unfixed(&mut self, e: E) -> E {
+        let T::Fixed(item, length) = *self.types.kind(e.ty) else { return e };
+        let (ty, span) = (self.types.array(item), e.span);
+        let view = K::View(self.borrow(e, false).into(), node(K::Int(length as i128), I64, span).into());
+        node(K::Deref(node(view, self.types.add(T::Ref(ty)), span).into()), ty, span)
+    }
+
+    /// `[a, b]`: an array with just enough room, filled one by one, or one of a fixed length, written in place.
     fn array(&mut self, items: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
+        if let Some(ty) = hint
+            && let T::Fixed(item, length) = *self.types.kind(ty)
+        {
+            let values = items.ids().map(|id| self.value(id, item)).collect::<Res<Vec<_>>>()?;
+            if values.len() as u64 != length {
+                return err(span, format!("expected {length} items for {}, found {}", self.show(ty), values.len()));
+            }
+            return Ok(node(K::Items(values), ty, span));
+        }
         let mut item = match hint.map(|t| self.types.kind(t).clone()) {
             Some(T::Struct(ARRAY, args)) => args[0],
             _ => self.types.var(false),
@@ -1080,7 +1111,8 @@ impl Checker<'_> {
                 node(K::Int(i as _), ty, span)
             }
             ExprKind::Member(base, name) => {
-                let mut base = self.expr(base, None)?;
+                let base = self.expr(base, None)?;
+                let mut base = self.unfixed(base);
                 if base.ty == STR && name.text() == "length" {
                     let bytes = self.types.array(U8);
                     base = node(K::Field(base.into(), 0), bytes, span);
@@ -1097,6 +1129,10 @@ impl Checker<'_> {
                 self.require_one(&base)?;
                 let item = match self.types.kind(base.ty) {
                     T::Struct(ARRAY, args) => args[0],
+                    T::Fixed(_, length) if let K::Int(at) = i.k && !(0..*length as i128).contains(&at) => {
+                        return err(i.span, format!("there is no item {at} in {}, which starts with item 0", self.show(base.ty)));
+                    }
+                    T::Fixed(item, _) => *item,
                     T::Struct(STRING, _) => U8,
                     T::Ptr(_) if !self.in_unsafe() => {
                         return err(span, "reading through a pointer is unchecked; do it inside `unsafe { }`");

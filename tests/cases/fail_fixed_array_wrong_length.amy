@@ -1,0 +1,5 @@
+function f(c: i64[4]) {}
+let cells: i64[8]
+f(cells)
+//! 3: expected i64[4], found i64[8]
+//? one report

@@ -113,6 +113,14 @@ impl Machine {
         self.word(0);
     }
 
+    /// Touches the frame this many pages below its start.
+    pub fn touch(&mut self, page: u32) {
+        // or qword [rbp - page * 4096], 0
+        self.bytes(&[0x48, 0x83, 0x8d]);
+        self.word(-(page as i32 * 4096));
+        self.bytes(&[0]);
+    }
+
     /// Room in the frame: from where it is used up to now, to where the room is and what is used then.
     pub fn room(used: u32, size: u32, align: u32) -> (i32, u32) {
         let used = (used + size).next_multiple_of(align.max(1));

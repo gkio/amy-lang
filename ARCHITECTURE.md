@@ -155,6 +155,14 @@ Amy, `own.rs` treats a value of such a struct like a borrow: the local that hold
 made from. No type variable stands for one, which keeps it out of arrays and generic code. It cannot be assigned
 either, since a function could then put a borrow into a variable of its caller, who would not know.
 
+**An array of a fixed length is a struct of equal fields.** `T::Fixed` has a single field in `Shapes`, which stands for
+every item, so everything that asks what a type is made of needs no case for it. Whatever only reads gets a view of it,
+an address and a length, like a slice. So `core.amy` knows nothing of these arrays.
+
+**A large frame touches each of its pages.** The page that guards a stack only helps if it is hit, and an array of 64 KiB
+could reach over it. Functions with more than a page of variables have LLVM's `probe-stack`, which costs nothing if the
+frame turns out small. The code for `amy test` does the same.
+
 **No drop flags.** If a value is moved in one branch, the compiler drops it at the end of the other. So
 at every point it is known whether a variable holds a value, and nothing has to be remembered while
 the program runs.

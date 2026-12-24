@@ -1,0 +1,4 @@
+ref struct V { s: string }
+function f(v: V[2]) {}
+//! 2: a V only borrows, so it can be a variable, a parameter or a result, but nothing can keep it
+//? one report

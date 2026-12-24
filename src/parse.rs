@@ -641,8 +641,14 @@ impl Parser<'_> {
         };
         while self.is(LBracket) && !self.at(0).nl {
             self.bump();
+            let length = if let Tok::Int(i) = self.peek() { Some(self.tokens.numbers[i as usize]) } else { None };
+            if length.is_some() {
+                self.bump();
+            }
             self.expect(RBracket)?;
-            ty = self.wrap_ty(lo, ty, TyKind::Array);
+            let item = self.ast.types.add(ty);
+            let kind = length.map_or(TyKind::Array(item), |length| TyKind::Fixed(item, length));
+            ty = TyExpr { kind, span: self.since(lo) };
         }
         Ok(ty)
     }

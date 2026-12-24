@@ -263,6 +263,32 @@ last.push(4)
 Borrows are kept in variables, and in the fields of a [`ref struct`](#structs-that-borrow). Arrays and other structs never
 have any.
 
+## Arrays of a fixed length
+
+`T[4]` has room for exactly four items, and stores them in place: in the variable, or in the struct that has it as a
+field. It needs no memory of its own.
+
+```ts
+struct Matrix { cells: f32[4] }
+
+let buffer: u8[4096]             // zeros
+buffer[7] = 65
+const unit: Matrix = { cells: [1, 0, 0, 1] }
+print(buffer.slice(6, 9))        // [0, 65, 0]
+print(unit.cells.length)         // 4
+```
+
+- Without a value, numbers are 0 and a `bool` is `false`. Of other types, all items have to be given.
+- An index that is known when the program is compiled is checked then: `buffer[4096]` is an error. Others are checked
+  when the program runs, as for any array.
+- It can be passed to whatever only reads a `T[]`, and has the methods that only read. It cannot grow or shrink, so
+  there is no `push`, and no `sort`, which works on the memory of an array.
+- `T[4]` and `T[5]` are different types. A function cannot be generic over the length; let it take a `T[]`.
+- As a whole, it moves like a struct. Give a function `mut cells: i64[8]` to have it fill one.
+
+One takes at most 64 KiB, a quarter of the stack of a [light task](#light-tasks). A program whose stack is full ends, and
+never writes past it. JavaScript has nothing like this: even a `Uint8Array` is an object with memory elsewhere.
+
 ## Structs
 
 ```ts
