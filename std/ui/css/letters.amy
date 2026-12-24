@@ -1,0 +1,72 @@
+//! Upper and lower case, for `text-transform`.
+// ponytail: Latin, Greek and Cyrillic with their plain pairs. The rest of Unicode needs its tables, and languages that
+// have rules of their own, such as Turkish, need to be known.
+
+function upperOf(c: i64): i64 {
+  if (c < 128) return c >= 97 && c <= 122 ? c - 32 : c;
+  if (c >= 0xe0 && c <= 0xfe && c != 0xf7) return c - 32;
+  if (c == 0xff) return 0x178;
+  if (isPaired(c)) return (c & 1) == 1 ? c - 1 : c;
+  if (c >= 0x139 && c <= 0x148 || c >= 0x179 && c <= 0x17e) return (c & 1) == 0 ? c - 1 : c;
+  if (c == 0x3c2) return 0x3a3;
+  if (c >= 0x3b1 && c <= 0x3cb) return c - 32;
+  if (c == 0x3ac) return 0x386;
+  if (c >= 0x3ad && c <= 0x3af) return c - 37;
+  if (c == 0x3cc) return 0x38c;
+  if (c == 0x3cd || c == 0x3ce) return c - 63;
+  if (c >= 0x430 && c <= 0x44f) return c - 32;
+  return c >= 0x450 && c <= 0x45f ? c - 80 : c;
+}
+function lowerOf(c: i64): i64 {
+  if (c < 128) return c >= 65 && c <= 90 ? c + 32 : c;
+  if (c >= 0xc0 && c <= 0xde && c != 0xd7) return c + 32;
+  if (c == 0x178) return 0xff;
+  if (isPaired(c)) return c | 1;
+  if (c >= 0x139 && c <= 0x148 || c >= 0x179 && c <= 0x17e) return (c & 1) == 1 ? c + 1 : c;
+  if (c >= 0x391 && c <= 0x3ab) return c + 32;
+  if (c == 0x386) return 0x3ac;
+  if (c >= 0x388 && c <= 0x38a) return c + 37;
+  if (c == 0x38c) return 0x3cc;
+  if (c == 0x38e || c == 0x38f) return c + 63;
+  if (c >= 0x410 && c <= 0x42f) return c + 32;
+  return c >= 0x400 && c <= 0x40f ? c + 80 : c;
+}
+/// Letters whose large form comes right before the small one, with an even number.
+function isPaired(c: i64): bool {
+  return c >= 0x100 && c <= 0x137 && c != 0x130 && c != 0x131 || c >= 0x14a && c <= 0x177 || c >= 0x460 && c <= 0x481 || c >= 0x48a && c <= 0x4bf || c >= 0x4d0 && c <= 0x52f || c >= 0x1e00 && c <= 0x1e95 || c >= 0x1ea0 && c <= 0x1eff;
+}
+
+function add(mut made: string, byte: i64) { unsafe { made._add(1)[0] = byte as u8; } }
+
+/// How letters change: all large, all small, or the first of each word large.
+export const LARGE = 1;
+export const SMALL = 2;
+export const FIRST = 3;
+
+export function changed(text: string, how: i64): string {
+  let made = "";
+  let inWord = false;
+  let at = 0;
+  while (at < text.length) {
+    const first = text[at] as i64;
+    let size = first < 128 ? 1 : first < 224 ? 2 : first < 240 ? 3 : 4;
+    if (at + size > text.length) size = 1;
+    let c = first;
+    if (size == 2) c = (first & 31) << 6 | text[at + 1] as i64 & 63;
+    else if (size == 3) c = (first & 15) << 12 | (text[at + 1] as i64 & 63) << 6 | text[at + 2] as i64 & 63;
+    const letter = c >= 128 || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 39;
+    if (size == 4) { for (let i = 0; i < 4; i++) add(mut made, text[at + i] as i64); }
+    else if (c == 0xdf && how == LARGE) { add(mut made, 83); add(mut made, 83); }
+    else {
+      // The last sigma of a word has a form of its own.
+      const last = c == 0x3a3 && inWord && (at + 2 >= text.length || text[at + 2] < 128 && lowerOf(text[at + 2] as i64) < 97);
+      const now = how == SMALL ? (last ? 0x3c2 : lowerOf(c)) : how == LARGE || !inWord ? upperOf(c) : c;
+      if (now < 128) add(mut made, now);
+      else if (now < 2048) { add(mut made, 192 | now >> 6); add(mut made, 128 | now & 63); }
+      else { add(mut made, 224 | now >> 12); add(mut made, 128 | now >> 6 & 63); add(mut made, 128 | now & 63); }
+    }
+    inWord = letter;
+    at += size;
+  }
+  return made;
+}

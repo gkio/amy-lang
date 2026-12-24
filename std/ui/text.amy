@@ -39,6 +39,9 @@ export struct Paragraph {
   baseline: f64 = 0.0
 }
 
+/// What only a sheet can say about letters. `families` are names with line breaks between them, the best one first.
+export struct Face { families: string, weight: f64, italic: bool, spacing: f64 }
+
 /// What a system is asked to shape.
 export struct Shaping {
   text: Ptr<u8>
@@ -50,6 +53,9 @@ export struct Shaping {
   room: f64
   /// What the function of the system knows about fonts.
   fonts: Ptr<u8>
+  /// Or null. Then it counts instead of `bold`, and `mono` if it has families.
+  face: Ptr<Face> = null
+  faceNumber: i64 = 0
 }
 
 /// What a glyph looks like, as the system draws it.
@@ -77,6 +83,8 @@ export const NO_LIMIT = 1000000000.0;
 const PATIENCE = 120;
 
 export struct Texts {
+  /// Number 0 is none.
+  faces: Face[] = []
   items: Paragraph[] = []
   places: Map<i64, i64>
   /// The function of the system that shapes, and what it knows about fonts.
@@ -89,9 +97,18 @@ export struct Texts {
   /// Goes up when the numbers of paragraphs stand for others.
   era: i64 = 0
 
+  mut face(wanted: Face): i64 {
+    for (let i = 0; i < this.faces.length; i++) {
+      const own = this.faces[i];
+      if (own.weight == wanted.weight && own.italic == wanted.italic && own.spacing == wanted.spacing && own.families == wanted.families) return i + 1;
+    }
+    this.faces.push({ families: wanted.families.clone(), weight: wanted.weight, italic: wanted.italic, spacing: wanted.spacing });
+    return this.faces.length;
+  }
+
   /// The number of the paragraph with this text and look.
-  mut find(text: string, size: f64, bold: bool, mono: bool, room: f64): i64 {
-    const look = (size * 64.0) as i64 * 4 + (bold ? 2 : 0) + (mono ? 1 : 0);
+  mut find(text: string, size: f64, bold: bool, mono: bool, room: f64, face: i64 = 0): i64 {
+    const look = ((size * 64.0) as i64 * 4 + (bold ? 2 : 0) + (mono ? 1 : 0)) ^ face << 40;
     const key = (text._hash() as i64 ^ look * 0x1e3779b97f4a7c15) + (room * 8.0) as i64 * 0x3f58476d1ce4e5b9;
     const known = this.places.get(key);
     if (known != null) {
@@ -102,7 +119,8 @@ export struct Texts {
     let paragraph: Paragraph = { key: key, used: this.now };
     const bytes = text._bytes;
     unsafe {
-      const wanted: Shaping = { text: bytes._items, length: bytes.length, size: size, bold: bold, mono: mono, room: room, fonts: this.fonts };
+      // For the system, a font of size 0 is one of the usual size.
+      const wanted: Shaping = { text: bytes._items, length: size > 0.0 ? bytes.length : 0, size: size > 0.0 ? size : 0.01, bold: bold, mono: mono, room: room, fonts: this.fonts, face: face == 0 ? null : __address(this.faces[face - 1]), faceNumber: face };
       amy_shape(this.shape, __address(wanted), __address(paragraph));
     }
     this.shaped += 1;

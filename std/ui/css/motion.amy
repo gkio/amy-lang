@@ -1,0 +1,546 @@
+//! What moves: `transition`, `animation` and `@keyframes`. A node whose style says so has a `Mover`. It knows where every
+//! change began, and makes a style of its own for each picture. All other nodes never come here.
+import { corner, declare, finish, isInherited, shown, side, take } from "ui/css/apply";
+import { Prop, covers } from "ui/css/property";
+import { exact, word } from "ui/css/scan";
+import { Css, resolve } from "ui/css/sheet";
+import { CURRENT, Limit, NONE, POINTS, Size, Span, Styled, copyOf } from "ui/css/style";
+import { Ease, Pool, Shade, Step, Sum, Track, TrackKind, Value, What, eased, px, sumOf } from "ui/css/value";
+import { Ui } from "ui/state";
+import { Theme, opacity } from "ui/theme";
+import { join } from "ui/tree";
+import { abs, ceil, exp, floor, log, max, min, round } from "math";
+
+/// A property on its way from one value to another. A way back that begins in the middle takes only a `share` of the time.
+struct Run { prop: Prop, began: i64, waits: f64, lasts: f64, ease: Ease, share: f64 }
+/// The style at one place of `@keyframes`, and which properties count there.
+struct Scene { at: f64, style: Styled, props: Prop[] = [] }
+/// One animation of a node. While it is paused, `held` is how far it is, and otherwise -1.
+struct Play { name: i64, began: i64, held: i64 = -1, look: i64 = -1, since: i64 = -1, scenes: Scene[] = [], props: Prop[] = [] }
+
+struct Mover {
+  id: i64
+  pass: i64
+  /// The number of the style that it makes, as long as nothing was forgotten since.
+  place: i64 = -1
+  since: i64 = -1
+  /// Where the runs began, where they go, and where they would go if they turned back.
+  start: Styled
+  goal: Styled
+  back: Styled
+  runs: Run[] = []
+  plays: Play[] = []
+}
+
+/// Items in one of the lists of the sheet for what is between two values. They are used again for later pictures, unless
+/// a run began at them.
+struct Room { kind: i64, from: i64, count: i64, pass: i64, id: i64, held: bool = false }
+const SHADES = 0;
+const STEPS = 1;
+const VALUES = 2;
+const TRACKS = 3;
+const SUMS = 4;
+
+/// The name of a step between two lists of functions that have nothing in common: `a` and `b` are the lists.
+export const MIDWAY = word("--midway");
+
+export struct Motions {
+  movers: Mover[] = []
+  /// All that can change, once something did.
+  props: Prop[] = []
+  rooms: Room[] = []
+  /// Numbers of styles that no mover needs any more.
+  free: i64[] = []
+  /// The styles that were forgotten in this pass.
+  older: Styled[] = []
+  /// The pass before this one, this one, and the first one since styles were forgotten.
+  last: i64 = -1
+  pass: i64 = 0
+  since: i64 = 0
+}
+
+/// Call it before the styles of a pass are found.
+export function begin(mut own: Motions, pass: i64) { own.last = own.pass; own.pass = pass; }
+
+/// Call it when all of them are found: whoever stopped or is gone needs nothing any more.
+export function end(mut own: Motions, mut ui: Ui) {
+  own.older.clear();
+  for (let k = own.movers.length - 1; k >= 0; k--) {
+    const id = own.movers[k].id;
+    const gone = own.movers[k].pass != own.pass;
+    if (gone || own.movers[k].runs.length == 0) for (mut room of own.rooms) if (room.id == id) room.held = false;
+    if (!gone && (own.movers[k].runs.length > 0 || own.movers[k].plays.length > 0)) continue;
+    if (own.movers[k].place >= 0 && own.movers[k].since == own.since) own.free.push(own.movers[k].place);
+    own.movers.swap(k, own.movers.length - 1);
+    own.movers.pop();
+    if (k < own.movers.length) { const slot = ui.slots.find(own.movers[k].id); if (slot >= 0) ui.slots.items[slot].mover = k; }
+  }
+}
+
+/// The number of the style that a node shows now, while `at` is the one that it will have in the end. `outer` is the one
+/// around it.
+export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut limits: Limit[], initial: Styled, mut ui: Ui, i: i64, at: i64, outer: i64): i64 {
+  // The identity of a window is not that of its slot.
+  const id = i == 0 ? join(0, 1) : ui.trees[1].nodes[i].id;
+  const place = ui.trees[1].nodes[i].slot;
+  const known = ui.slots.items[place].dressed == own.last ? ui.slots.items[place].look : -1;
+  ui.slots.items[place].look = at;
+  ui.slots.items[place].dressed = own.pass;
+  let k = ui.slots.items[place].mover;
+  if (k >= own.movers.length || k >= 0 && (own.movers[k].id != id || known < 0)) k = -1;
+  const kept = own.last >= own.since;
+  const changes = styles[at].transitionTime.to > 0;
+  if (k < 0 && styles[at].animation.to == 0 && (!changes || known < 0 || known == at && kept)) return at;
+
+  const now = ui.time;
+  if (k < 0) {
+    const old = known < 0 || !kept && known >= own.older.length ? copyOf(styles[at]) : copyOf(kept ? styles[known] : own.older[known]);
+    k = own.movers.length;
+    own.movers.push({ id, pass: own.pass, start: copyOf(old), back: copyOf(old), goal: old });
+    ui.slots.items[place].mover = k;
+  }
+  own.movers[k].pass = own.pass;
+  if (ui.still) own.movers[k].runs.clear();
+  else if (!alike(own.movers[k].goal, styles[at])) change(own, css, k, copyOf(styles[at]), now);
+  own.movers[k].goal = copyOf(styles[at]);
+  play(own, css, styles, limits, initial, ui.themes[ui.trees[1].nodes[i].theme], k, at, outer, now);
+
+  let made = copyOf(styles[at]);
+  made.like = at;
+  let any = false;
+  // Animations first: a change that somebody caused is above them.
+  for (let n = styles[at].animation.from; n < styles[at].animation.to; n++) if (perform(own, css, ui, made, k, at, n, now)) any = true;
+  for (let r = 0; r < own.movers[k].runs.length; r++) {
+    const run = own.movers[k].runs[r];
+    const share = shareOf(css.pool, run, now);
+    if (share >= 1.0 && gone(run, now) >= run.lasts) { own.movers[k].runs.swap(r, own.movers[k].runs.length - 1); own.movers[k].runs.pop(); r -= 1; continue; }
+    between(own, css.pool, id, run.prop, made, copyOf(own.movers[k].start), copyOf(own.movers[k].goal), share);
+    note(made, run.prop, join(run.began, (share * 1.0e9) as i64));
+    ui.lively = true;
+    any = true;
+  }
+  if (!any) return at;
+  if (own.movers[k].place < 0 || own.movers[k].since != own.since) {
+    own.movers[k].since = own.since;
+    const free = own.free.pop();
+    if (free == null) { own.movers[k].place = styles.length; styles.push(made); return styles.length - 1; }
+    own.movers[k].place = free;
+  }
+  styles[own.movers[k].place] = made;
+  return own.movers[k].place;
+}
+
+/// Tells the layout and what is inside that they have to look at this style again.
+function note(mut made: Styled, prop: Prop, key: i64) {
+  const all = join(key, prop as i64);
+  if (!isPaint(prop)) made.like = join(made.like, all);
+  if (isInherited(prop)) made.heirs = join(made.heirs, all);
+}
+
+/// Whether a property changes nothing about where things are.
+function isPaint(prop: Prop): bool {
+  switch (prop) {
+    case Prop.ZIndex: case Prop.BorderTopColor: case Prop.BorderRightColor: case Prop.BorderBottomColor: case Prop.BorderLeftColor: case Prop.CornerTopLeft: case Prop.CornerTopRight:
+    case Prop.CornerBottomRight: case Prop.CornerBottomLeft: case Prop.Color: case Prop.Background: case Prop.Images: case Prop.ImagePlace: case Prop.ImageSize: case Prop.ImageRepeat:
+    case Prop.Shadow: case Prop.Opacity: case Prop.Transform: case Prop.Translate: case Prop.Rotate: case Prop.Scale: case Prop.Origin: case Prop.OutlineWidth: case Prop.OutlineStyle:
+    case Prop.OutlineColor: case Prop.OutlineOffset: case Prop.Filter: case Prop.Backdrop: case Prop.Cursor: case Prop.Events: case Prop.Accent: case Prop.Caret: case Prop.Lines:
+    case Prop.LineColor: case Prop.LineStyle: case Prop.LineThick: case Prop.LineOffset: case Prop.TextShadow: return true;
+    default: return false;
+  }
+}
+
+// ---- transition ----
+
+/// Milliseconds since the run began, without its delay.
+function gone(run: Run, now: i64): f64 { return (now - run.began) as f64 / 1000000.0 - run.waits; }
+function shareOf(pool: Pool, run: Run, now: i64): f64 {
+  const time = gone(run, now);
+  return time <= 0.0 ? 0.0 : time >= run.lasts ? 1.0 : eased(pool, run.ease, time / run.lasts);
+}
+
+function alike(a: Styled, b: Styled): bool { unsafe { return memcmp(__address(a) as Ptr<u8>, __address(b) as Ptr<u8>, __size<Styled>()) == 0; } }
+/// Whether two styles have the same value for a property.
+function same(prop: Prop, a: Styled, b: Styled): bool {
+  let other = copyOf(a);
+  take(prop, false, other, b);
+  return alike(a, other);
+}
+
+/// Begins a run for everything that is different now and that `transition` is about.
+function change(mut own: Motions, mut css: Css, k: i64, goal: Styled, now: i64) {
+  const id = own.movers[k].id;
+  const old = copyOf(own.movers[k].goal);
+  // What it looks like at this moment.
+  let from = copyOf(old);
+  for (let r = 0; r < own.movers[k].runs.length; r++) {
+    const run = own.movers[k].runs[r];
+    between(own, css.pool, id, run.prop, from, copyOf(own.movers[k].start), copyOf(old), shareOf(css.pool, run, now));
+  }
+  // For each property, the last entry that has it counts.
+  let chosen: i64[] = [];
+  while (chosen.length <= Prop.Ignored as i64) chosen.push(-1);
+  const names = goal.transition;
+  if (goal.transitionTime.to > 0 && old.display != NONE) {
+    if (names.to == 0) for (let p = 0; p < chosen.length; p++) chosen[p] = 0;
+    for (let n = names.from; n < names.to; n++) for (const prop of covers(css.known, css.pool.changes[n].name)) chosen[prop as i64] = n - names.from;
+  }
+  if (own.props.length == 0) own.props = covers(css.known, word("all"));
+  for (let p = 0; p < own.props.length; p++) {
+    const prop = own.props[p];
+    if (same(prop, old, goal)) continue;
+    let r = 0;
+    while (r < own.movers[k].runs.length && own.movers[k].runs[r].prop != prop) r += 1;
+    const runs = r < own.movers[k].runs.length;
+    const n = chosen[prop as i64];
+    let probe = copyOf(goal);
+    const change = (span: Span): i64 => span.from + n % (span.to - span.from);
+    let lasts = n < 0 ? 0.0 : max(css.pool.changes[change(goal.transitionTime)].lasts, 0.0);
+    let waits = n < 0 || goal.transitionDelay.to == 0 ? 0.0 : css.pool.changes[change(goal.transitionDelay)].waits;
+    if (n < 0 || lasts + waits <= 0.0 || !between(own, css.pool, id, prop, probe, from, goal, 0.5)) {
+      if (runs) { own.movers[k].runs.swap(r, own.movers[k].runs.length - 1); own.movers[k].runs.pop(); }
+      continue;
+    }
+    let share = 1.0;
+    if (runs && same(prop, own.movers[k].back, goal)) {
+      const run = own.movers[k].runs[r];
+      share = min(max(abs(shareOf(css.pool, run, now)) * run.share + 1.0 - run.share, 0.0), 1.0);
+      lasts *= share;
+      if (waits < 0.0) waits *= share;
+      take(prop, false, own.movers[k].back, old);
+    } else take(prop, false, own.movers[k].back, from);
+    // Where it is now has to stay as it is until the run is over.
+    if (runs) for (mut room of own.rooms) if (room.id == id) room.held = true;
+    take(prop, false, own.movers[k].start, from);
+    const ease: Ease = goal.transitionEase.to == 0 ? css.pool.changes[change(goal.transitionTime)].ease : css.pool.changes[change(goal.transitionEase)].ease;
+    if (runs) own.movers[k].runs[r] = { prop, began: now, waits, lasts, ease, share };
+    else own.movers[k].runs.push({ prop, began: now, waits, lasts, ease, share });
+  }
+}
+
+// ---- animation ----
+
+/// Begins the animations that a style has and that do not run yet, and ends the others.
+function play(mut own: Motions, mut css: Css, styles: Styled[], mut limits: Limit[], initial: Styled, theme: Theme, k: i64, at: i64, outer: i64, now: i64) {
+  const names = styles[at].animation;
+  for (let j = own.movers[k].plays.length - 1; j >= 0; j--) {
+    let is = false;
+    for (let n = names.from; n < names.to; n++) if (css.pool.motions[n].name == own.movers[k].plays[j].name) is = true;
+    if (!is) { own.movers[k].plays.swap(j, own.movers[k].plays.length - 1); own.movers[k].plays.pop(); }
+  }
+  for (let n = names.from; n < names.to; n++) {
+    const name = css.pool.motions[n].name;
+    let frames: Span = {};
+    for (const each of css.motions) if (each.name == name) frames = { from: each.from, to: each.to };
+    if (frames.to == 0) continue;
+    let j = 0;
+    while (j < own.movers[k].plays.length && own.movers[k].plays[j].name != name) j += 1;
+    if (j == own.movers[k].plays.length) own.movers[k].plays.push({ name, began: now });
+    mut play = own.movers[k].plays[j];
+    if (play.look == at && play.since == own.since) continue;
+    play.look = at;
+    play.since = own.since;
+    play.scenes.clear();
+    play.props.clear();
+    for (let f = frames.from; f < frames.to; f++) {
+      const frame = css.frames[f];
+      let scene: Scene = { at: frame.at, style: copyOf(styles[at]) };
+      for (let round = 0; round < 2; round++) for (let s = frame.from; s < frame.to; s++) {
+        if (css.said[s].important) continue;
+        declare(css, limits, initial, scene.style, styles[outer], styles[at], s, round == 0);
+        if (round == 1) continue;
+        if (css.said[s].prop != Prop.Later) { add(scene.props, css.said[s].prop); add(play.props, css.said[s].prop); continue; }
+        const span = css.spans[resolve(css, s, styles[at].names)];
+        for (let d = span.from; d < span.to; d++) { add(scene.props, css.said[d].prop); add(play.props, css.said[d].prop); }
+      }
+      colors(scene.style, theme);
+      finish(scene.style);
+      play.scenes.push(scene);
+    }
+  }
+}
+
+function add(mut list: Prop[], n: Prop) { if (list.indexOf(n) == null) list.push(n); }
+
+/// Words of the system for colors, with what the theme has for them.
+export function colors(mut own: Styled, theme: Theme) {
+  own.color = shown(theme, own.color);
+  own.background = shown(theme, own.background);
+  own.outline = shown(theme, own.outline);
+  own.accent = shown(theme, own.accent);
+  own.caret = shown(theme, own.caret);
+  own.lineColor = shown(theme, own.lineColor);
+  for (let i = 0; i < 4; i++) own.borders[i] = shown(theme, own.borders[i]);
+}
+
+/// Puts what one animation says at this moment into a style. Returns whether it says something.
+function perform(mut own: Motions, mut css: Css, mut ui: Ui, mut made: Styled, k: i64, at: i64, n: i64, now: i64): bool {
+  const name = css.pool.motions[n].name;
+  let j = 0;
+  while (j < own.movers[k].plays.length && own.movers[k].plays[j].name != name) j += 1;
+  if (j == own.movers[k].plays.length) return false;
+  const nth = n - made.animation.from;
+  // Lists that are shorter than that of the names begin again. Without one, `which` is whatever is usual.
+  let which: i64[6] = [-1, -1, -1, -1, -1, -1];
+  for (let i = 0; i < 6; i++) { const list = made.playing[i]; if (list.to > 0) which[i] = list.from + nth % (list.to - list.from); }
+  const [lasts, waits] = [which[TIME] < 0 ? 0.0 : css.pool.motions[which[TIME]].lasts, which[DELAY] < 0 ? 0.0 : css.pool.motions[which[DELAY]].waits];
+  const count = which[COUNT] < 0 ? 1.0 : css.pool.motions[which[COUNT]].count;
+  const [way, fill] = [which[WAY] < 0 ? 0 : css.pool.motions[which[WAY]].direction, which[FILL] < 0 ? 0 : css.pool.motions[which[FILL]].fill];
+
+  // How long it runs already.
+  const stands = made.paused || css.pool.motions[n].paused;
+  if (stands && own.movers[k].plays[j].held < 0) own.movers[k].plays[j].held = now - own.movers[k].plays[j].began;
+  if (!stands && own.movers[k].plays[j].held >= 0) { own.movers[k].plays[j].began = now - own.movers[k].plays[j].held; own.movers[k].plays[j].held = -1; }
+  let time = (stands ? own.movers[k].plays[j].held : now - own.movers[k].plays[j].began) as f64 / 1000000.0 - waits;
+  // Where nothing moves, everything is at its end, or at the beginning if there is no end.
+  if (ui.still && !stands) time = count < 0.0 ? 0.0 : lasts * count;
+  const all = count < 0.0 ? 1.0e300 : lasts * count;
+  if (!stands && !ui.still && time < all) ui.lively = true;
+  if (time < 0.0 && fill < 2 || time >= all && (fill & 1) == 0) return false;
+  let turn = 0.0;
+  let place = 0.0;
+  if (time >= all) {
+    turn = max(ceil(count) - 1.0, 0.0);
+    place = count - turn;
+  } else if (time > 0.0) {
+    turn = floor(time / lasts);
+    place = time / lasts - turn;
+  }
+  const odd = turn as i64 % 2 == 1;
+  if (way == 1 || way == 2 && odd || way == 3 && !odd) place = 1.0 - place;
+
+  const base = copyOf(own.movers[k].goal);
+  const id = own.movers[k].id;
+  let any = false;
+  for (let p = 0; p < own.movers[k].plays[j].props.length; p++) {
+    const prop = own.movers[k].plays[j].props[p];
+    if (prop == Prop.AnimationEase) continue;
+    // The scenes with this property before and after this moment.
+    let [low, high] = [-1, -1];
+    for (let s = 0; s < own.movers[k].plays[j].scenes.length; s++) {
+      if (own.movers[k].plays[j].scenes[s].props.indexOf(prop) == null) continue;
+      const there = own.movers[k].plays[j].scenes[s].at;
+      if (there <= place) low = s;
+      else if (high < 0 || there == own.movers[k].plays[j].scenes[high].at) high = s;
+    }
+    const [from, to] = [low < 0 ? 0.0 : own.movers[k].plays[j].scenes[low].at, high < 0 ? 1.0 : own.movers[k].plays[j].scenes[high].at];
+    const a = low < 0 ? copyOf(base) : copyOf(own.movers[k].plays[j].scenes[low].style);
+    const b = high < 0 ? (from >= 1.0 ? copyOf(a) : copyOf(base)) : copyOf(own.movers[k].plays[j].scenes[high].style);
+    // A scene can have a curve of its own for the way to the next one.
+    let ease = css.pool.motions[which[EASE] < 0 ? n : which[EASE]].ease;
+    if (low >= 0 && own.movers[k].plays[j].scenes[low].props.indexOf(Prop.AnimationEase) != null) ease = css.pool.motions[a.playing[EASE].from].ease;
+    const share = to <= from ? 0.0 : eased(css.pool, ease, (place - from) / (to - from));
+    between(own, css.pool, id, prop, made, a, b, share);
+    note(made, prop, join(join(name, low * 1000 + high), (share * 1.0e9) as i64));
+    any = true;
+  }
+  return any;
+}
+
+/// The places in `Styled.playing`.
+const TIME = 0;
+const DELAY = 1;
+const EASE = 2;
+const COUNT = 3;
+const WAY = 4;
+const FILL = 5;
+
+// ---- between two values ----
+
+/// Puts the value into `made` that is at `t` between those of two styles. If there is nothing between them, it is one of
+/// both, and the result is false.
+function between(mut own: Motions, mut pool: Pool, id: i64, prop: Prop, mut made: Styled, a: Styled, b: Styled, t: f64): bool {
+  const mid = (x: f64, y: f64): f64 => x + (y - x) * t;
+  const size = (x: Size, y: Size): Size => ({ points: mid(x.points, y.points), part: mid(x.part, y.part), by: POINTS });
+  const fits = (x: Size, y: Size): bool => x.by == POINTS && y.by == POINTS;
+  switch (prop) {
+    case Prop.Top: case Prop.Right: case Prop.Bottom: case Prop.Left: { const i = side(prop, Prop.Top, false); if (fits(a.inset[i], b.inset[i])) { made.inset[i] = size(a.inset[i], b.inset[i]); return true; } }
+    case Prop.MarginTop: case Prop.MarginRight: case Prop.MarginBottom: case Prop.MarginLeft: { const i = side(prop, Prop.MarginTop, false); if (fits(a.margin[i], b.margin[i])) { made.margin[i] = size(a.margin[i], b.margin[i]); return true; } }
+    case Prop.PaddingTop: case Prop.PaddingRight: case Prop.PaddingBottom: case Prop.PaddingLeft: { const i = side(prop, Prop.PaddingTop, false); if (fits(a.padding[i], b.padding[i])) { made.padding[i] = notBelow(size(a.padding[i], b.padding[i])); return true; } }
+    case Prop.BorderTopWidth: case Prop.BorderRightWidth: case Prop.BorderBottomWidth: case Prop.BorderLeftWidth: { const i = side(prop, Prop.BorderTopWidth, false); made.border[i] = max(mid(a.border[i], b.border[i]), 0.0); return true; }
+    case Prop.BorderTopColor: case Prop.BorderRightColor: case Prop.BorderBottomColor: case Prop.BorderLeftColor: { const i = side(prop, Prop.BorderTopColor, false); made.borders[i] = tint(a.borders[i], b.borders[i], t); return true; }
+    case Prop.CornerTopLeft: case Prop.CornerTopRight: case Prop.CornerBottomRight: case Prop.CornerBottomLeft: { const i = corner(prop, false); if (fits(a.corners[i], b.corners[i])) { made.corners[i] = notBelow(size(a.corners[i], b.corners[i])); return true; } }
+    case Prop.Width: if (fits(a.size[0], b.size[0])) { made.size[0] = notBelow(size(a.size[0], b.size[0])); return true; }
+    case Prop.Height: if (fits(a.size[1], b.size[1])) { made.size[1] = notBelow(size(a.size[1], b.size[1])); return true; }
+    case Prop.MinWidth: if (fits(a.least[0], b.least[0])) { made.least[0] = notBelow(size(a.least[0], b.least[0])); return true; }
+    case Prop.MinHeight: if (fits(a.least[1], b.least[1])) { made.least[1] = notBelow(size(a.least[1], b.least[1])); return true; }
+    case Prop.MaxWidth: if (fits(a.most[0], b.most[0])) { made.most[0] = notBelow(size(a.most[0], b.most[0])); return true; }
+    case Prop.MaxHeight: if (fits(a.most[1], b.most[1])) { made.most[1] = notBelow(size(a.most[1], b.most[1])); return true; }
+    case Prop.Basis: if (fits(a.basis, b.basis)) { made.basis = notBelow(size(a.basis, b.basis)); return true; }
+    case Prop.ColumnGap: if (fits(a.gap[0], b.gap[0])) { made.gap[0] = notBelow(size(a.gap[0], b.gap[0])); return true; }
+    case Prop.RowGap: if (fits(a.gap[1], b.gap[1])) { made.gap[1] = notBelow(size(a.gap[1], b.gap[1])); return true; }
+    case Prop.LineHeight: if (fits(a.lineHeight, b.lineHeight)) { made.lineHeight = notBelow(size(a.lineHeight, b.lineHeight)); return true; }
+    case Prop.Translate: if (fits(a.move[0], b.move[0]) && fits(a.move[1], b.move[1])) { for (let i = 0; i < 2; i++) made.move[i] = size(a.move[i], b.move[i]); return true; }
+    case Prop.Origin: if (fits(a.origin[0], b.origin[0]) && fits(a.origin[1], b.origin[1])) { for (let i = 0; i < 2; i++) made.origin[i] = size(a.origin[i], b.origin[i]); return true; }
+    case Prop.Scale: { for (let i = 0; i < 2; i++) made.scale[i] = mid(a.scale[i], b.scale[i]); return true; }
+    case Prop.Rotate: { made.turn = mid(a.turn, b.turn); return true; }
+    case Prop.Opacity: { made.opacity = min(max(mid(a.opacity, b.opacity), 0.0), 1.0); return true; }
+    case Prop.Grow: { made.grow = max(mid(a.grow, b.grow), 0.0); return true; }
+    case Prop.Shrink: { made.shrink = max(mid(a.shrink, b.shrink), 0.0); return true; }
+    case Prop.AspectRatio: if (a.aspect > 0.0 && b.aspect > 0.0) { made.aspect = exp(mid(log(a.aspect), log(b.aspect))); return true; }
+    case Prop.ZIndex: if (a.layered && b.layered) { made.z = round(mid(a.z as f64, b.z as f64)) as i64; made.layered = true; return true; }
+    case Prop.Order: { made.order = round(mid(a.order as f64, b.order as f64)) as i64; return true; }
+    case Prop.Color: { made.color = tint(a.color, b.color, t); return true; }
+    case Prop.Background: { made.background = tint(a.background, b.background, t); return true; }
+    case Prop.OutlineColor: { made.outline = tint(a.outline, b.outline, t); return true; }
+    case Prop.LineColor: { made.lineColor = tint(a.lineColor, b.lineColor, t); return true; }
+    case Prop.Caret: if (a.caret >= 0 && b.caret >= 0) { made.caret = tint(a.caret, b.caret, t); return true; }
+    case Prop.Accent: if (a.accent >= 0 && b.accent >= 0) { made.accent = tint(a.accent, b.accent, t); return true; }
+    case Prop.OutlineWidth: { made.outlineWidth = max(mid(a.outlineWidth, b.outlineWidth), 0.0); return true; }
+    case Prop.OutlineOffset: { made.outlineOffset = mid(a.outlineOffset, b.outlineOffset); return true; }
+    case Prop.LineThick: if (a.lineThick >= 0.0 && b.lineThick >= 0.0) { made.lineThick = max(mid(a.lineThick, b.lineThick), 0.0); return true; }
+    case Prop.FontSize: { made.fontSize = max(mid(a.fontSize, b.fontSize), 0.0); return true; }
+    // Each weight and each distance is a font of its own, so there are only so many between two.
+    case Prop.FontWeight: { made.weight = min(max(round(mid(a.weight, b.weight) / 100.0) * 100.0, 1.0), 1000.0); return true; }
+    case Prop.Spacing: { made.spacing = round(mid(a.spacing, b.spacing) * 10.0) / 10.0; return true; }
+    case Prop.Shadow: { const list = shadesBetween(own, pool, id, a.shadows, b.shadows, a.color, b.color, t); if (list.from >= 0) { made.shadows = list; return true; } }
+    case Prop.TextShadow: { const list = shadesBetween(own, pool, id, a.textShadows, b.textShadows, a.color, b.color, t); if (list.from >= 0) { made.textShadows = list; return true; } }
+    case Prop.Transform: { made.transform = stepsBetween(own, pool, id, a.transform, b.transform, t); return true; }
+    case Prop.ImagePlace: { const list = valuesBetween(own, pool, id, a.places, b.places, t); if (list.from >= 0) { made.places = list; return true; } }
+    case Prop.ImageSize: { const list = valuesBetween(own, pool, id, a.sizes, b.sizes, t); if (list.from >= 0) { made.sizes = list; return true; } }
+    case Prop.Columns: { const list = tracksBetween(own, pool, id, a.tracks[0], b.tracks[0], t); if (list.from >= 0) { made.tracks[0] = list; return true; } }
+    case Prop.Rows: { const list = tracksBetween(own, pool, id, a.tracks[1], b.tracks[1], t); if (list.from >= 0) { made.tracks[1] = list; return true; } }
+    // Something is there as long as it is on its way.
+    case Prop.Visibility: { made.visible = t <= 0.0 ? a.visible : t >= 1.0 ? b.visible : true; return a.visible != b.visible; }
+    case Prop.Display: { made.display = a.display == NONE && t > 0.0 || b.display != NONE && t >= 0.5 || t >= 1.0 ? b.display : a.display; return false; }
+    default: {}
+  }
+  if (t < 0.5) take(prop, false, made, a); else take(prop, false, made, b);
+  return false;
+}
+
+function notBelow(size: Size): Size { return size.part == 0.0 && size.points < 0.0 ? { by: POINTS } : size; }
+
+/// A color between two. What is more transparent counts less, and no color at all is a transparent one.
+function tint(from: i64, to: i64, t: f64): i64 {
+  if (from == to) return from;
+  const [first, second] = [from < 0 ? 0.0 : opacity(from), to < 0 ? 0.0 : opacity(to)];
+  const all = min(max(first + (second - first) * t, 0.0), 1.0);
+  if (all <= 0.0) return from < 0 || to < 0 ? -1 : 0xff000000;
+  let mixed = (255 - (all * 255.0 + 0.5) as i64) << 24;
+  for (let at = 0; at < 24; at += 8) {
+    const [x, y] = [from < 0 ? 0.0 : ((from >> at) & 255) as f64 * first, to < 0 ? 0.0 : ((to >> at) & 255) as f64 * second];
+    mixed |= (min(max((x + (y - x) * t) / all, 0.0), 255.0) + 0.5) as i64 << at;
+  }
+  return mixed;
+}
+
+/// Items for a list with `count` of them, which are used again once nobody shows them any more.
+function room(mut own: Motions, mut pool: Pool, id: i64, kind: i64, count: i64): Span {
+  for (mut each of own.rooms) if (each.kind == kind && each.count == count && each.pass < own.pass && !each.held) { each.pass = own.pass; each.id = id; return { from: each.from, to: each.from + count }; }
+  let from = 0;
+  const zero = px(0.0);
+  switch (kind) {
+    case SHADES: { from = pool.shades.length; for (let i = 0; i < count; i++) pool.shades.push({ x: zero, y: zero, blur: zero, spread: zero }); }
+    case STEPS: { from = pool.steps.length; for (let i = 0; i < count; i++) pool.steps.push({ name: 0, count: 0, a: zero, b: zero, c: zero, d: zero, e: zero, f: zero }); }
+    case VALUES: { from = pool.values.length; for (let i = 0; i < count; i++) pool.values.push(zero); }
+    case TRACKS: { from = pool.tracks.length; for (let i = 0; i < count; i++) pool.tracks.push({ kind: TrackKind.Size, least: zero, most: zero }); }
+    default: { from = pool.sums.length; for (let i = 0; i < count; i++) pool.sums.push({}); }
+  }
+  own.rooms.push({ kind, from, count, pass: own.pass, id });
+  return { from, to: from + count };
+}
+
+function isLength(value: Value): bool { return value.what as i64 >= What.Px as i64 && value.what as i64 <= What.Sum as i64; }
+
+/// A value between two, or null if there is none.
+function valueBetween(mut own: Motions, mut pool: Pool, id: i64, a: Value, b: Value, t: f64): Value | null {
+  if (a.what == What.Word || b.what == What.Word) return a.what == b.what && a.n == b.n ? a : null;
+  if (a.what == b.what && a.what != What.Sum) return a.what == What.Color ? { what: What.Color, n: tint(a.n, b.n, t) } : { what: a.what, a: a.a + (b.a - a.a) * t };
+  // Zero is the same in every unit.
+  if (a.what != What.Sum && a.a == 0.0 && b.what != What.Sum) return { what: b.what, a: b.a * t };
+  if (b.what != What.Sum && b.a == 0.0 && a.what != What.Sum) return { what: a.what, a: a.a * (1.0 - t) };
+  if (!isLength(a) || !isLength(b)) return null;
+  const [x, y] = [sumOf(pool, a), sumOf(pool, b)];
+  if (x.op != 0 || y.op != 0) return null;
+  const mid = (p: f64, q: f64): f64 => p + (q - p) * t;
+  const place = room(own, pool, id, SUMS, 1).from;
+  pool.sums[place] = { px: mid(x.px, y.px), part: mid(x.part, y.part), em: mid(x.em, y.em), rem: mid(x.rem, y.rem), vw: mid(x.vw, y.vw), vh: mid(x.vh, y.vh), vmin: mid(x.vmin, y.vmin), vmax: mid(x.vmax, y.vmax) };
+  return { what: What.Sum, n: place };
+}
+
+const NOWHERE: Span = { from: -1, to: -1 };
+
+/// If one of two lists of shadows is shorter, the others come out of nothing.
+function shadesBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, inkA: i64, inkB: i64, t: f64): Span {
+  const [first, second] = [a.to - a.from, b.to - b.from];
+  const count = first > second ? first : second;
+  if (count == 0) return a;
+  for (let i = 0; i < first && i < second; i++) if (pool.shades[a.from + i].inside != pool.shades[b.from + i].inside) return NOWHERE;
+  const made = room(own, pool, id, SHADES, count);
+  const zero = px(0.0);
+  for (let i = 0; i < count; i++) {
+    const inside = i < first ? pool.shades[a.from + i].inside : pool.shades[b.from + i].inside;
+    const none: Shade = { x: zero, y: zero, blur: zero, spread: zero, color: -1, inside };
+    const [x, y] = [i < first ? pool.shades[a.from + i] : none, i < second ? pool.shades[b.from + i] : none];
+    const color = tint(x.color == CURRENT ? inkA : x.color, y.color == CURRENT ? inkB : y.color, t);
+    const [left, top] = [valueBetween(own, pool, id, x.x, y.x, t) ?? y.x, valueBetween(own, pool, id, x.y, y.y, t) ?? y.y];
+    const [blur, spread] = [valueBetween(own, pool, id, x.blur, y.blur, t) ?? y.blur, valueBetween(own, pool, id, x.spread, y.spread, t) ?? y.spread];
+    pool.shades[made.from + i] = { x: left, y: top, blur, spread, color: color < 0 ? 0xff000000 : color, inside };
+  }
+  return made;
+}
+
+/// What a function does that does nothing.
+function idle(like: Step): Step {
+  const [zero, one]: Value[2] = [{ what: What.Number, a: 0.0 }, { what: What.Number, a: 1.0 }];
+  const scales = like.name == word("scale") || like.name == word("scalex") || like.name == word("scaley") || like.name == word("scale3d");
+  if (like.name == word("matrix")) return { name: like.name, count: like.count, a: one, b: zero, c: zero, d: one, e: zero, f: zero };
+  return scales ? { name: like.name, count: 2, a: one, b: one, c: one, d: zero, e: zero, f: zero } : { name: like.name, count: like.count, a: zero, b: zero, c: zero, d: zero, e: zero, f: zero };
+}
+
+/// Two lists of the same functions go from value to value. All others are mixed as a whole, once their sizes are known.
+function stepsBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, t: f64): Span {
+  const [first, second] = [a.to - a.from, b.to - b.from];
+  const count = first > second ? first : second;
+  if (count == 0) return a;
+  let same = true;
+  for (let i = 0; i < first && i < second; i++) if (pool.steps[a.from + i].name != pool.steps[b.from + i].name || pool.steps[a.from + i].name == MIDWAY) same = false;
+  if (!same) {
+    const made = room(own, pool, id, STEPS, 1);
+    const zero = px(0.0);
+    pool.steps[made.from] = { name: MIDWAY, count: 1, a: { what: What.List, n: a.from, to: a.to }, b: { what: What.List, n: b.from, to: b.to }, c: { what: What.Number, a: t }, d: zero, e: zero, f: zero };
+    return made;
+  }
+  const made = room(own, pool, id, STEPS, count);
+  for (let i = 0; i < count; i++) {
+    let x = i < first ? pool.steps[a.from + i] : idle(pool.steps[b.from + i]);
+    let y = i < second ? pool.steps[b.from + i] : idle(pool.steps[a.from + i]);
+    // `scale(2)` is the same as `scale(2, 2)`.
+    if (x.name == word("scale")) { if (x.count < 2) { x.b = x.a; x.count = 2; } if (y.count < 2) { y.b = y.a; y.count = 2; } }
+    const from: Value[6] = [x.a, x.b, x.c, x.d, x.e, x.f];
+    let six: Value[6] = [y.a, y.b, y.c, y.d, y.e, y.f];
+    for (let k = 0; k < 6; k++) six[k] = valueBetween(own, pool, id, from[k], six[k], t) ?? six[k];
+    pool.steps[made.from + i] = { name: x.name, count: x.count > y.count ? x.count : y.count, a: six[0], b: six[1], c: six[2], d: six[3], e: six[4], f: six[5] };
+  }
+  return made;
+}
+
+function valuesBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, t: f64): Span {
+  const count = a.to - a.from;
+  if (count == 0 || b.to - b.from != count) return NOWHERE;
+  const made = room(own, pool, id, VALUES, count);
+  for (let i = 0; i < count; i++) {
+    const [x, y] = [pool.values[a.from + i], pool.values[b.from + i]];
+    const value = valueBetween(own, pool, id, x, y, t);
+    if (value == null) return NOWHERE;
+    pool.values[made.from + i] = value;
+  }
+  return made;
+}
+
+/// The same number of columns or rows, one by one: `0fr` to `1fr` opens something as far as it needs.
+function tracksBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, t: f64): Span {
+  const count = a.to - a.from;
+  if (count == 0 || b.to - b.from != count) return NOWHERE;
+  const made = room(own, pool, id, TRACKS, count);
+  for (let i = 0; i < count; i++) {
+    const [x, y] = [pool.tracks[a.from + i], pool.tracks[b.from + i]];
+    if (x.kind != y.kind || x.kind == TrackKind.Fill || x.kind == TrackKind.FitAll) return NOWHERE;
+    pool.tracks[made.from + i] = x;
+    if (x.kind == TrackKind.Name) continue;
+    const [least, most] = [valueBetween(own, pool, id, x.least, y.least, t), valueBetween(own, pool, id, x.most, y.most, t)];
+    if (least == null || most == null) return NOWHERE;
+    pool.tracks[made.from + i] = { kind: x.kind, least, most };
+  }
+  return made;
+}

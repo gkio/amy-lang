@@ -15,8 +15,9 @@ export enum Prop {
   CornerBottomLeft, Width, Height, MinWidth, MinHeight, MaxWidth, MaxHeight, AspectRatio, Direction, Wrap, Grow, Shrink, Basis, JustifyContent, AlignContent,
   AlignItems, JustifyItems, AlignSelf, JustifySelf, RowGap, ColumnGap, Columns, Rows, Areas, AutoColumns, AutoRows, Flow, RowStart, RowEnd, ColumnStart, ColumnEnd,
   Color, Background, Images, ImagePlace, ImageSize, ImageRepeat, Shadow, Opacity, Transform, Translate, Rotate, Scale, Origin, OutlineWidth, OutlineStyle, OutlineColor, OutlineOffset,
-  Filter, Backdrop, Cursor, Events, Accent, Caret, FontSize, FontWeight, FontStyle, Family, LineHeight, Spacing, TextAlign, TextTransform, Lines, LineColor, TextShadow,
-  TextOverflow, WhiteSpace, Clamp, ReadingDirection, Transition, TransitionProperty, TransitionDuration, TransitionDelay, TransitionEase, Animation, AnimationState,
+  Filter, Backdrop, Cursor, Events, Accent, Caret, FontSize, FontWeight, FontStyle, Family, LineHeight, Spacing, TextAlign, TextTransform, Lines, LineColor, LineStyle, LineThick, LineOffset, TextShadow,
+  TextOverflow, WhiteSpace, Clamp, ReadingDirection, Transition, TransitionProperty, TransitionDuration, TransitionDelay, TransitionEase, Animation, AnimationName, AnimationTime,
+  AnimationDelay, AnimationEase, AnimationCount, AnimationWay, AnimationFill, AnimationState,
   ContainerType, ContainerName, Ignored,
 }
 
@@ -79,12 +80,18 @@ const KNOWN: Known[] = [
   { name: "font-family", prop: Prop.Family, takes: Takes.Own }, { name: "line-height", prop: Prop.LineHeight, takes: Takes.Own }, { name: "letter-spacing", prop: Prop.Spacing, takes: Takes.Length, words: "normal" },
   { name: "text-align", prop: Prop.TextAlign, takes: Takes.Word, words: "start end left right center justify match-parent" }, { name: "text-transform", prop: Prop.TextTransform, takes: Takes.Word, words: "none uppercase lowercase capitalize" },
   { name: "text-decoration-line", prop: Prop.Lines, takes: Takes.Own }, { name: "text-decoration-color", prop: Prop.LineColor, takes: Takes.Color },
+  { name: "text-decoration-style", prop: Prop.LineStyle, takes: Takes.Word, words: "solid double dotted dashed wavy" }, { name: "text-decoration-thickness", prop: Prop.LineThick, takes: Takes.Size, words: "auto from-font" },
+  { name: "text-underline-offset", prop: Prop.LineOffset, takes: Takes.Size, words: "auto" },
   { name: "text-shadow", prop: Prop.TextShadow, takes: Takes.Own }, { name: "text-overflow", prop: Prop.TextOverflow, takes: Takes.Word, words: "clip ellipsis" },
   { name: "white-space", prop: Prop.WhiteSpace, takes: Takes.Word, words: "normal nowrap pre pre-wrap pre-line break-spaces" }, { name: "text-wrap", prop: Prop.WhiteSpace, takes: Takes.Word, words: "wrap nowrap balance pretty stable" },
   { name: "-webkit-line-clamp", prop: Prop.Clamp, takes: Takes.Number, words: "none" }, { name: "line-clamp", prop: Prop.Clamp, takes: Takes.Number, words: "none" },
   { name: "direction", prop: Prop.ReadingDirection, takes: Takes.Word, words: "ltr rtl" },
   { name: "transition-property", prop: Prop.TransitionProperty, takes: Takes.Own }, { name: "transition-duration", prop: Prop.TransitionDuration, takes: Takes.Own },
   { name: "transition-delay", prop: Prop.TransitionDelay, takes: Takes.Own }, { name: "transition-timing-function", prop: Prop.TransitionEase, takes: Takes.Own },
+  { name: "animation-name", prop: Prop.AnimationName, takes: Takes.Own }, { name: "animation-duration", prop: Prop.AnimationTime, takes: Takes.Own },
+  { name: "animation-delay", prop: Prop.AnimationDelay, takes: Takes.Own }, { name: "animation-timing-function", prop: Prop.AnimationEase, takes: Takes.Own },
+  { name: "animation-iteration-count", prop: Prop.AnimationCount, takes: Takes.Own }, { name: "animation-direction", prop: Prop.AnimationWay, takes: Takes.Own },
+  { name: "animation-fill-mode", prop: Prop.AnimationFill, takes: Takes.Own },
   { name: "animation-play-state", prop: Prop.AnimationState, takes: Takes.Word, words: "running paused" },
   { name: "container-type", prop: Prop.ContainerType, takes: Takes.Word, words: "normal size inline-size" }, { name: "container-name", prop: Prop.ContainerName, takes: Takes.Own },
   { name: "margin-inline-start", prop: Prop.MarginLeft, takes: Takes.Size, words: "auto", flips: true }, { name: "margin-inline-end", prop: Prop.MarginRight, takes: Takes.Size, words: "auto", flips: true },
@@ -352,6 +359,7 @@ function special(mut pool: Pool, known: Known): Value | null {
       return all == 0 ? null : plainNumber(all as f64);
     }
     case Prop.TransitionProperty: case Prop.TransitionDuration: case Prop.TransitionDelay: case Prop.TransitionEase: return changesOf(pool, prop);
+    case Prop.AnimationName: case Prop.AnimationTime: case Prop.AnimationDelay: case Prop.AnimationEase: case Prop.AnimationCount: case Prop.AnimationWay: case Prop.AnimationFill: return motionsOf(pool, prop);
     case Prop.ContainerName: { const id = own(pool); return id == 0 ? null : wordy(id); }
     default: return null;
   }
@@ -431,7 +439,51 @@ function changesOf(mut pool: Pool, prop: Prop): Value | null {
   return null;
 }
 
+/// The parts of `animation` one by one.
+function motionsOf(mut pool: Pool, prop: Prop): Value | null {
+  if (prop == Prop.AnimationName && says(pool, NONE)) return wordy(NONE);
+  const from = pool.motions.length;
+  while (true) {
+    let made: Motion = { ease: smooth() };
+    switch (prop) {
+      case Prop.AnimationName: {
+        spaces(pool);
+        const token = peek(pool);
+        if (token.kind != Kind.Name && token.kind != Kind.Text) return null;
+        pool.at += 1;
+        made.name = exact(pool.source.slice(token.from, token.to));
+      }
+      case Prop.AnimationTime: case Prop.AnimationDelay: { const t = time(pool); if (t == null) return null; made.lasts = t; made.waits = t; }
+      case Prop.AnimationEase: { const curve = ease(pool); if (curve == null) return null; made.ease = curve; }
+      case Prop.AnimationCount: { const n = says(pool, word("infinite")) ? -1.0 : number(pool); if (n == null) return null; made.count = n; }
+      case Prop.AnimationWay: { const way = saysOneOf(pool, WAYS); if (way == 0) return null; made.direction = placeIn(way, WAYS); }
+      default: { const fill = saysOneOf(pool, FILLS); if (fill == 0) return null; made.fill = placeIn(fill, FILLS); }
+    }
+    pool.motions.push(made);
+    if (!mark(pool, COMMA)) return { what: What.List, n: from, to: pool.motions.length };
+  }
+  return null;
+}
+const WAYS = "normal reverse alternate alternate-reverse";
+const FILLS = "none forwards backwards both";
+function placeIn(id: i64, words: string): i64 {
+  const all = words.split(" ");
+  for (let i = 0; i < all.length; i++) if (word(all[i]) == id) return i;
+  return 0;
+}
+
 // ---- shorthands ----
+
+const SHORT = "margin padding inset margin-inline margin-block padding-inline padding-block inset-inline inset-block border-width border-style border-color border border-top border-right border-bottom border-left border-block-start border-block-end border-inline-start border-inline-end border-inline border-block border-radius flex flex-flow gap overflow grid-row grid-column grid-area grid-template grid background outline font text-decoration";
+/// The properties that a name in `transition` is about.
+export function covers(all: Properties, name: i64): Prop[] {
+  let found: Prop[] = [];
+  if (name == word("all")) { for (let i = 0; i < KNOWN.length; i++) if (found.indexOf(KNOWN[i].prop) == null) found.push(KNOWN[i].prop); return found; }
+  const at = all.places.get(name);
+  if (at != null) { found.push(KNOWN[at].prop); return found; }
+  for (const short of SHORT.split(" ")) if (word(short) == name) for (const long of longhands(short).split(" ")) found.push(KNOWN[all.places.get(word(long)) ?? 0].prop);
+  return found;
+}
 
 const EDGES = ["top", "right", "bottom", "left"];
 
@@ -472,9 +524,9 @@ function longhands(name: string): string {
     case "background": return "background-color background-image background-position background-size background-repeat";
     case "outline": return "outline-width outline-style outline-color";
     case "font": return "font-style font-weight font-size line-height font-family";
-    case "text-decoration": return "text-decoration-line text-decoration-color";
+    case "text-decoration": return "text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness";
     case "transition": return "transition-property transition-duration transition-delay transition-timing-function";
-    case "animation": case "animation-name": return "animation-play-state";
+    case "animation": return "animation-name animation-duration animation-delay animation-timing-function animation-iteration-count animation-direction animation-fill-mode animation-play-state";
     case "container": return "container-name container-type";
     default: return "";
   }
@@ -621,9 +673,12 @@ function shorthand(mut pool: Pool, all: Properties, name: string, mut out: Said[
     }
     case "text-decoration": {
       let count = 0;
+      // What is not said is as usual, and not as it is around it.
+      put(all, "text-decoration-color", { what: What.Color, n: CURRENT }, out);
+      put(all, "text-decoration-style", wordy(word("solid")), out);
+      put(all, "text-decoration-thickness", wordy(AUTO), out);
       while (!done(pool)) {
-        // The style and the thickness of the line are read and left out.
-        if (!one(pool, all, "text-decoration-line", out) && !one(pool, all, "text-decoration-color", out) && saysOneOf(pool, "solid double dotted dashed wavy auto from-font") == 0 && length(pool) == null) return false;
+        if (!one(pool, all, "text-decoration-line", out) && !one(pool, all, "text-decoration-color", out) && !one(pool, all, "text-decoration-style", out) && !one(pool, all, "text-decoration-thickness", out)) return false;
         count += 1;
       }
       return count > 0;
@@ -666,10 +721,10 @@ function shorthand(mut pool: Pool, all: Properties, name: string, mut out: Said[
           if (says(pool, word("infinite"))) { made.count = -1.0; continue; }
           if (says(pool, word("paused"))) { made.paused = true; continue; }
           if (says(pool, word("running"))) continue;
-          const way = saysOneOf(pool, "normal reverse alternate alternate-reverse");
-          if (way != 0) { made.direction = way == word("reverse") ? 1 : way == word("alternate") ? 2 : way == word("alternate-reverse") ? 3 : 0; continue; }
-          const fill = saysOneOf(pool, "none forwards backwards both");
-          if (fill != 0) { made.fill = fill == word("forwards") ? 1 : fill == word("backwards") ? 2 : fill == word("both") ? 3 : 0; continue; }
+          const way = saysOneOf(pool, WAYS);
+          if (way != 0) { made.direction = placeIn(way, WAYS); continue; }
+          const fill = saysOneOf(pool, FILLS);
+          if (fill != 0) { made.fill = placeIn(fill, FILLS); continue; }
           spaces(pool);
           const token = peek(pool);
           if (token.kind != Kind.Name && token.kind != Kind.Text) break;

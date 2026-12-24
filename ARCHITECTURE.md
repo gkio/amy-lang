@@ -15,7 +15,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `crates/` | the compiler and its tools, in the crates below |
 | `std/` | the standard library, written in Amy. It is a crate too, `amy_std`, so that the compiler has it built in |
 | `editors/` | the extension for VS Code |
-| `apps/` | programs in Amy that people use, or that others import: `jsonfmt`, a formatter for JSON, `calls`, which shows what a function uses, and `jsparse`, a parser for JavaScript and TypeScript |
+| `apps/` | programs in Amy that people use, or that others import: `jsonfmt`, a formatter for JSON, `calls`, which shows what a function uses, `usage`, which adds up what coding agents cost, and `jsparse`, a parser for JavaScript and TypeScript |
 | `examples/` | short programs that show the language |
 | `benchmarks/` | Amy against other languages, with the results that [BENCHMARKS.md](BENCHMARKS.md) shows |
 | `docs/` | the language server, the profiler, `amy tla`, and what was learned from others |

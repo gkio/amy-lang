@@ -1,0 +1,30 @@
+//! What Claude Code and Codex used and cost.
+//!
+//!     amyusage --line     today, this week and this month in one line, for Blazer
+//!     amyusage --json     all numbers, for a page or a view
+import { args, quit } from "process"
+import { readUsage } from "./logs"
+import { line, report } from "./report"
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+extern function time(at: Ptr<i64>): i64
+
+function home(): string {
+  const key = "HOME\0"
+  unsafe {
+    const value = getenv(__address(key.bytes()[0]))
+    return value == null ? "" : __text(value, strlen(value)).clone()
+  }
+}
+function unixTime(): i64 { unsafe { return time(null) } }
+
+const words = args()
+const what = words.length == 1 ? words[0] : ""
+if (what != "--line" && what != "--json") {
+  printError("usage: amyusage --line, or amyusage --json")
+  quit(2)
+}
+const usage = readUsage(home())
+const time = unixTime() * 1000
+print(what == "--line" ? line(usage, time) : report(usage, time))

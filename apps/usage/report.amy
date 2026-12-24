@@ -1,0 +1,169 @@
+//! Adds up the requests, and writes the sums as JSON for the page. The page only draws: weeks, months, projects and models are
+//! all sums of `rows`.
+import { Entry, dayNumber, totalOf } from "./entry"
+import { Program, Usage } from "./logs"
+import { costOf, priceOf } from "./prices"
+
+extern function localtime_r(time: Ptr<i64>, to: Ptr<i64>): Ptr<u8>
+
+const HOUR = 3600000
+/// The window that Claude's limits are counted in.
+const BLOCK = 5 * HOUR
+/// More sessions than this are only counted.
+const SESSIONS = 400
+
+struct Sum { cost: f64 = 0.0, count: i64 = 0, input: i64 = 0, output: i64 = 0, write: i64 = 0, read: i64 = 0 }
+extend Sum {
+  mut add(e: Entry, cost: f64) {
+    this.cost += cost
+    this.count += 1
+    this.input += e.input
+    this.output += e.output
+    this.write += e.write as i64 + e.writeHour
+    this.read += e.read
+  }
+  total(): i64 { return this.input + this.output + this.write + this.read }
+  /// Cost, requests, input, output, cache writes, cache reads.
+  format(mut out: string) { out += `${dollars(this.cost)},${this.count},${this.input},${this.output},${this.write},${this.read}` }
+}
+struct Session { sum: Sum, first: i64, last: i64, model: i32, most: f64 }
+struct Block { sum: Sum, start: i64, last: i64 }
+
+/// To the ten thousandth, which keeps the page small.
+function dollars(cost: f64): f64 { return (cost * 10000.0 + 0.5) as i64 as f64 / 10000.0 }
+
+/// Milliseconds to add for the time here. Summer time changes it, so it is asked for each hour.
+struct Zone { hour: i64 = -1, offset: i64 = 0 }
+extend Zone {
+  mut local(time: i64): i64 {
+    if (time / HOUR != this.hour) {
+      this.hour = time / HOUR
+      const seconds = time / 1000
+      let parts: i64[8]
+      // `tm_gmtoff` comes after nine `int`, on Macs and Linux.
+      unsafe { if (localtime_r(__address(seconds), __address(parts[0])) != null) this.offset = parts[5] * 1000 }
+    }
+    return time + this.offset
+  }
+}
+
+/// One line for a launcher or a status bar: what today, this week and this month cost.
+export function line(usage: Usage, time: i64): string {
+  let zone: Zone = {}
+  const today = zone.local(time) / HOUR / 24
+  // 1970 began on a Thursday, and weeks begin on Mondays.
+  const week = today - (today + 3) % 7
+  let month = today
+  while (isLaterInMonth(month)) month--
+  const prices = usage.models.map(name => priceOf(name))
+  let costs: f64[3]
+  for (const e of usage.entries) {
+    const day = zone.local(e.time) / HOUR / 24
+    if (day < week && day < month) continue
+    const cost = costOf(e, prices[e.model])
+    if (day == today) costs[0] += cost
+    if (day >= week) costs[1] += cost
+    if (day >= month) costs[2] += cost
+  }
+  return `$${whole(costs[0])} today, $${whole(costs[1])} this week, $${whole(costs[2])} this month`
+}
+function isLaterInMonth(day: i64): bool {
+  // The first of a month is the only day whose number is that of a first.
+  const year = 1970 + day / 366
+  for (let y = year; y <= year + 1; y++) for (let m = 1; m <= 12; m++) if (dayNumber(y, m, 1) == day) return false
+  return true
+}
+/// `12,114`
+function whole(cost: f64): string {
+  const n = (cost + 0.5) as i64
+  if (n < 1000) return `${n}`
+  const rest = n % 1000
+  return `${n / 1000},${rest < 10 ? "00" : rest < 100 ? "0" : ""}${rest}`
+}
+
+export function report(usage: Usage, time: i64): string {
+  const prices = usage.models.map(name => priceOf(name))
+  const rows = new Map<[i32, u8, i32, i32], Sum>()
+  const hours = new Map<[i64, u8], Sum>()
+  const sessions = new Map<string, Session>()
+  let zone: Zone = {}
+  const claude: [i64, i64][] = []
+  for (let i = 0; i < usage.entries.length; i++) {
+    const e = usage.entries[i]
+    const log = usage.logs[e.file]
+    const cost = costOf(e, prices[e.model])
+    const here = zone.local(e.time) / HOUR
+    const key: [i32, u8, i32, i32] = [(here / 24) as i32, log.program as u8, e.model, log.project]
+    rows.getOrInsert(key, {}).add(e, cost)
+    const hour: [i64, u8] = [here, log.program as u8]
+    hours.getOrInsert(hour, {}).add(e, cost)
+    mut session = sessions.getOrInsert(log.session, { sum: {}, first: e.time, last: e.time, model: e.model, most: -1.0 })
+    session.sum.add(e, cost)
+    if (e.time < session.first) session.first = e.time
+    if (e.time > session.last) session.last = e.time
+    if (cost > session.most) { session.most = cost; session.model = e.model }
+    if (log.program == Program.Claude) claude.push([e.time, i])
+  }
+  let out = `{"time":${time},"offset":${zone.local(time) - time},"logs":${usage.logs.length},"bytes":${usage.bytes},"fresh":${usage.fresh},"requests":${usage.entries.length}`
+  out += `,"models":${names(usage.models)},"unpriced":[`
+  let isFirst = true
+  for (let i = 0; i < prices.length; i++) if (prices[i] < 0) { out += isFirst ? `${i}` : `,${i}`; isFirst = false }
+  out += `],"projects":${names(usage.projects)},"rows":[`
+  isFirst = true
+  for (const [key, sum] of rows) {
+    const [day, program, model, project] = key
+    out += `${isFirst ? "" : ","}[${day},${program},${model},${project},${sum}]`
+    isFirst = false
+  }
+  out += `],"hours":[`
+  isFirst = true
+  for (const [key, sum] of hours) {
+    const [hour, program] = key
+    out += `${isFirst ? "" : ","}[${hour},${program},${sum}]`
+    isFirst = false
+  }
+  out += `],"blocks":[`
+  isFirst = true
+  for (const block of blocksOf(usage, claude, prices)) {
+    out += `${isFirst ? "" : ","}[${block.start},${block.last},${block.sum}]`
+    isFirst = false
+  }
+  out += `],"sessionCount":${sessions.size},"sessions":[`
+  writeSessions(mut out, usage, sessions)
+  out += "]}"
+  return out
+}
+
+function writeSessions(mut out: string, usage: Usage, sessions: Map<string, Session>) {
+  const homes = new Map<string, [i32, u8]>()
+  for (const log of usage.logs) homes.getOrInsert(log.session, [log.project, log.program as u8])
+  const best: [f64, string][] = []
+  for (const [id, session] of sessions) best.push([session.sum.cost, id])
+  best.sort((a, b) => { const [x, _] = a; const [y, _] = b; return x > y ? -1 : x < y ? 1 : 0 })
+  for (let i = 0; i < best.length && i < SESSIONS; i++) {
+    const [_, id] = best[i]
+    const session = sessions.get(id)
+    const home = homes.get(id)
+    if (session == null || home == null) continue
+    const [project, program] = home
+    out += `${i == 0 ? "" : ","}[${JSON.stringify(id).replaceAll("<", "\\u003c")},${program},${project},${session.model},${session.first},${session.last},${session.sum}]`
+  }
+}
+
+/// A block starts with the hour of its first request. The next one starts after five hours, also since the last request.
+function blocksOf(usage: Usage, claude: [i64, i64][], prices: i64[]): Block[] {
+  claude.sort((a, b) => { const [x, _] = a; const [y, _] = b; return x - y })
+  const blocks: Block[] = []
+  for (const [time, i] of claude) {
+    const e = usage.entries[i]
+    const last = blocks.length - 1
+    if (last < 0 || time - blocks[last].start > BLOCK || time - blocks[last].last > BLOCK) blocks.push({ sum: {}, start: time / HOUR * HOUR, last: time })
+    mut block = blocks[blocks.length - 1]
+    block.sum.add(e, costOf(e, prices[e.model]))
+    block.last = time
+  }
+  return blocks
+}
+
+/// As JSON that can stand in a page: `</script>` in a name would end it.
+function names(all: string[]): string { return JSON.stringify(all).replaceAll("<", "\\u003c") }

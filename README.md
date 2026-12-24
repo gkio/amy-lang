@@ -117,7 +117,8 @@ ln -s "$PWD/.agents/skills/amy-lang" ~/.agents/skills/amy-lang     # Codex
 There is more to run in [`examples`](examples): `wc.amy` counts words, `tree.amy` shows what is in a folder, `hello-server.amy`
 is a web server, and `dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps):
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
-project uses, and [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import.
+project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
+[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost.
 
 ## A tour
 
@@ -751,5 +752,5 @@ pseudo-terminals and hundreds of random programs that move, borrow and free valu
 </p>
 
 MIT licensed. The function that finds the digits of a float follows code under the
-[Boost Software License](LICENSES/Drachennest.txt), and the parser for JavaScript in `apps/jsparse` has
-[notices of its own](LICENSES/jsparse.txt).
+[Boost Software License](LICENSES/Drachennest.txt), the parser for JavaScript in `apps/jsparse` has
+[notices of its own](LICENSES/jsparse.txt), and so has the [layout of style sheets](LICENSES/taffy.txt).
