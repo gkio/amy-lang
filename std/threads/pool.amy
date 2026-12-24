@@ -7,7 +7,7 @@
 //! says where to look first, and if it is out of date, that costs time and never a task.
 //!
 //! The lock of the pool is for what happens rarely: starting and waking threads, waiting for long, and errors.
-import { isFirstThread, lendPages, now, processors, ownMemory } from "threads/system";
+import { isFirstThread, lendPages, now, processors, ownMemory, waitAtMost } from "threads/system";
 
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
@@ -81,6 +81,8 @@ const PLACES = 256;
 /// How often a thread without work looks for some before it sleeps, which is about 100 to 200 microseconds. Falling
 /// asleep and waking takes 50, and with a quarter of this, uneven work took half as long again.
 const TRIES = 160;
+/// How many nanoseconds a thread that waits for a part sleeps before it looks for others again. Then twice as long each time.
+const PAUSE = 50000;
 /// A task that takes fewer nanoseconds than this is not worth taking from another thread.
 const CRUMB = 2000;
 /// How often the time between two looks doubles while there are only such tasks.
@@ -194,7 +196,7 @@ export struct Worker {
 struct Spare { next: Ptr<Spare> }
 
 /// Memory for a task.
-export struct Block { first: Space, second: Space, third: Space }
+export struct Block { first: Space, second: Space }
 
 /// Followed by its places. Each is a task that nobody has begun with, or 0.
 struct Ring { mask: i64, before: Ptr<Ring> }
@@ -575,6 +577,14 @@ export function rest(me: Ptr<Worker>) {
   }
 }
 
+/// The same for at most so many nanoseconds. False if somebody woke this thread: then `rest` still has to note it.
+function restShortly(me: Ptr<Worker>, nanoseconds: i64): bool {
+  unsafe {
+    if (!me[0].ready) waitAtMost(__address(me[0].signal) as Ptr<u8>, __address(me[0].pool[0].lock) as Ptr<u8>, nanoseconds);
+    return !me[0].ready;
+  }
+}
+
 /// Wakes a thread that rests, or is about to. The lock is held. For a light task, it must not be.
 export function wake(worker: Ptr<Worker>) {
   unsafe {
@@ -928,16 +938,22 @@ function help(me: Ptr<Worker>, child: Ptr<Child>) {
   unsafe {
     // The thread of a light task has others to go on with.
     let tries = me[0].waits == null ? 0 : TRIES;
+    let pause = PAUSE;
     while (amy_load(__address(child[0].state)) != OVER) {
       const taker = amy_pointer(amy_load(__address(child[0].taker))) as Ptr<Worker>;
       const part = taker == null ? null : takeFrom(me, taker);
-      if (part != null) { runTaken(me, part); if (me[0].waits == null) tries = 0; continue; }
+      if (part != null) { runTaken(me, part); if (me[0].waits == null) tries = 0; pause = PAUSE; continue; }
       tries += 1;
       if (tries < TRIES) { waitBefore(tries); continue; }
       if (me[0].waits == null) flush();
       amy_pause();
       hold(me[0].pool);
-      if (amy_replace(__address(child[0].state), OPEN, AWAITED) == 1) rest(me);
+      if (amy_replace(__address(child[0].state), OPEN, AWAITED) == 1) {
+        // Nobody says when that thread has something to give away, so this one looks again now and then. Taking back that it
+        // waits only fails if the task has just ended, and then this is woken in a moment.
+        if (me[0].waits == null && restShortly(me, pause) && amy_replace(__address(child[0].state), AWAITED, OPEN) == 1) pause *= 2;
+        else rest(me);
+      }
       release(me[0].pool);
     }
   }

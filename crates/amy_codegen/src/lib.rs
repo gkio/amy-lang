@@ -48,6 +48,8 @@ define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
 @amy.shelves = internal global [129 x [2 x ptr]] zeroinitializer
 define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
+@amy.hasGrown = internal global i64 0
+define internal ptr @amy_hasGrown() alwaysinline nounwind { ret ptr @amy.hasGrown }
 @amy.arguments = internal global ptr null
 define internal ptr @amy_argument(i64 %i) nounwind {
   %arguments = load ptr, ptr @amy.arguments
@@ -661,7 +663,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         // Who called whom is read from the chain of frames.
         Mode::Profiled | Mode::Traced | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
     };
-    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
+    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasGrown", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
     let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
     let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
     let change = ["amy_change"].iter().filter(|_| !in_memory);
@@ -3038,9 +3040,14 @@ done:
                     return String::new();
                 }
                 K::Closure(captures) => {
-                    for (i, borrow) in captures.iter().enumerate() {
+                    for (i, capture) in captures.iter().enumerate() {
                         let field = self.field(to, e.ty, i);
-                        self.write(borrow, &field);
+                        // A number it only reads. To the ownership check it is borrowed, so it cannot change meanwhile.
+                        let value = match &capture.k {
+                            K::Borrow(place, false) if self.p.shapes.fields[&e.ty][i].1 == place.ty => place,
+                            _ => capture,
+                        };
+                        self.write(value, &field);
                     }
                     return String::new();
                 }

@@ -281,6 +281,9 @@ impl Checker<'_> {
             return err(place.span, format!("`{name}` needs a place in memory"));
         }
         let held = place.ty;
+        if let (Address, K::Local(l)) = (kind, &place.k) {
+            self.keep_address(*l);
+        }
         let mut checked = vec![place];
         if let Some(value) = args.next() {
             checked.push(self.value(value, held)?);

@@ -223,6 +223,8 @@ export struct Side {
   /// Who waits for the next time, or 0, and the number of that wait.
   waiter: i64
   wait: i64
+  /// Whether the system tells about it. Only then is there any news.
+  watched: bool
 }
 
 /// What a socket needs so that tasks can wait for it. It outlives the socket and then serves another one, because news of
@@ -232,7 +234,6 @@ export struct Source {
   write: Side
   /// 1 once the other side sends no more or the connection failed. After that, there may be no news.
   over: i64
-  watched: bool
   next: Ptr<Source>
   made: Ptr<Source>
 }
@@ -674,6 +675,8 @@ function pick(light: Ptr<Light>, free: Ptr<Fiber>): Ptr<Fiber> {
 function search(light: Ptr<Light>): Ptr<Fiber> {
   unsafe {
     let looks = 0;
+    // Without other threads, nothing can become ready meanwhile, except for what a sleeping one hears about at once.
+    const alone = light[0].lights[0].pool[0].most == 0;
     while (true) {
       let fiber = pick(light, null);
       if (fiber == null && looks > 0) {
@@ -687,7 +690,7 @@ function search(light: Ptr<Light>): Ptr<Fiber> {
       if (amy_load(__address(light[0].lights[0].stopping)) != 0) return null;
       if (!light[0].looking) { light[0].looking = true; amy_add(__address(light[0].lights[0].looking), 1); }
       looks += 1;
-      if (looks >= (light[0].patient ? LOOKS : FEW_LOOKS)) { sleepLight(light); looks = 0; }
+      if (alone || looks >= (light[0].patient ? LOOKS : FEW_LOOKS)) { sleepLight(light); looks = 0; }
       else if (looks % 8 == 1) look(light);
       else for (let i = 0; i < 64; i++) amy_relax();
     }
@@ -1242,12 +1245,13 @@ export function newSource(me: Ptr<Worker>): Ptr<Source> {
     else {
       source = malloc(__size<Source>()) as Ptr<Source>;
       if (source == null) panic("out of memory");
-      const unused: Side = { signals: 0, waiter: 0, wait: 0 };
-      __write(source[0], { read: unused, write: unused, over: 0, watched: false, next: null, made: lights[0].sources });
+      const unused: Side = { signals: 0, waiter: 0, wait: 0, watched: false };
+      __write(source[0], { read: unused, write: unused, over: 0, next: null, made: lights[0].sources });
       lights[0].sources = source;
     }
     release(lights[0].pool);
-    source[0].watched = false;
+    source[0].read.watched = false;
+    source[0].write.watched = false;
     amy_store(__address(source[0].over), 0);
     return source;
   }
@@ -1274,11 +1278,11 @@ export function isOver(source: Ptr<Source>): bool { unsafe { return amy_load(__a
 export function waitForSide(me: Ptr<Worker>, socket: i32, source: Ptr<Source>, side: Ptr<Side>, seen: i64): i64 {
   unsafe {
     const lights = useLights(me);
-    if (!source[0].watched) {
+    if (!side[0].watched) {
       // From now on, the system says when it is ready again, and right now if it is.
-      if (!watch(lights[0].sockets, socket, source as Ptr<u8>)) return CLOSED;
+      if (!watch(lights[0].sockets, socket, source as Ptr<u8>, side == __address(source[0].write))) return CLOSED;
       amy_set(__address(lights[0].watches), 1);
-      source[0].watched = true;
+      side[0].watched = true;
     }
     const wait = startWait(me);
     amy_store(__address(side[0].wait), wait);

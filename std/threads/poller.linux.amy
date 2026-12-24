@@ -1,6 +1,7 @@
 //! How a thread waits for many sockets at once on Linux. `poller.macos.amy` has the same functions for macOS.
 //!
 //! Each socket is registered once, for both directions, and the system reports only when something changes.
+import { lastError } from "system/errors";
 import { Space, noSpace } from "threads/pool";
 
 extern function epoll_create1(flags: i32): i32;
@@ -29,7 +30,7 @@ export function newEvents(poller: i32): Ptr<i64> {
     const events = calloc(ROOM + 1, 16) as Ptr<i64>;
     if (events == null) panic("out of memory");
     const file = eventfd(0, 0x80800);
-    if (file < 0 || !watch(poller, file, null)) {
+    if (file < 0 || !watch(poller, file, null, false)) {
       if (file >= 0) close(file);
       free(events as Ptr<u8>);
       return null;
@@ -50,15 +51,16 @@ export function closePoller(poller: i32, events: Ptr<i64>) {
 /// An event is what happened and then 8 bytes for the program. Only on x86-64, there is no gap between the two.
 function words(): i64 { unsafe { return amy_onX86() ? 3 : 4; } }
 
-/// Has `poll` report when a socket becomes ready, with `source`. Returns false if the system refuses.
-export function watch(poller: i32, socket: i32, source: Ptr<u8>): bool {
+/// Has `poll` report when a socket can be read or written again, with `source`. Returns false if the system refuses.
+export function watch(poller: i32, socket: i32, source: Ptr<u8>, writes: bool): bool {
   unsafe {
     let event: Space = noSpace();
     const parts = __address(event) as Ptr<i32>;
     parts[0] = WATCHED;
     parts[words() - 2] = source as i64 as i32;
     parts[words() - 1] = (source as i64 >> 32) as i32;
-    return epoll_ctl(poller, 1, socket, parts) == 0;
+    // EEXIST: it was registered when somebody waited for the other direction.
+    return epoll_ctl(poller, 1, socket, parts) == 0 || lastError() == 17;
   }
 }
 

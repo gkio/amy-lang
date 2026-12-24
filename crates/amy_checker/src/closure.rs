@@ -1,5 +1,5 @@
 //! Arrow functions. Each becomes a function of its own with one more parameter: a struct, made where the arrow
-//! is written, that holds a borrow of every outer variable the body uses.
+//! is written, that holds a borrow of every outer variable the body uses, or the value of a number that it only reads.
 //!
 //! The body is checked right where it is written, because the call around it may need to know what it returns.
 //! Types that are still open then can be settled by code further down, so the function is finished together
@@ -457,10 +457,17 @@ impl Checker<'_> {
         let Some((params, mut frame, mut code)) = self.closures[id].unfinished.take() else { return Ok(()) };
         let K::Block(start) = &mut code.k else { unreachable!("it takes the captured variables apart first") };
         let how = self.closures[id].signature.how;
+        let mut fields = Vec::new();
         for (capture, let_) in captures.iter_mut().zip(start) {
             let (K::Borrow(place, exclusive), K::Let(l, Some(field))) = (&mut capture.k, &mut let_.k) else { unreachable!("made like this") };
             let is_number = self.passed(place.ty, Mode::Borrow) == place.ty;
-            if how != Use::Kept && !(how == Use::Task && is_number && !*exclusive) {
+            // Through a borrow, a number could be another one after each write, as far as LLVM knows.
+            let by_value = is_number && !*exclusive && (how == Use::Task || !frame.addressed.contains(l));
+            if by_value {
+                (field.ty, frame.locals[*l].ty) = (place.ty, place.ty);
+            }
+            fields.push((Name::new("(captured)"), if by_value || how == Use::Kept { place.ty } else { capture.ty }));
+            if how != Use::Kept && !(how == Use::Task && by_value) {
                 continue;
             }
             *capture = std::mem::replace(&mut **place, node(K::Void, VOID, capture.span));
@@ -475,8 +482,7 @@ impl Checker<'_> {
                 **field = node(K::Borrow(whole.into(), false), frame.locals[*l].ty, capture.span);
             }
         }
-        let fields = captures.iter().map(|c| (Name::new("(captured)"), c.ty)).collect();
-        self.shapes.fields.insert(ty, fields);
+        self.shapes.fields.insert(ty, fields.into());
         self.shapes.settle(ty, &self.types);
         let outer = std::mem::replace(&mut self.f, frame);
         let function = self.finish(params, code);
@@ -604,6 +610,13 @@ impl Checker<'_> {
         let here = self.f.known.iter().filter(|(known, _)| *known == l).map(|(_, tag)| *tag);
         let around = self.captures().iter().filter(|c| c.local == l).flat_map(|c| &c.known);
         here.chain(around.copied()).collect()
+    }
+
+    /// Notes that the address of `l` is taken, if that is an outer variable, also for the functions around this one.
+    pub(super) fn keep_address(&mut self, l: L) {
+        let Some(outer) = self.captures().iter().find(|c| c.local == l).map(|c| c.outer) else { return };
+        self.f.addressed.push(l);
+        self.outside(|c| c.keep_address(outer));
     }
 
     /// Checks that the outer variable `l` stands for may be changed, as in `require_mutable`, and notes that it is.

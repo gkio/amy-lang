@@ -441,6 +441,8 @@ struct Frame {
     outer: Option<Box<Outer>>,
     /// Only in the body of a loop over a generator, which is a function as well.
     jump: Option<iterate::Jump>,
+    /// Outer variables whose address `unsafe` code takes. A copy would have another one.
+    addressed: Vec<L>,
     /// While a question is answered, the expressions the check got to.
     seen: Set<Span>,
     /// And the members that it looked up for the answer.
@@ -453,7 +455,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, jump: None, seen: Set::default(), looked: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
     }
 }
 

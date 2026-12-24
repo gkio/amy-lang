@@ -231,6 +231,10 @@ It holds one pointer for each variable, and the ownership pass one loan for each
 `this.items.forEach(x => { this.sum += x })` works, and the struct does not grow. A pointer needs no permission; only
 the loan does.
 
+A number that the body only reads is in the struct itself, but the ownership pass still sees a borrow. Nothing can change
+the number while that lasts, so nobody can tell. With a pointer, LLVM has to assume that every write to memory changes the number, loads it again
+for each item and makes one result at a time: `xs.map(x => x * 3 + round)` took twice as long.
+
 **A function that is kept is one pointer to a block `[call, drop, captures…]`.** It is the same struct with values instead
 of borrows, behind two addresses: a small function `@kept.N` that hands that struct to the code of the arrow, and one that
 drops it. One that captures nothing is a constant with an empty `drop`, so storing it allocates nothing. The second way, a
@@ -312,6 +316,9 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
   before it does, and who adds a task looks at that after adding it, so one of the two sees the other.
   Before that, it writes out what was printed. That can take as long as nobody reads it, so a thread for light tasks does it
   while it counts neither as looking for work nor as asleep: nobody hands it a task then, and it does not wait for the sockets.
+  A thread that waits for a task sleeps for 50 µs first, then twice as long each time, and looks in between whether the thread that has
+  the task gives something away by now. Nobody says so, and when it slept until the task was over, a `parallelMap` with nearly
+  all the work at the end took 1.2 times as long. For a long wait, these are a few looks: each time as long as all before together.
 
 **`parallelMap` splits when someone asks.** It is a loop. After each block of items it looks whether its queue is empty, and only
 then gives away half of what is left, first from the outermost of the arrays it is in the middle of. Splitting everything
@@ -361,6 +368,11 @@ threads of a program share one list of what addresses are for.
   a task changes. With those of the system, eight tasks on one thread that send to one took 1.4 times as long. Whoever waits for
   one asks after twice as long each time. When they asked without a break, the lock went to another processor for almost every
   value, and with four threads each took 440 ns instead of 50.
+- *One direction at a time.* On macOS, a socket is registered for reading when a task first waits to read from it, and for writing once
+  a write did not fit. When both were registered at once, as Tokio does it, the system also said after every answer that the client had got it:
+  two events for each request instead of one. A thread that has no others also does not look before it sleeps, since a sleeping one hears at
+  once of what is ready. Both together save a web server on one thread a sixth of its processor time. `epoll` only says that
+  writing goes on if it did not before, so on Linux both directions are registered together.
 - *`kqueue` without waiting.* `kevent` with a time of 0 sleeps for about 50 µs on macOS. `kevent64` has a flag that means now, and
   takes 0.2 µs.
 - *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself

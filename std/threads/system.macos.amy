@@ -3,7 +3,16 @@ import { nanoseconds } from "clock/system";
 
 extern function sysconf(name: i32): i64;
 extern function pthread_main_np(): i32;
+extern function pthread_cond_timedwait_relative_np(signal: Ptr<u8>, lock: Ptr<u8>, time: Ptr<Time>): i32;
 extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, offset: i64): Ptr<u8>;
+
+struct Time { seconds: i64, nanoseconds: i64 }
+
+/// Like `pthread_cond_wait`, for at most so many nanoseconds.
+export function waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64) {
+  let time: Time = { seconds: nanoseconds / 1000000000, nanoseconds: nanoseconds % 1000000000 };
+  unsafe { pthread_cond_timedwait_relative_np(signal, lock, __address(time)); }
+}
 
 /// Nanoseconds since some moment in the past.
 export function now(): i64 { return nanoseconds(); }
