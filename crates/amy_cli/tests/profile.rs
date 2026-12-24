@@ -566,7 +566,12 @@ fn finding<'a>(run: &'a Value, kind: &str) -> &'a Value {
 fn repeated_runs_keep_the_worst() {
     let amy = Profiler::new("repeat");
     let state = amy.0.join("state");
-    let run = amy.run(&["--repeat", "6", "tests/profile/unsteady.amy", "--", state.to_str().unwrap()]);
+    // Commands with a long path take the room of the answer, but what was found goes first.
+    let deep = amy.0.join("d".repeat(120));
+    fs::create_dir_all(&deep).unwrap();
+    let program = deep.join("unsteady.amy");
+    fs::copy("tests/profile/unsteady.amy", &program).unwrap();
+    let run = amy.run(&["--repeat", "6", program.to_str().unwrap(), "--", state.to_str().unwrap()]);
     assert_eq!(fs::read_to_string(&state).unwrap().len(), 6, "it has to run six times, not more");
     let (repeated, first) = (&run["repeated"], &run["findings"][0]);
     assert_eq!((repeated["runs"].as_u64(), first["kind"].as_str(), first["evidence"][0].as_str()), (Some(6), Some("unsteady"), Some("tr3")), "{run}");
@@ -599,7 +604,9 @@ fn repeated_runs_keep_the_worst() {
 fn says_when_one_thread_does_it_all() {
     let amy = Profiler::new("uneven");
     let run = amy.run(&["tests/profile/uneven.amy"]);
-    let kinds: Vec<&str> = run["findings"].as_array().unwrap().iter().map(|finding| finding["kind"].as_str().unwrap()).collect();
+    // On a busy computer, the first answer has no room for all of them.
+    let findings = amy.rows(&run, "findings");
+    let kinds: Vec<&str> = findings.iter().map(|finding| finding["kind"].as_str().unwrap()).collect();
     // That the first thread waits for the others is no news. Where the system does not say that they were ready and had no
     // processor, it can look as if nobody worked.
     if run["metrics"]["queued_ms"].is_number() {
