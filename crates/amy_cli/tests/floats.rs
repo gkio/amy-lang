@@ -44,6 +44,43 @@ fn run(name: &str, program: &str, input: &[u8]) -> Vec<String> {
     String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect()
 }
 
+/// Every processor gives the same floats: nothing joins `a * b + c`, which would round once instead of twice.
+#[test]
+fn are_the_same_on_every_processor() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("processors");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (source, program) = (folder.join("main.amy"), folder.join("main"));
+    // With one rounding, `a * a - b` is what the product has lost, and not 0.
+    let text = r#"
+import { fma } from "math"
+import { args } from "process"
+const n = args().length as f64
+const a = 1.0 + n / 134217729.0
+const b = a * a
+print(a * a - b)
+print(fma(a, a, -b) == 0.0)
+let xs: f64[8]
+for (let i = 0; i < 8; i++) xs[i] = a + (i as f64) / 3.0
+let sum = 0.0
+for (const x of xs) sum = sum * x + a
+for (let i = 0; i < 8; i++) xs[i] = xs[i] * xs[i] + sum
+print(xs)
+"#;
+    std::fs::write(&source, text).unwrap();
+    let portable = if cfg!(target_arch = "aarch64") { "generic" } else { "x86-64" };
+    let results = [None, Some(portable), Some("native")].map(|cpu| {
+        let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
+        let built = amy.arg("build").args(cpu.map(|cpu| format!("--cpu={cpu}"))).arg(&source).arg("-o").arg(&program).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        String::from_utf8(Command::new(&program).arg("one").output().unwrap().stdout).unwrap()
+    });
+    assert!(results[0].starts_with("0\nfalse\n"), "{}", results[0]);
+    assert!(results.iter().all(|result| *result == results[0]), "{results:?}");
+
+    let unknown = Command::new(env!("CARGO_BIN_EXE_amy")).args(["build", "--cpu=nonsense"]).arg(&source).arg("-o").arg(&program).output().unwrap();
+    assert!(!unknown.status.success() && String::from_utf8_lossy(&unknown.stderr).contains("nonsense"));
+}
+
 fn compare<T: Debug>(inputs: &[T], results: &[String], expected: impl Fn(&T) -> String) {
     assert_eq!(inputs.len(), results.len());
     let wrong: Vec<String> = inputs.iter().zip(results).filter_map(|(input, result)| {

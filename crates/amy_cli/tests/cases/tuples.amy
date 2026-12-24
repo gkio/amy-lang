@@ -1,0 +1,76 @@
+// Tuples: values of several types without names, which are laid out, compared, copied and dropped like a struct.
+struct Point { x: i64, y: i64 }
+
+function divide(a: i64, b: i64): [i64, i64] { return [a / b, a % b] }
+const [whole, rest] = divide(7, 2)
+print(`${whole} ${rest}`)
+
+const pair: [string, Point] = ["p", { x: 8, y: 9 }]
+print(`${pair[0]} ${pair[1].y}`)
+const [name, { x }] = pair
+print(`${name} ${x}`)
+
+let counted: [i64, string[]] = [1, []]
+counted[0] += 5
+counted[1].push("a")
+print(counted)
+
+let [a, b] = [1, "b"]
+a += 1
+print(`${a} ${b}`)
+
+const three: f64[3] = [1.5, 2.5, 3.5]
+const [first, second] = three
+print(first + second)
+
+const pairs: [string, i64][] = ["b", "a"].map((name, i) => [name, i])
+pairs.sort((a, b) => b[1] - a[1])
+for (const [name, i] of pairs) print(`${name}${i}`)
+print(pairs)
+print(pairs.includes(["a", 1]))
+print(pairs[0] == ["a", 1] && pairs[0] != pairs[1])
+
+const seen = new Map<[i64, i64], string>()
+seen.set([1, 2], "yes")
+print((seen.get([1, 2]) ?? "no") + (seen.get([2, 1]) ?? "no"))
+
+function* steps(): Generator<[i64, string]> { yield [1, "x"]; yield [2, "y"] }
+for (const [n, s] of steps()) print(`${n}${s}`)
+
+function swap<A, B>(own pair: [A, B]): [B, A] { let [a, b] = pair; return [b, a] }
+print(swap([1, ["x"]]))
+extend<T> [T, T] { larger(): ref T { return this[0] > this[1] ? this[0] : this[1] } }
+print(([3, 4] as [i64, i64]).larger())
+
+const mixed: [i64, string | null, bool] = [1, null, true]
+for (const part in mixed) print(`${part}: ${mixed[part]}`)
+
+print(JSON.stringify(counted))
+for (const text of ["[1, [\"q\"]]", "[1]", "[1, [], 2]", "{}"]) {
+  try { print(try JSON.parse<[i64, string[]]>(text)) } catch (e) { print(e.message) }
+}
+
+//= 3 1
+//= p 9
+//= p 8
+//= [6, [a]]
+//= 2 b
+//= 4
+//= a1
+//= b0
+//= [[a, 1], [b, 0]]
+//= true
+//= true
+//= yesno
+//= 1x
+//= 2y
+//= [[x], 1]
+//= 4
+//= 0: 1
+//= 1: null
+//= 2: true
+//= [6,["a"]]
+//= [1, [q]]
+//= line 1, column 4: part 1 is missing in this array
+//= line 1, column 9: this array has too many parts
+//= line 1, column 1: expected an array, found `{`

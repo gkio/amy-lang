@@ -53,7 +53,7 @@ extend<T> T[] {
 function mapRange<T, U, E>(me: Ptr<Worker>, mapping: Ptr<Mapping<T, U>>, change: (item: T, index: i64) => U throws E, from: i64, end: i64) {
   unsafe {
     let own: Range = {
-      next: from, end: end, given: null, group: { worker: me, owner: me[0].group, open: 0, base: me[0].end, incomplete: 0, error: null, over: 0, cancelled: 0 },
+      next: from, end: end, given: null, group: { worker: me, owner: me[0].group, open: 0, base: me[0].end, incomplete: 0, error: null, over: 0, cancelled: 0, limit: null },
       code: __code(mapPart(null, change)), captured: __address(change) as Ptr<u8>, whole: mapping as Ptr<u8>, outer: me[0].innermost, inner: null,
     };
     const range = __address(own);

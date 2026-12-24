@@ -1,0 +1,7 @@
+struct P { x: i64 }
+const table: P[] = [{ x: 1 }]
+function first(points: P[]): ref P { return points[0] }
+function change() { first(table).x = 2 }
+change()
+//! 4: cannot change `table`: it is a constant that functions share
+//? one report

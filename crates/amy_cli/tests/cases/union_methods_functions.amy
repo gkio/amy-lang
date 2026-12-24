@@ -1,0 +1,10 @@
+struct A { xs: i64[], each(f: (x: i64) => void) { for (const x of this.xs) f(x) } check(): i64 throws { if (this.xs.length == 0) throw new Error("empty"); return 1 } }
+struct B { x: i64, each(f: (x: i64) => void) { f(this.x) } check(): i64 throws { return 2 } }
+type AB = A | B
+const all: AB[] = [{ xs: [1, 2] }, { x: 5 }, { xs: [] }]
+let sum = 0
+for (const v of all) v.each(x => { sum += x })
+print(sum)
+//= 8
+print(all.map(v => try v.check() catch -1))
+//= [1, 2, -1]

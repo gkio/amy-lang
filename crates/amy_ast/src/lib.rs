@@ -11,6 +11,7 @@ pub struct Ast {
     pub fields: Pool<(Name, Id<Expr>)>,
     pub arrows: Pool<Arrow>,
     pub arms: Pool<Arm>,
+    pub parts: Pool<Part>,
     pub signatures: Pool<Signature>,
     pub stmts: Pool<Stmt>,
     pub types: Pool<TyExpr>,
@@ -49,9 +50,24 @@ pub struct Import {
     pub span: Span,
 }
 
+/// `T` or `T extends Shape`.
+#[derive(Clone, Copy)]
+pub struct TypeParam {
+    pub name: Name,
+    /// The interface that says what it can do.
+    pub limit: Option<(Name, Span)>,
+}
+
 pub struct Struct {
     pub name: Name,
-    pub tparams: Vec<Name>,
+    /// `interface Shape { ... }`: only the methods matter, and they have no bodies. The one field is there so that nothing takes
+    /// a value for one that can be copied or left alone.
+    pub interface: bool,
+    /// `ref struct`: its fields borrow what they are given, so nothing can keep it for longer than that.
+    pub borrows: bool,
+    /// `extern struct`: its fields are in memory as C has them, so that C can read it and get one.
+    pub for_c: bool,
+    pub tparams: Vec<TypeParam>,
     pub fields: Vec<Field>,
     pub methods: Vec<Func>,
     pub exported: bool,
@@ -79,7 +95,7 @@ pub struct Enum {
 /// `type Shape = Circle | Square`: one of several types.
 pub struct Union {
     pub name: Name,
-    pub tparams: Vec<Name>,
+    pub tparams: Vec<TypeParam>,
     pub members: Vec<TyExpr>,
     pub exported: bool,
     pub span: Span,
@@ -87,19 +103,23 @@ pub struct Union {
 
 /// `extend<T> T[] { ... }`: methods on an existing type.
 pub struct Extend {
-    pub tparams: Vec<Name>,
+    pub tparams: Vec<TypeParam>,
     pub target: TyExpr,
     pub methods: Vec<Func>,
 }
 
 pub struct Func {
     pub name: Name,
-    pub tparams: Vec<Name>,
+    /// What C calls it. The same as `name`, except after `extern function a as b`.
+    pub symbol: Name,
+    pub tparams: Vec<TypeParam>,
     /// Methods carry `this` as their first parameter.
     pub params: Vec<Param>,
     pub ret: Option<TyExpr>,
-    /// Absent for `extern` functions.
+    /// Absent for `extern` functions that are written in C.
     pub body: Option<Block>,
+    /// `extern` with a body: C can call it by its name.
+    pub for_c: bool,
     /// Whether it takes any number of arguments after those, as `printf` does. Only `extern` functions can.
     pub variadic: bool,
     /// Whether some `return` carries a value. If none does, no inference is needed.
@@ -108,9 +128,18 @@ pub struct Func {
     pub fails: bool,
     /// The type parameter that says whether it really does, as in `throws E`: not if that is `never`.
     pub error: Option<Name>,
+    /// `function*`: its last parameter is the function that it calls with each value, `GIVE`, and it returns whether that
+    /// always wanted more.
+    pub generator: bool,
     pub exported: bool,
     pub span: Span,
 }
+
+/// What a generator hands its values to.
+pub const GIVE: &str = "(give)";
+
+/// What a loop with a pattern goes through. Its body starts with an `Unpack` of that.
+pub const EACH: &str = "(each)";
 
 pub struct Param {
     pub name: Name,
@@ -150,6 +179,10 @@ pub struct TyExpr {
 pub enum TyKind {
     Name(Name, List<TyExpr>),
     Array(Id<TyExpr>),
+    /// `[A, B]`
+    Tuple(List<TyExpr>),
+    /// `T[4]`: this many items, stored in place.
+    Fixed(Id<TyExpr>, u64),
     /// `T | null`
     Null(Id<TyExpr>),
     /// `ref T`: a borrow. Legal only in return types and local annotations.
@@ -194,13 +227,14 @@ pub enum Bind {
 #[derive(Clone, Copy)]
 pub enum StmtKind {
     Let { bind: Bind, name: Id<Expr>, ty: Option<Id<TyExpr>>, init: Option<Id<Expr>> },
+    /// `const { x, y: [a, b] } = init`. The pattern is what an expression with the same text would be. The names it declares are
+    /// `Ident`s.
+    Unpack { bind: Bind, pattern: Id<Expr>, ty: Option<Id<TyExpr>>, init: Id<Expr> },
     Expr(Id<Expr>),
     If(Id<Expr>, Block, Block),
     While(Id<Expr>, Block),
     For { init: Option<Id<Stmt>>, cond: Option<Id<Expr>>, step: Option<Id<Expr>>, body: Block },
     ForOf { bind: Bind, name: Id<Expr>, iter: Id<Expr>, body: Block },
-    /// `for (const [key, value] of map)`
-    ForEntries { key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block },
     /// `for (const k in x)`: unrolled over the fields of a struct at compile time.
     ForIn { name: Id<Expr>, object: Id<Expr>, body: Block },
     Switch(Id<Expr>, List<Arm>),
@@ -214,18 +248,43 @@ pub enum StmtKind {
     Unsafe(Block),
 }
 
-/// `case a: case b: ...` in a `switch`, or `default: ...`, which has no labels.
+/// `case a: case b: ...` in a `switch`, or `default: ...`, which has no cases.
 pub struct Arm {
-    pub labels: Vec<Label>,
+    pub cases: Vec<Case>,
     pub body: Block,
+    pub span: Span,
+}
+
+/// `case label if (guard):`
+#[derive(Clone, Copy)]
+pub struct Case {
+    pub label: Label,
+    pub guard: Option<Id<Expr>>,
     pub span: Span,
 }
 
 #[derive(Clone, Copy)]
 pub enum Label {
     Type(TyExpr),
-    /// A value, or the name of a type. Which one it is depends on what the name stands for.
+    /// A value, or the name of a type. Which one it is depends on what the name stands for. Within another label, it can also
+    /// be a new name.
     Value(Id<Expr>),
+    /// A new name for a part, as `x` in `{ x }`.
+    Name(Id<Expr>),
+    /// `Circle { radius: 1 }`
+    Of(Id<TyExpr>, List<Part>, Span),
+    /// `{ x: 1, y }`
+    Object(List<Part>, Span),
+    /// `[0, { x }]`. One in which all parts are values is a value as well.
+    Tuple(List<Part>, Span),
+}
+
+/// What a label asks of a part. Those of a tuple have no names.
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub name: Name,
+    pub label: Label,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,6 +321,8 @@ pub struct Arrow {
     pub body: Block,
     /// Whether its body returns a value somewhere.
     pub returns_value: bool,
+    /// Whether it is the block after a call, as in `row { ... }`, and not among the arguments.
+    pub follows: bool,
 }
 
 #[derive(Clone, Copy)]

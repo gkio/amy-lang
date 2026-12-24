@@ -1,0 +1,3 @@
+struct R { next: R[2] }
+//! 1: `R` contains itself, so it would have infinite size
+//? one report

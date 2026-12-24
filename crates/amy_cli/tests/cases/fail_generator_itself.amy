@@ -1,0 +1,5 @@
+// Every round of this would be a loop in a loop in a loop, and so on, each of them a type of its own.
+function* deep(n: i64): Generator<i64> { if (n > 0) for (const x of deep(n - 1)) yield x + 1 }
+for (const x of deep(3)) print(x)
+//! 2: a generator that goes through itself has to hand on the values with `yield*`, unchanged
+//? one report

@@ -1,0 +1,5 @@
+struct A { x: i64 }
+struct B { x: i64 }
+function f(a: A, b: B): bool { return a == b }
+//! 3: expected A, found B
+//? one report

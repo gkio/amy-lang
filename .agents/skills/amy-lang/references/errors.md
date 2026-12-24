@@ -18,7 +18,7 @@ first message, run again. `...` stands for a name or a type here.
 | `this value is borrowed and cannot be moved` | the same for what `slice`, `find`, `at`, `get` return: copy it with `.map(x => x)`, or shorten the array itself with `pop()` |
 | `cannot change ... here` + `this still borrows it` | a `const` into it is used further down. Move that use up, keep an index, or copy the value |
 | `cannot use ... here` | something that changes it is still in use: a `mut` variable, an arrow function or a task |
-| `cannot change a borrowed value` | what `map.get(k)` returned, or an item of a slice. Use `map.set(k, ...)`, or keep an index into an array |
+| `cannot change a borrowed value` | an item of a slice. Keep an index into the array |
 | `... is moved inside a loop` | make the value inside the loop, or copy it in each round |
 | `... is passed twice, and the function changes it` | pass a copy as one of them |
 | `this method only borrows this` | you give away a field of `this`. Declare the method `own`, or return a copy |
@@ -39,11 +39,10 @@ first message, run again. `...` stands for a name or a type here.
 | `cannot tell which struct this is` | `const p: P = { ... }` or `{ ... } as P` |
 | `cannot infer T`, `x needs a type` | `const xs: i64[] = []`, `let x: string \| null = null` |
 | `P has no method format` | `print` of a struct or a function: add `format(mut out: string)`, or print `inspect(p)` from `"log"` |
-| `this operator does not apply to ...` | no `==` for arrays and structs, no `<` for `bool`: compare parts, or `JSON.stringify` of both |
+| `this operator does not apply to ...` | no `<` for `bool`, arrays and structs; no `==` for functions and types of the library such as `Map`: compare parts |
 | `nothing in ... has exactly these fields` | the object fits no member of the `type`: check the names, or add `as Member` |
 | `this switch has no case for ...` | add it, or a `default` |
 | `... contains itself, so it would have infinite size` | put `T \| null` or an array in between |
-| `the keys of a map are text or whole numbers` | make a text of the parts: `` `${x},${y}` `` |
 
 ## Errors and `try`
 
@@ -77,11 +76,11 @@ first message, run again. `...` stands for a name or a type here.
 
 | Message | Do |
 | --- | --- |
-| `... cannot change here, because several threads run this function at once` | return a value and combine the results, or send it through a channel to the one task that owns the state |
+| `... cannot change here, because several threads run this function at once` | return a value and combine the results, or put it into a `Mutex` or an `Atomic` from `"shared"` |
 | `this task can go on after the end of ...` | pass the value as the argument: `group.task(own => f(own), value)` |
 | `cannot use ... here` + `this task can still change it` | `join` the task first, or end the block of the group |
 | `a group needs a block to end with`, `a group stays in the block that made it` | `const group = new Group()` where it is used, never as a parameter or field |
-| `run is for work that never waits` | channels and connections need `group.task` or `group.thread` |
+| `` this gives it a mutex, a connection or an end of a channel; use `task` or `thread` `` | `run` and `parallelMap` are for work that never waits |
 
 ## Names and syntax
 
@@ -89,11 +88,12 @@ first message, run again. `...` stands for a name or a type here.
 | --- | --- |
 | `string has no method ...`, `i64[] has no method ...` | it does not exist: see [library.md](library.md) |
 | `there is no standard module ...` | names are short: `"fs"`, `"process"`, `"http"`, not `"node:fs"` or `"std/fs"` |
-| `expected ; or a new line, found ...` | a keyword that does not exist, such as `class`, `interface`, `async`, `var` |
-| `expected a name, found {` or `[` | destructuring, or `type P = { ... }`, which is `struct P { ... }` |
+| `expected ; or a new line, found ...` | a keyword that does not exist, such as `class`, `async`, `var` |
+| `expected a name, found {` | `type P = { ... }`, which is `struct P { ... }`, or a pattern as a parameter: take the value apart inside |
 | `expected an expression, found ...` | spread, a regular expression, `function` or `if` as a value |
 | `only the file being run can have top-level statements` | move the statements out of the imported file |
 | `cannot loop over string` | `for (const byte of text.bytes())`, or an index |
+| `... takes no function, so no block can follow it` | a `{` after a call in the same line belongs to the call; for a block of its own, begin a new line |
 | `... is an extern function; call it inside unsafe { }` | [unsafe.md](unsafe.md) |
 
 ## While running

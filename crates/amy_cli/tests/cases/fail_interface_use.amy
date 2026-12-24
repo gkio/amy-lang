@@ -1,0 +1,14 @@
+interface Shape { area(): f64 }
+struct Circle { radius: f64
+  area(): f64 { return 3.0 * this.radius * this.radius } }
+struct Square { side: f64, label: string = "a label that needs memory of its own"
+  area(): f64 { return this.side * this.side } }
+const a: Shape = { side: 1.0 }
+const b: Shape[] = []
+function f(x: Shape) {}
+function g<T extends Circle>(x: T) {}
+function h<T extends Missing>(x: T) {}
+//! 6: `Shape` is an interface, and no type of its own; use it for a type parameter, as in `<T extends Shape>`, or list the types, as in `type Either = A | B`
+//! 8: `Shape` is an interface, and no type of its own; use it for a type parameter, as in `<T extends Shape>`, or list the types, as in `type Either = A | B`
+//! 9: `Circle` is not an interface, as in `interface Circle { area(): f64 }`
+//! 10: `Missing` is not an interface, as in `interface Missing { area(): f64 }`

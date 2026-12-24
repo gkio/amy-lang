@@ -26,14 +26,14 @@ does not exist.**
 | --- | --- |
 | `console.log(a, b)`, `console.error(x)` | `print(x)` takes one value: ``print(`${a} ${b}`)``; `printError(x)` |
 | `number`, `boolean`, `any`, `undefined` | `i64`, `f64`, `u8` ...; `bool`; no `any`; only `null`, and only in `T \| null` |
-| `interface P { }`, `type P = { }`, `class P { constructor }` | `struct P { x: i64, name: string }` with methods inside; no inheritance |
+| `interface P { x: number }`, `type P = { }`, `class P { constructor }` | `struct P { x: i64, name: string }` with methods inside; no inheritance. An `interface` lists methods, for `<T extends P>` |
 | `const p = { x: 1 }` | say which struct: `const p: P = { x: 1 }` or `{ x: 1 } as P` |
 | `const xs = []`, `let x = null`, `let x: i64` | `const xs: i64[] = []`, `let x: i64 \| null = null`, `let x = 0`: a type and a value |
 | `"a" \| "b"`, `{ kind: "circle" }` | `enum`, or `type Shape = Circle \| Square` with `switch (shape) { case Circle: ... }` |
 | `if (text)`, `a \|\| b`, `!list.length` | conditions are `bool`: `text != ""`, `a ?? b`, `list.length == 0` |
 | `a?.b`, `a.b != null && a.b.c` | `const b = a.b`, then `if (b != null) print(b.c)`; only variables are narrowed, not fields |
 | `3 / 2.0`, `n * 1.5` with an integer `n` | `n as f64 * 1.5`; no number converts to a float by itself, except a literal: `const x: f64 = 3` |
-| `const [a, b] = f()`, `[...xs, x]`, `{ ...o }` | no destructuring or spread; return a struct, `push`, name the fields |
+| `[...xs, x]`, `{ ...o }`, `const { a = 1 } = o` | no spread, and no defaults in patterns: `push`, name the fields. `const { a, b } = o` and `const [a, b] = pair` work |
 | `for (const c of text)`, `text[i]` as text | `text[i]` is a byte (`u8`); one character of ASCII text is `text.slice(i, i + 1)` |
 | `s.slice(1)`, `s.slice(-2)`, `s.slice(0, 99)` | both ends are needed and have to be inside: `s.slice(1, s.length)`; otherwise the program stops |
 | `xs.indexOf(x) === -1`, `s.indexOf(x) < 0` | `indexOf` returns `null` if there is none: `xs.indexOf(x) == null` |
@@ -103,7 +103,7 @@ channels, and structs or types that contain one of them or a `string`: these hav
 | return a part without copying | `: ref string[]` as the type of the result |
 | copy an array | `xs.map(x => x)` for numbers and text, `xs.map(x => copy(x))` with your own `copy` for structs |
 | take something out of an array | `pop()`, or `swap(i, xs.length - 1)` and then `pop()` |
-| change a value in a map | `set` it again, or keep an index into an array, as in the program above |
+| change a value in a map | `m.getOrInsert(key, 0) += 1`, or change what `m.get(key)` returned |
 
 While a borrow is still used later, its source cannot be changed:
 
@@ -116,13 +116,13 @@ print(first)
 
 Use `first` for the last time before the `push`, or keep the index `0` instead of the row.
 
-Borrows cannot be stored in structs or arrays: store an index, or a copy of the text. Functions see only constants from
+Borrows cannot be stored in structs or arrays: store an index, or a copy of the text. Only a `ref struct` holds borrows, see
+[language.md](references/language.md#newer-parts). Functions see only constants from
 outside: pass everything else as a parameter, or make it a field of a struct with methods.
 
 ## Does not exist
 
-- **In the language**: destructuring, spread, `finally`, classes, closures that change what they keep, `==` for arrays and
-  structs, printing a struct without a `format` method (`inspect(value)` from `"log"` shows any value).
+- **In the language**: spread, `finally`, classes, closures that change what they keep, `Shape[]` for an interface, printing a struct without a `format` method (`inspect(value)` from `"log"` shows any value).
 - **In the library**: sets (use `Map<string, bool>`), regular expressions, upper and lower case, `toFixed`, random numbers,
   time of day, environment variables, starting other programs, HTTP requests to others, HTTPS, appending to files.
   [library.md](references/library.md#not-there) has short replacements for most of these.

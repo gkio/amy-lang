@@ -20,6 +20,9 @@ export extern function atan2(y: f64, x: f64): f64;
 export extern function sqrt(x: f64): f64;
 /// `x` to the power of `y`. As in C, 1 to the power of anything is 1, even of NaN.
 export extern function pow(x: f64, y: f64): f64;
+/// `x * y + z`, rounded once instead of twice. The compiler never does that by itself, since results would then depend on
+/// the processor. Slow on one that has no instruction for it, unless built with `--cpu`.
+export extern function fma(x: f64, y: f64, z: f64): f64;
 /// E to the power of `x`.
 export extern function exp(x: f64): f64;
 /// The natural logarithm: the power of E that `x` is.

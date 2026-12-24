@@ -7,7 +7,7 @@
 //! says where to look first, and if it is out of date, that costs time and never a task.
 //!
 //! The lock of the pool is for what happens rarely: starting and waking threads, waiting for long, and errors.
-import { isFirstThread, lendPages, now, processors, ownMemory } from "threads/system";
+import { isFirstThread, lendPages, now, processors, ownMemory, waitAtMost } from "threads/system";
 
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
@@ -81,6 +81,8 @@ const PLACES = 256;
 /// How often a thread without work looks for some before it sleeps, which is about 100 to 200 microseconds. Falling
 /// asleep and waking takes 50, and with a quarter of this, uneven work took half as long again.
 const TRIES = 160;
+/// How many nanoseconds a thread that waits for a part sleeps before it looks for others again. Then twice as long each time.
+const PAUSE = 50000;
 /// A task that takes fewer nanoseconds than this is not worth taking from another thread.
 const CRUMB = 2000;
 /// How often the time between two looks doubles while there are only such tasks.
@@ -194,7 +196,7 @@ export struct Worker {
 struct Spare { next: Ptr<Spare> }
 
 /// Memory for a task.
-export struct Block { first: Space, second: Space, third: Space }
+export struct Block { first: Space, second: Space }
 
 /// Followed by its places. Each is a task that nobody has begun with, or 0.
 struct Ring { mask: i64, before: Ptr<Ring> }
@@ -228,6 +230,8 @@ export struct Child {
 
 const STOPPED = 1;
 const TOLD = 2;
+/// Its time was over before its tasks were.
+export const OVERDUE = 3;
 
 /// Why a wait is over: whoever ended it says so, with one of these or a number of its own.
 export const CANCELLED = 9;
@@ -247,8 +251,16 @@ export struct State {
   error: Ptr<Error>
   /// How many tasks are over that ran on other threads. Less than 0 while the thread of the group sleeps until the last.
   over: i64
-  /// 0 while the tasks should go on, `STOPPED`, or `TOLD` if the program asked for that.
+  /// 0 while the tasks should go on, `STOPPED`, `TOLD` if the program asked for that, or `OVERDUE`.
   cancelled: i64
+  /// Its time limit, or null.
+  limit: Ptr<Limit>
+}
+
+/// Programs without limits contain nothing of them, so this file only knows where the function is.
+export struct Limit {
+  /// Forgets the limit of a group that is over.
+  end: Ptr<u8>
 }
 
 /// Items that a thread goes through one after the other. While it does, nobody else sees this, so it can give away some
@@ -565,6 +577,14 @@ export function rest(me: Ptr<Worker>) {
   }
 }
 
+/// The same for at most so many nanoseconds. False if somebody woke this thread: then `rest` still has to note it.
+function restShortly(me: Ptr<Worker>, nanoseconds: i64): bool {
+  unsafe {
+    if (!me[0].ready) waitAtMost(__address(me[0].signal) as Ptr<u8>, __address(me[0].pool[0].lock) as Ptr<u8>, nanoseconds);
+    return !me[0].ready;
+  }
+}
+
 /// Wakes a thread that rests, or is about to. The lock is held. For a light task, it must not be.
 export function wake(worker: Ptr<Worker>) {
   unsafe {
@@ -800,7 +820,7 @@ export function openGroup(group: Ptr<State>) {
   unsafe {
     const me = usePool();
     __write(group[0], {
-      worker: me, owner: me[0].group, open: 0, base: me[0].end, incomplete: 0, error: null, over: 0, cancelled: 0,
+      worker: me, owner: me[0].group, open: 0, base: me[0].end, incomplete: 0, error: null, over: 0, cancelled: 0, limit: null,
     });
     // The block belongs to its group too: if a task fails, the block may wait for what only that task would have sent.
     me[0].group = group;
@@ -918,16 +938,22 @@ function help(me: Ptr<Worker>, child: Ptr<Child>) {
   unsafe {
     // The thread of a light task has others to go on with.
     let tries = me[0].waits == null ? 0 : TRIES;
+    let pause = PAUSE;
     while (amy_load(__address(child[0].state)) != OVER) {
       const taker = amy_pointer(amy_load(__address(child[0].taker))) as Ptr<Worker>;
       const part = taker == null ? null : takeFrom(me, taker);
-      if (part != null) { runTaken(me, part); if (me[0].waits == null) tries = 0; continue; }
+      if (part != null) { runTaken(me, part); if (me[0].waits == null) tries = 0; pause = PAUSE; continue; }
       tries += 1;
       if (tries < TRIES) { waitBefore(tries); continue; }
       if (me[0].waits == null) flush();
       amy_pause();
       hold(me[0].pool);
-      if (amy_replace(__address(child[0].state), OPEN, AWAITED) == 1) rest(me);
+      if (amy_replace(__address(child[0].state), OPEN, AWAITED) == 1) {
+        // Nobody says when that thread has something to give away, so this one looks again now and then. Taking back that it
+        // waits only fails if the task has just ended, and then this is woken in a moment.
+        if (me[0].waits == null && restShortly(me, pause) && amy_replace(__address(child[0].state), AWAITED, OPEN) == 1) pause *= 2;
+        else rest(me);
+      }
       release(me[0].pool);
     }
   }
@@ -961,6 +987,7 @@ function runRest(group: Ptr<State>, unused: Ptr<u8>) {
     waitForOthers(me, group);
     me[0].end = group[0].base;
     amy_set(__address(me[0].bottom), group[0].base);
+    if (group[0].limit != null) amy_call(group[0].limit[0].end, group as Ptr<u8>, null);
   }
 }
 
@@ -1007,7 +1034,8 @@ function endWaits(group: Ptr<State>) {
 
 /// The same because the program asks for it.
 export function cancelGroup(group: Ptr<State>) {
-  unsafe { amy_store(__address(group[0].cancelled), TOLD); }
+  // If its time was over before, that stays the reason.
+  unsafe { if (amy_replace(__address(group[0].cancelled), 0, TOLD) == 0) amy_replace(__address(group[0].cancelled), STOPPED, TOLD); }
   endWaits(group);
 }
 
@@ -1020,7 +1048,7 @@ export function endGroup(group: Ptr<State>, early: bool): Ptr<Error> {
     if (error != null) return error;
     // Leaving early cancels tasks too, but then the program has what it wants.
     if (group[0].cancelled != TOLD && (early || group[0].incomplete == 0)) return null;
-    return boxError(cancellation());
+    return boxError(group[0].cancelled == OVERDUE ? timeout() : cancellation());
   }
 }
 
@@ -1038,6 +1066,11 @@ export function failGroup(group: Ptr<State>, error: Ptr<Error>): Ptr<Error> {
     finishTasks(group, true);
     const first = group[0].error;
     group[0].error = null;
+    if (first == null && group[0].cancelled == OVERDUE && isCancellation(error)) {
+      const late = timeout();
+      error[0].message = late.message;
+      error[0].code = late.code;
+    }
     if (first == null || mine) return error;
     // If `join` threw the first one, that is the same with more calls.
     const same = error[0]._made == first[0]._made && error[0].message == first[0].message;
@@ -1092,6 +1125,7 @@ export function leaveTask(child: Ptr<Child>): bool {
 }
 
 export function cancellation(): Error { return new Error("cancelled", "CANCELLED"); }
+function timeout(): Error { return new Error("took too long", "TIMEOUT"); }
 function isCancellation(error: Ptr<Error>): bool { unsafe { return error[0].code == "CANCELLED"; } }
 
 /// The same error once more, with the calls that led to it.

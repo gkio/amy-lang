@@ -1,0 +1,7 @@
+ref struct Token { text: string, at: i64 }
+ref struct View { xs: string[][] }
+const xs = [["a"], ["b"]]
+const view: View = { xs }
+for (let i = 0; i < 2; i++) { print(view.xs.length); xs.push(["c"]) }
+//! 5: cannot change `xs` here
+//? one report

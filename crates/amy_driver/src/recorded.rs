@@ -18,15 +18,13 @@ fn place(generated: &Generated) -> Result<PathBuf, String> {
     Ok(cache::folder().ok_or_else(|| look::error(cache::NO_HOME))?.join(format!("{name:016x}.recorded")))
 }
 
-/// Builds a program that uses the recording of an earlier run.
-pub fn build(file: &str, generated: &Generated, output: &Path) -> Result<(), String> {
+/// What clang needs to use the recording of an earlier run of this program.
+pub fn flag(file: &str, generated: &Generated) -> Result<String, String> {
     let recording = place(generated)?;
     if !cache::mark_used(&recording) {
         return Err(look::error(&format!("no run of this version of {file} is recorded\nrun `amy record {file}` in this folder first, with arguments that it usually gets")));
     }
-    let mut clang = clang::command(Mode::Fast);
-    clang.arg(format!("-fprofile-use={}", recording.display()));
-    clang::finish(clang::start(&mut clang, output, &generated.libraries)?, &generated.ir)
+    Ok(format!("-fprofile-use={}", recording.display()))
 }
 
 /// Runs a program and keeps what it did, also what was recorded before if `more` is wanted.

@@ -1,0 +1,4 @@
+struct A { x: Ptr<u8> }
+const m = new Map<A, i64>()
+//! 2: A cannot be the key of a map: nothing says when one Ptr<u8> is the same as another
+//? one report

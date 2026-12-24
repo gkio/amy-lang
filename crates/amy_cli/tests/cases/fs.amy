@@ -1,4 +1,4 @@
-import { exists, readFile, remove, writeFile } from "fs"
+import { exists, openFile, readFile, remove, writeFile } from "fs"
 const path = "/tmp/amy-fs-case.txt";
 
 try writeFile(path, "one\ntwo\n");
@@ -22,6 +22,27 @@ try writeFile(path, text);
 print((try readFile(path)) == text);
 //= 262144
 //= true
+
+// In pieces, each of which is added to what is there.
+{
+  let file = try openFile(path);
+  let start = "";
+  print(try file.read(mut start));
+  let all = start.clone();
+  while (try file.read(mut all) > 0) {}
+  print(all == text && text.startsWith(start));
+  print(try file.read(mut all));
+  let folder = try openFile("/tmp");
+  try { try folder.read(mut all); } catch (e) { print(`${e.code}: ${e}`); }
+  try { try openFile("/none"); } catch (e) { print(`${e.code}: ${e}`); }
+  print(all.length);
+}
+//= 65536
+//= true
+//= 0
+//= EISDIR: cannot read /tmp: Is a directory
+//= ENOENT: cannot open /none: No such file or directory
+//= 262144
 
 try remove(path);
 print(exists(path));
@@ -55,5 +76,6 @@ print((try readFile("/dev/null")).length);
 
 // Opening more files than allowed works, because every way out closes them.
 for (let i = 0; i < 20000; i++) { const text = try readFile("/tmp") catch ""; if (text.length > 0) print(text); }
+for (let i = 0; i < 20000; i++) try openFile("/tmp");
 try readFile("/none");
 //! error cannot open /none: No such file or directory

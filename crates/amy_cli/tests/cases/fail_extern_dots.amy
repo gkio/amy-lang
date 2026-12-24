@@ -1,0 +1,2 @@
+extern function sum(count: i32, ...): i64 { return 0 }
+//! 1: only a function that is written in C can take any number of arguments

@@ -1,0 +1,8 @@
+struct Circle { radius: f64, area(): f64 { return 3.0 * this.radius * this.radius } grow(by: f64) { this.radius += by } name(): string { return "circle" } }
+struct Square { side: f64, label: string = "a label that needs memory of its own", area(): f64 { return this.side * this.side } grow(by: f64) { this.side += by } name(): string { return this.label } }
+type Shape = Circle | Square
+extend Circle { id(): i64 { return 1 } }
+extend Square { id(): string { return "s" } }
+function f(s: Shape) { print(s.id()) }
+//! 6: `id` gives i64 for Circle and string for Square, so it cannot be called on both at once
+//? one report

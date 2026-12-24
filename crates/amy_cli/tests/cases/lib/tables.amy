@@ -1,0 +1,11 @@
+// A table that another file makes with a function of its own.
+import { weights } from "./weights"
+
+function halves(n: i64): f64[] {
+  const all: f64[] = []
+  for (let i = 0; i < n; i++) all.push((i as f64) / 2.0 + weights[i % 2])
+  return all
+}
+
+export const steps = halves(5)
+export const last = steps[4]

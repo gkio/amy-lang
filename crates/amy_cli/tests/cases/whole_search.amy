@@ -1,0 +1,12 @@
+struct Point { x: i64, y: i64 }
+const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }]
+print(points.indexOf({ x: 3, y: 4 }) ?? -1)
+//= 1
+print(`${points.includes({ x: 1, y: 2 })} ${points.includes({ x: 2, y: 1 })}`)
+//= true false
+const rows = [["a"], ["b", "c"]]
+print(rows.includes(["b", "c"]))
+//= true
+const maybe: (i64 | null)[] = [1, null]
+print(maybe.includes(null))
+//= true

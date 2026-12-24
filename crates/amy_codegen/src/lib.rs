@@ -1,6 +1,6 @@
 //! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
+pub mod abi;
 pub mod debug;
-mod layout;
 mod mode;
 pub mod places;
 mod powers;
@@ -13,8 +13,9 @@ use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
 use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
+use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
-use crate::layout::{layouts, scalar, sharing, Layout};
+use amy_checker::layout::{layouts, scalar, sharing, Layout};
 use crate::places::Places;
 use crate::powers::powers_of_ten;
 use std::fmt::Write;
@@ -47,6 +48,8 @@ define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
 @amy.shelves = internal global [129 x [2 x ptr]] zeroinitializer
 define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
+@amy.hasGrown = internal global i64 0
+define internal ptr @amy_hasGrown() alwaysinline nounwind { ret ptr @amy.hasGrown }
 @amy.arguments = internal global ptr null
 define internal ptr @amy_argument(i64 %i) nounwind {
   %arguments = load ptr, ptr @amy.arguments
@@ -335,11 +338,16 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_keep", "define internal void @amy_keep(ptr %value) alwaysinline ATTRIBUTES {\n  call void asm sideeffect \"\", \"r,~{memory}\"(ptr %value)\n  ret void\n}\n"),
     ("amy_minimum", "declare double @llvm.minimum.f64(double, double)\ndefine internal double @amy_minimum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.minimum.f64(double %a, double %b)\n  ret double %n\n}\n"),
     ("amy_maximum", "declare double @llvm.maximum.f64(double, double)\ndefine internal double @amy_maximum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.maximum.f64(double %a, double %b)\n  ret double %n\n}\n"),
+    ("amy_addOverflows", "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_addOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_subOverflows", "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_subOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_mulOverflows", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
+    ("amy_mulOverflowsUnsigned", "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflowsUnsigned(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
     // For what C may do on another thread. Those that change something order everything around them.
     ("amy_load", "define internal i64 @amy_load(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p acquire, align 8\n  ret i64 %n\n}\n"),
+    ("amy_look", "define internal i64 @amy_look(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p seq_cst, align 8\n  ret i64 %n\n}\n"),
     ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
     ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
     ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
@@ -360,7 +368,7 @@ const OPTIONAL: &[(&str, &str)] = &[
 ];
 
 /// Those of them that `amy_native` has itself.
-const IN_MEMORY: [&str; 4] = ["amy_frame", "amy_calls", "amy_hide", "amy_keep"];
+const IN_MEMORY: [&str; 8] = ["amy_frame", "amy_calls", "amy_hide", "amy_keep", "amy_addOverflows", "amy_subOverflows", "amy_mulOverflows", "amy_mulOverflowsUnsigned"];
 const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @amy_places() nounwind {\n  %places = call ptr @amy_unpack(ptr @amy.places)\n  ret ptr %places\n}\n";
 
 /// Goes on where another stack was left, and leaves this one the same way, until somebody comes back to it. Both are
@@ -560,6 +568,23 @@ stop:
 finish:
 ";
 
+/// What a library does when a program loads it, and when that ends or lets go of it. As `clang` does it for C on macOS, which
+/// does not call what is in `llvm.global_dtors`.
+const LIBRARY: &str = "
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @amy.open, ptr null }]
+@__dso_handle = external hidden global i8
+declare i32 @__cxa_atexit(ptr, ptr, ptr)
+define internal void @amy.open(i32 %count, ptr %arguments) nounwind {
+  store ptr %arguments, ptr @amy.arguments
+  call i32 @__cxa_atexit(ptr @amy.close, ptr null, ptr @__dso_handle)
+  ret void
+}
+define internal void @amy.close(ptr %unused) nounwind {
+  call void @amy.finish()
+  ret void
+}
+";
+
 /// The entry point of a sanitized program, which also checks that everything was freed.
 const SANITIZED_MAIN: &str = "
 declare i64 @__sanitizer_get_current_allocated_bytes()
@@ -606,20 +631,34 @@ pub struct Observed {
 }
 
 pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
-    module(program, sources, mode, false).generated
+    module(program, sources, mode, Kind::Program).generated
+}
+
+/// The same for a library, which runs nothing by itself.
+pub fn generate_library(program: &Program, sources: &Sources, mode: Mode) -> Generated {
+    module(program, sources, mode, Kind::Library).generated
 }
 
 /// Like `generate`, for the modes that `amy profile` has.
 pub fn observed(program: &Program, sources: &Sources, mode: Mode) -> Observed {
-    module(program, sources, mode, false)
+    module(program, sources, mode, Kind::Program)
 }
 
 /// The same for `amy_native`, which has some functions of its own instead of what only LLVM knows.
 pub fn generate_for_memory(program: &Program, sources: &Sources, mode: Mode) -> Generated {
-    module(program, sources, mode, true).generated
+    module(program, sources, mode, Kind::InMemory).generated
 }
 
-fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> Observed {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Program,
+    Library,
+    /// A program that `amy_native` puts together.
+    InMemory,
+}
+
+fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Observed {
+    let in_memory = kind == Kind::InMemory;
     let layouts = layouts(&program.types, &program.shapes);
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary) = stops(program, mode);
@@ -630,7 +669,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
         // Who called whom is read from the chain of frames.
         Mode::Profiled | Mode::Traced | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
     };
-    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
+    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasGrown", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
     let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
     let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
     let change = ["amy_change"].iter().filter(|_| !in_memory);
@@ -677,6 +716,11 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
     for (main, name) in program.mains.iter().zip(&names) {
         g.function(None, main, &format!("@amy.main{name}"));
     }
+    // Nothing in memory can find them by their names.
+    for (name, id) in program.for_c.iter().filter(|_| !in_memory) {
+        g.declared.insert(name.to_string());
+        g.function_for_c(*id, name.text(), "");
+    }
     let finish = g.symbol(program.finish);
     g.want(Wanted::Function(program.finish));
     // `debug.rs` goes through it line by line.
@@ -699,7 +743,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
                 Wanted::Function(id) => g.function(Some(id), &program.functions[id], &g.symbol(id)),
                 Wanted::Drop(ty) => g.drop_function(ty, false),
                 Wanted::DropBox(ty) => g.drop_function(ty, true),
-                Wanted::ForC(id) => g.function_for_c(id),
+                Wanted::ForC(id) => g.function_for_c(id, &format!("forC.{id}"), " internal"),
                 Wanted::Kept(id) => g.kept_function(id),
                 Wanted::Any(_) => unreachable!("only `stops` asks for it"),
                 Wanted::Table(id) => g.table(id),
@@ -734,7 +778,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
                 g.declare("ioctl", "i32 @ioctl(i32, i64, ...)");
             }
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
-            let own = cfg!(target_os = "linux") && !in_memory;
+            // A library that is loaded later has no such place.
+            let own = cfg!(target_os = "linux") && kind == Kind::Program;
             let definition = match *name {
                 "amy_mine" if own => OWN_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
@@ -747,14 +792,24 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
             g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks));
         }
     }
-    let main = if mode == Mode::Sanitized { SANITIZED_MAIN } else { MAIN };
+    let main = match kind {
+        Kind::Library => LIBRARY,
+        _ if mode == Mode::Sanitized => SANITIZED_MAIN,
+        _ => MAIN,
+    };
     let main = main.replace("PANIC", &g.symbol(program.panic));
     // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
     let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
     let stop = if g.called.contains("amy_runtime") { STOP_THREADS } else { "" };
-    let main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
+    let mut main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
     let prepare = prepare.map(|id| format!("  call ptr {}()\n", g.symbol(id))).unwrap_or_default();
-    let mut main = main.replacen("  %status = ", &format!("{prepare}  %status = "), 1);
+    if cfg!(target_os = "macos") && mode == Mode::Sanitized && g.called.contains("qsort") {
+        // The one of AddressSanitizer keeps 16 bytes from its first call on, which would look like a leak.
+        g.declare("qsort", "void @qsort(ptr, i64, i64, ptr)");
+        main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
+    }
+    let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
+    let mut main = main.replacen(before, &format!("{prepare}{before}"), 1);
     if mode.is_observed() {
         // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
         const PAGE: usize = 16 << 10;
@@ -762,6 +817,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
         writeln!(g.module, "@amy.counts = internal global [{counts} x i8] zeroinitializer, align {PAGE}\ndeclare void @amy_profile_begin(ptr, ptr, i64)\ndeclare void @amy_profile_end()").unwrap();
         let begin = format!("  call void @amy_profile_begin(ptr @main, ptr @amy.counts, i64 {counts})\n  store ptr %arguments");
         main = main.replacen("  store ptr %arguments", &begin, 1).replacen("  ret i32 %status", "  call void @amy_profile_end()\n  ret i32 %status", 1);
+    }
+    if kind == Kind::Library {
+        g.module.push_str(&main);
     }
     for name in names {
         g.module.push_str(&main.replace("NUMBER", &name));
@@ -854,6 +912,8 @@ struct Code {
     returned: String,
     /// Kept apart from the body because LLVM only promotes slots allocated on entry.
     slots: String,
+    /// How many bytes those take that hold more than one number.
+    frame: u64,
     body: String,
     /// What to tell LLVM about calls of the function.
     inlining: &'static str,
@@ -904,6 +964,10 @@ const HEADER: &str = ", !tbaa !3";
 const NUMBER: &str = ", !tbaa !4";
 /// Has a function link its frame to that of its caller, if it calls anything.
 const FRAME: &str = " \"frame-pointer\"=\"non-leaf\"";
+/// Has a function touch every page of its frame in turn, so that one without room for it ends there, and not somewhere
+/// beyond the page that guards the stack. Only arrays of a fixed length make a frame that large.
+const PROBES: &str = " \"probe-stack\"=\"inline-asm\"";
+const PAGE: u64 = 4096;
 /// The first way of a branch is hardly ever taken.
 const UNLIKELY: &str = ", !prof !5";
 /// It nearly always is.
@@ -1001,7 +1065,8 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
     while let Some(id) = next.pop() {
         next.extend(callers.get(&id).into_iter().flatten().filter(|caller| stops.insert(**caller)));
     }
-    let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
+    // C starts with some, and what drops a value is not in the code yet.
+    let mut next: Vec<Wanted> = program.shapes.drops.values().chain(called_by_c(program)).map(|id| Wanted::Function(*id)).collect();
     for main in &program.mains {
         visit(&main.code, &mut |e| {
             match &e.k {
@@ -1018,6 +1083,11 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
         }
     }
     (stops, calls, ordinary)
+}
+
+/// The functions that C can call by their names, at any time.
+fn called_by_c(program: &Program) -> impl Iterator<Item = &usize> {
+    program.for_c.iter().map(|(_, id)| id)
 }
 
 /// The functions that lead to one whose address is taken, which is how the standard library starts work on other
@@ -1048,7 +1118,7 @@ fn hands_over(program: &Program) -> Set<usize> {
     let mains = program.mains.iter().flat_map(|main| look(main).1);
     let functions: Vec<_> = program.functions.iter().map(look).collect();
     // What drops a value is not in the code yet, so all of it counts.
-    let mut reached: Vec<usize> = mains.chain(program.shapes.drops.values().copied()).collect();
+    let mut reached: Vec<usize> = mains.chain(program.shapes.drops.values().chain(called_by_c(program)).copied()).collect();
     let mut known: Set<usize> = reached.iter().copied().collect();
     while let Some(id) = reached.pop() {
         reached.extend(functions[id].1.iter().filter(|called| known.insert(**called)));
@@ -1519,11 +1589,21 @@ done:
     }
 
     fn external(&mut self, e: &Extern) {
-        let mut params: Vec<_> = e.params.iter().map(|t| format!("{}{}", self.ll(*t), self.extension(*t))).collect();
+        let (ways, result) = self.ways(&e.params, e.ret);
+        let mut params = Vec::new();
+        if let Some(Way::Address) = result {
+            params.push(self.returned_to(e.ret));
+        }
+        for (t, way) in e.params.iter().zip(ways) {
+            match way {
+                Some(way) => params.extend(self.passed_as(*t, &way)),
+                None => params.push(format!("{}{}", self.ll(*t), self.extension(*t))),
+            }
+        }
         if e.variadic {
             params.push("...".into());
         }
-        let (ext, ret) = (self.extension(e.ret), self.ll(e.ret));
+        let (ext, ret) = (self.extension(e.ret), result.map_or_else(|| self.ll(e.ret).into(), |way| way.returned()));
         // So LLVM can use an instruction instead, and leaves out what it knows already.
         let about = if e.pure { " nounwind willreturn memory(none)" } else { "" };
         // LLVM writes out copies of a known size, and then nobody can count them.
@@ -1552,24 +1632,150 @@ done:
     /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
     /// expects nothing of what it gets and says what it returns. An arrow function also wants the variables around it,
     /// of which there are none.
-    fn function_for_c(&mut self, id: usize) {
+    fn function_for_c(&mut self, id: usize, name: &str, linkage: &str) {
         self.want(Wanted::Function(id));
         let function = self.symbol(id);
         let f = &self.p.functions[id];
-        let (mut params, mut args) = (Vec::new(), Vec::new());
-        for (i, l) in f.params.iter().enumerate() {
-            let ty = f.locals[*l].ty;
-            if self.p.types.is_borrow(ty) {
+        // A struct may only be borrowed. If the function changes it, then only what C passed.
+        let types: Vec<_> = f.params.iter().map(|l| f.locals[*l].ty).map(|t| if let T::Ref(inner) | T::Mut(inner) = *self.p.types.kind(t) { inner } else { t }).collect();
+        let given: Vec<_> = types.iter().filter(|t| !self.is_around(**t)).copied().collect();
+        let (ways, result) = self.ways(&given, f.ret);
+        let mut ways = ways.into_iter();
+        let (mut params, mut args, mut body) = (Vec::new(), Vec::new(), String::from("  %none = alloca i64\n"));
+        match &result {
+            Some(Way::Address) => params.push(format!("{} %ret", self.returned_to(f.ret))),
+            Some(_) => body.push_str(&format!("  %ret = {}\n", self.room(f.ret))),
+            None => {}
+        }
+        if result.is_some() {
+            args.push("ptr %ret".into());
+        }
+        for (i, ty) in types.into_iter().enumerate() {
+            if self.is_around(ty) {
                 args.push("ptr %none".into());
                 continue;
             }
-            params.push(format!("{} %{i}", self.ll(ty)));
-            args.push(format!("{} %{i}", self.ll(ty)));
+            match ways.next().expect("one for each that is given") {
+                None => {
+                    params.push(format!("{} %{i}", self.ll(ty)));
+                    args.push(format!("{} %{i}", self.ll(ty)));
+                }
+                Some(way) => {
+                    let parts = self.passed_as(ty, &way);
+                    if let Way::Registers(at) = &way {
+                        body.push_str(&format!("  %s{i} = {}\n", self.room(ty)));
+                        for (n, (part, at)) in parts.iter().zip(at).enumerate() {
+                            let part = part.trim_end_matches(abi::ALIGNED);
+                            body.push_str(&format!("  %a{i}.{n} = getelementptr inbounds i8, ptr %s{i}, i64 {}\n  store {part} %p{i}.{n}, ptr %a{i}.{n}\n", at.at));
+                        }
+                        params.extend(parts.iter().enumerate().map(|(n, part)| format!("{part} %p{i}.{n}")));
+                    } else {
+                        params.push(format!("{} %s{i}", parts[0]));
+                    }
+                    args.push(format!("ptr %s{i}"));
+                }
+            }
         }
-        let (ext, ret) = (self.extension(f.ret), self.ll(f.ret));
         let (params, args) = (params.join(", "), args.join(", "));
-        let (result, returned) = if ret == "void" { ("", "") } else { ("%result = ", " %result") };
-        writeln!(self.module, "define internal{ext} {ret} @forC.{id}({params}) {}{FRAME} {{\n  %none = alloca i64\n  {result}call {ret} {function}({args})\n  ret {ret}{returned}\n}}", self.attributes).unwrap();
+        let (ext, mut ret) = (self.extension(f.ret), self.ll(f.ret).to_string());
+        let end = match result {
+            Some(way) => {
+                ret = way.returned();
+                let load = if ret == "void" { String::new() } else { format!("  %result = load {ret}, ptr %ret\n") };
+                format!("  call void {function}({args})\n{load}")
+            }
+            None => format!("  {}call {ret} {function}({args})\n", if ret == "void" { "" } else { "%result = " }),
+        };
+        let returned = if ret == "void" { "" } else { " %result" };
+        writeln!(self.module, "define{linkage}{ext} {ret} @{name}({params}) {}{FRAME} {{\n{body}{end}  ret {ret}{returned}\n}}", self.attributes).unwrap();
+    }
+
+    /// Whether this is what a function has of the variables around it, and nothing that C passes.
+    fn is_around(&self, t: Ty) -> bool {
+        matches!(self.p.types.kind(t), T::Closure(..))
+    }
+
+    /// How C passes these to a function that returns a `ret`: only structs have a way of their own.
+    fn ways(&self, params: &[Ty], ret: Ty) -> (Vec<Option<Way>>, Option<Way>) {
+        let is_struct = |t: &Ty| self.p.shapes.for_c.contains(t);
+        let result = is_struct(&ret).then(|| abi::result(Rules::HERE, &self.leaves(ret), self.size(ret)));
+        let mut left = Left::new(matches!(result, Some(Way::Address)));
+        let ways = params.iter().map(|t| {
+            if is_struct(t) {
+                return Some(abi::argument(Rules::HERE, &self.leaves(*t), self.size(*t), &mut left));
+            }
+            left.take(self.p.types.is_float(*t));
+            None
+        });
+        (ways.collect(), result)
+    }
+
+    /// The numbers in a struct for C, if it is small enough that they matter.
+    fn leaves(&self, t: Ty) -> Vec<Leaf> {
+        let mut leaves = Vec::new();
+        if self.size(t) <= abi::MOST {
+            self.add_leaves(t, 0, &mut leaves);
+        }
+        leaves
+    }
+
+    fn add_leaves(&self, t: Ty, at: u64, leaves: &mut Vec<Leaf>) {
+        let Some(layout) = self.layout(t) else {
+            return leaves.push(Leaf { at, size: self.size(t), float: self.p.types.is_float(t) });
+        };
+        if let T::Fixed(item, length) = *self.p.types.kind(t) {
+            return (0..length).for_each(|i| self.add_leaves(item, at + i * self.size(item), leaves));
+        }
+        for ((_, field), offset) in self.p.shapes.fields[&t].iter().zip(&layout.offsets) {
+            self.add_leaves(*field, at + offset, leaves);
+        }
+    }
+
+    /// The types of the parameters for a struct that goes this way.
+    fn passed_as(&self, t: Ty, way: &Way) -> Vec<String> {
+        let Layout { size, align, .. } = self.layout(t).expect("only structs have a way");
+        way.parameters(Rules::HERE, *size, *align)
+    }
+
+    /// The parameter for the address of a result.
+    fn returned_to(&self, t: Ty) -> String {
+        let Layout { size, align, .. } = self.layout(t).expect("only structs have a way");
+        format!("ptr sret([{size} x i8]) align {align}")
+    }
+
+    /// Memory for a struct on its way in or out of registers, of which a part can be larger than what is left of it.
+    fn room(&self, t: Ty) -> String {
+        format!("alloca [{} x i8], align 8", self.size(t).next_multiple_of(8))
+    }
+
+    /// Passes the struct at `address` to C this way.
+    fn pass_struct(&mut self, t: Ty, way: &Way, address: &str) -> String {
+        // C can change what it gets, also where that is only an address. LLVM makes the copy for the stack.
+        let copied = !matches!(way, Way::Stack);
+        let from = if copied { self.copy_for_c(t, address) } else { address.to_string() };
+        let mut list = Vec::new();
+        for (n, part) in self.passed_as(t, way).into_iter().enumerate() {
+            let Way::Registers(parts) = way else {
+                list.push(format!("{part} {from}"));
+                continue;
+            };
+            let at = self.offset(&from, parts[n].at);
+            let value = self.op(format_args!("load {}, ptr {at}", part.trim_end_matches(abi::ALIGNED)));
+            list.push(format!("{part} {value}"));
+        }
+        list.join(", ")
+    }
+
+    fn copy_for_c(&mut self, t: Ty, address: &str) -> String {
+        let copy = self.room_for_c(t);
+        self.store(t, address, &copy, "");
+        copy
+    }
+
+    fn room_for_c(&mut self, t: Ty) -> String {
+        let (name, room) = (self.name("%t"), self.room(t));
+        self.code.slots.extend(["  ", &name, " = ", &room, "\n"]);
+        name
     }
 
     /// Generates what a kept function needs besides its code: `@kept.N`, which its callers call with the block that it is,
@@ -1690,7 +1896,7 @@ done:
             }
         }
         // A returned borrow is the one way a borrowed address can outlive the call, or in std a plain address.
-        let returns_borrow = self.p.types.is_borrow(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
+        let returns_borrow = self.p.types.borrows(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
         // Another thread may get to see what these were passed.
         let shares = id.is_some_and(|id| self.hands_over.contains(&id));
         let captures = if returns_borrow || shares { "" } else { self.hint(" nocapture") };
@@ -1723,7 +1929,7 @@ done:
             self.exit(f.ret);
         }
         let params = params.join(", ");
-        let Code { returned, slots, body, inlining, .. } = &self.code;
+        let Code { returned, slots, body, inlining, frame: memory, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
         // optimises those for size. So only what ends the program may have it, and what every `throw` calls.
         let inlining = match f.ret {
@@ -1734,7 +1940,8 @@ done:
             _ => inlining,
         };
         let frame = self.frame(id.map(Wanted::Function));
-        self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, &described, " {\nentry:\n", slots, body, "}\n"]);
+        let probes = if *memory > PAGE { PROBES } else { "" };
+        self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, probes, &described, " {\nentry:\n", slots, body, "}\n"]);
     }
 
     /// Starts to say of all code that it belongs to this function, and returns what the definition has to say.
@@ -1936,6 +2143,7 @@ done:
         let array = |items: &str, length: usize| ("<{ ptr, i64, i64 }>".into(), format!("<{{ ptr {items}, i64 {length}, i64 0 }}>"));
         match &e.k {
             K::Str(text) => array(&self.string(text.text()), text.text().len()),
+            K::Items(items) if items.is_empty() && matches!(self.p.types.kind(e.ty), T::Fixed(..)) => gap(self.size(e.ty)).1,
             K::Items(items) if items.is_empty() => array("null", 0),
             K::Items(items) => {
                 let parts: Vec<_> = items.iter().map(|item| self.constant(item)).collect();
@@ -1945,13 +2153,21 @@ done:
                 } else {
                     self.packed(parts)
                 };
+                if matches!(self.p.types.kind(e.ty), T::Fixed(..)) {
+                    return (ty, value);
+                }
                 array(&self.constant_at(&ty, &value, self.align(items[0].ty)), items.len())
             }
             K::Struct(values) => {
                 let offsets = &self.layouts[&e.ty].offsets;
                 let mut order: Vec<_> = values.iter().map(|(i, value)| (offsets[*i], value)).collect();
                 order.sort_by_key(|(offset, _)| *offset);
-                let parts = order.into_iter().map(|(_, value)| (self.size(value.ty), self.constant(value))).collect();
+                let (mut parts, mut end) = (Vec::new(), 0);
+                for (offset, value) in order {
+                    // Only a struct for C has gaps.
+                    parts.extend([gap(offset - end), (self.size(value.ty), self.constant(value))]);
+                    end = offset + self.size(value.ty);
+                }
                 self.filled(parts, self.size(e.ty))
             }
             K::Null if self.layout(e.ty).is_some() => self.filled(Vec::new(), self.size(e.ty)),
@@ -2033,7 +2249,7 @@ done:
             T::Float(32) => "float",
             T::Float(_) => "double",
             T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
-            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) | T::Function(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) | T::Function(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -2082,7 +2298,10 @@ done:
         let slots = &mut self.code.slots;
         slots.extend(["  ", name, " = alloca "]);
         match self.layouts.get(&ty) {
-            Some(l) => writeln!(slots, "[{} x i8], align {}", l.size, l.align).unwrap(),
+            Some(l) => {
+                self.code.frame += l.size;
+                writeln!(slots, "[{} x i8], align {}", l.size, l.align).unwrap()
+            }
             None => self.code.slots.extend([self.ll(ty), "\n"]),
         }
     }
@@ -2487,6 +2706,23 @@ done:
         let (program, in_box) = (self.p, boxed.then_some(ty));
         if program.types.is_choice(ty) {
             self.drop_choice("%p", ty, in_box);
+        } else if let T::Fixed(item, length) = *program.types.kind(ty) {
+            let [test, body, done] = ["test", "body", "done"].map(|l| self.name(l));
+            emit!(self, "%at = alloca i64");
+            emit!(self, "store i64 0, ptr %at");
+            emit!(self, "br label %{test}");
+            self.label(test.clone());
+            emit!(self, "%i = load i64, ptr %at");
+            emit!(self, "%more = icmp ult i64 %i, {length}");
+            emit!(self, "br i1 %more, label %{body}, label %{done}");
+            self.label(body);
+            emit!(self, "%next = add i64 %i, 1");
+            emit!(self, "store i64 %next, ptr %at");
+            emit!(self, "%item = getelementptr inbounds [{} x i8], ptr %p, i64 %i", self.size(item));
+            self.drop_at(item, "%item", Span::default());
+            emit!(self, "br label %{test}");
+            self.label(done);
+            self.end_drop(in_box);
         } else if let T::Function(..) = program.types.kind(ty) {
             let block = self.op(format_args!("load ptr, ptr %p"));
             let drop = self.offset(&block, 8);
@@ -2788,6 +3024,18 @@ done:
                     }
                     return String::new();
                 }
+                K::Items(items) => {
+                    if items.is_empty() {
+                        self.declare("llvm.memset.p0.i64", "void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+                        let (size, align) = (self.size(e.ty), self.align(e.ty));
+                        emit!(self, "call void @llvm.memset.p0.i64(ptr align {align} {to}, i8 0, i64 {size}, i1 false)");
+                    }
+                    for (i, item) in (0..).zip(items) {
+                        let at = self.offset(to, i * self.size(item.ty));
+                        self.write(item, &at);
+                    }
+                    return String::new();
+                }
                 K::Null => return self.mark(e.ty, 0, to),
                 K::Choice(i, value) => {
                     if self.is_boxed(e.ty, *i) {
@@ -2802,9 +3050,14 @@ done:
                     return String::new();
                 }
                 K::Closure(captures) => {
-                    for (i, borrow) in captures.iter().enumerate() {
+                    for (i, capture) in captures.iter().enumerate() {
                         let field = self.field(to, e.ty, i);
-                        self.write(borrow, &field);
+                        // A number it only reads. To the ownership check it is borrowed, so it cannot change meanwhile.
+                        let value = match &capture.k {
+                            K::Borrow(place, false) if self.p.shapes.fields[&e.ty][i].1 == place.ty => place,
+                            _ => capture,
+                        };
+                        self.write(value, &field);
                     }
                     return String::new();
                 }
@@ -2974,6 +3227,14 @@ done:
             K::Index(base, i) => {
                 let (base, i) = if self.p.types.is_slice(base.ty) {
                     self.checked_index(base, i, e.span)
+                } else if let T::Fixed(_, length) = *self.p.types.kind(base.ty) {
+                    let (address, at) = (self.address(base), self.value(i));
+                    // The checker looked at an index that is known.
+                    if !matches!(i.k, K::Int(_)) {
+                        let outside = self.op(format_args!("icmp uge i64 {at}, {length}"));
+                        self.stop_if(&outside, self.p.outside, &format!("i64 {at}, i64 {length}, i1 false"), e.span);
+                    }
+                    (address, at)
                 } else {
                     (self.value(base), self.value(i))
                 };
@@ -3110,6 +3371,7 @@ done:
         let ret = call.ty;
         let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
         let (mut tail, mut place) = ("", String::new());
+        let (mut ways, mut result) = (Vec::new(), None);
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
                 self.want(Wanted::Function(*id));
@@ -3125,6 +3387,9 @@ done:
                     self.want(Wanted::Function(self.p.flush));
                     emit!(self, "call void {flush}()");
                 }
+                let (passed, returned) = self.ways(&external.params, ret);
+                ways = external.params.iter().copied().zip(passed).collect();
+                result = returned;
                 let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
                 (if external.variadic { format!("({}, ...) @{}", fixed.join(", "), external.name) } else { format!("@{}", external.name) }, true, false)
             }
@@ -3141,10 +3406,18 @@ done:
             }
             Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };
-        let mut list = into.map_or(String::new(), |to| ["ptr ", to].concat());
-        for (ty, extension, value) in values {
+        let mut list = match (into, &result) {
+            (Some(to), None) => ["ptr ", to].concat(),
+            (Some(to), Some(Way::Address)) => format!("{} {to}", self.returned_to(ret)),
+            _ => String::new(),
+        };
+        for (i, (ty, extension, value)) in values.into_iter().enumerate() {
             let before = if list.is_empty() { "" } else { ", " };
-            if ty == VIEW {
+            if let Some((of, Some(way))) = ways.get(i) {
+                let Passed::Whole(address) = value else { unreachable!("only views have two halves") };
+                let passed = self.pass_struct(*of, way, &address);
+                list.extend([before, &passed]);
+            } else if ty == VIEW {
                 let (items, length) = match value {
                     Passed::Whole(view) => self.halves(&view),
                     Passed::Halves(items, length) => (items, length),
@@ -3156,6 +3429,12 @@ done:
             }
         }
         let extension = if external { self.extension(ret) } else { "" };
+        if let (Some(way @ Way::Registers(_)), Some(to)) = (&result, into) {
+            let (returned, room) = (way.returned(), self.room_for_c(ret));
+            let value = self.op(format_args!("call {returned} {symbol}({list})"));
+            emit!(self, "store {returned} {value}, ptr {room}");
+            return self.store(ret, &room, to, "");
+        }
         let returned = self.returned(ret, fails);
         if returned == "void" {
             self.line(&[tail, "call void ", &symbol, "(", &list, ")", &place]);

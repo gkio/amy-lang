@@ -1,0 +1,4 @@
+struct P { n: i64 }
+export const { n } = { n: 1 } as P
+
+//! 2: export each part with a `const` of its own

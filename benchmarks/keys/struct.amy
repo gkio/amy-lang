@@ -1,0 +1,13 @@
+// Counts how often each of 40,000 places on a grid is visited, and looks each of them up again.
+struct Place { x: i64, y: i64 }
+const visits = new Map<Place, i64>()
+let state: i64 = 1
+for (let i = 0; i < 4000000; i++) {
+  state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+  const x = (state >> 8) % 200
+  const y = (state >> 16) % 200
+  visits.getOrInsert({ x, y }, 0) += 1
+}
+let sum = 0
+for (let x = 0; x < 200; x++) for (let y = 0; y < 200; y++) sum += (visits.get({ x, y }) ?? 0) * (x * 3 + y)
+print(`${visits.size} ${sum}`)

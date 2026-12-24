@@ -1,0 +1,3 @@
+interface E { get(): i64, get(): i64 }
+//! 1: `get` is already in this interface
+//? one report

@@ -18,6 +18,7 @@ export function checksum(text: string): u64 {
 | --- | --- |
 | `extern function name(a: i32, b: Ptr<u8>): i64` | declares it. Numbers, `bool`, enums and pointers go in and out, no structs. `void` for nothing |
 | `extern function printf(format: Ptr<u8>, ...): i32` | any number of arguments; give each its type: `25 as i32` for `%d`, an `i64` for `%lld` |
+| `extern function abs as magnitude(n: i32): i32` | calls it `magnitude` here; so one function of C can be declared with several types |
 | `extern library "z"`, `extern framework "AudioToolbox"` | only the name; the linker also looks into `LIBRARY_PATH` |
 | `Ptr<T>` | an address, may be `null`; `p[i]` reads and writes it, `p as Ptr<u8>` changes its type |
 | `__address(x)` | the address of a variable, a field or an item. It is good until that moves: not after a `push` |

@@ -75,6 +75,7 @@ extern __typeof__(pthread_join) __real_pthread_join;
 extern __typeof__(pthread_mutex_lock) __real_pthread_mutex_lock;
 extern __typeof__(pthread_mutex_unlock) __real_pthread_mutex_unlock;
 extern __typeof__(pthread_cond_wait) __real_pthread_cond_wait;
+extern __typeof__(pthread_cond_timedwait) __real_pthread_cond_timedwait;
 extern __typeof__(exit) __real_exit;
 extern __typeof__(_exit) __real__exit;
 #ifdef AMY_COPIES
@@ -1045,12 +1046,20 @@ int OWN(pthread_cond_wait)(pthread_cond_t *signal, pthread_mutex_t *lock) {
   CALLED(int, WAIT, REAL(pthread_cond_wait)(signal, lock), WAITS, 0);
 }
 #ifdef __APPLE__
+int OWN(pthread_cond_timedwait_relative_np)(pthread_cond_t *signal, pthread_mutex_t *lock, const struct timespec *time) {
+  if (file) gives_back(mine(), lock, __builtin_frame_address(0));
+  CALLED(int, WAIT, REAL(pthread_cond_timedwait_relative_np)(signal, lock, time), WAITS, 0);
+}
 int OWN(kevent)(int queue, const struct kevent *changes, int changed, struct kevent *events, int room, const struct timespec *time) {
   // Only says what to wait for later.
   if (!room) return REAL(kevent)(queue, changes, changed, events, room, time);
   CALLED(int, EVENTS, REAL(kevent)(queue, changes, changed, events, room, time), WAITS, 0);
 }
 #else
+int OWN(pthread_cond_timedwait)(pthread_cond_t *signal, pthread_mutex_t *lock, const struct timespec *until) {
+  if (file) gives_back(mine(), lock, __builtin_frame_address(0));
+  CALLED(int, WAIT, REAL(pthread_cond_timedwait)(signal, lock, until), WAITS, 0);
+}
 int OWN(epoll_wait)(int queue, struct epoll_event *events, int room, int time) {
   if (!file) return REAL(epoll_wait)(queue, events, room, time);
   WATCHED(int, EVENTS, WHOLE_TIME(REAL(epoll_wait)(queue, events, room, rest(begin, time))), WAITS, 0);

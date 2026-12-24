@@ -1,0 +1,35 @@
+// A library for C. `host.c` uses it.
+import { args } from "process"
+
+export extern struct Point { x: i32, y: i32 }
+extern struct Mixed { small: u8, wide: f64, middle: i16 }
+
+const LIMIT = 10
+
+extern function greet(times: i32) {
+  for (let i = 0; i < times; i++) print(`hello ${i}`)
+}
+
+extern function turned(p: Point): Point { return { x: -p.y, y: p.x } }
+
+// Changes what it was passed, which is not what C has.
+extern function grown(m: Mixed, by: f64): Mixed {
+  m.wide *= by
+  m.small += 1
+  return m
+}
+
+extern function limited(n: i32): i32 { return n > LIMIT ? LIMIT : n }
+
+extern function total(items: Ptr<i64>, count: i64): i64 {
+  let sum = 0
+  unsafe { for (let i = 0; i < count; i++) sum += items[i] }
+  return sum
+}
+
+extern function arguments(): i64 { return args().length }
+
+extern function item(at: i64): i64 {
+  const items = [1, 2, 3]
+  return items[at]
+}

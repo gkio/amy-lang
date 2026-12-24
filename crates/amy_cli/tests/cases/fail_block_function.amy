@@ -1,0 +1,6 @@
+function plain(a: i64) { print(a) }
+function later(a: i64, run: () => void) { print(a); run() }
+function one() { plain(1) { print(2) } }
+//! 3: `plain` takes no function, so no block can follow it
+function two() { later { print(2) } }
+//! 5: `later` needs 1 argument before this block

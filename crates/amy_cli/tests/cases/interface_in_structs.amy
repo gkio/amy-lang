@@ -1,0 +1,26 @@
+interface Pet { name(): string, own rename(to: string): string }
+struct Cat { called: string
+  name(): string { return this.called }
+  own rename(to: string): string { return `${this.called} is ${to}` } }
+struct House<T extends Pet> { pets: T[] = [], best: T | null = null
+  add(own pet: T) { this.pets.push(pet) }
+  names(): string { return this.pets.map(p => p.name()).join(" ") }
+  own empty(): string[] {
+    const said: string[] = []
+    while (true) {
+      const pet = this.pets.pop()
+      if (pet == null) break
+      said.push(pet.rename("gone"))
+    }
+    return said
+  } }
+extend<T extends Pet> T[] { longest(): i64 { let most = 0; for (const p of this) { if (p.name().length > most) most = p.name().length } return most } }
+const house: House<Cat> = {}
+house.add({ called: "Tom" })
+house.add({ called: "Garfield, who has a long name for a cat" })
+print(house.names())
+//= Tom Garfield, who has a long name for a cat
+print(house.pets.longest())
+//= 39
+print(house.empty())
+//= [Garfield, who has a long name for a cat is gone, Tom is gone]

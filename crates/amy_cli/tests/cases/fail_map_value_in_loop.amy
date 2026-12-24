@@ -1,0 +1,8 @@
+struct Player { health: i64 }
+const players = new Map<string, Player>()
+for (const [name, player] of players) {
+  player.health += 1
+  players.set("Bo", { health: 1 })
+}
+//! 5: cannot use `players` here
+//? one report

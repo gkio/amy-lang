@@ -15,6 +15,10 @@ extern function isatty(file: i32): i32;
 extern function strtod(text: Ptr<u8>, end: Ptr<Ptr<u8>>): f64;
 extern function amy_highHalf(a: u64, b: u64): u64;
 extern function amy_leadingZeros(n: u64): i64;
+extern function amy_addOverflows(a: i64, b: i64): bool;
+extern function amy_subOverflows(a: i64, b: i64): bool;
+extern function amy_mulOverflows(a: i64, b: i64): bool;
+extern function amy_mulOverflowsUnsigned(a: u64, b: u64): bool;
 extern function amy_trailingZeros(n: u64): i64;
 extern function amy_powersOfTen(): Ptr<u64>;
 extern function amy_output(): Ptr<Output>;
@@ -332,6 +336,28 @@ export struct Map<K, V> {
         if (this._isAt(at, hash, key)) { this._entries[this._position(at)].value = value; return; }
         at = (at + 1) & this._mask;
       }
+      this._add(at, hash, key, value);
+    }
+  }
+
+  /// The value for `key`. If there is none, adds `value` first. Looks for the key only once.
+  mut getOrInsert(key: K, own value: V): ref V {
+    if (this._used * 2 >= this._mask) this._rebuild();
+    const hash = key._hash();
+    unsafe {
+      let at = this._first(hash);
+      while (this._places[at] != 0) {
+        if (this._isAt(at, hash, key)) return this._entries[this._position(at)].value;
+        at = (at + 1) & this._mask;
+      }
+      this._add(at, hash, key, value);
+      return this._entries[this._used - 1].value;
+    }
+  }
+
+  /// Adds an entry for a key that is not there, whose place is `at`.
+  mut _add(at: i64, hash: u64, key: K, own value: V) {
+    unsafe {
       __write(this._entries[this._used], { key: key._keep(), value: value });
       this._used += 1;
       this.size += 1;
@@ -385,8 +411,7 @@ export struct Map<K, V> {
 
   /// Whether there is an entry `i`, for loops, which count with `_next`.
   _holds(i: i64): bool { return i < this._used; }
-  _keyAt(i: i64): ref K { unsafe { return this._entries[i].key; } }
-  _valueAt(i: i64): ref V { unsafe { return this._entries[i].value; } }
+  _entryAt(i: i64): ref Entry<K, V> { unsafe { return this._entries[i]; } }
 
   /// The place that leads to the entry of `key`, or -1.
   _find(key: K): i64 {
@@ -472,6 +497,9 @@ export struct Map<K, V> {
   }
 }
 
+/// What `[A, B]` is. Its fields are the types between the brackets.
+struct Tuple {}
+
 struct Entry<K, V> { key: K, value: V }
 
 /// Fills in the random numbers that hashes depend on, once for each run of a program. Somebody who knew them could
@@ -521,11 +549,47 @@ extend string {
   _keep(): string { return this.clone(); }
 }
 
-extend<T> T {
-  _hash(): u64 { unsafe { return mix(this as u64 ^ amy_secrets()[0], amy_secrets()[1]); } }
-  /// A key for a map to keep.
-  _keep(): T { return this; }
+extend<T> T[] {
+  _same(other: T[]): bool {
+    if (this.length != other.length) return false;
+    for (let i = 0; i < this.length; i++) if (this[i] != other[i]) return false;
+    return true;
+  }
+  _hash(): u64 {
+    let hash = hashNumber(this.length as u64);
+    for (let i = 0; i < this.length; i++) hash = hashMore(hash, this[i]._hash());
+    return hash;
+  }
+  _keep(): T[] {
+    let kept: T[] = [];
+    kept.reserve(this.length);
+    for (let i = 0; i < this.length; i++) kept.push(this[i]._keep());
+    return kept;
+  }
 }
+
+extend<T> T | null {
+  _same(other: T | null): bool {
+    if (this == null) return other == null;
+    return other != null && this == other;
+  }
+  _hash(): u64 { return this == null ? 0 : this._hash(); }
+  _keep(): T | null { return this == null ? null : this._keep(); }
+}
+
+/// Everything else. What the compiler puts here goes through the parts of the type.
+extend<T> T {
+  _same(other: T): bool { return __same(this, other); }
+  /// The same for all values that are the same.
+  _hash(): u64 { return __hash(this); }
+  /// A key for a map to keep.
+  _keep(): T { return __keep(this); }
+}
+
+function hashNumber(n: u64): u64 { unsafe { return mix(n ^ amy_secrets()[0], amy_secrets()[1]); } }
+
+/// Adds the hash of another part. Each of them already depends on how long its part is, so `"ab", "c"` is not `"a", "bc"`.
+function hashMore(hash: u64, next: u64): u64 { unsafe { return mix(hash ^ next, hash + amy_secrets()[1]); } }
 
 /// How many of the highest or lowest bits of a number are 0.
 function leadingZeros(n: u64): i64 { unsafe { return amy_leadingZeros(n); } }
@@ -604,12 +668,7 @@ struct Page {
 struct Shelf { page: Ptr<Page>, others: Ptr<Page> }
 
 /// The empty pages.
-struct Spares {
-  first: Ptr<Page>
-  count: i32
-  /// Whether a large block was made larger. See `release`.
-  hasGrown: bool
-}
+struct Spares { first: Ptr<Page>, count: i32 }
 
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
 const PAGE = 65536;
@@ -625,6 +684,8 @@ const LARGE_BLOCK = 4194304;
 extern function amy_hasPages(): bool;
 /// The `Shelf` of every size, in steps of 8 bytes. In place of the first are the `Spares`.
 extern function amy_shelves(): Ptr<Shelf>;
+/// 1 once a large block was made larger. See `release`. Any thread can set it, and nobody takes it back.
+extern function amy_hasGrown(): Ptr<i64>;
 extern function aligned_alloc(step: i64, size: i64): Ptr<u8>;
 extern function amy_giveBack(memory: Ptr<u8>, size: i64): void;
 
@@ -658,7 +719,7 @@ function freeBox(box: Ptr<u8>, size: i64) {
 /// Makes a block larger that is not from a page.
 function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
   unsafe {
-    if (amy_hasPages() && size >= LARGE_BLOCK) (amy_shelves() as Ptr<Spares>)[0].hasGrown = true;
+    if (size >= LARGE_BLOCK) amy_store(amy_hasGrown(), 1);
     return present(realloc(memory, size));
   }
 }
@@ -667,7 +728,7 @@ function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
 /// without using it again, unless the program says before that it does not need the contents.
 function release(memory: Ptr<u8>, size: i64) {
   unsafe {
-    if (size >= LARGE_BLOCK && (!amy_hasPages() || (amy_shelves() as Ptr<Spares>)[0].hasGrown)) amy_giveBack(memory, size);
+    if (size >= LARGE_BLOCK && amy_load(amy_hasGrown()) != 0) amy_giveBack(memory, size);
     free(memory);
   }
 }
@@ -911,6 +972,10 @@ extend string[] {
 }
 
 extend<T> T[] {
+  /// The items one after the other. `xs.values().map(f).filter(g)` runs all functions for one item before the next, and stores
+  /// nothing in between.
+  *values(): Generator<T> { for (const item of this) yield item; }
+
   forEach(visit: (item: T, index: i64) => void) {
     for (let i = 0; i < this.length; i++) visit(this[i], i);
   }
@@ -1411,6 +1476,67 @@ function insertPoint(digits: Ptr<u8>, at: i64) {
   }
 }
 
+/// The methods of all types of whole numbers. LLVM knows these forms and uses the instructions that the processor has for them.
+/// Numbers of up to 32 bits have room for everything in 64.
+extend<Integer> Integer {
+  /// The sum, or null if the type has no room for it. `+` wraps around instead.
+  checkedAdd(other: Integer): Integer | null {
+    const sum = this + other;
+    let over = sum < this;
+    if (isSigned<Integer>()) over = this as i64 + other as i64 != sum as i64;
+    if (isSigned<Integer>() && __size<Integer>() == 8) unsafe { over = amy_addOverflows(this as i64, other as i64); }
+    return over ? null : sum;
+  }
+  checkedSub(other: Integer): Integer | null {
+    const rest = this - other;
+    let over = this < other;
+    if (isSigned<Integer>()) over = this as i64 - other as i64 != rest as i64;
+    if (isSigned<Integer>() && __size<Integer>() == 8) unsafe { over = amy_subOverflows(this as i64, other as i64); }
+    return over ? null : rest;
+  }
+  checkedMul(other: Integer): Integer | null {
+    const product = this * other;
+    let over = this as i64 * other as i64 != product as i64;
+    if (__size<Integer>() == 8) unsafe {
+      over = isSigned<Integer>() ? amy_mulOverflows(this as i64, other as i64) : amy_mulOverflowsUnsigned(this as u64, other as u64);
+    }
+    return over ? null : product;
+  }
+
+  /// The sum, or the largest or smallest number of the type if there is no room for it.
+  saturatingAdd(other: Integer): Integer { return this.checkedAdd(other) ?? (other < 0 ? smallest<Integer>() : ~smallest<Integer>()); }
+  saturatingSub(other: Integer): Integer { return this.checkedSub(other) ?? (other > 0 ? smallest<Integer>() : ~smallest<Integer>()); }
+  saturatingMul(other: Integer): Integer {
+    return this.checkedMul(other) ?? ((this < 0) == (other < 0) ? ~smallest<Integer>() : smallest<Integer>());
+  }
+
+  /// How many bits are 1.
+  countOnes(): i64 {
+    const size = __size<Integer>();
+    return ones(size == 1 ? this as u8 as u64 : size == 2 ? this as u16 as u64 : size == 4 ? this as u32 as u64 : this as u64);
+  }
+  /// Moves the bits by so many places. Those that leave on one side come back on the other.
+  rotateLeft(places: i64): Integer {
+    const size = __size<Integer>();
+    if (size == 1) return rotated(this as u8, places as u8) as Integer;
+    if (size == 2) return rotated(this as u16, places as u16) as Integer;
+    if (size == 4) return rotated(this as u32, places as u32) as Integer;
+    return rotated(this as u64, places as u64) as Integer;
+  }
+  rotateRight(places: i64): Integer { return this.rotateLeft(-places); }
+}
+
+function isSigned<T>(): bool { return ~(0 as T) < 0; }
+/// All other bits are those of the largest.
+function smallest<T>(): T { return isSigned<T>() ? (1 as T) << ((__size<T>() * 8 - 1) as T) : 0; }
+/// A shift uses its amount modulo the width.
+function rotated<T>(n: T, places: T): T { return n << places | n >> 0 - places; }
+function ones(n: u64): i64 {
+  const pairs = n - (n >> 1 & 0x5555555555555555);
+  const fours = (pairs & 0x3333333333333333) + (pairs >> 2 & 0x3333333333333333);
+  return ((fours + (fours >> 4) & 0x0f0f0f0f0f0f0f0f) * 0x0101010101010101 >> 56) as i64;
+}
+
 extend f64 {
   format(mut out: string) {
     let value = this;
@@ -1509,6 +1635,14 @@ extend<T> T | null {
   format(mut out: string) { if (this == null) out.push("null"); else this.format(mut out); }
 }
 extend<T> T {
+  _formatTuple(mut out: string) {
+    for (const part in this) {
+      out.push(part == "0" ? "[" : ", ");
+      this[part].format(mut out);
+    }
+    out.push("]");
+  }
+
   toString(): string {
     let out = "";
     this.format(mut out);
@@ -1715,14 +1849,18 @@ function flush() {
 }
 
 function writeOutput() {
+  unsafe { if (amy_output()[0].text.length > 0) writeText(); }
+}
+
+/// Apart, since this is asked before every call of a C function, and nearly always there is nothing.
+function writeText() {
+  __noInline();
   unsafe {
     mut text = amy_output()[0].text;
-    if (text.length > 0) {
-      if (!writeAll(1, text._bytes)) amy_output()[0].lost = true;
-      text._clear();
-      // Not before it is written. Whoever sees this may go on to write something itself.
-      if (__threaded()) amy_store(__address(amy_output()[0].waiting), 0);
-    }
+    if (!writeAll(1, text._bytes)) amy_output()[0].lost = true;
+    text._clear();
+    // Not before it is written. Whoever sees this may go on to write something itself.
+    if (__threaded()) amy_store(__address(amy_output()[0].waiting), 0);
   }
 }
 

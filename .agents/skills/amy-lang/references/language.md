@@ -2,7 +2,7 @@
 
 [Files](#files) · [Types and numbers](#types-and-numbers) · [Text](#text) · [Variables and constants](#variables-and-constants) ·
 [Functions](#functions) · [Arrow functions](#arrow-functions) · [Ownership](#ownership) · [Structs](#structs) ·
-[Enums](#enums) · [One of several types](#one-of-several-types) · [Null](#null) · [Control flow](#control-flow) ·
+[Enums](#enums) · [One of several types](#one-of-several-types) · [Newer parts](#newer-parts) · [Null](#null) · [Control flow](#control-flow) ·
 [Errors](#errors) · [Panics](#panics)
 
 A line with `// error:` shows what the compiler refuses, and its message.
@@ -125,6 +125,10 @@ function adder(by: i64): (x: i64) => i64 { return x => x + by }
 print(adder(2)(3))                             // 5
 ```
 
+**A block after a call** is one more argument, for a function that takes one without parameters. `row({ gap: 4 }) { count++ }`
+is `row(() => { count++ }, { gap: 4 })`, and `row { }` is `row(() => { })`. The call has to be a statement of its own, or
+stand after `try`, and the `{` has to be in the same line. `return` leaves only the block.
+
 - One that is kept cannot change what it took, and an error cannot leave it. Put a counter in a struct with a `mut` method.
 - `return` leaves only the arrow function, and `break` cannot leave it. To stop early, use `for`, `find` or `some`.
 - To return an object from an arrow, say which struct: `x => { return { x } as Point }`.
@@ -143,7 +147,7 @@ method have one owner, and are freed when it goes out of scope.
 - A parameter borrows, `own` takes over. A field, an array item, `push`, `set` and `return` take over.
 - Nothing can be moved out of an array item, a borrow or `this`. `let list = team.names` takes the field and ends `team`.
 - A borrow lasts until its last use. Until then its source cannot be changed (after `const`) or used (after `mut`).
-- A borrow cannot be stored in a field or an array. A function that returns one says `ref`:
+- A borrow cannot be stored in a field or an array, except in a [`ref struct`](#newer-parts). A function that returns one says `ref`:
 
 ```ts
 struct Team { name: string, members: string[] }
@@ -193,7 +197,7 @@ const pair: Pair<string, i64> = { first: "a", second: 1 }
 - `own` before a method takes `this` over: it can change `this`, and give its fields away. `mut drop() { }` runs when the value is freed; it cannot be called or fail.
 - A struct can contain itself behind `T | null` or in an array: `struct Node { value: i64, next: Node | null }`.
 - `extend i64 { isEven(): bool { return this % 2 == 0 } }` adds methods to any type, also `extend<T> T[] { ... }`.
-- There is no `==` for structs and arrays: compare fields, or `JSON.stringify` of both.
+- `==` compares what is in structs, arrays, unions and tuples.
 - `for (const key in value)` goes through the fields: `key` is the name, `value[key]` the field.
 
 ## Enums
@@ -240,6 +244,42 @@ print(evaluate(simplify(e)))                           // -2
 - An object becomes the member with exactly its fields. If two fit, say which: `{ side: 2.0 } as Square`.
   `switch` and `instanceof` tell them apart also if their fields are the same.
 - Only variables are narrowed. For a field or an item: `const part = e.left`, then `part instanceof Num`.
+
+## Newer parts
+
+```ts
+struct User { name: string, tags: string[], at: [i64, i64] }
+interface Named { title(): string }
+extend User { title(): string { return this.name } }
+ref struct Token { text: string, at: i64 }
+
+function titles<T extends Named>(all: T[]): string { return all.map(one => one.title()).join() }
+function firstWord(text: string): Token { return { text: text.slice(0, text.indexOf(" ") ?? text.length), at: 0 } }
+function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i }
+function kind(at: [i64, i64]): string {
+  switch (at) {
+    case [0, 0]: return "corner"
+    case [0, _]: return "side"
+    case [x, y] if (x == y): return "diagonal"
+    default: return "inside"
+  }
+}
+
+const user: User = { name: "Ann", tags: ["new"], at: [3, 3] }
+const { name, at: [x, y] } = user                      // borrows; `let` moves the parts, `mut` changes them in place
+print(`${name} ${x + y} ${kind(user.at)} ${titles([user])}`)       // Ann 6 diagonal Ann
+print(firstWord("let x = 1").text)                     // let
+for (const n of upTo(3)) print(n)
+print([1, 2, 3].values().map(n => n * 2).filter(n => n > 2).toArray())      // [4, 6]
+let cells: u8[64]                                      // zeros, in place, without `push`
+cells[0] = 1
+```
+
+- A tuple `[A, B]` has 2 to 16 parts and needs its type or a function that returns it: `[1, 2]` alone is an array.
+- An interface is only for `<T extends Named>`. Having the methods is enough. For a mixed array, use `type Any = A | B`.
+- A `ref struct` holds borrows. It can be a `const`, a parameter or a result, but not in an array, a map or a `let`.
+- A generator is no value: use it in `for...of`, or with `map`, `filter`, `take`, `toArray`, `reduce`, `forEach` after it.
+- A constant can be made by a function of your own, which then runs while compiling: `const table = squares()`.
 
 ## Null
 

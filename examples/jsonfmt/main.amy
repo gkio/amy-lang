@@ -5,13 +5,9 @@
 //!   amyjsonfmt --biome 80 [file]    the same with the rules of Biome
 //!
 //! Without a file, it reads standard input. The result goes to standard output, and no file is changed.
-import { readFile } from "fs"
+import { readFile, readInput, writeOutput } from "fs"
 import { args, quit } from "process"
-import { systemError } from "system"
 import { format } from "./parallel"
-
-extern function read(file: i32, to: Ptr<u8>, size: i64): i64
-extern function write(file: i32, from: Ptr<u8>, size: i64): i64
 
 struct Options { path: string | null, width: i64 | null, biome: bool }
 
@@ -43,37 +39,8 @@ const path = options.path
 const width = options.width
 try {
   const text = path == null ? readInput() : readFile(path)
-  for (const part of format(text, { width, biome: options.biome })) writeOut(part.text())
+  for (const part of format(text, { width, biome: options.biome })) writeOutput(part.text())
 } catch (e) {
   printError(e.code == "BAD_JSON" ? `${path ?? "standard input"}: ${e}` : `${e}`)
   quit(1)
-}
-
-/// Everything from standard input. Opening `/dev/stdin` as a file fails for sockets, which Node uses for the programs
-/// that it starts.
-function readInput(): string throws {
-  let text = ""
-  const block: u8[] = []
-  for (let i = 0; i < 65536; i++) block.push(0)
-  unsafe {
-    while (true) {
-      const count = read(0, __address(block[0]), block.length)
-      if (count < 0) throw systemError("cannot read", "standard input")
-      if (count == 0) return text
-      text.push(__text(__address(block[0]), count))
-    }
-  }
-}
-
-/// Unlike `print`, this copies nothing and says if it did not work, for example because the disk is full.
-function writeOut(text: string) throws {
-  const bytes = text.bytes()
-  let done = 0
-  while (done < bytes.length) {
-    unsafe {
-      const count = write(1, __address(bytes[done]), bytes.length - done)
-      if (count < 0) throw systemError("cannot write", "standard output")
-      done += count
-    }
-  }
 }

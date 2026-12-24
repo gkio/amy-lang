@@ -1,0 +1,17 @@
+struct Step { name: string, run: (n: i64) => i64 }
+const steps = new Map<string, Step>()
+steps.set("double", { name: "double", run: n => n * 2 })
+steps.getOrInsert("add", { name: "add", run: n => n + 1 })
+const double = steps.get("double")
+if (double != null) print(double.run(5))
+//= 10
+for (const [name, step] of steps) print(`${name} ${step.run(1)}`)
+//= double 2
+//= add 2
+const four: i64[4] = [1, 2, 3, 4]
+const sum = () => four[0] + four[3]
+print(sum())
+//= 5
+function kept(): () => i64 { const own: i64[4] = [5, 6, 7, 8]; return () => own[1] }
+print(kept()())
+//= 6

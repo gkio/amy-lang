@@ -1,5 +1,4 @@
-// Functions of C that take any number of arguments, and functions that C calls. Not `qsort`: the one in AddressSanitizer
-// for macOS keeps some memory, which looks like a leak.
+// Functions of C that take any number of arguments, and functions that C calls.
 extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
 extern function bsearch(key: Ptr<i64>, items: Ptr<i64>, count: i64, size: i64, compare: (a: Ptr<i64>, b: Ptr<i64>) => i32): Ptr<i64>
 enum Color { Red, Green }
@@ -30,4 +29,13 @@ unsafe {
   const missing = bsearch(__address(key[0]), __address(odd[0]), 2, 8, (a, b) => compare(a, b))
   print(missing == null)
   //= true
+}
+
+// One function of C can have several names here, each with types of its own.
+extern function snprintf as sizeOfNumber(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
+extern function labs as magnitude(n: i64): i64
+unsafe {
+  const format = "%lld\0".bytes()
+  print(sizeOfNumber(null, 0, __address(format[0]), magnitude(-12345)))
+  //= 5
 }

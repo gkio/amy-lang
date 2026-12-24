@@ -1,4 +1,4 @@
 function m<U>(f: () => U): U { return f() }
 const v = m(() => print(1))
-//! 2: this function has to return a value on every path
+//! 2: `v` would hold no value
 //? one report

@@ -1,0 +1,204 @@
+// A part that moves out leaves the rest where it is. Each part is dropped once, whichever way the program takes.
+struct Loud { name: string
+  mut drop() { print(`drop ${this.name}`) }
+}
+struct Pair { left: Loud, right: Loud }
+struct Deep { pair: Pair, last: Loud, n: i64 }
+function loud(name: string): Loud { return { name } }
+function pair(a: string, b: string): Pair { return { left: loud(a), right: loud(b) } }
+function deep(a: string): Deep { return { pair: pair(`${a}1`, `${a}2`), last: loud(`${a}3`), n: 7 } }
+function eat(own x: Loud) { print(`eat ${x.name}`) }
+function first() {
+  const d = "-"
+  let p = pair("a", "b")
+  let l = p.left
+  print(p.right.name)
+  print(l.name + d)
+}
+function refill() {
+  let p = pair("c", "d")
+  eat(p.left)
+  p.left = loud("e")
+  print(p.left.name + p.right.name)
+}
+function unpack() {
+  let { left, right } = pair("f", "g")
+  eat(right)
+  print(left.name)
+}
+function nested(all: bool) {
+  let d = deep("h")
+  let { pair: { left }, n } = d
+  if (all) eat(d.pair.right)
+  print(`${left.name} ${n} ${d.last.name}`)
+}
+function branch(way: i64) {
+  let p = pair("i", "j")
+  if (way == 0) eat(p.left)
+  else if (way == 1) eat(p.right)
+  else if (way == 2) { let q = p; print(q.left.name) }
+  else print(p.left.name)
+  print("joined")
+}
+function replace() {
+  let p = pair("k", "l")
+  eat(p.left)
+  p = pair("m", "n")
+  print(p.left.name)
+}
+function early(stop: bool): i64 {
+  let p = pair("o", "p")
+  eat(p.right)
+  if (stop) return 1
+  print(p.left.name)
+  return 2
+}
+function rounds() {
+  let p = pair("q", "r")
+  for (let i = 0; i < 2; i++) {
+    eat(p.left)
+    p.left = loud(`s${i}`)
+  }
+  while (true) {
+    eat(p.right)
+    break
+  }
+  print(p.left.name)
+}
+function fails(x: i64) throws Error {
+  let p = pair("t", "u")
+  eat(p.left)
+  if (x > 0) throw new Error("no")
+  print(p.right.name)
+}
+function borrowed() {
+  let p = pair("v", "w")
+  const r = p.right
+  eat(p.left)
+  print(r.name)
+}
+function tuple(): [Loud, Loud, i64] { return [loud("x"), loud("y"), 3] }
+function tuples() {
+  let [a, b, n] = tuple()
+  eat(b)
+  print(`${a.name} ${n}`)
+  let t = tuple()
+  eat(t[1])
+  print(t[0].name)
+}
+function skipped() {
+  let { right } = pair("y1", "y2")
+  print(right.name)
+}
+first(); print("=")
+refill(); print("=")
+unpack(); print("=")
+nested(true); print("=")
+nested(false); print("=")
+for (let i = 0; i < 4; i++) { branch(i); print("=") }
+replace(); print("=")
+print(early(true)); print(early(false)); print("=")
+rounds(); print("=")
+for (let i = 0; i < 2; i++) { try { fails(i) } catch (e) { print(e.message) } }
+print("="); borrowed(); print("=")
+tuples(); print("="); skipped()
+
+//= b
+//= a-
+//= drop a
+//= drop b
+//= =
+//= eat c
+//= drop c
+//= ed
+//= drop e
+//= drop d
+//= =
+//= eat g
+//= drop g
+//= f
+//= drop f
+//= =
+//= eat h2
+//= drop h2
+//= h1 7 h3
+//= drop h1
+//= drop h3
+//= =
+//= drop h2
+//= h1 7 h3
+//= drop h1
+//= drop h3
+//= =
+//= eat i
+//= drop i
+//= drop j
+//= joined
+//= =
+//= eat j
+//= drop j
+//= drop i
+//= joined
+//= =
+//= i
+//= drop i
+//= drop j
+//= joined
+//= =
+//= i
+//= drop i
+//= drop j
+//= joined
+//= =
+//= eat k
+//= drop k
+//= drop l
+//= m
+//= drop m
+//= drop n
+//= =
+//= eat p
+//= drop p
+//= drop o
+//= 1
+//= eat p
+//= drop p
+//= o
+//= drop o
+//= 2
+//= =
+//= eat q
+//= drop q
+//= eat s0
+//= drop s0
+//= eat r
+//= drop r
+//= s1
+//= drop s1
+//= =
+//= eat t
+//= drop t
+//= u
+//= drop u
+//= eat t
+//= drop t
+//= drop u
+//= no
+//= =
+//= eat v
+//= drop v
+//= w
+//= drop w
+//= =
+//= eat y
+//= drop y
+//= x 3
+//= eat y
+//= drop y
+//= x
+//= drop x
+//= drop x
+//= =
+//= drop y1
+//= y2
+//= drop y2

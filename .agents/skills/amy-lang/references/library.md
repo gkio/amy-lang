@@ -42,7 +42,7 @@ Very large and small ones look as in JavaScript: `1e+21`, `1e-7`. `parseFloat` r
 | `Array.withRoom(n)` | empty, with memory for `n` items: `const xs: i64[] = Array.withRoom(1000)` |
 | `xs.parallelMap(f)` | `map` on all processors, see [concurrency.md](concurrency.md) |
 
-`n` zeros: `const xs: i64[] = []`, then a loop with `push`.
+`n` zeros: `const xs: i64[] = []`, then a loop with `push`. If `n` is known when compiling: `let xs: i64[64]`, without memory of its own.
 
 ## Text
 
@@ -60,17 +60,18 @@ Positions and lengths are bytes. What borrows costs nothing; a text that you sto
 
 ## Maps
 
-`new Map<K, V>()`, or `new Map()` where the type is known. Keys are `string` or whole numbers, and keep their order. For a
-key of several parts, build a text: `` `${x},${y}` ``. A field cannot have a map as its default.
+`new Map<K, V>()`, or `new Map()` where the type is known. Keys are text, whole numbers, `bool`, enums, or structs, arrays and tuples
+of these, such as `Map<[i64, i64], string>`; no floats. They keep their order. A field cannot have a map as its default.
 
 | | |
 | --- | --- |
 | `m.size`, `m.has(k)`, `m.clear()` | |
-| `m.get(k): V \| null` | borrows, and what it returns cannot be changed |
+| `m.get(k): V \| null` | borrows; what is in it can be changed there |
+| `m.getOrInsert(k, v)` | borrows the value, and adds `v` first if there is none |
 | `m.set(k, v)`, `m.delete(k): bool` | |
 | `for (const [k, v] of m)`, `m.forEach((v, k) => ...)` | the map cannot change meanwhile. There is no `keys`, `values` or `entries` |
 
-Counting: `m.set(k, (m.get(k) ?? 0) + 1)`. Grouping: keep `Map<string, i64>` with indices into an array of structs.
+Counting: `m.getOrInsert(k, 0) += 1`. Grouping: `m.getOrInsert(k, []).push(x)` for a `Map<string, i64[]>`.
 
 ## JSON
 
@@ -99,7 +100,11 @@ print(numbers.length)
 | `exists(path): bool`, `remove(path) throws` | |
 | `readFolder(path): FolderEntry[] throws` | `entry.name` without the folder, `entry.isFolder`; sort them yourself |
 
-Error codes are those of C, such as `ENOENT` and `EACCES`. `readFile("/dev/stdin")` reads what is piped in.
+| `openFile(path): File throws`, `file.read(mut text): i64 throws` | for large files: adds up to 64 KiB to `text`, returns how many bytes, 0 at the end; `text.clear()` in between |
+| `readInput(): string throws` | all of standard input |
+| `writeOutput(text) throws` | to standard output as it is, without a line break; fails at once if that does not work |
+
+Error codes are those of C, such as `ENOENT` and `EACCES`.
 
 ## `"process"`
 
@@ -119,7 +124,11 @@ printed is written.
 All for `f64`: `PI`, `E`, `sqrt`, `pow(x, y)`, `hypot(x, y)`, `exp`, `log` (natural), `sin`, `cos`, `tan`, `asin`, `acos`,
 `atan`, `atan2(y, x)`, `floor`, `ceil`, `round` (`round(-2.5)` is -3), `abs`, `min(a, b)`, `max(a, b)`.
 
-For integers use `?:`, as in `a < b ? a : b`. To get one: `floor(x) as i64`.
+`fma(x, y, z)` is `x * y + z`, rounded once.
+
+For integers use `?:`, as in `a < b ? a : b`. To get one: `floor(x) as i64`. Whole numbers wrap around: `a.checkedAdd(b)`, `checkedSub` and
+`checkedMul` return `null` instead, `saturatingAdd`, `saturatingSub` and `saturatingMul` the largest or smallest number. Bits: `countOnes()`,
+`rotateLeft(places)`, `rotateRight(places)`.
 
 ## `"clock"`
 
@@ -173,7 +182,7 @@ for as long as the sound should last. `Sound` and `Voice` are what `add` and `pl
 ## Other modules
 
 - `"test"`: `test(name, t => { t.is(actual, expected); t.ok(condition) })`, see [tools.md](tools.md#tests).
-- `"tasks"`: `Group`, `sleep`, `checkCancelled`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
+- `"tasks"`: `Group`, `sleep`, `checkCancelled`, `restart`; `"shared"`: `Mutex`, `Atomic`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
   `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Answer`: see [concurrency.md](concurrency.md).
 - `"bench"`: `compare("a", n => ..., "b", n => ...)` for `amy bench`, see [tools.md](tools.md#commands).
 - `"cleanup"`: `atEnd(data, action)` returns a `Cleanup` with `run()` and `disarm()`, see [language.md](language.md#panics).

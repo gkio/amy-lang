@@ -73,6 +73,11 @@ struct Ref {
     mutable: bool,
 }
 
+/// The variable that something is in.
+fn root(place: &str) -> &str {
+    place.split(['.', '[']).next().expect("splitting gives at least one part")
+}
+
 /// Generated code mostly avoids what the compiler should reject, or little would be left to run.
 /// At times it does not, to try the compiler.
 impl Gen {
@@ -233,20 +238,25 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(43) {
-            41 => format!("n += each(holder.boxes, {r} => {{ holder.boxes = []; return look({r}); }});"),
-            42 => format!("const {r} = () => {{ holder.sum += 1; return holder.sum; }}; n += {r}() + holder.sum; n += {r}();"),
-            30 => format!("let {r} = Box.new(n); runs.push(() => {r}.get()); n += look({r});"),
-            31 => format!("let {r} = Box.new(n); const {r}f: () => bool = () => take({r}); if ({r}f() && {r}f()) n += 1;"),
-            32 => format!("{{ const {r} = Box.new(n); const {r}f = () => {r}.get(); runs.push({r}f); }} n += runs[runs.length - 1]();"),
-            33 => format!("const {r} = list[0]; runs.push(() => look({r})); renew(mut list, n); n += runs[runs.length - 1]();"),
-            34 => format!("const {r} = Box.new(n); for (let i = 0; i < 2; i++) runs.push(() => {r}.get());"),
-            35 => "n += meanwhile(runs[0], () => { runs = [() => 1]; return 0; });".into(),
-            36 => format!("let {r} = holds(Box.new(n)); n += meanwhile({r}, () => {{ {r} = () => 1; return 0; }});"),
-            37 => format!("const {r} = runs[0]; runs = [holds(Box.new(n))]; n += {r}();"),
-            38 => format!("let {r} = Box.new(n); const {r}f = holds2({r}, () => {{ {r} = Box.new(n); return 0; }}); n += {r}f();"),
-            39 => format!("const {r} = holder.run; holder = {{ run: () => 1, box: Box.new(n), boxes: [], sum: 0 }}; n += {r}();"),
-            40 => format!("let {r} = Box.new(n); const {r}f: () => i64 = () => {r}.get(); {r} = Box.new(n + 1); n += {r}f() + {r}.get();"),
+        let code = match self.rng.below(61) {
+            56 => format!("for (const {r} of boxesOf(list)) {{ list = []; n += look({r}); }}"),
+            57 => format!("for (const {r} of list.values().filter(b => look(b) > 0)) {{ list.push(Box.new(n)); n += look({r}); }}"),
+            58 => format!("for (const {r} of freshOnes(n)) runs.push(() => look({r}));"),
+            59 => format!("for (const {r} of freshOnes(n)) take({r});"),
+            60 => format!("let {r} = Box.new(n); for (const {r}i of upTo(2)) take({r});"),
+            54 => format!("n += each(holder.boxes, {r} => {{ holder.boxes = []; return look({r}); }});"),
+            55 => format!("const {r} = () => {{ holder.sum += 1; return holder.sum; }}; n += {r}() + holder.sum; n += {r}();"),
+            43 => format!("let {r} = Box.new(n); runs.push(() => {r}.get()); n += look({r});"),
+            44 => format!("let {r} = Box.new(n); const {r}f: () => bool = () => take({r}); if ({r}f() && {r}f()) n += 1;"),
+            45 => format!("{{ const {r} = Box.new(n); const {r}f = () => {r}.get(); runs.push({r}f); }} n += runs[runs.length - 1]();"),
+            46 => format!("const {r} = list[0]; runs.push(() => look({r})); renew(mut list, n); n += runs[runs.length - 1]();"),
+            47 => format!("const {r} = Box.new(n); for (let i = 0; i < 2; i++) runs.push(() => {r}.get());"),
+            48 => "n += meanwhile(runs[0], () => { runs = [() => 1]; return 0; });".into(),
+            49 => format!("let {r} = holds(Box.new(n)); n += meanwhile({r}, () => {{ {r} = () => 1; return 0; }});"),
+            50 => format!("const {r} = runs[0]; runs = [holds(Box.new(n))]; n += {r}();"),
+            51 => format!("let {r} = Box.new(n); const {r}f = holds2({r}, () => {{ {r} = Box.new(n); return 0; }}); n += {r}f();"),
+            52 => format!("const {r} = holder.run; holder = {{ run: () => 1, box: Box.new(n), boxes: [], sum: 0 }}; n += {r}();"),
+            53 => format!("let {r} = Box.new(n); const {r}f: () => i64 = () => {r}.get(); {r} = Box.new(n + 1); n += {r}f() + {r}.get();"),
             25 => "if (any instanceof Pair) { any = n; n += look(any.right); }".into(),
             26 => format!("if (any instanceof Pair) {{ for (let {r} = 0; {r} < 2; {r}++) {{ n += look(any.right); settle(mut any, Box.new(n)); }} }}"),
             27 => format!("if (any instanceof Pair) {{ mut {r}: Any | null = any; {r} = n; n += look(any.right); }}"),
@@ -255,6 +265,19 @@ impl Gen {
             24 => format!("let {r} = [[Box.new(n)]]; n += look({r}[0][remadeRows(mut {r})]);"),
             20 => format!("const {r} = list[0]; {r}.set(1); renew(mut list, n); {r}.set(2);"),
             21 => format!("const {r} = list[0]; {r}.set(1); n += look(list[0]); {r}.set(2);"),
+            30 => format!("const {r} = map.get(n % 5); map.set(n % 7, Box.new(n)); if ({r} != null) {r}.set(n);"),
+            31 => format!("const {r} = map.getOrInsert(n % 5, Box.new(n)); map.delete(n % 5); {r}.set(n);"),
+            32 => format!("const {r} = map.getOrInsert(n % 5, Box.new(n)); map.getOrInsert(n % 7, Box.new(n)).set(1); n += look({r});"),
+            33 => format!("for (const [_, {r}] of map) {{ map.set(n % 7, Box.new(n)); {r}.set(n); }}"),
+            34 => format!("const {r} = firstOf(list); renew(mut list, n); {r}.set(n);"),
+            35 => "firstOf(list) = renew(mut list, n);".into(),
+            36 => format!("const {r} = found(list, n); const {r}b = found(list, n); if ({r} != null && {r}b != null) {{ {r}.set(n); n += look({r}b); }}"),
+            37 => "map.getOrInsert(n % 5, Box.new(n)) = refresh(map, n);".into(),
+            38 => format!("const {r}: View = {{ item: list[0], n }}; renew(mut list, n); n += look({r}.item);"),
+            39 => format!("const {r} = viewed(list[0], n); const {r}b = {r}; n += {r}.n; renew(mut list, n); n += look({r}b.item);"),
+            40 => "n += viewed(list[0], renewed(mut list)).item.get();".into(),
+            41 => format!("const {r}: View = {{ item: list[0], n: renewed(mut list) }}; n += look({r}.item);"),
+            42 => format!("let {r} = Box.new(n); const {r}v: View = n % 2 == 0 ? {{ item: {r}, n }} : viewed(Box.new(n), take({r}) ? 1 : 2); n += look({r}v.item);"),
             22 => format!("const {r} = cells[0]; n += touch({r}, cells[0]);"),
             23 => format!("for (const {r} of cells) n += touch({r}, cells[0]);"),
             14 => format!("const {r} = list[0]; n += once(() => {{ renew(mut list, n); return look({r}); }});"),
@@ -281,6 +304,91 @@ impl Gen {
         // Neither the function that does the same without saying so, nor its caller, makes it any better.
         let code = if self.rng.below(2) == 0 { code.replace("renew(mut list, n)", "refill(list, n)") } else { code };
         writeln!(self.code, "{code}").unwrap();
+    }
+
+    /// Values with several boxes in them. Each part is a box like any other, which can move out and come back alone.
+    fn parts(&mut self, depth: usize) {
+        let shapes: [(&str, &[&str]); 3] =
+            [("Two", &[".left", ".right"]), ("[Box<i64>, Box<i64>]", &["[0]", "[1]"]), ("Three", &[".two.left", ".two.right", ".last"])];
+        let (shape, parts) = shapes[self.rng.below(3)];
+        let pattern = |names: &[String]| match names {
+            [a, b] if shape == "Two" => format!("{{ left: {a}, right: {b} }}"),
+            [a, b] => format!("[{a}, {b}]"),
+            [a, b, c] => format!("{{ last: {c}, two: {{ left: {a}, right: {b} }} }}"),
+            _ => unreachable!("two or three parts"),
+        };
+        // One whose parts are all there, which this function can take apart.
+        let first = self.loops.last().copied().unwrap_or(0).max(self.outside);
+        let whole = (first..self.boxes.len()).rev().filter_map(|i| self.boxes[i].0.strip_suffix(parts[0]).map(String::from)).find(|whole| {
+            parts.iter().all(|part| self.boxes.iter().any(|(name, here)| *here && *name == format!("{whole}{part}")))
+        });
+        let names: Vec<String> = parts.iter().map(|_| self.name("b")).collect();
+        if let (0, Some(whole)) = (self.rng.below(4), &whole)
+            && depth <= 4
+        {
+            return self.cases(whole, parts, &names, &pattern(&names), depth);
+        }
+        match (self.rng.below(6), whole) {
+            (0 | 1, Some(whole)) => {
+                for part in parts {
+                    let name = format!("{whole}{part}");
+                    self.changes(&name);
+                    self.boxes.iter_mut().filter(|(b, _)| *b == name).for_each(|b| b.1 = false);
+                }
+                writeln!(self.code, "let {} = {whole};", pattern(&names)).unwrap();
+                self.boxes.extend(names.into_iter().map(|name| (name, true)));
+            }
+            (2, Some(whole)) => {
+                writeln!(self.code, "const {} = {whole};", pattern(&names)).unwrap();
+                self.refs.extend(names.into_iter().zip(parts).map(|(name, part)| Ref { name, from: format!("{whole}{part}"), mutable: false }));
+            }
+            (3, Some(whole)) => {
+                parts.iter().for_each(|part| self.changes(&format!("{whole}{part}")));
+                writeln!(self.code, "mut {} = {whole};", pattern(&names)).unwrap();
+                self.refs.extend(names.into_iter().zip(parts).map(|(name, part)| Ref { name, from: format!("{whole}{part}"), mutable: true }));
+            }
+            (how, whole) => {
+                let values: Vec<_> = parts.iter().map(|_| self.owned(1)).collect();
+                let value = match &values[..] {
+                    [a, b] if shape == "Two" => format!("two({a}, {b})"),
+                    [a, b] => format!("[{a}, {b}]"),
+                    values => format!("{{ two: two({}, {}), last: {} }}", values[0], values[1], values[2]),
+                };
+                if let (4, Some(whole)) = (how, &whole) {
+                    parts.iter().for_each(|part| self.changes(&format!("{whole}{part}")));
+                    return writeln!(self.code, "{whole} = {value};").unwrap();
+                }
+                if how == 5 {
+                    let suffix = if shape == "Three" { " as Three" } else { "" };
+                    writeln!(self.code, "let {} = {value}{suffix};", pattern(&names)).unwrap();
+                    return self.boxes.extend(names.into_iter().map(|name| (name, true)));
+                }
+                let name = self.name("p");
+                writeln!(self.code, "let {name}: {shape} = {value};").unwrap();
+                self.boxes.extend(parts.iter().map(|part| (format!("{name}{part}"), true)));
+            }
+        }
+    }
+
+    /// A `switch` that names the parts of something, with a condition on one of them. The names borrow as long as they are
+    /// used, and the parts themselves can move after that.
+    fn cases(&mut self, whole: &str, parts: &[&str], names: &[String], pattern: &str, depth: usize) {
+        let borrowed: Vec<_> = names.iter().zip(parts).map(|(name, part)| Ref { name: name.clone(), from: format!("{whole}{part}"), mutable: false }).collect();
+        writeln!(self.code, "switch ({whole}) {{").unwrap();
+        let outer = std::mem::replace(&mut self.in_case, true);
+        for last in [false, true] {
+            let condition = match self.rng.below(3) {
+                _ if last => String::new(),
+                0 => format!(" if ({})", self.condition()),
+                _ => format!(" if (look({}) % 2 == 0)", names[self.rng.below(names.len())]),
+            };
+            write!(self.code, "case {pattern}{condition}: ").unwrap();
+            self.refs.extend(borrowed.iter().cloned());
+            self.block(depth);
+            self.refs.retain(|r| !names.contains(&r.name));
+        }
+        self.in_case = outer;
+        self.code.push_str("}\n");
     }
 
     /// Something that can be missing. Once it is known not to be, it is a box like any other.
@@ -379,6 +487,15 @@ impl Gen {
                 self.code.push_str("switch (any) {\n");
                 let outer = std::mem::replace(&mut self.in_case, true);
                 for (member, place) in members {
+                    if member == "Pair" && self.rng.below(2) == 0 {
+                        let name = self.name("c");
+                        let condition = if self.rng.below(2) == 0 { format!(" if (look({name}) % 2 == 0)") } else { String::new() };
+                        write!(self.code, "case Pair {{ right: {name} }}{condition}: ").unwrap();
+                        self.known_block(Some(&name), depth);
+                        if condition.is_empty() {
+                            continue;
+                        }
+                    }
                     write!(self.code, "case {member}: ").unwrap();
                     self.known_block(place, depth);
                 }
@@ -516,6 +633,33 @@ impl Gen {
         may
     }
 
+    /// A box that belongs to a mutex, which lets it be changed from arrow functions and by several tasks.
+    fn guarded(&mut self) {
+        let (value, guard, item) = (self.owned(1), self.name("x"), self.name("c"));
+        writeln!(self.code, "const {guard} = new Mutex({value});").unwrap();
+        for _ in 0..1 + self.rng.below(3) {
+            let (copy, can_fail) = (self.name("m"), std::mem::take(&mut self.can_fail));
+            let (a, _) = self.look();
+            self.can_fail = can_fail;
+            writeln!(self.code, "const {copy} = n;").unwrap();
+            let code = match self.rng.below(5) {
+                0 => format!("n += {guard}.use({item} => {{ {item} = Box.new(look({a}) + {copy}); return look({item}); }});"),
+                1 => format!("n += take({guard}.use({item} => Box.new(look({item}) + look({a})))) ? 1 : 2;"),
+                2 if self.outside == 0 && self.can_fail => format!("n += try {guard}.use({item} => {{ put(mut {item}, Box.new(look({a}))); try check({copy}); return {item}.get(); }});"),
+                3 if self.threads => {
+                    // In any order, the sum is the same.
+                    let (group, kinds) = (self.name("g"), ["task", "thread"]);
+                    let mut start = || format!("{group}.{}(() => {guard}.use({item} => {{ {item}.set({item}.get() + look({a}) + {copy}); }}));", kinds[self.rng.below(2)]);
+                    format!("{{\nconst {group} = new Group();\n{}\n{}\n}}", start(), start())
+                }
+                // The error leaves it as it is by then.
+                _ => format!("n += (try {guard}.use({item} => {{ {item}.set({item}.get() + look({a})); try check({copy}); return {item}.get(); }}) catch 1);"),
+            };
+            writeln!(self.code, "{code}").unwrap();
+        }
+        writeln!(self.code, "n += {guard}.use({item} => look({item}));").unwrap();
+    }
+
     /// Maps the list on several threads.
     fn parallel(&mut self) {
         let (item, copy, can_fail) = (self.name("c"), self.name("m"), std::mem::take(&mut self.can_fail));
@@ -540,10 +684,17 @@ impl Gen {
             1 => format!("() => {copy} * 3"),
             2 | 3 => match self.pick(true) {
                 Some(i) => {
-                    self.boxes[i].1 = false;
                     let name = self.boxes[i].0.clone();
-                    self.changes(&name);
-                    self.taken.push(name.clone());
+                    // The function takes over the whole variable.
+                    let whole = root(&name).to_string();
+                    for part in 0..self.boxes.len() {
+                        let part_name = self.boxes[part].0.clone();
+                        if root(&part_name) == whole {
+                            self.boxes[part].1 = false;
+                            self.changes(&part_name);
+                            self.taken.push(part_name);
+                        }
+                    }
                     match self.rng.below(3) {
                         0 => format!("() => look({name}) + {copy}"),
                         1 => format!("() => {{ const inner = holds(Box.new({copy})); return inner() + look({name}); }}"),
@@ -651,11 +802,58 @@ impl Gen {
         writeln!(self.code, "{code}\nif (words.length > 20 || text.length + note.length > 200) {{ words = [`${{n}}`]; text = words[0]; note = text; }}").unwrap();
     }
 
+    /// Changes what a function returned a borrow of, in the list or in a map.
+    fn lent(&mut self) {
+        let of_map = self.rng.below(2) == 0;
+        if self.list_users > 0 && !self.wild() {
+            return writeln!(self.code, "n += look(map.get(n % 7) ?? list[0]);").unwrap();
+        }
+        self.changes(if of_map { "map" } else { "list" });
+        let r = self.name("r");
+        let code = match (of_map, self.rng.below(6)) {
+            (true, 0) => format!("map.set(n % 7, {});", self.owned(1)),
+            (true, 1) => "map.delete(n % 7);".into(),
+            (true, 2) => format!("map.getOrInsert(n % 7, {}).set(n);", self.owned(1)),
+            (true, 3) => format!("for (const [{r}k, {r}] of map) {r}.set({r}.get() + {r}k);"),
+            (true, 4) => format!("const {r} = map.get(n % 7);\nif ({r} != null) {r}.set({r}.get() + n);"),
+            (true, _) => {
+                // One that is only looked at, and so can be used for longer.
+                let value = self.owned(1);
+                self.refs.push(Ref { name: r.clone(), from: "map".into(), mutable: false });
+                format!("const {r} = map.getOrInsert(n % 7, {value});")
+            }
+            (false, 0) => "firstOf(list).set(n);".into(),
+            (false, 1) => format!("firstOf(list) = {};", self.owned_beside_list()),
+            (false, 2) => format!("const {r} = found(list, n);\nif ({r} != null) {r}.set({r}.get() + n);"),
+            (false, 3) => format!("const {r} = firstOf(list);\nconst {r}b = {r};\n{r}b.set(n);\nn += look({r});"),
+            (false, 4) => format!("put(mut firstOf(list), {});", self.owned_beside_list()),
+            (false, _) => format!("const {r} = firstOf(list);\nn += twice(() => {{ {r}.set(n); return {r}.get(); }});"),
+        };
+        writeln!(self.code, "{code}").unwrap();
+    }
+
+    /// A struct that borrows, made from a place, by a function or from another one. Its field is a borrow like others.
+    fn view(&mut self) {
+        let ((place, from), name) = (self.look(), self.name("v"));
+        let Some(from) = from else { return writeln!(self.code, "n += viewed({place}, n).item.get();").unwrap() };
+        let code = match self.rng.below(4) {
+            0 => format!("const {name} = viewed({place}, n);"),
+            1 => format!("const {name}o: View = {{ item: {place}, n }};\nconst {name} = later({name}o);"),
+            2 => format!("const {name}: View = {} ? {{ item: {place}, n }} : viewed({place}, 1);", self.condition()),
+            _ => format!("const {name}: View = {{ item: {place}, n }};\n{name}.n += 1;"),
+        };
+        writeln!(self.code, "{code}\nn += {name}.n % 7 + look(itemOf({name}));").unwrap();
+        self.refs.push(Ref { name: format!("{name}.item"), from, mutable: false });
+    }
+
     fn statement(&mut self, depth: usize) {
         if self.rng.below(60) == 0 {
             return self.trap();
         }
-        match self.rng.below(20) {
+        match self.rng.below(24) {
+            20 => return self.lent(),
+            21 if depth <= 4 => return self.guarded(),
+            22 | 23 => return self.view(),
             0 | 1 => return self.nullable(),
             2 => return self.empty(),
             3 => {
@@ -685,6 +883,7 @@ impl Gen {
             kind = 5;
         }
         match kind {
+            0 if self.rng.below(2) == 0 => self.parts(depth),
             0 | 1 => {
                 let value = self.owned(0);
                 let name = self.name("b");
@@ -766,12 +965,25 @@ impl Gen {
             }
             14 | 15 => {
                 let name = self.name("i");
+                // The body of a loop over a generator is a function, which cannot move what is around it.
+                let lazy = self.rng.below(2) == 0;
                 let of_list = self.rng.below(3) == 0;
                 if of_list {
-                    write!(self.code, "for (const {name} of list) ").unwrap();
+                    let lists = ["boxesOf(list)", "list.values()", "list.values().filter(b => look(b) % 2 == 0)", "list.values().take(1)"];
+                    let from = if lazy { lists[self.rng.below(lists.len())] } else { "list" };
+                    write!(self.code, "for (const {name} of {from}) ").unwrap();
                     self.refs.push(Ref { name: name.clone(), from: "list".into(), mutable: false });
+                } else if lazy && self.rng.below(3) == 0 {
+                    write!(self.code, "for (const {name} of freshOnes(n)) ").unwrap();
+                    self.refs.push(Ref { name: name.clone(), from: "nothing".into(), mutable: false });
+                } else if lazy {
+                    write!(self.code, "for (const {name} of upTo(3)) ").unwrap();
                 } else {
                     write!(self.code, "for (let {name} = 0; {name} < 3; {name}++) ").unwrap();
+                }
+                let outside = self.outside;
+                if lazy {
+                    self.outside = self.boxes.len();
                 }
                 self.loops.push(self.boxes.len());
                 self.list_users += of_list as usize;
@@ -779,6 +991,7 @@ impl Gen {
                 self.block(depth);
                 self.in_case = in_case;
                 self.list_users -= of_list as usize;
+                self.outside = outside;
                 self.loops.pop();
                 self.refs.retain(|r| r.name != name);
                 for b in &mut self.boxes {
@@ -791,8 +1004,9 @@ impl Gen {
 }
 
 /// One value on the heap, behind a pointer that has to stay on its thread, or in an array that does not.
-const BOX: &str = "import { Box } from \"./memory\";\n";
-const BOX_FOR_THREADS: &str = r#"import { Group } from "tasks";
+const BOX: &str = "import { Mutex } from \"shared\";\nimport { Box } from \"./memory\";\n";
+const BOX_FOR_THREADS: &str = r#"import { Mutex } from "shared";
+import { Group } from "tasks";
 struct Box<T> {
   items: T[]
   static new(own value: T): Box<T> { return { items: [value] }; }
@@ -827,6 +1041,16 @@ function refilled(list: Box<i64>[], n: i64): Box<i64> {
 }
 function raise(a: Cell, b: Cell): i64 { return touch(a, b); }
 function store(words: string[], a: string, own b: string): i64 { words.push(a); words.push(b); return words.length; }
+ref struct View { item: Box<i64>, n: i64 }
+function viewed(item: Box<i64>, n: i64): View { return { item, n: n % 100 }; }
+function later(view: View): View { return { item: view.item, n: view.n + 1 }; }
+function itemOf(view: View): ref Box<i64> { return view.item; }
+function firstOf(list: Box<i64>[]): ref Box<i64> { return list[0]; }
+function found(list: Box<i64>[], n: i64): ref Box<i64> | null {
+  for (const b of list) if (b.get() % 2 == n % 2) return b;
+  return null;
+}
+function refresh(map: Map<i64, Box<i64>>, n: i64): Box<i64> { map.clear(); for (let i = 0; i < 20; i++) map.set(i, Box.new(n)); return Box.new(n); }
 function renewed(mut list: Box<i64>[]): i64 { list = [Box.new(1)]; return 0; }
 function remadeRows(mut rows: Box<i64>[][]): i64 { rows = [[Box.new(1)]]; return 0; }
 function maybe(n: i64, own b: Box<i64>): Box<i64> | null { return n % 3 == 0 ? null : b; }
@@ -845,6 +1069,9 @@ function each(list: Box<i64>[], visit: (b: Box<i64>) => i64): i64 {
 function remake(mut list: Box<i64>[], make: (b: Box<i64>) => Box<i64>) { for (mut b of list) b = make(b); }
 type Any = Box<i64> | Pair | string | i64;
 struct Pair { left: Any, right: Box<i64> }
+struct Two { left: Box<i64>, right: Box<i64> }
+struct Three { two: Two, last: Box<i64> }
+function two(own left: Box<i64>, own right: Box<i64>): Two { return { left, right }; }
 function some(n: i64, own b: Box<i64>): Any {
   switch (n % 4) {
     case 0: return b;
@@ -881,6 +1108,10 @@ function runAll(runs: (() => i64)[]): i64 {
   for (const run of runs) sum = (sum * 7 + run()) % 100003;
   return sum;
 }
+// Loops over these are functions behind the scenes, but do the same as those over the list and over numbers.
+function* boxesOf(list: Box<i64>[]): Generator<Box<i64>> { const last = Box.new(list.length); for (const b of list) yield b; look(last); }
+function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i; }
+function* freshOnes(n: i64): Generator<Box<i64>> { for (const i of upTo(3)) { const b = Box.new(n + i); try { check(n + i); yield b; } catch { yield Box.new(i); } } }
 struct Cell { value: i64 }
 // 0 unless both are the same cell, which is what the optimizer is told cannot be.
 function touch(mut a: Cell, b: Cell): i64 { __noInline(); const before = b.value; a.value += 1; return b.value - before; }
@@ -927,7 +1158,7 @@ fn function(id: usize, rng: &mut Rng, threads: bool, certain: bool) -> String {
         runs: Vec::new(),
         taken: Vec::new(),
     };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\nlet runs: (() => i64)[] = [fixed];\nlet holder: Holder = {{ run: () => 1, box: Box.new(seed), boxes: [Box.new(1), Box.new(seed)], sum: 0 }};\n").unwrap();
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\nconst map = new Map<i64, Box<i64>>();\nlet runs: (() => i64)[] = [fixed];\nlet holder: Holder = {{ run: () => 1, box: Box.new(seed), boxes: [Box.new(1), Box.new(seed)], sum: 0 }};\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }
@@ -983,6 +1214,14 @@ fn check(seed: u64, threads: bool) {
         assert!(!functions.is_empty(), "seed {seed}: nothing is left, and still:\n{errors}");
     };
     assert_eq!(errors, "");
+    let (source, twin) = (std::fs::read_to_string(&file).unwrap(), dir.join("loops.amy"));
+    let plain = [("of boxesOf(list))", "of list)"), ("of list.values())", "of list)"), ("of upTo(3))", "of [0, 1, 2])")];
+    std::fs::write(&twin, plain.iter().fold(source, |source, (lazy, loop_)| source.replace(lazy, loop_))).unwrap();
+    let ((ok, out, _), (twin_ok, twin_out, errors)) = (amy(&["run"], &file), amy(&["run"], &twin));
+    assert!(ok && twin_ok, "seed {seed}: ordinary loops do not run:\n{errors}");
+    if certain {
+        assert_eq!(out, twin_out, "seed {seed}: loops over generators do something else than those over arrays");
+    }
     assert!(functions.len() > FUNCTIONS / 8, "seed {seed}: only {} functions were accepted", functions.len());
     compare(seed, &file, certain);
     if threads {

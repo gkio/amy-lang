@@ -2,6 +2,8 @@
 //! happens. Each of these messages starts with a mark that the runner made up for this run, so nothing that a test
 //! prints can look like one. `crates/amy_test_runner/src/run.rs` reads them.
 
+import { inspect } from "log";
+
 extern function getenv(name: Ptr<u8>): Ptr<u8>;
 extern function strlen(text: Ptr<u8>): i64;
 /// Call the function at `code`. The second is for one that can fail, and returns its error.
@@ -37,7 +39,7 @@ export struct Test {
   /// Checks that two values are the same, which is what `==` says.
   is<T>(actual: T, expected: T, place: string = __caller) {
     unsafe { this._checks[0] += 1; }
-    if (!(actual == expected)) differ(place, expected._isText(), expected.toString(), actual.toString());
+    if (!(actual == expected)) differ(place, expected._isText(), expected._told(), actual._told());
   }
 
   /// Checks that something is true.
@@ -52,6 +54,12 @@ export struct Test {
 
 extend string { _isText(): bool { return true; } }
 extend<T> T { _isText(): bool { return false; } }
+
+/// What to say of a value that is not the expected one. Most are of the first types, which need less code.
+extend string { _told(): string { return this.clone(); } }
+extend i64 { _told(): string { return this.toString(); } }
+extend bool { _told(): string { return this.toString(); } }
+extend<T> T { _told(): string { return inspect(this); } }
 
 /// The start of a message.
 function message(kind: string): string {

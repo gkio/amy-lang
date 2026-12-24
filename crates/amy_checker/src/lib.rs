@@ -7,28 +7,36 @@ mod body;
 mod call;
 mod closure;
 mod constant;
+mod evaluate;
 mod fail;
 mod foreign;
 mod group;
 mod inspect;
 mod keep;
 mod own;
+mod pattern;
 mod part;
 mod send;
+mod iterate;
+pub mod layout;
+mod limit;
+mod whole;
 
 use amy_ast::*;
-use amy_ast::intern::{Map, Name, Set};
-use amy_common::phases::{recording, timed};
-use amy_common::pool::Id;
-use amy_common::source::{err, Diag, Res, Source, Sources, Span};
 use amy_hir::{Binding, Callee, Function, Local, E, K, L, SPECIAL_NAMES};
-use amy_hir::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
+use amy_ast::intern::{Map, Name, Set};
+use amy_common::pool::{Id, List};
+use amy_common::phases::{recording, timed};
+use amy_common::source::{err, Diag, Res, Source, Sources, Span};
+use body::add_statement;
+use amy_hir::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, TUPLE, U8, VOID};
 pub use ask::{meanings, offers, Kind, Meaning, Offer};
 pub use keep::Kept;
 use ask::Question;
 use closure::{Closure, FnType, Outer, Use};
 use own::Used;
 use fail::CANNOT_FAIL;
+use whole::Need;
 use group::Work;
 use std::ops::Range;
 use std::rc::Rc;
@@ -37,6 +45,10 @@ use std::sync::Arc;
 /// Stops generic code that instantiates itself with ever larger types. Hand-written types nest
 /// a few levels deep.
 const MAX_TYPE_DEPTH: u32 = 32;
+/// How many bytes an array of a fixed length can take, and so how many items it can have.
+const MAX_FIXED: u64 = 65536;
+/// The fields of a tuple, named as in JavaScript.
+const PARTS: [&str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"];
 
 /// Depth alone does not stop code that branches into two larger types at every level.
 const MAX_INSTANCES: usize = 1 << 16;
@@ -83,6 +95,8 @@ pub struct Program {
     pub libraries: Vec<Vec<Library>>,
     /// What has to run before `main`, if C can call functions of the program: that may happen on any thread.
     pub prepare: Option<usize>,
+    /// The functions that C can call by these names.
+    pub for_c: Vec<(Name, usize)>,
     pub shapes: Shapes,
     /// What each file does by itself that runs.
     pub mains: Vec<Function>,
@@ -110,6 +124,8 @@ pub struct Shapes {
     /// Structs that contain themselves by way of a choice. In every choice, these are stored in a box: memory of their
     /// own, of which the choice only holds the address.
     pub recursive: Set<Ty>,
+    /// Structs whose fields stay in the order in which they are written, as in C.
+    pub for_c: Set<Ty>,
     /// For types with a `drop` method, the function it became.
     pub drops: Map<Ty, usize>,
     /// Whether each of these types needs dropping. Remembered, since a small type can contain the
@@ -219,7 +235,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads })
+    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads })
 }
 
 struct Checker<'a> {
@@ -233,6 +249,8 @@ struct Checker<'a> {
     named: Map<Name, Ty>,
     scopes: Vec<Map<Name, Named>>,
     decls: Vec<Decl<'a>>,
+    /// For functions whose result is changed somewhere, the version for that. Both are in `decls`.
+    lending: Map<usize, usize>,
     structs: Vec<Group<&'a Struct>>,
     enums: Vec<&'a Enum>,
     /// With the module that declares each.
@@ -240,11 +258,20 @@ struct Checker<'a> {
     /// Of functions without type parameters.
     signatures: Map<usize, Rc<Parameters>>,
     constants: Vec<Constant>,
+    /// Those being worked out by running functions, innermost last.
+    making: Vec<usize>,
+    /// How deep the code is that does that.
+    depth: usize,
     tables: Vec<E>,
     /// Where the defaults are written that are being filled in, to notice one that needs itself.
     filling: Vec<Span>,
     prepare: Option<usize>,
+    for_c: Vec<(Name, usize)>,
     extends: Vec<Group<&'a Extend>>,
+    /// The names of all methods that are generators.
+    generators: Set<Name>,
+    /// How the body of the last loop over a generator can be left.
+    jumped: Option<iterate::Jump>,
     shapes: Shapes,
     externs: Vec<Extern>,
     extern_ids: Map<usize, usize>,
@@ -282,6 +309,8 @@ struct Checker<'a> {
 enum Implied {
     /// Something in the value of the parameter or variable declared here is changed through it.
     Changed(Span),
+    /// The same, but only in the version of the function that lends its result for changing.
+    Lent(Span),
     /// The text used here, or held by the variable declared here, has to be a copy.
     Copied(Span),
     /// The function that is kept and uses this text takes a copy of it.
@@ -304,6 +333,8 @@ struct Constant {
     ty: Option<Id<TyExpr>>,
     value: Id<Expr>,
     kind: constant::Kind,
+    /// Whether functions have to run to make it.
+    runs: bool,
     /// Its type and its index into `tables`, if it has a place there.
     table: Option<(Ty, usize)>,
 }
@@ -330,6 +361,8 @@ struct Decl<'a> {
     func: &'a Func,
     module: usize,
     owner: Owner<'a>,
+    /// Whether this is the version of a function for callers that change what it returns a borrow of. See `lending`.
+    lends: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -386,6 +419,8 @@ struct Frame {
     /// For each enclosing loop, whether a `break` leaves it.
     loops: Vec<bool>,
     in_unsafe: bool,
+    /// If the caller changes what this function returns a borrow of: how many parameters it has.
+    lends: Option<usize>,
     known: Known,
     /// Variables of a `for...in`, with the field that each is the name of.
     keys: Vec<(L, Name)>,
@@ -404,6 +439,10 @@ struct Frame {
     constant: bool,
     /// Only in an arrow function.
     outer: Option<Box<Outer>>,
+    /// Only in the body of a loop over a generator, which is a function as well.
+    jump: Option<iterate::Jump>,
+    /// Outer variables whose address `unsafe` code takes. A copy would have another one.
+    addressed: Vec<L>,
     /// While a question is answered, the expressions the check got to.
     seen: Set<Span>,
     /// And the members that it looked up for the answer.
@@ -416,7 +455,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, seen: Set::default(), looked: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
     }
 }
 
@@ -463,15 +502,21 @@ impl<'a> Checker<'a> {
             named: Types::named().collect(),
             scopes: Vec::new(),
             decls: Vec::new(),
+            lending: Map::default(),
             structs: Vec::new(),
             enums: Vec::new(),
             unions: Vec::new(),
             signatures: Map::default(),
             constants: Vec::new(),
+            making: Vec::new(),
+            depth: 0,
             tables: Vec::new(),
             filling: Vec::new(),
             prepare: None,
+            for_c: Vec::new(),
             extends: Vec::new(),
+            generators: Set::default(),
+            jumped: None,
             shapes: Shapes::default(),
             externs: Vec::new(),
             extern_ids: Map::default(),
@@ -525,6 +570,7 @@ impl<'a> Checker<'a> {
         self.functions(&mut next);
         self.look_at_unused();
         self.functions(&mut next);
+        self.definitions();
         mains
     }
 
@@ -610,7 +656,7 @@ impl<'a> Checker<'a> {
     /// Whether `t` is an array, a struct of the program or a union, which can be one: something that two names can stand
     /// for in JavaScript.
     fn is_object(&self, t: Ty) -> bool {
-        matches!(self.types.kind(t), T::Struct(id, _) if *id != STRING) || self.types.is_union(t)
+        matches!(self.types.kind(t), T::Struct(id, _) if *id != STRING) || matches!(self.types.kind(t), T::Fixed(..)) || self.types.is_union(t)
     }
 
     fn in_unsafe(&self) -> bool {
@@ -656,7 +702,7 @@ impl<'a> Checker<'a> {
             let m = &loaded.module;
             for func in &m.funcs {
                 self.define(func.name, Item::Func(self.decls.len()), func.exported, func.span);
-                self.decls.push(Decl { func, module: id, owner: Owner::None });
+                self.decls.push(Decl { func, module: id, owner: Owner::None, lends: false });
             }
             for s in &m.structs {
                 let index = self.structs.len();
@@ -668,6 +714,12 @@ impl<'a> Checker<'a> {
                         let msg = "`drop` must be declared as `mut drop()` and return nothing";
                         self.errors.push(Diag::new(drop.span, msg));
                     }
+                }
+                if s.borrows {
+                    self.types.ref_structs.push(self.structs.len());
+                }
+                if s.interface {
+                    self.types.interfaces.push(self.structs.len());
                 }
                 self.structs.push(Group { decl: s, module: id, methods });
             }
@@ -706,8 +758,8 @@ impl<'a> Checker<'a> {
         }
         self.check_constants(constants, entries);
         let builtin = |id: usize| self.structs[id].decl.name.text();
-        let first = ["Array", "String", "Map"];
-        assert_eq!([ARRAY, STRING, MAP].map(builtin), first, "std/core.amy declares these first");
+        let first = ["Array", "String", "Map", "Tuple"];
+        assert_eq!([ARRAY, STRING, MAP, TUPLE].map(builtin), first, "std/core.amy declares these first");
         // Code without type parameters is checked even if nothing uses it.
         for id in structs..self.structs.len() {
             if self.structs[id].decl.tparams.is_empty() {
@@ -728,11 +780,25 @@ impl<'a> Checker<'a> {
             }
         }
         for id in decls..self.decls.len() {
-            if self.decls[id].func.body.is_none() {
+            self.check_limits(id);
+            if self.is_abstract(id) {
+                let result = self.abstract_signature(id);
+                self.errors.extend(result.err());
+            } else if self.decls[id].func.body.is_none() {
                 let result = self.within(self.decls[id].module, Vec::new(), |c| c.external(id));
+                self.errors.extend(result.err());
+            } else if self.decls[id].func.for_c {
+                let result = self.within(self.decls[id].module, Vec::new(), |c| c.named_for_c(id));
                 self.errors.extend(result.err());
             } else if self.tparams(id).is_empty() {
                 self.instance(id, Vec::new(), Span::default());
+            }
+        }
+        // These need all of that.
+        for id in constants..self.constants.len() {
+            if self.constants[id].runs && self.constants[id].table.is_none() {
+                let result = self.table(id);
+                self.errors.extend(result.err());
             }
         }
     }
@@ -751,7 +817,8 @@ impl<'a> Checker<'a> {
         }
         let first = self.decls.len();
         let module = self.module;
-        self.decls.extend(methods.iter().map(|func| Decl { func, module, owner }));
+        self.generators.extend(methods.iter().filter(|m| m.generator).map(|m| m.name));
+        self.decls.extend(methods.iter().map(|func| Decl { func, module, owner, lends: false }));
         first..self.decls.len()
     }
 
@@ -787,17 +854,22 @@ impl<'a> Checker<'a> {
         if let T::Struct(id, _) = self.types.kind(t) { Some(self.structs[*id].module) } else { None }
     }
 
-    /// Type parameters of a function, those of its struct or `extend` block first. For every parameter that is a
-    /// function there is one more at the end, which stands for the closure that is passed.
-    fn tparams(&self, decl: usize) -> Vec<Name> {
-        let Decl { func, owner, .. } = self.decls[decl];
-        let outer: &[Name] = match owner {
+    /// The type parameters that a function was written with, those of its struct or `extend` block first.
+    fn written_tparams(&self, owner: Owner<'a>, func: &'a Func) -> impl Iterator<Item = &'a TypeParam> + use<'a> {
+        let outer: &'a [TypeParam] = match owner {
             Owner::None => &[],
             Owner::Struct(id) => &self.structs[id].decl.tparams,
             Owner::Extend(e) => &e.tparams,
         };
+        outer.iter().chain(&func.tparams)
+    }
+
+    /// Type parameters of a function, those of its struct or `extend` block first. For every parameter that is a
+    /// function there is one more at the end, which stands for the closure that is passed.
+    fn tparams(&self, decl: usize) -> Vec<Name> {
+        let Decl { func, owner, .. } = self.decls[decl];
         let functions = func.params.iter().filter(|p| p.takes_function()).map(|_| Name::new(FUNCTION));
-        outer.iter().chain(&func.tparams).copied().chain(functions).collect()
+        self.written_tparams(owner, func).map(|p| p.name).chain(functions).collect()
     }
 
     fn name(&self, decl: usize) -> String {
@@ -827,7 +899,14 @@ impl<'a> Checker<'a> {
         let statements: Vec<&Stmt> = main.iter().filter(|stmt| !self.is_constant(stmt)).collect();
         let mut code = match (entry.is_whole(), tests) {
             (false, Some(tests)) => self.part_of_file(entry, &statements, tests)?,
-            _ => statements.into_iter().map(|stmt| self.statement(stmt.span, |c| c.stmt_node(*stmt))).collect::<Res<_>>()?,
+            _ => {
+                let mut code = Vec::new();
+                for stmt in statements {
+                    let e = self.statement(stmt.span, |c| c.stmt_node(*stmt))?;
+                    add_statement(&mut code, stmt.kind, e);
+                }
+                code
+            }
         };
         let ty = if code.iter().any(|e| e.ty == NEVER) { NEVER } else { VOID };
         if ty != NEVER {
@@ -877,6 +956,9 @@ impl<'a> Checker<'a> {
     fn function(&mut self, id: usize) {
         let state = std::mem::replace(&mut self.instances[id].state, State::InProgress);
         let State::Unchecked(decl, targs) = state else { unreachable!("checked twice") };
+        if self.is_abstract(decl) {
+            return;
+        }
         let env: Vec<_> = self.tparams(decl).into_iter().zip(targs).collect();
         let user = self.instances[id].user;
         let caller = (std::mem::replace(&mut self.f, Frame::new(VOID)), std::mem::replace(&mut self.user, user), self.checking.replace(id));
@@ -886,15 +968,18 @@ impl<'a> Checker<'a> {
         self.instances[id].state = match checked {
             Ok(function) => State::Done(Box::new(function)),
             Err(mut e) => {
-                if !env.is_empty() {
+                if !env.is_empty() && !env.iter().all(|(_, t)| self.types.is_abstract(*t)) {
                     let named = env.iter().filter(|(n, _)| n.text() != FUNCTION);
                     let with: Vec<_> = named.map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
                     let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
                     e.msg += &format!(" (in `{}`{with})", self.name(decl));
-                    // The library is right, so the types it was called with are not.
-                    if self.modules[self.decls[decl].module].standard && user != Span::default() {
-                        e.span = user;
-                    }
+                }
+                if self.decls[decl].lends && e.note.is_none() && !self.modules[self.decls[decl].module].standard {
+                    e.note = Some((user, "this call is there to change what the function returns"));
+                }
+                // The library is right, so what it was called with or for is not.
+                if (!env.is_empty() || self.decls[decl].lends) && self.modules[self.decls[decl].module].standard && user != Span::default() {
+                    e.span = user;
                 }
                 self.errors.push(e);
                 State::Failed
@@ -903,8 +988,9 @@ impl<'a> Checker<'a> {
     }
 
     fn function_body(&mut self, decl: usize) -> Res<Function> {
-        let func = self.decls[decl].func;
+        let Decl { func, lends, .. } = self.decls[decl];
         let targs: Vec<_> = self.targs.iter().map(|(_, t)| *t).collect();
+        self.f.lends = lends.then_some(func.params.len());
         self.f.fails = self.can_fail(decl, &targs);
         let fails = self.f.fails;
         let types = self.declared_params(decl)?;
@@ -913,19 +999,24 @@ impl<'a> Checker<'a> {
             None if !func.returns_value => VOID,
             None => self.types.var(false),
         };
+        let lent = if lends { Some(self.lent(self.f.ret)) } else { None };
+        self.f.ret = lent.map_or(self.f.ret, |(ret, _)| ret);
         if fails && self.f.ret == NEVER {
             self.mistake(func.span, "a function that can fail may return, so its result cannot be `never`")?;
         }
         let mut params = Vec::new();
         for (p, ty) in func.params.iter().zip(types) {
-            let mode = self.mode(p, ty);
+            let mode = match lent {
+                Some((_, part)) if p.mode == Mode::Borrow && self.lends_from(ty, part)? => Mode::Mut,
+                _ => self.mode(p, ty),
+            };
             let (wanted, ty) = (ty, self.passed(ty, mode));
             let binding = match p.mode {
                 Mode::Own => Binding::Let,
                 Mode::Mut => Binding::Fixed,
                 Mode::Borrow => Binding::Const,
             };
-            if mode != p.mode && func.exported {
+            if mode != p.mode && func.exported && !lends {
                 let how = if p.ty.is_none() { format!("`mut {}(...)`", func.name) } else { format!("`mut {}`", p.name) };
                 self.errors.push(Diag::new(p.span, format!("`{}` changes `{}`, and others can call it, so it has to say so: {how}", func.name, p.name)));
             }
@@ -935,7 +1026,7 @@ impl<'a> Checker<'a> {
             }
             params.push(local);
             // One for any type at all, as `own input: I = 0`, says what the type is if nothing else does.
-            let open = matches!(p.ty, Some(TyExpr { kind: TyKind::Name(name, _), .. }) if func.tparams.contains(&name));
+            let open = matches!(p.ty, Some(TyExpr { kind: TyKind::Name(name, _), .. }) if func.tparams.iter().any(|p| p.name == name));
             if let Some(default) = p.default.filter(|value| !open && !matches!(self.ast().exprs[*value].kind, ExprKind::Arrow(_))) {
                 // Each call checks it again, but a mistake should show without one.
                 self.value(default, wanted)?;
@@ -980,7 +1071,7 @@ impl<'a> Checker<'a> {
             Mode::Own => ty,
             Mode::Borrow => match *self.types.kind(ty) {
                 T::Closure(id, _) if self.closures[id].exclusive() => self.types.add(T::Mut(ty)),
-                T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Function(..) => self.types.add(T::Ref(ty)),
+                T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Function(..) => self.types.add(T::Ref(ty)),
                 _ => ty,
             },
         }
@@ -1021,7 +1112,11 @@ impl<'a> Checker<'a> {
             for p in &func.params {
                 if let (true, Some(TyExpr { kind: TyKind::Fn(signature), span })) = (p.takes_function(), p.ty) {
                     let how = if c.work(id) == Some(Work::Starts) { Use::Task } else { Use::Passed };
-                    functions.push(c.fn_type(signature, span, how)?);
+                    let mut function = c.fn_type(signature, span, how)?;
+                    if how == Use::Passed && ret == Some(function.ret) && matches!(c.types.kind(function.ret), T::Var(_)) {
+                        function.how = Use::Any;
+                    }
+                    functions.push(function);
                 }
             }
             Ok(Parameters { types: c.declared_params(id)?, functions, ret })
@@ -1061,6 +1156,10 @@ impl<'a> Checker<'a> {
                 return err(span, format!("cannot infer `{param}`; write it out, as in `{name}<...>(...)`"));
             }
         }
+        let Decl { func, owner, module, .. } = self.decls[decl];
+        for (param, t) in self.written_tparams(owner, func).zip(&targs) {
+            self.require_methods(param, module, *t, span)?;
+        }
         Ok(targs)
     }
 
@@ -1070,25 +1169,24 @@ impl<'a> Checker<'a> {
         let ret = signature.ret.expect("extern functions have no body to return from");
         let func = self.decls[decl].func;
         let by_value = signature.types.iter().zip(&func.params).filter(|(_, p)| p.mode != Mode::Mut).map(|(t, _)| *t);
-        if by_value.clone().chain([ret]).any(|t| matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..) | T::Function(..))) {
-            // Fields are reordered, and C has its own rules for passing structs in registers.
-            return err(func.span, "extern functions cannot take or return structs, nor return functions");
-        }
-        let params = func.params.iter().zip(&signature.types).map(|(p, t)| self.passed(*t, p.mode)).collect();
+        // C gets a struct of its own, and not where this one is.
+        let params = func.params.iter().zip(&signature.types).map(|(p, t)| if p.mode != Mode::Mut && self.is_for_c(*t) { *t } else { self.passed(*t, p.mode) }).collect();
         self.extern_ids.insert(decl, self.externs.len());
         // The standard library knows when it waits, and what only takes and returns fractions is mathematics.
         let standard = self.modules[self.decls[decl].module].standard;
         let mathematics = by_value.chain([ret]).all(|t| self.types.is_float(t));
         self.externs.push(Extern {
-            name: func.name,
+            name: func.symbol,
             params,
             ret,
             variadic: func.variadic,
-            noticeable: !standard && !mathematics && !QUIET.contains(&func.name.text()) && !SPECIAL_NAMES.contains(&func.name.text()),
+            noticeable: !standard && !mathematics && !QUIET.contains(&func.symbol.text()) && !SPECIAL_NAMES.contains(&func.symbol.text()),
             pure: standard && mathematics,
             module: self.decls[decl].module,
         });
-        Ok(())
+        // Whoever calls it finds it above, and has nothing to add to what is wrong here.
+        self.require_types_for_c(func, &signature.types, ret)?;
+        signature.types.iter().chain([&ret]).try_for_each(|t| self.complete(*t, func.span))
     }
 
     /// Solves the remaining type variables and validates what depended on them.
@@ -1164,6 +1262,10 @@ impl<'a> Checker<'a> {
 
     fn show(&self, t: Ty) -> String {
         let name = |t: &T| match t {
+            T::Struct(id, _) if self.structs[*id].decl.interface => {
+                let of = self.targs.iter().find(|(_, ty)| self.types.kind(*ty) == t).map(|(name, _)| *name);
+                of.unwrap_or(self.structs[*id].decl.name).to_string()
+            }
             T::Struct(id, _) => self.structs[*id].decl.name.to_string(),
             T::Union(id, _) => self.unions[*id].0.name.to_string(),
             T::Enum(id) => self.enums[*id].name.to_string(),
@@ -1188,6 +1290,19 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The type of a field in a `ref struct`. Numbers are copied, as for a parameter, and everything else is borrowed.
+    fn borrowed_ty(&mut self, t: TyExpr) -> Res<Ty> {
+        // `T` is borrowed even if it stands for a number, or the struct would change once that is known.
+        let open = matches!(t.kind, TyKind::Name(name, _) if self.targs.iter().any(|(param, _)| *param == name));
+        if let TyKind::Null(inner) = t.kind {
+            let inner = self.borrowed_ty(self.ast().types[inner])?;
+            return Ok(self.types.option(inner));
+        }
+        let ty = self.ty(t)?;
+        let copied = !matches!(self.types.kind(ty), T::Struct(..) | T::Fixed(..) | T::Union(..)) || self.types.borrows(ty);
+        Ok(if copied && !open { ty } else { self.types.add(T::Ref(ty)) })
+    }
+
     /// `ref T | null` is `i64 | null` if `T` is `i64`: a number is copied, and nobody can tell.
     fn without_borrowed_number(&mut self, t: Ty) -> Ty {
         let Some(T::Ref(inner)) = self.types.nullable(t).map(|t| self.types.kind(t).clone()) else { return t };
@@ -1195,7 +1310,7 @@ impl<'a> Checker<'a> {
             self.types.resolve(inner);
         }
         let inner = self.types.head(inner);
-        if matches!(self.types.kind(inner), T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Function(..) | T::Var(_)) { t } else { self.types.option(inner) }
+        if matches!(self.types.kind(inner), T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Function(..) | T::Var(_)) { t } else { self.types.option(inner) }
     }
 
     fn ty(&mut self, t: TyExpr) -> Res<Ty> {
@@ -1207,12 +1322,29 @@ impl<'a> Checker<'a> {
         self.go_on(ty, NEVER)
     }
 
+    /// Checks how many parts a tuple has.
+    fn require_few(&self, parts: usize, span: Span) -> Res<()> {
+        if parts > PARTS.len() { err(span, format!("a tuple has at most {} parts; use a struct, where each has a name", PARTS.len())) } else { Ok(()) }
+    }
+
     fn ty_kind(&mut self, t: TyExpr) -> Res<Ty> {
         let (name, args) = match t.kind {
             TyKind::Name(name, args) => (name, args),
             TyKind::Array(item) => {
                 let item = self.ty(self.ast().types[item])?;
                 return Ok(self.types.array(item));
+            }
+            TyKind::Tuple(parts) => {
+                self.require_few(parts.ids().len(), t.span)?;
+                let parts = parts.ids().map(|part| self.ty(self.ast().types[part])).collect::<Res<_>>()?;
+                return Ok(self.types.add(T::Struct(TUPLE, parts)));
+            }
+            TyKind::Fixed(item, length) => {
+                if !(1..=MAX_FIXED).contains(&length) {
+                    return err(t.span, format!("an array of a fixed length has 1 to {MAX_FIXED} items; use `[]` for others"));
+                }
+                let item = self.ty(self.ast().types[item])?;
+                return Ok(self.types.add(T::Fixed(item, length)));
             }
             TyKind::Null(inner) => {
                 let inner = self.ty(self.ast().types[inner])?;
@@ -1253,6 +1385,9 @@ impl<'a> Checker<'a> {
             (Some(ty), _) => Ok(ty),
             (None, Some(Item::Struct(id))) => {
                 self.require_writable(id, t.span)?;
+                if self.structs[id].decl.interface {
+                    return err(t.span, format!("`{name}` is an interface, and no type of its own; use it for a type parameter, as in `<T extends {name}>`, or list the types, as in `type Either = A | B`"));
+                }
                 Ok(self.types.add(T::Struct(id, args)))
             }
             (None, Some(Item::Union(id))) => Ok(self.types.add(T::Union(id, args))),
@@ -1268,6 +1403,7 @@ impl<'a> Checker<'a> {
         }
         let member = Name::new("(member)");
         let (args, module, tparams, fields) = match self.types.kind(t).clone() {
+            T::Struct(TUPLE, parts) => return Ok(PARTS.iter().map(|name| Name::new(name)).zip(parts).collect()),
             T::Struct(id, args) => {
                 let Group { decl, module, .. } = self.structs[id];
                 (args, module, &decl.tparams, decl.fields.iter().map(|field| (field.name, field.ty)).collect::<Vec<_>>())
@@ -1277,11 +1413,13 @@ impl<'a> Checker<'a> {
                 (args, module, &decl.tparams, decl.members.iter().map(|t| (member, *t)).collect())
             }
             T::Option(inner) => return Ok(Arc::new([(member, inner)])),
+            T::Fixed(item, _) => return Ok(Arc::new([(member, item)])),
             _ => return Ok(Arc::new([])),
         };
-        let env = tparams.iter().copied().zip(args).collect();
+        let env = tparams.iter().map(|p| p.name).zip(args).collect();
+        let borrows = self.types.borrows(t);
         let fields = self.within(module, env, |c| {
-            fields.into_iter().map(|(name, t)| Ok((name, c.ty(t)?))).collect::<Res<Vec<_>>>()
+            fields.into_iter().map(|(name, t)| Ok((name, if borrows { c.borrowed_ty(t)? } else { c.ty(t)? }))).collect::<Res<Vec<_>>>()
         })?;
         Ok(fields.into())
     }
@@ -1302,23 +1440,35 @@ impl<'a> Checker<'a> {
                 // A function that only calls another one is a new type each time, which that other one is not.
                 let inner = if let T::Ref(inner) | T::Mut(inner) = *self.types.kind(t) { inner } else { t };
                 let calls = if let T::Closure(id, _) = self.types.kind(inner) { self.closures[*id].calls } else { None };
-                let hint = calls.map_or(format!(", such as {}", self.show(t)), |name| format!("; pass `{name}` itself"));
+                let hint = match calls {
+                    Some(name) if name.text() == GIVE => "; a generator that goes through itself has to hand on the values with `yield*`, unchanged".into(),
+                    Some(name) => format!("; pass `{name}` itself"),
+                    None => format!(", such as {}", self.show(t)),
+                };
                 return err(span, format!("this keeps creating larger types without end{hint}"));
             }
             if let T::Struct(MAP, args) = self.types.kind(t)
-                && !(args[0] == STR || self.types.is_int(args[0]))
+                && let key = args[0]
+                && let Some(why) = self.unfit(key, Need::Key, &mut Vec::new())?
             {
-                return err(span, format!("the keys of a map are text or whole numbers, and not {}", self.show(args[0])));
+                return err(span, format!("{} cannot be the key of a map: {why}", self.show(key)));
             }
-            if !matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..)) {
+            if !matches!(self.types.kind(t), T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..)) {
                 found.extend(self.types.kind(t).parts());
                 continue;
             }
             let fields = self.fields(t)?;
+            if self.is_for_c(t) {
+                self.require_fields_for_c(t, &fields)?;
+                self.shapes.for_c.insert(t);
+            }
             for part in fields.iter().map(|(_, field)| field).chain(self.types.kind(t).parts()) {
                 // Without a field for it, as for the error of a task that cannot fail, nothing is stored.
                 if ![NEVER, VOID].contains(part) || fields.iter().any(|(_, field)| self.types.mentions(*field, *part)) {
                     self.can_be_stored(*part, span)?;
+                }
+                if self.types.borrows(*part) && !self.types.borrows(t) {
+                    return err(span, self.only_borrows(*part));
                 }
                 found.push(*part);
             }
@@ -1328,9 +1478,18 @@ impl<'a> Checker<'a> {
                 return err(span, format!("{} can be {} in two ways, so nothing could tell which", self.show(t), self.show(*twice)));
             }
             self.shapes.fields.insert(t, fields);
+            if let T::Struct(id, targs) = self.types.kind(t).clone() {
+                let Group { decl, module, .. } = self.structs[id];
+                for (param, t) in decl.tparams.iter().zip(targs) {
+                    self.require_methods(param, module, t, span)?;
+                }
+            }
             if let T::Struct(id, targs) = self.types.kind(t).clone()
                 && let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop"))
             {
+                if self.types.borrows(t) {
+                    return err(self.decls[drop].func.span, "a `ref struct` owns nothing, so it has nothing to drop");
+                }
                 let function = self.instance(drop, targs, span);
                 self.shapes.drops.insert(t, function);
             }
@@ -1342,11 +1501,19 @@ impl<'a> Checker<'a> {
         }
         let is_recursive = |t: &&Ty| matches!(self.types.kind(**t), T::Struct(..)) && self.contains(**t, **t, &mut Vec::new());
         let recursive: Vec<_> = found.iter().filter(is_recursive).copied().collect();
+        if let Some(t) = recursive.iter().find(|t| self.types.borrows(**t)) {
+            return err(span, format!("`{}` contains itself, which takes memory of its own, and a `ref struct` has none", self.show(*t)));
+        }
         self.shapes.recursive.extend(recursive);
         // In the order found, so a cycle is reported on the type that led into it.
         let infinite = found.iter().find(|t| self.contains(**t, **t, &mut Vec::new()));
         if let Some(t) = infinite {
             return err(span, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
+        }
+        let too_large = |t: &&Ty| matches!(self.types.kind(**t), T::Fixed(..)) && layout::size(&self.types, &self.shapes, **t) > MAX_FIXED;
+        if let Some(t) = found.iter().find(too_large) {
+            // A light task has four times as much stack.
+            return err(span, format!("{} takes more than 64 KiB, too much for a stack; use an array with `[]`", self.show(*t)));
         }
         for t in found {
             self.shapes.settle(t, &self.types);
@@ -1364,6 +1531,11 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Why nothing can keep a value of type `t`, which is a `ref struct`: a borrow in there would not be noticed.
+    fn only_borrows(&self, t: Ty) -> String {
+        format!("a {} only borrows, so it can be a variable, a parameter or a result, but nothing can keep it", self.show(t))
     }
 
     /// Checks that a variable, a field or an array item can have this type.
@@ -1427,6 +1599,9 @@ impl<'a> Checker<'a> {
         if self.types.widens(e.ty, want) {
             let span = e.span;
             return Ok(node(K::Cast(e.into()), want, span));
+        }
+        if self.types.borrows(e.ty) && !self.types.is_borrow(e.ty) && matches!(self.types.kind(want), T::Var(_)) {
+            return err(e.span, self.only_borrows(e.ty));
         }
         let numeric = |t| self.types.is_int(t) || self.types.is_float(t);
         let hint = if self.types.is_float(e.ty) && matches!(self.types.kind(want), T::Var(_)) {

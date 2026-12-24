@@ -1,0 +1,63 @@
+// A group can have a time limit. It is for its whole block, with all tasks and all that they wait for.
+import { Channel } from "channels";
+import { Group, sleep } from "tasks";
+
+function answer(after: i64, limit: i64): string throws {
+  const group = new Group();
+  try group.limit(limit);
+  const slow = try group.task(() => { try sleep(after); return "an answer"; });
+  return try slow.join();
+}
+print(try answer(1, 60000));
+try { print(try answer(60000, 10)); } catch (e) { print(`${e.code}: ${e.message}`); }
+
+// Also for what the block does itself.
+try {
+  const group = new Group();
+  try group.limit(10);
+  try sleep(60000);
+} catch (e) { print(e.code); }
+
+// In there, others are only cancelled. This one puts something away first.
+try {
+  const group = new Group();
+  const begun = new Channel<bool>(1);
+  try group.task(out => { try out.send(true); try { try sleep(60000); } catch (e) { print(e.code); throw e; } }, begun.sender());
+  // One that has not begun by then never does.
+  try begun.receive();
+  try group.limit(10);
+} catch (e) { print(e.code); }
+
+// If all is done anyway, it does not matter that the time is over.
+{
+  const group = new Group();
+  try group.limit(1);
+  group.thread(() => { let n = 0; for (let i = 0; i < 30000000; i++) n = n * 7 + i; if (n == 1) print("never"); });
+}
+print("done anyway");
+
+// Each call starts again: here, nobody is quiet for too long.
+{
+  let lines = new Channel<i64>(0);
+  const group = new Group();
+  try group.limit(60000);
+  try group.task(out => { for (let i = 1; i < 4; i++) { try sleep(1); try out.send(i); } }, lines.sender());
+  while (true) {
+    const line = try lines.receive();
+    if (line == null) break;
+    print(line);
+    try group.limit(60000);
+  }
+  try group.limit(20);
+  try { try sleep(60000); } catch (e) { print("quiet for too long"); }
+}
+//= an answer
+//= TIMEOUT: took too long
+//= TIMEOUT
+//= CANCELLED
+//= TIMEOUT
+//= done anyway
+//= 1
+//= 2
+//= 3
+//= quiet for too long

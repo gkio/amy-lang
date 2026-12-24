@@ -1,2 +1,3 @@
-function first(): i64 { return 1 }
-export const list = [2, first()]
+import { now } from "clock"
+
+export const list = [2, now()]

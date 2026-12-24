@@ -1,0 +1,5 @@
+ref struct Token { text: string, at: i64 }
+ref struct Guard { s: string, mut drop() {} }
+const guard: Guard = { s: "a" }
+//! 2: a `ref struct` owns nothing, so it has nothing to drop
+//? one report

@@ -71,6 +71,12 @@ impl Machine {
         self.frame = self.code.len() - 8;
     }
 
+    /// Touches the frame this many pages below its start.
+    pub fn touch(&mut self, page: u32) {
+        // sub x16, x29, #page, lsl #12, then ldr xzr, [x16]
+        [0xd140_03b0 | page << 10, 0xf940_021f].into_iter().for_each(|word| self.word(word));
+    }
+
     /// Room in the frame: from where it is used up to now, to where the room is and what is used then.
     pub fn room(used: u32, size: u32, align: u32) -> (i32, u32) {
         let at = used.next_multiple_of(align.max(1));

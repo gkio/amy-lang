@@ -1,0 +1,22 @@
+struct Matrix { cells: f32[16], name: string }
+function identity(): Matrix {
+  const m: Matrix = { cells: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], name: "identity that is longer than 23" }
+  return m
+}
+const m = identity()
+m.cells[3] = 2.5
+let trace: f32 = 0
+for (let i = 0; i < 4; i++) trace += m.cells[i * 5]
+print(`${trace} ${m.cells[3]} ${m.name.length}`)
+//= 4 2.5 31
+const all = [identity(), identity()]
+all[1].cells[0] = 7
+print(all[1].cells[0] + all[0].cells[0])
+//= 8
+const grid: i64[3][2] = [[1, 2, 3], [4, 5, 6]]
+grid[1][2] = 60
+print(`${grid[1][2] + grid[0][0]} ${grid.length} ${grid[0].length}`)
+//= 61 2 3
+let zero: bool[2][2]
+print(zero[1][1])
+//= false

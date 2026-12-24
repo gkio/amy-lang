@@ -374,7 +374,7 @@ fn unnamed(module: &Module, text: &str, standard: bool, in_editor: bool) -> impl
     let maps = !standard && (in_editor || text.contains(".parallelMap"));
     // C may call a function on any thread.
     let for_c = |p: &Param| p.ty.is_some_and(|t| matches!(t.kind, TyKind::ForC(..)));
-    let calls_back = module.funcs.iter().any(|f| f.params.iter().any(for_c));
+    let calls_back = module.funcs.iter().any(|f| f.for_c || f.params.iter().any(for_c));
     maps.then_some("threads").into_iter().chain(calls_back.then_some("threads/pool"))
 }
 

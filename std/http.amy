@@ -24,6 +24,8 @@ extern function amy_neverWait(file: i32): i32;
 
 function largestHead(): i64 { return 1 << 16; }
 function largestBody(): i64 { return 1 << 24; }
+/// How many bytes a client has to send or take in the time that it gets, if the request or the answer is longer than that.
+function leastPart(): i64 { return 1 << 16; }
 
 // ---- requests ----
 
@@ -255,10 +257,13 @@ export struct Server {
   /// light task, so this can answer many requests at the same time, and those of one connection in their order. If
   /// `handler` fails, the error is printed, and the answer has the status 500. This goes on until the group of the
   /// task it runs in is cancelled. Then the connections are closed, after the answers that `handler` is busy with.
-  own answer<E>(handler: (request: Request) => Answer throws E) throws {
+  ///
+  /// A client has `patience` milliseconds for its next request, or for 64 KiB of it, and as long to take as much of an answer.
+  /// After that, its connection is closed. Otherwise silent ones would keep all that the system allows.
+  own answer<E>(handler: (request: Request) => Answer throws E, patience: i64 = 60000) throws {
     let ear = listenerOf(mut this);
     const group = new Group();
-    while (true) group.task(socket => { talk(mut socket, handler); }, try nextClient(mut ear));
+    while (true) group.task(socket => { talk(mut socket, handler, patience); }, try nextClient(mut ear));
   }
 
   /// `headOnly` leaves out the body, but not its length.
@@ -437,29 +442,52 @@ function nextClient(mut ear: Listener): Socket throws {
 }
 
 /// Answers all requests of one connection. When it breaks, or the server ends, nobody is left to tell.
-function talk<E>(mut socket: Socket, handler: (request: Request) => Answer throws E) {
-  try { try answerAll(mut socket, handler); } catch (gone) {}
+function talk<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64) {
+  try { try answerAll(mut socket, handler, patience); } catch (gone) {}
 }
 
-function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E) throws {
+/// Receives the rest of a request. Returns false if the client sends no more.
+function receiveRest(mut socket: Socket, mut request: Request, patience: i64): bool throws {
+  const group = new Group();
+  try group.limit(patience);
+  let next = request._text.length + leastPart();
+  while (request._head.status == 0) {
+    if (try socket.read(mut request._text) == 0) return false;
+    request._head = readHead(request._text);
+    if (request._text.length < next) continue;
+    next = request._text.length + leastPart();
+    try group.limit(patience);
+  }
+  return true;
+}
+
+function sendAll(mut socket: Socket, answers: string, patience: i64) throws {
+  const group = new Group();
+  for (let at = 0; at < answers.length; at += leastPart()) {
+    try group.limit(patience);
+    try socket.write(answers.slice(at, at + leastPart() < answers.length ? at + leastPart() : answers.length));
+  }
+}
+
+function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64) throws {
   let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0 };
   let answers = "";
   let second = 0;
   let date = "";
   while (true) {
     request._head = readHead(request._text.slice(request._start, request._text.length));
-    const status = request._head.status;
     // The client may wait for these before it sends the rest.
-    if (answers.length > 0 && (status == 0 || answers.length > largestHead())) {
-      try socket.write(answers);
+    if (answers.length > 0 && (request._head.status == 0 || answers.length > largestHead())) {
+      try sendAll(mut socket, answers, patience);
       answers._clear();
     }
-    if (status == 0) {
+    if (request._head.status == 0) {
       dropStart(mut request._text, request._start);
       request._start = 0;
-      if (try socket.read(mut request._text) == 0) return;
-      continue;
+      const complete = try receiveRest(mut socket, mut request, patience);
+      if (!complete) return;
     }
+    const status = request._head.status;
 
     const answer = status == 200 ? answerOf(request, handler) : { body: reason(status), status: status, type: "text/plain" };
     unsafe {
@@ -473,9 +501,11 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
     if (!keep) break;
   }
 
-  try socket.write(answers);
+  try sendAll(mut socket, answers, patience);
   // Closing at once would make the system throw away answers that are still on their way if the client goes on sending.
   socket.finish();
+  const group = new Group();
+  try group.limit(patience);
   while (true) {
     request._text._clear();
     if (try socket.read(mut request._text) == 0) return;

@@ -24,6 +24,16 @@ pub struct Offer {
     pub kind: Kind,
 }
 
+/// What can follow a generator, which `iterate.rs` knows.
+const CHAIN: [&str; 6] = [
+    "map(change: (item: T, index: i64) => U): Generator<U>",
+    "filter(test: (item: T, index: i64) => bool): Generator<T>",
+    "take(count: i64): Generator<T>",
+    "reduce(combine: (result: U, item: T, index: i64) => U, start: U): U",
+    "toArray(): T[]",
+    "forEach(visit: (item: T, index: i64) => void): void",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Variable,
@@ -109,8 +119,8 @@ pub(super) fn parameters(module: &Module) -> Vec<Enum> {
     let Module { funcs, structs, extends, .. } = module;
     let methods = structs.iter().flat_map(|s| &s.methods).chain(extends.iter().flat_map(|e| &e.methods));
     let names = funcs.iter().chain(methods).flat_map(|f| &f.tparams).chain(structs.iter().flat_map(|s| &s.tparams)).chain(extends.iter().flat_map(|e| &e.tparams));
-    let names: Set<_> = names.collect();
-    names.into_iter().map(|name| Enum { name: *name, members: Vec::new(), exported: false, span: Span::default() }).collect()
+    let names: Set<_> = names.map(|p| p.name).collect();
+    names.into_iter().map(|name| Enum { name, members: Vec::new(), exported: false, span: Span::default() }).collect()
 }
 
 impl<'a> Question<'a> {
@@ -242,14 +252,25 @@ impl Checker<'_> {
         }
         self.errors.push(error);
         for name in names {
-            let (name, at) = self.declared(*name);
-            let local = self.declare(name, NEVER, Binding::Const, at);
-            self.introduce(local, at);
+            self.declare_anyway(*name);
         }
         self.f.loops.push(false);
         self.block(body, span)?;
         self.f.loops.pop();
         Ok(node(K::Void, VOID, span))
+    }
+
+    /// Declares a name, or those in a pattern, for which there is no value because of an error.
+    pub(super) fn declare_anyway(&mut self, pattern: Id<Expr>) {
+        match self.ast().exprs[pattern].kind {
+            ExprKind::Object(fields) => self.ast().fields[fields].iter().for_each(|(_, part)| self.declare_anyway(*part)),
+            ExprKind::Array(parts) => parts.ids().for_each(|part| self.declare_anyway(part)),
+            _ => {
+                let (name, at) = self.declared(pattern);
+                let local = self.declare(name, NEVER, Binding::Const, at);
+                self.introduce(local, at);
+            }
+        }
     }
 
     // ---- finding the name in question ----
@@ -311,7 +332,8 @@ impl Checker<'_> {
     }
 
     fn look_at(&mut self, name: Name, at: Span) {
-        if !self.is_about(at) {
+        // What the program has no name for, such as what `yield` calls.
+        if !self.is_about(at) || name.text().starts_with('(') {
             return;
         }
         if self.is_open() {
@@ -321,7 +343,7 @@ impl Checker<'_> {
         if let Some(l) = self.local(name) {
             let found = Found::Local(name, self.place_of(l, at).ty, self.f.locals[l].span);
             self.answer(at, found);
-        } else if let Some(item) = self.lookup(name) {
+        } else if let Some(item) = self.lookup(name).or_else(|| self.declare_made(name).map(Item::Const)) {
             self.answer(at, Found::Item(item));
         }
     }
@@ -385,7 +407,7 @@ impl Checker<'_> {
         let used: Set<_> = self.instance_ids.keys().map(|(decl, _)| *decl).collect();
         for decl in 0..self.decls.len() {
             let Decl { func, module, .. } = self.decls[decl];
-            if module != self.module || func.body.is_none() || used.contains(&decl) {
+            if module != self.module || func.body.is_none() || used.contains(&decl) || self.limits(decl).is_some() {
                 continue;
             }
             // What takes a function is generic as well. Nothing is known of that function.
@@ -440,7 +462,7 @@ impl Checker<'_> {
         }
         for (id, Group { decl, module, .. }) in self.structs.iter().enumerate() {
             found.push((decl.span, Found::Item(Item::Struct(id))));
-            for field in decl.fields.iter().filter(|field| self.is_about(field.span)) {
+            for field in decl.fields.iter().filter(|field| !decl.interface && self.is_about(field.span)) {
                 let text = format!("{}.{}: {}", self.struct_as_written(id), field.name, written(&self.modules[*module].module.ast, field.ty));
                 found.push((field.span, Found::Known(text, Some(field.span))));
             }
@@ -492,7 +514,7 @@ impl Checker<'_> {
     fn offer_item(&self, name: Name, item: Item) -> Offer {
         let (text, kind) = match item {
             Item::Func(decl) => (self.head(decl), Kind::Function),
-            Item::Struct(id) => (format!("struct {}", self.struct_as_written(id)), Kind::Struct),
+            Item::Struct(id) => (self.struct_head(id), Kind::Struct),
             Item::Enum(_) => (format!("enum {name}"), Kind::Enum),
             Item::Union(id) => (self.union_as_written(id), Kind::Union),
             Item::Const(_) => (format!("const {name}"), Kind::Constant),
@@ -507,6 +529,8 @@ impl Checker<'_> {
             e.members.iter().enumerate().map(|(i, (name, _))| Offer { name: *name, text: format!("{}.{name} = {i}", e.name), kind: Kind::Member }).collect()
         } else if let Some(id) = self.struct_name(base) {
             self.methods(self.structs[id].methods.clone(), self.structs[id].module, true)
+        } else if self.may_be_lazy(base) {
+            CHAIN.iter().map(|text| Offer { name: Name::new(&text[..text.find('(').expect("all are methods")]), text: format!("Generator<T>.{text}"), kind: Kind::Method }).collect()
         } else {
             let Ok(base) = self.expr(base, None) else { return };
             self.members(self.types.payload(base.ty))
@@ -523,21 +547,26 @@ impl Checker<'_> {
             offers.push(Offer { name: Name::new("length"), text: LENGTH.into(), kind: Kind::Field });
         }
         for (name, field) in self.fields(ty).iter().flat_map(|fields| fields.iter()) {
-            if self.home(ty).is_some_and(|home| self.can_see(*name, home)) {
+            if self.home(ty).is_some_and(|home| self.can_see(*name, home)) && !self.types.is_abstract(ty) {
                 offers.push(Offer { name: *name, text: format!("{}.{name}: {}", self.show(ty), self.show(*field)), kind: Kind::Field });
             }
         }
         if let T::Struct(id, _) = *self.types.kind(ty) {
             offers.extend(self.methods(self.structs[id].methods.clone(), self.structs[id].module, false));
         }
+        // What all types of a union have can be called on it.
+        if self.types.is_union(ty)
+            && let Some((_, first)) = self.fields(ty).ok().and_then(|members| members.first().copied())
+        {
+            let shared = self.members(first).into_iter().filter(|offer| offer.kind == Kind::Method);
+            offers.extend(shared.filter(|offer| self.members_have(ty, offer.name, Span::default()).unwrap_or(false)).collect::<Vec<_>>());
+        }
         // As in `method`.
         let ty = if matches!(self.types.kind(ty), T::Enum(_)) || self.types.is_int_var(ty) { I64 } else { ty };
         for i in 0..self.extends.len() {
-            let (extend, module) = (self.extends[i].decl, self.extends[i].module);
             let before = self.types.snapshot();
-            let env = extend.tparams.iter().map(|name| (*name, self.types.var(false))).collect();
-            if self.within(module, env, |c| c.ty(extend.target)).is_ok_and(|target| self.types.unify(target, ty)) {
-                offers.extend(self.methods(self.extends[i].methods.clone(), module, false));
+            if self.extended(i, ty).is_ok_and(|targs| targs.is_some()) {
+                offers.extend(self.methods(self.extends[i].methods.clone(), self.extends[i].module, false));
             }
             self.types.rollback(before);
         }
@@ -571,13 +600,19 @@ impl Checker<'_> {
             }
             Found::Known(text, declared) => (text, declared),
             Found::Item(Item::Func(decl)) | Found::Method(decl) => (self.head(decl), Some(self.decls[decl].func.span)),
-            Found::Item(Item::Struct(id)) => (format!("struct {}", self.struct_as_written(id)), Some(self.structs[id].decl.span)),
+            Found::Item(Item::Struct(id)) => (self.struct_head(id), Some(self.structs[id].decl.span)),
             Found::Item(Item::Enum(id)) => (format!("enum {}", self.enums[id].name), Some(self.enums[id].span)),
             Found::Item(Item::Union(id)) => (self.union_as_written(id), Some(self.unions[id].0.span)),
             Found::Item(Item::Const(id)) => {
-                let value = self.constant(id).ok()?;
-                let ty = self.types.resolve(value.ty);
-                let Constant { name, at, .. } = self.constants[id];
+                let Constant { name, at, runs, table, .. } = self.constants[id];
+                if runs && table.is_none() {
+                    self.table(id).ok()?;
+                }
+                let ty = match self.constants[id].table {
+                    Some((ty, _)) if runs => ty,
+                    _ => self.constant(id).ok()?.ty,
+                };
+                let ty = self.types.resolve(ty);
                 (format!("{name}: {}", self.show(ty)), Some(at))
             }
         })
@@ -586,6 +621,11 @@ impl Checker<'_> {
     fn struct_as_written(&self, id: usize) -> String {
         let decl = self.structs[id].decl;
         format!("{}{}", decl.name, params_as_written(&decl.tparams))
+    }
+
+    fn struct_head(&self, id: usize) -> String {
+        let decl = self.structs[id].decl;
+        format!("{} {}", if decl.interface { "interface" } else if decl.borrows { "ref struct" } else if decl.for_c { "extern struct" } else { "struct" }, self.struct_as_written(id))
     }
 
     fn union_as_written(&self, id: usize) -> String {
@@ -597,7 +637,7 @@ impl Checker<'_> {
 
     /// A function or method as it was declared, without its body. If it does not say what it returns, that is added.
     fn head(&self, decl: usize) -> String {
-        let Decl { func, module, owner } = self.decls[decl];
+        let Decl { func, module, owner, .. } = self.decls[decl];
         let ast = &self.modules[module].module.ast;
         let mode = |mode| match mode {
             Mode::Borrow => "",
@@ -607,6 +647,7 @@ impl Checker<'_> {
         let this = func.params.first().filter(|p| p.ty.is_none());
         let place = match owner {
             Owner::None if func.body.is_none() => "extern function ".into(),
+            Owner::None if func.generator => "function* ".into(),
             Owner::None => "function ".into(),
             Owner::Struct(id) => format!("{}.", self.struct_as_written(id)),
             Owner::Extend(e) => format!("{}.", written(ast, e.target)),
@@ -616,12 +657,17 @@ impl Checker<'_> {
             (None, Owner::None) => "",
             (None, _) => "static ",
         };
-        let params = func.params.iter().filter_map(|p| {
+        let given = func.params.len() - usize::from(func.generator);
+        let params = func.params[..given].iter().filter_map(|p| {
             let default = p.default.map_or(String::new(), |id| format!(" = {}", literal(ast, id)));
             Some(format!("{}{}: {}{default}", mode(p.mode), p.name, written(ast, p.ty?)))
         });
         let params = params.chain(func.variadic.then(|| "...".into())).collect::<Vec<_>>().join(", ");
-        let ret = func.ret.map(|t| written(ast, t)).or_else(|| if func.returns_value { self.found_return(decl) } else { Some("void".into()) });
+        let yielded = func.params.last().filter(|_| func.generator).and_then(|give| give.ty).map(|ty| {
+            let TyKind::Fn(signature) = ty.kind else { unreachable!("the parser made it one") };
+            format!("Generator<{}>", written(ast, ast.types[ast.signatures[signature].params][0]))
+        });
+        let ret = yielded.or_else(|| func.ret.map(|t| written(ast, t))).or_else(|| if func.returns_value { self.found_return(decl) } else { Some("void".into()) });
         let ret = ret.map_or(String::new(), |ret| format!(": {ret}"));
         let throws = match func.error {
             Some(error) => format!(" throws {error}"),
@@ -629,6 +675,14 @@ impl Checker<'_> {
             None => String::new(),
         };
         format!("{how}{place}{}{}({params}){ret}{throws}", func.name, params_as_written(&func.tparams))
+    }
+
+    /// The same for a method, without the type that has it.
+    pub(super) fn method_head(&self, decl: usize) -> String {
+        let (head, name) = (self.head(decl), self.decls[decl].func.name);
+        let Some((before, after)) = head.split_once(&format!(".{name}")) else { return head };
+        let how = ["mut ", "own ", "static "].into_iter().find(|how| before.starts_with(how)).unwrap_or("");
+        format!("{how}{name}{after}")
     }
 
     /// What a function returns that does not say it, if that was found out.
@@ -643,8 +697,8 @@ impl Checker<'_> {
     }
 }
 
-fn params_as_written(names: &[Name]) -> String {
-    let names: Vec<_> = names.iter().map(|name| name.text()).collect();
+fn params_as_written(params: &[TypeParam]) -> String {
+    let names: Vec<_> = params.iter().map(|p| p.limit.map_or(p.name.to_string(), |(limit, _)| format!("{} extends {limit}", p.name))).collect();
     if names.is_empty() { String::new() } else { format!("<{}>", names.join(", ")) }
 }
 
@@ -655,8 +709,11 @@ fn written(ast: &Ast, t: TyExpr) -> String {
     match t.kind {
         TyKind::Name(name, args) if args.ids().next().is_none() => name.to_string(),
         TyKind::Name(name, args) => format!("{name}<{}>", list(args)),
+        TyKind::Tuple(parts) => format!("[{}]", parts.ids().map(inner).collect::<Vec<_>>().join(", ")),
         TyKind::Array(item) if matches!(ast.types[item].kind, TyKind::Null(_)) => format!("({})[]", inner(item)),
         TyKind::Array(item) => format!("{}[]", inner(item)),
+        TyKind::Fixed(item, length) if matches!(ast.types[item].kind, TyKind::Null(_)) => format!("({})[{length}]", inner(item)),
+        TyKind::Fixed(item, length) => format!("{}[{length}]", inner(item)),
         TyKind::Null(value) => format!("{} | null", inner(value)),
         TyKind::Ref(target) => format!("ref {}", inner(target)),
         TyKind::Own(value) => format!("own {}", inner(value)),

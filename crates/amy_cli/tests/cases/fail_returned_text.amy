@@ -1,0 +1,4 @@
+const s = " a "
+s.trim() += "x"
+//! 2: cannot change a borrowed value
+//? one report

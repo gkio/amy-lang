@@ -26,7 +26,7 @@ pub fn parse_partly(tokens: &Tokens) -> Module {
 }
 
 fn module(tokens: &Tokens, partly: bool) -> Res<Module> {
-    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, case: None, ast: Ast::default() };
+    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, generator: false, case: None, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.part(|p| p.item(&mut m))?;
@@ -44,6 +44,8 @@ struct Parser<'a> {
     depth: u32,
     /// Set by a `return` with a value in the function being parsed.
     returns_value: bool,
+    /// Whether this is in a `function*`, and not in an arrow function in there.
+    generator: bool,
     /// Set by a `throw` or `try` in the function being parsed that no `catch` handles.
     fails: bool,
     /// In a `case` and not in a loop within it, how many blocks are open there.
@@ -339,8 +341,15 @@ impl Parser<'_> {
         if self.is_word("extern") && self.next_is(Function) {
             self.bump();
             self.bump();
-            let name = self.ident()?;
-            m.funcs.push(self.func(name, None, exported, false)?);
+            let symbol = self.ident()?;
+            let name = if self.eat(As) { self.ident()? } else { symbol };
+            m.funcs.push(Func { symbol, ..self.func(name, None, exported, false)? });
+            return self.end_statement();
+        }
+        if self.is_word("extern") && self.next_is(Struct) {
+            self.bump();
+            self.bump();
+            m.structs.push(self.structure(exported, false, true)?);
             return self.end_statement();
         }
         if !exported && self.is_word("extern") && self.next_is_ident() {
@@ -349,26 +358,36 @@ impl Parser<'_> {
             return self.end_statement();
         }
         if self.eat(Function) {
+            let generator = self.eat(Star);
             let name = self.ident()?;
-            m.funcs.push(self.func(name, None, exported, true)?);
+            m.funcs.push(self.func_or_generator(name, None, exported, true, generator)?);
         } else if self.eat(Struct) {
-            m.structs.push(self.structure(exported)?);
+            m.structs.push(self.structure(exported, false, false)?);
+        } else if self.is_word("ref") && self.next_is(Struct) {
+            self.bump();
+            self.bump();
+            m.structs.push(self.structure(exported, true, false)?);
         } else if self.eat(Enum) {
             let (span, name) = (self.span(), self.ident()?);
             self.expect(LBrace)?;
             let members = self.list(RBrace, Self::placed)?;
             m.enums.push(amy_ast::Enum { name, members, exported, span });
+        } else if self.is_word("interface") && self.next_is_ident() {
+            self.bump();
+            m.structs.push(self.interface(exported)?);
         } else if self.is_word("type") && self.next_is_ident() {
             self.bump();
             m.unions.push(self.union(exported)?);
         } else if exported && self.is(Const) {
             let stmt = self.stmt()?;
-            let StmtKind::Let { name, .. } = stmt.kind else { unreachable!("it starts with `const`") };
+            let StmtKind::Let { name, .. } = stmt.kind else {
+                return self.mistake(stmt.span, "export each part with a `const` of its own");
+            };
             let ExprKind::Ident(name) = self.ast.exprs[name].kind else { unreachable!("parsed as a name") };
             m.exported.push(name);
             m.main.push(stmt);
         } else if exported {
-            self.unexpected("`function`, `struct`, `enum`, `type` or `const` after `export`")?;
+            self.unexpected("`function`, `struct`, `interface`, `enum`, `type` or `const` after `export`")?;
         } else if self.is_word("extend") && (self.next_is_ident() || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
             self.bump();
             m.extends.push(self.extend()?);
@@ -417,10 +436,13 @@ impl Parser<'_> {
         Ok(amy_ast::Import { names, path, span: self.since(lo) })
     }
 
-    fn structure(&mut self, exported: bool) -> Res<amy_ast::Struct> {
+    fn structure(&mut self, exported: bool, borrows: bool, for_c: bool) -> Res<amy_ast::Struct> {
         let span = self.span();
         let name = self.ident()?;
         let tparams = self.type_params()?;
+        if for_c && !tparams.is_empty() {
+            self.mistake(span, "C has no type parameters, so an `extern struct` cannot have any")?;
+        }
         self.expect(LBrace)?;
         let (mut fields, mut methods) = (Vec::new(), Vec::new());
         while !self.eat(RBrace) && !self.cut {
@@ -437,7 +459,56 @@ impl Parser<'_> {
                 self.end_statement()?;
             }
         }
-        Ok(amy_ast::Struct { name, tparams, fields, methods, exported, span })
+        Ok(amy_ast::Struct { name, interface: false, borrows, for_c, tparams, fields, methods, exported, span })
+    }
+
+    fn interface(&mut self, exported: bool) -> Res<amy_ast::Struct> {
+        let (span, name) = (self.span(), self.ident()?);
+        if self.is(Lt) || self.peek() == Tok::TypeArgs {
+            self.mistake(self.span(), "an interface cannot have type parameters")?;
+            self.type_params()?;
+        }
+        self.expect(LBrace)?;
+        let mut methods = Vec::<Func>::new();
+        while !self.eat(RBrace) && !self.cut {
+            let at = self.span();
+            if self.next_is(Colon) {
+                self.mistake(at, "an interface only has methods, as in `area(): f64`")?;
+            }
+            let this = if self.next_is_ident() && self.eat_word("mut") {
+                Mode::Mut
+            } else if self.next_is_ident() && self.eat_word("own") {
+                Mode::Own
+            } else {
+                Mode::Borrow
+            };
+            if !self.next_is(LParen) && self.is_word("static") {
+                self.mistake(at, "an interface has no `static` methods: they are called on a type, and which one it is depends on the caller")?;
+                self.bump();
+            }
+            let name = self.field_name()?;
+            if name.text() == "drop" {
+                self.mistake(at, "`drop` runs by itself, so no interface needs it")?;
+            }
+            let mut method = self.func(name, Some(this), false, false)?;
+            if self.eat_word("throws") {
+                method.fails = true;
+            }
+            if self.is(LBrace) {
+                self.mistake(self.span(), "an interface only says what a method takes and returns; its body is in each type that has it")?;
+                self.block()?;
+            }
+            if methods.iter().any(|m| m.name == name) {
+                self.mistake(at, format!("`{name}` is already in this interface"))?;
+            }
+            methods.push(method);
+            if !self.eat(Comma) {
+                self.end_statement()?;
+            }
+        }
+        let text = TyExpr { kind: TyKind::Name(Name::new("string"), List::default()), span };
+        let fields = vec![Field { name: Name::new("(hidden)"), ty: text, default: None, span }];
+        Ok(amy_ast::Struct { name, interface: true, borrows: false, for_c: false, tparams: Vec::new(), fields, methods, exported, span })
     }
 
     fn union(&mut self, exported: bool) -> Res<Union> {
@@ -473,15 +544,23 @@ impl Parser<'_> {
         Ok(Extend { tparams, target, methods })
     }
 
-    fn type_params(&mut self) -> Res<Vec<Name>> {
-        if self.eat_angle() { self.list(Gt, Self::ident) } else { Ok(Vec::new()) }
+    fn type_params(&mut self) -> Res<Vec<TypeParam>> {
+        if !self.eat_angle() {
+            return Ok(Vec::new());
+        }
+        self.list(Gt, |p| {
+            let name = p.ident()?;
+            let limit = if p.eat_word("extends") { Some((p.span(), p.ident()?)) } else { None };
+            Ok(TypeParam { name, limit: limit.map(|(at, name)| (name, at)) })
+        })
     }
 
     /// `name()`, `mut name()`, `own name()` or `static name()`, in a type that is `exported` or not.
     fn method(&mut self, exported: bool) -> Res<Func> {
-        if !self.next_is_ident() && !self.next_is(New) {
+        if self.is(Star) || !self.next_is_ident() && !self.next_is(New) && !self.next_is(Star) {
+            let generator = self.eat(Star);
             let name = self.field_name()?;
-            return self.func(name, Some(Mode::Borrow), exported && !name.text().starts_with('_'), true);
+            return self.func_or_generator(name, Some(Mode::Borrow), exported && !name.text().starts_with('_'), true, generator);
         }
         let this = if self.eat_word("mut") {
             Some(Mode::Mut)
@@ -493,15 +572,25 @@ impl Parser<'_> {
             self.unexpected("`mut`, `own`, `static` or a method name")?;
             None
         };
+        let generator = self.eat(Star);
         let name = self.field_name()?;
-        self.func(name, this, exported && !name.text().starts_with('_'), true)
+        self.func_or_generator(name, this, exported && !name.text().starts_with('_'), true, generator)
+    }
+
+    fn func(&mut self, name: Name, this: Option<Mode>, exported: bool, has_body: bool) -> Res<Func> {
+        self.func_or_generator(name, this, exported, has_body, false)
     }
 
     /// The rest of a function whose name was just read.
-    fn func(&mut self, name: Name, this: Option<Mode>, exported: bool, has_body: bool) -> Res<Func> {
+    fn func_or_generator(&mut self, name: Name, this: Option<Mode>, exported: bool, has_body: bool, generator: bool) -> Res<Func> {
         let span = self.tokens.list[self.pos - 1].span;
+        if generator && matches!(name.text(), "drop" | "format") {
+            self.mistake(span, format!("`{name}` runs where nobody asks for values, so it cannot be a generator"))?;
+        }
         let tparams = self.type_params()?;
         self.expect(LParen)?;
+        // The method of an interface has no body either, but C has nothing to do with it.
+        let foreign = !has_body && this.is_none();
         let this = this.map(|mode| Param { name: Name::new("this"), mode, ty: None, default: None, replaced: false, span, at: span });
         let mut params: Vec<Param> = this.into_iter().collect();
         let mut dots = None;
@@ -517,11 +606,16 @@ impl Parser<'_> {
             p.param(true).map(Some)
         })?.into_iter().flatten());
         match dots {
-            Some(dots) if has_body => self.mistake(dots, "only `extern` functions can take any number of arguments")?,
+            Some(dots) if !foreign => self.mistake(dots, "only `extern` functions can take any number of arguments")?,
             Some(dots) if params.is_empty() => self.mistake(dots, "C needs a parameter before `...`")?,
             _ => {}
         }
-        if !has_body {
+        let mut ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
+        let for_c = foreign && (self.is(LBrace) || self.is_word("throws"));
+        if for_c && let Some(dots) = dots {
+            self.mistake(dots, "only a function that is written in C can take any number of arguments")?;
+        }
+        if foreign && !for_c {
             for ty in params.iter_mut().filter_map(|p| p.ty.as_mut()) {
                 ty.kind = match ty.kind {
                     TyKind::Fn(signature) => TyKind::ForC(signature, false),
@@ -533,19 +627,64 @@ impl Parser<'_> {
         if let Some([_, late]) = params.array_windows().find(|[a, b]| a.default.is_some() && b.default.is_none()) {
             self.mistake(late.span, "this parameter needs a default too, because the one before it has one")?;
         }
-        let ret = if self.eat(Colon) { Some(self.ty()?) } else { None };
+        let has_body = has_body || for_c;
         let throws = has_body && self.eat_word("throws");
         let error = if throws && !self.is(LBrace) { Some(self.ident()?) } else { None };
         (self.returns_value, self.fails) = (false, false);
         let before = self.ast.changed.len();
-        let body = if has_body { Some(self.block()?) } else { None };
+        let outer = std::mem::replace(&mut self.generator, generator);
+        let mut body = if has_body { Some(self.block()?) } else { None };
+        self.generator = outer;
         for p in &mut params {
-            p.replaced = !has_body || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
+            p.replaced = foreign && !for_c || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
         }
-        if self.fails && exported && !throws {
+        if for_c && (self.fails || throws) {
+            self.mistake(span, format!("C cannot handle an error of `{name}`; handle it here with `catch`, and return something that says so"))?;
+        } else if self.fails && exported && !throws {
             self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;
         }
-        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, exported, span })
+        if generator && let Some(block) = body {
+            let item = match ret {
+                Some(TyExpr { kind: TyKind::Name(of, args), .. }) if of.text() == "Generator" && args.ids().len() == 1 => self.ast.types[args][0],
+                _ => {
+                    let at = ret.map_or(span, |ret| ret.span);
+                    self.mistake(at, "a `function*` says what it yields, as in `function* count(): Generator<i64>`")?;
+                    TyExpr { kind: TyKind::Name(Name::new("i64"), List::default()), span: at }
+                }
+            };
+            let bool = TyExpr { kind: TyKind::Name(Name::new("bool"), List::default()), span: item.span };
+            let signature = Signature { params: self.ast.types.add_list(vec![item]), ret: self.ast.types.add(bool), error: None };
+            let ty = TyExpr { kind: TyKind::Fn(self.ast.signatures.add(signature)), span: item.span };
+            params.push(Param { name: Name::new(GIVE), mode: Mode::Borrow, ty: Some(ty), default: None, replaced: false, span, at: span });
+            let mut stmts = self.ast.stmts[block].to_vec();
+            stmts.push(self.return_bool(true, span));
+            body = Some(self.ast.stmts.add_list(stmts));
+            (ret, self.returns_value) = (Some(bool), true);
+        }
+        Ok(Func { name, symbol: name, tparams, params, ret, body, for_c, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, generator, exported, span })
+    }
+
+    fn return_bool(&mut self, value: bool, span: Span) -> Stmt {
+        let value = self.ast.exprs.add(Expr { kind: ExprKind::Bool(value), span });
+        Stmt { kind: StmtKind::Return(Some(value)), span }
+    }
+
+    /// `yield x` leaves the generator if nobody wants more. `yield* xs` does that for each of several.
+    fn yield_(&mut self) -> Res<StmtKind> {
+        let lo = self.span();
+        self.bump();
+        let all = self.eat(Star);
+        let value = self.expr_id()?;
+        let span = self.since(lo);
+        let give = self.ast.exprs.add(Expr { kind: ExprKind::Ident(Name::new(GIVE)), span });
+        if all {
+            return Ok(StmtKind::ForOf { bind: Bind::Const, name: give, iter: value, body: List::default() });
+        }
+        let args = self.ast.exprs.add_list(vec![self.ast.exprs[value]]);
+        let call = self.ast.exprs.add(Expr { kind: ExprKind::Call(give, args), span });
+        let stop = self.ast.exprs.add(Expr { kind: ExprKind::Unary(UnOp::Not, call), span });
+        let then = self.return_bool(false, span);
+        Ok(StmtKind::If(stop, self.ast.stmts.add_list(vec![then]), List::default()))
     }
 
     fn param(&mut self, typed: bool) -> Res<Param> {
@@ -557,6 +696,9 @@ impl Parser<'_> {
         } else {
             Mode::Borrow
         };
+        if self.is_pattern() {
+            self.unexpected("a name; take the value apart in the body, as in `const { x, y } = point`")?;
+        }
         let (name, at) = self.placed()?;
         let ty = if self.eat(Colon) {
             Some(self.ty()?)
@@ -629,6 +771,12 @@ impl Parser<'_> {
             let ty = self.ty()?;
             self.expect(RParen)?;
             ty
+        } else if self.eat(LBracket) {
+            let parts = self.list(RBracket, Self::ty)?;
+            if parts.len() < 2 {
+                self.mistake(self.since(lo), "a tuple has two or more parts; for an array, write the `[]` after the type")?;
+            }
+            TyExpr { kind: TyKind::Tuple(self.ast.types.add_list(parts)), span: self.since(lo) }
         } else {
             let name = self.ident()?;
             let args = if self.eat_angle() { self.ty_list()? } else { List::default() };
@@ -636,8 +784,14 @@ impl Parser<'_> {
         };
         while self.is(LBracket) && !self.at(0).nl {
             self.bump();
+            let length = if let Tok::Int(i) = self.peek() { Some(self.tokens.numbers[i as usize]) } else { None };
+            if length.is_some() {
+                self.bump();
+            }
             self.expect(RBracket)?;
-            ty = self.wrap_ty(lo, ty, TyKind::Array);
+            let item = self.ast.types.add(ty);
+            let kind = length.map_or(TyKind::Array(item), |length| TyKind::Fixed(item, length));
+            ty = TyExpr { kind, span: self.since(lo) };
         }
         Ok(ty)
     }
@@ -726,7 +880,7 @@ impl Parser<'_> {
             Some(Bind::Const)
         } else if self.eat(Let) {
             Some(Bind::Let)
-        } else if self.next_is_ident() && self.eat_word("mut") {
+        } else if (self.next_is_ident() || self.next_is(LBrace)) && self.eat_word("mut") {
             Some(Bind::Mut)
         } else {
             None
@@ -804,15 +958,18 @@ impl Parser<'_> {
     /// One or more `case ...:` or `default:`, and the statements up to the next one.
     fn arm(&mut self) -> Res<Arm> {
         let lo = self.span();
-        let mut labels = Vec::new();
+        let mut cases = Vec::new();
         while self.eat(Case) {
-            labels.push(self.label()?);
+            let at = self.span();
+            let label = self.label()?;
+            let guard = if self.eat(If) { Some(self.condition()?) } else { None };
+            cases.push(amy_ast::Case { label, guard, span: self.since(at) });
             self.expect(Colon)?;
         }
-        if self.is(Default) && !labels.is_empty() {
+        if self.is(Default) && !cases.is_empty() {
             self.mistake(self.span(), "`default` stands for everything without a `case`, so it cannot follow one directly")?;
         }
-        if labels.is_empty() {
+        if cases.is_empty() {
             if !self.eat(Default) {
                 self.unexpected(ARM)?;
             }
@@ -825,15 +982,58 @@ impl Parser<'_> {
             body.extend(self.part(Self::stmt)?);
         }
         self.case = outer;
-        Ok(Arm { labels, body: self.ast.stmts.add_list(body), span })
+        Ok(Arm { cases, body: self.ast.stmts.add_list(body), span })
+    }
+
+    /// Whether what follows is a pattern between these brackets, and not a value that starts like one.
+    fn is_group(&self, open: Sym, close: Sym) -> bool {
+        self.is(open) && matches!(self.after_group(open, close), Tok::Sym(Colon | Comma | RBracket | RBrace | If))
     }
 
     fn label(&mut self) -> Res<Label> {
+        let lo = self.span();
+        if self.is_group(LBrace, RBrace) {
+            let parts = self.parts()?;
+            return Ok(Label::Object(parts, self.since(lo)));
+        }
+        if self.is_group(LBracket, RBracket) {
+            self.bump();
+            let parts = self.nested(|p| p.list(RBracket, |p| {
+                p.no_rest()?;
+                let span = p.span();
+                Ok(Part { name: Name::new(""), label: p.label()?, span })
+            }))?;
+            let value = |part: &Part| if let Label::Value(id) = part.label { Some(self.ast.exprs[id]) } else { None };
+            let Some(items) = parts.iter().map(value).collect() else {
+                return Ok(Label::Tuple(self.ast.parts.add_list(parts), self.since(lo)));
+            };
+            let list = ExprKind::Array(self.ast.exprs.add_list(items));
+            let list = self.node(lo, list);
+            return Ok(Label::Value(self.ast.exprs.add(list)));
+        }
         let brackets = self.next_is(LBracket) && self.at(2).tok == Tok::Sym(RBracket);
-        if matches!(self.peek(), Tok::Ident(_)) && (brackets || self.next_is(Lt) || self.at(1).tok == Tok::TypeArgs) {
-            return Ok(Label::Type(self.ty_postfix()?));
+        if matches!(self.peek(), Tok::Ident(_)) && (brackets || self.next_is(Lt) || self.next_is(LBrace) || self.at(1).tok == Tok::TypeArgs) {
+            let ty = self.ty_postfix()?;
+            if !self.is(LBrace) {
+                return Ok(Label::Type(ty));
+            }
+            let (ty, parts) = (self.ast.types.add(ty), self.parts()?);
+            return Ok(Label::Of(ty, parts, self.since(lo)));
         }
         Ok(Label::Value(self.expr_id()?))
+    }
+
+    /// `{ x: 1, y }` in a label.
+    fn parts(&mut self) -> Res<List<Part>> {
+        self.expect(LBrace)?;
+        let parts = self.nested(|p| p.list(RBrace, |p| {
+            p.no_rest()?;
+            let (name, span) = (p.field_name()?, p.tokens.list[p.pos - 1].span);
+            let label = if p.eat(Colon) { p.label()? } else { Label::Name(p.ast.exprs.add(Expr { kind: ExprKind::Ident(name), span })) };
+            p.no_default()?;
+            Ok(Part { name, label, span })
+        }))?;
+        Ok(self.ast.parts.add_list(parts))
     }
 
     /// What `break` means as the last statement of a `case`, which is nothing: it ends there anyway.
@@ -853,12 +1053,22 @@ impl Parser<'_> {
             self.binding(bind)?
         } else if self.eat(Return) {
             if self.is(Semi) || self.at_boundary() {
-                StmtKind::Return(None)
+                let at = self.tokens.list[self.pos - 1].span;
+                if self.generator { self.return_bool(true, at).kind } else { StmtKind::Return(None) }
             } else {
                 let value = self.expr_id()?;
+                if self.generator {
+                    self.mistake(self.ast.exprs[value].span, "a `function*` hands out its values with `yield`; `return` only ends it")?;
+                }
                 self.returns_value = true;
                 StmtKind::Return(Some(value))
             }
+        } else if self.generator && self.is_word("yield") {
+            self.yield_()?
+        } else if self.is_word("yield") && !self.at(1).nl && matches!(self.at(1).tok, Tok::Ident(_) | Tok::Str(_) | Tok::Int(_) | Tok::Float(_) | Tok::TemplateOpen) {
+            let (span, kind) = (self.span(), self.yield_()?);
+            self.mistake(span, "`yield` can only be in a `function*` itself, and not in a function in there")?;
+            kind
         } else if self.eat(Break) {
             if let Some(open) = self.case {
                 return self.break_case(open);
@@ -870,13 +1080,84 @@ impl Parser<'_> {
             self.fails = true;
             StmtKind::Throw(self.expr_id()?)
         } else {
-            StmtKind::Expr(self.expr_id()?)
+            let lo = self.span();
+            let value = if self.eat(Try) {
+                self.attempt(lo, true)?
+            } else {
+                let value = self.expr()?;
+                self.with_block(value)?
+            };
+            let value = self.add(value);
+            // Like any other statement that ends with a block, it needs nothing after that.
+            if self.ends_with_block(value) {
+                self.eat(Semi);
+                return Ok(StmtKind::Expr(value));
+            }
+            StmtKind::Expr(value)
         };
         self.end_statement()?;
         Ok(kind)
     }
 
+    /// `{ x, y: [a, b] }`: what stands in place of a name in a declaration.
+    fn pattern(&mut self) -> Res<Id<Expr>> {
+        let lo = self.span();
+        let kind = if self.eat(LBrace) {
+            let fields = self.nested(|p| p.list(RBrace, |p| {
+                p.no_rest()?;
+                let (name, at) = (p.field_name()?, p.tokens.list[p.pos - 1].span);
+                let part = if p.eat(Colon) { p.pattern()? } else { p.ast.exprs.add(Expr { kind: ExprKind::Ident(name), span: at }) };
+                p.no_default()?;
+                Ok((name, part))
+            }))?;
+            ExprKind::Object(self.ast.fields.add_list(fields))
+        } else if self.eat(LBracket) {
+            let parts = self.nested(|p| p.list(RBracket, |p| {
+                p.no_rest()?;
+                let part = p.pattern()?;
+                p.no_default()?;
+                Ok(p.ast.exprs[part])
+            }))?;
+            ExprKind::Array(self.ast.exprs.add_list(parts))
+        } else {
+            return self.name_id();
+        };
+        let pattern = self.node(lo, kind);
+        Ok(self.ast.exprs.add(pattern))
+    }
+
+    fn no_rest(&mut self) -> Res<()> {
+        if self.is(Comma) {
+            return self.unexpected("a name; for what is not needed, write `_`");
+        }
+        if self.is(Ellipsis) { self.unexpected("a name; there is no `...` here, so name each part") } else { Ok(()) }
+    }
+
+    fn no_default(&mut self) -> Res<()> {
+        if self.is(Eq) { self.unexpected("`,` or the end; nothing is `undefined`, so there are no defaults here. For `null`, write `??` where it is used") } else { Ok(()) }
+    }
+
+    fn is_pattern(&self) -> bool {
+        self.is(LBrace) || self.is(LBracket)
+    }
+
+    fn unpack(&mut self, bind: Bind) -> Res<StmtKind> {
+        let pattern = self.pattern()?;
+        let ty = if self.eat(Colon) { Some(self.ty_id()?) } else { None };
+        if !self.eat(Eq) {
+            self.unexpected("`=` and a value")?;
+        }
+        let init = self.expr_id()?;
+        if bind == Bind::Mut {
+            self.changes(init);
+        }
+        Ok(StmtKind::Unpack { bind, pattern, ty, init })
+    }
+
     fn binding(&mut self, bind: Bind) -> Res<StmtKind> {
+        if self.is_pattern() {
+            return self.unpack(bind);
+        }
         let name = self.name_id()?;
         let ty = if self.eat(Colon) { Some(self.ty_id()?) } else { None };
         let mut init = if self.eat(Eq) { Some(self.expr_id()?) } else { None };
@@ -907,18 +1188,24 @@ impl Parser<'_> {
                 _ => StmtKind::ForIn { name, object: subject, body },
             });
         }
-        if bind == Some(Bind::Const) && self.eat(LBracket) {
-            let key = self.name_id()?;
-            self.expect(Comma)?;
-            let value = self.name_id()?;
-            self.expect(RBracket)?;
-            if !self.eat_word("of") {
-                self.unexpected("`of` and a map")?;
-            }
-            let map = self.expr_id()?;
+        if let Some(bind) = bind
+            && self.is_pattern()
+            && let close = if self.is(LBrace) { (LBrace, RBrace) } else { (LBracket, RBracket) }
+            && matches!(self.after_group(close.0, close.1), Tok::Ident(word) if word.text() == "of")
+        {
+            let at = self.span();
+            let pattern = self.pattern()?;
+            let span = self.since(at);
+            self.bump();
+            let iter = self.expr_id()?;
             self.expect(RParen)?;
-            let body = self.loop_body()?;
-            return Ok(StmtKind::ForEntries { key, value, map, body });
+            let inner = self.loop_body()?;
+            let [name, init] = [(); 2].map(|()| self.ast.exprs.add(Expr { kind: ExprKind::Ident(Name::new(EACH)), span }));
+            // The item has no name of its own, so whether it can be moved or changed is a question for its parts.
+            let whole = if bind == Bind::Mut { Bind::Mut } else { Bind::Const };
+            let unpack = Stmt { kind: StmtKind::Unpack { bind, pattern, ty: None, init }, span };
+            let body = self.ast.stmts.add_list(vec![unpack, Stmt { kind: StmtKind::Block(inner), span: self.since(lo) }]);
+            return Ok(StmtKind::ForOf { bind: whole, name, iter, body });
         }
         let init = match bind {
             Some(bind) => Some(self.binding(bind)?),
@@ -977,12 +1264,7 @@ impl Parser<'_> {
             return self.arrow();
         }
         if self.eat(Try) {
-            let outer = self.fails;
-            let value = self.expr_id()?;
-            let caught = self.eat(Catch);
-            self.fails = outer || !caught;
-            let other = if caught { Some(self.expr_id()?) } else { None };
-            return Ok(self.node(lo, ExprKind::Try(value, other)));
+            return self.attempt(lo, false);
         }
         let left = self.ternary()?;
         let op = match self.peek() {
@@ -1004,6 +1286,45 @@ impl Parser<'_> {
         }
         let right = self.expr_id()?;
         Ok(self.node(lo, ExprKind::Assign(op, left, right)))
+    }
+
+    /// What comes after `try`. If it stands `alone`, as a statement, a block can follow a call.
+    fn attempt(&mut self, lo: Span, alone: bool) -> Res<Expr> {
+        let outer = self.fails;
+        let mut value = self.expr()?;
+        if alone {
+            value = self.with_block(value)?;
+        }
+        let value = self.add(value);
+        let caught = self.eat(Catch);
+        self.fails = outer || !caught;
+        let other = if caught { Some(self.expr_id()?) } else { None };
+        Ok(self.node(lo, ExprKind::Try(value, other)))
+    }
+
+    /// `f(a) { ... }` and `f { ... }` at the start of a statement: the block is one more argument. It has to begin in the
+    /// same line, since a block on its own is a statement as well.
+    fn with_block(&mut self, e: Expr) -> Res<Expr> {
+        if !self.is(LBrace) || self.at(0).nl {
+            return Ok(e);
+        }
+        let (callee, args) = match e.kind {
+            ExprKind::Call(callee, args) => (callee, args),
+            ExprKind::Ident(_) | ExprKind::Member(..) => (self.add(e), List::default()),
+            _ => return Ok(e),
+        };
+        let mut args = self.ast.exprs[args].to_vec();
+        args.push(self.arrow_body(self.span(), Vec::new(), None, true)?);
+        let args = self.ast.exprs.add_list(args);
+        Ok(self.node(e.span, ExprKind::Call(callee, args)))
+    }
+
+    fn ends_with_block(&self, e: Id<Expr>) -> bool {
+        match self.ast.exprs[e].kind {
+            ExprKind::Call(_, args) => matches!(self.ast.exprs[args].last(), Some(Expr { kind: ExprKind::Arrow(arrow), .. }) if self.ast.arrows[*arrow].follows),
+            ExprKind::Try(value, None) => self.ends_with_block(value),
+            _ => false,
+        }
     }
 
     /// `x => ...`, `(a, b) => ...` or `(a): T => ...`.
@@ -1032,8 +1353,13 @@ impl Parser<'_> {
             (vec![self.param(false)?], None)
         };
         self.expect(Arrow)?;
+        self.arrow_body(lo, params, ret, false)
+    }
+
+    fn arrow_body(&mut self, lo: Span, params: Vec<Param>, ret: Option<TyExpr>, follows: bool) -> Res<Expr> {
         // What happens in here belongs to the arrow, not to the function around it.
         let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take());
+        let generator = std::mem::take(&mut self.generator);
         let body = if self.is(LBrace) {
             self.block()?
         } else {
@@ -1044,7 +1370,8 @@ impl Parser<'_> {
         };
         let returns_value = self.returns_value;
         (self.returns_value, self.fails, self.case) = outer;
-        let arrow = self.ast.arrows.add(amy_ast::Arrow { params, ret, body, returns_value });
+        self.generator = generator;
+        let arrow = self.ast.arrows.add(amy_ast::Arrow { params, ret, body, returns_value, follows });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))
     }
 
@@ -1066,6 +1393,15 @@ impl Parser<'_> {
         self.next_is(next) && self.at(0).span.hi == self.at(1).span.lo
     }
 
+    /// Whether a line starts here with `*all(): Generator<i64>`, and not with a multiplication that belongs to the line before,
+    /// which is the default of a field. In JavaScript that needs a `;` in between.
+    fn starts_generator(&self) -> bool {
+        let is = |i, tok| self.at(i).tok == tok;
+        self.is(Star) && self.at(0).nl && (2..100).take_while(|i| ![LBrace, Semi].iter().any(|end| is(*i, Tok::Sym(*end)))).any(|i| {
+            is(i, Tok::Sym(RParen)) && is(i + 1, Tok::Sym(Colon)) && matches!(self.at(i + 2).tok, Tok::Ident(name) if name.text() == "Generator")
+        })
+    }
+
     fn binary(&mut self, min: u8) -> Res<Expr> {
         let lo = self.span();
         let mut left = self.cast()?;
@@ -1083,7 +1419,7 @@ impl Parser<'_> {
             let shift = sym == Gt && self.joined(Gt);
             let op = if shift { Some((9, Infix::Bin(BinOp::Shr))) } else { infix(sym) };
             let Some((strength, op)) = op else { break };
-            if strength < min {
+            if strength < min || self.starts_generator() {
                 break;
             }
             self.pos += 1 + shift as usize;
@@ -1374,6 +1710,16 @@ mod tests {
             function e() { try { throw e } catch { a() } return try a() catch 1 } function f() { try { a() } catch (e) { throw e } }";
         assert_eq!(fails(functions).unwrap(), [true, true, true, false, false, true]);
         assert!(fails("export function a() { throw e }").is_err());
+    }
+
+    #[test]
+    fn blocks_after_calls() {
+        check("f(a) { b() }", &["f(a,arrow/0)"]);
+        check("a.f { b() }; f<T>(a) { }", &["a.f(arrow/0)", "f<1>(a,arrow/0)"]);
+        check("try f(a) { b() } catch c", &["(try f(a,arrow/0) catch c)"]);
+        let ok = |src: &str| module(src).is_ok();
+        assert!(ok("if (a) f { b() } else f(c) { }; while (a) f { }; for (const x of f()) { }; switch (f()) { case 1: f { } }"));
+        assert!(!ok("x = f() { }") && !ok("const x = f() { }") && !ok("a + f() { }") && !ok("f(a { })"));
     }
 
     #[test]

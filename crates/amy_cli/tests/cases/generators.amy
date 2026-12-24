@@ -1,0 +1,54 @@
+// The body of each of these loops is a function that the generator calls, as in Go.
+function* count(limit: i64): Generator<i64> {
+  for (let i = 0; i < limit; i++) yield i;
+}
+
+function* evens(limit: i64): Generator<i64> {
+  for (const n of count(limit)) {
+    if (n % 2 == 1) continue;
+    yield n;
+  }
+}
+
+function firstOver(limit: i64, least: i64): i64 {
+  for (const n of evens(limit)) {
+    if (n > least) return n;
+  }
+  return -1;
+}
+
+function search(rows: i64, wanted: i64): string | null {
+  for (const a of count(rows)) {
+    for (const b of count(rows)) {
+      if (a * b == wanted) return `${a} * ${b}`;
+    }
+  }
+  return null;
+}
+
+let sum = 0;
+for (const n of count(5)) sum += n;
+print(sum);
+for (const n of count(100)) {
+  if (n == 2) continue;
+  if (n == 5) break;
+  print(n);
+}
+print(`${firstOver(100, 7)} ${firstOver(4, 7)}`);
+print(`${search(10, 42) ?? "none"} ${search(10, 97) ?? "none"}`);
+let rounds = 0;
+for (const a of count(3)) {
+  for (const b of count(3)) {
+    if (b > a) break;
+    rounds++;
+  }
+}
+print(rounds);
+//= 10
+//= 0
+//= 1
+//= 3
+//= 4
+//= 8 -1
+//= 6 * 7 none
+//= 6

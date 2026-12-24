@@ -1,0 +1,13 @@
+export struct Walk {
+  steps: i64[] = []
+  *all(): Generator<i64> { yield* this.steps }
+}
+export function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i }
+export function* halves(n: i64): Generator<i64> throws {
+  let left = n
+  while (left > 1) {
+    if (left % 2 == 1) throw new Error(`${left} has no half`)
+    left = left / 2
+    yield left
+  }
+}

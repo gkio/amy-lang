@@ -1,0 +1,14 @@
+// The arguments of `new` say what the type arguments are, and so does what the result is for.
+struct Pair<A, B> {
+  a: A
+  b: B
+  static new(own a: A, own b: B): Pair<A, B> { return { a, b }; }
+}
+const pair = new Pair(1, "x");
+print(pair.b);
+const wanted: Pair<f64, string> = new Pair(1, "y");
+print(wanted.a / 2);
+print(new Pair(new Pair(true, 2), [3]).a.b);
+//= x
+//= 0.5
+//= 2

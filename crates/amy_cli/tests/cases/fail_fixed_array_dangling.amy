@@ -1,0 +1,4 @@
+function f(): ref i64[] { let cells: i64[8]; return cells.slice(0, 2) }
+print(f())
+//! 1: `cells` ends with this function, so a borrow of it cannot be returned
+//? one report

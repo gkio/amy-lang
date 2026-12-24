@@ -1,0 +1,55 @@
+// A block after a call is one more argument. It goes where the function wants a function.
+struct Look { gap: i64 = 1 }
+struct Page { lines: string[] }
+extend Page {
+  mut part<E>(name: string, body: () => void throws E): void throws E {
+    this.lines.push(`<${name}>`)
+    try body()
+    this.lines.push(`</${name}>`)
+  }
+}
+
+function row(body: () => void, look: Look | null = null) {
+  print(look == null ? "row" : `row ${look.gap}`)
+  body()
+}
+function twice<T>(value: T, body: () => void) { print(value); body(); body() }
+function counter(own next: () => i64) { print(next() + next()) }
+
+let count = 0
+row { count++ }
+//= row
+row({ gap: 4 }) { count++; row { count += 10 } }
+//= row 4
+//= row
+row(() => { count += 100 }, { gap: 2 })
+//= row 2
+print(count)
+//= 112
+if (count > 100) row { count = 0 } else row { count = 1 }
+//= row
+for (const step of [1, 2]) twice<i64>(step) { count += step }
+//= 1
+//= 2
+print(count)
+//= 6
+counter { return 21 }
+//= 42
+
+// It can use a method, and an error can leave it.
+const page: Page = { lines: [] }
+page.part("ul") { print(count) }
+//= 6
+try page.part("li") { throw new Error("gone") } catch print("caught")
+//= caught
+print(page.lines)
+//= [<ul>, </ul>, <li>]
+function open(page: Page, full: bool): void throws { try page.part("p") { if (full) throw new Error("full") } }
+try { open({ lines: [] }, true) } catch (e) { print(e) }
+//= full
+
+// In a line of its own, it is a statement of its own.
+row(() => {})
+//= row
+{ print("alone") }
+//= alone

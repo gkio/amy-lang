@@ -1,0 +1,50 @@
+struct Point { x: i64, y: i64 }
+struct Pair { first: string, second: string }
+enum Color { Red, Green, Blue }
+type Id = i64 | string
+const at = new Map<Point, string>()
+for (let x = 0; x < 100; x++) for (let y = 0; y < 100; y++) at.set({ x, y }, `${x}-${y}`)
+print(`${at.size} ${at.get({ x: 7, y: 93 }) ?? "none"} ${at.get({ x: 93, y: 700 }) ?? "none"}`)
+//= 10000 7-93 none
+const pairs = new Map<Pair, i64>()
+pairs.set({ first: "ab", second: "c" }, 1)
+pairs.set({ first: "a", second: "bc" }, 2)
+let first = "a"
+pairs.getOrInsert({ first, second: "bc" }, 0) += 10
+print(`${pairs.size} ${pairs.get({ first: "ab", second: "c" }) ?? 0} ${pairs.get({ first: "a", second: "bc" }) ?? 0}`)
+//= 2 1 12
+const colors = new Map<Color, i64>()
+colors.set(Color.Blue, 3)
+print(`${colors.get(Color.Blue) ?? 0} ${colors.has(Color.Red)}`)
+//= 3 false
+const paths = new Map<string[], i64>()
+paths.set(["usr", "bin"], 1)
+paths.set(["usr", "bin", "x"], 2)
+print(`${paths.get(["usr", "bin"]) ?? 0} ${paths.has(["usrbin"])} ${paths.has([])}`)
+//= 1 false false
+const ids = new Map<Id, i64>()
+ids.set(5, 1)
+ids.set("5", 2)
+print(`${ids.get(5) ?? 0} ${ids.get("5") ?? 0}`)
+//= 1 2
+const flags = new Map<bool, i64>()
+flags.set(true, 1)
+print(flags.has(false))
+//= false
+const address: u8[4] = [127, 0, 0, 1]
+const hosts = new Map<u8[4], string>()
+hosts.set(address, "home")
+print(hosts.get([127, 0, 0, 1]) ?? "none")
+//= home
+const grid = new Map<i64 | null, i64>()
+grid.set(null, 9)
+print(grid.get(null) ?? 0)
+//= 9
+for (const [pair, n] of pairs) print(`${pair.first} ${pair.second} ${n}`)
+//= ab c 1
+//= a bc 12
+pairs.delete({ first: "ab", second: "c" })
+print(pairs.size)
+//= 1
+print(at.get({ x: 1, y: 1 }) == null)
+//= false

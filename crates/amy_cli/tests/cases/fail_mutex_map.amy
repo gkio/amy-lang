@@ -1,0 +1,5 @@
+// The same for a map. An `Atomic` never waits.
+import { Mutex } from "shared";
+const total = new Mutex(0);
+print([1, 2].parallelMap(x => total.use(sum => { sum += x; return sum; })));
+//! 4: `parallelMap` is for work that never waits, and this gives it a mutex

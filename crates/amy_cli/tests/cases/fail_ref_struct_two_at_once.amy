@@ -1,0 +1,9 @@
+ref struct Token { text: string, at: i64 }
+struct Lexer { source: string, at: i64
+  next(): Token { this.at += 1; return { text: this.source, at: this.at } } }
+const lexer: Lexer = { source: "a b", at: 0 }
+const a = lexer.next()
+const b = lexer.next()
+print(a.at + b.at)
+//! 6: cannot use `lexer` here
+//? one report

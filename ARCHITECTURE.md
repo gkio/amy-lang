@@ -52,21 +52,28 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `fail.rs` | `throw`, `try` and `catch` |
 | `closure.rs` | arrow functions, and which outer variables they use |
 | `constant.rs` | tables that functions share, and defaults of fields |
-| `foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
+| `evaluate.rs` | runs functions while compiling, for tables that they make |
+| `foreign.rs` | what goes to C and comes back, functions with a name for C, and the functions for `atEnd` |
 | `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
+| `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
+| `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
+| `whole.rs` | equality, hashes and copies of whole values |
+| `limit.rs` | interfaces, and the check of functions where they are written |
+| `layout.rs` | where fields are in memory |
 | `own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `keep.rs` | keeps imports checked while someone edits the file that uses them |
 | **`amy_common`** `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
 | `phases.rs` | how long each step of the compiler takes, for `amy profile build` |
-| **`amy_codegen`** `lib.rs`, `layout.rs`, `powers.rs` | typed tree to LLVM IR, where fields are in memory, and the powers of ten for printing floats |
+| **`amy_codegen`** `lib.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
+| `abi.rs` | how C passes structs on each processor |
 | `places.rs` | what a program knows about its source, for reports of failures |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
 | `xctrace.rs`, `perf.rs` | what watches a program from outside, on macOS and Linux: counters of the processor and the inside of the kernel |
-| **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels and `net` are built on them |
+| **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels, `net` and `shared.amy` with its mutex are built on them |
 | `*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 
 ## Decisions
@@ -169,6 +176,43 @@ the digits of a float, the call gets a variable of its own.
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
 annotations. It keeps the rules short, and every function can be checked on its own.
 
+**A function that returns a borrow exists twice if need be.** `players.get("Ann")` borrows the map for looking, and
+nothing in it can be changed. If the program then changes the player, the call becomes one of another version of `get`,
+which is checked as if it said `mut` for `this`. Nobody writes it, as nobody writes that a parameter is changed. Rust has
+`get` and `get_mut` for this, and every library writes both. What is borrowed `mut` in the second version depends on
+types: a parameter that cannot contain what is returned, such as the key, stays as it is. `Implied::Lent` keeps what is
+only true in that version apart, so a program that changes nothing gets the same code as before. An error in there names
+the call that wanted to change something.
+
+**A struct that borrows is a borrow.** The language has no lifetimes, so nothing could say how long an array of borrows
+lasts. C# has the same problem and solves it with `ref struct`, which may hold borrows and can be stored nowhere. In
+Amy, `own.rs` treats a value of such a struct like a borrow: the local that holds it has the loans of everything it was
+made from. No type variable stands for one, which keeps it out of arrays and generic code. It cannot be assigned
+either, since a function could then put a borrow into a variable of its caller, who would not know.
+
+**An array of a fixed length is a struct of equal fields.** `T::Fixed` has a single field in `Shapes`, which stands for
+every item, so everything that asks what a type is made of needs no case for it. Whatever only reads gets a view of it,
+an address and a length, like a slice. So `core.amy` knows nothing of these arrays.
+
+**A large frame touches each of its pages.** The page that guards a stack only helps if it is hit, and an array of 64 KiB
+could reach over it. Functions with more than a page of variables have LLVM's `probe-stack`, which costs nothing if the
+frame turns out small. The code for `amy test` does the same.
+
+**Equality and hashes are methods in Amy.** `core.amy` has `_same`, `_hash` and `_keep` for arrays, for `T | null` and for all other
+types. The body of the last ones is made in `whole.rs`, which calls the same methods for each part. So they are ordinary
+functions, compiled for each type that needs them, and only a type that contains itself makes one call itself.
+
+**A generator is a function that calls the loop.** The parser gives `function*` one more parameter, and `yield x` becomes a call of it,
+after which the generator returns if nobody wants more. The body of the loop is a closure for that parameter (`iterate.rs`), as in
+[Go](https://github.com/golang/go/blob/e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0/src/cmd/compile/internal/rangefunc/rewrite.go). `return`
+and errors in it are stored in variables around the loop, which goes on with them once the generator is back. Borrows, drops and
+captured variables need no rules of their own. A chain is not a value: its steps are written into the body of the loop.
+
+**Interfaces only exist while checking.** An interface is a struct whose methods have no bodies. A function that only has type
+parameters with `extends` is checked like for any other type, with that struct in the place of each, once everything else is done
+(`limit.rs`). What this makes is thrown away. For the types it is called with, it is checked and compiled as if nothing had
+been said, so a mistake in the first check could hide an error, but not make a program unsafe.
+
 **No drop flags.** If a value is moved in one branch, the compiler drops it at the end of the other. So
 at every point it is known whether a variable holds a value, and nothing has to be remembered while
 the program runs.
@@ -187,6 +231,10 @@ separately.
 It holds one pointer for each variable, and the ownership pass one loan for each part of it that the body uses. So
 `this.items.forEach(x => { this.sum += x })` works, and the struct does not grow. A pointer needs no permission; only
 the loan does.
+
+A number that the body only reads is in the struct itself, but the ownership pass still sees a borrow. Nothing can change
+the number while that lasts, so nobody can tell. With a pointer, LLVM has to assume that every write to memory changes the number, loads it again
+for each item and makes one result at a time: `xs.map(x => x * 3 + round)` took twice as long.
 
 **A function that is kept is one pointer to a block `[call, drop, captures…]`.** It is the same struct with values instead
 of borrows, behind two addresses: a small function `@kept.N` that hands that struct to the code of the arrow, and one that
@@ -269,6 +317,9 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
   before it does, and who adds a task looks at that after adding it, so one of the two sees the other.
   Before that, it writes out what was printed. That can take as long as nobody reads it, so a thread for light tasks does it
   while it counts neither as looking for work nor as asleep: nobody hands it a task then, and it does not wait for the sockets.
+  A thread that waits for a task sleeps for 50 µs first, then twice as long each time, and looks in between whether the thread that has
+  the task gives something away by now. Nobody says so, and when it slept until the task was over, a `parallelMap` with nearly
+  all the work at the end took 1.2 times as long. For a long wait, these are a few looks: each time as long as all before together.
 
 **`parallelMap` splits when someone asks.** It is a loop. After each block of items it looks whether its queue is empty, and only
 then gives away half of what is left, first from the outermost of the arrays it is in the middle of. Splitting everything
@@ -318,6 +369,11 @@ threads of a program share one list of what addresses are for.
   a task changes. With those of the system, eight tasks on one thread that send to one took 1.4 times as long. Whoever waits for
   one asks after twice as long each time. When they asked without a break, the lock went to another processor for almost every
   value, and with four threads each took 440 ns instead of 50.
+- *One direction at a time.* On macOS, a socket is registered for reading when a task first waits to read from it, and for writing once
+  a write did not fit. When both were registered at once, as Tokio does it, the system also said after every answer that the client had got it:
+  two events for each request instead of one. A thread that has no others also does not look before it sleeps, since a sleeping one hears at
+  once of what is ready. Both together save a web server on one thread a sixth of its processor time. `epoll` only says that
+  writing goes on if it did not before, so on Linux both directions are registered together.
 - *`kqueue` without waiting.* `kevent` with a time of 0 sleeps for about 50 µs on macOS. `kevent64` has a flag that means now, and
   takes 0.2 µs.
 - *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself
@@ -332,6 +388,16 @@ waits for more requests. A connection begins with room for 2 KiB, which doubles 
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to
 outlive the tasks.
 
+**A mutex belongs to a task, not to a thread.** It is one number: the address of the task that has it, or 0, and 1 more if others wait. Taking
+it when it is free and giving it back are one instruction each. So it stays with a light task that goes on elsewhere, and a task that asks for what
+it has already is found out. Those who wait are in a list whose parts are on their stacks, and wait like those at a channel. Whoever comes while it is free takes it at
+once, because waking the next one takes longer than most need it for; one that has waited for a millisecond gets it handed over, as in Go. `run` tasks may not use it: a
+thread that waits for such a task helps out with others, and one of those could want what this thread has.
+
+**A time limit is one more moment that a thread looks after,** next to those of tasks that sleep. The group knows where in that list it is, so it takes it out when it ends, and a
+server with limits does not collect those of requests that are long over. When the moment comes, the group is marked under the same lock, so it cannot end in between. A group with a limit counts as if
+one of its tasks were over. That way the end of all others does not have to ask whether there is a limit.
+
 **No threads, no cost.** The runtime is compiled only into programs that reach it. There is no generated thread-local storage on
 macOS, because programs that are run from memory cannot have any; there, each thread finds its own data with
 `pthread_getspecific`.
@@ -341,6 +407,13 @@ only if a function uses it or it is exported. An array that only the statements 
 which can be changed. The code that uses a table sees a borrow of something that nobody owns, so the rules for borrows
 already refuse to change it, to move it and to free it. Every value brings its own LLVM type, since two
 members of a union look different.
+
+**Functions run on the tree while compiling, not as machine code.** `evaluate.rs` walks through the tree that code is generated from,
+after the ownership check. Memory is a list of values there, not of bytes, so wrong unsafe code ends in a message, not in the memory of the
+compiler. That matters since the language server checks files that nobody has decided to run. Arithmetic is that of `constant.rs`, the same for
+all constants. Only three functions of the library are done by hand, those that ask the system for memory or end the program. Steps, items and
+depth have a limit. A constant that is made this way is known only once a function has asked for it, so the check starts again then,
+as for everything else that is only implied.
 
 **C gets an address and nothing else.** An arrow function for Amy is a struct of borrows, which C has no place for. So a
 function for C may not use anything around it, and what C calls is a small function of its own with the calling
@@ -380,6 +453,17 @@ a `switch` has forgotten. It covers variables only, and ends with everything tha
 `mut` borrow, or a loop or an arrow function that contains either. Methods are the one thing that can replace a value
 without the call showing it. So those of a union may not. In checked programs, every use of a member tests the tag as
 well, so a mistake here stops the program.
+
+**Taking values apart is made of declarations.** `const { a, b: [c] } = f()` becomes a hidden variable for what `f` returns and one
+ordinary declaration for each name. So `const`, `let` and `mut` need no rules of their own. What is new is in `own.rs`: a variable
+can have lost some of its parts. The flow keeps the paths that were moved away, as Rust does with its move paths. At the end of
+the variable, the parts that are left are dropped one by one, without a flag that is looked at while the program runs.
+
+**A pattern in a `case` is one condition and the declarations of its names.** Whether a `case` is missing or can never run is decided
+on a table of all patterns, column by column, as [Maranget](http://moscova.inria.fr/~maranget/papers/warn/index.html)
+describes and Rust and OCaml do. It names an example of what is missing. That table can grow with the product of the cases,
+so it ends after 20,000 steps with an error that asks to look at fewer parts at once. The tests themselves run from top to bottom. LLVM joins those
+that ask for the same tag. The last possible tag is not asked for: it cost 50 of 320 ms in a loop that does little else.
 
 **A number and the length of an array never share an address**, is what LLVM is told, so that a loop does not read the
 length again after each number it writes. In a union they do, and in a box, after another value. So the fields of
@@ -450,7 +534,9 @@ The ownership rules carry the promise of memory safety, so most of the testing i
   compares what it says: a call too few, or one that never happened, is a mistake.
 - **Terminals, C and panics.** Terminals are tested on pseudo-terminals, which show what a program wrote and in what state it left them, after every way
 to end. The numbers for each system are compared with what its C headers say. Panics are tested in processes of their own.
-What goes between Amy and C is compared with the same calls made by C, in `crates/amy_cli/tests/foreign`. `sin` and the like are
+What goes between Amy and C is compared with the same calls made by C, in `crates/amy_cli/tests/foreign`. `structs.rs` makes six structs
+of every size from 1 to 40 bytes and sends them both ways: as arguments and results, in functions that C calls, and through pointers. For
+the systems where the tests do not run, it compares the types in `abi.rs` with those in the LLVM IR of `clang`. `sin` and the like are
 compared with results that `crates/amy_cli/tests/math/reference.py` computes with 420 digits. No test plays a sound.
 
 Floating-point numbers are checked separately: `crates/amy_cli/tests/floats.rs` prints tens of thousands of them, chosen

@@ -1,3 +1,37 @@
-struct P { x: i64 }
-extern function f(p: P): void;
-//! 2: extern functions cannot take or return structs
+struct Point { x: i64 }
+enum Color { Red, Green }
+extern function take(p: Point): void
+extern function make(): Point
+extern function text(t: string): void
+extern function list(): i64[]
+extern function maybe(n: i64 | null): void
+extern function fixed(bytes: u8[4]): void
+extern struct Colored { x: i32, color: Color }
+extern struct Named { name: string }
+extern struct Pair { points: Point[2] }
+extern struct Nothing {}
+extern struct Owner { file: i32, mut drop() { this.file = 0 } }
+extern function each(call: (p: Point) => void): void
+extern function many(format: Ptr<u8>, ...): i32
+extern struct Right { x: i32 }
+// These calls add nothing to what is said about the functions.
+unsafe {
+  take({ x: 1 })
+  const p = make()
+  print(p.x)
+  const right: Right = { x: 1 }
+  many(null, right)
+}
+//! 3: C does not know where the fields of Point are; declare it as `extern struct Point`
+//! 4: C does not know where the fields of Point are; declare it as `extern struct Point`
+//! 5: C has no values of type string, only numbers, pointers and what is declared as `extern struct`
+//! 6: C has no values of type i64[]
+//! 7: C has no values of type i64 | null
+//! 8: C has no values of type u8[4]
+//! 9: in C, a member of an enum is as large as an `i32`, and here it is one byte; use `i32`, or `u8` if C does
+//! 10: C has no values of type string
+//! 11: C does not know where the fields of Point are
+//! 12: C has no structs without fields
+//! 13: C copies an `extern struct` as it likes, so nothing can run when one goes away
+//! 14: C does not know where the fields of Point are
+//! 23: C cannot take a value of type Right here, only numbers and pointers

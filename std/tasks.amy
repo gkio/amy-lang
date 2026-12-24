@@ -5,7 +5,7 @@ import {
   Block, Child, State, Worker, cancelGroup, cancellation, endGroup, failGroup, finishTask, finishTasks, giveBlock, isCancelled, keepError, leaveTask,
   newBlock, noteError, offer, openGroup, shouldStop, startApart, takeBlock, thisWorker, waitFor, wasTaken,
 } from "threads/pool";
-import { sleepLightly, startLight } from "threads/light";
+import { limitGroup, sleepLightly, startLight } from "threads/light";
 import { now } from "threads/system";
 
 extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
@@ -43,6 +43,10 @@ export struct Group {
 
   /// Tells all tasks to stop. Unless one has failed for another reason, the block ends with an error that says so.
   cancel() throws { cancelGroup(this._state); }
+
+  /// Gives the block and its tasks so many milliseconds from now on, instead of what they had before. If they need more, all of
+  /// them are told to stop, and the block ends with an error that has the code `TIMEOUT`.
+  limit(milliseconds: i64) throws { limitGroup(this._state, later(milliseconds)); }
 
   // The compiler calls one of these three on every way out of the block.
 
@@ -100,10 +104,29 @@ export function checkCancelled() throws { if (shouldStop()) throw cancellation()
 
 /// Waits for at least that many milliseconds. A light task lets others go on meanwhile. Fails if its group is cancelled.
 export function sleep(milliseconds: i64) throws {
+  if (!sleepLightly(later(milliseconds))) throw cancellation();
+}
+
+/// The time in so many milliseconds.
+function later(milliseconds: i64): i64 {
   const start = now();
   // Whatever does not fit is centuries away.
   const most = (9223372036854775807 - start) / 1000000;
-  if (!sleepLightly(milliseconds > most ? 9223372036854775807 : start + (milliseconds > 0 ? milliseconds : 0) * 1000000)) throw cancellation();
+  return milliseconds > most ? 9223372036854775807 : start + (milliseconds > 0 ? milliseconds : 0) * 1000000;
+}
+
+/// Calls `work` again if it fails, but not more than `most` times within so many milliseconds. After that, its last error comes
+/// out. If this task should stop, it is not called again either. A panic ends the program, as everywhere.
+export function restart<R, E>(work: () => R throws E, most: i64 = 3, within: i64 = 5000): R throws E {
+  let restarts: i64[] = [];
+  while (true) {
+    try { return try work(); } catch (e) {
+      const time = now();
+      restarts = restarts.filter(at => time - at <= within * 1000000);
+      if (restarts.length >= most || shouldStop()) throw e;
+      restarts.push(time);
+    }
+  }
 }
 
 function start<I, R, E>(group: Ptr<State>, work: (own input: I) => R throws E, own input: I, place: Ptr<Block>, elsewhere: Ptr<u8>): Task<R, E> throws E {

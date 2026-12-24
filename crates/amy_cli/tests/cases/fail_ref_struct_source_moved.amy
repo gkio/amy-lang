@@ -1,0 +1,9 @@
+ref struct Token { text: string, at: i64 }
+ref struct View { xs: i64[] }
+function take(own xs: i64[]) {}
+const xs = [1, 2]
+const view: View = { xs }
+take(xs)
+print(view.xs.length)
+//! 6: cannot move `xs` here
+//? one report

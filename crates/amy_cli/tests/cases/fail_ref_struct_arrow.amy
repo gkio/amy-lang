@@ -1,0 +1,6 @@
+ref struct Token { text: string, at: i64 }
+function f(make: () => Token): i64 { return make().text.length }
+const s = "x".repeat(40)
+print(f(() => ({ text: s, at: 0 })))
+//! 4: an arrow function cannot return a Token, which only borrows
+//? one report

@@ -87,6 +87,7 @@ amy run hello.amy
 | `amy lsp` | answer an editor while you type |
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks, and `--sanitize=thread` data races.
+`amy build --cpu=native` makes a program for this processor, which can be faster but does not run on older ones.
 
 ### In VS Code
 
@@ -135,6 +136,30 @@ function area(shape: Shape): f64 {
 
 const shapes: Shape[] = [{ radius: 1.0 }, { side: 2.0 }]
 print(shapes.map(shape => area(shape)).join(" and "))     // 3.14 and 4
+```
+
+**A generic function can say what it needs**, and is then checked where it is written. Having the methods is enough. It is
+compiled for each type, so the calls cost nothing extra.
+
+```ts
+interface Named { name(): string }
+extend i64 { name(): string { return `number ${this}` } }
+
+function greet<T extends Named>(who: T): string { return `Hello, ${who.name()}` }
+print(greet(5))     // Hello, number 5
+```
+
+**A generator hands out values one by one**, and a chain of steps goes through them without storing anything in between. Both cost
+what a loop written by hand costs.
+
+```ts
+function* powers(): Generator<i64> {
+  let n = 1
+  while (true) { yield n; n *= 2 }
+}
+
+print(powers().filter(n => n > 10).take(3).toArray())     // [16, 32, 64]
+for (const n of powers()) if (n > 1000) { print(n); break }     // 1024
 ```
 
 **Memory is freed when its owner goes out of scope.** Text can be used wherever you like. For arrays and structs, the
@@ -616,21 +641,21 @@ Amy wrote all programs: if one can be better in your language, please open an is
 
 | | Works | Missing |
 | --- | --- | --- |
-| **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
+| **Values** | numbers, strings, arrays, structs, tuples, enums, `A \| B`, `T \| null`; taking values apart, patterns in a `case` | copying and printing whole structs; defaults and `...others` when taking apart |
 | **Functions** | generics, methods, `extend`, arrow functions that are passed, stored or returned | arrow functions that change what they took along; methods as values |
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
-| **Memory** | owners and borrows, checked when compiling; constant tables; `atEnd` for what has to be undone also after a panic | borrows stored in structs |
+| **Memory** | owners and borrows, checked when compiling; arrays of a fixed length, stored in place; constant tables, also made by functions while compiling; `ref struct` for structs that borrow; `atEnd` for what has to be undone also after a panic | |
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
-| **Collections** | arrays, `Map`, sorting | sets; changing in place what `map.get` returns |
+| **Collections** | arrays, `Map`, sorting | sets |
 | **JSON** | into and out of known types | reading enums; `A \| B` |
 | **Messages** | levels, any value as text, where a failure was and what called it | levels other than `debug` cannot be turned off; the cause of an error |
-| **Files** | whole files, folders | reading and writing in parts |
+| **Files** | whole files, reading in pieces, folders, standard input | writing in pieces, making folders, renaming |
 | **Numbers** | mathematics, a clock that only goes forward | date and time of day, random numbers |
 | **Terminal** | keys, drawing, size | mouse, pasted text, being told of a new size |
 | **Sound** | up to 32 at once, from memory | reading sound files, recording |
-| **C libraries** | functions with any number of arguments, functions for C, linking | passing structs, making bindings from headers |
-| **Network** | a server for HTTP/1.1, connections over TCP | HTTPS, time limits, requests to others, IPv6 |
-| **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels; no data races | waiting for one of several channels |
+| **C libraries** | structs, functions with any number of arguments, functions for C, linking, making libraries for C | making bindings from headers, and headers for libraries |
+| **Network** | a server for HTTP/1.1 with time limits for clients, connections over TCP | HTTPS, requests to others, IPv6 |
+| **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels, mutexes, atomics, time limits; no data races | |
 | **Tools** | `run`, `watch`, `test`, `build`, `profile`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |
 

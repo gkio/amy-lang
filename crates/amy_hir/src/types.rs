@@ -28,6 +28,8 @@ pub enum T {
     Mut(Ty),
     /// `T | null`.
     Option(Ty),
+    /// This many items, stored in place. It has no methods of its own: a borrow of it stands in for one of an array.
+    Fixed(Ty, u64),
     /// A struct declaration applied to type arguments.
     Struct(usize, Vec<Ty>),
     /// A union declaration applied to type arguments: one of several types.
@@ -50,7 +52,7 @@ impl T {
     /// The types this one is built from.
     pub fn parts(&self) -> &[Ty] {
         match self {
-            T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) => std::slice::from_ref(a),
+            T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) | T::Fixed(a, _) => std::slice::from_ref(a),
             T::Struct(_, args) | T::Union(_, args) | T::Closure(_, args) | T::ForC(args, _) | T::Function(args, _) => args,
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => &[],
         }
@@ -65,11 +67,14 @@ pub const I64: Ty = Ty(4);
 pub const U8: Ty = Ty(5);
 pub const F64: Ty = Ty(6);
 pub const STR: Ty = Ty(7);
+pub const U64: Ty = Ty(13);
 
-/// The structs behind `T[]` and `string`, and `Map`. The core library declares them first.
+/// The structs behind `T[]` and `string`, `Map`, and that behind `[A, B]`, which has a field for each of its types. The core
+/// library declares them first.
 pub const ARRAY: usize = 0;
 pub const STRING: usize = 1;
 pub const MAP: usize = 2;
+pub const TUPLE: usize = 3;
 /// The field of an array that borrows of it leave out.
 pub const ROOM: usize = 2;
 
@@ -112,6 +117,10 @@ pub struct Types {
     vars: Vec<Var>,
     /// Variables in the order they were solved, so a failed attempt can be undone.
     trail: Vec<usize>,
+    /// The structs declared as `ref struct`.
+    pub ref_structs: Vec<usize>,
+    /// The interfaces. A type parameter that extends one is a struct of it, with an argument to tell it from others.
+    pub interfaces: Vec<usize>,
 }
 
 /// What there was at some point.
@@ -123,7 +132,7 @@ pub struct Mark {
 
 impl Types {
     pub fn new() -> Self {
-        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new() };
+        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new(), ref_structs: Vec::new(), interfaces: Vec::new() };
         for (_, kind) in NAMED {
             t.add(kind.clone());
         }
@@ -194,8 +203,21 @@ impl Types {
         match self.kind(t) {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
             T::Option(inner) => self.is_borrow(*inner),
-            T::Struct(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Function(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_)
-            | T::Enum(_) => false,
+            T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Function(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
+        }
+    }
+
+    /// Whether it stands for any type that has the methods of an interface.
+    pub fn is_abstract(&self, t: Ty) -> bool {
+        matches!(self.kind(t), T::Struct(id, _) if self.interfaces.contains(id))
+    }
+
+    /// Whether a value of type `t` holds or may hold borrows. Besides a borrow itself, that is a `ref struct`.
+    pub fn borrows(&self, t: Ty) -> bool {
+        match self.kind(t) {
+            T::Struct(id, _) => self.ref_structs.contains(id),
+            T::Option(inner) => self.borrows(*inner),
+            _ => self.is_borrow(t),
         }
     }
 
@@ -238,6 +260,7 @@ impl Types {
             T::Ref(a) => T::Ref(f(self, a)),
             T::Mut(a) => T::Mut(f(self, a)),
             T::Option(a) => T::Option(f(self, a)),
+            T::Fixed(a, length) => T::Fixed(f(self, a), length),
             T::Struct(id, args) => T::Struct(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Union(id, args) => T::Union(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
@@ -345,7 +368,7 @@ impl Types {
                 }
                 // A borrow must not end up in an array or a field, where nothing tracks it, and
                 // `null` alone is no type to store.
-                if b == NULL || self.is_borrow(b) || self.occurs(a, b) {
+                if b == NULL || self.borrows(b) || self.occurs(a, b) {
                     return false;
                 }
                 self.bind(a, b);
@@ -356,8 +379,9 @@ impl Types {
             | (T::Ref(x), T::Ref(y))
             | (T::Mut(x), T::Mut(y))
             | (T::Option(x), T::Option(y)) => self.unify(x, y),
+            (T::Fixed(x, n), T::Fixed(y, m)) => n == m && self.unify(x, y),
             (T::Struct(i, xs), T::Struct(j, ys)) | (T::Union(i, xs), T::Union(j, ys)) => {
-                i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
+                i == j && xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
             (T::Function(xs, how), T::Function(ys, wanted)) => how == wanted && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)),
             _ => false,
@@ -403,7 +427,11 @@ impl Types {
             T::Option(a) => format!("{} | null", part(a)),
             T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Option(_)) => format!("({})[]", show(&args[0])),
             T::Struct(ARRAY, args) => format!("{}[]", part(&args[0])),
+            T::Fixed(item, length) if matches!(self.kind(*item), T::Option(_)) => format!("({})[{length}]", show(item)),
+            T::Fixed(item, length) => format!("{}[{length}]", part(item)),
             T::Struct(STRING, _) => "string".into(),
+            T::Struct(TUPLE, parts) => format!("[{}]", list(parts)),
+            t @ T::Struct(id, _) if self.interfaces.contains(id) => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) if args.is_empty() => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) => format!("{}<{}>", name(t), list(args)),
             t @ T::Enum(_) => name(t),
@@ -438,7 +466,7 @@ mod tests {
 
     #[test]
     fn named_constants_match_the_table() {
-        let expected = [("void", VOID), ("never", NEVER), ("null", NULL), ("bool", BOOL), ("i64", I64), ("u8", U8), ("f64", F64), ("string", STR)];
+        let expected = [("void", VOID), ("never", NEVER), ("null", NULL), ("bool", BOOL), ("i64", I64), ("u8", U8), ("f64", F64), ("string", STR), ("u64", U64)];
         for (name, ty) in expected {
             assert_eq!(named(name), ty, "{name}");
         }

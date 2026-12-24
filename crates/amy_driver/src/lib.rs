@@ -8,6 +8,7 @@ pub mod object;
 
 use amy_checker::Entry;
 use amy_codegen::{Mode, Generated};
+use amy_common::look;
 use crate::loader::{Loader, Loads};
 use std::path::Path;
 
@@ -26,4 +27,16 @@ pub fn compile(input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Genera
     loads.append(&mut loader.loads);
     let files = loader.files(&[Entry::whole(entry?)], false)?;
     Ok(amy_codegen::generate(&files.check()?, files.sources, mode))
+}
+
+/// The same for a library, from which C can call the `extern` functions that are written in the file and in those it imports.
+pub fn compile_library(path: &str, mode: Mode) -> Result<Generated, String> {
+    let mut loader = Loader::default();
+    let mut files = loader.whole(Path::new(path))?;
+    files.entries.clear();
+    let program = files.check()?;
+    if program.for_c.is_empty() {
+        return Err(look::error(&format!("{path} has nothing that C could call; write `extern` before a function")));
+    }
+    Ok(amy_codegen::generate_library(&program, files.sources, mode))
 }

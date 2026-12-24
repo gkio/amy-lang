@@ -1,0 +1,4 @@
+let cells: i64[8]
+const xs: i64[] = cells
+//! 2: expected i64[], found i64[8]
+//? one report

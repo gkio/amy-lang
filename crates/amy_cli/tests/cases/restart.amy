@@ -1,0 +1,45 @@
+// Work that failed can begin again, but not for ever.
+import { Group, restart, sleep } from "tasks";
+
+let calls = 0;
+print(try restart(() => {
+  calls += 1;
+  if (calls < 3) throw new Error(`mistake ${calls}`);
+  return calls;
+}));
+
+// After three more tries, the last error comes out.
+calls = 0;
+try { try restart(() => { calls += 1; throw new Error(`mistake ${calls}`); }); } catch (e) { print(e.message); }
+
+// Only those count that are not long ago.
+calls = 0;
+print(try restart(() => {
+  calls += 1;
+  if (calls < 6) { try sleep(30); throw new Error(`mistake ${calls}`); }
+  return calls;
+}, 1, 20));
+
+// If the group should stop, it does not begin again.
+calls = 0;
+try {
+  const group = new Group();
+  try group.limit(20);
+  try restart(() => { calls += 1; try sleep(60000); });
+} catch (e) { print(`${e.code} after ${calls}`); }
+
+// Several that belong together begin again together.
+let rounds = 0;
+print(try restart(() => {
+  rounds += 1;
+  const round = rounds;
+  const group = new Group();
+  const left = try group.task(() => { if (round < 2) throw new Error("left"); return 1; });
+  const right = try group.task(() => { if (round < 3) throw new Error("right"); return 2; });
+  return try left.join() + right.join() + round;
+}));
+//= 3
+//= mistake 4
+//= 6
+//= TIMEOUT after 1
+//= 6

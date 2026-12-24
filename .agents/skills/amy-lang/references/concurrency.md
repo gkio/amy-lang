@@ -49,7 +49,9 @@ let total = 0
   it, put the whole group into a block with `try { ... } catch (e) { ... }`.
 - `group.cancel()` asks all to stop. They do so where they wait, and at `try checkCancelled()`; a loop that never waits
   has to call that. What waits then fails with the code `CANCELLED`.
-- A time limit: start a task, `try sleep(ms)` (from `"tasks"`), `group.cancel()`, and look for `CANCELLED`.
+- A time limit for the whole block: `try group.limit(5000)`. The block then fails with the code `TIMEOUT`.
+- `try restart(() => try work(), 3, 5000)` calls `work` again when it fails, at most 3 times in 5 seconds.
+- To wait for one of several things, let all send into one channel, with a `type Event = Line | Tick`. There is no `select`.
 
 ## Channels
 
@@ -84,12 +86,33 @@ print(sum)                                     // 338350
 
 - One end receives, any number send: `channel.sender()` for each. What was sent belongs to whoever receives it.
 - `receive()` returns `null` once every sender is gone, `send` fails with the code `CLOSED` once the channel is gone.
-- `group.run` and `parallelMap` cannot use channels and connections; use `task` or `thread`.
+- `group.run` and `parallelMap` cannot use channels, connections and mutexes; use `task` or `thread`.
 
 ## Shared state
 
-Several tasks cannot change one variable. Give it to one task, which gets messages, and answer through a channel that comes
-with the question. The server below does that.
+Several tasks cannot change one variable, unless a `Mutex` lets one of them in at a time:
+
+```ts
+import { Atomic, Mutex } from "shared"
+import { Group } from "tasks"
+
+const seen = new Mutex(new Map<string, i64>())
+const calls = new Atomic(0)
+{
+  const group = new Group()
+  for (let i = 0; i < 10; i++) group.task(() => {
+    calls.add(1)
+    seen.use(map => { map.getOrInsert("a", 0) += 1 })
+  })
+}
+print(`${seen.use(map => map.get("a") ?? 0)} ${calls.load()}`)      // 10 10
+```
+
+- `use` returns what the function returns. The value cannot leave it, only a copy. Keep it short, and never use the same mutex inside.
+- `Atomic` is for one `i64`: `load()`, `store(n)`, `add(n)`, `exchange(n)`; the last two return the number from before.
+- Neither can be a constant that functions use: pass it, or let the task see it.
+
+Or one task has the value, gets messages, and answers through a channel that comes with the question. The server below does that.
 
 ## Web server
 

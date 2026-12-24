@@ -2,4 +2,4 @@ struct Person { names: string[] | null }
 let p: Person = { names: ["Ada" + 1] }
 let b = p.names ?? ["nobody"]
 print(p.names)
-//! 4: `p` no longer has a value here
+//! 4: `p.names` no longer has a value here

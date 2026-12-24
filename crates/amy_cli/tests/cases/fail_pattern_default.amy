@@ -1,0 +1,5 @@
+// Nothing is `undefined`, so nothing needs a default.
+struct P { n: i64 }
+const { n = 3 } = { n: 1 } as P
+
+//! 3: expected `,` or the end; nothing is `undefined`, so there are no defaults here. For `null`, write `??` where it is used, found `=`

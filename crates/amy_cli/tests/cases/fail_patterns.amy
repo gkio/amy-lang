@@ -1,0 +1,171 @@
+// What a pattern cannot ask for, and what the cases of a `switch` forget.
+struct Circle { radius: f64, tags: string[] }
+struct Square { size: f64 }
+type Shape = Circle | Square
+struct Leaf { value: i64[] }
+struct Node { left: Tree, right: Tree }
+type Tree = Leaf | Node
+enum Color { Red, Green, Blue }
+struct Pair { left: Tree, right: Tree }
+function change(mut tree: Tree): bool { tree = { value: [] } as Leaf; return true }
+function reset(mut pair: Pair): bool { pair.left = { value: [] } as Leaf; return true }
+function yes(f: () => bool): bool { return f() }
+
+function number(shape: Shape) {
+  switch (shape) {
+    case Circle { radius: 1.0 }: print(1)
+    case Square: print(2)
+  }
+}
+function condition(shape: Shape) {
+  switch (shape) {
+    case Circle if (shape.radius > 1.0): print(1)
+    case Square: print(2)
+  }
+}
+function nested(tree: Tree) {
+  switch (tree) {
+    case Leaf: print(1)
+    case Node { left: Leaf }: print(2)
+    case Node { right: Leaf }: print(3)
+  }
+}
+function enums(a: Color, b: Color) {
+  switch ([a, b]) {
+    case [Color.Red, _]: print(1)
+    case [_, Color.Blue]: print(2)
+    case [Color.Green, Color.Red]: print(3)
+  }
+}
+function numbers(a: i64, b: i64) {
+  switch ([a, b]) {
+    case [0, _]: print(1)
+    case [_, 0]: print(2)
+  }
+}
+function never(tree: Tree) {
+  switch (tree) {
+    case Leaf: print(1)
+    case Node { left: Leaf }: print(2)
+    case Node { left: Node }: print(3)
+    case Node { right: Leaf }: print(4)
+  }
+}
+function neverDefault(a: bool, b: bool) {
+  switch ([a, b]) {
+    case [true, _]: print(1)
+    case [_, true]: print(2)
+    case [false, false]: print(3)
+    default: print(4)
+  }
+}
+function typo(tree: Tree) {
+  switch (tree) {
+    case Node { left: Leef }: print(2)
+    default: print(3)
+  }
+}
+function noField(tree: Tree) {
+  switch (tree) {
+    case Leaf { volue }: print(1)
+    default: print(3)
+  }
+}
+function wrongType(tree: Tree) {
+  switch (tree) {
+    case Square { size }: print(1)
+    default: print(3)
+  }
+}
+function which(tree: Tree) {
+  switch (tree) {
+    case { left }: print(1)
+    default: print(3)
+  }
+}
+function count(a: i64) {
+  switch ([a, a]) {
+    case [_, _, 3]: print(2)
+    default: print(3)
+  }
+}
+function twice(pair: Pair) {
+  switch (pair) {
+    case { left: Leaf, left: Node }: print(1)
+    default: print(3)
+  }
+}
+function shared(shape: Shape) {
+  switch (shape) {
+    case Circle { radius }:
+    case Square { size: radius }: print(radius)
+  }
+}
+
+// A condition that changes the value would leave names for parts that are gone.
+function subject(mut tree: Tree) {
+  switch (tree) {
+    case Leaf { value } if (change(mut tree)): print(value)
+    default: print(3)
+  }
+}
+function part(mut pair: Pair) {
+  switch (pair) {
+    case { left: Leaf { value } } if (reset(mut pair)): print(value)
+    default: print(3)
+  }
+}
+function inFunction(own pair: Pair) {
+  let own_ = pair
+  switch (own_) {
+    case { left: Leaf { value } } if (yes(() => reset(mut own_))): print(value)
+    default: print(3)
+  }
+}
+function otherName(own pair: Pair) {
+  let own_ = pair
+  mut same = own_
+  switch (own_) {
+    case { left: Leaf { value } } if (reset(mut same)): print(value)
+    default: print(3)
+  }
+}
+function body(mut pair: Pair) {
+  switch (pair) {
+    case { left: Leaf { value } }: reset(mut pair); print(value)
+    default: print(3)
+  }
+}
+function moves(shape: Shape) {
+  switch (shape) {
+    case Circle { tags }: let mine = tags; print(mine)
+    case Square: print(2)
+  }
+}
+number({ size: 1.0 } as Square); condition({ size: 1.0 } as Square); enums(Color.Red, Color.Red); numbers(1, 2)
+neverDefault(true, true); count(1); shared({ size: 1.0 } as Square); moves({ size: 1.0 } as Square)
+function trees(own tree: Tree, own pair: Pair) {
+  nested(tree); never(tree); typo(tree); noField(tree); wrongType(tree); which(tree); twice(pair); subject(mut tree)
+  part(mut pair); body(mut pair); inFunction(pair)
+}
+
+//! 15: this `switch` has no `case` for every `Circle`, and no `default`
+//! 21: this `switch` has no `case` for every `Circle`, and no `default`
+//! 27: this `switch` has no `case` for every `Node { left: Node, right: Node }`, and no `default`
+//! 34: this `switch` has no `case` for every `[Color.Green, Color.Green]`, and no `default`
+//! 41: this `switch` has no `case` for every value, and no `default`
+//! 51: this cannot be the case any more, so it never runs
+//! 59: there is a `case` for everything, so `default` never runs
+//! 64: `Leef` is not defined; a new name for this part starts with a small letter
+//! 70: Leaf has no field `volue`
+//! 76: this is never Square, but Leaf or Node
+//! 82: this is Leaf or Node; say which one, as in `Name { ... }`
+//! 88: [i64, i64] has 2 parts, not 3
+//! 94: this pattern asks for `left` twice
+//! 100: a `case` that names a part cannot share its code with another one; give each its own
+//! 108: this would change the value that the `switch` is looking at
+//! 114: this would change the value that the `switch` is looking at
+//! 121: this would change the value that the `switch` is looking at
+//! 129: cannot use `own_` here
+//! 135: cannot change `pair` here
+//! 141: `tags` only borrows its value; declare it with `let` to take it over

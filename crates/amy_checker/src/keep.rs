@@ -60,7 +60,7 @@ impl Kept {
             self.c.last(entry);
             match self.c.outcome() {
                 Ok(errors) => break Some(errors),
-                Err(found) if found.iter().any(|implied| implied.span().lo < entry.source.base) => break None,
+                Err(found) if found.iter().any(|implied| !implied.is_new() && implied.span().lo < entry.source.base) => break None,
                 Err(found) => {
                     self.c.rewind(&self.imports);
                     self.c.implied.extend(found);
@@ -111,7 +111,7 @@ impl Checker<'static> {
             self.uncertain_functions(before.instances);
             match self.outcome() {
                 Ok(errors) if errors.is_empty() => return Some(self.mark()),
-                Err(found) if found.iter().all(|implied| implied.span().lo >= base) => {
+                Err(found) if found.iter().all(|implied| implied.is_new() || implied.span().lo >= base) => {
                     self.rewind(&before);
                     self.implied.extend(found);
                 }
@@ -175,7 +175,10 @@ impl Checker<'static> {
         self.modules.truncate(mark.modules);
         self.scopes.truncate(mark.modules);
         self.decls.truncate(mark.decls);
+        self.lending.retain(|_, id| *id < mark.decls);
         self.structs.truncate(mark.structs);
+        self.types.ref_structs.retain(|id| *id < mark.structs);
+        self.types.interfaces.retain(|id| *id < mark.structs);
         self.enums.truncate(mark.enums);
         self.unions.truncate(mark.unions);
         self.constants.truncate(mark.constants);
@@ -202,7 +205,13 @@ impl Checker<'static> {
 
 impl Implied {
     fn span(&self) -> Span {
-        let (Implied::Changed(span) | Implied::Copied(span) | Implied::Taken(span) | Implied::Table(span) | Implied::Fails(span)) = *self;
+        let (Implied::Changed(span) | Implied::Lent(span) | Implied::Copied(span) | Implied::Taken(span) | Implied::Table(span) | Implied::Fails(span)) = *self;
         span
+    }
+
+    /// Whether nothing that was checked before can depend on it. The version of a function that lends its result is only
+    /// checked for those who ask for it.
+    fn is_new(&self) -> bool {
+        matches!(self, Implied::Lent(_))
     }
 }

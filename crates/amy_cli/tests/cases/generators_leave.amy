@@ -1,0 +1,96 @@
+// Errors and `return` leave a loop without the generator noticing more than a `break`, and everything is freed.
+function parse(n: i64): i64 throws { if (n == 3) throw new Error("three"); return n; }
+function* guarded(): Generator<i64> {
+  for (let i = 0; i < 6; i++) {
+    try { yield try parse(i); } catch (e) { print(`generator: ${e.message}`); }
+  }
+}
+function use(stop: i64): i64 throws {
+  let sum = 0;
+  for (const n of guarded()) {
+    if (n == stop) throw new Error(`stop at ${n}`);
+    sum += n;
+  }
+  return sum;
+}
+function both(way: i64): string throws {
+  for (const a of guarded()) {
+    for (const b of guarded()) {
+      if (a + b == 4) {
+        if (way == 1) return `${a} ${b}`;
+        if (way == 2) throw new Error(`${a} and ${b}`);
+        break;
+      }
+    }
+  }
+  return "all";
+}
+try {
+  print(try use(100));
+  print(try use(2));
+} catch (e) { print(e.message); }
+print(try both(1) catch "failed");
+print(try both(3) catch "failed");
+try { print(both(2)); } catch (e) { print(e.message); }
+for (const n of guarded()) {
+  try { if (n == 1) throw new Error("inner"); print(n); } catch (e) { print(e.message); }
+}
+try {
+  for (const n of guarded()) print(parse(n + 1));
+} catch (e) { print(`end: ${e.message}`); }
+//= generator: three
+//= 12
+//= stop at 2
+//= generator: three
+//= 0 4
+//= generator: three
+//= generator: three
+//= generator: three
+//= generator: three
+//= all
+//= generator: three
+//= 0 and 4
+//= 0
+//= inner
+//= 2
+//= generator: three
+//= 4
+//= 5
+//= 1
+//= 2
+//= end: three
+function* lines(text: string): Generator<string> throws {
+  for (const line of text.split("\n")) {
+    if (line == "bad") throw new Error("bad line");
+    yield line;
+  }
+}
+function* plain(n: i64): Generator<i64> { for (let i = 0; i < n; i++) yield i; }
+
+function all(text: string): i64 throws {
+  let n = 0;
+  for (const line of try lines(text)) n += line.length;
+  return n;
+}
+function body(): i64 throws {
+  let sum = 0;
+  for (const n of plain(10)) sum += try parse(n);
+  return sum;
+}
+print(`${try all("a\nbc") catch -1} ${try all("a\nbad\nbc") catch -1}`);
+print(try body() catch -2);
+try { for (const line of lines("x\nbad\ny")) print(line); } catch (e) { print(e.message); }
+for (const n of plain(6)) {
+  const m = try parse(n) catch 30;
+  print(m);
+}
+//= 3 -1
+//= -2
+//= x
+//= bad line
+//= 0
+//= 1
+//= 2
+//= 30
+//= 4
+//= 5

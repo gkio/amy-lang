@@ -1,0 +1,82 @@
+// Values that are moved, replaced, borrowed and changed in functions that run while compiling. The program calls the same
+// functions, and both have to come to the same.
+struct Item { name: string, sizes: i64[] }
+
+struct Shelf {
+  items: Item[]
+  best: Item | null
+  marks: bool[4]
+
+  mut add(own item: Item) {
+    if (this.items.length < this.marks.length) this.marks[this.items.length] = item.sizes.length > 1
+    this.items.push(item)
+  }
+
+  first(): ref Item { return this.items[0] }
+}
+
+ref struct View { sizes: i64[], from: i64 }
+
+function sum(view: View): i64 {
+  let sum = 0
+  for (let i = view.from; i < view.sizes.length; i++) sum = sum * 3 + view.sizes[i]
+  return sum
+}
+
+function longest(a: i64[], b: i64[]): ref i64[] { return a.length > b.length ? a : b }
+
+function extend_(mut sizes: i64[], by: i64) {
+  sizes.push(by)
+  if (by % 2 == 0) sizes = copied(sizes)
+}
+
+function copied(sizes: i64[]): i64[] { return sizes.slice(0, sizes.length).map(x => x) }
+
+function each(items: Item[], visit: (item: Item) => void) { for (const item of items) visit(item) }
+
+function filled(n: i64): Shelf {
+  let marks: bool[4]
+  const shelf: Shelf = { items: [], best: null, marks }
+  const names = ["one", "two", "three"]
+  for (let i = 0; i < n; i++) {
+    const name = names[i % names.length]
+    let sizes = [i, i * i]
+    extend_(mut sizes, i)
+    const item: Item = { name, sizes }
+    if (i == 2) { shelf.best = item; continue }
+    shelf.add(item)
+  }
+  let total = 0
+  each(shelf.items, item => { total += sum({ sizes: item.sizes, from: 1 }) })
+  const last = shelf.items.pop()
+  if (last != null) {
+    last.sizes[0] = total
+    shelf.items.push(last)
+  }
+  for (const item of shelf.items) item.sizes.sort((a, b) => b - a)
+  const first = longest(shelf.first().sizes, shelf.items[1].sizes)
+  shelf.items[1] = { name: "new", sizes: first.map(x => x % 7) }
+  shelf.items.swap(0, 1)
+  return shelf
+}
+
+function text(shelf: Shelf): string {
+  const lines: string[] = []
+  for (const item of shelf.items) lines.push(`${item.name} ${item.sizes}`)
+  const best = shelf.best
+  return `${lines.join(", ")}; ${best == null ? "none" : best.name}; ${shelf.marks}`
+}
+
+const small = filled(2)
+const large = filled(9)
+
+function show(two: i64) {
+  print(text(small))
+  print(text(large))
+  print(text(small) == text(filled(two)) && text(large) == text(filled(two + 7)))
+}
+
+show(2)
+//= new [4, 1, 1], one [0, 0, 0]; none; [true, true, false, false]
+//= new [1, 1, 1], one [0, 0, 0], one [9, 3, 3], two [16, 4, 4], three [25, 5, 5], one [36, 6, 6], two [49, 7, 7], three [634, 64, 8]; three; [true, true, true, true]
+//= true

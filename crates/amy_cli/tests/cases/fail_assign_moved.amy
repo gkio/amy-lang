@@ -1,0 +1,15 @@
+// The new value of a part must not take along what that is a part of: storing it would free the old one once more.
+struct Pair { left: string[], right: string[] }
+
+function all(own pair: Pair): string[] {
+  return ["c".repeat(pair.left.length)]
+}
+
+function change() {
+  let pair: Pair = { left: ["a"], right: ["b"] }
+  pair.left = all(pair)
+}
+
+change()
+
+//! 10: `pair` no longer has a value here

@@ -1,12 +1,13 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
 use super::fail::CANNOT_FAIL;
 use super::{node, Checker, Decl, Item, Owner};
+use std::rc::Rc;
 use amy_ast::*;
+use amy_hir::{Binding, Callee, Intrinsic, E, K};
 use amy_ast::intern::Name;
 use amy_common::pool::{Id, List};
 use amy_common::source::{err, Res, Span};
-use amy_hir::{Binding, Callee, Intrinsic, E, K};
-use amy_hir::types::{Ty, BOOL, I64, STR, T, U8, VOID};
+use amy_hir::types::{ARRAY, Ty, BOOL, I64, NEVER, STR, T, TUPLE, U8, VOID};
 
 /// What a call expression turned out to name.
 pub(super) struct Target {
@@ -22,6 +23,8 @@ pub(super) enum Arg {
     Made(E),
     /// The default of a parameter, in the module that declares it.
     Default(Id<Expr>),
+    /// The body of the loop over a generator.
+    Body(Rc<super::iterate::Plan>),
 }
 
 impl Checker<'_> {
@@ -36,7 +39,7 @@ impl Checker<'_> {
             && let Some(l) = self.local(name)
         {
             let function = self.known_place(l, None, at)?;
-            return self.call_value(function, args, span);
+            return self.call_value(function, written(args), span);
         }
         let target = match kind {
             ExprKind::Ident(name) => match self.lookup(name) {
@@ -64,17 +67,23 @@ impl Checker<'_> {
                         self.group_called(l, &mut call, name)?;
                         return Ok(call);
                     }
+                    if let Some(result) = self.chain_end(base, name, args, span)? {
+                        return Ok(result);
+                    }
                     let base = self.expr(base, None)?;
                     if self.holds_function(&base, name) {
                         let function = self.field(base, name, at)?;
-                        return self.call_value(function, args, span);
+                        return self.call_value(function, written(args), span);
+                    }
+                    if self.members_have(base.ty, name, at)? {
+                        return self.call_members(base, name, at, span, &mut |c, target| c.apply(target, explicit, written(args), hint, span));
                     }
                     self.method(base, name, at)?
                 }
             },
             _ => {
                 let function = self.expr(callee, None)?;
-                return self.call_value(function, args, span);
+                return self.call_value(function, written(args), span);
             }
         };
         self.apply(target, explicit, written(args), hint, span)
@@ -82,8 +91,87 @@ impl Checker<'_> {
 
     /// Calls a method of `base` that the language itself relies on.
     pub(super) fn call_method(&mut self, base: E, name: &'static str, args: Vec<E>, span: Span) -> Res<E> {
-        let target = self.method(base, Name::new(name), span)?;
+        let name = Name::new(name);
+        if args.iter().all(|arg| matches!(arg.k, K::Local(_))) && self.members_have(base.ty, name, span)? {
+            return self.call_members(base, name, span, span, &mut |c, target| {
+                let args = args.iter().map(|arg| if let K::Local(l) = arg.k { Arg::Made(node(K::Local(l), arg.ty, arg.span)) } else { unreachable!() });
+                c.apply(target, List::default(), args.collect(), None, span)
+            });
+        }
+        let target = self.method(base, name, span)?;
         self.apply(target, List::default(), args.into_iter().map(Arg::Made).collect(), None, span)
+    }
+
+    /// Whether `ty` is a union without a method `name` of its own, whose members all have one.
+    pub(super) fn members_have(&mut self, ty: Ty, name: Name, at: Span) -> Res<bool> {
+        if !self.types.is_union(ty) || self.find(ty, name, at)?.is_some() {
+            return Ok(false);
+        }
+        for (_, member) in self.fields(ty)?.iter() {
+            if self.find(*member, name, at)?.is_none() && !self.members_have(*member, name, at)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// What the methods that `members_have` found do with the union: one that changes it is enough.
+    fn members_mode(&mut self, union: Ty, name: Name, at: Span) -> Res<Mode> {
+        let mut most = Mode::Borrow;
+        for (_, member) in self.fields(union)?.iter() {
+            let mode = match self.find(*member, name, at)? {
+                Some((decl, _)) => {
+                    let func = self.decls[decl].func;
+                    self.mode(&func.params[0], *member)
+                }
+                None => self.members_mode(*member, name, at)?,
+            };
+            if mode == Mode::Own && !self.types.is_int(*member) {
+                return err(at, format!("`{name}` takes over what it is called on, so this has to be one of the types; find out which with `switch` first"));
+            }
+            if mode == Mode::Mut {
+                most = mode;
+            }
+        }
+        Ok(most)
+    }
+
+    /// Calls the method of whichever member the union `base` is. `call` runs once for each of them, and so checks the
+    /// arguments again each time. In the program, only one of these calls happens.
+    fn call_members(&mut self, mut base: E, name: Name, at: Span, span: Span, call: &mut dyn FnMut(&mut Self, Target) -> Res<E>) -> Res<E> {
+        let mut code = Vec::new();
+        let union = base.ty;
+        if !base.is_place() {
+            base = self.keep(base, Binding::Let, &mut code);
+        }
+        let changes = self.members_mode(union, name, at)? == Mode::Mut;
+        if changes {
+            self.require_mutable(&mut base, true)?;
+        }
+        let view = self.borrow(base, changes);
+        let K::Local(l) = self.keep(view, Binding::Fixed, &mut code).k else { unreachable!() };
+        let before = self.f.known.clone();
+        let mut ret = None;
+        let result = self.by_member(l, at, &mut |c, _, member| {
+            c.f.known = before.clone();
+            let ty = member.ty;
+            let made = if c.members_have(ty, name, at)? {
+                c.call_members(member, name, at, span, call)?
+            } else {
+                let target = c.method(member, name, at)?;
+                call(c, target)?
+            };
+            let (first, _) = *ret.get_or_insert((made.ty, ty));
+            if first == NEVER || made.ty == NEVER || c.types.unify(first, made.ty) {
+                return Ok(made);
+            }
+            let [one, other, a, b] = [made.ty, first, ty, ret.expect("set above").1].map(|t| c.show(t));
+            err(at, format!("`{name}` gives {one} for {a} and {other} for {b}, so it cannot be called on both at once"))
+        })?;
+        self.f.known = before;
+        self.forget_changed(span);
+        let ty = ret.map_or(VOID, |(ty, _)| ty);
+        Ok(if code.is_empty() { result } else { node(K::Seq(code, result.into()), ty, span) })
     }
 
     pub(super) fn call_static(&mut self, id: usize, targs: Vec<Ty>, name: &'static str, args: Vec<E>, span: Span) -> Res<E> {
@@ -127,6 +215,11 @@ impl Checker<'_> {
         use Intrinsic::*;
         if name.text() == "__parts" && self.modules[self.module].standard {
             return self.parts(span);
+        }
+        if let "__same" | "__hash" | "__keep" = name.text()
+            && self.modules[self.module].standard
+        {
+            return self.of_whole(name.text(), args, span);
         }
         let (kind, wants_type, wants) = match name.text() {
             "__size" => (Size, true, 0),
@@ -175,9 +268,6 @@ impl Checker<'_> {
         if kind == Threaded {
             return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
         }
-        if kind == Threaded {
-            return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
-        }
         let mut args = args.ids();
         if let Code | CodeHere = kind {
             let call = self.expr(args.next().unwrap(), None)?;
@@ -192,6 +282,9 @@ impl Checker<'_> {
             return err(place.span, format!("`{name}` needs a place in memory"));
         }
         let held = place.ty;
+        if let (Address, K::Local(l)) = (kind, &place.k) {
+            self.keep_address(*l);
+        }
         let mut checked = vec![place];
         if let Some(value) = args.next() {
             checked.push(self.value(value, held)?);
@@ -219,6 +312,14 @@ impl Checker<'_> {
                 self.look_at_type(named);
                 wanted
             }
+            // `new Mutex(1)`: its arguments say the rest.
+            (TyKind::Name(name, given), _)
+                if given.ids().next().is_none() && args.ids().next().is_some() && let Some(Item::Struct(id)) = self.lookup(name) && !self.structs[id].decl.tparams.is_empty() =>
+            {
+                self.look_at_type(named);
+                let targs = self.structs[id].decl.tparams.iter().map(|_| self.types.var(false)).collect();
+                self.types.add(T::Struct(id, targs))
+            }
             _ => self.ty(named)?,
         };
         let T::Struct(id, targs) = self.types.kind(ty).clone() else {
@@ -228,7 +329,7 @@ impl Checker<'_> {
         self.apply(target, List::default(), written(args), None, span)
     }
 
-    fn static_method(&self, id: usize, targs: Vec<Ty>, name: Name, at: Span) -> Res<Target> {
+    pub(super) fn static_method(&self, id: usize, targs: Vec<Ty>, name: Name, at: Span) -> Res<Target> {
         let owner = self.structs[id].decl.name;
         match self.find_method(self.structs[id].methods.clone(), name) {
             Some(decl) if self.is_static(decl) => {
@@ -240,17 +341,13 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn method(&mut self, mut base: E, name: Name, at: Span) -> Res<Target> {
-        // As in TypeScript, an enum has the methods of a number, and prints as one. `inspect` shows the name instead.
-        if matches!(self.types.kind(base.ty), T::Enum(_)) && !name.text().starts_with("_show") {
-            base = node(K::Cast(base.into()), I64, at);
-        }
-        // Otherwise the first `extend` of any integer type would decide what a literal is.
-        if self.types.is_int_var(base.ty) {
-            self.types.unify(base.ty, I64);
-        }
+    /// The method `name` of a type, and the type arguments of what it is declared in. An enum has those of a number.
+    pub(super) fn find(&mut self, ty: Ty, name: Name, at: Span) -> Res<Option<(usize, Vec<Ty>)>> {
+        let ty = if matches!(self.types.kind(ty), T::Enum(_)) && !is_for_enums(name) { I64 } else { self.types.head(ty) };
         let mut found = None;
-        if let T::Struct(id, targs) = self.types.kind(base.ty).clone() {
+        if let T::Struct(id, mut targs) = self.types.kind(ty).clone() {
+            // The argument of an interface only tells two parameters apart.
+            targs.truncate(self.structs[id].decl.tparams.len());
             found = self.find_method(self.structs[id].methods.clone(), name).map(|decl| (decl, targs));
         }
         // A private method does not hide one with the same name that can be called here.
@@ -259,23 +356,58 @@ impl Checker<'_> {
             if found.is_some() {
                 break;
             }
-            let (extend, module) = (self.extends[i].decl, self.extends[i].module);
             let Some(decl) = self.find_method(self.extends[i].methods.clone(), name) else { continue };
             let before = self.types.snapshot();
-            let targs = self.fresh(extend.tparams.len());
-            let env = extend.tparams.iter().copied().zip(targs.iter().copied()).collect();
-            let target = self.within(module, env, |c| c.ty(extend.target))?;
-            if self.types.unify(target, base.ty) {
+            if let Some(targs) = self.extended(i, ty)? {
                 found = Some((decl, targs));
             } else {
                 self.types.rollback(before);
             }
         }
-        match found.or(private) {
+        Ok(found.or(private))
+    }
+
+    /// The type arguments with which an `extend` is for `ty`, if it is.
+    pub(super) fn extended(&mut self, i: usize, ty: Ty) -> Res<Option<Vec<Ty>>> {
+        let (extend, module) = (self.extends[i].decl, self.extends[i].module);
+        let targs = match extend.tparams.as_slice() {
+            // Only the standard library can say this.
+            [only] if only.name.text() == "Integer" && self.modules[module].standard => vec![self.types.var(true)],
+            all => self.fresh(all.len()),
+        };
+        let env = extend.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
+        let target = self.within(module, env, |c| c.ty(extend.target))?;
+        Ok(self.types.unify(target, ty).then_some(targs))
+    }
+
+    pub(super) fn method(&mut self, mut base: E, mut name: Name, at: Span) -> Res<Target> {
+        // A map keeps what it was given, and not what stands in for it.
+        let itself = matches!(name.text(), "_keep" | "_told");
+        if matches!(self.types.kind(base.ty), T::Enum(_)) && !is_for_enums(name) {
+            base = node(K::Cast(base.into()), I64, at);
+        }
+        if !itself {
+            base = self.unfixed(base);
+        }
+        // A tuple is written like an array, and not like the struct that it is.
+        let asked = name;
+        if let T::Struct(TUPLE, _) = self.types.kind(base.ty) {
+            name = match name.text() {
+                "format" if self.find(base.ty, name, at)?.is_none() => Name::new("_formatTuple"),
+                "_writeJson" => Name::new("_writeTuple"),
+                "_readJson" => Name::new("_readTuple"),
+                _ => name,
+            };
+        }
+        // Otherwise the first `extend` of any integer type would decide what a literal is.
+        if self.types.is_int_var(base.ty) {
+            self.types.unify(base.ty, I64);
+        }
+        match self.find(base.ty, name, at)? {
             Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
             Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
             Some((decl, targs)) => {
-                self.require_visible(name, self.decls[decl].module, at)?;
+                self.require_visible(asked, self.decls[decl].module, at)?;
                 // Where a function can do this, the call says `mut`, and nothing that was known holds any more.
                 let this = &self.decls[decl].func.params[0];
                 if this.mode == Mode::Mut && this.replaced && self.types.is_union(self.present(base.ty)) {
@@ -288,6 +420,17 @@ impl Checker<'_> {
                 // The union has it, and not the member that this is known to be.
                 K::Member(whole, _) if self.types.is_union(whole.ty) => self.method(*whole, name, at),
                 _ => {
+                    if self.types.is_union(base.ty) {
+                        let (mut some, mut without) = (false, None);
+                        for (_, member) in self.fields(base.ty)?.iter() {
+                            let has = self.find(*member, name, at)?.is_some() || self.members_have(*member, name, at)?;
+                            some |= has;
+                            without = without.or((!has).then_some(*member));
+                        }
+                        if let (true, Some(member)) = (some, without) {
+                            return err(at, format!("{} has no method `{name}`, so this has to be one of the others; find out with `switch` or `instanceof` first", self.show(member)));
+                        }
+                    }
                     self.require_one(&base)?;
                     err(at, format!("{} has no method `{name}`", self.show(base.ty)))
                 }
@@ -303,7 +446,7 @@ impl Checker<'_> {
         self.decls[decl].func.params.first().is_none_or(|p| p.ty.is_some())
     }
 
-    fn fresh(&mut self, n: usize) -> Vec<Ty> {
+    pub(super) fn fresh(&mut self, n: usize) -> Vec<Ty> {
         (0..n).map(|_| self.types.var(false)).collect()
     }
 
@@ -329,16 +472,22 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
+    pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, mut args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
         let Target { decl: id, mut targs, receiver } = target;
         let Decl { func, module, .. } = self.decls[id];
         let ast = &self.modules[module].module.ast;
         // The mathematics of the standard library cannot do any harm.
         let checked_by_hand = |c: &Self| c.extern_ids.get(&id).is_some_and(|at| c.externs[*at].pure);
-        if func.body.is_none() && !self.in_unsafe() && !checked_by_hand(self) {
+        if func.body.is_none() && !self.is_abstract(id) && !self.in_unsafe() && !checked_by_hand(self) {
             return err(span, format!("`{}` is an extern function; call it inside `unsafe {{ }}`", func.name));
         }
+        if func.generator && !matches!(args.last(), Some(Arg::Body(_))) {
+            return err(span, super::iterate::UNUSED);
+        }
         let explicit = explicit.ids().map(|t| self.ty(self.ast().types[t])).collect::<Res<Vec<_>>>()?;
+        if let Some(t) = explicit.iter().find(|t| self.types.borrows(**t)) {
+            return err(span, self.only_borrows(*t));
+        }
         match (explicit.len(), func.tparams.len()) {
             (0, n) => targs.extend(self.fresh(n)),
             (given, n) if given == n => targs.extend(explicit),
@@ -360,11 +509,14 @@ impl Checker<'_> {
             }
         }
         let mut params = func.params.iter().zip(signature.types.iter().copied());
+        // It comes after all defaults, so it does not count.
+        let body = if func.generator { params.next_back().and(args.pop()) } else { None };
         let mut checked = Vec::new();
         if let Some(receiver) = receiver {
             let (this, _) = params.next().unwrap();
             checked.push(self.pass_to(this, receiver)?);
         }
+        self.place_block(func, checked.len(), &mut args)?;
         // The places of calls come last, and the compiler fills them in.
         let is_place = |p: &Param| p.default.is_some_and(|value| matches!(ast.exprs[value].kind, ExprKind::Ident(_)));
         let (most, given) = (params.clone().filter(|(p, _)| !is_place(p)).count(), args.len());
@@ -374,7 +526,6 @@ impl Checker<'_> {
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
         }
-        let mut args = args;
         let rest = args.split_off(given.min(most));
         let args = args.into_iter().chain(defaults.skip(given.min(most) - least).map(Arg::Default));
         let mut functions = Vec::new();
@@ -398,16 +549,22 @@ impl Checker<'_> {
                 Arg::Default(value) if matches!(ast.exprs[value].kind, ExprKind::Arrow(_)) => {
                     self.apart(self.decls[id].module, |c| c.value(value, ty))?
                 }
+                Arg::Body(_) => unreachable!("taken before"),
                 Arg::Default(value) => {
                     let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty))?;
                     self.pass_to(param, value)?
                 }
             });
         }
+        if let Some(body) = body {
+            functions.push((checked.len(), body));
+            checked.push(node(K::Void, VOID, span));
+        }
         for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions.iter().cloned()).enumerate() {
             let function = match arg {
                 Arg::Written(arg) => self.function_argument(arg, wanted)?,
                 Arg::Default(arrow) => self.apart(self.decls[id].module, |c| c.function_argument(arrow, wanted))?,
+                Arg::Body(plan) => self.body_function(&plan, wanted)?,
                 Arg::Made(_) => return err(span, format!("`{}` takes a function, so it can only be called; call it in a new function: `x => ...`", func.name)),
             };
             targs[hidden + i] = function.ty;
@@ -423,8 +580,8 @@ impl Checker<'_> {
         };
         let fails = self.can_fail(id, &targs);
         let callee = match func.body {
-            None => Callee::Extern(self.extern_ids[&id]),
-            Some(_) => Callee::Pending { decl: id, targs },
+            None if !self.is_abstract(id) => Callee::Extern(self.extern_ids[&id]),
+            _ => Callee::Pending { decl: id, targs },
         };
         let mut call = node(K::Call(callee, checked), ret, span);
         // Reported where it is declared. Only methods run without being called, so functions may have these names.
@@ -437,6 +594,26 @@ impl Checker<'_> {
             T::Ref(inner) => node(K::Deref(call.into()), inner, span),
             _ => call,
         })
+    }
+
+    /// Moves a block that was written after the call to where the function wants it: `row({ gap: 4 }) { ... }` is
+    /// `row(() => { ... }, { gap: 4 })`. `before` says how many arguments are there already.
+    fn place_block(&self, func: &Func, before: usize, args: &mut Vec<Arg>) -> Res<()> {
+        let Some(Arg::Written(last)) = args.last() else { return Ok(()) };
+        let Expr { kind: ExprKind::Arrow(arrow), span } = self.ast().exprs[*last] else { return Ok(()) };
+        if !self.ast().arrows[arrow].follows {
+            return Ok(());
+        }
+        let takes = |p: &Param| matches!(p.ty, Some(TyExpr { kind: TyKind::Fn(..), .. }));
+        match func.params[before..].iter().position(takes) {
+            Some(at) if at < args.len() => {
+                let block = args.pop().expect("it was the last");
+                args.insert(at, block);
+                Ok(())
+            }
+            Some(at) => err(span, format!("`{}` needs {at} argument{} before this block", func.name, if at == 1 { "" } else { "s" })),
+            None => err(span, format!("`{}` takes no function, so no block can follow it", func.name)),
+        }
     }
 
     /// Checks a written argument for a parameter. For a function that is a value, all that is known of that is its mode.
@@ -452,11 +629,13 @@ impl Checker<'_> {
             return self.pass_to_c(id, want, types, null);
         }
         let span = self.ast().exprs[id].span;
-        let e = self.expr(id, Some(want))?;
-        if param.map_or_else(|mode| mode, |p| self.mode(p, e.ty)) != Mode::Mut {
+        let mut e = self.expr(id, Some(want))?;
+        let mode = param.map_or_else(|mode| mode, |p| self.mode(p, e.ty));
+        if mode != Mode::Mut {
             if marked {
                 return err(span, "this parameter is not `mut`");
             }
+            let e = if matches!(self.types.kind(want), T::Struct(ARRAY, _)) && mode == Mode::Borrow { self.unfixed(e) } else { e };
             let e = self.coerce(e, want)?;
             return match param {
                 Ok(p) => self.pass_to(p, e),
@@ -474,7 +653,7 @@ impl Checker<'_> {
         }
         // What was made for this call is nobody else's.
         if marked || e.is_place() || self.chooses(&e) {
-            self.require_mutable(&e, !marked)?;
+            self.require_mutable(&mut e, !marked)?;
         }
         Ok(if marked { self.borrow(e, true) } else { self.lend(e, true) })
     }
@@ -493,19 +672,25 @@ impl Checker<'_> {
         self.pass(e, mode)
     }
 
-    pub(super) fn pass(&mut self, e: E, mode: Mode) -> Res<E> {
+    pub(super) fn pass(&mut self, mut e: E, mode: Mode) -> Res<E> {
         let ty = self.passed(e.ty, mode);
         let exclusive = matches!(self.types.kind(ty), T::Mut(_));
         // Both can change without being replaced, and one made for this call is nobody else's.
         let within = self.is_object(e.ty) || matches!(self.types.kind(e.ty), T::Closure(..));
         let new = within && !e.is_place() && !self.chooses(&e);
         if exclusive && !new {
-            self.require_mutable(&e, within)?;
+            self.require_mutable(&mut e, within)?;
         }
         Ok(if ty == e.ty { e } else { self.lend(e, exclusive) })
     }
 }
 
-fn written(args: List<Expr>) -> Vec<Arg> {
+pub(super) fn written(args: List<Expr>) -> Vec<Arg> {
     args.ids().map(Arg::Written).collect()
+}
+
+/// As in TypeScript, an enum has the methods of a number, and prints as one. `inspect` shows the name instead, and a map and a
+/// test want the enum itself.
+fn is_for_enums(name: Name) -> bool {
+    matches!(name.text(), "_keep" | "_told") || name.text().starts_with("_show")
 }
