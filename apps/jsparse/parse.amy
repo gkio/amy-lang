@@ -1590,7 +1590,8 @@ extend Parser {
       this.rest()
       this.typed(patternStart, patternFirst, true)
     } else {
-      if (this.token == Token.This && this.typescript) this.leaf(Kind.Name)
+      // Only TypeScript has `this` here. In JavaScript, `check` says so.
+      if (this.token == Token.This) this.leaf(Kind.Name)
       else this.binding()
       this.typed(patternStart, patternFirst, true)
       this.defaultValue(patternStart, patternFirst)

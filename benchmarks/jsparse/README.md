@@ -124,15 +124,16 @@ Trees, compared with [estree-conformance](https://github.com/oxc-project/estree-
 | acorn-jsx | 39 of 39 | |
 | Test262 | 47,812 of 47,812 | |
 | Test262, wrong programs | 4,602 of 4,802 | the other 200 need scopes, such as a name that is declared twice: not covered |
-| TypeScript | 10,309 of 10,315 | |
+| TypeScript | 10,311 of 10,315 | |
 
-The six of TypeScript:
+In these four of TypeScript, the expected tree is wrong:
 
-- `extendedUnicodeEscapeSequenceIdentifiers.ts`, `unicodeEscapesInNames01.ts` and `unicodeEscapesInNames03.ts`: the expected tree is wrong,
-  since TypeScript loses the character behind an escape with braces in a name.
-- `taggedTemplateNestedInvalidEscape.ts`: the expected tree is wrong too, `\u{}` has no value.
-- `jsdocThisTagWithThisParameter.ts`: a parameter called `this` in JavaScript, which only TypeScript knows.
-- `topLevelVarHoistingCommonJS.ts`: `with` in a module, which TypeScript allows for CommonJS.
+- `extendedUnicodeEscapeSequenceIdentifiers.ts`, `unicodeEscapesInNames01.ts` and `unicodeEscapesInNames03.ts`: TypeScript
+  loses the character behind an escape with braces in a name.
+- `taggedTemplateNestedInvalidEscape.ts`: `\u{}` has no value.
+
+Two others have the right tree from `parse`, but `check` refuses them, as no engine runs them: `jsdocThisTagWithThisParameter.ts` has a
+parameter called `this` in JavaScript, and `topLevelVarHoistingCommonJS.ts` has `with` in a module, behind `@ts-ignore`.
 
 **Wrong TypeScript programs.** Of 2,859 tests that a parser could refuse, `check` refuses 1,555 and Oxc's parser 1,336, all of them among
 the 1,555. The others need scopes or types, or are wrong only in a comment for JSDoc.

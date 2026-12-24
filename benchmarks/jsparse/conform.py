@@ -47,8 +47,11 @@ KNOWN = {
     "compiler/unicodeEscapesInNames01.ts": ESCAPES,
     "compiler/unicodeEscapesInNames03.ts": ESCAPES,
     "compiler/taggedTemplateNestedInvalidEscape.ts": "the expected tree is wrong: `\\u{}` has no value",
-    "compiler/jsdocThisTagWithThisParameter.ts": "a parameter called `this` in JavaScript, which only TypeScript knows",
-    "conformance/es6/moduleExportsSystem/topLevelVarHoistingCommonJS.ts": "`with` in a module, which TypeScript allows for CommonJS",
+}
+# TypeScript makes a tree of these and reports nothing, but no engine runs them. `parse` has to make the same tree, and `check` refuses them.
+REFUSED = {
+    "compiler/jsdocThisTagWithThisParameter.ts": "a parameter called `this` in JavaScript",
+    "conformance/es6/moduleExportsSystem/topLevelVarHoistingCommonJS.ts": "`with` in a module, behind `@ts-ignore`",
 }
 # Wrong programs that need to know which names a scope has. To find those is not the task of this parser.
 NEEDS_SCOPES = re.compile(r"redecl|bound-names|dup-|-duplicate|hoist-lex|binding-exists|early-lex-and-var|"
@@ -187,7 +190,9 @@ def typescript():
         if not expected.exists() or failing:
             continue
         for number, (part, text, (language, goal)) in enumerate(parts):
-            trees.append(Case(f"{name}#{number}", language, goal, "ts", text.encode(), (str(expected), number)))
+            if name in REFUSED:
+                wrong.append(Case(f"{name}#{number}", language, goal, "none", text.encode(), None))
+            trees.append(Case(f"{name}#{number}", language, goal, "ts-parse" if name in REFUSED else "ts", text.encode(), (str(expected), number)))
     return trees, wrong
 
 
@@ -400,7 +405,7 @@ def sample():
     for suite in ("jsx", "test262", "typescript"):
         for case in globals()[suite]()[0]:
             # Of the files in one test, the first is enough.
-            if len(case.text) < 900 and not case.name.endswith(tuple("#%d" % i for i in range(1, 100))) and case.name.split("#")[0] not in KNOWN:
+            if len(case.text) < 900 and not case.name.endswith(tuple("#%d" % i for i in range(1, 100))) and case.name.split("#")[0] not in KNOWN | REFUSED:
                 tree = expected_tree(case.expected)
                 size = len(json.dumps(tree, separators=(",", ":")))
                 if size < 12_000:

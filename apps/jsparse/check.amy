@@ -431,7 +431,8 @@ extend Checker {
       const it = tree.kind(part)
       if (it == Kind.TypeParameters || it == Kind.TypeAnnotation) continue
       // `this` only says a type.
-      if (tree.source(tree.nodes[part].first as i64) != "this") count += 1
+      if (!isThis(tree, part)) count += 1
+      else if (!this.typescript) return this.fail(tree, "only TypeScript has `this` as a parameter", part)
       if (it == Kind.Rest) hasRest = true
       if (it == Kind.ObjectPattern || it == Kind.ArrayPattern || it == Kind.Default || it == Kind.Rest) isSimple = false
     }
@@ -563,6 +564,14 @@ function needsAround(kind: Kind, typescript: bool): bool {
     case Kind.Variables: case Kind.Declarator: case Kind.Arrow: return typescript
     default: return true
   }
+}
+
+/// Whether this parameter is `this`, also with a type or a default. In `{ this: a }`, it is only a key.
+function isThis(tree: Tree, parameter: i64): bool {
+  let inner = parameter
+  if (tree.kind(inner) == Kind.Default) inner = tree.firstPart(inner)
+  if (tree.kind(inner) == Kind.Typed) inner = tree.firstPart(inner)
+  return tree.kind(inner) == Kind.Name && tree.source(inner) == "this"
 }
 
 /// The second of two equal names, or 0.

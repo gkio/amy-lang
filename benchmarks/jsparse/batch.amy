@@ -1,6 +1,6 @@
 //! Parses many texts in one process, for conform.py: `batch <file>`. The file has for each text a line with its language,
 //! its goal, the form of the tree and the number of bytes, and then the text. For each, this prints `ok` with the number of
-//! bytes of the JSON behind it, or `error` with the place and the message.
+//! bytes of the JSON behind it, or `error` with the place and the message. With `-parse` behind the form, it leaves out `check`.
 import { readFile } from "fs"
 import { args } from "process"
 import { check } from "../../apps/jsparse/check"
@@ -23,11 +23,13 @@ while (at < all.length) {
   tree.text = all.slice(start, end).clone()
   tree = parseAgain(tree, languages[parseInt(words[0]) ?? 0], goals[parseInt(words[1]) ?? 0])
   at = end
-  const problem = check(tree, languages[parseInt(words[0]) ?? 0])
+  const problem = tree.problem
   if (problem != null) { print(`error ${problem.at} ${problem.message}`); continue }
+  const mistake = words[2].endsWith("-parse") ? null : check(tree, languages[parseInt(words[0]) ?? 0])
+  if (mistake != null) { print(`error ${mistake.at} ${mistake.message}`); continue }
   if (words[2] == "none") { print(`ok 0\n`); continue }
   try {
-    const json = toJson(tree, words[2] == "ts", words[2] == "js")
+    const json = toJson(tree, words[2].startsWith("ts"), words[2].startsWith("js"))
     print(`ok ${json.length}\n${json}`)
   } catch (e) { print(`error 0 ${e}`) }
 }

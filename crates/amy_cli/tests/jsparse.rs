@@ -95,6 +95,10 @@ fn trees() {
         wrong.extend(found.map(|found| format!("{name}: {found}")));
     }
     assert!(wrong.is_empty(), "{} of {}\n{}", wrong.len(), names.len(), wrong.join("\n"));
+    // What `check` refuses in JavaScript has the same tree as in TypeScript.
+    let text = "function f(this) {}";
+    let same = parse(&batch, &[Program { form: "ts-parse", ..program(JS, EITHER, text) }, program(TS, EITHER, text)]);
+    assert!(same[0].is_ok() && same[0] == same[1], "{same:?}");
 }
 
 /// Programs, and what is wrong where. Without a message, nothing is.
@@ -139,6 +143,9 @@ const PROGRAMS: &[(u64, u64, &str, &str)] = &[
     (JS, SCRIPT, "function f() { new.target; super.a }", "27 `super` can only be in a method"),
     (JS, SCRIPT, "async () => { for await (const a in b); }", "37 expected `of`"),
     (JS, SCRIPT, "function* f(a = yield) {}", "16 parameters cannot wait for something"),
+    (JS, SCRIPT, "function f(a, this) {}", "14 only TypeScript has `this` as a parameter"),
+    (JS, SCRIPT, "a = { set b({ [this.c]: d }) {}, set e({ this: f }) {} }", ""),
+    (JS, SCRIPT, "a = { get b({ [this.c]: d }) {} }", "11 a getter cannot have parameters"),
     (JS, SCRIPT, "import a from 'b'", "7 only a module can have this"),
     (JS, MODULE, "import a from 'b'; export { a as default }", ""),
     (JS, MODULE, "export { if }", "9 this can only be exported from another module"),

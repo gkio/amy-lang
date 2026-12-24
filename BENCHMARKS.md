@@ -593,8 +593,8 @@ of Test262, parsing alone refuses 2,711 with Amy, 2,798 with SWC Next, 2,931 wit
 1.75 times as long: 23.94 ms for `typescript.js`. The second passes of the others were not measured; they also find names that are declared
 twice, which `check` does not.
 
-**The trees are right.** All 39 of acorn-jsx, all 47,812 of Test262 and 10,309 of 10,315 of TypeScript's own tests are the same as those of
-Acorn and TypeScript-ESLint; [the other six](benchmarks/jsparse/README.md#what-is-not-the-same) have a reason each.
+**The trees are right.** All 39 of acorn-jsx, all 47,812 of Test262 and 10,311 of 10,315 of TypeScript's own tests are the same as those of
+Acorn and TypeScript-ESLint. In [the other four](benchmarks/jsparse/README.md#what-is-not-the-same), the expected tree is wrong.
 
 ## Messages and failures
 
