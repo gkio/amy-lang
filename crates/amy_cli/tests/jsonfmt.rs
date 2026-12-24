@@ -150,8 +150,15 @@ fn check_write(name: &str, flags: &[&str]) {
     std::fs::create_dir_all(folder.join("folder")).unwrap();
     let put = |file: &str, text: &str| std::fs::write(folder.join(file), text).unwrap();
     let get = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap();
+    // In some containers, it is a matter of luck whether the race detector can start: see `threads.rs`.
+    let output = |command: &mut Command| loop {
+        let output = command.current_dir(&folder).output().unwrap();
+        if !String::from_utf8_lossy(&output.stderr).contains("incompatible memory layout") {
+            return output;
+        }
+    };
     let write = |files: &[&str]| {
-        let output = Command::new(&program).current_dir(&folder).args(["--width", "20", "--write"]).args(files).output().unwrap();
+        let output = output(Command::new(&program).args(["--width", "20", "--write"]).args(files));
         assert!(output.stdout.is_empty());
         (output.status.code(), String::from_utf8(output.stderr).unwrap())
     };
@@ -201,14 +208,14 @@ fn check_write(name: &str, flags: &[&str]) {
         put("full.json", &text);
         let mut limited = Command::new("sh");
         limited.args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" --width 20 --write full.json"]).arg(&program);
-        let output = limited.current_dir(&folder).output().unwrap();
+        let output = output(&mut limited);
         assert_eq!((output.status.code(), String::from_utf8_lossy(&output.stderr).as_ref()), (Some(1), "cannot write full.json: File too large\n"));
         assert!(get("full.json") == text);
     }
 
     // Without `--write`, it takes one file, and with it at least one.
     for arguments in [&["real.json", "link.json"][..], &["--write"]] {
-        let output = Command::new(&program).current_dir(&folder).args(arguments).output().unwrap();
+        let output = output(Command::new(&program).args(arguments));
         assert!(output.status.code() == Some(2) && output.stderr.starts_with(b"usage: "));
     }
 }
