@@ -88,14 +88,12 @@ impl Spec {
 
         let mut next = Vec::new();
         for (action, operator) in model.actions.iter().zip(&actions) {
-            let function = t.operator(action.function)?;
+            let function = t.action(action.function, used(&action.uses))?;
             let params: Vec<String> = action.params.iter().map(|param| t.global(param.name.text())).collect();
-            let mut args = used(&action.uses);
-            args.extend(params.iter().cloned());
-            let (panics, valued, written) = t.result(action.function);
+            let (panics, _, written) = t.result(action.function);
             let written: Vec<&String> = written.iter().filter_map(|i| action.uses.get(*i)).map(|i| &variables[*i]).collect();
-            let single = !panics && !valued && written.len() == 1;
-            let first = 1 + usize::from(panics) + usize::from(valued);
+            let single = !panics && written.len() == 1;
+            let first = 1 + usize::from(panics);
             let mut steps: Vec<String> = written.iter().enumerate().map(|(i, name)| {
                 if single { format!("{name}' = r") } else { format!("{name}' = r[{}]", first + i) }
             }).collect();
@@ -114,13 +112,13 @@ impl Spec {
                 step = format!("IF r[1] = 0 THEN ({step})\nELSE ({panic}' = r[1]{same})");
             }
             let position = sources.position(program.functions[action.function].code.first_span().unwrap_or_default());
-            // The only value of a set, because TLC computes that once. With `LET` it takes up to a third longer.
-            code.push(format!("\\* {position}\n{} ==\n  ~Broken /\\ \\E r \\in {{{}}} :\n{}", apply(operator, &params), apply(&function, &args), indent(&step)));
             let ranges = params.iter().zip(&action.params).map(|(name, param)| {
                 let values: Vec<String> = param.values.iter().map(|value| to_tla(program, value, param.ty)).collect();
                 format!("\\E {name} \\in {{{}}} : ", values.join(", "))
             });
-            next.push(format!("  \\/ {}{}", ranges.collect::<String>(), apply(operator, &params)));
+            // `Broken` comes first, and has no parameters: TLC asks it once then, not for each argument.
+            code.push(format!("\\* {position}\n{operator} ==\n  ~Broken /\\ {}\\E r \\in {} :\n{}", ranges.collect::<String>(), apply(&function, &params), indent(&step)));
+            next.push(format!("  \\/ {operator}"));
         }
         let ends = if model.done.is_some() { "Broken \\/ Done" } else { "Broken" };
         code.push(format!("\\* The search ends here, and that is no deadlock.\nRest == IF {ends} THEN UNCHANGED vars ELSE FALSE"));

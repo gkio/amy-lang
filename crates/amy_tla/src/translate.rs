@@ -6,7 +6,7 @@
 //! argument whose last value is part of the result.
 //!
 //! What this does not know, it refuses. It never leaves anything out.
-use crate::facts::{builtin, is_exclusive, Builtin, Facts};
+use crate::facts::{builtin, is_exclusive, item_of_loop, Builtin, Facts};
 use crate::value::{field, identifier, item, target, unsupported, LARGEST, NULL};
 use amy_ast::{BinOp, UnOp};
 use amy_ast::intern::{Map, Set};
@@ -68,6 +68,8 @@ impl Region {
 }
 
 struct Loop<'a> {
+    /// What each round begins with, if that is an item that is always there.
+    item: Option<&'a E>,
     changed: Vec<L>,
     next: String,
     again: String,
@@ -77,6 +79,10 @@ struct Loop<'a> {
 #[derive(Default)]
 struct Frame<'a> {
     function: usize,
+    /// Whether this is the operator of an action, see `action`.
+    acts: bool,
+    /// The names of the parameters.
+    params: Vec<String>,
     env: Vec<Option<Slot>>,
     region: Region,
     loops: Vec<Loop<'a>>,
@@ -191,31 +197,46 @@ impl<'a> Translator<'a> {
         if self.done.contains(&id) || self.open.contains(&id) {
             return Ok(name);
         }
-        let function = &self.program.functions[id];
-        let outer = replace(&mut self.f, Frame { function: id, env: vec![None; function.locals.len()], ..Frame::default() });
         self.open.push(id);
-        let mut params = Vec::new();
-        for l in &function.params {
+        self.define(id, &name, None)?;
+        self.open.pop();
+        self.done.insert(id);
+        Ok(name)
+    }
+
+    /// The operator that does what a function does as an action. It gives a set with the one result, without the value of the
+    /// function, or `{}` where nothing has changed. Most calls end there, so TLC should not have to compare anything for that.
+    /// The first parameters are these variables of the specification, which it reads by itself.
+    pub fn action(&mut self, id: usize, variables: Vec<String>) -> Res<String> {
+        let name = self.global(&self.program.names[id]);
+        self.define(id, &name, Some(variables))?;
+        Ok(name)
+    }
+
+    fn define(&mut self, id: usize, name: &str, variables: Option<Vec<String>>) -> Res<()> {
+        let function = &self.program.functions[id];
+        let acts = variables.is_some();
+        let mut params = variables.unwrap_or_default();
+        let given = params.len();
+        let outer = replace(&mut self.f, Frame { function: id, acts, env: vec![None; function.locals.len()], ..Frame::default() });
+        for (i, l) in function.params.iter().enumerate() {
             let local = &function.locals[*l];
             self.require(local.ty, local.span)?;
-            let param = self.fresh(local.name.text());
-            self.f.env[*l] = Some(Slot::Value(param.clone()));
-            params.push(param);
+            if i >= given {
+                params.push(self.fresh(local.name.text()));
+            }
+            self.f.env[*l] = Some(Slot::Value(params[i].clone()));
         }
+        self.f.params = params.clone();
         if function.fails {
             return Err(self.refuse(function.code.first_span().unwrap_or_default(), "`throw`"));
         }
         self.require(function.ret, function.code.first_span().unwrap_or_default())?;
-        self.value(&function.code)?;
-        if !self.f.region.dead {
-            self.leave(None);
-        }
-        self.open.pop();
+        self.last(&function.code)?;
         let body = replace(&mut self.f, outer).region.finish();
         let place = function.code.first_span().map_or(String::new(), |span| format!("\\* {}\n", self.sources.position(span)));
-        self.definitions.push(format!("{place}{} ==\n{}", apply(&name, &params), indent(&body)));
-        self.done.insert(id);
-        Ok(name)
+        self.definitions.push(format!("{place}{} ==\n{}", apply(name, &params[given..]), indent(&body)));
+        Ok(())
     }
 
     /// Whether the result of a function has several parts, and what they are: 0 or where it panicked, if it can do that,
@@ -275,6 +296,10 @@ impl<'a> Translator<'a> {
     fn leave(&mut self, value: Option<String>) {
         let (panics, valued, written) = self.result(self.f.function);
         let params = &self.program.functions[self.f.function].params;
+        let valued = valued && !self.f.acts;
+        if self.f.acts && written.iter().all(|i| self.current(params[*i]) == self.f.params[*i]) {
+            return self.end("{}", true);
+        }
         let mut parts = Vec::from_iter(panics.then(|| "0".to_string()));
         parts.extend(value.filter(|_| valued));
         parts.extend(written.iter().map(|i| self.current(params[*i])));
@@ -283,7 +308,12 @@ impl<'a> Translator<'a> {
             1 if !panics => parts.remove(0),
             _ => format!("<<{}>>", parts.join(", ")),
         };
-        self.end(&result, true);
+        self.end(&self.answer(&result), true);
+    }
+
+    /// A result of the function.
+    fn answer(&self, result: &str) -> String {
+        if self.f.acts { format!("{{{result}}}") } else { result.into() }
     }
 
     /// Ends the region with the result of the function, or by calling what comes next.
@@ -297,7 +327,7 @@ impl<'a> Translator<'a> {
     /// The function panics here if `bad` holds.
     fn guard(&mut self, bad: &str, span: Span, what: &str) {
         let site = self.site(span, what);
-        self.write(&format!("IF {bad} THEN <<{site}>>\nELSE "));
+        self.write(&format!("IF {bad} THEN {}\nELSE ", self.answer(&format!("<<{site}>>"))));
         (self.f.region.exits, self.f.region.leaves) = (true, true);
     }
 
@@ -402,6 +432,39 @@ impl<'a> Translator<'a> {
         code.iter().try_for_each(|e| self.value(e).map(drop))
     }
 
+    /// Writes what `e` does, and that the function ends after it. Both ways of an `if` end on their own then.
+    fn last(&mut self, e: &'a E) -> Res<()> {
+        match &e.k {
+            K::Block(code) if !code.is_empty() => {
+                let (last, before) = code.split_last().expect("it is not empty");
+                self.all(before)?;
+                if self.f.region.dead { Ok(()) } else { self.last(last) }
+            }
+            K::If(cond, then, other) if e.ty == VOID => {
+                let cond = self.value(cond)?;
+                if self.f.region.dead {
+                    return Ok(());
+                }
+                let before = self.f.env.clone();
+                let outer = take(&mut self.f.region);
+                self.last(then)?;
+                let then = take(&mut self.f.region);
+                self.f.env = before;
+                self.last(other)?;
+                let other = replace(&mut self.f.region, outer);
+                self.end(&format!("IF {cond} THEN {}\nELSE {}", inner(then), other.finish()), true);
+                Ok(())
+            }
+            _ => {
+                self.value(e)?;
+                if !self.f.region.dead {
+                    self.leave(None);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Writes what `e` does, and returns what it is: an expression that can be used once. It is empty if there is none.
     fn value(&mut self, e: &'a E) -> Res<String> {
         if self.f.region.dead {
@@ -433,7 +496,9 @@ impl<'a> Translator<'a> {
                 let items = if items.contains([' ', '(']) { self.bind("items", items) } else { items };
                 let i = self.value(i)?;
                 let i = self.bind("i", i);
-                self.check_index(&items, &i, e.span);
+                if !self.f.loops.last().and_then(|l| l.item).is_some_and(|item| std::ptr::eq(item, e)) {
+                    self.check_index(&items, &i, e.span);
+                }
                 format!("{items}[{}]", one_more(&i))
             }
             K::Member(base, _) | K::IsMember(base, _) if self.program.types.nullable(base.ty).is_none() => {
@@ -749,7 +814,8 @@ impl<'a> Translator<'a> {
         let before = self.f.env.clone();
         let outer = take(&mut self.f.region);
         let params = self.rename(&changed);
-        self.f.loops.push(Loop { changed: changed.clone(), next: next.clone(), again: again.clone(), step });
+        let item = item_of_loop(&self.program.functions[self.f.function], cond, body);
+        self.f.loops.push(Loop { item, changed: changed.clone(), next: next.clone(), again: again.clone(), step });
         let test = self.value(cond)?;
         if !self.f.region.dead && test != "TRUE" {
             let done = apply(&next, &self.all_current(&changed));
@@ -794,7 +860,7 @@ impl<'a> Translator<'a> {
         if id == self.program.panic {
             let said = args.first().and_then(text_of).unwrap_or("panic");
             let site = self.site(e.span, said);
-            self.end(&format!("<<{site}>>"), true);
+            self.end(&self.answer(&format!("<<{site}>>")), true);
             return Ok(String::new());
         }
         if let Some(kind) = builtin(self.program, self.sources, id) {
@@ -835,10 +901,10 @@ impl<'a> Translator<'a> {
         if panics {
             let ended = parts.next().expect("they do not end");
             if function.ret == NEVER {
-                self.end(&result, true);
+                self.end(&self.answer(&result), true);
                 return Ok(String::new());
             }
-            self.write(&format!("IF {result}[{ended}] # 0 THEN {result}\nELSE "));
+            self.write(&format!("IF {result}[{ended}] # 0 THEN {}\nELSE ", self.answer(&result)));
             (self.f.region.exits, self.f.region.leaves) = (true, true);
         }
         let mut part = || format!("{result}[{}]", parts.next().expect("they do not end"));

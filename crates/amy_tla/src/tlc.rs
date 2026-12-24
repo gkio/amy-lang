@@ -81,7 +81,14 @@ pub fn search(jar: &Path, folder: &Path, module: &str, deadline: Instant) -> Sea
     let stopped = |why: String| Search { end: End::Stopped(why), states: Vec::new(), generated: 0, distinct: 0, depth: 0 };
     let mut java = Command::new(std::env::var_os("AMY_JAVA").unwrap_or("java".into()));
     // It unpacks modules into the folder for temporary files, where others that run now would find them half written.
-    java.args(["-XX:+UseSerialGC", "-Xss64m", "-Duser.language=en", "-Djava.io.tmpdir=.", "-cp"]).arg(jar).arg("tlc2.TLC");
+    java.args(["-XX:+UseSerialGC", "-Xss64m", "-Duser.language=en", "-Djava.io.tmpdir=."]);
+    // From Java 19 on, the first run keeps its loaded classes in a file, and later ones start a fifth faster. Java makes a new
+    // file if another version made it, or if it is not finished. Older ones ignore it.
+    if let Some(folder) = cache::folder().map(|folder| folder.join("tla")).filter(|folder| fs::create_dir_all(folder).is_ok()) {
+        java.args(["-XX:+IgnoreUnrecognizedVMOptions", "-XX:+AutoCreateSharedArchive"]);
+        java.arg(format!("-XX:SharedArchiveFile={}", folder.join(format!("tlc-{VERSION}.jsa")).display()));
+    }
+    java.arg("-cp").arg(jar).arg("tlc2.TLC");
     // With one worker, and always the same way to tell states apart, two runs find the same.
     java.args(["-tool", "-workers", "1", "-fp", "0", "-metadir", "states", "-config", &format!("{module}.cfg"), module]);
     let mut child = match java.current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {

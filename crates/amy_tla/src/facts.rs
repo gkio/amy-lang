@@ -4,7 +4,7 @@ use amy_ast::BinOp;
 use amy_ast::intern::{Map, Set};
 use amy_checker::Program;
 use amy_common::source::Sources;
-use amy_hir::{Callee, E, K, L};
+use amy_hir::{Callee, Function, E, K, L};
 use amy_hir::types::T;
 
 /// The methods of arrays that work on memory. A sequence of TLA+ does the same.
@@ -89,7 +89,7 @@ impl Facts {
                     facts.writes.insert(id, writes);
                     news = true;
                 }
-                if !facts.panics(id) && facts.can_panic(program, &function.code) {
+                if !facts.panics(id) && facts.can_panic(program, function, &function.code) {
                     facts.panics.insert(id);
                     news = true;
                 }
@@ -126,14 +126,20 @@ impl Facts {
         e.each(&mut |part| self.changed(part, names, f));
     }
 
-    fn can_panic(&self, program: &Program, e: &E) -> bool {
+    fn can_panic(&self, program: &Program, function: &Function, e: &E) -> bool {
+        if let K::Loop { cond, body, .. } = &e.k
+            && item_of_loop(function, cond, body).is_some()
+            && let K::Block(code) = &body.k
+        {
+            return code[1..].iter().any(|part| self.can_panic(program, function, part));
+        }
         let mut can = match &e.k {
             K::Index(..) => true,
             K::Bin(BinOp::Div | BinOp::Rem, _, by) | K::OpAssign(BinOp::Div | BinOp::Rem, _, by) => !matches!(by.k, K::Int(n) if n != 0),
             K::Call(Callee::Fn(id), _) => *id == program.panic || self.panics(*id),
             _ => false,
         };
-        e.each(&mut |part| can |= self.can_panic(program, part));
+        e.each(&mut |part| can |= self.can_panic(program, function, part));
         can
     }
 }
@@ -145,6 +151,17 @@ pub fn is_exclusive(e: &E) -> bool {
         K::Seq(_, value) => is_exclusive(value),
         _ => false,
     }
+}
+
+/// The `items[at]` that a round of `for (const item of items)` begins with. It is always there: `at` starts at 0 and is compared
+/// with the length right before that, and the program can change neither of the two, since they have no names.
+pub fn item_of_loop<'a>(function: &Function, cond: &E, body: &'a E) -> Option<&'a E> {
+    let hidden = |e: &E| root(e).filter(|l| function.locals[*l].name.text() == "(hidden)");
+    let K::Block(code) = &body.k else { return None };
+    let K::Let(_, Some(item)) = &code.first()?.k else { return None };
+    let (K::Index(items, at), K::Bin(BinOp::Lt, tested, length)) = (&item.k, &cond.k) else { return None };
+    let K::Field(measured, 1) = &length.k else { return None };
+    (hidden(at)? == hidden(tested)? && hidden(items)? == hidden(measured)?).then_some(item)
 }
 
 fn called(e: &E, f: &mut dyn FnMut(usize)) {
