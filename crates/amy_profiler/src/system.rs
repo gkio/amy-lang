@@ -203,12 +203,12 @@ fn counted(process: c_int) -> Counted {
     }
 }
 
-/// Whether this computer counts instructions and cycles.
+/// Whether this computer counts instructions and cycles. Virtual ones often do not, also Macs.
 pub fn counts() -> bool {
     #[cfg(target_os = "linux")]
     return Counters::next().events.is_some();
     #[cfg(not(target_os = "linux"))]
-    cfg!(target_os = "macos")
+    counted(std::process::id() as c_int).instructions.is_some()
 }
 
 /// Everything else that is known here comes from `Counters`.
