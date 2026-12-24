@@ -1,31 +1,22 @@
 // Answers many requests at the same time, also while some of them wait. In another terminal:
 //
 //     curl http://127.0.0.1:8080/slow & curl http://127.0.0.1:8080
-import { Channel } from "channels"
 import { serve } from "http"
-import { Group, sleep } from "tasks"
+import { Mutex } from "shared"
+import { sleep } from "tasks"
 
 const server = try serve(8080)
 print(`http://127.0.0.1:${server.port}`)
 
-// Several answers are in progress at once, so they cannot count together. They tell one task, which counts.
-const paths = new Channel<string>(100)
-const told = paths.sender()
-const group = new Group()
-try group.task(own => {
-  let paths = own
-  const visits = new Map<string, i64>()
-  while (true) {
-    const path = try paths.receive()
-    if (path == null) break
-    const count = (visits.get(path) ?? 0) + 1
-    visits.set(path, count)
-    print(`${path} was asked for, ${count} times by now`)
-  }
-}, paths)
-
+// Several answers are in progress at once, so they take turns to count.
+const visits = new Mutex(new Map<string, i64>())
 try server.answer(request => {
-  try told.send(request.path())
+  const count = visits.use(all => {
+    const count = (all.get(request.path()) ?? 0) + 1
+    all.set(request.path(), count)
+    return count
+  })
+  print(`${request.path()} was asked for, ${count} times by now`)
   if (request.path() == "/") return { body: "Hello from Amy\n" }
   if (request.path() == "/slow") {
     try sleep(2000)

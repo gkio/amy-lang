@@ -1,0 +1,4 @@
+ref struct Token { text: string, at: i64 }
+let token: Token = { text: "a", at: 0 }
+//! 2: `token` would hold a borrow, so it must be `const`
+//? one report

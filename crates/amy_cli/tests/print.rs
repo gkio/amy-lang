@@ -133,3 +133,39 @@ fn writes_errors_in_order() {
     assert!(command.stdout(file.try_clone().unwrap()).stderr(file).status().unwrap().success());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "1\n2 is wrong\n3\n");
 }
+
+/// Input arrives whole from a pipe and from a file whose beginning another program has read. Output has what was printed
+/// before in front of it, and says at once if it cannot be written.
+#[test]
+fn copies_input_to_output() {
+    let code = "import { readInput, writeOutput } from \"fs\"
+        print(\"before\")
+        const text = try readInput()
+        try { try writeOutput(text) } catch (e) { printError(e.code); throw e }
+        print(\"after\")\n";
+    let text = "zeile ü\n".repeat(30000) + "no line break";
+    let expected = format!("before\n{text}after\n");
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("print_input.txt");
+    std::fs::write(&path, format!("skipped{text}")).unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    file.read_exact(&mut [0; 7]).unwrap();
+    let output = amy("from_file", code).stdin(file).output().unwrap();
+    assert!(output.stdout == expected.as_bytes(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let mut child = amy("from_pipe", code).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let sent = text.clone();
+    let writer = std::thread::spawn(move || input.write_all(sent.as_bytes()).unwrap());
+    assert!(child.wait_with_output().unwrap().stdout == expected.as_bytes());
+    writer.join().unwrap();
+
+    if cfg!(target_os = "linux") {
+        let full = std::fs::File::options().write(true).open("/dev/full").unwrap();
+        let output = amy("to_full", &code.replace("print(\"before\")", "")).stdin(Stdio::null()).stdout(full).output().unwrap();
+        // There was nothing to write.
+        assert!(output.stderr.starts_with(b"error cannot write"), "{}", String::from_utf8_lossy(&output.stderr));
+        let full = std::fs::File::options().write(true).open("/dev/full").unwrap();
+        let output = amy("to_full_text", code).stdin(std::fs::File::open(&path).unwrap()).stdout(full).output().unwrap();
+        assert!(output.stderr.starts_with(b"ENOSPC\n"), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}

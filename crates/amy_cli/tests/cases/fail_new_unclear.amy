@@ -1,0 +1,4 @@
+// Nothing says what goes through it.
+import { Channel } from "channels";
+const lines = new Channel(16);
+//! 3: cannot infer `T`

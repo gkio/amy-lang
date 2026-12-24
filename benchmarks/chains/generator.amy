@@ -1,0 +1,11 @@
+// 5 rounds over 10,000,000 items. For the other measurement, 1,000,000 rounds over 100.
+function* tripled(xs: i64[]): Generator<i64> { for (const x of xs) yield x * 3 }
+function* even(xs: i64[]): Generator<i64> { for (const x of tripled(xs)) if (x % 2 == 0) yield x }
+const xs: i64[] = []
+for (let i = 0; i < 10000000; i++) xs.push((i * 7919) & 0xFFFF)
+let total = 0
+for (let round = 0; round < 5; round++) {
+  xs[0] = round
+  for (const y of even(xs)) total += y
+}
+print(total)

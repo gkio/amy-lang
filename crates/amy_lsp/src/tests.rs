@@ -262,6 +262,9 @@ fn hover_shows_declarations() {
     hover("function say(text: string, times: i64 = 2) {}\nsa$0y(\"a\")", "function say(text: string, times: i64 = 2): void");
     hover("function first<T>(xs: T[]): ref T { return xs[0] }\nprint(fir$0st([1]))", "function first<T>(xs: T[]): ref T");
     hover("const word = \"a\"\nprint(word.len$0gth)", "string.length: i64");
+    hover("interface Shape { area(): f64 }\nfunction f<T extends Shape>(shape: T): f64 { return shape.ar$0ea() }", "Shape.area(): f64");
+    hover("interface Sha$0pe { area(): f64 }\nfunction f<T extends Shape>(shape: T) {}", "interface Shape");
+    hover("interface Shape { area(): f64 }\nfunction f$0<T extends Shape>(shape: T) {}", "function f<T extends Shape>(shape: T): void");
     hover("struct P { static new(n: i64): P { return {} } }\nfunction f(p: P) {}\nf(new P$0(1))", "struct P");
     hover("enum Color { Red, Green }\nprint(Color.Gre$0en)", "Color.Green = 1");
     hover("enum Color { Red, Green }\nprint(Col$0or.Green)", "enum Color");
@@ -271,7 +274,17 @@ fn hover_shows_declarations() {
     hover(&format!("{point}let p = Point.origin()\np.mo$0ve(1.0)"), "mut Point.move(by: f64): void");
     hover(&format!("{point}const p = Point.origin()\nprint(p.x$0)"), "Point.x: f64");
     hover("struct Box<T> { ite$0m: T }", "Box<T>.item: T");
+    hover("function* co$0unt(n: i64): Generator<i64> { yield n }", "function* count(n: i64): Generator<i64>");
+    hover("function* count(n: i64): Generator<i64> { yield n }\nfor (const n of cou$0nt(1)) print(n)", "function* count(n: i64): Generator<i64>");
+    hover("function* lines<T>(xs: T[]): Generator<T> throws { yield* xs; throw new Error(\"\") }\nfor (const n of try lin$0es([1])) print(n)", "function* lines<T>(xs: T[]): Generator<T> throws");
+    hover("struct Tree { left: Tree[], *walk(): Generator<i64> { for (const t of this.left) yield* t.wa$0lk() } }", "Tree.walk(): Generator<i64>");
+    hover("function* unused(xs: i64[]): Generator<i64> { for (const x of unused(xs)) { yield x$0 } }", "x: i64");
+    hover("function* one(): Generator<i64> { yie$0ld 1 }", "");
+    hover("for (const name of [\"a\"].values().map(s => s.length)) print(na$0me)", "name: i64");
+    hover("print([\"a\"].values().map(s => s$0.length).toArray())", "s: string");
     hover("const limit = 4\nfunction f(): i64 { return lim$0it }", "limit: i64");
+    hover("function made(): i64[] { return [1].map(x => x) }\nconst table = made()\nfunction f(): i64 { return tab$0le[0] }", "table: i64[]");
+    hover("function made(): i64[] { return [1].map(x => x) }\nconst tab$0le = made()\nfunction f(): i64 { return table[0] }", "table: i64[]");
 }
 
 /// `A | B`, and what tells its members apart.
@@ -396,7 +409,15 @@ fn completion_offers_members() {
     completes(&format!("{SHAPE}function f(s: Shape) {{ switch (s) {{ case Circle: print(1); default: s.$0 }} }}"), &["side"]);
     completes(&format!("{SHAPE}function f(s: Shape) {{ if (s instanceof Square) {{ s.$0 }} }}"), &["side"]);
     // The fields only when it is known which one it is.
-    assert!(offers(&format!("{SHAPE}function f(s: Shape) {{ s.$0 }}")).iter().all(|offer| offer["label"] == "toString"));
+    let mut others = offers(&format!("{SHAPE}function f(s: Shape) {{ s.$0 }}"));
+    others.retain(|offer| !["toString", "equals", "hash"].iter().any(|all| offer["label"] == *all));
+    assert!(others.is_empty(), "{others:?}");
+    let both = "struct A { x: i64\n get(): i64 { return 1 }\n own_() {} }\nstruct B { y: i64\n get(): i64 { return 2 } }\ntype AB = A | B\n";
+    completes(&format!("{both}function f(v: AB) {{ v.$0 }}"), &["get"]);
+    completes("interface Shape { area(): f64 }\nfunction f<T extends Shape>(shape: T) { shape.$0 }", &["area"]);
+    completes("function* count(n: i64): Generator<i64> { yield n }\ncount(3).$0", &["map", "filter", "take", "reduce", "toArray", "forEach"]);
+    completes("[1].values().map(x => x).$[f$0$]", &["filter", "forEach"]);
+    completes("[1].$0", &["values", "map"]);
     completes_nothing("unknown.$0");
     completes_nothing("const a = unknown()\na.$0");
 }

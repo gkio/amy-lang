@@ -55,14 +55,30 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - Both operands need the same type. A literal takes the type of the other side.
 - Integers wrap around on overflow. `/` rounds towards zero, and dividing by zero is a
   [panic](#panics).
+- Where that would be a mistake, `a.checkedAdd(b)` is null if there is no room for the result, and `a.saturatingAdd(b)` the largest or
+  smallest number of the type. The same goes for `Sub` and `Mul`.
 - Shifts use the amount modulo the width of the type.
+- `n.countOnes()` is how many bits are 1. `n.rotateLeft(places)` and `n.rotateRight(places)` let the bits that leave on one side come back
+  on the other, for any number of places.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
+- It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
+  they are the same one. A value that has something in it that cannot be compared, such as a `Map`, cannot be either.
+
+```ts
+struct Point { x: i64, y: i64 }
+const a: Point = { x: 1, y: 2 }
+print(a == { x: 1, y: 2 })             // true
+print([a].includes({ x: 1, y: 3 }))    // false
+```
 
 ```ts
 print(7 / 2)                     // 3
 print(7.0 / 2.0 > 3.0)           // true
 print((255 as u8) + 1)           // 0
+print((255 as u8).checkedAdd(1)) // null
+print((255 as u8).saturatingAdd(1)) // 255
+print((129 as u8).rotateLeft(1)) // 3
 if (1) print("one")              // error: expected bool, found integer
 ```
 
@@ -97,6 +113,58 @@ function sharpen() { weapons[0].damage = 9 }   // error: cannot change `weapons`
 There is one copy of such a table, inside the program. Using it takes no memory and no time to prepare, and nothing can
 change it or take it over. That is unlike JavaScript, where a function can change what is in a `const`. An array that no
 function uses and that is not exported is a variable like any other.
+
+### Taking values apart
+
+`{ }` gives names to fields and `[ ]` to the parts of a [tuple](#tuples), an array of a fixed length, or the key and value of a
+map in a loop. What is on the right is made once.
+
+```ts
+struct User { name: string, tags: string[], at: [i64, i64] }
+const user: User = { name: "Ann", tags: ["new"], at: [3, 4] }
+
+const { name, at: [x, y] } = user      // borrows the parts
+print(`${name} ${x} ${y}`)
+mut { tags: labels } = user            // `labels` can change the field
+labels.push("admin")
+
+let { tags } = user                    // moves this field out of `user`
+print(user.name)                       // the others are still there
+print(user.tags)                       // error: `user.tags` no longer has a value here
+```
+
+Every name follows the rules of a variable declared with the same word, so `const` borrows its part, `let` moves it and `mut`
+changes it in place. JavaScript copies a reference instead. Names can be left out, and `_` stands for a part that is not needed.
+There are no defaults, no `...others`, and no patterns as parameters. The length of a `T[]` is not known when compiling, so take
+its items with an index.
+
+### Constants made by functions
+
+If functions use a `const`, or it is exported or in a file that is imported, functions can make it as well. They run while the program is
+compiled, and the program has only the result:
+
+```ts
+function squares(): i64[] {
+  const all: i64[] = []
+  for (let i = 0; i < 4; i++) all.push(i * i)
+  return all
+}
+
+const table = squares()                        // [0, 1, 4, 9] is in the program
+function square(i: i64): i64 { return table[i] }
+print(square(3))                               // 9
+```
+
+- The functions are ordinary ones, with loops, recursion, arrays, structs, generators and arrow functions. Numbers behave as in
+  the program, down to the last bit: whole numbers wrap around, and an `f32` is rounded to an `f32`.
+- What reaches the outside does not run: printing, files, the clock, and all of C, which includes `sin` and the like. Neither do a
+  `drop` of your own, a type that contains itself, a `Map` and putting texts together. Texts can be stored, copied and passed on.
+- What would end the program is a mistake now: an index outside of an array, a division by zero, `panic`, and an error that
+  is thrown. `try f() catch 0` works as long as nothing is thrown.
+- They have to end within 10,000,000 steps, which takes about a second, and cannot call one another without end.
+- The result is made of numbers, `bool`, texts, enums, structs, arrays, `T | null` and `A | B`.
+
+If only the statements after it use a `const`, it is made when the program runs, and `const now = clock()` is fine there.
 
 Any other variable outside of functions belongs to the statements around it, and functions cannot see it.
 
@@ -199,6 +267,26 @@ add(2)
 print(sum)                       // 3
 ```
 
+A block after a call is one more argument, for functions that take a function without parameters:
+
+```ts
+function twice(label: string, run: () => void) {
+  print(label)
+  run()
+  run()
+}
+
+let count = 0
+twice("add") { count++ }         // the same as: twice("add", () => { count++ })
+print(count)                     // 2
+```
+
+- It works for a call that is a statement of its own, or one after `try`. The block has to begin in the same line. If there
+  is nothing in the parentheses, they can be left out: `row { ... }`.
+- It becomes the first parameter that is a function, wherever that is. So with `function row(body: () => void, gap: i64 = 8)`,
+  `row(4) { ... }` means `row(() => { ... }, 4)`.
+- It is an arrow function: `return` leaves the block, and `break` cannot leave it.
+
 The function that is called is compiled again for every arrow function, so that LLVM can build the one into the
 other. A loop with `map` or `reduce` is as fast as the same loop written by hand.
 
@@ -263,7 +351,8 @@ not allow it, the compiler makes a copy, and nobody can tell a copy of a text fr
 
 - `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.
 - `const b = a` borrows it instead.
-- `let b = a.items` moves a field out of `a`, and drops the rest of `a`, which cannot be used any more either.
+- `let b = a.items` moves a field out of `a`. The other fields can still be used, and are dropped when `a` ends. `a` as a whole
+  can be used again once the field has a new value.
 - A value cannot be moved out of an array item, something borrowed, or a value with a `drop` method.
 
 ```ts
@@ -308,7 +397,85 @@ function longer(a: string, b: string): ref string { return a.length > b.length ?
 print(longer("one", "three"))
 ```
 
-Borrows are kept in variables and never stored in fields or arrays.
+If what it was called with can be changed, so can the result, and the function says nothing about that:
+
+```ts
+extend<T> T[] { final(): ref T { return this[this.length - 1] } }
+const scores = [[1], [2]]
+scores.final().push(3)
+print(scores)                    // [[1], [2, 3]]
+const last = scores.final()
+print(scores.length)             // error: cannot use `scores` here
+last.push(4)
+```
+
+Borrows are kept in variables, and in the fields of a [`ref struct`](#structs-that-borrow). Arrays and other structs never
+have any.
+
+## Arrays of a fixed length
+
+`T[4]` has room for exactly four items, and stores them in place: in the variable, or in the struct that has it as a
+field. It needs no memory of its own.
+
+```ts
+struct Matrix { cells: f32[4] }
+
+let buffer: u8[4096]             // zeros
+buffer[7] = 65
+const unit: Matrix = { cells: [1, 0, 0, 1] }
+print(buffer.slice(6, 9))        // [0, 65, 0]
+print(unit.cells.length)         // 4
+```
+
+- Without a value, numbers are 0 and a `bool` is `false`. Of other types, all items have to be given.
+- An index that is known when the program is compiled is checked then: `buffer[4096]` is an error. Others are checked
+  when the program runs, as for any array.
+- It can be passed to whatever only reads a `T[]`, and has the methods that only read. It cannot grow or shrink, so
+  there is no `push`, and no `sort`, which works on the memory of an array.
+- `T[4]` and `T[5]` are different types. A function cannot be generic over the length; let it take a `T[]`.
+- As a whole, it moves like a struct. Give a function `mut cells: i64[8]` to have it fill one.
+
+**Several items at once.** Processors can calculate with a few numbers in one step. There is no type for that. A loop over a few items
+with one result for each of their places is enough, and gives the same numbers on every processor:
+
+```ts
+function sum(xs: f64[]): f64 {
+  let lanes: f64[8]
+  let i = 0
+  for (; i + 8 <= xs.length; i += 8) {
+    const part = xs.slice(i, i + 8)
+    for (let k = 0; k < 8; k++) lanes[k] += part[k]
+  }
+  let all = 0.0
+  for (const lane of lanes) all += lane
+  for (; i < xs.length; i++) all += xs[i]
+  return all
+}
+```
+
+With `f32`, this is more than ten times as fast as adding one after the other. The compiler cannot do it by itself, since floats added in
+another order give another result. For whole numbers it does, so a simple loop is fine. `amy build --cpu=native` uses all that this processor can do,
+and `--cpu=x86-64-v3` what those since about 2013 can. The program then does not run on older ones.
+
+One takes at most 64 KiB, a quarter of the stack of a [light task](#light-tasks). A program whose stack is full ends, and
+never writes past it. JavaScript has nothing like this: even a `Uint8Array` is an object with memory elsewhere.
+
+## Tuples
+
+`[string, i64]` is a value of exactly two parts, each with its own type. It is for returning a few things that need no names:
+
+```ts
+function divide(a: i64, b: i64): [i64, i64] { return [a / b, a % b] }
+const [whole, rest] = divide(17, 5)
+const pair: [string, i64] = ["Ann", 36]
+print(pair[1])                         // 36
+print(pair)                            // [Ann, 36]
+```
+
+- It needs no memory of its own, and moves, compares, prints and becomes JSON like a struct with these fields.
+- The index has to be a number that is written there: every part can have another type. A tuple has 2 to 16 parts.
+- Without a type, `[1, 2]` is an array and `[1, "a"]` is an error, so say `[i64, string]` where a tuple is meant. In JavaScript, both
+  are arrays.
 
 ## Structs
 
@@ -347,7 +514,7 @@ function insert(mut tree: Tree | null, name: string) {
 
 A tree owns its parts: one that goes away frees them, and `tree.left = null` frees that half. Nothing can be part of two
 trees, or of itself. A list can have any length. A tree that is more than some hundred thousand levels deep other than
-by the last of its fields runs out of stack when it is freed.
+by the last of its fields ends the program when it is freed, since [the stack is full](#panics).
 - A field can have a default, which stands in wherever the field is left out:
 
 ```ts
@@ -360,6 +527,41 @@ const nobody: Monster = {}       // error: `name` is missing
 
 A default is made of constants and is filled in when the program is compiled, so it costs no more than writing it out.
 It can use the constants of the file that has the struct, but no other field.
+
+### Structs that borrow
+
+The fields of a `ref struct` borrow what they are given, as parameters do. So a parser can hand out parts of a text
+without copying them:
+
+```ts
+ref struct Token { text: string, at: i64 }
+
+function firstWord(text: string): Token {
+  return { text: text.slice(0, text.indexOf(" ") ?? text.length), at: 0 }
+}
+
+let line = "let x = 1"
+const word = firstWord(line)
+print(word.text)                 // let
+line = ""                        // error: cannot change `line` here
+print(word.text)
+```
+
+As long as the token is used, what it was made from can neither change nor go away. As for what a function returns with
+`ref`, everything that the function borrowed counts.
+
+A `ref struct` can be a `const`, a parameter or a result, also with `| null`, and a field of another `ref struct`. Nothing
+can keep one for longer:
+
+```ts
+ref struct Token { text: string, at: i64 }
+const token: Token = { text: "let", at: 0 }
+const tokens = [token]           // error: a Token only borrows
+```
+
+So there are no arrays or maps of them, no `T` stands for one, no arrow function returns one, and `let` cannot hold one.
+Its numbers can be changed, but not what it borrows. A text is never copied to make this work: that would leave the copy
+without an owner. In JavaScript, an object can be kept anywhere, because the garbage collector keeps what it refers to.
 
 `extend` adds methods to any type:
 
@@ -447,11 +649,42 @@ for (const [name, age] of ages) ages.delete(name)   // error: cannot change `age
 | `map.size` | number of keys |
 | `map.set(key, value)` | adds the key, or replaces its value |
 | `map.get(key)` | borrows the value, or `null` |
+| `map.getOrInsert(key, value)` | borrows the value; if there is none, adds this one first |
 | `map.has(key)`, `map.delete(key)` | whether the key is there; `delete` removes it |
 | `map.forEach(f)`, `map.clear()` | call `f(value, key)` for every key; remove all |
 
-`new Map()` is enough where the type is known, as in `const ages: Map<string, i64> = new Map()`. What `get` returns, and
-the names in a loop, cannot be used to change a value yet: call `set`.
+`new Map()` is enough where the type is known, as in `const ages: Map<string, i64> = new Map()`. The arguments of `new` can say it
+too: `new Mutex(1)` is a `Mutex<i64>`.
+
+What `get` and `getOrInsert` return can be changed where it is, which looks for the key only once. While it is used for
+that, the map cannot be used, since adding a key can move the values. A key never changes.
+
+```ts
+struct Player { health: i64 }
+const players = new Map<string, Player>()
+players.set("Ann", { health: 10 })
+const ann = players.get("Ann")
+if (ann != null) ann.health -= 1                          // Ann has 9
+for (const [name, player] of players) player.health += 1  // and 10 again
+players.getOrInsert("Bo", { health: 5 }).health += 1      // Bo has 6
+
+const bo = players.getOrInsert("Bo", { health: 5 })
+players.delete("Bo")             // error: cannot use `players` here
+bo.health = 0
+```
+
+A key is a text, a whole number, a `bool` or an enum, or a struct, an array, a union or a `T | null` made of these. Two keys are
+the same if `==` says so:
+
+```ts
+struct Place { x: i64, y: i64 }
+const visits = new Map<Place, i64>()
+visits.getOrInsert({ x: 1, y: 2 }, 0) += 1
+print(visits.get({ x: 1, y: 2 }) ?? 0)    // 1
+```
+
+In JavaScript, that finds nothing, because it is another object. The map keeps a copy of each key. Numbers with a fraction
+cannot be in a key: `NaN` is not even equal to itself, so it would never be found again.
 
 ## Strings
 
@@ -551,10 +784,51 @@ print(shapes[0].radius)                       // error: this can be Circle or Sq
 - `extend Shape { ... }` adds methods to all of them. Such a method can change what is in `this`, but not make it a
   different `Shape`, since the call would not show that. A function with a `mut` parameter can.
 - If a member is a `type` as well, a first `switch` finds that, and a second one what it is.
+- A method that all members have can be called on the union: `shape.area()` calls that of whichever it is. It has to return the
+  same for all of them. One that takes over its value (`own`) needs a `switch` first.
 - A value takes as much memory as its largest member and a byte that says which it is, rounded up as for a struct.
 
 Unlike in TypeScript, the members keep their names while the program runs, so there is no need for a field like
 `kind: "circle"`.
+
+## Interfaces
+
+An `interface` lists methods. `T extends Shape` says that a type parameter can be any type that has them:
+
+```ts
+interface Shape { area(): f64 }
+struct Circle { radius: f64
+  area(): f64 { return 3.0 * this.radius * this.radius }
+}
+struct Square { side: f64
+  area(): f64 { return this.side * this.side }
+}
+
+function total<T extends Shape>(shapes: T[]): f64 {
+  let sum = 0.0
+  for (const shape of shapes) sum += shape.area()
+  return sum
+}
+
+type Either = Circle | Square
+const both: Either[] = [{ radius: 1.0 }, { side: 2.0 }]
+print(total([{ side: 3.0 } as Square]))    // 9
+print(total(both))                         // 7
+```
+
+- No type says which interfaces it has. As in TypeScript, having the methods is enough, also those of an `extend` block. A
+  union has them if each member does.
+- The methods have to take and return exactly what the interface says. If one changes what it is called on, the interface
+  says so with `mut`, as in `mut add(n: i64): void`; if one takes it over, with `own`. A method that only looks at its value fits both.
+  An interface method with `throws` also fits one that cannot fail.
+- If all type parameters of a function extend an interface, its body is checked where it is written, for all types at once. It can
+  use the methods of the interface, and otherwise move, lend and drop such values, but not compare or print them. Without
+  `extends`, a body is checked for each type it is used with, as before; `interface Any {}` asks for that check without
+  asking for a method. A function that takes a function is also only checked for the types it is used with.
+- The function is compiled for each type, so a call costs the same as one written for that type.
+- An interface is no type of its own, unlike in TypeScript: there is no `Shape[]`. For values of different types in one array,
+  list them: `type Either = Circle | Square`.
+- It has no fields, no type parameters and no `static` methods.
 
 ## Control flow
 
@@ -584,6 +858,41 @@ for (const word of ["if", "while", "x"]) {
 switch (Light.Red) { case Light.Red: print(1) }   // error: this `switch` has no `case` for Light.Yellow and Light.Green
 ```
 
+A `case` can also look inside the value, with the same [patterns](#taking-values-apart) as a declaration, and have a condition:
+
+```ts
+struct Leaf { value: i64 }
+struct Node { left: Tree, right: Tree }
+type Tree = Leaf | Node
+
+function sum(tree: Tree): i64 {
+  switch (tree) {
+    case Leaf { value } if (value < 0): return 0
+    case Leaf { value }: return value
+    case Node { left: Leaf { value: 1 }, right }: return 1 + sum(right)
+    case Node { left, right }: return sum(left) + sum(right)
+  }
+}
+
+function fizz(i: i64): string {
+  switch ([i % 3, i % 5]) {
+    case [0, 0]: return "FizzBuzz"
+    case [0, _]: return "Fizz"
+    case [_, 0]: return "Buzz"
+    default: return `${i}`
+  }
+}
+```
+
+- `Name { field }` asks for a type and names a field of it, `{ field: pattern }` looks into the field, `[a, b]` into a tuple. A number,
+  a text, `null`, a member of an enum or a constant asks for that value. `_` fits everything.
+- A name that starts with a small letter is new and borrows its part. Names of constants keep their meaning.
+- The cases are tried in order, but nothing is made or tested twice.
+- One with a condition may not run, so it does not count as the `case` for anything. The condition cannot change the value that the
+  `switch` looks at.
+- `error: this `switch` has no `case` for every `Node { left: Node, right: Node }`` names something that was forgotten, and a `case`
+  that can never run is an error as well.
+
 There has to be a `case` for everything that an enum, a `bool`, a `T | null` or one of several types can be, or a
 `default`. So a new member shows every place that has to handle it. A `break` can be written as the last statement of a
 `case`, where it changes nothing. `continue` goes on with the loop around the `switch`.
@@ -601,6 +910,73 @@ function describe<T>(value: T): string {
 
 The compiler repeats the body for every field, so each can have another type, and nothing is looked up while the program
 runs. For now, `break` and `continue` do not work directly in such a loop.
+
+### Generators
+
+A `function*` hands out values one after the other with `yield`. A `for...of` asks for them.
+
+```ts
+function* upTo(end: i64): Generator<i64> {
+  for (let i = 0; i < end; i++) yield i
+}
+
+struct Tree {
+  value: i64
+  left: Tree[] = []
+  right: Tree[] = []
+
+  *walk(): Generator<i64> {
+    for (const tree of this.left) yield* tree.walk()
+    yield this.value
+    for (const tree of this.right) yield* tree.walk()
+  }
+}
+
+for (const n of upTo(100)) {
+  if (n == 3) break
+  print(n)
+}
+const tree: Tree = { value: 2, left: [{ value: 1 }], right: [{ value: 3 }] }
+for (const n of tree.walk()) print(n)
+```
+
+`yield* other` hands on all values of another generator or of an array. The result type is always `Generator<T>`. `return` ends the
+generator, and takes no value.
+
+`break`, `continue`, `return` and errors in the loop do what they do in any other loop. If the loop ends early, the `yield` where the
+generator is does not come back: what the generator owns is freed, and nothing else in it runs. A `try` in the generator does not
+see the errors of the loop. The values are borrowed until the next round, unless they are plain data.
+
+**Different from JavaScript:** a generator is no object. It runs in the loop itself, so nothing is allocated, and it costs as much as
+a loop written by hand. There is no `next()`, it cannot be kept in a variable or passed on, and it only runs where something asks for
+its values:
+
+```ts
+function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i }
+const later = upTo(3)   // error: a generator and a chain only run when something asks for their values
+```
+
+A generator that goes through itself can only hand on the values with `yield*`, as `walk` does, and not change them on the way. The
+body of a loop over a generator can use and change the variables around it, but not give them away, and cannot return a borrow.
+
+### Chains
+
+`xs.values()` is the generator of the items of an array. On any generator, these can follow:
+
+| | |
+| --- | --- |
+| `map(f)`, `filter(test)`, `take(n)` | a step: another chain, which can go on or be looped over |
+| `toArray()`, `reduce(f, start)`, `forEach(f)` | goes through all values at once |
+
+```ts
+const names = ["ann", "bo", "christopher"]
+print(names.values().map(name => name.length).filter(n => n > 2).toArray())   // [3, 11]
+for (const name of names.values().filter(name => name.length == 2)) print(name)
+```
+
+Every value goes through all steps before the next one starts, and `take` ends the whole chain, as in JavaScript. So nothing is stored in
+between. `xs.map(f).filter(g)` on the array itself does all of the first step, and then all of the second, and makes an array for
+each. That is what it means in JavaScript too, so the compiler leaves it as it is.
 
 ## Errors
 
@@ -718,8 +1094,24 @@ error Index 3 is outside an array of length 3
 - An error that is caught and thrown again lists the calls of both times. After many times, only their number is given.
   `made at` says where it was made if that is another line than the `throw`.
 - Running out of memory, an array or a map that would be too large, and a failure while reporting another one are
-  reported with the message alone. A signal ends the program without a report, for example when functions call each
-  other so deeply that the stack is full.
+  reported with the message alone. A signal ends the program without a report, for example after an invalid access in
+  `unsafe`.
+- Functions that call each other so deeply that the stack is full are reported as well, and the program ends with 101:
+
+  ```text
+  error Too many calls inside of each other: the stack of 8 MB is full
+    main.amy:4:10
+    4 │ return depth(n - 1) + below.length
+      │        ^^^^^^^^^^^^
+
+    at depth  main.amy:4:10  130408 times
+    at main   main.amy:7:7
+  ```
+
+  The list has the functions that lead to themselves and what called these, and can lack what called those. What `atEnd`
+  was told to do is done, but if the stack got full while the program asked for memory, it may not get any. If that
+  stops it, or it takes more than 2 seconds or some 40 KB of stack, the message comes alone. With `--sanitize`, the
+  report is the one of the sanitizer. A thread that C started has none: there, a signal ends the program.
 - Colours are used if standard error is a terminal, unless `NO_COLOR` is set and not empty, or `TERM` is `dumb` or
   missing.
 - Characters that could give a terminal orders are written as in `\u{1b}`, and further lines of a message are indented.
@@ -766,6 +1158,7 @@ function wordsOfBoth(left: string, right: string): i64 throws {
 | `group.task(work)` | a [light task](#light-tasks), for what waits for a connection, another task or the clock |
 | `task.join()` | waits for the task and returns its result; each can be joined once, or not at all |
 | `group.cancel()` | asks all tasks of the group to stop, and theirs |
+| `group.limit(milliseconds)` | does the same once the time is over; see [below](#time-limits) |
 | `checkCancelled()` | fails with the code `CANCELLED` if this task should stop |
 
 `run` is for calculating, `thread` for calls that keep a thread waiting, and `task` for thousands of things that mostly
@@ -834,10 +1227,54 @@ keep all others waiting. If something takes long, start it with `group.thread` a
 others. `group.run` is not enough for that: if no thread is free, whoever joins calculates.
 
 A light task has a stack of 256 KiB, of which only what it used takes memory: a waiting one needs about 17 KB on macOS and
-5 KB on Linux. One that needs more than 256 KiB ends the program, as with any other thread. So does starting more than the
+5 KB on Linux. One that needs more than 256 KiB ends the program with [a report](#panics), as with any other thread. So does starting more than the
 system has room for. Linux allows about half as many waiting tasks as `/proc/sys/vm/max_map_count` says, which is 32,000
 or 500,000 on most computers. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library
 that keeps something for each thread does.
+
+### Time limits
+
+`limit` gives a group so many milliseconds from then on. That goes for its whole block, with all tasks in it and all that they wait for:
+
+```ts
+import { connectTo } from "net"
+import { Group } from "tasks"
+
+function ask(port: i64): string throws {
+  const group = new Group()
+  try group.limit(5000)
+  let socket = try connectTo(port)
+  try socket.write("hello")
+  let answer = ""
+  while (try socket.read(mut answer) > 0) {}
+  return answer
+}                                              // throws an error with the code TIMEOUT if this takes too long
+```
+
+- When the time is over, the group is cancelled. What waits in it ends with the code `CANCELLED`, and the block with `TIMEOUT`. So the
+  code tells the two apart: `CANCELLED` if someone else told this to stop, `TIMEOUT` if its own time was over.
+- If everything was done anyway, there is no error.
+- Calling it again begins again, for example after each line that arrived. The shorter one of a group and the one around it counts.
+- As with `cancel`, nothing stops by force: what calculates should call `checkCancelled()`.
+
+### Starting again
+
+`restart(work, most = 3, within = 5000)` calls `work` again when it fails. If it had to do so `most` times within so many milliseconds
+already, the error comes out instead:
+
+```ts
+import { serve } from "http"
+import { Group, restart } from "tasks"
+
+const group = new Group()
+try group.task(() => try restart(() => {
+  const server = try serve(8080)
+  try server.answer(request => ({ body: "Hello" }))
+}))
+```
+
+If the task should stop, `work` is not called again. Tasks that need each other belong to one group in `work`, and then begin again together.
+A panic is a mistake in the program and ends all of it, as everywhere.
 
 ### Channels
 
@@ -872,6 +1309,55 @@ while (true) {
 - `run` and `parallelMap` refuse functions that use a channel or a connection. The threads they share are for
   calculating, and all of them could end up waiting.
 - If all tasks wait for each other, the program hangs. Nothing finds that out.
+- Who waits for several things gives all of them ends of one channel, whose values say what happened, as in `type Event = Line | Tick`. If it is
+  full, those that send take turns, so one that always has something keeps no other out.
+
+### Shared values
+
+A value that several tasks change belongs to a `Mutex`, which lets one of them in at a time:
+
+```ts
+import { Mutex } from "shared"
+import { Group } from "tasks"
+
+const seen = new Mutex(new Map<string, i64>())
+{
+  const group = new Group()
+  for (let i = 0; i < 10; i++) group.task(() => seen.use(map => { map.set("a", (map.get("a") ?? 0) + 1) }))
+}
+print(seen.use(map => map.get("a") ?? 0))      // 10
+```
+
+`mutex.use(work)` waits until nobody else uses the value, calls `work` with it and returns the result.
+
+- There is no other way to the value, and it cannot leave `work`. To take something out of it, return a copy or a number.
+- The next one gets in however `work` ends, also with an error. The value is then as `work` left it.
+- `work` may wait, for example for a connection. Others that want the value wait as well, so keep it short.
+- Using a mutex inside of its own `use` ends the program with a message, because it would wait for itself.
+- Two tasks that each have what the other wants wait for ever. If one needs several, always take them in the same order.
+- Someone who just comes can be faster than those who wait. After a millisecond, those who wait come first.
+- Cancelling a group does not end this wait, as it does with `receive`: nobody has the value for long.
+- As with channels, `run` and `parallelMap` refuse functions that use a mutex.
+
+An `Atomic` is a number that each task changes in one step. It never waits, so every task can use it:
+
+```ts
+import { Atomic } from "shared"
+
+const done = new Atomic(0)
+print([1, 2, 3].parallelMap(x => { done.add(1); return x * 2 }))
+print(done.load())                             // 3
+```
+
+| | |
+| --- | --- |
+| `load()` | the number |
+| `store(value)` | another one |
+| `add(more)` | adds and returns what was there before; goes on at the other end if it gets too large |
+| `exchange(value)` | stores a number and returns the one from before |
+
+All tasks see all changes of all atomics in the same order. In JavaScript, `Atomics` does this for shared arrays, which nothing
+protects otherwise. A constant that functions use cannot be either of the two, since it is made while compiling: pass it to them.
 
 ### Connections
 
@@ -886,7 +1372,7 @@ while (true) {
 | `socket.write(text)` | sends all of it, and waits if the other side is slow |
 | `socket.finish()` | tells the other side that nothing more comes |
 
-There are no time limits yet. To end waiting, cancel the group, for example from a task that sleeps first.
+To wait only for so long, give the group a [limit](#time-limits).
 
 ### How many threads
 
@@ -904,9 +1390,30 @@ extern function getpid(): i32
 unsafe { print(getpid() > 0) }
 ```
 
-C functions can take and return numbers and pointers, but not structs.
-Amy stores the largest fields of a struct first, whatever their order in the source. C keeps the order in
-the source, so a struct that C reads through a pointer needs its fields sorted from large to small.
+C functions can take and return numbers, pointers and the structs of the next section.
+
+### Structs of C
+
+Amy stores the largest fields of a struct first, whatever their order in the source. An `extern struct` keeps its fields
+where C has them, so C can take one, return one, and read it through a pointer:
+
+```ts
+extern struct Division { quotient: i32, rest: i32 }           // what C calls `div_t`
+extern function div(a: i32, b: i32): Division
+
+unsafe {
+  const { quotient, rest } = div(47, 10)
+  print(`${quotient} rest ${rest}`)                           // 4 rest 7
+}
+```
+
+- Its fields can be numbers, `bool`, pointers, other structs of this kind, and arrays of a fixed length of all these. Not
+  an enum, which is one byte here and usually four in C.
+- C gets a copy. For a parameter `mut p: Point`, it gets the address instead, as for `Point *p`.
+- In Amy, it is a struct like any other: it can have methods, be compared, and be the key of a map. It cannot have a
+  `drop` or type parameters, and it takes more room than others if its fields leave gaps.
+- Bit fields, `union`, and structs that C has `packed` or aligned do not exist here. Nothing compares the declaration with
+  the one in C: a wrong one reads memory that means nothing.
 
 ### Any number of arguments
 
@@ -961,6 +1468,33 @@ unsafe {
   checks that both threads do not use the same data at the same time. Whether the function may wait or allocate is up to
   the library: one that fills a sound buffer must do neither.
 
+### Functions with a name for C
+
+An `extern` function that is written here is one that C can call by its name:
+
+```ts
+extern struct Point { x: i32, y: i32 }
+extern function turned(p: Point): Point { return { x: -p.y, y: p.x } }
+
+print(turned({ x: 3, y: 4 }).x)                               // -4: here it is a function like any other
+```
+
+It takes and returns what C functions can, without `mut`, says what it returns, and cannot fail: C does not know errors. A
+program has one function of each name, together with the C library. What is said above about threads counts here too.
+
+`amy build --library shapes.amy` makes `libshapes.so`, or `libshapes.dylib` on macOS, with all functions of this kind in
+that file and those it imports. Programs link with it or load it later. A library has no statements that run, only
+constants. A panic in it ends the whole program. There is no header yet: declare the functions in C yourself.
+
+### Other names for C functions
+
+After `as` comes the name that this file uses. One function of C can be declared several times this way, with different types:
+
+```ts
+extern function objc_msgSend as sendText(to: Ptr<u8>, what: Ptr<u8>, text: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as sendNumber(to: Ptr<u8>, what: Ptr<u8>, number: f64): void
+```
+
 ### Libraries
 
 A file says which library its `extern` functions are in, besides the C library:
@@ -986,7 +1520,26 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 `value.toString()`.
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
-`readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`.
+`readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`. `readInput(): string throws`
+returns all of standard input once nobody can write to it any more. `writeOutput(text) throws` writes a text as it is, without a line
+break and without copying it first, and fails at once if that does not work. `print` only says so at the end of the program.
+
+A file that may be too large to have all of it in memory can be read in pieces:
+
+```ts
+import { openFile } from "fs"
+
+let file = try openFile("access.log")
+let piece = ""
+let lines = 0
+while (try file.read(mut piece) > 0) {
+  for (const byte of piece.bytes()) if (byte == "\n") lines++
+  piece.clear()
+}
+```
+
+`file.read(mut text)` adds up to 64 KiB to the end of `text` and returns how many bytes, or 0 at the end of the file. A piece can end in the
+middle of a line, or of a character that needs several bytes. The file is closed when its owner goes away.
 
 `JSON.parse(text)` and `JSON.stringify(value)`, also available everywhere:
 
@@ -1062,6 +1615,7 @@ and only shown as `…`. It never calls a `format` of the program.
 | `exp(x)`, `log(x)` | the natural logarithm |
 | `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)` | |
 | `min(a, b)`, `max(a, b)` | |
+| `fma(x, y, z)` | `x * y + z`, rounded once instead of twice; nothing else in a program is ever joined like that |
 
 - They are the functions of the C library of the system, so the last digit can differ between systems. `sqrt`, `floor`,
   `ceil`, `round`, `abs`, `min` and `max` are exact everywhere.
@@ -1182,7 +1736,7 @@ try server.answer(request => {
 | | |
 | --- | --- |
 | `serve(port, address = "127.0.0.1")` | a server; fails if it cannot listen there, with `EADDRINUSE` if the port is taken; `"0.0.0.0"` lets other computers connect |
-| `server.answer(handler)` | answers every request with what `handler` returns for it, many at the same time |
+| `server.answer(handler, patience = 60000)` | answers every request with what `handler` returns for it, many at the same time |
 | `server.next()` | waits for the next request from any connection |
 | `server.respond(request, body, status = 200, type = "text/plain; charset=utf-8")` | answers it |
 | `request.method()`, `.path()`, `.query()`, `.body()` | borrow parts of the request, as they were sent |
@@ -1192,18 +1746,19 @@ There are two ways to answer, and a program uses one of them:
 
 - **`answer` serves many requests at the same time.** Each connection has a [light task](#light-tasks), so a handler
   that waits, for example for another server, keeps nobody else waiting. The rules for tasks hold: handlers can read
-  what is around them but not change it, and tell another task through a channel instead. A handler returns
+  what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values). A handler returns
   `body` and, if they are not `200` and plain text, `status` and `type`. If it fails, the error is printed and the
   answer has the status 500. `answer` goes on until the group of its task is cancelled. Then it finishes the answers that
-  handlers are busy with, and closes the connections.
+  handlers are busy with, and closes the connections. A client has `patience` milliseconds for its next request, or for
+  64 KiB of a longer one, and as long to take as much of an answer. Then its connection is closed, so silent ones do not keep others out.
 - **`next` and `respond` handle one request after the other**, on one thread for all connections. The program can keep
   what it knows in ordinary variables, but nobody else gets an answer meanwhile. A request that gets no answer before
   the next call of `next` is answered with status 500.
 
 Either way, connections stay open between requests, and the answers on one of them have the order of its requests. If
 there are too many open files, new connections wait until others end. The server refuses malformed requests, bodies
-over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. It does not have time limits, other
-headers in answers or HTTPS yet, so do not put it on the internet without another server in front.
+over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. `next` has no time limits. There are no other
+headers in answers and no HTTPS yet, so do not put it on the internet without another server in front.
 
 ## Tests
 
@@ -1240,7 +1795,7 @@ written, and a test can use the variables around it and change them. `t` cannot 
 
 | | |
 | --- | --- |
-| `t.is(actual, expected)` | checks that `actual == expected`; does not compile for types without `==`, such as arrays and structs |
+| `t.is(actual, expected)` | checks that `actual == expected`; does not compile for types without `==`, such as `Map` |
 | `t.ok(condition)` | checks that a `bool` is true |
 
 A failed check does not end its test, unlike in most languages: Amy cannot leave a function from inside another one. Of each test,
@@ -1271,7 +1826,6 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 
 ## Not implemented
 
-These do not exist yet: sets, comparing whole structs or arrays,
-destructuring, `finally`, tasks without a group, waiting for one of several channels, HTTP requests to others, regular expressions, a formatter and a package manager.
+These do not exist yet: sets, `finally`, tasks without a group, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

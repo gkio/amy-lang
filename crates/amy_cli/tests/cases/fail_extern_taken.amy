@@ -1,0 +1,2 @@
+extern function strlen(text: Ptr<u8>): i64 { return 0 }
+//! 1: there is a `strlen` for C already, and a program can only have one; choose another name

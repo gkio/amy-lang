@@ -12,7 +12,7 @@ function f2() { const a: Shape = { size: 1.0 } }
 function f3() { const a: Flat = { side: 1.0 } }
 function f4() { const a: Real = 1 }
 function f5() { const a: Few = { a: 1 } }
-function f6() { print(circle() == circle()) }
+function f6() { print(circle() < circle()) }
 function f7() { print(circle()) }
 //! 10: expected Shape, found string
 //! 11: nothing in Shape has exactly these fields

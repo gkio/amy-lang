@@ -1,0 +1,11 @@
+interface Source { each(f: (n: i64) => void): void }
+struct Other { of: i64
+  each(f: (n: f64) => void) { f(1.5) } }
+struct Fine { of: i64
+  each(f: (n: i64) => void) { f(1) } }
+function all<T extends Source>(s: T): i64 { let sum = 0; s.each(n => { sum += n }); return sum }
+function wrong<T extends Source>(s: T) { s.each((n: string) => {}) }
+function use1() { print(all({ of: 4 } as Other)) }
+function use2() { print(all({ of: 4 } as Fine)) }
+//! 7: expected i64, found string
+//! 8: Other cannot be the `T` that extends `Source`: its `each(f: (f64) => void): void` is not `each(f: (i64) => void): void`

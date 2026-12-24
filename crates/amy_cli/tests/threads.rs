@@ -114,6 +114,18 @@ fn light_tasks() {
     try_schedules("light", &["1"]);
 }
 
+/// One at a time gets into a mutex, also if it waits there, and an atomic counts everything.
+#[test]
+fn shared_values() {
+    try_schedules("shared", &["1"]);
+}
+
+/// A group whose time is over ends early, once, and says so. One that ends in time forgets its limit.
+#[test]
+fn time_limits() {
+    try_schedules("limits", &["1"]);
+}
+
 /// Connections of a program with itself, also with one thread for all light tasks. Silent ones keep nobody waiting.
 #[test]
 fn connections() {

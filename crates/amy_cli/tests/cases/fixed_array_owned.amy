@@ -1,0 +1,28 @@
+struct Noisy { id: i64, mut drop() { print(`drop ${this.id}`) } }
+function make(id: i64): Noisy { return { id } }
+function run() {
+  const three: Noisy[3] = [make(1), make(2), make(3)]
+  three[1] = make(20)
+  print(three.length)
+  const moved = three
+  print(moved[0].id)
+}
+run()
+//= drop 2
+//= 3
+//= 1
+//= drop 1
+//= drop 20
+//= drop 3
+const texts: string[2] = ["a text that needs memory of its own", "b"]
+texts[1] = texts[0]
+print(texts[1].length + texts[0].length)
+//= 70
+const maybe: (string | null)[2] = [null, "x"]
+print(maybe[0] ?? "none")
+//= none
+const map = new Map<string, i64[2]>()
+map.set("a", [1, 2])
+const found = map.get("a")
+if (found != null) print(found[1])
+//= 2

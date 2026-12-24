@@ -256,9 +256,10 @@ extend<K, V> Map<K, V> {
     let count = 0;
     for (let i = this._next(0); this._holds(i) && count < ITEMS && !to.full; i = this._next(i + 1)) {
       to._next(count, " ");
-      this._keyAt(i)._show(mut to);
+      const entry = this._entryAt(i);
+      entry.key._show(mut to);
       to._write(": ");
-      this._valueAt(i)._show(mut to);
+      entry.value._show(mut to);
       count++;
     }
     to._more(count, " ", this.size - count);

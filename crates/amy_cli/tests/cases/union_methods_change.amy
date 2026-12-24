@@ -1,0 +1,10 @@
+struct A { x: i64, add(n: i64) { this.x += n } get(): i64 { return this.x } }
+struct B { y: i64, add(n: i64) { this.y -= n } get(): i64 { return this.y } }
+type AB = A | B
+struct C { z: i64, add(n: i64) { this.z = n } get(): i64 { return this.z } }
+type ABC = AB | C
+const b: AB = { y: 2 }
+const all: ABC[] = [b, { z: 3 }]
+for (const v of all) v.add(10)
+print(all.map(v => v.get()))
+//= [-8, 10]

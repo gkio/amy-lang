@@ -25,6 +25,10 @@ const CALLS: [&str; 21] = ["", "malloc", "calloc", "realloc", "free", "memcpy", 
 pub const OBSERVED: &[&str] = &["malloc", "calloc", "realloc", "free", "read", "write", "writev", "recv", "send", "accept", "poll", "sleep", "usleep", "nanosleep", "pthread_create", "pthread_join", "pthread_mutex_lock", "pthread_mutex_unlock", "pthread_cond_wait", "exit", "_exit",
     #[cfg(target_os = "macos")]
     "kevent",
+    #[cfg(target_os = "macos")]
+    "pthread_cond_timedwait_relative_np",
+    #[cfg(not(target_os = "macos"))]
+    "pthread_cond_timedwait",
     #[cfg(not(target_os = "macos"))]
     "epoll_wait",
     #[cfg(not(target_os = "macos"))]

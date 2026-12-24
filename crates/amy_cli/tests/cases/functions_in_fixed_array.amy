@@ -1,0 +1,6 @@
+function one(): i64 { return 1 }
+const table: (() => i64)[3] = [one, () => 2, one]
+let sum = 0
+for (const f of table) sum += f()
+print(sum)
+//= 4

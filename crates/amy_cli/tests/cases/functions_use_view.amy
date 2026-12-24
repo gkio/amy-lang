@@ -1,0 +1,10 @@
+ref struct View { item: i64[], n: i64 }
+function view(xs: i64[]): View { return { item: xs, n: 1 } }
+const xs = [1, 2]
+const v = view(xs)
+function twice(f: () => i64): i64 { return f() + f() }
+print(twice(() => v.item[1] + v.n))
+//= 6
+const local = () => v.item[0]
+print(local())
+//= 1

@@ -25,6 +25,7 @@ const USAGE: &str = "usage:
                                    without optimizing, to start sooner
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
   amy build <file.amy> [-o <out>]  compile to a native binary
+  amy build --library <file.amy>   compile to a library for C, with the `extern` functions written there
   amy ir <file.amy>                print the generated LLVM IR
   amy profile help                 say what a program spends time and memory on, as JSON for coding agents
   amy lsp                          answer an editor on standard input and output
@@ -32,6 +33,8 @@ const USAGE: &str = "usage:
   --sanitize, right after the command, makes the program report invalid memory accesses and
   memory it never freed. It runs slower and is meant for testing `unsafe` code.
   --sanitize=thread makes it report memory that several threads use at once while one changes it.
+  --cpu=native, right after `build`, uses all that this processor can do, and --cpu=x86-64-v3 what processors of
+  that kind can. The program does not run on older ones. Without it, it runs on every one.
 ";
 
 fn main() -> ExitCode {
@@ -46,6 +49,15 @@ fn main() -> ExitCode {
     if mode != Mode::Fast {
         args.remove(1);
     }
+    // Not for `run`: a folder with kept programs can be shared with a machine that has another processor.
+    let cpu = args.get(1).filter(|_| args[0] == "build").and_then(|arg| arg.strip_prefix("--cpu=")).filter(|name| !name.is_empty());
+    if cpu.is_some() {
+        args.remove(1);
+    }
+    let library = args.get(1) == Some(&"--library") && args[0] == "build";
+    if library {
+        args.remove(1);
+    }
     // For programs that are compiled more often than they run for long.
     let soon = if mode == Mode::Fast { Mode::Quick } else { mode };
     let result = match args[..] {
@@ -57,8 +69,8 @@ fn main() -> ExitCode {
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
         ["test"] => amy_test_runner::test(None, soon),
         ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
-        ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
-        ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["build", file] => build(file, mode, cpu, library, &output(file, library)).map(|()| ExitCode::SUCCESS),
+        ["build", file, "-o", output] => build(file, mode, cpu, library, Path::new(output)).map(|()| ExitCode::SUCCESS),
         ["profile", ref rest @ ..] => Ok(amy_profiler::main(rest)),
         ["lsp"] | ["lsp", "--stdio"] => Ok(amy_lsp::serve()),
         // Not for people: one of the processes that work for the one above.
@@ -88,9 +100,25 @@ fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, Strin
     on_big_stack(|| amy_driver::compile(Input::File(file), mode, loads))
 }
 
-fn build(file: &str, mode: Mode, output: &Path) -> Result<(), String> {
-    let Generated { ir, libraries, .. } = compile(file, mode, &mut Vec::new())?;
-    clang::finish(clang::start(&mut clang::command(mode), output, &libraries)?, &ir)
+/// Next to `file`, with the name that the system expects.
+fn output(file: &str, library: bool) -> PathBuf {
+    let path = Path::new(file).with_extension("");
+    match path.file_name() {
+        Some(name) if library => path.with_file_name(format!("lib{}.{}", name.display(), std::env::consts::DLL_EXTENSION)),
+        _ => path,
+    }
+}
+
+fn build(file: &str, mode: Mode, cpu: Option<&str>, library: bool, output: &Path) -> Result<(), String> {
+    let (compiled, mut clang) = if library {
+        (on_big_stack(|| amy_driver::compile_library(file, mode))?, clang::library(mode, output))
+    } else {
+        (compile(file, mode, &mut Vec::new())?, clang::command(mode))
+    };
+    let Generated { ir, libraries, .. } = compiled;
+    // On ARM, `-march` takes the version of the architecture.
+    clang.args(cpu.map(|name| format!("{}={name}", if cfg!(target_arch = "aarch64") { "-mcpu" } else { "-march" })));
+    clang::finish(clang::start(&mut clang, output, &libraries)?, &ir)
 }
 
 fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String> {

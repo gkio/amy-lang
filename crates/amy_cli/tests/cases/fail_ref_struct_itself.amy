@@ -1,0 +1,5 @@
+ref struct Token { text: string, at: i64 }
+ref struct Scope { up: Scope | null }
+const scope: Scope = { up: null }
+//! 2: `Scope` contains itself, which takes memory of its own, and a `ref struct` has none
+//? one report

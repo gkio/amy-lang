@@ -1,0 +1,49 @@
+// What a pattern cannot do, and what it leaves behind.
+struct Loud { text: string
+  mut drop() {}
+}
+struct Pair { left: string[], right: string[], n: i64 }
+struct Held { list: string[]
+  mut drop() {}
+}
+function pair(): Pair { return { left: ["l"], right: ["r"], n: 1 } }
+function eat(own list: string[]) {}
+
+function noField() { const { lefty } = pair() }
+function noTuple() { const [a] = pair() }
+function noParts() { const [a, b] = 5 }
+function noLength(list: i64[]) { const [a, b] = list }
+function tooMany() { const [a, b, c] = [1, 2] as [i64, i64] }
+function constant() { const { n } = pair(); n = 2 }
+function borrowed(p: Pair) { let { left } = p }
+function item(all: Pair[]) { let { left } = all[0] }
+function hasDrop(own held: Held) { let { list } = held }
+function gone() { let p = pair(); let { left } = p; print(p.left) }
+function notWhole() { let p = pair(); let { left } = p; let q = p; print(q.n) }
+function inUse() { let p = pair(); const { left } = p; p.left = []; print(left) }
+function again() { let p = pair(); for (let i = 0; i < 2; i++) eat(p.left); print(p.n) }
+function twice() { let { left, left: same } = pair() }
+function nothing() { let [a, b] = [1, null] }
+
+const { n } = pair()
+function early(): i64 { return n }
+
+noField(); noTuple(); noParts(); noLength([1]); tooMany(); constant(); borrowed(pair()); item([pair()])
+hasDrop({ list: [] }); gone(); notWhole(); inUse(); again(); twice(); nothing(); early()
+
+//! 12: Pair has no field `lefty`
+//! 13: Pair is no tuple; name its fields, as in `const { x, y }`
+//! 14: i64 has no parts, as it is no tuple
+//! 15: nothing says how long this array is, so its items have no names here; write `const first = xs[0]`
+//! 16: [i64, i64] has 2 parts, not 3
+//! 17: cannot change `n`; declare it with `let`
+//! 18: `p` only borrows its value; declare the parameter `own` to take it over
+//! 19: this value is part of a larger one and cannot be moved out of it; `const` borrows it
+//! 20: this value is part of a larger one and cannot be moved out of it
+//! 21: `p.left` no longer has a value here
+//! 22: `p` is no longer whole here, without `p.left`
+//! 23: cannot change `p` here
+//! 24: `p.left` is moved inside a loop, so the next round would not have it
+//! 25: `left` no longer has a value here
+//! 26: `null` alone does not say what else this could be; write the type of the tuple
+//! 29: `n` is not defined here: it is no constant, so only the statements after it can use it

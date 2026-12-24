@@ -1,0 +1,9 @@
+struct A { x: i64, get(): i64 { return this.x } }
+struct B { y: i64, get(): i64 { return this.y * 10 } }
+struct C { z: i64, get(): i64 { return this.z * 100 } }
+type AB = A | B
+type ABC = AB | C
+const b: AB = { y: 2 }
+const all: ABC[] = [b, { z: 3 }]
+print(all.map(v => v.get()))
+//= [20, 300]

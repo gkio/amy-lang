@@ -3,12 +3,12 @@
 //! A number or a text is checked again at every use, as if it stood there. An array or a struct made of constants is
 //! a table: it exists once, in memory that nothing can change, and every use borrows it. In the file being run, one
 //! that no function uses is a variable like any other, so the statements there can change it or give it away.
-use super::{node, Checker, Constant, Entry, Frame, Group, Implied, Item};
+use super::{node, Checker, Constant, Entry, Frame, Group, Implied, Item, Loaded};
 use amy_ast::*;
+use amy_hir::{E, K};
 use amy_ast::intern::{Name, Set};
 use amy_common::pool::Id;
 use amy_common::source::{err, Diag, Res, Span};
-use amy_hir::{E, K};
 use amy_hir::types::{Ty, NEVER, T, VOID};
 
 /// What a constant can be.
@@ -19,36 +19,96 @@ pub(super) enum Kind {
     Table,
 }
 
+/// What constants are computed with.
+#[derive(Clone, Copy)]
+pub(super) enum Number {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+}
+
+impl Number {
+    fn of(k: &K) -> Option<Number> {
+        match k {
+            K::Int(n) => Some(Number::Int(*n)),
+            K::Float(n) => Some(Number::Float(*n)),
+            K::Bool(b) => Some(Number::Bool(*b)),
+            _ => None,
+        }
+    }
+}
+
+impl From<Number> for K {
+    fn from(n: Number) -> K {
+        match n {
+            Number::Int(n) => K::Int(n),
+            Number::Float(n) => K::Float(n),
+            Number::Bool(b) => K::Bool(b),
+        }
+    }
+}
+
 impl<'a> Checker<'a> {
     /// Finds the constants among the statements of the current module, which is or is not the file to run.
     pub(super) fn declare_constants(&mut self, runs: bool) {
         let m = &self.modules[self.module].module;
         for stmt in &m.main {
-            let (name, problem) = match stmt.kind {
-                StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } => match self.constancy(value) {
-                    Ok(kind) => {
-                        // Only what stands in a place can be compared with `null` first and used afterwards.
-                        let kind = if ty.is_some_and(|ty| self.has_choices(ty)) { Kind::Table } else { kind };
-                        let (name, at) = self.declared(name);
-                        self.define(name, Item::Const(self.constants.len()), m.exported.contains(&name), stmt.span);
-                        self.constants.push(Constant { name, at, span: stmt.span, module: self.module, ty, value, kind, table: None });
-                        continue;
-                    }
-                    Err(problem) => (Some(self.declared(name).0), Some(problem)),
-                },
-                StmtKind::Let { name, .. } => (Some(self.declared(name).0), None),
-                _ => (None, None),
-            };
-            let msg = match name {
-                Some(name) if m.exported.contains(&name) => format!("`{name}` can only be exported if it is made of numbers, text and other constants"),
-                _ if !runs => "only the file being run can have top-level statements, except for constants".into(),
-                _ => continue,
-            };
-            self.errors.push(Diag { span: stmt.span, msg, note: problem });
+            if let StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } = stmt.kind {
+                let kind = self.constancy(value);
+                // Whoever uses it does not wait for the statements around it, so functions make it while compiling.
+                let shared = !runs || m.exported.contains(&self.declared(name).0) || self.implied.contains(&Implied::Table(stmt.span));
+                if kind.is_ok() || shared {
+                    // Only what stands in a place can be compared with `null` first and used afterwards.
+                    let in_place = ty.is_some_and(|ty| self.has_choices(ty));
+                    self.declare_constant(stmt, if in_place { Kind::Table } else { kind.unwrap_or(Kind::Table) }, kind.is_err());
+                    continue;
+                }
+            }
             if !runs {
+                self.errors.push(Diag::new(stmt.span, "only the file being run can have top-level statements, except for constants"));
                 return;
             }
         }
+    }
+
+    /// Declares the one in `stmt`. `runs` tells whether functions have to run to make it.
+    pub(super) fn declare_constant(&mut self, stmt: &Stmt, kind: Kind, runs: bool) -> usize {
+        let StmtKind::Let { name, ty, init: Some(value), .. } = stmt.kind else { unreachable!("a constant has a value") };
+        let (name, at) = self.declared(name);
+        let exported = self.modules[self.module].module.exported.contains(&name);
+        self.define(name, Item::Const(self.constants.len()), exported, stmt.span);
+        self.constants.push(Constant { name, at, span: stmt.span, module: self.module, ty, value, kind, runs, table: None });
+        self.constants.len() - 1
+    }
+
+    /// Declares a `const` of the current module that functions use, but have to make first.
+    pub(super) fn declare_made(&mut self, name: Name) -> Option<usize> {
+        let module: &'a Loaded = self.modules[self.module];
+        let named = |stmt: &&Stmt| matches!(stmt.kind, StmtKind::Let { bind: Bind::Const, name: other, init: Some(_), .. } if self.declared(other).0 == name);
+        let stmt = module.module.main.iter().find(named)?;
+        // The next attempt knows this from the start. This one goes on, to find all of them at once.
+        self.imply(Implied::Table(stmt.span));
+        Some(self.declare_constant(stmt, Kind::Table, true))
+    }
+
+    /// Whether `name` is one of those in a pattern.
+    fn declares(&self, pattern: Id<Expr>, name: Name) -> bool {
+        match self.ast().exprs[pattern].kind {
+            ExprKind::Object(fields) => self.ast().fields[fields].iter().any(|(_, part)| self.declares(*part, name)),
+            ExprKind::Array(parts) => parts.ids().any(|part| self.declares(part, name)),
+            _ => self.declared(pattern).0 == name,
+        }
+    }
+
+    /// The value of something that nothing here declares yet.
+    pub(super) fn use_undeclared(&mut self, name: Name, span: Span) -> Res<E> {
+        if let Some(constant) = self.declare_made(name) {
+            return self.use_constant(constant, span);
+        }
+        let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: part, .. } | StmtKind::Unpack { pattern: part, .. } if self.declares(part, name));
+        let is_later = self.modules[self.module].module.main.iter().any(variable);
+        let more = if is_later { " here: it is no constant, so only the statements after it can use it" } else { "" };
+        err(span, format!("`{name}` is not defined{more}"))
     }
 
     /// Whether a value of this type can be one of several: `T | null`, or a `type`.
@@ -65,7 +125,10 @@ impl<'a> Checker<'a> {
         // In a part of a file, all of them are tables: what the other parts do with them does not show there.
         let variables: Set<usize> = entries.iter().filter(|entry| entry.is_whole()).map(|entry| entry.file).collect();
         for id in first..self.constants.len() {
-            let Constant { module, span, kind, name, .. } = self.constants[id];
+            let Constant { module, span, kind, name, runs, .. } = self.constants[id];
+            if runs {
+                continue;
+            }
             let checked = if kind != Kind::Table {
                 self.f = Frame::new(VOID);
                 self.constant(id).and_then(|value| self.finish(Vec::new(), value)).err()
@@ -79,11 +142,11 @@ impl<'a> Checker<'a> {
     }
 
     /// What `id` is, if it always has the same value. Otherwise the part of it that is in the way.
-    fn constancy(&self, id: Id<Expr>) -> Result<Kind, (Span, &'static str)> {
+    fn constancy(&self, id: Id<Expr>) -> Result<Kind, Span> {
         let Expr { kind, span } = self.ast().exprs[id];
         let number = |id| match self.constancy(id)? {
             Kind::Number => Ok(Kind::Number),
-            _ => Err((self.ast().exprs[id].span, "only numbers can be combined here")),
+            _ => Err(span),
         };
         match kind {
             ExprKind::Str(_) => Ok(Kind::Text),
@@ -94,18 +157,17 @@ impl<'a> Checker<'a> {
             ExprKind::Object(fields) => self.ast().fields[fields].iter().try_for_each(|(_, value)| self.part(*value)).map(|()| Kind::Table),
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(Item::Const(id)) if self.constants[id].kind != Kind::Table => Ok(self.constants[id].kind),
-                Some(Item::Const(_)) => Err((span, "write it out here; only constant numbers and texts can be used by name")),
-                _ => Err((span, "this is not a constant from above or from another file")),
+                _ => Err(span),
             },
             ExprKind::Member(base, _) if matches!(self.ast().exprs[base].kind, ExprKind::Ident(name) if matches!(self.lookup(name), Some(Item::Enum(_)))) => {
                 Ok(Kind::Number)
             }
-            _ => Err((span, "this is only known when the program runs")),
+            _ => Err(span),
         }
     }
 
     /// Whether `id` can be an item or a field in a constant.
-    fn part(&self, id: Id<Expr>) -> Result<(), (Span, &'static str)> {
+    fn part(&self, id: Id<Expr>) -> Result<(), Span> {
         if let ExprKind::Null = self.ast().exprs[id].kind { Ok(()) } else { self.constancy(id).map(|_| ()) }
     }
 
@@ -116,18 +178,23 @@ impl<'a> Checker<'a> {
             let value = self.constant(id)?;
             return Ok(node(value.k, value.ty, span));
         }
-        if self.question.is_some() && self.constants[id].table.is_none() {
-            // There is no next attempt, and the statements around it are done with it.
+        if self.making.contains(&id) {
+            return err(span, format!("`{name}` would need itself"));
+        }
+        if self.constants[id].table.is_none() {
+            // The next attempt knows that something besides the statements around it uses this one. A question has none.
+            if self.question.is_none() && !self.constants[id].runs {
+                self.imply(Implied::Table(declared));
+            }
             let made = self.table(id);
             self.go_on(made, ())?;
         }
-        let Some((ty, table)) = self.constants[id].table else {
-            // The next attempt knows that something besides the statements around it uses this one.
-            self.imply(Implied::Table(declared));
-            return err(span, format!("`{name}` has a mistake"));
-        };
+        let (ty, table) = self.constants[id].table.expect("it was just made");
         if ty == NEVER {
             return Ok(node(K::Void, NEVER, span));
+        }
+        if let Some(E { k: k @ (K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_)), .. }) = self.tables.get(table) {
+            return Ok(node(k.clone(), ty, span));
         }
         let borrow = self.types.add(T::Ref(ty));
         Ok(node(K::Deref(node(K::Table(table), borrow, span).into()), ty, span))
@@ -147,10 +214,17 @@ impl<'a> Checker<'a> {
     }
 
     /// Makes the one value that all uses of a table share.
-    fn table(&mut self, id: usize) -> Res<()> {
+    pub(super) fn table(&mut self, id: usize) -> Res<()> {
         // If this fails, that is reported once. `never` fits anywhere, so its uses add no noise.
-        self.constants[id].table = Some((NEVER, usize::MAX));
-        let Constant { name, span, .. } = self.constants[id];
+        self.constants[id].table = Some((NEVER, usize::MAX - id));
+        let Constant { name, span, runs, .. } = self.constants[id];
+        if runs {
+            self.making.push(id);
+            let made = self.run_for_table(id);
+            self.making.pop();
+            self.tables.extend(made?);
+            return Ok(());
+        }
         let value = self.constant(id)?;
         // Numbers without a type are `i64`, so what is left has no type at all.
         let ty = self.types.resolve(value.ty);
@@ -161,6 +235,39 @@ impl<'a> Checker<'a> {
         self.constants[id].table = Some((ty, self.tables.len()));
         self.tables.push(value);
         Ok(())
+    }
+
+    /// The value of a constant that functions make, or nothing if there is a mistake that is reported already.
+    fn run_for_table(&mut self, id: usize) -> Res<Option<E>> {
+        let Constant { module, ty, value, span, .. } = self.constants[id];
+        let function = self.apart(module, |c| {
+            let ty = ty.map(|ty| c.ty(c.ast().types[ty])).transpose()?;
+            let value = match ty {
+                Some(ty) => c.value(value, ty)?,
+                None => c.expr(value, None)?,
+            };
+            c.f.ret = value.ty;
+            let at = value.span;
+            c.finish(Vec::new(), node(K::Return(Some(value.into())), NEVER, at))
+        })?;
+        // Even if there is no value, what uses it can be checked.
+        let ty = function.ret;
+        self.constants[id].table = Some((ty, usize::MAX - id));
+        // What is implied can still change what the functions are, and a question is about no more than the type.
+        if self.question.is_some() || !self.found.is_empty() {
+            return Ok(None);
+        }
+        match self.evaluate(function) {
+            Ok(value) => {
+                self.constants[id].table = Some((ty, self.tables.len()));
+                Ok(Some(value))
+            }
+            Err(Some(mut mistake)) => {
+                mistake.note = Some((span, "functions or other files use this constant, so it is made while compiling; pass it to them to make it when the program runs"));
+                Err(mistake)
+            }
+            Err(None) => Ok(None),
+        }
     }
 
     /// The name of the constant that a table was made for.
@@ -175,7 +282,12 @@ impl<'a> Checker<'a> {
         let T::Struct(id, targs) = self.types.kind(record).clone() else { unreachable!("a record is a struct") };
         let Group { decl, module, .. } = self.structs[id];
         let Field { name, ty, default, .. } = decl.fields[field];
-        let Some(value) = default else { return err(span, format!("`{name}` is missing")) };
+        let Some(value) = default else {
+            if name.text() == "(hidden)" {
+                return err(span, "nobody knows the fields of this type, only the methods of its interface");
+            }
+            return err(span, format!("`{name}` is missing"));
+        };
         let written = self.modules[module].module.ast.exprs[value].span;
         if self.filling.contains(&written) {
             return err(written, format!("the default of `{name}` would contain itself"));
@@ -184,7 +296,7 @@ impl<'a> Checker<'a> {
         // It belongs to the struct, so it sees nothing of the function that leaves it out.
         let visible = std::mem::take(&mut self.f.visible);
         let outer = self.f.outer.take();
-        let env = decl.tparams.iter().copied().zip(targs).collect();
+        let env = decl.tparams.iter().map(|p| p.name).zip(targs).collect();
         let value = self.within(module, env, |c| {
             let ty = c.ty(ty)?;
             c.value(value, ty)
@@ -200,12 +312,12 @@ impl<'a> Checker<'a> {
         if decl.fields.iter().all(|field| field.default.is_none()) {
             return Ok(());
         }
-        let env: Vec<_> = decl.tparams.iter().copied().zip(targs.iter().copied()).collect();
+        let env: Vec<_> = decl.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
         let user = std::mem::replace(&mut self.f, Frame { constant: true, ..Frame::new(VOID) });
         let checked = self.within(module, env, |c| {
             for Field { ty, default, .. } in &decl.fields {
                 let Some(default) = *default else { continue };
-                if let Err((span, _)) = c.part(default) {
+                if let Err(span) = c.part(default) {
                     return err(span, "a default has to be made of numbers, text and constants");
                 }
                 let Ok(ty) = c.ty(*ty) else { continue };
@@ -237,48 +349,63 @@ impl<'a> Checker<'a> {
             }
         });
         result?;
-        let float = |t| self.types.is_float(t);
-        let single = |t| matches!(self.types.kind(t), T::Float(32));
+        let number = |e: &E| Number::of(&e.k).expect("the checker computes with numbers only");
         e.k = match &e.k {
-            K::Float(n) if single(e.ty) => K::Float(*n as f32 as f64),
-            K::Un(op, a) => match (op, &a.k) {
-                (UnOp::Neg, K::Float(n)) => K::Float(-n),
-                (UnOp::Neg, K::Int(n)) => K::Int(self.wrap(-n, e.ty)),
-                (UnOp::BitNot, K::Int(n)) => K::Int(self.wrap(!n, e.ty)),
-                (UnOp::Not, K::Bool(b)) => K::Bool(!b),
-                _ => unreachable!("the checker applies operators to numbers"),
-            },
-            K::Bin(op, a, b) => match (&a.k, &b.k) {
-                (K::Float(a), K::Float(b)) => match compare(*op, a, b) {
-                    Some(b) => K::Bool(b),
-                    None if single(e.ty) => K::Float(arithmetic(*op, *a as f32, *b as f32) as f64),
-                    None => K::Float(arithmetic(*op, *a, *b)),
-                },
-                (K::Bool(a), K::Bool(b)) => K::Bool(compare(*op, a, b).expect("nothing else applies to them")),
-                (K::Int(x), K::Int(y)) => match compare(*op, x, y) {
-                    Some(b) => K::Bool(b),
-                    None if matches!(op, BinOp::Div | BinOp::Rem) && *y == 0 => return err(e.span, "division by zero"),
-                    None => K::Int(self.wrap(self.whole(*op, *x, *y, e.ty), e.ty)),
-                },
-                _ => unreachable!("both sides have the same type"),
-            },
-            K::Cast(a) => match &a.k {
-                K::Float(n) if single(e.ty) => K::Float(*n as f32 as f64),
-                K::Float(n) if float(e.ty) => K::Float(*n),
-                K::Float(n) => {
-                    let (min, max) = self.types.int_range(e.ty);
-                    K::Int((*n as i128).clamp(min, max))
-                }
-                K::Int(n) if single(e.ty) => K::Float(*n as f32 as f64),
-                K::Int(n) if float(e.ty) => K::Float(*n as f64),
-                K::Int(n) => K::Int(self.wrap(*n, e.ty)),
-                K::Bool(b) if float(e.ty) => K::Float(*b as u8 as f64),
-                K::Bool(b) => K::Int(*b as i128),
-                _ => unreachable!("only numbers are converted"),
-            },
+            K::Float(n) if self.is_single(e.ty) => K::Float(*n as f32 as f64),
+            K::Un(op, a) => self.invert(*op, number(a), e.ty).into(),
+            K::Bin(op, a, b) => self.combine(*op, number(a), number(b), e.ty, e.span)?.into(),
+            K::Cast(a) => self.convert(number(a), e.ty).into(),
             _ => return Ok(()),
         };
         Ok(())
+    }
+
+    fn is_single(&self, t: Ty) -> bool {
+        matches!(self.types.kind(t), T::Float(32))
+    }
+
+    pub(super) fn invert(&self, op: UnOp, a: Number, ty: Ty) -> Number {
+        match (op, a) {
+            (UnOp::Neg, Number::Float(n)) => Number::Float(-n),
+            (UnOp::Neg, Number::Int(n)) => Number::Int(self.wrap(-n, ty)),
+            (UnOp::BitNot, Number::Int(n)) => Number::Int(self.wrap(!n, ty)),
+            (UnOp::Not, Number::Bool(b)) => Number::Bool(!b),
+            _ => unreachable!("the checker applies operators to numbers"),
+        }
+    }
+
+    pub(super) fn combine(&self, op: BinOp, a: Number, b: Number, ty: Ty, span: Span) -> Res<Number> {
+        Ok(match (a, b) {
+            (Number::Float(a), Number::Float(b)) => match compare(op, &a, &b) {
+                Some(b) => Number::Bool(b),
+                None if self.is_single(ty) => Number::Float(arithmetic(op, a as f32, b as f32) as f64),
+                None => Number::Float(arithmetic(op, a, b)),
+            },
+            (Number::Bool(a), Number::Bool(b)) => Number::Bool(compare(op, &a, &b).expect("nothing else applies to them")),
+            (Number::Int(x), Number::Int(y)) => match compare(op, &x, &y) {
+                Some(b) => Number::Bool(b),
+                None if matches!(op, BinOp::Div | BinOp::Rem) && y == 0 => return err(span, "division by zero"),
+                None => Number::Int(self.wrap(self.whole(op, x, y, ty), ty)),
+            },
+            _ => unreachable!("both sides have the same type"),
+        })
+    }
+
+    pub(super) fn convert(&self, a: Number, ty: Ty) -> Number {
+        let float = self.types.is_float(ty);
+        match a {
+            Number::Float(n) if self.is_single(ty) => Number::Float(n as f32 as f64),
+            Number::Float(n) if float => Number::Float(n),
+            Number::Float(n) => {
+                let (min, max) = self.types.int_range(ty);
+                Number::Int((n as i128).clamp(min, max))
+            }
+            Number::Int(n) if self.is_single(ty) => Number::Float(n as f32 as f64),
+            Number::Int(n) if float => Number::Float(n as f64),
+            Number::Int(n) => Number::Int(self.wrap(n, ty)),
+            Number::Bool(b) if float => Number::Float(b as u8 as f64),
+            Number::Bool(b) => Number::Int(b as i128),
+        }
     }
 
     fn whole(&self, op: BinOp, x: i128, y: i128, ty: Ty) -> i128 {

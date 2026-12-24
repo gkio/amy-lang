@@ -747,7 +747,8 @@ impl<'a> Reader<'a> {
         }
         let ty = self.at;
         let size = self.size()?;
-        if self.word(b"zeroinitializer") || self.word(b"null") {
+        // Everything else ends up where the program can only read.
+        if self.word(b"zeroinitializer") || self.word(b"null") || self.word(b"0") {
             self.globals.zeros.push((symbol, size));
             self.line();
             return Some(());

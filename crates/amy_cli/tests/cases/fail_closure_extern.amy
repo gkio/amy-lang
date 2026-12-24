@@ -1,3 +1,3 @@
 extern function atexit(f: () => void): () => void
-//! 1: extern functions cannot take or return structs, nor return functions
+//! 1: C can take a function, but not return one
 //? one report

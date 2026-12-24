@@ -30,6 +30,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("log", include_str!("log.amy")),
     ("math", include_str!("math.amy")),
     ("process", include_str!("process.amy")),
+    ("shared", include_str!("shared.amy")),
     ("system", include_str!("system.amy")),
     ("tasks", include_str!("tasks.amy")),
     ("terminal", include_str!("terminal.amy")),

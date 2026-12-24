@@ -1,0 +1,18 @@
+// Writes each number into a buffer of its own, backwards, and adds up the digits it finds there.
+function digits(n: i64): i64 {
+  let buffer: u8[24]
+  let at = 24
+  let rest = n
+  while (true) {
+    at -= 1
+    buffer[at] = (rest % 10 + 48) as u8
+    rest /= 10
+    if (rest == 0) break
+  }
+  let sum = 0
+  for (let i = at; i < 24; i++) sum = sum * 3 + (buffer[i] as i64) - 48
+  return sum & 0xFFFF
+}
+let total = 0
+for (let i = 0; i < 30000000; i++) total += digits(i * 7919)
+print(total)

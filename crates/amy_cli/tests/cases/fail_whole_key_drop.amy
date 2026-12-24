@@ -1,0 +1,4 @@
+struct File { fd: i64, mut drop() {} }
+const m = new Map<File, i64>()
+//! 2: File cannot be the key of a map: File has a `drop` method, and a map keeps a copy of its keys
+//? one report

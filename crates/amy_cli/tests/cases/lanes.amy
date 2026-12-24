@@ -1,0 +1,78 @@
+// A loop over a few items at a time, with one result for each of their places. LLVM makes vectors of it, and nothing rounds
+// differently because of that.
+function sum(xs: f64[]): f64 {
+  let lanes: f64[4]
+  let i = 0
+  for (; i + 4 <= xs.length; i += 4) {
+    const part = xs.slice(i, i + 4)
+    for (let k = 0; k < 4; k++) lanes[k] += part[k]
+  }
+  let all = lanes[0] + lanes[1] + lanes[2] + lanes[3]
+  for (; i < xs.length; i++) all += xs[i]
+  return all
+}
+function find(bytes: u8[], wanted: u8): i64 {
+  let i = 0
+  for (; i + 16 <= bytes.length; i += 16) {
+    const part = bytes.slice(i, i + 16)
+    let hit: u8 = 0
+    for (let k = 0; k < 16; k++) hit = hit | (part[k] == wanted ? 1 : 0)
+    if (hit != 0) break
+  }
+  for (; i < bytes.length; i++) if (bytes[i] == wanted) return i
+  return -1
+}
+// Steps until four points beside each other leave the Mandelbrot set, at most 100 for each.
+function steps(x: f64, dx: f64, ci: f64): i64[4] {
+  let cr: f64[4]; let zr: f64[4]; let zi: f64[4]; let count: i64[4]; let inside: i64[4]
+  for (let k = 0; k < 4; k++) { cr[k] = x + dx * (k as f64); inside[k] = 1 }
+  for (let n = 0; n < 100; n++) {
+    let any = 0
+    for (let k = 0; k < 4; k++) {
+      const rr = zr[k] * zr[k]
+      const ii = zi[k] * zi[k]
+      inside[k] = rr + ii <= 4.0 ? inside[k] : 0
+      const ri = zr[k] * zi[k]
+      zi[k] = ri + ri + ci
+      zr[k] = rr - ii + cr[k]
+      count[k] += inside[k]
+      any = any | inside[k]
+    }
+    if (any == 0) break
+  }
+  return count
+}
+function stepsOfOne(cr: f64, ci: f64): i64 {
+  let zr = 0.0; let zi = 0.0; let n = 0
+  while (n < 100 && zr * zr + zi * zi <= 4.0) {
+    const r = zr * zr - zi * zi + cr
+    const ri = zr * zi
+    zi = ri + ri + ci
+    zr = r
+    n++
+  }
+  return n
+}
+const xs: f64[] = []
+for (let i = 0; i < 11; i++) xs.push((i as f64) / 3.0)
+print(sum(xs))
+const bytes: u8[] = []
+for (let i = 0; i < 100; i++) bytes.push(i as u8)
+print([find(bytes, 0), find(bytes, 15), find(bytes, 16), find(bytes, 99), find(bytes, 200)])
+let same = true
+let total = 0
+for (let row = 0; row < 20; row++) for (let column = 0; column < 40; column += 4) {
+  const x = (column as f64) / 13.0 - 2.0
+  const y = (row as f64) / 10.0 - 1.0
+  const four = steps(x, 1.0 / 13.0, y)
+  for (let k = 0; k < 4; k++) {
+    if (four[k] != stepsOfOne(x + 1.0 / 13.0 * (k as f64), y)) same = false
+    total += four[k]
+  }
+}
+print(same); print(total)
+
+//= 18.333333333333332
+//= [0, 15, 16, 99, -1]
+//= true
+//= 24311

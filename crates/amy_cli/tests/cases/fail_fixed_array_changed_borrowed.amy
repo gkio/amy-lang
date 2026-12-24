@@ -1,0 +1,6 @@
+let cells: i64[8]
+const part = cells.slice(0, 2)
+cells[0] = 1
+print(part)
+//! 3: cannot change `cells` here
+//? one report

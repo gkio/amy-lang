@@ -1,0 +1,35 @@
+// Steps with functions of all kinds.
+struct Person { name: string; age: i64; }
+const people: Person[] = [{ name: "Ann", age: 30 }, { name: "Bo", age: 17 }, { name: "Cy", age: 44 }];
+print(people.values().filter(p => p.age >= 18).map(p => p.name.clone()).toArray());
+for (const p of people.values().filter(p => p.age > 40)) print(`${p.name} ${p.age}`);
+const total = people.values().map(p => p.age).reduce((a, b) => a + b, 0);
+print(total);
+const longest = people.values().map(p => `${p.name}!`).reduce((best, name) => name.length > best.length ? name.clone() : best.clone(), "");
+print(longest);
+function half(n: i64): f64 { return (n as f64) / 2.0; }
+print([1, 2, 3].values().map(half).toArray());
+function total2(xs: i64[]): i64 { for (const x of xs.values().filter(x => x > 2).take(1)) return x; return 0; }
+print(`${total2([1, 2, 3, 4])} ${total2([1])}`);
+let calls = 0;
+const got = [5, 6, 7, 8].values().map(n => { calls++; return n; }).filter(n => n > 5).take(1).toArray();
+print(`${got} after ${calls}`);
+const words = "the quick brown fox".split(" ");
+let lengths: Map<i64, i64> = new Map();
+for (const n of words.values().map(w => w.length)) lengths.set(n, (lengths.get(n) ?? 0) + 1);
+print(lengths);
+const table = [[1, 2], [3], [4, 5]];
+function* flat(xs: i64[][]): Generator<i64> { for (const row of xs) yield* row; }
+print(flat(table).filter(n => n != 3).map((n, i) => n * i).toArray());
+const maybe = [1, 2, 3].values().map(n => { const m: i64 | null = n == 2 ? null : n; return m; }).toArray();
+print(maybe.length);
+//= [Ann, Cy]
+//= Cy 44
+//= 91
+//= Ann!
+//= [0.5, 1, 1.5]
+//= 3 0
+//= [6] after 2
+//= {3: 2, 5: 2}
+//= [0, 2, 8, 15]
+//= 3

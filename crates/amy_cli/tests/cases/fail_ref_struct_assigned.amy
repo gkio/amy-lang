@@ -1,0 +1,4 @@
+ref struct Token { text: string, at: i64 }
+function f(mut token: Token, s: string) { token = { text: s, at: 0 } }
+//! 2: a Token keeps what it borrows; make a new one with `const`
+//? one report

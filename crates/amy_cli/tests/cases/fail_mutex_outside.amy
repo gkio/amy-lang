@@ -1,0 +1,6 @@
+// Nor to a variable around it.
+import { Mutex } from "shared";
+const list = new Mutex(["a"]);
+let out: string[] = [];
+list.use(words => { out = words; });
+//! 5: `words` only borrows its value

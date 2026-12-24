@@ -1,0 +1,9 @@
+struct A { xs: i64[], add(n: i64) { this.xs.push(n) } first(): ref i64[] { return this.xs.slice(0, 1) } }
+struct B { xs: i64[], add(n: i64) { this.xs.push(n) } first(): ref i64[] { return this.xs.slice(0, 1) } }
+type AB = A | B
+const v: AB = { xs: [1] } as A
+const part = v.first()
+v.add(2)
+print(part)
+//! 6: cannot change `v` here
+//? one report

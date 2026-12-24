@@ -116,3 +116,9 @@ print(window.count())
 window.raise(xs)
 print(window.least + window.items.length)
 //= 18
+
+// A function gets the numbers it reads by value, but not if it takes their address, also not through another function.
+let through = 0;
+[1, 2].forEach(x => { [10, 20].forEach(y => { unsafe { __address(through)[0] += x * y; } }); });
+print(through);
+//= 90

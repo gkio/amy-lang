@@ -6,7 +6,8 @@
 //! nothing to decide.
 //!
 //! A local moved on only some paths is dropped at the end of the others, so nothing has to
-//! remember at run time whether it was.
+//! remember at run time whether it was. The same goes for a part of one: the rest stays, and is dropped once nothing
+//! uses it any more.
 //!
 //! A borrow passed to a call lasts for that call, and one held by a local lasts until the last use
 //! of that local. A returned borrow is assumed to come from every borrowed argument, so no
@@ -20,6 +21,8 @@
 //!
 //! Text is copied where these rules would refuse the program: nobody can tell a copy of a text from the text.
 //! If that only shows later, as when a moved text is used again, the next attempt copies it.
+use super::iterate::ITEM;
+use super::body::WHOLE;
 use super::group::Work;
 use super::{node, Checker, Implied};
 use amy_ast::intern::{Map, Name};
@@ -143,6 +146,8 @@ struct Pass<'c, 'a> {
 struct Flow {
     /// Locals whose value is gone, and where it went.
     moved: Moved,
+    /// Parts that are gone from locals that still have the rest, and where they went.
+    parts: Vec<(Path, Span)>,
     /// What tasks borrow that may not be over.
     lent: Vec<Lent>,
     /// Locals whose value a kept function has, or has a copy of, and where it uses them. In JavaScript it would see
@@ -159,6 +164,11 @@ impl Flow {
     fn union(&self, other: &Flow) -> Flow {
         let mut all = self.clone();
         all.moved.extend(other.moved.iter().filter(|(l, _)| !self.moved.iter().any(|(m, _)| m == l)));
+        all.parts.extend(other.parts.iter().filter(|(path, _)| !self.parts.iter().any(|(gone, _)| gone.contains(path))).cloned());
+        let parts = all.parts.clone();
+        all.parts.retain(|(path, _)| {
+            !all.moved.iter().any(|(l, _)| *l == path.root) && !parts.iter().any(|(gone, _)| gone != path && gone.contains(path))
+        });
         all.lend(&other.lent);
         all.keep(&other.kept);
         all
@@ -255,6 +265,14 @@ impl Path {
         Some(path)
     }
 
+    fn whole(l: L) -> Path {
+        Path { root: l, steps: Vec::new() }
+    }
+
+    fn contains(&self, other: &Path) -> bool {
+        self.steps.len() <= other.steps.len() && self.overlaps(other)
+    }
+
     /// Whether one contains the other.
     fn overlaps(&self, other: &Path) -> bool {
         self.root == other.root && self.steps.iter().zip(&other.steps).all(|(a, b)| a == b)
@@ -267,7 +285,7 @@ impl Pass<'_, '_> {
     }
 
     fn is_borrow(&self, t: Ty) -> bool {
-        self.c.types.is_borrow(t)
+        self.c.types.borrows(t)
     }
 
     /// Whether `t` is `string` or `string | null`.
@@ -369,15 +387,29 @@ impl Pass<'_, '_> {
                 self.value(result)?;
             }
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) => {}
-            K::Struct(fields) => {
-                let last = fields.iter().rposition(|(_, e)| e.can_fail());
+            K::Struct(_) | K::Items(_) => {
+                let mut fields: Vec<&mut E> = match &mut e.k {
+                    K::Struct(fields) => fields.iter_mut().map(|(_, field)| field).collect(),
+                    K::Items(items) => items.iter_mut().collect(),
+                    _ => unreachable!(),
+                };
+                let last = fields.iter().rposition(|e| e.can_fail());
+                let (outer, busy) = (self.loans.len(), self.busy.len());
                 let mut saved = Vec::new();
-                for (i, (_, field)) in fields.iter_mut().enumerate() {
+                for (i, field) in fields.iter_mut().enumerate() {
                     self.value(field)?;
                     if last > Some(i) {
                         saved.extend(self.protect(field));
                     }
+                    // Nothing after it may change what a `ref struct` borrows already.
+                    if self.is_borrow(field.ty) {
+                        let first = self.loans.len();
+                        self.sources(field, None);
+                        self.busy.extend(self.loans[first..].iter().map(|loan| loan.path.root));
+                    }
                 }
+                self.loans.truncate(outer);
+                self.busy.truncate(busy);
                 self.flow.moved.extend(saved);
             }
             K::Un(..) | K::Bin(..) | K::Cast(_) | K::View(..) => {
@@ -389,7 +421,6 @@ impl Pass<'_, '_> {
                 });
                 result?;
             }
-            K::Items(_) => unreachable!("only in tables, which nothing owns"),
             K::Let(..) => unreachable!("declarations are statements"),
             K::Drop(_) | K::Free(_) | K::Replace(..) => unreachable!("added after the walk"),
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => unreachable!("handled as places"),
@@ -410,6 +441,7 @@ impl Pass<'_, '_> {
     /// Checks that nothing can still change what is read at `span`.
     fn readable(&mut self, path: &Path, span: Span) -> Res<()> {
         self.note(path, false);
+        self.is_there(path, span)?;
         // Only put together if it is wrong, as this happens for everything that a program uses.
         let msg = || format!("cannot use `{}` here", self.locals[path.root].name);
         if let Some(loan) = self.lent(path, |loan| loan.exclusive) {
@@ -579,6 +611,60 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// Checks that nothing is gone from what `path` names.
+    fn is_there(&mut self, path: &Path, span: Span) -> Res<()> {
+        let Some((gone, at)) = self.flow.parts.iter().find(|(gone, _)| gone.overlaps(path)).cloned() else { return Ok(()) };
+        // Only a text that a pattern names twice is moved out of anything.
+        if self.locals[path.root].name.text() == WHOLE && self.c.imply(Implied::Copied(at)) {
+            return Ok(());
+        }
+        let msg = if gone.contains(path) {
+            format!("`{}` no longer has a value here", self.name_of(&gone))
+        } else {
+            format!("`{}` is no longer whole here, without `{}`", self.name_of(path), self.name_of(&gone))
+        };
+        Err(Diag { span, msg, note: Some((at, "it was moved here")) })
+    }
+
+    /// How the program names a part of a variable.
+    fn name_of(&self, path: &Path) -> String {
+        let Local { name, mut ty, .. } = self.locals[path.root];
+        // Without the name of what only the compiler has a name for.
+        let mut text = if name.text().starts_with('(') { String::new() } else { name.to_string() };
+        for step in &path.steps {
+            let Step::Field(i) = step else { break };
+            let Some((field, inner)) = self.c.shapes.fields.get(&ty).and_then(|fields| fields.get(*i)) else { break };
+            text += &if field.text() == i.to_string() { format!("[{i}]") } else { format!(".{field}") };
+            ty = *inner;
+        }
+        text.trim_start_matches('.').into()
+    }
+
+    /// Whether `e` is a text that is copied out of what it is in. One in a value that only a pattern takes apart has no
+    /// other use.
+    fn stays_text(&self, e: &E) -> bool {
+        let taken_apart = |path: Path| self.locals[path.root].name.text() == WHOLE && self.locals[path.root].binding == Binding::Let;
+        self.is_text(e.ty) && !Path::of(e, self.c).is_some_and(taken_apart)
+    }
+
+    /// Whether `e` is a part of a variable that owns it and can do without it.
+    fn is_part(&self, e: &E) -> bool {
+        match &e.k {
+            K::Local(_) => true,
+            K::Field(whole, _) => !self.c.shapes.drops.contains_key(&whole.ty) && self.is_part(whole),
+            _ => false,
+        }
+    }
+
+    /// Whether nothing uses `l` from here on, so that what is left of it can go.
+    fn is_over(&self, l: L) -> bool {
+        let whole = Path::whole(l);
+        self.uses.get(&l).is_none_or(|n| *n == 0)
+            && !self.busy.contains(&l)
+            && self.conflict(&whole, |_| true).is_none()
+            && self.lent(&whole, |_| true).is_none()
+    }
+
     /// Whether `e` is an array behind a borrow that consists of only an address and a length. The
     /// array inside a string starts where the string does.
     fn is_view(&self, e: &E) -> bool {
@@ -625,12 +711,21 @@ impl Pass<'_, '_> {
                 self.flow.moved.push((*l, e.span));
                 Ok(Vec::new())
             }
-            K::Field(whole, i) if (last || !self.is_text(e.ty)) && !self.c.shapes.drops.contains_key(&whole.ty) => {
+            K::Field(..) if (last || !self.stays_text(e))
+                && self.is_part(e)
+                && let Some(path) = Path::of(e, self.c)
+                && !self.is_over(path.root) =>
+            {
+                self.writable(e, "move")?;
+                self.flow.parts.push((path, e.span));
+                Ok(Vec::new())
+            }
+            K::Field(whole, i) if (last || !self.stays_text(e)) && !self.c.shapes.drops.contains_key(&whole.ty) => {
                 let outer = self.take(whole, last)?;
                 let mut rest = Vec::new();
                 for (j, (_, ty)) in self.c.shapes.fields[&whole.ty].iter().enumerate() {
                     if j != *i && self.needs_drop(*ty) {
-                        rest.push(self.drop_(node(K::Field(again(whole).into(), j), *ty, e.span)));
+                        rest.extend(self.drop_rest(node(K::Field(again(whole).into(), j), *ty, e.span), &self.flow));
                     }
                 }
                 rest.extend(outer);
@@ -649,6 +744,12 @@ impl Pass<'_, '_> {
             K::Deref(b) => {
                 let K::Local(l) = b.k else { return err(e.span, "this value is borrowed and cannot be moved") };
                 let Local { name, binding, .. } = self.locals[l];
+                if name.text() == WHOLE {
+                    return err(e.span, "this value is part of a larger one and cannot be moved out of it; `const` borrows it");
+                }
+                if binding == Binding::Captured && self.locals.iter().any(|l| l.name.text() == ITEM) {
+                    return err(e.span, format!("the body of a loop over a generator can run again, so it cannot give `{name}` away; make a copy instead"));
+                }
                 if binding == Binding::Captured {
                     return err(e.span, format!("`{name}` belongs to the function around this one and cannot be moved here"));
                 }
@@ -820,6 +921,7 @@ impl Pass<'_, '_> {
         for loan in &waiting {
             // Something after it may have moved it.
             self.has_value(loan.path.root, loan.span)?;
+            self.is_there(&loan.path, loan.span)?;
         }
         self.loans.splice(outer..outer, waiting);
         // An exclusive borrow after another borrow was refused above; this is the other order.
@@ -855,7 +957,8 @@ impl Pass<'_, '_> {
             K::Borrow(place, exclusive) => match Path::of(place, self.c) {
                 Some(path) => {
                     // What it borrows through may be used for the last time before it is.
-                    let through = if holder.is_some() { self.borrows.get(&path.root) } else { None };
+                    let whole = !self.c.types.is_borrow(self.locals[path.root].ty);
+                    let through = if holder.is_some() || whole { self.borrows.get(&path.root) } else { None };
                     self.loans.extend(through.into_iter().flatten().map(|loan| Loan { holder, ..loan.clone() }));
                     self.loans.push(Loan { path, exclusive: *exclusive, holder, span: e.span });
                 }
@@ -899,6 +1002,8 @@ impl Pass<'_, '_> {
             | K::Check(inner, ..) => {
                 self.sources(inner, holder);
             }
+            // An array of a fixed length, seen as any array.
+            K::View(items, _) if matches!(items.k, K::Borrow(..)) => self.sources(items, holder),
             // The same goes for a borrow made from one.
             K::View(..) | K::Intrinsic(..) => {}
             // It has values of its own.
@@ -950,13 +1055,26 @@ impl Pass<'_, '_> {
         let (K::Assign(place, value) | K::OpAssign(_, place, value)) = &mut e.k else { unreachable!() };
         let (outer, busy) = (self.loans.len(), self.busy.len());
         // A local may be given a new value whether or not it still has one. An outer variable has one.
+        let path = Path::of(place, self.c);
+        let refills = path.as_ref().is_some_and(|path| self.flow.parts.iter().any(|(gone, _)| gone == path));
         if !matches!(place.k, K::Local(l) if self.locals[l].ty == place.ty) {
-            self.place(place)?;
+            if refills { self.steps(place)? } else { self.place(place)? }
             self.hold(place);
         }
         self.value(value)?;
         self.loans.truncate(outer);
         self.busy.truncate(busy);
+        // Its parts may have been moved into the new value.
+        let mut emptied = false;
+        if !matches!(place.k, K::Local(_))
+            && let Some(path) = &path
+        {
+            self.has_value(path.root, place.span)?;
+            let parts = self.flow.parts.len();
+            self.flow.parts.retain(|(gone, _)| gone != path);
+            emptied = self.flow.parts.len() < parts;
+            self.is_there(path, place.span)?;
+        }
         self.writable(place, "change")?;
         if !self.needs_drop(place.ty) {
             return Ok(());
@@ -964,9 +1082,16 @@ impl Pass<'_, '_> {
         if let K::Local(l) = place.k {
             let moved = self.flow.moved.len();
             self.flow.moved.retain(|(m, _)| *m != l);
-            if self.flow.moved.len() < moved {
-                return Ok(());
+            emptied = self.flow.moved.len() < moved;
+            if !emptied && self.flow.parts.iter().any(|(path, _)| path.root == l) {
+                let rest = self.drop_local(l, &self.flow);
+                self.then(value, rest);
+                self.flow.parts.retain(|(path, _)| path.root != l);
+                emptied = true;
             }
+        }
+        if emptied {
+            return Ok(());
         }
         let K::Assign(place, value) = std::mem::replace(&mut e.k, K::Void) else { unreachable!("only numbers") };
         e.k = K::Replace(place, value);
@@ -1036,6 +1161,7 @@ impl Pass<'_, '_> {
         }
         let closed = self.owned.split_off(outer);
         self.flow.moved.retain(|(l, _)| !closed.contains(l));
+        self.flow.parts.retain(|(path, _)| !closed.contains(&path.root));
         self.then(e, drops);
         Ok(())
     }
@@ -1104,7 +1230,7 @@ impl Pass<'_, '_> {
         }
         let (_, outer) = *self.groups.iter().find(|(l, _)| matches!(group.k, K::Local(group) if group == *l)).expect("its block has begun");
         let unused: Vec<L> = self.owned[outer..].iter().rev().copied().filter(|l| {
-            let path = Path { root: *l, steps: Vec::new() };
+            let path = Path::whole(*l);
             self.c.may_have_end(self.locals[*l].ty)
                 && !self.flow.moved.iter().any(|(m, _)| m == l)
                 && self.uses.get(l).is_none_or(|n| *n == 0)
@@ -1112,7 +1238,7 @@ impl Pass<'_, '_> {
                 && self.conflict(&path, |_| true).is_none()
         }).collect();
         self.flow.moved.extend(unused.iter().map(|l| (*l, stmt.span)));
-        unused.into_iter().map(|l| self.drop_local(l)).collect()
+        unused.into_iter().flat_map(|l| self.drop_local(l, &self.flow)).collect()
     }
 
     /// Drops for the locals after the first `outer` that still have a value, latest first.
@@ -1122,12 +1248,27 @@ impl Pass<'_, '_> {
         }
         let owns = |l: &&L| self.needs_drop(self.locals[**l].ty) && !self.flow.moved.iter().any(|(m, _)| m == *l);
         let live = self.owned[outer..].iter().rev().filter(owns);
-        live.map(|l| self.drop_local(*l)).collect()
+        live.flat_map(|l| self.drop_local(*l, &self.flow)).collect()
     }
 
-    fn drop_local(&self, l: L) -> E {
+    /// Drops what is left of a local where things are as in `flow`.
+    fn drop_local(&self, l: L, flow: &Flow) -> Vec<E> {
         let Local { ty, span, .. } = self.locals[l];
-        self.drop_(node(K::Local(l), ty, span))
+        self.drop_rest(node(K::Local(l), ty, span), flow)
+    }
+
+    /// Drops what is left of a part of a variable.
+    fn drop_rest(&self, place: E, flow: &Flow) -> Vec<E> {
+        let path = if flow.parts.is_empty() { None } else { Path::of(&place, self.c) };
+        let gone = |sort: &dyn Fn(&Path, &Path) -> bool| path.as_ref().is_some_and(|path| flow.parts.iter().any(|(gone, _)| sort(gone, path)));
+        if gone(&Path::contains) {
+            return Vec::new();
+        }
+        if !gone(&Path::overlaps) {
+            return vec![self.drop_(place)];
+        }
+        let fields = self.c.shapes.fields[&place.ty].iter().enumerate().filter(|(_, (_, ty))| self.needs_drop(*ty));
+        fields.flat_map(|(i, (_, ty))| self.drop_rest(node(K::Field(again(&place).into(), i), *ty, place.span), flow)).collect()
     }
 
     fn drop_(&self, place: E) -> E {
@@ -1207,14 +1348,14 @@ impl Pass<'_, '_> {
             return Ok(());
         }
         let loans = self.origins(way);
-        let ends = |l: L| !flow.moved.iter().any(|(m, _)| *m == l) && self.needs_drop(self.locals[l].ty);
-        let Some((l, at)) = all.moved.iter().copied().find(|(l, _)| ends(*l) && loans.iter().any(|loan| loan.path.root == *l)) else {
+        let ends = |path: &Path| self.needs_drop(self.locals[path.root].ty) && loans.iter().any(|loan| loan.path.overlaps(path));
+        let Some((path, at)) = self.gone_only(all, flow).into_iter().find(|(path, _)| ends(path)) else {
             return Ok(());
         };
         if self.borrows_text(way.ty) && self.c.imply(Implied::Copied(way.span)) {
             return Ok(());
         }
-        let msg = format!("this borrows `{}`, which ends here, because the other way moves it", self.locals[l].name);
+        let msg = format!("this borrows `{}`, which ends here, because the other way moves it", self.name_of(&path));
         Err(Diag { span: way.span, msg, note: Some((at, "it is moved here")) })
     }
 
@@ -1265,19 +1406,35 @@ impl Pass<'_, '_> {
     fn outside(&self, outer: usize) -> Flow {
         let mut flow = Flow { dead: false, ..self.flow.clone() };
         flow.moved.retain(|(l, _)| !self.owned[outer..].contains(l));
+        flow.parts.retain(|(path, _)| !self.owned[outer..].contains(&path.root));
         flow
     }
 
-    /// Drops for the locals that are moved in `all` but not in `flow`, at the end of the way that `flow` is about.
-    fn missing(&self, all: &Flow, flow: &Flow) -> Res<Vec<E>> {
-        let missing = all.moved.iter().filter(|(l, _)| !flow.moved.iter().any(|(m, _)| m == l));
-        missing.map(|(l, at)| {
-            if let Some(Lent { loan, .. }) = flow.lent.iter().find(|lent| lent.loan.path.root == *l) {
-                let msg = format!("`{}` is moved here, so it has to end on the other ways as well, but a task can still use it there", self.locals[*l].name);
-                return Err(Diag { span: *at, msg, note: still(loan, *at) });
-            }
-            Ok(self.drop_local(*l))
+    /// What is gone in `all` but not in `flow`.
+    fn gone_only(&self, all: &Flow, flow: &Flow) -> Vec<(Path, Span)> {
+        let moved = all.moved.iter().map(|(l, at)| (Path::whole(*l), *at)).chain(all.parts.iter().cloned());
+        moved.filter(|(path, _)| {
+            !flow.moved.iter().any(|(l, _)| *l == path.root) && !flow.parts.iter().any(|(gone, _)| gone.contains(path))
         }).collect()
+    }
+
+    /// Drops for what is gone in `all` but not in `flow`, at the end of the way that `flow` is about.
+    fn missing(&self, all: &Flow, flow: &Flow) -> Res<Vec<E>> {
+        let mut drops = Vec::new();
+        for (path, at) in self.gone_only(all, flow) {
+            if let Some(Lent { loan, .. }) = flow.lent.iter().find(|lent| lent.loan.path.overlaps(&path)) {
+                let msg = format!("`{}` is moved here, so it has to end on the other ways as well, but a task can still use it there", self.name_of(&path));
+                return Err(Diag { span: at, msg, note: still(loan, at) });
+            }
+            let Local { ty, span, .. } = self.locals[path.root];
+            let place = path.steps.iter().fold(node(K::Local(path.root), ty, span), |whole, step| {
+                let Step::Field(i) = step else { unreachable!("only fields leave the rest of a variable") };
+                let ty = self.c.shapes.fields[&whole.ty][*i].1;
+                node(K::Field(whole.into(), *i), ty, span)
+            });
+            drops.extend(self.drop_rest(place, flow));
+        }
+        Ok(drops)
     }
 
     fn repeat(&mut self, e: &mut E) -> Res<()> {
@@ -1388,6 +1545,10 @@ impl Pass<'_, '_> {
             }
         }
         let entry = &self.loops.last().unwrap().entry;
+        if let Some((path, at)) = self.gone_only(&self.flow, entry).into_iter().find(|(path, _)| !path.steps.is_empty()) {
+            let msg = format!("`{}` is moved inside a loop, so the next round would not have it", self.name_of(&path));
+            return err(at, msg);
+        }
         let drops = self.missing(entry, &self.flow)?;
         let innermost = self.loops.last_mut().unwrap();
         for lent in &self.flow.lent {

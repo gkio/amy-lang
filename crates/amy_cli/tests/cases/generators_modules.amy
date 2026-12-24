@@ -1,0 +1,18 @@
+// Generators of another file, and an array that only one step goes through.
+import { halves, upTo, Walk } from "./lib/walks"
+const walk: Walk = { steps: [3, 1, 2] }
+for (const step of walk.all()) print(step)
+//= 3
+//= 1
+//= 2
+print(upTo(4).map(n => n * n).toArray())
+//= [0, 1, 4, 9]
+print(try halves(8).toArray())
+//= [4, 2, 1]
+print((try halves(12).toArray() catch [-1]))
+//= [-1]
+function first(n: i64): i64 throws { for (const half of try halves(n)) if (half < 5) return half; return 0 }
+print(try first(40) catch -1)
+//= -1
+print(try first(16))
+//= 4

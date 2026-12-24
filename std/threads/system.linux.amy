@@ -4,9 +4,26 @@ import { nanoseconds } from "clock/system";
 extern function sched_getaffinity(process: i32, size: i64, processors: Ptr<u64>): i32;
 extern function gettid(): i32;
 extern function getpid(): i32;
+extern function clock_gettime(clock: i32, time: Ptr<Time>): i32;
+extern function pthread_cond_timedwait(signal: Ptr<u8>, lock: Ptr<u8>, until: Ptr<Time>): i32;
 extern function calloc(count: i64, size: i64): Ptr<u8>;
 extern function free(memory: Ptr<u8>): void;
 extern function madvise(memory: Ptr<u8>, size: i64, what: i32): i32;
+
+struct Time { seconds: i64, nanoseconds: i64 }
+
+/// Like `pthread_cond_wait`, for at most so many nanoseconds. By the time of day, as the function of the system wants it:
+/// if somebody sets that clock, this takes longer or shorter once.
+export function waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64) {
+  let until: Time = { seconds: 0, nanoseconds: 0 };
+  unsafe {
+    clock_gettime(0, __address(until));
+    until.nanoseconds += nanoseconds;
+    until.seconds += until.nanoseconds / 1000000000;
+    until.nanoseconds %= 1000000000;
+    pthread_cond_timedwait(signal, lock, __address(until));
+  }
+}
 
 /// Nanoseconds since some moment in the past.
 export function now(): i64 { return nanoseconds(); }

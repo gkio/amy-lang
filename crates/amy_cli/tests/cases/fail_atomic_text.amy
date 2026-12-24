@@ -1,0 +1,5 @@
+// Only a number can change in one step.
+import { Atomic } from "shared";
+const name = new Atomic("a");
+name.store("b");
+//! 4: Atomic<string> has no method `store`

@@ -1,0 +1,80 @@
+// Declaring several names at once. `const` borrows its parts, `let` takes them over and `mut` changes them where they are.
+struct Point { x: i64, y: i64 }
+struct Person { name: string, at: Point, tags: string[] }
+struct Count { i: i64, n: i64 }
+
+function make(name: string): Person { return { name, at: { x: 1, y: 2 }, tags: ["t"] } }
+
+const { x, y } = { x: 3, y: 4 } as Point
+print(x * 10 + y)
+
+// Other names, and parts of parts. What is taken apart is there until the end of the block.
+const { name, at: { x: left, y: top }, tags } = make("Ann")
+print(`${name} ${left} ${top} ${tags}`)
+
+let { name: mine, at: { y: height } } = make("Bob")
+mine += "!"
+height++
+print(`${mine} ${height}`)
+
+const people = [make("a"), make("b")]
+const { tags: some, at } = people[0]
+some.push("u")
+at.x = 9
+print(`${people[0].tags} ${people[0].at.x}`)
+
+for (const { name, tags } of people) tags.push(name)
+print(people[1].tags)
+for (let { at: { x } } of people) { x += 1; print(x) }
+print(people[0].at.x)
+
+let moved = make("c")
+mut { x: across } = moved.at
+across = 5
+print(moved.at.x)
+function rename(mut p: Person) {
+  mut { name, at: { y } } = p
+  name = "new"
+  y += 1
+}
+rename(mut moved)
+print(`${moved.name} ${moved.at.y}`)
+
+const byName = new Map<string, Person>()
+byName.set("a", make("a"))
+for (const [key, { tags, at: { x } }] of byName) { tags.push(key); print(`${tags} ${x}`) }
+
+const show = () => { const { name, tags } = moved; return `${name} ${tags}` }
+print(show())
+for (let { i, n } = { i: 0, n: 2 } as Count; i < n; i++) print(i)
+
+// The value is made once, also if a part of it is needed twice.
+function loud(): Person { print("once"); return make("d") }
+const { at: whole, at: { x: part } } = loud()
+print(whole.x + part)
+let { name: one, name: two } = loud()
+one += two
+print(one)
+
+const { length } = "text"
+print(length)
+
+//= 34
+//= Ann 1 2 [t]
+//= Bob! 3
+//= [t, u] 9
+//= [t, b]
+//= 10
+//= 2
+//= 9
+//= 5
+//= new 3
+//= [t, a] 1
+//= new [t]
+//= 0
+//= 1
+//= once
+//= 2
+//= once
+//= dd
+//= 4

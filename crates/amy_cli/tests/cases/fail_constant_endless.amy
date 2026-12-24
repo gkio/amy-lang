@@ -1,0 +1,11 @@
+function endless(): i64 {
+  let n = 0
+  while (true) n++
+  return n
+}
+const a = endless()
+function f(): i64 { return a }
+print(f())
+//! this takes more than 10000000 steps; is there an end?
+//! 6: functions or other files use this constant, so it is made while compiling; pass it to them to make it when the program runs
+//? one report

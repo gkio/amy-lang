@@ -1,0 +1,4 @@
+struct P { n: i64 }
+function f({ n }: P) {}
+
+//! 2: expected a name; take the value apart in the body, as in `const { x, y } = point`, found `{`

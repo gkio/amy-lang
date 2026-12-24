@@ -1,6 +1,8 @@
 //! How a thread waits for many sockets at once on macOS. `poller.linux.amy` has the same functions for Linux.
 //!
-//! Each socket is registered once, for both directions, and the system reports only when something changes.
+//! Each direction of a socket is registered once, when somebody first waits for it, and the system reports only when
+//! something changes. For most sockets, that is only reading: otherwise there would be news after every write that the
+//! other side has got.
 
 extern function kqueue(): i32;
 extern function kevent64(poller: i32, changes: Ptr<Event>, changed: i32, events: Ptr<Event>, room: i32, flags: u32, time: Ptr<Time>): i32;
@@ -44,14 +46,11 @@ export function closePoller(poller: i32, events: Ptr<i64>) {
   }
 }
 
-/// Has `poll` report when a socket becomes ready, with `source`. Returns false if the system refuses.
-export function watch(poller: i32, socket: i32, source: Ptr<u8>): bool {
+/// Has `poll` report when a socket can be read or written again, with `source`. Returns false if the system refuses.
+export function watch(poller: i32, socket: i32, source: Ptr<u8>, writes: bool): bool {
   unsafe {
-    let both: Event[] = [
-      { file: socket, what: READ | WATCHED, data: 0, source: source, more: 0, most: 0 },
-      { file: socket, what: WRITE | WATCHED, data: 0, source: source, more: 0, most: 0 },
-    ];
-    return kevent64(poller, both._items, 2, null, 0, 0, null) == 0;
+    let event: Event = { file: socket, what: (writes ? WRITE : READ) | WATCHED, data: 0, source: source, more: 0, most: 0 };
+    return kevent64(poller, __address(event), 1, null, 0, 0, null) == 0;
   }
 }
 

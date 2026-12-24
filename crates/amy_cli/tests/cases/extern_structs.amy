@@ -1,0 +1,60 @@
+// Structs that C knows, and functions that it can call by their names. `tests/structs.rs` goes through many more kinds.
+extern struct Division { quotient: i32, rest: i32 }
+extern struct LongDivision { quotient: i64, rest: i64 }
+extern function div(a: i32, b: i32): Division
+extern function ldiv(a: i64, b: i64): LongDivision
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>
+extern function qsort(items: Ptr<Gaps>, count: i64, size: i64, compare: (a: Ptr<Gaps>, b: Ptr<Gaps>) => i32): void
+
+// In the order in which they are written, so there are 7 bytes between the first two, and 6 at the end.
+extern struct Gaps { small: u8, large: i64, middle: u16 }
+extern struct Nested { first: u16, gaps: Gaps, half: f32, bytes: u8[3], last: f64 }
+
+extend Division { format(mut out: string) { out.push(`${this.quotient} rest ${this.rest}`) } }
+
+const TABLE: Gaps[] = [{ small: 1, large: 2, middle: 3 }, { small: 4, large: -5, middle: 6 }]
+const NESTED: Nested[] = [
+  { first: 1, gaps: { small: 7, large: 8, middle: 9 }, half: 1.5, bytes: [1, 2, 3], last: 2.5 },
+  { first: 2, gaps: { small: 17, large: -18, middle: 19 }, half: 3.5, bytes: [4, 5, 6], last: 4.5 },
+]
+
+function row(i: i64): string {
+  const { first, gaps, half, bytes, last } = NESTED[i]
+  return `${TABLE[i].small} ${TABLE[i].large} ${TABLE[i].middle} | ${first} ${gaps.small} ${gaps.large} ${gaps.middle} ${half} ${bytes[2]} ${last}`
+}
+
+// C can call it by its name, and Amy as any other function, without `unsafe`.
+extern function larger(a: Gaps, b: Gaps): Gaps { return a.large > b.large ? a : b }
+
+let [a, b]: [Gaps, Gaps] = [{ small: 1, large: 2, middle: 3 }, { small: 1, large: 2, middle: 3 }]
+unsafe {
+  print(div(47, 10))
+  const { quotient, rest } = ldiv(-47, 10)
+  print(`${quotient} ${rest}`)
+  // Leaves something in the gaps, which does not count.
+  memset(__address(a) as Ptr<u8>, 255, 24)
+}
+print(a.large)
+a = { small: 1, large: 2, middle: 3 }
+print(a == b)
+const found = new Map<Gaps, string>()
+found.set(a, "found")
+print(found.get(b) ?? "not found")
+b.large = 100
+print(larger(a, b).large)
+print(row(0))
+print(row(1))
+
+let sorted: Gaps[] = [b, a, { small: 0, large: 50, middle: 0 }]
+unsafe { qsort(__address(sorted[0]), sorted.length, 24, (a, b) => { unsafe { return a[0].large < b[0].large ? -1 : 1 } }) }
+print(sorted.map(it => it.large))
+
+//= 4 rest 7
+//= -4 -7
+//= -1
+//= true
+//= found
+//= 100
+//= 1 2 3 | 1 7 8 9 1.5 3 2.5
+//= 4 -5 6 | 2 17 -18 19 3.5 6 4.5
+//= [2, 50, 100]

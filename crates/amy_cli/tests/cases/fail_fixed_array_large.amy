@@ -1,0 +1,3 @@
+let cells: i64[9000]
+//! 1: i64[9000] takes more than 64 KiB, too much for a stack; use an array with `[]`
+//? one report

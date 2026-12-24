@@ -1,0 +1,5 @@
+ref struct Token { text: string, at: i64 }
+function make(): Token { const s = "x".repeat(40); return { text: s, at: 0 } }
+print(make().text)
+//! 2: `s` ends with this function, so a borrow of it cannot be returned
+//? one report

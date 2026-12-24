@@ -1,0 +1,3 @@
+interface F { get(): Missing }
+//! 1: unknown type `Missing`
+//? one report

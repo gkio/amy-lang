@@ -1,0 +1,11 @@
+interface Named { name(): string, twice(n: i64): i64 }
+extend i64 { name(): string { return `number ${this}` } twice(n: i64): i64 { return this * n * 2 } }
+extend string { name(): string { return this } twice(n: i64): i64 { return this.length * n * 2 } }
+extend<U> U[] { name(): string { return `${this.length} items` } twice(n: i64): i64 { return this.length + n } }
+function tell<T extends Named>(value: T): string { return `${value.name()} ${value.twice(3)}` }
+print(tell(5))
+//= number 5 30
+print(tell("abc"))
+//= abc 18
+print(tell([1.5, 2.5]))
+//= 2 items 5

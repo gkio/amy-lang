@@ -1,0 +1,120 @@
+// Four loops, as anyone writes them (`plain`) and over a few items at a time (`lanes`), such as `lanes dot.lanes`.
+import { args } from "process"
+
+function dotPlain(a: f64[], b: f64[]): f64 {
+  let s = 0.0
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i]
+  return s
+}
+function dotLanes(a: f64[], b: f64[]): f64 {
+  let s: f64[8]
+  for (let i = 0; i + 8 <= a.length; i += 8) {
+    const x = a.slice(i, i + 8)
+    const y = b.slice(i, i + 8)
+    for (let k = 0; k < 8; k++) s[k] += x[k] * y[k]
+  }
+  return s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7]
+}
+function sumPlain(a: f32[]): f32 { let s: f32 = 0.0; for (const x of a) s += x; return s }
+function sumLanes(a: f32[]): f32 {
+  let s: f32[16]
+  for (let i = 0; i + 16 <= a.length; i += 16) {
+    const x = a.slice(i, i + 16)
+    for (let k = 0; k < 16; k++) s[k] += x[k]
+  }
+  let all = s[0]
+  for (let k = 1; k < 16; k++) all += s[k]
+  return all
+}
+function findPlain(a: u8[], x: u8): i64 { for (let i = 0; i < a.length; i++) if (a[i] == x) return i; return -1 }
+function findLanes(a: u8[], x: u8): i64 {
+  for (let i = 0; i + 64 <= a.length; i += 64) {
+    const part = a.slice(i, i + 64)
+    let hit: u8 = 0
+    for (let k = 0; k < 64; k++) hit = hit | (part[k] == x ? 1 : 0)
+    if (hit != 0) for (let k = 0; k < 64; k++) if (part[k] == x) return i + k
+  }
+  return -1
+}
+function mandelPlain(cr: f64, ci: f64): i64 {
+  let zr = 0.0; let zi = 0.0; let n = 0
+  while (n < 100 && zr * zr + zi * zi <= 4.0) {
+    const r = zr * zr - zi * zi + cr
+    const ri = zr * zi
+    zi = ri + ri + ci
+    zr = r
+    n++
+  }
+  return n
+}
+function mandelLanes(x: f64, dx: f64, ci: f64): i64 {
+  let cr: f64[4]; let zr: f64[4]; let zi: f64[4]; let count: i64[4]; let inside: i64[4]
+  for (let k = 0; k < 4; k++) { cr[k] = x + dx * (k as f64); inside[k] = 1 }
+  for (let n = 0; n < 100; n++) {
+    let any = 0
+    for (let k = 0; k < 4; k++) {
+      const rr = zr[k] * zr[k]
+      const ii = zi[k] * zi[k]
+      inside[k] = rr + ii <= 4.0 ? inside[k] : 0
+      const ri = zr[k] * zi[k]
+      zi[k] = ri + ri + ci
+      zr[k] = rr - ii + cr[k]
+      count[k] += inside[k]
+      any = any | inside[k]
+    }
+    if (any == 0) break
+  }
+  return count[0] + count[1] + count[2] + count[3]
+}
+
+const how = args()[0]
+const a: f64[] = []; const b: f64[] = []; const f: f32[] = []; const bytes: u8[] = []
+let seed = 1
+for (let i = 0; i < 1024; i++) {
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  a.push((seed as f64) / 2147483648.0); b.push((seed % 1000) as f64 / 7.0)
+}
+for (let i = 0; i < 4096; i++) { seed = (seed * 1103515245 + 12345) % 2147483648; f.push((seed % 1000) as f32 / 3.0) }
+for (let i = 0; i < 65536; i++) bytes.push((i % 200) as u8)
+bytes[65500] = 255
+
+if (how.startsWith("dot")) {
+  let total = 0.0
+  for (let round = 0; round < 300000; round++) {
+    a[round % 1024] += 0.5
+    if (how == "dot.plain") total += dotPlain(a, b)
+    else total += dotLanes(a, b)
+  }
+  print(total)
+}
+if (how.startsWith("sum")) {
+  let total: f64 = 0.0
+  for (let round = 0; round < 100000; round++) {
+    f[round % 4096] += 0.5
+    if (how == "sum.plain") total += sumPlain(f) as f64
+    else total += sumLanes(f) as f64
+  }
+  print(total)
+}
+if (how.startsWith("find")) {
+  let total = 0
+  for (let round = 0; round < 10000; round++) {
+    bytes[round] = (round % 100) as u8
+    if (how == "find.plain") total += findPlain(bytes, 255)
+    else total += findLanes(bytes, 255)
+  }
+  print(total)
+}
+if (how.startsWith("mandel")) {
+  let total = 0
+  const dx = 3.0 / 1200.0
+  for (let row = 0; row < 800; row++) {
+    const y = (row as f64) * (2.0 / 800.0) - 1.0
+    for (let column = 0; column < 1200; column += 4) {
+      const x = (column as f64) * dx - 2.0
+      if (how == "mandel.plain") { for (let k = 0; k < 4; k++) total += mandelPlain(x + dx * (k as f64), y) }
+      else total += mandelLanes(x, dx, y)
+    }
+  }
+  print(total)
+}

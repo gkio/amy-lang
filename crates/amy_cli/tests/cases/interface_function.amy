@@ -1,0 +1,14 @@
+interface Source { next(): i64, each(f: (n: i64) => void): void }
+struct Count { of: i64
+  next(): i64 { return this.of }
+  each(f: (n: i64) => void) { for (let i = 0; i < this.of; i++) f(i) } }
+function all<T extends Source>(s: T): i64 { let sum = 0; s.each(n => { sum += n }); return sum + s.next() }
+print(all({ of: 4 } as Count))
+//= 10
+struct Kept<T extends Source> { sources: T[] = [], runs: (() => i64)[] = [] 
+  total(): i64 { let sum = 0; for (const s of this.sources) sum += all(s); for (const r of this.runs) sum += r(); return sum } }
+const k: Kept<Count> = {}
+k.sources.push({ of: 3 })
+k.runs.push(() => 100)
+print(k.total())
+//= 106

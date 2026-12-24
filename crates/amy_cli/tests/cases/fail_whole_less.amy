@@ -1,0 +1,4 @@
+struct A { x: i64 }
+function f(a: A, b: A): bool { return a < b }
+//! 2: this operator does not apply to A
+//? one report

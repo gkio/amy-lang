@@ -1,0 +1,12 @@
+const TABLE: i64[4] = [2, 3, 5, 7]
+const GRID: u8[2][2] = [[1, 2], [3, 4]]
+struct Config { ports: i64[2] = [80, 443], name: string = "server" }
+const NAMES: string[2] = ["one", "two"]
+function prime(i: i64): i64 { return TABLE[i] + (GRID[1][0] as i64) }
+print(prime(3))
+//= 10
+const c: Config = {}
+print(c.ports[1])
+//= 443
+print(NAMES[1])
+//= two

@@ -1,0 +1,133 @@
+// Mutexes and atomics in many schedules: one at a time gets in, nobody waits forever, and all agree on the order.
+import { args } from "process";
+import { Atomic, Mutex } from "shared";
+import { Group, sleep } from "tasks";
+
+struct Account { inside: bool, uses: i64, names: Map<string, i64> }
+
+function account(): Mutex<Account> { return new Mutex<Account>({ inside: false, uses: 0, names: new Map<string, i64>() }); }
+
+/// Uses it many times. In between, a light task waits, and goes on elsewhere with the mutex still in its hands.
+function visit(shared: Mutex<Account>, who: i64, times: i64) throws {
+  for (let i = 0; i < times; i++) {
+    try shared.use(account => {
+      if (account.inside) print("two at once");
+      account.inside = true;
+      if (i % 7 == who % 7) try sleep(0);
+      const name = `${i % 5}`;
+      account.names.set(name, (account.names.get(name) ?? 0) + 1);
+      account.uses += 1;
+      account.inside = false;
+    });
+  }
+}
+
+function visits(tasks: i64, times: i64) throws {
+  const shared = account();
+  {
+    const group = new Group();
+    for (let i = 0; i < tasks; i++) {
+      if (i % 3 == 2) try group.thread(() => try visit(shared, i, times)); else try group.task(() => try visit(shared, i, times));
+    }
+    try visit(shared, tasks, times);
+  }
+  const uses = shared.use(account => account.uses);
+  const named = shared.use(account => { let sum = 0; for (const [name, n] of account.names) sum += n; return sum; });
+  if (uses != (tasks + 1) * times || named != uses) print(`${uses} uses and ${named} names`);
+}
+
+/// An error in there lets the next one in.
+function mistakes(tasks: i64) {
+  const shared = account();
+  const failed = new Atomic(0);
+  {
+    const group = new Group();
+    for (let i = 0; i < tasks; i++) {
+      group.task(() => {
+        try {
+          try shared.use(account => {
+            account.uses += 1;
+            if (i % 2 == 0) throw new Error("no");
+          });
+        } catch (e) { failed.add(1); }
+      });
+    }
+  }
+  if (shared.use(account => account.uses) != tasks || failed.load() != tasks / 2) print("an error kept others out");
+}
+
+/// Those of a cancelled group that wait for it still get in one after the other, and then stop.
+function cancelled(tasks: i64) {
+  const shared = account();
+  const came = new Atomic(0);
+  const holds = new Atomic(0);
+  try {
+    const group = new Group();
+    try group.task(() => try shared.use(account => { holds.store(1); try sleep(100000); account.uses += 100; }));
+    for (let i = 0; i < tasks; i++) {
+      if (i % 4 == 3) group.thread(() => { shared.use(account => { account.uses += 1; }); came.add(1); });
+      else group.task(() => { shared.use(account => { account.uses += 1; }); came.add(1); });
+    }
+    while (holds.load() == 0) try sleep(0);
+    group.cancel();
+  } catch (e) {}
+  if (shared.use(account => account.uses) % 100 != came.load()) print("somebody got in and did not come out");
+}
+
+function hog(shared: Mutex<Account>, others: Atomic<i64>) {
+  while (others.load() < 2) shared.use(account => { for (let k = 0; k < 1000; k++) account.uses += k % 3; });
+}
+
+/// Who always wants it again does not keep others out.
+function greedy() throws {
+  const shared = account();
+  const others = new Atomic(0);
+  const group = new Group();
+  for (let i = 0; i < 2; i++) {
+    if (i == 0) group.task(() => hog(shared, others)); else group.thread(() => hog(shared, others));
+  }
+  group.task(() => { shared.use(account => { account.uses += 1; }); others.add(1); });
+  group.thread(() => { shared.use(account => { account.uses += 1; }); others.add(1); });
+}
+
+/// If each of two stores something and then looks at what the other stores, at least one sees it.
+function agree(rounds: i64) {
+  for (let i = 0; i < rounds; i++) {
+    const left = new Atomic(0);
+    const right = new Atomic(0);
+    const missed = new Atomic(0);
+    {
+      const group = new Group();
+      group.thread(() => { left.store(1); if (right.load() == 0) missed.add(1); });
+      right.store(1);
+      if (left.load() == 0) missed.add(1);
+    }
+    if (missed.load() == 2) print("both came first");
+  }
+}
+
+function count(tasks: i64) {
+  const sum = new Atomic(0);
+  const last = new Atomic(-1);
+  {
+    const group = new Group();
+    for (let i = 0; i < tasks; i++) group.run(() => { sum.add(i); sum.add(last.exchange(i)); });
+  }
+  // Each number was once taken out, except for the last one.
+  if (sum.load() + last.load() + 1 != tasks * (tasks - 1)) print(`the sum is ${sum.load()}`);
+  const items = [1, 2, 3, 4, 5, 6, 7, 8].parallelMap(x => { sum.add(x); return x; });
+  if (sum.load() + last.load() + 1 != tasks * (tasks - 1) + 36 || items.length != 8) print("a map lost something");
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+for (let i = 0; i < rounds; i++) {
+  try {
+    try visits(12, 40);
+    mistakes(40);
+    cancelled(20);
+    try greedy();
+    agree(20);
+    count(100);
+  } catch (e) { print(e.message); }
+}
+print("done");

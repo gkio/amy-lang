@@ -1,4 +1,4 @@
 import { list } from "./lib/list"
 print(list)
-//! `list` can only be exported if it is made of numbers, text and other constants
-//! this is only known when the program runs
+//! `now` only runs with the program
+//! functions or other files use this constant, so it is made while compiling; pass it to them to make it when the program runs

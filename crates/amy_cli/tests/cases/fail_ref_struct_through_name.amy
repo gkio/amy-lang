@@ -1,0 +1,9 @@
+ref struct Token { text: string, at: i64 }
+ref struct View { xs: string[] }
+const rows = [["a"], ["b"]]
+const row = rows[0]
+const view: View = { xs: row }
+rows.clear()
+print(view.xs.length)
+//! 6: cannot change `rows` here
+//? one report

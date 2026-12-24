@@ -1,0 +1,5 @@
+// What a mutex protects cannot leave it.
+import { Mutex } from "shared";
+const list = new Mutex(["a"]);
+const all = list.use(words => words);
+//! 4: `words` only borrows its value

@@ -1,0 +1,149 @@
+// Patterns in a `case` look into a value and give names to its parts. Every value has to fit one without a condition.
+struct Circle { radius: f64 }
+struct Square { size: f64 }
+struct Text { text: string, at: [i64, i64] }
+type Shape = Circle | Square | Text
+enum Color { Red, Green, Blue }
+function area(shape: Shape): string {
+  switch (shape) {
+    case Circle { radius } if (radius > 10.0): return `big ${radius}`
+    case Circle { radius: 0.0 }: return "point"
+    case Circle { radius }: return `circle ${radius}`
+    case Text { text, at: [0, y] }: return `${text} at the left, ${y}`
+    case Text { at: [x, _] }: return `text at ${x}`
+    case Square: return `square ${shape.size}`
+  }
+}
+for (const shape of [{ radius: 11.0 } as Circle, { radius: 0.0 } as Circle, { radius: 1.0 } as Circle, { text: "t", at: [0, 5] } as Text, { text: "u", at: [3, 5] } as Text, { size: 2.0 } as Square] as Shape[]) print(area(shape))
+type Tree = Leaf | Node
+struct Leaf { value: i64 }
+struct Node { left: Tree, right: Tree }
+function depth(tree: Tree): string {
+  switch (tree) {
+    case Node { left: Leaf { value: a }, right: Leaf { value: b } }: return `two leaves ${a} ${b}`
+    case Node { left: Leaf { value } }: return `leaf ${value} on the left`
+    case Node { right: Leaf { value } }: return `leaf ${value} on the right`
+    case Node: return "nodes"
+    case Leaf { value }: return `leaf ${value}`
+  }
+}
+function leaf(value: i64): Tree { return { value } as Leaf }
+function join(own left: Tree, own right: Tree): Tree { return { left, right } as Node }
+print(depth(leaf(1)))
+print(depth(join(leaf(1), leaf(2))))
+print(depth(join(leaf(3), join(leaf(1), leaf(2)))))
+print(depth(join(join(leaf(1), leaf(2)), leaf(4))))
+print(depth(join(join(leaf(1), leaf(2)), join(leaf(1), leaf(2)))))
+function mix(a: Color, b: Color): string {
+  switch ([a, b]) {
+    case [Color.Red, Color.Red]: return "red"
+    case [Color.Red, other]: return `red and ${other as i64}`
+    case [_, Color.Blue]: return "something blue"
+    case [Color.Green, _]: return "green"
+    case [Color.Blue, Color.Red]: return "blue red"
+    case [Color.Blue, Color.Green]: return "blue green"
+  }
+}
+for (const a of [Color.Red, Color.Green, Color.Blue]) for (const b of [Color.Red, Color.Green, Color.Blue]) print(mix(a, b))
+function fizz(n: i64): string {
+  switch ([n % 3, n % 5]) {
+    case [0, 0]: return "FizzBuzz"
+    case [0, _]: return "Fizz"
+    case [_, 0]: return "Buzz"
+    default: return `${n}`
+  }
+}
+let line = ""
+for (let i = 1; i <= 15; i++) line += (i > 1 ? " " : "") + fizz(i)
+print(line)
+struct Person { name: string, boss: string | null }
+function who(p: Person): string {
+  switch (p) {
+    case { name: "Ann" }: return "it is Ann"
+    case { name, boss: null }: return `${name} alone`
+    case { name, boss } if (boss != null && boss == name): return "own boss"
+    case { name, boss }: return `${name} with ${boss ?? "?"}`
+  }
+}
+print(who({ name: "Ann", boss: null })); print(who({ name: "Bob", boss: null })); print(who({ name: "Bob", boss: "Bob" })); print(who({ name: "Bob", boss: "Eve" }))
+
+// A name borrows its part, as a `const` would.
+let shape: Shape = { text: "a", at: [1, 2] } as Text
+switch (shape) {
+  case Text { at }: at[0] = 7
+  case Circle: print("circle")
+  case Square: print("square")
+}
+if (shape instanceof Text) print(shape.at)
+
+// What is looked at is made once.
+function made(): [i64, i64] { print("made"); return [2, 3] }
+switch (made()) {
+  case [1, _]: print("one")
+  case [_, 4]: print("four")
+  case [a, b] if (a > b): print("falls")
+  case [a, b]: print(a * b)
+}
+
+// A constant keeps its meaning, and so do conditions on other things.
+const LIMIT = 10
+function size(n: i64, name: string | null): string {
+  switch ([n, name == null] as [i64, bool]) {
+    case [LIMIT, _]: return "at the limit"
+    case [n, false] if (n > LIMIT): return "above, with a name"
+    case [n, _] if (n > LIMIT): return "above"
+    case [_, true]: return "below"
+    case [_, false]: return "below, with a name"
+  }
+}
+print(size(10, null)); print(size(11, "x")); print(size(12, null)); print(size(1, null)); print(size(1, "x"))
+
+// Cases without parts can have conditions as well.
+function word(text: string | null, loud: bool): string {
+  switch (text) {
+    case null: return "nothing"
+    case "hi" if (loud): return "HI"
+    case "hi": return "hi"
+    default: return text.length > 3 ? "long" : "short"
+  }
+}
+print(word(null, true) + word("hi", true) + word("hi", false) + word("hello", true) + word("abc", true))
+const three: i64[3] = [1, 2, 3]
+switch (three) { case [1, middle, 3]: print(middle)
+  default: print("other") }
+
+//= big 11
+//= point
+//= circle 1
+//= t at the left, 5
+//= text at 3
+//= square 2
+//= leaf 1
+//= two leaves 1 2
+//= leaf 3 on the left
+//= leaf 4 on the right
+//= nodes
+//= red
+//= red and 1
+//= red and 2
+//= green
+//= green
+//= something blue
+//= blue red
+//= blue green
+//= something blue
+//= 1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz
+//= it is Ann
+//= Bob alone
+//= own boss
+//= Bob with Eve
+//= [7, 2]
+//= made
+//= 6
+//= at the limit
+//= above, with a name
+//= above
+//= below
+//= below, with a name
+//= nothingHIhilongshort
+//= 2

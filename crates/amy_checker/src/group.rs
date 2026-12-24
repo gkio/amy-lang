@@ -17,6 +17,8 @@ pub(super) struct Group {
     span: Span,
     /// Whether a task that can fail was started so far.
     fails: bool,
+    /// Whether something further up leaves its block, at a time when it could not fail yet.
+    left: bool,
     /// How many `try` with a handler, and how many loops, are around it.
     catches: usize,
     pub loops: usize,
@@ -92,7 +94,7 @@ impl Checker<'_> {
         let (name, at) = self.declared(name);
         let local = self.declare(name, value.ty, Binding::Const, span);
         self.introduce(local, at);
-        self.f.groups.push(Group { local, span: made, fails: false, catches: self.f.catches, loops: self.f.loops.len() });
+        self.f.groups.push(Group { local, span: made, fails: false, left: false, catches: self.f.catches, loops: self.f.loops.len() });
         Ok(node(K::Let(local, Some(value.into())), VOID, span))
     }
 
@@ -141,24 +143,27 @@ impl Checker<'_> {
             return Ok(());
         }
         if group.catches != self.f.catches {
-            let what = if name.text() == "cancel" { "this makes" } else { "if this task fails, it makes" };
+            let what = if ["cancel", "limit"].contains(&name.text()) { "this makes" } else { "if this task fails, it makes" };
             return err(call.span, format!("{what} the whole group fail where its block ends, not here; put the `catch` around that block"));
         }
         self.f.groups[i].fails = true;
         // A way out further up may come after this in another round of a loop.
-        self.imply(Implied::Fails(group.span));
+        if group.left {
+            self.imply(Implied::Fails(group.span));
+        }
         Ok(())
     }
 
     /// Ends the groups after the first `outer`, innermost first. Those after the first `done` have come to the end of
     /// their blocks, and the program leaves the others early.
     pub(super) fn end_groups(&mut self, outer: usize, done: usize, span: Span) -> Res<Vec<E>> {
-        let open = self.f.groups.clone();
+        let mut open = self.f.groups.clone();
         let mut code = Vec::new();
-        for (i, group) in open.iter().enumerate().skip(outer).rev() {
+        for (i, group) in open.iter_mut().enumerate().skip(outer).rev() {
             // An error of this one is a matter for those around it.
             self.f.groups.truncate(i);
             code.push(self.end_group(*group, i < done, span)?);
+            group.left |= !group.fails;
         }
         self.f.groups = open;
         Ok(code)

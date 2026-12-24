@@ -1,0 +1,6 @@
+ref struct Token { text: string, at: i64 }
+function parsed(own s: string): Token { return { text: "k", at: 0 } }
+function f(c: bool) { let a = "x".repeat(40); const token: Token = c ? { text: a, at: 0 } : parsed(a); print(token.text) }
+f(true)
+//! 3: this borrows `a`, which ends here, because the other way moves it
+//? one report

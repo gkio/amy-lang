@@ -34,6 +34,22 @@ pub fn command(mode: Mode) -> Command {
     clang
 }
 
+/// The same for a library at `output` that programs load when they start, or later.
+pub fn library(mode: Mode, output: &Path) -> Command {
+    let mut clang = command(mode);
+    clang.args(["-shared", "-fPIC"]);
+    if cfg!(target_os = "macos") {
+        // A program notes this name, and looks for it where its `-rpath` says. Without one, that is the current folder.
+        let name = output.file_name().unwrap_or_default().display();
+        clang.args(["-Xlinker", "-install_name", "-Xlinker", &format!("@rpath/{name}")]);
+    }
+    if cfg!(target_os = "linux") {
+        // The table of calls again. A library can always be anywhere, so here it is adjusted.
+        clang.arg("-Wl,-z,notext");
+    }
+    clang
+}
+
 /// What the linker has to be told about them. On macOS, the program itself says it.
 pub fn link_arguments(libraries: &[String]) -> Vec<String> {
     let told = if cfg!(target_os = "macos") { &[] } else { libraries };

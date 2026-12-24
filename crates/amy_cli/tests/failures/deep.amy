@@ -1,0 +1,64 @@
+// Fills a stack in the way that the first argument says, or does something that only looks like it.
+import { atEnd } from "cleanup";
+import { args } from "process";
+import { Group } from "tasks";
+
+extern function kill(process: i32, signal: i32): i32;
+extern function getpid(): i32;
+
+// Most of the time, this is full inside of `malloc`.
+function depth(n: i64): i64 {
+  if (n == 0) return 0;
+  const below = [n];
+  return depth(n - 1) + below.length;
+}
+
+// Two functions, and one of the library in between.
+function walk(n: i64): i64 {
+  let sum = 0;
+  [n, n + 1].forEach(x => { sum += step(x); });
+  return sum;
+}
+function step(n: i64): i64 { return walk(n + 1) * 3 + n; }
+
+struct Tree { value: i64, left: Tree | null = null, right: Tree | null = null }
+struct Garden { name: string, tree: Tree }
+
+function lean(n: i64): Garden {
+  let tree: Tree = { value: 0 };
+  for (let i = 1; i < n; i++) tree = { value: i, left: tree };
+  return { name: "lean", tree };
+}
+
+/// Reads so many bytes away from a variable.
+function far(bytes: i64): i64 {
+  unsafe {
+    let here: i64 = 1;
+    return (__address((__address(here) as Ptr<u8>)[bytes]) as Ptr<i64>)[0];
+  }
+}
+
+const how = args()[0];
+const n = parseInt(args()[1]) ?? 0;
+print(`before ${how}`);
+if (how == "depth") print(depth(n));
+if (how == "walk") print(walk(n));
+if (how == "free") print(lean(n).name);
+if (how == "thread") {
+  const group = new Group();
+  print(group.thread(() => depth(n)).join());
+}
+if (how == "task") {
+  const group = new Group();
+  print(group.task(() => depth(n)).join());
+}
+if (how == "end") {
+  const undo = atEnd("undone", text => { print(`${text}, in a text that needs memory`); });
+  print(depth(n));
+}
+if (how == "twice") {
+  const undo = atEnd(n, n => { print(depth(n)); });
+  print(depth(n));
+}
+if (how == "far") print(far(n));
+if (how == "sent") { unsafe { kill(getpid(), 11); } }

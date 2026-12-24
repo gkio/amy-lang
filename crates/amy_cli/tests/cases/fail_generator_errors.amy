@@ -1,0 +1,13 @@
+function parse(n: i64): i64 throws { if (n > 1) throw new Error("x"); return n }
+function* count(n: i64): Generator<i64> { yield n }
+function* lines(): Generator<i64> throws { yield try parse(5) }
+function a() throws { for (const x of lines()) print(x) }
+function b() throws { for (const x of try count(3)) print(try parse(x)) }
+function c() throws { for (const x of count(3)) print(parse(x)) }
+function d() { [1].forEach(y => { for (const x of count(y)) print(try parse(x)) }) }
+try { a(); b(); c() } catch {}
+d()
+//! 4: `lines` can fail; write `try` before the expression
+//! 5: only the body of this loop can fail, and not what it goes through; remove the `try` before that
+//! 6: `parse` can fail; write `try` before the expression
+//! 7: an error cannot leave a function that is passed on; handle it in there

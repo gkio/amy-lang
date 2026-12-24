@@ -1,0 +1,42 @@
+// What the generator and the body own is freed in the order of a `break`.
+struct Loud { name: string; mut drop() { print(`drop ${this.name}`); } }
+function* noisy(): Generator<Loud> {
+  const outer: Loud = { name: "outer" };
+  for (let i = 0; i < 3; i++) {
+    const one: Loud = { name: `item ${i}` };
+    yield one;
+  }
+  print(`end of ${outer.name}`);
+}
+function find(): string {
+  for (const x of noisy()) {
+    const mine: Loud = { name: `my ${x.name}` };
+    if (x.name == "item 1") return mine.name.clone();
+  }
+  return "nothing";
+}
+print(find());
+for (const x of noisy()) { if (x.name == "item 0") break; }
+print("--");
+const kept = noisy().map(x => x.name.clone()).toArray();
+print(kept);
+function* owned(names: string[]): Generator<string> { for (const name of names) yield `<${name}>`; }
+let all: string[] = [];
+for (const s of owned(["a", "b"])) all.push(s.clone());
+print(all);
+//= drop my item 0
+//= drop item 0
+//= drop my item 1
+//= drop item 1
+//= drop outer
+//= my item 1
+//= drop item 0
+//= drop outer
+//= --
+//= drop item 0
+//= drop item 1
+//= drop item 2
+//= end of outer
+//= drop outer
+//= [item 0, item 1, item 2]
+//= [<a>, <b>]

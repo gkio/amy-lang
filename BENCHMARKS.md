@@ -291,8 +291,12 @@ With `hyper`, a short request often waits for a calculation, although threads ar
 one that calculates. Its authors ask programs to move such work to other threads with `spawn_blocking`. In Amy and Go, another thread
 takes over the sockets.
 
-**Where Amy loses:** on one thread, `answer` needs 3 to 16 % more processor time than `hyper`, depending on the run, and 1.4 times as much as
-`next`. Bun needs half the memory for an idle connection, and `next` a fiftieth. How long the slowest answers take changes more between runs
+**Since then, `answer` needs less processor time.** `amy profile` showed that nine tenths of it are system calls, so the difference had to be there.
+On macOS, Amy got two events for each request, one of them only to say that the answer had arrived, and on one thread it asked for
+events 0.30 times per request, `hyper` 0.08 times. Now it is one event, and 0.20 times. In turns with the version before, that is
+11.0 instead of 12.3 µs on one thread (`hyper` in the same rounds: 12.2), and 18.0 instead of 20.9 µs on eight, on a busy computer.
+
+**Where Amy loses:** on one thread, `answer` needs more processor time than `next`. Bun needs half the memory for an idle connection, and `next` a fiftieth. How long the slowest answers take changes more between runs
 than between servers.
 
 ## Work on several threads
@@ -326,6 +330,10 @@ one [below](#light-tasks), without channels.
 fast with `parallelMap`. Skynet does not get faster from four threads to eight: at 5 ms, waking the others is a large part of it.
 A program normally starts goroutines and not threads in Go, so that row is empty there.
 
+Since this table, a thread on Apple's processors finds out which one it is without a call. In turns with the version before, Fibonacci takes 8 % less
+time on one thread and 11 % less on eight, on a busy computer. Most of what is left is that `join` does not know which function it runs, so LLVM cannot
+put it in place; for Rayon's `join`, that is a part of the type.
+
 ### The items of an array
 
 `benchmarks/parallel/run.py` compares `parallelMap` with `map` and with Rayon: nine rounds in turns, the median, on 2026-12-24, load average 6.
@@ -343,13 +351,27 @@ A cheap item is one multiplication and one addition.
 | 10,000, the last 100 take 1,000 times as long | 20.4 ms | 20.4 ms | 5.71 ms | 8.18 ms | 4.96 ms | 3.13 ms |
 | 100 of 1.9 µs, the first time | 186.0 µs | 191.2 µs | 119.0 µs | 75.0 µs | 137.0 µs | 77.5 µs |
 
+`amy profile` then showed why Amy lost some of these, and three changes came of it. Fifteen rounds in pairs, the median:
+
+| | Before | Now | Rust |
+| --- | ---: | ---: | ---: |
+| `map`, 1,000 cheap items | 590 ns | 298 ns | 293 ns |
+| `map`, 100,000 | 55.7 µs | 26.6 µs | 26.3 µs |
+| `map`, 10 million | 11.8 ms | 3.90 ms | 3.84 ms |
+| `parallelMap`, 10 million, 8 threads | 4.77 ms | 2.51 ms | 2.46 ms |
+| `parallelMap`, the last 100 take 1,000 times as long, 8 threads | 4.98 ms | 4.09 ms | 3.33 ms |
+
+- *A function got the address of a number that it reads.* LLVM then loads it again for each item, and cannot make several results at once. Now it
+  gets the number.
+- *Programs with threads gave each block of 4 MB and more back to macOS* before they freed it, and got it back page by page for the next one. That is only
+  needed once such a block has grown.
+- *A thread that waited for a part slept until that was over*, also when there was something to do again. Now it looks from time to time.
+
 **Where Amy loses:**
 
-- *Cheap items.* One thread already needs two to three times as long as Rust for them, and more threads cannot make up for that. For 1,000 of
-  them, `map` is the right choice in both languages.
+- *A few cheap items on several threads.* For 1,000 of them, `map` is the right choice in both languages.
 - *A lot of work at the very end*, on eight threads. Who waits for a part helps only the thread that took it. If that gave the work to a third one, there
-  is nothing to help with, and after 0.2 ms the thread sleeps. Looking further along that chain, and for six times as long, made this
-  case 18 % faster, but keeps processors busy for nothing in all others, so it is not in Amy.
+  is nothing to help with. Looking further along that chain as well makes this case another 5 % faster, which is too little for what it adds.
 - *The first time.* Amy starts its threads when the first map takes long enough, and Rayon had them before the clock started.
 
 ## Light tasks
@@ -406,7 +428,8 @@ What all threads needed together says more about a computer that has other thing
   takes at least one page, which is 16 KB on this computer and 4 KB on Linux, where a waiting task needs 5.1 KB, and one of Go 3.1.
   Getting that page from the system and giving it back is also most of the time that such a task takes to start and end. Go moves
   small stacks to larger ones, and Tokio has objects instead of stacks.
-- *Processor time of starting tasks on eight threads* is 1.1 times that of Tokio: threads without work look for some.
+- *Processor time of starting tasks on eight threads* is 1.1 times that of Tokio: threads without work look for some. Since this table, a task takes
+  128 instead of 192 bytes. In pairs, starting 300,000 of them on one thread takes 12 % less time, and 44 instead of 64 MB.
 - *Bun starts tasks fastest.* Its tasks begin as function calls on the same thread.
 
 `amy profile` found what made several threads slow. Before that, Skynet took 124 ms on eight threads, longer than on four:

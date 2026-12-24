@@ -249,7 +249,7 @@ fn survives_what_ends_a_program() {
     for (name, source, status) in [
         ("a quit", "import { quit } from \"process\"\ntest(\"ends\", t => { t.ok(true); quit(0) })", "exit status: 0"),
         ("b panic", "const xs = [1]\ntest(\"ends\", t => { t.is(xs[xs.length], 1) })", "exit status: 101"),
-        ("c overflow", "function deep(n: i64): i64 { return n == 0 ? 0 : deep(n + 1) + deep(n + 2) }\ntest(\"ends\", t => { t.is(deep(1), 0) })", "signal: "),
+        ("c overflow", "function deep(n: i64): i64 { return n == 0 ? 0 : deep(n + 1) + deep(n + 2) }\ntest(\"ends\", t => { t.is(deep(1), 0) })", "exit status: 101"),
         ("d top level", "test(\"works\", t => t.ok(true))\nthrow new Error(\"no more\")", "exit status: 1"),
         ("e quit between", "import { quit } from \"process\"\ntest(\"works\", t => t.ok(true))\nif (1 > 0) quit(0)", "exit status: 0"),
     ] {

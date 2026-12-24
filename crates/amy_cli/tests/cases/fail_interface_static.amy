@@ -1,0 +1,3 @@
+interface G { static make(): i64 }
+//! 1: an interface has no `static` methods: they are called on a type, and which one it is depends on the caller
+//? one report

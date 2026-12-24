@@ -1,4 +1,5 @@
 //! What a program says when it fails, built in each way there is. The programs are in tests/failures.
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -6,10 +7,10 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/failures")
 }
 
-fn build(name: &str, flags: &[&str]) -> PathBuf {
+fn build(source: &str, name: &str, flags: &[&str]) -> PathBuf {
     let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
-    let output = amy.current_dir(root()).arg("build").args(flags).arg("main.amy").arg("-o").arg(&program).output().unwrap();
+    let output = amy.current_dir(root()).arg("build").args(flags).arg(source).arg("-o").arg(&program).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     program
 }
@@ -111,7 +112,7 @@ fn check(start: &dyn Fn() -> Command) {
 
 #[test]
 fn optimized() {
-    let program = build("failures-fast", &[]);
+    let program = build("main.amy", "failures-fast", &[]);
     check(&|| Command::new(&program));
     // So many calls would not fit on the stack. Knowing where calls are must not keep them from being loops.
     assert_eq!(failure(Command::new(&program), "loops 10000000", 0), "");
@@ -119,7 +120,7 @@ fn optimized() {
 
 #[test]
 fn sanitized() {
-    let program = build("failures-sanitized", &["--sanitize"]);
+    let program = build("main.amy", "failures-sanitized", &["--sanitize"]);
     check(&|| Command::new(&program));
     // 1001 of `turns`, and `main`. What starts the program is not one of its calls.
     let report = failure(Command::new(&program), "turns 1000", 101);
@@ -127,14 +128,49 @@ fn sanitized() {
 }
 
 /// `amy run` starts programs from memory on macOS, and from the cache elsewhere.
+fn run(source: &str) -> Command {
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("failures-cache");
+    let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
+    amy.current_dir(root()).env("XDG_CACHE_HOME", &cache).args(["run", source]);
+    amy
+}
+
 #[test]
 fn from_the_cache() {
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("failures-cache");
-    check(&|| {
-        let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
-        amy.current_dir(root()).env("XDG_CACHE_HOME", &cache).args(["run", "main.amy"]);
-        amy
-    });
+    check(&|| run("main.amy"));
+}
+
+/// A full stack is a failure like others, whatever was going on, and other accesses that are not allowed are not one.
+#[test]
+fn says_that_the_stack_is_full() {
+    // How large the first stack is depends on the computer.
+    const FULL: &str = "error Too many calls inside of each other: the stack of ";
+    let program = build("deep.amy", "failures-deep", &[]);
+    for start in [&|| Command::new(&program), &|| run("deep.amy")] as [&dyn Fn() -> Command; 2] {
+        for (how, size, caller) in [("depth", " MB", "main"), ("thread", "8 MB", "arrow function"), ("task", "256 KB", "arrow function"), ("end", " MB", "main")] {
+            let report = failure(start(), &format!("{how} 10000000"), 101);
+            let place = "deep.amy:13:10\n  13 │ return depth(n - 1) + below.length;\n     │        ^^^^^^^^^^^^\n";
+            assert!(report.starts_with(FULL) && report.contains(&format!("{size} is full\n  {place}")), "{how}: {report}");
+            let calls = calls(&report);
+            assert!(calls[0].starts_with("depth deep.amy:13:10 ") && calls[0].ends_with(" times"), "{how}: {report}");
+            assert!(calls[1].starts_with(&format!("{caller} deep.amy:")), "{how}: {report}");
+        }
+        let report = failure(start(), "walk 1", 101);
+        let names: Vec<_> = calls(&report).iter().map(|call| call.split([' ', ':']).next().unwrap().to_string()).collect();
+        assert!(["walk", "step", "forEach", "main"].iter().all(|name| names.iter().any(|n| n == name)), "{report}");
+        assert!(report.contains("\n  the last ") && report.lines().count() < 20, "{report}");
+        let report = failure(start(), "free 10000000", 101);
+        assert!(report.starts_with(FULL) && report.contains(" MB is full\n  deep.amy:46:"), "{report}");
+        // If the stack is full again while `atEnd` does its work, the message is all there is.
+        let report = failure(start(), "twice 10000000", 101);
+        assert!(report.starts_with(FULL) && report.ends_with(" MB is full\n") && report.lines().count() == 1, "{report}");
+    }
+    let output = Command::new(&program).args(["end", "10000000"]).output().unwrap();
+    assert_eq!(text(&output.stdout), "before end\nundone, in a text that needs memory\n");
+    for how in [["far", "20000"], ["far", "100000000"], ["sent", "0"]] {
+        let output = Command::new(&program).args(how).output().unwrap();
+        assert_eq!((output.status.signal(), text(&output.stderr)), (Some(11), String::new()), "{how:?}");
+    }
 }
 
 /// What a command says on a terminal with so many columns, which `script` makes.
@@ -171,7 +207,7 @@ fn plain(colorful: &str) -> String {
 /// The compiler and the programs it makes report in the same way.
 #[test]
 fn fits_the_terminal() {
-    let program = build("failures-terminal", &[]);
+    let program = build("main.amy", "failures-terminal", &[]);
     std::fs::write(program.with_extension("amy"), format!("const some: i64 = {} + true;\n", "1 + ".repeat(60).trim_end_matches(" + "))).unwrap();
     let (run, compile) = (format!("'{}' long 5", program.display()), format!("'{}' ir '{}.amy'", env!("CARGO_BIN_EXE_amy"), program.display()));
     for columns in [40, 80, 120, 200] {

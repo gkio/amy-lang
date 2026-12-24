@@ -1,0 +1,8 @@
+ref struct Token { text: string, at: i64 }
+function run(f: () => void) { f() }
+let s = "x".repeat(40)
+const token: Token = { text: s, at: 0 }
+run(() => { s = "y" })
+print(token.text)
+//! 5: cannot change `s` here
+//? one report

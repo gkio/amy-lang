@@ -1,0 +1,51 @@
+// Who waits for several things at once has one channel for all of them. Its values say what happened.
+import { Channel, Sender } from "channels";
+import { Atomic } from "shared";
+import { Group, sleep } from "tasks";
+
+struct Line { text: string }
+struct Tick { n: i64 }
+struct Failed { code: string }
+type Event = Line | Tick | Failed;
+
+function read(own out: Sender<Event>, lines: string[]) throws { for (const text of lines) try out.send({ text }); }
+function tick(own out: Sender<Event>, times: i64) throws { for (let n = 0; n < times; n++) { try sleep(1); try out.send({ n }); } }
+
+let events = new Channel<Event>(4);
+let ticks = 0;
+{
+  const group = new Group();
+  try group.task(out => try read(out, ["one", "two"]), events.sender());
+  try group.task(out => try tick(out, 3), events.sender());
+  try group.task(out => { try { try sleep(1); throw new Error("no", "GONE"); } catch (e) { try out.send({ code: e.code }); } }, events.sender());
+  let texts: string[] = [];
+  let code = "";
+  while (true) {
+    const event = try events.receive();
+    if (event == null) break;
+    switch (event) {
+      case Line: texts.push(event.text);
+      case Tick: ticks += 1;
+      case Failed: code = event.code;
+    }
+  }
+  print(`${texts} ${ticks} ${code}`);
+}
+
+// One that always has something does not keep the others out: whoever waits longest is next.
+let more = new Channel<Event>(2);
+const enough = new Atomic(0);
+{
+  const group = new Group();
+  try group.task(out => { while (enough.load() == 0) try out.send({ text: "again" }); }, more.sender());
+  try group.task(out => { for (let n = 0; n < 100; n++) try out.send({ n }); }, more.sender());
+  let seen = 0;
+  while (true) {
+    const event = try more.receive();
+    if (event == null) break;
+    if (event instanceof Tick) { seen += 1; if (seen == 100) enough.store(1); }
+  }
+  print(seen);
+}
+//= [one, two] 3 GONE
+//= 100

@@ -808,6 +808,27 @@ extend<T> T {
     out.finish(start, "{", "}");
   }
 
+  mut _readTuple(mut json: Reader) throws {
+    let open = try json.open("[", "]", "an array");
+    for (const part in this) {
+      if (!open) throw json.error("part " + part + " is missing in this array");
+      unsafe { this[part] = __zero(); }
+      try this[part]._readJson(mut json);
+      open = try json.another("]");
+    }
+    if (open) throw json.error("this array has too many parts");
+  }
+
+  _writeTuple(mut out: Writer) {
+    const start = out.length;
+    for (const part in this) {
+      out.reserve(0);
+      out.byte(",");
+      this[part]._writeJson(mut out);
+    }
+    out.finish(start, "[", "]");
+  }
+
   /// Whether a field of this type cannot be left out.
   _needed(): bool { return true; }
 }

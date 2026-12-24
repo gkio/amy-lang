@@ -1,0 +1,2 @@
+extern function read(path: Ptr<u8>): i64 throws { throw new Error("no") }
+//! 1: C cannot handle an error of `read`; handle it here with `catch`, and return something that says so

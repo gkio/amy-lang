@@ -1,0 +1,3 @@
+function* all(xs: i64[]): Generator<i64> { xs.forEach(x => { yield x }) }
+for (const x of all([1])) print(x)
+//! 1: `yield` can only be in a `function*` itself, and not in a function in there

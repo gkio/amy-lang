@@ -1,4 +1,4 @@
-export const a = [b]
-export const b = 1
-//! 1: this is not a constant from above or from another file
+export const a = [b[0]]
+export const b = [a[0]]
+//! 2: `a` would need itself
 //? one report

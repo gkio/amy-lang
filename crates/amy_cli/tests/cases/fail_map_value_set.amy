@@ -1,0 +1,7 @@
+struct Player { health: i64 }
+const players = new Map<string, Player>()
+const player = players.get("Ann")
+players.set("Bo", { health: 1 })
+if (player != null) player.health -= 1
+//! 4: cannot use `players` here
+//? one report

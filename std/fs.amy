@@ -22,23 +22,88 @@ export function readFile(path: string): string throws {
   let text = "";
   unsafe {
     // 0 is O_RDONLY.
-    const file: File = { number: open(name._bytes._items, 0) };
-    if (file.number < 0) throw systemError("cannot open", path);
+    const file: File = { _number: open(name._bytes._items, 0), _path: "" };
+    if (file._number < 0) throw systemError("cannot open", path);
     text._outside(1);
-    if (!readAll(file.number, mut text._bytes)) throw systemError("cannot read", path);
+    if (!readAll(file._number, 0, mut text._bytes)) throw systemError("cannot read", path);
   }
   return text;
+}
+
+/// Opens a file to read it in pieces, for one that is too large to have all of it in memory.
+export function openFile(path: string): File throws {
+  const name = try cText(path);
+  unsafe {
+    const file: File = { _number: open(name._bytes._items, 0), _path: path.clone() };
+    if (file._number < 0) throw systemError("cannot open", path);
+    return file;
+  }
+}
+
+/// An open file. It is closed when its owner goes away.
+export struct File {
+  /// -1 once it is closed.
+  _number: i32
+  _path: string
+
+  /// Adds the next bytes to the end of `text`, up to 64 KiB. Returns how many, or 0 at the end of the file. A piece can end in
+  /// the middle of a line, or of a character that needs several bytes.
+  mut read(mut text: string): i64 throws {
+    // It may be a pipe, and whoever writes to it may wait for what was printed.
+    flush();
+    text._outside(pieceSize());
+    mut bytes = text._bytes;
+    unsafe {
+      const count = read(this._number, __address(bytes._items[bytes.length]), pieceSize());
+      if (count < 0) throw systemError("cannot read", this._path);
+      bytes.length += count;
+      return count;
+    }
+  }
+
+  mut _close(): i32 {
+    const number = this._number;
+    this._number = -1;
+    unsafe { return close(number); }
+  }
+
+  mut drop() { if (this._number >= 0) this._close(); }
+}
+
+function pieceSize(): i64 { return 65536; }
+
+/// Everything that is left of standard input. This waits until nobody can write to it any more.
+export function readInput(): string throws {
+  let text = "";
+  unsafe {
+    text._outside(1);
+    // Of a file, the one that started this program can have read the beginning. 1 is SEEK_CUR.
+    if (!readAll(0, lseek(0, 0, 1), mut text._bytes)) throw systemError("cannot read", "standard input");
+  }
+  return text;
+}
+
+/// Writes a text to standard output as it is, after what was printed before. Unlike `print`, this adds no line break, copies
+/// nothing, and says at once if it did not work.
+export function writeOutput(text: string) throws {
+  unsafe {
+    flush();
+    if (__threaded()) holdOutput();
+    const written = writeAll(1, text._bytes);
+    if (__threaded()) releaseOutput();
+    if (!written) throw systemError("cannot write", "standard output");
+  }
 }
 
 /// Replaces the content of a file, or creates it.
 export function writeFile(path: string, text: string) throws {
   const name = try cText(path);
   unsafe {
-    let file: File = { number: creat(name._bytes._items, 0o666) };
-    if (file.number < 0) throw systemError("cannot create", path);
-    if (!writeAll(file.number, text._bytes)) throw systemError("cannot write", path);
+    let file: File = { _number: creat(name._bytes._items, 0o666), _path: "" };
+    if (file._number < 0) throw systemError("cannot create", path);
+    if (!writeAll(file._number, text._bytes)) throw systemError("cannot write", path);
     // A full disk may only show here.
-    if (file.close() != 0) throw systemError("cannot write", path);
+    if (file._close() != 0) throw systemError("cannot write", path);
   }
 }
 
@@ -94,19 +159,6 @@ struct Folder {
   mut drop() { unsafe { if (this.handle != null) closedir(this.handle); } }
 }
 
-/// An open file, or -1. It is closed when it is dropped, if nobody did that before.
-struct File {
-  number: i32
-
-  mut close(): i32 {
-    const number = this.number;
-    this.number = -1;
-    unsafe { return close(number); }
-  }
-
-  mut drop() { if (this.number >= 0) this.close(); }
-}
-
 /// `text` followed by the zero byte that ends C text. It cannot contain one itself, since C would take only the
 /// part before it.
 function cText(text: string): string {
@@ -117,13 +169,13 @@ function cText(text: string): string {
   return copy;
 }
 
-/// Appends what is left of `file` to `out`. Returns false if reading fails.
-function readAll(file: i32, mut out: u8[]): bool {
+/// Appends what `file` has after the first `start` bytes to `out`. Returns false if reading fails.
+function readAll(file: i32, start: i64, mut out: u8[]): bool {
   unsafe {
-    // 2 is SEEK_END and 0 is SEEK_SET. What has no size, such as a pipe, reports -1, and a
+    // 2 is SEEK_END and 0 is SEEK_SET. What has no size, such as a pipe, reports -1, also for `start`, and a
     // directory anything at all.
-    const size = lseek(file, 0, 2);
-    lseek(file, 0, 0);
+    const size = lseek(file, 0, 2) - start;
+    lseek(file, start, 0);
     const known = size > 0 && size < 1 << 40;
     if (!known) flush();
     // One byte more than there should be, so that the end shows without another call.

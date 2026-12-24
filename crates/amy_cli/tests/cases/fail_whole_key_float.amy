@@ -1,0 +1,4 @@
+struct Point { x: f64, y: i64 }
+const m = new Map<Point, i64>()
+//! 2: Point cannot be the key of a map: f64 has NaN, which is not even equal to itself
+//? one report

@@ -1,0 +1,5 @@
+function grow(xs: i64[]) { xs.push(1) }
+let cells: i64[8]
+grow(cells)
+//! 3: expected i64[], found i64[8]
+//? one report

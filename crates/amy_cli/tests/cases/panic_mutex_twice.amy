@@ -1,0 +1,11 @@
+// It would wait for itself.
+import { Mutex } from "shared";
+import { Group } from "tasks";
+function add(total: Mutex<i64>, n: i64) { total.use(sum => { sum += n; }); }
+const total = new Mutex(1);
+add(total, 1);
+print("before");
+const group = new Group();
+group.task(() => total.use(sum => { add(total, sum); })).join();
+//= before
+//! 4: this task already uses the value of this mutex, and would wait for itself

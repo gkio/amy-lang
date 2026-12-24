@@ -1,0 +1,7 @@
+// Only who has the mutex uses its value, but nobody knows who else has the address in it.
+import { Mutex } from "shared";
+import { Group } from "tasks";
+const place = new Mutex<Ptr<i64> | null>(null);
+const group = new Group();
+group.task(() => place.use(at => { at = null; }));
+//! 6: cannot go to another thread
