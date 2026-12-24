@@ -83,6 +83,25 @@ fn finds_the_caller_that_is_expensive() {
     assert!((0.8..=0.97).contains(&part), "heavy has {part} of the time instead of 0.9: {spin}");
 }
 
+/// On a busy computer, nobody comes in time to ask a thread where it is. So each has a timer that counts its own work.
+#[test]
+#[cfg(target_os = "linux")]
+fn each_thread_has_a_timer() {
+    let amy = Profiler::new("timers");
+    let program = amy.0.join("timers.amy");
+    let code = r#"import { readFile } from "fs"
+import { Group } from "tasks"
+function here(): string { return try readFile("/proc/self/timers") catch "" }
+const alone = here()
+const group = new Group()
+const two = group.thread(() => here()).join()
+print(`${alone.split("ClockID").length - 1} ${two.split("ClockID").length - 1}`)
+"#;
+    fs::write(&program, code).unwrap();
+    let run = amy.run(&[program.to_str().unwrap()]);
+    assert_eq!(fs::read_to_string(run["target"]["stdout"]["path"].as_str().unwrap()).unwrap(), "1 2\n", "{run}");
+}
+
 #[test]
 fn counts_exactly() {
     let amy = Profiler::new("counts");

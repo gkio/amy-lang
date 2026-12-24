@@ -6,7 +6,21 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 
+/// About 3 ms of work, for `mixed.py`.
+fn calculate() -> u64 {
+    let mut x = 88172645463325252u64;
+    for _ in 0..1500000 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+    }
+    x >> 1
+}
+
 async fn answer(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    if request.uri().path() == "/slow" {
+        return Ok(Response::new(Full::new(Bytes::from(calculate().to_string()))));
+    }
     let (status, text) = if request.uri().path() == "/hello" { (StatusCode::OK, "Hello, World!") } else { (StatusCode::NOT_FOUND, "Not found") };
     let mut response = Response::new(Full::new(Bytes::from_static(text.as_bytes())));
     *response.status_mut() = status;

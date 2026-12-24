@@ -53,6 +53,11 @@ const PARTS: [&str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10
 /// Depth alone does not stop code that branches into two larger types at every level.
 const MAX_INSTANCES: usize = 1 << 16;
 
+/// Such code shows much earlier: a function asks for itself with a larger type, that one with an even larger one, and so
+/// on. That many times in a row is no coincidence, once there are more functions than anybody follows by hand.
+const MAX_GROWTH: u32 = 8;
+const MANY_INSTANCES: usize = 1 << 11;
+
 /// How many types are looked at to find what a union can be. Only one that contains itself has more, which is refused.
 const MAX_LEAVES: usize = 1 << 12;
 
@@ -270,8 +275,9 @@ struct Checker<'a> {
     /// The instances that start or end tasks.
     works: Map<usize, Work>,
     f: Frame,
-    /// The `user` of the function being checked.
+    /// The `user` of the function being checked, and its instance.
     user: Span,
+    checking: Option<usize>,
     errors: Vec<Diag>,
     /// Set when generic code creates types without end, to the number of errors before that one. Checking
     /// more would never finish, and what else is found on the way out only follows from it.
@@ -371,6 +377,11 @@ struct Instance {
     /// The call that asked for it first. If that is in the standard library, the call which led there.
     user: Span,
     state: State,
+    /// The declaration, unless this is an arrow function, and how deep its type arguments are.
+    decl: Option<usize>,
+    depth: u32,
+    /// The instance whose code asked for it first.
+    by: Option<usize>,
 }
 
 enum State {
@@ -505,6 +516,7 @@ impl<'a> Checker<'a> {
             works: Map::default(),
             f: Frame::new(VOID),
             user: Span::default(),
+            checking: None,
             errors: Vec::new(),
             endless: None,
             implied,
@@ -905,9 +917,26 @@ impl<'a> Checker<'a> {
             return *id;
         }
         let user = if self.modules[self.module].standard { self.user } else { span };
-        self.instances.push(Instance { name: self.name(decl), user, state: State::Unchecked(decl, key.1.clone()) });
+        let depth = key.1.iter().map(|t| self.types.depth(*t)).max().unwrap_or(0);
+        self.instances.push(Instance { name: self.name(decl), user, state: State::Unchecked(decl, key.1.clone()), decl: Some(decl), depth, by: self.checking });
         self.instance_ids.insert(key, self.instances.len() - 1);
         self.instances.len() - 1
+    }
+
+    /// Whether this instance is one of ever more of the same function, each for a larger type than the one that asked
+    /// for it.
+    fn grows(&self, id: usize) -> bool {
+        let Instance { decl, mut depth, mut by, .. } = self.instances[id];
+        let mut growth = 0;
+        // Who asked was there before, so this ends.
+        while let Some(id) = by.filter(|_| growth < MAX_GROWTH && depth > 0) {
+            let asked = &self.instances[id];
+            if asked.decl == decl && asked.depth < depth {
+                (growth, depth) = (growth + 1, asked.depth);
+            }
+            by = asked.by;
+        }
+        growth == MAX_GROWTH
     }
 
     fn function(&mut self, id: usize) {
@@ -918,10 +947,10 @@ impl<'a> Checker<'a> {
         }
         let env: Vec<_> = self.tparams(decl).into_iter().zip(targs).collect();
         let user = self.instances[id].user;
-        let caller = (std::mem::replace(&mut self.f, Frame::new(VOID)), std::mem::replace(&mut self.user, user));
+        let caller = (std::mem::replace(&mut self.f, Frame::new(VOID)), std::mem::replace(&mut self.user, user), self.checking.replace(id));
         let name = if recording() { self.instances[id].name.clone() } else { String::new() };
         let checked = timed("check a function", |_| name, || self.within(self.decls[decl].module, env.clone(), |c| c.function_body(decl)));
-        (self.f, self.user) = caller;
+        (self.f, self.user, self.checking) = caller;
         self.instances[id].state = match checked {
             Ok(function) => State::Done(Box::new(function)),
             Err(mut e) => {
@@ -1204,7 +1233,7 @@ impl<'a> Checker<'a> {
                 self.works.insert(instance, work);
             }
             *callee = Callee::Fn(instance);
-            if self.instances.len() > MAX_INSTANCES {
+            if self.instances.len() > MAX_INSTANCES || self.instances.len() > MANY_INSTANCES && self.grows(instance) {
                 self.endless.get_or_insert(self.errors.len());
                 return err(e.span, "this generic call keeps creating new types without end");
             }

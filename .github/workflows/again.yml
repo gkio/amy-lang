@@ -1,0 +1,29 @@
+name: Try again
+# GitHub cancels a job that got no computer within 15 minutes, and CI is red though no test failed. That happens to the
+# Mac in half of all runs, also if no other one waits. So such a job is started again, for as long as its commit is the
+# newest of the branch.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  again:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
+      # Not from a fork: its branch is not in this repository, and then the next line finds nothing.
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - run: |
+          newest=$(gh api "repos/$GH_REPO/git/ref/heads/$BRANCH" --jq .object.sha || true)
+          if [ "$newest" != "$COMMIT" ]; then echo "$BRANCH has gone on"; exit; fi
+          job=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs" --jq '[.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "")][0].id // empty')
+          if [ -n "$job" ]; then gh run rerun --job "$job"; else echo "every job had a computer"; fi

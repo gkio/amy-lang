@@ -706,6 +706,8 @@ struct Code {
     inside: Vec<*const E>,
     /// The arguments of calls to `push` that need not look for room.
     roomy: Vec<*const E>,
+    /// Texts of which the function reads single bytes.
+    scanned: Vec<Path>,
     /// The addresses of local variables that are not in a slot of their own.
     homes: Map<usize, String>,
     /// What every instruction ends with, which says where it comes from. Empty unless someone asked for that.
@@ -741,6 +743,8 @@ const PROBES: &str = " \"probe-stack\"=\"inline-asm\"";
 const PAGE: u64 = 4096;
 /// The first way of a branch is hardly ever taken.
 const UNLIKELY: &str = ", !prof !5";
+/// It nearly always is.
+const LIKELY: &str = ", !prof !7";
 const TAGS: &str = r#"
 !0 = !{!"memory"}
 !1 = !{!"address or length of an array", !0}
@@ -749,9 +753,10 @@ const TAGS: &str = r#"
 !4 = !{!2, !2, i64 0}
 !5 = !{!"branch_weights", i32 1, i32 2000}
 !6 = !{!"llvm.loop.interleave.count", i32 1}
+!7 = !{!"branch_weights", i32 2000, i32 1}
 "#;
 /// The number after the last one in `TAGS`.
-const FIRST_LOOP: usize = 7;
+const FIRST_LOOP: usize = 8;
 
 /// Before what a kept function took with it, there are the addresses of what to call and of what drops it.
 const TAKEN: u64 = 16;
@@ -969,6 +974,20 @@ fn looks_up_rows(body: &E) -> bool {
 
 /// A variable, or a field in one: the variable, then the fields from the outside in.
 type Path = (L, Vec<usize>);
+
+/// The variable or field of a text, or of the bytes of one. What a borrow stands for counts as the borrow.
+fn text_path(e: &E) -> Option<Path> {
+    match &e.k {
+        K::Deref(borrow) => text_path(borrow),
+        K::Field(text, 0) if text.ty == STR => text_path(text),
+        K::Field(base, field) => {
+            let (l, mut fields) = text_path(base)?;
+            fields.push(*field);
+            Some((l, fields))
+        }
+        _ => path(e),
+    }
+}
 
 fn path(place: &E) -> Option<Path> {
     match &place.k {
@@ -1246,21 +1265,28 @@ impl Gen<'_> {
         let flag = if cfg!(target_os = "linux") { 0x800 } else { 4 };
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
-        // Tells macOS that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE`.
-        let give_back = if cfg!(target_os = "macos") && !self.mode.checks() {
+        // Tells the system that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE` on macOS, and
+        // `MADV_DONTNEED` on Linux. There, `free` gives large blocks back itself, which leaves those from `PAGE`.
+        let (page, advice, most) = if cfg!(target_os = "macos") { (16384, 7, i64::MAX) } else { (4096, 4, 65536) };
+        let give_back = if self.mode.checks() {
+            String::new()
+        } else {
             self.declare("madvise", "i32 @madvise(ptr, i64, i32)");
-            "  %address = ptrtoint ptr %memory to i64
-  %over = add i64 %address, 16383
-  %start = and i64 %over, -16384
+            format!("  %known = icmp sgt i64 %size, {most}
+  br i1 %known, label %done, label %give
+give:
+  %address = ptrtoint ptr %memory to i64
+  %over = add i64 %address, {}
+  %start = and i64 %over, -{page}
   %after = add i64 %address, %size
-  %end = and i64 %after, -16384
+  %end = and i64 %after, -{page}
   %length = sub i64 %end, %start
   %skipped = sub i64 %start, %address
   %first = getelementptr i8, ptr %memory, i64 %skipped
-  %result = call i32 @madvise(ptr %first, i64 %length, i32 7)
-"
-        } else {
-            ""
+  %result = call i32 @madvise(ptr %first, i64 %length, i32 {advice})
+  br label %done
+done:
+", page - 1)
         };
         writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
 {give_back}  ret void
@@ -1308,8 +1334,10 @@ impl Gen<'_> {
         writeln!(self.module, "define internal ptr @{POWERS}() alwaysinline nounwind {{\n  ret ptr @amy.powers\n}}").unwrap();
     }
 
+    /// The name of a function in the IR. No name of the compiler's own, such as `@text.12`, has a colon, so a function
+    /// can be called `text` as well.
     fn symbol(&self, id: usize) -> String {
-        let mut symbol = ["@\"", &self.p.names[id], "."].concat();
+        let mut symbol = ["@\"", &self.p.names[id], ":"].concat();
         push_number(&mut symbol, id);
         symbol.push('"');
         symbol
@@ -1480,6 +1508,7 @@ impl Gen<'_> {
         if self.mode.is_fast() {
             last_calls(&f.code, true, &mut self.code.last);
             self.code.takes_address = takes_address(&f.code);
+            self.scanned(&f.code);
         }
         // The statements of the program itself are not written as a function.
         let place = if id.is_none() { f.code.first_span() } else { Some(f.code.span) };
@@ -2855,24 +2884,38 @@ impl Gen<'_> {
         !matches!(&text.k, K::Deref(view) if self.ll(view.ty) == VIEW)
     }
 
+    /// Notes the texts that are not borrowed and of which `e` reads single bytes.
+    fn scanned(&mut self, e: &E) {
+        if let K::Index(bytes, _) = &e.k
+            && self.is_own_text(bytes)
+            && let Some(text) = text_path(bytes)
+            && !self.code.scanned.contains(&text)
+        {
+            self.code.scanned.push(text);
+        }
+        e.each(&mut |child| self.scanned(child));
+    }
+
     /// Where the bytes of a text are that is not borrowed, and how many.
     fn own_text(&mut self, text: &E) -> (String, String) {
         let address = self.address(text);
-        self.text_at(&address)
+        self.text_at(&address, text)
     }
 
-    /// The same for the text at this address. See `String` in std/core.amy for how a short one is stored.
-    fn text_at(&mut self, address: &str) -> (String, String) {
+    /// The same for `text`, which is at this address. See `String` in std/core.amy for how a short one is stored.
+    fn text_at(&mut self, address: &str, text: &E) -> (String, String) {
         let room = self.offset(address, 16);
         let room = self.made(&["load i64, ptr ", &room, self.hint(HEADER)]);
         let is_long = self.made(&["icmp sge i64 ", &room, ", 0"]);
         let top = self.made(&["lshr i64 ", &room, ", 56"]);
         let count = self.made(&["and i64 ", &top, ", 127"]);
         let [long, end] = ["long", "text"].map(|l| self.name(l));
-        // LLVM has to believe that this is unlikely, or it reads the length before it knows whether there is one. In a
-        // short text that was just written, the processor would have to wait for those bytes.
+        // LLVM has to believe that it knows the answer, or it reads the length before it knows whether there is one. In a
+        // short text that was just written, the processor would have to wait for those bytes. Where it takes time to go
+        // through a text byte by byte, it is long.
+        let is_scanned = text_path(text).is_some_and(|text| self.code.scanned.contains(&text));
         let before = self.code.block.clone();
-        self.line(&["br i1 ", &is_long, ", label %", &long, ", label %", &end, self.hint(UNLIKELY)]);
+        self.line(&["br i1 ", &is_long, ", label %", &long, ", label %", &end, self.hint(if is_scanned { LIKELY } else { UNLIKELY })]);
         self.label(long.clone());
         let (items, length) = self.array_at(address);
         self.line(&["br label %", &end]);
@@ -2883,7 +2926,7 @@ impl Gen<'_> {
 
     /// Where the items of an array or a text are that is at this address, and how many.
     fn items_at(&mut self, array: &E, address: &str) -> (String, String) {
-        if self.is_own_text(array) { self.text_at(address) } else { self.array_at(address) }
+        if self.is_own_text(array) { self.text_at(address, array) } else { self.array_at(address) }
     }
 
     fn array_at(&mut self, address: &str) -> (String, String) {

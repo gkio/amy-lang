@@ -86,11 +86,15 @@ extern __typeof__(memmove) __real_memmove;
 typedef uint64_t u64;
 typedef _Atomic uint64_t shared;
 
+// How often a thread is asked where it is, and after how much processor time it says so by itself.
+#define INTERVAL_NS 1000000
+#define TIMER_NS 2000000
+
 // ---- the file ----
 
 enum { MAGIC, PID, BEGIN, END, MAIN, OWN_CPU, TICKS, INTERVAL, RATE, LOST_STACKS, LOST_THREADS, LOST_BLOCKS, CUT_STACKS, THREADS_USED,
        ADDRESSES_USED, LIVE, PEAK, PEAK_AT, UNKNOWN_FREES, COUNTS_SIZE, FAILED, OWN_CODE, OWN_CODE_END, OWN_SYSTEM, OWN_SWITCHES,
-       OWN_FORCED, MOMENTS_USED, MOMENTS = 64, HEADER = 2048 };
+       OWN_FORCED, MOMENTS_USED, UNSEEN, UNSEEN_WALL, MOMENTS = 64, HEADER = 2048 };
 
 // What there was by a moment, from the beginning. There are always enough of them and never too many.
 enum { WHEN, CPU_BY_THEN, BUSY_BY_THEN, LIVE_THEN, ALLOCATED_BY_THEN, MOMENT = 8, MOST_MOMENTS = 128 };
@@ -99,10 +103,11 @@ enum { WHEN, CPU_BY_THEN, BUSY_BY_THEN, LIVE_THEN, ALLOCATED_BY_THEN, MOMENT = 8
 // it is in, by the numbers below. `QUEUED` is one more than it was, or 0 if the system does not say. `ASKED` is set by
 // the signal that asks where the thread is. `LATEST` is the processor time of the last sample until it is shared out, and
 // `LATEST_STACK` where that was. The last three are copies that `stacks` does not have yet: of which stack, how many,
-// and their bytes. `SHARED_BY` is how many threads had this place, one after the other.
+// and their bytes. `SHARED_BY` is how many threads had this place, one after the other. `LATEST_UNSEEN` is the part of
+// `LATEST` in which nobody knows where the thread was.
 enum { ID, STARTED, ENDED, CPU, SAMPLES, ALLOCATIONS, ALLOCATED, FREES, REALLOCATIONS, COPIES, COPIED, READS, READ_BYTES, WRITES,
        WRITTEN, IO_TIME, WAITS, WAITED, LOCKS, LOCKS_WAITED, LOCK_TIME, UNTIL, RANDOM, LOW, HIGH, CPU_BEFORE, DOING, QUEUED, ASKED,
-       LATEST, LATEST_STACK, COPY_STACK, COPY_CALLS, COPY_BYTES, SHARED_BY, THREAD = 40 };
+       LATEST, LATEST_STACK, COPY_STACK, COPY_CALLS, COPY_BYTES, SHARED_BY, LATEST_UNSEEN, THREAD = 40 };
 
 // Of each stack. Numbers of allocations count in parts of 256, since each one that is recorded can stand for others.
 enum { HASH, PLACE, CPU_SAMPLES, CPU_TIME, ALLOCS, ALLOC_BYTES, HELD, HELD_BYTES, HELD_AT_PEAK, MOVES, MOVED_BYTES, FREED, FREED_BYTES,
@@ -135,6 +140,29 @@ static pthread_key_t key; // Its value is the place of the thread in `threads`, 
 // Asking for the key would be a call of the system for each call that is watched, and would count for that one.
 static __thread u64 *self;
 #define SELF self
+// Asks a thread where it is. No program uses this signal; SIGPROF belongs to other profilers.
+#define LOOK (SIGRTMAX - 2)
+static __thread int timer = -1;
+// The system looks at that timer at every tick while the thread runs, so there are two samples in this time. If there are
+// not, the thread did not run at all: the host of a virtual machine can stop it, and the clock of the thread goes on.
+static u64 longest_gap = 2 * (TIMER_NS + 10000000);
+
+// Lets the thread itself get that signal after some processor time. On a busy computer, the thread that asks the others
+// gets a processor too late, and all that a thread did in between would count for the place where it is seen then.
+static void start_timer(u64 random) {
+  struct sigevent event = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = LOOK};
+  event._sigev_un._tid = gettid();
+  // In place of the function of the C library, which older versions have in a library of its own.
+  if (syscall(SYS_timer_create, CLOCK_THREAD_CPUTIME_ID, &event, &timer)) { timer = -1; return; }
+  // The first one comes at any time, so that short threads are seen as often as they should be.
+  struct itimerspec times = {{0, TIMER_NS}, {0, 1 + random % TIMER_NS}};
+  syscall(SYS_timer_settime, timer, 0, &times, NULL);
+}
+
+static void stop_timer(void) {
+  if (timer >= 0) syscall(SYS_timer_delete, timer);
+  timer = -1;
+}
 #define SET_SELF(me) self = me
 #endif
 static atomic_int over;
@@ -215,6 +243,9 @@ static u64 *register_thread(void) {
   atomic_store((shared *)&me[ENDED], 0);
   pthread_setspecific(key, me);
   SET_SELF(me);
+#ifndef __APPLE__
+  start_timer(me[RANDOM]);
+#endif
   return me;
 }
 
@@ -252,6 +283,9 @@ static void add_queued(u64 *me) {
 
 static void thread_ended(void *it) {
   u64 *me = it;
+#ifndef __APPLE__
+  stop_timer();
+#endif
   SET_SELF(NULL);
   if (!file) return;
   if (me == NOBODY) {
@@ -394,15 +428,27 @@ static void share_out(void) {
   u64 used = atomic_load(&file->header[THREADS_USED]);
   if (used > MAX_THREADS) used = MAX_THREADS;
   last = current;
-  static u64 ran[MAX_THREADS];
+  static u64 ran[MAX_THREADS], unseen[MAX_THREADS];
   for (u64 i = 0; i < used; i++) {
-    ran[i] = atomic_exchange((shared *)&file->threads[i][LATEST], 0);
+    u64 *thread = file->threads[i];
+    unseen[i] = atomic_exchange((shared *)&thread[LATEST_UNSEEN], 0);
+    ran[i] = atomic_exchange((shared *)&thread[LATEST], 0);
     // One that was not seen for a while has more than there was time. The rest counts in the next round.
-    if (ran[i] > gone) atomic_fetch_add((shared *)&file->threads[i][LATEST], ran[i] - gone), ran[i] = gone;
+    if (ran[i] > gone) {
+      u64 rest = ran[i] - gone, unseen_rest = rest < unseen[i] ? rest : unseen[i];
+      add((shared *)&thread[LATEST], rest), add((shared *)&thread[LATEST_UNSEEN], unseen_rest);
+      ran[i] = gone, unseen[i] -= unseen_rest;
+    }
+    if (unseen[i] > ran[i]) unseen[i] = ran[i];
     cpu += ran[i], sum += ran[i];
   }
-  for (u64 i = 0; i < used; i++)
-    if (ran[i]) add(&file->stacks[file->threads[i][LATEST_STACK]][WALL], sum > gone ? (u64)((__uint128_t)ran[i] * gone / sum) : ran[i]);
+  for (u64 i = 0; i < used; i++) {
+    if (!ran[i]) continue;
+    u64 wall = sum > gone ? (u64)((__uint128_t)ran[i] * gone / sum) : ran[i];
+    u64 unseen_wall = (u64)((__uint128_t)wall * unseen[i] / ran[i]);
+    add(&file->stacks[file->threads[i][LATEST_STACK]][WALL], wall - unseen_wall);
+    add(&file->header[UNSEEN_WALL], unseen_wall);
+  }
   busy += sum > gone ? gone : sum;
   if (current < next) return;
   next = current + every;
@@ -424,8 +470,6 @@ static void share_out(void) {
 // ---- where the threads are ----
 
 #ifdef __APPLE__
-#define INTERVAL_NS 1000000
-
 struct Seen {
   mach_port_t port;
   u64 cpu;
@@ -523,8 +567,6 @@ static void start_looking(void) {
   if (pthread_create(&looker, NULL, look, NULL)) looker = 0, add(&file->header[FAILED], 1);
 }
 #else
-#define INTERVAL_NS 1000000
-
 // Whether a thread runs, or would if it had a processor.
 static int is_ready(u64 id) {
   char path[64], text[128];
@@ -532,6 +574,18 @@ static int is_ready(u64 id) {
   // Its name is in parentheses, and can have some itself.
   char *state = read_start(path, text, sizeof text) ? strrchr(text, ')') : NULL;
   return state && state[1] == ' ' && state[2] == 'R';
+}
+
+// Whether the thread comes back from the system, which can take long without a look at the timer. If the call begins
+// again, `pc` is still at it.
+static int was_in_system(u64 pc) {
+#if defined(__aarch64__)
+  const uint32_t *code = (const uint32_t *)pc, call = 0xd4000001; // svc #0
+  return *code == call || (pc % 4096 >= 4 && code[-1] == call);
+#else
+  const unsigned char *code = (const unsigned char *)pc; // syscall
+  return (code[0] == 0x0f && code[1] == 0x05) || (pc % 4096 >= 2 && code[-2] == 0x0f && code[-1] == 0x05);
+#endif
 }
 
 // Runs in the thread that is asked.
@@ -547,13 +601,17 @@ static void answer(int number, siginfo_t *information, void *context) {
   // A function without a frame that called nothing yet still has its caller at the top of the stack.
   u64 pc = machine->gregs[REG_RIP], frame = machine->gregs[REG_RBP], link = *(u64 *)machine->gregs[REG_RSP];
 #endif
-  u64 cpu = own_cpu() - me[CPU_BEFORE];
-  if (cpu > me[CPU]) sampled(me, pc, link, frame, me[LOW], me[HIGH], cpu - me[CPU]);
+  u64 cpu = own_cpu() - me[CPU_BEFORE], time = cpu > me[CPU] ? cpu - me[CPU] : 0;
+  if (time > longest_gap && timer >= 0 && !me[DOING] && !was_in_system(pc)) {
+    // Where the thread is now says nothing about all this time, so it is shared among all places in the end.
+    u64 unseen = time - TIMER_NS;
+    add(&file->header[UNSEEN], unseen);
+    me[CPU] += unseen, time = TIMER_NS;
+    add((shared *)&me[LATEST_UNSEEN], unseen), add((shared *)&me[LATEST], unseen);
+  }
+  if (time) sampled(me, pc, link, frame, me[LOW], me[HIGH], time);
   errno = before;
 }
-
-// Asks a thread where it is. No program uses this signal; SIGPROF belongs to other profilers.
-#define LOOK (SIGRTMAX - 2)
 
 static void *look(void *unused) {
   static u64 seen[MAX_THREADS];
@@ -593,8 +651,11 @@ static struct sigaction asking = {.sa_sigaction = answer, .sa_flags = SA_SIGINFO
 
 static void start_looking(void) {
   prctl(PR_SET_PDEATHSIG, SIGTERM);
+  // This clock goes on at every tick.
+  struct timespec tick;
+  if (clock_getres(CLOCK_MONOTONIC_COARSE, &tick) == 0) longest_gap = 2 * (TIMER_NS + tick.tv_nsec);
   if (getppid() != parent) kill(getpid(), SIGTERM);
-  if (sigaction(LOOK, &asking, NULL) || REAL(pthread_create)(&looker, NULL, look, NULL)) looker = 0, add(&file->header[FAILED], 1);
+  if (REAL(pthread_create)(&looker, NULL, look, NULL)) looker = 0, add(&file->header[FAILED], 1);
 }
 #endif
 
@@ -1103,6 +1164,9 @@ static struct {
 } counters;
 static void forked(void) {
   file = NULL, looker = 0;
+#ifndef __APPLE__
+  timer = -1; // It has none, and one that it makes can get the same number.
+#endif
   if (counters.size) mmap(counters.at, counters.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 }
 
@@ -1124,6 +1188,10 @@ void amy_profile_begin(void *main, void *counts, u64 counts_size) {
   struct File *mapped = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, target, 0);
   if (mapped == MAP_FAILED || pthread_key_create(&key, thread_ended)) return;
   if (counts_size && mmap(counts, counts_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, target, size) == MAP_FAILED) return;
+#ifndef __APPLE__
+  // Without this, the signal of the first timer would end the program.
+  if (sigaction(LOOK, &asking, NULL)) return;
+#endif
   counters.at = counts, counters.size = counts_size;
   close(target);
   file = mapped;
@@ -1157,6 +1225,9 @@ void amy_profile_end(void) {
     if (!file->threads[i][ENDED]) add_queued(file->threads[i]);
   atomic_store(&file->header[END], now());
   // `amy load` gives the memory of this code back once the program is over, so nobody may be in it by then.
+#ifndef __APPLE__
+  signal(LOOK, SIG_IGN); // Threads that go on still have their timers.
+#endif
   if (looker) REAL(pthread_join)(looker, NULL);
 }
 

@@ -5,6 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
+# Only the newest state of a branch matters, and Macs are rare.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     strategy:

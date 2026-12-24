@@ -1,0 +1,133 @@
+//! What Amy makes of a program: that its code gets out whole, and what it costs. Costs are counted or compared with
+//! those of a similar program, so nothing here depends on how fast the computer is.
+use std::fmt::Write;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn source(name: &str, code: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("generated_{name}.amy"));
+    std::fs::write(&path, code).unwrap();
+    path
+}
+
+fn amy() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+    command.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"));
+    command
+}
+
+fn build(name: &str, code: &str) -> PathBuf {
+    let path = source(name, code);
+    let program = path.with_extension("");
+    let output = amy().arg("build").arg(&path).arg("-o").arg(&program).output().unwrap();
+    assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+    program
+}
+
+/// The most memory that a command has at any time.
+#[expect(clippy::zombie_processes, reason = "`wait4` waits for it")]
+fn peak(command: &mut Command) -> i64 {
+    unsafe extern "C" {
+        fn wait4(process: i32, status: *mut i32, options: i32, usage: *mut [i64; 18]) -> i32;
+    }
+    let child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let (id, mut status, mut usage) = (child.id() as i32, 0, [0; 18]);
+    // Safe: a `struct rusage` has this size, and nobody else waits for the child.
+    assert_eq!(unsafe { wait4(id, &mut status, 0, &mut usage) }, id);
+    // Two times come first, of 16 bytes each.
+    usage[4]
+}
+
+/// Functions of a program may have the names of what the compiler adds, and as many as it adds.
+#[test]
+fn names_are_not_taken() {
+    let mut texts = String::from("function text(): i64 { return 1 }\nprint(text())\n");
+    for i in 0..600 {
+        writeln!(texts, "print(\"text {i}\")").unwrap();
+    }
+    let mut drops = String::from("struct Node { name: string, next: Node | null }\nfunction drop<T>(value: T): string { return \"kept\" }\nconst list: Node[] = [{ name: \"a\", next: { name: \"b\", next: null } }]\nprint(list.length)\n");
+    for i in 0..300 {
+        writeln!(drops, "struct S{i} {{ n: i64 }}\nprint(drop<S{i}>({{ n: {i} }}))").unwrap();
+    }
+    for (name, code, lines) in [("texts", texts, 601), ("drops", drops, 301)] {
+        let output = Command::new(build(name, &code)).output().unwrap();
+        assert!(output.status.success(), "{name}");
+        assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), lines, "{name}");
+    }
+}
+
+/// `amy ir main.amy | head` is not a mistake.
+#[test]
+fn a_reader_may_stop_early() {
+    let path = source("pipe", "print([1, 2, 3])\n");
+    let mut child = amy().arg("ir").arg(path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut start = [0; 16];
+    child.stdout.take().unwrap().read_exact(&mut start).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", output.status);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+/// A mistake that asks for ever more functions is found before there are many.
+#[test]
+fn endless_types_are_found_early() {
+    let cases = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
+    let small = peak(amy().arg("ir").arg(source("small", "print(1)\n")));
+    let endless = peak(amy().arg("ir").arg(cases.join("fail_generic_fan.amy")));
+    assert!(endless < 3 * small, "{endless} instead of {small}");
+}
+
+/// Memory of small values that were freed serves others of any size.
+#[test]
+fn memory_is_used_again() {
+    let code = |rounds: u32| {
+        let round = |fields: usize, count: u32| {
+            let (name, fields) = (format!("N{fields}"), (0..fields).map(|i| format!("f{i}")).collect::<Vec<_>>());
+            let of = |value: &str| fields.iter().map(|f| format!("{f}: {value}")).collect::<Vec<_>>().join(", ");
+            let ty = format!("struct {name} {{ {}, next: {name} | null }}\n", of("i64"));
+            (ty, format!("  let list{0}: {name} | null = null\n  for (let i = 0; i < {count}; i++) list{0} = {{ {1}, next: list{0} }}\n  if (list{0} != null) total += list{0}.f0\n  list{0} = null\n", fields.len(), of("i")))
+        };
+        let (types, body): (String, String) = [(1, 200_000), (4, 100_000), (8, 50_000)].map(|(fields, count)| round(fields, count)).into_iter().unzip();
+        format!("{types}let total = 0\nfor (let round = 0; round < {rounds}; round++) {{\n{body}}}\nprint(total)\n")
+    };
+    let [once, often] = [1, 8].map(|rounds| build(&format!("rounds_{rounds}"), &code(rounds)));
+    // Where the system puts the memory differs between starts, and with luck some of it is used again anyway.
+    let peaks = |program: &PathBuf| (0..4).map(|_| peak(&mut Command::new(program))).collect::<Vec<_>>();
+    let (once, often) = (*peaks(&once).iter().min().unwrap(), *peaks(&often).iter().max().unwrap());
+    assert!(often * 4 < once * 5, "{often} instead of {once}");
+}
+
+/// What goes through a text byte by byte expects a long one, since only that takes time.
+#[test]
+fn long_texts_are_expected_where_bytes_are_read() {
+    let ir = |name: &str, body: &str| {
+        let code = format!("struct Scanner {{\n  text: string\n  count(): i64 {{\n    {body}\n  }}\n}}\nconst scanner: Scanner = {{ text: \"a b\".repeat(20) }}\nprint(scanner.count())\n");
+        let output = amy().arg("ir").arg(source(name, &code)).output().unwrap();
+        let ir = String::from_utf8(output.stdout).unwrap();
+        let functions = ir.split("\n}\n").map(|f| f[f.find("define ").unwrap_or(0)..].to_string());
+        functions.into_iter().find(|f| f.lines().next().is_some_and(|l| l.contains("\"Scanner.count"))).expect("the method is there")
+    };
+    let scans = ir("scans", "let n = 0\n    for (let i = 0; i < this.text.length; i++) if (this.text[i] == 32) n += 1\n    return n");
+    assert!(scans.contains("!prof !7"), "{scans}");
+    let asks = ir("asks", "return this.text.length");
+    assert!(asks.contains("!prof !5") && !asks.contains("!prof !7"), "{asks}");
+}
+
+/// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the
+/// readers of JSON, that took up to a quarter longer.
+#[cfg(target_os = "macos")]
+#[test]
+fn readers_stay_in_one_piece() {
+    let fields: String = (0..12).map(|i| format!("  text{i}: string\n  number{i}: i64\n  list{i}: f64[]\n")).collect();
+    let code = format!("import {{ args }} from \"process\"\nstruct Part {{\n{fields}}}\nstruct Whole {{\n{fields}  parts: Part[]\n}}\nconst whole = try JSON.parse<Whole>(args()[0])\nprint(whole.parts.length)\n");
+    let output = Command::new("otool").arg("-tV").arg(build("readers", &code)).output().unwrap();
+    let code = String::from_utf8(output.stdout).unwrap();
+    // A line without a space at its start is the name of what follows.
+    let mut readers = code.split("\n_").filter(|f| f.starts_with("_readJson")).peekable();
+    assert!(readers.peek().is_some());
+    for reader in readers {
+        let outlined = reader.matches("OUTLINED_FUNCTION").count();
+        assert!(outlined * 50 < reader.lines().count(), "{outlined} calls in\n{reader}");
+    }
+}

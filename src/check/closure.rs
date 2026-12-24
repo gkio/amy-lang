@@ -338,7 +338,7 @@ impl Checker<'_> {
             copied: Vec::new(),
             unfinished: None,
         });
-        self.instances.push(Instance { name: "arrow function".into(), user: self.user, state: State::InProgress });
+        self.instances.push(Instance { name: "arrow function".into(), user: self.user, state: State::InProgress, decl: None, depth: 0, by: self.checking });
 
         // The struct comes in as the last parameter, and the first thing to run takes it apart.
         let struct_ = inner.locals.len();

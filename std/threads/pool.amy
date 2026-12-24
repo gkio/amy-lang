@@ -1037,6 +1037,8 @@ export function failGroup(group: Ptr<State>, error: Ptr<Error>): Ptr<Error> {
     if (first == null || mine) return error;
     // If `join` threw the first one, that is the same with more calls.
     const same = error[0]._made == first[0]._made && error[0].message == first[0].message;
+    // Otherwise it does not know yet where the block was left.
+    if (!same) for (const n of error[0]._trace) first[0]._trace.push(n);
     unboxError(same ? first : error);
     return same ? error : first;
   }
