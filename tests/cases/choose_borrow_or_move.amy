@@ -1,0 +1,62 @@
+// One way borrows from a variable that the other gives away. Whichever is chosen, its text has to be there still.
+function g(own s: string): ref string { return "constant" }
+function text(): string { return " a text of more than 23 bytes ".replaceAll("a", "one") }
+function perhaps(s: string, c: bool): ref string | null { if (c) return s; return null }
+function risky(s: string, c: bool): ref string { if (c) throw new Error("no"); return s }
+
+function borrowsFirst(c: bool) { let a = text(); print(c ? a.trim() : g(a)) }
+function movesFirst(c: bool) { let a = text(); print(c ? g(a) : a.trim()) }
+borrowsFirst(true)
+//= one text of more thonen 23 bytes
+borrowsFirst(false)
+//= constant
+movesFirst(true)
+//= constant
+movesFirst(false)
+//= one text of more thonen 23 bytes
+
+function named(c: bool) {
+  let a = text()
+  const part = c ? a.trim() : g(a)
+  let other = text()
+  print(`${part} ${other.length}`)
+}
+named(true)
+//= one text of more thonen 23 bytes 34
+named(false)
+//= constant 34
+
+function orElse(c: bool) { let a = text(); print(perhaps(a, c) ?? g(a)) }
+orElse(true)
+//=  one text of more thonen 23 bytes 
+orElse(false)
+//= constant
+
+function caught(c: bool) { let a = text(); print(try risky(a, c) catch g(a)) }
+caught(true)
+//= constant
+caught(false)
+//=  one text of more thonen 23 bytes 
+
+function nested(c: i64) { let a = text(); print(c > 0 ? c > 1 ? a.trim() : g(a) : "none") }
+nested(0)
+//= none
+nested(1)
+//= constant
+nested(2)
+//= one text of more thonen 23 bytes
+
+function held(c: bool) { let a = text(); const b = a.trim(); print(c ? b.slice(0, 8) : g(a)) }
+held(true)
+//= one text
+held(false)
+//= constant
+
+for (let i = 0; i < 3; i++) {
+  let a = text()
+  const part = i == 1 ? g(a) : a.trim()
+  print(part)
+}
+//= one text of more thonen 23 bytes
+//= constant
+//= one text of more thonen 23 bytes

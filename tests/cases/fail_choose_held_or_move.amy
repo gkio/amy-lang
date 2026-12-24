@@ -1,0 +1,8 @@
+function first(xs: i64[]): i64 { return xs[0] }
+function other(own xs: i64[], ys: i64[]): ref i64[] { return ys }
+let xs = [1, 2]
+const ys = [3]
+const all = xs.slice(0, 2)
+print(first(xs.length > 1 ? all.slice(0, 1) : other(xs, ys)))
+//! 6: this borrows `xs`, which ends here, because the other way moves it
+//? one report

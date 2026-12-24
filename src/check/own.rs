@@ -975,14 +975,50 @@ impl Pass<'_, '_> {
             (_, true) => a,
             _ => {
                 let all = a.union(&b);
-                let drops = self.missing(&all, &a)?;
-                self.then(first, drops);
-                let drops = self.missing(&all, &b)?;
-                self.then(second, drops);
+                for (way, flow) in [(first, a), (second, b)] {
+                    let drops = self.missing(&all, &flow)?;
+                    if !drops.is_empty() {
+                        self.survives(way, &all, &flow)?;
+                    }
+                    self.then(way, drops);
+                }
                 all
             }
         };
         Ok(())
+    }
+
+    /// Checks that a borrow which `way` results in does not come from what ends there, since only other ways move it.
+    /// If it is a borrowed text, a copy will do.
+    fn survives(&mut self, way: &E, all: &Flow, flow: &Flow) -> Res<()> {
+        if !self.is_borrow(way.ty) {
+            return Ok(());
+        }
+        let loans = self.origins(way);
+        let ends = |l: L| !flow.moved.iter().any(|(m, _)| *m == l) && self.needs_drop(self.locals[l].ty);
+        let Some((l, at)) = all.moved.iter().copied().find(|(l, _)| ends(*l) && loans.iter().any(|loan| loan.path.root == *l)) else {
+            return Ok(());
+        };
+        if self.borrows_text(way.ty) && self.c.imply(Implied::Copied(way.span)) {
+            return Ok(());
+        }
+        let msg = format!("this borrows `{}`, which ends here, because the other way moves it", self.locals[l].name);
+        Err(Diag { span: way.span, msg, note: Some((at, "it is moved here")) })
+    }
+
+    /// Everything that the borrow `e` can come from, also through other borrows.
+    fn origins(&mut self, e: &E) -> Vec<Loan> {
+        let mut loans = self.borrowed(e);
+        let mut next = 0;
+        while let Some(loan) = loans.get(next) {
+            next += 1;
+            for source in self.borrows.get(&loan.path.root).into_iter().flatten() {
+                if !loans.contains(source) {
+                    loans.push(source.clone());
+                }
+            }
+        }
+        loans
     }
 
     fn catch(&mut self, e: &mut E) -> Res<()> {
