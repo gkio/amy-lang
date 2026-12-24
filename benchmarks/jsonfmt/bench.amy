@@ -1,0 +1,31 @@
+//! Formats a file again and again: `bench <layout> <width> <samples> <rounds> <file> <out>`. Prints how many nanoseconds
+//! the processor worked for each sample, and leaves the result in `out`. The programs in other languages do the same.
+import { readFile, writeFile } from "fs"
+import { args } from "process"
+import { expand } from "../../examples/jsonfmt/expand"
+import { wrap } from "../../examples/jsonfmt/wrap"
+
+extern function clock_gettime(clock: i32, time: Ptr<i64>): i32
+
+/// The time that all threads of this process have worked.
+function worked(): i64 {
+  const time = [0, 0]
+  // CLOCK_PROCESS_CPUTIME_ID, which is 12 on macOS.
+  unsafe { clock_gettime(2, __address(time[0])) }
+  return time[0] * 1000000000 + time[1]
+}
+
+const words = args()
+const width = parseInt(words[1]) ?? 80
+const samples = parseInt(words[2]) ?? 1
+const rounds = parseInt(words[3]) ?? 1
+const text = try readFile(words[4])
+let result = ""
+for (let sample = 0; sample < samples; sample++) {
+  const start = worked()
+  for (let round = 0; round < rounds; round++) {
+    result = words[0] == "expand" ? try expand(text) : try wrap(text, width, words[0] == "width")
+  }
+  print(worked() - start)
+}
+try writeFile(words[5], result)
