@@ -98,8 +98,8 @@ code --install-extension ../../target/amy.vsix
 ### More
 
 There is more to run in [`examples`](examples): `wc.amy` counts words, `hello-server.amy` is a web server,
-`dungeon.amy` is a game for the terminal, and [`calls`](examples/calls/README.md) shows what a function in a TypeScript
-project uses.
+`dungeon.amy` is a game for the terminal, [`jsonfmt`](examples/jsonfmt/README.md) formats JSON, and
+[`calls`](examples/calls/README.md) shows what a function in a TypeScript project uses.
 
 ## A tour
 
@@ -499,13 +499,15 @@ Reading three files that JSON libraries are often compared with, in cycles for e
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/json-dark.svg">
-    <img alt="Bar charts of cycles per byte. twitter: Amy 2.46, simdjson 1.80, sonic-rs 2.37, serde 2.82, Bun 2.69, Node 4.75. citm_catalog: Amy 1.53, simdjson 1.29, sonic-rs 2.10, serde 2.49, Bun 2.48, Node 3.55. canada: Amy 2.97, simdjson 6.36, sonic-rs 5.33, serde 7.98, Bun 4.88, Node 7.99." src="docs/images/json-light.svg">
+    <img alt="Bar charts of cycles per byte. twitter: Amy 1.43, simdjson 1.79, sonic-rs 2.40, serde 2.80, Bun 2.77, Node 4.67. citm_catalog: Amy 0.98, simdjson 1.30, sonic-rs 2.12, serde 2.50, Bun 2.51, Node 3.59. canada: Amy 3.03, simdjson 6.38, sonic-rs 5.36, serde 8.02, Bun 4.91, Node 7.96." src="docs/images/json-light.svg">
   </picture>
 </p>
 
-That is 1.1 to 2.1 GB a second on one core. simdjson is the fastest where there is much to skip, Amy where there are
-many numbers. Writing is measured [as well](BENCHMARKS.md#json): there, Amy needs less than half of the cycles of the
-best Rust library for texts and objects, and 4 % more for numbers.
+That is 1.1 to 3.3 GB a second on one core. Writing is measured [as well](BENCHMARKS.md#json): there, Amy needs less than
+half of the cycles of the best Rust library for texts and objects, and 18 % less for numbers.
+
+[A formatter for JSON](examples/jsonfmt/README.md) that is written in Amy and has the layout of Oxfmt takes
+1.50 cycles for a byte of `twitter`, Oxc 13.08 and Biome 47.84 ([more](BENCHMARKS.md#formatting-json)).
 
 ### Web server
 

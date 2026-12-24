@@ -56,11 +56,11 @@ What did not help:
 | Counting brackets byte by byte before cutting | took longer than formatting; with 64 bytes at once a quarter of that |
 
 Guessing has a price: where nothing repeats, it is wrong most of the time. `array`, 150,000 short values of random kinds,
-is 13 % slower than with version 8, and `wide` 3 %.
+is 13 % slower than with version 8, and `wide` 4 %.
 
 Where Amy loses, each entry on its own line ([RESULTS.md](RESULTS.md)):
 
-- yyjson is faster with random lengths of texts (0.83×) and with random spaces (`twitter-irregular` 0.84×,
-  `citm_catalog-irregular` 0.92×).
+- yyjson is faster with random lengths of texts (0.82×) and with random spaces (`twitter-irregular` 0.83×,
+  `citm_catalog-irregular` 0.91×).
 - jsonxf and tidwall/pretty, which check nothing, are faster on some made files (0.77× to 0.99×), jsonxf also on
-  `twitter-irregular` (0.97×). With a check in front of them, both are slower everywhere.
+  `twitter-irregular` (0.95×). With a check in front of them, both are slower everywhere.
