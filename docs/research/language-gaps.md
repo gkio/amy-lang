@@ -241,3 +241,50 @@ same functions in LLVM IR as before.
 
 **Checked.** 26 cases, also with the sanitizers and in `amy test`. Comparing the older programs found a mistake of the first
 version: with an enum as key, the map kept a number of 8 bytes in a place for 1. `whole_keys.amy` does not compile with it. A case of section 5 had it, and now compiles again.
+
+## 8. Functions that run while compiling
+
+**Decision.** The small version: a top-level `const` that functions use can be made by functions. No keyword, no types as values, no
+code that makes code. The measurement in the issue comes first, and says that more would not pay:
+
+| Worked out by `clang` at | `-O0` | `-O3` |
+| --- | --- | --- |
+| a sum in a loop | no | yes |
+| `fib(20)` | no | no, the calls are still there |
+| the table of squares, or of CRC-32 | no | no, the function is inlined and still fills memory from `grow` |
+
+**What the table brings.** CRC-32 of 64 bytes, 3,000,000 times, 25 runs of each in turn at a load of 5:
+
+| | CPU least | median | allocated | reallocations | executable |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| made at the start and passed along | 465 ms | 565 ms | 2,128 bytes | 6 | 20,920 bytes |
+| made while compiling | 483 ms | 551 ms | 96 bytes | 0 | 20,888 bytes |
+| written out by hand | 468 ms | 549 ms | | | 20,888 bytes |
+
+The time is the same within the noise, and compiling takes about 10 ms longer. So the gain is not time. It is that a function can use
+a table without having it passed through all its callers. 159 older programs give the same LLVM IR as before, byte by byte.
+
+**How others do it.** Rust runs [its own middle representation in Miri](https://github.com/rust-lang/rust/blob/5425a60cff296e5b267f700a2349fb5c56bf2816/compiler/rustc_const_eval/src/interpret/step.rs), Zig
+[its typed tree in Sema](https://github.com/ziglang/zig/blob/18ce961fca33704095d3d09ddbc34703164812d0/src/Sema.zig), with a [quota of backward branches](https://ziglang.org/documentation/master/#setEvalBranchQuota).
+Both have the memory of the compiled program byte by byte, for casts between pointers. Here, values are trees, which refuses
+such casts, needs no layout, and takes 630 lines. Machine code from `native.rs` would be faster, but it would run in the
+language server while somebody types.
+
+**What was tried.**
+
+| | Before | After |
+| --- | ---: | ---: |
+| 16 constants in one function, compile time: each found in a round of its own, or all in one | 3.5 s | 0.35 s |
+| a function without an end, longest time to say so: limit on rounds and calls, or on nodes | 0.5 to 5.0 s | 0.5 to 1.1 s |
+| 2,000,000 rounds with 20 operations: `K` or a small `Number` for arithmetic | 4.8 s | 4.1 s |
+| numbers as tables of one value, or written where they are used | `amy test` needs `clang` | does not |
+
+Counting calls instead of nodes also let 200 calls of deeply nested code overflow the stack of the compiler.
+
+**Not done.** `Map` and texts that are put together: both work on bytes. Mathematics from C: the compiler would need the results of the
+system that the program is for. Types that contain themselves. A keyword that forces it: use from a function does.
+
+**Checked.** `tests/constants.rs` makes 240 functions with random arithmetic on all ten kinds of numbers, runs each in the compiler and in
+the program, and compares. 1,680 more with other seeds agreed. The first version of this test compared a program with itself and would have
+passed anything. Two mistakes that were put into the compiler on purpose (shifts, `f32`) now make it fail. It also looks for the four squares in the
+LLVM IR.

@@ -7,6 +7,7 @@ mod body;
 mod call;
 mod closure;
 mod constant;
+mod evaluate;
 mod fail;
 mod foreign;
 mod group;
@@ -241,6 +242,10 @@ struct Checker<'a> {
     /// Of functions without type parameters.
     signatures: Map<usize, Rc<Parameters>>,
     constants: Vec<Constant>,
+    /// Those being worked out by running functions, innermost last.
+    making: Vec<usize>,
+    /// How deep the code is that does that.
+    depth: usize,
     tables: Vec<E>,
     /// Where the defaults are written that are being filled in, to notice one that needs itself.
     filling: Vec<Span>,
@@ -310,6 +315,8 @@ struct Constant {
     ty: Option<Id<TyExpr>>,
     value: Id<Expr>,
     kind: constant::Kind,
+    /// Whether functions have to run to make it.
+    runs: bool,
     /// Its type and its index into `tables`, if it has a place there.
     table: Option<(Ty, usize)>,
 }
@@ -476,6 +483,8 @@ impl<'a> Checker<'a> {
             unions: Vec::new(),
             signatures: Map::default(),
             constants: Vec::new(),
+            making: Vec::new(),
+            depth: 0,
             tables: Vec::new(),
             filling: Vec::new(),
             prepare: None,
@@ -753,6 +762,13 @@ impl<'a> Checker<'a> {
                 self.errors.extend(result.err());
             } else if self.tparams(id).is_empty() {
                 self.instance(id, Vec::new(), Span::default());
+            }
+        }
+        // These need all of that.
+        for id in constants..self.constants.len() {
+            if self.constants[id].runs && self.constants[id].table.is_none() {
+                let result = self.table(id);
+                self.errors.extend(result.err());
             }
         }
     }

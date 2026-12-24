@@ -1,0 +1,136 @@
+// A `const` that functions use can be made by functions. They run while compiling, and the program has the table.
+import { steps, last } from "./lib/tables"
+
+function squares(): i64[] {
+  const all: i64[] = []
+  for (let i = 0; i < 4; i++) all.push(i * i)
+  return all
+}
+
+const table = squares()
+
+function square(i: i64): i64 { return table[i] }
+
+print(square(3))
+print(table)
+
+// The table of a checksum, which is the reason most programs have one.
+function crcTable(): u32[] {
+  const all: u32[] = []
+  for (let n = 0; n < 256; n++) {
+    let c = n as u32
+    for (let bit = 0; bit < 8; bit++) c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1
+    all.push(c)
+  }
+  return all
+}
+
+const crc = crcTable()
+
+function checksum(text: string): u32 {
+  let c: u32 = 0xFFFFFFFF
+  for (let i = 0; i < text.length; i++) c = crc[((c ^ text[i] as u32) & 255) as i64] ^ (c >> 8)
+  return ~c
+}
+
+print(checksum("123456789"))
+
+// Structs, enums, choices, arrays in arrays and of a fixed length, texts, defaults and methods.
+enum Kind { Small, Large }
+
+type Shape = Circle | Square
+
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+
+struct Row {
+  kind: Kind
+  name: string = "row"
+  cells: i64[]
+  corners: i64[3]
+  shape: Shape
+  next: i64 | null
+
+  sum(): i64 {
+    let sum = 0
+    for (const cell of this.cells) sum += cell
+    return sum
+  }
+}
+
+function rows(n: i64): Row[] {
+  const all: Row[] = []
+  for (let i = 0; i < n; i++) {
+    const shape: Shape = i % 2 == 0 ? { radius: 1.5 } as Circle : { side: i as f64 } as Square
+    all.push({ kind: i % 2 == 0 ? Kind.Small : Kind.Large, cells: [i, i * 2].map(x => x + 1), corners: [i, 0, -i], shape, next: i == 1 ? null : i })
+  }
+  return all
+}
+
+const grid = rows(3)
+
+function show() {
+  for (const row of grid) {
+    const shape = row.shape
+    const size = shape instanceof Circle ? shape.radius : 0.0
+    print(`${row.kind} ${row.name} ${row.sum()} ${row.corners} ${size} ${row.next ?? -1}`)
+  }
+}
+
+show()
+
+// What the library does with arrays, functions that take functions, recursion, generators and chains.
+function sorted(): i64[] {
+  const all = [5, 3, 9, 1]
+  all.sort((a, b) => a - b)
+  all.swap(0, 3)
+  const largest = all[0]
+  all.push(largest * 10)
+  return all
+}
+
+function fib(n: i64): i64 { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
+
+function* odd(n: i64): Generator<i64> {
+  for (let i = 1; i < n; i += 2) yield i
+}
+
+function chained(): i64 {
+  let sum = 0
+  for (const x of odd(20).filter(x => x % 3 != 0).map(x => x * x)) {
+    if (x > 200) break
+    sum += x
+  }
+  return sum
+}
+
+function safe(n: i64): i64 throws {
+  if (n > 3) throw new Error("too large")
+  return n
+}
+
+const order = sorted()
+const doubled = order.map(x => x * 2)
+const answer = fib(12) + chained()
+const caught = try safe(3) catch 0
+
+function use(): string { return `${order} ${doubled} ${answer} ${caught} ${steps} ${last}` }
+
+print(use())
+
+// The same functions in the program.
+print(squares() == table && crcTable() == crc && sorted() == order && fib(12) + chained() == answer)
+
+// Nothing but the statements after it uses this one, so it is a variable that is made when the program runs.
+const own = squares()
+own.push(16)
+print(own.length)
+//= 9
+//= [0, 1, 4, 9]
+//= 3421780262
+//= 0 row 2 [0, 0, 0] 1.5 0
+//= 1 row 5 [1, 0, -1] 0 -1
+//= 0 row 8 [2, 0, -2] 1.5 2
+//= [9, 3, 5, 1, 90] [18, 6, 10, 2, 180] 509 3 [0.25, 1, 1.25, 2, 2.25] 2.25
+//= true
+//= 5

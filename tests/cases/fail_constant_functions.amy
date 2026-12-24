@@ -1,0 +1,103 @@
+// What a constant that functions use cannot be made of. Everything here would work in the program itself.
+import { now } from "clock"
+
+struct Loud {
+  n: i64
+
+  mut drop() { print(this.n) }
+}
+
+struct Chain { value: i64, next: Chain | null }
+
+function deep(n: i64): i64 {
+  return n + deep(n + 1)
+}
+
+function outside(): i64 {
+  const all = [1, 2]
+  return all[all.length]
+}
+
+function divided(n: i64): i64 {
+  return 1 / n
+}
+
+function loud(): i64 {
+  print("loud")
+  return 1
+}
+
+function dropped(): i64 {
+  const loud: Loud = { n: 1 }
+  return loud.n
+}
+
+function refused(n: i64): i64 {
+  if (n > 3) panic("too large")
+  return n
+}
+
+function thrown(n: i64): i64 throws {
+  if (n > 3) throw new Error("no")
+  return n
+}
+
+function chain(): i64 {
+  const first: Chain = { value: 1, next: null }
+  const second: Chain = { value: 2, next: first }
+  return second.value
+}
+
+function written(n: i64): string {
+  return `n is ${n}`
+}
+
+function counts(): i64 {
+  const all = new Map<string, i64>()
+  all.set("a", 1)
+  return 1
+}
+
+function itself(): i64 {
+  return h + 1
+}
+
+const a = outside()
+const b = deep(0)
+const c = outside()
+const d = divided(0)
+const e = loud()
+const f = dropped()
+const g = refused(4)
+const h = itself()
+const i = now()
+const j = try thrown(4) catch 0
+const k = chain()
+const l = written(1)
+const m = counts()
+const n = [1, 2].map(x => x + a)
+
+let changes = 1
+const o = changes + 1
+
+function use() {
+  print(a + b + c + d + e + f + g + h + i + j + k + m + o)
+  print(l)
+  n.push(1)
+}
+
+use()
+//! 13: this makes too many calls inside of one another; is there an end?
+//! 18: Index 2 is outside an array of length 2
+//! 22: division by zero
+//! 26: `print` only runs with the program
+//! 31: the `drop` of Loud only runs with the program
+//! 36: this panics: too large
+//! 41: this fails with an error: no
+//! 47: Chain | null, which contains itself, only runs with the program
+//! 52: putting a text together only runs with the program
+//! 57: `Map.set` only runs with the program
+//! 62: `h` would need itself
+//! 73: `now` only runs with the program
+//! 81: `changes` is not defined here: it is no constant, so only the statements after it can use it
+//! 86: cannot change `n`: it is a constant that functions share; pass them a variable instead

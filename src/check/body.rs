@@ -1112,15 +1112,7 @@ impl Checker<'_> {
                 // Checked for its own sake. A call gives its place instead.
                 (None, ExprKind::Ident(name)) if name.text() == CALLER => node(K::Str(Name::new("")), STR, span),
                 (None, ExprKind::Ident(_)) if self.is_function(id) => self.kept_function(id, part)?,
-                (None, ExprKind::Ident(name)) => {
-                    let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: other, .. } if self.declared(other).0 == name);
-                    let msg = if self.modules[self.module].module.main.iter().any(variable) {
-                        "is not defined here: it is no constant, so only the statements after it can use it"
-                    } else {
-                        "is not defined"
-                    };
-                    return err(span, format!("`{name}` {msg}"));
-                }
+                (None, ExprKind::Ident(name)) => self.use_undeclared(name, span)?,
                 _ => return err(span, "`this` exists only inside methods"),
             },
             ExprKind::Missing => return err(span, "expected an expression"),

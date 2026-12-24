@@ -24,6 +24,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `check/fail.rs` | `throw`, `try` and `catch` |
 | `check/closure.rs` | arrow functions, and which outer variables they use |
 | `check/constant.rs` | tables that functions share, and defaults of fields |
+| `check/evaluate.rs` | runs functions while compiling, for tables that they make |
 | `check/foreign.rs` | what goes to C and comes back, and the functions for `atEnd` |
 | `check/group.rs`, `check/send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `check/iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
@@ -346,6 +347,13 @@ only if a function uses it or it is exported. An array that only the statements 
 which can be changed. The code that uses a table sees a borrow of something that nobody owns, so the rules for borrows
 already refuse to change it, to move it and to free it. Every value brings its own LLVM type, since two
 members of a union look different.
+
+**Functions run on the tree while compiling, not as machine code.** `evaluate.rs` walks through the tree that code is generated from,
+after the ownership check. Memory is a list of values there, not of bytes, so wrong unsafe code ends in a message, not in the memory of the
+compiler. That matters since the language server checks files that nobody has decided to run. Arithmetic is that of `constant.rs`, the same for
+all constants. Only three functions of the library are done by hand, those that ask the system for memory or end the program. Steps, items and
+depth have a limit. A constant that is made this way is known only once a function has asked for it, so the check starts again then,
+as for everything else that is only implied.
 
 **C gets an address and nothing else.** An arrow function for Amy is a struct of borrows, which C has no place for. So a
 function for C may not use anything around it, and what C calls is a small function of its own with the calling

@@ -279,9 +279,12 @@ fn hover_shows_declarations() {
     hover("function* lines<T>(xs: T[]): Generator<T> throws { yield* xs; throw new Error(\"\") }\nfor (const n of try lin$0es([1])) print(n)", "function* lines<T>(xs: T[]): Generator<T> throws");
     hover("struct Tree { left: Tree[], *walk(): Generator<i64> { for (const t of this.left) yield* t.wa$0lk() } }", "Tree.walk(): Generator<i64>");
     hover("function* unused(xs: i64[]): Generator<i64> { for (const x of unused(xs)) { yield x$0 } }", "x: i64");
+    hover("function* one(): Generator<i64> { yie$0ld 1 }", "");
     hover("for (const name of [\"a\"].values().map(s => s.length)) print(na$0me)", "name: i64");
     hover("print([\"a\"].values().map(s => s$0.length).toArray())", "s: string");
     hover("const limit = 4\nfunction f(): i64 { return lim$0it }", "limit: i64");
+    hover("function made(): i64[] { return [1].map(x => x) }\nconst table = made()\nfunction f(): i64 { return tab$0le[0] }", "table: i64[]");
+    hover("function made(): i64[] { return [1].map(x => x) }\nconst tab$0le = made()\nfunction f(): i64 { return table[0] }", "table: i64[]");
 }
 
 /// `A | B`, and what tells its members apart.

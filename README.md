@@ -577,7 +577,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
 | **Functions** | generics, methods, `extend`, arrow functions that are passed, stored or returned | arrow functions that change what they took along; methods as values |
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
-| **Memory** | owners and borrows, checked when compiling; arrays of a fixed length, stored in place; constant tables; `ref struct` for structs that borrow; `atEnd` for what has to be undone also after a panic | |
+| **Memory** | owners and borrows, checked when compiling; arrays of a fixed length, stored in place; constant tables, also made by functions while compiling; `ref struct` for structs that borrow; `atEnd` for what has to be undone also after a panic | |
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
 | **Collections** | arrays, `Map`, sorting | sets |
 | **JSON** | into and out of known types | reading enums; `A \| B` |

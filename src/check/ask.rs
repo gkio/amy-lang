@@ -3,6 +3,7 @@
 //! The program may be unfinished, so here a mistake is no reason to stop. What is wrong gets the type `never`, which
 //! fits everywhere, and the check goes on. Nobody sees these mistakes: errors come from `check`, which stops at them.
 use super::*;
+use crate::ast::GIVE;
 use crate::pool::List;
 
 /// The language itself knows this one, so it is declared nowhere.
@@ -321,7 +322,8 @@ impl Checker<'_> {
     }
 
     fn look_at(&mut self, name: Name, at: Span) {
-        if !self.is_about(at) {
+        // `yield` calls something that has no name in the program.
+        if !self.is_about(at) || name.text() == GIVE {
             return;
         }
         if self.is_open() {
@@ -331,7 +333,7 @@ impl Checker<'_> {
         if let Some(l) = self.local(name) {
             let found = Found::Local(name, self.place_of(l, at).ty, self.f.locals[l].span);
             self.answer(at, found);
-        } else if let Some(item) = self.lookup(name) {
+        } else if let Some(item) = self.lookup(name).or_else(|| self.declare_made(name).map(Item::Const)) {
             self.answer(at, Found::Item(item));
         }
     }
@@ -594,9 +596,15 @@ impl Checker<'_> {
             Found::Item(Item::Enum(id)) => (format!("enum {}", self.enums[id].name), Some(self.enums[id].span)),
             Found::Item(Item::Union(id)) => (self.union_as_written(id), Some(self.unions[id].0.span)),
             Found::Item(Item::Const(id)) => {
-                let value = self.constant(id).ok()?;
-                let ty = self.types.resolve(value.ty);
-                let Constant { name, at, .. } = self.constants[id];
+                let Constant { name, at, runs, table, .. } = self.constants[id];
+                if runs && table.is_none() {
+                    self.table(id).ok()?;
+                }
+                let ty = match self.constants[id].table {
+                    Some((ty, _)) if runs => ty,
+                    _ => self.constant(id).ok()?.ty,
+                };
+                let ty = self.types.resolve(ty);
                 (format!("{name}: {}", self.show(ty)), Some(at))
             }
         })

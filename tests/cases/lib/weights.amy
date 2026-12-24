@@ -1,0 +1,3 @@
+function made(): f64[2] { return [0.25, 0.5] }
+
+export const weights = made()

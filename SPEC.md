@@ -107,6 +107,34 @@ There is one copy of such a table, inside the program. Using it takes no memory 
 change it or take it over. That is unlike JavaScript, where a function can change what is in a `const`. An array that no
 function uses and that is not exported is a variable like any other.
 
+### Constants made by functions
+
+If functions use a `const`, or it is exported or in a file that is imported, functions can make it as well. They run while the program is
+compiled, and the program has only the result:
+
+```ts
+function squares(): i64[] {
+  const all: i64[] = []
+  for (let i = 0; i < 4; i++) all.push(i * i)
+  return all
+}
+
+const table = squares()                        // [0, 1, 4, 9] is in the program
+function square(i: i64): i64 { return table[i] }
+print(square(3))                               // 9
+```
+
+- The functions are ordinary ones, with loops, recursion, arrays, structs, generators and arrow functions. Numbers behave as in
+  the program, down to the last bit: whole numbers wrap around, and an `f32` is rounded to an `f32`.
+- What reaches the outside does not run: printing, files, the clock, and all of C, which includes `sin` and the like. Neither do a
+  `drop` of your own, a type that contains itself, a `Map` and putting texts together. Texts can be stored, copied and passed on.
+- What would end the program is a mistake now: an index outside of an array, a division by zero, `panic`, and an error that
+  is thrown. `try f() catch 0` works as long as nothing is thrown.
+- They have to end within 10,000,000 steps, which takes about a second, and cannot call one another without end.
+- The result is made of numbers, `bool`, texts, enums, structs, arrays, `T | null` and `A | B`.
+
+If only the statements after it use a `const`, it is made when the program runs, and `const now = clock()` is fine there.
+
 Any other variable outside of functions belongs to the statements around it, and functions cannot see it.
 
 ## Functions

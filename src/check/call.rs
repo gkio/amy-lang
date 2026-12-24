@@ -266,9 +266,6 @@ impl Checker<'_> {
         if kind == Threaded {
             return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
         }
-        if kind == Threaded {
-            return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
-        }
         let mut args = args.ids();
         if let Code | CodeHere = kind {
             let call = self.expr(args.next().unwrap(), None)?;
