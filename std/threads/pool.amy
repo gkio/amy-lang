@@ -37,6 +37,9 @@ extern function calloc(count: i64, size: i64): Ptr<u8>;
 export extern function amy_load(number: Ptr<i64>): i64;
 export extern function amy_store(number: Ptr<i64>, value: i64): void;
 export extern function amy_add(number: Ptr<i64>, more: i64): i64;
+/// If two threads each write a number, call this, and then read the number of the other, at least one sees what the other
+/// wrote. Asking with `amy_add(number, 0)` does the same, but takes the number away from all other processors.
+export extern function amy_settle(): void;
 export extern function amy_swap(number: Ptr<i64>, value: i64): i64;
 /// Changes the number if it is still `old`. Returns 1 if it was, and 0 if not.
 export extern function amy_replace(number: Ptr<i64>, old: i64, value: i64): i64;

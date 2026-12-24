@@ -256,7 +256,13 @@ threads of a program share one list of what addresses are for.
   follow, and else twice. Then it says that it sleeps, looks once more, and waits in `epoll` or
   `kqueue`. Looking longer cost a web server on eight threads 3 µs more for each request, and idle threads took tasks that were
   just woken, which would have gone on sooner where they were. Whoever starts a task first puts it where others look, and
-  then asks whether somebody sleeps. So one of the two sees the other. An earlier version looked before it said so. With one thread and sanitizers, that hung.
+  then asks whether somebody sleeps. So one of the two sees the other, if a fence is between the two steps on both sides. Asking
+  with an addition of 0 instead of a fence and a read did the same, but took that number away from all other processors for each
+  task: that was 71 % of the processor time of Skynet on eight threads. An earlier version looked before it said so. With one
+  thread and sanitizers, that hung.
+- *Taking tasks from others.* A thread without tasks takes the oldest of another, and up to half of the rest for later, 32 at most.
+  All tasks from outside go to the first thread. When each got one after the other, all were awake for a little: with eight threads,
+  starting a task took three times as long. A thread that has no socket does not ask the system for news of any.
 - *Locks.* Channels and lists of tasks have locks of one number. They are held for a few instructions, and never while
   a task changes. With those of the system, eight tasks on one thread that send to one took 1.4 times as long. Whoever waits for
   one asks after twice as long each time. When they asked without a break, the lock went to another processor for almost every

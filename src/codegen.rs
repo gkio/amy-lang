@@ -181,6 +181,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_publish", PUBLISH),
     ("amy_checks", "define internal i64 @amy_checks() alwaysinline ATTRIBUTES { ret i64 CHECKS }\n"),
     ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    ("amy_settle", "define internal void @amy_settle() alwaysinline ATTRIBUTES {\n  fence seq_cst\n  ret void\n}\n"),
     ("amy_relax", RELAX),
     ("amy_mine", MINE),
     ("amy_setMine", SET_MINE),

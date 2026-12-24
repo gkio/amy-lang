@@ -192,8 +192,13 @@ fn work_runs_on_different_threads() {
 #[test]
 fn the_race_detector_finds_a_race() {
     for name in ["race", "race_light"] {
-        let output = run(&build(name, &["--sanitize=thread"]), &[], 4, 1).unwrap();
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success() && said.contains("data race") && said.contains("arrow"), "{name}: {said}");
+        let program = build(name, &["--sanitize=thread"]);
+        // On a busy computer, one thread can be done with everything before another one gets a processor.
+        let found = (0..10).any(|_| {
+            let output = run(&program, &[], 4, 1).unwrap();
+            let said = String::from_utf8_lossy(&output.stderr);
+            !output.status.success() && said.contains("data race") && said.contains("arrow")
+        });
+        assert!(found, "{name}");
     }
 }

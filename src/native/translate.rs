@@ -597,6 +597,7 @@ impl Translator {
                 self.make_moves(m);
                 m.leave();
             }
+            Instruction::Fence => m.fence(),
             Instruction::Unreachable => m.trap(),
         }
         Ok(())
