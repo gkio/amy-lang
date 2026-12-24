@@ -9,11 +9,15 @@ extern function epoll_ctl(poller: i32, action: i32, file: i32, event: Ptr<i32>):
 extern function epoll_wait(poller: i32, events: Ptr<i64>, room: i32, milliseconds: i32): i32;
 extern function eventfd(start: i32, flags: i32): i32;
 extern function write(file: i32, from: Ptr<i64>, size: i64): i64;
+extern function read(file: i32, into: Ptr<i64>, size: i64): i64;
+extern function ppoll(files: Ptr<i64>, count: i64, time: Ptr<Time>, signals: Ptr<u8>): i32;
 extern function close(file: i32): i32;
 extern function calloc(count: i64, size: i64): Ptr<u8>;
 /// Defined by the compiler.
 extern function amy_onX86(): bool;
 extern function amy_pointer(number: i64): Ptr<u8>;
+
+struct Time { seconds: i64, nanoseconds: i64 }
 
 /// How many events one call of `poll` returns at most.
 const ROOM = 256;
@@ -71,6 +75,16 @@ export function poll(poller: i32, events: Ptr<i64>, nanoseconds: i64): i64 {
     const count = epoll_wait(poller, __address(events[2]), ROOM as i32, (milliseconds > 1000000000 ? 1000000000 : milliseconds) as i32);
     // Less than 0 if a signal came in between.
     return count < 0 ? 0 : count;
+  }
+}
+
+/// Sleeps for that many nanoseconds, or until `wakePoller`. `poll` would round up to milliseconds.
+export function doze(poller: i32, events: Ptr<i64>, nanoseconds: i64) {
+  unsafe {
+    let time: Time = { seconds: nanoseconds / 1000000000, nanoseconds: nanoseconds % 1000000000 };
+    // As C lays it out: the file, and then POLLIN as what to wait for.
+    let file = events[0] | 1 << 32;
+    if (ppoll(__address(file), 1, __address(time), null) > 0) read(events[0] as i32, __address(file), 8);
   }
 }
 

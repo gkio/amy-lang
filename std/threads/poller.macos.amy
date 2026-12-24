@@ -67,6 +67,9 @@ export function poll(poller: i32, events: Ptr<i64>, nanoseconds: i64): i64 {
   }
 }
 
+/// Sleeps for that many nanoseconds, or until `wakePoller`. Nothing else is registered with this one.
+export function doze(poller: i32, events: Ptr<i64>, nanoseconds: i64) { poll(poller, events, nanoseconds); }
+
 /// What `watch` was given for the event `at`. Null if somebody only woke the thread.
 export function sourceOf(events: Ptr<i64>, at: i64): Ptr<u8> { unsafe { return (events as Ptr<Event>)[at].source; } }
 
