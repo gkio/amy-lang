@@ -329,6 +329,9 @@ impl Checker<'_> {
             return err(span, format!("`{}` is an extern function; call it inside `unsafe {{ }}`", func.name));
         }
         let explicit = explicit.ids().map(|t| self.ty(self.ast().types[t])).collect::<Res<Vec<_>>>()?;
+        if let Some(t) = explicit.iter().find(|t| self.types.borrows(**t)) {
+            return err(span, self.only_borrows(*t));
+        }
         match (explicit.len(), func.tparams.len()) {
             (0, n) => targs.extend(self.fresh(n)),
             (given, n) if given == n => targs.extend(explicit),

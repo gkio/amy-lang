@@ -149,6 +149,12 @@ types: a parameter that cannot contain what is returned, such as the key, stays 
 only true in that version apart, so a program that changes nothing gets the same code as before. An error in there names
 the call that wanted to change something.
 
+**A struct that borrows is a borrow.** The language has no lifetimes, so nothing could say how long an array of borrows
+lasts. C# has the same problem and solves it with `ref struct`, which may hold borrows and can be stored nowhere. In
+Amy, `own.rs` treats a value of such a struct like a borrow: the local that holds it has the loans of everything it was
+made from. No type variable stands for one, which keeps it out of arrays and generic code. It cannot be assigned
+either, since a function could then put a borrow into a variable of its caller, who would not know.
+
 **No drop flags.** If a value is moved in one branch, the compiler drops it at the end of the other. So
 at every point it is known whether a variable holds a value, and nothing has to be remembered while
 the program runs.

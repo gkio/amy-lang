@@ -1369,7 +1369,7 @@ impl Gen<'_> {
             }
         }
         // A returned borrow is the one way a borrowed address can outlive the call, or in std a plain address.
-        let returns_borrow = self.p.types.is_borrow(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
+        let returns_borrow = self.p.types.borrows(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
         // Another thread may get to see what these were passed.
         let shares = id.is_some_and(|id| self.hands_over.contains(&id));
         let captures = if returns_borrow || shares { "" } else { self.hint(" nocapture") };

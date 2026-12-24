@@ -108,6 +108,8 @@ pub struct Types {
     vars: Vec<Var>,
     /// Variables in the order they were solved, so a failed attempt can be undone.
     trail: Vec<usize>,
+    /// The structs declared as `ref struct`.
+    pub ref_structs: Vec<usize>,
 }
 
 /// What there was at some point.
@@ -119,7 +121,7 @@ pub struct Mark {
 
 impl Types {
     pub fn new() -> Self {
-        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new() };
+        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new(), ref_structs: Vec::new() };
         for (_, kind) in NAMED {
             t.add(kind.clone());
         }
@@ -186,6 +188,15 @@ impl Types {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
             T::Option(inner) => self.is_borrow(*inner),
             T::Struct(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
+        }
+    }
+
+    /// Whether a value of type `t` holds or may hold borrows. Besides a borrow itself, that is a `ref struct`.
+    pub fn borrows(&self, t: Ty) -> bool {
+        match self.kind(t) {
+            T::Struct(id, _) => self.ref_structs.contains(id),
+            T::Option(inner) => self.borrows(*inner),
+            _ => self.is_borrow(t),
         }
     }
 
@@ -334,7 +345,7 @@ impl Types {
                 }
                 // A borrow must not end up in an array or a field, where nothing tracks it, and
                 // `null` alone is no type to store.
-                if b == NULL || self.is_borrow(b) || self.occurs(a, b) {
+                if b == NULL || self.borrows(b) || self.occurs(a, b) {
                     return false;
                 }
                 self.bind(a, b);

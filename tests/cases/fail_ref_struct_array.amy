@@ -1,0 +1,5 @@
+ref struct Token { text: string, at: i64 }
+const token: Token = { text: "a", at: 0 }
+const all = [token]
+//! 3: a Token only borrows, so it can be a variable, a parameter or a result, but nothing can keep it
+//? one report

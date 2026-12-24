@@ -209,7 +209,7 @@ impl Pass<'_, '_> {
     }
 
     fn is_borrow(&self, t: Ty) -> bool {
-        self.c.types.is_borrow(t)
+        self.c.types.borrows(t)
     }
 
     /// Whether `t` is `string` or `string | null`.
@@ -311,13 +311,22 @@ impl Pass<'_, '_> {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) => {}
             K::Struct(fields) => {
                 let last = fields.iter().rposition(|(_, e)| e.can_fail());
+                let (outer, busy) = (self.loans.len(), self.busy.len());
                 let mut saved = Vec::new();
                 for (i, (_, field)) in fields.iter_mut().enumerate() {
                     self.value(field)?;
                     if last > Some(i) {
                         saved.extend(self.protect(field));
                     }
+                    // Nothing after it may change what a `ref struct` borrows already.
+                    if self.is_borrow(field.ty) {
+                        let first = self.loans.len();
+                        self.sources(field, None);
+                        self.busy.extend(self.loans[first..].iter().map(|loan| loan.path.root));
+                    }
                 }
+                self.loans.truncate(outer);
+                self.busy.truncate(busy);
                 self.flow.moved.extend(saved);
             }
             K::Un(..) | K::Bin(..) | K::Cast(_) | K::View(..) => {
@@ -653,7 +662,8 @@ impl Pass<'_, '_> {
             K::Borrow(place, exclusive) => match Path::of(place, self.c) {
                 Some(path) => {
                     // What it borrows through may be used for the last time before it is.
-                    let through = if holder.is_some() { self.borrows.get(&path.root) } else { None };
+                    let whole = !self.c.types.is_borrow(self.locals[path.root].ty);
+                    let through = if holder.is_some() || whole { self.borrows.get(&path.root) } else { None };
                     self.loans.extend(through.into_iter().flatten().map(|loan| Loan { holder, ..loan.clone() }));
                     self.loans.push(Loan { path, exclusive: *exclusive, holder, span: e.span });
                 }

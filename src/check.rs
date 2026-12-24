@@ -655,6 +655,9 @@ impl<'a> Checker<'a> {
                         self.errors.push(Diag::new(drop.span, msg));
                     }
                 }
+                if s.borrows {
+                    self.types.ref_structs.push(self.structs.len());
+                }
                 self.structs.push(Group { decl: s, module: id, methods });
             }
             for e in &m.extends {
@@ -1171,6 +1174,19 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The type of a field in a `ref struct`. Numbers are copied, as for a parameter, and everything else is borrowed.
+    fn borrowed_ty(&mut self, t: TyExpr) -> Res<Ty> {
+        // `T` is borrowed even if it stands for a number, or the struct would change once that is known.
+        let open = matches!(t.kind, TyKind::Name(name, _) if self.targs.iter().any(|(param, _)| *param == name));
+        if let TyKind::Null(inner) = t.kind {
+            let inner = self.borrowed_ty(self.ast().types[inner])?;
+            return Ok(self.types.option(inner));
+        }
+        let ty = self.ty(t)?;
+        let copied = !matches!(self.types.kind(ty), T::Struct(..) | T::Union(..)) || self.types.borrows(ty);
+        Ok(if copied && !open { ty } else { self.types.add(T::Ref(ty)) })
+    }
+
     /// `ref T | null` is `i64 | null` if `T` is `i64`: a number is copied, and nobody can tell.
     fn without_borrowed_number(&mut self, t: Ty) -> Ty {
         let Some(T::Ref(inner)) = self.types.nullable(t).map(|t| self.types.kind(t).clone()) else { return t };
@@ -1257,8 +1273,9 @@ impl<'a> Checker<'a> {
             _ => return Ok(Arc::new([])),
         };
         let env = tparams.iter().copied().zip(args).collect();
+        let borrows = self.types.borrows(t);
         let fields = self.within(module, env, |c| {
-            fields.into_iter().map(|(name, t)| Ok((name, c.ty(t)?))).collect::<Res<Vec<_>>>()
+            fields.into_iter().map(|(name, t)| Ok((name, if borrows { c.borrowed_ty(t)? } else { c.ty(t)? }))).collect::<Res<Vec<_>>>()
         })?;
         Ok(fields.into())
     }
@@ -1293,6 +1310,9 @@ impl<'a> Checker<'a> {
                 if ![NEVER, VOID].contains(part) || fields.iter().any(|(_, field)| self.types.mentions(*field, *part)) {
                     self.can_be_stored(*part, span)?;
                 }
+                if self.types.borrows(*part) && !self.types.borrows(t) {
+                    return err(span, self.only_borrows(*part));
+                }
                 found.push(*part);
             }
             if self.types.is_union(t)
@@ -1304,6 +1324,9 @@ impl<'a> Checker<'a> {
             if let T::Struct(id, targs) = self.types.kind(t).clone()
                 && let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop"))
             {
+                if self.types.borrows(t) {
+                    return err(self.decls[drop].func.span, "a `ref struct` owns nothing, so it has nothing to drop");
+                }
                 let function = self.instance(drop, targs, span);
                 self.shapes.drops.insert(t, function);
             }
@@ -1315,6 +1338,9 @@ impl<'a> Checker<'a> {
         }
         let is_recursive = |t: &&Ty| matches!(self.types.kind(**t), T::Struct(..)) && self.contains(**t, **t, &mut Vec::new());
         let recursive: Vec<_> = found.iter().filter(is_recursive).copied().collect();
+        if let Some(t) = recursive.iter().find(|t| self.types.borrows(**t)) {
+            return err(span, format!("`{}` contains itself, which takes memory of its own, and a `ref struct` has none", self.show(*t)));
+        }
         self.shapes.recursive.extend(recursive);
         // In the order found, so a cycle is reported on the type that led into it.
         let infinite = found.iter().find(|t| self.contains(**t, **t, &mut Vec::new()));
@@ -1337,6 +1363,11 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Why nothing can keep a value of type `t`, which is a `ref struct`: a borrow in there would not be noticed.
+    fn only_borrows(&self, t: Ty) -> String {
+        format!("a {} only borrows, so it can be a variable, a parameter or a result, but nothing can keep it", self.show(t))
     }
 
     /// Checks that a variable, a field or an array item can have this type.
@@ -1394,6 +1425,9 @@ impl<'a> Checker<'a> {
         if self.types.widens(e.ty, want) {
             let span = e.span;
             return Ok(node(K::Cast(e.into()), want, span));
+        }
+        if self.types.borrows(e.ty) && !self.types.is_borrow(e.ty) && matches!(self.types.kind(want), T::Var(_)) {
+            return err(e.span, self.only_borrows(e.ty));
         }
         let numeric = |t| self.types.is_int(t) || self.types.is_float(t);
         let hint = if numeric(e.ty) && numeric(want) {

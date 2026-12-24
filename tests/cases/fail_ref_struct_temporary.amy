@@ -1,0 +1,5 @@
+ref struct Token { text: string, at: i64 }
+const token: Token = { text: "x".repeat(40), at: 0 }
+print(token.text)
+//! 2: this value would be freed before it is used; store it in a variable first
+//? one report

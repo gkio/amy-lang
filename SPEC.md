@@ -260,7 +260,8 @@ print(scores.length)             // error: cannot use `scores` here
 last.push(4)
 ```
 
-Borrows are kept in variables and never stored in fields or arrays.
+Borrows are kept in variables, and in the fields of a [`ref struct`](#structs-that-borrow). Arrays and other structs never
+have any.
 
 ## Structs
 
@@ -312,6 +313,41 @@ const nobody: Monster = {}       // error: `name` is missing
 
 A default is made of constants and is filled in when the program is compiled, so it costs no more than writing it out.
 It can use the constants of the file that has the struct, but no other field.
+
+### Structs that borrow
+
+The fields of a `ref struct` borrow what they are given, as parameters do. So a parser can hand out parts of a text
+without copying them:
+
+```ts
+ref struct Token { text: string, at: i64 }
+
+function firstWord(text: string): Token {
+  return { text: text.slice(0, text.indexOf(" ") ?? text.length), at: 0 }
+}
+
+let line = "let x = 1"
+const word = firstWord(line)
+print(word.text)                 // let
+line = ""                        // error: cannot change `line` here
+print(word.text)
+```
+
+As long as the token is used, what it was made from can neither change nor go away. As for what a function returns with
+`ref`, everything that the function borrowed counts.
+
+A `ref struct` can be a `const`, a parameter or a result, also with `| null`, and a field of another `ref struct`. Nothing
+can keep one for longer:
+
+```ts
+ref struct Token { text: string, at: i64 }
+const token: Token = { text: "let", at: 0 }
+const tokens = [token]           // error: a Token only borrows
+```
+
+So there are no arrays or maps of them, no `T` stands for one, no arrow function returns one, and `let` cannot hold one.
+Its numbers can be changed, but not what it borrows. A text is never copied to make this work: that would leave the copy
+without an owner. In JavaScript, an object can be kept anywhere, because the garbage collector keeps what it refers to.
 
 `extend` adds methods to any type:
 

@@ -492,7 +492,7 @@ impl Checker<'_> {
     fn offer_item(&self, name: Name, item: Item) -> Offer {
         let (text, kind) = match item {
             Item::Func(decl) => (self.head(decl), Kind::Function),
-            Item::Struct(id) => (format!("struct {}", self.struct_as_written(id)), Kind::Struct),
+            Item::Struct(id) => (self.struct_head(id), Kind::Struct),
             Item::Enum(_) => (format!("enum {name}"), Kind::Enum),
             Item::Union(id) => (self.union_as_written(id), Kind::Union),
             Item::Const(_) => (format!("const {name}"), Kind::Constant),
@@ -571,7 +571,7 @@ impl Checker<'_> {
             }
             Found::Known(text, declared) => (text, declared),
             Found::Item(Item::Func(decl)) | Found::Method(decl) => (self.head(decl), Some(self.decls[decl].func.span)),
-            Found::Item(Item::Struct(id)) => (format!("struct {}", self.struct_as_written(id)), Some(self.structs[id].decl.span)),
+            Found::Item(Item::Struct(id)) => (self.struct_head(id), Some(self.structs[id].decl.span)),
             Found::Item(Item::Enum(id)) => (format!("enum {}", self.enums[id].name), Some(self.enums[id].span)),
             Found::Item(Item::Union(id)) => (self.union_as_written(id), Some(self.unions[id].0.span)),
             Found::Item(Item::Const(id)) => {
@@ -586,6 +586,10 @@ impl Checker<'_> {
     fn struct_as_written(&self, id: usize) -> String {
         let decl = self.structs[id].decl;
         format!("{}{}", decl.name, params_as_written(&decl.tparams))
+    }
+
+    fn struct_head(&self, id: usize) -> String {
+        format!("{} {}", if self.structs[id].decl.borrows { "ref struct" } else { "struct" }, self.struct_as_written(id))
     }
 
     fn union_as_written(&self, id: usize) -> String {

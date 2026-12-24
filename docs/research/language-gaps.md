@@ -38,3 +38,39 @@ So `getOrInsert` looks once, both for the 5,000 words that were missing and for 
 
 **Programs without it.** Of 55 programs, those without a map have the same LLVM IR as before, except for the line numbers of
 the library in the table for failures.
+
+**Checked.** Ordinary and sanitized cases, 8 generated programs of 400 functions, four of them with threads and the race
+detector, and the whole suite. `json.amy` and three tests of the profiler ran out of time next to other work on the same
+computer and pass alone. `threads_can_end` fails there also with the baseline.
+
+## 3. Structs that borrow
+
+**Decision.** `ref struct`, as in [C#](https://learn.microsoft.com/dotnet/csharp/language-reference/builtin-types/ref-struct):
+its fields borrow, and it can only be a `const`, a parameter, a result or a field of another one. So a value of it is
+followed like any borrow, and no lifetimes have to be written.
+
+- It has the loans of everything it was made from. A function that returns one lends all that it borrowed.
+- Numbers in it are copied and can be changed. What it borrows cannot be exchanged: through a `mut` parameter, a function
+  could put a borrow into a variable of its caller, who would not notice.
+- No `T` stands for one. That alone keeps it out of arrays, maps, tasks and generic functions.
+- A text is never copied to make a field work. The copy would have no owner.
+
+**Not done.**
+
+- Lifetimes as in Rust. They would allow arrays of tokens, at the price of a second kind of parameter for every type.
+- `ref` in front of single fields of an ordinary struct. Every struct would then need the rules above, or not, depending on
+  its fields, and adding a field could break a program elsewhere.
+- Loans for each field. `pair.left` keeps the source of `pair.right` borrowed too.
+
+**A scanner** that looks up each of its tokens, 60 times over 1 MB: `python3 benchmarks/borrow/run.py`. The counts are for one
+time over it with `amy profile run --collect memory`. The times are from a computer with other work (load 46 on 16 cores),
+15 runs of each in turn, so only the order means something.
+
+| Token | Allocations | Copied | User time: least | median | Program |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ref struct` with the text | 7 | 3.14 MB | 97 ms | 151 ms | 44,088 B |
+| two offsets | 7 | 3.14 MB | 135 ms | 235 ms | 44,088 B |
+| struct with a copy | 20,007 | 4.17 MB | 154 ms | 328 ms | 44,048 B |
+
+The 3.14 MB are from making the source. Offsets have to be checked against the source again each time. In a first version
+that only looked at the length and the first byte of a token, LLVM removed the copies altogether.

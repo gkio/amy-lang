@@ -1,0 +1,35 @@
+ref struct Token { text: string, at: i64 }
+struct Lexer {
+  source: string
+  at: i64 = 0
+  next(): Token | null {
+    const s = this.source
+    let at = this.at
+    while (at < s.length && s[at] == " ") at += 1
+    const start = at
+    while (at < s.length && s[at] != " ") at += 1
+    this.at = at
+    if (start == at) return null
+    return { text: s.slice(start, at), at: start }
+  }
+}
+function scan(source: string, keywords: Map<string, i64>): i64 {
+  const lexer: Lexer = { source: `${source}` }
+  let sum = 0
+  while (true) {
+    const token = lexer.next()
+    if (token == null) break
+    const text = token.text
+    sum = (sum * 31 + (keywords.get(text) ?? text.length) + token.at) & 0xFFFFFFFF
+  }
+  return sum
+}
+const line = "let answer be a_name_that_is_longer_than_23_bytes_as_many_are + forty_two_and_something_that_is_long_too "
+const source = line.repeat(10000)
+const keywords = new Map<string, i64>()
+keywords.set("let", 100)
+keywords.set("be", 200)
+keywords.set("a_name_that_is_longer_than_23_bytes_as_many_are", 300)
+let total = 0
+for (let i = 0; i < 60; i++) total += scan(source, keywords)
+print(total)

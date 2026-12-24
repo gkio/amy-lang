@@ -207,7 +207,7 @@ impl Checker<'_> {
             return err(span, "a function that was passed in can only be called or passed on");
         }
         let ty = if borrows || self.types.is_borrow(ty) { init.ty } else { ty };
-        if bind == Bind::Let && self.types.is_borrow(ty) {
+        if bind == Bind::Let && self.types.borrows(ty) {
             return err(span, format!("`{name}` would hold a borrow, so it must be `const`"));
         }
         let present = self.is_present(&init);
@@ -743,29 +743,32 @@ impl Checker<'_> {
 
     /// A returned value. For a function that returns a borrow, borrows the place given.
     fn returned(&mut self, id: Id<Expr>, ret: Ty) -> Res<E> {
+        self.lent_value(id, ret, self.f.lends.is_some())
+    }
+
+    /// A value of type `want`. If that is a borrow, borrows the place given, for changing it if `changes`.
+    fn lent_value(&mut self, id: Id<Expr>, ret: Ty, changes: bool) -> Res<E> {
         let borrowed = |c: &Self, t| if let T::Ref(inner) | T::Mut(inner) = *c.types.kind(t) { Some(inner) } else { None };
         if let Some(inner) = borrowed(self, ret) {
             let e = self.value(id, inner)?;
-            return self.lend_place(e);
+            return self.lend_place(e, changes);
         }
         if let Some(inner) = self.types.nullable(ret).and_then(|t| borrowed(self, t)) {
             let mut e = self.expr(id, Some(inner))?;
-            if self.types.is_borrow(e.ty) && self.f.lends.is_some() {
+            if self.types.is_borrow(e.ty) && changes {
                 self.lend_out(&mut e)?;
             }
             if e.ty == NULL || e.ty == NEVER || self.types.is_borrow(e.ty) {
                 return self.coerce(e, ret);
             }
             let e = self.coerce(e, inner)?;
-            let e = self.lend_place(e)?;
+            let e = self.lend_place(e, changes)?;
             return self.coerce(e, ret);
         }
         self.value(id, ret)
     }
 
-    /// Borrows what a function returns a borrow of, for changing it if this version of the function is for that.
-    fn lend_place(&mut self, mut e: E) -> Res<E> {
-        let changes = self.f.lends.is_some();
+    fn lend_place(&mut self, mut e: E, changes: bool) -> Res<E> {
         if changes {
             self.require_each_mutable(&mut e)?;
         }
@@ -986,7 +989,7 @@ impl Checker<'_> {
         let mut values = Vec::new();
         for id in items.ids() {
             let value = self.expr(id, Some(item))?;
-            let settles = value.ty != NULL && !self.types.is_int_var(value.ty) && !self.types.is_borrow(value.ty);
+            let settles = value.ty != NULL && !self.types.is_int_var(value.ty) && !self.types.borrows(value.ty);
             if values.is_empty() && self.types.has_vars(item) && settles {
                 item = value.ty;
             }
@@ -1178,7 +1181,12 @@ impl Checker<'_> {
         if let Some(home) = self.home(base.ty) {
             self.require_visible(name, home, span)?;
         }
-        Ok(node(K::Field(base.into(), i), fields[i].1, span))
+        let field = node(K::Field(base.into(), i), fields[i].1, span);
+        Ok(match *self.types.kind(fields[i].1) {
+            // In a `ref struct`.
+            T::Ref(target) => node(K::Deref(field.into()), target, span),
+            _ => field,
+        })
     }
 
     /// The place a local names. A borrowed parameter names what it borrows.
@@ -1219,7 +1227,7 @@ impl Checker<'_> {
             if values.iter().any(|(j, _)| *j == i) {
                 return err(at, format!("`{name}` is given twice"));
             }
-            values.push((i, self.value(*value, expected[i].1)?));
+            values.push((i, self.lent_value(*value, expected[i].1, false)?));
         }
         let error = ty == self.error_ty();
         for (i, (name, field)) in expected.iter().enumerate() {
@@ -1478,6 +1486,10 @@ impl Checker<'_> {
                 None => self.expr(place, None)?,
             };
             self.require_mutable(&mut target, false)?;
+            if self.types.borrows(target.ty) {
+                // Whoever lent it something would not know that it now holds something else.
+                return err(target.span, format!("a {} keeps what it borrows; make a new one with `const`", self.show(target.ty)));
+            }
             let value = self.value(value, target.ty)?;
             self.f.known.retain(|(l, _)| Some(*l) != named);
             if self.is_present(&value) {

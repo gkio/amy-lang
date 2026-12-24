@@ -220,7 +220,7 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(38) {
+        let code = match self.rng.below(43) {
             25 => "if (any instanceof Pair) { any = n; n += look(any.right); }".into(),
             26 => format!("if (any instanceof Pair) {{ for (let {r} = 0; {r} < 2; {r}++) {{ n += look(any.right); settle(mut any, Box.new(n)); }} }}"),
             27 => format!("if (any instanceof Pair) {{ mut {r}: Any | null = any; {r} = n; n += look(any.right); }}"),
@@ -234,9 +234,14 @@ impl Gen {
             32 => format!("const {r} = map.getOrInsert(n % 5, Box.new(n)); map.getOrInsert(n % 7, Box.new(n)).set(1); n += look({r});"),
             33 => format!("for (const [_, {r}] of map) {{ map.set(n % 7, Box.new(n)); {r}.set(n); }}"),
             34 => format!("const {r} = firstOf(list); renew(mut list, n); {r}.set(n);"),
-            35 => format!("firstOf(list) = renew(mut list, n);"),
+            35 => "firstOf(list) = renew(mut list, n);".into(),
             36 => format!("const {r} = found(list, n); const {r}b = found(list, n); if ({r} != null && {r}b != null) {{ {r}.set(n); n += look({r}b); }}"),
-            37 => format!("map.getOrInsert(n % 5, Box.new(n)) = refresh(map, n);"),
+            37 => "map.getOrInsert(n % 5, Box.new(n)) = refresh(map, n);".into(),
+            38 => format!("const {r}: View = {{ item: list[0], n }}; renew(mut list, n); n += look({r}.item);"),
+            39 => format!("const {r} = viewed(list[0], n); const {r}b = {r}; n += {r}.n; renew(mut list, n); n += look({r}b.item);"),
+            40 => "n += viewed(list[0], renewed(mut list)).item.get();".into(),
+            41 => format!("const {r}: View = {{ item: list[0], n: renewed(mut list) }}; n += look({r}.item);"),
+            42 => format!("let {r} = Box.new(n); const {r}v: View = n % 2 == 0 ? {{ item: {r}, n }} : viewed(Box.new(n), take({r}) ? 1 : 2); n += look({r}v.item);"),
             22 => format!("const {r} = cells[0]; n += touch({r}, cells[0]);"),
             23 => format!("for (const {r} of cells) n += touch({r}, cells[0]);"),
             14 => format!("const {r} = list[0]; n += once(() => {{ renew(mut list, n); return look({r}); }});"),
@@ -558,12 +563,27 @@ impl Gen {
         writeln!(self.code, "{code}").unwrap();
     }
 
+    /// A struct that borrows, made from a place, by a function or from another one. Its field is a borrow like others.
+    fn view(&mut self) {
+        let ((place, from), name) = (self.look(), self.name("v"));
+        let Some(from) = from else { return writeln!(self.code, "n += viewed({place}, n).item.get();").unwrap() };
+        let code = match self.rng.below(4) {
+            0 => format!("const {name} = viewed({place}, n);"),
+            1 => format!("const {name}o: View = {{ item: {place}, n }};\nconst {name} = later({name}o);"),
+            2 => format!("const {name}: View = {} ? {{ item: {place}, n }} : viewed({place}, 1);", self.condition()),
+            _ => format!("const {name}: View = {{ item: {place}, n }};\n{name}.n += 1;"),
+        };
+        writeln!(self.code, "{code}\nn += {name}.n % 7 + look(itemOf({name}));").unwrap();
+        self.refs.push(Ref { name: format!("{name}.item"), from, mutable: false });
+    }
+
     fn statement(&mut self, depth: usize) {
         if self.rng.below(60) == 0 {
             return self.trap();
         }
-        match self.rng.below(22) {
+        match self.rng.below(24) {
             20 | 21 => return self.lent(),
+            22 | 23 => return self.view(),
             0 | 1 => return self.nullable(),
             2 => return self.empty(),
             3 => {
@@ -730,6 +750,10 @@ function refilled(list: Box<i64>[], n: i64): Box<i64> {
 }
 function raise(a: Cell, b: Cell): i64 { return touch(a, b); }
 function store(words: string[], a: string, own b: string): i64 { words.push(a); words.push(b); return words.length; }
+ref struct View { item: Box<i64>, n: i64 }
+function viewed(item: Box<i64>, n: i64): View { return { item, n: n % 100 }; }
+function later(view: View): View { return { item: view.item, n: view.n + 1 }; }
+function itemOf(view: View): ref Box<i64> { return view.item; }
 function firstOf(list: Box<i64>[]): ref Box<i64> { return list[0]; }
 function found(list: Box<i64>[], n: i64): ref Box<i64> | null {
   for (const b of list) if (b.get() % 2 == n % 2) return b;

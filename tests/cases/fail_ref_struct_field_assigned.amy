@@ -1,0 +1,4 @@
+ref struct Token { text: string, at: i64 }
+function f(mut token: Token, s: string) { token.text = s }
+//! 2: cannot change a borrowed value
+//? one report

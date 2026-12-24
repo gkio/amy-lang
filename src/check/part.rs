@@ -25,7 +25,7 @@ impl Checker<'_> {
             let (l, is_place) = (*l, init.is_place());
             let Local { name, ty, binding, .. } = self.f.locals[l];
             // If it is a part of another value, a test could change that.
-            if is_place || self.types.is_borrow(ty) {
+            if is_place || self.types.borrows(ty) {
                 return self.in_one_piece(span);
             }
             if first {

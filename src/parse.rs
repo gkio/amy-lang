@@ -353,7 +353,11 @@ impl Parser<'_> {
             let name = self.ident()?;
             m.funcs.push(self.func(name, None, exported, true)?);
         } else if self.eat(Struct) {
-            m.structs.push(self.structure(exported)?);
+            m.structs.push(self.structure(exported, false)?);
+        } else if self.is_word("ref") && self.next_is(Struct) {
+            self.bump();
+            self.bump();
+            m.structs.push(self.structure(exported, true)?);
         } else if self.eat(Enum) {
             let (span, name) = (self.span(), self.ident()?);
             self.expect(LBrace)?;
@@ -418,7 +422,7 @@ impl Parser<'_> {
         Ok(crate::ast::Import { names, path, span: self.since(lo) })
     }
 
-    fn structure(&mut self, exported: bool) -> Res<crate::ast::Struct> {
+    fn structure(&mut self, exported: bool, borrows: bool) -> Res<crate::ast::Struct> {
         let span = self.span();
         let name = self.ident()?;
         let tparams = self.type_params()?;
@@ -438,7 +442,7 @@ impl Parser<'_> {
                 self.end_statement()?;
             }
         }
-        Ok(crate::ast::Struct { name, tparams, fields, methods, exported, span })
+        Ok(crate::ast::Struct { name, borrows, tparams, fields, methods, exported, span })
     }
 
     fn union(&mut self, exported: bool) -> Res<Union> {

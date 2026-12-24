@@ -177,6 +177,7 @@ impl Checker<'static> {
         self.decls.truncate(mark.decls);
         self.lending.retain(|_, id| *id < mark.decls);
         self.structs.truncate(mark.structs);
+        self.types.ref_structs.retain(|id| *id < mark.structs);
         self.enums.truncate(mark.enums);
         self.unions.truncate(mark.unions);
         self.constants.truncate(mark.constants);

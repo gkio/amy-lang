@@ -49,6 +49,8 @@ pub struct Import {
 
 pub struct Struct {
     pub name: Name,
+    /// `ref struct`: its fields borrow what they are given, so nothing can keep it for longer than that.
+    pub borrows: bool,
     pub tparams: Vec<Name>,
     pub fields: Vec<Field>,
     pub methods: Vec<Func>,

@@ -117,6 +117,10 @@ impl Checker<'_> {
         let Outer { frame, captures, .. } = *self.f.outer.take().expect("set above");
         let mut inner = std::mem::replace(&mut self.f, frame);
         let (mut params, code) = body?;
+        if self.types.borrows(signature.ret) {
+            // A caller assumes that it borrows nothing from the variables around it.
+            return err(span, format!("an arrow function cannot return a {}, which only borrows", self.show(signature.ret)));
+        }
         // The body may run any number of times during the call.
         self.forget_changed(span);
         let mut borrows = Vec::new();
