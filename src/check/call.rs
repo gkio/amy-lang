@@ -6,7 +6,7 @@ use crate::hir::{Binding, Callee, Intrinsic, E, K};
 use crate::intern::Name;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{ARRAY, Ty, BOOL, I64, NEVER, STR, T, U8, VOID};
+use crate::types::{ARRAY, Ty, BOOL, I64, NEVER, STR, T, TUPLE, U8, VOID};
 
 /// What a call expression turned out to name.
 pub(super) struct Target {
@@ -358,7 +358,7 @@ impl Checker<'_> {
         Ok(found.or(private))
     }
 
-    pub(super) fn method(&mut self, mut base: E, name: Name, at: Span) -> Res<Target> {
+    pub(super) fn method(&mut self, mut base: E, mut name: Name, at: Span) -> Res<Target> {
         // A map keeps what it was given, and not what stands in for it.
         let itself = matches!(name.text(), "_keep" | "_told");
         if matches!(self.types.kind(base.ty), T::Enum(_)) && !is_for_enums(name) {
@@ -366,6 +366,16 @@ impl Checker<'_> {
         }
         if !itself {
             base = self.unfixed(base);
+        }
+        // A tuple is written like an array, and not like the struct that it is.
+        let asked = name;
+        if let T::Struct(TUPLE, _) = self.types.kind(base.ty) {
+            name = match name.text() {
+                "format" if self.find(base.ty, name, at)?.is_none() => Name::new("_formatTuple"),
+                "_writeJson" => Name::new("_writeTuple"),
+                "_readJson" => Name::new("_readTuple"),
+                _ => name,
+            };
         }
         // Otherwise the first `extend` of any integer type would decide what a literal is.
         if self.types.is_int_var(base.ty) {
@@ -375,7 +385,7 @@ impl Checker<'_> {
             Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
             Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
             Some((decl, targs)) => {
-                self.require_visible(name, self.decls[decl].module, at)?;
+                self.require_visible(asked, self.decls[decl].module, at)?;
                 // Where a function can do this, the call says `mut`, and nothing that was known holds any more.
                 let this = &self.decls[decl].func.params[0];
                 if this.mode == Mode::Mut && this.replaced && self.types.is_union(self.present(base.ty)) {

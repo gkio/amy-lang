@@ -129,6 +129,9 @@ pub struct Func {
 /// What a generator hands its values to.
 pub const GIVE: &str = "(give)";
 
+/// What a loop with a pattern goes through. Its body starts with an `Unpack` of that.
+pub const EACH: &str = "(each)";
+
 pub struct Param {
     pub name: Name,
     pub mode: Mode,
@@ -167,6 +170,8 @@ pub struct TyExpr {
 pub enum TyKind {
     Name(Name, List<TyExpr>),
     Array(Id<TyExpr>),
+    /// `[A, B]`
+    Tuple(List<TyExpr>),
     /// `T[4]`: this many items, stored in place.
     Fixed(Id<TyExpr>, u64),
     /// `T | null`
@@ -213,13 +218,14 @@ pub enum Bind {
 #[derive(Clone, Copy)]
 pub enum StmtKind {
     Let { bind: Bind, name: Id<Expr>, ty: Option<Id<TyExpr>>, init: Option<Id<Expr>> },
+    /// `const { x, y: [a, b] } = init`. The pattern is what an expression with the same text would be. The names it declares are
+    /// `Ident`s.
+    Unpack { bind: Bind, pattern: Id<Expr>, ty: Option<Id<TyExpr>>, init: Id<Expr> },
     Expr(Id<Expr>),
     If(Id<Expr>, Block, Block),
     While(Id<Expr>, Block),
     For { init: Option<Id<Stmt>>, cond: Option<Id<Expr>>, step: Option<Id<Expr>>, body: Block },
     ForOf { bind: Bind, name: Id<Expr>, iter: Id<Expr>, body: Block },
-    /// `for (const [key, value] of map)`
-    ForEntries { key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block },
     /// `for (const k in x)`: unrolled over the fields of a struct at compile time.
     ForIn { name: Id<Expr>, object: Id<Expr>, body: Block },
     Switch(Id<Expr>, List<Arm>),

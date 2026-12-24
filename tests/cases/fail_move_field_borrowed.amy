@@ -1,6 +1,6 @@
 struct Page { other: i64[], lines: string[] }
 const page: Page = { other: [1], lines: ["b"] }
-const other = page.other
-let lines = page.lines
-print(other)
+const lines = page.lines
+let taken = page.lines
+print(lines)
 //! 4: cannot move `page` here

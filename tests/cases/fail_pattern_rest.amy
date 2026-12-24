@@ -1,0 +1,4 @@
+struct P { n: i64, m: i64 }
+const { n, ...others } = { n: 1, m: 2 } as P
+
+//! 2: expected a name; there is no `...` here, so name each part, found `...`

@@ -374,7 +374,9 @@ impl Parser<'_> {
             m.unions.push(self.union(exported)?);
         } else if exported && self.is(Const) {
             let stmt = self.stmt()?;
-            let StmtKind::Let { name, .. } = stmt.kind else { unreachable!("it starts with `const`") };
+            let StmtKind::Let { name, .. } = stmt.kind else {
+                return self.mistake(stmt.span, "export each part with a `const` of its own");
+            };
             let ExprKind::Ident(name) = self.ast.exprs[name].kind else { unreachable!("parsed as a name") };
             m.exported.push(name);
             m.main.push(stmt);
@@ -678,6 +680,9 @@ impl Parser<'_> {
         } else {
             Mode::Borrow
         };
+        if self.is_pattern() {
+            self.unexpected("a name; take the value apart in the body, as in `const { x, y } = point`")?;
+        }
         let (name, at) = self.placed()?;
         let ty = if self.eat(Colon) {
             Some(self.ty()?)
@@ -750,6 +755,12 @@ impl Parser<'_> {
             let ty = self.ty()?;
             self.expect(RParen)?;
             ty
+        } else if self.eat(LBracket) {
+            let parts = self.list(RBracket, Self::ty)?;
+            if parts.len() < 2 {
+                self.mistake(self.since(lo), "a tuple has two or more parts; for an array, write the `[]` after the type")?;
+            }
+            TyExpr { kind: TyKind::Tuple(self.ast.types.add_list(parts)), span: self.since(lo) }
         } else {
             let name = self.ident()?;
             let args = if self.eat_angle() { self.ty_list()? } else { List::default() };
@@ -853,7 +864,7 @@ impl Parser<'_> {
             Some(Bind::Const)
         } else if self.eat(Let) {
             Some(Bind::Let)
-        } else if self.next_is_ident() && self.eat_word("mut") {
+        } else if (self.next_is_ident() || self.next_is(LBrace)) && self.eat_word("mut") {
             Some(Bind::Mut)
         } else {
             None
@@ -1013,7 +1024,65 @@ impl Parser<'_> {
         Ok(kind)
     }
 
+    /// `{ x, y: [a, b] }`: what stands in place of a name in a declaration.
+    fn pattern(&mut self) -> Res<Id<Expr>> {
+        let lo = self.span();
+        let kind = if self.eat(LBrace) {
+            let fields = self.nested(|p| p.list(RBrace, |p| {
+                p.no_rest()?;
+                let (name, at) = (p.field_name()?, p.tokens.list[p.pos - 1].span);
+                let part = if p.eat(Colon) { p.pattern()? } else { p.ast.exprs.add(Expr { kind: ExprKind::Ident(name), span: at }) };
+                p.no_default()?;
+                Ok((name, part))
+            }))?;
+            ExprKind::Object(self.ast.fields.add_list(fields))
+        } else if self.eat(LBracket) {
+            let parts = self.nested(|p| p.list(RBracket, |p| {
+                p.no_rest()?;
+                let part = p.pattern()?;
+                p.no_default()?;
+                Ok(p.ast.exprs[part])
+            }))?;
+            ExprKind::Array(self.ast.exprs.add_list(parts))
+        } else {
+            return self.name_id();
+        };
+        let pattern = self.node(lo, kind);
+        Ok(self.ast.exprs.add(pattern))
+    }
+
+    fn no_rest(&mut self) -> Res<()> {
+        if self.is(Comma) {
+            return self.unexpected("a name; for what is not needed, write `_`");
+        }
+        if self.is(Ellipsis) { self.unexpected("a name; there is no `...` here, so name each part") } else { Ok(()) }
+    }
+
+    fn no_default(&mut self) -> Res<()> {
+        if self.is(Eq) { self.unexpected("`,` or the end; nothing is `undefined`, so there are no defaults here. For `null`, write `??` where it is used") } else { Ok(()) }
+    }
+
+    fn is_pattern(&self) -> bool {
+        self.is(LBrace) || self.is(LBracket)
+    }
+
+    fn unpack(&mut self, bind: Bind) -> Res<StmtKind> {
+        let pattern = self.pattern()?;
+        let ty = if self.eat(Colon) { Some(self.ty_id()?) } else { None };
+        if !self.eat(Eq) {
+            self.unexpected("`=` and a value")?;
+        }
+        let init = self.expr_id()?;
+        if bind == Bind::Mut {
+            self.changes(init);
+        }
+        Ok(StmtKind::Unpack { bind, pattern, ty, init })
+    }
+
     fn binding(&mut self, bind: Bind) -> Res<StmtKind> {
+        if self.is_pattern() {
+            return self.unpack(bind);
+        }
         let name = self.name_id()?;
         let ty = if self.eat(Colon) { Some(self.ty_id()?) } else { None };
         let mut init = if self.eat(Eq) { Some(self.expr_id()?) } else { None };
@@ -1044,18 +1113,24 @@ impl Parser<'_> {
                 _ => StmtKind::ForIn { name, object: subject, body },
             });
         }
-        if bind == Some(Bind::Const) && self.eat(LBracket) {
-            let key = self.name_id()?;
-            self.expect(Comma)?;
-            let value = self.name_id()?;
-            self.expect(RBracket)?;
-            if !self.eat_word("of") {
-                self.unexpected("`of` and a map")?;
-            }
-            let map = self.expr_id()?;
+        if let Some(bind) = bind
+            && self.is_pattern()
+            && let close = if self.is(LBrace) { (LBrace, RBrace) } else { (LBracket, RBracket) }
+            && matches!(self.after_group(close.0, close.1), Tok::Ident(word) if word.text() == "of")
+        {
+            let at = self.span();
+            let pattern = self.pattern()?;
+            let span = self.since(at);
+            self.bump();
+            let iter = self.expr_id()?;
             self.expect(RParen)?;
-            let body = self.loop_body()?;
-            return Ok(StmtKind::ForEntries { key, value, map, body });
+            let inner = self.loop_body()?;
+            let [name, init] = [(); 2].map(|()| self.ast.exprs.add(Expr { kind: ExprKind::Ident(Name::new(EACH)), span }));
+            // The item has no name of its own, so whether it can be moved or changed is a question for its parts.
+            let whole = if bind == Bind::Mut { Bind::Mut } else { Bind::Const };
+            let unpack = Stmt { kind: StmtKind::Unpack { bind, pattern, ty: None, init }, span };
+            let body = self.ast.stmts.add_list(vec![unpack, Stmt { kind: StmtKind::Block(inner), span: self.since(lo) }]);
+            return Ok(StmtKind::ForOf { bind: whole, name, iter, body });
         }
         let init = match bind {
             Some(bind) => Some(self.binding(bind)?),

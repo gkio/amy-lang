@@ -69,10 +69,12 @@ pub const F64: Ty = Ty(6);
 pub const STR: Ty = Ty(7);
 pub const U64: Ty = Ty(13);
 
-/// The structs behind `T[]` and `string`, and `Map`. The core library declares them first.
+/// The structs behind `T[]` and `string`, `Map`, and that behind `[A, B]`, which has a field for each of its types. The core
+/// library declares them first.
 pub const ARRAY: usize = 0;
 pub const STRING: usize = 1;
 pub const MAP: usize = 2;
+pub const TUPLE: usize = 3;
 /// The field of an array that borrows of it leave out.
 pub const ROOM: usize = 2;
 
@@ -379,7 +381,7 @@ impl Types {
             | (T::Option(x), T::Option(y)) => self.unify(x, y),
             (T::Fixed(x, n), T::Fixed(y, m)) => n == m && self.unify(x, y),
             (T::Struct(i, xs), T::Struct(j, ys)) | (T::Union(i, xs), T::Union(j, ys)) => {
-                i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
+                i == j && xs.len() == ys.len() && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
             (T::Function(xs, how), T::Function(ys, wanted)) => how == wanted && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)),
             _ => false,
@@ -428,6 +430,7 @@ impl Types {
             T::Fixed(item, length) if matches!(self.kind(*item), T::Option(_)) => format!("({})[{length}]", show(item)),
             T::Fixed(item, length) => format!("{}[{length}]", part(item)),
             T::Struct(STRING, _) => "string".into(),
+            T::Struct(TUPLE, parts) => format!("[{}]", list(parts)),
             t @ T::Struct(id, _) if self.interfaces.contains(id) => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) if args.is_empty() => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) => format!("{}<{}>", name(t), list(args)),

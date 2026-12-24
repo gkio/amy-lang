@@ -73,6 +73,11 @@ struct Ref {
     mutable: bool,
 }
 
+/// The variable that something is in.
+fn root(place: &str) -> &str {
+    place.split(['.', '[']).next().expect("splitting gives at least one part")
+}
+
 /// Generated code mostly avoids what the compiler should reject, or little would be left to run.
 /// At times it does not, to try the compiler.
 impl Gen {
@@ -299,6 +304,65 @@ impl Gen {
         // Neither the function that does the same without saying so, nor its caller, makes it any better.
         let code = if self.rng.below(2) == 0 { code.replace("renew(mut list, n)", "refill(list, n)") } else { code };
         writeln!(self.code, "{code}").unwrap();
+    }
+
+    /// Values with several boxes in them. Each part is a box like any other, which can move out and come back alone.
+    fn parts(&mut self) {
+        let shapes: [(&str, &[&str]); 3] =
+            [("Two", &[".left", ".right"]), ("[Box<i64>, Box<i64>]", &["[0]", "[1]"]), ("Three", &[".two.left", ".two.right", ".last"])];
+        let (shape, parts) = shapes[self.rng.below(3)];
+        let pattern = |names: &[String]| match names {
+            [a, b] if shape == "Two" => format!("{{ left: {a}, right: {b} }}"),
+            [a, b] => format!("[{a}, {b}]"),
+            [a, b, c] => format!("{{ last: {c}, two: {{ left: {a}, right: {b} }} }}"),
+            _ => unreachable!("two or three parts"),
+        };
+        // One whose parts are all there, which this function can take apart.
+        let first = self.loops.last().copied().unwrap_or(0).max(self.outside);
+        let whole = (first..self.boxes.len()).rev().filter_map(|i| self.boxes[i].0.strip_suffix(parts[0]).map(String::from)).find(|whole| {
+            parts.iter().all(|part| self.boxes.iter().any(|(name, here)| *here && *name == format!("{whole}{part}")))
+        });
+        let names: Vec<String> = parts.iter().map(|_| self.name("b")).collect();
+        match (self.rng.below(6), whole) {
+            (0 | 1, Some(whole)) => {
+                for part in parts {
+                    let name = format!("{whole}{part}");
+                    self.changes(&name);
+                    self.boxes.iter_mut().filter(|(b, _)| *b == name).for_each(|b| b.1 = false);
+                }
+                writeln!(self.code, "let {} = {whole};", pattern(&names)).unwrap();
+                self.boxes.extend(names.into_iter().map(|name| (name, true)));
+            }
+            (2, Some(whole)) => {
+                writeln!(self.code, "const {} = {whole};", pattern(&names)).unwrap();
+                self.refs.extend(names.into_iter().zip(parts).map(|(name, part)| Ref { name, from: format!("{whole}{part}"), mutable: false }));
+            }
+            (3, Some(whole)) => {
+                parts.iter().for_each(|part| self.changes(&format!("{whole}{part}")));
+                writeln!(self.code, "mut {} = {whole};", pattern(&names)).unwrap();
+                self.refs.extend(names.into_iter().zip(parts).map(|(name, part)| Ref { name, from: format!("{whole}{part}"), mutable: true }));
+            }
+            (how, whole) => {
+                let values: Vec<_> = parts.iter().map(|_| self.owned(1)).collect();
+                let value = match &values[..] {
+                    [a, b] if shape == "Two" => format!("two({a}, {b})"),
+                    [a, b] => format!("[{a}, {b}]"),
+                    values => format!("{{ two: two({}, {}), last: {} }}", values[0], values[1], values[2]),
+                };
+                if let (4, Some(whole)) = (how, &whole) {
+                    parts.iter().for_each(|part| self.changes(&format!("{whole}{part}")));
+                    return writeln!(self.code, "{whole} = {value};").unwrap();
+                }
+                if how == 5 {
+                    let suffix = if shape == "Three" { " as Three" } else { "" };
+                    writeln!(self.code, "let {} = {value}{suffix};", pattern(&names)).unwrap();
+                    return self.boxes.extend(names.into_iter().map(|name| (name, true)));
+                }
+                let name = self.name("p");
+                writeln!(self.code, "let {name}: {shape} = {value};").unwrap();
+                self.boxes.extend(parts.iter().map(|part| (format!("{name}{part}"), true)));
+            }
+        }
     }
 
     /// Something that can be missing. Once it is known not to be, it is a box like any other.
@@ -558,10 +622,17 @@ impl Gen {
             1 => format!("() => {copy} * 3"),
             2 | 3 => match self.pick(true) {
                 Some(i) => {
-                    self.boxes[i].1 = false;
                     let name = self.boxes[i].0.clone();
-                    self.changes(&name);
-                    self.taken.push(name.clone());
+                    // The function takes over the whole variable.
+                    let whole = root(&name).to_string();
+                    for part in 0..self.boxes.len() {
+                        let part_name = self.boxes[part].0.clone();
+                        if root(&part_name) == whole {
+                            self.boxes[part].1 = false;
+                            self.changes(&part_name);
+                            self.taken.push(part_name);
+                        }
+                    }
                     match self.rng.below(3) {
                         0 => format!("() => look({name}) + {copy}"),
                         1 => format!("() => {{ const inner = holds(Box.new({copy})); return inner() + look({name}); }}"),
@@ -749,6 +820,7 @@ impl Gen {
             kind = 5;
         }
         match kind {
+            0 if self.rng.below(2) == 0 => self.parts(),
             0 | 1 => {
                 let value = self.owned(0);
                 let name = self.name("b");
@@ -933,6 +1005,9 @@ function each(list: Box<i64>[], visit: (b: Box<i64>) => i64): i64 {
 function remake(mut list: Box<i64>[], make: (b: Box<i64>) => Box<i64>) { for (mut b of list) b = make(b); }
 type Any = Box<i64> | Pair | string | i64;
 struct Pair { left: Any, right: Box<i64> }
+struct Two { left: Box<i64>, right: Box<i64> }
+struct Three { two: Two, last: Box<i64> }
+function two(own left: Box<i64>, own right: Box<i64>): Two { return { left, right }; }
 function some(n: i64, own b: Box<i64>): Any {
   switch (n % 4) {
     case 0: return b;

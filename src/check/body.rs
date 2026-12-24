@@ -6,7 +6,10 @@ use crate::intern::Name;
 use crate::parse::CALLER;
 use crate::pool::{Id, List};
 use crate::source::{err, Res, Span};
-use crate::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
+use crate::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, NULL, STR, STRING, T, TUPLE, U8, VOID};
+
+/// The name of a value that a pattern takes apart, which no program can use.
+pub(super) const WHOLE: &str = "(whole)";
 
 impl Checker<'_> {
     pub(super) fn declare(&mut self, name: Name, ty: Ty, binding: Binding, span: Span) -> L {
@@ -36,7 +39,7 @@ impl Checker<'_> {
                 if e.ty == NEVER {
                     ty = NEVER;
                 }
-                code.push(e);
+                add_statement(&mut code, stmt.kind, e);
             }
             if ty != NEVER {
                 let ends = c.end_groups(groups, groups, span);
@@ -45,11 +48,6 @@ impl Checker<'_> {
             c.f.groups.truncate(groups);
             Ok(node(K::Block(code), ty, span))
         })
-    }
-
-    fn stmt(&mut self, id: Id<Stmt>) -> Res<E> {
-        let stmt = self.ast().stmts[id];
-        self.statement(stmt.span, |c| c.stmt_node(stmt))
     }
 
     /// The name in a declaration, and where it is.
@@ -86,6 +84,19 @@ impl Checker<'_> {
                 }
                 self.binding(bind, name, ty, init.unwrap(), span)?
             }
+            StmtKind::Unpack { bind, pattern, ty, init } => {
+                let ty = ty.map(|t| self.ty(self.ast().types[t])).transpose()?;
+                let init = match (ty, self.ast().exprs[pattern].kind, self.ast().exprs[init]) {
+                    (Some(ty), ..) => self.value(init, ty)?,
+                    // `const [a, b] = [1, "x"]` needs no array.
+                    (None, ExprKind::Array(_), Expr { kind: ExprKind::Array(items), span }) => self.tuple(items, None, span)?,
+                    _ => self.expr(init, None)?,
+                };
+                self.types.resolve(init.ty);
+                let mut code = Vec::new();
+                self.unpack(bind, pattern, init, &mut code)?;
+                node(K::Block(code), VOID, span)
+            }
             StmtKind::Expr(e) => {
                 let e = self.expr(e, None)?;
                 if self.is_cleanup(e.ty) && !e.is_place() {
@@ -117,7 +128,9 @@ impl Checker<'_> {
             StmtKind::For { init, cond, step, body } => self.scoped(|c| {
                 let mut code = Vec::new();
                 if let Some(init) = init {
-                    code.push(c.stmt(init)?);
+                    let init = c.ast().stmts[init];
+                    let first = c.statement(init.span, |c| c.stmt_node(init))?;
+                    add_statement(&mut code, init.kind, first);
                 }
                 let looped = c.loop_(cond, step, body, span)?;
                 let ty = looped.ty;
@@ -144,7 +157,6 @@ impl Checker<'_> {
             StmtKind::Throw(value) => self.throw(value, span)?,
             StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
-            StmtKind::ForEntries { key, value, map, body } => self.scoped(|c| c.for_entries(key, value, map, body, span))?,
             StmtKind::ForIn { name, object, body } => self.for_in(name, object, body, span)?,
         })
     }
@@ -183,9 +195,122 @@ impl Checker<'_> {
         }
     }
 
+    /// Declares the names in a pattern. Each is what a declaration of its own would make of its part, so `const` borrows and
+    /// `let` takes over. Nothing is looked for twice.
+    fn unpack(&mut self, bind: Bind, pattern: Id<Expr>, init: E, code: &mut Vec<E>) -> Res<()> {
+        let Expr { kind, span } = self.ast().exprs[pattern];
+        if let ExprKind::Ident(_) = kind {
+            let ty = self.types.resolve(init.ty);
+            code.push(self.binding(bind, pattern, ty, init, span)?);
+            return Ok(());
+        }
+        if init.ty == NEVER && !self.errors.is_empty() {
+            self.declare_anyway(pattern);
+            return Ok(());
+        }
+        let whole = if is_path(&init) {
+            init
+        } else {
+            let bind = if init.is_place() { if bind == Bind::Mut { bind } else { Bind::Const } } else { Bind::Let };
+            let ty = self.types.resolve(init.ty);
+            let kept = self.bind_name(bind, Name::new(WHOLE), span, ty, init, span)?;
+            let K::Let(l, _) = kept.k else { unreachable!("that is a declaration") };
+            code.push(kept);
+            self.place_of(l, span)
+        };
+        match kind {
+            ExprKind::Object(fields) => {
+                for (name, part) in &self.ast().fields[fields] {
+                    let value = self.field(whole.clone(), *name, self.ast().exprs[*part].span).map(Some);
+                    match self.go_on(value, None)? {
+                        Some(value) => self.unpack(bind, *part, value, code)?,
+                        None => self.declare_anyway(*part),
+                    }
+                }
+            }
+            ExprKind::Array(parts) => {
+                let count = parts.ids().len();
+                let enough = self.count_parts(whole.ty, span).and_then(|has| {
+                    if count > has { err(span, format!("{} has {has} parts, not {count}", self.show(whole.ty))) } else { Ok(true) }
+                });
+                if !self.go_on(enough, false)? {
+                    self.declare_anyway(pattern);
+                    return Ok(());
+                }
+                for (i, part) in parts.ids().enumerate() {
+                    let at = self.ast().exprs[part].span;
+                    let value = self.part_of(whole.clone(), i, at)?;
+                    self.unpack(bind, part, value, code)?;
+                }
+            }
+            _ => unreachable!("parsed as a pattern"),
+        }
+        Ok(())
+    }
+
+    /// How many parts a pattern like `[a, b]` can name in a value of type `t`.
+    fn count_parts(&mut self, t: Ty, span: Span) -> Res<usize> {
+        match *self.types.kind(t) {
+            T::Struct(TUPLE, _) => Ok(self.fields(t)?.len()),
+            T::Fixed(_, length) => Ok(length as usize),
+            T::Struct(ARRAY, _) => err(span, "nothing says how long this array is, so its items have no names here; write `const first = xs[0]`"),
+            T::Struct(..) if self.home(t).is_some_and(|home| !self.modules[home].standard) => {
+                err(span, format!("{} is no tuple; name its fields, as in `const {{ x, y }}`", self.show(t)))
+            }
+            _ => err(span, format!("{} has no parts, as it is no tuple", self.show(t))),
+        }
+    }
+
+    /// The part `i` of a tuple or of an array of a fixed length, which has that many.
+    fn part_of(&mut self, whole: E, i: usize, span: Span) -> Res<E> {
+        if let T::Fixed(item, _) = *self.types.kind(whole.ty) {
+            let i = node(K::Int(i as i128), I64, span);
+            return Ok(node(K::Index(whole.into(), i.into()), item, span));
+        }
+        let ty = self.fields(whole.ty)?[i].1;
+        Ok(node(K::Field(whole.into(), i), self.types.head(ty), span))
+    }
+
+    /// `[a, b]` where a tuple is wanted, of the type `wanted` or whatever its parts are.
+    fn tuple(&mut self, items: List<Expr>, wanted: Option<Ty>, span: Span) -> Res<E> {
+        let types = wanted.map(|ty| match self.types.kind(ty) {
+            T::Struct(TUPLE, types) => types.clone(),
+            _ => unreachable!("only called for tuples"),
+        });
+        if let Some(types) = &types
+            && types.len() != items.ids().len()
+        {
+            return err(span, format!("expected {} parts for {}, found {}", types.len(), self.show(wanted.unwrap()), items.ids().len()));
+        }
+        self.require_few(items.ids().len(), span)?;
+        let mut values = Vec::new();
+        for (i, item) in items.ids().enumerate() {
+            let value = match &types {
+                Some(types) => self.value(item, types[i])?,
+                None => self.expr(item, None)?,
+            };
+            if value.ty == NULL {
+                return err(value.span, "`null` alone does not say what else this could be; write the type of the tuple");
+            }
+            if self.types.borrows(value.ty) {
+                return err(value.span, self.only_borrows(value.ty));
+            }
+            values.push(value);
+        }
+        let ty = wanted.unwrap_or_else(|| {
+            let types = values.iter().map(|value| self.types.resolve(value.ty)).collect();
+            self.types.add(T::Struct(TUPLE, types))
+        });
+        Ok(node(K::Struct(values.into_iter().enumerate().collect()), ty, span))
+    }
+
     /// Declares `name` and gives it the value `init`.
-    pub(super) fn binding(&mut self, bind: Bind, name: Id<Expr>, ty: Ty, mut init: E, span: Span) -> Res<E> {
+    pub(super) fn binding(&mut self, bind: Bind, name: Id<Expr>, ty: Ty, init: E, span: Span) -> Res<E> {
         let (name, at) = self.declared(name);
+        self.bind_name(bind, name, at, ty, init, span)
+    }
+
+    fn bind_name(&mut self, bind: Bind, name: Name, at: Span, ty: Ty, mut init: E, span: Span) -> Res<E> {
         // `never` is also what a function has that failed to check, which is reported already.
         if ty == VOID || (ty == NEVER && self.errors.is_empty()) {
             return err(span, format!("`{name}` would hold no value"));
@@ -233,24 +358,22 @@ impl Checker<'_> {
         Ok(node(K::Let(local, Some(init.into())), VOID, span))
     }
 
+    /// The names of key and value in the body of `for (const [key, value] of map)`, and what else is in it.
+    fn entry(&self, body: Block) -> Option<([Id<Expr>; 2], Block)> {
+        let [Stmt { kind: StmtKind::Unpack { bind: Bind::Const, pattern, .. }, .. }, Stmt { kind: StmtKind::Block(body), .. }] = self.ast().stmts[body] else { return None };
+        let ExprKind::Array(parts) = self.ast().exprs[pattern].kind else { return None };
+        Some((parts.ids().collect::<Vec<_>>().try_into().ok()?, body))
+    }
+
     /// Goes through the entries. The map stays borrowed, so the body cannot change it.
-    fn for_entries(&mut self, key: Id<Expr>, value: Id<Expr>, map: Id<Expr>, body: Block, span: Span) -> Res<E> {
+    fn for_entries(&mut self, [key, value]: [Id<Expr>; 2], mut map: E, body: Block, span: Span) -> Res<E> {
         let mut code = Vec::new();
-        if self.may_be_lazy(map) {
-            return err(self.ast().exprs[map].span, "a generator and a chain have no keys; write `for (const value of ...)`");
-        }
-        let mut map = self.expr(map, None)?;
-        self.forget_changed(span);
         let before = self.f.known.clone();
-        if !matches!(self.types.kind(map.ty), T::Struct(MAP, _)) {
-            let error: Res<()> = err(map.span, format!("{} has no keys and values to loop over", self.show(map.ty)));
-            return self.loop_anyway(error, &[key, value], body, span);
-        }
         if !map.is_place() {
             // The loop is the only user of this map, and keeps it until it is done.
             map = self.keep(map, Binding::Let, &mut code);
         }
-        let (key_at, value_at) = (self.declared(key).1, self.declared(value).1);
+        let [key_at, value_at] = [key, value].map(|part| self.ast().exprs[part].span);
         self.link(value_at, &map);
         let changes = self.is_changed(value_at);
         if self.is_changed(key_at) {
@@ -285,7 +408,14 @@ impl Checker<'_> {
             if i == 1 && changes {
                 part = self.borrow(part, true);
             }
-            round.push(self.binding(Bind::Const, name, part.ty, part, at)?);
+            if let ExprKind::Ident(_) = self.ast().exprs[name].kind {
+                round.push(self.binding(Bind::Const, name, part.ty, part, at)?);
+                continue;
+            }
+            let whole = self.bind_name(Bind::Const, Name::new(WHOLE), at, part.ty, part, at)?;
+            let K::Let(l, _) = whole.k else { unreachable!("that is a declaration") };
+            round.push(whole);
+            self.unpack(Bind::Const, name, self.place_of(l, at), &mut round)?;
         }
         round.push(self.block(body, span)?);
         self.f.loops.pop();
@@ -349,6 +479,9 @@ impl Checker<'_> {
         let mut array = self.unfixed(array);
         self.forget_changed(span);
         let before = self.f.known.clone();
+        if let (T::Struct(MAP, _), Some((names, body))) = (self.types.kind(array.ty), self.entry(body)) {
+            return self.for_entries(names, array, body, span);
+        }
         let T::Struct(ARRAY, args) = self.types.kind(array.ty).clone() else {
             let instead = if matches!(self.types.kind(array.ty), T::Struct(MAP, _)) { "; write `const [key, value]`" } else { "" };
             let error: Res<()> = err(array.span, format!("cannot loop over {}{instead}", self.show(array.ty)));
@@ -1024,6 +1157,11 @@ impl Checker<'_> {
     /// `[a, b]`: an array with just enough room, filled one by one, or one of a fixed length, written in place.
     fn array(&mut self, items: List<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
         if let Some(ty) = hint
+            && let T::Struct(TUPLE, _) = self.types.kind(ty)
+        {
+            return self.tuple(items, hint, span);
+        }
+        if let Some(ty) = hint
             && let T::Fixed(item, length) = *self.types.kind(ty)
         {
             let values = items.ids().map(|id| self.value(id, item)).collect::<Res<Vec<_>>>()?;
@@ -1043,7 +1181,12 @@ impl Checker<'_> {
             if values.is_empty() && self.types.has_vars(item) && settles {
                 item = value.ty;
             }
-            values.push(self.coerce(value, item)?);
+            values.push(self.coerce(value, item).map_err(|mut e| {
+                if hint.is_none() && values.len() == 1 {
+                    e.msg += "; an array has items of one type, and a tuple needs its type, as in `[1, \"a\"] as [i64, string]`";
+                }
+                e
+            })?);
         }
         let ty = self.types.array(item);
         if self.f.constant {
@@ -1093,7 +1236,7 @@ impl Checker<'_> {
                 self.template(start, parts, span)?
             }
             ExprKind::Array(items) => {
-                let part = self.only(part, |types, t| matches!(types.kind(t), T::Struct(ARRAY, _)));
+                let part = self.only(part, |types, t| matches!(types.kind(t), T::Struct(ARRAY | TUPLE, _)));
                 self.array(items, part, span)?
             }
             ExprKind::Ident(_) if let Some(field) = self.key(id) => node(K::Str(field), STR, span),
@@ -1126,11 +1269,6 @@ impl Checker<'_> {
             }
             ExprKind::Member(base, name) => {
                 let base = self.expr(base, None)?;
-                let mut base = self.unfixed(base);
-                if base.ty == STR && name.text() == "length" {
-                    let bytes = self.types.array(U8);
-                    base = node(K::Field(base.into(), 0), bytes, span);
-                }
                 self.field(base, name, span)?
             }
             ExprKind::Index(base, i) if let Some(field) = self.key(i) => {
@@ -1143,6 +1281,11 @@ impl Checker<'_> {
                 self.require_one(&base)?;
                 let item = match self.types.kind(base.ty) {
                     T::Struct(ARRAY, args) => args[0],
+                    T::Struct(TUPLE, parts) => match i.k {
+                        K::Int(at) if (0..parts.len() as i128).contains(&at) => return self.part_of(base, at as usize, span),
+                        K::Int(at) => return err(i.span, format!("there is no part {at} in {}, which starts with part 0", self.show(base.ty))),
+                        _ => return err(i.span, "which part of a tuple this is has to be written as a number, since each has its own type; for others, use an array"),
+                    },
                     T::Fixed(_, length) if let K::Int(at) = i.k && !(0..*length as i128).contains(&at) => {
                         return err(i.span, format!("there is no item {at} in {}, which starts with item 0", self.show(base.ty)));
                     }
@@ -1226,6 +1369,11 @@ impl Checker<'_> {
     }
 
     pub(super) fn field(&mut self, base: E, name: Name, span: Span) -> Res<E> {
+        let mut base = self.unfixed(base);
+        if base.ty == STR && name.text() == "length" {
+            let bytes = self.types.array(U8);
+            base = node(K::Field(base.into(), 0), bytes, span);
+        }
         self.require_one(&base)?;
         let (ty, fields) = (base.ty, self.fields(base.ty)?);
         let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
@@ -1269,7 +1417,7 @@ impl Checker<'_> {
     fn object(&mut self, fields: List<(Name, Id<Expr>)>, hint: Option<Ty>, span: Span) -> Res<E> {
         let ty = match hint {
             Some(union) if self.types.is_union(union) => self.object_member(union, fields, span)?,
-            Some(ty) if matches!(self.types.kind(ty), T::Struct(..)) => ty,
+            Some(ty) if matches!(self.types.kind(ty), T::Struct(id, _) if *id != TUPLE) => ty,
             _ => return err(span, "cannot tell which struct this is; add a type annotation"),
         };
         let expected = self.fields(ty)?;
@@ -1343,7 +1491,8 @@ impl Checker<'_> {
             K::Field(base, _) => {
                 // Safe code relies on these, such as on the length of an array.
                 let home = self.home(base.ty).expect("only structs have fields");
-                if self.modules[home].standard && !self.trusted_by(home) {
+                let is_tuple = matches!(self.types.kind(base.ty), T::Struct(TUPLE, _));
+                if self.modules[home].standard && !self.trusted_by(home) && !is_tuple {
                     let ty = self.show(base.ty);
                     return err(e.span, format!("only the methods of {ty} can change this"));
                 }
@@ -1583,4 +1732,21 @@ impl Checker<'_> {
 /// What is known on two ways that meet.
 fn both(a: &Known, b: &Known) -> Known {
     a.iter().copied().filter(|fact| b.contains(fact)).collect()
+}
+
+/// Adds what became of a statement. The names in a pattern belong to the block around it.
+pub(super) fn add_statement(code: &mut Vec<E>, stmt: StmtKind, e: E) {
+    match (stmt, e.k) {
+        (StmtKind::Unpack { .. }, K::Block(parts)) => code.extend(parts),
+        (_, k) => code.push(E { k, ..e }),
+    }
+}
+
+/// Whether looking for this place again costs nothing and cannot come to another one.
+fn is_path(e: &E) -> bool {
+    match &e.k {
+        K::Local(_) => true,
+        K::Field(base, _) | K::Member(base, _) | K::Deref(base) => is_path(base),
+        _ => false,
+    }
 }

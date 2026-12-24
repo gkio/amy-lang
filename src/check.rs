@@ -27,7 +27,8 @@ use crate::layout;
 use crate::pool::{Id, List};
 use crate::profile::phases::{recording, timed};
 use crate::source::{err, Diag, Res, Source, Sources, Span};
-use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, U8, VOID};
+use body::add_statement;
+use crate::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, TUPLE, U8, VOID};
 pub use ask::{meanings, offers, Kind, Meaning, Offer};
 pub use keep::Kept;
 use ask::Question;
@@ -45,6 +46,8 @@ use std::sync::Arc;
 const MAX_TYPE_DEPTH: u32 = 32;
 /// How many bytes an array of a fixed length can take, and so how many items it can have.
 const MAX_FIXED: u64 = 65536;
+/// The fields of a tuple, named as in JavaScript.
+const PARTS: [&str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"];
 
 /// Depth alone does not stop code that branches into two larger types at every level.
 const MAX_INSTANCES: usize = 1 << 16;
@@ -731,8 +734,8 @@ impl<'a> Checker<'a> {
         }
         self.check_constants(constants, entries);
         let builtin = |id: usize| self.structs[id].decl.name.text();
-        let first = ["Array", "String", "Map"];
-        assert_eq!([ARRAY, STRING, MAP].map(builtin), first, "std/core.amy declares these first");
+        let first = ["Array", "String", "Map", "Tuple"];
+        assert_eq!([ARRAY, STRING, MAP, TUPLE].map(builtin), first, "std/core.amy declares these first");
         // Code without type parameters is checked even if nothing uses it.
         for id in structs..self.structs.len() {
             if self.structs[id].decl.tparams.is_empty() {
@@ -869,7 +872,14 @@ impl<'a> Checker<'a> {
         let statements: Vec<&Stmt> = main.iter().filter(|stmt| !self.is_constant(stmt)).collect();
         let mut code = match (entry.is_whole(), tests) {
             (false, Some(tests)) => self.part_of_file(entry, &statements, tests)?,
-            _ => statements.into_iter().map(|stmt| self.statement(stmt.span, |c| c.stmt_node(*stmt))).collect::<Res<_>>()?,
+            _ => {
+                let mut code = Vec::new();
+                for stmt in statements {
+                    let e = self.statement(stmt.span, |c| c.stmt_node(*stmt))?;
+                    add_statement(&mut code, stmt.kind, e);
+                }
+                code
+            }
         };
         let ty = if code.iter().any(|e| e.ty == NEVER) { NEVER } else { VOID };
         if ty != NEVER {
@@ -1265,12 +1275,22 @@ impl<'a> Checker<'a> {
         self.go_on(ty, NEVER)
     }
 
+    /// Checks how many parts a tuple has.
+    fn require_few(&self, parts: usize, span: Span) -> Res<()> {
+        if parts > PARTS.len() { err(span, format!("a tuple has at most {} parts; use a struct, where each has a name", PARTS.len())) } else { Ok(()) }
+    }
+
     fn ty_kind(&mut self, t: TyExpr) -> Res<Ty> {
         let (name, args) = match t.kind {
             TyKind::Name(name, args) => (name, args),
             TyKind::Array(item) => {
                 let item = self.ty(self.ast().types[item])?;
                 return Ok(self.types.array(item));
+            }
+            TyKind::Tuple(parts) => {
+                self.require_few(parts.ids().len(), t.span)?;
+                let parts = parts.ids().map(|part| self.ty(self.ast().types[part])).collect::<Res<_>>()?;
+                return Ok(self.types.add(T::Struct(TUPLE, parts)));
             }
             TyKind::Fixed(item, length) => {
                 if !(1..=MAX_FIXED).contains(&length) {
@@ -1336,6 +1356,7 @@ impl<'a> Checker<'a> {
         }
         let member = Name::new("(member)");
         let (args, module, tparams, fields) = match self.types.kind(t).clone() {
+            T::Struct(TUPLE, parts) => return Ok(PARTS.iter().map(|name| Name::new(name)).zip(parts).collect()),
             T::Struct(id, args) => {
                 let Group { decl, module, .. } = self.structs[id];
                 (args, module, &decl.tparams, decl.fields.iter().map(|field| (field.name, field.ty)).collect::<Vec<_>>())

@@ -3,7 +3,6 @@
 //! The program may be unfinished, so here a mistake is no reason to stop. What is wrong gets the type `never`, which
 //! fits everywhere, and the check goes on. Nobody sees these mistakes: errors come from `check`, which stops at them.
 use super::*;
-use crate::ast::GIVE;
 use crate::pool::List;
 
 /// The language itself knows this one, so it is declared nowhere.
@@ -253,14 +252,25 @@ impl Checker<'_> {
         }
         self.errors.push(error);
         for name in names {
-            let (name, at) = self.declared(*name);
-            let local = self.declare(name, NEVER, Binding::Const, at);
-            self.introduce(local, at);
+            self.declare_anyway(*name);
         }
         self.f.loops.push(false);
         self.block(body, span)?;
         self.f.loops.pop();
         Ok(node(K::Void, VOID, span))
+    }
+
+    /// Declares a name, or those in a pattern, for which there is no value because of an error.
+    pub(super) fn declare_anyway(&mut self, pattern: Id<Expr>) {
+        match self.ast().exprs[pattern].kind {
+            ExprKind::Object(fields) => self.ast().fields[fields].iter().for_each(|(_, part)| self.declare_anyway(*part)),
+            ExprKind::Array(parts) => parts.ids().for_each(|part| self.declare_anyway(part)),
+            _ => {
+                let (name, at) = self.declared(pattern);
+                let local = self.declare(name, NEVER, Binding::Const, at);
+                self.introduce(local, at);
+            }
+        }
     }
 
     // ---- finding the name in question ----
@@ -322,8 +332,8 @@ impl Checker<'_> {
     }
 
     fn look_at(&mut self, name: Name, at: Span) {
-        // `yield` calls something that has no name in the program.
-        if !self.is_about(at) || name.text() == GIVE {
+        // What the program has no name for, such as what `yield` calls.
+        if !self.is_about(at) || name.text().starts_with('(') {
             return;
         }
         if self.is_open() {
@@ -701,6 +711,7 @@ fn written(ast: &Ast, t: TyExpr) -> String {
     match t.kind {
         TyKind::Name(name, args) if args.ids().next().is_none() => name.to_string(),
         TyKind::Name(name, args) => format!("{name}<{}>", list(args)),
+        TyKind::Tuple(parts) => format!("[{}]", parts.ids().map(inner).collect::<Vec<_>>().join(", ")),
         TyKind::Array(item) if matches!(ast.types[item].kind, TyKind::Null(_)) => format!("({})[]", inner(item)),
         TyKind::Array(item) => format!("{}[]", inner(item)),
         TyKind::Fixed(item, length) if matches!(ast.types[item].kind, TyKind::Null(_)) => format!("({})[{length}]", inner(item)),

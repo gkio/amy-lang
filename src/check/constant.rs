@@ -89,12 +89,21 @@ impl<'a> Checker<'a> {
         Some(self.declare_constant(stmt, Kind::Table, true))
     }
 
+    /// Whether `name` is one of those in a pattern.
+    fn declares(&self, pattern: Id<Expr>, name: Name) -> bool {
+        match self.ast().exprs[pattern].kind {
+            ExprKind::Object(fields) => self.ast().fields[fields].iter().any(|(_, part)| self.declares(*part, name)),
+            ExprKind::Array(parts) => parts.ids().any(|part| self.declares(part, name)),
+            _ => self.declared(pattern).0 == name,
+        }
+    }
+
     /// The value of something that nothing here declares yet.
     pub(super) fn use_undeclared(&mut self, name: Name, span: Span) -> Res<E> {
         if let Some(constant) = self.declare_made(name) {
             return self.use_constant(constant, span);
         }
-        let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: other, .. } if self.declared(other).0 == name);
+        let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: part, .. } | StmtKind::Unpack { pattern: part, .. } if self.declares(part, name));
         let is_later = self.modules[self.module].module.main.iter().any(variable);
         let more = if is_later { " here: it is no constant, so only the statements after it can use it" } else { "" };
         err(span, format!("`{name}` is not defined{more}"))

@@ -116,9 +116,9 @@ impl Checker<'_> {
         Ok(result.expect("a union has members"))
     }
 
-    /// Whether `t` is a struct of the program, whose fields say all there is to know about it.
+    /// Whether `t` is a struct of the program or a tuple, whose fields say all there is to know about it.
     fn is_own_struct(&self, t: Ty) -> bool {
-        self.home(t).is_some_and(|home| !self.modules[home].standard)
+        matches!(self.types.kind(t), T::Struct(TUPLE, _)) || self.home(t).is_some_and(|home| !self.modules[home].standard)
     }
 
     /// Whether comparing takes more than one instruction, other than for text.

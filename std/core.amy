@@ -493,6 +493,9 @@ export struct Map<K, V> {
   }
 }
 
+/// What `[A, B]` is. Its fields are the types between the brackets.
+struct Tuple {}
+
 struct Entry<K, V> { key: K, value: V }
 
 /// Fills in the random numbers that hashes depend on, once for each run of a program. Somebody who knew them could
@@ -1567,6 +1570,14 @@ extend<T> T | null {
   format(mut out: string) { if (this == null) out.push("null"); else this.format(mut out); }
 }
 extend<T> T {
+  _formatTuple(mut out: string) {
+    for (const part in this) {
+      out.push(part == "0" ? "[" : ", ");
+      this[part].format(mut out);
+    }
+    out.push("]");
+  }
+
   toString(): string {
     let out = "";
     this.format(mut out);
