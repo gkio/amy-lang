@@ -880,17 +880,16 @@ function search(text: string, part: string): i64 | null {
   const first = part[0];
   const last = part[gap];
   const places = text.length - gap;
+  if (places < 64) return searchShort(text, part);
   let compared = 0;
   let at = 0;
   while (at < places) {
     let found: u64 = 0;
     // The last block ends with the text, so it can start with places that were looked at before.
-    const start = at + 64 <= places || places < 64 ? at : places - 64;
-    if (places >= 64) unsafe {
+    const start = at + 64 <= places ? at : places - 64;
+    unsafe {
       const bytes = text._bytes._items;
       found = amy_matches(__address(bytes[start]), __address(bytes[start + gap]), first, last);
-    } else {
-      for (let i = places - 1; i >= 0; i--) found = found << 1 | (text[i] == first && text[i + gap] == last ? 1 : 0);
     }
     for (; found != 0; found &= found - 1) {
       const place = start + trailingZeros(found);
@@ -904,6 +903,33 @@ function search(text: string, part: string): i64 | null {
     if (compared > at * 4 + 4096 && at < places) {
       const rest = searchSteadily(text.slice(at, text.length), part);
       return rest == null ? null : at + rest;
+    }
+  }
+  return null;
+}
+
+/// The same where there are less than 64 places: looks at 8 at once, or at each if there are not even 8.
+function searchShort(text: string, part: string): i64 | null {
+  const ones: u64 = 0x0101010101010101;
+  const low: u64 = 0x7f7f7f7f7f7f7f7f;
+  const gap = part.length - 1;
+  const first = part[0] as u64 * ones;
+  const last = part[gap] as u64 * ones;
+  const places = text.length - gap;
+  unsafe {
+    const bytes = text._bytes._items;
+    for (let at = 0; places >= 8 && at < places; at += 8) {
+      const start = at + 8 <= places ? at : places - 8;
+      const different = (eightBytes(bytes, start) ^ first) | (eightBytes(bytes, start + gap) ^ last);
+      // The highest bit of each byte that is 0.
+      let found = ~((different & low) + low | different | low);
+      for (; found != 0; found &= found - 1) {
+        const place = start + trailingZeros(found) / 8;
+        if (memcmp(__address(bytes[place]), part._bytes._items, gap) == 0) return place;
+      }
+    }
+    for (let at = 0; places < 8 && at < places; at++) {
+      if (bytes[at] == part[0] && memcmp(__address(bytes[at]), part._bytes._items, part.length) == 0) return at;
     }
   }
   return null;
