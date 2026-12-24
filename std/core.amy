@@ -305,6 +305,13 @@ export struct String {
   }
 }
 
+/// An empty text with memory for `room` bytes. The compiler starts longer templates with it.
+function textWithRoom(room: i64): string {
+  let text = "";
+  text._outside(room);
+  return text;
+}
+
 // ---- maps ----
 
 /// Values that are found by a key, which is text or a whole number. Keeps the keys in the order they were added.

@@ -550,6 +550,9 @@ fn budgets_count_in_all_threads_until_the_work_ends() {
         "a.test.amy",
         "import { Group } from \"tasks\"
 function lists(count: i64) { for (let i = 0; i < count; i++) [i].length }
+function label(n: i64): string { return `an order with a rather long name ${n}` }
+const name = \"a name that is too long to be stored in place\"
+function constant(): string { return `an order with a rather long name ${name}` }
 function fails(n: i64) throws { if (n > 0) throw new Error(\"stop\") }
 
 test(\"threads\", t => {
@@ -564,11 +567,15 @@ test(\"after the error\", t => {
   t.within({ allocations: 5 }, () => lists(5))
 })
 test(\"no limit\", t => { t.within({}, () => lists(5)) })
+// The fixed part alone does not fit in place, so the number has to be thought of from the start.
+test(\"a long text\", t => { t.within({ allocations: 1 }, () => { label(12345) }) })
+// What is known while compiling needs no memory at all.
+test(\"constants\", t => { t.within({ allocations: 0 }, () => { constant() }) })
 test(\"inside\", t => { t.within({ copies: 0 }, () => t.within({ copies: 0 }, () => {})) })
 ",
     );
     let ran = project.run(&["test"]);
-    has(&ran, &["Exceeded   a.test.amy:3:62 in lists", "An error left the test: stop", "✔ after the error", "It checked nothing", "this work is part of other work that has a budget"]);
+    has(&ran, &["Exceeded   a.test.amy:3:62 in lists", "An error left the test: stop", "✔ after the error", "✔ a long text", "✔ constants", "It checked nothing", "this work is part of other work that has a budget"]);
     assert_eq!(ran.status, Some(1));
     // A task needs some memory itself, and how much depends on what others have given back.
     let made = ran.out.split("Actual     ").nth(1).and_then(|rest| rest.split(' ').next()?.parse().ok());

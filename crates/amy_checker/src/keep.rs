@@ -25,6 +25,8 @@ struct Mark {
     extends: usize,
     externs: usize,
     instances: usize,
+    /// Those that nobody needed yet. A constant can run one of them while compiling, which checks it with new types.
+    unchecked: Vec<(usize, usize, Vec<Ty>)>,
     closures: usize,
     links: usize,
     types: types::Mark,
@@ -160,6 +162,9 @@ impl Checker<'static> {
             extends: self.extends.len(),
             externs: self.externs.len(),
             instances: self.instances.len(),
+            unchecked: (self.instances.iter().enumerate())
+                .filter_map(|(id, instance)| if let State::Unchecked(decl, targs) = &instance.state { Some((id, *decl, targs.clone())) } else { None })
+                .collect(),
             closures: self.closures.len(),
             links: self.links.len(),
             types: self.types.mark(),
@@ -187,6 +192,9 @@ impl Checker<'static> {
         self.externs.truncate(mark.externs);
         self.extern_ids.retain(|_, id| *id < mark.externs);
         self.instances.truncate(mark.instances);
+        for (id, decl, targs) in &mark.unchecked {
+            self.instances[*id].state = State::Unchecked(*decl, targs.clone());
+        }
         self.instance_ids.retain(|_, id| *id < mark.instances);
         self.works.retain(|id, _| *id < mark.instances);
         self.closures.truncate(mark.closures);
