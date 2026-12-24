@@ -1,5 +1,6 @@
 //! Calls: finding the callee, solving its type arguments, passing its arguments.
-use super::{node, Checker, Decl, Item};
+use super::fail::CANNOT_FAIL;
+use super::{node, Checker, Decl, Item, Owner};
 use amy_ast::*;
 use amy_ast::intern::Name;
 use amy_common::pool::{Id, List};
@@ -425,7 +426,9 @@ impl Checker<'_> {
             Some(_) => Callee::Pending { decl: id, targs },
         };
         let mut call = node(K::Call(callee, checked), ret, span);
-        if fails {
+        // Reported where it is declared. Only methods run without being called, so functions may have these names.
+        let reported = !matches!(self.decls[id].owner, Owner::None) && CANNOT_FAIL.contains(&func.name.text());
+        if fails && !reported {
             call = self.check_call(call, func.name)?;
         }
         // A returned borrow stands for the place it borrows.
