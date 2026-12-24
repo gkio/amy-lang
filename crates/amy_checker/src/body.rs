@@ -1176,10 +1176,43 @@ impl Checker<'_> {
 
     /// Appends the parts of a template to a text.
     pub(super) fn template(&mut self, start: E, parts: List<Expr>, span: Span) -> Res<E> {
-        parts.ids().try_fold(start, |text, part| {
-            let part = self.expr(part, None)?;
-            self.concat(text, part, span)
-        })
+        let mut text = start;
+        for (i, id) in parts.ids().enumerate() {
+            let part = self.expr(id, None)?;
+            // Constants become one text while compiling, so memory is only needed from the first other part on.
+            if matches!((&text.k, &part.k), (K::Str(_), K::Str(_))) || !matches!(text.k, K::Str(_)) {
+                text = self.concat(text, part, span)?;
+                continue;
+            }
+            text = self.with_room(text, parts.ids().skip(i + 1), span)?;
+            text = self.concat(text, part, span)?;
+        }
+        Ok(text)
+    }
+
+    /// What a template starts with, before a part that is no constant and the `rest`. If its fixed parts alone are too long to
+    /// be stored in place, it gets memory for all of it at once. It would otherwise get as much as the first part needs, and
+    /// then twice that.
+    fn with_room(&mut self, start: E, rest: impl Iterator<Item = Id<Expr>>, span: Span) -> Res<E> {
+        const MOST_INSIDE: usize = 23;
+        /// Most numbers are not longer. More would waste memory in most texts.
+        const OTHER: usize = 6;
+        let K::Str(first) = start.k else { unreachable!("only a constant has no memory yet") };
+        let (mut fixed, mut others) = (first.text().len(), 1);
+        for part in rest {
+            if let ExprKind::Str(text) = self.ast().exprs[part].kind { fixed += text.text().len() } else { others += 1 }
+        }
+        if fixed <= MOST_INSIDE {
+            return Ok(start);
+        }
+        let mut code = Vec::new();
+        let room = node(K::Int((fixed + others * OTHER) as i128), I64, span);
+        let made = self.call_core("textWithRoom", vec![room], span)?;
+        let text = self.keep(made, Binding::Let, &mut code);
+        if !first.text().is_empty() {
+            self.append(&text, start, &mut code)?;
+        }
+        Ok(node(K::Seq(code, text.into()), STR, span))
     }
 
     fn append(&mut self, text: &E, part: E, code: &mut Vec<E>) -> Res<()> {
