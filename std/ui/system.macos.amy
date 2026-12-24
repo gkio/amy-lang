@@ -808,7 +808,7 @@ function partsOf(me: Ptr<u8>, what: Ptr<u8>): Ptr<u8> {
     mut own = window[0];
     own.spoken = true;
     for (let i = 0; i < own.ui.trees[1].nodes.length; i++) {
-      if (own.ui.trees[1].nodes[i].role == Role.None) continue;
+      if (own.ui.trees[1].nodes[i].role == Role.None || !own.ui.trees[1].nodes[i].seen) continue;
       const clip = own.ui.trees[1].clips[own.ui.trees[1].nodes[i].clip];
       const node = own.ui.trees[1].nodes[i];
       if (node.y + node.height <= clip.top - 2000.0 || node.y >= clip.bottom + 2000.0) continue;

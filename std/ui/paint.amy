@@ -112,12 +112,15 @@ function changed(mut painter: Painter): bool {
 }
 
 function paintTree(mut ui: Ui, mut painter: Painter) {
-  for (let i = 0; i < ui.trees[1].nodes.length; i++) {
+  const sorted = ui.order.length > 0;
+  for (let k = 0; k < ui.trees[1].nodes.length; k++) {
+    const i = sorted ? ui.order[k] : k;
     const node = ui.trees[1].nodes[i];
     const clip = ui.trees[1].clips[node.clip];
+    if (!node.seen) continue;
     // Whatever cannot be seen is left out, and with it everything inside, unless that can be elsewhere.
     if (node.x >= clip.right || node.y >= clip.bottom || node.x + node.width <= clip.left || node.y + node.height <= clip.top) {
-      if (node.scroll) i = node.end - 1;
+      if (node.scroll && !sorted) k = node.end - 1;
       continue;
     }
     paintNode(ui, painter, node, clip);
@@ -160,7 +163,7 @@ function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
   else if (node.role == Role.Slider && !node.handle) paintSlider(painter, node, theme, clip);
   if (node.shape == Shape.Text) {
     if (node.role == Role.Input) paintInput(ui, painter, node, theme, clip, focused);
-    else letters(painter, ui.texts.items[node.paragraph], node.x + node.left, node.y + node.top, node.width - node.left - node.right, centers(ui, node), node.color, clip);
+    else letters(painter, ui.texts.items[node.paragraph], node.x + node.left, node.y + node.top, node.width - node.left - node.right, node.lean, node.color, clip);
   } else if (node.shape == Shape.Canvas && node.marksTo > node.marksFrom) paintMarks(ui, painter, node, clip);
   if (focused && ui.showFocus && ui.active && node.role != Role.Input) {
     box(painter, node.x - 3.0, node.y - 3.0, node.width + 6.0, node.height + 6.0, { border: theme.focus, thick: 2.0, radius: node.radius + 3.0 }, grown(clip, 3.0));
@@ -179,9 +182,6 @@ function approach(mut ui: Ui, now: f64, to: f64, all: f64): f64 {
 }
 
 function blend(from: i64, to: i64, share: f64): i64 { return from < 0 ? (share <= 0.0 ? -1 : fade(to, share)) : mix(from, to, share); }
-
-/// Where the lines of a text are in its width: 0 for left, 0.5 in the middle.
-function centers(ui: Ui, node: Node): f64 { return node.role == Role.Button ? 0.5 : node.lean; }
 
 // ---- quads ----
 

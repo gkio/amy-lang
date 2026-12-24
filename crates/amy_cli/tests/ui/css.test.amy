@@ -1,0 +1,115 @@
+//! Style sheets: which rules count, what they change, and that nothing changes without one.
+import { floor } from "math"
+import { test } from "test"
+import { Key, Pen, Screen, Style, block, button, canvas, css, heading, input, list, row, scroll, space, text } from "ui"
+
+function tenth(n: f64): f64 { return floor(n * 10.0 + 0.5) / 10.0 }
+
+struct State { name: string = "Ada", count: i64 = 0 }
+
+function everything(mut state: State) {
+  heading("Title")
+  text("A long text that has to wrap somewhere, because no window is as wide as this one would like it to be")
+  row { text("Name"); input(mut state.name, "Name"); space(); if (button("Add")) state.count++ }
+  row(() => {
+    block(() => { text("left"); canvas((pen: Pen) => { pen.part("part", 5.0, 6.0, 20.0, 20.0) }, { height: 40.0 }) }, { width: 100.0 })
+    block(() => { text("top"); scroll { for (let i = 0; i < 30; i++) text(`Row ${i}`) }; list(50, 20.0, i => text(`${i}`)) })
+  }, { grow: 1.0 })
+}
+
+test("an empty sheet changes nothing", t => {
+  let state: State = {}
+  for (const width of [160, 420, 900]) {
+    let plain = new Screen(width, 400)
+    plain.show(() => everything(mut state))
+    let styled = new Screen(width, 400)
+    styled.show(() => { css(""); everything(mut state) })
+    t.is(`${styled}`, `${plain}`)
+  }
+})
+
+test("rules place things as in a browser", t => {
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css(`
+      window { padding: 10px; gap: 4px }
+      .card { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; padding: 16px; border: 2px solid red }
+      .card > text:last-child { grid-column: 1 / -1 }
+      #go { width: 50%; margin-left: auto }
+      row:has(> button) { padding: 5px }
+      .pin { position: absolute; right: 3px; bottom: 7px; width: 20px; height: 10px }
+      @media (max-width: 300px) { .card { display: none } }
+    `)
+    block(() => { text("a"); text("b"); text("last") }, { class: "card wide" })
+    row { button("Go", { id: "go" }) }
+    text("x", { class: "pin" })
+  })
+  const place = (name: string): string => { const at = screen.place(name); return `${tenth(at.x)} ${tenth(at.y)} ${tenth(at.width)}` }
+  // 380 wide, less 2 * 18 for the edges and 10 between the columns, of which it has two thirds.
+  t.is(place("b"), "149.3 28 222.7")
+  t.is(place("last"), "28 59 344")
+  t.is(place("Go"), "200 107 185")
+  t.is(place("x"), "377 283 20")
+})
+
+test("what counts more wins, and a field of `Style` wins over rules", t => {
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css(".a { width: 10px } text.a { width: 20px } #one { width: 30px } text { width: 40px } .last { width: 50px !important } .var { --w: 60px } .var text { width: var(--w, 1px) }")
+    text("class", { class: "a" })
+    text("id", { class: "a", id: "one" })
+    text("inline", { class: "a", id: "one", css: "width: 45px" })
+    text("field", { class: "a", width: 70.0 })
+    text("important", { class: "last", width: 70.0 })
+    block(() => text("var"), { class: "var" })
+  })
+  const width = (name: string): f64 => screen.place(name).width
+  t.is([width("class"), width("id"), width("inline"), width("field"), width("important"), width("var")].map(w => `${w}`).join(" "), "20 30 45 70 50 60")
+})
+
+test("rules for the pointer and the keyboard count while they hold", t => {
+  let state: State = {}
+  let screen = new Screen(400, 300)
+  const body = (): void => {
+    css("button { width: 50px } button:hover { width: 60px } button:active { width: 70px } button:focus-visible { width: 80px } .box:hover text { width: 90px }")
+    block(() => text("near"), { class: "box" })
+    button("b")
+  }
+  screen.show(body)
+  const at = screen.place("b")
+  const near = screen.place("near")
+  t.is(at.width, 50.0)
+  screen.moveTo(at.x + 5.0, at.y + 5.0)
+  screen.show(body)
+  t.is(screen.place("b").width, 60.0)
+  screen.press()
+  screen.show(body)
+  t.is(screen.place("b").width, 70.0)
+  screen.release()
+  screen.moveTo(near.x + 1.0, near.y + 1.0)
+  screen.show(body)
+  t.is(screen.place("b").width, 50.0)
+  t.is(screen.place("near").width, 90.0)
+  screen.type(Key.Tab)
+  screen.show(body)
+  t.is(screen.place("b").width, 80.0)
+})
+
+test("the pointer reaches what is on top, and not what is hidden", t => {
+  for (const [more, count] of [["z-index: 1", 10], ["z-index: -1", 1], ["visibility: hidden", 1], ["pointer-events: none", 1], ["display: none", 1]] as [string, i64][]) {
+    let state: State = {}
+    let screen = new Screen(400, 300)
+    screen.show(() => overlay(mut state, more))
+    screen.moveTo(30.0, 30.0)
+    screen.press()
+    screen.release()
+    screen.show(() => overlay(mut state, more))
+    t.is(state.count, count)
+  }
+})
+
+function overlay(mut state: State, more: string) {
+  css("#under, #over { position: absolute; left: 20px; top: 20px; width: 100px }")
+  if (button("under", { id: "under" })) state.count += 1
+  if (button("over", { id: "over", css: more })) state.count += 10
+}

@@ -1,0 +1,816 @@
+//! The properties of CSS that a window knows, and what each of them takes.
+import { AUTO, CURRENT, NONE, NORMAL, SOLID } from "ui/css/style";
+import { Kind, exact, scan, word } from "ui/css/scan";
+import {
+  CLOSE, COMMA, Change, Ease, ImageKind, Motion, Pool, SLASH, Value, What, angle, areas, color, calls, done, ease, length, mark, name, number, own, peek,
+  picture, position, px, says, shade, share, smooth, spaces, steps, time, tracks,
+} from "ui/css/value";
+import { max } from "math";
+
+export enum Prop {
+  Custom, Later,
+  Display, Position, Top, Right, Bottom, Left, ZIndex, Order, OverflowX, OverflowY, Visibility, BoxSizing, MarginTop, MarginRight, MarginBottom, MarginLeft,
+  PaddingTop, PaddingRight, PaddingBottom, PaddingLeft, BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle,
+  BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor, CornerTopLeft, CornerTopRight, CornerBottomRight,
+  CornerBottomLeft, Width, Height, MinWidth, MinHeight, MaxWidth, MaxHeight, AspectRatio, Direction, Wrap, Grow, Shrink, Basis, JustifyContent, AlignContent,
+  AlignItems, JustifyItems, AlignSelf, JustifySelf, RowGap, ColumnGap, Columns, Rows, Areas, AutoColumns, AutoRows, Flow, RowStart, RowEnd, ColumnStart, ColumnEnd,
+  Color, Background, Images, ImagePlace, ImageSize, ImageRepeat, Shadow, Opacity, Transform, Translate, Rotate, Scale, Origin, OutlineWidth, OutlineStyle, OutlineColor, OutlineOffset,
+  Filter, Backdrop, Cursor, Events, Accent, Caret, FontSize, FontWeight, FontStyle, Family, LineHeight, Spacing, TextAlign, TextTransform, Lines, LineColor, TextShadow,
+  TextOverflow, WhiteSpace, Clamp, ReadingDirection, Transition, TransitionProperty, TransitionDuration, TransitionDelay, TransitionEase, Animation, AnimationState,
+  ContainerType, ContainerName, Ignored,
+}
+
+/// What a property takes, besides some words.
+enum Takes { Word, Size, Length, Color, Number, Share, Own }
+struct Known { name: string, prop: Prop, takes: Takes, words: string = "", flips: bool = false }
+
+const PLACES = "normal start end center stretch flex-start flex-end left right space-between space-around space-evenly baseline self-start self-end anchor-center auto";
+const SIZES = "auto none min-content max-content fit-content stretch";
+const STROKES = "none hidden solid dashed dotted double groove ridge inset outset";
+const FLOWS = "visible hidden clip scroll auto";
+
+const KNOWN: Known[] = [
+  { name: "display", prop: Prop.Display, takes: Takes.Own }, { name: "position", prop: Prop.Position, takes: Takes.Word, words: "static relative absolute fixed sticky" },
+  { name: "top", prop: Prop.Top, takes: Takes.Size, words: "auto" }, { name: "right", prop: Prop.Right, takes: Takes.Size, words: "auto" },
+  { name: "bottom", prop: Prop.Bottom, takes: Takes.Size, words: "auto" }, { name: "left", prop: Prop.Left, takes: Takes.Size, words: "auto" },
+  { name: "z-index", prop: Prop.ZIndex, takes: Takes.Number, words: "auto" }, { name: "order", prop: Prop.Order, takes: Takes.Number },
+  { name: "overflow-x", prop: Prop.OverflowX, takes: Takes.Word, words: FLOWS }, { name: "overflow-y", prop: Prop.OverflowY, takes: Takes.Word, words: FLOWS },
+  { name: "visibility", prop: Prop.Visibility, takes: Takes.Word, words: "visible hidden collapse" }, { name: "box-sizing", prop: Prop.BoxSizing, takes: Takes.Word, words: "border-box content-box" },
+  { name: "margin-top", prop: Prop.MarginTop, takes: Takes.Size, words: "auto" }, { name: "margin-right", prop: Prop.MarginRight, takes: Takes.Size, words: "auto" },
+  { name: "margin-bottom", prop: Prop.MarginBottom, takes: Takes.Size, words: "auto" }, { name: "margin-left", prop: Prop.MarginLeft, takes: Takes.Size, words: "auto" },
+  { name: "padding-top", prop: Prop.PaddingTop, takes: Takes.Size }, { name: "padding-right", prop: Prop.PaddingRight, takes: Takes.Size },
+  { name: "padding-bottom", prop: Prop.PaddingBottom, takes: Takes.Size }, { name: "padding-left", prop: Prop.PaddingLeft, takes: Takes.Size },
+  { name: "border-top-width", prop: Prop.BorderTopWidth, takes: Takes.Length }, { name: "border-right-width", prop: Prop.BorderRightWidth, takes: Takes.Length },
+  { name: "border-bottom-width", prop: Prop.BorderBottomWidth, takes: Takes.Length }, { name: "border-left-width", prop: Prop.BorderLeftWidth, takes: Takes.Length },
+  { name: "border-top-style", prop: Prop.BorderTopStyle, takes: Takes.Word, words: STROKES }, { name: "border-right-style", prop: Prop.BorderRightStyle, takes: Takes.Word, words: STROKES },
+  { name: "border-bottom-style", prop: Prop.BorderBottomStyle, takes: Takes.Word, words: STROKES }, { name: "border-left-style", prop: Prop.BorderLeftStyle, takes: Takes.Word, words: STROKES },
+  { name: "border-top-color", prop: Prop.BorderTopColor, takes: Takes.Color }, { name: "border-right-color", prop: Prop.BorderRightColor, takes: Takes.Color },
+  { name: "border-bottom-color", prop: Prop.BorderBottomColor, takes: Takes.Color }, { name: "border-left-color", prop: Prop.BorderLeftColor, takes: Takes.Color },
+  { name: "border-top-left-radius", prop: Prop.CornerTopLeft, takes: Takes.Size }, { name: "border-top-right-radius", prop: Prop.CornerTopRight, takes: Takes.Size },
+  { name: "border-bottom-right-radius", prop: Prop.CornerBottomRight, takes: Takes.Size }, { name: "border-bottom-left-radius", prop: Prop.CornerBottomLeft, takes: Takes.Size },
+  { name: "width", prop: Prop.Width, takes: Takes.Size, words: SIZES }, { name: "height", prop: Prop.Height, takes: Takes.Size, words: SIZES },
+  { name: "min-width", prop: Prop.MinWidth, takes: Takes.Size, words: SIZES }, { name: "min-height", prop: Prop.MinHeight, takes: Takes.Size, words: SIZES },
+  { name: "max-width", prop: Prop.MaxWidth, takes: Takes.Size, words: SIZES }, { name: "max-height", prop: Prop.MaxHeight, takes: Takes.Size, words: SIZES },
+  { name: "aspect-ratio", prop: Prop.AspectRatio, takes: Takes.Own }, { name: "flex-direction", prop: Prop.Direction, takes: Takes.Word, words: "row row-reverse column column-reverse" },
+  { name: "flex-wrap", prop: Prop.Wrap, takes: Takes.Word, words: "nowrap wrap wrap-reverse" }, { name: "flex-grow", prop: Prop.Grow, takes: Takes.Number },
+  { name: "flex-shrink", prop: Prop.Shrink, takes: Takes.Number }, { name: "flex-basis", prop: Prop.Basis, takes: Takes.Size, words: "auto content min-content max-content fit-content stretch" },
+  { name: "justify-content", prop: Prop.JustifyContent, takes: Takes.Own }, { name: "align-content", prop: Prop.AlignContent, takes: Takes.Own },
+  { name: "align-items", prop: Prop.AlignItems, takes: Takes.Own }, { name: "justify-items", prop: Prop.JustifyItems, takes: Takes.Own },
+  { name: "align-self", prop: Prop.AlignSelf, takes: Takes.Own }, { name: "justify-self", prop: Prop.JustifySelf, takes: Takes.Own },
+  { name: "row-gap", prop: Prop.RowGap, takes: Takes.Size, words: "normal" }, { name: "column-gap", prop: Prop.ColumnGap, takes: Takes.Size, words: "normal" },
+  { name: "grid-template-columns", prop: Prop.Columns, takes: Takes.Own }, { name: "grid-template-rows", prop: Prop.Rows, takes: Takes.Own },
+  { name: "grid-template-areas", prop: Prop.Areas, takes: Takes.Own }, { name: "grid-auto-columns", prop: Prop.AutoColumns, takes: Takes.Own },
+  { name: "grid-auto-rows", prop: Prop.AutoRows, takes: Takes.Own }, { name: "grid-auto-flow", prop: Prop.Flow, takes: Takes.Own },
+  { name: "grid-row-start", prop: Prop.RowStart, takes: Takes.Own }, { name: "grid-row-end", prop: Prop.RowEnd, takes: Takes.Own },
+  { name: "grid-column-start", prop: Prop.ColumnStart, takes: Takes.Own }, { name: "grid-column-end", prop: Prop.ColumnEnd, takes: Takes.Own },
+  { name: "color", prop: Prop.Color, takes: Takes.Color }, { name: "background-color", prop: Prop.Background, takes: Takes.Color },
+  { name: "background-image", prop: Prop.Images, takes: Takes.Own }, { name: "background-position", prop: Prop.ImagePlace, takes: Takes.Own },
+  { name: "background-size", prop: Prop.ImageSize, takes: Takes.Own }, { name: "background-repeat", prop: Prop.ImageRepeat, takes: Takes.Word, words: "repeat no-repeat repeat-x repeat-y" },
+  { name: "box-shadow", prop: Prop.Shadow, takes: Takes.Own }, { name: "opacity", prop: Prop.Opacity, takes: Takes.Share },
+  { name: "transform", prop: Prop.Transform, takes: Takes.Own }, { name: "translate", prop: Prop.Translate, takes: Takes.Own }, { name: "rotate", prop: Prop.Rotate, takes: Takes.Own },
+  { name: "scale", prop: Prop.Scale, takes: Takes.Own }, { name: "transform-origin", prop: Prop.Origin, takes: Takes.Own },
+  { name: "outline-width", prop: Prop.OutlineWidth, takes: Takes.Length }, { name: "outline-style", prop: Prop.OutlineStyle, takes: Takes.Word, words: "auto none hidden solid dashed dotted double groove ridge inset outset" },
+  { name: "outline-color", prop: Prop.OutlineColor, takes: Takes.Color }, { name: "outline-offset", prop: Prop.OutlineOffset, takes: Takes.Length },
+  { name: "filter", prop: Prop.Filter, takes: Takes.Own }, { name: "backdrop-filter", prop: Prop.Backdrop, takes: Takes.Own },
+  { name: "cursor", prop: Prop.Cursor, takes: Takes.Word, words: "auto default none pointer text crosshair move grab grabbing help wait progress not-allowed no-drop cell copy alias context-menu vertical-text all-scroll zoom-in zoom-out ew-resize e-resize w-resize col-resize ns-resize n-resize s-resize row-resize ne-resize nw-resize se-resize sw-resize nesw-resize nwse-resize" },
+  { name: "pointer-events", prop: Prop.Events, takes: Takes.Word, words: "auto none all" }, { name: "accent-color", prop: Prop.Accent, takes: Takes.Color, words: "auto" },
+  { name: "caret-color", prop: Prop.Caret, takes: Takes.Color, words: "auto" }, { name: "font-size", prop: Prop.FontSize, takes: Takes.Size, words: "xx-small x-small small medium large x-large xx-large xxx-large smaller larger" },
+  { name: "font-weight", prop: Prop.FontWeight, takes: Takes.Number, words: "normal bold bolder lighter" }, { name: "font-style", prop: Prop.FontStyle, takes: Takes.Word, words: "normal italic oblique" },
+  { name: "font-family", prop: Prop.Family, takes: Takes.Own }, { name: "line-height", prop: Prop.LineHeight, takes: Takes.Own }, { name: "letter-spacing", prop: Prop.Spacing, takes: Takes.Length, words: "normal" },
+  { name: "text-align", prop: Prop.TextAlign, takes: Takes.Word, words: "start end left right center justify match-parent" }, { name: "text-transform", prop: Prop.TextTransform, takes: Takes.Word, words: "none uppercase lowercase capitalize" },
+  { name: "text-decoration-line", prop: Prop.Lines, takes: Takes.Own }, { name: "text-decoration-color", prop: Prop.LineColor, takes: Takes.Color },
+  { name: "text-shadow", prop: Prop.TextShadow, takes: Takes.Own }, { name: "text-overflow", prop: Prop.TextOverflow, takes: Takes.Word, words: "clip ellipsis" },
+  { name: "white-space", prop: Prop.WhiteSpace, takes: Takes.Word, words: "normal nowrap pre pre-wrap pre-line break-spaces" }, { name: "text-wrap", prop: Prop.WhiteSpace, takes: Takes.Word, words: "wrap nowrap balance pretty stable" },
+  { name: "-webkit-line-clamp", prop: Prop.Clamp, takes: Takes.Number, words: "none" }, { name: "line-clamp", prop: Prop.Clamp, takes: Takes.Number, words: "none" },
+  { name: "direction", prop: Prop.ReadingDirection, takes: Takes.Word, words: "ltr rtl" },
+  { name: "transition-property", prop: Prop.TransitionProperty, takes: Takes.Own }, { name: "transition-duration", prop: Prop.TransitionDuration, takes: Takes.Own },
+  { name: "transition-delay", prop: Prop.TransitionDelay, takes: Takes.Own }, { name: "transition-timing-function", prop: Prop.TransitionEase, takes: Takes.Own },
+  { name: "animation-play-state", prop: Prop.AnimationState, takes: Takes.Word, words: "running paused" },
+  { name: "container-type", prop: Prop.ContainerType, takes: Takes.Word, words: "normal size inline-size" }, { name: "container-name", prop: Prop.ContainerName, takes: Takes.Own },
+  { name: "margin-inline-start", prop: Prop.MarginLeft, takes: Takes.Size, words: "auto", flips: true }, { name: "margin-inline-end", prop: Prop.MarginRight, takes: Takes.Size, words: "auto", flips: true },
+  { name: "margin-block-start", prop: Prop.MarginTop, takes: Takes.Size, words: "auto" }, { name: "margin-block-end", prop: Prop.MarginBottom, takes: Takes.Size, words: "auto" },
+  { name: "padding-inline-start", prop: Prop.PaddingLeft, takes: Takes.Size, flips: true }, { name: "padding-inline-end", prop: Prop.PaddingRight, takes: Takes.Size, flips: true },
+  { name: "padding-block-start", prop: Prop.PaddingTop, takes: Takes.Size }, { name: "padding-block-end", prop: Prop.PaddingBottom, takes: Takes.Size },
+  { name: "inset-inline-start", prop: Prop.Left, takes: Takes.Size, words: "auto", flips: true }, { name: "inset-inline-end", prop: Prop.Right, takes: Takes.Size, words: "auto", flips: true },
+  { name: "inset-block-start", prop: Prop.Top, takes: Takes.Size, words: "auto" }, { name: "inset-block-end", prop: Prop.Bottom, takes: Takes.Size, words: "auto" },
+  { name: "inline-size", prop: Prop.Width, takes: Takes.Size, words: SIZES }, { name: "block-size", prop: Prop.Height, takes: Takes.Size, words: SIZES },
+  { name: "min-inline-size", prop: Prop.MinWidth, takes: Takes.Size, words: SIZES }, { name: "min-block-size", prop: Prop.MinHeight, takes: Takes.Size, words: SIZES },
+  { name: "max-inline-size", prop: Prop.MaxWidth, takes: Takes.Size, words: SIZES }, { name: "max-block-size", prop: Prop.MaxHeight, takes: Takes.Size, words: SIZES },
+  { name: "border-start-start-radius", prop: Prop.CornerTopLeft, takes: Takes.Size, flips: true }, { name: "border-start-end-radius", prop: Prop.CornerTopRight, takes: Takes.Size, flips: true },
+  { name: "border-end-end-radius", prop: Prop.CornerBottomRight, takes: Takes.Size, flips: true }, { name: "border-end-start-radius", prop: Prop.CornerBottomLeft, takes: Takes.Size, flips: true },
+];
+/// These change nothing that a window has, so they are read without a word.
+const HARMLESS = "will-change appearance -webkit-appearance -moz-appearance user-select -webkit-user-select -webkit-font-smoothing -moz-osx-font-smoothing text-rendering -webkit-tap-highlight-color touch-action overflow-wrap word-wrap word-break hyphens contain content-visibility isolation backface-visibility scroll-behavior overscroll-behavior overscroll-behavior-x overscroll-behavior-y scrollbar-width scrollbar-color scrollbar-gutter resize color-scheme forced-color-adjust print-color-adjust -webkit-text-size-adjust text-size-adjust font-synthesis font-optical-sizing font-kerning -webkit-box-orient orphans widows transition-behavior interpolate-size";
+
+/// One declaration. With `later`, it has a `var()` in it: the tokens from `from` to `to` are read once a node says what
+/// that is, and `name` is the property.
+export struct Said { prop: Prop, value: Value, important: bool = false, flips: bool = false, name: i64 = 0, from: i64 = 0, to: i64 = 0 }
+
+export struct Properties { places: Map<i64, i64>, harmless: Map<i64, bool> }
+export function properties(): Properties {
+  let made: Properties = { places: new Map(), harmless: new Map() };
+  for (let i = 0; i < KNOWN.length; i++) made.places.set(word(KNOWN[i].name), i);
+  for (const each of HARMLESS.split(" ")) made.harmless.set(word(each), true);
+  return made;
+}
+
+export const INHERIT = word("inherit");
+export const INITIAL = word("initial");
+export const UNSET = word("unset");
+export const REVERT = word("revert");
+
+function saysOneOf(mut pool: Pool, words: string): i64 {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind != Kind.Name || words == "") return 0;
+  let from = 0;
+  for (let i = 0; i <= words.length; i++) {
+    if (i < words.length && words[i] != 32) continue;
+    if (word(words.slice(from, i)) == token.name) { pool.at += 1; return token.name; }
+    from = i + 1;
+  }
+  return 0;
+}
+
+function wordy(n: i64): Value { return { what: What.Word, n }; }
+function plainNumber(a: f64): Value { return { what: What.Number, a }; }
+
+/// Reads the value of a property, from `pool.at` to `pool.end`, into declarations. Returns whether it is right.
+export function expand(mut pool: Pool, all: Properties, name: string, mut out: Said[]): bool {
+  const start = pool.at;
+  const before = out.length;
+  const id = word(name);
+  spaces(pool);
+  const first = peek(pool);
+  let whole: Value | null = null;
+  if (first.kind == Kind.Name && (first.name == INHERIT || first.name == INITIAL || first.name == UNSET || first.name == REVERT || first.name == word("revert-layer"))) {
+    pool.at += 1;
+    if (!done(pool)) return false;
+    whole = wordy(first.name == word("revert-layer") ? REVERT : first.name);
+  }
+  pool.at = start;
+  const place = all.places.get(id);
+  if (place != null) {
+    const known = KNOWN[place];
+    const value = whole ?? single(pool, known);
+    if (value == null || whole == null && !done(pool)) { pool.at = start; return false; }
+    out.push({ prop: known.prop, value: value, flips: known.flips });
+    return true;
+  }
+  if (all.harmless.has(id)) { pool.at = pool.end; return true; }
+  if (whole != null) {
+    const value: Value = whole;
+    const parts = longhands(name);
+    if (parts == "") return false;
+    for (const part of parts.split(" ")) { const at = all.places.get(word(part)); if (at != null) out.push({ prop: KNOWN[at].prop, value, flips: KNOWN[at].flips }); }
+    return true;
+  }
+  if (shorthand(pool, all, name, out) && done(pool)) return true;
+  while (out.length > before) out.pop();
+  pool.at = start;
+  return false;
+}
+
+/// Whether there is such a property at all.
+export function knows(all: Properties, name: string): bool { return all.places.has(word(name)) || all.harmless.has(word(name)) || longhands(name) != ""; }
+
+/// The name that is closest, for a message, or "".
+export function closest(name: string): string {
+  let best = "";
+  let least = 3;
+  for (const known of KNOWN) {
+    const far = distance(name, known.name);
+    if (far < least) { least = far; best = known.name; }
+  }
+  for (const known of ["margin", "padding", "border", "background", "flex", "gap", "font", "inset", "transition", "animation", "outline", "overflow", "border-radius"]) {
+    const far = distance(name, known);
+    if (far < least) { least = far; best = known; }
+  }
+  return best.clone();
+}
+function distance(a: string, b: string): i64 {
+  if (a.length > b.length + 2 || b.length > a.length + 2) return 9;
+  let row: i64[] = [];
+  for (let j = 0; j <= b.length; j++) row.push(j);
+  for (let i = 1; i <= a.length; i++) {
+    let corner = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const old = row[j];
+      let best = corner + (a[i - 1] == b[j - 1] ? 0 : 1);
+      if (old + 1 < best) best = old + 1;
+      if (row[j - 1] + 1 < best) best = row[j - 1] + 1;
+      corner = old;
+      row[j] = best;
+    }
+  }
+  return row[b.length];
+}
+
+function single(mut pool: Pool, known: Known): Value | null {
+  const said = saysOneOf(pool, known.words);
+  if (said != 0) return wordy(said);
+  switch (known.takes) {
+    case Takes.Word: return null;
+    case Takes.Size: return length(pool);
+    case Takes.Length: {
+      if (says(pool, word("thin"))) return px(1.0);
+      if (says(pool, word("medium"))) return px(3.0);
+      if (says(pool, word("thick"))) return px(5.0);
+      return length(pool);
+    }
+    case Takes.Color: { const c = color(pool); return c == null ? null : { what: What.Color, n: c }; }
+    case Takes.Number: { const n = number(pool); return n == null ? null : plainNumber(n); }
+    case Takes.Share: { const n = share(pool); return n == null ? null : plainNumber(n); }
+    case Takes.Own: return special(pool, known);
+  }
+}
+
+function special(mut pool: Pool, known: Known): Value | null {
+  const prop = known.prop;
+  switch (prop) {
+    case Prop.Display: {
+      const said = name(pool);
+      if (said == word("list-item") || said == word("flow")) return wordy(word("block"));
+      if (said == word("inline-block")) return wordy(word("flow-root"));
+      if (said == word("inline-flex") || said == word("-webkit-box")) return wordy(word("flex"));
+      if (said == word("inline-grid")) return wordy(word("grid"));
+      return said == word("block") || said == word("flow-root") || said == word("flex") || said == word("grid") || said == word("inline") || said == NONE || said == word("contents") ? wordy(said) : null;
+    }
+    case Prop.JustifyContent: case Prop.AlignContent: case Prop.AlignItems: case Prop.JustifyItems: case Prop.AlignSelf: case Prop.JustifySelf: {
+      const safe = says(pool, word("safe")) ? 32 : 0;
+      says(pool, word("unsafe"));
+      says(pool, word("first"));
+      says(pool, word("legacy"));
+      const at = placeOf(saysOneOf(pool, PLACES));
+      return at < 0 ? null : wordy(at + safe);
+    }
+    case Prop.AspectRatio: {
+      const auto = says(pool, AUTO);
+      const wide = number(pool);
+      if (wide == null) return auto ? plainNumber(0.0) : null;
+      let ratio = wide;
+      if (mark(pool, SLASH)) ratio /= max(number(pool) ?? 1.0, 0.000001);
+      says(pool, AUTO);
+      return plainNumber(ratio);
+    }
+    case Prop.Columns: case Prop.Rows: case Prop.AutoColumns: case Prop.AutoRows: {
+      if (says(pool, NONE)) return wordy(NONE);
+      return tracks(pool);
+    }
+    case Prop.Areas: return says(pool, NONE) ? wordy(NONE) : areas(pool);
+    case Prop.Flow: {
+      const column = says(pool, word("column"));
+      const row = !column && says(pool, word("row"));
+      const dense = says(pool, word("dense"));
+      const late = !column && !row && says(pool, word("column"));
+      return column || row || dense ? plainNumber((column || late ? 1.0 : 0.0) + (dense ? 2.0 : 0.0)) : null;
+    }
+    case Prop.RowStart: case Prop.RowEnd: case Prop.ColumnStart: case Prop.ColumnEnd: return gridLine(pool);
+    case Prop.Images: {
+      const from = pool.pictures.length;
+      while (true) {
+        const made = picture(pool);
+        if (made == null) return null;
+        pool.pictures.push(made);
+        if (!mark(pool, COMMA)) return { what: What.List, n: from, to: pool.pictures.length };
+      }
+      return null;
+    }
+    case Prop.ImagePlace: return positions(pool);
+    case Prop.ImageSize: return sizes(pool);
+    case Prop.Shadow: case Prop.TextShadow: {
+      if (says(pool, NONE)) return wordy(NONE);
+      const from = pool.shades.length;
+      while (true) {
+        const made = shade(pool);
+        if (made == null) return null;
+        pool.shades.push(made);
+        if (!mark(pool, COMMA)) return { what: What.List, n: from, to: pool.shades.length };
+      }
+      return null;
+    }
+    case Prop.Transform: case Prop.Filter: case Prop.Backdrop: {
+      if (says(pool, NONE)) return wordy(NONE);
+      const from = pool.steps.length;
+      return steps(pool) > 0 ? { what: What.List, n: from, to: pool.steps.length } : null;
+    }
+    case Prop.Translate: {
+      if (says(pool, NONE)) return pair(pool, px(0.0), px(0.0));
+      const x = length(pool);
+      if (x == null) return null;
+      return pair(pool, x, length(pool) ?? px(0.0));
+    }
+    case Prop.Origin: {
+      const at = position(pool);
+      if (at == null) return null;
+      return pair(pool, at[0], at[1]);
+    }
+    case Prop.Rotate: { if (says(pool, NONE)) return plainNumber(0.0); const turned = angle(pool); return turned == null ? null : plainNumber(turned); }
+    case Prop.Scale: {
+      if (says(pool, NONE)) return pair(pool, plainNumber(1.0), plainNumber(1.0));
+      const x = share(pool);
+      if (x == null) return null;
+      return pair(pool, plainNumber(x), plainNumber(share(pool) ?? x));
+    }
+    case Prop.LineHeight: {
+      if (says(pool, NORMAL)) return wordy(NORMAL);
+      const times = number(pool);
+      return times == null ? length(pool) : plainNumber(times);
+    }
+    case Prop.Family: {
+      const from = pool.families.length;
+      while (true) {
+        spaces(pool);
+        const token = peek(pool);
+        if (token.kind == Kind.Text) { pool.at += 1; pool.families.push(pool.source.slice(token.from, token.to).clone()); }
+        else {
+          let whole = "";
+          while (peek(pool).kind == Kind.Name) {
+            const part = peek(pool);
+            if (whole != "") whole += " ";
+            whole += pool.source.slice(part.from, part.to);
+            pool.at += 1;
+            spaces(pool);
+          }
+          if (whole == "") return null;
+          pool.families.push(whole);
+        }
+        if (!mark(pool, COMMA)) return { what: What.List, n: from, to: pool.families.length };
+      }
+      return null;
+    }
+    case Prop.Lines: {
+      if (says(pool, NONE)) return plainNumber(0.0);
+      let all = 0;
+      while (true) {
+        if (says(pool, word("underline"))) all |= 1;
+        else if (says(pool, word("line-through"))) all |= 2;
+        else if (says(pool, word("overline"))) all |= 4;
+        else break;
+      }
+      return all == 0 ? null : plainNumber(all as f64);
+    }
+    case Prop.TransitionProperty: case Prop.TransitionDuration: case Prop.TransitionDelay: case Prop.TransitionEase: return changesOf(pool, prop);
+    case Prop.ContainerName: { const id = own(pool); return id == 0 ? null : wordy(id); }
+    default: return null;
+  }
+}
+
+/// The number that "ui/css/style" has for one of `PLACES`, or -1.
+function placeOf(name: i64): i64 {
+  const all = [word("auto"), word("normal"), word("stretch"), word("start"), word("end"), word("flex-start"), word("flex-end"), word("self-start"), word("self-end"), word("center"), word("baseline"), word("space-between"), word("space-around"), word("space-evenly"), word("left"), word("right")];
+  return name == word("anchor-center") ? 9 : all.indexOf(name) ?? -1;
+}
+
+function pair(mut pool: Pool, a: Value, b: Value): Value {
+  pool.values.push(a);
+  pool.values.push(b);
+  return { what: What.List, n: pool.values.length - 2, to: pool.values.length };
+}
+
+function gridLine(mut pool: Pool): Value | null {
+  if (says(pool, AUTO)) return wordy(AUTO);
+  let span = says(pool, word("span"));
+  let count = number(pool);
+  const id = own(pool);
+  if (count == null) count = number(pool);
+  if (!span) span = says(pool, word("span"));
+  if (count == null && id == 0 || count != null && count == 0.0) return null;
+  // `a` is the number, or 0 if there is only a name. `to` says whether it is how many to span.
+  return { what: What.Number, a: count ?? 0.0, n: id, to: span ? 1 : 0 };
+}
+
+function positions(mut pool: Pool): Value | null {
+  let all: Value[] = [];
+  while (true) {
+    const at = position(pool);
+    if (at == null) return null;
+    all.push(at[0]);
+    all.push(at[1]);
+    if (!mark(pool, COMMA)) break;
+  }
+  return listed(pool, all);
+}
+
+function sizes(mut pool: Pool): Value | null {
+  let all: Value[] = [];
+  while (true) {
+    if (says(pool, word("cover"))) { all.push(wordy(word("cover"))); all.push(wordy(AUTO)); }
+    else if (says(pool, word("contain"))) { all.push(wordy(word("contain"))); all.push(wordy(AUTO)); }
+    else {
+      for (let i = 0; i < 2; i++) {
+        if (says(pool, AUTO)) { all.push(wordy(AUTO)); continue; }
+        const size = length(pool);
+        if (size == null && i == 0) return null;
+        all.push(size ?? wordy(AUTO));
+      }
+    }
+    if (!mark(pool, COMMA)) break;
+  }
+  return listed(pool, all);
+}
+
+function listed(mut pool: Pool, all: Value[]): Value {
+  const from = pool.values.length;
+  for (const each of all) pool.values.push(each);
+  return { what: What.List, n: from, to: pool.values.length };
+}
+
+/// The parts of `transition` one by one: a list of times, of properties, or of curves.
+function changesOf(mut pool: Pool, prop: Prop): Value | null {
+  const from = pool.changes.length;
+  while (true) {
+    let made: Change = { name: word("all"), ease: smooth() };
+    if (prop == Prop.TransitionProperty) { made.name = name(pool); if (made.name == 0) return null; }
+    else if (prop == Prop.TransitionEase) { const curve = ease(pool); if (curve == null) return null; made.ease = curve; }
+    else { const t = time(pool); if (t == null) return null; made.lasts = t; made.waits = t; }
+    pool.changes.push(made);
+    if (!mark(pool, COMMA)) return { what: What.List, n: from, to: pool.changes.length };
+  }
+  return null;
+}
+
+// ---- shorthands ----
+
+const EDGES = ["top", "right", "bottom", "left"];
+
+function longhands(name: string): string {
+  switch (name) {
+    case "margin": return "margin-top margin-right margin-bottom margin-left";
+    case "padding": return "padding-top padding-right padding-bottom padding-left";
+    case "inset": return "top right bottom left";
+    case "margin-inline": return "margin-inline-start margin-inline-end";
+    case "margin-block": return "margin-block-start margin-block-end";
+    case "padding-inline": return "padding-inline-start padding-inline-end";
+    case "padding-block": return "padding-block-start padding-block-end";
+    case "inset-inline": return "inset-inline-start inset-inline-end";
+    case "inset-block": return "inset-block-start inset-block-end";
+    case "border-width": return "border-top-width border-right-width border-bottom-width border-left-width";
+    case "border-style": return "border-top-style border-right-style border-bottom-style border-left-style";
+    case "border-color": return "border-top-color border-right-color border-bottom-color border-left-color";
+    case "border": return "border-top-width border-right-width border-bottom-width border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color border-right-color border-bottom-color border-left-color";
+    case "border-top": case "border-block-start": return "border-top-width border-top-style border-top-color";
+    case "border-right": case "border-inline-end": return "border-right-width border-right-style border-right-color";
+    case "border-bottom": case "border-block-end": return "border-bottom-width border-bottom-style border-bottom-color";
+    case "border-left": case "border-inline-start": return "border-left-width border-left-style border-left-color";
+    case "border-inline": return "border-left-width border-left-style border-left-color border-right-width border-right-style border-right-color";
+    case "border-block": return "border-top-width border-top-style border-top-color border-bottom-width border-bottom-style border-bottom-color";
+    case "border-radius": return "border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius";
+    case "flex": return "flex-grow flex-shrink flex-basis";
+    case "flex-flow": return "flex-direction flex-wrap";
+    case "gap": case "grid-gap": return "row-gap column-gap";
+    case "overflow": return "overflow-x overflow-y";
+    case "place-content": return "align-content justify-content";
+    case "place-items": return "align-items justify-items";
+    case "place-self": return "align-self justify-self";
+    case "grid-row": return "grid-row-start grid-row-end";
+    case "grid-column": return "grid-column-start grid-column-end";
+    case "grid-area": return "grid-row-start grid-column-start grid-row-end grid-column-end";
+    case "grid-template": return "grid-template-rows grid-template-columns grid-template-areas";
+    case "grid": return "grid-template-rows grid-template-columns grid-template-areas grid-auto-rows grid-auto-columns grid-auto-flow";
+    case "background": return "background-color background-image background-position background-size background-repeat";
+    case "outline": return "outline-width outline-style outline-color";
+    case "font": return "font-style font-weight font-size line-height font-family";
+    case "text-decoration": return "text-decoration-line text-decoration-color";
+    case "transition": return "transition-property transition-duration transition-delay transition-timing-function";
+    case "animation": case "animation-name": return "animation-play-state";
+    case "container": return "container-name container-type";
+    default: return "";
+  }
+}
+
+/// Reads one value of a longhand, and adds it.
+function one(mut pool: Pool, all: Properties, name: string, mut out: Said[]): bool {
+  const known = KNOWN[all.places.get(word(name)) ?? 0];
+  const from = pool.at;
+  const value = single(pool, known);
+  if (value == null) { pool.at = from; return false; }
+  out.push({ prop: known.prop, value: value, flips: known.flips });
+  return true;
+}
+function put(all: Properties, name: string, value: Value, mut out: Said[]) {
+  const known = KNOWN[all.places.get(word(name)) ?? 0];
+  out.push({ prop: known.prop, value, flips: known.flips });
+}
+
+/// One to four values for the four sides, or one or two for two.
+function around(mut pool: Pool, all: Properties, names: string, mut out: Said[]): bool {
+  const parts = names.split(" ");
+  const known = KNOWN[all.places.get(word(parts[0])) ?? 0];
+  let given: Value[] = [];
+  while (given.length < parts.length) {
+    if (given.length > 0 && done(pool)) break;
+    const value = single(pool, known);
+    if (value == null) return false;
+    given.push(value);
+  }
+  for (let i = 0; i < parts.length; i++) {
+    const at = i < given.length ? i : parts.length == 4 ? (i == 3 && given.length > 1 ? 1 : i == 2 && given.length > 2 ? 2 : 0) : 0;
+    put(all, parts[i], given[at], out);
+  }
+  return true;
+}
+
+/// A width, a style and a color in any order, for each of the sides.
+function line(mut pool: Pool, all: Properties, sides: string[], prefix: string, mut out: Said[]): bool {
+  let width = px(3.0);
+  let stroke = wordy(NONE);
+  let seen: Value = { what: What.Color, n: CURRENT };
+  let count = 0;
+  while (!done(pool)) {
+    const first = sides[0];
+    const w = KNOWN[all.places.get(word(`${prefix}${first}width`)) ?? 0];
+    const s = KNOWN[all.places.get(word(`${prefix}${first}style`)) ?? 0];
+    const c = KNOWN[all.places.get(word(`${prefix}${first}color`)) ?? 0];
+    const a = single(pool, w);
+    if (a != null) { width = a; count += 1; continue; }
+    const b = single(pool, s);
+    if (b != null) { stroke = b; count += 1; continue; }
+    const d = single(pool, c);
+    if (d == null) return false;
+    seen = d;
+    count += 1;
+  }
+  if (count == 0 || count > 3) return false;
+  for (const side of sides) {
+    put(all, `${prefix}${side}width`, width, out);
+    put(all, `${prefix}${side}style`, stroke, out);
+    put(all, `${prefix}${side}color`, seen, out);
+  }
+  return true;
+}
+
+function shorthand(mut pool: Pool, all: Properties, name: string, mut out: Said[]): bool {
+  switch (name) {
+    case "margin": case "padding": case "inset": case "margin-inline": case "margin-block": case "padding-inline": case "padding-block": case "inset-inline":
+    case "inset-block": case "border-width": case "border-style": case "border-color": case "gap": case "grid-gap": case "overflow": case "place-content": case "place-items": case "place-self":
+      return around(pool, all, longhands(name), out);
+    case "border": return line(pool, all, ["top-", "right-", "bottom-", "left-"], "border-", out);
+    case "border-top": case "border-block-start": return line(pool, all, ["top-"], "border-", out);
+    case "border-right": case "border-inline-end": return line(pool, all, ["right-"], "border-", out);
+    case "border-bottom": case "border-block-end": return line(pool, all, ["bottom-"], "border-", out);
+    case "border-left": case "border-inline-start": return line(pool, all, ["left-"], "border-", out);
+    case "border-inline": return line(pool, all, ["left-", "right-"], "border-", out);
+    case "border-block": return line(pool, all, ["top-", "bottom-"], "border-", out);
+    case "outline": return line(pool, all, ["outline-"], "", out);
+    case "border-radius": {
+      let given: Value[] = [];
+      while (given.length < 4 && !done(pool)) {
+        const size = length(pool);
+        if (size == null) break;
+        given.push(size);
+      }
+      // ponytail: corners are parts of a circle. What an ellipse says after a `/` is read and left out.
+      if (mark(pool, SLASH)) while (length(pool) != null) {}
+      if (given.length == 0) return false;
+      const parts = longhands(name).split(" ");
+      for (let i = 0; i < 4; i++) put(all, parts[i], given[i < given.length ? i : i == 3 && given.length > 1 ? 1 : i == 2 && given.length > 2 ? 2 : 0], out);
+      return true;
+    }
+    case "flex": {
+      if (says(pool, NONE)) { put(all, "flex-grow", plainNumber(0.0), out); put(all, "flex-shrink", plainNumber(0.0), out); put(all, "flex-basis", wordy(AUTO), out); return true; }
+      let grow: f64 | null = null;
+      let shrink: f64 | null = null;
+      let basis: Value | null = null;
+      while (!done(pool)) {
+        const from = pool.at;
+        const n = number(pool);
+        if (n != null && grow == null) { grow = n; shrink = number(pool); continue; }
+        pool.at = from;
+        if (basis != null) return false;
+        basis = single(pool, KNOWN[all.places.get(word("flex-basis")) ?? 0]);
+        if (basis == null) return false;
+      }
+      put(all, "flex-grow", plainNumber(grow ?? 1.0), out);
+      put(all, "flex-shrink", plainNumber(shrink ?? 1.0), out);
+      put(all, "flex-basis", basis ?? (grow == null ? wordy(AUTO) : { what: What.Part, a: 0.0 }), out);
+      return true;
+    }
+    case "flex-flow": {
+      let count = 0;
+      while (!done(pool)) { if (!one(pool, all, "flex-direction", out) && !one(pool, all, "flex-wrap", out)) return false; count += 1; }
+      return count > 0;
+    }
+    case "grid-row": case "grid-column": case "grid-area": {
+      const parts = longhands(name).split(" ");
+      let given: Value[] = [];
+      while (given.length < parts.length) {
+        const at = gridLine(pool);
+        if (at == null) return false;
+        given.push(at);
+        if (!mark(pool, SLASH)) break;
+      }
+      for (let i = 0; i < parts.length; i++) {
+        // What is left out is the same area if that was a name, and `auto` otherwise.
+        const other = parts.length == 4 ? (i == 3 && given.length > 1 ? 1 : 0) : 0;
+        const from = i < given.length ? given[i] : given[other];
+        const named = i < given.length || from.what == What.Number && from.a == 0.0 && from.n != 0 && from.to == 0;
+        put(all, parts[i], named ? from : wordy(AUTO), out);
+      }
+      return true;
+    }
+    case "grid-template": case "grid": return template(pool, all, name == "grid", out);
+    case "background": return background(pool, all, out);
+    case "font": {
+      let count = 0;
+      while (count < 6) { if (says(pool, NORMAL)) {} else if (!one(pool, all, "font-style", out) && !one(pool, all, "font-weight", out)) break; count += 1; }
+      if (!one(pool, all, "font-size", out)) return false;
+      if (mark(pool, SLASH) && !one(pool, all, "line-height", out)) return false;
+      return one(pool, all, "font-family", out);
+    }
+    case "text-decoration": {
+      let count = 0;
+      while (!done(pool)) {
+        // The style and the thickness of the line are read and left out.
+        if (!one(pool, all, "text-decoration-line", out) && !one(pool, all, "text-decoration-color", out) && saysOneOf(pool, "solid double dotted dashed wavy auto from-font") == 0 && length(pool) == null) return false;
+        count += 1;
+      }
+      return count > 0;
+    }
+    case "transition": {
+      if (says(pool, NONE)) { out.push({ prop: Prop.Transition, value: wordy(NONE) }); return true; }
+      const from = pool.changes.length;
+      while (true) {
+        let made: Change = { name: word("all"), ease: smooth() };
+        let times = 0;
+        while (true) {
+          const t = time(pool);
+          if (t != null) { if (times == 0) made.lasts = t; else made.waits = t; times += 1; continue; }
+          const curve = ease(pool);
+          if (curve != null) { made.ease = curve; continue; }
+          if (says(pool, word("allow-discrete")) || says(pool, NORMAL)) continue;
+          const which = name2(pool);
+          if (which == 0) break;
+          made.name = which;
+        }
+        pool.changes.push(made);
+        if (!mark(pool, COMMA)) break;
+      }
+      out.push({ prop: Prop.Transition, value: { what: What.List, n: from, to: pool.changes.length } });
+      return true;
+    }
+    case "animation": {
+      if (says(pool, NONE)) { out.push({ prop: Prop.Animation, value: wordy(NONE) }); return true; }
+      const from = pool.motions.length;
+      while (true) {
+        let made: Motion = { ease: smooth() };
+        let times = 0;
+        while (true) {
+          const t = time(pool);
+          if (t != null) { if (times == 0) made.lasts = t; else made.waits = t; times += 1; continue; }
+          const n = number(pool);
+          if (n != null) { made.count = n; continue; }
+          const curve = ease(pool);
+          if (curve != null) { made.ease = curve; continue; }
+          if (says(pool, word("infinite"))) { made.count = -1.0; continue; }
+          if (says(pool, word("paused"))) { made.paused = true; continue; }
+          if (says(pool, word("running"))) continue;
+          const way = saysOneOf(pool, "normal reverse alternate alternate-reverse");
+          if (way != 0) { made.direction = way == word("reverse") ? 1 : way == word("alternate") ? 2 : way == word("alternate-reverse") ? 3 : 0; continue; }
+          const fill = saysOneOf(pool, "none forwards backwards both");
+          if (fill != 0) { made.fill = fill == word("forwards") ? 1 : fill == word("backwards") ? 2 : fill == word("both") ? 3 : 0; continue; }
+          spaces(pool);
+          const token = peek(pool);
+          if (token.kind != Kind.Name && token.kind != Kind.Text) break;
+          pool.at += 1;
+          made.name = exact(pool.source.slice(token.from, token.to));
+        }
+        pool.motions.push(made);
+        if (!mark(pool, COMMA)) break;
+      }
+      out.push({ prop: Prop.Animation, value: { what: What.List, n: from, to: pool.motions.length } });
+      return true;
+    }
+    case "container": {
+      if (!one(pool, all, "container-name", out)) return false;
+      return !mark(pool, SLASH) || one(pool, all, "container-type", out);
+    }
+    default: return false;
+  }
+}
+function name2(mut pool: Pool): i64 { return name(pool); }
+
+function background(mut pool: Pool, all: Properties, mut out: Said[]): bool {
+  let seen: Value = { what: What.Color, n: 255 << 24 };
+  const from = pool.pictures.length;
+  let places: Value[] = [];
+  let wide: Value[] = [];
+  let again = wordy(word("repeat"));
+  while (true) {
+    let made: Picture2 = {};
+    let count = 0;
+    while (true) {
+      const image = picture(pool);
+      if (image != null) { pool.pictures.push(image); made.image = true; count += 1; continue; }
+      const c = color(pool);
+      if (c != null) { seen = { what: What.Color, n: c }; count += 1; continue; }
+      const how = saysOneOf(pool, "repeat no-repeat repeat-x repeat-y");
+      if (how != 0) { again = wordy(how); count += 1; continue; }
+      if (saysOneOf(pool, "border-box padding-box content-box scroll fixed local") != 0) { count += 1; continue; }
+      const at = position(pool);
+      if (at == null) break;
+      places.push(at[0]);
+      places.push(at[1]);
+      made.placed = true;
+      count += 1;
+      if (!mark(pool, SLASH)) continue;
+      const size = sizes(pool);
+      if (size == null) return false;
+      wide.push(pool.values[size.n]);
+      wide.push(pool.values[size.n + 1]);
+    }
+    if (count == 0) return false;
+    if (!made.placed && made.image) { places.push(px(0.0)); places.push(px(0.0)); }
+    if (wide.length < places.length) { wide.push(wordy(AUTO)); wide.push(wordy(AUTO)); }
+    if (!mark(pool, COMMA)) break;
+  }
+  put(all, "background-color", seen, out);
+  out.push({ prop: Prop.Images, value: pool.pictures.length == from ? wordy(NONE) : { what: What.List, n: from, to: pool.pictures.length } });
+  if (places.length > 0) out.push({ prop: Prop.ImagePlace, value: listed(pool, places) });
+  if (wide.length > 0) out.push({ prop: Prop.ImageSize, value: listed(pool, wide) });
+  out.push({ prop: Prop.ImageRepeat, value: again });
+  return true;
+}
+struct Picture2 { image: bool = false, placed: bool = false }
+
+/// `rows / columns`, or areas with the size of each row after it.
+function template(mut pool: Pool, all: Properties, whole: bool, mut out: Said[]): bool {
+  if (says(pool, NONE)) { for (const each of ["grid-template-rows", "grid-template-columns", "grid-template-areas"]) put(all, each, wordy(NONE), out); return true; }
+  const start = pool.at;
+  // The strings of the areas come first, without the sizes between them.
+  let texts: i64[] = [];
+  let deep = 0;
+  for (let i = pool.at; i < pool.end; i++) {
+    const token = pool.tokens[i];
+    if (token.kind == Kind.Call) deep += 1;
+    if (token.kind == Kind.Mark && token.name == CLOSE) deep -= 1;
+    if (token.kind == Kind.Mark && token.name == SLASH && deep == 0) break;
+    if (token.kind == Kind.Text) texts.push(i);
+  }
+  if (texts.length > 0) {
+    let source = "";
+    let sizes = "";
+    let end = pool.end;
+    for (let i = 0; i < texts.length; i++) {
+      const token = pool.tokens[texts[i]];
+      source += `"${pool.source.slice(token.from, token.to)}" `;
+      let next = i + 1 < texts.length ? texts[i + 1] : pool.end;
+      for (let at = texts[i]; at < next; at++) if (pool.tokens[at].kind == Kind.Mark && pool.tokens[at].name == SLASH) { next = at; end = at; }
+      const size = pool.source.slice(pool.tokens[texts[i] + 1].start, pool.tokens[next].start).trim();
+      sizes += size == "" ? "auto" : size;
+      sizes += " ";
+    }
+    let head = pool.source.slice(pool.tokens[start].start, pool.tokens[texts[0]].start).trim();
+    const columns = end < pool.end ? end + 1 : -1;
+    const stop = pool.end;
+    if (!inserted(pool, all, "grid-template-areas", source, out)) return false;
+    if (!inserted(pool, all, "grid-template-rows", `${head} ${sizes}`, out)) return false;
+    pool.end = stop;
+    if (columns < 0) { pool.at = stop; put(all, "grid-template-columns", wordy(NONE), out); return true; }
+    pool.at = columns;
+    return one(pool, all, "grid-template-columns", out);
+  }
+  if (whole && flowing(pool)) {
+    const dense = says(pool, word("dense"));
+    put(all, "grid-auto-flow", plainNumber(dense ? 2.0 : 0.0), out);
+    spaces(pool);
+    if (!(peek(pool).kind == Kind.Mark && peek(pool).name == SLASH) && !one(pool, all, "grid-auto-rows", out)) return false;
+    return mark(pool, SLASH) && one(pool, all, "grid-template-columns", out);
+  }
+  if (!one(pool, all, "grid-template-rows", out) || !mark(pool, SLASH)) return false;
+  if (whole && flowing(pool)) {
+    const dense = says(pool, word("dense"));
+    put(all, "grid-auto-flow", plainNumber(dense ? 3.0 : 1.0), out);
+    return done(pool) || one(pool, all, "grid-auto-columns", out);
+  }
+  return one(pool, all, "grid-template-columns", out);
+}
+
+function flowing(mut pool: Pool): bool {
+  const before = pool.at;
+  if (says(pool, word("auto-flow")) || says(pool, word("dense")) && says(pool, word("auto-flow"))) return true;
+  pool.at = before;
+  return false;
+}
+
+/// Reads another text in place of the one that is being read.
+function inserted(mut pool: Pool, all: Properties, name: string, text: string, mut out: Said[]): bool {
+  const [from, to] = append(pool, text);
+  const [at, end] = [pool.at, pool.end];
+  pool.at = from;
+  pool.end = to;
+  const right = one(pool, all, name, out) && done(pool);
+  pool.at = at;
+  pool.end = end;
+  return right;
+}
+
+/// Adds a text to the source of the sheet, and returns its first token and the end.
+export function append(mut pool: Pool, text: string): [i64, i64] {
+  const start = pool.source.length;
+  const from = pool.tokens.length;
+  pool.source += text;
+  for (const token of scan(text)) pool.tokens.push({ kind: token.kind, from: token.from + start, to: token.to + start, value: token.value, name: token.name, start: token.start + start, line: token.line });
+  return [from, pool.tokens.length - 1];
+}

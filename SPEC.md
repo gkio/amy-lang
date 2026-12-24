@@ -1767,6 +1767,7 @@ what the body throws. The body is only borrowed until then.
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)`, `slider(label, mut value, from, to)`, `input(mut text, hint, lines)` | change a variable, and return whether they did just now |
 | `key(value) { }` | says to which item of a list something belongs |
 | `look(theme)`, `themed(theme) { }`, `theme()` | change and read colors and sizes. Without them, a window looks as the system does: light, dark, or with high contrast |
+| `css(sheet)` | rules in CSS for what is in the window, see below |
 | `animate()`, `closeWindow()`, `graphics()` | runs the body again for the next picture; closes the window; names what draws |
 | `new Screen(width, height)` | shows a body without a window, for tests |
 
@@ -1778,6 +1779,11 @@ count instead of its number. If what has the keyboard is gone, Tab goes on from 
 **Sizes** are in points, which are as large on every screen, and edges are where the points of the screen begin. A `Style`
 changes a block or control: `{ padding: 16, gap: 8, background: 0x202020 }`. Its text fields `color`, `size`, `bold` and `mono` also
 hold for what is inside.
+
+**Style sheets** are CSS: `css(".primary:hover { background: var(--accent) }")` in the body, and `class`, `id` or `css` in a `Style`. The names
+of the functions are the types, and the colors and sizes of the theme are custom properties. Selectors, the cascade, units,
+colors, flexbox, grid, positions, `@media` and `@container` work as in a browser. There are no floats, tables, columns or
+generated content, and each text is a box of its own. The code for it is only in programs that call `css`.
 
 **The keyboard**: Tab and Shift-Tab go through everything that can be used, in the order of the body. Space presses when it
 is let go, and Enter at once. Whoever moves the pointer away before letting go, or presses Escape, has pressed nothing.

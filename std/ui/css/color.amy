@@ -1,0 +1,198 @@
+//! All ways in which https://drafts.csswg.org/css-color-5 writes a color. A color is a number as in "ui/theme": what is missing to opaque is above the 24 bits of red, green and blue.
+import { atan2, cos, max, min, pow, sin, sqrt } from "math";
+import { word } from "ui/css/scan";
+
+extern function cbrt as rootOf(x: f64): f64;
+function cbrt(x: f64): f64 { unsafe { return rootOf(x); } }
+
+/// A color whose parts have no limits: red, green and blue as light, so without the curve of a screen.
+export struct Light { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+
+const NAMES = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32";
+
+/// By `word` of its name.
+export function named(): Map<i64, i64> {
+  let all = new Map<i64, i64>();
+  const parts = NAMES.split(" ");
+  for (let i = 0; i + 1 < parts.length; i += 2) all.set(word(parts[i]), hex(parts[i + 1]) ?? 0);
+  return all;
+}
+
+/// `f00`, `f008`, `ff0000` or `ff000080`.
+export function hex(text: string): i64 | null {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i] as i64;
+    const digit = byte >= 48 && byte <= 57 ? byte - 48 : byte >= 97 && byte <= 102 ? byte - 87 : byte >= 65 && byte <= 70 ? byte - 55 : -1;
+    if (digit < 0) return null;
+    n = text.length <= 4 ? n << 8 | digit * 17 : n << 4 | digit;
+  }
+  if (text.length == 3 || text.length == 6) return n;
+  if (text.length == 4 || text.length == 8) return (255 - (n & 255)) << 24 | n >> 8;
+  return null;
+}
+
+function clamp(n: f64): f64 { return max(0.0, min(1.0, n)); }
+/// Between the numbers of a color and light: the curve of sRGB, also for what is out of its reach.
+function toLight(c: f64): f64 { const n = c < 0.0 ? -c : c; const l = n <= 0.04045 ? n / 12.92 : pow((n + 0.055) / 1.055, 2.4); return c < 0.0 ? -l : l; }
+function fromLight(c: f64): f64 { const n = c < 0.0 ? -c : c; const l = n <= 0.0031308 ? n * 12.92 : 1.055 * pow(n, 1.0 / 2.4) - 0.055; return c < 0.0 ? -l : l; }
+function byteOf(c: f64): i64 { return (clamp(c) * 255.0 + 0.5) as i64; }
+
+export function pack(r: f64, g: f64, b: f64, a: f64): i64 { return (255 - byteOf(a)) << 24 | byteOf(r) << 16 | byteOf(g) << 8 | byteOf(b); }
+export function lightOf(color: i64): Light {
+  const part = (at: i64): f64 => toLight(((color >> at) & 255) as f64 / 255.0);
+  return { r: part(16), g: part(8), b: part(0), a: (255 - ((color >> 24) & 255)) as f64 / 255.0 };
+}
+
+/// What a screen shows of it. As in browsers, parts that are too large or too small are cut.
+export function colorOf(light: Light): i64 { return pack(fromLight(light.r), fromLight(light.g), fromLight(light.b), light.a); }
+
+export function oklab(c: Light): [f64, f64, f64] {
+  const l = cbrt(0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b);
+  const m = cbrt(0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b);
+  const s = cbrt(0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b);
+  return [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s];
+}
+export function fromOklab(l: f64, a: f64, b: f64, alpha: f64): Light {
+  const x = l + 0.3963377774 * a + 0.2158037573 * b;
+  const y = l - 0.1055613458 * a - 0.0638541728 * b;
+  const z = l - 0.0894841775 * a - 1.2914855480 * b;
+  const [p, q, r] = [x * x * x, y * y * y, z * z * z];
+  return { r: 4.0767416621 * p - 3.3077115913 * q + 0.2309699292 * r, g: -1.2684380046 * p + 2.6097574011 * q - 0.3413193965 * r, b: -0.0041960863 * p - 0.7034186147 * q + 1.7076147010 * r, a: alpha };
+}
+
+/// From XYZ with the white of D65 or D50.
+function fromXyz(x: f64, y: f64, z: f64, a: f64): Light {
+  return { r: 3.2409699419 * x - 1.5373831776 * y - 0.4986107603 * z, g: -0.9692436363 * x + 1.8759675015 * y + 0.0415550574 * z, b: 0.0556300797 * x - 0.2039769589 * y + 1.0569715142 * z, a };
+}
+function fromXyz50(x: f64, y: f64, z: f64, a: f64): Light {
+  return fromXyz(0.9554734527 * x - 0.0230985368 * y + 0.0632593086 * z, -0.0283697069 * x + 1.0099954580 * y + 0.0210413990 * z, 0.0123140016 * x - 0.0205076964 * y + 1.3303659366 * z, a);
+}
+function toXyz50(c: Light): [f64, f64, f64] {
+  return [0.4360657469 * c.r + 0.3851514688 * c.g + 0.1430784196 * c.b, 0.2224931890 * c.r + 0.7168870206 * c.g + 0.0606169810 * c.b, 0.0139239023 * c.r + 0.0970813242 * c.g + 0.7140993584 * c.b];
+}
+
+function turn(hue: f64): f64 { const h = hue - 360.0 * ((hue / 360.0) as i64 as f64); return h < 0.0 ? h + 360.0 : h; }
+const TO_ARC = 0.017453292519943295;
+
+/// The space in which a color is written, and what its three parts mean.
+export enum Space { Rgb, Linear, Hsl, Hwb, Lab, Lch, Oklab, Oklch, P3, Xyz, Xyz50, A98, Rec2020, Prophoto }
+
+export function circular(space: Space): i64 { return space == Space.Hsl || space == Space.Hwb ? 0 : space == Space.Lch || space == Space.Oklch ? 2 : -1; }
+
+/// `x`, `y` and `z` as the space has them: red from 0 to 1, a hue from 0 to 360, the light of `lab` from 0 to 100.
+export function into(space: Space, x: f64, y: f64, z: f64, a: f64): Light {
+  switch (space) {
+    case Space.Rgb: return { r: toLight(x), g: toLight(y), b: toLight(z), a };
+    case Space.Linear: return { r: x, g: y, b: z, a };
+    case Space.Hsl: {
+      const [r, g, b] = hsl(turn(x), y, z);
+      return { r: toLight(r), g: toLight(g), b: toLight(b), a };
+    }
+    case Space.Hwb: {
+      if (y + z >= 1.0) { const gray = toLight(y / (y + z)); return { r: gray, g: gray, b: gray, a }; }
+      const [r, g, b] = hsl(turn(x), 1.0, 0.5);
+      const part = (c: f64): f64 => toLight(c * (1.0 - y - z) + y);
+      return { r: part(r), g: part(g), b: part(b), a };
+    }
+    case Space.Lab: {
+      const f = (x + 16.0) / 116.0;
+      const up = (t: f64): f64 => t * t * t > 216.0 / 24389.0 ? t * t * t : (116.0 * t - 16.0) / (24389.0 / 27.0);
+      const light = x > 8.0 ? f * f * f : x / (24389.0 / 27.0);
+      return fromXyz50(up(f + y / 500.0) * 0.9642956764, light, up(f - z / 200.0) * 0.8251046025, a);
+    }
+    case Space.Lch: return into(Space.Lab, x, y * cos(z * TO_ARC), y * sin(z * TO_ARC), a);
+    case Space.Oklab: return fromOklab(x, y, z, a);
+    case Space.Oklch: return fromOklab(x, y * cos(z * TO_ARC), y * sin(z * TO_ARC), a);
+    case Space.P3: {
+      const [r, g, b] = [toLight(x), toLight(y), toLight(z)];
+      return fromXyz(0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b, 0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b, 0.0451133819 * g + 1.0439443689 * b, a);
+    }
+    case Space.Xyz: return fromXyz(x, y, z, a);
+    case Space.Xyz50: return fromXyz50(x, y, z, a);
+    case Space.A98: {
+      const up = (c: f64): f64 => c < 0.0 ? -pow(-c, 563.0 / 256.0) : pow(c, 563.0 / 256.0);
+      const [r, g, b] = [up(x), up(y), up(z)];
+      return fromXyz(0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b, 0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b, 0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b, a);
+    }
+    case Space.Rec2020: {
+      const up = (c: f64): f64 => { const n = c < 0.0 ? -c : c; const l = n < 0.08124285829 ? n / 4.5 : pow((n + 0.09929682680944) / 1.09929682680944, 1.0 / 0.45); return c < 0.0 ? -l : l; };
+      const [r, g, b] = [up(x), up(y), up(z)];
+      return fromXyz(0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b, 0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b, 0.0280726930 * g + 1.0609850577 * b, a);
+    }
+    case Space.Prophoto: {
+      const up = (c: f64): f64 => c < 16.0 / 512.0 ? c / 16.0 : pow(c, 1.8);
+      const [r, g, b] = [up(x), up(y), up(z)];
+      return fromXyz50(0.7977666449 * r + 0.1351812974 * g + 0.0313477341 * b, 0.2880748288 * r + 0.7118352342 * g + 0.0000899369 * b, 0.8251046025 * b, a);
+    }
+  }
+}
+
+function hsl(h: f64, s: f64, l: f64): [f64, f64, f64] {
+  const part = (n: f64): f64 => {
+    const k = n + h / 30.0;
+    const m = k - 12.0 * ((k / 12.0) as i64 as f64);
+    return l - s * min(l, 1.0 - l) * max(-1.0, min(min(m - 3.0, 9.0 - m), 1.0));
+  };
+  return [part(0.0), part(8.0), part(4.0)];
+}
+
+/// The parts of a color in a space, for mixing and for `rgb(from ...)`.
+export function partsIn(space: Space, c: Light): [f64, f64, f64] {
+  switch (space) {
+    case Space.Linear: return [c.r, c.g, c.b];
+    case Space.Oklab: return oklab(c);
+    case Space.Oklch: { const [l, a, b] = oklab(c); return polar(l, a, b, 0.000004); }
+    case Space.Lab: case Space.Lch: {
+      const [x, y, z] = toXyz50(c);
+      const down = (t: f64): f64 => t > 216.0 / 24389.0 ? cbrt(t) : (24389.0 / 27.0 * t + 16.0) / 116.0;
+      const [p, q, r] = [down(x / 0.9642956764), down(y), down(z / 0.8251046025)];
+      const [l, a, b] = [116.0 * q - 16.0, 500.0 * (p - q), 200.0 * (q - r)];
+      if (space == Space.Lab) return [l, a, b];
+      return polar(l, a, b, 0.0015);
+    }
+    case Space.Hsl: case Space.Hwb: {
+      const [r, g, b] = [fromLight(c.r), fromLight(c.g), fromLight(c.b)];
+      const [most, least] = [max(r, max(g, b)), min(r, min(g, b))];
+      const wide = most - least;
+      let h = 0.0;
+      if (wide > 0.00001) h = most == r ? (g - b) / wide * 60.0 : most == g ? (b - r) / wide * 60.0 + 120.0 : (r - g) / wide * 60.0 + 240.0;
+      if (space == Space.Hwb) return [turn(h), least, 1.0 - most];
+      const l = (most + least) / 2.0;
+      return [turn(h), wide <= 0.00001 ? 0.0 : wide / (1.0 - (2.0 * l - 1.0 < 0.0 ? 1.0 - 2.0 * l : 2.0 * l - 1.0)), l];
+    }
+    default: return [fromLight(c.r), fromLight(c.g), fromLight(c.b)];
+  }
+}
+
+function polar(l: f64, a: f64, b: f64, gray: f64): [f64, f64, f64] {
+  const chroma = sqrt(a * a + b * b);
+  return [l, chroma, chroma <= gray ? 0.0 : turn(atan2(b, a) / TO_ARC)];
+}
+
+/// How a hue goes from one to another.
+export enum Way { Shorter, Longer, Increasing, Decreasing }
+
+/// `color-mix`: `share` of the second one, in a space. Transparent colors count less.
+export function mixIn(space: Space, first: Light, second: Light, share: f64, way: Way): Light {
+  const [a, b] = [partsIn(space, first), partsIn(space, second)];
+  const alpha = first.a + (second.a - first.a) * share;
+  if (alpha <= 0.0) return { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+  const round = circular(space);
+  let mixed = [0.0, 0.0, 0.0];
+  let from = [a[0], a[1], a[2]];
+  let to = [b[0], b[1], b[2]];
+  // A gray has no hue of its own, so it takes that of the other.
+  if (round >= 0 && from[1] < 0.00002) from[round] = to[round];
+  if (round >= 0 && to[1] < 0.00002) to[round] = from[round];
+  for (let i = 0; i < 3; i++) {
+    if (i != round) { mixed[i] = (from[i] * first.a * (1.0 - share) + to[i] * second.a * share) / alpha; continue; }
+    let far = to[i] - from[i];
+    if (way == Way.Shorter) { if (far > 180.0) far -= 360.0; if (far < -180.0) far += 360.0; }
+    else if (way == Way.Longer) { if (far > 0.0 && far < 180.0) far -= 360.0; else if (far > -180.0 && far <= 0.0) far += 360.0; }
+    else if (way == Way.Increasing) { if (far < 0.0) far += 360.0; }
+    else if (far > 0.0) far -= 360.0;
+    mixed[i] = turn(from[i] + far * share);
+  }
+  return into(space, mixed[0], mixed[1], mixed[2], alpha);
+}

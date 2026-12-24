@@ -1,0 +1,970 @@
+//! Reads the values of CSS properties. Units that depend on something, such as `em`, stay until a node asks.
+import { Light, Space, Way, colorOf, circular, hex, into, lightOf, mixIn, partsIn } from "ui/css/color";
+import { Kind, Token, exact, word } from "ui/css/scan";
+import { AUTO, CURRENT, NONE } from "ui/css/style";
+import { abs, acos, asin, atan, atan2, cos, exp, floor, log, max, min, pow, sin, sqrt, tan } from "math";
+
+export enum What { Word, Number, Px, Part, Em, Rem, Vw, Vh, Vmin, Vmax, Sum, Fr, Angle, Time, Color, List }
+
+/// `a` is a number in the unit that `what` says. `n` is a word, a color, or a place in one of the lists of the sheet, and
+/// `to` where a list ends.
+export struct Value { what: What, a: f64 = 0.0, n: i64 = 0, to: i64 = 0 }
+
+/// Lengths of several units together, as `calc` makes them. With `op`, it is the smaller or larger one of two others.
+export struct Sum { px: f64 = 0.0, part: f64 = 0.0, em: f64 = 0.0, rem: f64 = 0.0, vw: f64 = 0.0, vh: f64 = 0.0, vmin: f64 = 0.0, vmax: f64 = 0.0, op: i64 = 0, a: i64 = 0, b: i64 = 0 }
+export const LESS = 1;
+export const MORE = 2;
+
+/// A color that depends on the node: its text, or the theme.
+export const NO_COLOR = -1;
+export const SYSTEM = -16;
+const SYSTEM_COLORS = "canvas canvastext linktext visitedtext activetext buttonface buttontext buttonborder field fieldtext highlight highlighttext selecteditem selecteditemtext mark marktext graytext accentcolor accentcolortext";
+
+export enum TrackKind { Size, Fit, Name, Fill, FitAll }
+/// A row or column of a grid, or a name between two of them. `Fill` and `FitAll` repeat the next `count` ones.
+export struct Track { kind: TrackKind, least: Value, most: Value, name: i64 = 0, count: i64 = 0 }
+export struct Area { name: i64, start: i64, end: i64, top: i64, bottom: i64, left: i64, right: i64 }
+
+export enum ImageKind { Linear, Radial, Conic, None }
+export struct Stop { color: i64, place: Value, placed: bool, hint: bool = false }
+export struct Picture { kind: ImageKind, angle: f64 = 180.0, sideX: f64 = 0.0, sideY: f64 = 0.0, corner: bool = false, again: bool = false, circle: bool = false, reach: i64 = 0, width: Value, height: Value, x: Value, y: Value, from: i64 = 0, to: i64 = 0, space: Space = Space.Rgb, way: Way = Way.Shorter }
+export struct Shade { x: Value, y: Value, blur: Value, spread: Value, color: i64 = CURRENT, inside: bool = false }
+/// One function of `transform` or `filter`.
+export struct Step { name: i64, count: i64, a: Value, b: Value, c: Value, d: Value, e: Value, f: Value }
+
+export enum Curve { Straight, Bezier, Steps, Points }
+export struct Ease { curve: Curve, a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0, from: i64 = 0, to: i64 = 0 }
+export struct Change { name: i64, lasts: f64 = 0.0, waits: f64 = 0.0, ease: Ease }
+export struct Motion { name: i64 = 0, lasts: f64 = 0.0, waits: f64 = 0.0, ease: Ease, count: f64 = 1.0, direction: i64 = 0, fill: i64 = 0, paused: bool = false }
+
+/// Everything that values are made of. It only grows, so that a place in it stays valid.
+export struct Pool {
+  source: string = ""
+  tokens: Token[] = []
+  /// The next token to read, and the end of what may be read.
+  at: i64 = 0
+  end: i64 = 0
+  names: Map<i64, i64>
+  system: Map<i64, i64>
+  dark: bool = false
+  sums: Sum[] = []
+  values: Value[] = []
+  tracks: Track[] = []
+  areas: Area[] = []
+  pictures: Picture[] = []
+  stops: Stop[] = []
+  shades: Shade[] = []
+  steps: Step[] = []
+  points: f64[] = []
+  changes: Change[] = []
+  motions: Motion[] = []
+  families: string[] = []
+}
+
+export function systemColors(): Map<i64, i64> {
+  let all = new Map<i64, i64>();
+  const names = SYSTEM_COLORS.split(" ");
+  for (let i = 0; i < names.length; i++) all.set(word(names[i]), SYSTEM - i);
+  return all;
+}
+
+// ---- reading tokens ----
+
+export function peek(pool: Pool): Token { return pool.tokens[pool.at < pool.end ? pool.at : pool.tokens.length - 1]; }
+export function done(mut pool: Pool): bool { spaces(pool); return pool.at >= pool.end || pool.tokens[pool.at].kind == Kind.End; }
+export function spaces(mut pool: Pool) { while (pool.at < pool.end && pool.tokens[pool.at].kind == Kind.Space) pool.at += 1; }
+/// Whether the next token is this mark, such as `,`. Then it is read.
+export function mark(mut pool: Pool, byte: i64): bool {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind != Kind.Mark || token.name != byte) return false;
+  pool.at += 1;
+  return true;
+}
+/// The same for a name.
+export function says(mut pool: Pool, name: i64): bool {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind != Kind.Name || token.name != name) return false;
+  pool.at += 1;
+  return true;
+}
+/// The next name, or 0.
+export function name(mut pool: Pool): i64 {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind != Kind.Name) return 0;
+  pool.at += 1;
+  return token.name;
+}
+/// The next name with its large and small letters, or 0.
+export function own(mut pool: Pool): i64 {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind != Kind.Name) return 0;
+  pool.at += 1;
+  return exact(pool.source.slice(token.from, token.to));
+}
+/// Whether a call of this function comes next. Then its arguments do, and `mark(pool, CLOSE)` is after them.
+export function calls(mut pool: Pool, name: i64): bool {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind != Kind.Call || token.name != name) return false;
+  pool.at += 1;
+  return true;
+}
+export const COMMA = 44;
+export const CLOSE = 41;
+export const SLASH = 47;
+const OPEN = 40;
+const PLUS = 43;
+const MINUS = 45;
+const TIMES = 42;
+
+// ---- numbers and lengths ----
+
+export function px(a: f64): Value { return { what: What.Px, a }; }
+
+const PX = word("px");
+const EM = word("em");
+const REM = word("rem");
+const CALC = word("calc");
+const MIN = word("min");
+const MAX = word("max");
+const CLAMP = word("clamp");
+const DEG = word("deg");
+
+/// What something is that is calculated with.
+enum Is { Number, Length, Angle, Time, Wrong }
+struct Term { is: Is, sum: Sum }
+
+function wrong(): Term { return { is: Is.Wrong, sum: {} }; }
+function plainly(n: f64): Term { return { is: Is.Number, sum: { px: n } }; }
+
+/// A token with a unit, or a wrong one.
+function unit(token: Token): Term {
+  const v = token.value;
+  if (token.kind == Kind.Number) return plainly(v);
+  // Nothing of something unknown is unknown as well, so 0% is not the same as 0.
+  if (token.kind == Kind.Percent) return { is: Is.Length, sum: { part: v == 0.0 ? 1.0e-30 : v / 100.0 } };
+  if (token.kind != Kind.Unit) return wrong();
+  const name = token.name;
+  if (name == PX) return { is: Is.Length, sum: { px: v } };
+  if (name == EM) return { is: Is.Length, sum: { em: v } };
+  if (name == REM) return { is: Is.Length, sum: { rem: v } };
+  if (name == word("vw") || name == word("svw") || name == word("lvw") || name == word("dvw") || name == word("vi")) return { is: Is.Length, sum: { vw: v / 100.0 } };
+  if (name == word("vh") || name == word("svh") || name == word("lvh") || name == word("dvh") || name == word("vb")) return { is: Is.Length, sum: { vh: v / 100.0 } };
+  if (name == word("vmin")) return { is: Is.Length, sum: { vmin: v / 100.0 } };
+  if (name == word("vmax")) return { is: Is.Length, sum: { vmax: v / 100.0 } };
+  // ponytail: a digit is taken for half as wide as letters are high, and `x` for half as high, instead of asking the font.
+  if (name == word("ch") || name == word("ex")) return { is: Is.Length, sum: { em: v / 2.0 } };
+  if (name == word("lh")) return { is: Is.Length, sum: { em: v * 1.4 } };
+  if (name == word("pt")) return { is: Is.Length, sum: { px: v * 96.0 / 72.0 } };
+  if (name == word("pc")) return { is: Is.Length, sum: { px: v * 16.0 } };
+  if (name == word("in")) return { is: Is.Length, sum: { px: v * 96.0 } };
+  if (name == word("cm")) return { is: Is.Length, sum: { px: v * 96.0 / 2.54 } };
+  if (name == word("mm")) return { is: Is.Length, sum: { px: v * 96.0 / 25.4 } };
+  if (name == word("q")) return { is: Is.Length, sum: { px: v * 96.0 / 101.6 } };
+  if (name == DEG) return { is: Is.Angle, sum: { px: v } };
+  if (name == word("turn")) return { is: Is.Angle, sum: { px: v * 360.0 } };
+  if (name == word("rad")) return { is: Is.Angle, sum: { px: v * 57.29577951308232 } };
+  if (name == word("grad")) return { is: Is.Angle, sum: { px: v * 0.9 } };
+  if (name == word("s")) return { is: Is.Time, sum: { px: v * 1000.0 } };
+  if (name == word("ms")) return { is: Is.Time, sum: { px: v } };
+  return wrong();
+}
+
+function scaled(mut pool: Pool, sum: Sum, by: f64): Sum {
+  if (sum.op == 0) return { px: sum.px * by, part: sum.part * by, em: sum.em * by, rem: sum.rem * by, vw: sum.vw * by, vh: sum.vh * by, vmin: sum.vmin * by, vmax: sum.vmax * by };
+  let [a, b] = [pool.sums[sum.a], pool.sums[sum.b]];
+  a = scaled(pool, a, by);
+  b = scaled(pool, b, by);
+  return choice(pool, by < 0.0 ? 3 - sum.op : sum.op, a, b);
+}
+
+function added(mut pool: Pool, a: Sum, b: Sum): Sum {
+  if (a.op != 0) {
+    let [x, y] = [pool.sums[a.a], pool.sums[a.b]];
+    x = added(pool, x, b);
+    y = added(pool, y, b);
+    return choice(pool, a.op, x, y);
+  }
+  if (b.op != 0) return added(pool, b, a);
+  return { px: a.px + b.px, part: a.part + b.part, em: a.em + b.em, rem: a.rem + b.rem, vw: a.vw + b.vw, vh: a.vh + b.vh, vmin: a.vmin + b.vmin, vmax: a.vmax + b.vmax };
+}
+
+function onlyPx(s: Sum): bool { return s.op == 0 && s.part == 0.0 && s.em == 0.0 && s.rem == 0.0 && s.vw == 0.0 && s.vh == 0.0 && s.vmin == 0.0 && s.vmax == 0.0; }
+
+function choice(mut pool: Pool, op: i64, a: Sum, b: Sum): Sum {
+  if (onlyPx(a) && onlyPx(b)) return op == LESS ? { px: min(a.px, b.px) } : { px: max(a.px, b.px) };
+  pool.sums.push(a);
+  pool.sums.push(b);
+  return { op, a: pool.sums.length - 2, b: pool.sums.length - 1 };
+}
+
+/// Sums and differences, up to a `,` or `)`.
+function sum(mut pool: Pool): Term {
+  let left = product(pool);
+  while (left.is != Is.Wrong) {
+    spaces(pool);
+    const token = peek(pool);
+    if (token.kind != Kind.Mark || token.name != PLUS && token.name != MINUS) return left;
+    pool.at += 1;
+    const right = product(pool);
+    if (right.is != left.is) return wrong();
+    left.sum = added(pool, left.sum, token.name == PLUS ? right.sum : scaled(pool, right.sum, -1.0));
+  }
+  return left;
+}
+
+function product(mut pool: Pool): Term {
+  let left = atom(pool);
+  while (left.is != Is.Wrong) {
+    spaces(pool);
+    const token = peek(pool);
+    if (token.kind != Kind.Mark || token.name != TIMES && token.name != SLASH) return left;
+    pool.at += 1;
+    const right = atom(pool);
+    if (right.is == Is.Wrong) return right;
+    if (token.name == SLASH) {
+      if (right.is != Is.Number || right.sum.px == 0.0) return wrong();
+      left.sum = scaled(pool, left.sum, 1.0 / right.sum.px);
+    } else if (right.is == Is.Number) left.sum = scaled(pool, left.sum, right.sum.px);
+    else if (left.is == Is.Number) left = { is: right.is, sum: scaled(pool, right.sum, left.sum.px) };
+    else return wrong();
+  }
+  return left;
+}
+
+function atom(mut pool: Pool): Term {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind == Kind.Mark && token.name == OPEN) {
+    pool.at += 1;
+    const inner = sum(pool);
+    return mark(pool, CLOSE) ? inner : wrong();
+  }
+  if (token.kind == Kind.Call) return math(pool);
+  pool.at += 1;
+  if (token.kind == Kind.Name) {
+    if (token.name == word("pi")) return plainly(3.141592653589793);
+    if (token.name == word("e")) return plainly(2.718281828459045);
+    if (token.name == word("infinity")) return plainly(1.0e30);
+    return wrong();
+  }
+  return unit(token);
+}
+
+/// `calc(...)` and everything else that calculates. The call comes next.
+function math(mut pool: Pool): Term {
+  const token = peek(pool);
+  const what = token.name;
+  pool.at += 1;
+  // `round(up, 7px, 2px)`: the word may be missing.
+  let how = word("nearest");
+  if (what == word("round")) {
+    spaces(pool);
+    if (peek(pool).kind == Kind.Name) { how = name(pool); if (!mark(pool, COMMA)) return wrong(); }
+  }
+  let all: Term[] = [];
+  while (true) {
+    if (what == CLAMP && says(pool, NONE)) all.push({ is: Is.Wrong, sum: {} });
+    else {
+      const next = sum(pool);
+      if (next.is == Is.Wrong) return next;
+      all.push(next);
+    }
+    if (mark(pool, COMMA)) continue;
+    if (!mark(pool, CLOSE)) return wrong();
+    break;
+  }
+  const first = all[0];
+  if (what == CALC || what == word("-webkit-calc")) return all.length == 1 ? first : wrong();
+  if (what == MIN || what == MAX) {
+    let best = first;
+    for (let i = 1; i < all.length; i++) {
+      if (all[i].is != best.is) return wrong();
+      best.sum = choice(pool, what == MIN ? LESS : MORE, best.sum, all[i].sum);
+    }
+    return best;
+  }
+  if (what == CLAMP) {
+    if (all.length != 3 || all[1].is == Is.Wrong) return wrong();
+    let kept = all[1];
+    // If both do not fit, the lower end counts.
+    if (all[2].is != Is.Wrong) kept.sum = choice(pool, LESS, kept.sum, all[2].sum);
+    if (all[0].is != Is.Wrong) kept.sum = choice(pool, MORE, all[0].sum, kept.sum);
+    return kept;
+  }
+  if (what == word("env")) return { is: Is.Length, sum: {} };
+  for (const each of all) if (!onlyPx(each.sum)) return wrong();
+  const x = first.sum.px;
+  const y = all.length > 1 ? all[1].sum.px : 1.0;
+  const angle = first.is == Is.Angle ? x * 0.017453292519943295 : x;
+  const same = (n: f64): Term => { return { is: first.is, sum: { px: n } }; };
+  if (what == word("abs")) return same(abs(x));
+  if (what == word("sign")) return plainly(x > 0.0 ? 1.0 : x < 0.0 ? -1.0 : 0.0);
+  if (what == word("mod")) return same(y == 0.0 ? 0.0 : x - y * floor(x / y));
+  if (what == word("rem")) return same(y == 0.0 ? 0.0 : x - y * ((x / y) as i64 as f64));
+  if (what == word("round")) {
+    if (y == 0.0) return wrong();
+    const low = floor(x / y);
+    const exactly = low * y == x;
+    if (how == word("down") || exactly) return same(low * y);
+    if (how == word("up")) return same((low + 1.0) * y);
+    if (how == word("to-zero")) return same(((x / y) as i64 as f64) * y);
+    return same(floor(x / y + 0.5) * y);
+  }
+  if (what == word("sin")) return plainly(sin(angle));
+  if (what == word("cos")) return plainly(cos(angle));
+  if (what == word("tan")) return plainly(tan(angle));
+  const arc = (n: f64): Term => { return { is: Is.Angle, sum: { px: n * 57.29577951308232 } }; };
+  if (what == word("asin")) return arc(asin(x));
+  if (what == word("acos")) return arc(acos(x));
+  if (what == word("atan")) return arc(atan(x));
+  if (what == word("atan2")) return arc(atan2(x, y));
+  if (what == word("pow")) return plainly(pow(x, y));
+  if (what == word("sqrt")) return plainly(sqrt(x));
+  if (what == word("exp")) return plainly(exp(x));
+  if (what == word("log")) return plainly(all.length > 1 ? log(x) / log(y) : log(x));
+  if (what == word("hypot")) { let all2 = 0.0; for (const each of all) all2 += each.sum.px * each.sum.px; return same(sqrt(all2)); }
+  return wrong();
+}
+
+/// A number, a length, an angle or a time, or null. Nothing is read then.
+function measure(mut pool: Pool): Term {
+  spaces(pool);
+  const from = pool.at;
+  const token = peek(pool);
+  let found = wrong();
+  if (token.kind == Kind.Call) found = math(pool);
+  else if (token.kind == Kind.Number || token.kind == Kind.Unit || token.kind == Kind.Percent) { found = unit(token); pool.at += 1; }
+  if (found.is == Is.Wrong) pool.at = from;
+  return found;
+}
+
+export function length(mut pool: Pool): Value | null {
+  const from = pool.at;
+  const found = measure(pool);
+  // Browsers want a unit, except for 0.
+  if (found.is == Is.Number && found.sum.px == 0.0) return px(0.0);
+  if (found.is != Is.Length) { pool.at = from; return null; }
+  return kept(pool, found.sum);
+}
+
+function kept(mut pool: Pool, s: Sum): Value {
+  if (s.op == 0) {
+    const units = (s.part != 0.0 ? 1 : 0) + (s.em != 0.0 ? 1 : 0) + (s.rem != 0.0 ? 1 : 0) + (s.vw != 0.0 ? 1 : 0) + (s.vh != 0.0 ? 1 : 0) + (s.vmin != 0.0 ? 1 : 0) + (s.vmax != 0.0 ? 1 : 0);
+    if (units == 0) return px(s.px);
+    if (units == 1 && s.px == 0.0) {
+      if (s.part != 0.0) return { what: What.Part, a: s.part };
+      if (s.em != 0.0) return { what: What.Em, a: s.em };
+      if (s.rem != 0.0) return { what: What.Rem, a: s.rem };
+      if (s.vw != 0.0) return { what: What.Vw, a: s.vw };
+      if (s.vh != 0.0) return { what: What.Vh, a: s.vh };
+      if (s.vmin != 0.0) return { what: What.Vmin, a: s.vmin };
+      return { what: What.Vmax, a: s.vmax };
+    }
+  }
+  pool.sums.push(s);
+  return { what: What.Sum, n: pool.sums.length - 1 };
+}
+
+export function number(mut pool: Pool): f64 | null {
+  const from = pool.at;
+  const found = measure(pool);
+  if (found.is == Is.Number) return found.sum.px;
+  pool.at = from;
+  return null;
+}
+/// A number, or a percentage as a part of 1.
+export function share(mut pool: Pool): f64 | null {
+  const from = pool.at;
+  const found = measure(pool);
+  if (found.is == Is.Number) return found.sum.px;
+  if (found.is == Is.Length && found.sum.part != 0.0 && found.sum.px == 0.0) return found.sum.part;
+  if (found.is == Is.Length && pool.tokens[pool.at - 1].kind == Kind.Percent) return 0.0;
+  pool.at = from;
+  return null;
+}
+/// In degrees.
+export function angle(mut pool: Pool): f64 | null {
+  const from = pool.at;
+  const found = measure(pool);
+  if (found.is == Is.Angle || found.is == Is.Number && found.sum.px == 0.0) return found.sum.px;
+  pool.at = from;
+  return null;
+}
+/// In milliseconds.
+export function time(mut pool: Pool): f64 | null {
+  const from = pool.at;
+  const found = measure(pool);
+  if (found.is == Is.Time) return found.sum.px;
+  pool.at = from;
+  return null;
+}
+
+// ---- colors ----
+
+function spaceOf(name: i64): Space | null {
+  if (name == word("srgb")) return Space.Rgb;
+  if (name == word("srgb-linear")) return Space.Linear;
+  if (name == word("hsl")) return Space.Hsl;
+  if (name == word("hwb")) return Space.Hwb;
+  if (name == word("lab")) return Space.Lab;
+  if (name == word("lch")) return Space.Lch;
+  if (name == word("oklab")) return Space.Oklab;
+  if (name == word("oklch")) return Space.Oklch;
+  if (name == word("display-p3")) return Space.P3;
+  if (name == word("xyz") || name == word("xyz-d65")) return Space.Xyz;
+  if (name == word("xyz-d50")) return Space.Xyz50;
+  if (name == word("a98-rgb")) return Space.A98;
+  if (name == word("rec2020")) return Space.Rec2020;
+  if (name == word("prophoto-rgb")) return Space.Prophoto;
+  return null;
+}
+
+/// `in oklch longer hue`
+function way(mut pool: Pool): [Space, Way] | null {
+  if (!says(pool, word("in"))) return null;
+  const space = spaceOf(name(pool));
+  if (space == null) return null;
+  let how = Way.Shorter;
+  if (says(pool, word("longer"))) how = Way.Longer;
+  else if (says(pool, word("increasing"))) how = Way.Increasing;
+  else if (says(pool, word("decreasing"))) how = Way.Decreasing;
+  else says(pool, word("shorter"));
+  says(pool, word("hue"));
+  return [space, how];
+}
+
+/// A color, or null if there is none. `CURRENT` and the ones of the system depend on the node.
+export function color(mut pool: Pool): i64 | null {
+  spaces(pool);
+  const from = pool.at;
+  const found = readColor(pool);
+  if (found == null) pool.at = from;
+  return found;
+}
+
+function readColor(mut pool: Pool): i64 | null {
+  const token = peek(pool);
+  pool.at += 1;
+  if (token.kind == Kind.Hash) return hex(pool.source.slice(token.from, token.to));
+  if (token.kind == Kind.Name) {
+    if (token.name == word("currentcolor")) return CURRENT;
+    if (token.name == word("transparent")) return 255 << 24;
+    return pool.names.get(token.name) ?? pool.system.get(token.name);
+  }
+  if (token.kind != Kind.Call) return null;
+  const what = token.name;
+  if (what == word("light-dark")) {
+    const light = readColor2(pool);
+    if (light == null || !mark(pool, COMMA)) return null;
+    const dark = readColor2(pool);
+    if (dark == null || !mark(pool, CLOSE)) return null;
+    return pool.dark ? dark : light;
+  }
+  if (what == word("color-mix")) {
+    let how: [Space, Way] = [Space.Oklab, Way.Shorter];
+    spaces(pool);
+    if (peek(pool).name == word("in")) {
+      const given = way(pool);
+      if (given == null || !mark(pool, COMMA)) return null;
+      how = given;
+    }
+    let first = share(pool);
+    const a = readColor2(pool);
+    if (first == null) first = share(pool);
+    if (a == null || !mark(pool, COMMA)) return null;
+    let second = share(pool);
+    const b = readColor2(pool);
+    if (second == null) second = share(pool);
+    // ponytail: colors that depend on the node cannot be mixed. Say `var(--accent)` in place of `AccentColor` there.
+    if (b == null || !mark(pool, CLOSE) || a < 0 || b < 0) return null;
+    const p = first ?? (second == null ? 0.5 : 1.0 - second);
+    const q = second ?? 1.0 - p;
+    if (p + q <= 0.0) return null;
+    let mixed = mixIn(how[0], lightOf(a), lightOf(b), q / (p + q), how[1]);
+    if (p + q < 1.0) mixed.a *= p + q;
+    return colorOf(mixed);
+  }
+  return parts(pool, what);
+}
+function readColor2(mut pool: Pool): i64 | null { spaces(pool); return readColor(pool); }
+
+/// `rgb(...)` and the other functions: three parts and the opacity, or the same out of another color with `from`.
+function parts(mut pool: Pool, what: i64): i64 | null {
+  let origin: Light | null = null;
+  if (says(pool, word("from"))) {
+    const other = readColor2(pool);
+    if (other == null || other < 0) return null;
+    origin = lightOf(other);
+  }
+  let space = Space.Rgb;
+  const isRgb = what == word("rgb") || what == word("rgba");
+  if (what == word("color")) {
+    const given = spaceOf(name(pool));
+    if (given == null) return null;
+    space = given;
+  } else if (!isRgb) {
+    const given = what == word("hsla") ? Space.Hsl : spaceOf(what);
+    if (given == null) return null;
+    space = given;
+  }
+  // What 100 % is, and what a plain number is divided by, for each part.
+  const hue = circular(space);
+  let whole = [1.0, 1.0, 1.0];
+  let unit = [1.0, 1.0, 1.0];
+  if (isRgb) unit = [255.0, 255.0, 255.0];
+  if (space == Space.Hsl || space == Space.Hwb) unit = [1.0, 100.0, 100.0];
+  if (space == Space.Lab) whole = [100.0, 125.0, 125.0];
+  if (space == Space.Lch) whole = [100.0, 150.0, 1.0];
+  if (space == Space.Oklab) whole = [1.0, 0.4, 0.4];
+  if (space == Space.Oklch) whole = [1.0, 0.4, 1.0];
+  let known: [f64, f64, f64] = [0.0, 0.0, 0.0];
+  if (origin != null) known = partsIn(space, origin);
+  const letters = space == Space.Hsl ? "hsl" : space == Space.Hwb ? "hwb" : space == Space.Lab || space == Space.Oklab ? "lab" : space == Space.Lch || space == Space.Oklch ? "lch" : space == Space.Xyz || space == Space.Xyz50 ? "xyz" : "rgb";
+  if (origin != null) {
+    // The names of the parts are numbers here, also inside of `calc`. They take the place of the tokens.
+    let deep = 1;
+    for (let i = pool.at; i < pool.end && deep > 0; i++) {
+      const token = pool.tokens[i];
+      if (token.kind == Kind.Call || token.kind == Kind.Mark && token.name == OPEN) deep += 1;
+      if (token.kind == Kind.Mark && token.name == CLOSE) deep -= 1;
+      if (token.kind != Kind.Name) continue;
+      let value: f64 | null = null;
+      for (let k = 0; k < 3; k++) if (token.name == word(letters.slice(k, k + 1))) value = (k == 0 ? known[0] : k == 1 ? known[1] : known[2]) * unit[k];
+      if (token.name == word("alpha")) value = origin.a;
+      if (value != null) pool.tokens[i] = { kind: Kind.Number, from: token.from, to: token.to, value: value, start: token.start, line: token.line };
+    }
+  }
+  let read = [0.0, 0.0, 0.0];
+  let commas = false;
+  for (let i = 0; i < 3; i++) {
+    if (i == 1) commas = mark(pool, COMMA);
+    else if (i == 2 && commas && !mark(pool, COMMA)) return null;
+    if (says(pool, NONE)) continue;
+    const found = measure(pool);
+    if (found.is == Is.Angle && i == hue) read[i] = found.sum.px;
+    else if (found.is == Is.Number) read[i] = found.sum.px / unit[i];
+    else if (found.is == Is.Length && onlyPart(found.sum)) read[i] = found.sum.part * whole[i];
+    else return null;
+  }
+  let alpha = origin == null ? 1.0 : origin.a;
+  if (commas ? mark(pool, COMMA) : mark(pool, SLASH)) {
+    if (says(pool, NONE)) alpha = 0.0;
+    else { const given = share(pool); if (given == null) return null; alpha = max(0.0, min(1.0, given)); }
+  }
+  if (!mark(pool, CLOSE)) return null;
+  if (space == Space.Hsl) { read[1] = max(0.0, min(1.0, read[1])); }
+  return colorOf(into(space, read[0], read[1], read[2], alpha));
+}
+function onlyPart(s: Sum): bool { return s.op == 0 && s.px == 0.0 && s.em == 0.0 && s.rem == 0.0; }
+
+// ---- pictures and shadows ----
+
+/// Where something is: `center`, `right 10px top 20%`, `50% 50%`. A length from the right or lower side is `calc`ulated.
+export function position(mut pool: Pool): [Value, Value] | null {
+  const middle: Value = { what: What.Part, a: 0.5 };
+  let x: Value | null = null;
+  let y: Value | null = null;
+  let given = 0;
+  let count = 0;
+  while (count < 2) {
+    spaces(pool);
+    const token = peek(pool);
+    if (token.kind == Kind.Name) {
+      const at = token.name;
+      const across = at == word("left") || at == word("right");
+      const down = at == word("top") || at == word("bottom");
+      if (!across && !down && at != word("center")) break;
+      pool.at += 1;
+      const far = at == word("right") || at == word("bottom");
+      let place: Value = { what: What.Part, a: at == word("center") ? 0.5 : far ? 1.0 : 0.0 };
+      if (across || down) {
+        const more = length(pool);
+        if (more != null) place = far ? kept(pool, added(pool, { part: 1.0 }, scaled(pool, sumOf(pool, more), -1.0))) : more;
+      }
+      if (across) x = place;
+      else if (down) y = place;
+      else if (x == null && count == 0) { x = place; given = 1; }
+      else if (y == null) y = place;
+      else x = place;
+    } else {
+      const place = length(pool);
+      if (place == null) break;
+      if (count == 0) x = place; else y = place;
+    }
+    count += 1;
+  }
+  if (count == 0) return null;
+  return [x ?? middle, y ?? middle];
+}
+
+export function sumOf(pool: Pool, value: Value): Sum {
+  switch (value.what) {
+    case What.Px: return { px: value.a };
+    case What.Part: return { part: value.a };
+    case What.Em: return { em: value.a };
+    case What.Rem: return { rem: value.a };
+    case What.Vw: return { vw: value.a };
+    case What.Vh: return { vh: value.a };
+    case What.Vmin: return { vmin: value.a };
+    case What.Vmax: return { vmax: value.a };
+    case What.Sum: return pool.sums[value.n];
+    default: return {};
+  }
+}
+
+/// `linear-gradient(...)` and the like, or `none`. The call or name comes next.
+export function picture(mut pool: Pool): Picture | null {
+  spaces(pool);
+  const zero = px(0.0);
+  const middle: Value = { what: What.Part, a: 0.5 };
+  if (says(pool, NONE)) return { kind: ImageKind.None, width: zero, height: zero, x: middle, y: middle };
+  const token = peek(pool);
+  if (token.kind != Kind.Call) return null;
+  let made: Picture = { kind: ImageKind.Linear, width: zero, height: zero, x: middle, y: middle, reach: word("farthest-corner") };
+  const what = token.name;
+  if (what == word("repeating-linear-gradient") || what == word("repeating-radial-gradient") || what == word("repeating-conic-gradient")) made.again = true;
+  if (what == word("radial-gradient") || what == word("repeating-radial-gradient")) made.kind = ImageKind.Radial;
+  else if (what == word("conic-gradient") || what == word("repeating-conic-gradient")) { made.kind = ImageKind.Conic; made.angle = 0.0; }
+  else if (what != word("linear-gradient") && what != word("repeating-linear-gradient")) return null;
+  pool.at += 1;
+  const head = pool.at;
+  while (true) {
+    const how = way(pool);
+    if (how != null) { made.space = how[0]; made.way = how[1]; continue; }
+    if (made.kind == ImageKind.Linear) {
+      const turned = angle(pool);
+      if (turned != null) { made.angle = turned; continue; }
+      if (says(pool, word("to"))) {
+        while (true) {
+          if (says(pool, word("top"))) made.sideY = -1.0;
+          else if (says(pool, word("bottom"))) made.sideY = 1.0;
+          else if (says(pool, word("left"))) made.sideX = -1.0;
+          else if (says(pool, word("right"))) made.sideX = 1.0;
+          else break;
+        }
+        made.corner = made.sideX != 0.0 && made.sideY != 0.0;
+        if (!made.corner) made.angle = made.sideY < 0.0 ? 0.0 : made.sideY > 0.0 ? 180.0 : made.sideX > 0.0 ? 90.0 : 270.0;
+        continue;
+      }
+      break;
+    }
+    if (says(pool, word("at"))) {
+      const at = position(pool);
+      if (at == null) return null;
+      made.x = at[0];
+      made.y = at[1];
+      continue;
+    }
+    if (made.kind == ImageKind.Conic) {
+      if (!says(pool, word("from"))) break;
+      made.angle = angle(pool) ?? 0.0;
+      continue;
+    }
+    if (says(pool, word("circle"))) { made.circle = true; continue; }
+    if (says(pool, word("ellipse"))) { made.circle = false; continue; }
+    spaces(pool);
+    const reach = peek(pool).name;
+    if (peek(pool).kind == Kind.Name && (reach == word("closest-side") || reach == word("closest-corner") || reach == word("farthest-side") || reach == word("farthest-corner"))) { made.reach = reach; pool.at += 1; continue; }
+    const wide = length(pool);
+    if (wide == null) break;
+    made.reach = 0;
+    made.width = wide;
+    const high = length(pool);
+    if (high == null) made.circle = true;
+    made.height = high ?? wide;
+  }
+  if (pool.at != head && !mark(pool, COMMA)) return null;
+  let stops: Stop[] = [];
+  while (true) {
+    // A place without a color says where the middle between its neighbours is.
+    const hint = placeOf(pool, made.kind);
+    if (hint != null) stops.push({ color: 0, place: hint, placed: true, hint: true });
+    else {
+      const seen = color(pool);
+      if (seen == null) return null;
+      const first = placeOf(pool, made.kind);
+      stops.push({ color: seen, place: first ?? zero, placed: first != null });
+      const second = placeOf(pool, made.kind);
+      if (second != null) stops.push({ color: seen, place: second, placed: true });
+    }
+    if (mark(pool, COMMA)) continue;
+    if (!mark(pool, CLOSE)) return null;
+    break;
+  }
+  made.from = pool.stops.length;
+  for (const stop of stops) pool.stops.push(stop);
+  made.to = pool.stops.length;
+  return made;
+}
+
+function placeOf(mut pool: Pool, kind: ImageKind): Value | null {
+  if (kind == ImageKind.Conic) {
+    const turned = angle(pool);
+    if (turned != null) return { what: What.Part, a: turned / 360.0 };
+  }
+  return length(pool);
+}
+
+/// One shadow: two to four lengths, a color and `inset`, in any order.
+export function shade(mut pool: Pool): Shade | null {
+  const zero = px(0.0);
+  let made: Shade = { x: zero, y: zero, blur: zero, spread: zero };
+  let count = 0;
+  while (true) {
+    if (says(pool, word("inset"))) { made.inside = true; continue; }
+    const size = length(pool);
+    if (size != null) {
+      if (count == 0) made.x = size; else if (count == 1) made.y = size; else if (count == 2) made.blur = size; else made.spread = size;
+      count += 1;
+      if (count > 4) return null;
+      continue;
+    }
+    const seen = color(pool);
+    if (seen == null) break;
+    made.color = seen;
+  }
+  return count >= 2 ? made : null;
+}
+
+/// The functions of `transform` or `filter`, one after another. Returns how many were read.
+export function steps(mut pool: Pool): i64 {
+  let count = 0;
+  while (true) {
+    spaces(pool);
+    const token = peek(pool);
+    if (token.kind != Kind.Call) return count;
+    pool.at += 1;
+    const zero = px(0.0);
+    let all = [zero, zero, zero, zero, zero, zero];
+    let given = 0;
+    if (token.name == word("drop-shadow")) {
+      const made = shade(pool);
+      if (made == null) return -1;
+      pool.shades.push(made);
+      all[0] = { what: What.List, n: pool.shades.length - 1, to: pool.shades.length };
+      given = 1;
+    }
+    while (!mark(pool, CLOSE)) {
+      if (given >= 6 || pool.at >= pool.end) return -1;
+      const found = measure(pool);
+      if (found.is == Is.Wrong) return -1;
+      if (found.is == Is.Length) all[given] = kept(pool, found.sum);
+      else all[given] = { what: found.is == Is.Number ? What.Number : found.is == Is.Angle ? What.Angle : What.Time, a: found.sum.px };
+      given += 1;
+      mark(pool, COMMA);
+    }
+    pool.steps.push({ name: token.name, count: given, a: all[0], b: all[1], c: all[2], d: all[3], e: all[4], f: all[5] });
+    count += 1;
+  }
+}
+
+// ---- grids ----
+
+function trackSize(mut pool: Pool): Value | null {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind == Kind.Unit && token.name == word("fr")) { pool.at += 1; return { what: What.Fr, a: token.value }; }
+  if (token.kind == Kind.Name && (token.name == AUTO || token.name == word("min-content") || token.name == word("max-content"))) { pool.at += 1; return { what: What.Word, n: token.name }; }
+  return length(pool);
+}
+
+/// The rows or columns of a grid. Returns the place of the first and of the end.
+export function tracks(mut pool: Pool): Value | null {
+  let list: Track[] = [];
+  if (!someTracks(pool, list) || list.length == 0) return null;
+  const from = pool.tracks.length;
+  for (const track of list) pool.tracks.push(track);
+  return { what: What.List, n: from, to: pool.tracks.length };
+}
+
+function someTracks(mut pool: Pool, mut list: Track[]): bool {
+  const auto: Value = { what: What.Word, n: AUTO };
+  while (true) {
+    if (mark(pool, 91)) {
+      while (!mark(pool, 93)) {
+        const line = own(pool);
+        if (line == 0) return false;
+        list.push({ kind: TrackKind.Name, least: auto, most: auto, name: line });
+      }
+      continue;
+    }
+    if (calls(pool, word("repeat"))) {
+      spaces(pool);
+      const token = peek(pool);
+      pool.at += 1;
+      if (!mark(pool, COMMA)) return false;
+      let inner: Track[] = [];
+      if (!someTracks(pool, inner) || !mark(pool, CLOSE)) return false;
+      if (token.kind == Kind.Name) {
+        list.push({ kind: token.name == word("auto-fit") ? TrackKind.FitAll : TrackKind.Fill, least: auto, most: auto, count: inner.length });
+        for (const track of inner) list.push(track);
+      } else {
+        const times = token.value as i64;
+        if (token.kind != Kind.Number || times < 1) return false;
+        // More than that, no browser makes either.
+        for (let i = 0; i < times && list.length < 10000; i++) for (const track of inner) list.push(track);
+      }
+      continue;
+    }
+    if (calls(pool, word("minmax"))) {
+      const least = trackSize(pool);
+      if (least == null || !mark(pool, COMMA)) return false;
+      const most = trackSize(pool);
+      if (most == null || !mark(pool, CLOSE)) return false;
+      list.push({ kind: TrackKind.Size, least, most });
+      continue;
+    }
+    if (calls(pool, word("fit-content"))) {
+      const most = length(pool);
+      if (most == null || !mark(pool, CLOSE)) return false;
+      list.push({ kind: TrackKind.Fit, least: auto, most });
+      continue;
+    }
+    const size = trackSize(pool);
+    if (size == null) return true;
+    list.push({ kind: TrackKind.Size, least: size, most: size });
+  }
+}
+
+/// `"head head" "side main"`: a string for each row.
+export function areas(mut pool: Pool): Value | null {
+  let list: Area[] = [];
+  let row = 0;
+  while (true) {
+    spaces(pool);
+    const token = peek(pool);
+    if (token.kind != Kind.Text) break;
+    pool.at += 1;
+    let column = 0;
+    const text = pool.source.slice(token.from, token.to);
+    for (const each of text.split(" ")) {
+      const part = each.trim();
+      if (part == "") continue;
+      column += 1;
+      if (part[0] == 46) continue;
+      const name = exact(part);
+      let found = -1;
+      for (let i = 0; i < list.length; i++) if (list[i].name == name) found = i;
+      if (found < 0) list.push({ name, start: exact(`${part}-start`), end: exact(`${part}-end`), top: row, bottom: row + 1, left: column - 1, right: column });
+      else { list[found].bottom = row + 1; if (column > list[found].right) list[found].right = column; }
+    }
+    row += 1;
+    // How many rows and columns there are is in one without a name.
+    if (list.length == 0 || list[0].name != 0) { list.push({ name: 0, start: 0, end: 0, top: 0, bottom: row, left: 0, right: column }); list.swap(0, list.length - 1); }
+    list[0].bottom = row;
+    if (column > list[0].right) list[0].right = column;
+  }
+  if (row == 0) return null;
+  const from = pool.areas.length;
+  for (const area of list) pool.areas.push(area);
+  return { what: What.List, n: from, to: pool.areas.length };
+}
+
+// ---- time ----
+
+export function straight(): Ease { return { curve: Curve.Straight }; }
+export function smooth(): Ease { return { curve: Curve.Bezier, a: 0.25, b: 0.1, c: 0.25, d: 1.0 }; }
+
+export function ease(mut pool: Pool): Ease | null {
+  spaces(pool);
+  const token = peek(pool);
+  if (token.kind == Kind.Name) {
+    const at = token.name;
+    pool.at += 1;
+    if (at == word("linear")) return straight();
+    if (at == word("ease")) return smooth();
+    if (at == word("ease-in")) return { curve: Curve.Bezier, a: 0.42, b: 0.0, c: 1.0, d: 1.0 };
+    if (at == word("ease-out")) return { curve: Curve.Bezier, a: 0.0, b: 0.0, c: 0.58, d: 1.0 };
+    if (at == word("ease-in-out")) return { curve: Curve.Bezier, a: 0.42, b: 0.0, c: 0.58, d: 1.0 };
+    if (at == word("step-start")) return { curve: Curve.Steps, a: 1.0, b: 1.0 };
+    if (at == word("step-end")) return { curve: Curve.Steps, a: 1.0, b: 0.0 };
+    pool.at -= 1;
+    return null;
+  }
+  const from = pool.at;
+  if (calls(pool, word("cubic-bezier"))) {
+    let four = [0.0, 0.0, 0.0, 0.0];
+    for (let i = 0; i < 4; i++) {
+      const n = number(pool);
+      if (n == null || !(i == 3 ? mark(pool, CLOSE) : mark(pool, COMMA))) { pool.at = from; return null; }
+      four[i] = n;
+    }
+    return { curve: Curve.Bezier, a: four[0], b: four[1], c: four[2], d: four[3] };
+  }
+  if (calls(pool, word("steps"))) {
+    const count = number(pool) ?? 1.0;
+    // Whether it jumps at the beginning, at the end, at both, or at none.
+    let where = 0.0;
+    if (mark(pool, COMMA)) {
+      const at = name(pool);
+      where = at == word("jump-start") || at == word("start") ? 1.0 : at == word("jump-both") ? 2.0 : at == word("jump-none") ? 3.0 : 0.0;
+    }
+    if (!mark(pool, CLOSE)) { pool.at = from; return null; }
+    return { curve: Curve.Steps, a: count, b: where };
+  }
+  if (calls(pool, word("linear"))) {
+    let at: f64[] = [];
+    let to: f64[] = [];
+    while (true) {
+      let first = share(pool);
+      let n = number(pool);
+      if (n == null) { n = first; first = null; }
+      if (n == null) { pool.at = from; return null; }
+      let second = first == null ? percent(pool) : first;
+      to.push(n);
+      at.push(second ?? -1.0);
+      const third = percent(pool);
+      if (third != null) { to.push(n); at.push(third); }
+      if (mark(pool, COMMA)) continue;
+      if (!mark(pool, CLOSE)) { pool.at = from; return null; }
+      break;
+    }
+    if (at[0] < 0.0) at[0] = 0.0;
+    if (at[at.length - 1] < 0.0) at[at.length - 1] = 1.0;
+    for (let i = 1; i < at.length; i++) {
+      if (at[i] >= 0.0) { at[i] = max(at[i], at[i - 1]); continue; }
+      let next = i;
+      while (at[next] < 0.0) next += 1;
+      at[i] = at[i - 1] + (at[next] - at[i - 1]) / (next - i + 1) as f64;
+    }
+    const start = pool.points.length;
+    for (let i = 0; i < at.length; i++) { pool.points.push(at[i]); pool.points.push(to[i]); }
+    return { curve: Curve.Points, from: start, to: pool.points.length };
+  }
+  return null;
+}
+function percent(mut pool: Pool): f64 | null {
+  spaces(pool);
+  return peek(pool).kind == Kind.Percent ? share(pool) : null;
+}
+
+/// How far something is after `t` of its time, both from 0 to 1.
+export function eased(pool: Pool, ease: Ease, t: f64): f64 {
+  if (ease.curve == Curve.Straight) return t;
+  if (ease.curve == Curve.Steps) {
+    const count = ease.a;
+    if (ease.b == 3.0) return count <= 1.0 ? 0.0 : min(floor(t * count) / (count - 1.0), 1.0);
+    const jumps = ease.b == 2.0 ? count + 1.0 : count;
+    return min((floor(t * count) + (ease.b == 0.0 ? 0.0 : 1.0)) / jumps, 1.0);
+  }
+  if (ease.curve == Curve.Points) {
+    for (let i = ease.from + 2; i < ease.to; i += 2) {
+      const [at, to] = [pool.points[i], pool.points[i + 1]];
+      if (t > at && i + 2 < ease.to) continue;
+      const [before, last] = [pool.points[i - 2], pool.points[i - 1]];
+      return at <= before ? to : last + (to - last) * (t - before) / (at - before);
+    }
+    return t;
+  }
+  if (t <= 0.0 || t >= 1.0) return max(0.0, min(1.0, t));
+  // Finds the point of the curve above `t`, by halves: 24 of them are more exact than any screen.
+  const on = (p: f64, q: f64, s: f64): f64 => ((1.0 - 3.0 * q + 3.0 * p) * s + 3.0 * q - 6.0 * p) * s * s + 3.0 * p * s;
+  let [low, high] = [0.0, 1.0];
+  for (let i = 0; i < 24; i++) { const s = (low + high) / 2.0; if (on(ease.a, ease.c, s) < t) low = s; else high = s; }
+  return on(ease.b, ease.d, (low + high) / 2.0);
+}

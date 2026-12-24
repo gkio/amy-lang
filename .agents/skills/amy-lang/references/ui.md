@@ -77,6 +77,45 @@ function files(state: Files) {
 }
 ```
 
+## Style sheets
+
+`css` takes real CSS. Say it in the body, as long as its rules should count; the text is read only once.
+
+```ts
+import { block, button, css, text, window } from "ui"
+
+try window("Cards") {
+  css(`
+    .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px }
+    .card { padding: 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface) }
+    .card:hover { background: var(--field) }
+    .card > button { margin-left: auto }
+    @media (max-width: 400px) { .card { padding: 8px } }
+  `)
+  block(() => {
+    for (let i = 0; i < 6; i++) block(() => { text(`Card ${i}`); button("Open") }, { class: "card" })
+  }, { class: "cards" })
+}
+```
+
+- A `Style` has `class` (`"card wide"`), `id`, and `css` for declarations of its own. Every sheet and `css` need at least one call
+  of `css()` in the window: programs without it do not contain any of this.
+- The functions are the types: `window`, `block` (also for `scroll`), `row`, `text`, `heading`, `button`, `checkbox`, `radio`, `slider`,
+  `input`, `canvas`, `list`, `option`, `separator`. Common names of HTML work too: `body`, `div`, `span`, `h1`, `p`, `li`, `hr`.
+- What counts, from the weakest: what a control looks like anyway, rules, `Style.css`, the other fields of the `Style`, `!important`.
+- The theme is in `var(--background)`, `--surface`, `--field`, `--text`, `--muted`, `--accent`, `--on-accent`, `--border`, `--focus`,
+  `--size`, `--gap`, `--margin`, `--padding`, `--padding-y`, `--radius`, `--border-width`. A rule that sets one of the colors changes
+  the controls below it.
+- Mistakes are said once, with the line: ``css: line 3: there is no property `colour`; did you mean `color`?``
+
+| | |
+| --- | --- |
+| Selectors | all combinators and attributes for `id` and `class`; `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `:disabled`, `:checked`, `:root`, `:empty`, `:first-child` ... `:nth-last-of-type(2n+1 of .a)`, `:is()`, `:where()`, `:not()`, `:has()`; nesting with `&` |
+| At-rules | `@media`, `@container`, `@supports`, `@layer` |
+| Layout | `block`, `flex`, `grid`, `contents`, `none`; `position` with `sticky` and `fixed`; margins that collapse, `aspect-ratio`, `min-content` ..., `calc()`, `min()`, `max()`, `clamp()`, `order`, `z-index`, `overflow` |
+| Values | all units but those of containers (`cqw`), all color spaces, `color-mix()`, `light-dark()`, relative colors, `var()` with a fallback, `inherit`, `initial`, `unset`, `revert` |
+| Not there | floats, tables, columns, `::before` and other generated content, `writing-mode`, scrolling sideways; each text is a box of its own, so nothing flows around it |
+
 ## Drawing
 
 A `canvas` draws whatever it likes, and decides itself what a press or a drag means. It is as wide as there is room, and 150

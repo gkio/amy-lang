@@ -1,0 +1,257 @@
+//! What CSS can say about a node, computed: only percentages are left for the layout. Words such as `flex` are numbers made
+//! by `word`, so that the names here are those of CSS.
+import { word } from "ui/css/scan";
+
+export const AUTO = word("auto");
+export const NONE = word("none");
+export const NORMAL = word("normal");
+export const BLOCK = word("block");
+export const FLEX = word("flex");
+export const GRID = word("grid");
+export const INLINE = word("inline");
+export const CONTENTS = word("contents");
+export const ROW = word("row");
+export const ROW_REVERSE = word("row-reverse");
+export const COLUMN = word("column");
+export const COLUMN_REVERSE = word("column-reverse");
+export const NOWRAP = word("nowrap");
+export const WRAP = word("wrap");
+export const WRAP_REVERSE = word("wrap-reverse");
+export const STATIC = word("static");
+export const RELATIVE = word("relative");
+export const ABSOLUTE = word("absolute");
+export const FIXED = word("fixed");
+export const STICKY = word("sticky");
+export const VISIBLE = word("visible");
+export const HIDDEN = word("hidden");
+export const CLIP = word("clip");
+export const SCROLL = word("scroll");
+export const SOLID = word("solid");
+export const START = word("start");
+export const PRE = word("pre");
+export const REPEAT = word("repeat");
+/// The color of the text.
+export const CURRENT = -2;
+
+/// The values of `justify-content`, `align-self` and the like. With `SAFE`, nothing goes out at the start.
+export const AT_AUTO = 0;
+export const AT_NORMAL = 1;
+export const AT_STRETCH = 2;
+export const AT_START = 3;
+export const AT_END = 4;
+export const AT_FLEX_START = 5;
+export const AT_FLEX_END = 6;
+export const AT_SELF_START = 7;
+export const AT_SELF_END = 8;
+export const AT_CENTER = 9;
+export const AT_BASELINE = 10;
+export const AT_BETWEEN = 11;
+export const AT_AROUND = 12;
+export const AT_EVENLY = 13;
+export const AT_LEFT = 14;
+export const AT_RIGHT = 15;
+export const SAFE = 32;
+
+/// What a size is measured by. From `Limits` on, it is `Limits` plus the number of its limits in the sheet.
+export const NO_SIZE = 0;
+export const POINTS = 1;
+export const LEAST = 2;
+export const MOST = 3;
+export const FIT = 4;
+export const FILL = 5;
+export const LIMITS = 16;
+
+/// `points` plus a `part` of whatever a percentage is of, unless `by` says something else.
+export struct Size { points: f64 = 0.0, part: f64 = 0.0, by: i64 = 0 }
+/// What `min`, `max` and `clamp` keep a size between. They can have percentages of their own.
+/// With `less`, it is the smaller one of both, and otherwise the larger one.
+/// With `loose`, `low` counts alone as long as nobody knows what a percentage in `high` is of.
+export struct Limit { low: Size, high: Size, less: bool = false, loose: bool = false }
+
+/// A part of one of the lists in the sheet, or nothing.
+export struct Span { from: i64 = 0, to: i64 = 0 }
+
+/// A line of a grid: its number, a name, or `span`.
+export struct Line { number: i64 = 0, name: i64 = 0, span: bool = false }
+
+/// How a node looks and what the layout has to know, computed. Nodes for which all of it is the same share one.
+///
+/// What there is for both directions is an array: first across, as `width` and `left`, then down, as `height` and `top`.
+/// What there is on all sides is left, top, right, bottom, so that the end of a direction is two after its start.
+export struct Styled {
+  // Where it is.
+  display: i64
+  position: i64
+  inset: Size[4]
+  z: i64 = 0
+  /// Whether it has a `z-index`.
+  layered: bool = false
+  order: i64 = 0
+  overflow: i64[2]
+  visible: bool = true
+
+  // Its box.
+  borderBox: bool = true
+  margin: Size[4]
+  padding: Size[4]
+  border: f64[4]
+  size: Size[2]
+  least: Size[2]
+  most: Size[2]
+  /// Width by height, or 0.
+  aspect: f64 = 0.0
+
+  // As a flex container, as a grid, and in one.
+  direction: i64
+  wrap: i64
+  grow: f64 = 0.0
+  shrink: f64 = 1.0
+  basis: Size
+  /// `justify-content` and `align-content`, and the same with `-items` and `-self`.
+  content: i64[2]
+  items: i64[2]
+  self: i64[2]
+  gap: Size[2]
+  /// Columns and rows.
+  tracks: Span[2]
+  autoTracks: Span[2]
+  areas: Span
+  flowDown: bool = false
+  dense: bool = false
+  from: Line[2]
+  to: Line[2]
+  /// Whether it arranges what is in it as windows without CSS do, and how it is aligned if the one around it does, or 0.
+  native: bool = false
+  usual: i64 = 0
+
+  // How it looks. Colors below 0 are none, or `CURRENT`, or one of the system until `finish`.
+  color: i64 = 0
+  background: i64 = -1
+  accent: i64 = -1
+  pointer: i64
+  borders: i64[4]
+  /// Styles of the four borders: `solid`, `dashed`, `dotted`, `double` ...
+  strokes: i64[4]
+  /// Upper left, upper right, lower right, lower left.
+  corners: Size[4]
+  opacity: f64 = 1.0
+  /// The pictures behind it, and for each of them, where it is and how large, both as pairs.
+  images: Span
+  places: Span
+  sizes: Span
+  again: i64
+  shadows: Span
+  textShadows: Span
+  transform: Span
+  filter: Span
+  backdrop: Span
+  move: Size[2]
+  turn: f64 = 0.0
+  scale: f64[2]
+  origin: Size[2]
+  outline: i64 = -1
+  outlineWidth: f64 = 0.0
+  outlineOffset: f64 = 0.0
+  outlineStyle: i64
+  caret: i64 = -1
+  events: bool = true
+
+  // Its text. Everything inside has the same, unless it says something else.
+  fontSize: f64 = 16.0
+  family: Span
+  weight: f64 = 400.0
+  italic: bool = false
+  /// Points, or, with a `part`, times the size of the letters.
+  lineHeight: Size
+  spacing: f64 = 0.0
+  mono: bool = false
+  textAlign: i64
+  letters: i64
+  whiteSpace: i64
+  /// 1 is a line under it, 2 one through it, and 4 one over it.
+  lines: i64 = 0
+  lineColor: i64 = -1
+  dots: bool = false
+  mostLines: i64 = 0
+  /// Whether it is read from right to left.
+  back: bool = false
+  /// The names that begin with `--`, and what they stand for: a number in the sheet.
+  names: i64 = 0
+
+  // What changes slowly: which properties, how long, after how long, and how.
+  transition: Span
+  transitionTime: Span
+  transitionDelay: Span
+  transitionEase: Span
+  animation: Span
+  paused: bool = false
+
+  // Whether `@container` asks for its size.
+  container: i64
+  containerName: i64 = 0
+}
+
+export function plain(): Styled {
+  const auto: Size = {};
+  const zero: Size = { by: POINTS };
+  const half: Size = { part: 0.5, by: POINTS };
+  const autos: Size[4] = [auto, auto, auto, auto];
+  const zeros: Size[4] = [zero, zero, zero, zero];
+  const none: i64[4] = [NONE, NONE, NONE, NONE];
+  const line: Line = {};
+  const empty: Span = {};
+  return {
+    display: BLOCK, position: STATIC, inset: autos, overflow: [VISIBLE, VISIBLE], margin: zeros, padding: zeros, border: [3.0, 3.0, 3.0, 3.0],
+    size: [auto, auto], least: [auto, auto], most: [auto, auto], direction: ROW, wrap: NOWRAP, basis: auto, content: [AT_NORMAL, AT_NORMAL],
+    items: [AT_NORMAL, AT_NORMAL], self: [AT_AUTO, AT_AUTO], gap: [zero, zero], tracks: [empty, empty], autoTracks: [empty, empty], areas: empty,
+    from: [line, line], to: [line, line], pointer: AUTO, borders: [CURRENT, CURRENT, CURRENT, CURRENT], strokes: none, corners: zeros, images: empty,
+    places: empty, sizes: empty, again: REPEAT, shadows: empty, textShadows: empty, transform: empty, filter: empty, backdrop: empty, move: [zero, zero],
+    scale: [1.0, 1.0], origin: [half, half], outline: CURRENT, outlineWidth: 3.0, outlineStyle: NONE, family: empty, lineHeight: auto, textAlign: START, letters: NONE, whiteSpace: NORMAL,
+    lineColor: CURRENT, transition: empty, transitionTime: empty, transitionDelay: empty, transitionEase: empty, animation: empty, container: NORMAL,
+  };
+}
+
+/// What decides which rules are for a node, one for each node of a tree.
+export struct Known {
+  type: i64 = 0
+  id: i64 = 0
+  classFrom: i64 = 0
+  classTo: i64 = 0
+  state: i64 = 0
+  /// How many came before it in its parent, and how many of those had its type.
+  place: i64 = 0
+  placeOfType: i64 = 0
+  after: i64 = 0
+  afterOfType: i64 = 0
+  /// The one before it in its parent, or -1, and the last one in it so far.
+  before: i64 = -1
+  last: i64 = -1
+  children: i64 = 0
+  /// The first node after it that is not in it.
+  end: i64 = 0
+  /// A number for all that decides which rules are for it.
+  key: i64 = 0
+  /// What `@container` asks about, with the size that it had the last time.
+  container: i64
+  containerName: i64 = 0
+  lastWidth: f64 = 0.0
+  lastHeight: f64 = 0.0
+  // How its text was before any rule, to see what it took over from the node around it.
+  color: i64 = 0
+  size: f64 = 0.0
+  bold: bool = false
+  mono: bool = false
+}
+
+/// How a node is, as bits.
+export const HOVER = 1;
+export const ACTIVE = 2;
+export const FOCUS = 4;
+export const FOCUS_VISIBLE = 8;
+export const FOCUS_WITHIN = 16;
+export const DISABLED = 32;
+export const CHECKED = 64;
+export const PLACEHOLDER = 128;
+export const LAST = 256;
+export const LAST_OF_TYPE = 512;
+export const EMPTY = 1024;

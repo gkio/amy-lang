@@ -1,0 +1,146 @@
+//! Cuts CSS into tokens, as https://drafts.csswg.org/css-syntax-3 says. Names are compared by a number made of them, which
+//! is known when compiling: `token.name == word("auto")`.
+
+export enum Kind { End, Space, Name, Call, At, Hash, Text, Number, Percent, Unit, Mark }
+
+export struct Token {
+  kind: Kind
+  /// Its part of the source: of a text, what is between the quotes, and of a number, its unit.
+  from: i64
+  to: i64
+  value: f64 = 0.0
+  /// `word` of a name, a call, or a unit, and the byte of a mark such as `{`.
+  name: i64 = 0
+  /// Where it begins, with everything that belongs to it, and its line.
+  start: i64 = 0
+  line: i64 = 0
+}
+
+/// A number for a name. Large and small letters are the same.
+export function word(name: string): i64 {
+  let n = 0x2bf29ce484222325;
+  for (let i = 0; i < name.length; i++) n = step(n, small(name[i] as i64));
+  return n;
+}
+
+/// The same, but large and small letters differ, and `\` has been taken care of: for classes, `#ids` and `--names`.
+export function exact(name: string): i64 {
+  let n = 0x2bf29ce484222325;
+  let i = 0;
+  while (i < name.length) {
+    let byte = name[i] as i64;
+    i += 1;
+    if (byte == 92 && i < name.length) {
+      let code = 0;
+      let count = 0;
+      while (count < 6 && i < name.length && digit(name[i] as i64) >= 0) { code = code * 16 + digit(name[i] as i64); i += 1; count += 1; }
+      if (count > 0) { if (i < name.length && blank(name[i] as i64)) i += 1; byte = code; }
+      else { byte = name[i] as i64; i += 1; }
+    }
+    n = step(n, byte);
+  }
+  return n;
+}
+
+/// The number that `exact` has for a name with something after it.
+export function longer(name: i64, more: string): i64 {
+  let n = name;
+  for (let i = 0; i < more.length; i++) n = step(n, more[i] as i64);
+  return n;
+}
+
+function step(n: i64, byte: i64): i64 { return (n ^ byte) * 0x100000001b3; }
+function small(byte: i64): i64 { return byte >= 65 && byte <= 90 ? byte + 32 : byte; }
+function blank(byte: i64): bool { return byte == 32 || byte >= 9 && byte <= 13; }
+/// Of a digit with 16 values, or -1.
+export function digit(byte: i64): i64 {
+  if (byte >= 48 && byte <= 57) return byte - 48;
+  const low = small(byte);
+  return low >= 97 && low <= 102 ? low - 87 : -1;
+}
+function begins(byte: i64): bool { return byte >= 97 && byte <= 122 || byte >= 65 && byte <= 90 || byte == 95 || byte >= 128 || byte == 92; }
+function goesOn(byte: i64): bool { return begins(byte) || byte >= 48 && byte <= 57 || byte == 45; }
+
+export function scan(source: string): Token[] {
+  let tokens: Token[] = [];
+  let line = 1;
+  let i = 0;
+  const at = (place: i64): i64 => place < source.length ? source[place] as i64 : 0;
+  while (i < source.length) {
+    const start = i;
+    const byte = at(i);
+    if (byte == 47 && at(i + 1) == 42) {
+      i += 2;
+      while (i < source.length && !(at(i) == 42 && at(i + 1) == 47)) { if (at(i) == 10) line += 1; i += 1; }
+      i += 2;
+      continue;
+    }
+    if (blank(byte)) {
+      const first = line;
+      while (blank(at(i))) { if (at(i) == 10) line += 1; i += 1; }
+      if (tokens.length == 0 || tokens[tokens.length - 1].kind != Kind.Space) tokens.push({ kind: Kind.Space, from: start, to: i, start, line: first });
+      continue;
+    }
+    if (byte == 34 || byte == 39) {
+      i += 1;
+      while (i < source.length && at(i) != byte && at(i) != 10) i += at(i) == 92 ? 2 : 1;
+      const end = i < source.length ? i : source.length;
+      tokens.push({ kind: Kind.Text, from: start + 1, to: end, start, line });
+      i += 1;
+      continue;
+    }
+    const sign = byte == 43 || byte == 45;
+    const next = sign ? at(i + 1) : byte;
+    const after = sign ? at(i + 2) : at(i + 1);
+    if (next >= 48 && next <= 57 || next == 46 && after >= 48 && after <= 57) {
+      if (sign) i += 1;
+      let digits = 0;
+      let scale = 0;
+      while (at(i) >= 48 && at(i) <= 57) { digits = digits * 10 + at(i) - 48; i += 1; }
+      if (at(i) == 46 && at(i + 1) >= 48 && at(i + 1) <= 57) {
+        i += 1;
+        // More than 15 digits say nothing that a number could keep.
+        while (at(i) >= 48 && at(i) <= 57) { if (scale < 15) { digits = digits * 10 + at(i) - 48; scale += 1; } i += 1; }
+      }
+      const low = at(i + 1) == 43 || at(i + 1) == 45;
+      if (small(at(i)) == 101 && (at(i + 1) >= 48 && at(i + 1) <= 57 || low && at(i + 2) >= 48 && at(i + 2) <= 57)) {
+        const less = at(i + 1) == 45;
+        i += low ? 2 : 1;
+        let more = 0;
+        while (at(i) >= 48 && at(i) <= 57) { if (more < 400) more = more * 10 + at(i) - 48; i += 1; }
+        scale += less ? more : -more;
+      }
+      let value = digits as f64;
+      let power = 1.0;
+      for (let n = scale < 0 ? -scale : scale; n > 0; n--) power *= 10.0;
+      value = scale < 0 ? value * power : value / power;
+      if (sign && byte == 45) value = -value;
+      const unit = i;
+      if (at(i) == 37) { i += 1; tokens.push({ kind: Kind.Percent, from: unit, to: i, value, start, line }); continue; }
+      if (begins(at(i)) || at(i) == 45 && (begins(at(i + 1)) || at(i + 1) == 45)) {
+        while (goesOn(at(i))) i += at(i) == 92 ? 2 : 1;
+        tokens.push({ kind: Kind.Unit, from: unit, to: i, value, name: word(source.slice(unit, i)), start, line });
+        continue;
+      }
+      tokens.push({ kind: Kind.Number, from: unit, to: i, value, start, line });
+      continue;
+    }
+    if (begins(byte) || byte == 45 && (begins(at(i + 1)) || at(i + 1) == 45) || (byte == 35 || byte == 64) && goesOn(at(i + 1))) {
+      const head = byte == 35 || byte == 64 ? 1 : 0;
+      i += head;
+      const from = i;
+      while (i < source.length && goesOn(at(i))) i += at(i) == 92 ? 2 : 1;
+      if (i > source.length) i = source.length;
+      const name = word(source.slice(from, i));
+      if (head == 1) { tokens.push({ kind: byte == 35 ? Kind.Hash : Kind.At, from, to: i, name, start, line }); continue; }
+      const to = i;
+      if (at(i) == 40) { i += 1; tokens.push({ kind: Kind.Call, from, to, name, start, line }); }
+      else tokens.push({ kind: Kind.Name, from, to, name, start, line });
+      continue;
+    }
+    i += 1;
+    tokens.push({ kind: Kind.Mark, from: start, to: i, name: byte, start, line });
+  }
+  tokens.push({ kind: Kind.End, from: source.length, to: source.length, start: source.length, line });
+  return tokens;
+}

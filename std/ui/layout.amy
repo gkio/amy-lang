@@ -4,7 +4,7 @@
 //! then the same for heights, which depend on where text wraps. Nothing here calls itself, so depth costs nothing.
 import { max, min, ceil } from "math";
 import { Texts, NO_LIMIT } from "ui/text";
-import { Align, Clip, Justify, Node, Shape, Slot } from "ui/tree";
+import { Align, Clip, Justify, Node, Role, Shape, Slot } from "ui/tree";
 
 /// What a canvas is if nobody says.
 const CANVAS_WIDTH = 160.0;
@@ -250,7 +250,7 @@ function findPlaces(mut nodes: Node[], mut clips: Clip[], mut slots: Slot[]) {
 }
 
 /// The parts of a canvas say themselves where they are.
-function placeParts(mut nodes: Node[], canvas: i64, mut clips: Clip[]) {
+export function placeParts(mut nodes: Node[], canvas: i64, mut clips: Clip[]) {
   const node = nodes[canvas];
   const outer = clips[node.clip];
   clips.push({
@@ -301,7 +301,7 @@ function placeColumn(mut nodes: Node[], column: i64, clip: i64, x: f64, y: f64, 
     nodes[child].x = x + across(node.align, width - nodes[child].width);
     nodes[child].y = at;
     nodes[child].clip = clip;
-    nodes[child].lean = node.align == Align.Center ? 0.5 : node.align == Align.End ? 1.0 : 0.0;
+    if (nodes[child].role != Role.Button) nodes[child].lean = node.align == Align.Center ? 0.5 : node.align == Align.End ? 1.0 : 0.0;
     at += nodes[child].height + between;
   }
 }

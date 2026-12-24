@@ -11,6 +11,7 @@ import { max, min } from "math";
 
 /// Where the window is that is being described, or null.
 export extern function amy_ui(): Ptr<Ptr<Ui>>;
+extern function amy_call as amy_serve(code: Ptr<u8>, ui: Ptr<Ui>, task: Ptr<Task>): void;
 extern function amy_call as amy_describe(code: Ptr<u8>, ui: Ptr<Ui>, body: Ptr<u8>): void;
 
 /// So often a window is described in a row, if each time something in it is done or has another size.
@@ -20,6 +21,23 @@ const BAR = 12.0;
 /// How long the cursor shows and does not show, and how long it blinks, in nanoseconds.
 export const BLINK = 530000000;
 export const BLINKS = 10600000000;
+
+/// What a window with a sheet asks for. Only `css` knows who does it, so that programs without one do not contain that.
+export enum Job { Place, Height, States, End }
+export struct Task { job: Job, width: f64 = 0.0, height: f64 = 0.0, changed: bool = false }
+export struct Engine {
+  code: Ptr<u8> = null
+  state: Ptr<u8> = null
+  mut drop() { if (this.state != null) serve(this, null, { job: Job.End }); }
+}
+function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
+  let own = task;
+  unsafe {
+    if (ui == null) amy_serve(engine.code, engine.state as Ptr<Ui>, __address(own));
+    else amy_serve(engine.code, ui, __address(own));
+  }
+  return own;
+}
 
 /// How often things happened, for measuring.
 export struct Counts { passes: i64 = 0, layouts: i64 = 0, paints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
@@ -38,6 +56,9 @@ export struct Ui {
   code: Ptr<u8> = null
   body: Ptr<u8> = null
   error: Ptr<Error> = null
+  /// What knows the sheets, if there are any, and the order in which nodes are painted if that is not the one of the tree.
+  engine: Engine
+  order: i64[] = []
 
   width: f64
   height: f64
@@ -107,7 +128,7 @@ export struct Ui {
 export function newUi(shape: Ptr<u8>): Ui {
   return {
     trees: [{}, {}], slots: { places: new Map() }, texts: { places: new Map(), shape: shape }, themes: [light()], given: light(),
-    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, counts: {},
+    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, counts: {}, engine: {},
   };
 }
 
@@ -221,7 +242,7 @@ export function settle(ui: Ptr<Ui>) {
       arrange(own);
       const rolled = own.rolled;
       own.rolled = false;
-      if (!resized(own) && !rolled) break;
+      if (!resized(own) && !rolled && !restate(ui)) break;
     }
     own.again = false;
     own.stale = true;
@@ -232,14 +253,24 @@ export function settle(ui: Ptr<Ui>) {
 /// Finds a place for everything in the last tree.
 export function arrange(mut ui: Ui) {
   ui.counts.layouts += 1;
-  layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
+  place(ui);
   keepFocus(ui);
   if (ui.reveal) {
     ui.reveal = false;
     ui.rolled = showNode(ui, ui.slots.find(ui.focus));
-    if (ui.rolled) layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
+    if (ui.rolled) place(ui);
   }
   ui.over = ui.inside() ? find(ui, ui.x, ui.y) : 0;
+}
+
+function place(mut ui: Ui) {
+  if (ui.engine.state == null) { layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height); return; }
+  unsafe { serve(ui.engine, __address(ui), { job: Job.Place }); }
+}
+
+/// Whether something is under the pointer, pressed or chosen now for which a sheet has rules, or is not any more.
+function restate(ui: Ptr<Ui>): bool {
+  unsafe { return ui[0].engine.state != null && serve(ui[0].engine, ui, { job: Job.States }).changed; }
 }
 
 /// Whether something was drawn for another size than it has now.
@@ -271,6 +302,7 @@ export function wantedHeight(ui: Ptr<Ui>, width: f64): f64 {
     mut own = ui[0];
     own.width = width;
     describe(ui);
+    if (own.engine.state != null) return serve(own.engine, ui, { job: Job.Height, width }).height;
     return heightFor(own.trees[1].nodes, own.trees[1].letters, own.texts, width);
   }
 }
@@ -321,7 +353,7 @@ export function update(ui: Ptr<Ui>) {
       const event = take(own, at);
       at += 1;
       own.counts.events += 1;
-      if (accept(own, event)) settle(ui);
+      if (accept(own, event) || restate(ui)) settle(ui);
     }
     own.events.clear();
   }
@@ -398,15 +430,17 @@ function acts(node: Node): bool {
 /// What can be used at a place of the window, or 0. The last one is on top.
 function find(ui: Ui, x: f64, y: f64): i64 {
   const nodes = ui.trees[1].nodes;
-  for (let i = nodes.length - 1; i > 0; i--) {
+  for (let k = nodes.length - 1; k > 0; k--) {
+    const i = ui.order.length > 0 ? ui.order[k] : k;
     // The parts of a canvas are for the keyboard. What the pointer does there is up to the canvas.
     if (acts(nodes[i]) && nodes[nodes[i].parent].shape != Shape.Canvas && contains(ui, i, x, y)) return nodes[i].id;
   }
   return 0;
 }
 
-function contains(ui: Ui, node: i64, x: f64, y: f64): bool {
+export function contains(ui: Ui, node: i64, x: f64, y: f64): bool {
   const own = ui.trees[1].nodes[node];
+  if (!own.solid) return false;
   const more = own.handle ? 4.0 : 0.0;
   if (x < own.x - more || y < own.y - more || x >= own.x + own.width + more || y >= own.y + own.height + more) return false;
   const clip = ui.trees[1].clips[own.clip];
@@ -615,7 +649,7 @@ function keepFocus(mut ui: Ui) {
   let found = false;
   const nodes = ui.trees[1].nodes;
   for (let i = 0; i < nodes.length && !found; i++) {
-    if (!nodes[i].focusable || nodes[i].disabled) continue;
+    if (!nodes[i].focusable || nodes[i].disabled || !nodes[i].seen) continue;
     if (nodes[i].id == ui.focus) found = true; else place += 1;
   }
   if (ui.focus == 0) return;
@@ -626,7 +660,7 @@ function nextFocus(mut ui: Ui, back: bool): bool {
   let ids: i64[] = [];
   let now = -1;
   for (const node of ui.trees[1].nodes) {
-    if (!node.focusable || node.disabled) continue;
+    if (!node.focusable || node.disabled || !node.seen) continue;
     if (node.id == ui.focus) now = ids.length;
     ids.push(node.id);
   }

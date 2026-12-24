@@ -1,0 +1,1138 @@
+//! Style sheets: rules, what they are for, and which of them count for a node. Everything about a node is known when it is
+//! described, except for what comes after it. That is taken from the pass before, and there is another one if it was wrong.
+import { named } from "ui/css/color";
+import { Properties, Prop, Said, append, closest, expand, knows, properties } from "ui/css/property";
+import { Kind, Token, exact, scan, word } from "ui/css/scan";
+import {
+  ACTIVE, CHECKED, DISABLED, EMPTY, FOCUS, FOCUS_VISIBLE, FOCUS_WITHIN, HOVER, LAST, LAST_OF_TYPE, NONE, NORMAL, PLACEHOLDER, Known,
+} from "ui/css/style";
+import { CLOSE, COMMA, Pool, Value, What, done, length, mark, name, number, peek, says, spaces, sumOf, systemColors } from "ui/css/value";
+import { join } from "ui/tree";
+import { max, min } from "math";
+
+/// The kinds of nodes, as bits. A selector says which of them it is for.
+export const WINDOW = 1;
+export const BLOCKS = 2;
+export const ROWS = 4;
+export const TEXTS = 8;
+export const HEADINGS = 16;
+export const BUTTONS = 32;
+export const CHECKBOXES = 64;
+export const RADIOS = 128;
+export const SLIDERS = 256;
+export const INPUTS = 512;
+export const LISTS = 1024;
+export const OPTIONS = 2048;
+export const IMAGES = 4096;
+export const CANVASES = 8192;
+export const SEPARATORS = 16384;
+export const SPLITTERS = 32768;
+export const ALL = 65535;
+
+/// The names of the functions of "ui", and those that HTML has for the same.
+const TYPES = "window 1 html 1 body 1 block 2 div 6 section 2 main 2 article 2 aside 2 header 6 footer 6 nav 6 form 2 row 4 text 8 p 8 span 8 label 8 small 8 strong 8 em 8 heading 16 h1 16 h2 16 h3 16 h4 16 h5 16 h6 16 button 32 checkbox 64 radio 128 slider 256 progress 256 input 960 textarea 512 list 1024 ul 1024 ol 1024 option 2048 li 2048 image 4096 img 4096 canvas 8192 svg 8192 separator 16384 hr 16384 splitter 32768";
+
+enum Ask { State, Anchor,  First, FirstOfType, Nth, NthOfType, NthLast, NthLastOfType, Root, Is, Not, Has, Never }
+/// Something that has to be so besides type, id and classes. `from` to `to` are other selectors, for `:is` and the like.
+struct Test { ask: Ask, a: i64 = 0, b: i64 = 0, from: i64 = 0, to: i64 = 0 }
+/// What is said about one node, such as `button.primary:hover`. `link` is what is between it and the part to its left.
+struct Part { link: i64 = 0, types: i64 = ALL, id: i64 = 0, classFrom: i64 = 0, classTo: i64 = 0, testFrom: i64 = 0, testTo: i64 = 0 }
+/// Its parts, from the right to the left. `weight` says which of two rules counts.
+struct Selector { from: i64, to: i64, weight: i64, rule: i64 = -1, last: i64 = 0 }
+
+struct Rule { from: i64, to: i64, when: i64, layer: i64, sheet: i64 }
+enum About { Media, Container, Never }
+/// Tokens that say when rules count, and which others have to as well.
+struct When { about: About, from: i64, to: i64, outer: i64, on: bool = true, name: i64 = 0 }
+struct Sheet { text: string, from: i64, to: i64, pass: i64, on: bool }
+export struct Frame { at: f64, from: i64, to: i64 }
+export struct Frames { name: i64, from: i64, to: i64 }
+/// Names that begin with `--`: what they stand for is a part of the tokens. `outer` has those of what is around.
+export struct Bound { name: i64, from: i64, to: i64 }
+struct Scope { outer: i64, from: i64, to: i64 }
+/// The declarations for a node in their order: the usual ones up to `middle`, and then those with `!important`.
+export struct Found { from: i64, middle: i64, to: i64, custom: bool, slow: bool, disabled: bool }
+
+export struct Css {
+  pool: Pool
+  known: Properties
+  types: Map<i64, i64>
+  sheets: Sheet[] = []
+  rules: Rule[] = []
+  said: Said[] = []
+  selectors: Selector[] = []
+  parts: Part[] = []
+  tests: Test[] = []
+  classes: i64[] = []
+  whens: When[] = []
+  layers: i64[] = []
+  frames: Frame[] = []
+  motions: Frames[] = []
+  /// Which selectors can be for a node with an id, a class or a type, by that. Each says where the next one is.
+  buckets: Map<i64, i64>
+  chain: i64[] = []
+  chained: i64[] = []
+  /// What was found for a node, by everything that it depends on.
+  founds: Map<i64, i64>
+  found: Found[] = []
+  order: i64[] = []
+  scopes: Scope[] = []
+  bounds: Bound[] = []
+  scoped: Map<i64, i64>
+  /// Declarations with `var()`, by the declaration and the scope.
+  resolved: Map<i64, i64>
+  spans: Bound[] = []
+  /// Inline styles, by their text.
+  inline: Map<i64, i64>
+  complaints: string[] = []
+  // What the sheets ask for, so that nobody pays for the rest.
+  asksState: i64 = 0
+  asksPlace: bool = false
+  asksEnd: bool = false
+  asksBefore: bool = false
+  asksSize: bool = false
+  asksHas: bool = false
+  // What the conditions of `@media` are about.
+  width: f64 = 0.0
+  height: f64 = 0.0
+  scale: f64 = 1.0
+  dark: bool = false
+  still: bool = false
+  contrast: bool = false
+  rootSize: f64 = 16.0
+  /// What the size of a container is, while a node asks.
+  boxWidth: f64 = -1.0
+  boxHeight: f64 = -1.0
+}
+
+export function newCss(dark: bool): Css {
+  let types = new Map<i64, i64>();
+  const all = TYPES.split(" ");
+  for (let i = 0; i + 1 < all.length; i += 2) types.set(word(all[i]), parseInt(all[i + 1]) ?? 0);
+  return {
+    pool: { names: named(), system: systemColors(), dark }, known: properties(), types, buckets: new Map(), founds: new Map(), scoped: new Map(),
+    resolved: new Map(), inline: new Map(), dark, scopes: [{ outer: -1, from: 0, to: 0 }],
+  };
+}
+
+// ---- reading a sheet ----
+
+function complain(mut css: Css, line: i64, message: string) { if (css.complaints.length < 200) css.complaints.push(`line ${line}: ${message}`); }
+
+/// Reads a sheet once, and says whether it is new.
+export function use(mut css: Css, text: string, pass: i64): bool {
+  for (mut sheet of css.sheets) if (sheet.text.length == text.length && sheet.text == text) {
+    if (!sheet.on) css.founds.clear();
+    sheet.on = true;
+    sheet.pass = pass;
+    return false;
+  }
+  const from = css.rules.length;
+  const [first, end] = append(css.pool, text);
+  css.pool.end = end;
+  let at = first;
+  while (at < end) at = statement(css, at, end, 0, 0, -1, UNLAYERED, false);
+  css.sheets.push({ text: text.clone(), from, to: css.rules.length, pass, on: true });
+  for (let i = from; i < css.rules.length; i++) css.rules[i].sheet = css.sheets.length - 1;
+  index(css);
+  css.founds.clear();
+  judge(css);
+  return true;
+}
+const UNLAYERED = 1000000;
+
+function isMark(token: Token, byte: i64): bool { return token.kind == Kind.Mark && token.name == byte; }
+const SEMICOLON = 59;
+const COLON = 58;
+const CURLY = 123;
+const CURLY_END = 125;
+const SQUARE = 91;
+const SQUARE_END = 93;
+const ROUND = 40;
+
+/// The first token from `at` on that is one of these marks and not inside of brackets, or `end`.
+function find(css: Css, at: i64, end: i64, a: i64, b: i64, c: i64): i64 {
+  let deep = 0;
+  for (let i = at; i < end; i++) {
+    const token = css.pool.tokens[i];
+    if (deep == 0 && token.kind == Kind.Mark && (token.name == a || token.name == b || token.name == c)) return i;
+    if (token.kind == Kind.Call || token.kind == Kind.Mark && (token.name == ROUND || token.name == SQUARE || token.name == CURLY)) deep += 1;
+    else if (token.kind == Kind.Mark && (token.name == CLOSE || token.name == SQUARE_END || token.name == CURLY_END)) deep -= 1;
+  }
+  return end;
+}
+function closing(css: Css, open: i64, end: i64): i64 { return find(css, open + 1, end, CURLY_END, CURLY_END, CURLY_END); }
+
+/// Reads one rule, `@rule` or declaration from `at` on, and returns where the next one begins. `parentFrom` to `parentTo`
+/// are the selectors around it.
+function statement(mut css: Css, at: i64, end: i64, parentFrom: i64, parentTo: i64, when: i64, layer: i64, inside: bool): i64 {
+  let i = at;
+  while (i < end && (css.pool.tokens[i].kind == Kind.Space || isMark(css.pool.tokens[i], SEMICOLON))) i += 1;
+  if (i >= end) return end;
+  const token = css.pool.tokens[i];
+  if (token.kind == Kind.At) return atRule(css, i, end, parentFrom, parentTo, when, layer, inside);
+  const stop = find(css, i, end, SEMICOLON, CURLY, CURLY_END);
+  if (stop >= end || !isMark(css.pool.tokens[stop], CURLY)) {
+    // Nothing but a nested declaration can end here, and `block` reads those.
+    complain(css, token.line, "a rule needs `{ }`");
+    return stop + 1;
+  }
+  const close = closing(css, stop, end);
+  const first = selectors(css, i, stop, parentFrom, parentTo, inside, false);
+  if (first < 0) complain(css, token.line, `cannot read the selector \`${source(css, i, stop)}\``);
+  else block(css, stop + 1, close, first, css.selectors.length, when, layer);
+  return close + 1;
+}
+
+function source(css: Css, from: i64, to: i64): string {
+  if (from >= to) return "";
+  return css.pool.source.slice(css.pool.tokens[from].start, css.pool.tokens[to].start).trim().clone();
+}
+
+/// What is between `{` and `}`: declarations, and rules inside of the rule. These come later than the declarations before them.
+function block(mut css: Css, from: i64, end: i64, first: i64, last: i64, when: i64, layer: i64) {
+  let at = from;
+  let start = css.said.length;
+  let selectors = [first, last];
+  let used = false;
+  const tokens = (i: i64): Kind => css.pool.tokens[i].kind;
+  while (at < end) {
+    while (at < end && (css.pool.tokens[at].kind == Kind.Space || isMark(css.pool.tokens[at], SEMICOLON))) at += 1;
+    if (at >= end) break;
+    const stop = find(css, at, end, SEMICOLON, CURLY, CURLY);
+    const nested = css.pool.tokens[at].kind == Kind.At || stop < end && isMark(css.pool.tokens[stop], CURLY) && !custom(css, at);
+    if (!nested) {
+      const to = find(css, at, end, SEMICOLON, SEMICOLON, SEMICOLON);
+      declaration(css, at, to);
+      at = to + 1;
+      continue;
+    }
+    if (css.said.length > start) { used = rule(css, start, selectors, used, when, layer); start = css.said.length; }
+    at = statement(css, at, end, first, last, when, layer, true);
+    start = css.said.length;
+  }
+  if (css.said.length > start) rule(css, start, selectors, used, when, layer);
+}
+function custom(css: Css, at: i64): bool {
+  const token = css.pool.tokens[at];
+  return token.kind == Kind.Name && token.to - token.from > 2 && css.pool.source[token.from] == 45 && css.pool.source[token.from + 1] == 45;
+}
+
+/// Adds the declarations from `start` on as a rule for some selectors. Those know only one rule, so they are copied for others.
+function rule(mut css: Css, start: i64, selectors: i64[], used: bool, when: i64, layer: i64): bool {
+  css.rules.push({ from: start, to: css.said.length, when, layer, sheet: 0 });
+  const id = css.rules.length - 1;
+  for (let i = selectors[0]; i < selectors[1]; i++) {
+    if (!used) css.selectors[i].rule = id;
+    else { const other = css.selectors[i]; css.selectors.push({ from: other.from, to: other.to, weight: other.weight, rule: id }); }
+  }
+  return true;
+}
+
+/// `name: value !important`, from `at` to `end`.
+function declaration(mut css: Css, at: i64, end: i64): bool {
+  const token = css.pool.tokens[at];
+  let colon = at + 1;
+  while (colon < end && css.pool.tokens[colon].kind == Kind.Space) colon += 1;
+  if (token.kind != Kind.Name || colon >= end || !isMark(css.pool.tokens[colon], COLON)) {
+    complain(css, token.line, `cannot read \`${source(css, at, end)}\`: a declaration is \`name: value;\``);
+    return false;
+  }
+  let to = end;
+  while (to > colon + 1 && css.pool.tokens[to - 1].kind == Kind.Space) to -= 1;
+  let important = false;
+  if (to - 2 > colon && css.pool.tokens[to - 1].kind == Kind.Name && css.pool.tokens[to - 1].name == word("important")) {
+    let mark = to - 2;
+    while (mark > colon && css.pool.tokens[mark].kind == Kind.Space) mark -= 1;
+    if (isMark(css.pool.tokens[mark], 33)) { important = true; to = mark; }
+  }
+  const text = css.pool.source.slice(token.from, token.to).clone();
+  const nothing: Value = { what: What.Word, n: NONE };
+  if (custom(css, at)) {
+    css.said.push({ prop: Prop.Custom, value: nothing, important, name: exact(text), from: colon + 1, to });
+    return true;
+  }
+  if (!knows(css.known, text)) {
+    // Names with a prefix are for browsers, and are there on purpose.
+    if (text[0] != 45) {
+      const other = closest(text);
+      if (other == "") complain(css, token.line, `there is no property \`${text}\``);
+      else complain(css, token.line, `there is no property \`${text}\`; did you mean \`${other}\`?`);
+    }
+    return false;
+  }
+  for (let i = colon + 1; i < to; i++) if (css.pool.tokens[i].kind == Kind.Call && css.pool.tokens[i].name == word("var")) {
+    css.said.push({ prop: Prop.Later, value: nothing, important, name: at, from: colon + 1, to });
+    return true;
+  }
+  css.pool.at = colon + 1;
+  css.pool.end = to;
+  const first = css.said.length;
+  const right = expand(css.pool, css.known, text, css.said);
+  if (!right) complain(css, token.line, `\`${text}\` cannot be \`${source(css, colon + 1, to)}\``);
+  for (let i = first; i < css.said.length; i++) css.said[i].important = important;
+  return right;
+}
+
+function atRule(mut css: Css, at: i64, end: i64, parentFrom: i64, parentTo: i64, when: i64, layer: i64, inside: bool): i64 {
+  const token = css.pool.tokens[at];
+  const what = token.name;
+  const stop = find(css, at, end, SEMICOLON, CURLY, CURLY_END);
+  const blocky = stop < end && isMark(css.pool.tokens[stop], CURLY);
+  const close = blocky ? closing(css, stop, end) : stop;
+  const next = close + 1;
+  if (what == word("charset") || what == word("property") || what == word("font-feature-values") || what == word("starting-style")) return next;
+  if (what == word("layer")) {
+    let last = layer;
+    css.pool.at = at + 1;
+    css.pool.end = stop;
+    while (!done(css.pool)) {
+      let id = layer == UNLAYERED ? 0 : css.layers[layer];
+      const token = peek(css.pool);
+      if (token.kind != Kind.Name) break;
+      while (peek(css.pool).kind == Kind.Name) {
+        const part = peek(css.pool);
+        id = join(id, exact(css.pool.source.slice(part.from, part.to)));
+        css.pool.at += 1;
+        if (!isMark(peek(css.pool), 46)) break;
+        css.pool.at += 1;
+      }
+      last = -1;
+      for (let i = 0; i < css.layers.length; i++) if (css.layers[i] == id) last = i;
+      if (last < 0) { css.layers.push(id); last = css.layers.length - 1; }
+      if (!mark(css.pool, COMMA)) break;
+    }
+    if (!blocky) return next;
+    if (last == layer) { css.layers.push(join(at, 1)); last = css.layers.length - 1; }
+    inner(css, stop + 1, close, parentFrom, parentTo, when, last, inside);
+    return next;
+  }
+  if (what == word("media") || what == word("container")) {
+    css.whens.push({ about: what == word("media") ? About.Media : About.Container, from: at + 1, to: stop, outer: when });
+    if (what == word("container")) {
+      css.asksSize = true;
+      css.pool.at = at + 1;
+      css.pool.end = stop;
+      spaces(css.pool);
+      const first = peek(css.pool);
+      if (first.kind == Kind.Name && first.name != word("not")) { css.whens[css.whens.length - 1].name = exact(css.pool.source.slice(first.from, first.to)); css.whens[css.whens.length - 1].from = css.pool.at + 1; }
+    }
+    inner(css, stop + 1, close, parentFrom, parentTo, css.whens.length - 1, layer, inside);
+    return next;
+  }
+  if (what == word("supports")) {
+    if (supports(css, at + 1, stop)) inner(css, stop + 1, close, parentFrom, parentTo, when, layer, inside);
+    return next;
+  }
+  if (what == word("keyframes") || what == word("-webkit-keyframes")) {
+    css.pool.at = at + 1;
+    css.pool.end = stop;
+    spaces(css.pool);
+    const name = peek(css.pool);
+    keyframes(css, exact(css.pool.source.slice(name.from, name.to)), stop + 1, close);
+    return next;
+  }
+  complain(css, token.line, `\`@${css.pool.source.slice(token.from, token.to)}\` is not supported`);
+  return next;
+}
+
+function inner(mut css: Css, from: i64, end: i64, parentFrom: i64, parentTo: i64, when: i64, layer: i64, inside: bool) {
+  if (inside) { block(css, from, end, copied(css, parentFrom, parentTo), css.selectors.length, when, layer); return; }
+  let at = from;
+  while (at < end) at = statement(css, at, end, parentFrom, parentTo, when, layer, false);
+}
+/// The same selectors again, for another rule.
+function copied(mut css: Css, from: i64, to: i64): i64 {
+  const first = css.selectors.length;
+  for (let i = from; i < to; i++) { const other = css.selectors[i]; css.selectors.push({ from: other.from, to: other.to, weight: other.weight }); }
+  return first;
+}
+
+function keyframes(mut css: Css, name: i64, from: i64, end: i64) {
+  const first = css.frames.length;
+  let at = from;
+  let list: Frame[] = [];
+  while (at < end) {
+    const open = find(css, at, end, CURLY, CURLY, CURLY);
+    if (open >= end) break;
+    const close = closing(css, open, end);
+    const start = css.said.length;
+    let i = open + 1;
+    while (i < close) {
+      while (i < close && (css.pool.tokens[i].kind == Kind.Space || isMark(css.pool.tokens[i], SEMICOLON))) i += 1;
+      if (i >= close) break;
+      const to = find(css, i, close, SEMICOLON, SEMICOLON, SEMICOLON);
+      declaration(css, i, to);
+      i = to + 1;
+    }
+    css.pool.at = at;
+    css.pool.end = open;
+    while (!done(css.pool)) {
+      const token = peek(css.pool);
+      css.pool.at += 1;
+      const place = token.kind == Kind.Percent ? token.value / 100.0 : token.name == word("to") ? 1.0 : 0.0;
+      list.push({ at: place, from: start, to: css.said.length });
+      if (!mark(css.pool, COMMA)) break;
+    }
+    at = close + 1;
+  }
+  list.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
+  for (const frame of list) css.frames.push(frame);
+  // The last one with a name counts.
+  for (let i = 0; i < css.motions.length; i++) if (css.motions[i].name == name) { css.motions[i].from = first; css.motions[i].to = css.frames.length; return; }
+  css.motions.push({ name, from: first, to: css.frames.length });
+}
+
+/// `(display: grid) and (not (color: x))`
+function supports(mut css: Css, from: i64, end: i64): bool {
+  let at = from;
+  let result = true;
+  let any = false;
+  let not = false;
+  let or = false;
+  while (at < end) {
+    const token = css.pool.tokens[at];
+    if (token.kind == Kind.Name) { if (token.name == word("not")) not = true; if (token.name == word("or")) or = true; if (token.name == word("and")) or = false; at += 1; continue; }
+    if (token.kind != Kind.Call && !isMark(token, ROUND)) { at += 1; continue; }
+    const close = find(css, at + 1, end, CLOSE, CLOSE, CLOSE);
+    let right = false;
+    let first = at + 1;
+    while (first < close && css.pool.tokens[first].kind == Kind.Space) first += 1;
+    if (token.kind == Kind.Call) right = token.name == word("selector") && selectors(css, at + 1, close, 0, 0, false, false) >= 0;
+    else if (isMark(css.pool.tokens[first], ROUND) || css.pool.tokens[first].name == word("not")) right = supports(css, first, close);
+    else {
+      const [said, complaints] = [css.said.length, css.complaints.length];
+      right = declaration(css, first, close);
+      while (css.said.length > said) css.said.pop();
+      while (css.complaints.length > complaints) css.complaints.pop();
+    }
+    if (not) right = !right;
+    result = !any ? right : or ? result || right : result && right;
+    any = true;
+    not = false;
+    at = close + 1;
+  }
+  return result;
+}
+
+// ---- selectors ----
+
+/// Reads selectors with `,` between them, and returns the first one, or -1 if one of them is wrong. The others come right
+/// after it. Those in brackets, such as in `:not()`, come before.
+function selectors(mut css: Css, from: i64, end: i64, parentFrom: i64, parentTo: i64, nested: bool, relative: bool): i64 {
+  let list: Selector[] = [];
+  let at = from;
+  while (at <= end) {
+    const stop = find(css, at, end, COMMA, COMMA, COMMA);
+    const made = selector(css, at, stop, parentFrom, parentTo, nested, relative);
+    if (made == null) return -1;
+    list.push(made);
+    at = stop + 1;
+    if (stop >= end) break;
+  }
+  if (list.length == 0) return -1;
+  for (const each of list) css.selectors.push(each);
+  return css.selectors.length - list.length;
+}
+
+const SPACE = 32;
+const CHILD = 62;
+const NEXT = 43;
+const LATER = 126;
+
+function selector(mut css: Css, from: i64, end: i64, parentFrom: i64, parentTo: i64, nested: bool, relative: bool): Selector | null {
+  let parts: Part[] = [];
+  let weight = 0;
+  let link = 0;
+  let at = from;
+  let named = false;
+  // A nested one is for something inside of the rule around it, unless it says `&` itself.
+  let own = false;
+  for (let i = from; i < end; i++) if (isMark(css.pool.tokens[i], 38)) own = true;
+  const under = (): Test => { return { ask: Ask.Is, from: parentFrom, to: parentTo }; };
+  if (nested && !own || relative && link == 0) {
+    if (nested) {
+      css.tests.push(under());
+      parts.push({ testFrom: css.tests.length - 1, testTo: css.tests.length });
+      weight = heaviest(css, parentFrom, parentTo);
+    } else {
+      css.tests.push({ ask: Ask.Anchor });
+      parts.push({ testFrom: css.tests.length - 1, testTo: css.tests.length });
+    }
+    link = SPACE;
+    named = true;
+  }
+  while (at < end) {
+    let gap = false;
+    while (at < end && css.pool.tokens[at].kind == Kind.Space) { at += 1; gap = true; }
+    if (at >= end) break;
+    const token = css.pool.tokens[at];
+    if (token.kind == Kind.Mark && (token.name == CHILD || token.name == NEXT || token.name == LATER)) {
+      if (!named) return null;
+      link = token.name;
+      at += 1;
+      while (at < end && css.pool.tokens[at].kind == Kind.Space) at += 1;
+      if (at >= end) return null;
+    } else if (gap && link == 0) link = SPACE;
+    if (!named) link = 0;
+    if (named && link == 0) return null;
+    // One part: everything up to the next space or link.
+    let types = ALL;
+    let id = 0;
+    let classes: i64[] = [];
+    let tests: Test[] = [];
+    const start = at;
+    while (at < end) {
+      const token = css.pool.tokens[at];
+      if (token.kind == Kind.Name && at == start) {
+        const type = css.types.get(token.name);
+        types = type ?? 0;
+        weight += 1;
+        at += 1;
+        continue;
+      }
+      if (token.kind == Kind.Mark && token.name == 42 && at == start) { at += 1; continue; }
+      if (token.kind == Kind.Mark && token.name == 38) {
+        if (parentTo > parentFrom) { tests.push(under()); weight += heaviest(css, parentFrom, parentTo); }
+        else tests.push({ ask: Ask.Root });
+        at += 1;
+        continue;
+      }
+      if (token.kind == Kind.Hash) { id = exact(css.pool.source.slice(token.from, token.to)); weight += 1 << 32; at += 1; continue; }
+      if (isMark(token, 46) && at + 1 < end && css.pool.tokens[at + 1].kind == Kind.Name) {
+        const name = css.pool.tokens[at + 1];
+        classes.push(exact(css.pool.source.slice(name.from, name.to)));
+        weight += 1 << 16;
+        at += 2;
+        continue;
+      }
+      if (isMark(token, SQUARE)) {
+        const close = find(css, at + 1, end, SQUARE_END, SQUARE_END, SQUARE_END);
+        if (close >= end) return null;
+        tests.push(attribute(css, at + 1, close));
+        weight += 1 << 16;
+        at = close + 1;
+        continue;
+      }
+      if (isMark(token, COLON)) {
+        const [next, heavy] = pseudo(css, at + 1, end, parentFrom, parentTo, tests);
+        if (next < 0) return null;
+        weight += heavy;
+        at = next;
+        continue;
+      }
+      break;
+    }
+    if (at == start) return null;
+    named = true;
+    const classFrom = css.classes.length;
+    for (const name of classes) css.classes.push(name);
+    const testFrom = css.tests.length;
+    for (const test of tests) css.tests.push(test);
+    parts.push({ link, types, id, classFrom, classTo: css.classes.length, testFrom, testTo: css.tests.length });
+    if (link == NEXT || link == LATER) css.asksBefore = true;
+    link = 0;
+  }
+  if (parts.length == 0) return null;
+  const first = css.parts.length;
+  // The part that a node has to fit first is the last one. Its link says how to find the next.
+  for (let i = parts.length - 1; i >= 0; i--) css.parts.push(parts[i]);
+  return { from: first, to: css.parts.length, weight };
+}
+
+function heaviest(css: Css, from: i64, to: i64): i64 {
+  let most = 0;
+  for (let i = from; i < to; i++) if (css.selectors[i].weight > most) most = css.selectors[i].weight;
+  return most;
+}
+
+/// ponytail: nodes have no attributes, so only those are known that say what a class for states would: the others never fit.
+function attribute(mut css: Css, from: i64, to: i64): Test {
+  const name = css.pool.tokens[from].name;
+  if (name == word("disabled") || name == word("aria-disabled")) { css.asksState |= DISABLED; return { ask: Ask.State, a: DISABLED }; }
+  if (name == word("checked") || name == word("aria-checked") || name == word("aria-selected") || name == word("selected")) { css.asksState |= CHECKED; return { ask: Ask.State, a: CHECKED }; }
+  if (name == word("type")) {
+    for (let i = from + 1; i < to; i++) {
+      const token = css.pool.tokens[i];
+      if (token.kind != Kind.Name && token.kind != Kind.Text) continue;
+      const type = word(css.pool.source.slice(token.from, token.to));
+      return { ask: Ask.Is, a: type == word("checkbox") ? CHECKBOXES : type == word("radio") ? RADIOS : type == word("range") ? SLIDERS : type == word("text") || type == word("search") ? INPUTS : type == word("button") || type == word("submit") ? BUTTONS : 0, from: -1 };
+    }
+  }
+  return { ask: Ask.Never };
+}
+
+/// What comes after a `:`. Returns the next token and how much it weighs, or -1.
+function pseudo(mut css: Css, from: i64, end: i64, parentFrom: i64, parentTo: i64, mut tests: Test[]): [i64, i64] {
+  const wrong: [i64, i64] = [-1, 0];
+  if (from >= end) return wrong;
+  const token = css.pool.tokens[from];
+  const heavy = 1 << 16;
+  const next = from + 1;
+  // `::before` and the like are parts that windows do not have.
+  if (isMark(token, COLON)) {
+    const part = next < end ? css.pool.tokens[next] : token;
+    complain(css, token.line, `\`::${css.pool.source.slice(part.from, part.to)}\` is not supported`);
+    tests.push({ ask: Ask.Never });
+    if (part.kind == Kind.Call) return [find(css, next + 1, end, CLOSE, CLOSE, CLOSE) + 1, 1];
+    return [next + 1, 1];
+  }
+  if (token.kind == Kind.Name) {
+    const at = token.name;
+    let bit = 0;
+    if (at == word("hover")) bit = HOVER;
+    else if (at == word("active")) bit = ACTIVE;
+    else if (at == word("focus")) bit = FOCUS;
+    else if (at == word("focus-visible")) bit = FOCUS_VISIBLE;
+    else if (at == word("focus-within")) bit = FOCUS_WITHIN;
+    else if (at == word("disabled")) bit = DISABLED;
+    else if (at == word("checked") || at == word("selected") || at == word("indeterminate")) bit = CHECKED;
+    else if (at == word("placeholder-shown")) bit = PLACEHOLDER;
+    else if (at == word("last-child")) { bit = LAST; css.asksEnd = true; }
+    else if (at == word("last-of-type")) { bit = LAST_OF_TYPE; css.asksEnd = true; }
+    else if (at == word("empty")) { bit = EMPTY; css.asksEnd = true; }
+    if (bit != 0) { css.asksState |= bit; tests.push({ ask: Ask.State, a: bit }); return [next, heavy]; }
+    if (at == word("enabled")) { css.asksState |= DISABLED; tests.push({ ask: Ask.State, b: DISABLED }); return [next, heavy]; }
+    if (at == word("root")) { tests.push({ ask: Ask.Root }); return [next, heavy]; }
+    if (at == word("scope")) { tests.push({ ask: Ask.Root }); return [next, heavy]; }
+    if (at == word("first-child")) { css.asksPlace = true; tests.push({ ask: Ask.First }); return [next, heavy]; }
+    if (at == word("first-of-type")) { css.asksPlace = true; tests.push({ ask: Ask.FirstOfType }); return [next, heavy]; }
+    if (at == word("only-child")) { css.asksPlace = true; css.asksEnd = true; css.asksState |= LAST; tests.push({ ask: Ask.First }); tests.push({ ask: Ask.State, a: LAST }); return [next, heavy]; }
+    if (at == word("only-of-type")) { css.asksPlace = true; css.asksEnd = true; css.asksState |= LAST_OF_TYPE; tests.push({ ask: Ask.FirstOfType }); tests.push({ ask: Ask.State, a: LAST_OF_TYPE }); return [next, heavy]; }
+    if (at == word("link") || at == word("any-link") || at == word("visited") || at == word("target") || at == word("before") || at == word("after") || at == word("invalid") || at == word("valid") || at == word("required") || at == word("read-only")) {
+      tests.push({ ask: Ask.Never });
+      return [next, heavy];
+    }
+    complain(css, token.line, `\`:${css.pool.source.slice(token.from, token.to)}\` is not supported`);
+    tests.push({ ask: Ask.Never });
+    return [next, heavy];
+  }
+  if (token.kind != Kind.Call) return wrong;
+  const close = find(css, next, end, CLOSE, CLOSE, CLOSE);
+  if (close >= end) return wrong;
+  const at = token.name;
+  if (at == word("is") || at == word("where") || at == word("not") || at == word("has") || at == word("matches")) {
+    const has = at == word("has");
+    const first = selectors(css, next, close, parentFrom, parentTo, false, has);
+    if (first < 0) return wrong;
+    if (has) css.asksHas = true;
+    tests.push({ ask: at == word("not") ? Ask.Not : has ? Ask.Has : Ask.Is, from: first, to: css.selectors.length });
+    return [close + 1, at == word("where") ? 0 : heaviest(css, first, css.selectors.length)];
+  }
+  if (at == word("nth-child") || at == word("nth-last-child") || at == word("nth-of-type") || at == word("nth-last-of-type")) {
+    const [a, b] = nth(css, next, close);
+    css.asksPlace = true;
+    const last = at == word("nth-last-child") || at == word("nth-last-of-type");
+    if (last) css.asksEnd = true;
+    tests.push({ ask: at == word("nth-child") ? Ask.Nth : at == word("nth-last-child") ? Ask.NthLast : at == word("nth-of-type") ? Ask.NthOfType : Ask.NthLastOfType, a, b });
+    return [close + 1, heavy];
+  }
+  complain(css, token.line, `\`:${css.pool.source.slice(token.from, token.to)}()\` is not supported`);
+  tests.push({ ask: Ask.Never });
+  return [close + 1, heavy];
+}
+
+/// `odd`, `even`, `3`, `2n + 1` or `-n+3`: each `a`th one from the `b`th on. The text is easier to read than its tokens.
+function nth(css: Css, from: i64, to: i64): [i64, i64] {
+  const text = source(css, from, to).replaceAll(" ", "");
+  if (text == "odd") return [2, 1];
+  if (text == "even") return [2, 0];
+  const n = text.indexOf("n") ?? text.indexOf("N") ?? -1;
+  if (n < 0) return [0, parseInt(text) ?? 0];
+  const many = text.slice(0, n);
+  const more = text.slice(n + 1, text.length).replaceAll("+", "");
+  return [many == "" || many == "+" ? 1 : many == "-" ? -1 : parseInt(many.replaceAll("+", "")) ?? 0, more == "" ? 0 : parseInt(more) ?? 0];
+}
+
+// ---- which rules are for a node ----
+
+/// Sorts all selectors with a rule by the rarest thing that they ask for.
+function index(mut css: Css) {
+  css.buckets.clear();
+  css.chain.clear();
+  css.chained.clear();
+  for (let i = 0; i < css.selectors.length; i++) {
+    const own = css.selectors[i];
+    if (own.rule < 0) continue;
+    const part = css.parts[own.from];
+    if (part.id != 0) hang(css, join(part.id, 1), i);
+    else if (part.classTo > part.classFrom) hang(css, join(css.classes[part.classTo - 1], 2), i);
+    else if (part.types == ALL) hang(css, 0, i);
+    else for (let bit = 1; bit <= ALL; bit <<= 1) if ((part.types & bit) != 0) hang(css, bit, i);
+  }
+}
+function hang(mut css: Css, key: i64, selector: i64) {
+  css.chain.push(css.buckets.get(key) ?? -1);
+  css.chained.push(selector);
+  css.buckets.set(key, css.chain.length - 1);
+}
+
+/// What is known about the tree that a node is in, and the node that `:has()` is about.
+export struct Seen { nodes: Ptr<Known>, names: Ptr<i64>, parents: Ptr<i64>, anchor: i64 = -1 }
+
+/// The declarations for a node, in the order in which they count. `at` is its number, and everything before it is known.
+export function rulesFor(mut css: Css, seen: Seen, at: i64): i64 {
+  unsafe {
+    const own = seen.nodes[at];
+    // What depends on more than the key has to be found out anew, but it is mostly the same rules.
+    const depends = css.asksSize || css.asksHas;
+    const known = depends ? null : css.founds.get(own.key);
+    if (known != null) return known;
+    let list: i64[] = [];
+    collect(css, seen, at, 0, list);
+    collect(css, seen, at, own.type, list);
+    if (own.id != 0) collect(css, seen, at, join(own.id, 1), list);
+    for (let i = own.classFrom; i < own.classTo; i++) collect(css, seen, at, join(seen.names[i], 2), list);
+    const rank = (i: i64): i64 => css.rules[css.selectors[i].rule].layer;
+    list.sort((a, b) => rank(a) != rank(b) ? rank(a) - rank(b) : order(css, a, b));
+    let all = 7;
+    for (const each of list) all = join(all, each);
+    const same = css.founds.get(all);
+    if (same != null) { if (!depends) css.founds.set(own.key, same); return same; }
+    const from = css.order.length;
+    let made: Found = { from, middle: from, to: from, custom: false, slow: false, disabled: false };
+    let last = -1;
+    for (const each of list) {
+      const rule = css.rules[css.selectors[each].rule];
+      if (css.selectors[each].rule == last) continue;
+      last = css.selectors[each].rule;
+      for (let i = rule.from; i < rule.to; i++) if (!css.said[i].important) { css.order.push(i); if (css.said[i].prop == Prop.Custom) made.custom = true; }
+      if (asksDisabled(css, each)) made.disabled = true;
+    }
+    made.middle = css.order.length;
+    // What is important in the first layer counts more than in later ones.
+    list.sort((a, b) => rank(a) != rank(b) ? rank(b) - rank(a) : order(css, a, b));
+    last = -1;
+    for (const each of list) {
+      const rule = css.rules[css.selectors[each].rule];
+      if (css.selectors[each].rule == last) continue;
+      last = css.selectors[each].rule;
+      for (let i = rule.from; i < rule.to; i++) if (css.said[i].important) { css.order.push(i); if (css.said[i].prop == Prop.Custom) made.custom = true; }
+    }
+    made.to = css.order.length;
+    css.found.push(made);
+    css.founds.set(all, css.found.length - 1);
+    if (!depends) css.founds.set(own.key, css.found.length - 1);
+    return css.found.length - 1;
+  }
+}
+
+/// Below 0 if the first selector counts less: it weighs less, or it comes first.
+function order(css: Css, a: i64, b: i64): i64 {
+  const [x, y] = [css.selectors[a].weight, css.selectors[b].weight];
+  return x != y ? (x < y ? -1 : 1) : css.selectors[a].rule - css.selectors[b].rule;
+}
+
+function asksDisabled(css: Css, selector: i64): bool {
+  const part = css.parts[css.selectors[selector].from];
+  for (let i = part.testFrom; i < part.testTo; i++) if (css.tests[i].ask == Ask.State && css.tests[i].a == DISABLED) return true;
+  return false;
+}
+
+function collect(mut css: Css, seen: Seen, at: i64, key: i64, mut list: i64[]) {
+  let link = css.buckets.get(key) ?? -1;
+  while (link >= 0) {
+    const selector = css.chained[link];
+    link = css.chain[link];
+    const rule = css.rules[css.selectors[selector].rule];
+    if (!css.sheets[rule.sheet].on || !holds(css, seen, at, rule.when) || !fits(css, seen, at, selector)) continue;
+    if (!list.includes(selector)) list.push(selector);
+  }
+}
+
+function fits(css: Css, seen: Seen, at: i64, selector: i64): bool {
+  const own = css.selectors[selector];
+  return partFits(css, seen, at, css.parts[own.from]) && restFits(css, seen, at, own.from, own.to);
+}
+
+/// Whether the parts to the left of one fit, if that fits the node `at`.
+function restFits(css: Css, seen: Seen, at: i64, part: i64, end: i64): bool {
+  if (part + 1 >= end) return true;
+  const next = css.parts[part + 1];
+  unsafe {
+    switch (css.parts[part].link) {
+      case CHILD: {
+        const parent = seen.parents[at];
+        return parent >= 0 && partFits(css, seen, parent, next) && restFits(css, seen, parent, part + 1, end);
+      }
+      case NEXT: {
+        const before = seen.nodes[at].before;
+        return before >= 0 && partFits(css, seen, before, next) && restFits(css, seen, before, part + 1, end);
+      }
+      case LATER: {
+        for (let other = seen.nodes[at].before; other >= 0; other = seen.nodes[other].before) if (partFits(css, seen, other, next) && restFits(css, seen, other, part + 1, end)) return true;
+        return false;
+      }
+      default: {
+        for (let other = seen.parents[at]; other >= 0; other = seen.parents[other]) if (partFits(css, seen, other, next) && restFits(css, seen, other, part + 1, end)) return true;
+        return false;
+      }
+    }
+  }
+}
+
+function partFits(css: Css, seen: Seen, at: i64, part: Part): bool {
+  unsafe {
+    const own = seen.nodes[at];
+    if ((part.types & own.type) == 0 || part.id != 0 && part.id != own.id) return false;
+    for (let i = part.classFrom; i < part.classTo; i++) {
+      let found = false;
+      for (let j = own.classFrom; j < own.classTo; j++) if (seen.names[j] == css.classes[i]) found = true;
+      if (!found) return false;
+    }
+    for (let i = part.testFrom; i < part.testTo; i++) if (!passes(css, seen, at, css.tests[i])) return false;
+    return true;
+  }
+}
+
+function passes(css: Css, seen: Seen, at: i64, test: Test): bool {
+  unsafe {
+    const own = seen.nodes[at];
+    const inLine = (n: i64): bool => test.a == 0 ? n == test.b : (n - test.b) % test.a == 0 && (n - test.b) / test.a >= 0;
+    switch (test.ask) {
+      case Ask.State: return (own.state & test.a) == test.a && (own.state & test.b) == 0;
+      case Ask.First: return own.place == 0;
+      case Ask.FirstOfType: return own.placeOfType == 0;
+      case Ask.Nth: return inLine(own.place + 1);
+      case Ask.NthOfType: return inLine(own.placeOfType + 1);
+      case Ask.NthLast: return inLine(own.after + 1);
+      case Ask.NthLastOfType: return inLine(own.afterOfType + 1);
+      case Ask.Root: return at == 0;
+      case Ask.Never: return false;
+      case Ask.Is: {
+        if (test.from < 0) return (own.type & test.a) != 0;
+        for (let i = test.from; i < test.to; i++) if (fits(css, seen, at, i)) return true;
+        return false;
+      }
+      case Ask.Not: {
+        for (let i = test.from; i < test.to; i++) if (fits(css, seen, at, i)) return false;
+        return true;
+      }
+      case Ask.Anchor: return at == seen.anchor;
+      case Ask.Has: {
+        // Something in it, or after it.
+        const inside: Seen = { nodes: seen.nodes, names: seen.names, parents: seen.parents, anchor: at };
+        const parent = seen.parents[at];
+        for (let i = test.from; i < test.to; i++) {
+          const link = css.parts[css.selectors[i].to - 2].link;
+          const later = link == NEXT || link == LATER;
+          const to = later && parent >= 0 ? seen.nodes[parent].end : own.end;
+          for (let node = later ? own.end : at + 1; node < to; node++) if (fits(css, inside, node, i)) return true;
+        }
+        return false;
+      }
+    }
+  }
+}
+
+// ---- when rules count ----
+
+/// Finds out anew what `@media` says about the window.
+export function judge(mut css: Css) {
+  for (let i = 0; i < css.whens.length; i++) if (css.whens[i].about == About.Media) {
+    const now = asked(css, css.whens[i].from, css.whens[i].to, css.width, css.height);
+    if (now != css.whens[i].on) { css.whens[i].on = now; css.founds.clear(); }
+  }
+}
+
+function holds(mut css: Css, seen: Seen, at: i64, when: i64): bool {
+  let i = when;
+  while (i >= 0) {
+    const own = css.whens[i];
+    if (own.about == About.Media) { if (!own.on) return false; }
+    else {
+      unsafe {
+        let other = seen.parents[at];
+        while (other >= 0 && !(seen.nodes[other].container != NORMAL && (own.name == 0 || seen.nodes[other].containerName == own.name))) other = seen.parents[other];
+        if (other < 0 || !asked(css, own.from, own.to, seen.nodes[other].lastWidth, seen.nodes[other].lastHeight)) return false;
+      }
+    }
+    i = css.whens[i].outer;
+  }
+  return true;
+}
+
+function asked(mut css: Css, from: i64, to: i64, width: f64, height: f64): bool {
+  css.pool.at = from;
+  css.pool.end = to;
+  css.boxWidth = width;
+  css.boxHeight = height;
+  if (done(css.pool)) return true;
+  let any = false;
+  while (true) {
+    if (query(css)) any = true;
+    // What could not be read is no, up to the next one.
+    while (!done(css.pool) && !isMark(peek(css.pool), COMMA)) css.pool.at += 1;
+    if (!mark(css.pool, COMMA)) return any;
+  }
+  return any;
+}
+
+function query(mut css: Css): bool {
+  const not = says(css.pool, word("not"));
+  says(css.pool, word("only"));
+  let right = true;
+  spaces(css.pool);
+  if (peek(css.pool).kind == Kind.Name) {
+    const type = name(css.pool);
+    right = type == word("all") || type == word("screen");
+    while (says(css.pool, word("and"))) if (!condition(css)) right = false;
+    return right != not;
+  }
+  right = condition(css) != not;
+  while (true) {
+    if (says(css.pool, word("and"))) { const next = condition(css); right = right && next; }
+    else if (says(css.pool, word("or"))) { const next = condition(css); right = right || next; }
+    else return right;
+  }
+  return right;
+}
+
+function condition(mut css: Css): bool {
+  if (says(css.pool, word("not"))) return !condition(css);
+  if (!mark(css.pool, ROUND)) return false;
+  spaces(css.pool);
+  let right = false;
+  if (isMark(peek(css.pool), ROUND) || peek(css.pool).name == word("not")) right = query(css);
+  else right = feature(css);
+  mark(css.pool, CLOSE);
+  return right;
+}
+
+function points(css: Css, value: Value): f64 {
+  const s = sumOf(css.pool, value);
+  return s.px + (s.em + s.rem) * 16.0 + s.vw * css.width + s.vh * css.height;
+}
+
+/// `min-width: 600px`, `width >= 600px`, `400px < width <= 700px`, or `hover`.
+function feature(mut css: Css): bool {
+  let low = -1.0e30;
+  let high = 1.0e30;
+  let lowOut = false;
+  let highOut = false;
+  const before = quantity(css);
+  let sign = 0;
+  if (before != null) sign = comparison(css);
+  let id = name(css.pool);
+  if (id == 0) return false;
+  if (before != null) {
+    // The number is on the left, so `<` means that the window is larger.
+    if (sign == 1 || sign == 2) { low = before; lowOut = sign == 1; }
+    else if (sign == 3 || sign == 4) { high = before; highOut = sign == 3; }
+    else { low = before; high = before; }
+  }
+  if (mark(css.pool, COLON)) {
+    const text = peekName(css);
+    if (id == word("orientation")) { css.pool.at += 1; return (text == word("portrait")) == (css.boxHeight >= css.boxWidth); }
+    if (id == word("prefers-color-scheme")) { css.pool.at += 1; return (text == word("dark")) == css.dark; }
+    if (id == word("prefers-reduced-motion")) { css.pool.at += 1; return (text == word("reduce")) == css.still; }
+    if (id == word("prefers-contrast")) { css.pool.at += 1; return (text == word("more")) == css.contrast; }
+    if (id == word("hover") || id == word("any-hover")) { css.pool.at += 1; return text == word("hover"); }
+    if (id == word("pointer") || id == word("any-pointer")) { css.pool.at += 1; return text == word("fine"); }
+    if (id == word("display-mode")) { css.pool.at += 1; return text == word("standalone"); }
+    const n = quantity(css);
+    if (n == null) return false;
+    if (id == word("min-width")) { low = n; id = word("width"); }
+    else if (id == word("max-width")) { high = n; id = word("width"); }
+    else if (id == word("min-height")) { low = n; id = word("height"); }
+    else if (id == word("max-height")) { high = n; id = word("height"); }
+    else if (id == word("min-aspect-ratio")) { low = n; id = word("aspect-ratio"); }
+    else if (id == word("max-aspect-ratio")) { high = n; id = word("aspect-ratio"); }
+    else if (id == word("min-resolution")) { low = n; id = word("resolution"); }
+    else if (id == word("max-resolution")) { high = n; id = word("resolution"); }
+    else { low = n; high = n; }
+  } else {
+    const after = comparison(css);
+    if (after != 0) {
+      const n = quantity(css);
+      if (n == null) return false;
+      if (after == 1 || after == 2) { high = n; highOut = after == 1; }
+      else if (after == 3 || after == 4) { low = n; lowOut = after == 3; }
+      else { low = n; high = n; }
+    } else if (before == null) {
+      // Only its name: whether there is such a thing.
+      if (id == word("prefers-reduced-motion")) return css.still;
+      if (id == word("prefers-contrast")) return css.contrast;
+      return id == word("hover") || id == word("pointer") || id == word("color") || id == word("width") || id == word("height") || id == word("any-hover") || id == word("any-pointer") || id == word("prefers-color-scheme");
+    }
+  }
+  let own = 0.0;
+  if (id == word("width") || id == word("inline-size")) own = css.boxWidth;
+  else if (id == word("height") || id == word("block-size")) own = css.boxHeight;
+  else if (id == word("aspect-ratio")) own = css.boxWidth / max(css.boxHeight, 1.0);
+  else if (id == word("resolution") || id == word("-webkit-device-pixel-ratio")) own = css.scale;
+  else return false;
+  return (lowOut ? own > low : own >= low) && (highOut ? own < high : own <= high);
+}
+
+function peekName(mut css: Css): i64 { spaces(css.pool); const token = peek(css.pool); return token.kind == Kind.Name ? token.name : 0; }
+
+/// A length in points, a number, a ratio, or a resolution.
+function quantity(mut css: Css): f64 | null {
+  spaces(css.pool);
+  const token = peek(css.pool);
+  if (token.kind == Kind.Unit && (token.name == word("dppx") || token.name == word("x"))) { css.pool.at += 1; return token.value; }
+  if (token.kind == Kind.Unit && token.name == word("dpi")) { css.pool.at += 1; return token.value / 96.0; }
+  const size = length(css.pool);
+  if (size != null && token.kind != Kind.Number) return points(css, size);
+  if (size != null) return 0.0;
+  const n = number(css.pool);
+  if (n == null) return null;
+  if (mark(css.pool, 47)) return n / max(number(css.pool) ?? 1.0, 0.000001);
+  return n;
+}
+
+/// 1 for `<`, 2 for `<=`, 3 for `>`, 4 for `>=`, 5 for `=`, or 0.
+function comparison(mut css: Css): i64 {
+  if (mark(css.pool, 60)) return isMark(peek(css.pool), 61) && mark(css.pool, 61) ? 2 : 1;
+  if (mark(css.pool, 62)) return isMark(peek(css.pool), 61) && mark(css.pool, 61) ? 4 : 3;
+  return mark(css.pool, 61) ? 5 : 0;
+}
+
+// ---- names that begin with -- ----
+
+/// The scope of a node: that of its parent, with what the node says itself on top.
+export function scopeOf(mut css: Css, outer: i64, found: i64): i64 {
+  const key = join(join(outer, found), 3);
+  const known = css.scoped.get(key);
+  if (known != null) return known;
+  const from = css.bounds.length;
+  const list = css.found[found];
+  for (let i = list.from; i < list.to; i++) {
+    const said = css.said[css.order[i]];
+    if (said.prop == Prop.Custom) css.bounds.push({ name: said.name, from: said.from, to: said.to });
+  }
+  css.scopes.push({ outer, from, to: css.bounds.length });
+  css.scoped.set(key, css.scopes.length - 1);
+  return css.scopes.length - 1;
+}
+
+/// The same for an inline style.
+export function scopeOfSpan(mut css: Css, outer: i64, span: i64): i64 {
+  const list = css.spans[span];
+  let any = false;
+  for (let i = list.from; i < list.to; i++) if (css.said[i].prop == Prop.Custom) any = true;
+  if (!any) return outer;
+  const key = join(join(outer, span), 6);
+  const known = css.scoped.get(key);
+  if (known != null) return known;
+  const from = css.bounds.length;
+  for (let i = list.from; i < list.to; i++) {
+    const said = css.said[i];
+    if (said.prop == Prop.Custom) css.bounds.push({ name: said.name, from: said.from, to: said.to });
+  }
+  css.scopes.push({ outer, from, to: css.bounds.length });
+  css.scoped.set(key, css.scopes.length - 1);
+  return css.scopes.length - 1;
+}
+
+/// A scope with these names, whose values are texts. `key` is a number for all of them together.
+export function scopeWith(mut css: Css, outer: i64, key: i64, names: string[], values: string[]): i64 {
+  const whole = join(join(outer, key), 4);
+  const known = css.scoped.get(whole);
+  if (known != null) return known;
+  const from = css.bounds.length;
+  for (let i = 0; i < names.length; i++) {
+    const [first, end] = append(css.pool, values[i]);
+    css.bounds.push({ name: exact(names[i]), from: first, to: end });
+  }
+  css.scopes.push({ outer, from, to: css.bounds.length });
+  css.scoped.set(whole, css.scopes.length - 1);
+  return css.scopes.length - 1;
+}
+
+/// Where a name is bound in a scope, or -1. The last one in the innermost scope counts.
+export function boundTo(css: Css, scope: i64, name: i64): i64 {
+  for (let at = scope; at >= 0; at = css.scopes[at].outer) {
+    const own = css.scopes[at];
+    for (let i = own.to - 1; i >= own.from; i--) if (css.bounds[i].name == name) return i;
+  }
+  return -1;
+}
+
+/// The text of some tokens with everything in place of `var()`, or null if something is missing.
+export function filled(mut css: Css, from: i64, to: i64, scope: i64, deep: i64): string | null {
+  // A name that needs itself has no value.
+  if (deep > 32) return null;
+  let text = "";
+  let at = from;
+  while (at < to) {
+    const token = css.pool.tokens[at];
+    if (token.kind != Kind.Call || token.name != word("var")) {
+      const next = at + 1 < css.pool.tokens.length ? css.pool.tokens[at + 1].start : token.to;
+      text += css.pool.source.slice(token.start, at + 1 < to || next < token.to ? max2(next, token.to) : ending(css, at));
+      at += 1;
+      continue;
+    }
+    const close = find(css, at + 1, to, CLOSE, CLOSE, CLOSE);
+    const comma = find(css, at + 1, close, COMMA, COMMA, COMMA);
+    let id = at + 1;
+    while (id < close && css.pool.tokens[id].kind == Kind.Space) id += 1;
+    const name = css.pool.tokens[id];
+    const bound = boundTo(css, scope, exact(css.pool.source.slice(name.from, name.to)));
+    let value: string | null = null;
+    if (bound >= 0) { const [first, end] = [css.bounds[bound].from, css.bounds[bound].to]; value = filled(css, first, end, scope, deep + 1); }
+    if (value == null && comma < close) value = filled(css, comma + 1, close, scope, deep + 1);
+    if (value == null) return null;
+    text += value;
+    text += " ";
+    at = close + 1;
+  }
+  return text;
+}
+function max2(a: i64, b: i64): i64 { return a > b ? a : b; }
+/// The end of a token in the source, with what is around its name.
+function ending(css: Css, at: i64): i64 {
+  const token = css.pool.tokens[at];
+  if (token.kind == Kind.Text) return token.to + 1;
+  if (token.kind == Kind.Call) return token.to + 1;
+  return token.to;
+}
+
+/// What a declaration with `var()` says in a scope, as a place in `spans`.
+export function resolve(mut css: Css, said: i64, scope: i64): i64 {
+  const key = join(join(said, scope), 5);
+  const known = css.resolved.get(key);
+  if (known != null) return known;
+  const own = css.said[said];
+  const [from, to, at, important] = [own.from, own.to, own.name, own.important];
+  const first = css.said.length;
+  const text = filled(css, from, to, scope, 0);
+  if (text != null) {
+    const token = css.pool.tokens[at];
+    const name = css.pool.source.slice(token.from, token.to).clone();
+    const [start, end] = append(css.pool, text);
+    css.pool.at = start;
+    css.pool.end = end;
+    if (!expand(css.pool, css.known, name, css.said)) complain(css, token.line, `\`${name}\` cannot be \`${text.trim()}\``);
+  }
+  for (let i = first; i < css.said.length; i++) css.said[i].important = important;
+  css.spans.push({ name: 0, from: first, to: css.said.length });
+  css.resolved.set(key, css.spans.length - 1);
+  return css.spans.length - 1;
+}
+
+/// The declarations of an inline style, as a place in `spans`.
+export function inline(mut css: Css, text: string): i64 {
+  const key = exact(text);
+  const known = css.inline.get(key);
+  if (known != null) return known;
+  const [from, end] = append(css.pool, text);
+  const first = css.said.length;
+  let at = from;
+  while (at < end) {
+    while (at < end && (css.pool.tokens[at].kind == Kind.Space || isMark(css.pool.tokens[at], SEMICOLON))) at += 1;
+    if (at >= end) break;
+    const to = find(css, at, end, SEMICOLON, SEMICOLON, SEMICOLON);
+    declaration(css, at, to);
+    at = to + 1;
+  }
+  css.spans.push({ name: 0, from: first, to: css.said.length });
+  css.inline.set(key, css.spans.length - 1);
+  return css.spans.length - 1;
+}
+
+/// Forgets the sheets that a pass did not use, and everything that was made of texts that change, once it is a lot.
+export function sweep(mut css: Css, pass: i64) {
+  for (mut sheet of css.sheets) if (sheet.on && sheet.pass != pass) { sheet.on = false; css.founds.clear(); }
+}
