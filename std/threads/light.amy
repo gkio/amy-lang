@@ -398,7 +398,11 @@ function addLight(lights: Ptr<Lights>): bool {
       return false;
     }
     amy_store(__address(lights[0].last), light as i64);
+    amy_pause();
     amy_set(__address(lights[0].started), lights[0].started + 1);
+    // All others may have slept until now, and this one does not have to sleep before it calculates.
+    amy_settle();
+    endRest(lights);
     return true;
   }
 }
@@ -858,7 +862,7 @@ function sleepLight(light: Ptr<Light>) {
     light[0].called = false;
     unlock(light);
     amy_add(__address(lights[0].sleeping), -1);
-    if (amy_replace(__address(lights[0].resting), 1, 0) == 1) wakePoller(lights[0].events, lights[0].poller);
+    endRest(lights);
     amy_set(__address(light[0].looked), light[0].looked + 1);
     tell(light[0].events, count);
     tellTime(light);
@@ -947,7 +951,7 @@ function watchOver(lights: Ptr<Lights>): Ptr<u8> {
     let next = now() + pause;
     while (amy_load(__address(lights[0].stopping)) == 0) {
       if (!guards && allSleep(lights) && amy_load(__address(lights[0].guarded)) != 0) {
-        // Whoever wakes up says so first and then asks whether this rests. This does it the other way round.
+        // Whoever wakes up or starts a thread says so first and then asks whether this rests. This does it the other way round.
         amy_swap(__address(lights[0].resting), 1);
         if (allSleep(lights) && amy_load(__address(lights[0].stopping)) == 0) poll(lights[0].poller, lights[0].events, -1);
         amy_swap(__address(lights[0].resting), 0);
@@ -997,7 +1001,15 @@ function untilThen(next: i64, first: i64): i64 {
 }
 
 function allSleep(lights: Ptr<Lights>): bool {
-  unsafe { return amy_add(__address(lights[0].sleeping), 0) >= amy_peek(__address(lights[0].started)); }
+  unsafe {
+    amy_settle();
+    return amy_add(__address(lights[0].sleeping), 0) >= amy_peek(__address(lights[0].started));
+  }
+}
+
+/// Has the watcher go on if it rests. For whoever just made `allSleep` false.
+function endRest(lights: Ptr<Lights>) {
+  unsafe { if (amy_replace(__address(lights[0].resting), 1, 0) == 1) wakePoller(lights[0].events, lights[0].poller); }
 }
 
 // ---- waiting ----
