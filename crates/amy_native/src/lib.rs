@@ -325,6 +325,8 @@ helpers! {
     "amy_trailingZeros": |n| n.trailing_zeros().into();
     "amy_plainText": |text| count(text, is_plain);
     "amy_foresee": |n| n;
+    "amy_hide": |n| n;
+    "amy_keep": |value| value;
     "amy_spaces": |text| count(text, |byte| byte == b' ');
     "amy_arePlain": |a, b| [a, b].iter().all(|bytes| bytes.to_le_bytes().into_iter().all(is_plain)).into();
     "amy_matches": |one, two, a, b| {

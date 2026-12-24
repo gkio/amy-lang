@@ -175,6 +175,7 @@ for as long as the sound should last. `Sound` and `Voice` are what `add` and `pl
 - `"test"`: `test(name, t => { t.is(actual, expected); t.ok(condition) })`, see [tools.md](tools.md#tests).
 - `"tasks"`: `Group`, `sleep`, `checkCancelled`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
   `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Answer`: see [concurrency.md](concurrency.md).
+- `"bench"`: `compare("a", n => ..., "b", n => ...)` for `amy bench`, see [tools.md](tools.md#commands).
 - `"cleanup"`: `atEnd(data, action)` returns a `Cleanup` with `run()` and `disarm()`, see [language.md](language.md#panics).
 - `"system"`: `systemError("cannot open", path)` makes an `Error` right after a C function has failed, see [unsafe.md](unsafe.md).
 

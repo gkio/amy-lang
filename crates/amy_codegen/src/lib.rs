@@ -330,6 +330,9 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
     ("amy_calls", CALLS),
     ("amy_window", WINDOW),
+    // The assembly is empty, but LLVM does not look into it.
+    ("amy_hide", "define internal i64 @amy_hide(i64 %n) alwaysinline ATTRIBUTES {\n  %hidden = call i64 asm sideeffect \"\", \"=r,0\"(i64 %n)\n  ret i64 %hidden\n}\n"),
+    ("amy_keep", "define internal void @amy_keep(ptr %value) alwaysinline ATTRIBUTES {\n  call void asm sideeffect \"\", \"r,~{memory}\"(ptr %value)\n  ret void\n}\n"),
     ("amy_minimum", "declare double @llvm.minimum.f64(double, double)\ndefine internal double @amy_minimum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.minimum.f64(double %a, double %b)\n  ret double %n\n}\n"),
     ("amy_maximum", "declare double @llvm.maximum.f64(double, double)\ndefine internal double @amy_maximum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.maximum.f64(double %a, double %b)\n  ret double %n\n}\n"),
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
@@ -356,8 +359,8 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_setMine", SET_MINE),
 ];
 
-/// Those of them that are instructions for `amy_native`.
-const IN_MEMORY: [&str; 2] = ["amy_frame", "amy_calls"];
+/// Those of them that `amy_native` has itself.
+const IN_MEMORY: [&str; 4] = ["amy_frame", "amy_calls", "amy_hide", "amy_keep"];
 const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @amy_places() nounwind {\n  %places = call ptr @amy_unpack(ptr @amy.places)\n  ret ptr %places\n}\n";
 
 /// Goes on where another stack was left, and leaves this one the same way, until somebody comes back to it. Both are

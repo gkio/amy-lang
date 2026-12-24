@@ -24,6 +24,7 @@ const USAGE: &str = "usage:
   amy watch <file.amy> [args...]   run, and again whenever a file of the program changes. It compiles
                                    without optimizing, to start sooner
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
+  amy bench <file.amy> [args...]   say which of two functions is faster, for programs that import `bench`
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy ir <file.amy>                print the generated LLVM IR
   amy profile help                 say what a program spends time and memory on, as JSON for coding agents
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
         ["test"] => amy_test_runner::test(None, soon),
         ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
+        ["bench", file, ref rest @ ..] => amy_profiler::bench(file, rest),
         ["build", file] => build(file, mode, &PathBuf::from(file).with_extension("")).map(|()| ExitCode::SUCCESS),
         ["build", file, "-o", output] => build(file, mode, Path::new(output)).map(|()| ExitCode::SUCCESS),
         ["profile", ref rest @ ..] => Ok(amy_profiler::main(rest)),

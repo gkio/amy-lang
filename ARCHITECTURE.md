@@ -24,7 +24,7 @@ A crate uses only crates from lines below its own, which `cargo` makes sure of:
 | Crate | Job |
 | --- | --- |
 | `amy_cli` | the command `amy`, `amy watch`, and in `crates/amy_cli/tests/` all tests that run the command |
-| `amy_lsp`, `amy_profiler`, `amy_test_runner` | what `amy lsp`, `amy profile` and `amy test` do. They do not know each other |
+| `amy_lsp`, `amy_profiler`, `amy_test_runner` | what `amy lsp`, `amy profile` with `amy bench`, and `amy test` do. They do not know each other |
 | `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` |
 | `amy_driver` | reads files and their imports, runs the steps, calls `clang`, keeps built programs |
 | `amy_codegen` | typed tree to LLVM IR |

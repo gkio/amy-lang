@@ -1166,6 +1166,18 @@ device has 256 calls to catch up with. A sound is heard about 32 ms after `play`
 
 On Linux, building a program that calls `Audio.open` needs the package `libasound2-dev`, or `alsa-lib-devel` on Fedora.
 
+`"bench"` compares two functions, for `amy bench`: `compare(first, a, second, b)` takes a name and a function, twice. Each function
+gets a number and returns a result.
+
+- If the result is an `i64`, it is the number for the next call, which has to wait for it. Otherwise that is another number each
+  time.
+- LLVM cannot work out a result while it compiles, since it does not know the number, nor leave a result out. But what has no
+  part in the result can go. `amy bench` says so if nothing is left.
+- What a function needs is the median of up to 101 batches that take a millisecond or more. So it is an average over many calls,
+  and does not show that a few of them take longer.
+- On a Mac, `amy bench` counts cycles, which do not depend on what else runs. Elsewhere it measures time.
+- The answer goes to standard error. Less than 2 % counts as the same.
+
 `"http"`: a server for HTTP/1.1.
 
 ```ts

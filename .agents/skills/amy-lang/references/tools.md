@@ -13,6 +13,7 @@
 | `amy test [file or folder]` | runs `*.test.amy` |
 | `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |
 | `amy profile ...` | what takes time and memory, as JSON |
+| `amy bench app.amy` | which of two functions is faster, from a cycle on: `compare("a", n => ..., "b", n => ...)` of `"bench"` |
 | `amy ir file.amy` | LLVM IR, thousands of lines. Its status says whether the program compiles, without running it: `amy ir file.amy > /dev/null` |
 | `amy lsp` | a language server on standard input and output |
 

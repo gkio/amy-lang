@@ -1,0 +1,4 @@
+//! What Linux counts. `system.macos.amy` has the same function for macOS.
+
+/// Linux only tells with `perf_event_open`, which most containers and virtual machines do not offer. So the clock decides.
+export function cycles(): i64 { return 0; }

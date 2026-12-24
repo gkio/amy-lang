@@ -82,6 +82,7 @@ amy run hello.amy
 | `amy build file.amy -o out` | make an executable that needs nothing else |
 | `amy ir file.amy` | show the generated LLVM IR |
 | `amy profile run file.amy` | [say what is slow](#profiler) and which line causes it, as JSON for coding agents |
+| `amy bench file.amy` | [say which of two functions is faster](#which-of-two-is-faster), also if they take less than a nanosecond |
 | `amy lsp` | answer an editor while you type |
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks, and `--sanitize=thread` data races.
@@ -402,6 +403,26 @@ no more than that line. Nothing is kept on the disk, and there is nothing to con
 
 [SPEC.md](SPEC.md) describes the rest: generics, methods, `extend`, enums, `null`, arrow functions, and what goes
 to C and back.
+
+### Which of two is faster
+
+```ts
+import { compare } from "bench"
+
+const words = ["a", "list", "of", "words"]
+
+compare("join", n => words.join(" "), "template", n => `${words[0]} ${words[1]} ${words[2]} ${words[3]}`)
+```
+
+`amy bench file.amy` runs both millions of times in turns and says what a call of each needs, how much that varies, and how sure
+the difference is:
+
+```
+bench join and template words.amy:5:1
+  join      30.0 cycles a call, 9.89 ns (half of 101 batches of 131072 calls: 30.0 to 30.2)
+  template  23.0 cycles a call, 7.58 ns (half of 101 batches of 131072 calls: 23.0 to 23.1)
+  template needs 23.3 % less (-23.3 % to -23.3 %, 95 % sure)
+```
 
 ## Profiler
 

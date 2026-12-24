@@ -196,7 +196,7 @@ fn rows(trials: &[Vec<Used>; 2]) -> Vec<Value> {
 /// Compares two groups of numbers of which small ones are good. By their order only, since times are not distributed
 /// normally: the change is the median of all differences between the groups (Hodges and Lehmann), and its interval
 /// is the one that belongs to the test of Mann and Whitney.
-fn judge(mut a: Vec<f64>, mut b: Vec<f64>, threshold: f64) -> Value {
+pub fn judge(mut a: Vec<f64>, mut b: Vec<f64>, threshold: f64) -> Value {
     a.sort_by(f64::total_cmp);
     b.sort_by(f64::total_cmp);
     let mut differences: Vec<f64> = b.iter().flat_map(|b| a.iter().map(move |a| b - a)).collect();

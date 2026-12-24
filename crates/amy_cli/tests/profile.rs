@@ -959,3 +959,16 @@ fn looks_inside_of_calls() {
     let (load, _) = amy.ask(&["show", "latest", "--focus", "load"]);
     assert!(load["rows"][0]["total_share"].as_f64() > Some(0.8) && load["rows"][0]["self_share"].as_f64() < Some(0.1), "{load}");
 }
+
+#[test]
+fn compares_functions_that_take_a_cycle() {
+    let amy = Profiler::new("bench");
+    let output = Command::new(env!("CARGO_BIN_EXE_amy")).current_dir(env!("CARGO_MANIFEST_DIR")).env("XDG_CACHE_HOME", &amy.0).args(["bench", "tests/profile/additions.amy"]).output().unwrap();
+    let said = String::from_utf8(output.stderr).unwrap();
+    let [_, twice, equal, nothing] = said.split("bench ").collect::<Vec<_>>()[..] else { panic!("{said}") };
+    assert!(twice.contains("two needs") && twice.contains("% more"), "{said}");
+    // On a busy computer it can be unclear, but never wrong.
+    assert!(!equal.contains("% more") && !equal.contains("% less"), "{said}");
+    assert!(nothing.contains("nothing takes no longer than a function that does nothing") && !nothing.contains("two takes no longer"), "{said}");
+    assert_eq!((output.status.code(), &output.stdout[..]), (Some(0), &b"done\n"[..]));
+}
