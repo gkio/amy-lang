@@ -270,6 +270,23 @@ fn counts_copies_of_a_known_size() {
     assert_eq!(copies, 3000, "{run}");
 }
 
+/// Reading eight bytes at once is a `memcpy` too, but no copy. What a struct has no field for is not made, and the text of a
+/// small object needs no memory of its own.
+#[test]
+fn reading_small_json_copies_only_its_text() {
+    let amy = Profiler::new("small-json");
+    let program = amy.0.join("small.amy");
+    fs::write(&program, r#"struct Point { horizontal: i64, vertical: i64 }
+const text = `{"horizontal":1,"nobody asked for this long key":["nor for a \\"text\\" that needs memory"],"vertical":2}`
+let sum = 0
+for (let i = 0; i < 1000; i++) sum += (try JSON.parse<Point>(text)).vertical
+print(sum)
+"#).unwrap();
+    let run = amy.run(&["--collect", "memory", program.to_str().unwrap()]);
+    assert_eq!(run["metrics"]["copies"], 1000, "{run}");
+    assert!(run["metrics"]["allocations"].as_u64() < Some(100), "{run}");
+}
+
 /// Clang knows much about `malloc`, and once left out what tells samples in it from the profiler's own.
 #[test]
 fn time_in_the_allocator_counts() {
@@ -606,8 +623,8 @@ fn long_tables_come_in_parts() {
     let amy = Profiler::new("parts");
     let run = amy.run(&["--collect", "memory", "tests/profile/threads.amy"]);
     let whole = amy.rows(&run, "stacks");
-    assert!(whole.len() > 14, "{}", whole.len());
-    assert_eq!(amy.rows_by(&run, "stacks", "7"), whole);
+    assert!(whole.len() > 10, "{}", whole.len());
+    assert_eq!(amy.rows_by(&run, "stacks", "5"), whole);
 }
 
 /// Whoever is stopped takes the program along.

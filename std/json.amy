@@ -17,8 +17,9 @@ extern function amy_arePlain(a: u64, b: u64): bool;
 export struct JSON {
   /// The value written in `text`. The type that is wanted says what it has to look like.
   static parse<T>(text: string): T throws {
-    let json = Reader.new(text);
     unsafe {
+      let near: u8[512];
+      let json = Reader.new(text, __address(near[0]));
       let value: T = __zero();
       try value._readJson(mut json);
       try json.end();
@@ -36,6 +37,9 @@ export struct JSON {
 /// How deep objects and arrays can contain each other. Reading each takes some of the stack.
 const DEEPEST = 128;
 
+/// Up to this size, with the zeros, the copy of a text lies on the stack.
+const NEAR = 512;
+
 /// A text being read, and the position in it.
 ///
 /// It is a copy with 16 zeros at the end. No JSON contains a zero, so whatever is looked for there stops at the first
@@ -48,9 +52,9 @@ struct Reader {
   /// By how many spaces a line starts further to the right for each object or array around it, as far as is known.
   step: i64
 
-  static new(text: string): Reader {
+  static new(text: string, near: Ptr<u8>): Reader {
     unsafe {
-      const copy = malloc(text.length + 16);
+      const copy = text.length + 16 <= NEAR ? near : malloc(text.length + 16);
       if (copy == null) panic("out of memory");
       memcpy(copy, text._bytes._items, text.length);
       memset(__address(copy[text.length]), 0, 16);
@@ -58,7 +62,7 @@ struct Reader {
     }
   }
 
-  mut drop() { unsafe { free(this.text); } }
+  mut drop() { unsafe { if (this.length + 16 > NEAR) free(this.text); } }
 
   /// The next byte that is not part of a space or a comment.
   mut next(): u8 throws { return try this.nextAt(this.depth); }
@@ -206,6 +210,16 @@ struct Reader {
     return key;
   }
 
+  /// Goes over a key and the colon. Returns whether `takes` would have known it: no backslash, and no space before the colon.
+  mut skipKey(): bool throws {
+    if (try this.next() != "\"") throw this.unexpected("a key in double quotes");
+    const isPlain = try this.skipText();
+    unsafe { if (this.text[this.at] == ":") { this.at += 1; return isPlain; } }
+    if (try this.next() != ":") throw this.unexpected("`:`");
+    this.at += 1;
+    return false;
+  }
+
   mut string(): string throws {
     if (try this.next() != "\"") throw this.unexpected("a text in double quotes");
     unsafe {
@@ -216,6 +230,28 @@ struct Reader {
       while (this.text[this.at] != "\"") try this.escape(mut text);
       this.at += 1;
       return text;
+    }
+  }
+
+  /// Goes over a text that nobody asked for, without making it. What is wrong in it is still an error. Returns whether it has
+  /// no backslash.
+  mut skipText(): bool throws {
+    unsafe {
+      this.at += 1;
+      this.plain();
+      const isPlain = this.text[this.at] == "\"";
+      while (this.text[this.at] != "\"") {
+        if (this.text[this.at] != "\\") throw this.unexpected("`\"` at the end of a text");
+        const kind = this.text[this.at + 1];
+        if (kind == "u") try this.hex();
+        else {
+          if (!"\"\\/bfnrt".includes(__text(__address(this.text[this.at + 1]), 1))) throw this.unexpected("one of \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u");
+          this.at += 2;
+        }
+        this.plain();
+      }
+      this.at += 1;
+      return isPlain;
     }
   }
 
@@ -395,11 +431,11 @@ struct Reader {
     const first = try this.next();
     if (first == "{") {
       let open = try this.open("{", "}", "");
-      while (open) { try this.key(); try this.skip(); open = try this.another("}"); }
+      while (open) { try this.skipKey(); try this.skip(); open = try this.another("}"); }
     } else if (first == "[") {
       let open = try this.open("[", "]", "");
       while (open) { try this.skip(); open = try this.another("]"); }
-    } else if (first == "\"") try this.string();
+    } else if (first == "\"") try this.skipText();
     else if (first == "-" || first - 48 <= 9) try this.number();
     else if (!this.word("true") && !this.word("false") && !this.word("null")) throw this.unexpected("a value");
   }
@@ -785,9 +821,13 @@ extend<T> T {
       }
       if (json.at > start) continue;
       // An unknown key, or one written in an unusual way.
-      const name = try json.key();
-      i = 0;
-      for (const key in this) { if (name == key) known = i; i++; }
+      const isUnknown = try json.skipKey();
+      if (!isUnknown) {
+        json.at = start;
+        const name = try json.key();
+        i = 0;
+        for (const key in this) { if (name == key) known = i; i++; }
+      }
       if (known < 0) { try json.skip(); open = try json.another("}"); }
     }
     let i = 0;
