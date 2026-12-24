@@ -1,6 +1,6 @@
 //! Changes the spaces between the parts of a JSON text and nothing else: keys stay in their order, also those that occur
 //! twice, and texts and numbers stay as they were written.
-import { DEEPEST, byteAt, copyText, endOfPlain, problem, skipSpace, unexpected } from "./scan"
+import { DEEPEST, byteAt, copyText, endOfPlain, problem, skipLine, skipSpace, stepOf, unexpected } from "./scan"
 import { Formatted, SPARE, afterColon, copyKey, copyShort, memory, startLine, unfinished } from "./write"
 
 /// Every entry on a line of its own, two spaces further to the right than what contains it.
@@ -25,6 +25,7 @@ export function expandPart(text: string, start: i64, size: i64, mut closers: u8[
     // What ends the innermost one around `at`. `closers` has the others.
     closers.reserve(64)
     let closer = closers.pop() ?? 0
+    let step = 0
     const comma = start > 0 ? start : -1
     let at = start > 0 ? start : skipSpace(from, size, 0)
     while (true) {
@@ -35,7 +36,7 @@ export function expandPart(text: string, start: i64, size: i64, mut closers: u8[
         length += end - at
         at = end
       } else if (first == "{" || first == "[") {
-        const next = skipSpace(from, size, at + 1)
+        const next = skipLine(from, size, at + 1, step, closers.length + 1)
         if (closers.length == DEEPEST) throw problem(from, size, at, `more than ${DEEPEST} objects and arrays in each other`)
         out[length] = first
         // In ASCII, `}` is two after `{`, and `]` two after `[`.
@@ -47,6 +48,7 @@ export function expandPart(text: string, start: i64, size: i64, mut closers: u8[
           if (wanted > room) { room = done.grow(wanted); out = done.bytes }
           startLine(__address(out[length]), closers.length)
           length += 1 + closers.length * 2
+          if (step == 0) step = stepOf(from, size, at + 1, next, closers.length)
           at = next
           if (closer == "}") {
             const end = try copyKey(from, size, at, __address(out[length]))
@@ -66,7 +68,7 @@ export function expandPart(text: string, start: i64, size: i64, mut closers: u8[
       }
       // Here ended one.
       while (true) {
-        at = skipSpace(from, size, at)
+        at = skipLine(from, size, at, step, closers.length - 1)
         if (closer == 0 || at >= size) {
           if (at < size) throw unexpected(from, size, at, "nothing more")
           if (closer == 0) { out[length] = 10; length += 1 } else closers.push(closer)
@@ -80,7 +82,7 @@ export function expandPart(text: string, start: i64, size: i64, mut closers: u8[
           out[length] = next
           startLine(__address(out[length + 1]), closers.length)
           length += 2 + closers.length * 2
-          at = skipSpace(from, size, at + 1)
+          at = skipLine(from, size, at + 1, step, closers.length)
           if (closer == "}") {
             const end = try copyKey(from, size, at, __address(out[length]))
             length += end - at + 2

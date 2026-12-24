@@ -103,7 +103,7 @@ pub enum Callee {
 
 /// What the code generator offers as functions of C, since it takes special instructions. They do nothing that anybody else
 /// could notice.
-pub const SPECIAL_NAMES: [&str; 7] = ["amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
+pub const SPECIAL_NAMES: [&str; 8] = ["amy_foresee", "amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
 
 /// The primitives unsafe code is built on, applied to a type or a place.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -12,6 +12,9 @@ extern function amy_plainText(text: Ptr<u8>): i64
 /// How many of the 16 bytes at `text` are spaces in front of the first that is none.
 extern function amy_spaces(text: Ptr<u8>): i64
 extern function amy_trailingZeros(n: u64): i64
+/// The same number. The processor does not wait for it, but goes on with the one it expects from those before. That saves
+/// much time where numbers repeat, as the lengths of keys do, and costs a little where they are random.
+extern function amy_foresee(n: i64): i64
 
 /// How deep objects and arrays can contain each other. Each level makes every line inside of it longer, so a small text
 /// could fill the memory without a limit.
@@ -50,6 +53,31 @@ export function skipSpace(text: Ptr<u8>, size: i64, start: i64): i64 {
   return skipSpaces(text, size, start)
 }
 
+/// The same for places where a line break with `depth` times `step` spaces after it is likely.
+export function skipLine(text: Ptr<u8>, size: i64, start: i64, step: i64, depth: i64): i64 {
+  const byte = byteAt(text, size, start)
+  if (byte > " ") return start
+  if (byte == "\n" && hasIndent(text, size, start + 1, step * depth)) return start + 1 + step * depth
+  return skipSpace(text, size, start)
+}
+
+/// Whether a line starts with this many spaces, and not more. If so, the next part starts at a place that is known before
+/// the spaces are counted, and the processor need not wait for that.
+function hasIndent(text: Ptr<u8>, size: i64, start: i64, spaces: i64): bool {
+  const end = start + spaces
+  unsafe {
+    if (end + 16 > size || spaces > 32 || text[end] <= " ") return false
+    if (spaces <= 16) return amy_spaces(__address(text[start])) >= spaces
+    return amy_spaces(__address(text[start])) == 16 && amy_spaces(__address(text[end - 16])) == 16
+  }
+}
+
+/// How many spaces the lines of a text have for each level, if one that is `depth` levels deep starts at `at`, and the
+/// last thing before it ends at `start`.
+export function stepOf(text: Ptr<u8>, size: i64, start: i64, at: i64, depth: i64): i64 {
+  return byteAt(text, size, start) == "\n" ? (at - start - 1) / depth : 0
+}
+
 function afterOne(text: Ptr<u8>, size: i64, at: i64): i64 {
   const byte = byteAt(text, size, at)
   return byte == " " || byte == "\n" || byte == "\r" || byte == "\t" ? at + 1 : at
@@ -71,8 +99,9 @@ function skipSpaces(text: Ptr<u8>, size: i64, start: i64): i64 {
 /// Where something starts, and how many lines end in the spaces before it.
 export struct Gap { at: i64, breaks: i64 }
 
-/// The same as `skipSpace`, for spaces whose line breaks matter.
-export function skipLines(text: Ptr<u8>, size: i64, start: i64): Gap {
+/// The same as `skipLine`, for spaces whose line breaks matter.
+export function skipLines(text: Ptr<u8>, size: i64, start: i64, step: i64, depth: i64): Gap {
+  if (byteAt(text, size, start) == "\n" && hasIndent(text, size, start + 1, step * depth)) return { at: start + 1 + step * depth, breaks: 1 }
   let at = start
   let breaks = 0
   while (true) {
@@ -156,7 +185,7 @@ export function copyText(text: Ptr<u8>, size: i64, start: i64, to: Ptr<u8>): i64
         all |= a | b
         memcpy(__address(to[at - start]), __address(text[at]), 16)
         plain = amy_plainText(__address(text[at]))
-        at += plain
+        at += amy_foresee(plain)
       }
       const byte = byteAt(text, size, at)
       to[at - start] = byte

@@ -11,12 +11,13 @@
 //! Each one is written on one line at first. If that does not work, what was written is forgotten, and it is started
 //! again with a line for each entry. No more than a line is lost by that. In the worst case, half as many objects and
 //! arrays as the line has columns contain each other, and then a text in the innermost is read that many times.
-import { DEEPEST, byteAt, copyText, eightBytes, endOfPlain, isDigit, problem, skipLines, skipSpace, unexpected } from "./scan"
+import { DEEPEST, byteAt, copyText, eightBytes, endOfPlain, isDigit, problem, skipLine, skipLines, skipSpace, stepOf, unexpected } from "./scan"
 import { Columns, widthOf } from "./widths"
 import { Formatted, SPARE, afterColon, copyKey, copyShort, memory, startLine, unfinished } from "./write"
 
-/// How far reading and writing got, and how many columns are left on the line.
-struct Line { at: i64, length: i64, left: i64 }
+/// How far reading and writing got, and how many columns are left on the line. `step` is how many spaces each level adds in
+/// the text that is read.
+struct Line { at: i64, length: i64, left: i64, step: i64 }
 
 /// `biome` is whether to do what differs in Biome.
 export function wrap(text: string, width: i64, biome: bool = false): Formatted throws {
@@ -41,6 +42,7 @@ export function wrapPart(text: string, start: i64, size: i64, width: i64, biome:
     // What ends the innermost one around `at`. `closers` has the others. All of them have a line for each entry.
     closers.reserve(64)
     let closer = closers.pop() ?? 0
+    let step = 0
     const comma = start > 0 ? start : -1
     let at = start > 0 ? start : skipSpace(from, size, 0)
     // Where the key in front of the value is.
@@ -60,10 +62,11 @@ export function wrapPart(text: string, start: i64, size: i64, width: i64, biome:
         at = end
       } else if (byte == "{" || byte == "[") {
         if (closers.length == DEEPEST) throw problem(from, size, at, `more than ${DEEPEST} objects and arrays in each other`)
-        const next = skipLines(from, size, at + 1)
+        const next = skipLines(from, size, at + 1, step, closers.length + 1)
+        if (step == 0) step = stepOf(from, size, at + 1, next.at, closers.length + 1)
         // In ASCII, `}` is two after `{`, and `]` two after `[`.
         const isEmpty = byteAt(from, size, next.at) == byte + 2
-        const line: Line = { at, length, left: width - closers.length * 2 }
+        const line: Line = { at, length, left: width - closers.length * 2, step }
         if (closer == "}") line.left -= columns(from, key, endOfKey, biome) + 2
         if (isEmpty) {
           out[length] = byte
@@ -104,7 +107,7 @@ export function wrapPart(text: string, start: i64, size: i64, width: i64, biome:
       }
       // Here ended one.
       while (true) {
-        at = skipSpace(from, size, at)
+        at = skipLine(from, size, at, step, closers.length - 1)
         if (closer == 0 || at >= size) {
           if (at < size) throw unexpected(from, size, at, "nothing more")
           if (closer == 0) { out[length] = 10; length += 1 } else closers.push(closer)
@@ -115,7 +118,7 @@ export function wrapPart(text: string, start: i64, size: i64, width: i64, biome:
         const wanted = length + closers.length * 2 + size - at + spare
         if (wanted > room) { room = done.grow(wanted); out = done.bytes }
         if (next == ",") {
-          const gap = skipLines(from, size, at + 1)
+          const gap = skipLines(from, size, at + 1, step, closers.length)
           if (filling && !isNumber(from, size, gap.at)) {
             filling = false
             at = first
@@ -174,7 +177,7 @@ export function isLong(text: string, start: i64, width: i64, biome: bool): bool 
   // Nothing but its text and the spaces of one line are written.
   let line = memory()
   line.grow(text.length - start + SPARE + width)
-  unsafe { return !fits(__address(bytes[0]), text.length, line.bytes, { at: start, length: 0, left: width }, 0, biome) }
+  unsafe { return !fits(__address(bytes[0]), text.length, line.bytes, { at: start, length: 0, left: width, step: 0 }, 0, biome) }
 }
 
 /// Writes the object or array at `line.at`. Returns whether it is on one line then, with the comma after it.
@@ -192,7 +195,7 @@ function writeLine(from: Ptr<u8>, size: i64, out: Ptr<u8>, line: Line, depth: i6
   if (depth == DEEPEST) return -1
   const first = byteAt(from, size, line.at)
   const closer = first + 2
-  const inside = skipLines(from, size, line.at + 1)
+  const inside = skipLines(from, size, line.at + 1, line.step, depth + 1)
   let at = inside.at
   let length = line.length
   let left = line.left
@@ -248,7 +251,7 @@ function writeLine(from: Ptr<u8>, size: i64, out: Ptr<u8>, line: Line, depth: i6
         at = end
       }
       count += 1
-      at = skipSpace(from, size, at)
+      at = skipLine(from, size, at, line.step, depth)
       const next = byteAt(from, size, at)
       if (next == closer) {
         if (areRecords && count >= 2) return -1
@@ -260,7 +263,7 @@ function writeLine(from: Ptr<u8>, size: i64, out: Ptr<u8>, line: Line, depth: i6
         return left < 0 ? -1 : count
       }
       if (next != ",") return -1
-      const gap = skipLines(from, size, at + 1)
+      const gap = skipLines(from, size, at + 1, line.step, depth + 1)
       if (gap.breaks >= 2) return -1
       out[length] = ","
       out[length + 1] = " "
