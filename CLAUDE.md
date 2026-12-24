@@ -50,6 +50,23 @@ Measure, never guess. Each step says in `next` what to run after it.
   and `compare.py` do.
 - Say how large a gain is and how it was measured. "Same" is a result too.
 
+## When it is still slower than the others
+
+Profiling finds what is expensive inside the design we have, not that the design is wrong. So before tuning, and again
+when a gap stays:
+
+1. **Find the floor.** Measure what the same work costs with our code taken out: a server that hands out bytes from
+   memory, a loop that only reads the files. If we are near that floor and still behind, tuning our code cannot close the
+   gap.
+2. **Then question the architecture.** What do we do that the fastest one does not do at all: more requests, more passes,
+   more copies, asking instead of being told? Read their source, do not guess. AmyBuild sent every module as a file of its
+   own, so 90 % of its first page was the browser asking for 1,000 files (526 ms against 46 ms for one file).
+3. **Then the code itself:** the data structures, the algorithm, what is computed again although nothing changed.
+4. **Then** memory and hot lines, as above.
+
+Say which of these the gap comes from. If it is the architecture, say so early, with the numbers and what a change would
+cost, instead of reporting small gains.
+
 ## Testing
 
 Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.
