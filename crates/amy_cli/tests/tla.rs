@@ -94,6 +94,22 @@ fn reports_every_property_that_fails() {
     expect("two_failures.tla.amy", VIOLATION, &["violation  smallA()", "2  left()  a = 1 → 2", "violation  smallB()", "3  right()  b = 2 → 3", "holds         positive()", "2 violations"]);
 }
 
+/// TLC names its folder after the second in which it starts, and gives up if that is there. On a fast computer, two searches for
+/// the same model start in one second. This Java makes every second the same.
+#[test]
+fn starts_twice_in_the_same_second() {
+    if !has_tlc() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let slow = Path::new(env!("CARGO_TARGET_TMPDIR")).join("java-in-one-second");
+    let java = std::env::var("AMY_JAVA").unwrap_or("java".into());
+    std::fs::write(&slow, format!("#!/bin/sh\nif [ -e states ]; then echo 'that directory already exists' >&2; exit 1; fi\nexec '{java}' \"$@\"\n")).unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let said = amy(&["stock.tla.amy"], &[("AMY_JAVA", slow.to_str().unwrap())]);
+    assert!(said.out.contains("holds         no panic, no deadlock"), "{}{}", said.out, said.error);
+}
+
 #[test]
 fn tells_a_deadlock_from_an_end() {
     expect("deadlock.tla.amy", VIOLATION, &["violation  deadlock\n", "1  takeFirst()  first = false → true", "holds         fine(), no panic\n"]);
