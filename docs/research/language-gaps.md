@@ -520,3 +520,69 @@ Half of the 319 ns are threads that look for the task. No limit allocates anythi
 channel that nobody sends to, work that calculates, limits that are replaced at once, and restarts with a limit each.
 
 **Not done.** `select`, limits for single operations, and pauses between restarts: `sleep` in `work` does that.
+
+## 15. Files and the system
+
+Only what a program in this repository lacks was built. Two did:
+
+| Program | What it lacked | What was added |
+| --- | --- | --- |
+| `examples/jsonfmt` | all of standard input, and an error at once if the output cannot be written. It declared C's `read` and `write` for that | `readInput()`, `writeOutput(text)` |
+| `examples/wc.amy` | files larger than the memory: 211 MB for one of 220 MB | `openFile(path)`, `file.read(mut text)` |
+
+- **`readInput` begins where the program before stopped.** `readFile` goes to the start of a file first, which would be wrong for `(read line; amyjsonfmt) < file`.
+- **`file.read` is like `socket.read`:** it adds to a text. So there is one way to read in pieces, and one text serves for all of them.
+- **64 KiB for a piece.** 128 and 256 KiB were not faster: 130, 135 and 131 ms.
+- **The error names the file,** also when a folder is opened, which only shows when it is read.
+
+CPU time, least / median, and the most memory:
+
+| | before | after |
+| --- | ---: | ---: |
+| `wc`, 220 MB | 574 / 800 ms, 210.8 MB | 135 / 189 ms, 1.1 MB |
+| `wc` of the system, for comparison | 1631 / 1836 ms, 1.8 MB | |
+| `wc`, 20 KB | 1 / 4 ms, 1.2 MB | 1 / 3 ms, 1.2 MB |
+| `jsonfmt`, one thread | 50 / 93 ms, 16.6 MB | 51 / 96 ms, 16.6 MB |
+
+Most of what `wc` won is memory that the system no longer has to hand out page by page.
+
+**Not done, since no program here needs it:** appending, writing in pieces, making folders, renaming, reading by lines, environment variables, starting other programs, the time of day, safe random numbers, upper and lower case,
+`toFixed` and `toString(16)`. The dungeon has random numbers of its own on purpose: the same seed has to give the same world. Three benchmarks declare a clock of C. `"clock"` would do for two, and the third wants processor time.
+
+## 16. Network
+
+**The server lets go of silent clients.** `examples/busy-server.amy`, allowed 64 open files, stopped answering for good once 80 clients had connected and sent half a request. Now `answer(handler, patience = 60000)` closes the connection of a client
+that takes longer than that for its next request, or for 64 KiB of a longer one, or to take as much of an answer. What the handler needs does not count. It is a group with a [limit](#14-time-limits-several-channels-restarts)
+around each wait.
+
+- **For a piece, not for a whole request.** Otherwise the limit would have to be long enough for 16 MiB over a slow line, and so for silent clients too. Whoever sends a byte now and then is still closed, unlike with a limit for each `read`.
+- **On by default.** Go's `http.Server` has none unless told to, which [its documentation](https://pkg.go.dev/net/http#Server) leaves to the program.
+- **`next` has none.** It waits for all connections at once and would need a time for each. `answer` is the one for clients that nobody knows.
+
+What it costs: 130 / 155 ns for each wait, in a request that takes about 50 µs of processor time here, and 7,950 instead of 7,620 bytes for a connection that waits. A server with `answer` has 134,360 instead of 121,840 bytes, because
+time limits are in it now. The number of requests per second did not differ beyond noise, which was 30 % on this computer.
+
+`busy-server.amy` counted with a channel and a task, since nothing else could be shared. It has a `Mutex` now, and 9 lines less.
+
+**Not done, since no program here makes requests:** names (DNS), IPv6, TLS, an HTTP client and UDP. The order of the issue stands: names first, then TLS with a library that somebody maintains. Bodies in chunks and more headers in answers wait for a program
+that needs them. A chunked body is refused with the status 501, as before. Several threads are there already: `answer` uses all of them.
+
+## 17. Collections
+
+**Nothing was built.** No program here has a queue, a heap or a sorted map, or a map that is used as a set:
+
+- `examples/calls` is the largest one, with 10 files. Over 994 files of npm, with 20,648 lines as its result, 2.4 % of its time is in `Map`. Its two searches through arrays, `searched.includes(place)` and `items.findIndex(…)`, did not show in 382 samples.
+- `examples/jsonfmt` has stacks, for which `push` and `pop` are enough. The dungeon sorts all it draws, every time.
+- The light tasks have a heap for their time limits. It has to know where each task is in it, to take one out of the middle. A `Heap<T>` for everybody would not have that.
+- Light tasks whose wait is over are linked to each other, so a `Deque<T>` would add memory.
+
+So there is nothing to compare with Rust, Go and Bun either. Regular expressions: no program looks for a pattern that is not fixed.
+
+## 18. Formatter, packages, other systems, debugger
+
+**Nothing was built.**
+
+- **Formatter.** No program or test went wrong for want of one. The parser drops comments, so it would need a second way to read a file, which has to be kept in step with the first. That is the largest part of the work.
+- **Packages.** No program imports one from elsewhere, and there is none to import.
+- **Linux from macOS.** What is missing are the files of the other system. This work was done on Linux, where that direction cannot be tried, and a build that nobody ran proves nothing.
+- **Debugger.** A panic and an error say the line and all calls that led there, and `amy profile` uses the line information. No program here needed more so far.

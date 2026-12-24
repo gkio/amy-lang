@@ -352,23 +352,28 @@ impl Checker<'_> {
             if found.is_some() {
                 break;
             }
-            let (extend, module) = (self.extends[i].decl, self.extends[i].module);
             let Some(decl) = self.find_method(self.extends[i].methods.clone(), name) else { continue };
             let before = self.types.snapshot();
-            let targs = match extend.tparams.as_slice() {
-                // Only the standard library can say this.
-                [only] if only.name.text() == "Integer" && self.modules[module].standard => vec![self.types.var(true)],
-                all => self.fresh(all.len()),
-            };
-            let env = extend.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
-            let target = self.within(module, env, |c| c.ty(extend.target))?;
-            if self.types.unify(target, ty) {
+            if let Some(targs) = self.extended(i, ty)? {
                 found = Some((decl, targs));
             } else {
                 self.types.rollback(before);
             }
         }
         Ok(found.or(private))
+    }
+
+    /// The type arguments with which an `extend` is for `ty`, if it is.
+    pub(super) fn extended(&mut self, i: usize, ty: Ty) -> Res<Option<Vec<Ty>>> {
+        let (extend, module) = (self.extends[i].decl, self.extends[i].module);
+        let targs = match extend.tparams.as_slice() {
+            // Only the standard library can say this.
+            [only] if only.name.text() == "Integer" && self.modules[module].standard => vec![self.types.var(true)],
+            all => self.fresh(all.len()),
+        };
+        let env = extend.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
+        let target = self.within(module, env, |c| c.ty(extend.target))?;
+        Ok(self.types.unify(target, ty).then_some(targs))
     }
 
     pub(super) fn method(&mut self, mut base: E, mut name: Name, at: Span) -> Res<Target> {

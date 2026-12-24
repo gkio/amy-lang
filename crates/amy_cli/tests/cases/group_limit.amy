@@ -21,8 +21,11 @@ try {
 // In there, others are only cancelled. This one puts something away first.
 try {
   const group = new Group();
+  const begun = new Channel<bool>(1);
+  try group.task(out => { try out.send(true); try { try sleep(60000); } catch (e) { print(e.code); throw e; } }, begun.sender());
+  // One that has not begun by then never does.
+  try begun.receive();
   try group.limit(10);
-  try group.task(() => { try { try sleep(60000); } catch (e) { print(e.code); throw e; } });
 } catch (e) { print(e.code); }
 
 // If all is done anyway, it does not matter that the time is over.
@@ -43,8 +46,9 @@ print("done anyway");
     const line = try lines.receive();
     if (line == null) break;
     print(line);
-    try group.limit(line < 3 ? 60000 : 20);
+    try group.limit(60000);
   }
+  try group.limit(20);
   try { try sleep(60000); } catch (e) { print("quiet for too long"); }
 }
 //= an answer

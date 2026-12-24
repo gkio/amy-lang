@@ -471,6 +471,45 @@ fn stops_with_connections_in_every_state() {
     drop(streams);
 }
 
+/// Otherwise they would keep all connections that the system allows. Only the client's time counts, not that of the program.
+#[test]
+fn closes_connections_of_silent_clients() {
+    let ends = "return { body: text, status: 201, type: \"text/html\" };\n    }";
+    assert!(AT_ONCE.contains(ends));
+    let server = Server::start("silent", &AT_ONCE.replace(ends, &format!("{ends}, 1000")));
+    let send = |text: &str| {
+        let mut stream = server.connect();
+        stream.write_all(text.as_bytes()).unwrap();
+        stream
+    };
+    let silent = [
+        send(""),
+        send("GET / HT"),
+        send("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"),
+        send("GET /large HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ];
+    let mut trickles = send("GET /");
+    let mut waits = BufReader::new(send("GET /sleep?2500 HTTP/1.1\r\nHost: x\r\n\r\n"));
+    let mut busy = BufReader::new(server.connect());
+    let start = Instant::now();
+    let mut refused = false;
+    while start.elapsed() < Duration::from_millis(2500) {
+        busy.get_mut().write_all(b"GET /busy-one HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(read_answer(&mut busy).1, "GET /busy-one [] -");
+        refused |= trickles.write_all(b"a").is_err();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(refused, "a client can send its request as slowly as it likes");
+    assert_eq!(read_answer(&mut waits).1, "slept");
+    for mut stream in silent {
+        let mut got = Vec::new();
+        // An error if the system threw away what was on its way.
+        let _ = stream.read_to_end(&mut got);
+        assert!(got.len() < 30_000_000, "{} bytes", got.len());
+    }
+    server.stop();
+}
+
 /// A server runs for months. What a connection needed has to be free again long before its group is over.
 #[test]
 fn needs_no_more_memory_after_many_connections() {

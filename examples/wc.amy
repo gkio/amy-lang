@@ -1,17 +1,24 @@
 // Counts lines, words and bytes: `amy run examples/wc.amy README.md`
-import { readFile } from "fs";
+import { openFile } from "fs";
 import { args, quit } from "process";
 
 struct Counts { lines: i64, words: i64, bytes: i64 }
 
-function count(text: string): Counts {
-  let counts: Counts = { lines: 0, words: 0, bytes: text.length };
+/// In pieces, so that it does not matter how large the file is.
+function count(path: string): Counts throws {
+  let counts: Counts = { lines: 0, words: 0, bytes: 0 };
   let inWord = false;
-  for (const byte of text.bytes()) {
-    if (byte == "\n") counts.lines++;
-    const space = byte == " " || (byte >= 9 && byte <= 13);
-    if (inWord && space) counts.words++;
-    inWord = !space;
+  let file = try openFile(path);
+  let piece = "";
+  while (try file.read(mut piece) > 0) {
+    for (const byte of piece.bytes()) {
+      if (byte == "\n") counts.lines++;
+      const space = byte == " " || (byte >= 9 && byte <= 13);
+      if (inWord && space) counts.words++;
+      inWord = !space;
+    }
+    counts.bytes += piece.length;
+    piece.clear();
   }
   if (inWord) counts.words++;
   return counts;
@@ -20,7 +27,7 @@ function count(text: string): Counts {
 let failed = false;
 for (const path of args()) {
   try {
-    const counts = count(readFile(path));
+    const counts = count(path);
     print(`${counts.lines} ${counts.words} ${counts.bytes} ${path}`);
   } catch (e) {
     print(e);

@@ -1227,10 +1227,14 @@ function ask(port: i64): string throws {
 already, the error comes out instead:
 
 ```ts
+import { serve } from "http"
 import { Group, restart } from "tasks"
 
 const group = new Group()
-try group.task(() => try restart(() => try serve(8080)))
+try group.task(() => try restart(() => {
+  const server = try serve(8080)
+  try server.answer(request => ({ body: "Hello" }))
+}))
 ```
 
 If the task should stop, `work` is not called again. Tasks that need each other belong to one group in `work`, and then begin again together.
@@ -1471,7 +1475,26 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 `value.toString()`.
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
-`readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`.
+`readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name: string` and `isFolder: bool`. `readInput(): string throws`
+returns all of standard input once nobody can write to it any more. `writeOutput(text) throws` writes a text as it is, without a line
+break and without copying it first, and fails at once if that does not work. `print` only says so at the end of the program.
+
+A file that may be too large to have all of it in memory can be read in pieces:
+
+```ts
+import { openFile } from "fs"
+
+let file = try openFile("access.log")
+let piece = ""
+let lines = 0
+while (try file.read(mut piece) > 0) {
+  for (const byte of piece.bytes()) if (byte == "\n") lines++
+  piece.clear()
+}
+```
+
+`file.read(mut text)` adds up to 64 KiB to the end of `text` and returns how many bytes, or 0 at the end of the file. A piece can end in the
+middle of a line, or of a character that needs several bytes. The file is closed when its owner goes away.
 
 `JSON.parse(text)` and `JSON.stringify(value)`, also available everywhere:
 
@@ -1668,7 +1691,7 @@ try server.answer(request => {
 | | |
 | --- | --- |
 | `serve(port, address = "127.0.0.1")` | a server; fails if it cannot listen there, with `EADDRINUSE` if the port is taken; `"0.0.0.0"` lets other computers connect |
-| `server.answer(handler)` | answers every request with what `handler` returns for it, many at the same time |
+| `server.answer(handler, patience = 60000)` | answers every request with what `handler` returns for it, many at the same time |
 | `server.next()` | waits for the next request from any connection |
 | `server.respond(request, body, status = 200, type = "text/plain; charset=utf-8")` | answers it |
 | `request.method()`, `.path()`, `.query()`, `.body()` | borrow parts of the request, as they were sent |
@@ -1678,18 +1701,19 @@ There are two ways to answer, and a program uses one of them:
 
 - **`answer` serves many requests at the same time.** Each connection has a [light task](#light-tasks), so a handler
   that waits, for example for another server, keeps nobody else waiting. The rules for tasks hold: handlers can read
-  what is around them but not change it, and tell another task through a channel instead. A handler returns
+  what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values). A handler returns
   `body` and, if they are not `200` and plain text, `status` and `type`. If it fails, the error is printed and the
   answer has the status 500. `answer` goes on until the group of its task is cancelled. Then it finishes the answers that
-  handlers are busy with, and closes the connections.
+  handlers are busy with, and closes the connections. A client has `patience` milliseconds for its next request, or for
+  64 KiB of a longer one, and as long to take as much of an answer. Then its connection is closed, so silent ones do not keep others out.
 - **`next` and `respond` handle one request after the other**, on one thread for all connections. The program can keep
   what it knows in ordinary variables, but nobody else gets an answer meanwhile. A request that gets no answer before
   the next call of `next` is answered with status 500.
 
 Either way, connections stay open between requests, and the answers on one of them have the order of its requests. If
 there are too many open files, new connections wait until others end. The server refuses malformed requests, bodies
-over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. It does not have time limits, other
-headers in answers or HTTPS yet, so do not put it on the internet without another server in front.
+over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. `next` has no time limits. There are no other
+headers in answers and no HTTPS yet, so do not put it on the internet without another server in front.
 
 ## Tests
 

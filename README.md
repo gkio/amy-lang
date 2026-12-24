@@ -586,12 +586,12 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | **Collections** | arrays, `Map`, sorting | sets |
 | **JSON** | into and out of known types | reading enums; `A \| B` |
 | **Messages** | levels, any value as text, where a failure was and what called it | levels other than `debug` cannot be turned off; the cause of an error |
-| **Files** | whole files, folders | reading and writing in parts |
+| **Files** | whole files, reading in pieces, folders, standard input | writing in pieces, making folders, renaming |
 | **Numbers** | mathematics, a clock that only goes forward | date and time of day, random numbers |
 | **Terminal** | keys, drawing, size | mouse, pasted text, being told of a new size |
 | **Sound** | up to 32 at once, from memory | reading sound files, recording |
 | **C libraries** | structs, functions with any number of arguments, functions for C, linking, making libraries for C | making bindings from headers, and headers for libraries |
-| **Network** | a server for HTTP/1.1, connections over TCP | HTTPS, time limits, requests to others, IPv6 |
+| **Network** | a server for HTTP/1.1 with time limits for clients, connections over TCP | HTTPS, requests to others, IPv6 |
 | **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels, mutexes, atomics, time limits; no data races | |
 | **Tools** | `run`, `watch`, `test`, `build`, `profile`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |

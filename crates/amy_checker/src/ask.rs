@@ -564,11 +564,9 @@ impl Checker<'_> {
         // As in `method`.
         let ty = if matches!(self.types.kind(ty), T::Enum(_)) || self.types.is_int_var(ty) { I64 } else { ty };
         for i in 0..self.extends.len() {
-            let (extend, module) = (self.extends[i].decl, self.extends[i].module);
             let before = self.types.snapshot();
-            let env = extend.tparams.iter().map(|p| (p.name, self.types.var(false))).collect();
-            if self.within(module, env, |c| c.ty(extend.target)).is_ok_and(|target| self.types.unify(target, ty)) {
-                offers.extend(self.methods(self.extends[i].methods.clone(), module, false));
+            if self.extended(i, ty).is_ok_and(|targs| targs.is_some()) {
+                offers.extend(self.methods(self.extends[i].methods.clone(), self.extends[i].module, false));
             }
             self.types.rollback(before);
         }
