@@ -257,6 +257,6 @@ while (true) {
 - **Tasks that calculate keep their thread.** Many of them in a `group.task` stop all others. Use `run` or `thread`.
 - **`readFile`, C functions and `sleep` from `"clock"` keep the thread as well.** In tasks and handlers, use `sleep` from
   `"tasks"`, and for the others `group.thread` and `join`. Otherwise a server answers only a few requests at a time.
-- A light task has 256 KiB of stack, so no deep recursion in it.
+- A light task has 256 KiB of stack, so no deep recursion in it: `the stack of 256 KB is full`. A `group.thread` has 8 MB.
 - If all tasks wait for each other, the program hangs without a message.
 - A server does not end by itself. When you test one, start it in the background and stop it by its process number.

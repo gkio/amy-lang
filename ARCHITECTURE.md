@@ -266,6 +266,17 @@ every call; and labels in the assembly, which nothing keeps in step with an opti
 number. Such calls are known, because the compiler sees the whole program. What this costs is in
 [BENCHMARKS.md](BENCHMARKS.md).
 
+**A full stack is found by the page below it, and not by a check in each call.** No program may use that page, so the
+system sends a signal, and `faulted` in `core.amy` compares the address with the stack pointer. If they are close, the
+thread goes on with the report, and otherwise the signal does what it always does. All that needs a stack and memory of
+its own, since the thread has no room left and is mostly inside of `malloc` at that moment. Each thread has 128 KB of
+addresses for it, which take no memory before. The handler itself only prepares the report and returns into it. So its
+own stack is free again if what `atEnd` was told to do fills the other one, and the message still comes. Rust does the
+same with a page and a signal, but only names the thread. Go looks at the stack in each function, because its stacks
+grow. To say where, the calls in a circle of functions have numbers as well, also if they cannot fail otherwise. Those
+that lead to the circle do not, because that made programs up to 45 % larger. A program in which no function leads to
+itself, and that has no light tasks, has none of this.
+
 A call in the last step of a function is where this and speed collide: LLVM does not turn a call with a number into a
 jump. If a function calls itself and surely gives away no address of its own variables, the compiler says so to LLVM,
 which then still makes a loop of it. In a circle of several functions, the last calls have no number. In both cases the
@@ -400,7 +411,7 @@ one of its tasks were over. That way the end of all others does not have to ask 
 
 **No threads, no cost.** The runtime is compiled only into programs that reach it. There is no generated thread-local storage on
 macOS, because programs that are run from memory cannot have any; there, each thread finds its own data with
-`pthread_getspecific`.
+`pthread_getspecific`, or, in optimized programs on Apple's processors, with the two instructions that this consists of.
 
 **A constant table is data in the program.** A `const` of constants outside of functions becomes a read-only global, but
 only if a function uses it or it is exported. An array that only the statements around it use stays an ordinary variable,
@@ -559,7 +570,7 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
   a correct program, which then has to be split.
 - Values cannot be moved out of a field; the whole struct has to be taken apart by a method.
 - A report of a failure lists 16 different calls, does not know why a caught error led to another one, and can miss calls
-  that LLVM turned into a loop. Nothing is reported if the stack is full.
+  that LLVM turned into a loop. If the stack is full, it can also miss what called the functions that lead to themselves.
 - A stack of a light task has a fixed size. Nothing says in advance that a function needs more.
 - Tasks that wait for each other hang without a message.
 - A `kill`, a crash and C code that calls `_exit` or `abort` skip what `atEnd` should do.

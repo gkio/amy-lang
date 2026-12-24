@@ -323,6 +323,7 @@ fn hover_shows_nothing_where_nothing_is_known() {
     hover("// twi$0ce", "");
     hover("print(unkno$0wn)", "");
     hover("const x$0 = unknown()", "");
+    hover("struct$0", "");
     hover("$0", "");
 }
 

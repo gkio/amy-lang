@@ -336,6 +336,8 @@ const OPTIONAL: &[(&str, &str)] = &[
     // The assembly is empty, but LLVM does not look into it.
     ("amy_hide", "define internal i64 @amy_hide(i64 %n) alwaysinline ATTRIBUTES {\n  %hidden = call i64 asm sideeffect \"\", \"=r,0\"(i64 %n)\n  ret i64 %hidden\n}\n"),
     ("amy_keep", "define internal void @amy_keep(ptr %value) alwaysinline ATTRIBUTES {\n  call void asm sideeffect \"\", \"r,~{memory}\"(ptr %value)\n  ret void\n}\n"),
+    ("amy_aside", "@amy.aside = internal global [131072 x i8] zeroinitializer, align 16\ndefine internal ptr @amy_aside() alwaysinline ATTRIBUTES { ret ptr @amy.aside }\n"),
+    ("amy_onMac", "define internal i1 @amy_onMac() alwaysinline ATTRIBUTES { ret i1 MAC }\n"),
     ("amy_minimum", "declare double @llvm.minimum.f64(double, double)\ndefine internal double @amy_minimum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.minimum.f64(double %a, double %b)\n  ret double %n\n}\n"),
     ("amy_maximum", "declare double @llvm.maximum.f64(double, double)\ndefine internal double @amy_maximum(double %a, double %b) alwaysinline ATTRIBUTES {\n  %n = call double @llvm.maximum.f64(double %a, double %b)\n  ret double %n\n}\n"),
     ("amy_addOverflows", "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_addOverflows(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
@@ -475,6 +477,17 @@ const RELAX: &str = if cfg!(target_arch = "aarch64") {
 /// The pointer that each thread has for itself.
 const MINE: &str = "declare ptr @pthread_getspecific(i64)\ndefine internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = call ptr @pthread_getspecific(i64 %key)\n  ret ptr %p\n}\n";
 const SET_MINE: &str = "declare i32 @pthread_setspecific(i64, ptr)\ndefine internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  call i32 @pthread_setspecific(i64 %key, ptr %p)\n  ret void\n}\n";
+/// What `pthread_getspecific` does on Apple's processors, without the call. Go relies on that as well, in `runtime/tls_arm64.h`.
+/// The assembly has an effect as far as LLVM knows, so it asks again after a light task has changed its thread.
+const DIRECT_MINE: &str = r#"define internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {
+  %register = call i64 asm sideeffect "mrs $0, TPIDRRO_EL0", "=r"()
+  %address = and i64 %register, -8
+  %all = inttoptr i64 %address to ptr
+  %mine = getelementptr ptr, ptr %all, i64 %key
+  %p = load ptr, ptr %mine
+  ret ptr %p
+}
+"#;
 /// Linux finds it with one instruction, without the key. On macOS that takes a call too, and programs that start from
 /// memory cannot have such variables.
 const OWN: &str = "@amy.mine = internal thread_local(localexec) global ptr null\n";
@@ -661,7 +674,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let in_memory = kind == Kind::InMemory;
     let layouts = layouts(&program.types, &program.shapes);
     let sharing = sharing(&program.types, &program.shapes);
-    let (stops, calls, ordinary) = stops(program, mode);
+    let (stops, calls, ordinary, circles) = stops(program, sources, mode);
     let attributes = match mode {
         Mode::Fast | Mode::Quick => "nounwind",
         Mode::Sanitized => "nounwind sanitize_address",
@@ -680,6 +693,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         stops,
         calls,
         ordinary,
+        circles,
         hands_over: hands_over(program),
         places: Places::default(),
         layouts,
@@ -727,7 +741,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let [start, end] = if mode.is_observed() { ["\n  ", "\n"] } else { [" "; 2] };
     g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{{start}call void {finish}(){start}ret void{end}}}\n"));
     // Only what the program can reach. Generating one function can ask for more.
-    let mut prepare = None;
+    let (mut prepare, mut watches) = (None, false);
     loop {
         while let Some(id) = g.wanted.pop() {
             let name = |_: &()| match id {
@@ -748,6 +762,13 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
                 Wanted::Any(_) => unreachable!("only `stops` asks for it"),
                 Wanted::Table(id) => g.table(id),
             });
+        }
+        // Without functions that call themselves, a stack only gets full if it is small. Sanitizers say it themselves, and
+        // what signals do is up to the program that uses a library.
+        if !watches && !mode.checks() && kind != Kind::Library && (!g.circles.is_empty() || g.called.contains("amy_change")) {
+            g.want(Wanted::Function(program.watch));
+            watches = true;
+            continue;
         }
         // A thread that C started could be the first to use the library for threads, which is not made for that.
         let Some(id) = program.prepare.filter(|_| prepare.is_none() && g.called.contains("amy_runtime")) else { break };
@@ -780,16 +801,20 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
             // A library that is loaded later has no such place.
             let own = cfg!(target_os = "linux") && kind == Kind::Program;
+            // `amy test` translates programs without `clang`, and knows no assembly.
+            let direct = cfg!(all(target_os = "macos", target_arch = "aarch64")) && mode != Mode::Quick && !mode.checks();
             let definition = match *name {
                 "amy_mine" if own => OWN_MINE,
+                "amy_mine" if direct => DIRECT_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
                 _ => definition,
             };
             // LLVM may use the address of such a variable again after a call. A light task can be on another thread by then.
-            let moves = g.called.contains("amy_change") && ["amy_mine", "amy_setMine"].contains(name);
+            let moves = !direct && g.called.contains("amy_change") && ["amy_mine", "amy_setMine"].contains(name);
             let definition = if moves { definition.replace("alwaysinline", "noinline") } else { definition.to_string() };
             let checks = if mode.checks() { "1" } else { "0" };
-            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks));
+            let mac = if cfg!(target_os = "macos") { "true" } else { "false" };
+            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks).replace("MAC", mac));
         }
     }
     let main = match kind {
@@ -802,6 +827,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
     let stop = if g.called.contains("amy_runtime") { STOP_THREADS } else { "" };
     let mut main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
+    let watch = if watches { format!("  call void {}()\n", g.symbol(program.watch)) } else { String::new() };
     let prepare = prepare.map(|id| format!("  call ptr {}()\n", g.symbol(id))).unwrap_or_default();
     if cfg!(target_os = "macos") && mode == Mode::Sanitized && g.called.contains("qsort") {
         // The one of AddressSanitizer keeps 16 bytes from its first call on, which would look like a leak.
@@ -809,7 +835,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
     }
     let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
-    let mut main = main.replacen(before, &format!("{prepare}{before}"), 1);
+    let mut main = main.replacen(before, &format!("{watch}{prepare}{before}"), 1);
     if mode.is_observed() {
         // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
         const PAGE: usize = 16 << 10;
@@ -840,11 +866,13 @@ struct Gen<'a> {
     attributes: &'static str,
     /// Functions that can give another thread something they were passed. Empty if the program has no other threads.
     hands_over: Set<usize>,
-    /// Functions in or below which the program can fail, and what each function calls.
+    /// Functions in or below which the program can fail or fill the stack, and what each function calls.
     stops: Set<Wanted>,
-    calls: Map<Wanted, Vec<Wanted>>,
+    calls: Calls,
     /// Those that do more than report a failure.
     ordinary: Set<Wanted>,
+    /// See `circles`.
+    circles: Map<Wanted, usize>,
     places: Places,
     layouts: Map<Ty, Layout>,
     /// Types whose values can be where one of another type was.
@@ -1007,11 +1035,15 @@ fn borrowed(program: &Program, t: Ty) -> Ty {
     inner
 }
 
+/// Functions, each with those that it calls or that call it.
+type Calls = Map<Wanted, Vec<Wanted>>;
+
 /// Where the program can fail: the functions that look at who called them, those that check an index or a divisor, and
 /// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
 /// out of memory is not a reason: nearly everything can. Also returns what each function calls, and which functions do
-/// more than report a failure. A report does not say where in itself it was.
-fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>>, Set<Wanted>) {
+/// more than report a failure. A report does not say where in itself it was. The last are the `circles`: their calls say
+/// where they are as well, in case the stack gets full, but those that lead to them do not.
+fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Calls, Set<Wanted>, Map<Wanted, usize>) {
     fn visit(e: &E, look: &mut impl FnMut(&E)) {
         look(e);
         e.each(&mut |child| visit(child, look));
@@ -1055,7 +1087,7 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
         let parts = fields.iter().filter(|(_, field)| program.shapes.needs_drop(*field)).map(|(_, field)| Wanted::Drop(*field));
         calls.insert(Wanted::Drop(*ty), parts.chain(program.shapes.drops.get(ty).map(|id| Wanted::Function(*id))).collect());
     }
-    let mut callers: Map<Wanted, Vec<Wanted>> = Map::default();
+    let mut callers = Calls::default();
     for (caller, called) in &calls {
         for one in called {
             callers.entry(*one).or_default().push(*caller);
@@ -1072,6 +1104,7 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
             match &e.k {
                 K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => next.push(Wanted::Function(*id)),
                 K::Call(Callee::Kept, args) => next.push(Wanted::Any(borrowed(program, args[0].ty))),
+                K::Drop(place) | K::Replace(place, _) => next.push(Wanted::Drop(place.ty)),
                 _ => {}
             }
         });
@@ -1082,7 +1115,61 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
             next.extend(calls[&id].iter().filter(|called| ordinary.insert(**called)));
         }
     }
-    (stops, calls, ordinary)
+    let circles = circles(program, sources, &ordinary, &calls, &callers);
+    // Who frees a long list did not write that call, so it says where it is, whatever the list is in.
+    let frees = |id: &Wanted| match id {
+        Wanted::Function(id) => program.shapes.drops.values().any(|drop| drop == id),
+        id => matches!(id, Wanted::Drop(_)),
+    };
+    let mut next: Vec<Wanted> = circles.keys().copied().collect();
+    while let Some(id) = next.pop() {
+        if stops.insert(id) && frees(&id) {
+            next.extend(callers.get(&id).into_iter().flatten().filter(|caller| frees(caller)));
+        }
+    }
+    (stops, calls, ordinary, circles)
+}
+
+/// The functions that can call themselves, also by way of others, each with a number for all that call each other. Those
+/// of the standard library that only call each other so often as a number has digits or a list has threads are left out.
+/// This goes through the calls twice, the second time backwards, as Kosaraju's algorithm does.
+fn circles(program: &Program, sources: &Sources, ordinary: &Set<Wanted>, calls: &Calls, callers: &Calls) -> Map<Wanted, usize> {
+    let ends = [program.panic, program.outside, program.report].map(Wanted::Function);
+    let mut left: Set<Wanted> = ordinary.iter().copied().filter(|id| !ends.contains(id)).collect();
+    let (mut seen, mut done) = (Set::default(), Vec::new());
+    for start in &left {
+        let mut path = if seen.insert(*start) { vec![(*start, calls[start].iter())] } else { Vec::new() };
+        while let Some((id, next)) = path.last_mut() {
+            if let Some(called) = next.next() {
+                if left.contains(called) && seen.insert(*called) {
+                    path.push((*called, calls[called].iter()));
+                }
+            } else {
+                done.push(*id);
+                path.pop();
+            }
+        }
+    }
+    let bounded = |id: &Wanted| {
+        let Wanted::Function(id) = id else { return !matches!(id, Wanted::Drop(_)) };
+        let span = program.functions[*id].code.span;
+        sources.is_standard(span) && ["std/core.amy", "std/threads/"].iter().any(|path| sources.position(span).path.starts_with(path))
+    };
+    let mut circles = Map::default();
+    for (number, start) in done.iter().rev().enumerate() {
+        if !left.remove(start) {
+            continue;
+        }
+        let (mut circle, mut at) = (vec![*start], 0);
+        while at < circle.len() {
+            circle.extend(callers.get(&circle[at]).into_iter().flatten().filter(|caller| left.remove(caller)));
+            at += 1;
+        }
+        if (circle.len() > 1 || calls[start].contains(start)) && !circle.iter().all(bounded) {
+            circles.extend(circle.into_iter().map(|id| (id, number)));
+        }
+    }
+    circles
 }
 
 /// The functions that C can call by their names, at any time.
@@ -1931,7 +2018,7 @@ done:
         let params = params.join(", ");
         let Code { returned, slots, body, inlining, frame: memory, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
-        // optimises those for size. So only what ends the program may have it, and what every `throw` calls.
+        // optimises those for size. So only what ends the program may have it, and what is never on a busy way.
         let inlining = match f.ret {
             // Of its own, it would be one more call in a trace.
             _ if id.is_none() => "alwaysinline ",
@@ -2047,10 +2134,12 @@ done:
         if !self.stops.contains(&function) {
             return ("", String::new());
         }
+        let again = self.code.id == Some(id) || self.circles.get(&function).is_some_and(|circle| self.code.id.and_then(|id| self.circles.get(&Wanted::Function(id))) == Some(circle));
         let mut tail = "";
         if self.mode.is_fast() {
             let last = self.code.last.contains(&(call as *const E));
-            let marked = self.code.id == Some(id) && !self.code.takes_address && into.is_none() && args.iter().all(|arg| self.outlives_call(arg));
+            // Such a call can still become a loop, unless it is a jump to another function, which cannot have a number.
+            let marked = again && !(last && self.code.id != Some(id)) && !self.code.takes_address && into.is_none() && args.iter().all(|arg| self.outlives_call(arg));
             if marked || last && self.leads_back(function) {
                 self.places.repeats(&self.p.names[id]);
                 if !marked {
@@ -2059,7 +2148,8 @@ done:
                 tail = "tail ";
             }
         }
-        let points = self.sources.is_standard(self.p.functions[id].code.span);
+        // Where a report begins: a failure is in the library, and a full stack where a function leads back to itself.
+        let points = again || self.sources.is_standard(self.p.functions[id].code.span);
         (tail, self.place(call.span, points))
     }
 
@@ -2772,8 +2862,8 @@ done:
         emit!(self, "ret void");
     }
 
-    /// Drops the choice at `address` and ends the function. What is in a box is dropped by a jump to another function and
-    /// not by a call, so that a list can be of any length without running out of stack.
+    /// Drops the choice at `address` and ends the function. In a box, what is in the next box is dropped by a jump to another
+    /// function and not by a call, so that a list can be of any length without running out of stack.
     fn drop_choice(&mut self, address: &str, ty: Ty, boxed: Option<Ty>) {
         // A union that is null has the tag 0, which none of its members has.
         let ty = self.nullable_union(ty).unwrap_or(ty);
@@ -2800,8 +2890,12 @@ done:
                 let value = self.member(address, ty, i);
                 if let Some(ty) = boxed {
                     self.free_box("%p", ty);
+                    emit!(self, "musttail call void @dropBox.{}(ptr {value})", member.0);
+                } else {
+                    // Only the first box of a list comes here. A jump could not say where it is.
+                    let place = if self.stops.contains(&Wanted::Drop(member)) { self.place(Span::default(), false) } else { String::new() };
+                    emit!(self, "call void @dropBox.{}(ptr {value}){place}", member.0);
                 }
-                emit!(self, "musttail call void @dropBox.{}(ptr {value})", member.0);
                 emit!(self, "ret void");
             } else {
                 self.drop_at(member, address, Span::default());

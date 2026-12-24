@@ -355,8 +355,8 @@ const again = readPort("port.txt")                     // error: `readPort` can 
 
 An index or a slice out of bounds, dividing an integer by 0, running out of memory and `panic("message")` end the program
 with status 101 and say where. Nothing is freed first. Check before: `xs.at(i)` and `text.indexOf(x)` return `null`.
-Very deep recursion ends it without a message (segmentation fault), after some 20,000 calls of a small function, and with
-`--sanitize` after some 5,000. Limit the depth to 1,000 when you parse what others wrote.
+So does very deep recursion (`Too many calls inside of each other`), after some 20,000 calls of a small function, in a light
+task after some 600, and with `--sanitize` after some 5,000. Limit the depth to 1,000 when you parse what others wrote.
 
 What must happen also after a panic or `quit`, such as giving a terminal back or deleting a file, goes into `atEnd`:
 

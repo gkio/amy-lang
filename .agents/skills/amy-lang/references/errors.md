@@ -110,8 +110,9 @@ error Index 3 is outside an array of length 3
 | What happens | Why |
 | --- | --- |
 | status 101 | a panic: an index or slice out of bounds, division by zero, `panic()`. The place at the top is in your code |
+| `Too many calls inside of each other`, status 101 | recursion without an end or too deep. The list says which functions, and how often |
 | status 1 with a message | an error that nobody handled, or a program that does not compile |
-| `Segmentation fault`, status 139, or nothing at all | recursion without an end or too deep, or a mistake in `unsafe`: run it with `--sanitize` |
+| `Segmentation fault`, status 139, or nothing at all | a mistake in `unsafe`: run it with `--sanitize` |
 | it hangs | tasks that wait for each other, or a [sender that still exists](concurrency.md#traps) |
 
 If a program that has no `unsafe` crashes in another way, or the compiler itself stops, it is a bug in Amy: make the program

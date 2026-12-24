@@ -37,6 +37,18 @@ extern function amy_store(number: Ptr<i64>, value: i64): void;
 extern function amy_replace(number: Ptr<i64>, old: i64, value: i64): i64;
 extern function amy_cleanUp(message: Ptr<u8>, length: i64): void;
 extern function pthread_self(): i64;
+extern function sigaction(signal: i32, action: Ptr<i64>, old: Ptr<i64>): i32;
+extern function sigaltstack(stack: Ptr<i64>, old: Ptr<i64>): i32;
+extern function signal(number: i32, action: Ptr<u8>): Ptr<u8>;
+extern function raise(signal: i32): i32;
+extern function getrlimit(what: i32, limit: Ptr<i64>): i32;
+extern function mprotect(memory: Ptr<u8>, size: i64, access: i32): i32;
+extern function pipe(files: Ptr<i32>): i32;
+extern function amy_aside(): Ptr<u8>;
+extern function amy_onMac(): bool;
+extern function amy_onX86(): bool;
+extern function amy_checks(): i64;
+extern function amy_pointer(number: i64): Ptr<u8>;
 extern function sched_yield(): i32;
 
 /// Items stored one after another. A string literal has a length but no room: its bytes are part
@@ -1907,8 +1919,7 @@ export struct Error {
 
 /// Moves an error to memory of its own, so that a function returns nothing but its address.
 function boxError(own error: Error): Ptr<Error> {
-  // Tells LLVM that every way to a `throw` is a rare one. Reading JSON takes up to a tenth less time.
-  __rare();
+  __noInline();
   unsafe {
     // One that is thrown again and again does not get larger without end.
     if (error._trace.length < MOST_THROWS) addCalls(mut error._trace, amy_frame());
@@ -1933,7 +1944,8 @@ function reportError(box: Ptr<Error>) {
   flush();
   if (__threaded()) holdOutput();
   unsafe { amy_failure()[0] = { text: error.message._bytes._items, length: error.message.length }; }
-  report(error.message, error._trace, error._made, error._again);
+  let paper: Paper = { out: "", calls: [], found: [] };
+  report(mut paper, error.message, error._trace, error._made, error._again);
   // The message is gone after this, but something else can fail, such as the check for leaks.
   unsafe { amy_failure()[0] = { text: null, length: 0 }; }
   if (__threaded()) releaseOutput();
@@ -1960,17 +1972,23 @@ struct Failure { text: Ptr<u8>, length: i64 }
 /// `frame` belongs to the function that the program should not have called.
 function fail(message: string, frame: Ptr<Frame>): never {
   __noInline();
+  let paper: Paper = { out: "", calls: [], found: [] };
+  let trace: i64[] = [];
+  failOn(mut paper, mut trace, message, frame);
+}
+
+/// The same with memory for the report. If there is enough of it, this needs no more. `frame` can be null.
+function failOn(mut paper: Paper, mut trace: i64[], message: string, frame: Ptr<Frame>): never {
   // The screen may not show anything before this.
   unsafe { if (amy_failure()[0].text == null) amy_cleanUp(message._bytes._items, message.length); }
-  endOutput();
+  flush();
   // For ever, so if another thread fails now, it waits for the end.
   if (__threaded()) holdOutput();
   unsafe {
     if (amy_failure()[0].text != null) stopNow(message);
     amy_failure()[0] = { text: message._bytes._items, length: message.length };
-    let trace: i64[] = [];
-    addCalls(mut trace, frame);
-    report(message, trace, 0, 0);
+    if (frame != null) addCalls(mut trace, frame);
+    report(mut paper, message, trace, 0, 0);
     _exit(101);
   }
 }
@@ -2003,6 +2021,224 @@ function writeFailure(text: Ptr<u8>, length: i64) {
   }
 }
 
+// ---- a full stack ----
+
+/// How much stack a light task has. Only pages that it used take memory. More than this would cost more even so: the
+/// system describes the pages of 2 MB together, and eight tasks share such a description this way.
+const LIGHT_STACK = 262144;
+/// As much stack as the first thread usually has, so that a recursion that works there works on any thread. The system
+/// provides memory only for what is used. The upper end of it is for when the rest is full.
+const THREAD_STACK = 8388608;
+/// What each thread has aside for saying that its stack is full: memory for the report, closed pages, a stack for what
+/// writes the report and for what `atEnd` was told to do, and a stack for `faulted`. As long as nobody uses it, it takes
+/// no memory.
+const ASIDE = 131072;
+const REPORT = 16384;
+/// macOS wants 32 KB for the last one.
+const REPORT_STACK_END = 94208;
+/// The report starts with three numbers and the message.
+const MESSAGE = 32;
+const NUMBERS = 256;
+const NUMBERS_SIZE = 2048;
+/// No system that Amy runs on has larger pages.
+const LARGEST_PAGE = 16384;
+/// How far from the stack pointer a function uses its stack. One that needs more than a page touches each of them in turn.
+const NEAR = 65536;
+
+/// Room for what the system wants to know about a handler. On Linux, that has 152 bytes.
+struct Action { a: FortyBytes, b: FortyBytes, c: FortyBytes, d: FortyBytes }
+
+/// Has the system call `faulted` when the program uses memory that it may not. Below each stack is some of that, so this is
+/// also how a full stack shows. The entry point calls this, unless no function of the program can lead to itself.
+function watchStack() {
+  unsafe {
+    setAside(amy_aside(), false);
+    let action: Action = __zero();
+    const words = __address(action) as Ptr<i64>;
+    words[0] = __codeHere(faulted(0, null, null)) as i64;
+    // On a stack of its own, with all that is known, and also if it happens while this is handled.
+    if (amy_onMac()) words[1] = 0x51 << 32; else words[17] = 0x48000004;
+    sigaction(11, words, null);
+    // SIGBUS, which macOS sends for a stack that is not the first one.
+    if (amy_onMac()) sigaction(10, words, null);
+  }
+}
+
+/// How much of a stack of this size is left for a thread. Sanitizers report a full stack themselves, and need the room.
+function withoutAside(size: i64): i64 { unsafe { return amy_checks() == 1 ? size : size - ASIDE; } }
+
+/// Gives the thread that calls this `ASIDE` bytes for when its stack is full. The system keeps where they are, and a size,
+/// which also says whether the thread is for light tasks.
+function setAside(memory: Ptr<u8>, light: bool) {
+  unsafe {
+    if (amy_checks() == 1) return;
+    let stack: FortyBytes = __zero();
+    const words = __address(stack) as Ptr<i64>;
+    words[0] = __address(memory[REPORT_STACK_END]) as i64;
+    words[amy_onMac() ? 1 : 2] = ASIDE - REPORT_STACK_END - (light ? 16 : 0);
+    sigaltstack(words, null);
+  }
+}
+
+/// `memory` is null if a thread was not started here, but in C.
+struct Aside { memory: Ptr<i64>, light: bool }
+
+function aside(): Aside {
+  unsafe {
+    let stack: FortyBytes = __zero();
+    const words = __address(stack) as Ptr<i64>;
+    sigaltstack(null, words);
+    const missing = ASIDE - REPORT_STACK_END - words[amy_onMac() ? 1 : 2];
+    if (missing != 0 && missing != 16) return { memory: null, light: false };
+    return { memory: amy_pointer(words[0] - REPORT_STACK_END) as Ptr<i64>, light: missing == 16 };
+  }
+}
+
+/// What the system calls. If the stack is not full, the same happens as without this. Otherwise the thread goes on with
+/// `sayFull` after this, on the other stack. So if that fails as well, the system can call this again.
+function faulted(number: i32, about: Ptr<i64>, context: Ptr<i64>) {
+  unsafe {
+    const memory = aside().memory;
+    if (memory != null && memory[0] != 0) sayShortly(number);
+    const mac = amy_onMac();
+    const x86 = amy_onX86();
+    // Where `siginfo_t` and `ucontext_t` have the address, the stack pointer, the register for frames and what runs next.
+    const address = about[mac ? 3 : 2];
+    const registers = mac ? amy_pointer(context[6]) as Ptr<i64> : context;
+    const stack = mac ? x86 ? 9 : 33 : x86 ? 20 : 54;
+    const frame = mac ? x86 ? 8 : 31 : x86 ? 15 : 52;
+    const next = mac ? x86 ? 18 : 34 : x86 ? 21 : 55;
+    if (memory == null || !isFull(address, registers[stack])) {
+      signal(number, null);
+      // An access happens again as soon as this returns, but not what `kill` sent. macOS only leaves out the address then.
+      if (mac ? address == 0 : (about as Ptr<i32>)[2] <= 0) raise(number);
+      return;
+    }
+    // Nothing below this can be read.
+    memory[1] = address < registers[stack] ? registers[stack] : (address | LARGEST_PAGE - 1) + 1;
+    memory[2] = registers[frame];
+    mprotect(amy_pointer(memory as i64 + REPORT + LARGEST_PAGE - 1 & -LARGEST_PAGE), LARGEST_PAGE, 0);
+    registers[next] = __codeHere(sayFull()) as i64;
+    // On x86-64, a function starts with the address that it returns to on the stack.
+    registers[stack] = memory as i64 + REPORT_STACK_END - (x86 ? 8 : 0);
+  }
+}
+
+/// Whether an address that the program may not use is where its stack ends.
+function isFull(address: i64, stack: i64): bool {
+  if (address < stack) return stack - address <= NEAR;
+  // The function has all of its room beyond the end. Without the second question, this could also be an access far behind
+  // a variable, on a stack that is nearly empty.
+  return address - stack <= NEAR && !canRead(stack);
+}
+
+/// Has the system read there, which then only says that it cannot.
+function canRead(address: i64): bool {
+  unsafe {
+    let files: i64 = -1;
+    const both = __address(files) as Ptr<i32>;
+    pipe(both);
+    return write(both[1], amy_pointer(address), 1) == 1;
+  }
+}
+
+/// Reports that the stack is full. It often gets full inside of `malloc`, so nothing here may ask for memory. What `atEnd`
+/// was told to do still can, and that can hang or end the program. Then `sayShortly` has the message.
+function sayFull() {
+  unsafe {
+    const mine = aside();
+    const words = mine.memory;
+    const memory = words as Ptr<u8>;
+    let message = textIn(__address(memory[MESSAGE]), NUMBERS - MESSAGE);
+    message.push("Too many calls inside of each other: the stack ");
+    pushSize(mut message, mine.light ? LIGHT_STACK : memory as i64 == amy_aside() as i64 ? firstStack() : THREAD_STACK);
+    message.push("is full");
+    words[0] = message.length;
+    // SIGILL, SIGTRAP and SIGABRT: what happens if `malloc` notices that it was in the middle of something.
+    for (let number: i32 = 4; number <= 6; number++) signal(number, __codeHere(sayShortly(0)));
+    // `sayShortly` leaves out what the program printed.
+    flush();
+    let trace = numbersIn(__address(memory[NUMBERS]));
+    const text = NUMBERS + 3 * NUMBERS_SIZE;
+    let paper: Paper = {
+      out: textIn(__address(memory[text]), REPORT - text),
+      calls: numbersIn(__address(memory[NUMBERS + NUMBERS_SIZE])),
+      found: numbersIn(__address(memory[NUMBERS + 2 * NUMBERS_SIZE])),
+    };
+    // It is full, so nearly all of it is above this. Other stacks usually have 8 MB.
+    const end = words[1] + (mine.light ? LIGHT_STACK - LARGEST_PAGE : 1 << 20);
+    failOn(mut paper, mut trace, message, findFrame(words[1], end, words[2]));
+  }
+}
+
+/// Only writes the message, because `sayFull` did not work.
+function sayShortly(number: i32) {
+  unsafe {
+    const memory = aside().memory;
+    writeFailure(__address(memory[MESSAGE / 8]) as Ptr<u8>, memory[0]);
+    _exit(101);
+  }
+}
+
+/// How large the stack of the first thread can get.
+function firstStack(): i64 {
+  unsafe {
+    let limit: Run = { address: 0, count: 0 };
+    getrlimit(3, __address(limit) as Ptr<i64>);
+    return limit.address;
+  }
+}
+
+function pushSize(mut out: string, size: i64) {
+  // Without a limit, this is less than 0 or far too much.
+  if (size <= 0 || size > 1 << 40) return;
+  out.push("of ");
+  (size < 1 << 20 ? size >> 10 : size + (1 << 19) >> 20).format(mut out);
+  out.push(size < 1 << 20 ? " KB " : " MB ");
+}
+
+/// An empty text and an empty array in this memory. They must not be dropped, so whoever has them must not return.
+function textIn(memory: Ptr<u8>, room: i64): string {
+  unsafe {
+    let text = "";
+    __write((__address(text) as Ptr<u8[]>)[0], { _items: memory, length: 0, _room: room });
+    return text;
+  }
+}
+function numbersIn(memory: Ptr<u8>): i64[] { unsafe { return { _items: memory as Ptr<i64>, length: 0, _room: NUMBERS_SIZE / 8 }; } }
+
+/// The latest frame that a function of the program called from, or null. The stack begins at `start`, and it surely does not
+/// end before `end`. C functions often use the register for frames for something else. Then this looks for what can only
+/// be a frame.
+function findFrame(start: i64, end: i64, register: i64): Ptr<Frame> {
+  unsafe {
+    let at = register;
+    for (let i = 0; i < 64 && isIn(at, start, end); i++) {
+      const frame = amy_pointer(at) as Ptr<Frame>;
+      if (isFrame(frame, end)) return frame;
+      at = frame[0].caller as i64;
+    }
+    for (let at = start + 7 & -8; at < end; at += 8) {
+      const frame = amy_pointer(at) as Ptr<Frame>;
+      if (isFrame(frame, end)) return frame;
+    }
+    return null;
+  }
+}
+
+function isIn(at: i64, start: i64, end: i64): bool { return at >= start && at < end && (at & 7) == 0; }
+
+/// Whether this and the frame before are of calls in the program. Something else on the stack hardly looks like both.
+function isFrame(frame: Ptr<Frame>, end: i64): bool {
+  unsafe {
+    if (amy_program()[0] == 0) findProgram();
+    const before = frame[0].caller;
+    return isOurs(frame[0].address) && isIn(before as i64, frame as i64 + 8, end) && isOurs(before[0].address);
+  }
+}
+
+function isOurs(address: i64): bool { unsafe { return address >= amy_program()[0] && address <= amy_program()[1]; } }
+
 /// The start of what a function keeps on the stack: where its caller has the same, and where it returns to.
 struct Frame { caller: Ptr<Frame>, address: i64 }
 
@@ -2014,8 +2250,6 @@ struct Run { address: i64, count: i64 }
 function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
   unsafe {
     if (amy_program()[0] == 0) findProgram();
-    const start = amy_program()[0];
-    const end = amy_program()[1];
     trace.reserve(MOST_CALLS * 2 + 2);
     // Pairs, for which there is room now.
     const pairs = __address(trace._items[trace.length]) as Ptr<Run>;
@@ -2024,7 +2258,7 @@ function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
     let leftOut = 0;
     let at = frame;
     // Others than those of the program need not have such frames. They called `main`, or a function that was for C.
-    while (at[0].address >= start && at[0].address <= end) {
+    while (isOurs(at[0].address)) {
       if (at[0].address == last) {
         pairs[runs - 1].count += 1;
       } else if (runs < MOST_CALLS) {
@@ -2135,10 +2369,26 @@ function functionRow(call: i64): ref string {
 
 function isOwn(call: i64): bool { return part(functionRow(call), "\t", 0) == "program"; }
 
+function nameAt(call: i64): ref string { return part(functionRow(call), "\t", 2); }
+
 function pushPlace(mut out: string, call: i64) {
   const row = callRow(call);
-  out.push(`${CYAN}${part(functionRow(call), "\t", 1)}:${part(row, "\t", 1)}:${part(row, "\t", 2)}${RESET}`);
+  out.push(CYAN);
+  out.push(part(functionRow(call), "\t", 1));
+  out.push(":");
+  out.push(part(row, "\t", 1));
+  out.push(":");
+  out.push(part(row, "\t", 2));
+  out.push(RESET);
 }
+
+function paint(mut out: string, color: string, text: string) {
+  out.push(color);
+  out.push(text);
+  out.push(RESET);
+}
+
+function pushTimes(mut out: string, text: string, count: i64) { for (let i = 0; i < count; i++) out.push(text); }
 
 // These are the same as in look.rs, which says what they are.
 const CYAN = "\u{1b}[36m";
@@ -2149,41 +2399,65 @@ const RESET = "\u{1b}[0m";
 const FAILED = "\u{1b}[1;31m";
 const INDENT = "  ";
 
+/// What a report is written with. It needs no other memory, since there may be none that is safe to use.
+struct Paper {
+  out: string
+  /// The calls that led to one `throw`, as `addRun` writes them.
+  calls: i64[]
+  /// The numbers of one address.
+  found: i64[]
+}
+
 /// Writes what went wrong, where, and which calls led there. `trace` is from `addCalls`, once for each `throw`, and
 /// `made` is the address that the call making the error returns to, or 0. `again` is how often it was thrown after that.
-function report(message: string, trace: i64[], made: i64, again: i64) {
+function report(mut paper: Paper, message: string, trace: i64[], made: i64, again: i64) {
   __noInline();
   const columns = errorColumns();
   const text = message.trimEnd();
   const reason = text.indexOf("\n") ?? text.length;
-  let out = `${FAILED}error${RESET} ${BOLD}`;
+  mut out = paper.out;
+  mut calls = paper.calls;
+  mut found = paper.found;
+  paint(mut out, FAILED, "error");
+  out.push(" ");
+  out.push(BOLD);
   escape(mut out, text.slice(0, reason), false);
   out.push(RESET);
   escape(mut out, text.slice(reason, text.length), false);
   out.push("\n");
   let place = -1;
-  let repeating = "";
+  // A call in a function that can also run as a loop.
+  let repeating = 0;
   for (let at = 0; at < trace.length; at += 2) {
     // The calls that led to one `throw`: pairs of a number and how often it is there in a row. A number below 0 says
     // how many of those before come again.
-    let calls: i64[] = [];
-    if (at > 0) out.push(`\n${INDENT}thrown again\n`);
-    for (; trace[at] != 0; at += 2) addRun(mut calls, trace[at], trace[at + 1]);
+    calls.clear();
+    if (at > 0) { out.push("\n"); out.push(INDENT); out.push("thrown again\n"); }
+    for (; trace[at] != 0; at += 2) addRun(mut calls, mut found, trace[at], trace[at + 1]);
     if (place < 0) {
       place = failedAt(calls);
       if (place > 0) pushSource(mut out, place, columns == 0 ? 120 : columns);
     }
     pushCalls(mut out, calls, trace[at + 1], mut repeating);
   }
-  if (repeating.length > 0) out.push(`${INDENT}${MUTED}calls may be missing, since ${repeating} can run as a loop${RESET}\n`);
-  if (again > 0) out.push(`\n${INDENT}thrown again ${again} more times\n`);
-  if (made != 0) pushMade(mut out, made, place);
-  writeAll(2, (columns > 0 && showsColors() ? out : withoutColors(out))._bytes);
+  if (repeating > 0) {
+    out.push(INDENT);
+    out.push(MUTED);
+    out.push("calls may be missing, since ");
+    out.push(nameAt(repeating));
+    out.push(" can run as a loop");
+    out.push(RESET);
+    out.push("\n");
+  }
+  if (again > 0) { out.push("\n"); out.push(INDENT); out.push("thrown again "); again.format(mut out); out.push(" more times\n"); }
+  if (made != 0) pushMade(mut out, mut found, made, place);
+  if (columns == 0 || !showsColors()) dropColors(mut out);
+  writeAll(2, out._bytes);
 }
 
 /// Adds the calls that return to `address`, which is `times` in a row on the stack.
-function addRun(mut calls: i64[], address: i64, times: i64) {
-  let found: i64[] = [];
+function addRun(mut calls: i64[], mut found: i64[], address: i64, times: i64) {
+  found.clear();
   addNumbers(mut found, address);
   let same = true;
   for (const call of found) same = same && call == found[0];
@@ -2216,15 +2490,28 @@ function pushSource(mut out: string, call: i64, columns: i64) {
   const at = columns >= 120 ? 3 : columns >= 80 && last == 9 ? 6 : columns >= 80 ? 3 : last;
   if (part(row, "\t", at).length == 0) return;
   const number = part(row, "\t", 1);
-  unsafe {
-    const line = part(amy_places()[0].lines, "\n", numberAt(row, at + 2));
-    out.push(`${INDENT}${MUTED}${number} │${RESET} ${line}\n${INDENT}${MUTED}${" ".repeat(number.length)} │${RESET} `);
-  }
-  out.push(`${" ".repeat(numberAt(row, at))}${RED}${"^".repeat(numberAt(row, at + 1))}${RESET}\n`);
+  out.push(INDENT);
+  out.push(MUTED);
+  out.push(number);
+  out.push(" │");
+  out.push(RESET);
+  out.push(" ");
+  unsafe { out.push(part(amy_places()[0].lines, "\n", numberAt(row, at + 2))); }
+  out.push("\n");
+  out.push(INDENT);
+  out.push(MUTED);
+  pushTimes(mut out, " ", number.length);
+  out.push(" │");
+  out.push(RESET);
+  pushTimes(mut out, " ", numberAt(row, at) + 1);
+  out.push(RED);
+  pushTimes(mut out, "^", numberAt(row, at + 1));
+  out.push(RESET);
+  out.push("\n");
 }
 
-/// Writes a list of calls. `repeating` becomes the name of one in there that can also run as a loop.
-function pushCalls(mut out: string, all: i64[], leftOut: i64, mut repeating: string) {
+/// Writes a list of calls. `repeating` becomes one in a function that can also run as a loop.
+function pushCalls(mut out: string, all: i64[], leftOut: i64, mut repeating: i64) {
   // One address can stand for many calls.
   const calls = all.slice(0, all.length < MOST_CALLS * 2 ? all.length : MOST_CALLS * 2);
   let more = leftOut;
@@ -2233,32 +2520,60 @@ function pushCalls(mut out: string, all: i64[], leftOut: i64, mut repeating: str
   let widest = 0;
   for (let i = 0; i < calls.length; i += 2) {
     if (calls[i] < 0) continue;
-    const length = part(functionRow(calls[i]), "\t", 2).length;
+    const length = nameAt(calls[i]).length;
     if (length > widest && length <= 24) widest = length;
   }
   if (calls.length > 0) out.push("\n");
   for (let i = 0; i < calls.length; i += 2) {
     const times = calls[i + 1];
-    out.push(`${INDENT}${MUTED}`);
-    if (calls[i] < 0) { out.push(`the last ${-calls[i]} calls ${times} more times${RESET}\n`); continue; }
-    const name = part(functionRow(calls[i]), "\t", 2);
-    out.push(`at ${RESET}${name}${" ".repeat(widest > name.length ? widest - name.length : 0)}  `);
+    out.push(INDENT);
+    out.push(MUTED);
+    if (calls[i] < 0) {
+      out.push("the last ");
+      (-calls[i]).format(mut out);
+      out.push(" calls ");
+      times.format(mut out);
+      out.push(" more times");
+      out.push(RESET);
+      out.push("\n");
+      continue;
+    }
+    const name = nameAt(calls[i]);
+    out.push("at ");
+    out.push(RESET);
+    out.push(name);
+    pushTimes(mut out, " ", (widest > name.length ? widest - name.length : 0) + 2);
     pushPlace(mut out, calls[i]);
-    if (times > 1) out.push(`  ${MUTED}${times} times${RESET}`);
+    if (times > 1) { out.push("  "); out.push(MUTED); times.format(mut out); out.push(" times"); out.push(RESET); }
     out.push("\n");
-    unsafe { if (amy_places()[0].repeating.includes(`\n${name}\n`)) repeating = name; }
+    unsafe { if (hasLine(amy_places()[0].repeating, name)) repeating = calls[i]; }
   }
-  if (more > 0) out.push(`${INDENT}${MUTED}and at least ${more} more calls${RESET}\n`);
+  if (more > 0) { out.push(INDENT); out.push(MUTED); out.push("and at least "); more.format(mut out); out.push(" more calls"); out.push(RESET); out.push("\n"); }
+}
+
+/// Whether one of the lines is this. There is a line break before and after each.
+function hasLine(lines: string, line: string): bool {
+  let from = 0;
+  while (true) {
+    const at = lines.indexOf(line, from);
+    if (at == null) return false;
+    if (lines[at - 1] == "\n" && lines[at + line.length] == "\n") return true;
+    from = at + 1;
+  }
 }
 
 /// Writes where an error was made, unless that is where it was thrown or in the library.
-function pushMade(mut out: string, made: i64, thrown: i64) {
-  let calls: i64[] = [];
+function pushMade(mut out: string, mut calls: i64[], made: i64, thrown: i64) {
+  calls.clear();
   addNumbers(mut calls, made);
   if (calls.length == 0 || calls[0] == 0 || !isOwn(calls[0])) return;
   const sameLine = numberAt(callRow(calls[0]), 0) == numberAt(callRow(thrown), 0) && numberAt(callRow(calls[0]), 1) == numberAt(callRow(thrown), 1);
   if (sameLine) return;
-  out.push(`\n${INDENT}made at ${part(functionRow(calls[0]), "\t", 2)}  `);
+  out.push("\n");
+  out.push(INDENT);
+  out.push("made at ");
+  out.push(nameAt(calls[0]));
+  out.push("  ");
   pushPlace(mut out, calls[0]);
   out.push("\n");
 }
@@ -2288,15 +2603,17 @@ function setting(name: string): ref string {
   }
 }
 
-/// Copies a text without the colours in it. `escape` leaves no other orders for a terminal.
-function withoutColors(text: string): string {
-  let plain = "";
-  let from = 0;
-  while (true) {
-    const to = text.indexOf("\u{1b}", from) ?? text.length;
-    plain.push(text.slice(from, to));
-    if (to == text.length) return plain;
-    from = (text.indexOf("m", to) ?? to) + 1;
+/// Takes the colours out of a text. `escape` leaves no other orders for a terminal.
+function dropColors(mut text: string) {
+  unsafe {
+    const bytes = text._bytes._items;
+    let to = 0;
+    for (let from = 0; from < text.length; from++) {
+      if (bytes[from] == 27) { from = text.indexOf("m", from) ?? from; continue; }
+      bytes[to] = bytes[from];
+      to++;
+    }
+    text._cut(to);
   }
 }
 

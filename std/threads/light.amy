@@ -35,9 +35,7 @@ extern function amy_arrive(): void;
 extern function amy_watch(isNew: i64): Ptr<u8>;
 extern function amy_forget(known: Ptr<u8>): void;
 
-/// How much stack a light task has. Only pages that it used take memory. More than this would cost more even so: the
-/// system describes the pages of 2 MB together, and eight tasks share such a description this way.
-const STACK = 262144;
+const STACK = LIGHT_STACK;
 /// How many stacks a thread gets from the system at once, and how many it keeps ready for the next tasks. It keeps more,
 /// but gives their memory back.
 const STACKS = 64;
@@ -394,7 +392,7 @@ function addLight(lights: Ptr<Lights>): bool {
     });
     const root = newFiber(light);
     light[0].root = root;
-    if (!startOn(root[0].stack.bottom, STACK, __address(light[0].thread), __code(beginThread(null)), root as Ptr<u8>)) {
+    if (!startOn(root[0].stack.bottom, withoutAside(STACK), __address(light[0].thread), __code(beginThread(null)), root as Ptr<u8>)) {
       amy_set(__address(lights[0].started), lights[0].most);
       freeLight(light);
       return false;
@@ -598,6 +596,7 @@ function beginThread(root: Ptr<Fiber>): Ptr<u8> {
     // Whoever started this thread has the lock until all others know it. It looks through the same list.
     hold(root[0].worker.pool);
     release(root[0].worker.pool);
+    setAside(__address(root[0].stack.bottom[STACK - ASIDE]), true);
     root[0].stack.known = amy_watch(0);
     amy_setMine(root[0].worker.pool[0].key, __address(root[0].worker));
     serve(root);

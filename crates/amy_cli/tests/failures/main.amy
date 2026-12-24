@@ -39,6 +39,8 @@ function odd(scores: i64[], n: i64): i64 { return n == 0 ? scores[scores.length]
 function sum(scores: i64[]): i64 { if (scores.length == 0) return 0; return scores[0] + sum(scores.slice(1, scores.length)); }
 function isEven(n: i64): bool { if (n == 0) return true; const rest = isOdd(n - 1); return rest; }
 function isOdd(n: i64): bool { if (n == 0) return false; const rest = isEven(n - 1); return rest; }
+function tick(n: i64): i64 { return n == 0 ? 0 : 1 + tock(n - 1); }
+function tock(n: i64): i64 { return n == 0 ? 0 : 1 + tick(n - 1); }
 
 function choose(scores: i64[], left: bool): i64 {
   if (left) return scores[7];
@@ -66,7 +68,7 @@ if (how == "often") try often(count);
 if (how == "loops") {
   let ones: i64[] = [];
   for (let i = 0; i < count; i++) ones.push(1);
-  if (sum(ones) == count && isEven(count)) quit(0);
+  if (sum(ones) == count && isEven(count) && tick(count) == count) quit(0);
 }
 if (how == "last") print(last(scores, count));
 if (how == "even") print(even(scores, count));
