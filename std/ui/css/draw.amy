@@ -1,0 +1,438 @@
+//! Paints a window with a sheet: borders that differ, round corners, gradients, shadows, and what is turned, transparent
+//! or cut off by round corners. A box that needs none of it is the same single quad as in a window without a sheet.
+//!
+//! What does not fit into a quad is in the numbers of the painter, and the quad says where. "ui/gpu" reads them there.
+import { Light, colorOf, lightOf, mixIn, Space } from "ui/css/color";
+import { Flow, NO, has, pointsOf, styleOf } from "ui/css/box";
+import { pointsIn, shown, sizeOf } from "ui/css/apply";
+import { word } from "ui/css/scan";
+import { AUTO, CURRENT, HIDDEN, NONE, NO_SIZE, POINTS, SOLID, Styled, VISIBLE, copyOf } from "ui/css/style";
+import { ImageKind, Picture, Shade, Stop, Value, What } from "ui/css/value";
+import { Look, Painter, box, bytes, colorNow, letters, paintInput, paintMarks, paintSlider, paintTick, push, ring, shadow } from "ui/paint";
+import { Ui } from "ui/state";
+import { Theme } from "ui/theme";
+import { Clip, Node, Role, Shape } from "ui/tree";
+import { ceil, cos, floor, log, max, min, pow, round, sin, sqrt } from "math";
+
+export const FRAME = 6;
+export const GRADIENT = 7;
+export const SHADE = 8;
+const TO_ARC = 0.017453292519943295;
+
+/// What everything in a node has in common: how much of it can be seen, the round corners around it, and how it is turned.
+struct Veil { share: f64, mask: i64, turn: i64 }
+
+/// A box in points of the screen, with two radii for each corner: across and down, from the upper left one clockwise.
+struct Shell { left: f64, top: f64, right: f64, bottom: f64, across: f64[4], down: f64[4], round: bool, same: bool }
+
+function add(mut painter: Painter, n: f64) { painter.numbers.push(n as f32); }
+function addShell(mut painter: Painter, shell: Shell) {
+  add(painter, shell.left);
+  add(painter, shell.top);
+  add(painter, shell.right - shell.left);
+  add(painter, shell.bottom - shell.top);
+  for (let i = 0; i < 4; i++) add(painter, shell.across[i]);
+  for (let i = 0; i < 4; i++) add(painter, shell.down[i]);
+}
+
+/// The outer edge of a node.
+function shellOf(flow: Flow, node: Node, style: Styled, scale: f64): Shell {
+  const [left, top] = [round(node.x * scale), round(node.y * scale)];
+  const [right, bottom] = [max(round((node.x + node.width) * scale), left + 1.0), max(round((node.y + node.height) * scale), top + 1.0)];
+  let made: Shell = { left, top, right, bottom, across: [0.0, 0.0, 0.0, 0.0], down: [0.0, 0.0, 0.0, 0.0], round: false, same: true };
+  for (let i = 0; i < 4; i++) {
+    const size = style.corners[i];
+    if (size.points == 0.0 && size.part == 0.0) continue;
+    made.across[i] = max(orNone(pointsOf(flow, size, node.width)) * scale, 0.0);
+    made.down[i] = max(orNone(pointsOf(flow, size, node.height)) * scale, 0.0);
+    if (made.across[i] > 0.0 && made.down[i] > 0.0) made.round = true;
+  }
+  return fitted(made);
+}
+function orNone(n: f64): f64 { return has(n) ? n : 0.0; }
+
+/// Corners that do not fit beside each other all get smaller by the same factor.
+function fitted(shell: Shell): Shell {
+  let made = shell;
+  if (!made.round) return made;
+  const [width, height] = [made.right - made.left, made.bottom - made.top];
+  const [a, d] = [made.across, made.down];
+  let share = 1.0;
+  for (const [all, room] of [[a[0] + a[1], width], [a[3] + a[2], width], [d[0] + d[3], height], [d[1] + d[2], height]] as [f64, f64][]) if (all > room) share = min(share, room / all);
+  for (let i = 0; i < 4; i++) { made.across[i] *= share; made.down[i] *= share; }
+  for (let i = 0; i < 4; i++) if (made.across[i] != made.across[0] || made.down[i] != made.across[0]) made.same = false;
+  return made;
+}
+
+/// The same shell, larger on all sides, or smaller. Corners that are not round stay so.
+function grown(shell: Shell, left: f64, top: f64, right: f64, bottom: f64): Shell {
+  let made = shell;
+  made.left -= left;
+  made.top -= top;
+  made.right = max(made.right + right, made.left);
+  made.bottom = max(made.bottom + bottom, made.top);
+  if (!shell.round) return made;
+  const [x, y]: [f64[4], f64[4]] = [[left, right, right, left], [top, top, bottom, bottom]];
+  for (let i = 0; i < 4; i++) {
+    made.across[i] = made.across[i] > 0.0 ? max(made.across[i] + x[i], 0.0) : 0.0;
+    made.down[i] = made.down[i] > 0.0 ? max(made.down[i] + y[i], 0.0) : 0.0;
+  }
+  return fitted(made);
+}
+
+function quad(mut painter: Painter, shell: Shell, clip: Clip, kind: i64, color: u32, border: u32, at: i64) {
+  const scale = painter.scale;
+  push(painter, {
+    x: shell.left as f32, y: shell.top as f32, width: (shell.right - shell.left) as f32, height: (shell.bottom - shell.top) as f32,
+    left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
+    u: 0.0, v: 0.0, uWidth: 0.0, vHeight: 0.0, color, border, radius: 0.0, thick: 0.0, kind: kind as i32, a: at as i32, b: 0, c: 0,
+  }, -1);
+}
+
+// ---- the window ----
+
+export function drawTree(flow: Flow, mut ui: Ui, mut painter: Painter) {
+  const count = ui.trees[1].nodes.length;
+  let veils: Veil[] = [];
+  veils.reserve(count);
+  // Zero is for quads that need no numbers.
+  painter.numbers.push(0.0 as f32);
+  let turns: i64[] = [];
+  for (const turn of ui.turns) {
+    const scale = painter.scale;
+    turns.push(painter.numbers.length);
+    for (const each of [turn.a, turn.b, turn.c, turn.d, turn.e * scale, turn.f * scale, turn.left * scale, turn.top * scale, turn.right * scale, turn.bottom * scale]) add(painter, each);
+    // The round corners around it, once they are known.
+    add(painter, 0.0);
+  }
+  for (let i = 0; i < count; i++) {
+    const node = ui.trees[1].nodes[i];
+    const outer: Veil = i == 0 ? { share: 1.0, mask: 0, turn: 0 } : veils[node.parent];
+    const style = styleOf(flow.styles, flow.looks, i);
+    let veil = outer;
+    if (i > 0 && ui.trees[1].nodes[node.parent].shape != Shape.Canvas) veil.share *= style.opacity;
+    const turned = ui.turned.length > 0 ? ui.turned[i] : -1;
+    if (turned >= 0 && turns[turned] != outer.turn) {
+      veil.turn = turns[turned];
+      painter.numbers[turns[turned] + 10] = outer.mask as f32;
+      veil.mask = 0;
+    }
+    veils.push(veil);
+  }
+  // A mask is for what is in a node, so it needs to be known before those, but not for the node itself.
+  let inner: i64[] = [];
+  for (let i = 0; i < count; i++) {
+    const node = ui.trees[1].nodes[i];
+    const parent = i == 0 ? 0 : inner[node.parent];
+    const fresh = i > 0 && veils[i].turn != veils[node.parent].turn;
+    if (i > 0) {
+      if (fresh) { if (parent > 0) painter.numbers[veils[i].turn + 10] = parent as f32; veils[i].mask = 0; } else veils[i].mask = parent;
+    }
+    const style = styleOf(flow.styles, flow.looks, i);
+    const own = veils[i].mask;
+    const cuts = style.overflow[0] != VISIBLE || style.overflow[1] != VISIBLE || node.role == Role.Image;
+    if (!cuts || !node.seen && node.width == 0.0) { inner.push(own); continue; }
+    const shell = shellOf(flow, node, style, painter.scale);
+    if (!shell.round) { inner.push(own); continue; }
+    const line = style.border;
+    const scale = painter.scale;
+    inner.push(painter.numbers.length);
+    addShell(painter, grown(shell, -line[0] * scale, -line[1] * scale, -line[2] * scale, -line[3] * scale));
+    add(painter, own as f64);
+  }
+  const sorted = ui.order.length > 0;
+  for (let k = 0; k < count; k++) {
+    const i = sorted ? ui.order[k] : k;
+    const node = ui.trees[1].nodes[i];
+    if (!node.seen || veils[i].share <= 0.0) continue;
+    const clip = ui.trees[1].clips[node.clip];
+    const style = styleOf(flow.styles, flow.looks, i);
+    const more = reachOf(flow, style, node);
+    if (node.x - more >= clip.right || node.y - more >= clip.bottom || node.x + node.width + more <= clip.left || node.y + node.height + more <= clip.top) continue;
+    painter.share = veils[i].share;
+    painter.mask = veils[i].mask;
+    painter.turn = veils[i].turn;
+    drawNode(flow, ui, painter, node, i, style, clip, inner[i]);
+  }
+  painter.share = 1.0;
+  painter.mask = 0;
+  painter.turn = 0;
+}
+
+/// How far out of its box a node can be seen.
+function reachOf(flow: Flow, style: Styled, node: Node): f64 {
+  let far = node.shadow * 2.0 + 6.0;
+  if (style.outlineStyle != NONE) far = max(far, style.outlineWidth + style.outlineOffset);
+  unsafe {
+    for (let i = style.shadows.from; i < style.shadows.to; i++) {
+      const [x, y, blur, spread] = shadeOf(flow, flow.css[0].pool.shades[i], style.fontSize);
+      far = max(far, max(max(x, -x), max(y, -y)) + blur * 1.5 + spread);
+    }
+  }
+  return far;
+}
+function shadeOf(flow: Flow, shade: Shade, em: f64): [f64, f64, f64, f64] {
+  unsafe { return [pointsIn(flow.css[0], shade.x, em), pointsIn(flow.css[0], shade.y, em), max(pointsIn(flow.css[0], shade.blur, em), 0.0), pointsIn(flow.css[0], shade.spread, em)]; }
+}
+
+function drawNode(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, at: i64, style: Styled, clip: Clip, inner: i64) {
+  const theme = ui.themes[node.theme];
+  const focused = ui.focus == node.id && node.id != 0;
+  const writing = focused && node.role == Role.Input && style.outlineStyle == AUTO;
+  const color = colorNow(ui, node, theme);
+  const line = style.border;
+  const shell = shellOf(flow, node, style, painter.scale);
+  if (style.shadows.to > style.shadows.from) drawShadows(flow, painter, style, theme, shell, clip, false);
+  else if (node.shadow > 0.0) shadow(painter, node, clip, theme.dark);
+  const lined = line[0] > 0.0 || line[1] > 0.0 || line[2] > 0.0 || line[3] > 0.0;
+  const even = line[0] == line[1] && line[1] == line[2] && line[2] == line[3] && style.strokes[0] == SOLID && style.strokes[1] == SOLID && style.strokes[2] == SOLID && style.strokes[3] == SOLID
+    && style.borders[0] == style.borders[1] && style.borders[1] == style.borders[2] && style.borders[2] == style.borders[3];
+  const plain = shell.same && style.images.to == style.images.from;
+  const edge = writing ? theme.focus : style.borders[1];
+  if (plain && (even || !lined || writing)) {
+    // One quad, as without a sheet.
+    if (color >= 0 || (lined || writing) && edge >= 0) box(painter, node.x, node.y, node.width, node.height, { color, border: lined || writing ? edge : -1, thick: writing ? 2.0 : line[0], radius: shell.across[0] / painter.scale }, clip);
+  } else {
+    if (color >= 0) drawFrame(painter, shell, clip, color, style, false);
+    drawImages(flow, painter, node, style, theme, shell, clip);
+    if (lined) drawFrame(painter, shell, clip, -1, style, true);
+  }
+  if (style.shadows.to > style.shadows.from) drawShadows(flow, painter, style, theme, grown(shell, -line[0] * painter.scale, -line[1] * painter.scale, -line[2] * painter.scale, -line[3] * painter.scale), clip, true);
+
+  if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(painter, node, tinted(theme, style), clip);
+  else if (node.role == Role.Slider && !node.handle) paintSlider(painter, node, tinted(theme, style), clip);
+  if (node.shape == Shape.Text) {
+    if (node.role == Role.Input) paintInput(ui, painter, node, style.caret >= 0 ? careted(theme, style) : theme, clip, focused);
+    else drawText(flow, ui, painter, node, style, theme, clip);
+  } else if (node.shape == Shape.Canvas && node.marksTo > node.marksFrom) {
+    const before = painter.mask;
+    painter.mask = inner;
+    paintMarks(ui, painter, node, clip);
+    painter.mask = before;
+  }
+
+  if (style.outlineStyle == AUTO) { if (focused && ui.showFocus && ui.active && node.role != Role.Input) ring(painter, node, theme, clip); }
+  else if (style.outlineStyle != NONE && style.outlineStyle != HIDDEN && style.outlineWidth > 0.0 && style.outline >= 0) {
+    const [wide, away] = [max(round(style.outlineWidth * painter.scale), 1.0), style.outlineOffset * painter.scale];
+    let own = copyOf(style);
+    own.border = [style.outlineWidth, style.outlineWidth, style.outlineWidth, style.outlineWidth];
+    own.borders = [style.outline, style.outline, style.outline, style.outline];
+    own.strokes = [style.outlineStyle, style.outlineStyle, style.outlineStyle, style.outlineStyle];
+    const far = (style.outlineWidth + style.outlineOffset);
+    drawFrame(painter, grown(shell, wide + away, wide + away, wide + away, wide + away), { left: clip.left - far, top: clip.top - far, right: clip.right + far, bottom: clip.bottom + far }, -1, own, true);
+  }
+}
+function tinted(theme: Theme, style: Styled): Theme { let made = theme; if (style.accent >= 0) made.accent = style.accent; return made; }
+function careted(theme: Theme, style: Styled): Theme { let made = theme; made.accent = style.caret; return made; }
+
+const STYLES = [SOLID, word("dashed"), word("dotted"), word("double"), word("groove"), word("ridge"), word("inset"), word("outset")];
+
+/// A box with a color, or its border.
+function drawFrame(mut painter: Painter, shell: Shell, clip: Clip, color: i64, style: Styled, lines: bool) {
+  const at = painter.numbers.length;
+  addShell(painter, shell);
+  for (let i = 0; i < 4; i++) add(painter, lines && style.border[i] > 0.0 ? max(round(style.border[i] * painter.scale), 1.0) : 0.0);
+  for (let i = 0; i < 4; i++) { let kind = 0; for (let k = 0; k < STYLES.length; k++) if (STYLES[k] == style.strokes[i]) kind = k; add(painter, kind as f64); }
+  // Colors as four numbers each, since not every number of 32 bits is one with a point.
+  for (let i = 0; i < 4; i++) addColor(painter, lines ? style.borders[i] : -1);
+  quad(painter, shell, clip, FRAME, bytes(color), 0, at);
+}
+function addColor(mut painter: Painter, color: i64) {
+  const all = bytes(color) as i64;
+  const alpha = (all >> 24) as f64 / 255.0;
+  for (let shift = 0; shift < 24; shift += 8) add(painter, ((all >> shift) & 255) as f64 / 255.0 * alpha);
+  add(painter, alpha);
+}
+
+// ---- shadows ----
+
+/// All shadows outside of the box, or all inside. The first one is on top.
+function drawShadows(flow: Flow, mut painter: Painter, style: Styled, theme: Theme, shell: Shell, clip: Clip, inside: bool) {
+  const scale = painter.scale;
+  for (let i = style.shadows.to - 1; i >= style.shadows.from; i--) unsafe {
+    const shade = flow.css[0].pool.shades[i];
+    if (shade.inside != inside) continue;
+    const [x, y, blur, spread] = shadeOf(flow, shade, style.fontSize);
+    const color = shade.color == CURRENT ? style.color : shown(theme, shade.color);
+    const more = (inside ? -spread : spread) * scale;
+    let cast = grown(shell, more, more, more, more);
+    cast.left += x * scale;
+    cast.right += x * scale;
+    cast.top += y * scale;
+    cast.bottom += y * scale;
+    const soft = blur * scale / 2.0;
+    const at = painter.numbers.length;
+    addShell(painter, cast);
+    addShell(painter, shell);
+    add(painter, soft);
+    add(painter, inside ? 1.0 : 0.0);
+    // As far as the blur goes, and a point for smooth edges.
+    const far = ceil(soft * 3.0) + 1.0;
+    quad(painter, inside ? shell : grown({ left: cast.left, top: cast.top, right: cast.right, bottom: cast.bottom, across: [0.0, 0.0, 0.0, 0.0], down: [0.0, 0.0, 0.0, 0.0], round: false, same: true }, far, far, far, far), clip, SHADE, bytes(color), 0, at);
+  }
+}
+
+// ---- gradients ----
+
+/// The pictures behind a node, from the last one to the first.
+function drawImages(flow: Flow, mut painter: Painter, node: Node, style: Styled, theme: Theme, shell: Shell, clip: Clip) {
+  const count = style.images.to - style.images.from;
+  for (let i = count - 1; i >= 0; i--) unsafe {
+    const picture = flow.css[0].pool.pictures[style.images.from + i];
+    if (picture.kind == ImageKind.None) continue;
+    const scale = painter.scale;
+    const line = style.border;
+    // It is placed inside of the border, but goes on under it.
+    const area: f64[4] = [shell.left + line[0] * scale, shell.top + line[1] * scale, shell.right - line[2] * scale, shell.bottom - line[3] * scale];
+    const room: f64[2] = [max(area[2] - area[0], 1.0), max(area[3] - area[1], 1.0)];
+    const size = tileOf(flow, style, i, room, scale);
+    if (size[0] < 0.5 || size[1] < 0.5) continue;
+    let from: f64[2] = [area[0], area[1]];
+    const places = (style.places.to - style.places.from) / 2;
+    if (places > 0) for (let k = 0; k < 2; k++) from[k] += lengthIn(flow, flow.css[0].pool.values[style.places.from + (i % places) * 2 + k], style.fontSize, (room[k] - size[k]) / scale) * scale;
+    const again = style.again;
+    const at = painter.numbers.length;
+    addShell(painter, shell);
+    for (const each of [from[0], from[1], size[0], size[1], again == word("repeat") || again == word("repeat-x") ? 1.0 : 0.0, again == word("repeat") || again == word("repeat-y") ? 1.0 : 0.0]) add(painter, each);
+    addGradient(flow, painter, picture, style, theme, size, scale);
+    quad(painter, shell, clip, GRADIENT, bytes(0), 0, at);
+  }
+}
+
+function lengthIn(flow: Flow, value: Value, em: f64, base: f64): f64 {
+  unsafe {
+    const size = sizeOf(flow.css[0], flow.limits[0], value, em);
+    return orNone(pointsOf(flow, size, base));
+  }
+}
+
+function tileOf(flow: Flow, style: Styled, i: i64, room: f64[2], scale: f64): f64[2] {
+  const count = (style.sizes.to - style.sizes.from) / 2;
+  let made = room;
+  if (count == 0) return made;
+  unsafe {
+    for (let k = 0; k < 2; k++) {
+      const value = flow.css[0].pool.values[style.sizes.from + (i % count) * 2 + k];
+      // A gradient has no size of its own, so `auto`, `cover` and `contain` are the whole room.
+      if (value.what != What.Word) made[k] = lengthIn(flow, value, style.fontSize, room[k] / scale) * scale;
+    }
+  }
+  return made;
+}
+
+/// Kind, whether it goes on, six numbers for its shape, how many stops there are, and those.
+function addGradient(flow: Flow, mut painter: Painter, picture: Picture, style: Styled, theme: Theme, size: f64[2], scale: f64) {
+  const [width, height] = [size[0], size[1]];
+  let long = 1.0;
+  let shape: f64[6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+  if (picture.kind == ImageKind.Linear) {
+    let x = sin(picture.angle * TO_ARC);
+    let y = -cos(picture.angle * TO_ARC);
+    // To a corner, the middle line goes through the other two.
+    if (picture.corner) { const far = sqrt(width * width + height * height); x = picture.sideX * height / far; y = picture.sideY * width / far; }
+    long = max(max(x, -x) * width + max(y, -y) * height, 0.001);
+    shape = [width / 2.0 - x * long / 2.0, height / 2.0 - y * long / 2.0, x / long, y / long, 0.0, 0.0];
+  } else {
+    const x = lengthIn(flow, picture.x, style.fontSize, width / scale) * scale;
+    const y = lengthIn(flow, picture.y, style.fontSize, height / scale) * scale;
+    if (picture.kind == ImageKind.Conic) shape = [x, y, picture.angle / 360.0, 0.0, 0.0, 0.0];
+    else {
+      const reach = reachFor(flow, picture, style, x, y, width, height, scale);
+      long = max(reach[0], 0.001);
+      shape = [x, y, 1.0 / long, 1.0 / max(reach[1], 0.001), 0.0, 0.0];
+    }
+  }
+  add(painter, picture.kind as i64 as f64);
+  add(painter, picture.again ? 1.0 : 0.0);
+  for (let i = 0; i < 6; i++) add(painter, shape[i]);
+  addStops(flow, painter, picture, style, theme, picture.kind == ImageKind.Conic ? 1.0 : long, scale);
+}
+
+/// How far a round gradient goes across and down.
+function reachFor(flow: Flow, picture: Picture, style: Styled, x: f64, y: f64, width: f64, height: f64, scale: f64): f64[2] {
+  if (picture.reach == 0) return [lengthIn(flow, picture.width, style.fontSize, width / scale) * scale, lengthIn(flow, picture.circle ? picture.width : picture.height, style.fontSize, height / scale) * scale];
+  const size = (n: f64): f64 => n < 0.0 ? -n : n;
+  const [left, right, top, bottom] = [size(x), size(width - x), size(y), size(height - y)];
+  const near = picture.reach == word("closest-side") || picture.reach == word("closest-corner");
+  const across = near ? min(left, right) : max(left, right);
+  const down = near ? min(top, bottom) : max(top, bottom);
+  const corner = picture.reach == word("closest-corner") || picture.reach == word("farthest-corner");
+  if (picture.circle) { const r = corner ? sqrt(across * across + down * down) : near ? min(across, down) : max(across, down); return [r, r]; }
+  // Through the corner, with the shape that the sides would give it.
+  return corner ? [across * sqrt(2.0), down * sqrt(2.0)] : [across, down];
+}
+
+struct Spot { at: f64, color: i64 }
+function addStops(flow: Flow, mut painter: Painter, picture: Picture, style: Styled, theme: Theme, long: f64, scale: f64) {
+  let spots: Spot[] = [];
+  let hints: f64[] = [];
+  unsafe {
+    const count = picture.to - picture.from;
+    // Where each of them is. Those that do not say it are evenly between their neighbours, and none is before the last one.
+    let places: f64[] = [];
+    for (let i = 0; i < count; i++) {
+      const stop = flow.css[0].pool.stops[picture.from + i];
+      places.push(stop.placed ? lengthIn(flow, stop.place, style.fontSize, long / scale) * scale / long : i == 0 ? 0.0 : i == count - 1 ? 1.0 : NO);
+    }
+    let last = -1.0e9;
+    for (let i = 0; i < count; i++) if (has(places[i])) { places[i] = max(places[i], last); last = places[i]; }
+    for (let i = 1; i < count; i++) if (!has(places[i])) {
+      let next = i;
+      while (!has(places[next])) next += 1;
+      const [from, to] = [places[i - 1], places[next]];
+      for (let k = i; k < next; k++) places[k] = from + (to - from) * (k - i + 1) as f64 / (next - i + 1) as f64;
+    }
+    let hint = NO;
+    for (let i = 0; i < count; i++) {
+      const stop = flow.css[0].pool.stops[picture.from + i];
+      if (stop.hint) { hint = places[i]; continue; }
+      const color = stop.color == CURRENT ? style.color : shown(theme, stop.color);
+      if (spots.length > 0) {
+        // The graphics processor only knows how to mix red, green and blue, so everything else gets more stops.
+        const before = spots[spots.length - 1];
+        const steps = has(hint) || picture.space != Space.Rgb ? 16 : 1;
+        const middle = has(hint) && places[i] > before.at ? min(max((hint - before.at) / (places[i] - before.at), 0.001), 0.999) : 0.5;
+        for (let k = 1; k < steps; k++) {
+          const share = k as f64 / steps as f64;
+          const eased = middle == 0.5 ? share : power(share, 0.5, middle);
+          spots.push({ at: before.at + (places[i] - before.at) * share, color: colorOf(mixIn(picture.space, lightOf(before.color), lightOf(color), eased, picture.way)) });
+        }
+      }
+      hint = NO;
+      spots.push({ at: places[i], color });
+    }
+  }
+  add(painter, spots.length as f64);
+  for (const spot of spots) { add(painter, spot.at); addColor(painter, spot.color); }
+}
+/// `share` to the power for which `middle` becomes `half`.
+function power(share: f64, half: f64, middle: f64): f64 { return pow(share, log(half) / log(middle)); }
+
+// ---- text ----
+
+function drawText(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, style: Styled, theme: Theme, clip: Clip) {
+  if (node.paragraph < 0) return;
+  const usual = ui.texts.items[node.paragraph].lineHeight;
+  const high = style.lineHeight.by == POINTS ? style.lineHeight.points + style.lineHeight.part * style.fontSize : usual;
+  const [x, y, width] = [node.x + node.left, node.y + node.top, node.width - node.left - node.right];
+  const inside: Clip = style.mostLines > 0 || style.dots ? { left: max(clip.left, node.x), top: max(clip.top, node.y), right: min(clip.right, node.x + node.width), bottom: min(clip.bottom, node.y + node.height) } : clip;
+  for (let i = style.textShadows.to - 1; i >= style.textShadows.from; i--) unsafe {
+    const shade = flow.css[0].pool.shades[i];
+    const [right, down, blur, _] = shadeOf(flow, shade, style.fontSize);
+    const color = shade.color == CURRENT ? style.color : shown(theme, shade.color);
+    letters(painter, ui.texts.items[node.paragraph], x + right, y + down, width, node.lean, color, clip, high, blur / 2.0);
+  }
+  letters(painter, ui.texts.items[node.paragraph], x, y, width, node.lean, style.color, inside, high);
+  if (style.lines == 0) return;
+  const paragraph = ui.texts.items[node.paragraph];
+  const thick = max(floor(style.fontSize / 10.0 + 0.5), 1.0);
+  for (let i = 0; i < paragraph.lines.length; i++) {
+    const line = paragraph.lines[i];
+    const left = x + max(floor((width - line.width) * node.lean), 0.0);
+    const base = y + i as f64 * high + (high - usual) / 2.0 + paragraph.baseline;
+    const look: Look = { color: style.lineColor >= 0 ? style.lineColor : style.color };
+    if ((style.lines & 1) != 0) box(painter, left, base + ceil(thick / 2.0), line.width, thick, look, inside);
+    if ((style.lines & 2) != 0) box(painter, left, base - style.fontSize * 0.3 - thick / 2.0, line.width, thick, look, inside);
+    if ((style.lines & 4) != 0) box(painter, left, base - style.fontSize * 0.95, line.width, thick, look, inside);
+  }
+}

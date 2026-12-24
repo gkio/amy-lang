@@ -53,7 +53,7 @@ replay  amy tla replay stock.tla.amy 'send()' 'send()'
 holds         no panic, no deadlock
 not checked   what comes after a state in which enoughStock() fails
 assumed       each action happens as a whole, one after another, and only actions change the state
-searched      3 states, 4 generated, 3 deep, in 0.9 s with TLC 1.7.4
+searched      3 states, 4 generated, 3 deep, in 3.3 s with TLC 1.7.4
 result        1 violation
 ```
 
@@ -76,7 +76,7 @@ export function done(): bool {
 ```text
 holds         enoughStock(), no panic, no deadlock
 assumed       each action happens as a whole, one after another, and only actions change the state
-searched      2 states, 3 generated, 2 deep, in 0.6 s with TLC 1.7.4
+searched      2 states, 3 generated, 2 deep, in 1.6 s with TLC 1.7.4
 result        passed: all of that holds in every state within these bounds
 ```
 
@@ -188,21 +188,27 @@ do not know models, and mark the variables in their functions as unknown.
 ## Speed
 
 The same two models, in Amy, in TypeScript for [TLA-ts](https://tla-ts.com) 0.0.24, and in TLA+ by hand for TLC 1.7.4. All find the
-same number of different states and the same depth. One thread each, medians of 3 rounds in turns, on a Linux server that others
-use too: **the seconds are rough**, and searching took up to three times longer in one run than in another. Memory and the order
-did not change.
+same number of different states and the same depth, with one thread each. Medians of 5 rounds in turns, with the fastest and
+slowest, on 4 processors of a Linux server that others use too. So the last column says more than the seconds: it compares
+with TLC in the same round.
 
-| Model | | Translating | First state | Searching | States each second | Processor time | Peak memory |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| queue: 44,044 states, 15 deep | `amy tla` | 0.08 s | 5.3 s | 5.4 s | 8,200 | 17 s | 191 MB |
-| | TLA-ts | | 36 s | 17 s | 2,600 | 69 s | 722 MB |
-| | TLC, by hand | | 2.6 s | 4.6 s | 9,600 | 12 s | 187 MB |
-| clients: 118,509 states, 13 deep | `amy tla` | 0.04 s | 7.2 s | 9.1 s | 13,000 | 26 s | 220 MB |
-| | TLA-ts | | 34 s | 31 s | 3,800 | 74 s | 804 MB |
-| | TLC, by hand | | 2.8 s | 6.2 s | 19,000 | 15 s | 207 MB |
+| Model | | First state | All | Processor time | Peak memory | Time of TLC by hand |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| queue: 44,044 states, 15 deep | `amy tla` | 1.8 s | 3.4 s (2.6 to 4.5) | 7.3 s | 182 MB | × 1.0 |
+| | TLA-ts | 14.4 s | 26.4 s (20.4 to 32.6) | 40.3 s | 722 MB | × 6.8 |
+| | TLC, by hand | 1.2 s | 3.9 s (3.2 to 4.8) | 7.7 s | 183 MB | × 1.0 |
+| clients: 118,509 states, 13 deep | `amy tla` | 1.8 s | 6.1 s (5.9 to 6.7) | 10.3 s | 208 MB | × 1.6 |
+| | TLA-ts | 14.8 s | 29.5 s (26.4 to 33.9) | 42.4 s | 802 MB | × 7.9 |
+| | TLC, by hand | 1.0 s | 3.9 s (3.6 to 4.0) | 7.2 s | 203 MB | × 1.0 |
 
-"First state" is everything until the search begins: starting Java or Node, reading the model and TLC's own modules. A specification by
-hand is still faster to search, because it only says what changes, while a translated function also says what it does otherwise.
+"First state" is everything until the search begins: starting Java or Node, reading the model and TLC's own modules. Making the
+specification is 0.04 s of that. From Java 19 on, `amy tla` keeps the classes of TLC in a file, so that Java starts a fifth faster; TLC
+by hand has none here.
+
+What was tried and did not help: compiling only with the fast compiler of Java (38 % longer for `clients`), its parallel collector and
+more room for new objects (up to twice the memory), and leaving out checks of an index that was checked before. A model
+with a violation takes about twice as long as one without, since Java starts again to check the rest.
+
 [`benchmarks/tla`](../benchmarks/tla) has the models, and `run.py` there measures again.
 
 ## For coding agents
@@ -223,7 +229,8 @@ To check that Amy code is right in every state, write a model as docs/tla.md say
 The model goes through the ordinary parser and checker. Before the checker, every function gets the variables that it uses as `mut`
 parameters, and every call passes them on, so the rest of the compiler sees an ordinary program. From its typed functions come
 operators of TLA+: each assignment gives a new name, and what follows an `if` or a loop is an operator that gets the values the
-variables have by then. A panic is a number that says where.
+variables have by then. A panic is a number that says where. The operator of an action gives a set, which is empty where the call
+changes nothing, so TLC goes on at once.
 
 | File in `crates/amy_tla/src` | Job |
 | --- | --- |

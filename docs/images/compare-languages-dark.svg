@@ -1,200 +1,173 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="830" height="496" viewBox="0 0 830 496" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
-<text x="0" y="12" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Printing 2 million lines</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="442" viewBox="0 0 830 442" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<text x="0" y="12" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Building 3 million texts</text>
 <text x="44" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M52 24h1.5a1.5 1.5 0 0 1 1.5 1.5v9.0a1.5 1.5 0 0 1 -1.5 1.5H52z"/>
-<text x="61" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">36.3 ms</text>
-<text x="44" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M52 42h1.5a1.5 1.5 0 0 1 1.5 1.5v9.0a1.5 1.5 0 0 1 -1.5 1.5H52z"/>
-<text x="61" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">39.4 ms</text>
-<text x="44" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M52 60h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="200" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">2146 ms</text>
-<text x="44" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M52 78h79.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="140.973" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">1254 ms</text>
-<text x="44" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M52 96h2.9a2.9 2.9 0 0 1 2.9 2.9v6.2a2.9 2.9 0 0 1 -2.9 2.9H52z"/>
-<text x="63.843" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">88.3 ms</text>
-<text x="44" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M52 114h109.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="171.435" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">1714 ms</text>
-<text x="44" y="141" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M52 132h1.8a1.8 1.8 0 0 1 1.8 1.8v8.4a1.8 1.8 0 0 1 -1.8 1.8H52z"/>
-<text x="61.6276" y="141" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">54.8 ms</text>
-<text x="287" y="12" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Sorting numbers</text>
+<path fill="#f0679e" d="M52 24h15.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="77.3699" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">58.1 ms</text>
+<text x="44" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M52 42h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="200" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">426 ms</text>
+<text x="44" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M52 60h64.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="126.415" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">205 ms</text>
+<text x="44" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M52 78h40.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="102.224" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">133 ms</text>
+<text x="44" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M52 96h95.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="157.426" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">298 ms</text>
+<text x="44" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M52 114h70.8a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="132.839" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">224 ms</text>
+<text x="287" y="12" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Finding primes</text>
 <text x="331" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M339 24h84.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="433.549" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">388 ms</text>
-<text x="331" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M339 42h86.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="435.035" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">394 ms</text>
-<text x="331" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M339 60h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="487" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">622 ms</text>
-<text x="331" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M339 78h81.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="430.666" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">375 ms</text>
-<text x="331" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M339 96h89.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="438.746" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">410 ms</text>
-<text x="331" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M339 114h94.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="443.5" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">431 ms</text>
-<text x="331" y="141" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M339 132h91.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="440.048" y="141" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">416 ms</text>
-<text x="574" y="12" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Searching and replacing</text>
+<path fill="#f0679e" d="M339 24h72.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="421.745" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">159 ms</text>
+<text x="331" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M339 42h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="487" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">294 ms</text>
+<text x="331" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M339 60h84.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="433.113" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">183 ms</text>
+<text x="331" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M339 78h81.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="430.237" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">177 ms</text>
+<text x="331" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M339 96h86.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="435.931" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">188 ms</text>
+<text x="331" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M339 114h116.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="465.38" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">249 ms</text>
+<text x="574" y="12" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Counting words</text>
 <text x="618" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M626 24h33.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="669.7" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">141 ms</text>
-<text x="618" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M626 42h34.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="670.131" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">142 ms</text>
-<text x="618" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M626 60h60.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="696.015" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">239 ms</text>
-<text x="618" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M626 78h84.8a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="720.811" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">331 ms</text>
-<text x="618" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M626 96h34.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="670.059" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">142 ms</text>
-<text x="618" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M626 114h62.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="698.935" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">250 ms</text>
-<text x="618" y="141" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M626 132h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="774" y="141" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">529 ms</text>
-<text x="0" y="182" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Counting words</text>
-<text x="44" y="203" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M52 194h26.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="88.3694" y="203" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">49.1 ms</text>
-<text x="44" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M52 212h26.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="88.7146" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">49.7 ms</text>
-<text x="44" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#f0679e" d="M626 24h26.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="662.34" y="33" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">49.2 ms</text>
+<text x="618" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M626 42h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="774" y="51" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">230 ms</text>
+<text x="618" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M626 60h105.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="741.896" y="69" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">178 ms</text>
+<text x="618" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M626 78h99.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="735.234" y="87" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">167 ms</text>
+<text x="618" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M626 96h124.6a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="760.574" y="105" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">208 ms</text>
+<text x="618" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M626 114h103.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="739.364" y="123" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">174 ms</text>
+<text x="0" y="164" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Multiplying matrices</text>
+<text x="44" y="185" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
+<path fill="#f0679e" d="M52 176h15.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="77.0278" y="185" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">67.1 ms</text>
+<text x="44" y="203" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M52 194h65.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="127.871" y="203" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">246 ms</text>
+<text x="44" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M52 212h102.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="164.431" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">375 ms</text>
+<text x="44" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
 <path fill="#484f58" d="M52 230h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="200" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">230 ms</text>
-<text x="44" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M52 248h104.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="166.356" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">175 ms</text>
-<text x="44" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M52 266h99.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="161.272" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">167 ms</text>
-<text x="44" y="293" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M52 284h127.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="189.403" y="293" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">213 ms</text>
-<text x="44" y="311" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M52 302h105.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="167.89" y="311" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">178 ms</text>
-<text x="287" y="182" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Arithmetic</text>
-<text x="331" y="203" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M339 194h30.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="379.251" y="203" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">98.8 ms</text>
-<text x="331" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M339 212h30.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="379.227" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">98.8 ms</text>
-<text x="331" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M339 230h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="487" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">410 ms</text>
-<text x="331" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M339 248h30.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="379.257" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">98.8 ms</text>
-<text x="331" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M339 266h50.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="399.078" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">156 ms</text>
-<text x="331" y="293" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M339 284h58.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="407.539" y="293" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">180 ms</text>
-<text x="331" y="311" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M339 302h30.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="379.407" y="311" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">99.3 ms</text>
-<text x="574" y="182" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Calling functions</text>
-<text x="618" y="203" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M626 194h56.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="692.108" y="203" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">80.5 ms</text>
-<text x="618" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M626 212h56.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="692.044" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">80.4 ms</text>
-<text x="618" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M626 230h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="774" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">190 ms</text>
-<text x="618" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M626 248h56.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="692.182" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">80.6 ms</text>
-<text x="618" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M626 266h98.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="734.006" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">137 ms</text>
-<text x="618" y="293" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M626 284h103.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="739.134" y="293" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">143 ms</text>
-<text x="618" y="311" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M626 302h53.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="689.438" y="311" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">76.9 ms</text>
-<text x="0" y="352" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Multiplying matrices</text>
-<text x="44" y="373" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M52 364h14.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="76.3383" y="373" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">66.1 ms</text>
-<text x="44" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M52 382h13.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="75.8606" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">64.4 ms</text>
-<text x="44" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M52 400h69.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="131.034" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">263 ms</text>
-<text x="44" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M52 418h102.6a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="164.625" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">385 ms</text>
-<text x="44" y="445" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M52 436h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="200" y="445" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">512 ms</text>
-<text x="44" y="463" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M52 454h95.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="156.974" y="463" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">357 ms</text>
-<text x="44" y="481" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M52 472h62.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
-<text x="124.701" y="481" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">241 ms</text>
-<text x="287" y="352" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Building 3 million texts</text>
-<text x="331" y="373" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M339 364h17.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="366.701" y="373" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">65.6 ms</text>
-<text x="331" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M339 382h15.8a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="364.824" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">60.0 ms</text>
-<text x="331" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M339 400h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="487" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">429 ms</text>
-<text x="331" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M339 418h65.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="414.009" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">209 ms</text>
-<text x="331" y="445" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M339 436h40.6a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="389.594" y="445" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">135 ms</text>
-<text x="331" y="463" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M339 454h99.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="448.179" y="463" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">312 ms</text>
-<text x="331" y="481" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M339 472h74.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
-<text x="422.952" y="481" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">236 ms</text>
-<text x="574" y="352" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Finding primes</text>
-<text x="618" y="373" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
-<path fill="#f0679e" d="M626 364h81.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="717.197" y="373" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">176 ms</text>
-<text x="618" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Before</text>
-<path fill="#484f58" d="M626 382h73.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="709.421" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">160 ms</text>
-<text x="618" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
-<path fill="#484f58" d="M626 400h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="774" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">294 ms</text>
-<text x="618" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
-<path fill="#484f58" d="M626 418h84.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="720.165" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">182 ms</text>
-<text x="618" y="445" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
-<path fill="#484f58" d="M626 436h82.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="717.996" y="445" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">178 ms</text>
-<text x="618" y="463" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
-<path fill="#484f58" d="M626 454h91.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="727.947" y="463" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">198 ms</text>
-<text x="618" y="481" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
-<path fill="#484f58" d="M626 472h118.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
-<text x="754.542" y="481" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">253 ms</text>
+<text x="200" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">501 ms</text>
+<text x="44" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M52 248h95.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="157.683" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">351 ms</text>
+<text x="44" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M52 266h63.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="125.534" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">238 ms</text>
+<text x="287" y="164" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Sorting numbers</text>
+<text x="331" y="185" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
+<path fill="#f0679e" d="M339 176h84.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="433.422" y="185" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">390 ms</text>
+<text x="331" y="203" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M339 194h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="487" y="203" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">626 ms</text>
+<text x="331" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M339 212h82.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="431.466" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">381 ms</text>
+<text x="331" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M339 230h90.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="439.218" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">415 ms</text>
+<text x="331" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M339 248h97.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="446.353" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">447 ms</text>
+<text x="331" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M339 266h90.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="438.967" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">414 ms</text>
+<text x="574" y="164" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Searching and replacing</text>
+<text x="618" y="185" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
+<path fill="#f0679e" d="M626 176h34.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="670.345" y="185" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">137 ms</text>
+<text x="618" y="203" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M626 194h61.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="697.095" y="203" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">232 ms</text>
+<text x="618" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M626 212h87.4a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="723.399" y="221" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">326 ms</text>
+<text x="618" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M626 230h35.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="671.722" y="239" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">142 ms</text>
+<text x="618" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M626 248h61.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="697.653" y="257" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">234 ms</text>
+<text x="618" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M626 266h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="774" y="275" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">506 ms</text>
+<text x="0" y="316" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Arithmetic</text>
+<text x="44" y="337" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
+<path fill="#f0679e" d="M52 328h30.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="92.0792" y="337" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">98.4 ms</text>
+<text x="44" y="355" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M52 346h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="200" y="355" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">410 ms</text>
+<text x="44" y="373" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M52 364h30.2a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="92.1878" y="373" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">98.7 ms</text>
+<text x="44" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M52 382h50.6a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="112.605" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">158 ms</text>
+<text x="44" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M52 400h58.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="120.068" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">179 ms</text>
+<text x="44" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M52 418h30.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H52z"/>
+<text x="92.2668" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">98.9 ms</text>
+<text x="287" y="316" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Calling functions</text>
+<text x="331" y="337" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
+<path fill="#f0679e" d="M339 328h53.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="402.28" y="337" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">76.1 ms</text>
+<text x="331" y="355" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M339 346h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="487" y="355" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">189 ms</text>
+<text x="331" y="373" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M339 364h56.8a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="405.782" y="373" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">80.7 ms</text>
+<text x="331" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M339 382h98.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="447.454" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">136 ms</text>
+<text x="331" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M339 400h103.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="452.689" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">143 ms</text>
+<text x="331" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M339 418h53.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H339z"/>
+<text x="402.66" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">76.6 ms</text>
+<text x="574" y="316" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">Printing 2 million lines</text>
+<text x="618" y="337" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="end">Amy</text>
+<path fill="#f0679e" d="M626 328h1.5a1.5 1.5 0 0 1 1.5 1.5v9.0a1.5 1.5 0 0 1 -1.5 1.5H626z"/>
+<text x="635" y="337" fill="#f0f6fc" font-size="12" font-weight="600" text-anchor="start">35.7 ms</text>
+<text x="618" y="355" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Bun</text>
+<path fill="#484f58" d="M626 346h138.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="774" y="355" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">2114 ms</text>
+<text x="618" y="373" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Rust</text>
+<path fill="#484f58" d="M626 364h76.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="712.938" y="373" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">1205 ms</text>
+<text x="618" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Blood</text>
+<path fill="#484f58" d="M626 382h2.9a2.9 2.9 0 0 1 2.9 2.9v6.3a2.9 2.9 0 0 1 -2.9 2.9H626z"/>
+<text x="637.735" y="391" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">85.4 ms</text>
+<text x="618" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Go</text>
+<path fill="#484f58" d="M626 400h102.3a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0H626z"/>
+<text x="738.309" y="409" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">1582 ms</text>
+<text x="618" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="end">Zig</text>
+<path fill="#484f58" d="M626 418h1.5a1.5 1.5 0 0 1 1.5 1.5v9.0a1.5 1.5 0 0 1 -1.5 1.5H626z"/>
+<text x="635" y="427" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">44.2 ms</text>
 </svg>

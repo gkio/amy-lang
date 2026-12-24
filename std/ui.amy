@@ -25,6 +25,7 @@ import { runWindow, wakeAll } from "ui/system";
 import { NO_LIMIT, shapePlain } from "ui/text";
 import { Mark, MarkKind, join } from "ui/tree";
 import { floor, max, min } from "math";
+export { css } from "ui/css/engine";
 export { Key } from "ui/events";
 export { Image } from "ui/image";
 export { Theme, dark, fade, highContrast, light, mix } from "ui/theme";
@@ -67,6 +68,10 @@ export struct Style {
   disabled: bool = false
   /// What the pointer looks like over it, if it can be used.
   pointer: Pointer = Pointer.Auto
+  /// For the rules of `css`: names with spaces between them, one name, and declarations of its own.
+  class: string = ""
+  id: string = ""
+  css: string = ""
 }
 
 // ---- windows ----
@@ -215,6 +220,30 @@ function apply(mut ui: Ui, node: i64, style: Style) {
   own.mono = style.mono ?? own.mono;
   own.pointer = style.pointer;
   if (style.disabled) disable(ui, node);
+  if (style.class != "" || style.id != "" || style.css != "") nameFor(ui, node, style);
+  ui.trees[0].nodes[node].given = givenBy(style);
+}
+
+/// Keeps the names that the rules of a sheet ask for.
+function nameFor(mut ui: Ui, node: i64, style: Style) {
+  mut tree = ui.trees[0];
+  const from = tree.letters.length;
+  tree.letters.push(style.class);
+  const id = tree.letters.length;
+  tree.letters.push(style.id);
+  const css = tree.letters.length;
+  tree.letters.push(style.css);
+  tree.named.push({ node, classFrom: from, classTo: id, idFrom: id, idTo: css, cssFrom: css, cssTo: tree.letters.length });
+}
+
+/// Which fields say something, as "ui/css/engine" wants to know it.
+function givenBy(style: Style): i64 {
+  const all = style.padding != null;
+  return (all || style.paddingX != null ? 1 : 0) | (all || style.paddingY != null ? 2 : 0) | (style.gap != null ? 4 : 0) | (style.width != null ? 8 : 0) | (style.height != null ? 16 : 0)
+    | (style.minWidth > 0.0 ? 32 : 0) | (style.minHeight > 0.0 ? 64 : 0) | (style.grow != null ? 128 : 0) | (style.align != Align.Auto ? 256 : 0) | (style.justify != Justify.Start ? 512 : 0)
+    | (style.wrap ? 0 : 1024) | (style.scroll ? 2048 : 0) | (style.background != null ? 4096 : 0) | (style.border != null ? 8192 : 0) | (style.borderWidth != null ? 16384 : 0)
+    | (style.radius != null ? 32768 : 0) | (style.shadow > 0.0 ? 65536 : 0) | (style.color != null ? 131072 : 0) | (style.size != null ? 262144 : 0) | (style.bold != null ? 524288 : 0)
+    | (style.mono != null ? 1048576 : 0) | (style.pointer != Pointer.Auto ? 2097152 : 0);
 }
 
 /// It is still there, but paler, and nobody can use it.
@@ -257,6 +286,7 @@ export function button(label: string, style: Style | null = null, place: string 
     mut ui = current("button")[0];
     const node = add(ui, Shape.Text, Role.Button, place);
     control(ui, node);
+    ui.trees[0].nodes[node].lean = 0.5;
     if (style != null) apply(ui, node, style);
     say(ui, node, label);
     return takeHit(ui, node);
@@ -470,30 +500,32 @@ export function list<E>(count: i64, height: f64, item: (index: i64) => void thro
   const first = kept > 0 ? kept - 1 : 0;
   const last = kept < 0 ? 0 : kept + 2 < count ? kept + 2 : count;
   let at = 0;
-  if (first < from) at = try listRows(at, first, last, height, item);
-  at = try listRows(at, from, to, height, item);
-  if (last > to) at = try listRows(at, first, last, height, item);
+  if (first < from) at = try listRows(at, first, last, count, height, item);
+  at = try listRows(at, from, to, count, height, item);
+  if (last > to) at = try listRows(at, first, last, count, height, item);
   filler((count - at) as f64 * height);
   end();
 }
 
 /// Describes the rows from `from` to `to` that were not there yet, after room for those that are left out. `at` is the next
 /// one, and so is what it returns.
-function listRows<E>(at: i64, from: i64, to: i64, height: f64, item: (index: i64) => void throws E): i64 throws E {
+function listRows<E>(at: i64, from: i64, to: i64, count: i64, height: f64, item: (index: i64) => void throws E): i64 throws E {
   if (to <= at) return at;
   const start = from > at ? from : at;
   filler((start - at) as f64 * height);
-  for (let i = start; i < to; i++) try listRow(i, height, item);
+  for (let i = start; i < to; i++) try listRow(i, count, height, item);
   return to;
 }
 
-function listRow<E>(index: i64, height: f64, item: (index: i64) => void throws E): void throws E {
+function listRow<E>(index: i64, count: i64, height: f64, item: (index: i64) => void throws E): void throws E {
   unsafe {
     mut ui = current("list")[0];
     const outer = top(ui);
     const node = add(ui, Shape.Row, Role.None, "row");
     ui.trees[0].nodes[node].givenHeight = height;
     ui.trees[0].nodes[node].wrap = false;
+    // Rules such as `:nth-child(odd)` mean the row, however many of them are there.
+    if (ui.engine.state != null) ui.trees[0].named.push({ node, place: index, after: count - 1 - index });
     ui.opens.push({ node: node, seed: join(outer.seed, index), keys: outer.seed, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
     try item(index);
     end();

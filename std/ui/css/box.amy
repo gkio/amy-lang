@@ -1,0 +1,391 @@
+//! What all kinds of boxes need to find their places: sizes, room, and edges. See "ui/css/flow".
+import { ABSOLUTE, AT_AROUND, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_EVENLY, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, CLIP, FILL, FIT, FIXED, LEAST, LIMITS, Limit, MOST, POINTS, RELATIVE, SAFE, Size, Styled, VISIBLE } from "ui/css/style";
+import { Css } from "ui/css/sheet";
+import { Texts } from "ui/text";
+import { Node, Tree } from "ui/tree";
+import { max, min } from "math";
+
+/// A size that is not known. It is no number, so that every comparison with it says no, and `lower` and `raise` leave
+/// the other number alone.
+export const NO = 0.0 / 0.0;
+/// As much room as it wants, and as little as it can do with.
+export const WIDE = 1.0e30;
+export const TIGHT = -1.0e30;
+
+export function has(a: f64): bool { return a == a; }
+export function or(a: f64, b: f64): f64 { return a == a ? a : b; }
+export function lower(a: f64, most: f64): f64 { return a > most ? most : a; }
+export function raise(a: f64, least: f64): f64 { return a < least ? least : a; }
+export function clamp(a: f64, least: f64, most: f64): f64 { return raise(lower(a, most), least); }
+/// Whether some room is a number of points.
+export function limited(room: f64): bool { return room > -1.0e29 && room < 1.0e29; }
+export function roomLess(room: f64, by: f64): f64 { return limited(room) ? max(room - by, 0.0) : room; }
+export function roomClamp(room: f64, least: f64, most: f64): f64 { return limited(room) ? clamp(room, least, most) : room; }
+
+/// What a box is asked. `known` is the size that it will have, `parent` what percentages are of, and `room` how much there
+/// is. With `own`, its sizes in the sheet count, and otherwise whoever asks has looked at them.
+export struct Ask {
+  known: f64[2]
+  parent: f64[2]
+  room: f64[2]
+  own: bool = false
+  /// Which size matters: 0, 1, or 2 for both.
+  axis: i64 = 2
+  /// Whether it is time to place what is in it.
+  place: bool = false
+  /// The known height came out of the content, so that no percentage can be of it.
+  loose: bool = false
+  /// Whether what scrolls without CSS says only how high it has to be at least.
+  low: bool = false
+  /// Whether the margins of its children can go into its own, above and below.
+  joins: bool[2]
+}
+/// Margins that touch: the largest one, and the most negative one.
+export struct Joint { more: f64 = 0.0, less: f64 = 0.0 }
+export struct Got { size: f64[2], baseline: f64 = NO, above: Joint, below: Joint, through: bool = false }
+
+export function sized(width: f64, height: f64): Got { return { size: [width, height], above: {}, below: {} }; }
+
+export struct Memo { ask: Ask, got: Got, node: i64 = -1 }
+/// So many answers of a box are kept.
+export const MEMOS = 6;
+
+/// What the layout knows about a node. Its place counts from the corner of its parent.
+export struct Work {
+  at: f64[2]
+  size: f64[2]
+  /// The first of what is in it, in the order of `order`, and the next one in its parent.
+  first: i64 = -1
+  last: i64 = -1
+  next: i64 = -1
+  /// Whose child it is, without those that are `contents`, or -1 if it is not there at all.
+  up: i64 = -1
+  sorted: bool = true
+  /// Of what is `absolute`: the part of its parent where it would be, and how it is aligned there.
+  area: f64[4]
+  align: i64[2]
+  /// Whether it is in a part of a grid, and which.
+  caged: bool = false
+  cage: f64[4]
+  /// The number of its text in one line, or -1, and where the next answer goes.
+  whole: i64 = -1
+  memo: i64 = 0
+  /// Everything that its answers depend on besides the question: how it looks, its text, and all that is in it. Answers are
+  /// kept from pass to pass as long as this is the same.
+  key: i64 = 0
+  /// Whether that changed since the last pass.
+  fresh: bool = true
+  /// Of text and whatever draws itself, once it has a place: where that is in it (left, top, right, bottom), and the
+  /// number of the text.
+  leaf: bool = false
+  edges: f64[4]
+  paragraph: i64 = -1
+}
+
+export struct Flow {
+  nodes: Ptr<Node>
+  /// Which of the styles each node has.
+  looks: Ptr<i64>
+  styles: Ptr<Styled>
+  texts: Ptr<Texts>
+  letters: Ptr<string>
+  limits: Ptr<Limit[]>
+  css: Ptr<Css>
+  /// `boxCalled` of "ui/css/flow".
+  box: Ptr<u8> = null
+  work: Work[] = []
+  memos: Memo[] = []
+  items: Item[] = []
+  lines: Row[] = []
+  lanes: Lane[] = []
+  cells: Cell[] = []
+  names: NamedLine[] = []
+  keys: i64[] = []
+  /// For measuring: how often boxes were asked, and how often the answer was known.
+  asked: i64 = 0
+  known: i64 = 0
+  /// Goes up when the numbers of styles stand for others.
+  era: i64 = 0
+}
+
+/// Borrows from two pointers instead of from all of `flow`, which can change meanwhile.
+export function styleOf(styles: Ptr<Styled>, looks: Ptr<i64>, node: i64): ref Styled { unsafe { return styles[looks[node]]; } }
+export function nodeOf(flow: Flow, node: i64): ref Node { unsafe { return flow.nodes[node]; } }
+
+/// The points of a size, or `NO`. `base` is what a percentage is of.
+export function pointsOf(flow: Flow, size: Size, base: f64): f64 {
+  if (size.by == POINTS) return size.part == 0.0 ? size.points : size.points + size.part * base;
+  if (size.by < LIMITS) return NO;
+  unsafe {
+    const limit = flow.limits[0][size.by - LIMITS];
+    const [a, b] = [pointsOf(flow, limit.low, base), pointsOf(flow, limit.high, base)];
+    if (limit.loose && !has(b)) return a;
+    if (!has(a) || !has(b)) return NO;
+    return (limit.less ? min(a, b) : max(a, b)) * size.part + size.points;
+  }
+}
+export function orZero(a: f64): f64 { return a == a ? a : 0.0; }
+
+/// All four sides, with 0 for `auto`. Percentages are always of the width.
+export function sidesOf(flow: Flow, sides: Size[4], base: f64): f64[4] {
+  return [orZero(pointsOf(flow, sides[0], base)), orZero(pointsOf(flow, sides[1], base)), orZero(pointsOf(flow, sides[2], base)), orZero(pointsOf(flow, sides[3], base))];
+}
+
+export function both(flow: Flow, sizes: Size[2], parent: f64[2], more: f64[2]): f64[2] {
+  return [pointsOf(flow, sizes[0], parent[0]) + more[0], pointsOf(flow, sizes[1], parent[1]) + more[1]];
+}
+
+/// Puts the size that is missing by width / height, if one of them is there.
+export function shaped(size: f64[2], aspect: f64): f64[2] {
+  if (aspect <= 0.0) return size;
+  if (has(size[0]) && !has(size[1])) return [size[0], size[0] / aspect];
+  if (has(size[1]) && !has(size[0])) return [size[1] * aspect, size[1]];
+  return size;
+}
+
+/// The edges of a box, and what the sheet says about its size, with the edges.
+export struct Frame {
+  padding: f64[4]
+  border: f64[4]
+  /// Both together, and of both sides.
+  inset: f64[4]
+  sum: f64[2]
+  /// What a size in the sheet does not have: the edges, with `content-box`.
+  more: f64[2]
+  size: f64[2]
+  least: f64[2]
+  most: f64[2]
+}
+export function frameOf(flow: Flow, node: i64, parent: f64[2], shapes: bool): Frame {
+  const own = styleOf(flow.styles, flow.looks, node);
+  const padding = sidesOf(flow, own.padding, parent[0]);
+  const border = own.border;
+  const inset: f64[4] = [padding[0] + border[0], padding[1] + border[1], padding[2] + border[2], padding[3] + border[3]];
+  const sum: f64[2] = [inset[0] + inset[2], inset[1] + inset[3]];
+  const more: f64[2] = own.borderBox ? [0.0, 0.0] : sum;
+  const zero: f64[2] = [0.0, 0.0];
+  let made: Frame = { padding, border, inset, sum, more, size: both(flow, own.size, parent, zero), least: both(flow, own.least, parent, zero), most: both(flow, own.most, parent, zero) };
+  if (shapes) {
+    made.size = shaped(made.size, own.aspect);
+    made.least = shaped(made.least, own.aspect);
+    made.most = shaped(made.most, own.aspect);
+  }
+  for (let i = 0; i < 2; i++) { made.size[i] += more[i]; made.least[i] += more[i]; made.most[i] += more[i]; }
+  return made;
+}
+
+/// Without the limits of the box, if whoever asks looks at them later.
+export function asked(f: Frame, ask: Ask): Frame {
+  if (ask.own) return f;
+  let made = f;
+  made.least = [NO, NO];
+  made.most = [NO, NO];
+  return made;
+}
+
+/// What words like `min-content` mean where `stretch` would fill everything: either a size, or the room to measure with.
+export struct Meant { size: f64 = NO, room: f64 = NO }
+export function meantBy(size: Size, stretch: f64): Meant {
+  if (size.by == LEAST) return { room: TIGHT };
+  if (size.by == MOST) return { room: WIDE };
+  if (size.by == FIT) return { room: stretch };
+  if (size.by == FILL) return { size: stretch };
+  return {};
+}
+
+export function isScroller(own: Styled): bool { return hides(own.overflow[0]) || hides(own.overflow[1]); }
+export function hides(overflow: i64): bool { return overflow != VISIBLE && overflow != CLIP; }
+export function outOfFlow(own: Styled): bool { return own.position == ABSOLUTE || own.position == FIXED; }
+
+/// `self-start` and `left` in terms of the container.
+export function selfOf(at: i64, own: Styled, parent: Styled, across: bool): i64 {
+  const safe = at & SAFE;
+  const plain = at & 31;
+  const same = own.back == parent.back || !across;
+  if (plain == AT_SELF_START) return (same ? AT_START : AT_END) | safe;
+  if (plain == AT_SELF_END) return (same ? AT_END : AT_START) | safe;
+  if (plain == AT_LEFT) return (across && parent.back ? AT_END : AT_START) | safe;
+  if (plain == AT_RIGHT) return (across && !parent.back ? AT_END : AT_START) | safe;
+  return at;
+}
+
+// ---- asking ----
+
+export function same(a: f64, b: f64): bool { return a == b || a != a && b != b; }
+export function sameAsk(a: Ask, b: Ask): bool {
+  return a.place == b.place && a.axis == b.axis && a.own == b.own && a.loose == b.loose && a.low == b.low && a.joins[0] == b.joins[0] && a.joins[1] == b.joins[1]
+    && same(a.known[0], b.known[0]) && same(a.known[1], b.known[1]) && same(a.room[0], b.room[0]) && same(a.room[1], b.room[1])
+    && same(a.parent[0], b.parent[0]) && same(a.parent[1], b.parent[1]);
+}
+
+// ---- room that is left ----
+
+/// What `space-between` and the like become if there is nothing to share.
+export function fallback(left: f64, count: i64, at: i64): i64 {
+  let plain = at & 31;
+  let safe = (at & SAFE) != 0;
+  if (count <= 1 || left <= 0.0) {
+    if (plain == AT_STRETCH || plain == AT_NORMAL) plain = AT_FLEX_START;
+    else if (plain == AT_BETWEEN) { plain = AT_FLEX_START; safe = true; }
+    else if (plain == AT_AROUND || plain == AT_EVENLY) { plain = AT_CENTER; safe = true; }
+  }
+  return left <= 0.0 && safe ? AT_START : plain;
+}
+
+/// How far one of `count` things is from the one before it, or the first one from the start.
+export function offsetOf(left: f64, count: i64, gap: f64, at: i64, reverse: bool, first: bool): f64 {
+  if (first) {
+    switch (at) {
+      case AT_FLEX_START: return reverse ? left : 0.0;
+      case AT_END: return left;
+      case AT_FLEX_END: return reverse ? 0.0 : left;
+      case AT_CENTER: return left / 2.0;
+      case AT_AROUND: return left >= 0.0 ? left / count as f64 / 2.0 : left / 2.0;
+      case AT_EVENLY: return left >= 0.0 ? left / (count + 1) as f64 : left / 2.0;
+      default: return 0.0;
+    }
+  }
+  const spare = max(left, 0.0);
+  if (at == AT_BETWEEN) return gap + spare / (count - 1) as f64;
+  if (at == AT_AROUND) return gap + spare / count as f64;
+  return at == AT_EVENLY ? gap + spare / (count + 1) as f64 : gap;
+}
+
+export function gaps(gap: f64, count: i64): f64 { return count <= 1 ? 0.0 : gap * (count - 1) as f64; }
+
+/// Where `relative` moves a box to.
+export function shiftOf(flow: Flow, node: i64, parent: f64[2], back: bool): f64[2] {
+  const own = styleOf(flow.styles, flow.looks, node);
+  if (own.position != RELATIVE) return [0.0, 0.0];
+  const [left, top, right, bottom] = [pointsOf(flow, own.inset[0], parent[0]), pointsOf(flow, own.inset[1], parent[1]), pointsOf(flow, own.inset[2], parent[0]), pointsOf(flow, own.inset[3], parent[1])];
+  return [orZero(back ? or(-right, left) : or(left, -right)), orZero(or(top, -bottom))];
+}
+
+export function putAt(mut flow: Flow, node: i64, x: f64, y: f64, size: f64[2]) {
+  mut work = flow.work[node];
+  work.at = [x, y];
+  work.size = size;
+}
+
+/// Remembers where something `absolute` would be: in a part of its parent, aligned as this says in both directions.
+export function leaveAt(mut flow: Flow, node: i64, area: f64[4], across: i64, down: i64) {
+  mut work = flow.work[node];
+  work.area = area;
+  work.align = [across, down];
+}
+
+/// Where the edge is that something `absolute` is at: `AT_START` is left or top, whatever the direction is.
+export function edgeOf(at: i64, flexBack: bool, back: bool): i64 {
+  const safe = at & SAFE;
+  switch (at & 31) {
+    case AT_CENTER: case AT_AROUND: case AT_EVENLY: return AT_CENTER | safe;
+    case AT_END: return (back ? AT_START : AT_END) | safe;
+    case AT_LEFT: return AT_START | safe;
+    case AT_RIGHT: return AT_END | safe;
+    case AT_START: case AT_BASELINE: return (back ? AT_END : AT_START) | safe;
+    case AT_FLEX_END: return (flexBack ? AT_START : AT_END) | safe;
+    default: return (flexBack ? AT_END : AT_START) | safe;
+  }
+}
+
+/// The first baseline, or the lower edge. Of something that scrolls, it cannot be outside.
+export function baselineOf(got: Got, own: Styled): f64 {
+  const base = or(got.baseline, got.size[1]);
+  return hides(own.overflow[1]) ? max(min(base, got.size[1]), 0.0) : base;
+}
+
+// ---- what is in a flexible box ----
+
+/// Something in a flexible box. `inner` and `outer` are its size without and with its margins, first as it would like to
+/// be, and `target` and `whole` as it gets.
+export struct Item {
+  node: i64
+  size: f64[2]
+  least: f64[2]
+  most: f64[2]
+  margin: f64[4]
+  auto: bool[4]
+  inset: f64[4]
+  sum: f64[2]
+  more: f64[2]
+  aspect: f64
+  self: i64
+  scrolls: bool
+  grow: f64
+  shrink: f64
+  fixedBasis: bool = false
+  leastMain: f64 = 0.0
+  basis: f64 = 0.0
+  innerBasis: f64 = 0.0
+  violation: f64 = 0.0
+  frozen: bool = false
+  part: f64 = 0.0
+  inner: f64[2]
+  outer: f64[2]
+  target: f64[2]
+  whole: f64[2]
+  baseline: f64 = 0.0
+  offset: f64[2]
+  shift: f64[2]
+}
+export struct Row { from: i64, to: i64, cross: f64 = 0.0, offset: f64 = 0.0 }
+
+
+// ---- what is in a grid ----
+
+/// A row, a column, or a gap. `low` and `high` are the least and the most that the sheet says, by their kind.
+export struct Lane {
+  lowKind: i64
+  low: Size
+  highKind: i64
+  high: Size
+  share: f64 = 0.0
+  shut: bool = false
+  /// Its size, and how large it can get.
+  base: f64 = 0.0
+  limit: f64 = 0.0
+  at: f64 = 0.0
+  /// What one thing in it adds, the most that any of them does, and what alignment puts between tracks.
+  more: f64 = 0.0
+  plan: f64 = 0.0
+  free: bool = false
+  extra: f64 = 0.0
+}
+export struct NamedLine { axis: i64, name: i64, line: i64 }
+
+/// Something in a grid, from which line to which, for columns and rows.
+export struct Cell {
+  node: i64
+  from: i64[2]
+  to: i64[2]
+  /// Whether the sheet says where it is, whether it has its place, and whether others can meet it.
+  set: bool[2]
+  placed: bool = false
+  auto: bool = false
+  wide: bool = false
+  self: i64[2]
+  flexible: bool[2]
+  intrinsic: bool[2]
+  hasArea: bool = false
+  area: f64[2]
+  leastSize: f64[2]
+  mostSize: f64[2]
+  floor: f64[2]
+  baseline: f64 = -1.0
+  shim: f64 = 0.0
+}
+
+// ---- asking from another module ----
+
+/// A question to `boxOf` of "ui/css/flow", for grids, which that module imports.
+export struct Call { node: i64, ask: Ask, got: Got }
+extern function amy_call as amy_box(code: Ptr<u8>, flow: Ptr<Flow>, call: Ptr<Call>): void;
+export function askFor(mut flow: Flow, node: i64, ask: Ask): Got {
+  let call: Call = { node, ask, got: sized(0.0, 0.0) };
+  unsafe { amy_box(flow.box, __address(flow), __address(call)); }
+  return call.got;
+}
+/// One size of a box, as `measure` finds it.
+export function measureFor(mut flow: Flow, node: i64, known: f64[2], parent: f64[2], room: f64[2], own: bool, axis: i64): f64 {
+  return askFor(flow, node, { known, parent, room, own, axis, joins: [false, false] }).size[axis];
+}

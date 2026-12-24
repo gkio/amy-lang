@@ -41,14 +41,20 @@ using namespace metal;
 struct Quad { float x, y, width, height, left, top, right, bottom, u, v, uWidth, vHeight; uint color, border; float radius, thick; int kind, a, b, c; };
 struct Point { float4 at [[position]]; float2 place, uv; uint quad [[flat]]; };
 
-vertex Point place(uint corner [[vertex_id]], uint number [[instance_id]], const device Quad *quads [[buffer(0)]], constant float2 &size [[buffer(1)]]) {
+vertex Point place(uint corner [[vertex_id]], uint number [[instance_id]], const device Quad *quads [[buffer(0)]], constant float2 &size [[buffer(1)]], const device float *numbers [[buffer(2)]]) {
   const device Quad &q = quads[number];
-  float around = q.kind == 3 ? q.thick * 1.5 : 0.0;
+  // What is turned has soft edges, for which it needs a point more.
+  float around = (q.kind == 3 ? q.thick * 1.5 : 0.0) + (q.c != 0 ? 1.0 : 0.0);
   float2 from = float2(q.x, q.y) - around, to = float2(q.x + q.width, q.y + q.height) + around;
   from = max(from, float2(q.left, q.top)); to = max(from, min(to, float2(q.right, q.bottom)));
   float2 place = float2(corner & 1 ? to.x : from.x, corner & 2 ? to.y : from.y);
+  float2 seen = place;
+  if (q.c != 0) {
+    const device float *m = numbers + q.c;
+    seen = float2(m[0] * place.x + m[2] * place.y + m[4], m[1] * place.x + m[3] * place.y + m[5]);
+  }
   Point out;
-  out.at = float4(place / size * float2(2, -2) + float2(-1, 1), 0, 1);
+  out.at = float4(seen / size * float2(2, -2) + float2(-1, 1), 0, 1);
   out.place = place;
   out.uv = float2(q.u, q.v) + (place - float2(q.x, q.y)) / float2(q.width, q.height) * float2(q.uWidth, q.vHeight);
   out.quad = number;
@@ -64,15 +70,95 @@ static float outside(float2 p, float2 middle, float radius) {
 }
 static float2 erf2(float2 x) { float2 s = sign(x), a = abs(x); x = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a; x *= x; return s - s / (x * x); }
 
-fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0)]], texture2d<float> letters [[texture(0)]], texture2d<float> emoji [[texture(1)]], texture2d<float> picture [[texture(2)]], texture2d<float> tint [[texture(3)]]) {
-  const device Quad &q = quads[in.quad];
-  if (q.kind == 1) return over(color(q.color), letters.read(uint2(in.uv)).r);
-  if (q.kind == 2) return emoji.read(uint2(in.uv)) * color(q.color).a;
+/// A box with two radii for each corner, as "ui/css/draw" writes it: a place, a size, the radii across, and those down.
+struct Shell { float2 from, size; float4 across, down; };
+static float4 four(const device float *n) { return float4(n[0], n[1], n[2], n[3]); }
+static Shell shell(const device float *n) { return { float2(n[0], n[1]), float2(n[2], n[3]), four(n + 4), four(n + 8) }; }
+static float outside(float2 place, Shell s) {
+  float2 middle = s.size / 2.0, p = place - s.from - middle;
+  int i = p.y < 0.0 ? (p.x < 0.0 ? 0 : 1) : (p.x < 0.0 ? 3 : 2);
+  float2 r = float2(s.across[i], s.down[i]), d = abs(p) - middle;
+  if (r.x <= 0.0 || r.y <= 0.0) return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+  float2 e = d + r;
+  if (e.x <= 0.0 || e.y <= 0.0) return max(d.x, d.y);
+  if (r.x == r.y) return length(e) - r.x;
+  float k = length(e / r);
+  return (k - 1.0) * k / max(length(e / (r * r)), 0.000001);
+}
+/// How much of a point the round corners around it leave.
+static float masked(float2 place, int mask, const device float *numbers) {
+  float share = 1.0;
+  while (mask > 0) { share *= saturate(0.5 - outside(place, shell(numbers + mask))); mask = int(numbers[mask + 12]); }
+  return share;
+}
+
+/// A soft box with round corners: exact across, and in eight steps down. From https://madebyevan.com/shaders/fast-rounded-rectangle-shadows/
+static float softBox(float2 place, Shell s, float soft) {
+  float2 middle = s.size / 2.0, p = place - s.from - middle;
+  float r = min((s.across[0] + s.across[1] + s.across[2] + s.across[3]) / 4.0, min(middle.x, middle.y));
+  float low = p.y - middle.y, high = p.y + middle.y, from = clamp(-3.0 * soft, low, high), to = clamp(3.0 * soft, low, high);
+  float step = (to - from) / 8.0, y = from + step * 0.5, sum = 0.0;
+  for (int i = 0; i < 8; i++, y += step) {
+    float d = min(middle.y - r - abs(p.y - y), 0.0), wide = middle.x - r + sqrt(max(0.0, r * r - d * d));
+    float2 all = 0.5 + 0.5 * erf2((p.x + float2(-wide, wide)) * (0.70711 / soft));
+    sum += (all.y - all.x) * exp(-(y * y) / (2.0 * soft * soft)) / (2.50663 * soft) * step;
+  }
+  return sum;
+}
+
+/// A border whose sides can have their own width, color and style: left, top, right, bottom.
+static float4 frame(float2 place, float4 fill, const device float *n, float unit) {
+  Shell s = shell(n);
+  float4 wide = four(n + 12);
+  float edge = outside(place, s), cover = saturate(0.5 - edge / unit);
+  if (all(wide == 0.0)) return fill * cover;
+  Shell in = { s.from + wide.xy, max(s.size - wide.xy - wide.zw, 0.0), max(s.across - wide.xzzx, 0.0), max(s.down - wide.yyww, 0.0) };
+  float2 p = place - s.from;
+  float4 away = float4(p, s.size - p), deep = select(float4(1e9), away / max(wide, 0.0001), wide > 0.0);
+  int side = 0;
+  for (int i = 1; i < 4; i++) if (deep[i] < deep[side]) side = i;
+  float4 line = four(n + 20 + side * 4);
+  float w = wide[side], depth = deep[side], along = side % 2 == 0 ? p.y : p.x, total = side % 2 == 0 ? s.size.y : s.size.x;
+  int style = int(n[16 + side]);
+  bool first = side < 2;
+  // Both begin and end in the corners.
+  if (style == 1) { float period = (total - 2.0 * w) / max(1.0, round((total + w) / (w * 3.0)) - 1.0); line *= saturate(0.5 + w - abs(fract((along - w) / period + 0.5) - 0.5) * period); }
+  else if (style == 2) { float period = (total - w) / max(1.0, round((total - w) / (w * 2.0))); line *= saturate(0.5 + w / 2.0 - length(float2((fract((along - w / 2.0) / period + 0.5) - 0.5) * period, (depth - 0.5) * w))); }
+  else if (style == 3) line *= saturate(0.5 + (abs(depth - 0.5) - 0.16667) * w);
+  else if (style == 4 && first == (depth < 0.5) || style == 5 && first != (depth < 0.5) || style == 6 && first || style == 7 && !first) line.rgb *= 0.5;
+  // It is never wider than here, so there is none where both edges are the same.
+  float inner = outside(place, in);
+  return mix(fill, line + fill * (1.0 - line.a), saturate(min(0.5 + inner / unit, (inner - edge) / unit))) * cover;
+}
+
+/// A gradient, in tiles: where the first one is, how large, whether it goes on, and then the gradient itself.
+static float4 gradient(float2 place, const device float *n, float unit) {
+  float cover = saturate(0.5 - outside(place, shell(n)) / unit);
+  float2 size = float2(n[14], n[15]), p = place - float2(n[12], n[13]);
+  if (n[16] > 0.0) p.x -= size.x * floor(p.x / size.x); else if (p.x < 0.0 || p.x > size.x) return 0.0;
+  if (n[17] > 0.0) p.y -= size.y * floor(p.y / size.y); else if (p.y < 0.0 || p.y > size.y) return 0.0;
+  p -= float2(n[20], n[21]);
+  float at = n[18] == 0.0 ? dot(p, float2(n[22], n[23])) : n[18] == 1.0 ? length(p * float2(n[22], n[23])) : fract(atan2(p.x, -p.y) / 6.2831853 - n[22]);
+  int count = int(n[26]);
+  const device float *stops = n + 27;
+  if (n[19] > 0.0) { float first = stops[0], all = stops[(count - 1) * 5] - first; if (all > 0.0) at = first + fract((at - first) / all) * all; }
+  float4 seen = four(stops + 1);
+  for (int i = 1; i < count && at > stops[(i - 1) * 5]; i++) {
+    float a = stops[(i - 1) * 5], b = stops[i * 5];
+    seen = mix(four(stops + (i - 1) * 5 + 1), four(stops + i * 5 + 1), b > a ? saturate((at - a) / (b - a)) : 1.0);
+  }
+  return seen * cover;
+}
+
+static float4 paint(Point in, const device Quad &q, const device float *numbers, float unit, texture2d<float> letters, texture2d<float> emoji, texture2d<float> picture, texture2d<float> tint) {
+  constexpr sampler points(coord::pixel, filter::linear, address::clamp_to_edge);
+  if (q.kind == 1) return over(color(q.color), q.c != 0 ? letters.sample(points, in.uv).r : letters.read(uint2(in.uv)).r);
+  if (q.kind == 2) return (q.c != 0 ? emoji.sample(points, in.uv) : emoji.read(uint2(in.uv))) * color(q.color).a;
   float2 middle = float2(q.width, q.height) / 2.0;
   float2 p = in.place - float2(q.x, q.y) - middle;
   if (q.kind == 0) {
     float away = outside(p, middle, q.radius);
-    float cover = q.radius > 0.0 ? saturate(0.5 - away) : 1.0;
+    float cover = q.radius > 0.0 || q.c != 0 ? saturate(0.5 - away / unit) : 1.0;
     float4 inner = over(color(q.color), 1.0);
     if (q.thick <= 0.0) return inner * cover;
     float4 edge = over(color(q.border), 1.0);
@@ -92,15 +178,40 @@ fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0
     float away = length(d - b * saturate(dot(d, b) / max(dot(b, b), 0.0001))) - q.thick / 2.0;
     return over(color(q.color), saturate(0.5 - away));
   }
+  if (q.kind == 6) return frame(in.place, over(color(q.color), 1.0), numbers + q.a, unit);
+  if (q.kind == 7) return gradient(in.place, numbers + q.a, unit) * color(q.color).a;
+  if (q.kind == 8) {
+    // A shadow is only outside of the box that casts it, or only inside.
+    const device float *n = numbers + q.a;
+    Shell cast = shell(n);
+    float share = n[24] < 0.3 ? saturate(0.5 - outside(in.place, cast) / unit) : softBox(in.place, cast, n[24]);
+    float own = saturate(0.5 - outside(in.place, shell(n + 12)) / unit);
+    return over(color(q.color), n[25] > 0.0 ? (1.0 - share) * own : share * (1.0 - own));
+  }
   constexpr sampler smooth(filter::linear, address::clamp_to_edge);
   float cover = q.radius > 0.0 ? saturate(0.5 - outside(p, middle, q.radius)) : 1.0;
   float4 seen = picture.sample(smooth, in.uv);
-  if (q.b == 1) {
+  if (q.kind == 9) {
     // How light a point of a video is, and its tint in half as many points: BT.709, from 0 to 255.
     float2 cbcr = tint.sample(smooth, in.uv).rg - 0.5;
     seen = float4(saturate(seen.r + float3(1.5748 * cbcr.y, -0.1873 * cbcr.x - 0.4681 * cbcr.y, 1.8556 * cbcr.x)), 1.0);
   }
   return seen * color(q.color).a * cover;
+}
+
+fragment float4 shade(Point in [[stage_in]], const device Quad *quads [[buffer(0)]], const device float *numbers [[buffer(1)]], texture2d<float> letters [[texture(0)]], texture2d<float> emoji [[texture(1)]], texture2d<float> picture [[texture(2)]], texture2d<float> tint [[texture(3)]]) {
+  const device Quad &q = quads[in.quad];
+  // How many points of a turned box one of the screen is.
+  float unit = max(length(dfdx(in.place)), 0.0001);
+  float4 seen = paint(in, q, numbers, q.c != 0 ? unit : 1.0, letters, emoji, picture, tint);
+  if (q.b != 0) seen *= masked(in.place, q.b, numbers);
+  if (q.c != 0) {
+    const device float *m = numbers + q.c;
+    float2 at = in.at.xy;
+    if (at.x < m[6] || at.y < m[7] || at.x > m[8] || at.y > m[9]) return 0.0;
+    seen *= masked(at, int(m[10]), numbers);
+  }
+  return seen;
 }
 `;
 
@@ -313,13 +424,17 @@ export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width
     const turn = gpu.turn;
     finish(gpu, turn);
     const size = painter.quads.length * __size<Quad>();
-    if (gpu.rooms[turn] < size) {
+    // The numbers come after the quads, where a buffer may begin.
+    const numbers = (size + 255) / 256 * 256;
+    const whole = numbers + painter.numbers.length * 4 + 4;
+    if (gpu.rooms[turn] < whole) {
       release(gpu.buffers[turn]);
-      gpu.rooms[turn] = size * 3 / 2 + 4096;
+      gpu.rooms[turn] = whole * 3 / 2 + 4096;
       // Shared by both processors, and written only by this one: MTLResourceCPUCacheModeWriteCombined.
       gpu.buffers[turn] = sendNumbers(gpu.device, "newBufferWithLength:options:\0", gpu.rooms[turn], 1);
     }
     if (size > 0) memcpy(send(gpu.buffers[turn], "contents\0"), painter.quads._items as Ptr<u8>, size);
+    if (painter.numbers.length > 0) memcpy(__address(send(gpu.buffers[turn], "contents\0")[numbers]), painter.numbers._items as Ptr<u8>, painter.numbers.length * 4);
 
     const work = send(gpu.queue, "commandBuffer\0");
     gpu.works[turn] = retain(work);
@@ -335,6 +450,8 @@ export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width
       send1(encoder, "setRenderPipelineState:\0", gpu.pipeline);
       setBuffer(encoder, selector("setVertexBuffer:offset:atIndex:\0"), gpu.buffers[turn], 0, 0);
       setBuffer(encoder, selector("setFragmentBuffer:offset:atIndex:\0"), gpu.buffers[turn], 0, 0);
+      setBuffer(encoder, selector("setVertexBuffer:offset:atIndex:\0"), gpu.buffers[turn], numbers, 2);
+      setBuffer(encoder, selector("setFragmentBuffer:offset:atIndex:\0"), gpu.buffers[turn], numbers, 1);
       let area: f32[] = [width as f32, height as f32];
       setBytes(encoder, selector("setVertexBytes:length:atIndex:\0"), area._items, 8, 1);
       const textures = selector("setFragmentTexture:atIndex:\0");

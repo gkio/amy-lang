@@ -30,7 +30,7 @@ SANITIZED = ROOT / "target/bench/jsparse/batch-sanitized"
 CHECKED = ["/bin/sh", "-c", 'ulimit -s "$(ulimit -Hs)" 2>/dev/null; exec "$0" "$1"', SANITIZED]
 OXC = ROOT / "target/bench/jsparse/rust-target/release/jsparse-oxc"
 SOURCES = {
-    "estree-conformance": ("https://github.com/oxc-project/estree-conformance", "72f76c3f5", None),
+    "estree-conformance": ("https://github.com/oxc-project/estree-conformance", "72f76c3f58d906eb88ee20fcabe55a3310b014ef", None),
     "test262": ("https://github.com/tc39/test262", "3bdf15a6e251c469fea90cc613486b84272785a7", ["/test/"]),
     "acorn-jsx": ("https://github.com/acornjs/acorn-jsx", "8ed96d6ddec2065204ba07d924bb2e7bca539ea6", None),
     "typescript": ("https://github.com/microsoft/TypeScript", "fa381208a351c8293d38ea796aed80374e92b87a",
@@ -441,6 +441,7 @@ def report(title, cases, pool, limit):
 
 
 def main():
+    BATCH.parent.mkdir(parents=True, exist_ok=True)
     if sys.argv[1:2] == ["oxc"]:
         subprocess.run([ROOT / "target/release/amy", "build", ROOT / "benchmarks/jsparse/batch.amy", "-o", BATCH], check=True)
         subprocess.run(["cargo", "build", "--release", "--quiet", "--locked", "--manifest-path", ROOT / "benchmarks/jsparse/oxc/Cargo.toml",

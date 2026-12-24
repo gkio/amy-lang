@@ -79,6 +79,11 @@ export struct Node {
   /// What was drawn on it: a part of the marks of the tree.
   marksFrom: i64 = 0
   marksTo: i64 = 0
+  /// Which fields a `Style` gave it, as bits: rules of a sheet do not change those.
+  given: i64 = 0
+  /// Whether it can be seen, and whether the pointer notices it.
+  seen: bool = true
+  solid: bool = true
 
   // What the layout found out.
   least: f64 = 0.0
@@ -132,6 +137,19 @@ export struct Mark {
 
 export enum MarkKind { Box, Line, Text, Picture }
 
+/// What only the rules of a sheet ask for: names, as parts of the text of the tree, and which row of a list it is.
+export struct Named {
+  node: i64
+  classFrom: i64 = 0
+  classTo: i64 = 0
+  idFrom: i64 = 0
+  idTo: i64 = 0
+  cssFrom: i64 = 0
+  cssTo: i64 = 0
+  place: i64 = -1
+  after: i64 = 0
+}
+
 export struct Tree {
   nodes: Node[] = []
   letters: string = ""
@@ -139,11 +157,13 @@ export struct Tree {
   clips: Clip[] = []
   /// The pictures that its marks show. The tree holds them, since the program may drop them right after.
   pictures: Ptr<Pixels>[] = []
+  named: Named[] = []
 
   mut clear() {
     this.nodes.clear();
     this.letters.clear();
     this.marks.clear();
+    this.named.clear();
     for (const picture of this.pictures) letGo(picture);
     this.pictures.clear();
   }
@@ -171,6 +191,8 @@ export struct Slot {
   editor: i64 = -1
   /// Of a list, the number of the row that has the keyboard, or -1. It is described even if it cannot be seen.
   row: i64 = -1
+  /// How it was for the rules of a sheet: whether the pointer is over it, and so on.
+  state: i64 = 0
 }
 
 /// A node that is open: what comes next goes into it.

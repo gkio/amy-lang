@@ -1,0 +1,1011 @@
+//! Finds a place for every node by the rules of CSS: blocks below each other, flexible boxes, grids, and what is
+//! `absolute`. The steps of the algorithms and their names are those of the specifications, in the order that Taffy
+//! (https://github.com/DioxusLabs/taffy, MIT) puts them in, whose tests this passes.
+//!
+//! A box is asked how large it is for some known sizes and some room, often several times, and in the end where its
+//! children go. Whatever comes in pairs is an array: 0 is across, and 1 is down.
+import {
+  asked, both, Ask, Call, Flow, Frame, Got, Item, Joint, MEMOS, Memo, NO, TIGHT, WIDE, Work, baselineOf, clamp, edgeOf, fallback, frameOf, gaps, has, hides, isScroller, leaveAt, limited, lower, meantBy, nodeOf, offsetOf, or, orZero, outOfFlow, pointsOf, putAt, raise, roomLess, same, sameAsk, selfOf, shaped, shiftOf, sidesOf, sized, styleOf,
+} from "ui/css/box";
+import { gridBox } from "ui/css/grid";
+import { AT_AUTO, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, BLOCK, COLUMN, COLUMN_REVERSE, CONTENTS, FILL, FIXED, FLEX, GRID, LEAST, MOST, NONE, NOWRAP, NO_SIZE, POINTS, PRE, ROW_REVERSE, SAFE, STATIC, Styled, WRAP_REVERSE } from "ui/css/style";
+import { NO_LIMIT } from "ui/text";
+import { Role, Shape, join } from "ui/tree";
+import { ceil, max, min } from "math";
+
+/// `boxOf` for other modules.
+function boxCalled(flow: Ptr<Flow>, call: Ptr<Call>) { unsafe { call[0].got = boxOf(flow[0], call[0].node, call[0].ask); } }
+
+/// How large a box is, and with `place`, where everything in it goes.
+export function boxOf(mut flow: Flow, node: i64, ask: Ask): Got {
+  flow.asked += 1;
+  const from = node * MEMOS;
+  // Where its children are is from the last time that they were placed, so only the first memo knows about that.
+  if (ask.place) { if (flow.memos[from].node == node && sameAsk(flow.memos[from].ask, ask)) { flow.known += 1; return flow.memos[from].got; } }
+  else for (let i = from; i < from + MEMOS; i++) {
+    const memo = flow.memos[i];
+    if (memo.node != node) continue;
+    let asked = memo.ask;
+    // Whoever was placed knows its size as well.
+    if (i == from) { asked.place = false; asked.axis = ask.axis; }
+    if (sameAsk(asked, ask)) { flow.known += 1; return memo.got; }
+  }
+  const shape = nodeOf(flow, node).shape;
+  const display = styleOf(flow.styles, flow.looks, node).display;
+  let got = display == NONE ? sized(0.0, 0.0) : shape == Shape.Text || shape == Shape.Canvas ? leaf(flow, node, ask)
+    : display == FLEX ? flexBox(flow, node, ask) : display == GRID ? gridBox(flow, node, ask) : blockBox(flow, node, ask);
+  if (ask.low && !ask.place && styleOf(flow.styles, flow.looks, node).usual != 0 && isScroller(styleOf(flow.styles, flow.looks, node))) got.size[1] = min(got.size[1], max(48.0, orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, node).least[1], NO))));
+  const at = ask.place ? from : from + 1 + flow.work[node].memo % (MEMOS - 1);
+  if (!ask.place) flow.work[node].memo += 1;
+  flow.memos[at] = { ask, got, node };
+  return got;
+}
+
+/// One size of a box that is only measured.
+export function measure(mut flow: Flow, node: i64, known: f64[2], parent: f64[2], room: f64[2], own: bool, axis: i64, joins: bool, low: bool = false): f64 {
+  const got = boxOf(flow, node, { known, parent, room, own, axis, low, joins: [joins, joins] });
+  return got.size[axis];
+}
+
+// ---- text, and whatever draws itself ----
+
+function contentOf(mut flow: Flow, node: i64, room: f64, place: bool): f64[3] {
+  unsafe {
+    mut own = flow.nodes[node];
+    const style = styleOf(flow.styles, flow.looks, node);
+    if (own.shape == Shape.Canvas) {
+      // ponytail: a canvas has no size of its own, unless it says so.
+      return [limited(room) ? min(room, 160.0) : room > 0.0 ? 160.0 : 0.0, style.grow > 0.0 ? 48.0 : 120.0, NO];
+    }
+    mut texts = flow.texts[0];
+    let whole = flow.work[node].whole;
+    if (whole < 0) {
+      whole = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, NO_LIMIT);
+      flow.work[node].whole = whole;
+    }
+    let at = whole;
+    const full = ceil(texts.items[whole].width);
+    const free = style.whiteSpace != NOWRAP && style.whiteSpace != PRE;
+    const least = free ? ceil(texts.items[whole].least) : full;
+    let width = full;
+    if (free && room < full) {
+      width = limited(room) ? max(room, least) : least;
+      at = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, max(width, 1.0));
+      if (room < least) width = least;
+    }
+    if (place) flow.work[node].paragraph = at;
+    const paragraph = texts.items[at];
+    const high = lineHeightOf(style, style.fontSize, paragraph.lineHeight);
+    const lines = style.mostLines > 0 && paragraph.lines.length > style.mostLines ? style.mostLines : paragraph.lines.length;
+    return [width, high * lines as f64, paragraph.baseline + (high - paragraph.lineHeight) / 2.0];
+  }
+}
+export function lineHeightOf(style: Styled, size: f64, usual: f64): f64 {
+  return style.lineHeight.by == POINTS ? style.lineHeight.points + style.lineHeight.part * size : usual;
+}
+
+function leaf(mut flow: Flow, node: i64, ask: Ask): Got {
+  const own = styleOf(flow.styles, flow.looks, node);
+  const f = frameOf(flow, node, ask.parent, false);
+  const [aspect, given] = [ask.own ? own.aspect : 0.0, ask.own];
+  const nothing: f64[2] = [NO, NO];
+  const style = given ? f.size : nothing;
+  const low = given ? shaped([f.least[0] - f.more[0], f.least[1] - f.more[1]], aspect) : nothing;
+  const [lowX, lowY] = [low[0] + f.more[0], low[1] + f.more[1]];
+  const most = given ? f.most : nothing;
+  let width = or(ask.known[0], style[0]);
+  let height = or(ask.known[1], style[1]);
+  const wide = (x: f64): f64 => raise(clamp(x, lowX, most[0]), f.sum[0]);
+  const high = (y: f64): f64 => raise(clamp(y, lowY, most[1]), f.sum[1]);
+  const highOf = (x: f64): f64 => (x - f.more[0]) / aspect + f.more[1];
+  if (aspect > 0.0) {
+    if (has(width) && !has(height) && has(style[0])) height = highOf(wide(width));
+    else if (has(height) && !has(width) && has(style[1])) width = (high(height) - f.more[1]) * aspect + f.more[0];
+  }
+  if (!ask.place && has(width) && has(height)) return sized(wide(width), high(height));
+  const room = has(width) ? max(clamp(width, lowX, most[0]) - f.sum[0], 0.0) : limited(ask.room[0]) ? max(clamp(ask.room[0], lowX, most[0]) - f.sum[0], 0.0) : ask.room[0];
+  const content = contentOf(flow, node, room, ask.place);
+  const x = wide(or(width, content[0] + f.sum[0]));
+  let y = has(height) ? height : content[1] + f.sum[1];
+  if (!has(height) && aspect > 0.0) y = max(y, highOf(x));
+  y = high(y);
+  let top = f.inset[1];
+  if (nodeOf(flow, node).shape == Shape.Text) {
+    // The label of a control is in the middle, and so is that of a box that says so.
+    const left = y - f.inset[1] - f.inset[3] - content[1];
+    const middle = nodeOf(flow, node).focusable && !nodeOf(flow, node).wrap || nodeOf(flow, node).role == Role.Button || own.display == FLEX && (own.items[1] & 31) == AT_CENTER || own.display == GRID && (own.items[1] & 31) == AT_CENTER;
+    if (middle && left > 0.0) top += left / 2.0;
+  }
+  if (ask.place) { flow.work[node].leaf = true; flow.work[node].edges = [f.inset[0], top, f.inset[2], f.inset[3]]; }
+  let got = sized(x, y);
+  got.baseline = top + content[2];
+  got.through = y == 0.0 && content[1] == 0.0 && f.sum[1] == 0.0 && !isScroller(own) && !outOfFlow(own);
+  return got;
+}
+
+// ---- flexible boxes ----
+
+function marginOf(item: Item, axis: i64): f64 { return item.margin[axis] + item.margin[axis + 2]; }
+function stretches(flow: Flow, item: Item, cross: i64): bool {
+  const by = styleOf(flow.styles, flow.looks, item.node).size[cross].by;
+  return !item.auto[cross] && !item.auto[cross + 2] && (by == FILL || by == NO_SIZE && item.self == AT_STRETCH);
+}
+function byBaseline(item: Item, cross: i64): bool { return item.self == AT_BASELINE && !item.auto[cross] && !item.auto[cross + 2]; }
+
+/// The size that a box has before anybody looks into it, or `NO`.
+function ownSize(f: Frame, ask: Ask, both: bool): f64[2] {
+  let size = ask.known;
+  for (let i = 0; i < 2; i++) {
+    if (has(size[i])) { if (both) size[i] = raise(size[i], f.sum[i]); continue; }
+    if (has(f.least[i]) && f.most[i] <= f.least[i]) size[i] = f.least[i];
+    else if (ask.own) size[i] = clamp(f.size[i], f.least[i], f.most[i]);
+    size[i] = raise(size[i], f.sum[i]);
+  }
+  return size;
+}
+
+function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
+  const f = asked(frameOf(flow, node, ask.parent, true), ask);
+  let known = ownSize(f, ask, false);
+  const style = styleOf(flow.styles, flow.looks, node);
+  const down = style.direction == COLUMN || style.direction == COLUMN_REVERSE;
+  const main = down ? 1 : 0;
+  const cross = 1 - main;
+  const back = style.back;
+  if (!ask.place && has(known[0]) && (has(known[1]) || ask.axis == 0)) {
+    known[cross] = raise(clamp(known[cross], f.least[cross], f.most[cross]), f.sum[cross]);
+    return sized(known[0], orZero(known[1]));
+  }
+  const reverse = style.direction == ROW_REVERSE || style.direction == COLUMN_REVERSE;
+  const [wraps, wrapsBack] = [style.wrap != NOWRAP, style.wrap == WRAP_REVERSE];
+  // A size that was found just now is as good as one that was given.
+  const firm: bool[2] = [true, !ask.loose || !has(ask.known[1])];
+  let innerSize: f64[2] = [known[0] - f.sum[0], known[1] - f.sum[1]];
+  const [mainGiven, crossGiven] = [firm[main] && has(known[main]), firm[cross] && has(known[cross])];
+  let gap: f64[2] = [orZero(pointsOf(flow, style.gap[0], orZero(innerSize[0]))), orZero(pointsOf(flow, style.gap[1], orZero(innerSize[1])))];
+  const base: f64[2] = [firm[0] ? innerSize[0] : NO, firm[1] ? innerSize[1] : NO];
+
+  // Everything in it.
+  const first = flow.items.length;
+  for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
+    const own = styleOf(flow.styles, flow.looks, child);
+    if (outOfFlow(own)) continue;
+    const g = frameOf(flow, child, [innerSize[0], NO], false);
+    const own2 = styleOf(flow.styles, flow.looks, child);
+    const more = g.more;
+    let size = shaped(both(flow, own2.size, base, [0.0, 0.0]), own2.aspect);
+    size[0] += more[0];
+    size[1] += more[1];
+    const self = (own2.self[1] & 31) == AT_AUTO ? styleOf(flow.styles, flow.looks, node).items[1] : own2.self[1];
+    let at = selfOf(self, own2, styleOf(flow.styles, flow.looks, node), down);
+    if ((at & 31) == AT_NORMAL) at = own2.usual != 0 ? own2.usual : AT_STRETCH;
+    flow.items.push({
+      node: child, size, least: both(flow, own2.least, base, more), most: both(flow, own2.most, base, more), margin: sidesOf(flow, own2.margin, innerSize[0]),
+      auto: [own2.margin[0].by == NO_SIZE, own2.margin[1].by == NO_SIZE, own2.margin[2].by == NO_SIZE, own2.margin[3].by == NO_SIZE], inset: g.inset, sum: g.sum, more,
+      aspect: own2.aspect, self: at, scrolls: isScroller(own2), grow: own2.grow, shrink: own2.shrink, inner: [0.0, 0.0], outer: [0.0, 0.0], target: [0.0, 0.0],
+      whole: [0.0, 0.0], offset: [0.0, 0.0], shift: shiftOf(flow, child, innerSize, back),
+    });
+  }
+  const end = flow.items.length;
+  const room: f64[2] = [has(known[0]) ? max(innerSize[0], 0.0) : roomLess(ask.room[0], f.sum[0]), has(known[1]) ? max(innerSize[1], 0.0) : roomLess(ask.room[1], f.sum[1])];
+
+  for (let i = first; i < end; i++) findBasis(flow, i, main, base, innerSize, room, wraps, crossGiven);
+
+  // Lines.
+  const firstLine = flow.lines.length;
+  let wide = room[main];
+  if (has(f.most[main])) {
+    const most = f.most[main];
+    wide = raise(limited(wide) ? (mainGiven ? wide : min(wide, most)) : most, f.least[main]);
+  } else if (down && !mainGiven && limited(wide)) wide = WIDE;
+  if (!wraps || !firm[main] || wide == WIDE || first == end) flow.lines.push({ from: first, to: end });
+  else {
+    let from = first;
+    while (from < end) {
+      let to = from;
+      let used = 0.0;
+      while (to < end) {
+        used += flow.items[to].outer[main] + (to == from ? 0.0 : gap[main]);
+        if (to > from && (wide == TIGHT || used > wide + 0.0001)) break;
+        to += 1;
+      }
+      flow.lines.push({ from, to });
+      from = to;
+    }
+  }
+  const lastLine = flow.lines.length;
+  const count = lastLine - firstLine;
+  // Without CSS, a single line has all the height that there is, and several stay at the top.
+  const lineContent = styleOf(flow.styles, flow.looks, node).native && (styleOf(flow.styles, flow.looks, node).content[1] & 31) == AT_NORMAL && count > 1 ? AT_FLEX_START : styleOf(flow.styles, flow.looks, node).content[1];
+  const stretchLines = (lineContent & 31) == AT_NORMAL || (lineContent & 31) == AT_STRETCH;
+
+  // How long it is itself.
+  let outerMain = known[main];
+  if (!has(outerMain)) {
+    outerMain = 0.0;
+    const narrow = room[main] == TIGHT && wraps;
+    for (let i = firstLine; i < lastLine; i++) {
+      const row = flow.lines[i];
+      let sum = gaps(gap[main], row.to - row.from);
+      let largest = 0.0;
+      for (let j = row.from; j < row.to; j++) {
+        const item = flow.items[j];
+        if (limited(room[main]) || narrow) sum += max(raise(item.basis, down ? item.leastMain : item.least[main]) + marginOf(item, main), item.sum[main]);
+        else {
+          const [size, alone] = contribution(flow, j, main, innerSize, room);
+          sum += size;
+          if (wraps && !down) largest = max(largest, alone);
+        }
+      }
+      outerMain = max(outerMain, max(sum, largest));
+    }
+    outerMain += f.sum[main];
+    if (limited(room[main]) && count > 1) outerMain = max(outerMain, room[main] + f.sum[main]);
+  }
+  outerMain = max(clamp(outerMain, f.least[main], f.most[main]), f.sum[main]);
+  const innerMain = max(outerMain - f.sum[main], 0.0);
+  if (!has(known[main])) {
+    innerSize[main] = innerMain;
+    gap[main] = orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, node).gap[main], innerMain));
+  }
+  if (!ask.place && ask.axis == main) {
+    leave(flow, first, firstLine);
+    return main == 0 ? sized(outerMain, 0.0) : sized(0.0, outerMain);
+  }
+
+  for (let i = firstLine; i < lastLine; i++) flexLine(flow, i, main, gap[main], or(innerSize[main], 0.0));
+
+  // How high each of them would be, and the lines.
+  const knownCross = known[cross];
+  const single = (!wraps || styleOf(flow.styles, flow.looks, node).native && count == 1) && has(knownCross);
+  for (let i = first; i < end; i++) crossSize(flow, i, main, single, known, innerSize, room, outerMain, mainGiven, ask.low);
+  if (!down) for (let i = firstLine; i < lastLine; i++) baselines(flow, i, innerSize, room, outerMain, mainGiven, known);
+  if (single) flow.lines[firstLine].cross = max(clamp(knownCross, f.least[cross], f.most[cross]) - f.sum[cross], 0.0);
+  else {
+    for (let i = firstLine; i < lastLine; i++) {
+      const row = flow.lines[i];
+      let base = 0.0;
+      for (let j = row.from; j < row.to; j++) base = max(base, flow.items[j].baseline);
+      let most = 0.0;
+      for (let j = row.from; j < row.to; j++) {
+        const item = flow.items[j];
+        most = max(most, item.outer[cross] + (byBaseline(item, cross) ? base - item.baseline : 0.0));
+      }
+      flow.lines[i].cross = most;
+    }
+    if (!wraps) flow.lines[firstLine].cross = clamp(flow.lines[firstLine].cross, f.least[cross] - f.sum[cross], f.most[cross] - f.sum[cross]);
+  }
+  let total = gaps(gap[cross], count);
+  for (let i = firstLine; i < lastLine; i++) total += flow.lines[i].cross;
+  if (stretchLines) {
+    const inside = orZero(clamp(or(knownCross, f.least[cross]), f.least[cross], f.most[cross]) - f.sum[cross]);
+    if (total < inside) { for (let i = firstLine; i < lastLine; i++) flow.lines[i].cross += (inside - total) / count as f64; total = inside; }
+  }
+
+  // The size that each of them gets, and the room beside it.
+  for (let i = firstLine; i < lastLine; i++) {
+    const row = flow.lines[i];
+    for (let j = row.from; j < row.to; j++) {
+      const item = flow.items[j];
+      const target = stretches(flow, item, cross) ? clamp(max(row.cross - marginOf(item, cross), 0.0), item.least[cross], item.most[cross]) : item.inner[cross];
+      flow.items[j].target[cross] = target;
+      flow.items[j].whole[cross] = target + marginOf(item, cross);
+    }
+    justify(flow, i, main, innerMain, gap[main], reverse, styleOf(flow.styles, flow.looks, node).content[0], back);
+    alignRow(flow, i, cross, back, wraps, wrapsBack, down);
+  }
+  const outerCross = max(clamp(has(knownCross) ? knownCross : total + f.sum[cross], f.least[cross], f.most[cross]), f.sum[cross]);
+  const outer: f64[2] = main == 0 ? [outerMain, outerCross] : [outerCross, outerMain];
+  if (!ask.place) { leave(flow, first, firstLine); return sized(outer[0], outer[1]); }
+
+  // Where the lines are, and then everything.
+  const spare = max(outerCross - f.sum[cross], 0.0) - total;
+  const lineAt = fallback(spare, count, lineContent);
+  for (let i = 0; i < count; i++) {
+    const at = wrapsBack ? lastLine - 1 - i : firstLine + i;
+    flow.lines[at].offset = offsetOf(spare, count, gap[cross], lineAt, wrapsBack, i == 0);
+  }
+  const turned = down && back;
+  let crossAt = turned ? outer[0] - f.inset[2] : f.inset[cross];
+  for (let i = 0; i < count; i++) {
+    const at = wrapsBack ? lastLine - 1 - i : firstLine + i;
+    const row = flow.lines[at];
+    if (turned) crossAt -= row.offset + row.cross;
+    let mainAt = !down && back ? outer[0] - f.inset[2] : f.inset[main];
+    for (let k = 0; k < row.to - row.from; k++) {
+      const j = reverse ? row.to - 1 - k : row.from + k;
+      const item = flow.items[j];
+      const got = boxOf(flow, item.node, {
+        known: item.target, loose: !firmHeight(flow, item, down, mainGiven), parent: innerSize,
+        room: [max(outer[0] - marginOf(item, 0), 0.0), max(outer[1] - marginOf(item, 1), 0.0)], place: true, joins: [false, false],
+      });
+      const alongX = !down && back;
+      const a = alongX ? mainAt - item.offset[0] - item.margin[2] + item.shift[0] - got.size[0] : mainAt + item.offset[0] + item.margin[main] + item.shift[main];
+      const b = crossAt + item.offset[1] + (turned ? 0.0 : row.offset) + item.margin[cross] + item.shift[cross];
+      const base = baselineOf(got, styleOf(flow.styles, flow.looks, item.node));
+      flow.items[j].baseline = down ? mainAt + item.offset[0] + item.margin[1] + base : crossAt + item.offset[1] + row.offset + item.margin[1] + base;
+      putAt(flow, item.node, down ? b : a, down ? a : b, got.size);
+      const step = item.offset[0] + marginOf(item, main) + got.size[main];
+      mainAt += alongX ? -step : step;
+    }
+    if (!turned) crossAt += row.offset + row.cross;
+  }
+
+  // What is not in the flow would be alone in it.
+  for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
+    const own = styleOf(flow.styles, flow.looks, child);
+    if (!outOfFlow(own)) continue;
+    const mine = styleOf(flow.styles, flow.looks, node);
+    const mainBack = reverse != (!down && back);
+    const crossBack = wrapsBack != (down && back);
+    const alongAt = edgeOf(mine.content[0] & 31, mainBack, !down && back);
+    const self = (own.self[1] & 31) == AT_AUTO ? mine.items[1] : own.self[1];
+    const acrossAt = edgeOf(selfOf(self, own, mine, down), crossBack, down && back);
+    const area: f64[4] = [f.inset[0], f.inset[1], outer[0] - f.inset[2], outer[1] - f.inset[3]];
+    if (down) leaveAt(flow, child, area, acrossAt, alongAt); else leaveAt(flow, child, area, alongAt, acrossAt);
+  }
+  let got = sized(outer[0], outer[1]);
+  if (end > first) {
+    const row = flow.lines[wrapsBack ? lastLine - 1 : firstLine];
+    let at = down && reverse ? row.to - 1 : row.from;
+    if (!down) for (let j = row.to - 1; j >= row.from; j--) if (byBaseline(flow.items[j], cross)) at = j;
+    got.baseline = flow.items[at].baseline;
+  }
+  leave(flow, first, firstLine);
+  return got;
+}
+
+function leave(mut flow: Flow, items: i64, lines: i64) {
+  while (flow.items.length > items) flow.items.pop();
+  while (flow.lines.length > lines) flow.lines.pop();
+}
+
+function firmHeight(flow: Flow, item: Item, down: bool, mainGiven: bool): bool {
+  if (down) return mainGiven || item.fixedBasis;
+  return stretches(flow, item, 1) || has(item.size[1]);
+}
+
+/// The size of an item in the main direction before it grows or shrinks.
+function findBasis(mut flow: Flow, at: i64, main: i64, base: f64[2], innerSize: f64[2], room: f64[2], wraps: bool, crossGiven: bool) {
+  const cross = 1 - main;
+  const item = flow.items[at];
+  const own = styleOf(flow.styles, flow.looks, item.node);
+  const [ownBasis, ownMain] = [own.basis, own.size[main]];
+  const low = shaped(item.least, item.aspect);
+  const high = shaped(item.most, item.aspect);
+  let crossRoom = room[cross];
+  if (limited(crossRoom)) crossRoom = clamp(max(or(innerSize[cross], crossRoom) - marginOf(item, cross), 0.0), low[cross], high[cross]);
+  else if (crossRoom == TIGHT) crossRoom = or(low[cross], TIGHT);
+  else crossRoom = or(high[cross], WIDE);
+  let crossFirm = has(item.size[cross]);
+  let known: f64[2] = [NO, NO];
+  known[cross] = clamp(item.size[cross], low[cross], high[cross]);
+  if (item.self == AT_STRETCH && !item.auto[cross] && !item.auto[cross + 2] && !has(known[cross])) {
+    known[cross] = limited(crossRoom) ? crossRoom : NO;
+    crossFirm = !wraps && crossGiven;
+  }
+  let parent: f64[2] = [NO, NO];
+  parent[cross] = innerSize[cross];
+  let basis = pointsOf(flow, ownBasis, base[main]) + item.more[main];
+  let mainRoom = NO;
+  if (!has(basis)) {
+    const all = max(base[main] - marginOf(item, main), 0.0);
+    const stretch = has(base[main]) ? all : NO;
+    if (ownBasis.by >= LEAST && ownBasis.by <= FILL) {
+      const meant = meantBy(ownBasis, stretch);
+      basis = meant.size;
+      mainRoom = meant.room;
+    } else if (ownBasis.by == NO_SIZE) {
+      basis = item.size[main];
+      if (!has(basis)) {
+        const meant = meantBy(ownMain, stretch);
+        basis = meant.size;
+        mainRoom = meant.room;
+      }
+    }
+  }
+  let firm = has(basis);
+  if (!firm && crossFirm && item.aspect > 0.0 && has(known[cross])) {
+    basis = main == 0 ? known[cross] * item.aspect : known[cross] / item.aspect;
+    firm = true;
+  }
+  if (!firm) {
+    let size: f64[2] = [WIDE, WIDE];
+    size[main] = or(mainRoom, room[main] == TIGHT ? TIGHT : WIDE);
+    size[cross] = crossRoom;
+    basis = measure(flow, item.node, known, parent, size, false, main, false);
+  }
+  basis = max(basis, item.sum[main]);
+  // Nothing gets smaller than its content, unless it scrolls or says so.
+  let least = item.least[main];
+  if (!has(least)) {
+    if (item.scrolls && own.usual == 0) least = 0.0;
+    else {
+      let size: f64[2] = [TIGHT, TIGHT];
+      size[cross] = crossRoom;
+      least = max(lower(lower(measure(flow, item.node, known, parent, size, false, main, false, own.usual != 0 && main == 1), item.size[main]), high[main]), item.sum[main]);
+    }
+  }
+  mut own2 = flow.items[at];
+  own2.fixedBasis = firm;
+  own2.basis = basis;
+  own2.innerBasis = basis - item.sum[main];
+  own2.leastMain = least;
+  own2.inner[main] = clamp(basis, max(raise(least, low[main]), item.sum[main]), high[main]);
+  own2.outer[main] = own2.inner[main] + marginOf(item, main);
+}
+
+/// How much an item adds to a container that is as large as its content, and how much it would alone in a line.
+function contribution(mut flow: Flow, at: i64, main: i64, innerSize: f64[2], room: f64[2]): [f64, f64] {
+  const cross = 1 - main;
+  const item = flow.items[at];
+  const margin = marginOf(item, main);
+  const [low, wish, high] = [item.least[main], item.size[main], item.most[main]];
+  const start = main == 0 ? raise(item.basis, wish) : item.basis;
+  const least = max(or(raise(low, item.shrink == 0.0 ? start : NO), item.shrink == 0.0 ? start : item.leastMain), item.leastMain);
+  const most = or(lower(high, item.grow == 0.0 ? start : NO), item.grow == 0.0 ? start : WIDE);
+  let size = 0.0;
+  // Without CSS, what takes the height that is left asks for as little as it can.
+  if (main == 1 && item.grow > 0.0 && styleOf(flow.styles, flow.looks, item.node).usual != 0) return [least + margin, least + margin];
+  if (has(wish) && (most <= least || most <= wish)) size = max(min(wish, most), least) + margin;
+  else if (most <= least) size = least + margin;
+  else if (item.scrolls) size = item.basis + margin;
+  else {
+    let inside = max(wish, item.sum[main]);
+    if (!has(wish)) {
+      const crossRoom = limited(room[cross]) ? clamp(max(or(innerSize[cross], room[cross]) - marginOf(item, cross), 0.0), item.least[cross], item.most[cross]) : room[cross];
+      const [lowBy, highBy] = [shaped(item.least, item.aspect), shaped(item.most, item.aspect)];
+      let known: f64[2] = [NO, NO];
+      known[cross] = clamp(item.size[cross], lowBy[cross], highBy[cross]);
+      if (item.self == AT_STRETCH && !has(known[cross]) && limited(crossRoom)) known[cross] = crossRoom;
+      let size: f64[2] = [room[main], room[main]];
+      size[cross] = crossRoom;
+      inside = measure(flow, item.node, known, innerSize, size, false, main, false);
+      if (item.aspect > 0.0 && has(known[cross])) inside = max(inside, main == 0 ? known[cross] * item.aspect : known[cross] / item.aspect);
+    }
+    if (main == 1) inside = max(inside, item.basis);
+    size = clamp(inside + margin, low, high);
+  }
+  const more = size - margin - item.basis;
+  const weight = max(1.0, item.shrink) * item.innerBasis;
+  let part = 0.0;
+  let alone = 0.0;
+  if (more > 0.0) { alone = more; part = item.grow == 0.0 ? 0.0 : more; }
+  else if (more < 0.0 && weight != 0.0) { part = more; alone = more; }
+  return [clamp(item.basis + part, item.leastMain, high) + margin, item.basis + alone + margin];
+}
+
+/// Shares what is left of a line, or takes away what is too much.
+function flexLine(mut flow: Flow, line: i64, main: i64, gap: f64, room: f64) {
+  const [from, to] = [flow.lines[line].from, flow.lines[line].to];
+  const between = gaps(gap, to - from);
+  let wished = between;
+  for (let i = from; i < to; i++) wished += flow.items[i].outer[main];
+  const [grows, shrinks] = [wished < room, wished > room];
+  let used = between;
+  for (let i = from; i < to; i++) {
+    mut item = flow.items[i];
+    item.target[main] = item.inner[main];
+    item.whole[main] = item.outer[main];
+    item.frozen = !grows && !shrinks || item.grow == 0.0 && item.shrink == 0.0 || grows && item.basis > item.inner[main] || shrinks && item.basis < item.inner[main];
+    used += item.frozen ? item.whole[main] : item.basis + item.margin[main] + item.margin[main + 2];
+  }
+  if (!grows && !shrinks) return;
+  const start = room - used;
+  while (true) {
+    let [left, grow, shrink, weight] = [room - between, 0.0, 0.0, 0.0];
+    let all = true;
+    for (let i = from; i < to; i++) {
+      const item = flow.items[i];
+      if (item.frozen) { left -= item.whole[main]; continue; }
+      all = false;
+      left -= item.basis + marginOf(item, main);
+      grow += item.grow;
+      shrink += item.shrink;
+      weight += item.innerBasis * item.shrink;
+    }
+    if (all) return;
+    if (grows && grow < 1.0) left = min(start * grow, left);
+    else if (shrinks && shrink < 1.0) left = max(start * shrink, left);
+    let violation = 0.0;
+    for (let i = from; i < to; i++) {
+      mut item = flow.items[i];
+      if (item.frozen) continue;
+      let size = item.target[main];
+      if (left != 0.0) {
+        if (grows && grow > 0.0) size = item.basis + left * item.grow / grow;
+        else if (shrinks && weight > 0.0) size = item.basis + left * item.innerBasis * item.shrink / weight;
+      }
+      const kept = max(clamp(size, item.leastMain, item.most[main]), 0.0);
+      item.violation = kept - size;
+      item.target[main] = kept;
+      item.whole[main] = kept + item.margin[main] + item.margin[main + 2];
+      violation += item.violation;
+    }
+    for (let i = from; i < to; i++) {
+      mut item = flow.items[i];
+      if (!item.frozen) item.frozen = violation > 0.0 ? item.violation > 0.0 : violation < 0.0 ? item.violation < 0.0 : true;
+    }
+  }
+}
+
+function crossSize(mut flow: Flow, at: i64, main: i64, single: bool, known: f64[2], innerSize: f64[2], room: f64[2], outerMain: f64, mainGiven: bool, asksLow: bool) {
+  const cross = 1 - main;
+  const item = flow.items[at];
+  if (single && stretches(flow, item, cross) && !byBaseline(item, cross)) return;
+  const low = shaped(item.least, item.aspect);
+  const high = shaped(item.most, item.aspect);
+  let size = raise(clamp(item.size[cross], low[cross], high[cross]), item.sum[cross]);
+  let crossRoom = limited(room[cross]) ? max(clamp(max(room[cross] - marginOf(item, cross), 0.0), low[cross], high[cross]), item.sum[cross]) : room[cross];
+  const meant = meantBy(styleOf(flow.styles, flow.looks, item.node).size[cross], has(innerSize[cross]) ? max(innerSize[cross] - marginOf(item, cross), 0.0) : NO);
+  if (has(meant.room)) crossRoom = meant.room;
+  else if (has(meant.size)) size = raise(clamp(meant.size, item.least[cross], item.most[cross]), item.sum[cross]);
+  if (!has(size)) {
+    let ask: Ask = { known: [NO, NO], parent: innerSize, room: [crossRoom, crossRoom], axis: cross, low: asksLow, loose: !firmHeight(flow, item, main == 1, mainGiven), joins: [false, false] };
+    ask.known[main] = item.target[main];
+    ask.room[main] = max(outerMain - marginOf(item, main), 0.0);
+    size = max(clamp(boxOf(flow, item.node, ask).size[cross], low[cross], high[cross]), item.sum[cross]);
+  }
+  flow.items[at].inner[cross] = size;
+  flow.items[at].outer[cross] = size + marginOf(item, cross);
+}
+
+/// Finds the baselines of a line in which several want to have the same.
+function baselines(mut flow: Flow, line: i64, innerSize: f64[2], room: f64[2], outerMain: f64, mainGiven: bool, known: f64[2]) {
+  const [from, to] = [flow.lines[line].from, flow.lines[line].to];
+  let count = 0;
+  for (let i = from; i < to; i++) if (byBaseline(flow.items[i], 1)) count += 1;
+  if (count <= 1) return;
+  for (let i = from; i < to; i++) {
+    const item = flow.items[i];
+    if (!byBaseline(item, 1)) continue;
+    const got = boxOf(flow, item.node, {
+      known: [item.target[0], item.inner[1]], loose: !firmHeight(flow, item, false, mainGiven), parent: innerSize,
+      room: [max(outerMain - marginOf(item, 0), 0.0), roomLess(or(known[1], room[1]), marginOf(item, 1))], place: true, joins: [false, false],
+    });
+    flow.items[i].baseline = baselineOf(got, styleOf(flow.styles, flow.looks, item.node)) + item.margin[1];
+  }
+}
+
+function justify(mut flow: Flow, line: i64, main: i64, room: f64, gap: f64, reverse: bool, content: i64, back: bool) {
+  const [from, to] = [flow.lines[line].from, flow.lines[line].to];
+  let left = room - gaps(gap, to - from);
+  let autos = 0;
+  for (let i = from; i < to; i++) {
+    const item = flow.items[i];
+    left -= item.whole[main];
+    if (item.auto[main]) autos += 1;
+    if (item.auto[main + 2]) autos += 1;
+  }
+  if (left > 0.0 && autos > 0) {
+    for (let i = from; i < to; i++) for (let side = main; side < 4; side += 2) if (flow.items[i].auto[side]) flow.items[i].margin[side] = left / autos as f64;
+    left = 0.0;
+  }
+  let wish = content & 31;
+  if (wish == AT_LEFT) wish = main == 0 && back ? AT_END : AT_START;
+  else if (wish == AT_RIGHT) wish = main == 0 && !back ? AT_END : AT_START;
+  else if (wish == AT_NORMAL || wish == AT_STRETCH) wish = AT_FLEX_START;
+  const at = fallback(left, to - from, wish | (content & SAFE));
+  for (let i = 0; i < to - from; i++) flow.items[reverse ? to - 1 - i : from + i].offset[0] = offsetOf(left, to - from, gap, at, reverse, i == 0);
+}
+
+function alignRow(mut flow: Flow, line: i64, cross: i64, back: bool, wraps: bool, wrapsBack: bool, down: bool) {
+  const row = flow.lines[line];
+  let base = 0.0;
+  let below = 0.0;
+  for (let i = row.from; i < row.to; i++) {
+    base = max(base, flow.items[i].baseline);
+    if (byBaseline(flow.items[i], cross)) below = max(below, flow.items[i].whole[cross] - flow.items[i].baseline);
+  }
+  const turned = down && back;
+  for (let i = row.from; i < row.to; i++) {
+    mut item = flow.items[i];
+    const left = row.cross - item.whole[cross];
+    const [before, after] = [item.auto[cross], item.auto[cross + 2]];
+    if (before || after) {
+      if (before) item.margin[cross] = after ? left / 2.0 : left;
+      if (after) item.margin[cross + 2] = before ? left / 2.0 : left;
+      continue;
+    }
+    const at = (item.self & SAFE) != 0 && left < 0.0 ? AT_START : item.self & 31;
+    let offset = 0.0;
+    switch (at) {
+      case AT_START: offset = turned ? left : 0.0;
+      case AT_END: offset = turned ? 0.0 : left;
+      case AT_FLEX_END: offset = wrapsBack != turned ? 0.0 : left;
+      case AT_CENTER: offset = left / 2.0;
+      case AT_BASELINE: offset = down ? (wrapsBack != (turned && !wraps) ? left : 0.0) : wrapsBack ? row.cross - below - item.baseline : base - item.baseline;
+      default: offset = wrapsBack != turned ? left : 0.0;
+    }
+    item.offset[1] = offset;
+  }
+}
+
+// ---- blocks ----
+
+export function withMargin(a: Joint, margin: f64): Joint { return { more: max(a.more, margin), less: min(a.less, margin) }; }
+function joined(a: Joint, b: Joint): Joint { return { more: max(a.more, b.more), less: min(a.less, b.less) }; }
+function joint(a: Joint): f64 { return a.more + a.less; }
+
+/// Whether the margins of what is in it stay in it.
+function closed(own: Styled): bool { return isScroller(own) || (own.content[1] & 31) != AT_NORMAL; }
+
+function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
+  const f = asked(frameOf(flow, node, ask.parent, true), ask);
+  let known = ownSize(f, ask, true);
+  if (!ask.place && has(known[0]) && (has(known[1]) || ask.axis == 0)) return sized(known[0], orZero(known[1]));
+  const own = styleOf(flow.styles, flow.looks, node);
+  const derived = shaped(known, own.aspect);
+  for (let i = 0; i < 2; i++) if (!has(known[i])) known[i] = clamp(derived[i], f.least[i], f.most[i]);
+  const back = own.back;
+  const away = outOfFlow(own);
+  const open = !closed(own) && !away;
+  const touches: bool[2] = [ask.joins[0] && open && f.inset[1] == 0.0, ask.joins[1] && open && f.inset[3] == 0.0];
+  const joins: bool[2] = [touches[0], touches[1] && !has(f.size[1])];
+  const mineIn = [own.margin[1], own.margin[3]];
+  const items = own.items[0];
+  const content = own.content[1];
+  const isBlock = own.display == BLOCK;
+  let base: f64[2] = [known[0] - f.sum[0], ask.loose ? NO : known[1] - f.sum[1]];
+
+  // How wide it is itself: as its widest child.
+  let width = known[0];
+  if (!has(width)) {
+    const room = roomLess(ask.room[0], f.sum[0]);
+    let most = 0.0;
+    for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
+      if (outOfFlow(styleOf(flow.styles, flow.looks, child))) continue;
+      const g = frameOf(flow, child, base, true);
+      const margin = sidesOf(flow, styleOf(flow.styles, flow.looks, child).margin, limited(room) ? room : NO);
+      const sum = margin[0] + margin[2];
+      const size: f64[2] = [clamp(g.size[0], g.least[0], g.most[0]), clamp(g.size[1], g.least[1], g.most[1])];
+      let wide = size[0];
+      if (!has(wide)) {
+        const by = styleOf(flow.styles, flow.looks, child).size[0].by;
+        const inside = by == LEAST ? TIGHT : by == MOST ? WIDE : roomLess(room, sum);
+        const joinsIt = sameFlow(flow, child);
+        wide = measure(flow, child, size, [NO, NO], [inside, TIGHT], true, 0, joinsIt);
+      }
+      most = max(most, max(wide, g.sum[0]) + sum);
+    }
+    width = raise(clamp(most + f.sum[0], f.least[0], f.most[0]), f.sum[0]);
+  }
+  if (!ask.place && (has(known[1]) || ask.axis == 0)) return sized(width, orZero(known[1]));
+
+  const inner = max(width - f.sum[0], 0.0);
+  const parent: f64[2] = [inner, has(base[1]) ? base[1] : ask.own ? raise(f.size[1], f.least[1]) - f.sum[1] : NO];
+  let y = f.inset[1];
+  let absoluteY = y;
+  let first: Joint = {};
+  let active: Joint = {};
+  let atStart = true;
+  let allThrough = true;
+  let baseline = NO;
+  for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
+    if (outOfFlow(styleOf(flow.styles, flow.looks, child))) {
+      if (ask.place) {
+        const style = styleOf(flow.styles, flow.looks, child);
+        const across = selfOf((style.self[0] & 31) == AT_AUTO ? items : style.self[0], style, styleOf(flow.styles, flow.looks, node), true);
+        leaveAt(flow, child, [f.inset[0], absoluteY, width - f.inset[2], absoluteY], edgeOf(across, back, back), edgeOf(selfOf(style.self[1], style, styleOf(flow.styles, flow.looks, node), false), false, false));
+      }
+      continue;
+    }
+    const g = frameOf(flow, child, parent, true);
+    const style = styleOf(flow.styles, flow.looks, child);
+    const margin = sidesOf(flow, style.margin, inner);
+    const [autoLeft, autoRight] = [style.margin[0].by == NO_SIZE, style.margin[2].by == NO_SIZE];
+    const joinsIt = sameFlow(flow, child);
+    const across = selfOf((style.self[0] & 31) == AT_AUTO ? items : style.self[0], style, styleOf(flow.styles, flow.looks, node), true);
+    const plain = across & 31;
+    const aligned = plain != AT_NORMAL && plain != AT_STRETCH;
+    const stretch = max(inner - margin[0] - margin[2], 0.0);
+    let size = g.size;
+    if (!has(size[0])) {
+      const meant = meantBy(style.size[0], stretch);
+      if (has(meant.size)) size[0] = meant.size;
+      else if (has(meant.room) || aligned) {
+        const inside = or(meant.room, stretch);
+        size[0] = measure(flow, child, [NO, clamp(size[1], g.least[1], g.most[1])], parent, [inside, WIDE], true, 0, joinsIt);
+      }
+      else if (!fitsText(flow, child)) size[0] = stretch;
+    }
+    if (!has(size[1]) && style.size[1].by == FILL && has(parent[1])) size[1] = parent[1] - (touches[0] ? 0.0 : margin[1]) - (touches[1] ? 0.0 : margin[3]);
+    for (let i = 0; i < 2; i++) size[i] = clamp(size[i], g.least[i], g.most[i]);
+    const got = boxOf(flow, child, { known: size, parent, room: [stretch, WIDE], own: true, place: ask.place, joins: [joinsIt, joinsIt] });
+    const above = withMargin(got.above, margin[1]);
+    const below = withMargin(got.below, margin[3]);
+    let offset = 0.0;
+    if (!atStart || !joins[0]) offset = joint(joined(active, above));
+    const spare = max(stretch - got.size[0], 0.0);
+    const each = autoLeft && autoRight ? spare / 2.0 : spare;
+    const [left, right] = [autoLeft ? each : margin[0], autoRight ? each : margin[2]];
+    const shift = shiftOf(flow, child, parent, back);
+    let x = back ? width - f.inset[2] - got.size[0] - right : f.inset[0] + left;
+    if (aligned && !autoLeft && !autoRight) {
+      const free = inner - got.size[0] - left - right;
+      let edge = edgeOf(across, back, back);
+      if ((edge & SAFE) != 0 && free < 0.0) edge = back ? AT_END : AT_START;
+      x = f.inset[0] + left + ((edge & 31) == AT_CENTER ? free / 2.0 : (edge & 31) == AT_END ? free : 0.0);
+    }
+    if (ask.place) putAt(flow, child, x + shift[0], y + offset + shift[1], got.size);
+    if (!has(baseline) && has(got.baseline)) baseline = y + offset + got.baseline;
+    if (!got.through) allThrough = false;
+    if (atStart) {
+      if (got.through) first = joined(joined(first, above), below);
+      else { first = joined(first, above); atStart = false; }
+    }
+    if (got.through) {
+      active = joined(joined(active, above), below);
+      absoluteY = y + (atStart && joins[0] ? 0.0 : joint(active));
+    } else {
+      y += offset + got.size[1];
+      active = below;
+      absoluteY = y + joint(below);
+    }
+  }
+  const end = active;
+  const tail = joins[1] ? 0.0 : atStart && joins[0] ? 0.0 : joint(end);
+  const content2 = max(y + tail, f.inset[1]) + f.inset[3];
+  const height = max(has(known[1]) ? known[1] : clamp(content2, f.least[1], f.most[1]), f.sum[1]);
+  if (ask.place && (content & 31) != AT_NORMAL) {
+    const free = height - content2;
+    const by = offsetOf(free, 1, 0.0, fallback(free, 1, content), false, true);
+    if (has(baseline)) baseline += by;
+    if (by != 0.0) for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
+      if (outOfFlow(styleOf(flow.styles, flow.looks, child))) { flow.work[child].area[1] += by; flow.work[child].area[3] += by; } else flow.work[child].at[1] += by;
+    }
+  }
+  let got = sized(width, height);
+  got.baseline = baseline;
+  const held = f.least[1] > 0.0 && f.least[1] >= height;
+  got.above = joins[0] ? first : withMargin({}, 0.0);
+  got.below = joins[1] && !held ? end : withMargin({}, 0.0);
+  got.through = isBlock && open && ask.joins[0] && f.sum[1] == 0.0 && height == 0.0 && allThrough;
+  return got;
+}
+
+/// Whether the margins of a child can go into those around it: blocks do that, but nothing that arranges its own content.
+function sameFlow(flow: Flow, node: i64): bool {
+  const own = styleOf(flow.styles, flow.looks, node);
+  return own.display == BLOCK && !closed(own) && nodeOf(flow, node).shape != Shape.Text && nodeOf(flow, node).shape != Shape.Canvas;
+}
+
+/// Controls are as wide as their label, even in a block.
+function fitsText(flow: Flow, node: i64): bool {
+  const own = nodeOf(flow, node);
+  return own.shape == Shape.Text && own.role != Role.Text && own.role != Role.Heading;
+}
+
+// ---- absolute ----
+
+/// One direction of something `absolute`: `size` is that of the box it is placed in.
+struct Way { size: f64, inset: f64[2], margin: f64[2], area: f64[2], at: i64, self: i64, back: bool, scrolls: bool, inline: bool }
+
+function within(way: Way): f64[2] {
+  const [start, end] = [way.inset[0], way.inset[1]];
+  let from = orZero(start);
+  let to = way.size - orZero(end);
+  let endIsWeak = !way.back;
+  if (!has(start) && !has(end)) {
+    const at = way.at & 31;
+    if (at == AT_START) from = way.area[0];
+    else if (at == AT_END) to = way.area[1];
+    else {
+      const middle = (way.area[0] + way.area[1]) / 2.0;
+      const rest = way.size - middle;
+      if ((middle < 0.0 ? -middle : middle) <= (rest < 0.0 ? -rest : rest)) { from = 0.0; to = 2.0 * middle; } else { from = way.size - 2.0 * rest; to = way.size; }
+    }
+  } else if (!has(end)) endIsWeak = true;
+  else if (!has(start)) endIsWeak = false;
+  if (to < from) { if (endIsWeak) to = from; else from = to; }
+  return [from, to];
+}
+function fitsIn(way: Way): f64 { const all = within(way); return max(all[1] - all[0] - orZero(way.margin[0]) - orZero(way.margin[1]), 0.0); }
+function fills(way: Way): bool {
+  const at = way.self & 31;
+  return has(way.inset[0]) && has(way.inset[1]) && (at == AT_STRETCH || at == AT_NORMAL || at == AT_AUTO);
+}
+function marginsOf(way: Way, size: f64): f64[2] {
+  const all = within(way);
+  const [a, b] = [way.margin[0], way.margin[1]];
+  if (has(a) && has(b) || !has(way.inset[0]) || !has(way.inset[1])) return [orZero(a), orZero(b)];
+  const left = all[1] - all[0] - size;
+  if (has(a)) return [a, left - a];
+  if (has(b)) return [left - b, b];
+  if (left < 0.0 && way.inline) return way.back ? [left, 0.0] : [0.0, left];
+  return [left / 2.0, left / 2.0];
+}
+function alignIn(from: f64, to: f64, size: f64, at: i64): f64 { return at == AT_START ? from : at == AT_END ? to - size : (from + to - size) / 2.0; }
+
+function placeIn(way: Way, size: f64, margin: f64[2]): f64 {
+  const all = within(way);
+  const whole = size + margin[0] + margin[1];
+  const start = way.back ? AT_END : AT_START;
+  if (!has(way.inset[0]) && !has(way.inset[1])) {
+    if ((way.at & SAFE) != 0 && whole > all[1] - all[0]) return alignIn(all[0], all[1], whole, start) + margin[0];
+    return alignIn(way.area[0], way.area[1], whole, way.at & 31) + margin[0];
+  }
+  if (!has(way.inset[1])) return all[0] + margin[0];
+  if (!has(way.inset[0])) return all[1] - size - margin[1];
+  if (!has(way.margin[0]) || !has(way.margin[1])) return all[0] + margin[0];
+  const self = way.self & 31;
+  const edge = self == AT_CENTER ? AT_CENTER : self == AT_END || self == AT_FLEX_END ? (way.back ? AT_START : AT_END) : start;
+  const over = whole > all[1] - all[0];
+  if ((way.self & SAFE) != 0) return alignIn(all[0], all[1], whole, over ? start : edge) + margin[0];
+  if (!over || self == AT_NORMAL || self == AT_AUTO) return alignIn(all[0], all[1], whole, edge) + margin[0];
+  // Too large for its place, it may go beyond, but not out of the box.
+  let low = min(all[0], 0.0);
+  let high = max(all[1], way.size);
+  if (way.scrolls) { if (way.back) low = TIGHT; else high = WIDE; }
+  if (whole <= high - low) return max(min(alignIn(all[0], all[1], whole, edge), high - whole), low) + margin[0];
+  return alignIn(low, high, whole, start) + margin[0];
+}
+
+/// Places something `absolute` in a box of this size. `corner` is where that is, seen from the parent of the node.
+export function placeAbsolute(mut flow: Flow, node: i64, area: f64[2], corner: f64[2], back: bool, scrolls: bool[2]) {
+  const f = frameOf(flow, node, area, true);
+  const own = styleOf(flow.styles, flow.looks, node);
+  const [aspect, size] = [own.aspect, own.size];
+  const inset: f64[4] = [pointsOf(flow, own.inset[0], area[0]), pointsOf(flow, own.inset[1], area[1]), pointsOf(flow, own.inset[2], area[0]), pointsOf(flow, own.inset[3], area[1])];
+  const margin: f64[4] = [pointsOf(flow, own.margin[0], area[0]), pointsOf(flow, own.margin[1], area[0]), pointsOf(flow, own.margin[2], area[0]), pointsOf(flow, own.margin[3], area[0])];
+  const mine = flow.work[node];
+  const turned = own.back != back;
+  let selfX = own.self[0];
+  if ((selfX & 31) == AT_SELF_START) selfX = (turned ? AT_END : AT_START) | (selfX & SAFE);
+  else if ((selfX & 31) == AT_SELF_END) selfX = (turned ? AT_START : AT_END) | (selfX & SAFE);
+  else if ((selfX & 31) == AT_LEFT) selfX = back ? AT_END : AT_START;
+  else if ((selfX & 31) == AT_RIGHT) selfX = back ? AT_START : AT_END;
+  let selfY = own.self[1];
+  if ((selfY & 31) == AT_SELF_END) selfY = AT_END | (selfY & SAFE);
+  const x: Way = { size: area[0], inset: [inset[0], inset[2]], margin: [margin[0], margin[2]], area: [mine.area[0] - corner[0], mine.area[2] - corner[0]], at: mine.align[0], self: selfX, back, scrolls: scrolls[0], inline: true };
+  const y: Way = { size: area[1], inset: [inset[1], inset[3]], margin: [margin[1], margin[3]], area: [mine.area[1] - corner[1], mine.area[3] - corner[1]], at: mine.align[1], self: selfY, back: false, scrolls: scrolls[1], inline: false };
+  const low: f64[2] = [max(or(f.least[0], f.sum[0]), f.sum[0]), max(or(f.least[1], f.sum[1]), f.sum[1])];
+  let known: f64[2] = [clamp(f.size[0], low[0], f.most[0]), clamp(f.size[1], low[1], f.most[1])];
+  const stretch: f64[2] = [fitsIn(x), fitsIn(y)];
+  const room: f64[2] = [clamp(stretch[0], low[0], f.most[0]), clamp(stretch[1], low[1], f.most[1])];
+  let loose = false;
+  if (!has(known[0])) {
+    const meant = meantBy(size[0], stretch[0]);
+    if (has(meant.size)) known[0] = meant.size;
+    else if (has(meant.room)) known[0] = measure(flow, node, [NO, known[1]], area, [meant.room, room[1]], false, 0, false);
+  }
+  if (!has(known[1]) && size[1].by >= LEAST && size[1].by <= FILL) {
+    if (size[1].by == FILL) known[1] = stretch[1];
+    else {
+      if (!has(known[0]) && fills(x)) known[0] = stretch[0];
+      known[1] = measure(flow, node, known, area, [room[0], meantBy(size[1], stretch[1]).room], false, 1, false);
+      loose = true;
+    }
+  }
+  const wide = !has(known[0]) && fills(x);
+  const high = !has(known[1]) && fills(y);
+  const free = wide && high && (selfX & 31) == AT_STRETCH && (selfY & 31) == AT_STRETCH;
+  if (wide) known[0] = clamp(stretch[0], low[0], f.most[0]);
+  if (!free) known = shaped(known, aspect);
+  if (high && !has(known[1])) { known[1] = stretch[1]; if (!free) known = shaped(known, aspect); }
+  for (let i = 0; i < 2; i++) known[i] = clamp(known[i], low[i], f.most[i]);
+  loose = loose || !has(known[1]);
+  if (!has(known[0]) || !has(known[1])) {
+    const got = boxOf(flow, node, { known, parent: area, room, joins: [false, false] });
+    for (let i = 0; i < 2; i++) known[i] = clamp(or(known[i], got.size[i]), low[i], f.most[i]);
+  }
+  boxOf(flow, node, { known, loose, parent: area, room, place: true, joins: [false, false] });
+  putAt(flow, node, placeIn(x, known[0], marginsOf(x, known[0])) + corner[0], placeIn(y, known[1], marginsOf(y, known[1])) + corner[1], known);
+}
+
+// ---- the whole window ----
+
+/// Lays out all nodes of a tree in a window of this size. With a height of `NO`, it is as high as it has to be.
+export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64): f64 {
+  if (count == 0) return 0.0;
+  unsafe { flow.box = __codeHere(boxCalled(null, null)); }
+  prepare(flow, count);
+  const got = boxOf(flow, 0, { known: [width, height], parent: [width, height], room: [or(width, WIDE), or(height, WIDE)], own: true, place: true, joins: [false, false] });
+  putAt(flow, 0, 0.0, 0.0, got.size);
+  // Boxes that others are placed in come before them.
+  for (let i = 1; i < count; i++) {
+    const own = styleOf(flow.styles, flow.looks, i);
+    if (flow.work[i].up < 0 || !outOfFlow(own) || own.display == NONE) continue;
+    let box = flow.work[i].up;
+    let corner: f64[2] = [0.0, 0.0];
+    while (box > 0 && (own.position == FIXED ? !isMoved(styleOf(flow.styles, flow.looks, box)) : !holds(styleOf(flow.styles, flow.looks, box)))) {
+      corner = [corner[0] - flow.work[box].at[0], corner[1] - flow.work[box].at[1]];
+      box = flow.work[box].up;
+    }
+    const outer = styleOf(flow.styles, flow.looks, box);
+    const line = outer.border;
+    const size = flow.work[box].size;
+    let area: f64[2] = [size[0] - line[0] - line[2], size[1] - line[1] - line[3]];
+    if (flow.work[i].caged && box == flow.work[i].up) {
+      const cage = flow.work[i].cage;
+      corner = [cage[0], cage[1]];
+      area = [cage[2] - cage[0], cage[3] - cage[1]];
+    } else corner = [corner[0] + line[0], corner[1] + line[1]];
+    placeAbsolute(flow, i, area, corner, outer.back, [hides(outer.overflow[0]), hides(outer.overflow[1])]);
+  }
+  // What was told to nodes before is gone, since the body made new ones.
+  for (let i = 0; i < count; i++) unsafe {
+    const work = flow.work[i];
+    if (!work.leaf) continue;
+    mut node = flow.nodes[i];
+    node.left = work.edges[0];
+    node.top = work.edges[1];
+    node.right = work.edges[2];
+    node.bottom = work.edges[3];
+    node.paragraph = work.paragraph;
+  }
+  return got.size[1];
+}
+
+function isMoved(own: Styled): bool { return own.transform.to > own.transform.from || own.turn != 0.0 || own.move[0].points != 0.0 || own.move[1].points != 0.0 || own.filter.to > own.filter.from; }
+/// Whether `absolute` counts from this box.
+function holds(own: Styled): bool { return own.position != STATIC || isMoved(own); }
+
+function prepare(mut flow: Flow, count: i64) {
+  flow.asked = 0;
+  flow.known = 0;
+  const work: Work = { at: [0.0, 0.0], size: [0.0, 0.0], area: [0.0, 0.0, 0.0, 0.0], align: [AT_START, AT_START], cage: [0.0, 0.0, 0.0, 0.0], edges: [0.0, 0.0, 0.0, 0.0] };
+  while (flow.work.length < count) flow.work.push(work);
+  const memo: Memo = { ask: { known: [NO, NO], parent: [NO, NO], room: [NO, NO], joins: [false, false] }, got: sized(0.0, 0.0) };
+  while (flow.memos.length < count * MEMOS) flow.memos.push(memo);
+  findKeys(flow, count, work);
+  for (let i = 1; i < count; i++) {
+    // Whoever is `contents` is not there, but what is in it is.
+    const parent = nodeOf(flow, i).parent;
+    const outer = styleOf(flow.styles, flow.looks, parent).display;
+    const up = outer == CONTENTS ? flow.work[parent].up : outer == NONE || flow.work[parent].up < 0 && parent > 0 ? -1 : parent;
+    flow.work[i].up = up;
+    const own = styleOf(flow.styles, flow.looks, i);
+    if (up < 0 || own.display == CONTENTS || own.display == NONE || nodeOf(flow, up).shape == Shape.Canvas) continue;
+    hang(flow, up, i, own.order);
+  }
+}
+
+/// Forgets the answers of every node that is not as it was in the last pass, or that has something in it that is not.
+/// ponytail: nodes are compared by their number, so what comes after a new one is asked again.
+function findKeys(mut flow: Flow, count: i64, fresh: Work) {
+  flow.keys.clear();
+  unsafe {
+    mut texts = flow.texts[0];
+    const era = join(flow.era, texts.era);
+    for (let i = 0; i < count; i++) {
+      const node = nodeOf(flow, i);
+      let key = join(join(era, flow.looks[i]), node.shape as i64 << 8 | node.role as i64 << 2 | (node.focusable ? 2 : 0) | (node.wrap ? 1 : 0));
+      if (node.shape == Shape.Text) key = join(key, flow.letters[0].slice(node.from, node.to)._hash() as i64);
+      flow.keys.push(key);
+    }
+    // Whatever is in a node comes after it.
+    for (let i = count - 1; i > 0; i--) { const parent = nodeOf(flow, i).parent; flow.keys[parent] = join(flow.keys[parent], flow.keys[i]); }
+    for (let i = 0; i < count; i++) {
+      const another = i > 0 && flow.work[nodeOf(flow, i).parent].fresh;
+      mut work = flow.work[i];
+      if (work.key != flow.keys[i]) {
+        work = fresh;
+        work.key = flow.keys[i];
+        for (let j = 0; j < MEMOS; j++) flow.memos[i * MEMOS + j].node = -1;
+        continue;
+      }
+      work.fresh = false;
+      // Another parent may have no grid.
+      if (another) work.caged = false;
+      work.first = -1;
+      work.last = -1;
+      work.next = -1;
+      work.up = -1;
+      if (work.whole >= 0) texts.items[work.whole].used = texts.now;
+      if (work.paragraph >= 0) texts.items[work.paragraph].used = texts.now;
+    }
+  }
+}
+
+/// Adds a child after all that have the same `order` or a lower one.
+function hang(mut flow: Flow, parent: i64, child: i64, order: i64) {
+  const last = flow.work[parent].last;
+  if (last < 0) { flow.work[parent].first = child; flow.work[parent].last = child; return; }
+  if (styleOf(flow.styles, flow.looks, last).order <= order) { flow.work[last].next = child; flow.work[parent].last = child; return; }
+  let before = -1;
+  let next = flow.work[parent].first;
+  while (styleOf(flow.styles, flow.looks, next).order <= order) { before = next; next = flow.work[next].next; }
+  flow.work[child].next = next;
+  if (before < 0) flow.work[parent].first = child; else flow.work[before].next = child;
+}

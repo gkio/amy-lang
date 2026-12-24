@@ -1,0 +1,377 @@
+//! Makes what the sheets say about a node into what it is like: units become points, and words what they stand for.
+import { SYSTEM, Sum, Value, What, sumOf } from "ui/css/value";
+import { INHERIT, INITIAL, Prop, REVERT, Said, UNSET } from "ui/css/property";
+import { Css } from "ui/css/sheet";
+import { word } from "ui/css/scan";
+import {
+  AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, LIMITS, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE,
+} from "ui/css/style";
+import { Theme } from "ui/theme";
+import { max } from "math";
+
+export const ITALIC = word("italic");
+const OBLIQUE = word("oblique");
+const BOLD = word("bold");
+const BOLDER = word("bolder");
+const LIGHTER = word("lighter");
+const RTL = word("rtl");
+const MIN_CONTENT = word("min-content");
+const MAX_CONTENT = word("max-content");
+const FIT_CONTENT = word("fit-content");
+const CONTENT = word("content");
+const STRETCH = word("stretch");
+const ELLIPSIS = word("ellipsis");
+const COLLAPSE = word("collapse");
+
+function spanOf(value: Value): Span { return value.what == What.List ? { from: value.n, to: value.to } : {}; }
+
+/// The points and the percentage of some lengths together. `em` is the size of the letters.
+export function flat(css: Css, sum: Sum, em: f64): Size {
+  const [w, h] = [css.width / 100.0, css.height / 100.0];
+  return { points: sum.px + sum.em * em + sum.rem * css.rootSize + sum.vw * w + sum.vh * h + sum.vmin * (w < h ? w : h) + sum.vmax * (w > h ? w : h), part: sum.part, by: POINTS };
+}
+
+export function sizeOf(css: Css, mut limits: Limit[], value: Value, em: f64): Size {
+  if (value.what == What.Px) return { points: value.a, by: POINTS };
+  if (value.what == What.Word) {
+    const by = value.n == MIN_CONTENT ? LEAST : value.n == MAX_CONTENT || value.n == CONTENT ? MOST : value.n == FIT_CONTENT ? FIT : value.n == STRETCH ? FILL : 0;
+    return { by };
+  }
+  return whole(css, limits, sumOf(css.pool, value), em);
+}
+
+function whole(css: Css, mut limits: Limit[], sum: Sum, em: f64): Size {
+  if (sum.op == 0) return flat(css, sum, em);
+  const low = whole(css, limits, css.pool.sums[sum.a], em);
+  const high = whole(css, limits, css.pool.sums[sum.b], em);
+  // Without percentages, it is known now.
+  if (low.by == POINTS && high.by == POINTS && low.part == high.part) return (low.points < high.points) == (sum.op == 1) ? low : high;
+  limits.push({ low, high, less: sum.op == 1 });
+  return { part: 1.0, by: LIMITS + limits.length - 1 };
+}
+
+/// A length without a percentage.
+export function pointsIn(css: Css, value: Value, em: f64): f64 {
+  if (value.what == What.Px) return value.a;
+  return resolved(css, sumOf(css.pool, value), em, 0.0);
+}
+export function resolved(css: Css, sum: Sum, em: f64, base: f64): f64 {
+  if (sum.op == 0) { const size = flat(css, sum, em); return size.points + size.part * base; }
+  const [a, b] = [resolved(css, css.pool.sums[sum.a], em, base), resolved(css, css.pool.sums[sum.b], em, base)];
+  return (a < b) == (sum.op == 1) ? a : b;
+}
+
+const SIZES = "xx-small 9 x-small 10 small 13 medium 16 large 18 x-large 24 xx-large 32 xxx-large 48";
+function fontSizeOf(css: Css, value: Value, outer: f64): f64 {
+  if (value.what == What.Part) return outer * value.a;
+  if (value.what != What.Word) return max(resolved(css, sumOf(css.pool, value), outer, outer), 0.0);
+  if (value.n == word("smaller")) return outer / 1.2;
+  if (value.n == word("larger")) return outer * 1.2;
+  const all = SIZES.split(" ");
+  for (let i = 0; i < all.length; i += 2) if (word(all[i]) == value.n) return css.rootSize * (parseInt(all[i + 1]) ?? 16) as f64 / 16.0;
+  return outer;
+}
+
+function lineOf(value: Value): Line { return value.what == What.Word ? {} : { number: value.a as i64, name: value.n, span: value.to != 0 }; }
+
+/// Whether the first family that says what kind it is has letters of one width.
+function isMono(css: Css, family: Span): bool {
+  for (let i = family.from; i < family.to; i++) {
+    const name = word(css.pool.families[i]);
+    if (name == word("monospace") || name == word("ui-monospace")) return true;
+    if (name == word("sans-serif") || name == word("serif") || name == word("system-ui") || name == word("ui-sans-serif")) return false;
+  }
+  return false;
+}
+
+function isWhole(value: Value): bool { return value.what == What.Word && (value.n == INHERIT || value.n == INITIAL || value.n == UNSET || value.n == REVERT); }
+
+/// What a node takes over from the one around it.
+export function inherit(mut own: Styled, outer: Styled) {
+  own.visible = outer.visible;
+  own.color = outer.color;
+  own.accent = outer.accent;
+  own.pointer = outer.pointer;
+  own.caret = outer.caret;
+  own.events = outer.events;
+  own.fontSize = outer.fontSize;
+  own.family = outer.family;
+  own.mono = outer.mono;
+  own.weight = outer.weight;
+  own.italic = outer.italic;
+  own.lineHeight = outer.lineHeight;
+  own.spacing = outer.spacing;
+  own.textAlign = outer.textAlign;
+  own.letters = outer.letters;
+  own.whiteSpace = outer.whiteSpace;
+  own.textShadows = outer.textShadows;
+  // Lines are drawn over everything inside, which is almost the same.
+  own.lines = outer.lines;
+  own.lineColor = outer.lineColor;
+  own.back = outer.back;
+  own.names = outer.names;
+}
+
+function isInherited(prop: Prop): bool {
+  switch (prop) {
+    case Prop.Visibility: case Prop.Color: case Prop.Accent: case Prop.Cursor: case Prop.Caret: case Prop.Events: case Prop.FontSize: case Prop.Family: case Prop.FontWeight:
+    case Prop.FontStyle: case Prop.LineHeight: case Prop.Spacing: case Prop.TextAlign: case Prop.TextTransform: case Prop.WhiteSpace: case Prop.TextShadow: case Prop.ReadingDirection: return true;
+    default: return false;
+  }
+}
+
+/// Declarations that others depend on: they have to be put first.
+export function isEarly(prop: Prop): bool { return prop == Prop.FontSize || prop == Prop.ReadingDirection; }
+
+/// The number of a side in arrays, for the one after `first`, whose order is that of CSS: top, right, bottom, left.
+function side(prop: Prop, first: Prop, flips: bool): i64 {
+  const at = (prop as i64 - first as i64 + 1) % 4;
+  return flips && at % 2 == 0 ? 2 - at : at;
+}
+function corner(prop: Prop, flips: bool): i64 {
+  const at = prop as i64 - Prop.CornerTopLeft as i64;
+  return flips ? at ^ 1 : at;
+}
+
+/// Puts one declaration into a node. `outer` is the node around it, `usual` what it is without a sheet, and `initial` what CSS
+/// begins with.
+export function put(css: Css, mut limits: Limit[], said: Said, mut own: Styled, outer: Styled, usual: Styled, initial: Styled) {
+  const value = said.value;
+  const prop = said.prop;
+  const flips = said.flips && own.back;
+  if (isWhole(value)) {
+    if (value.n == INHERIT || value.n == UNSET && isInherited(prop)) take(prop, flips, own, outer);
+    else if (value.n == REVERT) take(prop, flips, own, isInherited(prop) ? outer : usual);
+    else take(prop, flips, own, initial);
+    return;
+  }
+  const em = own.fontSize;
+  switch (prop) {
+    case Prop.Display: own.display = value.n;
+    case Prop.Position: own.position = value.n;
+    case Prop.Top: case Prop.Right: case Prop.Bottom: case Prop.Left: own.inset[side(prop, Prop.Top, flips)] = sizeOf(css, limits, value, em);
+    case Prop.ZIndex: { own.z = value.what == What.Word ? 0 : value.a as i64; own.layered = value.what != What.Word; }
+    case Prop.Order: own.order = value.a as i64;
+    case Prop.OverflowX: own.overflow[0] = value.n;
+    case Prop.OverflowY: own.overflow[1] = value.n;
+    case Prop.Visibility: own.visible = value.n == VISIBLE;
+    case Prop.BoxSizing: own.borderBox = value.n == word("border-box");
+    case Prop.MarginTop: case Prop.MarginRight: case Prop.MarginBottom: case Prop.MarginLeft: own.margin[side(prop, Prop.MarginTop, flips)] = sizeOf(css, limits, value, em);
+    case Prop.PaddingTop: case Prop.PaddingRight: case Prop.PaddingBottom: case Prop.PaddingLeft: own.padding[side(prop, Prop.PaddingTop, flips)] = sizeOf(css, limits, value, em);
+    case Prop.BorderTopWidth: case Prop.BorderRightWidth: case Prop.BorderBottomWidth: case Prop.BorderLeftWidth: own.border[side(prop, Prop.BorderTopWidth, flips)] = max(pointsIn(css, value, em), 0.0);
+    case Prop.BorderTopStyle: case Prop.BorderRightStyle: case Prop.BorderBottomStyle: case Prop.BorderLeftStyle: own.strokes[side(prop, Prop.BorderTopStyle, flips)] = value.n;
+    case Prop.BorderTopColor: case Prop.BorderRightColor: case Prop.BorderBottomColor: case Prop.BorderLeftColor: own.borders[side(prop, Prop.BorderTopColor, flips)] = value.n;
+    case Prop.CornerTopLeft: case Prop.CornerTopRight: case Prop.CornerBottomRight: case Prop.CornerBottomLeft: own.corners[corner(prop, flips)] = sizeOf(css, limits, value, em);
+    case Prop.Width: own.size[0] = sizeOf(css, limits, value, em);
+    case Prop.Height: own.size[1] = sizeOf(css, limits, value, em);
+    case Prop.MinWidth: own.least[0] = sizeOf(css, limits, value, em);
+    case Prop.MinHeight: own.least[1] = sizeOf(css, limits, value, em);
+    case Prop.MaxWidth: own.most[0] = sizeOf(css, limits, value, em);
+    case Prop.MaxHeight: own.most[1] = sizeOf(css, limits, value, em);
+    case Prop.AspectRatio: own.aspect = value.a;
+    case Prop.Direction: own.direction = value.n;
+    case Prop.Wrap: own.wrap = value.n;
+    case Prop.Grow: own.grow = max(value.a, 0.0);
+    case Prop.Shrink: own.shrink = max(value.a, 0.0);
+    case Prop.Basis: own.basis = sizeOf(css, limits, value, em);
+    case Prop.JustifyContent: own.content[0] = value.n;
+    case Prop.AlignContent: own.content[1] = value.n;
+    case Prop.JustifyItems: own.items[0] = value.n;
+    case Prop.AlignItems: own.items[1] = value.n;
+    case Prop.JustifySelf: own.self[0] = value.n;
+    case Prop.AlignSelf: own.self[1] = value.n;
+    case Prop.ColumnGap: own.gap[0] = value.what == What.Word ? { by: POINTS } : sizeOf(css, limits, value, em);
+    case Prop.RowGap: own.gap[1] = value.what == What.Word ? { by: POINTS } : sizeOf(css, limits, value, em);
+    case Prop.Columns: own.tracks[0] = spanOf(value);
+    case Prop.Rows: own.tracks[1] = spanOf(value);
+    case Prop.AutoColumns: own.autoTracks[0] = spanOf(value);
+    case Prop.AutoRows: own.autoTracks[1] = spanOf(value);
+    case Prop.Areas: own.areas = spanOf(value);
+    case Prop.Flow: { own.flowDown = (value.a as i64 & 1) != 0; own.dense = (value.a as i64 & 2) != 0; }
+    case Prop.ColumnStart: own.from[0] = lineOf(value);
+    case Prop.ColumnEnd: own.to[0] = lineOf(value);
+    case Prop.RowStart: own.from[1] = lineOf(value);
+    case Prop.RowEnd: own.to[1] = lineOf(value);
+    case Prop.Color: own.color = value.n == CURRENT ? outer.color : value.n;
+    case Prop.Background: own.background = value.n;
+    case Prop.Images: own.images = spanOf(value);
+    case Prop.ImagePlace: own.places = spanOf(value);
+    case Prop.ImageSize: own.sizes = spanOf(value);
+    case Prop.ImageRepeat: own.again = value.n;
+    case Prop.Shadow: own.shadows = spanOf(value);
+    case Prop.Opacity: own.opacity = value.a < 0.0 ? 0.0 : value.a > 1.0 ? 1.0 : value.a;
+    case Prop.Transform: own.transform = spanOf(value);
+    case Prop.Translate: for (let i = 0; i < 2; i++) own.move[i] = sizeOf(css, limits, css.pool.values[value.n + i], em);
+    case Prop.Rotate: own.turn = value.a;
+    case Prop.Scale: for (let i = 0; i < 2; i++) own.scale[i] = css.pool.values[value.n + i].a;
+    case Prop.Origin: for (let i = 0; i < 2; i++) own.origin[i] = sizeOf(css, limits, css.pool.values[value.n + i], em);
+    case Prop.OutlineWidth: own.outlineWidth = max(pointsIn(css, value, em), 0.0);
+    case Prop.OutlineStyle: own.outlineStyle = value.n;
+    case Prop.OutlineColor: own.outline = value.n;
+    case Prop.OutlineOffset: own.outlineOffset = pointsIn(css, value, em);
+    case Prop.Filter: own.filter = spanOf(value);
+    case Prop.Backdrop: own.backdrop = spanOf(value);
+    case Prop.Cursor: own.pointer = value.n;
+    case Prop.Events: own.events = value.n != NONE;
+    case Prop.Accent: own.accent = value.what == What.Word ? -1 : value.n == CURRENT ? own.color : value.n;
+    case Prop.Caret: own.caret = value.what == What.Word ? -1 : value.n;
+    case Prop.FontSize: own.fontSize = fontSizeOf(css, value, outer.fontSize);
+    case Prop.FontWeight: own.weight = value.what != What.Word ? value.a : value.n == BOLD ? 700.0 : value.n == BOLDER ? (outer.weight < 350.0 ? 400.0 : outer.weight < 550.0 ? 700.0 : 900.0)
+      : value.n == LIGHTER ? (outer.weight < 550.0 ? 100.0 : outer.weight < 750.0 ? 400.0 : 700.0) : 400.0;
+    case Prop.FontStyle: own.italic = value.n == ITALIC || value.n == OBLIQUE;
+    case Prop.Family: { own.family = spanOf(value); own.mono = isMono(css, own.family); }
+    case Prop.LineHeight: own.lineHeight = value.what == What.Word ? {} : value.what == What.Number ? { part: value.a, by: POINTS } : { points: resolved(css, sumOf(css.pool, value), em, em), by: POINTS };
+    case Prop.Spacing: own.spacing = value.what == What.Word ? 0.0 : pointsIn(css, value, em);
+    case Prop.TextAlign: own.textAlign = value.n;
+    case Prop.TextTransform: own.letters = value.n;
+    case Prop.Lines: own.lines = value.a as i64;
+    case Prop.LineColor: own.lineColor = value.n;
+    case Prop.TextShadow: own.textShadows = spanOf(value);
+    case Prop.TextOverflow: own.dots = value.n == ELLIPSIS;
+    case Prop.WhiteSpace: own.whiteSpace = value.n;
+    case Prop.Clamp: own.mostLines = value.what == What.Word ? 0 : value.a as i64;
+    case Prop.ReadingDirection: own.back = value.n == RTL;
+    case Prop.Transition: { own.transition = spanOf(value); own.transitionTime = own.transition; own.transitionDelay = own.transition; own.transitionEase = own.transition; }
+    case Prop.TransitionProperty: own.transition = spanOf(value);
+    case Prop.TransitionDuration: own.transitionTime = spanOf(value);
+    case Prop.TransitionDelay: own.transitionDelay = spanOf(value);
+    case Prop.TransitionEase: own.transitionEase = spanOf(value);
+    case Prop.Animation: own.animation = spanOf(value);
+    case Prop.AnimationState: own.paused = value.n != word("running");
+    case Prop.ContainerType: own.container = value.n;
+    case Prop.ContainerName: own.containerName = value.n;
+    default: {}
+  }
+}
+
+/// Copies one property from another node.
+export function take(prop: Prop, flips: bool, mut own: Styled, from: Styled) {
+  switch (prop) {
+    case Prop.Display: own.display = from.display;
+    case Prop.Position: own.position = from.position;
+    case Prop.Top: case Prop.Right: case Prop.Bottom: case Prop.Left: { const i = side(prop, Prop.Top, flips); own.inset[i] = from.inset[i]; }
+    case Prop.ZIndex: { own.z = from.z; own.layered = from.layered; }
+    case Prop.Order: own.order = from.order;
+    case Prop.OverflowX: own.overflow[0] = from.overflow[0];
+    case Prop.OverflowY: own.overflow[1] = from.overflow[1];
+    case Prop.Visibility: own.visible = from.visible;
+    case Prop.BoxSizing: own.borderBox = from.borderBox;
+    case Prop.MarginTop: case Prop.MarginRight: case Prop.MarginBottom: case Prop.MarginLeft: { const i = side(prop, Prop.MarginTop, flips); own.margin[i] = from.margin[i]; }
+    case Prop.PaddingTop: case Prop.PaddingRight: case Prop.PaddingBottom: case Prop.PaddingLeft: { const i = side(prop, Prop.PaddingTop, flips); own.padding[i] = from.padding[i]; }
+    case Prop.BorderTopWidth: case Prop.BorderRightWidth: case Prop.BorderBottomWidth: case Prop.BorderLeftWidth: { const i = side(prop, Prop.BorderTopWidth, flips); own.border[i] = from.border[i]; }
+    case Prop.BorderTopStyle: case Prop.BorderRightStyle: case Prop.BorderBottomStyle: case Prop.BorderLeftStyle: { const i = side(prop, Prop.BorderTopStyle, flips); own.strokes[i] = from.strokes[i]; }
+    case Prop.BorderTopColor: case Prop.BorderRightColor: case Prop.BorderBottomColor: case Prop.BorderLeftColor: { const i = side(prop, Prop.BorderTopColor, flips); own.borders[i] = from.borders[i]; }
+    case Prop.CornerTopLeft: case Prop.CornerTopRight: case Prop.CornerBottomRight: case Prop.CornerBottomLeft: { const i = corner(prop, flips); own.corners[i] = from.corners[i]; }
+    case Prop.Width: own.size[0] = from.size[0];
+    case Prop.Height: own.size[1] = from.size[1];
+    case Prop.MinWidth: own.least[0] = from.least[0];
+    case Prop.MinHeight: own.least[1] = from.least[1];
+    case Prop.MaxWidth: own.most[0] = from.most[0];
+    case Prop.MaxHeight: own.most[1] = from.most[1];
+    case Prop.AspectRatio: own.aspect = from.aspect;
+    case Prop.Direction: own.direction = from.direction;
+    case Prop.Wrap: own.wrap = from.wrap;
+    case Prop.Grow: own.grow = from.grow;
+    case Prop.Shrink: own.shrink = from.shrink;
+    case Prop.Basis: own.basis = from.basis;
+    case Prop.JustifyContent: own.content[0] = from.content[0];
+    case Prop.AlignContent: own.content[1] = from.content[1];
+    case Prop.JustifyItems: own.items[0] = from.items[0];
+    case Prop.AlignItems: own.items[1] = from.items[1];
+    case Prop.JustifySelf: own.self[0] = from.self[0];
+    case Prop.AlignSelf: own.self[1] = from.self[1];
+    case Prop.ColumnGap: own.gap[0] = from.gap[0];
+    case Prop.RowGap: own.gap[1] = from.gap[1];
+    case Prop.Columns: own.tracks[0] = from.tracks[0];
+    case Prop.Rows: own.tracks[1] = from.tracks[1];
+    case Prop.AutoColumns: own.autoTracks[0] = from.autoTracks[0];
+    case Prop.AutoRows: own.autoTracks[1] = from.autoTracks[1];
+    case Prop.Areas: own.areas = from.areas;
+    case Prop.Flow: { own.flowDown = from.flowDown; own.dense = from.dense; }
+    case Prop.ColumnStart: own.from[0] = from.from[0];
+    case Prop.ColumnEnd: own.to[0] = from.to[0];
+    case Prop.RowStart: own.from[1] = from.from[1];
+    case Prop.RowEnd: own.to[1] = from.to[1];
+    case Prop.Color: own.color = from.color;
+    case Prop.Background: own.background = from.background;
+    case Prop.Images: own.images = from.images;
+    case Prop.ImagePlace: own.places = from.places;
+    case Prop.ImageSize: own.sizes = from.sizes;
+    case Prop.ImageRepeat: own.again = from.again;
+    case Prop.Shadow: own.shadows = from.shadows;
+    case Prop.Opacity: own.opacity = from.opacity;
+    case Prop.Transform: own.transform = from.transform;
+    case Prop.Translate: own.move = from.move;
+    case Prop.Rotate: own.turn = from.turn;
+    case Prop.Scale: own.scale = from.scale;
+    case Prop.Origin: own.origin = from.origin;
+    case Prop.OutlineWidth: own.outlineWidth = from.outlineWidth;
+    case Prop.OutlineStyle: own.outlineStyle = from.outlineStyle;
+    case Prop.OutlineColor: own.outline = from.outline;
+    case Prop.OutlineOffset: own.outlineOffset = from.outlineOffset;
+    case Prop.Filter: own.filter = from.filter;
+    case Prop.Backdrop: own.backdrop = from.backdrop;
+    case Prop.Cursor: own.pointer = from.pointer;
+    case Prop.Events: own.events = from.events;
+    case Prop.Accent: own.accent = from.accent;
+    case Prop.Caret: own.caret = from.caret;
+    case Prop.FontSize: own.fontSize = from.fontSize;
+    case Prop.FontWeight: own.weight = from.weight;
+    case Prop.FontStyle: own.italic = from.italic;
+    case Prop.Family: { own.family = from.family; own.mono = from.mono; }
+    case Prop.LineHeight: own.lineHeight = from.lineHeight;
+    case Prop.Spacing: own.spacing = from.spacing;
+    case Prop.TextAlign: own.textAlign = from.textAlign;
+    case Prop.TextTransform: own.letters = from.letters;
+    case Prop.Lines: own.lines = from.lines;
+    case Prop.LineColor: own.lineColor = from.lineColor;
+    case Prop.TextShadow: own.textShadows = from.textShadows;
+    case Prop.TextOverflow: own.dots = from.dots;
+    case Prop.WhiteSpace: own.whiteSpace = from.whiteSpace;
+    case Prop.Clamp: own.mostLines = from.mostLines;
+    case Prop.ReadingDirection: own.back = from.back;
+    case Prop.Transition: { own.transition = from.transition; own.transitionTime = from.transitionTime; own.transitionDelay = from.transitionDelay; own.transitionEase = from.transitionEase; }
+    case Prop.TransitionProperty: own.transition = from.transition;
+    case Prop.TransitionDuration: own.transitionTime = from.transitionTime;
+    case Prop.TransitionDelay: own.transitionDelay = from.transitionDelay;
+    case Prop.TransitionEase: own.transitionEase = from.transitionEase;
+    case Prop.Animation: own.animation = from.animation;
+    case Prop.AnimationState: own.paused = from.paused;
+    case Prop.ContainerType: own.container = from.container;
+    case Prop.ContainerName: own.containerName = from.containerName;
+    default: {}
+  }
+}
+
+/// What depends on other properties, once all of them are there.
+export function finish(mut own: Styled) {
+  for (let i = 0; i < 4; i++) {
+    if (own.strokes[i] == NONE || own.strokes[i] == HIDDEN) own.border[i] = 0.0;
+    if (own.borders[i] == CURRENT) own.borders[i] = own.color;
+  }
+  if (own.background == CURRENT) own.background = own.color;
+  if (own.outline == CURRENT) own.outline = own.color;
+  if (own.lineColor == CURRENT) own.lineColor = own.color;
+  if (own.caret == CURRENT) own.caret = own.color;
+  // Nothing can stick out in one direction and be cut off in the other.
+  const [x, y] = [own.overflow[0], own.overflow[1]];
+  const [plainX, plainY] = [x == VISIBLE || x == CLIP, y == VISIBLE || y == CLIP];
+  if (plainX && !plainY) own.overflow[0] = x == CLIP ? HIDDEN : AUTO;
+  if (plainY && !plainX) own.overflow[1] = y == CLIP ? HIDDEN : AUTO;
+}
+
+function systemColor(theme: Theme, color: i64): i64 {
+  switch (SYSTEM - color) {
+    case 0: case 13: return theme.background;
+    case 1: case 6: case 9: case 14: case 15: return theme.text;
+    case 2: case 3: case 4: case 10: case 12: case 17: return theme.accent;
+    case 5: return theme.surface;
+    case 7: return theme.border;
+    case 8: return theme.field;
+    case 11: case 18: return theme.onAccent;
+    case 16: return theme.muted;
+    default: return theme.text;
+  }
+}
+/// The names of the system stand for the colors of the theme.
+export function shown(theme: Theme, color: i64): i64 { return color <= SYSTEM ? systemColor(theme, color) : color; }

@@ -89,6 +89,8 @@ pub fn search(jar: &Path, folder: &Path, module: &str, deadline: Instant) -> Sea
         java.arg(format!("-XX:SharedArchiveFile={}", folder.join(format!("tlc-{VERSION}.jsa")).display()));
     }
     java.arg("-cp").arg(jar).arg("tlc2.TLC");
+    // TLC names a folder in there after the second in which it starts, and gives up if the search before had the same.
+    let _ = fs::remove_dir_all(folder.join("states"));
     // With one worker, and always the same way to tell states apart, two runs find the same.
     java.args(["-tool", "-workers", "1", "-fp", "0", "-metadir", "states", "-config", &format!("{module}.cfg"), module]);
     let mut child = match java.current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {

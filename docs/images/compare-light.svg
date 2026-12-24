@@ -3,67 +3,67 @@
 <text x="202" y="11" fill="#59636e" font-size="12" font-weight="400" text-anchor="start">Now</text>
 <rect x="242" y="1" width="12" height="12" rx="3" fill="#afb8c1"/>
 <text x="260" y="11" fill="#59636e" font-size="12" font-weight="400" text-anchor="start">Before</text>
-<text x="0" y="39" fill="#1f2328" font-size="13" font-weight="600" text-anchor="start">Printing 2 million lines</text>
-<path fill="#afb8c1" d="M184 28h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#d6336c" d="M184 28h289.3a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="39" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">39.4 ms</text>
+<text x="0" y="39" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Building 3 million texts</text>
+<path fill="#afb8c1" d="M184 28h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 28h336.3a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="39" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">58.8 ms</text>
 <text x="616" y="39" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="39" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">36.3 ms</text>
-<text x="830" y="39" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">1.08× faster</text>
-<text x="0" y="69" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Sorting numbers</text>
-<path fill="#afb8c1" d="M184 58h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#d6336c" d="M184 58h308.8a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="69" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">394 ms</text>
+<text x="682" y="39" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">58.2 ms</text>
+<text x="830" y="39" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
+<text x="0" y="69" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Finding primes</text>
+<path fill="#afb8c1" d="M184 58h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 58h337.0a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="69" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">160 ms</text>
 <text x="616" y="69" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="69" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">388 ms</text>
-<text x="830" y="69" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
-<text x="0" y="99" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Searching and replacing</text>
-<path fill="#afb8c1" d="M184 88h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#d6336c" d="M184 88h310.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="99" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">142 ms</text>
+<text x="682" y="69" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">158 ms</text>
+<text x="830" y="69" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">same</text>
+<text x="0" y="99" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Counting words</text>
+<path fill="#afb8c1" d="M184 88h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 88h337.2a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="99" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">49.7 ms</text>
 <text x="616" y="99" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="99" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">141 ms</text>
+<text x="682" y="99" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">49.4 ms</text>
 <text x="830" y="99" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
-<text x="0" y="129" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Counting words</text>
-<path fill="#afb8c1" d="M184 118h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#d6336c" d="M184 118h310.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="129" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">49.7 ms</text>
+<text x="0" y="129" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Multiplying matrices</text>
+<path fill="#afb8c1" d="M184 118h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 118h338.6a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="129" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">65.4 ms</text>
 <text x="616" y="129" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="129" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">49.1 ms</text>
-<text x="830" y="129" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
-<text x="0" y="159" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Arithmetic</text>
-<path fill="#afb8c1" d="M184 148h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#d6336c" d="M184 148h314.3a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="159" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">98.8 ms</text>
+<text x="682" y="129" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">65.2 ms</text>
+<text x="830" y="129" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">same</text>
+<text x="0" y="159" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Sorting numbers</text>
+<path fill="#afb8c1" d="M184 148h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 148h340.0a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="159" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">384 ms</text>
 <text x="616" y="159" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="159" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">98.8 ms</text>
+<text x="682" y="159" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">385 ms</text>
 <text x="830" y="159" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">same</text>
-<text x="0" y="189" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Calling functions</text>
-<path fill="#afb8c1" d="M184 178h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#d6336c" d="M184 178h314.4a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="189" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">80.4 ms</text>
+<text x="0" y="189" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Searching and replacing</text>
+<path fill="#afb8c1" d="M184 178h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 178h340.9a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="189" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">138 ms</text>
 <text x="616" y="189" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="189" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">80.5 ms</text>
-<text x="830" y="189" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">same</text>
-<text x="0" y="219" fill="#1f2328" font-size="13" font-weight="600" text-anchor="start">Multiplying matrices</text>
-<path fill="#d6336c" d="M184 208h322.6a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#afb8c1" d="M184 208h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="219" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">64.4 ms</text>
+<text x="682" y="189" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">138 ms</text>
+<text x="830" y="189" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
+<text x="0" y="219" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Arithmetic</text>
+<path fill="#afb8c1" d="M184 208h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 208h341.6a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="219" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">97.6 ms</text>
 <text x="616" y="219" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="219" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">66.1 ms</text>
-<text x="830" y="219" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">1.03× slower</text>
-<text x="0" y="249" fill="#1f2328" font-size="13" font-weight="600" text-anchor="start">Building 3 million texts</text>
-<path fill="#d6336c" d="M184 238h344.2a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#afb8c1" d="M184 238h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="249" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">60.0 ms</text>
+<text x="682" y="219" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">98.2 ms</text>
+<text x="830" y="219" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
+<text x="0" y="249" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Calling functions</text>
+<path fill="#afb8c1" d="M184 238h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<path fill="#d6336c" d="M184 238h344.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
+<text x="600" y="249" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">78.4 ms</text>
 <text x="616" y="249" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="249" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">65.6 ms</text>
-<text x="830" y="249" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">1.09× slower</text>
-<text x="0" y="279" fill="#1f2328" font-size="13" font-weight="600" text-anchor="start">Finding primes</text>
+<text x="682" y="249" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">79.5 ms</text>
+<text x="830" y="249" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
+<text x="0" y="279" fill="#1f2328" font-size="13" font-weight="400" text-anchor="start">Printing 2 million lines</text>
+<path fill="#afb8c1" d="M184 268h339.5a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
 <path fill="#d6336c" d="M184 268h346.0a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<path fill="#afb8c1" d="M184 268h314.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0H184z"/>
-<text x="600" y="279" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">160 ms</text>
+<text x="600" y="279" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">35.5 ms</text>
 <text x="616" y="279" fill="#59636e" font-size="13" font-weight="400" text-anchor="middle">→</text>
-<text x="682" y="279" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">176 ms</text>
-<text x="830" y="279" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">1.10× slower</text>
+<text x="682" y="279" fill="#1f2328" font-size="13" font-weight="600" text-anchor="end">36.2 ms</text>
+<text x="830" y="279" fill="#59636e" font-size="13" font-weight="400" text-anchor="end">no clear change</text>
 </svg>
