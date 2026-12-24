@@ -13,11 +13,11 @@ import { format } from "./parallel"
 extern function read(file: i32, to: Ptr<u8>, size: i64): i64
 extern function write(file: i32, from: Ptr<u8>, size: i64): i64
 
-struct Options { path: string | null, width: i64 | null, records: bool }
+struct Options { path: string | null, width: i64 | null, biome: bool }
 
 /// `null` if they make no sense.
 function readOptions(): Options | null {
-  const options: Options = { path: null, width: null, records: true }
+  const options: Options = { path: null, width: null, biome: false }
   const words = args()
   for (let i = 0; i < words.length; i++) {
     const word = words[i]
@@ -26,7 +26,7 @@ function readOptions(): Options | null {
       const width = parseInt(words.at(i) ?? "")
       if (width == null || width < 1 || width > 1000) return null
       options.width = width
-      options.records = word == "--width"
+      options.biome = word == "--biome"
     }
     else if (word.startsWith("-") || options.path != null) return null
     else options.path = word
@@ -43,7 +43,7 @@ const path = options.path
 const width = options.width
 try {
   const text = path == null ? readInput() : readFile(path)
-  for (const part of format(text, { width, records: options.records })) writeOut(part.text())
+  for (const part of format(text, { width, biome: options.biome })) writeOut(part.text())
 } catch (e) {
   printError(e.code == "BAD_JSON" ? `${path ?? "standard input"}: ${e}` : `${e}`)
   quit(1)

@@ -1,4 +1,4 @@
-//! How many columns a character takes, as in unicode-width 0.2.3, which Biome and Oxfmt use as well.
+//! How many columns characters take, as in unicode-width, which Biome and Oxfmt use as well.
 
 /// The first and last character of a range and their width, one after another. All others from 0x80 on take one column,
 /// also control characters. Biome counts those as none.
@@ -112,4 +112,64 @@ export function widthOf(character: u32): i64 {
   }
   if (low * 3 == ranges.length || character < ranges[low * 3]) return 1
   return ranges[low * 3 + 2]
+}
+
+/// Counts the columns of a text. Characters that are shown as one, such as the four of a woman with dark skin at a
+/// computer, take as many as that one. Left out is what hardly occurs: symbols that shall not be pictures, and the joined
+/// letters of a few old scripts.
+export struct Columns {
+  count: i64
+  /// What the character before added. 0 if that is none that a picture can be made of.
+  added: i64
+  /// Whether a picture ends here, and whether a joiner after one does.
+  picture: bool
+  joins: bool
+  /// Whether the character before came after such a joiner.
+  joined: bool
+  /// The last character that takes a column.
+  letter: u32
+
+  static new(count: i64): Columns { return { count, added: count > 0 ? 1 : 0, picture: false, joins: false, joined: false, letter: 0 } }
+
+  mut add(character: u32) {
+    const own = character < 128 ? 1 : widthOf(character)
+    if (character == 0x200d) {
+      this.joins = this.picture
+      this.picture = false
+      this.added = 0
+      this.letter = 0
+      return
+    }
+    // The symbol before shall be a picture.
+    if (character == 0xfe0f) {
+      if (this.added == 1) {
+        this.count += this.joined ? -1 : 1
+        this.picture = true
+        this.added = 2
+      }
+      return
+    }
+    const isTone = character >= 0x1f3fb && character <= 0x1f3ff
+    if (isTone && (this.picture || (this.added == 1 && this.letter >= 0x2000))) {
+      this.count += 2 - this.added
+      this.picture = true
+      this.added = 2
+      return
+    }
+    const isPicture = own == 2 && !isTone && (character < 0x2e80 || (character >= 0x1f000 && character < 0x20000))
+    this.joined = this.joins
+    this.joins = false
+    if (!(this.joined && isPicture) && !isSecond(this.letter, character)) this.count += own
+    this.picture = isPicture
+    this.added = own
+    if (own > 0) this.letter = character
+  }
+}
+
+/// Whether both are written as one letter, as lam and alef are in Arabic.
+function isSecond(first: u32, second: u32): bool {
+  if (first == 0x644 || (first >= 0x6b5 && first <= 0x6b8)) {
+    return second == 0x622 || second == 0x623 || second == 0x625 || second == 0x627 || (second >= 0x671 && second <= 0x673) || second == 0x675
+  }
+  return false
 }

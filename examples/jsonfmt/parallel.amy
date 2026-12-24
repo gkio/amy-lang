@@ -17,7 +17,7 @@ extern function amy_matches(one: Ptr<u8>, two: Ptr<u8>, a: u8, b: u8): u64
 extern function amy_trailingZeros(n: u64): i64
 
 /// How to format. Without a width, each entry gets a line.
-export struct Style { width: i64 | null, records: bool }
+export struct Style { width: i64 | null, biome: bool }
 
 /// The result is these texts one after another. `part` is how long a part is: with less, cutting would take a larger
 /// share of the time, and with more, short texts would not keep all processors busy.
@@ -29,7 +29,7 @@ export function format(text: string, style: Style, part: i64 = 65536): Formatted
   }
   const width = style.width
   const whole: Formatted[] = []
-  whole.push(width == null ? try expand(text) : try wrap(text, width, style.records))
+  whole.push(width == null ? try expand(text) : try wrap(text, width, style.biome))
   return whole
 }
 
@@ -87,7 +87,7 @@ function formatPart(text: string, start: i64, end: i64, around: u8[], style: Sty
   for (const closer of around) closers.push(closer)
   const width = style.width
   try {
-    let done = width == null ? try expandPart(text, start, end, mut closers) : try wrapPart(text, start, end, width, style.records, mut closers)
+    let done = width == null ? try expandPart(text, start, end, mut closers) : try wrapPart(text, start, end, width, style.biome, mut closers)
     const address = number(done.bytes)
     done.bytes = null
     return { address, length: done.length, closers }
@@ -150,7 +150,7 @@ function canCut(text: string, start: i64, style: Style): bool {
   const width = style.width
   if (width == null) return true
   const first = nextByte(text, start + 1)
-  return first != "-" && (first < "0" || first > "9") && isLong(text, start, width, style.records)
+  return first != "-" && (first < "0" || first > "9") && isLong(text, start, width, style.biome)
 }
 
 /// The first comma with the fewest objects and arrays around it between `near` and `end`, if it was guessed right

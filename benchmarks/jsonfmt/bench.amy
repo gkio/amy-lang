@@ -24,7 +24,7 @@ let formatted = try expand("1")
 for (let sample = 0; sample < samples; sample++) {
   const start = worked()
   for (let round = 0; round < rounds; round++) {
-    formatted = words[0] == "expand" ? try expand(text) : try wrap(text, width, words[0] == "width")
+    formatted = words[0] == "expand" ? try expand(text) : try wrap(text, width, words[0] == "biome")
   }
   print(worked() - start)
 }

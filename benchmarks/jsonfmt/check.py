@@ -167,7 +167,8 @@ LAYOUTS = {
     (): lambda tree: expand(tree) + b"\n",
     ("--width", "80"): lambda tree: wrap(tree, 80, True, columns) + b"\n",
     ("--width", "30"): lambda tree: wrap(tree, 30, True, columns) + b"\n",
-    ("--biome", "80"): lambda tree: wrap(tree, 80, False, columns) + b"\n",
+    # Biome counts no columns for control characters.
+    ("--biome", "80"): lambda tree: wrap(tree, 80, False, lambda text: columns(re.sub("[\x7f-\x9f]", "", text.decode()).encode())) + b"\n",
 }
 
 
@@ -234,13 +235,16 @@ def suite():
 
 
 CHARACTERS = ["a", "b", "x y", " ", "  ", "\\\"", "\\\\", "\\/", "\\n", "\\u00e9", "\\ud83d\\ude00", "\\uD800", "é", "日", "本", "😀", "e\u0301", "{", "}", "[", "]", ",", ":", "//", "\x7f", "\u2028"]
+# Several characters that are shown as one.
+JOINED = ["\U0001f469\U0001f3fd\u200d\U0001f4bb", "\u2764\ufe0f", "\U0001f44d\U0001f3fd", "\U0001f1ec\U0001f1e7", "\u0644\u0627", "1\ufe0f\u20e3", "\U0001f468\u200d\U0001f469\u200d\U0001f467", "\u2600"]
 NUMBERS = ["0", "-0", "1", "42", "-17", "3.25", "1e5", "-2.5e-7", "123456789012345678901234567890", "0.1", "1000000", "65.61361699999998"]
 
 
 class Generator:
     def __init__(self, seed, normal):
         self.random = random.Random(seed)
-        # Without numbers that other tools write in another way, and characters that they count in different ways.
+        # For other tools: without numbers that they write in another way and a character that they count in different
+        # ways, and with some for which the layout above has no width.
         self.normal = normal
         self.tidy = self.random.random() < 0.3
 
@@ -250,7 +254,7 @@ class Generator:
         return "".join(self.random.choice([" ", "  ", "\n", "\n\n", "\r\n", "\t", "\n   "]) for _ in range(self.random.randint(1, 3)))
 
     def text(self):
-        characters = [c for c in CHARACTERS if not self.normal or c != "\u2028"]
+        characters = [c for c in CHARACTERS if c != "\u2028"] + JOINED if self.normal else CHARACTERS
         return '"' + "".join(self.random.choice(characters if self.random.random() < 0.4 else ["word", "a", " "]) for _ in range(self.random.choice([0, 1, 2, 3, 5, 8, 20, 40]))) + '"'
 
     def number(self):
