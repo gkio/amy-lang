@@ -62,3 +62,13 @@ export function copyShort(from: Ptr<u8>, size: i64, start: i64, length: i64, to:
     if (length > 16) memcpy(__address(to[16]), __address(from[start + 16]), 16)
   }
 }
+
+/// Copies `length` bytes, and up to 31 more. Most parts are not longer than 32, and the processor learns nothing about them.
+export function copyPart(from: Ptr<u8>, size: i64, start: i64, length: i64, to: Ptr<u8>) {
+  unsafe {
+    const part = __address(from[start])
+    if (start + length + 32 > size) { memcpy(to, part, length); return }
+    memcpy(to, part, 32)
+    for (let i = 32; i < length; i += 32) memcpy(__address(to[i]), __address(part[i]), 32)
+  }
+}

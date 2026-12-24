@@ -1,0 +1,247 @@
+//! Finds where all parts of a JSON text start, 64 bytes at a time and without branches: an idea from simdjson. Whoever
+//! goes through the parts knows each place in advance then. Otherwise, the processor would have to guess how long each text
+//! and each gap is, and start again whenever it is wrong. With random lengths, that took most of the time.
+import { byteAt, eightBytes, endOfPlain, isDigit } from "./scan"
+
+extern function malloc(size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>
+extern function amy_trailingZeros(n: u64): i64
+/// Which of the 64 bytes at `text` are this one, as a bit for each.
+extern function amy_same(text: Ptr<u8>, byte: u8): u64
+/// Which of them are one of these four after setting `bits`. The last hexadecimal digits of the four have to be different.
+extern function amy_marks(text: Ptr<u8>, bits: u8, a: u8, b: u8, c: u8, d: u8): u64
+/// Which of them are from `first` to `last`. After 255 it goes on with 0.
+extern function amy_between(text: Ptr<u8>, first: u8, last: u8): u64
+
+/// As many places can be taken before anyone has to ask for more.
+export const AHEAD = 8
+/// How many bytes are looked at together. The places of these stay in the fastest memory.
+const WINDOW = 2048
+/// More than are written at once.
+const ROOM = 64
+
+/// The places of brackets, commas, colons and both quotes of a text. For numbers and words, that of the first byte and that
+/// of whatever comes after them, which can be one of the others.
+export struct Index {
+  places: Ptr<i64>
+  count: i64
+  /// Something cannot be JSON: a text that does not end, or what is not allowed in one.
+  wrong: bool
+  /// What was looked at, and where to stop.
+  at: i64
+  end: i64
+  /// Whether the byte in front of `at` escapes the next one, is part of a text (all bits), a number or word, or a character
+  /// of several bytes.
+  escapes: u64
+  within: u64
+  word: u64
+  wide: bool
+  /// 64 bytes, for what is not that long. The three in front of them can be read as well.
+  block: Ptr<u8>
+
+  /// Drops the first `taken` places and finds more. Behind the last one there are `AHEAD` that are the end of the text.
+  mut fill(from: Ptr<u8>, taken: i64) {
+    __noInline()
+    let count = this.count - taken
+    unsafe { for (let i = 0; i < count; i++) this.places[i] = this.places[taken + i] }
+    while (count < AHEAD && this.at < this.end) count += this.findPlaces(from, count)
+    if (this.at >= this.end) {
+      if (this.within != 0) this.wrong = true
+      unsafe { for (let i = 0; i < AHEAD; i++) this.places[count + i] = this.end }
+      count += AHEAD
+    }
+    this.count = count
+  }
+
+  /// Returns how many there are.
+  mut findPlaces(from: Ptr<u8>, before: i64): i64 {
+    const end = this.end
+    const stop = this.at + WINDOW < end ? this.at + WINDOW : end
+    const places = this.places
+    let count = before
+    let at = this.at
+    let within = this.within
+    let word = this.word
+    unsafe {
+      while (at < stop) {
+        const block = at > 0 && at + 64 <= end ? __address(from[at]) : this.shortBlock(from, at)
+        const slashes = amy_same(block, "\\")
+        const escaped: u64 = (slashes | this.escapes) == 0 ? 0 : this.escapesIn(from, block, at, slashes)
+        const quotes = amy_same(block, "\"") & ~escaped
+        // Whatever is after an odd number of quotes is within a text.
+        let inside = quotes ^ quotes << 1
+        inside ^= inside << 2
+        inside ^= inside << 4
+        inside ^= inside << 8
+        inside ^= inside << 16
+        inside ^= inside << 32
+        inside ^= within
+        within = 0 - (inside >> 63)
+        // With this bit, brackets are braces. It also turns two control characters into `,` and `:`, but those are wrong anyway.
+        const marks = amy_marks(block, 32, "{", "}", ",", ":")
+        const spaces = amy_marks(block, 0, " ", "\n", "\r", "\t")
+        const unusual = amy_between(block, 128, 31) & (inside | ~spaces)
+        if (unusual != 0 || this.wide) this.check(block, unusual)
+        const words = ~(marks | spaces | inside | quotes)
+        // Where a word is after something else, and the other way round.
+        let found = marks & ~inside | quotes | words ^ (words << 1 | word)
+        word = words >> 63
+
+        const next = count + countOnes(found)
+        for (let i = 0; i < 8; i++) { places[count + i] = at + amy_trailingZeros(found); found &= found - 1 }
+        if (next > count + 8) {
+          for (let i = 8; i < 16; i++) { places[count + i] = at + amy_trailingZeros(found); found &= found - 1 }
+          for (let i = count + 16; i < next; i++) { places[i] = at + amy_trailingZeros(found); found &= found - 1 }
+        }
+        count = next
+        at += 64
+      }
+    }
+    this.at = at
+    this.within = within
+    this.word = word
+    return count - before
+  }
+
+  /// For a block with bytes that are control characters where none are allowed, or outside of ASCII, or the one after it.
+  mut check(block: Ptr<u8>, unusual: u64) {
+    __noInline()
+    unsafe {
+      const wide = amy_between(block, 128, 255)
+      if ((unusual & ~wide) != 0 || !isUtf8(block)) this.wrong = true
+      this.wide = wide != 0
+    }
+  }
+
+  /// The block at `at` with spaces where the text has not started or has ended.
+  mut shortBlock(from: Ptr<u8>, at: i64): Ptr<u8> {
+    __noInline()
+    const length = this.end - at < 64 ? this.end - at : 64
+    unsafe {
+      const block = this.block
+      memset(block, 32, 67)
+      if (at > 0) memcpy(block, __address(from[at - 3]), 3)
+      memcpy(__address(block[3]), __address(from[at]), length)
+      return __address(block[3])
+    }
+  }
+
+  /// Which bytes come after a backslash that is not escaped itself. The way of simdjson: adding the first of each group of
+  /// backslashes to the group carries to its end, and says whether that is an even or an odd number of bytes away.
+  mut escapesIn(from: Ptr<u8>, block: Ptr<u8>, at: i64, slashes: u64): u64 {
+    __noInline()
+    const even: u64 = 0x5555555555555555
+    const escaping = slashes & ~this.escapes
+    const after = escaping << 1 | this.escapes
+    const odd = escaping & ~even & ~after
+    const sum = odd + escaping
+    this.escapes = (sum < odd) as u64
+    const escaped = (even ^ sum << 1) & after
+    unsafe {
+      const long = escaped & amy_same(block, "u")
+      const short = amy_marks(block, 0, "\"", "\\", "/", "n") | amy_same(block, "b") | amy_marks(block, 0, "f", "r", "t", "t")
+      if ((escaped & ~short & ~long) != 0) this.wrong = true
+      for (let rest = long; rest != 0; rest &= rest - 1) {
+        const start = at + amy_trailingZeros(rest)
+        for (let i = 1; i < 5; i++) if (!isHexadecimal(byteAt(from, this.end, start + i))) this.wrong = true
+      }
+    }
+    return escaped
+  }
+
+  mut drop() { unsafe { free(this.places as Ptr<u8>) } }
+}
+
+/// For the text from `start`, which is not within a string, to `end`.
+export function indexOf(start: i64, end: i64): Index {
+  unsafe {
+    // At most one for each byte.
+    const room = AHEAD + ROOM + (end - start < WINDOW ? end - start : WINDOW)
+    const memory = malloc(room * 8 + 67)
+    if (memory == null) panic("out of memory")
+    const block = __address(memory[room * 8])
+    return { places: memory as Ptr<i64>, count: 0, wrong: false, at: start, end, escapes: 0, within: 0, word: 0, wide: false, block }
+  }
+}
+
+function isHexadecimal(byte: u8): bool { return isDigit(byte) || (byte | 32) - 97 < 6 }
+
+/// Whether the part from `start` to `end` is a number, `true`, `false` or `null`. The numbers that most texts have, those
+/// without an exponent, are looked at as a whole. The processor can guess all answers then, however many digits they have.
+export function isPlain(from: Ptr<u8>, size: i64, start: i64, end: i64): bool {
+  const length = end - start
+  if (start + 64 <= size && length < 64) unsafe {
+    const part = __address(from[start])
+    if (part[0] > "9") {
+      const word = eightBytes(from, start)
+      // `true`, `null` and `false`, whose first letter is the last byte of the number.
+      const four = word & 0xffffffff
+      return length == 4 && (four == 0x65757274 || four == 0x6c6c756e) || length == 5 && (word & 0xffffffffff) == 0x65736c6166
+    }
+    const sign = (part[0] == "-") as i64
+    const digits = amy_between(part, "0", "9") >> (sign as u64)
+    const others = ~digits & (1 as u64 << ((length - sign) as u64)) - 1
+    const point = amy_trailingZeros(others)
+    const isInteger = others == 0 && length > sign
+    const isDecimal = (others & others - 1) == 0 && part[sign + (point & 31)] == "." && point > 0 && sign + point + 1 < length
+    // Nothing comes after a 0 at the start but a point.
+    if ((isInteger || isDecimal) && (part[sign] != "0" || (digits & 2) == 0 || length == sign + 1)) return true
+  }
+  const checked = try endOfPlain(from, size, start) catch -1
+  return checked == end
+}
+
+/// LLVM knows this and takes an instruction for it, where there is one.
+function countOnes(n: u64): i64 {
+  const twos = n - (n >> 1 & 0x5555555555555555)
+  const fours = (twos & 0x3333333333333333) + (twos >> 2 & 0x3333333333333333)
+  return ((fours + (fours >> 4) & 0x0f0f0f0f0f0f0f0f) * 0x0101010101010101 >> 56) as i64
+}
+
+/// Whether 64 bytes and the three in front of them are UTF-8, as far as that can be seen from them: a byte that goes on
+/// with a character is where one has to be, and nowhere else. All are read and nothing branches, so that LLVM looks at 16
+/// at once.
+function isUtf8(block: Ptr<u8>): bool {
+  __noInline()
+  let wrong: u8 = 0
+  unsafe {
+    const before = __address(block[-3])
+    for (let i = 0; i < 64; i++) {
+      const a = before[i]
+      const b = before[i + 1]
+      const c = before[i + 2]
+      const d = before[i + 3]
+      const wanted = (a >= 0xf0) as u8 | (b >= 0xe0) as u8 | (c >= 0xc0) as u8
+      // After these, not every byte that goes on is right.
+      const special = (c >= 0xf0) as u8 | (c == 0xe0) as u8 | (c == 0xed) as u8 | (c >> 1 == 0x60) as u8
+      const bad = (d >> 6 == 2) as u8 ^ wanted | special
+      wrong = bad > wrong ? bad : wrong
+    }
+  }
+  return wrong == 0 || isExact(block)
+}
+
+/// The same for all bytes. Each character has only one valid form: the shortest, for numbers up to 0x10ffff that are not
+/// halves of a pair.
+function isExact(block: Ptr<u8>): bool {
+  __noInline()
+  let wrong: u8 = 0
+  unsafe {
+    const before = __address(block[-3])
+    for (let i = 0; i < 64; i++) {
+      const a = before[i]
+      const b = before[i + 1]
+      const c = before[i + 2]
+      const d = before[i + 3]
+      // A byte that goes on with a character is where one has to be, and nowhere else.
+      const wanted = (a >= 0xf0) as u8 | (b >= 0xe0) as u8 | (c >= 0xc0) as u8
+      const long = (c == 0xe0) as u8 & (d < 0xa0) as u8 | (c == 0xf0) as u8 & (d < 0x90) as u8 | (c >> 1 == 0x60) as u8
+      const large = (c == 0xed) as u8 & (d >= 0xa0) as u8 | (c == 0xf4) as u8 & (d >= 0x90) as u8 | (c >= 0xf5) as u8
+      const bad = (d >> 6 == 2) as u8 ^ wanted | long | large
+      wrong = bad > wrong ? bad : wrong
+    }
+  }
+  return wrong == 0
+}

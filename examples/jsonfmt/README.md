@@ -22,6 +22,7 @@ In a program: `format(text, { width: 80, biome: false })` in `parallel.amy` retu
 | `main.amy` | the command |
 | `parallel.amy` | cuts long texts into parts and formats them on all processors |
 | `expand.amy`, `wrap.amy` | the two layouts; each goes through the text once and needs no tree |
+| `index.amy` | where all parts of a text start, 64 bytes at a time; for `expand.amy` |
 | `scan.amy` | where the parts of a JSON text end, and what is wrong with it |
 | `write.amy` | what both layouts write |
 | `widths.amy` | how many columns characters take |

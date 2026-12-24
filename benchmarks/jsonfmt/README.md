@@ -52,6 +52,9 @@ What did not help:
 | One question for each space, in the layout with a width | 7 to 9 % slower on regular files, 3 % faster on irregular ones |
 | Two functions instead of one loop for line breaks, in the layout with a width | 2 to 8 % slower |
 | The largest instead of the union of all errors in the UTF-8 check, or another block for the last bytes | noise |
+| In the index: the bits from the other end, all 64 bytes loaded with one instruction, the multiplication without carry for texts | up to 10 % fewer instructions, the same time |
+| The brackets around a place in memory of their own, or the ends of what is known in variables | up to 4 % fewer instructions, at most 2 % less time |
+| Places for 512 or 4096 bytes at once instead of 2048 | 5 to 8 % slower on regular files, or as fast with twice the memory |
 | Parts of 256 or 512 KiB for the threads | 64 KiB is best or as good for all sizes |
 | Threads for files below 1 MB | one thread needs 0.3 ms for `twitter`, and all of them 0.33 ms |
 | Counting brackets byte by byte before cutting | took longer than formatting; with 64 bytes at once a quarter of that |

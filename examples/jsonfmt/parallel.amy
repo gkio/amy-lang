@@ -91,7 +91,8 @@ function formatPart(text: string, start: i64, end: i64, around: u8[], style: Sty
   for (const closer of around) closers.push(closer)
   const width = style.width
   try {
-    let done = width == null ? try expandPart(text, start, end, mut closers) : try wrapPart(text, start, end, width, style.biome, mut closers)
+    let done = width == null ? expandPart(text, start, end, mut closers) : try wrapPart(text, start, end, width, style.biome, mut closers)
+    if (done == null) return { address: 0, length: 0, closers }
     const address = number(done.bytes)
     done.bytes = null
     return { address, length: done.length, closers }

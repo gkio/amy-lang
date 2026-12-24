@@ -408,8 +408,14 @@ same goes for names of fields. If a guess is wrong, it counts.
 The end of a text cannot be compared like that, it has to be found: load 16 bytes, compare them, move the result to an
 ordinary register, count. `amy_foresee(n)` gives back `n`, but through a jump to one of 17 places, one for each number up
 to 16. The processor guesses the jump and goes on with that number at once, as it does with a condition. Formatting
-`twitter` takes 1.4 instead of 2.4 cycles for a byte with it. Where lengths are random, the guess is wrong most of the time
+`twitter` took 1.4 instead of 2.4 cycles for a byte with it. Where lengths are random, the guess is wrong most of the time
 and costs up to 13 %.
+
+**With random lengths, it is better not to guess at all.** `amy_same`, `amy_marks` and `amy_between` ask 64 bytes at once
+whether they are some byte, one of four or in a range, and answer with a bit for each. From those,
+[`index.amy`](examples/jsonfmt/index.amy) computes where every part of a text starts, without a branch that depends on the
+text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 answers into one number, and Amy's own
+sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons.
 
 **Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline
 anything.

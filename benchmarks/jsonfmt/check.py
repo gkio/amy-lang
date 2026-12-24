@@ -298,6 +298,10 @@ CASES += [b'["' + b"a" * n + part + b"b" * 40 + b'"]' for n in list(range(0, 34)
 EDGES = ["c280", "dfbf", "c1bf", "e0a080", "e09fbf", "ed9fbf", "eda080", "eeba80", "efbfbf", "f0908080", "f08fbfbf", "f48fbfbf", "f4908080", "f5808080", "ff", "80", "e381", "f09f98", "c3"]
 CASES += [b'["' + b"a" * n + bytes.fromhex(edge) + rest + b'"]' for n in range(18) for edge in EDGES for rest in (b"", b"b" * 20, "\u3042".encode() * 7)]
 
+# Around the ends of the 64 bytes that are looked at together, and of the 2048 whose places are kept.
+WORDS = [b"0", b"-0.5", b"00", b"-", b"1.", b"1.5.2", b"1e5", b"truE", b"nulls", b"false", b"9" * 70, b"1." + b"9" * 63, b'"\\u12aF"', b'"\\u12"', b'"\\\\\\\\"', b'"\\\\\\"', '"é😀"'.encode(), b'"\xe2\x82"', b'"\x1f"']
+CASES += [b" " * n + b"[" + word + b"]" + b" " * rest for n in [*range(52, 66), *range(2036, 2050)] for word in WORDS for rest in (0, 70)]
+
 
 def generated():
     count = int(os.environ.get("CASES", 700))
