@@ -11,7 +11,7 @@ use amy_ast::intern::{Map, Set};
 use amy_checker::{Extern, Program};
 use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
-use amy_hir::{Callee, Function, Intrinsic, E, K, L};
+use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
@@ -42,7 +42,7 @@ const VIEW: &str = "{ ptr, i64 }";
 /// C text, or null after the last, the upper half of a 128-bit product, the places where new boxes come from, the
 /// `Output` of the program, and the random numbers for hashes.
 const HELPERS: &str = "
-@amy.output = internal global [9 x i64] zeroinitializer
+@amy.output = internal global [10 x i64] zeroinitializer
 define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 @amy.secrets = internal global [2 x i64] zeroinitializer
 define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
@@ -62,6 +62,89 @@ define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
   %shifted = lshr i128 %product, 64
   %half = trunc nuw i128 %shifted to i64
   ret i64 %half
+}
+";
+
+/// One bit for each of 64 answers, for which LLVM needs 27 instructions on arm64 and this 8, and questions with four answers.
+#[cfg(target_arch = "aarch64")]
+const MASK: &str = "
+define internal i64 @amy.mask(<64 x i1> %answers) alwaysinline nounwind {
+  %bytes = sext <64 x i1> %answers to <64 x i8>
+  %bits = and <64 x i8> %bytes, bitcast (<8 x i64> <i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871> to <64 x i8>)
+  %a = shufflevector <64 x i8> %bits, <64 x i8> poison, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %b = shufflevector <64 x i8> %bits, <64 x i8> poison, <16 x i32> <i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
+  %c = shufflevector <64 x i8> %bits, <64 x i8> poison, <16 x i32> <i32 32, i32 33, i32 34, i32 35, i32 36, i32 37, i32 38, i32 39, i32 40, i32 41, i32 42, i32 43, i32 44, i32 45, i32 46, i32 47>
+  %d = shufflevector <64 x i8> %bits, <64 x i8> poison, <16 x i32> <i32 48, i32 49, i32 50, i32 51, i32 52, i32 53, i32 54, i32 55, i32 56, i32 57, i32 58, i32 59, i32 60, i32 61, i32 62, i32 63>
+  %ab = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %a, <16 x i8> %b)
+  %cd = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %c, <16 x i8> %d)
+  %abcd = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %ab, <16 x i8> %cd)
+  %all = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %abcd, <16 x i8> %abcd)
+  %halves = bitcast <16 x i8> %all to <2 x i64>
+  %mask = extractelement <2 x i64> %halves, i64 0
+  ret i64 %mask
+}
+declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)
+; Which of 64 bytes are one of four, after `bits` are set. The four have different last halves, and so one lookup finds the only
+; one that a byte can be. An empty place has what no byte with that half is. The table is a constant after inlining.
+define internal i64 @amy_marks(ptr %text, i8 %bits, i8 %a, i8 %b, i8 %c, i8 %d) alwaysinline nounwind {
+  %bytes = load <64 x i8>, ptr %text, align 1
+  %a.at = and i8 %a, 15
+  %a.table = insertelement <16 x i8> <i8 1, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>, i8 %a, i8 %a.at
+  %b.at = and i8 %b, 15
+  %b.table = insertelement <16 x i8> %a.table, i8 %b, i8 %b.at
+  %c.at = and i8 %c, 15
+  %c.table = insertelement <16 x i8> %b.table, i8 %c, i8 %c.at
+  %d.at = and i8 %d, 15
+  %d.table = insertelement <16 x i8> %c.table, i8 %d, i8 %d.at
+  %halves = and <64 x i8> %bytes, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %q0 = shufflevector <64 x i8> %halves, <64 x i8> poison, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %f0 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> %d.table, <16 x i8> %q0)
+  %q1 = shufflevector <64 x i8> %halves, <64 x i8> poison, <16 x i32> <i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
+  %f1 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> %d.table, <16 x i8> %q1)
+  %q2 = shufflevector <64 x i8> %halves, <64 x i8> poison, <16 x i32> <i32 32, i32 33, i32 34, i32 35, i32 36, i32 37, i32 38, i32 39, i32 40, i32 41, i32 42, i32 43, i32 44, i32 45, i32 46, i32 47>
+  %f2 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> %d.table, <16 x i8> %q2)
+  %q3 = shufflevector <64 x i8> %halves, <64 x i8> poison, <16 x i32> <i32 48, i32 49, i32 50, i32 51, i32 52, i32 53, i32 54, i32 55, i32 56, i32 57, i32 58, i32 59, i32 60, i32 61, i32 62, i32 63>
+  %f3 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> %d.table, <16 x i8> %q3)
+  %f01 = shufflevector <16 x i8> %f0, <16 x i8> %f1, <32 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
+  %f23 = shufflevector <16 x i8> %f2, <16 x i8> %f3, <32 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31>
+  %found = shufflevector <32 x i8> %f01, <32 x i8> %f23, <64 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30, i32 31, i32 32, i32 33, i32 34, i32 35, i32 36, i32 37, i32 38, i32 39, i32 40, i32 41, i32 42, i32 43, i32 44, i32 45, i32 46, i32 47, i32 48, i32 49, i32 50, i32 51, i32 52, i32 53, i32 54, i32 55, i32 56, i32 57, i32 58, i32 59, i32 60, i32 61, i32 62, i32 63>
+  %bits.0 = insertelement <64 x i8> poison, i8 %bits, i64 0
+  %bits.all = shufflevector <64 x i8> %bits.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %wanted = or <64 x i8> %bytes, %bits.all
+  %same = icmp eq <64 x i8> %found, %wanted
+  %mask = call i64 @amy.mask(<64 x i1> %same)
+  ret i64 %mask
+}
+declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>)
+";
+#[cfg(not(target_arch = "aarch64"))]
+const MASK: &str = "
+define internal i64 @amy.mask(<64 x i1> %answers) alwaysinline nounwind {
+  %mask = bitcast <64 x i1> %answers to i64
+  ret i64 %mask
+}
+define internal i64 @amy_marks(ptr %text, i8 %bits, i8 %a, i8 %b, i8 %c, i8 %d) alwaysinline nounwind {
+  %read = load <64 x i8>, ptr %text, align 1
+  %bits.0 = insertelement <64 x i8> poison, i8 %bits, i64 0
+  %bits.all = shufflevector <64 x i8> %bits.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %bytes = or <64 x i8> %read, %bits.all
+  %a.0 = insertelement <64 x i8> poison, i8 %a, i64 0
+  %a.all = shufflevector <64 x i8> %a.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %is.a = icmp eq <64 x i8> %bytes, %a.all
+  %b.0 = insertelement <64 x i8> poison, i8 %b, i64 0
+  %b.all = shufflevector <64 x i8> %b.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %is.b = icmp eq <64 x i8> %bytes, %b.all
+  %c.0 = insertelement <64 x i8> poison, i8 %c, i64 0
+  %c.all = shufflevector <64 x i8> %c.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %is.c = icmp eq <64 x i8> %bytes, %c.all
+  %d.0 = insertelement <64 x i8> poison, i8 %d, i64 0
+  %d.all = shufflevector <64 x i8> %d.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %is.d = icmp eq <64 x i8> %bytes, %d.all
+  %a.or.b = or <64 x i1> %is.a, %is.b
+  %c.or.d = or <64 x i1> %is.c, %is.d
+  %any = or <64 x i1> %a.or.b, %c.or.d
+  %mask = call i64 @amy.mask(<64 x i1> %any)
+  ret i64 %mask
 }
 ";
 
@@ -91,6 +174,28 @@ end:
   ret i64 %result
 }
 declare i8 @llvm.vector.reduce.umin.v64i8(<64 x i8>)
+; Which of 64 bytes are this one.
+define internal i64 @amy_same(ptr %text, i8 %byte) alwaysinline nounwind {
+  %bytes = load <64 x i8>, ptr %text, align 1
+  %wanted.0 = insertelement <64 x i8> poison, i8 %byte, i64 0
+  %wanted = shufflevector <64 x i8> %wanted.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %same = icmp eq <64 x i8> %bytes, %wanted
+  %mask = call i64 @amy.mask(<64 x i1> %same)
+  ret i64 %mask
+}
+; Which of 64 bytes are from `first` to `last`. After 255 it goes on with 0.
+define internal i64 @amy_between(ptr %text, i8 %first, i8 %last) alwaysinline nounwind {
+  %bytes = load <64 x i8>, ptr %text, align 1
+  %first.0 = insertelement <64 x i8> poison, i8 %first, i64 0
+  %first.all = shufflevector <64 x i8> %first.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %width = sub i8 %last, %first
+  %width.0 = insertelement <64 x i8> poison, i8 %width, i64 0
+  %width.all = shufflevector <64 x i8> %width.0, <64 x i8> poison, <64 x i32> zeroinitializer
+  %away = sub <64 x i8> %bytes, %first.all
+  %between = icmp ule <64 x i8> %away, %width.all
+  %mask = call i64 @amy.mask(<64 x i1> %between)
+  ret i64 %mask
+}
 define internal i16 @amy.special(<16 x i8> %bytes) alwaysinline nounwind {
   %quote = icmp eq <16 x i8> %bytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
   %backslash = icmp eq <16 x i8> %bytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
@@ -139,6 +244,65 @@ define internal i64 @amy_spaces(ptr %text) alwaysinline nounwind {
   %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
   ret i64 %count
 }
+; The same number, up to 16. But what comes next need not wait for it: the processor guesses from what it was before, as it does for
+; every branch, and only checks that. Without the empty assembly LLVM would see that all this does nothing.
+define internal i64 @amy_foresee(i64 %n) alwaysinline nounwind {
+  switch i64 %n, label %end [ i64 0, label %is.0 i64 1, label %is.1 i64 2, label %is.2 i64 3, label %is.3 i64 4, label %is.4 i64 5, label %is.5 i64 6, label %is.6 i64 7, label %is.7 i64 8, label %is.8 i64 9, label %is.9 i64 10, label %is.10 i64 11, label %is.11 i64 12, label %is.12 i64 13, label %is.13 i64 14, label %is.14 i64 15, label %is.15 i64 16, label %is.16 ]
+is.0:
+  %n.0 = call i64 asm \"\", \"=r,0\"(i64 0)
+  br label %end
+is.1:
+  %n.1 = call i64 asm \"\", \"=r,0\"(i64 1)
+  br label %end
+is.2:
+  %n.2 = call i64 asm \"\", \"=r,0\"(i64 2)
+  br label %end
+is.3:
+  %n.3 = call i64 asm \"\", \"=r,0\"(i64 3)
+  br label %end
+is.4:
+  %n.4 = call i64 asm \"\", \"=r,0\"(i64 4)
+  br label %end
+is.5:
+  %n.5 = call i64 asm \"\", \"=r,0\"(i64 5)
+  br label %end
+is.6:
+  %n.6 = call i64 asm \"\", \"=r,0\"(i64 6)
+  br label %end
+is.7:
+  %n.7 = call i64 asm \"\", \"=r,0\"(i64 7)
+  br label %end
+is.8:
+  %n.8 = call i64 asm \"\", \"=r,0\"(i64 8)
+  br label %end
+is.9:
+  %n.9 = call i64 asm \"\", \"=r,0\"(i64 9)
+  br label %end
+is.10:
+  %n.10 = call i64 asm \"\", \"=r,0\"(i64 10)
+  br label %end
+is.11:
+  %n.11 = call i64 asm \"\", \"=r,0\"(i64 11)
+  br label %end
+is.12:
+  %n.12 = call i64 asm \"\", \"=r,0\"(i64 12)
+  br label %end
+is.13:
+  %n.13 = call i64 asm \"\", \"=r,0\"(i64 13)
+  br label %end
+is.14:
+  %n.14 = call i64 asm \"\", \"=r,0\"(i64 14)
+  br label %end
+is.15:
+  %n.15 = call i64 asm \"\", \"=r,0\"(i64 15)
+  br label %end
+is.16:
+  %n.16 = call i64 asm \"\", \"=r,0\"(i64 16)
+  br label %end
+end:
+  %same = phi i64 [ %n, %0 ], [ %n.0, %is.0 ], [ %n.1, %is.1 ], [ %n.2, %is.2 ], [ %n.3, %is.3 ], [ %n.4, %is.4 ], [ %n.5, %is.5 ], [ %n.6, %is.6 ], [ %n.7, %is.7 ], [ %n.8, %is.8 ], [ %n.9, %is.9 ], [ %n.10, %is.10 ], [ %n.11, %is.11 ], [ %n.12, %is.12 ], [ %n.13, %is.13 ], [ %n.14, %is.14 ], [ %n.15, %is.15 ], [ %n.16, %is.16 ]
+  ret i64 %same
+}
 define internal i1 @amy_arePlain(i64 %a, i64 %b) alwaysinline nounwind {
   %half = insertelement <2 x i64> poison, i64 %a, i64 0
   %both = insertelement <2 x i64> %half, i64 %b, i64 1
@@ -158,7 +322,6 @@ define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
   ret i64 %count
 }
 ";
-const SPECIAL_NAMES: [&str; 7] = ["amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
 
 /// What the standard library declares as `extern` for some of what it does. Each is left out of programs that do not call it.
 const OPTIONAL: &[(&str, &str)] = &[
@@ -529,6 +692,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     };
     if !in_memory {
         g.module.push_str(SPECIAL);
+        g.module.push_str(MASK);
     }
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");

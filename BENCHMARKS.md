@@ -1,12 +1,19 @@
 # Benchmarks
 
 `benchmarks/run.sh` measures nine programs, `benchmarks/start/run.py` how long a program takes to start,
-`benchmarks/http/run.py`, `scale.py` and `mixed.py` web servers, `benchmarks/tasks/run.py` [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON, `benchmarks/log/run.py` messages
+`benchmarks/http/run.py`, `scale.py` and `mixed.py` web servers, `benchmarks/tasks/run.py`
+[work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON,
+`benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/log/run.py` messages
 and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
 `benchmarks/report.html` shows them all in one page that can be opened without a server.
+
+After a change of the compiler or the library, `benchmarks/compare.py` measures the nine programs with Amy as it was and as
+it is now, next to Bun, Rust, Blood, Go and Zig. [`benchmarks/COMPARE.md`](benchmarks/COMPARE.md) then says how much faster or
+slower each became. It compares with the last commit, or with the one that you name: `benchmarks/compare.py f599fa6`. On
+main, GitHub does that after each merge that passed CI, on one of its Linux computers.
 
 ## Rules
 
@@ -19,7 +26,7 @@ whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/
 - Every benchmark that was written is listed, including those Amy loses.
 
 **Not every language does the same checks.** Amy, Rust, Go, Java and JavaScript check array bounds and let
-integers wrap around (JavaScript where the program asks for it). Swift and checked Zig stop at integer
+integers wrap around (JavaScript where the program asks for it). Swift, Blood and checked Zig stop at integer
 overflow as well. C++ and unchecked Zig check nothing.
 
 **One person's translations.** The authors of Amy wrote all programs, and know Amy best. If one of them can
@@ -394,63 +401,102 @@ computer, 1 cycle per byte is 3.2 GB a second. Versions: simdjson 5.5.0 (On-Dema
 
 | Reading | twitter | citm_catalog | canada |
 | --- | ---: | ---: | ---: |
-| Amy | 2.46 | 1.53 | **2.97** |
-| simdjson (C++) | **1.80** | **1.29** | 6.36 |
-| sonic-rs (Rust) | 2.37 | 2.10 | 5.33 |
-| serde_json (Rust) | 2.82 | 2.49 | 7.98 |
-| sonic (Go) | 3.59 | 2.88 | 8.96 |
-| Go | 22.35 | 22.19 | 34.61 |
-| Zig | 7.05 | 4.37 | 9.94 |
-| Bun | 2.69 | 2.48 | 4.88 |
-| Node | 4.75 | 3.55 | 7.99 |
+| Amy | **1.43** | **0.98** | **3.03** |
+| simdjson (C++) | 1.79 | 1.30 | 6.38 |
+| sonic-rs (Rust) | 2.40 | 2.12 | 5.36 |
+| serde_json (Rust) | 2.80 | 2.50 | 8.02 |
+| sonic (Go) | 3.70 | 2.86 | 9.11 |
+| Go | 22.62 | 22.26 | 34.75 |
+| Zig | 6.96 | 4.38 | 9.97 |
+| Bun | 2.77 | 2.51 | 4.91 |
+| Node | 4.67 | 3.59 | 7.96 |
 
 These files are indented, so up to 71 % of them are spaces, and a library that skips those quickly looks good. Programs
 send each other JSON without spaces. The same files without them:
 
 | Reading, without spaces | twitter | citm_catalog | canada |
 | --- | ---: | ---: | ---: |
-| Amy | 2.75 | **3.13** | **3.04** |
-| simdjson (C++) | **2.29** | 3.59 | 6.48 |
-| sonic-rs (Rust) | 2.61 | 5.32 | 5.51 |
-| serde_json (Rust) | 3.29 | 4.97 | 8.19 |
-| sonic (Go) | 4.32 | 7.80 | 9.38 |
-| Go | 24.32 | 38.50 | 35.81 |
-| Zig | 8.81 | 10.78 | 10.05 |
-| Bun | 2.94 | 4.71 | 4.85 |
-| Node | 5.70 | 8.23 | 8.12 |
+| Amy | **1.56** | **2.45** | **3.04** |
+| simdjson (C++) | 2.27 | 3.56 | 6.39 |
+| sonic-rs (Rust) | 2.58 | 5.26 | 5.36 |
+| serde_json (Rust) | 3.27 | 4.91 | 8.01 |
+| sonic (Go) | 4.36 | 7.71 | 9.09 |
+| Go | 24.24 | 38.51 | 34.96 |
+| Zig | 8.76 | 10.77 | 9.98 |
+| Bun | 3.03 | 4.83 | 4.81 |
+| Node | 5.58 | 8.14 | 8.02 |
 
 | Writing | twitter | citm_catalog | canada |
 | --- | ---: | ---: | ---: |
-| Amy | **0.56** | **0.85** | 2.85 |
-| sonic-rs (Rust) | 1.14 | 2.05 | 2.80 |
-| serde_json (Rust) | 2.00 | 2.28 | **2.74** |
-| sonic (Go) | 6.01 | 9.28 | 14.51 |
-| Go | 4.32 | 5.21 | 11.07 |
-| Zig | 3.85 | 3.48 | 4.76 |
-| Bun | 1.51 | 8.80 | 3.04 |
-| Node | 4.01 | 9.18 | 4.53 |
+| Amy | **0.56** | **0.84** | **2.23** |
+| sonic-rs (Rust) | 1.14 | 2.05 | 2.78 |
+| serde_json (Rust) | 1.98 | 2.29 | 2.72 |
+| sonic (Go) | 5.85 | 9.31 | 14.40 |
+| Go | 4.27 | 5.17 | 10.92 |
+| Zig | 3.81 | 3.50 | 4.72 |
+| Bun | 1.44 | 8.85 | 3.00 |
+| Node | 4.03 | 9.17 | 4.44 |
 
 **Where Amy is ahead.** Objects: the reader of a type compares the text with the name of the field that should come next,
 all at once, instead of reading a name and looking it up. Numbers: eight digits are read at a time, and turned into an
 `f64` with one wide multiplication.
 
-**What the reader guesses.** It expects a new line to have as many spaces in front as its depth calls for, and compares them
-instead of counting. Then the processor can go on with what follows before it knows where the last part ended.
+**What the reader guesses.** It expects a new line to have as many spaces in front as its depth calls for, and compares
+them instead of counting. Then the processor can go on with what follows before it knows where the last part ended. The
+length of a text it cannot compare, but the processor can guess it: [`amy_foresee`](ARCHITECTURE.md#decisions) took
+`twitter` from 1.98 to 1.45, and texts of random lengths, where most guesses are wrong, from 3.97 to 3.50.
 
 **How Amy writes.** Texts are copied and searched for characters to escape in one pass, 16 bytes at a time. There is always
 spare room at the end, so that a number or a short text needs a single check. The shortest digits of a number take one wide
 multiplication in almost all cases.
 
-**Where it is behind.** simdjson first finds all quotes, brackets and commas of the whole text with vector instructions,
-64 bytes at a time. That pays off where there is much to skip. When writing numbers, `serde_json` needs 4 % and `sonic-rs` 2 %
-fewer cycles.
-
-**Memory.** While reading, Amy has a copy of the text, so it needs more than `serde_json`: 8.0 instead of 4.8 MiB for
-`citm_catalog`, and 15.5 instead of 9.4 for `canada` without spaces, where it was 10.9 before the last change. Bun needs 47 and
-60 MiB, Node 68 and 78.
+**Where it is behind.** Memory: while reading, Amy has a copy of the text, so it needs more than `serde_json`: 8.0 instead
+of 4.8 MiB for `citm_catalog`, and 14.0 instead of 8.7 for `canada`. Bun needs 46 and 54 MiB, Node 67 and 77.
 
 **Not the same rules.** Amy accepts comments and a comma after the last item, the others here do not. `simdjson`, `sonic`
 and `sonic-rs` were set up for speed as their documentation says.
+
+## Formatting JSON
+
+[amyjsonfmt](examples/jsonfmt/README.md) puts new spaces and lines into a JSON text and changes nothing else.
+`benchmarks/jsonfmt/run.py` compares it with formatters and libraries that write the same bytes: the number in brackets is
+their time divided by Amy's. Cycles for each byte, on one core. [All results](benchmarks/jsonfmt/RESULTS.md), and
+[how they were measured](benchmarks/jsonfmt/README.md).
+
+| Each entry on a line of its own | twitter | twitter, random spaces | citm_catalog | canada |
+| --- | ---: | ---: | ---: | ---: |
+| Amy | **1.31** | **1.44** | **1.05** | **2.54** |
+| yyjson (C), which makes a tree | 1.66 (1.27×) | 4.67 (3.25×) | 1.43 (1.35×) | 3.92 (1.54×) |
+| sonic-rs (Rust), which makes a tree | 3.54 (2.71×) | 6.35 (4.43×) | 3.23 (3.06×) | 12.26 ² |
+| jsonxf (Rust), which checks nothing | 2.43 (1.86×) | 5.48 (3.81×) | 3.00 (2.86×) | 6.25 (2.46×) |
+| tidwall/pretty (Go), which checks nothing | 2.96 (2.26×) | 6.25 (4.34×) | 3.00 (2.86×) | 7.85 (3.09×) |
+| JJPWRGEM (Rust) | 6.03 (4.61×) | 8.85 (6.15×) | 5.01 (4.77×) | 10.19 (4.01×) |
+| Zig, `std.json.Scanner` | 7.12 (5.45×) | 11.15 (7.75×) | 4.71 (4.49×) | 8.76 (3.45×) |
+| Oxc (Rust) | 10.62 (8.12×) | 15.67 (10.88×) | 7.33 (6.98×) | 20.63 (8.12×) |
+| Go, `json.Indent` | 14.45 (11.05×) | 17.99 ¹ | 12.58 (11.98×) | 19.68 (7.74×) |
+| Biome (Rust) | 44.31 (33.90×) | 69.77 ¹ | 35.02 (33.34×) | 95.28 (37.50×) |
+
+| As much on a line as fits into 80 columns | twitter | twitter, random spaces | citm_catalog | canada |
+| --- | ---: | ---: | ---: | ---: |
+| Amy | **1.49** | **6.58** | **1.13** | **2.70** |
+| Oxc (Rust) | 12.75 (8.57×) | 19.45 (2.96×) | 10.21 (9.07×) | 37.57 (13.91×) |
+| Amy, with the rules of Biome | **1.48** | **6.55** | **1.12** | **2.70** |
+| Biome (Rust) | 44.74 (30.14×) | 71.39 (10.89×) | 37.16 (33.05×) | 113.59 (42.13×) |
+
+The commands, from start to end, at 80 columns:
+
+| | tiny, 0.3 KB | twitter, 0.6 MB | canada, 2.3 MB | large, 29 MB |
+| --- | ---: | ---: | ---: | ---: |
+| Amy | 3.6 ms, 1 MiB | 4.1 ms, 2 MiB | 5.4 ms, 8 MiB | 15.9 ms, 59 MiB |
+| Oxfmt | 44.4 ms (12.3×), 18 MiB | 48.3 ms (11.9×), 25 MiB | 74.8 ms (13.8×), 65 MiB | 232.5 ms, 354 MiB ² |
+| Biome | 11.7 ms (3.2×), 12 MiB | 26.4 ms (6.2×), 21 MiB | 137.1 ms (24.0×), 98 MiB | 1290.0 ms, 612 MiB ² |
+| Prettier | 72.5 ms (20.1×), 28 MiB | 196.1 ms (48.3×), 141 MiB | 608.3 ms (111.9×), 321 MiB | 5000.6 ms, 2685 MiB ² |
+
+¹ writes another layout, ² also writes some numbers in another way. Texts from 1 MB on are cut into parts that all
+processors format at once: of the 15.9 ms for `large`, formatting takes 5.7, and 24.7 on one processor.
+
+**Where it is behind.** Biome and Oxfmt format many files in one process: 300 small ones take them 27 and 61 ms, and
+starting `amyjsonfmt` 300 times takes 854. In memory, no other program needs less time for any of the 24 files.
 
 ## Messages and failures
 

@@ -1,0 +1,28 @@
+namespace text
+
+/// Prints how many words there are and how long the longest is.
+fn words(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let words = text.split(" ")
+    let longest: u64 = 0
+    for word in words {
+        if word.len() > longest { longest = word.len() }
+    }
+    std.sys.Stdio.write_out("${words.len()}\n$longest\n")?
+}
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(std.os.args()[0])?
+
+    let found: u64 = 0
+    let from: u64 = 0
+    loop {
+        let .Ok(at) = try text.find_from("the", from) else { break }
+        found += 1
+        from = at + 1
+    }
+    std.sys.Stdio.write_out("$found\n")?
+
+    std.sys.Stdio.write_out("${text.replace("an", "the").len()}\n")?
+
+    words(text[0..20000000])?
+}

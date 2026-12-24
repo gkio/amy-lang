@@ -309,6 +309,8 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
   task that nobody took is run by whoever joins it.
 - *Sleeping.* A thread looks for work for 0.1 to 0.2 ms before it sleeps. It says that it is going to and looks once more
   before it does, and who adds a task looks at that after adding it, so one of the two sees the other.
+  Before that, it writes out what was printed. That can take as long as nobody reads it, so a thread for light tasks does it
+  while it counts neither as looking for work nor as asleep: nobody hands it a task then, and it does not wait for the sockets.
 
 **`parallelMap` splits when someone asks.** It is a loop. After each block of items it looks whether its queue is empty, and only
 then gives away half of what is left, first from the outermost of the arrays it is in the middle of. Splitting everything
@@ -476,6 +478,18 @@ empty array, text or map, or null. So an error in the middle frees it like any o
 processor would do one after the other. But it goes on with what it expects while a comparison is still running. So the
 reader does not count the spaces in front of a line: it expects as many as its depth calls for, and compares them. The
 same goes for names of fields. If a guess is wrong, it counts.
+
+The end of a text cannot be compared like that, it has to be found: load 16 bytes, compare them, move the result to an
+ordinary register, count. `amy_foresee(n)` gives back `n`, but through a jump to one of 17 places, one for each number up
+to 16. The processor guesses the jump and goes on with that number at once, as it does with a condition. Formatting
+`twitter` took 1.4 instead of 2.4 cycles for a byte with it. Where lengths are random, the guess is wrong most of the time
+and costs up to 13 %.
+
+**With random lengths, it is better not to guess at all.** `amy_same`, `amy_marks` and `amy_between` ask 64 bytes at once
+whether they are some byte, one of four or in a range, and answer with a bit for each. From those,
+[`index.amy`](examples/jsonfmt/index.amy) computes where every part of a text starts, without a branch that depends on the
+text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 answers into one number, and Amy's own
+sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons.
 
 **Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline
 anything.

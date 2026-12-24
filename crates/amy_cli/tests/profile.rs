@@ -81,6 +81,11 @@ fn finds_the_caller_that_is_expensive() {
     let of = |name: &str| spin["called_from"].as_array().unwrap().iter().find(|row| row["at"].as_str().unwrap().starts_with(name)).map_or(0.0, |row| row["cpu_ms"].as_f64().unwrap());
     let part = of("heavy") / (of("heavy") + of("light"));
     assert!((0.8..=0.97).contains(&part), "heavy has {part} of the time instead of 0.9: {spin}");
+    // Which code that is, only the object file knows.
+    for what in ["ir", "asm"] {
+        let (code, status) = amy.ask(&["show", "latest", "--focus", &format!("{what}:spin")]);
+        assert!(status == 0 && code["lines"].as_array().is_some_and(|lines| !lines.is_empty()), "{code}");
+    }
 }
 
 /// On a busy computer, nobody comes in time to ask a thread where it is. So each has a timer that counts its own work.
@@ -390,9 +395,9 @@ fn finds_what_changed() {
 fn compares_without_observing() {
     let amy = Profiler::new("compare");
     let slower = amy.0.join("slower.amy");
-    fs::write(&slower, fs::read_to_string("tests/profile/callers.amy").unwrap().replace("print(", "if (spin(30000001) == -1) print(\"never\");\nprint(")).unwrap();
+    fs::write(&slower, fs::read_to_string("tests/profile/callers.amy").unwrap().replace("print(", "if (spin(90000001) == -1) print(\"never\");\nprint(")).unwrap();
     let (said, status) = amy.ask(&["compare", "--runs", "5", "tests/profile/callers.amy", slower.to_str().unwrap()]);
-    // Twice the work is clear even on a busy computer, and both print the same.
+    // On a busy computer, the same program can take twice as long. So this one does four times the work, and prints the same.
     assert_eq!((said["verdict"].as_str(), said["same_result"].as_bool(), status), (Some("regressed"), Some(true), 30), "{said}");
     let (said, _) = amy.ask(&["compare", "--runs", "3", "tests/profile/callers.amy", "tests/profile/copies.amy"]);
     assert_eq!(said["verdict"], "not-comparable");

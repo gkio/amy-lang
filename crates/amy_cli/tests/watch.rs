@@ -2,7 +2,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,18 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 fn signal(process: &str, signal: &str) -> bool {
     Command::new("kill").args([signal, process]).stderr(Stdio::null()).status().unwrap().success()
+}
+
+/// `amy watch`, which also ends if a test fails. It would go on for ever, and so would the program that it runs.
+struct Watching(Child);
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            signal(&self.0.id().to_string(), "-TERM");
+            let _ = self.0.wait();
+        }
+    }
 }
 
 /// Every line that arrives at `from`, as it does.
@@ -35,8 +47,8 @@ unsafe { print(`${word()} ${getpid()}`); sleep(1000); }\n";
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
     command.env("XDG_CACHE_HOME", &folder).arg("watch").arg(&main).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut amy = command.spawn().unwrap();
-    let (output, errors) = (lines(amy.stdout.take().unwrap()), lines(amy.stderr.take().unwrap()));
+    let mut amy = Watching(command.spawn().unwrap());
+    let (output, errors) = (lines(amy.0.stdout.take().unwrap()), lines(amy.0.stderr.take().unwrap()));
     let expect = |text: &str| {
         let line = output.recv_timeout(PATIENCE).unwrap_or_else(|_| panic!("the program never said {text}"));
         let (said, id) = line.split_once(' ').unwrap();
@@ -67,8 +79,8 @@ unsafe { print(`${word()} ${getpid()}`); sleep(1000); }\n";
     fs::write(&main, program).unwrap();
     let last = expect("three");
 
-    assert!(signal(&amy.id().to_string(), "-TERM"));
-    amy.wait().unwrap();
+    assert!(signal(&amy.0.id().to_string(), "-TERM"));
+    amy.0.wait().unwrap();
     let start = Instant::now();
     while signal(&last, "-0") {
         assert!(start.elapsed() < PATIENCE, "the program runs on without `amy watch`");
@@ -88,8 +100,8 @@ fn leaves_nothing_behind() {
     for signal_name in ["-HUP", "-TERM"] {
         fs::write(&main, program("one")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
-        let mut amy = command.env("XDG_CACHE_HOME", &folder).arg("watch").arg(&main).stdout(Stdio::piped()).spawn().unwrap();
-        let output = lines(amy.stdout.take().unwrap());
+        let mut amy = Watching(command.env("XDG_CACHE_HOME", &folder).arg("watch").arg(&main).stdout(Stdio::piped()).spawn().unwrap());
+        let output = lines(amy.0.stdout.take().unwrap());
         output.recv_timeout(PATIENCE).unwrap();
         // Someone may clean up while it runs.
         fs::remove_dir_all(folder.join("amy")).unwrap();
@@ -97,10 +109,62 @@ fn leaves_nothing_behind() {
         let line = output.recv_timeout(PATIENCE).unwrap();
         let id = line.strip_prefix("two ").unwrap();
 
-        assert!(signal(&amy.id().to_string(), signal_name));
-        amy.wait().unwrap();
+        assert!(signal(&amy.0.id().to_string(), signal_name));
+        amy.0.wait().unwrap();
         assert!(!signal(id, "-0"), "the program runs on after {signal_name}");
         let files: Vec<_> = fs::read_dir(folder.join("amy")).unwrap().map(|file| file.unwrap().file_name()).collect();
         assert!(!files.iter().any(|name| name.to_string_lossy().contains("unfinished")), "{files:?}");
     }
+}
+
+/// Threads and tasks that never end do not keep a program from being replaced.
+#[test]
+fn stops_programs_with_threads() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("watch-threads-test");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let main = folder.join("main.amy");
+    // One task waits for a socket, one for time, and a thread of its own calculates.
+    let program = |word: &str, end: &str| {
+        format!(
+            "import {{ connectTo, listen }} from \"net\";
+import {{ Group, sleep }} from \"tasks\";
+extern function getpid(): i32;
+let ear = try listen(0);
+const port = ear.port;
+const group = new Group();
+try group.task(() => {{ let socket = try connectTo(port); let text = \"\"; while (try socket.read(mut text) > 0) {{}} }});
+try group.task(() => {{ while (true) try sleep(1); }});
+group.thread(() => {{ let x: u64 = 1; while (x != 0) x = x * 3 | 1; }});
+let socket = try ear.accept();
+unsafe {{ print(`{word}${{[1, 2, 3].parallelMap(x => x * x)[2]}} ${{getpid()}}`); }}
+{end}
+"
+        )
+    };
+    let wait = "try sleep(1000000);";
+    fs::write(&main, program("one", wait)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+    command.env("XDG_CACHE_HOME", &folder).arg("watch").arg(&main).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut amy = Watching(command.spawn().unwrap());
+    let (output, errors) = (lines(amy.0.stdout.take().unwrap()), lines(amy.0.stderr.take().unwrap()));
+    let expect = |text: &str| {
+        let line = output.recv_timeout(PATIENCE).unwrap_or_else(|_| panic!("the program never said {text}"));
+        line.strip_prefix(text).unwrap_or_else(|| panic!("{line} instead of {text}")).trim().to_string()
+    };
+
+    let first = expect("one9");
+    fs::write(&main, program("two", wait)).unwrap();
+    let second = expect("two9");
+    assert!(!signal(&first, "-0"), "the program from before the change is still running");
+    fs::write(&main, program("three", "panic(\"end\");")).unwrap();
+    expect("three9");
+    assert!(!signal(&second, "-0"), "the second program is still running");
+    while !errors.recv_timeout(PATIENCE).expect("the end").contains("exit status: 101, waiting for a change") {}
+    fs::write(&main, program("four", wait)).unwrap();
+    let last = expect("four9");
+
+    assert!(signal(&amy.0.id().to_string(), "-TERM"));
+    amy.0.wait().unwrap();
+    assert!(!signal(&last, "-0"), "the program runs on without `amy watch`");
 }

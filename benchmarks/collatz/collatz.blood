@@ -1,0 +1,23 @@
+namespace collatz
+
+fn longest(limit: i64) -> i64 {
+    let best: i64 = 0
+    let at: i64 = 0
+    for i in 1..limit {
+        let n = i
+        let steps: i64 = 0
+        while n != 1 {
+            n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }
+            steps += 1
+        }
+        if steps > best {
+            best = steps
+            at = i
+        }
+    }
+    at
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${longest(1000000)}")?
+}

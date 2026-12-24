@@ -1,0 +1,38 @@
+namespace sort
+
+/// The same textbook quicksort in every language, to compare the code and not the libraries.
+fn quicksort(mut xs: [i64], low: i64, high: i64) {
+    if low >= high { return }
+    let pivot = xs[((low + high) / 2).to_u64()]
+    let i = low
+    let j = high
+    while i <= j {
+        while xs[i.to_u64()] < pivot { i += 1 }
+        while xs[j.to_u64()] > pivot { j -= 1 }
+        if i <= j {
+            xs.swap(i.to_u64(), j.to_u64())
+            i += 1
+            j -= 1
+        }
+    }
+    quicksort(mut xs, low, j)
+    quicksort(mut xs, i, high)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let xs: Vec<i64> = []
+    let seed: i64 = 42
+    for _ in 0..5000000 {
+        seed = (seed * 16807) % 2147483647
+        xs.push(seed)
+    }
+    let last = xs.len().to_i64() - 1
+    quicksort(mut xs, 0, last)
+    let check: i64 = 0
+    let i: u64 = 0
+    while i < xs.len() {
+        check = (check * 31 + xs[i]) % 1000000007
+        i += 1000
+    }
+    std.sys.Stdio.write_out("$check\n")?
+}

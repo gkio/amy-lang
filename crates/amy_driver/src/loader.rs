@@ -126,13 +126,20 @@ impl Loader {
         amy_checker::EVERYWHERE.into_iter().map(|name| self.standard(name, Span::default())).collect()
     }
 
-    fn report(&self, d: &Diag) -> String {
+    pub(crate) fn report(&self, d: &Diag) -> String {
         self.sources.report(d, look::columns())
     }
 
     fn first(&mut self, path: &Path) -> Result<usize, Diag> {
         self.everywhere()?;
         self.file(path, None)
+    }
+
+    pub(crate) fn eval(&mut self, text: &str) -> Result<usize, Diag> {
+        self.everywhere()?;
+        let name = "<eval>";
+        let source = self.sources.open(Path::new(name), text.to_owned().leak()).map_err(|e| Diag::new(Span::default(), e.to_string()))?;
+        self.module((name.into(), 0, 0), Path::new(""), source, false)
     }
 
     /// Reads the program starting at `path` for an editor.

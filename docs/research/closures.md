@@ -245,7 +245,10 @@ for the pair are in `benchmarks/functions`:
 ```sh
 cd benchmarks/functions
 python3 measure.py 80 calls_borrowed.amy=AMY calls_kept.amy=AMY -- 50 600     # experiment 3
-git apply pair.patch                                                          # experiment 4: build a second compiler
+# Experiment 4 needs a second compiler, PAIR. The patch fits the commit that was measured:
+git worktree add /tmp/amy-pair 571a889
+git -C /tmp/amy-pair apply "$PWD/pair.patch"
+(cd /tmp/amy-pair && cargo build --release --locked)
 python3 measure.py 60 table.amy=AMY table.amy=PAIR -- 0 6000000               # calls; `15000 0` creates tables
 ```
 

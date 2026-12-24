@@ -43,6 +43,32 @@ fn writes_everything_before_the_end() {
     });
 }
 
+/// Standard output cannot be written to here, as on a full disk. Whoever uses it must not believe that all is there.
+#[test]
+fn says_that_output_is_lost() {
+    let lost = "error cannot write to standard output\n";
+    std::thread::scope(|scope| {
+        for (name, code, message, status) in [
+            ("end", "print(1)", lost, 101),
+            ("long_line", "print(\"x\".repeat(100000))\nprintError(\"not here\")", lost, 101),
+            ("many_lines", "for (let i = 0; i < 100000; i++) print(i)\nprintError(\"not here\")", lost, 101),
+            ("quit", "import { quit } from \"process\"\nprint(1)\nquit(0)", lost, 101),
+            // These are more important.
+            ("error", "print(1)\nprintError(\"broken\")", &format!("broken\n{lost}"), 101),
+            ("panic", "print(1)\npanic(\"broken\")", "error broken\n", 101),
+            ("nothing", "const x = 1", "", 0),
+        ] {
+            let message = message.to_string();
+            scope.spawn(move || {
+                let output = amy(&format!("lost_{name}"), code).stdout(std::fs::File::open("/dev/null").unwrap()).output().unwrap();
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(status), "{name}: {error}");
+                assert!(error.starts_with(&message) && !error.contains("not here"), "{name}: {error}");
+            });
+        }
+    });
+}
+
 /// Another program may only go on after it has read what was printed.
 #[test]
 fn writes_before_it_waits() {
@@ -60,6 +86,39 @@ fn writes_before_it_waits() {
     out.read_to_string(&mut rest).unwrap();
     assert_eq!(rest, "hello Ann\n");
     assert!(child.wait().unwrap().success());
+}
+
+/// The same for each way in which threads and tasks wait. These programs never end by themselves.
+#[test]
+fn writes_before_threads_wait() {
+    let ways = [
+        ("sleep", "print(\"here\")\ntry sleep(1000000)"),
+        ("receive", "let lines = new Channel<string>(1)\nconst out = lines.sender()\nprint(\"here\")\ntry lines.receive()\ntry out.send(\"\")"),
+        ("join", "const task = try group.task(() => { try sleep(1000000); return 1 })\nprint(\"here\")\nprint(try task.join())"),
+        ("group", "try group.task(() => { try sleep(1000000) })\nprint(\"here\")"),
+        ("task", "try group.task(() => { try sleep(20); print(\"here\"); try sleep(1000000) })\ntry sleep(1000000)"),
+        ("thread", "try group.thread(() => { try sleep(20); print(\"here\") })\ntry sleep(1000000)"),
+        ("run", "group.run(() => { let i = 0; while (i < 100000000) i++; print(\"here\"); return i })\ntry sleep(1000000)"),
+    ];
+    std::thread::scope(|scope| {
+        for (name, way) in ways {
+            scope.spawn(move || {
+                let code = format!("import {{ Channel }} from \"channels\"\nimport {{ Group, sleep }} from \"tasks\"\nconst group = new Group()\n{way}\n");
+                let mut child = amy(&format!("waits_{name}"), &code).stdout(Stdio::piped()).spawn().unwrap();
+                let (said, hear) = std::sync::mpsc::channel();
+                let mut output = BufReader::new(child.stdout.take().unwrap());
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    output.read_line(&mut line).unwrap();
+                    said.send(line)
+                });
+                let line = hear.recv_timeout(std::time::Duration::from_secs(60));
+                child.kill().unwrap();
+                child.wait().unwrap();
+                assert_eq!(line.as_deref(), Ok("here\n"), "{name}");
+            });
+        }
+    });
 }
 
 /// Errors go somewhere else, and after what was printed before them.

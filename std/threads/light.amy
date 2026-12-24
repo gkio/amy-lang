@@ -833,8 +833,10 @@ function sleepLight(light: Ptr<Light>) {
     // Whoever starts a task puts it down first and then asks who looks or sleeps. This says that it sleeps first, and then
     // looks for tasks once more. So one of the two sees the other.
     light[0].looking = false;
-    amy_add(__address(lights[0].sleeping), 1);
     amy_add(__address(lights[0].looking), -1);
+    // This can take as long as nobody reads it, so meanwhile nobody may count on this thread.
+    flush();
+    amy_add(__address(lights[0].sleeping), 1);
     // The last one to sleep always gets this, unless the watcher has it, which gives it back.
     const guards = guard(lights);
     lock(light);
@@ -1049,6 +1051,7 @@ function waitAsThread(me: Ptr<Worker>, wait: i64) {
   unsafe {
     const lights = useLights(me);
     const pool = me[0].pool;
+    flush();
     hold(pool);
     me[0].resting = lights[0].waiting;
     lights[0].waiting = me;

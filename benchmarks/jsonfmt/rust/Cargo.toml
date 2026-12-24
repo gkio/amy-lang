@@ -1,0 +1,20 @@
+[package]
+name = "jsonfmt-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = "1"
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+sonic-rs = "=0.5.12"
+simdutf8 = "0.1.5"
+jsonxf = { git = "https://github.com/gamache/jsonxf", rev = "ab914dc7ed9dfaa642a37b316211328626dbef0c" }
+jjpwrgem-parse = { git = "https://github.com/20jasper/JJPWRGEM", rev = "25b7d5e77e47d6804c8206dc50bfaa925e9b1cf4" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

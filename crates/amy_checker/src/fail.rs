@@ -144,10 +144,6 @@ impl Checker<'_> {
     /// A call of a function that can fail.
     pub(super) fn check_call(&mut self, call: E, name: Name) -> Res<E> {
         let (ty, span) = (call.ty, call.span);
-        if CANNOT_FAIL.contains(&name.text()) {
-            // Reported where it is declared.
-            return Ok(call);
-        }
         if !self.f.marked {
             self.mistake(span, format!("`{name}` can fail; write `try` before the expression"))?;
         }

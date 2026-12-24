@@ -1,0 +1,137 @@
+//! Changes the spaces between the parts of a JSON text and nothing else: keys stay in their order, also those that occur
+//! twice, and texts and numbers stay as they were written.
+import { AHEAD, indexOf, isPlain } from "./index"
+import { DEEPEST, byteAt } from "./scan"
+import { Formatted, SPARE, copyPart, memory, startLine } from "./write"
+import { wrap } from "./wrap"
+
+/// Every entry on a line of its own, two spaces further to the right than what contains it.
+export function expand(text: string): Formatted throws {
+  let closers: u8[] = []
+  const done = expandPart(text, 0, text.length, mut closers)
+  if (done != null && closers.length == 0) return done
+  // The other layout looks at one part after the other, and says what is wrong with the first that is.
+  try wrap(text, 80, false)
+  panic("one layout accepts this text and the other does not")
+}
+
+/// The same for a part of the text, or `null` if something is wrong. It starts at 0 or at a comma, and ends there or in
+/// front of one, both between two entries. `closers` has 0 and what ends each object and array around the start, and then
+/// those around the end.
+export function expandPart(text: string, start: i64, size: i64, mut closers: u8[]): Formatted | null {
+  const bytes = text.bytes()
+  unsafe {
+    const from = size == 0 ? null : __address(bytes[0])
+    let done = memory()
+    let room = done.grow(size - start + SPARE)
+    let out = done.bytes
+    let length = 0
+    let index = indexOf(start, size)
+    const places = index.places
+    let next = 0
+    // What ends the innermost one around the next place. `closers` has the others.
+    closers.reserve(64)
+    let closer = closers.pop() ?? 0
+    const comma = start > 0 ? start : -1
+    while (true) {
+      if (index.count - next < AHEAD) {
+        index.fill(from, next)
+        if (index.wrong) return null
+        next = 0
+      }
+      // Here starts a value.
+      const at = places[next]
+      const first = byteAt(from, size, at)
+      next += 1
+      if (first == "\"") {
+        const end = places[next] + 1
+        next += 1
+        copyPart(from, size, at, end - at, __address(out[length]))
+        length += end - at
+      } else if (first == "{" || first == "[") {
+        if (closers.length == DEEPEST) return null
+        out[length] = first
+        // In ASCII, `}` is two after `{`, and `]` two after `[`.
+        if (byteAt(from, size, places[next]) != first + 2) {
+          closers.push(closer)
+          closer = first + 2
+          length += 1
+          const wanted = length + closers.length * 2 + size - at + SPARE
+          if (wanted > room) { room = done.grow(wanted); out = done.bytes }
+          startLine(__address(out[length]), closers.length)
+          length += 1 + closers.length * 2
+          if (closer == "}") {
+            const written = copyKey(from, size, __address(places[next]), __address(out[length]))
+            if (written == 0) return null
+            length += written
+            next += 3
+          }
+          continue
+        }
+        out[length + 1] = first + 2
+        length += 2
+        next += 1
+      } else if (at == comma) next -= 1
+      else {
+        const end = places[next]
+        next += (byteAt(from, size, end) <= " ") as i64
+        // What comes next does not wait for this.
+        if (!isPlain(from, size, at, end)) return null
+        copyPart(from, size, at, end - at, __address(out[length]))
+        length += end - at
+      }
+      // Here ended one.
+      while (true) {
+        if (index.count - next < AHEAD) {
+          index.fill(from, next)
+          if (index.wrong) return null
+          next = 0
+        }
+        const at = places[next]
+        next += 1
+        if (closer == 0 || at >= size) {
+          if (at < size) return null
+          if (closer == 0) { out[length] = 10; length += 1 } else closers.push(closer)
+          done.length = length
+          return done
+        }
+        const byte = from[at]
+        // There is always room for the rest of the part and the spare bytes. So only lines, which add something, look for it.
+        const wanted = length + closers.length * 2 + size - at + SPARE
+        if (wanted > room) { room = done.grow(wanted); out = done.bytes }
+        if (byte == ",") {
+          out[length] = byte
+          startLine(__address(out[length + 1]), closers.length)
+          length += 2 + closers.length * 2
+          if (closer == "}") {
+            const written = copyKey(from, size, __address(places[next]), __address(out[length]))
+            if (written == 0) return null
+            length += written
+            next += 3
+          }
+          break
+        }
+        if (byte != closer) return null
+        closer = closers.pop() ?? 0
+        startLine(__address(out[length]), closers.length)
+        length += 1 + closers.length * 2
+        out[length] = byte
+        length += 1
+      }
+    }
+  }
+}
+
+/// Copies the key at the first of these places and writes a colon and a space after it. Returns how many bytes that are,
+/// or 0 if there is no key with a colon.
+function copyKey(from: Ptr<u8>, size: i64, places: Ptr<i64>, to: Ptr<u8>): i64 {
+  unsafe {
+    const start = places[0]
+    const length = places[1] + 1 - start
+    if (byteAt(from, size, start) != "\"" || byteAt(from, size, places[2]) != ":") return 0
+    copyPart(from, size, start, length, to)
+    to[length] = ":"
+    to[length + 1] = " "
+    return length + 2
+  }
+}

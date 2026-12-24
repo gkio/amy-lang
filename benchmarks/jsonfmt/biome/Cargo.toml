@@ -1,0 +1,21 @@
+[package]
+name = "biome-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The allocator is that of the command.
+[dependencies]
+biome_formatter = { git = "https://github.com/biomejs/biome", rev = "fe187124fb362f8e52a74609199a9f3b736f55ec" }
+biome_json_formatter = { git = "https://github.com/biomejs/biome", rev = "fe187124fb362f8e52a74609199a9f3b736f55ec" }
+biome_json_parser = { git = "https://github.com/biomejs/biome", rev = "fe187124fb362f8e52a74609199a9f3b736f55ec" }
+simdutf8 = "0.1.5"
+tikv-jemallocator = "0.7.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

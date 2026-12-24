@@ -1,4 +1,4 @@
-import { Group } from "tasks";
+import { checkCancelled, Group } from "tasks";
 
 function sum(items: i64[]): i64 {
   let all = 0;
@@ -139,6 +139,13 @@ print(try twice(() => try check(3)) catch 0);
   print(longer.join());
 }
 
+// A task that never ends by itself has no result, and nobody has to say so.
+try {
+  const group = new Group();
+  try group.task(() => { while (true) try checkCancelled(); });
+  try group.cancel();
+} catch (e) { print(e.code); }
+
 //= 15
 //= [b, a, c, 3]
 //= [12, 6, 0, 5]
@@ -152,3 +159,4 @@ print(try twice(() => try check(3)) catch 0);
 //= 42
 //= 0
 //= [a, b, c]
+//= CANCELLED

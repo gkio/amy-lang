@@ -1,0 +1,50 @@
+// What the compiler offers for questions about 64 bytes at once, compared with asking for each byte.
+extern function amy_same(text: Ptr<u8>, byte: u8): u64
+extern function amy_marks(text: Ptr<u8>, bits: u8, a: u8, b: u8, c: u8, d: u8): u64
+extern function amy_between(text: Ptr<u8>, first: u8, last: u8): u64
+
+let bytes: u8[] = []
+for (let i = 0; i < 256 + 64; i++) bytes.push((i * 7) as u8)
+
+let wrong = 0
+let found = 0
+for (let start = 0; start < 256; start++) {
+  let masks: u64[] = []
+  unsafe {
+    const text = __address(bytes[start])
+    masks.push(amy_same(text, "\""))
+    masks.push(amy_same(text, 0))
+    masks.push(amy_same(text, 255))
+    masks.push(amy_marks(text, 32, "{", "}", ",", ":"))
+    masks.push(amy_marks(text, 0, " ", "\n", "\r", "\t"))
+    masks.push(amy_marks(text, 0, "f", "r", "t", "t"))
+    masks.push(amy_between(text, "0", "9"))
+    masks.push(amy_between(text, 128, 31))
+    masks.push(amy_between(text, 128, 255))
+  }
+  for (let i = 0; i < 64; i++) {
+    const byte = bytes[start + i]
+    const set = byte | 32
+    const answers = [
+      byte == "\"",
+      byte == 0,
+      byte == 255,
+      set == "{" || set == "}" || set == "," || set == ":",
+      byte == " " || byte == "\n" || byte == "\r" || byte == "\t",
+      byte == "f" || byte == "r" || byte == "t",
+      byte >= "0" && byte <= "9",
+      byte >= 128 || byte <= 31,
+      byte >= 128,
+    ]
+    for (let k = 0; k < answers.length; k++) {
+      const bit = (masks[k] >> (i as u64) & 1) == 1
+      if (bit != answers[k]) wrong += 1
+      if (bit) found += 1
+    }
+  }
+}
+print(wrong)
+//= 0
+// 64 times one for each byte that is meant: 1, 1, 1, 8, 4, 3, 10, 160 and 128.
+print(found == 64 * (1 + 1 + 1 + 8 + 4 + 3 + 10 + 160 + 128))
+//= true

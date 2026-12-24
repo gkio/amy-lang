@@ -74,20 +74,41 @@ impl<'a> Image<'a> {
 
     fn elf(bytes: &'a [u8]) -> Option<Image<'a>> {
         let mut image = Image::default();
+        let relocatable = number(bytes, 0x10, 2)? == 1;
         let (table, entry) = (number(bytes, 0x28, 8)? as usize, number(bytes, 0x3a, 2)? as usize);
         let (count, names) = (number(bytes, 0x3c, 2)? as usize, number(bytes, 0x3e, 2)? as usize);
-        let header = |i: usize| part(bytes, table.checked_add(i.checked_mul(entry)?)?, 64);
+        let header_of = |i: usize| part(bytes, table.checked_add(i.checked_mul(entry)?)?, 64);
         let content = |header: &[u8]| part(bytes, number(header, 24, 8)? as usize, number(header, 32, 8)? as usize);
-        let names = content(header(names)?)?;
-        for i in 0..count {
-            let header = header(i)?;
+        let names = content(header_of(names)?)?;
+        for section in 0..count {
+            let header = header_of(section)?;
             let name = text(names, size_at(header, 0)?)?;
             if let Some(name) = name.strip_prefix('.').filter(|name| name.starts_with("debug_")) {
                 // The linker would have to be told to compress it.
-                image.section(name, content(header)?.into());
+                let mut bytes = Cow::from(content(header)?);
+                // In an object file, other sections say which numbers the linker writes into this one.
+                for i in (0..count).filter(|_| relocatable) {
+                    let relocations = header_of(i)?;
+                    if (size_at(relocations, 4)?, size_at(relocations, 44)?) != (4, section) {
+                        continue;
+                    }
+                    let symbols = content(header_of(size_at(relocations, 40)?)?)?.as_chunks::<24>().0;
+                    for relocation in content(relocations)?.as_chunks::<24>().0 {
+                        let (at, symbol) = (number(relocation, 0, 8)? as usize, symbols.get(size_at(relocation, 12)?)?);
+                        // Whole addresses and halves of them, on x86 and Arm.
+                        let size = match size_at(relocation, 8)? {
+                            1 | 257 => 8,
+                            10 | 258 => 4,
+                            _ => continue,
+                        };
+                        let sum = number(symbol, 8, 8)?.wrapping_add(number(relocation, 16, 8)?);
+                        bytes.to_mut().get_mut(at..at.checked_add(size)?)?.copy_from_slice(&sum.to_le_bytes()[..size]);
+                    }
+                }
+                image.section(name, bytes);
             }
             if name == ".symtab" {
-                let texts = content(self::part(bytes, table.checked_add(size_at(header, 40)?.checked_mul(entry)?)?, 64)?)?;
+                let texts = content(header_of(size_at(header, 40)?)?)?;
                 for symbol in content(header)?.as_chunks::<24>().0 {
                     let (name, at) = (text(texts, size_at(symbol, 0)?)?, number(symbol, 8, 8)?);
                     if name == "main" {
@@ -100,7 +121,7 @@ impl<'a> Image<'a> {
                 image.functions.sort_unstable();
             }
         }
-        (image.main != 0).then_some(image)
+        (image.main != 0 || relocatable).then_some(image)
     }
 
     fn mach(bytes: &'a [u8]) -> Option<Image<'a>> {
