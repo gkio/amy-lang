@@ -288,7 +288,7 @@ impl Loader {
         for import in &module.imports {
             self.import(import, path.parent().unwrap_or(Path::new("")), false)?;
         }
-        for name in unnamed(&module, text, false) {
+        for name in unnamed(&module, text, false, true) {
             self.standard(name, Span::default())?;
         }
         Ok(self.modules[library..].to_vec())
@@ -314,7 +314,7 @@ impl Loader {
             (None, name) if name.contains('/') => None,
             (None, name) => *self.loaded.get(&standard_key(name))?,
         });
-        let unnamed = unnamed(&module, text, false).map(|name| *self.loaded.get(&standard_key(name))?);
+        let unnamed = unnamed(&module, text, false, true).map(|name| *self.loaded.get(&standard_key(name))?);
         let imports = named.chain(unnamed).collect::<Option<_>>()?;
         Some(Ok(Loaded { module: module.into(), imports, source, standard: false }))
     }
@@ -413,7 +413,7 @@ impl Loader {
                 imported => imported?,
             });
         }
-        for name in unnamed(&module, source.text, standard) {
+        for name in unnamed(&module, source.text, standard, self.open.is_some()) {
             imports.push(self.standard(name, Span::default())?);
         }
         self.modules.push(Loaded { module: module.into(), imports, source, standard });
@@ -435,9 +435,9 @@ impl Loader {
 }
 
 /// The standard modules that a file needs without naming them.
-fn unnamed(module: &Module, text: &str, standard: bool) -> impl Iterator<Item = &'static str> {
-    // A method has no name to import.
-    let maps = !standard && text.contains(".parallelMap");
+fn unnamed(module: &Module, text: &str, standard: bool, in_editor: bool) -> impl Iterator<Item = &'static str> {
+    // A method has no name to import. An editor offers it before anybody has written it.
+    let maps = !standard && (in_editor || text.contains(".parallelMap"));
     // C may call a function on any thread.
     let for_c = |p: &Param| p.ty.is_some_and(|t| matches!(t.kind, TyKind::ForC(..)));
     let calls_back = module.funcs.iter().any(|f| f.params.iter().any(for_c));
@@ -510,6 +510,9 @@ pub fn clang(mode: Mode) -> Command {
     if cfg!(target_os = "macos") {
         // Of its own, the table of calls would take at least 16 KB.
         clang.arg("-Wl,-rename_section,__LLVM_STACKMAPS,__llvm_stackmaps,__DATA_CONST,__stackmaps");
+        // Apple's version of LLVM moves what a program has several times into functions of their own, also out of the
+        // busiest loops. Reading JSON took up to a quarter longer.
+        clang.args(["-mllvm", "-enable-machine-outliner=never"]);
     }
     if cfg!(target_os = "linux") {
         // LLVM's table of calls has addresses in it. Each start would have to adjust them in a program that can be

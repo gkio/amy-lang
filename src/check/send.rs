@@ -16,9 +16,10 @@ enum Way {
 }
 use Way::*;
 
-/// What happens to a value of each type argument of `parallelMap`, and of the methods that start a task. The types of
-/// functions come last.
+/// What happens to a value of each type argument of `parallelMap`, of `Server.answer`, and of the methods that start a
+/// task. The types of functions come last.
 const MAP_WAYS: &[Way] = &[Shared, Moved, Moved, Shared];
+const ANSWER_WAYS: &[Way] = &[Moved, Shared];
 const TASK_WAYS: &[Way] = &[Moved, Moved, Moved, Moved];
 
 impl Checker<'_> {
@@ -29,6 +30,7 @@ impl Checker<'_> {
             Some(Work::Starts) => TASK_WAYS,
             _ if !self.modules[module].standard => return Ok(()),
             _ if func.name.text() == "parallelMap" => MAP_WAYS,
+            _ if func.name.text() == "answer" => ANSWER_WAYS,
             _ if func.name.text() == "atEnd" => TASK_WAYS,
             _ => return Ok(()),
         };
@@ -40,7 +42,7 @@ impl Checker<'_> {
                 return Err(Diag::new(span, msg));
             }
             if let T::Closure(id, _) = *self.types.kind(*t) {
-                self.check_captures(id, *t, *way, span)?;
+                self.check_captures(id, *t, *way, ways, span)?;
             } else if let Some(why) = self.stays(*t, *way, &mut HashSet::new()) {
                 return Err(Diag::new(span, format!("{} cannot go to another thread: {why}", self.show(*t))));
             }
@@ -49,8 +51,9 @@ impl Checker<'_> {
     }
 
     /// Checks what a function that other threads run uses from around it.
-    fn check_captures(&mut self, id: usize, t: Ty, way: Way, start: Span) -> Res<()> {
+    fn check_captures(&mut self, id: usize, t: Ty, way: Way, ways: &[Way], start: Span) -> Res<()> {
         let fields = self.shapes.fields[&t].clone();
+        let advice = if ways == ANSWER_WAYS { "send what changes through a channel" } else { "return a value and combine the results" };
         for (i, (_, ty)) in fields.iter().enumerate() {
             let (name, changed) = self.closures[id].captured[i];
             if let (Shared, Some(change)) = (way, changed) {
@@ -58,7 +61,7 @@ impl Checker<'_> {
                     T::Mut(inner) if matches!(self.types.kind(inner), T::Closure(..)) => format!("`{name}` changes a variable, which it cannot do here"),
                     _ => format!("`{name}` cannot change here"),
                 };
-                let msg = format!("{what}, because several threads run this function at once; return a value and combine the results");
+                let msg = format!("{what}, because several threads run this function at once; {advice}");
                 return Err(Diag { note: Some((start, "they are started here")), ..Diag::new(change, msg) });
             }
             if let Some(why) = self.stays(*ty, way, &mut HashSet::new()) {

@@ -2,7 +2,7 @@
 //!
 //! A channel holds a limited number of values. A task that sends more than that waits until the other end has taken one,
 //! so a fast sender never fills the memory with what a slow receiver has not looked at.
-import { cancellation, usePool, Worker } from "threads/pool";
+import { cancellation, shouldStop, usePool, Worker } from "threads/pool";
 import { CLOSED, DONE, claim, finishWait, holdShortly, releaseShortly, resume, startWait, takeTurn } from "threads/light";
 
 /// The end that receives. The other ends come from `sender()`:
@@ -252,4 +252,5 @@ function leave<T>(shared: Ptr<Shared<T>>) {
   }
 }
 
-function closed(): Error { return new Error("nobody receives what this channel sends", "CLOSED"); }
+/// Why nobody receives any more. If this task is cancelled, that is why: others of its group end as well.
+function closed(): Error { return shouldStop() ? cancellation() : new Error("nobody receives what this channel sends", "CLOSED"); }

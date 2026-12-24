@@ -1,0 +1,18 @@
+// Texts are compared in blocks that depend on the length, so each length and each place of a difference counts.
+let wrong = 0;
+for (let length = 0; length <= 40; length++) {
+  let text = "";
+  for (let i = 0; i < length; i++) text.push(`${i % 10}`);
+  let places: Map<string, i64> = Map.new();
+  places.set(text, -1);
+  if (text != text.clone() || places.get(text.clone()) == null) wrong++;
+  for (let i = 0; i < length; i++) {
+    const other = `${text.slice(0, i)}x${text.slice(i + 1, length)}`;
+    if (other == text || places.has(other)) wrong++;
+    places.set(other, i);
+    if (!`--${other}--`.includes(other) || `--${text}--`.includes(other)) wrong++;
+  }
+  if (places.size != length + 1) wrong++;
+}
+print(wrong);
+//= 0

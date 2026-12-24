@@ -3,12 +3,14 @@
 //! It is made for programs that read it, such as coding agents. Each command prints one JSON object of a bounded size
 //! and keeps the rest, so that more questions need no new run. `docs/profiler.md` explains it, and `help.rs` is what
 //! all names and numbers are defined by.
+mod check;
 mod collect;
 mod compare;
 mod compile;
 mod diff;
 mod dwarf;
 mod export;
+mod grow;
 mod help;
 mod object;
 pub mod phases;
@@ -22,7 +24,8 @@ mod store;
 mod system;
 mod tables;
 
-use collect::{Collect, Output};
+use collect::{Collect, Input, Output};
+use recording::Recording;
 use serde_json::{Value, json};
 use show::Question;
 use std::path::PathBuf;
@@ -63,12 +66,16 @@ impl Failure {
 /// How many rows a table shows unless someone asks for more.
 const LIMIT: usize = 10;
 
+const TRIAL: &[&str] = &["--runs", "--threshold", "--timeout", "--stdin"];
+
 const FLAGS: &[(&str, &[&str])] = &[
     ("run", &["--collect", "--repeat", "--timeout", "--stdout", "--report"]),
     ("build", &[]),
     ("show", &["--focus", "--limit", "--offset", "--sort", "--match"]),
     ("diff", &["--limit"]),
-    ("compare", &["--runs", "--threshold", "--timeout", "--stdin"]),
+    ("check", TRIAL),
+    ("compare", TRIAL),
+    ("grow", &["--times", "--timeout", "--stdin"]),
     ("export", &[]),
     ("help", &[]),
 ];
@@ -161,18 +168,20 @@ pub fn main(args: &[&str]) -> ExitCode {
             let format = export::export(&recording, file)?;
             Ok(json!({ "schema": help::SCHEMA, "kind": "export", "status": "ok", "run": recording.info["run"], "path": file, "format": format }))
         }
-        "compare" => {
+        "compare" | "check" => {
             let trial = compare::Trial {
                 programs: args.two()?,
                 args: args.program,
                 runs: args.number("--runs", 15.0, 200.0)?.max(5.0) as usize,
                 threshold: args.number("--threshold", 2.0, 100.0)? / 100.0,
                 limit: Duration::from_secs_f64(args.number("--timeout", 60.0, 86400.0)?),
-                input: args.get("--stdin"),
+                input: args.get("--stdin").map_or(Input::Nothing, Input::File),
+                early: command == "check",
             };
-            compare::compare(&trial).map(|(_, said)| said)
+            if trial.early { check::check(&trial, &amy) } else { compare::compare(&trial).map(|(_, said)| said) }
         }
-        _ => Err(Failure::usage(format!("there is no command {command:?}; there are run, build, show, diff, compare, export and help"))),
+        "grow" => grow(&args, &amy),
+        _ => Err(Failure::usage(format!("there is no command {command:?}; there are run, build, show, check, grow, diff, compare, export and help"))),
     });
     let mut said = result.unwrap_or_else(|failure| said_of(&failure, &amy));
     if said["kind"] != "help" {
@@ -233,7 +242,7 @@ fn run(args: &Arguments, amy: &str) -> Result<Value, Failure> {
         store::save(&folder, &recording)?;
         return Ok(report::overview(&recording, amy));
     }
-    let ran = collect::run(&built, args.program, collect, limit, &output, &folder.join("raw"))?;
+    let ran = collect::run(&built, args.program, collect, limit, Input::Shared, &output, &folder.join("raw"))?;
     let recording = report::recording(&run, &built, &ran)?;
     store::save(&folder, &recording)?;
     let said = report::overview(&recording, amy);
@@ -246,9 +255,41 @@ fn run(args: &Arguments, amy: &str) -> Result<Value, Failure> {
     Ok(json!({ "mirror": status }))
 }
 
+/// Runs a program once to look at it, and keeps what was seen, but not what it printed.
+fn record(program: &str, args: &[&str], collect: Collect, limit: Duration, input: Input) -> Result<Recording, Failure> {
+    let built = collect::build(program, collect)?;
+    let (name, folder) = store::create(program)?;
+    let output = Output::Nowhere;
+    let ran = collect::run(&built, args, collect, limit, input, &output, &folder.join("raw"))?;
+    let recording = report::recording(&report::Run { name: &name, program, args, collect, limit, output: &output }, &built, &ran)?;
+    store::save(&folder, &recording)?;
+    Ok(recording)
+}
+
+fn grow(args: &Arguments, amy: &str) -> Result<Value, Failure> {
+    let program = args.one("program")?;
+    let sets: Vec<&[&str]> = args.program.split(|arg| *arg == "--").collect();
+    let files: Vec<Input> = args.flags.iter().filter(|(name, _)| *name == "--stdin").map(|(_, path)| Input::File(path)).collect();
+    let two = || Failure { hint: "grow FILE.amy -- small.txt -- large.txt, or --stdin small.txt --stdin large.txt".into(), ..Failure::usage("it takes two inputs, a small and a large one") };
+    let sizes = grow::Sizes {
+        program,
+        args: match sets[..] { [same] => [same; 2], [small, large] => [small, large], _ => return Err(two()) },
+        inputs: match files[..] { [] => [Input::Nothing; 2], [same] => [same; 2], [small, large] => [small, large], _ => return Err(two()) },
+        times: args.get("--times").map(|_| args.number("--times", 0.0, 1e9)).transpose()?,
+        limit: Duration::from_secs_f64(args.number("--timeout", 60.0, 86400.0)?),
+    };
+    if sizes.args[0] == sizes.args[1] && sizes.inputs[0] == sizes.inputs[1] {
+        return Err(two());
+    }
+    if sizes.times.is_some_and(|times| times < 1.1) {
+        return Err(Failure::usage("--times says how many times as large the second input is, at least 1.1"));
+    }
+    grow::grow(&sizes, amy)
+}
+
 /// These come first, in this order, so that whoever reads knows what the rest is about. The others are sorted.
 const FIRST: &[&str] = &[
-    "schema", "kind", "id", "run", "status", "message", "hint", "verdict", "decided_by", "base", "candidate", "a", "b", "program", "collect", "run_cache", "start_with", "commands", "target", "repeated", "build", "improved", "worse", "metrics", "cpu_share", "findings", "more_findings", "blind_spots", "focus", "row", "finding", "operation", "function",
+    "schema", "kind", "id", "run", "status", "message", "hint", "verdict", "decided_by", "meaning", "work", "input", "small", "large", "base", "candidate", "a", "b", "program", "collect", "run_cache", "start_with", "commands", "target", "repeated", "build", "improved", "worse", "changed", "metrics", "cpu_share", "findings", "more_findings", "blind_spots", "focus", "row", "finding", "operation", "function",
     "metric", "value", "of", "ratio", "share", "share_95", "samples", "requested_by", "via", "done_in", "called_from", "at", "why", "argv",
 ];
 

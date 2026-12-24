@@ -730,7 +730,7 @@ let total = 0
 
 Numbers that a task only reads are copied when it starts, so the `i` of a loop is the one from its round. A task that is
 to own something gets it as an argument: `group.run(own => use(own), text)`. Values with an address in them that Amy knows
-nothing about, such as `Ptr<T>` or a server, cannot go to another thread.
+nothing about, such as `Ptr<T>`, cannot go to another thread.
 
 ### Light tasks
 
@@ -764,10 +764,15 @@ or from the top level, where it keeps the thread waiting. These let others go on
 - `join`, and the end of a group
 - `sleep(milliseconds)` from `"tasks"`
 
-Everything else keeps the thread: calculating, `readFile`, C functions, and `print` if nobody reads what was printed. Nothing interrupts a task that calculates, so use `run` or `thread` for that.
+Everything else keeps the thread: calculating, `readFile`, C functions, and `print` if nobody reads what was printed.
+Nothing interrupts a task that calculates. Tasks of the other threads go on, but as many such tasks as there are threads
+keep all others waiting. If something takes long, start it with `group.thread` and join it, which leaves the thread to
+others. `group.run` is not enough for that: if no thread is free, whoever joins calculates.
 
-A light task has a stack of 256 KiB, of which only what it used takes memory. One that needs more ends the program, as
-with any other thread. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library
+A light task has a stack of 256 KiB, of which only what it used takes memory: a waiting one needs about 17 KB on macOS and
+5 KB on Linux. One that needs more than 256 KiB ends the program, as with any other thread. So does starting more than the
+system has room for. Linux allows about half as many waiting tasks as `/proc/sys/vm/max_map_count` says, which is 32,000
+or 500,000 on most computers. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library
 that keeps something for each thread does.
 
 ### Channels
@@ -1100,25 +1105,37 @@ On Linux, building a program that calls `Audio.open` needs the package `libasoun
 ```ts
 import { serve } from "http"
 
-let server = try serve(8080)
-while (true) {
-  const request = server.next()
+const server = try serve(8080)
+try server.answer(request => {
   const name = request.header("x-name") ?? "you"
-  if (request.path() == "/hello") server.respond(request, `Hello ${name}`)
-  else server.respond(request, "Not found", 404)
-}
+  if (request.path() == "/hello") return { body: `Hello ${name}` }
+  return { body: "Not found", status: 404 }
+})
 ```
 
 | | |
 | --- | --- |
 | `serve(port, address = "127.0.0.1")` | a server; fails if it cannot listen there, with `EADDRINUSE` if the port is taken; `"0.0.0.0"` lets other computers connect |
+| `server.answer(handler)` | answers every request with what `handler` returns for it, many at the same time |
 | `server.next()` | waits for the next request from any connection |
 | `server.respond(request, body, status = 200, type = "text/plain; charset=utf-8")` | answers it |
 | `request.method()`, `.path()`, `.query()`, `.body()` | borrow parts of the request, as they were sent |
 | `request.header(name)` | the value of a header, or `null` |
 
-One thread serves all connections and keeps them open between requests. A request that gets no answer
-before the next call of `next` is answered with status 500. The server refuses malformed requests, bodies
+There are two ways to answer, and a program uses one of them:
+
+- **`answer` serves many requests at the same time.** Each connection has a [light task](#light-tasks), so a handler
+  that waits, for example for another server, keeps nobody else waiting. The rules for tasks hold: handlers can read
+  what is around them but not change it, and tell another task through a channel instead. A handler returns
+  `body` and, if they are not `200` and plain text, `status` and `type`. If it fails, the error is printed and the
+  answer has the status 500. `answer` goes on until the group of its task is cancelled. Then it finishes the answers that
+  handlers are busy with, and closes the connections.
+- **`next` and `respond` handle one request after the other**, on one thread for all connections. The program can keep
+  what it knows in ordinary variables, but nobody else gets an answer meanwhile. A request that gets no answer before
+  the next call of `next` is answered with status 500.
+
+Either way, connections stay open between requests, and the answers on one of them have the order of its requests. If
+there are too many open files, new connections wait until others end. The server refuses malformed requests, bodies
 over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. It does not have time limits, other
 headers in answers or HTTPS yet, so do not put it on the internet without another server in front.
 
@@ -1189,7 +1206,6 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 ## Not implemented
 
 These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
-destructuring, `finally`, tasks without a group, waiting for one of several channels, an HTTP server with several
-threads, HTTP requests to others, regular expressions, a formatter and a package manager.
+destructuring, `finally`, tasks without a group, waiting for one of several channels, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

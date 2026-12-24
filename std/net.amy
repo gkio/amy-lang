@@ -40,9 +40,9 @@ export function connectTo(port: i64, address: string = "127.0.0.1"): Socket thro
       let other: u8[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
       while (true) {
         const seen = signalsOf(side);
-        // Only a connection has another end. Without one, sending and receiving say why not: it takes time, or failed.
+        // Only a connection has another end. Without one, receiving says why not: it takes time, or failed. Only one call
+        // can ask, because on Linux that takes the error away, and the next one sees an ordinary end.
         if (getpeername(file, other._items, mut size) == 0) break;
-        send(file, other._items, 0, 0);
         // MSG_PEEK: if it is connected by now, whatever has arrived stays there.
         if (recv(file, other._items, 1, 2) >= 0) break;
         if (!mustWait(lastError())) throw systemError("cannot connect to", name);

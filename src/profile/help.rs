@@ -90,7 +90,12 @@ pub const METRICS: &[(&str, &str, &str, &str)] = &[
     ("shared_by", "count", EXACT, "How many threads, one after the other, the numbers of a row are of. After the first 256, new ones go on with the row of one that ended."),
     ("runs", "count", EXACT, "How often a function was entered or a loop went round, with `--collect counts`. How often a phase ran. In `repeated`, how often the program ran."),
     ("first_run_ms", "ms", EXACT, "How long the first run of each program took, which does not count. If only that one is slow, the program keeps something between runs."),
-    ("ratio", "ratio", DERIVED, "value / what `of` names."),
+    ("ratio", "ratio", DERIVED, "value / what `of` names. In `input` of `grow`: how many times as large the second input was."),
+    ("small", "", EXACT, "In `grow`: the number in the run with the small input. The name of that run at the top."),
+    ("large", "", EXACT, "In `grow`: the number in the run with the large input. The name of that run at the top."),
+    ("grew", "ratio", DERIVED, "In `grow`: value / small."),
+    ("power", "", DERIVED, "In `grow`: how a number follows the input. 0: not at all, 1: in proportion, 2: with its square, so ten times the input makes it a hundred times as much. ln(grew) / ln(ratio of the inputs)."),
+    ("share_at_10x", "ratio", DERIVED, "In `grow`: what `share` would be with ten times the large input, if all goes on to grow like this."),
     ("self_ms", "ms", SAMPLED, "Processor time in the function itself, without what it calls. For a phase, wall time without the phases inside."),
     ("total_ms", "ms", SAMPLED, "The same with everything it calls. Rows overlap, so these do not add up. For a phase, wall time."),
     ("other_ms", "ms", DERIVED, "elapsed_ms without the steps that are not inside others: starting threads and writing files."),
@@ -309,6 +314,7 @@ const FINDINGS: &[(&str, &str)] = &[
     ("moves", "bytes that moved because something grew"),
     ("copies", "bytes copied at one place"),
     ("runs", "how often a loop or function ran; says nothing of time"),
+    ("superlinear", "with `grow`: grew faster than the input. First the program's own loops and functions, the one ahead that will run most; then those of the library that no loop of the program explains"),
     ("phase", "wall time of one part of compiling"),
     ("build", "compiling took longer than the program"),
     ("ended", "the program did not end with status 0"),
@@ -325,8 +331,8 @@ pub const STATUSES: &[(&str, u8, &str)] = &[
     ("timeout", 12, "the program was stopped after --timeout seconds; the profile is what there was until then"),
     ("partial", 13, "the program ended well, but parts of the profile are missing; see blind_spots"),
     ("build-failure", 20, "the program does not compile; it did not run"),
-    ("regressed", 30, "diff or compare: the candidate is worse"),
-    ("incompatible", 31, "diff or compare: the two cannot be compared"),
+    ("regressed", 30, "diff, compare or check: the candidate is worse"),
+    ("incompatible", 31, "diff: the two cannot be compared. check: they print something else or end differently"),
 ];
 
 pub fn exit_of(status: &str) -> u8 {
@@ -361,7 +367,7 @@ pub fn help(about: Option<&str>, amy: &str) -> Result<Value, Failure> {
     match about {
         Some("all") => return Ok(all),
         None => {
-            for name in ["start_with", "commands", "collect", "reading", "encoding", "limits"] {
+            for name in ["start_with", "commands", "collect", "reading", "encoding"] {
                 said[name] = all[name].clone();
             }
             said["exit"] = STATUSES.iter().map(|(name, exit, _)| (name.to_string(), json!(exit))).collect::<serde_json::Map<_, _>>().into();
@@ -387,13 +393,15 @@ const TOPICS: &[(&str, &str)] = &[
     ("options", "the flags of run"),
     ("metrics", "every number: unit, how it was found, what it means"),
     ("findings", "kinds of findings"),
-    ("operations", "what costs are for, and what can be done about each in the program or in the language"),
+    ("operations", "what costs are for, and what to do about each"),
     ("layers", "who could change something"),
     ("statuses", "how it can end"),
     ("tables", "what `show --focus` takes"),
-    ("phases", "steps of compiling, and which are inside others"),
+    ("phases", "steps of compiling"),
     ("methods", "what exact, sampled and derived mean"),
+    ("limits", "how much fits and is kept"),
     ("this_system", "what works on this computer"),
+    ("meaning", "words that `check` and `grow` answer with"),
     ("limitations", "what cannot be seen"),
 ];
 
@@ -410,19 +418,21 @@ fn everything(amy: &str) -> Value {
         "status": "ok",
         "start_with": example("what does this program spend its time on?", &["run", "program.amy", "--", "arg1"]),
         "commands": {
-            "run": { "usage": "run [--collect time|memory|counts] [--repeat N] [--timeout SECONDS] [--stdout FILE|discard] [--report FILE] FILE.amy [-- ARGS...]", "does": "compiles the program and runs it exactly once (unless --repeat), then prints an overview. See `help options`" },
-            "build": { "usage": "build FILE.amy", "does": "compiles the program, never runs it, and says what each step cost" },
-            "show": { "usage": "show [RUN] [--focus WHAT] [--limit N] [--offset N] [--sort METRIC] [--match TEXT]", "does": "answers from what was recorded, without running anything. Without RUN, lists the runs; `latest` is the last one",
-                "focus": "a finding (F1), a row (fn3, st12), a table (see tables), the name of a function, ir:FUNCTION for its LLVM IR or asm:FUNCTION for its machine code (compiles again, 0.1 to 3 s); built_into names the callers if it has none of its own" },
-            "diff": { "usage": "diff BASE CANDIDATE [--limit N]", "does": "compares two runs of `run` or two of `build`: where something changed, not whether it got faster" },
-            "compare": { "usage": "compare A B [--runs N] [--threshold PERCENT] [--timeout SECONDS] [--stdin FILE] [-- ARGS...]", "does": "runs two programs (.amy or executables) N times each in turns, WITHOUT profiling, and says whether B is faster. Default: 15 runs (at least 5), 2 %" },
-            "export": { "usage": "export RUN FILE.pb|FILE.txt", "does": "writes the stacks of a run for pprof, Perfetto and Speedscope (.pb) or for flame graphs (.txt)" },
-            "help": { "usage": "help [TOPIC|WORD|all]", "does": "without a word, this; `help peak_live_bytes` explains one word of a report; `help all` is everything, 19 KB" },
+            "run": { "usage": "run [--collect time|memory|counts] [--repeat N] [--timeout SECONDS] [--stdout FILE|discard] [--report FILE] FILE.amy [-- ARGS...]", "does": "compiles it, runs it exactly once (unless --repeat), prints an overview. See `help options`" },
+            "build": { "usage": "build FILE.amy", "does": "what each step of compiling costs; never runs it" },
+            "show": { "usage": "show [RUN] [--focus WHAT] [--limit N] [--offset N] [--sort METRIC] [--match TEXT]", "does": "answers from what was recorded, runs nothing. Without RUN, lists the runs; `latest` is the last one",
+                "focus": "a finding (F1), a row (fn3, st12), a table (see tables), the name of a function, ir:FUNCTION or asm:FUNCTION for its LLVM IR or machine code (compiles again); built_into names the callers if it has none of its own" },
+            "check": { "usage": "check OLD.amy NEW.amy [options of compare] [-- ARGS...]", "does": "after a change: same output? faster (as `compare`)? less work? what takes the time now?" },
+            "grow": { "usage": "grow FILE.amy [--times N] [--stdin SMALL --stdin LARGE] -- SMALL ARGS -- LARGE ARGS", "does": "runs it with two sizes of input: what grows faster than the input?" },
+            "diff": { "usage": "diff BASE CANDIDATE [--limit N]", "does": "where two runs of `run` or `build` differ" },
+            "compare": { "usage": "compare A B [--runs N] [--threshold PERCENT] [--timeout SECONDS] [--stdin FILE] [-- ARGS...]", "does": "is B faster? Runs both (.amy or executables) N times in turns, WITHOUT profiling. Default: 15 runs (at least 5), 2 %" },
+            "export": { "usage": "export RUN FILE.pb|FILE.txt", "does": "stacks for pprof, Perfetto and Speedscope (.pb) or flame graphs (.txt)" },
+            "help": { "usage": "help [TOPIC|WORD|all]", "does": "`help peak_live_bytes` explains one word of a report; `help all` is everything, 27 KB" },
         },
         "collect": {
             "time": "samples about 1000 times per second of processor time, watches calls that wait, counts all allocations and records some. Costs 3 to 5 %, up to 50 % with many allocations or reads. cpu_ms is without that",
-            "memory": "records every allocation, free and copy with its call stack. Exact; programs that allocate much get 2 to 8 times slower, so its times mean little",
-            "counts": "counts exactly how often each function and loop runs. Best for programs that are too short to sample, and equal from run to run. Costs 2 % to 3 times the time",
+            "memory": "records every allocation, free and copy with its call stack. Exact, but up to 8 times slower, so its times mean little",
+            "counts": "counts exactly how often each function and loop runs: for programs too short to sample, equal from run to run. Costs 2 % to 3 times the time",
         },
         "options": {
             "--collect": "what to look at, see collect. Default: time",
@@ -437,6 +447,13 @@ fn everything(amy: &str) -> Value {
         "metrics": METRICS.iter().map(|(name, unit, method, meaning)| (name.to_string(), json!({ "unit": unit, "method": method, "means": meaning }))).collect::<serde_json::Map<_, _>>(),
         "phases": PHASES.iter().map(|step| (step.name.to_string(), json!({ "inside": step.inside, "means": step.meaning }))).collect::<serde_json::Map<_, _>>(),
         "methods": table(METHODS),
+        "meaning": {
+            "work": "In `check`: whether exact counts went down. less, more, same, mixed if some went up and others down, or unknown if a program was too slow to be counted. `changed` has those that count: runs of loops and functions, allocations, reads and writes.",
+            "meaning": "In `check`: whether time and work fit together. A change that helps for another reason than expected, or that never runs, shows here.",
+            "recorded": "In `check`: the runs it is based on, for `show` and `diff`: the old and the new program with exact counts, and the new one that `findings` are about.",
+            "input": "In `grow`: how many times as large the second input was, and what says so: the bytes that were read, or --times.",
+            "in-proportion": "In `grow`: nothing that happened 1000 times or more has a power of 1.3 or above.",
+        },
         "layers": table(LAYERS),
         "cpu_share": "Parts of cpu_ms, the largest five of each. requested_by: functions of the program, each with all that was done for it but not what other functions of the program did. done_in_layer: where the work was. operation: what it was for.",
         "findings": table(FINDINGS),

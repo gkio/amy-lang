@@ -201,6 +201,9 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
             Err(found) => implied.extend(found),
         }
     };
+    // The standard library starts threads only with functions that it passes on, and `starts_threads` knows about those.
+    let own = |e: &Extern| !modules[e.module].standard && e.name.text() == "pthread_create";
+    let starts_threads = c.starts_threads || c.externs.iter().any(own);
     let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
@@ -208,7 +211,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads: c.starts_threads })
+    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, starts_threads })
 }
 
 struct Checker<'a> {

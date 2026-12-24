@@ -131,6 +131,12 @@ array, and its caller sees that in both languages. It can also give its paramete
 only in Amy; so there, `mut` has to be written on both sides. A copy of a text cannot be told from the text. A copy of
 an array can, so arrays are never copied without being asked.
 
+**Structs travel by address, and are copied once at most.** A caller makes room for the result and for a copy of each
+struct it passes, which then belongs to the function. A variable that every `return` returns is that room from the
+start. The other side of it: a function that is not inlined knows the address of what it fills in, so LLVM keeps that in
+memory, in the caller too. Where such a call is rare and the same variable usually gets its value in another way, as with
+the digits of a float, the call gets a variable of its own.
+
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
 annotations. It keeps the rules short, and every function can be checked on its own.
@@ -227,7 +233,9 @@ others, because waking one takes about as long.
 must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
 `async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
-stacks for the next tasks.
+stacks for the next tasks. It gets them from the system 64 at a time, and those it does not keep only lose their memory,
+not their addresses. Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all
+threads of a program share one list of what addresses are for.
 
 - *Who wakes a task.* Each wait has a number. A sender, the clock, the system and whoever cancels can all try to end it.
   They exchange the number for a reason in one atomic step, which only one can do, and only that one makes the task ready.
@@ -239,10 +247,22 @@ stacks for the next tasks.
   the order in which a program without tasks would do the work, so a tree of tasks needs as many stacks as it is deep, not
   as it is wide. After 61 changes a thread looks at the clock and the sockets, and after 16 such rounds it begins with its
   oldest task, so nothing waits for ever.
-- *Sleeping.* A thread without tasks looks 40 times, says that it sleeps, looks once more, and then waits in `epoll` or
-  `kqueue`. If another one looks as well, it looks twice, unless new tasks keep coming. Otherwise idle threads take tasks that were
-  just woken, which would have gone on sooner where they were. Whoever starts a task first puts it where others look, and then asks whether somebody sleeps. So one of the two
-  sees the other. An earlier version looked before it said so. With one thread and sanitizers, that hung.
+- *Who looks when a thread is busy.* Each thread waits for its own sockets and moments, and looks at them between tasks.
+  While a task calculates, one more thread does that for it: it asks every 10 ms which threads have not looked since the
+  last time. A request next to a long calculation took as long as that, 2.35 s in a test, and takes 0.5 ms now. It also
+  hands the task that the calculating one has woken to a free thread, which takes up to 20 ms instead of all the time. While
+  all threads sleep, so does this one.
+- *Sleeping.* A thread without tasks looks 40 times if the last thing it took from another was a new task, since more often
+  follow, and else twice. Then it says that it sleeps, looks once more, and waits in `epoll` or
+  `kqueue`. Looking longer cost a web server on eight threads 3 µs more for each request, and idle threads took tasks that were
+  just woken, which would have gone on sooner where they were. Whoever starts a task first puts it where others look, and
+  then asks whether somebody sleeps. So one of the two sees the other, if a fence is between the two steps on both sides. Asking
+  with an addition of 0 instead of a fence and a read did the same, but took that number away from all other processors for each
+  task: that was 71 % of the processor time of Skynet on eight threads. An earlier version looked before it said so. With one
+  thread and sanitizers, that hung.
+- *Taking tasks from others.* A thread without tasks takes the oldest of another, and up to half of the rest for later, 32 at most.
+  All tasks from outside go to the first thread. When each got one after the other, all were awake for a little: with eight threads,
+  starting a task took three times as long. A thread that has no socket does not ask the system for news of any.
 - *Locks.* Channels and lists of tasks have locks of one number. They are held for a few instructions, and never while
   a task changes. With those of the system, eight tasks on one thread that send to one took 1.4 times as long. Whoever waits for
   one asks after twice as long each time. When they asked without a break, the lock went to another processor for almost every
@@ -251,6 +271,11 @@ stacks for the next tasks.
   takes 0.2 µs.
 - *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself
   orders nothing. A race between two tasks on one thread would be hidden otherwise.
+
+**The web server is written twice only where it waits.** `next` waits for all connections at once and keeps the state of
+each in a list. `answer` has a light task for each, so its state is in ordinary variables. Reading a request, writing an
+answer and refusing what is malformed are the same functions. `answer` sends all answers that are ready together, before it
+waits for more requests. A connection begins with room for 2 KiB, which doubles whenever a read fills it.
 
 **The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to

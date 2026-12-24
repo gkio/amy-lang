@@ -114,10 +114,17 @@ struct Inspector {
 
   /// Takes back what was written from `start` on if it is too much.
   mut _settle(start: i64) {
+    __noInline();
     // Most lines have few enough bytes, and then not more characters.
-    const fits = !this.trying || this.text.length - this.line <= LINE
-      || this.line + lengthOf(this.text.slice(this.line, this.text.length), LINE) == this.text.length;
-    if (fits && this.text.length <= BYTES) return;
+    const length = this.text.length;
+    if (length > BYTES || this.trying && length - this.line > LINE) this._count(start);
+  }
+
+  mut _count(start: i64) {
+    __noInline();
+    const length = this.text.length;
+    const fits = !this.trying || this.line + lengthOf(this.text.slice(this.line, length), LINE) == length;
+    if (fits && length <= BYTES) return;
     this.text._cut(start);
     this.full = true;
     if (!this.trying) this.text.push("… cut off");
@@ -142,7 +149,7 @@ struct Inspector {
 
   /// Comes before part `i`. On one line, `space` is between the bracket and the first.
   mut _next(i: i64, space: string) {
-    if (this.trying) { this._write(i > 0 ? ", " : space); return; }
+    if (this.trying) { if (!this.full) this.text.push(i > 0 ? ", " : space); return; }
     if (i > 0) this._write(",");
     if (!this.full) this._newLine(this.depth);
   }
@@ -195,6 +202,7 @@ struct Inspector {
 
 /// How many bytes the first `most` characters of a text have. No character has more than four.
 function lengthOf(text: string, most: i64): i64 {
+  if (text.length <= most) return text.length;
   let count = 0;
   for (let i = 0; i < text.length; i++) {
     // A byte that continues a character starts none.

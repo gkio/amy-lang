@@ -1,12 +1,12 @@
-//! Talks to a server written in Amy over plain sockets. The server runs with memory checks and has to
-//! free everything before it ends.
+//! Talks to servers written in Amy over plain sockets. They run with memory checks and have to free everything before
+//! they end. One answers requests one by one, the other one many at the same time.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const PROGRAM: &str = r#"
+const ONE_BY_ONE: &str = r#"
 import { serve } from "http";
 
 let server = try serve(0);
@@ -24,18 +24,73 @@ while (running) {
 }
 "#;
 
+const AT_ONCE: &str = r#"
+import { Channel } from "channels";
+import { exists } from "fs";
+import { serve } from "http";
+import { Group, sleep } from "tasks";
+
+function run() throws {
+  const server = try serve(0);
+  print(server.port);
+  const stops = new Channel<bool>(1);
+  const stop = stops.sender();
+  const group = new Group();
+  try group.task(own => {
+    try own.answer(request => {
+      const path = request.path();
+      if (path == "/echo") return { body: request.body().clone() };
+      if (path == "/large") return { body: "0123456789".repeat(3000000) };
+      if (path == "/none") return { body: "ignored", status: 204 };
+      if (path == "/silent") throw new Error("no answer");
+      if (path == "/quit") { try stop.send(true); return { body: "bye" }; }
+      if (path == "/busy") { while (!exists(request.query())) {} return { body: "done" }; }
+      if (path == "/sleep") { try sleep(parseInt(request.query()) ?? 0); return { body: "slept" }; }
+      const text = `${request.method()} ${path} [${request.query()}] ${request.header("x-Test") ?? "-"}`;
+      return { body: text, status: 201, type: "text/html" };
+    });
+  }, server);
+  try stops.receive();
+  try group.cancel();
+}
+
+try { try run(); } catch (error) { if (error.code != "CANCELLED") throw error; }
+"#;
+
+/// Runs each check with both servers.
+macro_rules! with_both {
+    ($($check:ident)*) => {
+        mod one_by_one { $(#[test] fn $check() { super::$check(super::Server::start(concat!("one-", stringify!($check)), super::ONE_BY_ONE)) })* }
+        mod at_once { $(#[test] fn $check() { super::$check(super::Server::start(concat!("all-", stringify!($check)), super::AT_ONCE)) })* }
+    };
+}
+
+with_both! {
+    answers_requests
+    closes_connections_when_asked
+    moves_large_bodies_for_slow_clients
+    refuses_what_others_could_understand_differently
+    rests_after_a_client_leaves_in_the_middle_of_an_answer
+    goes_on_when_there_are_too_many_connections
+    survives_damaged_requests
+}
+
 struct Server {
     process: Child,
     port: u16,
 }
 
 impl Server {
-    fn start(name: &str) -> Server {
+    fn start(name: &str, program: &str) -> Server {
+        Server::start_with(name, program, &["--sanitize"])
+    }
+
+    fn start_with(name: &str, program: &str, options: &[&str]) -> Server {
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("http-{name}"));
         std::fs::create_dir_all(&folder).unwrap();
         let (source, binary) = (folder.join("main.amy"), folder.join("main"));
-        std::fs::write(&source, PROGRAM).unwrap();
-        let built = Command::new(env!("CARGO_BIN_EXE_amy")).args(["build", "--sanitize"]).arg(&source).arg("-o").arg(&binary).output().unwrap();
+        std::fs::write(&source, program).unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_amy")).arg("build").args(options).arg(&source).arg("-o").arg(&binary).output().unwrap();
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
         // With room for few connections, so that a test can use them up.
         let mut limited = Command::new("sh");
@@ -62,6 +117,12 @@ impl Server {
         text
     }
 
+    /// Kilobytes of memory it uses.
+    fn memory(&self) -> u64 {
+        let output = Command::new("ps").args(["-o", "rss=", "-p", &self.process.id().to_string()]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().parse().unwrap()
+    }
+
     /// Seconds of processor time used so far.
     fn effort(&self) -> f64 {
         let output = Command::new("ps").args(["-o", "time=", "-p", &self.process.id().to_string()]).output().unwrap();
@@ -84,7 +145,13 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.process.kill();
-        let _ = self.process.wait();
+        let status = self.process.wait();
+        // What it said helps, if a test fails because it ended.
+        if let Some(mut errors) = self.process.stderr.take() {
+            let mut text = String::new();
+            let _ = errors.read_to_string(&mut text);
+            eprintln!("the server: {status:?}\n{text}");
+        }
     }
 }
 
@@ -106,9 +173,7 @@ fn date() -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-#[test]
-fn answers_requests() {
-    let server = Server::start("answers");
+fn answers_requests(server: Server) {
     let mut stream = BufReader::new(server.connect());
 
     let before = date();
@@ -148,9 +213,7 @@ fn answers_requests() {
     server.stop();
 }
 
-#[test]
-fn closes_connections_when_asked() {
-    let server = Server::start("closes");
+fn closes_connections_when_asked(server: Server) {
     let ending = "GET /1 HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n";
     let text = server.send(ending.as_bytes());
     assert!(text.contains("Connection: close") && text.contains("GET /1") && !text.contains("GET /2"), "{text}");
@@ -161,9 +224,7 @@ fn closes_connections_when_asked() {
     server.stop();
 }
 
-#[test]
-fn moves_large_bodies_for_slow_clients() {
-    let server = Server::start("large");
+fn moves_large_bodies_for_slow_clients(server: Server) {
     let mut slow = BufReader::new(server.connect());
     slow.get_mut().write_all(b"GET /large HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -195,9 +256,7 @@ fn moves_large_bodies_for_slow_clients() {
     server.stop();
 }
 
-#[test]
-fn refuses_what_others_could_understand_differently() {
-    let server = Server::start("refuses");
+fn refuses_what_others_could_understand_differently(server: Server) {
     let cases = [
         (400, "GET / HTTP/1.1\r\n\r\n"),
         (400, "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
@@ -240,9 +299,7 @@ fn refuses_what_others_could_understand_differently() {
     server.stop();
 }
 
-#[test]
-fn rests_after_a_client_leaves_in_the_middle_of_an_answer() {
-    let server = Server::start("rests");
+fn rests_after_a_client_leaves_in_the_middle_of_an_answer(server: Server) {
     let mut stream = server.connect();
     stream.write_all(b"GET /large HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     stream.read_exact(&mut [0; 100]).unwrap();
@@ -256,11 +313,17 @@ fn rests_after_a_client_leaves_in_the_middle_of_an_answer() {
     server.stop();
 }
 
-#[test]
-fn goes_on_when_there_are_too_many_connections() {
-    let server = Server::start("many");
+fn goes_on_when_there_are_too_many_connections(server: Server) {
     let mut first = BufReader::new(server.connect());
-    let others: Vec<TcpStream> = (0..200).map(|_| server.connect()).collect();
+    // Once the last one of these has its answer, none of them waits, and there is room for the next ones.
+    let mut others: Vec<TcpStream> = (0..60).map(|_| server.connect()).collect();
+    others[59].write_all(b"GET /last HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(read_answer(&mut BufReader::new(others[59].try_clone().unwrap())).1, "GET /last [] -");
+    others.extend((0..120).map(|_| server.connect()));
+    // Many requests at once make a server want more threads, for which there are no files either.
+    for mut stream in &others[..20] {
+        stream.write_all(b"GET /other HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    }
     for _ in 0..3 {
         first.get_mut().write_all(b"GET /first HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         assert_eq!(read_answer(&mut first).1, "GET /first [] -");
@@ -274,9 +337,7 @@ fn goes_on_when_there_are_too_many_connections() {
     server.stop();
 }
 
-#[test]
-fn survives_damaged_requests() {
-    let server = Server::start("damaged");
+fn survives_damaged_requests(server: Server) {
     let mut state = 88172645463325252u64;
     let mut below = |n: usize| {
         state ^= state << 13;
@@ -293,7 +354,9 @@ fn survives_damaged_requests() {
     ];
     let pieces = ["\r", "\n", "\r\n", "\r\n\r\n", " ", "\t", ":", "?", "0", "9", "-", ",", "\0", "\u{e9}", "/", "HTTP/1.1", "Content-Length: 3\r\n", "Host: y\r\n"];
     let mut steady = BufReader::new(server.connect());
-    for round in 0..3000 {
+    // Both servers, and the test of memory below, need a port of this computer for each connection. macOS has 16,000 and
+    // keeps each for half a minute after its end.
+    for round in 0..2000 {
         // The large answer takes a while, so it is asked for less often.
         let kinds = if round % 100 == 0 { 5 } else { 4 };
         let mut bytes = Vec::new();
@@ -332,5 +395,91 @@ fn survives_damaged_requests() {
         }
     }
     drop(steady);
+    server.stop();
+}
+
+#[test]
+fn waits_in_many_answers_at_once() {
+    let server = Server::start("waits", AT_ONCE);
+    let mut slow = BufReader::new(server.connect());
+    slow.get_mut().write_all(b"GET /sleep?700 HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let start = Instant::now();
+    let mut all: Vec<_> = (0..50).map(|_| BufReader::new(server.connect())).collect();
+    for stream in &mut all {
+        stream.get_mut().write_all(b"GET /sleep?100 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    }
+    for stream in &mut all {
+        assert_eq!(read_answer(stream).1, "slept");
+    }
+    // One after the other, they would take five seconds.
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    // On one connection, answers have the order of the requests, however long they take.
+    assert_eq!(read_answer(&mut slow).1, "slept");
+    assert_eq!(read_answer(&mut slow).1, "GET /after [] -");
+    server.stop();
+}
+
+/// A thread that calculates does not look at its connections, so another one has to. This one goes on until there is a file,
+/// which comes after all other answers.
+#[test]
+fn others_go_on_while_one_calculates() {
+    let end = Path::new(env!("CARGO_TARGET_TMPDIR")).join("http-busy-end");
+    let _ = std::fs::remove_file(&end);
+    let server = Server::start("busy", AT_ONCE);
+    let mut before: Vec<_> = (0..10).map(|_| BufReader::new(server.connect())).collect();
+    let ask = |stream: &mut BufReader<TcpStream>| {
+        stream.get_mut().write_all(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(read_answer(stream).1, "GET /a [] -");
+    };
+    before.iter_mut().for_each(ask);
+    let mut busy = BufReader::new(server.connect());
+    write!(busy.get_mut(), "GET /busy?{} HTTP/1.1\r\nHost: x\r\n\r\n", end.display()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..5 {
+        before.iter_mut().for_each(ask);
+        ask(&mut BufReader::new(server.connect()));
+    }
+    std::fs::write(&end, "").unwrap();
+    assert_eq!(read_answer(&mut busy).1, "done");
+    server.stop();
+}
+
+#[test]
+fn stops_with_connections_in_every_state() {
+    let server = Server::start("stops", AT_ONCE);
+    let send = |text: &str| {
+        let mut stream = server.connect();
+        stream.write_all(text.as_bytes()).unwrap();
+        stream
+    };
+    let streams = [
+        send(""),
+        send("GET / HT"),
+        send("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"),
+        send("GET /sleep?3600000 HTTP/1.1\r\nHost: x\r\n\r\n"),
+        send("GET /large HTTP/1.1\r\nHost: x\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n"),
+        send("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    ];
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    server.stop();
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    drop(streams);
+}
+
+/// A server runs for months. What a connection needed has to be free again long before its group is over.
+#[test]
+fn needs_no_more_memory_after_many_connections() {
+    let server = Server::start_with("churn", AT_ONCE, &[]);
+    let churn = || {
+        for _ in 0..1000 {
+            assert!(server.send(b"GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").ends_with("GET /a [] -"));
+        }
+        server.memory()
+    };
+    let before = churn();
+    let after = churn();
+    // This is 300 bytes for each.
+    assert!(after < before + 300, "{before} KB, then {after} KB");
     server.stop();
 }

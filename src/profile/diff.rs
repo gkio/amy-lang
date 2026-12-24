@@ -4,8 +4,10 @@ use super::help::SCHEMA;
 use super::recording::Recording;
 use super::tables::rounded;
 use super::{Failure, show, store};
+use crate::debug::STANDARD;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Metrics that should be low, with the change that counts: as a part of the base, and at least this much.
 const JUDGED: &[(&str, f64, f64)] = &[
@@ -114,6 +116,19 @@ fn changed(before: f64, after: f64) -> Value {
     row
 }
 
+/// The name that a file of the program `from` has as a part of `to`: a program and a changed copy of it have other names
+/// or are in other folders, but their functions are the same.
+fn counterpart(file: &str, from: &str, to: &str) -> String {
+    if file == from {
+        return to.into();
+    }
+    let (Some(old), Some(new)) = (Path::new(from).parent(), Path::new(to).parent()) else { return file.into() };
+    if old == new || !file.ends_with(".amy") || file.starts_with(STANDARD) {
+        return file.into();
+    }
+    Path::new(file).strip_prefix(old).map_or(file.into(), |rest| new.join(rest).display().to_string())
+}
+
 /// What the cost went to, matched by names that stay the same between runs.
 fn rows(a: &Recording, b: &Recording, limit: usize, said: &mut Value) {
     let (table, metric) = match (a.info["kind"].as_str(), a.info["collect"].as_str()) {
@@ -123,6 +138,8 @@ fn rows(a: &Recording, b: &Recording, limit: usize, said: &mut Value) {
         _ => ("operations", "cpu_ms"),
     };
     // By key: the cost and the samples.
+    let program = |recording: &Recording| crate::source::shown(Path::new(recording.info["program"].as_str().unwrap_or_default()));
+    let (from, to) = (program(b), program(a));
     let by_key = |recording: &Recording| {
         let mut all: BTreeMap<String, [f64; 2]> = BTreeMap::new();
         for row in show::rows(recording, table) {
@@ -133,6 +150,7 @@ fn rows(a: &Recording, b: &Recording, limit: usize, said: &mut Value) {
                 "counts" => format!("{}|{}|{}", text("what"), text("at").split(':').take_while(|part| part.parse::<u32>().is_err()).collect::<Vec<_>>().join(":"), text("function")),
                 _ => text("key"),
             };
+            let key = key.split('|').map(|part| counterpart(part, &from, &to)).collect::<Vec<_>>().join("|");
             let sums = all.entry(key).or_default();
             sums[0] += number(&row[metric]).unwrap_or(0.0);
             sums[1] += number(&row["samples"]).unwrap_or(0.0);

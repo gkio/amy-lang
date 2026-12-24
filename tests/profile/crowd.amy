@@ -1,13 +1,23 @@
-// More threads at once than there are places for.
+// More threads at once than there are places for. None ends before all of them have begun.
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
-extern function poll(files: Ptr<u8>, count: i64, milliseconds: i32): i32;
+extern function pthread_mutex_init(lock: Ptr<u8>, attributes: Ptr<u8>): i32;
+extern function pthread_mutex_lock(lock: Ptr<u8>): i32;
+extern function pthread_mutex_unlock(lock: Ptr<u8>): i32;
+extern function pipe(ends: Ptr<i32>): i32;
+extern function read(file: i32, bytes: Ptr<u8>, count: i64): i64;
+extern function write(file: i32, bytes: Ptr<u8>, count: i64): i64;
 extern function malloc(size: i64): Ptr<u8>;
 extern function free(memory: Ptr<u8>): void;
+struct Shared { lock: Ptr<u8>, begun: i32 }
 function wait(argument: Ptr<u8>): Ptr<u8> {
   unsafe {
+    const shared = argument as Ptr<Shared>;
     const memory = malloc(100);
-    poll(memory, 0, 300);
+    memory[0] = 1;
+    if (write(shared[0].begun, memory, 1) != 1) panic("cannot say that it has begun");
+    pthread_mutex_lock(shared[0].lock);
+    pthread_mutex_unlock(shared[0].lock);
     free(memory);
   }
   return argument;
@@ -16,7 +26,18 @@ let failed = 0;
 const threads: i64[] = [];
 for (let i = 0; i < 300; i++) threads.push(0);
 unsafe {
-  for (let i = 0; i < 300; i++) failed += pthread_create(__address(threads[i]), null, wait, null) as i64;
+  let ends: i32[] = [0, 0];
+  failed += pipe(__address(ends[0])) as i64;
+  const lock = malloc(256);
+  const byte = malloc(1);
+  failed += pthread_mutex_init(lock, null) as i64;
+  let shared: Shared[] = [{ lock: lock, begun: ends[1] }];
+  pthread_mutex_lock(lock);
+  for (let i = 0; i < 300; i++) failed += pthread_create(__address(threads[i]), null, wait, __address(shared[0]) as Ptr<u8>) as i64;
+  for (let i = 0; i < 300; i++) failed += read(ends[0], byte, 1) - 1;
+  pthread_mutex_unlock(lock);
   for (let i = 0; i < 300; i++) failed += pthread_join(threads[i], null) as i64;
+  free(byte);
+  free(lock);
 }
 print(`${failed}`);
