@@ -26,5 +26,5 @@ if (what != "--line" && what != "--json") {
   quit(2)
 }
 const usage = readUsage(home())
-const time = unixTime() * 1000
-print(what == "--line" ? line(usage, time) : report(usage, time))
+const now = unixTime() * 1000
+print(what == "--line" ? line(usage, now) : report(usage, now))
