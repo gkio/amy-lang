@@ -1577,7 +1577,9 @@ impl<'a> Checker<'a> {
                     self.require_methods(param, module, t, span)?;
                 }
             }
+            // What is still open is reported where the value is made. Its `drop` would only lead to all that this calls.
             if let T::Struct(id, targs) = self.types.kind(t).clone()
+                && !self.types.has_vars(t)
                 && let Some(drop) = self.find_method(self.structs[id].methods.clone(), Name::new("drop"))
             {
                 if self.types.borrows(t) {
