@@ -68,6 +68,12 @@ impl Drop for Watcher {
 /// The events that `xctrace` has places of, and where those are in `EVENTS`.
 const PLACED: [(&str, usize); 4] = [("discarded_branch", 0), ("l1d_load_miss", 1), ("l1d_store_miss", 2), ("l1d_tlb_miss", 3)];
 
+/// All that is wanted of a piece of time: the cycles, `SHARES` and `PLACED`.
+const COUNTS: [&str; 9] = ["cycle", SHARES[0], SHARES[1], SHARES[2], SHARES[3], PLACED[0].0, PLACED[1].0, PLACED[2].0, PLACED[3].0];
+
+/// The numbers of `COUNTS` for a piece of time. One that is not there is not a number.
+type Slice = [f64; COUNTS.len()];
+
 const COUNTED: &str = "MetricAggregationForProcess";
 
 /// The instrument that sees what is wanted, its settings as `xctrace record --show-recording-options` prints them, and the
@@ -218,9 +224,9 @@ fn timed(table: impl BufRead) -> Result<Vec<Stack>, String> {
             // Only addresses of the kernel begin with ones.
             let own = addresses.iter().position(|at| at >> 63 == 0).unwrap_or(addresses.len());
             let mut kernel: Vec<(String, String)> = frames[..own].iter().map(|frame| {
-                let part = frame.inside.first().map_or("", |file| &file.name);
+                let part = frame.inside.first().map_or("", |file| &file.text);
                 // One without a name has its address as one, which is another after each start.
-                let name = if frame.name.starts_with("0x") { "(unnamed)" } else { &frame.name };
+                let name = if frame.text.starts_with("0x") { "(unnamed)" } else { &frame.text };
                 (name.into(), if part.starts_with("kernel.") { "" } else { part }.into())
             }).collect();
             kernel.dedup();
@@ -241,32 +247,33 @@ fn counted(collect: Collect, table: impl BufRead) -> Result<Seen, String> {
     if slices.is_empty() {
         return Err("nothing was counted: another program has the counters, such as Instruments, or this is a virtual machine without any".into());
     }
-    let sum = |name: &str| slices.iter().filter_map(|slice| slice.get(name)).sum::<f64>();
+    let sum = |count: usize| slices.iter().map(|slice| slice[count]).filter(|value| !value.is_nan()).sum::<f64>();
     let totals = match collect {
         Collect::Counters => shares(&slices),
         // Those that this kind of recording has. The others were not counted, which is not the same as none.
-        _ => PLACED.iter().filter(|(name, _)| slices.iter().any(|slice| slice.contains_key(*name))).map(|(name, event)| (EVENTS[*event], sum(name))).chain([("counted_cycles", sum("cycle"))]).collect(),
+        _ => (5..).zip(PLACED).filter(|(count, _)| slices.iter().any(|slice| !slice[*count].is_nan())).map(|(count, (_, event))| (EVENTS[event], sum(count))).chain([("counted_cycles", sum(0))]).collect(),
     };
     Ok(Seen { totals, ..Seen::default() })
 }
 
-/// The values of each piece of time, by their names.
+/// The values of each piece of time.
 #[derive(Default)]
 struct Slices {
     /// Those of 10 ms, and those of 1 ms, which not all processors may have.
-    all: [HashMap<u64, HashMap<String, f64>>; 2],
+    all: [HashMap<u64, Slice>; 2],
 }
 
 impl Slices {
     fn add(&mut self, row: &Row) {
-        let (Some(start), Some(name)) = (row.number("timestamp"), row.get("metric-name")) else { return };
+        let count = row.get("metric-name").and_then(|name| COUNTS.iter().position(|count| *count == name.text));
+        let (Some(start), Some(count)) = (row.number("timestamp"), count) else { return };
         // Counts are whole, and shares are not. The other one is 0.
         let value = ["metric-value-int", "metric-value-double"].iter().filter_map(|column| row.number(column)).sum();
         let precise = row.number("is-precise") == Some(1.0);
-        self.all[usize::from(precise)].entry(start as u64).or_default().insert(name.text.clone(), value);
+        self.all[usize::from(precise)].entry(start as u64).or_insert([f64::NAN; COUNTS.len()])[count] = value;
     }
 
-    fn finish(self) -> Vec<HashMap<String, f64>> {
+    fn finish(self) -> Vec<Slice> {
         let [long, short] = self.all;
         if short.is_empty() { long } else { short }.into_values().collect()
     }
@@ -274,11 +281,11 @@ impl Slices {
 
 /// What the processor did with its cycles. The shares of a piece of time are only in proportion to each other: their sum
 /// is as large as the number of measurements in it. A piece with more cycles counts more.
-fn shares(slices: &[HashMap<String, f64>]) -> BTreeMap<&'static str, f64> {
+fn shares(slices: &[Slice]) -> BTreeMap<&'static str, f64> {
     let (mut parts, mut all) = ([0.0; 4], 0.0);
     for slice in slices {
-        let here = SHARES.map(|name| slice.get(name).copied().unwrap_or(0.0));
-        let (sum, cycles) = (here.iter().sum::<f64>(), slice.get("cycle").copied().unwrap_or(0.0));
+        let [cycles, here @ .., _, _, _, _] = slice.map(|value| if value.is_nan() { 0.0 } else { value });
+        let sum = here.iter().sum::<f64>();
         if sum > 0.0 {
             all += cycles;
             parts.iter_mut().zip(here).for_each(|(part, share)| *part += share / sum * cycles);
@@ -288,13 +295,23 @@ fn shares(slices: &[HashMap<String, f64>]) -> BTreeMap<&'static str, f64> {
     shares.chain([("counted_cycles", all)]).collect()
 }
 
-/// An element of XML, as far as anyone here wants to know it.
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Kind {
+    Column,
+    Row,
+    /// The time of a sample. Each row has one of its own that nobody asks for again, and there can be millions.
+    Time,
+    #[default]
+    Other,
+}
+
+/// An element of XML, as far as anyone here wants to know it. Many of them stay, so it is small.
 #[derive(Default)]
 struct Element {
-    kind: String,
+    kind: Kind,
+    /// What is in it, or the name of a function or a file.
     text: String,
-    /// Those of a function or a file.
-    name: String,
+    /// That of a function.
     address: u64,
     inside: Vec<Rc<Element>>,
 }
@@ -316,10 +333,10 @@ impl Row<'_> {
 
 /// Goes through the rows of a table. An element that was there before, wherever that was, is only a `ref` to its `id`.
 fn rows(mut table: impl BufRead, mut each: impl FnMut(&Row)) -> std::io::Result<()> {
-    let mut known: HashMap<String, Rc<Element>> = HashMap::new();
+    let mut known: HashMap<u64, Rc<Element>> = HashMap::new();
     let mut columns = Vec::new();
     // Elements that did not end yet, with their `id`.
-    let mut open: Vec<(Element, Option<String>)> = Vec::new();
+    let mut open: Vec<(Element, Option<u64>)> = Vec::new();
     let (mut text, mut tag) = (Vec::new(), Vec::new());
     loop {
         text.clear();
@@ -331,21 +348,27 @@ fn rows(mut table: impl BufRead, mut each: impl FnMut(&Row)) -> std::io::Result<
         let tag = String::from_utf8_lossy(&tag);
         let tag = tag.trim_end_matches('>');
         let (tag, whole) = (tag.trim_end_matches('/'), tag.ends_with('/'));
-        if let Some((element, _)) = open.last_mut() {
-            element.text.push_str(&plain(&String::from_utf8_lossy(&text[..text.len() - 1])));
+        if let Some((element, _)) = open.last_mut().filter(|(element, _)| element.text.is_empty()) {
+            element.text = plain(&String::from_utf8_lossy(&text[..text.len() - 1]));
         }
         let mut same = None;
         if tag.starts_with(['?', '!']) {
             continue;
         } else if !tag.starts_with('/') {
             let (kind, attributes) = tag.split_once(' ').unwrap_or((tag, ""));
-            let (mut element, mut id) = (Element { kind: kind.into(), ..Element::default() }, None);
+            let kind = match kind {
+                "mnemonic" => Kind::Column,
+                "row" => Kind::Row,
+                "sample-time" => Kind::Time,
+                _ => Kind::Other,
+            };
+            let (mut element, mut id) = (Element { kind, ..Element::default() }, None);
             let mut pieces = attributes.split('"');
             while let (Some(name), Some(value)) = (pieces.next(), pieces.next()) {
                 match name.trim().trim_end_matches('=') {
-                    "id" => id = Some(value.into()),
-                    "ref" => same = known.get(value).cloned(),
-                    "name" => element.name = plain(value),
+                    "id" => id = value.parse().ok(),
+                    "ref" => same = value.parse().ok().and_then(|id: u64| known.get(&id).cloned()),
+                    "name" => element.text = plain(value),
                     "addr" => element.address = u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap_or(0),
                     _ => {}
                 }
@@ -356,17 +379,16 @@ fn rows(mut table: impl BufRead, mut each: impl FnMut(&Row)) -> std::io::Result<
             }
         }
         let Some((element, id)) = open.pop() else { continue };
-        match &*element.kind {
-            "mnemonic" => columns.push(element.text),
-            "row" => each(&Row { columns: &columns, values: &element.inside }),
+        match element.kind {
+            Kind::Column => columns.push(element.text),
+            Kind::Row => each(&Row { columns: &columns, values: &element.inside }),
             _ => {
                 let element = same.unwrap_or_else(|| Rc::new(element));
-                // Each row has a time of its own that nobody asks for again, and there can be millions.
-                if let Some(id) = id.filter(|_| element.kind != "sample-time") {
+                if let Some(id) = id.filter(|_| element.kind != Kind::Time) {
                     known.insert(id, element.clone());
                 }
                 // Only what is in a row matters. The table around it would keep them all.
-                if open.iter().any(|(outer, _)| outer.kind == "row") {
+                if open.iter().any(|(outer, _)| outer.kind == Kind::Row) {
                     open.last_mut().expect("there is a row").0.inside.push(element);
                 }
             }
