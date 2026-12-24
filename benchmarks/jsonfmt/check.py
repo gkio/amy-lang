@@ -171,6 +171,10 @@ LAYOUTS = {
 }
 
 
+# How many texts were formatted in parts.
+cut = 0
+
+
 def run(options, texts):
     """What the formatter makes of each text: its result, or None and the message."""
     layout, width = (options[0][2:], options[1]) if options else ("expand", "0")
@@ -187,7 +191,8 @@ def run(options, texts):
         assert status in (b"ok", b"BAD_JSON"), status
         results.append((result, None) if status == b"ok" else (None, result))
         at = end + 2 + int(length)
-    assert at == len(out)
+    global cut
+    cut += int(re.fullmatch(rb"cut ([0-9]+)\n", out[at:])[1])
     return results
 
 
@@ -296,7 +301,7 @@ def generated():
     texts = [Generator(seed, False).value(5).encode() for seed in range(count)]
     broken = [damage(text, rng) for text in texts]
     assert all(check(texts))
-    print(f"generated: {count} valid texts, {check(broken).count(False)} of {len(broken)} damaged ones rejected, {len(check(CASES))} chosen cases")
+    print(f"generated: {count} valid texts, {check(broken).count(False)} of {len(broken)} damaged ones rejected, {len(check(CASES))} chosen cases, cut {cut} times")
 
 
 def command():

@@ -1,26 +1,45 @@
 //! Formats many texts in one process: `batch <layout> <width> <file>`, where the layout is `expand`, `width` or `biome`.
 //! The file has the length of each text on a line, and then the text. For each, this prints `ok` or `error` and the length
-//! of the result or message in the same way.
+//! of the result or message in the same way. The text is also formatted in short parts, which has to give the same. The
+//! last line says how many texts were cut.
 import { readFile } from "fs"
 import { args } from "process"
 import { expand } from "../../examples/jsonfmt/expand"
+import { Style, format } from "../../examples/jsonfmt/parallel"
 import { wrap } from "../../examples/jsonfmt/wrap"
 
 const words = args()
 const layout = words[0]
 const width = parseInt(words[1]) ?? 80
+const style: Style = { width: layout == "expand" ? null : width, records: layout == "width" }
 const all = try readFile(words[2])
 let at = 0
+let cut = 0
 while (at < all.length) {
   const start = (all.indexOf("\n", at) ?? 0) + 1
   const end = start + (parseInt(all.slice(at, start - 1)) ?? 0)
   const text = all.slice(start, end)
+  let result = ""
+  let code = "ok"
   try {
-    const result = layout == "expand" ? expand(text) : wrap(text, width, layout == "width")
-    const all = result.text()
-    print(`ok ${all.length}\n${all}`)
+    const whole = layout == "expand" ? expand(text) : wrap(text, width, layout == "width")
+    result = whole.text().clone()
   } catch (e) {
-    print(`${e.code} ${e.message.length}\n${e}`)
+    code = e.code.clone()
+    result = `${e}`
   }
+  for (const size of [24, 100, 700]) {
+    let inParts = ""
+    try {
+      const parts = format(text, style, size)
+      for (const part of parts) inParts.push(part.text())
+      if (parts.length > 1) cut += 1
+    } catch (e) {
+      inParts = `${e}`
+    }
+    if (inParts != result) panic(`other result in parts of ${size}: ${inParts}\n\nand in one: ${result}`)
+  }
+  print(`${code} ${result.length}\n${result}`)
   at = end
 }
+print(`cut ${cut}`)

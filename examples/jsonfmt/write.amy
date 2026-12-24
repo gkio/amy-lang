@@ -27,6 +27,12 @@ export struct Formatted {
 /// `realloc` of nothing is `malloc`.
 export function memory(): Formatted { return { bytes: null, length: 0 } }
 
+/// The error for a text that ends inside of these.
+export function unfinished(text: string, closers: u8[]): Error {
+  const bytes = text.bytes()
+  unsafe { return unexpected(__address(bytes[0]), text.length, text.length, closers[closers.length - 1] == "}" ? "`,` or `}`" : "`,` or `]`") }
+}
+
 /// Writes a line break and the spaces after it, and up to 15 more that are not counted.
 export function startLine(to: Ptr<u8>, depth: i64) {
   unsafe {

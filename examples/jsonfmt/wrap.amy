@@ -13,62 +13,70 @@
 //! arrays as the line has columns contain each other, and then a text in the innermost is read that many times.
 import { DEEPEST, byteAt, copyText, eightBytes, endOfPlain, isDigit, problem, skipLines, skipSpace, unexpected } from "./scan"
 import { widthOf } from "./widths"
-import { Formatted, SPARE, afterColon, copyKey, copyShort, memory, startLine } from "./write"
+import { Formatted, SPARE, afterColon, copyKey, copyShort, memory, startLine, unfinished } from "./write"
 
 /// How far reading and writing got, and how many columns are left on the line.
 struct Line { at: i64, length: i64, left: i64 }
 
 /// `records` is whether arrays of objects or arrays are treated in the special way.
 export function wrap(text: string, width: i64, records: bool = true): Formatted throws {
+  let closers: u8[] = []
+  const done = try wrapPart(text, 0, text.length, width, records, mut closers)
+  if (closers.length > 0) throw unfinished(text, closers)
+  return done
+}
+
+/// The same for a part of the text, as with `expandPart`. What is around its start and its end has to be on several lines,
+/// and be no array of numbers.
+export function wrapPart(text: string, start: i64, size: i64, width: i64, records: bool, mut closers: u8[]): Formatted throws {
   const bytes = text.bytes()
-  const size = bytes.length
   unsafe {
     const from = size == 0 ? null : __address(bytes[0])
-    // There is always room for the rest of the text, the spaces that one line can add to it, and the spare bytes.
+    // There is always room for the rest of the part, the spaces that one line can add to it, and the spare bytes.
     const spare = SPARE + width
     let done = memory()
-    let room = done.grow(size + spare)
+    let room = done.grow(size - start + spare)
     let out = done.bytes
     let length = 0
-    // What ends each object and array around `at`. All of them have a line for each entry.
-    const closers: u8[] = []
+    // What ends the innermost one around `at`. `closers` has the others. All of them have a line for each entry.
     closers.reserve(64)
-    let closer: u8 = 0
-    let at = skipSpace(from, size, 0)
+    let closer = closers.pop() ?? 0
+    const comma = start > 0 ? start : -1
+    let at = start > 0 ? start : skipSpace(from, size, 0)
     // Where the key in front of the value is.
     let key = 0
     let endOfKey = 0
     // Whether the innermost array is believed to have only numbers in it, in which column it is, and where it started.
     let filling = false
     let column = 0
-    let start = 0
-    let lengthAtStart = 0
+    let first = 0
+    let lengthAtFirst = 0
     while (true) {
       // Here starts a value.
-      const first = byteAt(from, size, at)
-      if (first == "\"") {
+      const byte = byteAt(from, size, at)
+      if (byte == "\"") {
         const end = try copyText(from, size, at, __address(out[length]))
         length += end - at
         at = end
-      } else if (first == "{" || first == "[") {
+      } else if (byte == "{" || byte == "[") {
         if (closers.length == DEEPEST) throw problem(from, size, at, `more than ${DEEPEST} objects and arrays in each other`)
         const next = skipLines(from, size, at + 1)
         // In ASCII, `}` is two after `{`, and `]` two after `[`.
-        const isEmpty = byteAt(from, size, next.at) == first + 2
+        const isEmpty = byteAt(from, size, next.at) == byte + 2
         const line: Line = { at, length, left: width - closers.length * 2 }
         if (closer == "}") line.left -= columns(from, key, endOfKey) + 2
         if (isEmpty) {
-          out[length] = first
-          out[length + 1] = first + 2
+          out[length] = byte
+          out[length + 1] = byte + 2
           length += 2
           at = next.at + 1
         } else if (fits(from, size, out, line, closers.length, records)) {
           at = line.at
           length = line.length
         } else {
-          out[length] = first
+          out[length] = byte
           closers.push(closer)
-          closer = first + 2
+          closer = byte + 2
           length += 1
           const wanted = length + closers.length * 2 + size - at + spare
           if (wanted > room) { room = done.grow(wanted); out = done.bytes }
@@ -82,13 +90,13 @@ export function wrap(text: string, width: i64, records: bool = true): Formatted 
             at = afterColon(from, size, endOfKey)
           } else if (isNumber(from, size, at)) {
             filling = true
-            start = at
-            lengthAtStart = length
+            first = at
+            lengthAtFirst = length
           }
           continue
         }
       } else {
-        const end = try endOfPlain(from, size, at)
+        const end = at == comma ? at : try endOfPlain(from, size, at)
         copyShort(from, size, at, end - at, __address(out[length]))
         length += end - at
         column = closers.length * 2 + end - at
@@ -97,10 +105,10 @@ export function wrap(text: string, width: i64, records: bool = true): Formatted 
       // Here ended one.
       while (true) {
         at = skipSpace(from, size, at)
-        if (closer == 0) {
+        if (closer == 0 || at >= size) {
           if (at < size) throw unexpected(from, size, at, "nothing more")
-          out[length] = 10
-          done.length = length + 1
+          if (closer == 0) { out[length] = 10; length += 1 } else closers.push(closer)
+          done.length = length
           return done
         }
         const next = byteAt(from, size, at)
@@ -110,18 +118,18 @@ export function wrap(text: string, width: i64, records: bool = true): Formatted 
           const gap = skipLines(from, size, at + 1)
           if (filling && !isNumber(from, size, gap.at)) {
             filling = false
-            at = start
-            length = lengthAtStart
+            at = first
+            length = lengthAtFirst
             break
           }
           out[length] = next
           length += 1
           if (filling) {
             const end = try endOfPlain(from, size, gap.at)
-            const comma = byteAt(from, size, skipSpace(from, size, end)) == "," ? 1 : 0
+            const after = byteAt(from, size, skipSpace(from, size, end)) == "," ? 1 : 0
             const wide = end - gap.at
             column += 2 + wide
-            if (gap.breaks < 2 && column + comma <= width) {
+            if (gap.breaks < 2 && column + after <= width) {
               out[length] = " "
               length += 1
               copyShort(from, size, gap.at, wide, __address(out[length]))
@@ -160,10 +168,21 @@ function isNumber(from: Ptr<u8>, size: i64, at: i64): bool {
   return isDigit(first) || first == "-"
 }
 
+/// Whether an object or array cannot be on one line of this width, wherever it stands.
+export function isLong(text: string, start: i64, width: i64, records: bool): bool {
+  const bytes = text.bytes()
+  // Nothing but its text and the spaces of one line are written.
+  let line = memory()
+  line.grow(text.length - start + SPARE + width)
+  unsafe { return !fits(__address(bytes[0]), text.length, line.bytes, { at: start, length: 0, left: width }, 0, records) }
+}
+
 /// Writes the object or array at `line.at`. Returns whether it is on one line then, with the comma after it.
 function fits(from: Ptr<u8>, size: i64, out: Ptr<u8>, line: Line, depth: i64, records: bool): bool {
   if (writeLine(from, size, out, line, depth, records) < 0) return false
-  if (byteAt(from, size, skipSpace(from, size, line.at)) == ",") line.left -= 1
+  // A part ends in front of a comma.
+  const after = skipSpace(from, size, line.at)
+  if (byteAt(from, size, after) == "," || (after >= size && depth > 0)) line.left -= 1
   return line.left >= 0
 }
 

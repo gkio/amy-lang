@@ -26,6 +26,23 @@ export function eightBytes(text: Ptr<u8>, at: i64): u64 {
   return bytes
 }
 
+/// Where the text that starts at `start` ends, if nothing is wrong with it.
+export function endOfText(text: string, start: i64): i64 {
+  const bytes = text.bytes()
+  const size = bytes.length
+  let at = start + 1
+  while (at < size) {
+    if (at + 16 <= size) unsafe {
+      const plain = amy_plainText(__address(bytes[at]))
+      at += plain
+      if (plain == 16) continue
+    }
+    if (bytes[at] == "\"") return at + 1
+    at += bytes[at] == "\\" ? 2 : 1
+  }
+  return size
+}
+
 /// Most values and commas are followed by no space, or by one, or by a line break and many.
 export function skipSpace(text: Ptr<u8>, size: i64, start: i64): i64 {
   if (byteAt(text, size, start) > " ") return start

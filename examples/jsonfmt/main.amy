@@ -8,8 +8,7 @@
 import { readFile } from "fs"
 import { args, quit } from "process"
 import { systemError } from "system"
-import { expand } from "./expand"
-import { wrap } from "./wrap"
+import { format } from "./parallel"
 
 extern function read(file: i32, to: Ptr<u8>, size: i64): i64
 extern function write(file: i32, from: Ptr<u8>, size: i64): i64
@@ -44,8 +43,7 @@ const path = options.path
 const width = options.width
 try {
   const text = path == null ? readInput() : readFile(path)
-  const formatted = width == null ? expand(text) : wrap(text, width, options.records)
-  writeOut(formatted.text())
+  for (const part of format(text, { width, records: options.records })) writeOut(part.text())
 } catch (e) {
   printError(e.code == "BAD_JSON" ? `${path ?? "standard input"}: ${e}` : `${e}`)
   quit(1)

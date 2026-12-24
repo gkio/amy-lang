@@ -1,0 +1,209 @@
+//! Formats a long text in parts, on all processors.
+//!
+//! The text is cut at commas. In which column a line starts depends on everything in front of it, so all processors look
+//! for the objects and arrays that each part leaves open before they format the parts.
+//!
+//! Where a text starts and ends cannot be known for sure without reading everything in front of it, so the cuts are
+//! guesses. But each part is formatted with all checks, and has to end where the next one starts, inside of the same
+//! objects and arrays. If the first part started right, the second one did too, and so on. Otherwise, or if anything is
+//! wrong with the text, it is formatted once more in one piece, which also finds the first mistake.
+import { expand, expandPart } from "./expand"
+import { byteAt, endOfText, skipSpace } from "./scan"
+import { isLong, wrap, wrapPart } from "./wrap"
+import { Formatted } from "./write"
+
+/// Which of 64 places have the byte `a` at `one` and `b` at `two`, the first in the lowest bit.
+extern function amy_matches(one: Ptr<u8>, two: Ptr<u8>, a: u8, b: u8): u64
+extern function amy_trailingZeros(n: u64): i64
+
+/// How to format. Without a width, each entry gets a line.
+export struct Style { width: i64 | null, records: bool }
+
+/// The result is these texts one after another. `part` is how long a part is: with less, cutting would take a larger
+/// share of the time, and with more, short texts would not keep all processors busy.
+export function format(text: string, style: Style, part: i64 = 65536): Formatted[] throws {
+  // Waking up other threads takes time as well.
+  if (text.length >= part * 4) {
+    const parts = formatParts(text, style, part)
+    if (parts != null) return parts
+  }
+  const width = style.width
+  const whole: Formatted[] = []
+  whole.push(width == null ? try expand(text) : try wrap(text, width, style.records))
+  return whole
+}
+
+/// What a part leaves open, and how much of what was open before it closes.
+struct Outline { closed: i64, opened: i64[] }
+
+/// The result for a part. Only its address can go to another thread.
+struct Piece { address: i64, length: i64, closers: u8[] }
+
+/// `null` if that does not work.
+function formatParts(text: string, style: Style, part: i64): Formatted[] | null {
+  const places: i64[] = []
+  for (let near = part; near + part / 2 < text.length; near += part) places.push(near)
+  const guesses = [0]
+  for (const at of places.parallelMap(near => commaNear(text, near, near + part / 8))) if (at != null) guesses.push(at)
+  const numbers: i64[] = []
+  for (let i = 1; i < guesses.length; i++) numbers.push(i)
+  const outlines = numbers.parallelMap(i => outline(text, guesses[i - 1], guesses[i]))
+
+  // Where each part starts, and what ends the objects and arrays around that.
+  const starts = [0]
+  const around: u8[][] = [[]]
+  const open: i64[] = []
+  for (let i = 0; i < outlines.length; i++) {
+    if (outlines[i].closed > open.length) return null
+    for (let n = 0; n < outlines[i].closed; n++) open.pop()
+    for (const start of outlines[i].opened) open.push(start)
+    if (open.length == 0) return null
+    if (canCut(text, open[open.length - 1], style)) {
+      const closers: u8[] = [0]
+      for (const start of open) closers.push(text[start] + 2)
+      starts.push(guesses[i + 1])
+      around.push(closers)
+    }
+  }
+  if (starts.length == 1) return null
+
+  const parts: i64[] = []
+  for (let i = 0; i < starts.length; i++) parts.push(i)
+  const pieces = parts.parallelMap(i => formatPart(text, starts[i], starts.at(i + 1) ?? text.length, around[i], style))
+
+  // All are taken before any is looked at, so that they are freed in any case.
+  const done: Formatted[] = []
+  for (const piece of pieces) done.push({ bytes: pointer(piece.address), length: piece.length })
+  // What is around the end of the last one.
+  around.push([])
+  for (let i = 0; i < pieces.length; i++) {
+    if (pieces[i].address == 0 || !isSame(pieces[i].closers, around[i + 1])) return null
+  }
+  return done
+}
+
+function formatPart(text: string, start: i64, end: i64, around: u8[], style: Style): Piece {
+  let closers: u8[] = []
+  for (const closer of around) closers.push(closer)
+  const width = style.width
+  try {
+    let done = width == null ? try expandPart(text, start, end, mut closers) : try wrapPart(text, start, end, width, style.records, mut closers)
+    const address = number(done.bytes)
+    done.bytes = null
+    return { address, length: done.length, closers }
+  } catch (e) {
+    return { address: 0, length: 0, closers }
+  }
+}
+
+function number(address: Ptr<u8>): i64 { let copy = address; unsafe { return (__address(copy) as Ptr<i64>)[0] } }
+function pointer(address: i64): Ptr<u8> { let copy = address; unsafe { return (__address(copy) as Ptr<Ptr<u8>>)[0] } }
+
+/// Which objects and arrays the text from `start` to `end` opens and closes, if it starts outside of strings.
+///
+/// It looks at 64 bytes at once and gets a bit for each of them, an idea from simdjson. Whatever is between an odd number of
+/// quotes and an even one is inside of a string.
+function outline(text: string, start: i64, end: i64): Outline {
+  const opened: i64[] = []
+  let closed = 0
+  const bytes = text.bytes()
+  let at = start
+  // All bits if the string at the end of the last block goes on, and whether a backslash is the last byte in it.
+  let inside: u64 = 0
+  let escaped = false
+  while (at < end) {
+    let opens: u64 = 0
+    let closes: u64 = 0
+    unsafe {
+      const block = __address(bytes[at])
+      if (at + 64 <= end && !escaped && amy_matches(block, block, "\\", "\\") == 0) {
+        let within = amy_matches(block, block, "\"", "\"")
+        for (let shift: u64 = 1; shift < 64; shift *= 2) within ^= within << shift
+        within ^= inside
+        inside = 0 - (within >> 63)
+        opens = (amy_matches(block, block, "{", "{") | amy_matches(block, block, "[", "[")) & ~within
+        closes = (amy_matches(block, block, "}", "}") | amy_matches(block, block, "]", "]")) & ~within
+      } else {
+        for (let i = 0; i < 64 && at + i < end; i++) {
+          const byte = block[i]
+          if (escaped) escaped = false
+          else if (byte == "\"") inside = ~inside
+          else if (inside != 0) escaped = byte == "\\"
+          // In ASCII, brackets are braces without this bit.
+          else if ((byte | 32) == "{") opens |= (1 as u64) << (i as u64)
+          else if ((byte | 32) == "}") closes |= (1 as u64) << (i as u64)
+        }
+      }
+      for (let both = opens | closes; both != 0; both &= both - 1) {
+        const place = amy_trailingZeros(both)
+        if ((opens >> (place as u64) & 1) != 0) opened.push(at + place)
+        else if (opened.pop() == null) closed += 1
+      }
+    }
+    at += 64
+  }
+  return { closed, opened }
+}
+
+/// Whether everything around the entries of this object or array is on several lines for sure.
+function canCut(text: string, start: i64, style: Style): bool {
+  const width = style.width
+  if (width == null) return true
+  const first = nextByte(text, start + 1)
+  return first != "-" && (first < "0" || first > "9") && isLong(text, start, width, style.records)
+}
+
+/// The first comma with the fewest objects and arrays around it between `near` and `end`, if it was guessed right
+/// what is inside of strings there.
+function commaNear(text: string, near: i64, end: i64): i64 | null {
+  let at = outsideNear(text, near, end) ?? end
+  let depth = 0
+  let least = 0
+  let found: i64 | null = null
+  while (at < end) {
+    const byte = text[at]
+    if (byte == "\"") { at = endOfText(text, at); continue }
+    if (byte == "{" || byte == "[") depth += 1
+    if (byte == "}" || byte == "]") depth -= 1
+    if (byte == "," && (found == null || depth < least)) { found = at; least = depth }
+    at += 1
+  }
+  return found
+}
+
+/// Where it is probably outside of strings. A line break always is, and so is everything if there is no quote.
+function outsideNear(text: string, near: i64, end: i64): i64 | null {
+  const line = text.slice(near, end).indexOf("\n")
+  if (line != null) return near + line
+  let quotes = 0
+  for (let at = near; at < end; at++) {
+    if (text[at] != "\"") continue
+    quotes += 1
+    let before = at - 1
+    while (before > 0 && isSpace(text[before])) before -= 1
+    const left = text[before]
+    const right = nextByte(text, at + 1)
+    const starts = left == "{" || left == "[" || left == "," || left == ":"
+    const ends = right == "}" || right == "]" || right == "," || right == ":"
+    if (starts && !ends) return at
+    if (ends && !starts && left != "\\") return at + 1
+  }
+  return quotes == 0 ? near : null
+}
+
+function isSpace(byte: u8): bool { return byte == " " || byte == "\n" || byte == "\r" || byte == "\t" }
+
+/// The first byte from `start` on that is no space, or 0.
+function nextByte(text: string, start: i64): u8 {
+  const bytes = text.bytes()
+  unsafe {
+    const from = __address(bytes[0])
+    return byteAt(from, text.length, skipSpace(from, text.length, start))
+  }
+}
+
+function isSame(a: u8[], b: u8[]): bool {
+  let same = a.length == b.length
+  for (let i = 0; same && i < a.length; i++) same = a[i] == b[i]
+  return same
+}

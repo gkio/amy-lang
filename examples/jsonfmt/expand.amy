@@ -1,24 +1,32 @@
 //! Changes the spaces between the parts of a JSON text and nothing else: keys stay in their order, also those that occur
 //! twice, and texts and numbers stay as they were written.
 import { DEEPEST, byteAt, copyText, endOfPlain, problem, skipSpace, unexpected } from "./scan"
-import { Formatted, SPARE, afterColon, copyKey, copyShort, memory, startLine } from "./write"
+import { Formatted, SPARE, afterColon, copyKey, copyShort, memory, startLine, unfinished } from "./write"
 
 /// Every entry on a line of its own, two spaces further to the right than what contains it.
 export function expand(text: string): Formatted throws {
+  let closers: u8[] = []
+  const done = try expandPart(text, 0, text.length, mut closers)
+  if (closers.length > 0) throw unfinished(text, closers)
+  return done
+}
+
+/// The same for a part of the text. It starts at 0 or at a comma, and ends there or in front of one, both between two
+/// entries. `closers` has 0 and what ends each object and array around the start, and then those around the end.
+export function expandPart(text: string, start: i64, size: i64, mut closers: u8[]): Formatted throws {
   const bytes = text.bytes()
-  const size = bytes.length
   unsafe {
     const from = size == 0 ? null : __address(bytes[0])
-    // There is always room for the rest of the text and the spare bytes. So only lines, which add something, look for it.
+    // There is always room for the rest of the part and the spare bytes. So only lines, which add something, look for it.
     let done = memory()
-    let room = done.grow(size + SPARE)
+    let room = done.grow(size - start + SPARE)
     let out = done.bytes
     let length = 0
-    // What ends each object and array around `at`.
-    const closers: u8[] = []
+    // What ends the innermost one around `at`. `closers` has the others.
     closers.reserve(64)
-    let closer: u8 = 0
-    let at = skipSpace(from, size, 0)
+    let closer = closers.pop() ?? 0
+    const comma = start > 0 ? start : -1
+    let at = start > 0 ? start : skipSpace(from, size, 0)
     while (true) {
       // Here starts a value.
       const first = byteAt(from, size, at)
@@ -51,7 +59,7 @@ export function expand(text: string): Formatted throws {
         length += 2
         at = next + 1
       } else {
-        const end = try endOfPlain(from, size, at)
+        const end = at == comma ? at : try endOfPlain(from, size, at)
         copyShort(from, size, at, end - at, __address(out[length]))
         length += end - at
         at = end
@@ -59,10 +67,10 @@ export function expand(text: string): Formatted throws {
       // Here ended one.
       while (true) {
         at = skipSpace(from, size, at)
-        if (closer == 0) {
+        if (closer == 0 || at >= size) {
           if (at < size) throw unexpected(from, size, at, "nothing more")
-          out[length] = 10
-          done.length = length + 1
+          if (closer == 0) { out[length] = 10; length += 1 } else closers.push(closer)
+          done.length = length
           return done
         }
         const next = byteAt(from, size, at)
