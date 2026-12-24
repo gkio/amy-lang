@@ -140,7 +140,7 @@ stand after `try`, and the `{` has to be in the same line. `return` leaves only 
 ## Ownership
 
 Numbers, `bool`, enums and structs of only these are copied. Text is copied whenever needed, without you noticing (except
-in the [profiler](tools.md#profiler)). Arrays, maps, structs with one of these or text inside, and structs with a `drop`
+in the [profiler](tools.md#profiler)); `return tree.text` moves it if `tree` ends there. Arrays, maps, structs with one of these or text inside, and structs with a `drop`
 method have one owner, and are freed when it goes out of scope.
 
 - `let b = a` moves. `const b = a` borrows. `mut b = a[0]` borrows and can give that place another value.

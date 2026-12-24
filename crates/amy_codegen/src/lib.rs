@@ -1724,6 +1724,25 @@ done:
         }
     }
 
+    /// Whether the first thing this does is to call a function that says `__rarely()`, maybe through a small one like
+    /// `_grow`. Only a condition in front of that is seldom true. The function cannot be `cold` itself: the first `push`
+    /// always calls it, and LLVM would take everything around that for cold as well.
+    fn is_rare(&self, e: &E) -> bool {
+        let (mut e, mut calls) = (e, 0);
+        loop {
+            e = match &e.k {
+                K::Block(all) | K::Seq(all, _) if !all.is_empty() => &all[0],
+                K::Let(_, Some(value)) | K::Return(Some(value)) => value,
+                K::Call(Callee::Fn(id), _) if self.wish(*id) == Some(Intrinsic::Rarely) => return true,
+                K::Call(Callee::Fn(id), _) if calls < 2 => {
+                    calls += 1;
+                    &self.p.functions[*id].code
+                }
+                _ => return false,
+            };
+        }
+    }
+
     /// How a function is called, if that is special. Every call has to say the same as the function.
     fn convention(&self, id: usize) -> &'static str {
         if self.wish(id) == Some(Intrinsic::Rarely) { " preserve_mostcc" } else { "" }
@@ -2092,7 +2111,6 @@ done:
             NEVER => "cold noinline ",
             _ if self.only_reports() => "noinline minsize optsize ",
             _ => match id.and_then(|id| self.wish(id)) {
-                Some(Intrinsic::Rarely) => "cold noinline ",
                 Some(Intrinsic::Inline) => "alwaysinline ",
                 Some(_) => "noinline ",
                 None => "",
@@ -3626,7 +3644,8 @@ done:
         }
         let cond = self.value(cond);
         let [yes, no] = ["then", "else"].map(|l| self.name(l));
-        emit!(self, "br i1 {cond}, label %{yes}, label %{no}");
+        let hint = if self.is_rare(then) { self.hint(UNLIKELY) } else { "" };
+        emit!(self, "br i1 {cond}, label %{yes}, label %{no}{hint}");
         self.label(yes);
         let a = self.value_or_write(then, into);
         self.meet(a, no, other, ty, into)

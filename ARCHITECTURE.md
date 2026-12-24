@@ -513,7 +513,13 @@ and costs up to 13 %.
 whether they are some byte, one of four or in a range, and answer with a bit for each. From those,
 [`index.amy`](examples/jsonfmt/index.amy) computes where every part of a text starts, without a branch that depends on the
 text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 answers into one number, and Amy's own
-sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons.
+sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons. `amy_words` finds all
+bytes that a name can have, with two lookups; [`jsparse`](apps/jsparse) reads names with it.
+
+**What is seldom needed stands apart.** `__rarely()` as the first statement keeps a function out of its callers, puts it far
+away from them and lets it save nearly all registers itself (`preserve_mostcc`), so that a loop with such a call in it does
+not have to. `push` grows an array this way. `__inline()` always builds a function in, and `__noInline()` never does. Only
+`std/` and programs that have measured a gain should say any of these.
 
 **Whole programs.** Only functions the program can reach are compiled, together, so LLVM can inline
 anything.
