@@ -1,0 +1,26 @@
+// `+` with a text on one side takes anything on the other, also what takes several steps to make.
+function make(): i64[] { return [4, 5] }
+function count(): i64 { return 7 }
+const word = "word"
+print([1, 2] + "x")
+//= [1, 2]x
+print([1, 2] + "x" + word)
+//= [1, 2]xword
+print([true] + `${word}!`)
+//= [true]word!
+print([["a", "b"], []] + word)
+//= [[a, b], []]word
+print(word + [1, 2] + [3])
+//= word[1, 2][3]
+const joined = [1] + "x"
+print(joined + joined)
+//= [1]x[1]x
+let all = ""
+for (let i = 0; i < 3; i++) all += [i] + ","
+print(all)
+//= [0],[1],[2],
+// A function takes the text, not what is before the `+`.
+print(count() + "x")
+//= 7x
+print(make() + word)
+//= [4, 5]word

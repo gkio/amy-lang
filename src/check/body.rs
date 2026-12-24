@@ -808,7 +808,8 @@ impl Checker<'_> {
             return Ok(node(K::Str(Name::new((a.text().to_string() + b.text()).leak())), STR, span));
         }
         let (mut code, text) = match a.k {
-            K::Seq(code, text) if matches!(text.k, K::Local(_)) => (code, *text),
+            // Anything else that ends in a variable, such as `[1, 2]`, is a value to append.
+            K::Seq(code, text) if a.ty == STR && matches!(text.k, K::Local(_)) => (code, *text),
             _ => {
                 let mut code = Vec::new();
                 let start = node(K::Str(Name::new("")), STR, span);
@@ -882,7 +883,11 @@ impl Checker<'_> {
         let Expr { kind, span } = self.ast().exprs[id];
         // Where `T | null` is wanted, a new value is a `T`.
         let part = hint.map(|t| self.types.payload(t));
-        let number = |c: &mut Self| c.only(part, |types, t| types.is_int(t) || types.is_float(t));
+        let number = |c: &mut Self| {
+            let wanted = c.only(part, |types, t| types.is_int(t) || types.is_float(t))?;
+            // One that is not known yet is not that of the operands: `f(1 + "x")` passes a text.
+            (!matches!(c.types.kind(wanted), T::Var(_)) || c.types.is_int_var(wanted)).then_some(wanted)
+        };
         Ok(match kind {
             ExprKind::Int(n) => match number(self) {
                 Some(t) if self.types.is_float(t) => node(K::Float(n as f64), t, span),
@@ -982,7 +987,11 @@ impl Checker<'_> {
             }
             ExprKind::Binary(op, a, b) => {
                 let number = number(self);
-                self.binary(op, a, b, number, span)?
+                let e = self.binary(op, a, b, number, span)?;
+                if let (NEVER, Some(wanted)) = (e.ty, part) {
+                    self.types.unify(wanted, NEVER);
+                }
+                e
             }
             ExprKind::Cond(cond, a, b) => {
                 let before = self.f.known.clone();
