@@ -9,6 +9,8 @@ extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function amy_plainText(text: Ptr<u8>): i64;
 /// How many of the 16 bytes at `text` are spaces in front of the first that is none.
 extern function amy_spaces(text: Ptr<u8>): i64;
+/// The same number, but what comes next does not wait for it: the processor goes on with the one it expects.
+extern function amy_foresee(n: i64): i64;
 /// Whether these are 16 bytes that can simply be copied.
 extern function amy_arePlain(a: u64, b: u64): bool;
 
@@ -223,7 +225,8 @@ struct Reader {
       let plain = 16;
       while (plain == 16) {
         plain = amy_plainText(__address(this.text[this.at]));
-        this.at += plain;
+        // Texts in the same place often have the same length, and then the next part need not wait for it.
+        this.at += amy_foresee(plain);
       }
     }
   }
