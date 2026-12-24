@@ -53,11 +53,16 @@ second time, since an editor may be writing it. With 1,000 files, an idle server
 
 ## Measured
 
-On an M1 Max with headless Chrome, 200 edits of an accepted module, from writing the file:
+Against Bun 1.5.0 on the same generated app in the same headless Chrome, taking turns, on a busy M1 Max (load 13 to 30),
+so small differences mean nothing. Median; 3 or 4 rounds of 100 edits each.
 
-| until | p50 | p95 | p99 |
-| --- | --- | --- | --- |
-| the page has changed | 5.8 ms | 8.5 ms | 10.4 ms |
-| the next frame is drawn | 8.3 ms | 23.0 ms | 25.8 ms |
+| | AmyBuild, 10 modules | Bun | AmyBuild, 1,000 modules | Bun |
+| --- | ---: | ---: | ---: | ---: |
+| JS edit to changed page | 3.0 ms | 4.6 ms | 2.4 ms | 2.5 ms |
+| CSS edit to changed page | 3.1 ms | 3.2 ms | 2.2 ms | 1.7 ms |
+| first page | 49 ms | 67 ms | 592 ms | 119 ms |
+| memory | 2.9 MiB | 40 MiB | 4.8 MiB | 92 MiB |
 
-`node apps/amybuild/test/browser.mjs ./amybuild --times` repeats it. No other tool has been compared with it yet.
+The first page of a large app is where it loses: Bun sends one bundle, AmyBuild a file for each module.
+
+`node benchmarks/amybuild/compare.mjs ./amybuild` repeats it, with Vite and Rsbuild as well.
