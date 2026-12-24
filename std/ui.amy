@@ -28,6 +28,7 @@ import { PI, abs, cos, floor, max, min, round, sin, tan } from "math";
 export { css } from "ui/css/engine";
 export { Key } from "ui/events";
 export { Image } from "ui/image";
+export { Spring, chase } from "ui/motion";
 export { Theme, dark, fade, highContrast, light, mix } from "ui/theme";
 export { Align, Justify, Pointer, Role, Shape } from "ui/tree";
 
@@ -96,6 +97,29 @@ export function closeWindow() { unsafe { current("closeWindow")[0].closed = true
 /// Runs the body again for the next picture, as often as the screen shows one. Say it as long as something moves.
 export function animate() { unsafe { current("animate")[0].lively = true; } }
 
+/// A number on its way to `goal`: `width: smooth(open ? 240 : 0)`. It starts at the first goal, changes a little with each
+/// picture, and turns around without a jump if the goal changes meanwhile. `pace` is how quick it is: 20 takes about a
+/// third of a second. Whoever wants less motion gets the goal at once.
+export function smooth(goal: f64, pace: f64 = 20.0, place: string = __caller): f64 {
+  unsafe {
+    mut ui = current("smooth")[0];
+    const calm = ui.still || themeOf(ui).fades <= 0.0;
+    const [now, seconds] = [ui.time, ui.elapsed() / 1000.0];
+    const at = ui.slots.take(top(ui).seed, place._hash() as i64, ui.pass);
+    mut slot = ui.slots.items[at];
+    if (slot.shown < 0 || calm) { slot.placeX = goal; slot.placeY = 0.0; }
+    else if (slot.placeX != goal || slot.placeY != 0.0) {
+      let spring: Spring = { at: slot.placeX, speed: slot.placeY };
+      // The body can run several times for one picture.
+      if (chase(mut spring, goal, slot.shown == now ? 0.0 : seconds, pace, 1.0, 0.001)) ui.lively = true;
+      slot.placeX = spring.at;
+      slot.placeY = spring.speed;
+    }
+    slot.shown = now;
+    return slot.placeX;
+  }
+}
+
 /// Runs the bodies of all windows again. Unlike everything else here, it can be called from any thread: when a task has
 /// something new to show.
 export function wake() { wakeAll(); }
@@ -139,7 +163,7 @@ export function key<K, E>(value: K, body: () => void throws E, place: string = _
     mut ui = current("key")[0];
     const outer = top(ui);
     const seed = join(join(outer.keys, 7), value._hash() as i64);
-    ui.opens.push({ node: outer.node, seed, keys: seed, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
+    ui.opens.push({ node: outer.node, seed, keys: seed, keyed: true, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
     try body();
     ui.opens.pop();
   }
@@ -151,7 +175,7 @@ export function themed<E>(theme: Theme, body: () => void throws E, place: string
     mut ui = current("themed")[0];
     const outer = top(ui);
     ui.themes.push(theme);
-    ui.opens.push({ node: outer.node, seed: outer.seed, keys: outer.keys, size: theme.size, bold: outer.bold, mono: outer.mono, color: theme.text, theme: ui.themes.length - 1 });
+    ui.opens.push({ node: outer.node, seed: outer.seed, keys: outer.keys, keyed: outer.keyed, size: theme.size, bold: outer.bold, mono: outer.mono, color: theme.text, theme: ui.themes.length - 1 });
     try body();
     ui.opens.pop();
   }

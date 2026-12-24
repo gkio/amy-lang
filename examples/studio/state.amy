@@ -1,7 +1,7 @@
 //! What the editor knows besides the scene, what people can do, and what is on its way to somewhere.
-import { Pen } from "ui"
+import { Pen, Spring, chase } from "ui"
 import { max, min, pow } from "math"
-import { Look, SMOOTH, Spring, along, chase, mixed } from "./motion"
+import { Look, SMOOTH, along, mixed } from "./motion"
 import { Clip, Kind, Prop, Scene } from "./scene"
 
 /// Shows and measures files. Tests have one of their own, so they need neither files nor a decoder.

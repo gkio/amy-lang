@@ -1,0 +1,104 @@
+//! What is in a `key` glides from where it was to where it belongs now, and comes in softly. The layout and the pointer only
+//! know where things belong. The rest of the way is added while a picture is painted, and taken away again.
+import { Spring, chase } from "ui/motion";
+import { Node, Role, Slot, Slots } from "ui/tree";
+
+/// How far something is from where it belongs, and how much of it cannot be seen yet.
+struct Glide { id: i64, x: Spring, y: Spring, gone: Spring }
+
+/// So many points below its place something new begins.
+const RISE = 6.0;
+
+export struct Glides {
+  /// Whether there is a `key` at all.
+  used: bool = false
+  items: Glide[] = []
+  /// Counts how often everything found its place, and for which size of the window that was.
+  turn: i64 = 0
+  width: f64 = 0.0
+  height: f64 = 0.0
+  /// Where the nodes belong that a picture shows elsewhere.
+  places: f64[] = []
+
+  /// Compares where everything is with where it was. `held` is the node that the pointer pulls at, which follows at once.
+  mut follow(mut nodes: Node[], mut slots: Slots, calm: bool, held: i64, width: f64, height: f64) {
+    this.turn += 1;
+    const still = calm || width != this.width || height != this.height;
+    this.width = width;
+    this.height = height;
+    if (still) this.items.clear();
+    for (let i = 0; i < nodes.length; i++) {
+      const slot = nodes[i].slot;
+      const fresh = slots.items[slot].shown != this.turn - 1;
+      slots.items[slot].shown = this.turn;
+      nodes[i].fresh = fresh;
+      if (!nodes[i].keyed) continue;
+      // The rows of a list stay where they are, and what is in them goes from one to the other.
+      let up = nodes[i].parent;
+      const inList = nodes[up].parent >= 0 && nodes[nodes[up].parent].role == Role.List;
+      if (inList) up = nodes[up].parent;
+      const x = nodes[i].x - nodes[up].x;
+      const y = nodes[i].y - nodes[up].y + slots.items[nodes[up].slot].scroll;
+      const right = slots.items[slot].placeX - x;
+      const down = slots.items[slot].placeY - y;
+      slots.items[slot].placeX = x;
+      slots.items[slot].placeY = y;
+      if (still || held >= i && held < nodes[i].end) continue;
+      // What a sheet moves comes in as that says. And what is new with everything around it is simply there.
+      const enters = fresh && !inList && !nodes[up].fresh && slots.items[slot].mover < 0;
+      if (!enters && (fresh || right == 0.0 && down == 0.0)) continue;
+      mut glide = this.items[this.find(mut slots.items[slot])];
+      if (enters) { glide.gone.at = 1.0; glide.y.at += RISE; } else { glide.x.at += right; glide.y.at += down; }
+    }
+  }
+
+  mut find(mut slot: Slot): i64 {
+    if (slot.glide >= 0 && slot.glide < this.items.length && this.items[slot.glide].id == slot.id) return slot.glide;
+    slot.glide = this.items.length;
+    this.items.push({ id: slot.id, x: {}, y: {}, gone: {} });
+    return slot.glide;
+  }
+
+  /// Goes on for so many seconds, and moves the nodes to where they are to be seen. Returns whether something moves.
+  mut shift(mut nodes: Node[], mut slots: Slots, seconds: f64): bool {
+    let i = 0;
+    while (i < this.items.length) {
+      mut glide = this.items[i];
+      const node = nodeOf(nodes, slots, glide.id);
+      const [right, down, comes] = [chase(mut glide.x, 0.0, seconds), chase(mut glide.y, 0.0, seconds), chase(mut glide.gone, 0.0, seconds)];
+      if (node >= 0 && (right || down || comes)) { i += 1; continue; }
+      this.items.swap(i, this.items.length - 1);
+      this.items.pop();
+      if (i == this.items.length) break;
+      const other = slots.find(this.items[i].id);
+      if (other >= 0) slots.items[other].glide = i;
+    }
+    if (this.items.length == 0) return false;
+    this.places.clear();
+    for (const node of nodes) { this.places.push(node.x); this.places.push(node.y); }
+    // ponytail: what scrolls in there keeps the edges it will have, which nobody sees for a quarter of a second.
+    for (const glide of this.items) {
+      const node = nodeOf(nodes, slots, glide.id);
+      for (let j = node; j < nodes[node].end; j++) {
+        nodes[j].x += glide.x.at;
+        nodes[j].y += glide.y.at;
+        nodes[j].seenShare *= 1.0 - glide.gone.at;
+      }
+    }
+    return true;
+  }
+
+  mut restore(mut nodes: Node[]) {
+    for (let i = 0; i < nodes.length; i++) {
+      nodes[i].x = this.places[i * 2];
+      nodes[i].y = this.places[i * 2 + 1];
+      nodes[i].seenShare = 1.0;
+    }
+  }
+}
+
+function nodeOf(nodes: Node[], slots: Slots, id: i64): i64 {
+  const slot = slots.find(id);
+  const node = slot < 0 ? -1 : slots.items[slot].node;
+  return node >= 0 && node < nodes.length && nodes[node].id == id ? node : -1;
+}

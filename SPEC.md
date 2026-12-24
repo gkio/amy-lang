@@ -1775,9 +1775,10 @@ what the body throws. The body is only borrowed until then.
 | `text`, `heading`, `separator`, `space` | show something |
 | `button(label)` | returns `true` once for each press, with the pointer or with Space or Enter |
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)`, `slider(label, mut value, from, to, step)`, `input(mut text, hint, lines)` | change a variable, and return whether they did just now |
-| `key(value) { }` | says to which item of a list something belongs |
+| `key(value) { }` | says to which item of a list something belongs. It comes in softly, and glides when its place changes |
 | `look(theme)`, `themed(theme) { }`, `theme()` | change and read colors and sizes. Without them, a window looks as the system does: light, dark, or with high contrast |
 | `css(sheet)` | rules in CSS for what is in the window, see below |
+| `smooth(goal, pace)` | a number that goes to its goal over several pictures, and turns around without a jump |
 | `animate()`, `closeWindow()`, `graphics()` | runs the body again for the next picture; closes the window; names what draws |
 | `new Screen(width, height)` | shows a body without a window, for tests |
 

@@ -1,7 +1,7 @@
 //! Everything around the stage and the timeline: files, animations, details, the buttons and the mixer.
-import { Pen, Pointer, block, button, canvas, fade, input, key, row, text } from "ui"
+import { Pen, Pointer, block, button, canvas, chase, fade, input, key, row, text } from "ui"
 import { abs, floor, log, max, min, round } from "math"
-import { CURVES, CURVE_NAMES, Curve, ENTRIES, LOOPS, Look, along, chase, entry, loop } from "./motion"
+import { CURVES, CURVE_NAMES, Curve, ENTRIES, LOOPS, Look, along, entry, loop } from "./motion"
 import { Kind, Prop } from "./scene"
 import { Hold, Media, RULER, Studio, TITLES, laneHeight, laneTop, timecode } from "./state"
 import { ACCENT, diamond } from "./timeline"

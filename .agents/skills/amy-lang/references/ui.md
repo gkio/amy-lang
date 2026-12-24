@@ -25,11 +25,12 @@ outside of it, change them where a control returns `true`, and never store contr
 | --- | --- |
 | `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true }`; 0 is as high as its content. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
 | `closeWindow()`, `graphics()` | closes it from the body; what draws it: `"Metal, Apple M4 Pro"` |
+| `smooth(goal, pace = 20.0): f64` | a number on its way to `goal`, see [below](#what-moves) |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
 | `wake()` | runs it again too, and is the only one that any thread can call: when a task has something new to show |
 | `block(style) { }`, `row(style) { }` | things below each other, or beside each other; a row that is full goes on below |
 | `scroll(style) { }` | a block that takes the height that is left and scrolls. The window itself does so as well |
-| `key(value) { }` | what is in it belongs to `value`: use it for each item of a list that can change |
+| `key(value) { }` | what is in it belongs to `value`: use it for each item of a list that can change. It then also glides to its new place |
 | `text(content)`, `heading(content)`, `separator()`, `space()` | `space` takes the room that is left |
 | `button(label): bool` | `true` once for each press |
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
@@ -173,6 +174,31 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob that is taken beside its middle does not jump; Escape puts it back |
 
 `disabled` in a style takes all of it away.
+
+## What moves
+
+Most of it moves by itself, a little and quickly. Do not build this again:
+
+- What is in a `key` comes in softly, and glides to its new place when others come, go or are sorted. The pointer and `print(screen)`
+  know at once where it ends up. What is there when the window opens does not come in, and neither do rows that are scrolled to.
+- Buttons give way, ticks are drawn, dots grow, the knob of a slider glides after a key, and the ring of the keyboard closes in.
+
+For everything else there is one function. It keeps the number between two pictures, runs the body again until it is there, and turns
+around without a jump:
+
+```ts
+import { block, checkbox, smooth, text, window } from "ui"
+
+let open = false
+try window("Panel") {
+  checkbox("More", mut open)
+  block({ height: smooth(open ? 80 : 0), css: "overflow: hidden" }) { text("It opens, and turns around in the middle if asked to.") }
+}
+```
+
+With a sheet, `transition` and `@keyframes` work as in a browser; an item with one of its own only glides. `Spring` and
+`chase(mut spring, goal, seconds, pace, calm)` are for drawing on a canvas, with `animate()`; a `calm` below 1 goes too far at first.
+**Nothing moves if the system is set to reduced motion, or with `fades: 0` in the theme.** A `Screen` stands still until `wait(seconds)`.
 
 ## What often goes wrong
 

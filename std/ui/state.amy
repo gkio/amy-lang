@@ -2,6 +2,7 @@
 //! and if one of them does something, the body describes the window again. All of this works without a system, so that
 //! tests can do everything that people do.
 import { Editor, Move } from "ui/edit";
+import { Glides } from "ui/glide";
 import { Event, Key, What } from "ui/events";
 import { heightFor, layOut } from "ui/layout";
 import { Texts } from "ui/text";
@@ -119,6 +120,8 @@ export struct Ui {
   // The keyboard.
   focus: i64 = 0
   showFocus: bool = false
+  /// When it came there.
+  focusedAt: i64 = 0
   /// Where it was in the order, for when it is gone.
   focusPlace: i64 = 0
   reveal: bool = false
@@ -136,13 +139,14 @@ export struct Ui {
   follow: bool = false
   /// When the cursor of an input was last moved, so that it only blinks if it rests.
   touchedAt: i64 = 0
+  glides: Glides
   counts: Counts
 }
 
 export function newUi(shape: Ptr<u8>): Ui {
   return {
     trees: [{}, {}], slots: { places: new Map() }, texts: { places: new Map(), shape: shape }, themes: [light()], given: light(),
-    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, counts: {}, engine: {},
+    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, counts: {}, glides: {}, engine: {},
   };
 }
 
@@ -168,8 +172,9 @@ export function add(mut ui: Ui, shape: Shape, role: Role, place: string): i64 {
   ui.slots.items[slot].node = at;
   ui.trees[0].nodes.push({
     id: ui.slots.items[slot].id, slot: slot, parent: open.node, end: at + 1, shape: shape, role: role,
-    size: open.size, bold: open.bold, mono: open.mono, color: open.color, theme: open.theme,
+    size: open.size, bold: open.bold, mono: open.mono, color: open.color, theme: open.theme, keyed: open.keyed,
   });
+  if (open.keyed) ui.glides.used = true;
   return at;
 }
 
@@ -262,8 +267,15 @@ export function settle(ui: Ptr<Ui>) {
     }
     own.again = false;
     own.stale = true;
+    if (own.glides.used) glide(own);
     if (own.slots.items.length > own.trees[1].nodes.length * 2 + 64) tidy(own);
   }
+}
+
+function glide(mut ui: Ui) {
+  const held = ui.nodeOf(ui.held);
+  const pulls = held >= 0 && ui.trees[1].nodes[held].role == Role.Slider;
+  ui.glides.follow(ui.trees[1].nodes, ui.slots, ui.still || ui.given.fades <= 0.0 || pulls, held, ui.width, ui.height);
 }
 
 /// Finds a place for everything in the last tree.
@@ -698,6 +710,7 @@ export function focusOn(mut ui: Ui, id: i64, seen: bool) {
       const editor = ui.slots.items[ui.trees[1].nodes[old].slot].editor;
       if (editor >= 0) ui.editors[editor].composing = "";
     }
+    ui.focusedAt = ui.time;
   }
   ui.focus = id;
   ui.showFocus = seen && id != 0;
