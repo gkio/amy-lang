@@ -233,7 +233,9 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(41) {
+        let code = match self.rng.below(43) {
+            41 => format!("n += each(holder.boxes, {r} => {{ holder.boxes = []; return look({r}); }});"),
+            42 => format!("const {r} = () => {{ holder.sum += 1; return holder.sum; }}; n += {r}() + holder.sum; n += {r}();"),
             30 => format!("let {r} = Box.new(n); runs.push(() => {r}.get()); n += look({r});"),
             31 => format!("let {r} = Box.new(n); const {r}f: () => bool = () => take({r}); if ({r}f() && {r}f()) n += 1;"),
             32 => format!("{{ const {r} = Box.new(n); const {r}f = () => {r}.get(); runs.push({r}f); }} n += runs[runs.length - 1]();"),
@@ -243,7 +245,7 @@ impl Gen {
             36 => format!("let {r} = holds(Box.new(n)); n += meanwhile({r}, () => {{ {r} = () => 1; return 0; }});"),
             37 => format!("const {r} = runs[0]; runs = [holds(Box.new(n))]; n += {r}();"),
             38 => format!("let {r} = Box.new(n); const {r}f = holds2({r}, () => {{ {r} = Box.new(n); return 0; }}); n += {r}f();"),
-            39 => format!("const {r} = holder.run; holder = {{ run: () => 1, box: Box.new(n) }}; n += {r}();"),
+            39 => format!("const {r} = holder.run; holder = {{ run: () => 1, box: Box.new(n), boxes: [], sum: 0 }}; n += {r}();"),
             40 => format!("let {r} = Box.new(n); const {r}f: () => i64 = () => {r}.get(); {r} = Box.new(n + 1); n += {r}f() + {r}.get();"),
             25 => "if (any instanceof Pair) { any = n; n += look(any.right); }".into(),
             26 => format!("if (any instanceof Pair) {{ for (let {r} = 0; {r} < 2; {r}++) {{ n += look(any.right); settle(mut any, Box.new(n)); }} }}"),
@@ -284,7 +286,7 @@ impl Gen {
     /// Something that can be missing. Once it is known not to be, it is a box like any other.
     fn nullable(&mut self) {
         let name = self.name("o");
-        if self.rng.below(3) == 0 {
+        if self.rng.below(3) == 0 && self.may_leave() {
             writeln!(self.code, "const {name} = list.at({});\nif ({name} == null) return n;", self.rng.below(2) as i64 - 1).unwrap();
             return self.refs.push(Ref { name, from: "list".into(), mutable: false });
         }
@@ -296,7 +298,8 @@ impl Gen {
             }
             _ => format!("maybe(n, {})", self.owned(0)),
         };
-        let otherwise = ["return n;".into(), format!("{name} = Box.new(n);")][self.rng.below(2)].clone();
+        let first = !self.may_leave() as usize;
+        let otherwise = ["return n;".into(), format!("{name} = Box.new(n);")][first.max(self.rng.below(2))].clone();
         writeln!(self.code, "let {name}: Box<i64> | null = {value};\nif ({name} == null) {otherwise}").unwrap();
         self.boxes.push((name, true));
     }
@@ -501,6 +504,11 @@ impl Gen {
         self.refs = refs.into_iter().filter(|r| self.refs.iter().any(|l| l.name == r.name)).collect();
     }
 
+    /// Whether a jump may end the block of a group. That cancels a task which can fail, sooner or later.
+    fn may_leave(&self) -> bool {
+        !(self.certain && self.failing)
+    }
+
     /// Whether another task can fail, which this one does then.
     fn may_fail(&mut self) -> bool {
         let may = !(self.certain && self.failing);
@@ -575,7 +583,7 @@ impl Gen {
         let (copy, name) = (self.name("m"), self.name("k"));
         writeln!(self.code, "const {copy} = n;").unwrap();
         let here = self.runs.iter().position(|run| run.here);
-        let code = match self.rng.below(14) {
+        let code = match self.rng.below(17) {
             0..4 => {
                 let value = self.run(&copy, 0);
                 self.runs.push(Run { name: name.clone(), here: true, place: (self.loops.len(), self.outside) });
@@ -608,13 +616,17 @@ impl Gen {
                 let value = self.run(&copy, 0);
                 match self.rng.below(2) {
                     0 => format!("holder.run = {value};"),
-                    _ => format!("holder = {{ run: {value}, box: {} }};", self.owned(0)),
+                    _ => format!("holder = {{ run: {value}, box: {}, boxes: [Box.new({copy})], sum: 0 }};", self.owned(0)),
                 }
             }
             12 => {
                 let (a, _) = self.look();
                 format!("const {name} = () => look({a}) + {copy}; n += {name}() + twice({name});")
             }
+            // These use other fields than the function that is passed.
+            13 => format!("n += each(holder.boxes, {name} => {{ holder.sum = (holder.sum + look({name})) % 1000; return holder.sum + look(holder.box); }});"),
+            14 => format!("remake(mut holder.boxes, {name} => Box.new(look({name}) % 100 + holder.sum + holder.run()));"),
+            15 => format!("const {name} = () => {{ holder.box.set({copy}); return holder.sum; }}; n += {name}() + look(holder.boxes[0]) + holder.run() + {name}();"),
             _ => format!("n += changed(mut holder.box, (mut b, x) => {{ b.set(x + {copy}); }}, {copy});"),
         };
         writeln!(self.code, "{code}\nn += runAll(runs) + holder.run() + look(holder.box);\nif (runs.length > 4) runs = [runs.pop() ?? fixed];").unwrap();
@@ -711,7 +723,7 @@ impl Gen {
                 let op = ["&&", "||"][self.rng.below(2)];
                 writeln!(self.code, "if ({condition} {op} take({value})) n += 1;").unwrap();
             }
-            7 => {
+            7 if self.may_leave() => {
                 let jumps = ["return n;", "continue;", "break;"];
                 let jump = jumps[self.rng.below(if self.loops.is_empty() { 1 } else { 3 - self.in_case as usize })];
                 let condition = self.condition();
@@ -853,7 +865,7 @@ function sizeOf(any: Any): i64 {
 function next(n: i64, own b: Box<i64>): Any | null { return n % 5 == 4 ? null : some(n, b); }
 function settle(mut any: Any | null, own b: Box<i64>) { any = next(b.get() + 1, b.again()); }
 // Functions that somebody owns, with a box in them or not.
-struct Holder { run: () => i64, box: Box<i64> }
+struct Holder { run: () => i64, box: Box<i64>, boxes: Box<i64>[], sum: i64 }
 function fixed(): i64 { return 7; }
 function holds(own b: Box<i64>): () => i64 { return () => b.get(); }
 function holds2(b: Box<i64>, run: () => i64): () => i64 { const before = b.item(); const after = run(); return () => before + after; }
@@ -915,7 +927,7 @@ fn function(id: usize, rng: &mut Rng, threads: bool, certain: bool) -> String {
         runs: Vec::new(),
         taken: Vec::new(),
     };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\nlet runs: (() => i64)[] = [fixed];\nlet holder: Holder = {{ run: () => 1, box: Box.new(seed) }};\n").unwrap();
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\nlet runs: (() => i64)[] = [fixed];\nlet holder: Holder = {{ run: () => 1, box: Box.new(seed), boxes: [Box.new(1), Box.new(seed)], sum: 0 }};\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }
