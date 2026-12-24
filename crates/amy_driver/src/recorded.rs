@@ -22,7 +22,7 @@ fn place(generated: &Generated) -> Result<PathBuf, String> {
 pub fn build(file: &str, generated: &Generated, output: &Path) -> Result<(), String> {
     let recording = place(generated)?;
     if !cache::mark_used(&recording) {
-        return Err(look::error(&format!("no run of this version of {file} is recorded\nrun `amy record {file}` first, with arguments that it usually gets")));
+        return Err(look::error(&format!("no run of this version of {file} is recorded\nrun `amy record {file}` in this folder first, with arguments that it usually gets")));
     }
     let mut clang = clang::command(Mode::Fast);
     clang.arg(format!("-fprofile-use={}", recording.display()));

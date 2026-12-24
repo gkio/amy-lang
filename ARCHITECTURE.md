@@ -41,6 +41,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | --- | --- |
 | **`amy_driver`** `loader.rs`, `clang.rs` | loads files and their imports; calls `clang` |
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
+| `recorded.rs` | keeps what programs did with `amy record`, for `amy build --recorded` |
 | `object.rs` | runs object files from memory on Macs with Apple's processors |
 | **`amy_cli`** `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
 | **`amy_test_runner`** `lib.rs` | compiles test files, runs them and starts again after a crash |

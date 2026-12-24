@@ -855,8 +855,8 @@ struct Code {
     /// Kept apart from the body because LLVM only promotes slots allocated on entry.
     slots: String,
     body: String,
-    /// Whether the function should stay out of its callers.
-    no_inline: bool,
+    /// What to tell LLVM about calls of the function.
+    inlining: &'static str,
     names: u32,
     /// The label instructions are currently being added under.
     block: String,
@@ -1723,16 +1723,15 @@ done:
             self.exit(f.ret);
         }
         let params = params.join(", ");
-        let Code { returned, slots, body, no_inline, .. } = &self.code;
+        let Code { returned, slots, body, inlining, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
-        // optimises those for size. So only what ends the program may have it.
+        // optimises those for size. So only what ends the program may have it, and what every `throw` calls.
         let inlining = match f.ret {
             // Of its own, it would be one more call in a trace.
             _ if id.is_none() => "alwaysinline ",
             NEVER => "cold noinline ",
             _ if self.only_reports() => "noinline minsize optsize ",
-            _ if *no_inline => "noinline ",
-            _ => "",
+            _ => inlining,
         };
         let frame = self.frame(id.map(Wanted::Function));
         self.module.extend(["\ndefine internal ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, &described, " {\nentry:\n", slots, body, "}\n"]);
@@ -2314,8 +2313,8 @@ done:
                 format!("@forC.{id}")
             }
             K::Keep(id, closure) => self.keep(*id, closure),
-            K::Intrinsic(Intrinsic::NoInline, ..) => {
-                self.code.no_inline = true;
+            K::Intrinsic(kind @ (Intrinsic::NoInline | Intrinsic::Rare), ..) => {
+                self.code.inlining = if *kind == Intrinsic::Rare { "cold noinline " } else { "noinline " };
                 String::new()
             }
             K::IsNull(a) => {

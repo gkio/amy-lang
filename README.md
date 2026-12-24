@@ -80,6 +80,7 @@ amy run hello.amy
 | `amy watch file.amy [args]` | run again whenever a file of the program changes; does not optimize, to start sooner |
 | `amy test [file or folder]` | [run tests](#tests-in-amy): a file, or every `*.test.amy` in a folder and those inside it |
 | `amy build file.amy -o out` | make an executable that needs nothing else |
+| `amy record file.amy [args]` | run, and keep what the program does often, so that `amy build --recorded file.amy` can [make it faster](#faster-with-a-recorded-run) |
 | `amy ir file.amy` | show the generated LLVM IR |
 | `amy profile run file.amy` | [say what is slow](#profiler) and which line causes it, as JSON for coding agents |
 | `amy bench file.amy` | [say which of two functions is faster](#which-of-two-is-faster), also if they take less than a nanosecond |
@@ -423,6 +424,21 @@ bench join and template words.amy:5:1
   template  23.0 cycles a call, 7.58 ns (half of 101 batches of 131072 calls: 23.0 to 23.1)
   template needs 23.3 % less (-23.3 % to -23.3 %, 95 % sure)
 ```
+
+### Faster with a recorded run
+
+LLVM does not know what a program does often. Show it, with input like that of every day:
+
+```sh
+amy record app.amy small.json            # runs it, and keeps which way its branches went
+amy record --more app.amy large.json     # adds another run
+amy build --recorded app.amy -o app
+```
+
+Formatting JSON takes up to a quarter fewer cycles then, and reading it a tenth. But some programs with a single busy loop get slower,
+so [measure](BENCHMARKS.md#another-clang-and-recorded-runs) with `amy profile compare`. After a change of the program, the recording does not fit any
+more: `amy build --recorded` says so and builds nothing. It also has to run in the same folder. It needs `llvm-profdata`, which comes with Xcode, or on Linux with the package
+`llvm`. A program that is stopped, as with Ctrl+C, leaves nothing recorded.
 
 ## Profiler
 

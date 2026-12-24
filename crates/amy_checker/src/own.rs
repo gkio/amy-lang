@@ -929,7 +929,7 @@ impl Pass<'_, '_> {
         let mut args = args.into_iter().map(Box::new);
         let mut next = || args.next().expect("the checker counts arguments");
         e.k = match kind {
-            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Zero | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
+            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Zero | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
             Intrinsic::Code | Intrinsic::CodeHere => unreachable!("handled above"),
             Intrinsic::NeedsDrop => K::Bool(self.needs_drop(ty)),
             Intrinsic::Read => next().k,

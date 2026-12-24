@@ -12,6 +12,7 @@
 | `amy watch file.amy [args]` | runs again after each change; does not end by itself, so start it in the background |
 | `amy test [file or folder]` | runs `*.test.amy` |
 | `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |
+| `amy record app.amy [args]` | runs and keeps what happens often; `--more` adds a run. Then `amy build --recorded app.amy -o out` is up to 28 % faster, sometimes slower: measure. After any change of the program, record again |
 | `amy profile ...` | what takes time and memory, as JSON |
 | `amy bench app.amy` | which of two functions is faster, from a cycle on: `compare("a", n => ..., "b", n => ...)` of `"bench"` |
 | `amy ir file.amy` | LLVM IR, thousands of lines. Its status says whether the program compiles, without running it: `amy ir file.amy > /dev/null` |
