@@ -445,6 +445,10 @@ does. This is the first finding on a Linux server, shortened:
 | what takes the time | `amy profile run app.amy -- its arguments` |
 | what allocates and copies, and what is still held | `amy profile run --collect memory app.amy` |
 | exactly how often each function and loop runs | `amy profile run --collect counts app.amy` |
+| why the processor is slow: wrong guesses, memory, or too much code | `amy profile run --collect counters app.amy` |
+| which line has the wrong guesses | `amy profile run --collect branches app.amy` |
+| which line waits for memory | `amy profile run --collect misses app.amy` |
+| what the system does inside of calls such as `open` | `amy profile run --collect kernel app.amy` |
 | why only some runs are slow | `amy profile run --repeat 20 app.amy` |
 | whether a change is right, faster and does less, and what is slowest now | `amy profile check old.amy new.amy` |
 | what gets slow with more input | `amy profile grow app.amy -- few.txt -- many.txt` |
@@ -458,6 +462,10 @@ computes, up to half more where it allocates a lot. So `check` first runs ordina
 says so if the difference is too small to know. Then it counts what both do: a change can be faster for another reason than you
 think, or save something that never took the time.
 
+**It also sees what the program itself cannot.** A program that opens a small file 20,000 times spends 82 % of its time in
+`open` on a Mac. `--collect kernel` looks inside: 85 % of that is the sandbox of macOS, which checks each time whether the
+file is allowed. No faster code helps there, only fewer calls, and the finding says so.
+
 **For an agent**, one line in `AGENTS.md` or `CLAUDE.md` is enough:
 
 ```text
@@ -465,8 +473,10 @@ To find out why an Amy program is slow or needs much memory, start with `amy pro
 ```
 
 Ordinary builds have nothing of this in them, and nothing leaves your computer. It works on macOS and Linux; on Linux it knows
-no numbers of instructions and energy. [docs/profiler.md](docs/profiler.md) explains the findings, how it works and what it
-cannot see.
+no numbers of instructions and energy. `counters`, `branches`, `misses` and `kernel` need Xcode on a Mac, and on Linux the
+right to use `perf_event_open`, which containers often do not give. The first three also need the counters of a real
+processor, and have not been tried with those on Linux yet. If something cannot be measured, the answer says why.
+[docs/profiler.md](docs/profiler.md) explains the findings, how it works and what it cannot see.
 
 ## Speed
 
