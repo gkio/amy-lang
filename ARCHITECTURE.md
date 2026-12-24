@@ -378,6 +378,10 @@ it has already is found out. Those who wait are in a list whose parts are on the
 once, because waking the next one takes longer than most need it for; one that has waited for a millisecond gets it handed over, as in Go. `run` tasks may not use it: a
 thread that waits for such a task helps out with others, and one of those could want what this thread has.
 
+**A time limit is one more moment that a thread looks after,** next to those of tasks that sleep. The group knows where in that list it is, so it takes it out when it ends, and a
+server with limits does not collect those of requests that are long over. When the moment comes, the group is marked under the same lock, so it cannot end in between. A group with a limit counts as if
+one of its tasks were over. That way the end of all others does not have to ask whether there is a limit.
+
 **No threads, no cost.** The runtime is compiled only into programs that reach it. There is no generated thread-local storage on
 macOS, because programs that are run from memory cannot have any; there, each thread finds its own data with
 `pthread_getspecific`.

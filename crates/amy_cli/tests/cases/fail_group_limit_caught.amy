@@ -1,0 +1,5 @@
+// It ends the block of the group, so that is what a `catch` has to be around.
+import { Group, sleep } from "tasks";
+const group = new Group();
+try { try group.limit(5); try sleep(100); } catch (e) { print(e.message); }
+//! 4: this makes the whole group fail where its block ends, not here

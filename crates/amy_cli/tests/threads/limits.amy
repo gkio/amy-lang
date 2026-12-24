@@ -1,0 +1,129 @@
+// Time limits in many schedules: each group ends once, in time or not, and says which of the two.
+import { args } from "process";
+import { Channel } from "channels";
+import { Atomic } from "shared";
+import { checkCancelled, Group, restart, sleep } from "tasks";
+
+/// How a group with a limit ends whose work takes about as long.
+function race(who: i64, limit: i64, takes: i64): i64 throws {
+  const group = new Group();
+  try group.limit(limit);
+  const task = who % 3 == 0
+    ? try group.thread(() => { try sleep(takes); return who; })
+    : try group.task(() => { try sleep(takes); return who; });
+  if (who % 2 == 0) try sleep(takes);
+  return try task.join();
+}
+
+/// All at once, so that many limits are at one thread and are taken out from the middle.
+function races(count: i64) throws {
+  const inTime = new Atomic(0);
+  const late = new Atomic(0);
+  {
+    const group = new Group();
+    for (let i = 0; i < count; i++) {
+      group.task(() => {
+        try {
+          if (try race(i, i % 4, i % 3) != i) print("the wrong result");
+          inTime.add(1);
+        } catch (e) { if (e.code == "TIMEOUT") late.add(1); else print(`${e.code} instead of a time limit`); }
+      });
+    }
+  }
+  if (inTime.load() + late.load() != count) print("a group is missing");
+}
+
+/// The one whose time is over says so, and those inside of it only that they were cancelled.
+function nested() {
+  const seen = new Atomic(0);
+  try {
+    const outer = new Group();
+    try outer.limit(3);
+    try outer.task(() => {
+      try {
+        const inner = new Group();
+        try inner.limit(100000);
+        try inner.task(() => try sleep(100000));
+        try sleep(100000);
+      } catch (e) { if (e.code == "CANCELLED") seen.add(1); throw e; }
+    });
+    try sleep(100000);
+  } catch (e) { if (e.code == "TIMEOUT") seen.add(10); }
+  // The task may not have begun.
+  if (seen.load() != 11 && seen.load() != 10) print(`nested ones ended with ${seen.load()}`);
+}
+
+/// Whatever comes first is the reason.
+function cancelledToo(wait: i64) {
+  try {
+    const group = new Group();
+    try group.limit(1);
+    try group.task(() => try sleep(100000));
+    if (wait > 0) try sleep(wait);
+    try group.cancel();
+  } catch (e) { if (e.code != "TIMEOUT" && e.code != "CANCELLED") print(e.message); return; }
+  print("a group did not end early");
+}
+
+/// An error that a task makes itself comes out, however late the others are.
+function failing() {
+  try {
+    const group = new Group();
+    try group.limit(100000);
+    try group.task(() => { try sleep(1); throw new Error("mine", "MINE"); });
+    try group.task(() => try sleep(100000));
+  } catch (e) { if (e.code != "MINE") print(`${e.code} instead of its own error`); }
+}
+
+/// Everything that waits ends: at a channel, and in work that asks from time to time.
+function waiting() {
+  try {
+    const nothing = new Channel<string>(1);
+    const kept = nothing.sender();
+    const group = new Group();
+    try group.limit(2);
+    try group.run(() => { while (true) try checkCancelled(); });
+    try nothing.receive();
+    try kept.send("so that it is not closed");
+  } catch (e) { if (e.code != "TIMEOUT") print(`${e.code} at a channel`); return; }
+  print("nothing came, and still");
+}
+
+/// Limits that are over before they matter, one after the other.
+function short(count: i64) throws {
+  for (let i = 0; i < count; i++) {
+    const group = new Group();
+    try group.limit(i % 2 == 0 ? 0 : 100000);
+    try group.limit(100000 + i);
+    group.run(() => {});
+  }
+}
+
+/// One of them starts again and again, within its limit, and the others do not notice.
+function restarted() throws {
+  const calls = new Atomic(0);
+  const group = new Group();
+  const stubborn = try group.task(() => try restart(() => {
+    const inner = new Group();
+    try inner.limit(1);
+    if (calls.add(1) < 3) try sleep(100000);
+    return calls.load();
+  }));
+  const other = try group.task(() => { try sleep(1); return 1; });
+  if (try stubborn.join() != 4 || other.join() != 1) print("not started again");
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+for (let i = 0; i < rounds; i++) {
+  try {
+    try races(60);
+    nested();
+    cancelledToo(0);
+    cancelledToo(1);
+    failing();
+    waiting();
+    try short(50);
+    try restarted();
+  } catch (e) { print(e.message); }
+}
+print("done");

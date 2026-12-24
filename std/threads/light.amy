@@ -11,8 +11,9 @@
 //! One thread at a time waits for all sockets, the first that has nothing else to do. The others sleep until one wakes
 //! them. If that one is busy, those that have finished something look in between, and otherwise the watcher sees to it.
 import {
-  CANCELLED, Child, Pool, Space, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap, freeStack,
-  freeStacks, freeWorker, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, startOn, thisWorker, usePool, wake, workers,
+  CANCELLED, Child, Limit, OVERDUE, Pool, Space, State, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap,
+  freeStack, freeStacks, freeWorker, giveBlock, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, startOn, takeBlock, thisWorker,
+  usePool, wake, workers,
 } from "threads/pool";
 import { closePoller, ended, newEvents, newPoller, poll, readable, sourceOf, wakePoller, watch, writable } from "threads/poller";
 import { now } from "threads/system";
@@ -164,7 +165,17 @@ struct Light {
   gap2: Space
 }
 
+/// When a wait ends, or if `wait` is 0, when the time of the group is over that `worker` then is.
 struct Moment { at: i64, worker: Ptr<Worker>, wait: i64 }
+
+/// The time limit of a group. The lock of the thread protects it.
+struct LightLimit {
+  /// Comes first, since that is all that the pool knows.
+  limit: Limit
+  /// Which thread looks after it, and where its moment is there, or -1 once that has come.
+  light: Ptr<Light>
+  place: i64
+}
 
 struct Lights {
   /// Comes first, since that is all that the pool knows.
@@ -901,12 +912,14 @@ function tellTime(light: Ptr<Light>): bool {
     while (true) {
       lock(light);
       const due = light[0].first != 0 && light[0].first <= time;
-      const moment: Moment = due ? takeMoment(light[0].times) : { at: 0, worker: null, wait: 0 };
-      if (due) amy_set(__address(light[0].first), light[0].times.length == 0 ? 0 : light[0].times[0].at);
+      const moment: Moment = due ? takeMoment(light, 0) : { at: 0, worker: null, wait: 0 };
+      // The group cannot end before the lock is free.
+      const overdue = due && moment.wait == 0 && passLimit(moment.worker as Ptr<State>);
       unlock(light);
       if (!due) return any;
       any = true;
-      endWait(moment.worker, moment.wait, LATE);
+      if (moment.wait != 0) endWait(moment.worker, moment.wait, LATE);
+      else if (overdue) cancelWaits(light[0].lights, null);
     }
   }
 }
@@ -1148,14 +1161,70 @@ export function sleepLightly(until: i64): bool {
 
 /// Has a wait end at the time `until`, unless it is over by then.
 function endLater(me: Ptr<Worker>, lights: Ptr<Lights>, wait: i64, until: i64) {
+  remember(clockOf(me, lights), { at: until, worker: me, wait: wait });
+}
+
+/// Which thread looks after what this one or its task waits for.
+function clockOf(me: Ptr<Worker>, lights: Ptr<Lights>): Ptr<Light> {
+  unsafe { return me[0].waits != null ? (me as Ptr<Fiber>)[0].light : lastLight(lights); }
+}
+
+function remember(light: Ptr<Light>, moment: Moment) {
   unsafe {
-    const light = me[0].waits != null ? (me as Ptr<Fiber>)[0].light : lastLight(lights);
     lock(light);
-    addMoment(light[0].times, { at: until, worker: me, wait: wait });
+    addMoment(mut light[0].times, moment);
     amy_set(__address(light[0].first), light[0].times[0].at);
     const place = rise(light);
     unlock(light);
     if (place != AWAKE) wakeUp(light, place);
+  }
+}
+
+// ---- time limits ----
+
+/// Cancels a group at the time `until`, unless it is over by then. This replaces the limit that it had.
+export function limitGroup(group: Ptr<State>, until: i64) {
+  unsafe {
+    const me = group[0].worker;
+    const light = clockOf(me, useLights(me));
+    if (group[0].limit == null) {
+      group[0].limit = takeBlock(me) as Ptr<Limit>;
+      __write(limitOf(group)[0], { limit: { end: __code(endLimit(null, null)) }, light: null, place: -1 });
+      // As if it had a task that is over. Otherwise it would end without looking any further.
+      group[0].open += 1;
+      amy_add(__address(group[0].over), 1);
+    } else forgetLimit(group);
+    limitOf(group)[0].light = light;
+    amy_pause();
+    remember(light, { at: until, worker: group as Ptr<Worker>, wait: 0 });
+  }
+}
+
+function limitOf(group: Ptr<State>): Ptr<LightLimit> { unsafe { return group[0].limit as Ptr<LightLimit>; } }
+
+/// Notes that the time of a group is over. Returns whether it was not cancelled before.
+function passLimit(group: Ptr<State>): bool {
+  unsafe {
+    limitOf(group)[0].place = -1;
+    return amy_replace(__address(group[0].cancelled), 0, OVERDUE) == 1;
+  }
+}
+
+function forgetLimit(group: Ptr<State>) {
+  unsafe {
+    const light = limitOf(group)[0].light;
+    amy_pause();
+    lock(light);
+    if (limitOf(group)[0].place >= 0) takeMoment(light, limitOf(group)[0].place);
+    unlock(light);
+  }
+}
+
+function endLimit(group: Ptr<State>, unused: Ptr<u8>) {
+  unsafe {
+    forgetLimit(group);
+    giveBlock(group[0].worker, group[0].limit as Ptr<u8>);
+    group[0].limit = null;
   }
 }
 
@@ -1234,27 +1303,52 @@ function signal(side: Ptr<Side>) {
 
 function addMoment(mut times: Moment[], moment: Moment) {
   times.push(moment);
-  let at = times.length - 1;
-  while (at > 0 && times[(at - 1) / 2].at > moment.at) {
-    times[at] = times[(at - 1) / 2];
-    at = (at - 1) / 2;
-  }
-  times[at] = moment;
+  put(mut times, risen(mut times, times.length - 1, moment), moment);
 }
 
-/// Takes the first out. There is one.
-function takeMoment(mut times: Moment[]): Moment {
-  const first = times[0];
-  const last = times[times.length - 1];
-  times.pop();
-  let at = 0;
+/// Moves those down that come later than `moment`, from `place` on, and returns the place that is free then.
+function risen(mut times: Moment[], place: i64, moment: Moment): i64 {
+  let at = place;
+  while (at > 0 && times[(at - 1) / 2].at > moment.at) {
+    times[at] = times[(at - 1) / 2];
+    tellPlace(times, at);
+    at = (at - 1) / 2;
+  }
+  return at;
+}
+
+function put(mut times: Moment[], place: i64, moment: Moment) {
+  times[place] = moment;
+  tellPlace(times, place);
+}
+
+/// The end of a group takes out its moment, so its limit knows where that is.
+function tellPlace(times: Moment[], place: i64) {
+  if (times[place].wait == 0) unsafe { limitOf(times[place].worker as Ptr<State>)[0].place = place; }
+}
+
+/// Takes the moment at a place out. The lock is held.
+function takeMoment(light: Ptr<Light>, place: i64): Moment {
+  unsafe {
+    const taken = light[0].times[place];
+    const last = light[0].times[light[0].times.length - 1];
+    light[0].times.pop();
+    if (place < light[0].times.length) moveIn(mut light[0].times, place, last);
+    amy_set(__address(light[0].first), light[0].times.length == 0 ? 0 : light[0].times[0].at);
+    return taken;
+  }
+}
+
+/// Puts a moment where one was taken out, or further up or down.
+function moveIn(mut times: Moment[], place: i64, moment: Moment) {
+  let at = risen(mut times, place, moment);
   while (at * 2 + 1 < times.length) {
     let next = at * 2 + 1;
     if (next + 1 < times.length && times[next + 1].at < times[next].at) next += 1;
-    if (times[next].at >= last.at) break;
+    if (times[next].at >= moment.at) break;
     times[at] = times[next];
+    tellPlace(times, at);
     at = next;
   }
-  if (times.length > 0) times[at] = last;
-  return first;
+  put(mut times, at, moment);
 }

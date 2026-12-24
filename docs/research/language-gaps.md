@@ -489,3 +489,34 @@ The mutex itself is one allocation.
 two tasks that always want it again, and that of two that each store and then load, one sees the other. The generator of `ownership_fuzz.rs` makes mutexes too.
 
 **Not done.** `tryUse`, locks for many readers, conditions, atomics of other types: nothing needed them. A mutex for the whole program: it would have to be made before the program runs.
+
+## 14. Time limits, several channels, restarts
+
+**Time limits: `group.limit(milliseconds)`.** As [in Trio](https://github.com/python-trio/trio/blob/057924cee1e93bab18d2a1fb0ccb635d77611633/src/trio/_timeouts.py#L31-L60), one limit is for a whole block, and
+not for each connection. Trio has `move_on_after`, which goes on after the block, and `fail_after`, which throws. Here it always throws: whoever wants to go on writes a `catch`. The error is made where the block ends,
+from a `CANCELLED` that nobody caught, and has the calls that led to it. The first reason counts: a group that was cancelled before stays `CANCELLED`, and one whose time was over stays `TIMEOUT`.
+
+**Several channels: nothing is missing.** One channel with `type Event = Line | Tick | Failed` was enough for `channel_events.amy`, in which three tasks send different things. If a source cannot send the
+union, a light task in between does. Whoever waits to send is next in line, so a source that always has something does not keep others out: this is tested, and what Go's `select` needs chance for. So there is no `select`.
+
+**Restarts: `restart(work, most, within)`,** 12 lines of Amy. It counts [as in Erlang](https://github.com/erlang/otp/blob/297479a5012a973030594a3118fa7289b26c5e33/lib/stdlib/src/supervisor.erl#L104-L113): after `most` restarts within
+a time, the error comes out. Erlang also has rules for which others begin again. Here that is a group in `work`. It is only for errors, since a panic ends the program.
+
+**What it costs.** CPU time, least / median:
+
+| | |
+| --- | ---: |
+| a group with a task, before and after this | 38 / 77 ns, 35 / 90 ns |
+| with a limit too | 319 / 441 ns |
+| the way without `limit`: a task that sleeps, then `cancel` | 177 / 233 µs |
+| Go: `context.WithTimeout` and a goroutine | 14.0 / 21.4 µs |
+| an event from two sources, through one channel | 88 / 106 ns |
+| the same with a channel for each and two light tasks in between | 155 / 189 ns |
+| the same in Go, with `select` | 383 / 420 ns |
+
+Half of the 319 ns are threads that look for the task. No limit allocates anything. Programs without limits have the same size: 45,656 bytes for one with a group.
+
+**Checked.** `tests/threads/limits.amy` in 180 schedules with both sanitizers: 60 groups at once whose work takes about as long as their limit, limits inside of others, `cancel` at the same moment, an error of a task, a
+channel that nobody sends to, work that calculates, limits that are replaced at once, and restarts with a limit each.
+
+**Not done.** `select`, limits for single operations, and pauses between restarts: `sleep` in `work` does that.

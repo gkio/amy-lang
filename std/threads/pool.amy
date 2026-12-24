@@ -228,6 +228,8 @@ export struct Child {
 
 const STOPPED = 1;
 const TOLD = 2;
+/// Its time was over before its tasks were.
+export const OVERDUE = 3;
 
 /// Why a wait is over: whoever ended it says so, with one of these or a number of its own.
 export const CANCELLED = 9;
@@ -247,8 +249,16 @@ export struct State {
   error: Ptr<Error>
   /// How many tasks are over that ran on other threads. Less than 0 while the thread of the group sleeps until the last.
   over: i64
-  /// 0 while the tasks should go on, `STOPPED`, or `TOLD` if the program asked for that.
+  /// 0 while the tasks should go on, `STOPPED`, `TOLD` if the program asked for that, or `OVERDUE`.
   cancelled: i64
+  /// Its time limit, or null.
+  limit: Ptr<Limit>
+}
+
+/// Programs without limits contain nothing of them, so this file only knows where the function is.
+export struct Limit {
+  /// Forgets the limit of a group that is over.
+  end: Ptr<u8>
 }
 
 /// Items that a thread goes through one after the other. While it does, nobody else sees this, so it can give away some
@@ -799,7 +809,7 @@ export function openGroup(group: Ptr<State>) {
   unsafe {
     const me = usePool();
     __write(group[0], {
-      worker: me, owner: me[0].group, open: 0, base: me[0].end, incomplete: 0, error: null, over: 0, cancelled: 0,
+      worker: me, owner: me[0].group, open: 0, base: me[0].end, incomplete: 0, error: null, over: 0, cancelled: 0, limit: null,
     });
     // The block belongs to its group too: if a task fails, the block may wait for what only that task would have sent.
     me[0].group = group;
@@ -958,6 +968,7 @@ function runRest(group: Ptr<State>, unused: Ptr<u8>) {
     waitForOthers(me, group);
     me[0].end = group[0].base;
     amy_set(__address(me[0].bottom), group[0].base);
+    if (group[0].limit != null) amy_call(group[0].limit[0].end, group as Ptr<u8>, null);
   }
 }
 
@@ -1003,7 +1014,8 @@ function endWaits(group: Ptr<State>) {
 
 /// The same because the program asks for it.
 export function cancelGroup(group: Ptr<State>) {
-  unsafe { amy_store(__address(group[0].cancelled), TOLD); }
+  // If its time was over before, that stays the reason.
+  unsafe { if (amy_replace(__address(group[0].cancelled), 0, TOLD) == 0) amy_replace(__address(group[0].cancelled), STOPPED, TOLD); }
   endWaits(group);
 }
 
@@ -1016,7 +1028,7 @@ export function endGroup(group: Ptr<State>, early: bool): Ptr<Error> {
     if (error != null) return error;
     // Leaving early cancels tasks too, but then the program has what it wants.
     if (group[0].cancelled != TOLD && (early || group[0].incomplete == 0)) return null;
-    return boxError(cancellation());
+    return boxError(group[0].cancelled == OVERDUE ? timeout() : cancellation());
   }
 }
 
@@ -1034,6 +1046,11 @@ export function failGroup(group: Ptr<State>, error: Ptr<Error>): Ptr<Error> {
     finishTasks(group, true);
     const first = group[0].error;
     group[0].error = null;
+    if (first == null && group[0].cancelled == OVERDUE && isCancellation(error)) {
+      const late = timeout();
+      error[0].message = late.message;
+      error[0].code = late.code;
+    }
     if (first == null || mine) return error;
     // If `join` threw the first one, that is the same with more calls.
     const same = error[0]._made == first[0]._made && error[0].message == first[0].message;
@@ -1088,6 +1105,7 @@ export function leaveTask(child: Ptr<Child>): bool {
 }
 
 export function cancellation(): Error { return new Error("cancelled", "CANCELLED"); }
+function timeout(): Error { return new Error("took too long", "TIMEOUT"); }
 function isCancellation(error: Ptr<Error>): bool { unsafe { return error[0].code == "CANCELLED"; } }
 
 /// The same error once more, with the calls that led to it.

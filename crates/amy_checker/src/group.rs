@@ -141,7 +141,7 @@ impl Checker<'_> {
             return Ok(());
         }
         if group.catches != self.f.catches {
-            let what = if name.text() == "cancel" { "this makes" } else { "if this task fails, it makes" };
+            let what = if ["cancel", "limit"].contains(&name.text()) { "this makes" } else { "if this task fails, it makes" };
             return err(call.span, format!("{what} the whole group fail where its block ends, not here; put the `catch` around that block"));
         }
         self.f.groups[i].fails = true;

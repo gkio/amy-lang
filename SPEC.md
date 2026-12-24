@@ -1118,6 +1118,7 @@ function wordsOfBoth(left: string, right: string): i64 throws {
 | `group.task(work)` | a [light task](#light-tasks), for what waits for a connection, another task or the clock |
 | `task.join()` | waits for the task and returns its result; each can be joined once, or not at all |
 | `group.cancel()` | asks all tasks of the group to stop, and theirs |
+| `group.limit(milliseconds)` | does the same once the time is over; see [below](#time-limits) |
 | `checkCancelled()` | fails with the code `CANCELLED` if this task should stop |
 
 `run` is for calculating, `thread` for calls that keep a thread waiting, and `task` for thousands of things that mostly
@@ -1191,6 +1192,46 @@ system has room for. Linux allows about half as many waiting tasks as `/proc/sys
 or 500,000 on most computers. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library
 that keeps something for each thread does.
 
+### Time limits
+
+`limit` gives a group so many milliseconds from then on. That goes for its whole block, with all tasks in it and all that they wait for:
+
+```ts
+import { connectTo } from "net"
+import { Group } from "tasks"
+
+function ask(port: i64): string throws {
+  const group = new Group()
+  try group.limit(5000)
+  let socket = try connectTo(port)
+  try socket.write("hello")
+  let answer = ""
+  while (try socket.read(mut answer) > 0) {}
+  return answer
+}                                              // throws an error with the code TIMEOUT if this takes too long
+```
+
+- When the time is over, the group is cancelled. What waits in it ends with the code `CANCELLED`, and the block with `TIMEOUT`. So the
+  code tells the two apart: `CANCELLED` if someone else told this to stop, `TIMEOUT` if its own time was over.
+- If everything was done anyway, there is no error.
+- Calling it again begins again, for example after each line that arrived. The shorter one of a group and the one around it counts.
+- As with `cancel`, nothing stops by force: what calculates should call `checkCancelled()`.
+
+### Starting again
+
+`restart(work, most = 3, within = 5000)` calls `work` again when it fails. If it had to do so `most` times within so many milliseconds
+already, the error comes out instead:
+
+```ts
+import { Group, restart } from "tasks"
+
+const group = new Group()
+try group.task(() => try restart(() => try serve(8080)))
+```
+
+If the task should stop, `work` is not called again. Tasks that need each other belong to one group in `work`, and then begin again together.
+A panic is a mistake in the program and ends all of it, as everywhere.
+
 ### Channels
 
 What one task sends, another receives, and then owns:
@@ -1222,6 +1263,8 @@ while (true) {
 - `run` and `parallelMap` refuse functions that use a channel or a connection. The threads they share are for
   calculating, and all of them could end up waiting.
 - If all tasks wait for each other, the program hangs. Nothing finds that out.
+- Who waits for several things gives all of them ends of one channel, whose values say what happened, as in `type Event = Line | Tick`. If it is
+  full, those that send take turns, so one that always has something keeps no other out.
 
 ### Shared values
 
@@ -1283,7 +1326,7 @@ protects otherwise. A constant that functions use cannot be either of the two, s
 | `socket.write(text)` | sends all of it, and waits if the other side is slow |
 | `socket.finish()` | tells the other side that nothing more comes |
 
-There are no time limits yet. To end waiting, cancel the group, for example from a task that sleeps first.
+To wait only for so long, give the group a [limit](#time-limits).
 
 ### How many threads
 
@@ -1708,6 +1751,6 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 
 ## Not implemented
 
-These do not exist yet: sets, `finally`, tasks without a group, waiting for one of several channels, HTTP requests to others, regular expressions, a formatter and a package manager.
+These do not exist yet: sets, `finally`, tasks without a group, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

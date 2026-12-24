@@ -1,0 +1,4 @@
+// Whoever reads this sees that the block can end with an error.
+import { Group } from "tasks";
+function wait() throws { const group = new Group(); group.limit(5); }
+//! 3: `limit` can fail; write `try`
