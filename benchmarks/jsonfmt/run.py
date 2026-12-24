@@ -1,7 +1,7 @@
 """Compares JSON formatters: `benchmarks/jsonfmt/run.py [part...]`. Needs macOS, Rust, clang, Go, Zig, Node and jq.
 
-Parts are `build`, `memory` (in one process), `threads`, `command` (a new process for each file), `held` (files that
-nobody looked at while the formatter was made) and `report`. Without any, all run. Other programs for `memory` can be
+Parts are `build`, `memory` (in one process), `threads`, `command` (a new process for each file), `small` (many files),
+`held` (files that nobody looked at while the formatter was made) and `report`. Without any, all run. Other programs for `memory` can be
 named in ALSO, as in `ALSO="old=/tmp/old-bench expand|width"`. The raw samples are in benchmarks/results/jsonfmt.json."""
 import ctypes
 import hashlib
@@ -12,6 +12,7 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -266,6 +267,35 @@ def command(files):
     return table
 
 
+def small():
+    """300 small files in a folder. Oxfmt and Biome format them in one process and on all processors, amyjsonfmt takes one
+    file and is started for each."""
+    source = random.Random(2)
+    options = ["--indent-style=space", "--indent-width=2", "--line-width=80"]
+    programs = {
+        "Amy, 300 processes": ["sh", "-c", 'for file in *.json; do "$AMY" --width 80 "$file" > "$NEW/$file" || exit 1; done'],
+        "Oxfmt": [NODE / "oxfmt", "."],
+        "Biome": [BIOME, "format", "--write", *options, "."],
+    }
+    texts = {f"{i:03}.json": json.dumps({"id": i, "names": ["name" * source.randrange(1, 9) for _ in range(source.randrange(30))], "nested": {"on": True, "size": [1, 2, 3]}}) for i in range(300)}
+    walls, results = {name: [] for name in programs}, {}
+    # Not in `target`, since Oxfmt leaves out what git ignores.
+    with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as new:
+        folder, new = Path(folder), Path(new)
+        environment = {**os.environ, "AMY": str(out / "amyjsonfmt"), "NEW": str(new)}
+        (folder / ".oxfmtrc.json").write_text('{"printWidth": 80}\n')
+        for turn in range(PAIRS + 1):
+            for name in programs if turn % 2 else list(programs)[::-1]:
+                for file, text in texts.items():
+                    (folder / file).write_text(text)
+                _, status, usage = watch(programs[name], cwd=folder, env=environment)
+                assert status == 0, name
+                results[name] = [((new if name.startswith("Amy") else folder) / file).read_bytes() for file in texts]
+                walls[name].append(usage[3])
+    # The first time, the system reads the programs from the disk.
+    return {name: {"walls": times[1:], "same": sum(one == ours for one, ours in zip(results[name], results["Amy, 300 processes"]))} for name, times in walls.items()}
+
+
 def difference(file, name, of, choose=statistics.median):
     one = file["programs"][name]
     return (choose(run[of] for run in one["long"]) - choose(run[of] for run in one["short"])) / one["rounds"]
@@ -358,11 +388,14 @@ def report(results):
                 ratio = "" if name in ("Amy", *SAME_AS.values()) or one["bytes"] != "same" else f" ({wall(name) / wall(SAME_AS.get(name, 'Amy')):.1f}×)"
                 return f"{wall(name):.1f} ms{ratio}, {statistics.median(run[4] for run in one['runs']) / 1048576:.0f} MiB{MARKS[one['bytes']]}"
             lines += [f"### {titles[layout]}", ""] + rows(["", *table], [[name, *(cell(name, file) for file in table)] for name in COMMANDS[layout]])
+    if "small" in results:
+        lines += ["## 300 small files", "", "The time until all are formatted. Amy starts a process for each and uses one processor.", ""]
+        lines += rows(["At 80 columns", "Time", "Same as Amy"], [[name, f"{statistics.median(one['walls']):.0f} ms", str(one["same"])] for name, one in results["small"].items()])
     return "\n".join(lines)
 
 
 def main():
-    parts = sys.argv[1:] or ["build", "memory", "held", "threads", "command", "report"]
+    parts = sys.argv[1:] or ["build", "memory", "held", "threads", "command", "small", "report"]
     also = dict(entry.split("=", 1) for entry in filter(None, os.environ.get("ALSO", "").split(";")))
     results = json.loads(stored.read_text()) if stored.exists() else {}
 
@@ -385,6 +418,8 @@ def main():
         store("threads", threads(["tiny", "twitter", "citm_catalog", "canada", "semanticscholar-corpus", "large"]))
     if "command" in parts:
         store("command", command(["tiny", "twitter", "citm_catalog", "canada", "large"]))
+    if "small" in parts:
+        store("small", small())
     if "report" in parts:
         (here / "RESULTS.md").write_text(HEAD.format(**results["machine"]) + report(results) + "\n")
         print(here / "RESULTS.md")

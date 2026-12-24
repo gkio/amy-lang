@@ -6,7 +6,7 @@ write.
 ```sh
 benchmarks/jsonfmt/run.py                    # everything, about 15 minutes on an idle Mac; writes RESULTS.md
 benchmarks/jsonfmt/run.py build              # only downloads, builds and makes the files, all with fixed versions
-benchmarks/jsonfmt/run.py memory report      # one part: memory, threads, command, held
+benchmarks/jsonfmt/run.py memory report      # one part: memory, held, threads, command, small
 ```
 
 Before anything is measured, the result of each program is compared with Amy's: ¹ has another layout, ² has other tokens,
