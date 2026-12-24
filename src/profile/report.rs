@@ -289,7 +289,8 @@ pub fn overview(recording: &Recording, amy: &str) -> Value {
         if findings.len() <= 1 {
             break;
         }
-        findings.pop();
+        // The least important one is the last, but how long compiling took is in `build` anyway.
+        findings.remove(findings.iter().position(|finding| finding["kind"] == "build").unwrap_or(findings.len() - 1));
     }
     // Paths can be as long as they like. A command has to stay whole, but one is enough to go on.
     while let Some(next) = said["next"].as_array_mut().filter(|next| next.len() > 1) {

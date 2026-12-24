@@ -598,6 +598,19 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_build_takes_no_room_from_the_program() {
+        let mut r = recording(&[(&["a.amy/work"], &[("cpu_ms", 90), ("samples", 90)])]);
+        r.info["build"] = json!({ "elapsed_ms": 4000.0, "cached": false });
+        let mut seen = std::collections::BTreeSet::new();
+        for length in (0..4000).step_by(20) {
+            r.info["blind_spots"] = json!([{ "what": "x".repeat(length) }]);
+            let said = super::super::report::overview(&r, "amy");
+            seen.insert(said["findings"].as_array().unwrap().iter().map(|finding| finding["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+        }
+        assert_eq!(Vec::from_iter(seen), [vec!["build", "cpu"], vec!["cpu"]]);
+    }
+
+    #[test]
     fn one_thread_that_does_it_all_stands_out() {
         assert!(uneven(&[90.0, 1.0, 2.0, 1.0]).is_some_and(|finding| finding["evidence"][0] == "th2"));
         for even in [&[][..], &[90.0], &[60.0, 40.0], &[0.0, 0.0], &[10.0, 12.0, 9.0, 11.0]] {
