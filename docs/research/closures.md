@@ -239,7 +239,7 @@ A published cost per closure. A compiler with one pointer per captured variable 
 
 Measured on 24 December 2026 on a shared server (x86-64 Linux, LLVM 23.1.8). Other work ran on it all the time, so times
 are processor time of ordinary builds that took turns, and only large differences count: the same program against itself
-differed by 4 to 10 % in the median of the pairs. Sizes, allocations and generated code are exact. Programs, the script and the patch
+differed by up to 10 % in the median of the pairs. Sizes, allocations and generated code are exact. Programs, the script and the patch
 for the pair are in `benchmarks/functions`:
 
 ```sh
@@ -264,15 +264,16 @@ executable, byte for byte.
 | executable | 173,568 bytes | 81,536 bytes |
 | machine code | 130,845 bytes | 48,093 bytes |
 | copies of `quicksort` | 20 | 1 |
-| build, processor time | 7.4 to 9.4 s | 2.4 to 4.5 s |
+| build, processor time | 6.2 to 9.4 s | 1.7 to 4.5 s |
 | 50 numbers, 600 rounds: fastest, median of 80 | 11.0, 20.0 ms | 24.8, 47.1 ms |
 | 2,000 numbers, 15 rounds: fastest, median of 80 | 34.0, 67.6 ms | 49.7, 98.1 ms |
 | peak memory, for these two inputs | 1,280 and 1,928 KiB | 1,152 and 1,832 KiB |
 
-So the default is right: a borrowed function is 1.5 to 2.3 times as fast, and a kept one is the way to a third of the code.
+40 more pairs gave 2.3 and 1.5 times the time for the kept ones, after 2.3 and 1.3 here (median of the pairs). So the default
+is right: a borrowed function is 1.3 to 2.3 times as fast, and a kept one is the way to about a third of the code.
 
-**4. One pointer against a pair.** 100 handlers; times are the fastest of 60, and the median of the pairs with each of the two
-first:
+**4. One pointer against a pair.** 100 handlers. Times are the fastest of 60. The last column has the median of the pairs of
+three measurements: the pointer first, the pair first, and the pointer first again with 40:
 
 | | One pointer | Pair | Pair / pointer |
 |---|---|---|---|
@@ -285,17 +286,18 @@ first:
 | most bytes alive, without | 1,056 | 2,080 | 1.97 |
 | machine code, with captures | 40,511 bytes | 41,099 bytes | 1.01 |
 | machine code, without | 26,363 bytes | 27,487 bytes | 1.04 |
-| 6,000,000 calls, with captures | 61.6 ms | 62.6 ms | 1.09, 1.09 |
-| 6,000,000 calls, without | 35.9 ms | 34.6 ms | 0.86, 1.13 |
-| 15,000 tables, with captures | 16.3 ms | 22.4 ms | 1.35, 1.45 |
-| 15,000 tables, without | 5.7 ms | 8.3 ms | 1.21, 1.30 |
-| 1,000 functions 6,000 times, nothing else | 16.3 ms | 12.9 ms | 0.91, 0.81 |
+| 6,000,000 calls, with captures | 61.6 ms | 62.6 ms | 1.09, 1.09, 1.14 |
+| 6,000,000 calls, without | 35.9 ms | 34.6 ms | 0.86, 1.13, 0.78 |
+| 15,000 tables, with captures | 16.3 ms | 22.4 ms | 1.35, 1.45, 1.05 |
+| 15,000 tables, without | 5.7 ms | 8.3 ms | 1.21, 1.30, 0.98 |
+| 1,000 functions 6,000 times, nothing else | 16.3 ms | 12.9 ms | 0.91, 0.81, 0.95 |
 
 The call through the table is `mov (table,i,8),%rsi; call *(%rsi)` with one pointer and
 `mov 8(table,i),%rsi; call *(table,i)` with the pair: two loads each, but with one pointer the second waits for the first.
-That shows only where a loop does nothing but call (last row, 10 to 20 %). In the table, whose loop also computes an index,
-it is lost in the noise. The pair makes tables twice as large and slower to build. **One pointer stays.** A reason to look again: a real
-program that spends its time on calls through tables too large for the cache, which this did not test.
+No time here is certain enough to decide: calls through the table show no clear winner, and where a loop does nothing but call (last
+row), the pair was ahead twice by 10 to 20 % and once by no more than the noise. What is certain is that the pair makes tables twice as large.
+**One pointer stays.** Reasons to look again: a real program that spends its time on calls through tables too large for the
+cache, which this did not test, or a quiet computer that shows a clear gain.
 
 **5. The rule for copied variables** was never built on `ast.changed`. It is in the flow state: only a change that can come
 after the function was made is refused. All programs of the repository compile as before.
