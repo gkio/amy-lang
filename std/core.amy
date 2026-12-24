@@ -1611,6 +1611,8 @@ struct Output {
   line: string
   /// Whether it goes to a terminal: 1 or -1, and 0 before the first line.
   terminal: i64
+  /// Whether some of it could not be written, as when the disk is full.
+  lost: bool
   /// 1 while `text` has something. Only for programs with more threads, which then need no lock to see that there is
   /// nothing to write: `flush` comes before every call of a C function.
   waiting: i64
@@ -1675,6 +1677,7 @@ function endLine() {
     if (output.terminal == 0) output.terminal = isatty(1) == 0 ? -1 : 1;
     if (__threaded()) amy_store(__address(output.waiting), 1);
     if (output.terminal == 1 || output.text.length > 65536) writeOutput();
+    if (output.lost) stopNow(LOST);
     if (__threaded()) releaseOutput();
   }
 }
@@ -1687,7 +1690,7 @@ function printLine(own line: string) {
     if (output.terminal == 0) output.terminal = isatty(1) == 0 ? -1 : 1;
     if (output.text.length + line.length > 65536) writeOutput();
     if (line.length > 65536) {
-      writeAll(1, line._bytes);
+      if (!writeAll(1, line._bytes)) output.lost = true;
     } else {
       output.text.push(line);
       if (__threaded()) amy_store(__address(output.waiting), 1);
@@ -1697,11 +1700,13 @@ function printLine(own line: string) {
       if ((__address(line) as Ptr<u8[]>)[0]._room <= 0) line._outside(100);
       output.line = line;
     }
+    if (output.lost) stopNow(LOST);
     if (__threaded()) releaseOutput();
   }
 }
 
-/// Writes what was printed. Has to be called before the program waits for anything.
+/// Writes what was printed. Has to be called before the program waits for anything. If that is not possible, the next
+/// `print` or the end of the program says so, and not this, since what comes next can be a more important message.
 function flush() {
   unsafe { if (__threaded()) { if (amy_load(__address(amy_output()[0].waiting)) == 0) return; } }
   if (__threaded()) holdOutput();
@@ -1713,7 +1718,7 @@ function writeOutput() {
   unsafe {
     mut text = amy_output()[0].text;
     if (text.length > 0) {
-      writeAll(1, text._bytes);
+      if (!writeAll(1, text._bytes)) amy_output()[0].lost = true;
       text._clear();
       // Not before it is written. Whoever sees this may go on to write something itself.
       if (__threaded()) amy_store(__address(amy_output()[0].waiting), 0);
@@ -1721,8 +1726,15 @@ function writeOutput() {
   }
 }
 
-/// Called when the program ends, in whatever way.
+const LOST = "cannot write to standard output";
+
+/// Called when the program ends, unless it failed. What it printed is its result, so it must not seem to be all there.
 function finish() {
+  endOutput();
+  unsafe { if (amy_output()[0].lost) stopNow(LOST); }
+}
+
+function endOutput() {
   unsafe {
     if (__threaded()) holdOutput();
     // Without letting go in between: what others print then would be lost, although more of theirs can still follow.
@@ -1811,7 +1823,7 @@ function fail(message: string, frame: Ptr<Frame>): never {
   __noInline();
   // The screen may not show anything before this.
   unsafe { if (amy_failure()[0].text == null) amy_cleanUp(message._bytes._items, message.length); }
-  finish();
+  endOutput();
   // For ever, so if another thread fails now, it waits for the end.
   if (__threaded()) holdOutput();
   unsafe {

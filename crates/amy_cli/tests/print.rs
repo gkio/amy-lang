@@ -43,6 +43,32 @@ fn writes_everything_before_the_end() {
     });
 }
 
+/// Standard output cannot be written to here, as on a full disk. Whoever uses it must not believe that all is there.
+#[test]
+fn says_that_output_is_lost() {
+    let lost = "error cannot write to standard output\n";
+    std::thread::scope(|scope| {
+        for (name, code, message, status) in [
+            ("end", "print(1)", lost, 101),
+            ("long_line", "print(\"x\".repeat(100000))\nprintError(\"not here\")", lost, 101),
+            ("many_lines", "for (let i = 0; i < 100000; i++) print(i)\nprintError(\"not here\")", lost, 101),
+            ("quit", "import { quit } from \"process\"\nprint(1)\nquit(0)", lost, 101),
+            // These are more important.
+            ("error", "print(1)\nprintError(\"broken\")", &format!("broken\n{lost}"), 101),
+            ("panic", "print(1)\npanic(\"broken\")", "error broken\n", 101),
+            ("nothing", "const x = 1", "", 0),
+        ] {
+            let message = message.to_string();
+            scope.spawn(move || {
+                let output = amy(&format!("lost_{name}"), code).stdout(std::fs::File::open("/dev/null").unwrap()).output().unwrap();
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(status), "{name}: {error}");
+                assert!(error.starts_with(&message) && !error.contains("not here"), "{name}: {error}");
+            });
+        }
+    });
+}
+
 /// Another program may only go on after it has read what was printed.
 #[test]
 fn writes_before_it_waits() {

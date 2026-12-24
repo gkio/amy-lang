@@ -41,7 +41,7 @@ const VIEW: &str = "{ ptr, i64 }";
 /// C text, or null after the last, the upper half of a 128-bit product, the places where new boxes come from, the
 /// `Output` of the program, and the random numbers for hashes.
 const HELPERS: &str = "
-@amy.output = internal global [9 x i64] zeroinitializer
+@amy.output = internal global [10 x i64] zeroinitializer
 define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 @amy.secrets = internal global [2 x i64] zeroinitializer
 define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
