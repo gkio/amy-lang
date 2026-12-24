@@ -161,6 +161,8 @@ struct Reader {
     let byte = try this.nextAt(this.depth - 1);
     if (byte == ",") {
       this.at += 1;
+      // Most lines end here, and then there is nothing else to look for.
+      unsafe { if (this.text[this.at] == 10 && this.skips(this.depth * this.step) && this.text[this.at] != last) return true; }
       byte = try this.next();
       if (byte != last) return true;
     }

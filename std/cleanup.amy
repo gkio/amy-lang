@@ -17,7 +17,7 @@ export struct Cleanup<T> {
     run(this._node);
     unsafe {
       __drop(dataOf<T>(this._node)[0]);
-      free(this._node as Ptr<u8>);
+      freeBox(this._node as Ptr<u8>, __size<Node>() + __size<T>());
     }
   }
 }
@@ -30,7 +30,7 @@ export struct Cleanup<T> {
 /// After a panic it has two seconds, and one that panics itself does not keep the others from running.
 export function atEnd<T>(own data: T, action: (data: T) => void): Cleanup<T> {
   unsafe {
-    const node = malloc(__size<Node>() + __size<T>()) as Ptr<Node>;
+    const node = tryBox(__size<Node>() + __size<T>()) as Ptr<Node>;
     if (node == null) { action(data); panic("out of memory"); }
     __write(dataOf<T>(node)[0], data);
     __write(node[0], { code: __codeHere(act(node, action)), next: null, previous: null, by: 0 });

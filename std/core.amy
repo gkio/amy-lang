@@ -567,6 +567,16 @@ function copyBytes(to: Ptr<u8>, from: Ptr<u8>, count: i64) {
   }
 }
 
+/// Whether `count` bytes are the same, in the same way.
+function sameBytes(a: Ptr<u8>, b: Ptr<u8>, count: i64): bool {
+  unsafe {
+    if (count > 16) return memcmp(a, b, count) == 0;
+    if (count >= 8) return (eightBytes(a, 0) ^ eightBytes(b, 0) | eightBytes(a, count - 8) ^ eightBytes(b, count - 8)) == 0;
+    if (count >= 4) return (fourBytes(a, 0) ^ fourBytes(b, 0) | fourBytes(a, count - 4) ^ fourBytes(b, count - 4)) == 0;
+    return count == 0 || a[0] == b[0] && a[count / 2] == b[count / 2] && a[count - 1] == b[count - 1];
+  }
+}
+
 // ---- boxes ----
 
 /// Boxes hold the values that are stored apart from what they belong to, such as the nodes of a tree. They are small,
@@ -615,9 +625,12 @@ extern function amy_shelves(): Ptr<Shelf>;
 extern function aligned_alloc(step: i64, size: i64): Ptr<u8>;
 extern function amy_giveBack(memory: Ptr<u8>, size: i64): void;
 
-function takeBox(size: i64): Ptr<u8> {
+function takeBox(size: i64): Ptr<u8> { return present(tryBox(size)); }
+
+/// The same, or null if there is no memory left.
+function tryBox(size: i64): Ptr<u8> {
   unsafe {
-    if (!amy_hasPages() || size > LARGEST_BOX) return present(malloc(size));
+    if (!amy_hasPages() || size > LARGEST_BOX) return malloc(size);
     const page = amy_shelves()[(size + 7) / 8].page;
     if (page == null || page[0].free == null) return firstBox(size);
     const box = page[0].free;
@@ -656,7 +669,7 @@ function release(memory: Ptr<u8>, size: i64) {
   }
 }
 
-/// Finds a page with free boxes, and takes the first of them.
+/// Finds a page with free boxes, and takes the first of them. Null if there is no memory for a new page.
 function firstBox(size: i64): Ptr<u8> {
   __noInline();
   unsafe {
@@ -669,10 +682,11 @@ function firstBox(size: i64): Ptr<u8> {
         shelf.page = shelf.others;
         leaveShelf(mut shelf, shelf.page);
       }
+      if (shelf.page == null) return null;
       shelf.page[0].used += 1;
     }
     if (shelf.page[0].free == null) divide(shelf.page, room);
-    return takeBox(size);
+    return tryBox(size);
   }
 }
 
@@ -697,8 +711,9 @@ function newPage(): Ptr<Page> {
   unsafe {
     mut spares = (amy_shelves() as Ptr<Spares>)[0];
     let page = spares.first;
-    if (page == null) page = present(aligned_alloc(PAGE, PAGE)) as Ptr<Page>;
+    if (page == null) page = aligned_alloc(PAGE, PAGE) as Ptr<Page>;
     else { spares.first = page[0].next; spares.count -= 1; }
+    if (page == null) return null;
     page[0] = { next: null, previous: null, free: null, unused: __size<Page>(), used: 0, offered: true };
     return page;
   }
@@ -804,7 +819,8 @@ function search(text: string, part: string): i64 | null {
     for (; found != 0; found &= found - 1) {
       const place = start + trailingZeros(found);
       if (place < at) continue;
-      if (text.slice(place, place + part.length) == part) return place;
+      // The last byte is the same already.
+      unsafe { if (memcmp(__address(text._bytes._items[place]), part._bytes._items, gap) == 0) return place; }
       compared += part.length;
     }
     at = start + 64;
@@ -868,7 +884,7 @@ function copyText(text: string): string { return text.clone(); }
 function copyTextOrNull(text: string | null): string | null { return text == null ? null : text.clone(); }
 
 function sameText(a: string, b: string): bool {
-  unsafe { return a.length == b.length && memcmp(a._bytes._items, b._bytes._items, a.length) == 0; }
+  unsafe { return a.length == b.length && sameBytes(a._bytes._items, b._bytes._items, a.length); }
 }
 
 /// Below 0 if `a` comes before `b`, and above 0 if it comes after it. The order of the bytes is that of the characters.
@@ -1177,6 +1193,11 @@ function eightDigits(n: u64): u64 {
   return (twos << 8) - (twos * 103 >> 10 & 0xf000f000f000f) * ((10 << 8) - 1);
 }
 
+/// The two halves of a number with sixteen digits.
+struct Sixteen { high: u64, low: u64 }
+/// Replaces both by what `eightDigits` returns for them, in as much time as that takes for one.
+extern function amy_digits(number: Ptr<Sixteen>): void;
+
 /// The characters for what `eightDigits` returns.
 function characters(digits: u64): u64 { return digits | 0x3030303030303030; }
 
@@ -1235,8 +1256,14 @@ function shortest(fraction: u64, exponent: i64, uneven: bool): Decimal {
   }
 }
 
-/// The same for every number, and slower.
+/// The same for every number, and slower. The result has a variable of its own here: `slowly` gets its address, and
+/// would otherwise keep the usual result in memory too.
 function carefully(fraction: u64, exponent: i64, uneven: bool): Decimal {
+  const found = slowly(fraction, exponent, uneven);
+  return { digits: found.digits, exponent: found.exponent };
+}
+
+function slowly(fraction: u64, exponent: i64, uneven: bool): Decimal {
   __noInline();
   // The power of ten just below the distance between two floats, and what is left to shift.
   const tens = (exponent * 1262611 - (uneven ? 524031 : 0)) >> 22;
@@ -1344,16 +1371,16 @@ function writeDecimal(start: Ptr<u8>, decimal: Decimal): i64 {
   point -= sixteen ? 1 : 0;
   while (n < 10000000000000000) { n *= 10; point--; }
   const rest = n % 10000000000000000;
-  const high = eightDigits(rest / 100000000);
-  const low = eightDigits(rest % 100000000);
-  const count = low != 0 ? 17 - leadingZeros(low) / 8 : 9 - leadingZeros(high) / 8;
+  let digits: Sixteen = { high: rest / 100000000, low: rest % 100000000 };
   unsafe {
+    amy_digits(__address(digits));
+    const count = digits.low != 0 ? 17 - leadingZeros(digits.low) / 8 : 9 - leadingZeros(digits.high) / 8;
     const small = point <= 0 && point >= -5;
     if (small) putEight(start, characters(0));
     const to = __address(start[small ? 2 - point : 0]);
     to[0] = (n / 10000000000000000) as u8 + 48;
-    putEight(__address(to[1]), characters(high));
-    putEight(__address(to[9]), characters(low));
+    putEight(__address(to[1]), characters(digits.high));
+    putEight(__address(to[9]), characters(digits.low));
     if (small) {
       start[1] = ".";
       return 2 - point + count;
@@ -1825,6 +1852,9 @@ function writeFailure(text: Ptr<u8>, length: i64) {
 /// The start of what a function keeps on the stack: where its caller has the same, and where it returns to.
 struct Frame { caller: Ptr<Frame>, address: i64 }
 
+/// A call, and how often it is there in a row.
+struct Run { address: i64, count: i64 }
+
 /// Notes which calls led to the function that `frame` belongs to, the latest first: pairs of the address that a call
 /// returns to and how often it is there in a row, and at the end 0 and how many calls were left out.
 function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
@@ -1833,6 +1863,8 @@ function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
     const start = amy_program()[0];
     const end = amy_program()[1];
     trace.reserve(MOST_CALLS * 2 + 2);
+    // Pairs, for which there is room now.
+    const pairs = __address(trace._items[trace.length]) as Ptr<Run>;
     let last = 0;
     let runs = 0;
     let leftOut = 0;
@@ -1840,11 +1872,10 @@ function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
     // Others than those of the program need not have such frames. They called `main`, or a function that was for C.
     while (at[0].address >= start && at[0].address <= end) {
       if (at[0].address == last) {
-        trace._items[trace.length - 1] += 1;
+        pairs[runs - 1].count += 1;
       } else if (runs < MOST_CALLS) {
         last = at[0].address;
-        trace.push(last);
-        trace.push(1);
+        pairs[runs] = { address: last, count: 1 };
         runs++;
       } else {
         last = 0;
@@ -1855,8 +1886,8 @@ function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
       if (size <= 0 || size > 1 << 20) break;
       at = at[0].caller;
     }
-    trace.push(0);
-    trace.push(leftOut);
+    pairs[runs] = { address: 0, count: leftOut };
+    trace.length += (runs + 1) * 2;
   }
 }
 

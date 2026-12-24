@@ -510,6 +510,9 @@ pub fn clang(mode: Mode) -> Command {
     if cfg!(target_os = "macos") {
         // Of its own, the table of calls would take at least 16 KB.
         clang.arg("-Wl,-rename_section,__LLVM_STACKMAPS,__llvm_stackmaps,__DATA_CONST,__stackmaps");
+        // Apple's version of LLVM moves what a program has several times into functions of their own, also out of the
+        // busiest loops. Reading JSON took up to a quarter longer.
+        clang.args(["-mllvm", "-enable-machine-outliner=never"]);
     }
     if cfg!(target_os = "linux") {
         // LLVM's table of calls has addresses in it. Each start would have to adjust them in a program that can be

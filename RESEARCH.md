@@ -12,6 +12,7 @@ only reported by others.
 | [Errors](docs/research/errors.md) | How do compiled languages lower `throw` and `try`, and what should Amy's look like? Built, except for `finally` and errors that leave arrow functions. |
 | [Concurrency and libraries](docs/research/concurrency-and-std.md) | How do the fastest maps, sorts, parsers, number formats and I/O work? |
 | [Testing](docs/research/testing.md) | How do AVA, Rust, Go and Bun run tests, and which way of building them suits Amy? |
+| [Making programs faster](docs/research/speed.md) | Where do existing programs lose time, what helped, and what did not? |
 
 ## What it changed
 

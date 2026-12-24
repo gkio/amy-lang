@@ -326,6 +326,12 @@ helpers! {
         let both = bytes(one, 64).iter().zip(bytes(two, 64)).map(|(x, y)| *x == a as u8 && *y == b as u8);
         both.enumerate().fold(0, |mask, (at, same)| mask | u64::from(same) << at)
     };
+    "amy_digits": |number| {
+        let digits = [number, number + 8].map(|half| format!("{:08}", unsafe { *(half as *const u64) }));
+        let bytes: Vec<u8> = digits.concat().bytes().map(|digit| digit - b'0').collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), number as *mut u8, 16) };
+        0
+    };
     "native.float64": |n| (n as f64).to_bits();
     "native.float32": |n| u64::from((n as f32).to_bits());
     "native.remainder64": |a, b| (f64::from_bits(a) % f64::from_bits(b)).to_bits();

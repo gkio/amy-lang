@@ -131,6 +131,12 @@ array, and its caller sees that in both languages. It can also give its paramete
 only in Amy; so there, `mut` has to be written on both sides. A copy of a text cannot be told from the text. A copy of
 an array can, so arrays are never copied without being asked.
 
+**Structs travel by address, and are copied once at most.** A caller makes room for the result and for a copy of each
+struct it passes, which then belongs to the function. A variable that every `return` returns is that room from the
+start. The other side of it: a function that is not inlined knows the address of what it fills in, so LLVM keeps that in
+memory, in the caller too. Where such a call is rare and the same variable usually gets its value in another way, as with
+the digits of a float, the call gets a variable of its own.
+
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
 annotations. It keeps the rules short, and every function can be checked on its own.

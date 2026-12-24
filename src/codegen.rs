@@ -101,6 +101,28 @@ define internal i64 @amy_plainText(ptr %text) alwaysinline nounwind {
   %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
   ret i64 %count
 }
+define internal void @amy_digits(ptr %number) alwaysinline nounwind {
+  %n = load <2 x i64>, ptr %number, align 8
+  %n.scaled = mul <2 x i64> %n, <i64 109951163, i64 109951163>
+  %n.above = lshr <2 x i64> %n.scaled, <i64 40, i64 40>
+  %n.moved = mul <2 x i64> %n.above, <i64 4294957296, i64 4294957296>
+  %n.split = add <2 x i64> %n, %n.moved
+  %fours = bitcast <2 x i64> %n.split to <4 x i32>
+  %fours.scaled = mul <4 x i32> %fours, <i32 10486, i32 10486, i32 10486, i32 10486>
+  %fours.above = lshr <4 x i32> %fours.scaled, <i32 20, i32 20, i32 20, i32 20>
+  %fours.moved = mul <4 x i32> %fours.above, <i32 65436, i32 65436, i32 65436, i32 65436>
+  %fours.split = add <4 x i32> %fours, %fours.moved
+  %twos = bitcast <4 x i32> %fours.split to <8 x i16>
+  %twos.scaled = mul <8 x i16> %twos, <i16 103, i16 103, i16 103, i16 103, i16 103, i16 103, i16 103, i16 103>
+  %twos.above = lshr <8 x i16> %twos.scaled, <i16 10, i16 10, i16 10, i16 10, i16 10, i16 10, i16 10, i16 10>
+  %twos.moved = mul <8 x i16> %twos.above, <i16 246, i16 246, i16 246, i16 246, i16 246, i16 246, i16 246, i16 246>
+  %twos.split = add <8 x i16> %twos, %twos.moved
+  %last.first = bitcast <8 x i16> %twos.split to <2 x i64>
+  %digits = call <2 x i64> @llvm.bswap.v2i64(<2 x i64> %last.first)
+  store <2 x i64> %digits, ptr %number, align 8
+  ret void
+}
+declare <2 x i64> @llvm.bswap.v2i64(<2 x i64>)
 define internal i64 @amy_spaces(ptr %text) alwaysinline nounwind {
   %bytes = load <16 x i8>, ptr %text, align 1
   %others = icmp ne <16 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
@@ -129,7 +151,7 @@ define internal i64 @amy_trailingZeros(i64 %n) alwaysinline nounwind {
   ret i64 %count
 }
 ";
-const SPECIAL_NAMES: [&str; 6] = ["amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
+const SPECIAL_NAMES: [&str; 7] = ["amy_digits", "amy_leadingZeros", "amy_trailingZeros", "amy_plainText", "amy_spaces", "amy_arePlain", "amy_matches"];
 
 /// What the standard library declares as `extern` for some of what it does. Each is left out of programs that do not call it.
 const OPTIONAL: &[(&str, &str)] = &[
@@ -858,6 +880,19 @@ fn last_calls(e: &E, last: bool, found: &mut Set<*const E>) {
     }
 }
 
+/// The variable that every `return` of a function returns, if there is one.
+fn returned_local(code: &E) -> Option<L> {
+    fn visit(e: &E, returned: &mut Set<Option<L>>) {
+        if let K::Return(Some(value)) = &e.k {
+            returned.insert(if let K::Local(l) = value.k { Some(l) } else { None });
+        }
+        e.each(&mut |child| visit(child, returned));
+    }
+    let mut returned = Set::default();
+    visit(code, &mut returned);
+    if returned.len() == 1 { returned.into_iter().next()? } else { None }
+}
+
 /// Whether the body of a loop uses arrays inside of arrays. Not if it contains a loop itself: that one matters
 /// more, and generating both twice would double the code at every level.
 fn looks_up_rows(body: &E) -> bool {
@@ -1328,6 +1363,10 @@ impl Gen<'_> {
         let mut params = Vec::new();
         if let Some(Layout { size, align, .. }) = self.layout(f.ret) {
             params.push(format!("ptr noalias nocapture align {align} dereferenceable({size}) %ret"));
+            // Made right where the caller wants it, so that `return` has nothing to copy.
+            if let Some(l) = returned_local(&f.code) {
+                self.code.homes.insert(l, "%ret".into());
+            }
         }
         // A returned borrow is the one way a borrowed address can outlive the call, or in std a plain address.
         let returns_borrow = self.p.types.is_borrow(f.ret) || matches!(self.p.types.kind(f.ret), T::Ptr(_));
@@ -1342,6 +1381,10 @@ impl Gen<'_> {
                 emit!(self, "store ptr %p{l}, ptr {slot}");
                 let length = self.offset(&slot, 8);
                 emit!(self, "store i64 %p{l}.length, ptr {length}");
+            } else if let Some(Layout { size, align, .. }) = self.layout(ty) {
+                // The caller made a copy for this function, which can stay where it is.
+                params.push(format!("ptr noalias align {align} dereferenceable({size}) %p{l}"));
+                self.code.homes.insert(*l, format!("%p{l}"));
             } else {
                 let captures = if self.promises(ty).is_empty() { "" } else { captures };
                 params.push(format!("{}{}{captures} %p{l}", self.ll(ty), self.promises(ty)));
@@ -2066,6 +2109,7 @@ impl Gen<'_> {
             K::Block(code) => self.run(code),
             K::Return(value) => {
                 let (ty, value) = match value {
+                    Some(value) if matches!(value.k, K::Local(l) if self.local(l) == "%ret") => (VOID, String::new()),
                     Some(value) if self.layout(value.ty).is_some() => (VOID, self.write(value, "%ret")),
                     Some(value) => (value.ty, self.value(value)),
                     None => (VOID, String::new()),
