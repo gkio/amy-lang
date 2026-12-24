@@ -39,7 +39,7 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
     let run = |which: usize, output: &Output| -> Result<(Used, bool), Failure> {
         let mut command = Command::new(&paths[which]);
         command.args(trial.args).stdin(trial.input.open()?);
-        let (used, timed_out, _) = watch(&mut command, trial.limit, output)?;
+        let (used, timed_out, _) = watch(&mut command, trial.limit, output, None)?;
         Ok((used, timed_out))
     };
     // The first start of a new program takes the system longer, so it does not count. It shows whether both do the same.

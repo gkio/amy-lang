@@ -423,6 +423,7 @@ fn explains_every_name_it_uses() {
     let written = include_str!("../../../docs/profiler.md").split('`').skip(1).step_by(2).filter(|name| name.contains('_') && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
     let all = help.to_string();
     written.for_each(|name| assert!(all.contains(&format!("\"{name}\"")) || ["requested_by", "done_in"].contains(&name), "{name} is only in the documentation"));
+    let mut from_outside = HashSet::new();
     let programs = [&["run", "tests/profile/memory.amy"][..], &["run", "--collect", "memory", "tests/profile/copies.amy"], &["run", "--collect", "counts", "tests/profile/callers.amy"], &["run", "tests/profile/threads.amy"], &["run", "tests/profile/holding.amy"], &["run", "--repeat", "3", "tests/profile/uneven.amy"], &["build", "tests/profile/words.amy"]];
     for args in programs {
         let (run, _) = amy.ask(args);
@@ -448,6 +449,11 @@ fn explains_every_name_it_uses() {
         for next in run["next"].as_array().unwrap() {
             let argv: Vec<&str> = next["argv"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
             assert_eq!(argv[..2], [env!("CARGO_BIN_EXE_amy"), "profile"]);
+            // Not every computer lets its processor count. It takes long, so once is enough.
+            if let Some(what) = argv.iter().find(|arg| ["counters"].contains(arg)) {
+                assert!(!from_outside.insert(what.to_string()) || [0, 1, 13].contains(&amy.ask(&argv[2..]).1), "{next}");
+                continue;
+            }
             // What was slower the second time is an answer, too.
             assert!([0, 30].contains(&amy.ask(&argv[2..]).1), "{next}");
         }
@@ -866,4 +872,46 @@ fn checks_a_change() {
     assert_eq!((said["verdict"].as_str(), said["runs_each"].as_u64(), status), (Some("unchanged"), Some(0), 0), "{said}");
     assert!(said["meaning"].as_str().unwrap().contains("the same code"), "{said}");
     assert_eq!(amy.ask(&["check", "/bin/ls", old]).1, 2);
+}
+
+/// Runs a program and has the processor counted, which not every computer can do. Then the answer has to say so and have
+/// no numbers, and there is nothing to test.
+fn counted(amy: &Profiler, args: &[&str]) -> Option<Value> {
+    let (said, status) = amy.ask(&[&["run", "--collect"], args].concat());
+    if (said["status"].as_str(), status) == (Some("ok"), 0) {
+        assert!(said.to_string().len() <= 4096, "the overview has {} bytes", said.to_string().len());
+        return Some(said);
+    }
+    let why = if status == 13 { finding_of(&said["blind_spots"], "what", "no-counters")["fact"].as_str() } else { said["message"].as_str() };
+    assert!([1, 13].contains(&status) && why.is_some_and(|why| !why.is_empty()), "{said}");
+    for name in ["useful", "discarded", "processing", "delivery"] {
+        assert!(said["metrics"][name].is_null(), "{said}");
+    }
+    eprintln!("skipped: {}", why.unwrap());
+    None
+}
+
+fn finding_of<'a>(list: &'a Value, name: &str, value: &str) -> &'a Value {
+    list.as_array().unwrap().iter().find(|row| row[name] == value).unwrap_or_else(|| panic!("no {value}: {list}"))
+}
+
+/// Both runs do about the same, but with `r`, nothing says where the next word ends.
+#[test]
+fn says_why_the_processor_needs_its_cycles() {
+    let amy = Profiler::new("counters");
+    let Some(regular) = counted(&amy, &["counters", "tests/profile/guesses.amy"]) else { return };
+    let random = counted(&amy, &["counters", "tests/profile/guesses.amy", "--", "r"]).unwrap();
+    let discarded = |run: &Value| run["metrics"]["discarded"].as_f64().unwrap();
+    assert!(discarded(&regular) < 0.05 && discarded(&random) > 0.25, "{regular} {random}");
+    let first = finding(&random, "discarded");
+    assert!(first["id"] == "F1" && first["try"].as_str().unwrap().contains("without branches"), "{random}");
+    assert!(regular["findings"].as_array().unwrap().iter().all(|finding| finding["kind"] != "discarded"), "{regular}");
+    for run in [&regular, &random] {
+        let all: f64 = ["useful", "discarded", "processing", "delivery"].iter().map(|name| run["metrics"][name].as_f64().unwrap()).sum();
+        assert!((all - 1.0).abs() < 0.01, "{run}");
+    }
+    // A program that is watched from outside still has its own output and status.
+    assert_eq!(fs::read_to_string(random["target"]["stdout"]["path"].as_str().unwrap()).unwrap().lines().count(), 1);
+    let left: Vec<_> = fs::read_dir(amy.0.join("amy/profile/runs/guesses-1")).unwrap().map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(left.len(), 2, "more than the report and the output is left: {left:?}");
 }

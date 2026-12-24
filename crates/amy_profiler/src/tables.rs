@@ -1,5 +1,5 @@
 //! Works out from the stacks of a recording who caused which cost, and what stands out.
-use super::help::{DERIVED, EXACT, OPERATIONS, SAMPLED};
+use super::help::{DERIVED, EXACT, OPERATIONS, SAMPLED, UNUSED, Unused};
 use super::recording::{Cost, Frame, Recording, Row, shown};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,6 +9,9 @@ pub const ENOUGH: u64 = 30;
 
 /// What is less than this part of the whole is not worth a finding.
 const WORTHWHILE: f64 = 0.05;
+/// The same for the parts of what the processor could have done. No program has none of them, and Apple's tool speaks up
+/// at about as much.
+const MUCH_UNUSED: f64 = 0.2;
 /// How Amy programs end after a panic.
 const PANIC: i32 = 101;
 /// Milliseconds that a build has to take to be worth a word. Small programs take 100 to 300.
@@ -257,6 +260,7 @@ impl Recording {
             _ if self.info["kind"] == "build" => super::compile::findings(&self.info),
             Some("memory") => self.memory(),
             Some("counts") => self.counts(),
+            Some("counters") => self.counters(),
             _ => self.time(),
         };
         // What a program cost that did not do its work says little.
@@ -429,6 +433,28 @@ impl Recording {
             }));
         }
         findings
+    }
+
+    /// What kept the processor from doing more, the largest part first.
+    fn counters(&self) -> Vec<Value> {
+        // Without this, nothing was measured, and a blind spot says why.
+        if self.info["metrics"]["useful"].is_null() {
+            return Vec::new();
+        }
+        let mut large: Vec<_> = UNUSED.iter().filter(|unused| self.metric(unused.name) >= MUCH_UNUSED).collect();
+        large.sort_by(|a, b| self.metric(b.name).total_cmp(&self.metric(a.name)));
+        if large.is_empty() {
+            return vec![json!({
+                "kind": "nothing", "metric": "useful", "value": self.info["metrics"]["useful"], "method": SAMPLED,
+                "fact": "the processor is busy with the program and hardly waits, so only fewer instructions make it faster",
+                "check": "`--collect time` says which lines have most of them",
+            })];
+        }
+        let finding = |unused: &Unused| json!({
+            "kind": unused.name, "metric": unused.name, "value": self.info["metrics"][unused.name], "method": SAMPLED,
+            "hypothesis": unused.hypothesis, "or": unused.alternative, "check": unused.experiment, "try": unused.remedy,
+        });
+        large.into_iter().map(finding).collect()
     }
 
     fn finding(&self, kind: &str, number: usize, caused: &Caused, metric: &str, share: f64, method: &str) -> Value {

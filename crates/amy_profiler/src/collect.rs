@@ -4,6 +4,7 @@ use amy_common::phases::{Phase, recorded, timed};
 use amy_common::source::{Position, Span};
 use amy_driver::{cache, clang};
 use amy_driver::loader::{self, Loader};
+use super::outside::{Seen, Watcher};
 use super::raw::{COPIES, OBSERVED, Raw};
 use super::system::{self, Ending, Used};
 use super::{Failure, Kind, object};
@@ -33,17 +34,24 @@ pub enum Collect {
     Time,
     Memory,
     Counts,
+    Counters,
 }
 
 impl Collect {
-    pub const ALL: [Collect; 3] = [Collect::Time, Collect::Memory, Collect::Counts];
+    pub const ALL: [Collect; 4] = [Collect::Time, Collect::Memory, Collect::Counts, Collect::Counters];
 
     pub fn name(self) -> &'static str {
         match self {
             Collect::Time => "time",
             Collect::Memory => "memory",
             Collect::Counts => "counts",
+            Collect::Counters => "counters",
         }
+    }
+
+    /// Whether another program looks, see `outside.rs`.
+    pub fn is_outside(self) -> bool {
+        self == Collect::Counters
     }
 }
 
@@ -179,7 +187,7 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
     cache::delete_unused(&folder);
     let start = Instant::now();
     let mode = match collect {
-        Collect::Time => Mode::Profiled,
+        Collect::Time | Collect::Counters => Mode::Profiled,
         Collect::Memory => Mode::Traced,
         Collect::Counts => Mode::Counted,
     };
@@ -206,7 +214,7 @@ pub fn build(program: &str, collect: Collect) -> Result<Built, Failure> {
 
     let mut clang = clang::command(mode);
     clang.arg("-c");
-    let key = cache::hash(&(&generated.ir, format!("{clang:?}"), redirected(collect), collect.name()));
+    let key = cache::hash(&(&generated.ir, format!("{clang:?}"), redirected(collect)));
     let object = folder.join(format!("{key:016x}.o"));
     let cached = once(&object, |unfinished| {
         effort.clang = Some(compiled(clang::start(&mut clang, unfinished, &[]).map_err(Failure::tool)?, &generated.ir)?);
@@ -269,6 +277,8 @@ pub struct Ran {
     pub timed_out: bool,
     /// `None` if there is nothing: the program never came to its first statement.
     pub raw: Option<Raw>,
+    /// What there was to see from outside, or why there was nothing. `None` if nobody was to look from there.
+    pub seen: Option<Result<Seen, String>>,
     /// How much it printed that was not kept.
     pub dropped_output: u64,
 }
@@ -277,15 +287,29 @@ pub fn run(built: &Built, args: &[&str], collect: Collect, limit: Duration, inpu
     let mut command = Command::new(&built.executable);
     command.args(args).stdin(input.open()?).env("AMY_PROFILE", raw);
     command.env("AMY_PROFILE_RATE", if collect == Collect::Memory { 0 } else { RATE }.to_string());
-    let (used, timed_out, dropped_output) = watch(&mut command, limit, output)?;
-    let seen = fs::read(raw).ok().and_then(|bytes| Raw::read(&bytes));
+    let mut watcher = None;
+    let mut look = |child: &Child| {
+        let failed = |why| Failure { kind: Kind::Tool, message: format!("{why}. The program did not run"), hint: "`--collect time` works without".into() };
+        watcher = Some(Watcher::begin(collect, child.id(), raw).map_err(failed)?);
+        Ok(())
+    };
+    let held: Option<Ready> = collect.is_outside().then_some(&mut look);
+    if held.is_some() {
+        command.env("AMY_PROFILE_HOLD", "1");
+    }
+    let (used, timed_out, dropped_output) = watch(&mut command, limit, output, held)?;
+    let seen = watcher.map(Watcher::end);
+    let noted = fs::read(raw).ok().and_then(|bytes| Raw::read(&bytes));
     let _ = fs::remove_file(raw);
-    Ok(Ran { used, timed_out, raw: seen, dropped_output })
+    Ok(Ran { used, timed_out, raw: noted, seen, dropped_output })
 }
 
+/// Gets ready to look at a program that waits for that.
+pub type Ready<'a> = &'a mut dyn FnMut(&Child) -> Result<(), Failure>;
+
 /// Runs a command until it ends or the time is over. Says what it used, whether it was stopped, and how much of what
-/// it printed is gone.
-pub fn watch(command: &mut Command, limit: Duration, output: &Output) -> Result<(Used, bool, u64), Failure> {
+/// it printed is gone. If the program stops itself before it begins, `held` is what it waits for.
+pub fn watch(command: &mut Command, limit: Duration, output: &Output, held: Option<Ready>) -> Result<(Used, bool, u64), Failure> {
     let mut kept = None;
     command.stdout(match output {
         Output::Nowhere => Stdio::null(),
@@ -300,8 +324,19 @@ pub fn watch(command: &mut Command, limit: Duration, output: &Output) -> Result<
         }
     });
     system::outlive_signals();
-    let start = Instant::now();
+    let mut start = Instant::now();
     let child = command.spawn().map_err(|e| Failure::tool(format!("cannot run the program: {e}")))?;
+    let ready = held.filter(|_| system::stopped(&child)).map(|ready| ready(&child));
+    if let Some(Err(failure)) = ready {
+        system::send(&child, 9);
+        let _ = system::collect(&child);
+        return Err(failure);
+    }
+    let waited = ready.is_some();
+    if waited {
+        start = Instant::now();
+        system::send(&child, system::GO_ON);
+    }
     let ended = system::ended(&child);
     let (mut timed_out, mut dropped, mut told) = (false, 0, None);
     while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(Duration::from_millis(50)) {
@@ -331,7 +366,9 @@ pub fn watch(command: &mut Command, limit: Duration, output: &Output) -> Result<
             _ => {}
         }
     }
+    let elapsed = start.elapsed().as_nanos() as u64;
     let mut used = system::collect(&child).map_err(Failure::tool)?;
-    used.elapsed.get_or_insert(start.elapsed().as_nanos() as u64);
+    // The system counts from the start, also while the program waited for someone to look.
+    used.elapsed = used.elapsed.filter(|_| !waited).or(Some(elapsed));
     Ok((used, timed_out, dropped))
 }

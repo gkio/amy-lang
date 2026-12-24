@@ -7,7 +7,7 @@ use super::raw::{Moment, Raw};
 use super::recording::{Cost, Recording, ms, resolve, whole};
 use super::system::{self, Ending};
 use super::tables::{ENOUGH, rounded};
-use super::{Failure, store};
+use super::{Failure, outside, store};
 use amy_driver::cache;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -37,6 +37,27 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
     let process = used.elapsed.unwrap_or(0);
     let (mut lost, mut queued) = (false, used.queued);
     match (&ran.raw, &known) {
+        (Some(raw), Some((image, places))) if ran.seen.is_some() => {
+            (frames, stacks, _) = resolve(raw, image, linked.as_ref(), places);
+            put("elapsed_ms", ms(raw.end.map_or(process, |end| end.saturating_sub(raw.begin))));
+            for (name, time) in [("cpu_ms", used.user + used.system), ("user_cpu_ms", used.user), ("system_cpu_ms", used.system)] {
+                put(name, ms(time));
+            }
+            for (name, count) in [("voluntary_switches", used.switches[0]), ("involuntary_switches", used.switches[1]), ("page_faults", used.faults[0]), ("disk_page_faults", used.faults[1])] {
+                put(name, whole(count));
+            }
+            match &ran.seen {
+                Some(Ok(seen)) => seen.totals.iter().for_each(|(name, number)| put(name, if number.fract() == 0.0 && *number > 1.0 { whole(*number as u64) } else { json!(rounded(*number)) })),
+                Some(Err(why)) => {
+                    lost = true;
+                    spots.push(json!({ "what": "no-counters", "fact": why }));
+                }
+                None => {}
+            }
+            if raw.end.is_none() {
+                spots.push(stopped());
+            }
+        }
         (Some(raw), Some((image, places))) => {
             let own;
             (frames, stacks, own) = resolve(raw, image, linked.as_ref(), places);
@@ -126,7 +147,7 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
                 spots.push(json!({ "what": "no-samples", "fact": "the program could not be sampled; counts are complete" }));
             }
             if raw.end.is_none() {
-                spots.push(json!({ "what": "stopped", "fact": "the program did not come to its end; all until then is here" }));
+                spots.push(stopped());
             }
             let own = raw.own_cpu + own;
             if run.collect == Collect::Time && own * 10 > cpu && own > 5_000_000 {
@@ -207,6 +228,10 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
     Ok(Recording { info, frames, stacks })
 }
 
+fn stopped() -> Value {
+    json!({ "what": "stopped", "fact": "the program did not come to its end; all until then is here" })
+}
+
 /// What happened between two moments, for each two that follow each other.
 fn timeline(raw: &Raw) -> Vec<Value> {
     let start = Moment { when: raw.begin, ..Moment::default() };
@@ -257,7 +282,7 @@ pub fn overview(recording: &Recording, amy: &str) -> Value {
     let mut said = Value::Object(said);
     // None of anything is not worth the room.
     if let Some(metrics) = said["metrics"].as_object_mut() {
-        let always = ["elapsed_ms", "cpu_ms", "samples", "allocations", "live_at_exit_bytes"];
+        let always = ["elapsed_ms", "cpu_ms", "samples", "allocations", "live_at_exit_bytes", "useful", "discarded", "processing", "delivery"];
         metrics.retain(|name, value| always.contains(&&**name) || *value != json!(0) && *value != json!(0.0));
     }
     if info["kind"] == "run" && info["collect"] == "time" && recording.total().get("samples") >= ENOUGH {
@@ -368,11 +393,15 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
             if !leading || kind("unresolved") {
                 collect("exact number of calls and loop rounds".into(), "counts");
             }
+            let computes = findings.iter().find(|f| f["kind"] == "cpu").is_some_and(|f| f["operation"] == "compute");
+            if computes && outside::missing().is_none() {
+                collect("why the processor needs so many cycles: wrong guesses, memory, or code".into(), "counters");
+            }
             if kind("unresolved") && !kind("build") {
                 next.push(compile);
             }
         }
-        "memory" | "counts" => collect("what this costs in time".into(), "time"),
+        "memory" | "counts" | "counters" => collect("what this costs in time".into(), "time"),
         _ if info["kind"] == "build" => {
             next.push(json!({ "why": "the slowest files, functions and passes", "argv": [amy, "profile", "show", run, "--focus", "compiled"], "runs_program": false }));
             next.push(json!({ "why": "what the program itself costs", "argv": [amy, "profile", "run", program], "runs_program": true }));

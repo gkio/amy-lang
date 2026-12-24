@@ -1,0 +1,302 @@
+//! Has Xcode's `xctrace` look at a program. It may read the counters of the processor without the rights of an
+//! administrator, which only Apple's own programs can.
+use super::collect::Collect;
+use super::outside::Seen;
+use super::system::{Notice, asked_to_end};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::{self, File, TryLockError};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// How long it may take to begin, which is about two seconds on an idle computer, and to write down what it saw.
+const TO_BEGIN: Duration = Duration::from_secs(60);
+const TO_WRITE: Duration = Duration::from_secs(600);
+
+/// The four parts of what the processor could have done, as `xctrace` calls them and `help.rs` as well.
+const SHARES: [&str; 4] = ["useful", "discarded", "processing", "delivery"];
+
+/// Why it cannot work here.
+pub fn missing() -> Option<String> {
+    let found = Command::new("xcrun").args(["--find", "xctrace"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let missing = !found.is_ok_and(|status| status.success());
+    missing.then(|| "this needs `xctrace`, which comes with Xcode but not with its command line tools".into())
+}
+
+/// Its files are deleted with it.
+pub struct Watcher {
+    collect: Collect,
+    tool: Child,
+    trace: PathBuf,
+    options: PathBuf,
+    /// What the tool says, which is only of interest if it fails.
+    said: PathBuf,
+    /// Held until this one is done.
+    _turn: File,
+}
+
+/// The counters are there once for the whole computer. Of two that read them at the same time, neither gets anything.
+fn turn() -> Result<File, String> {
+    let path = std::env::temp_dir().join("amy-counters.lock");
+    let failed = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+    let file = File::create(&path).map_err(failed)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(e)) => return Err(failed(e)),
+            Err(TryLockError::WouldBlock) if start.elapsed() > TO_WRITE || asked_to_end().is_some() => return Err("another `amy profile` still uses the counters of the processor".into()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let _ = self.tool.kill();
+        let _ = self.tool.wait();
+        let _ = fs::remove_dir_all(&self.trace);
+        let _ = fs::remove_file(&self.options);
+        let _ = fs::remove_file(&self.said);
+    }
+}
+
+/// The instrument that sees what is wanted, its settings as `xctrace record --show-recording-options` prints them, and the
+/// table that has the result.
+fn plan(collect: Collect) -> (&'static str, Value, &'static str) {
+    let counting = |mode: &str| json!({
+        "allEventsAndFormulas": [], "configurationType": { "guided": {} }, "countingLevel": "EL0", "pmiEventAliasOrMnemonic": "", "pmiThreshold": 1000000, "processBucketSize": 10, "sampleByTime": true,
+        "selectedCountingMode": { "analysisMode": "bottleneck", "countingMode": mode }, "selectedCountingModeDisplayName": mode,
+        "useDebuggingInformation": false, "useHighFrequencyForGuidedMode": false, "useHighFrequencyForManualMode": false,
+    });
+    match collect {
+        Collect::Counters => ("CPU Counters", counting("bottlenecks"), "MetricAggregationForProcess"),
+        Collect::Time | Collect::Memory | Collect::Counts => unreachable!("the program sees these itself"),
+    }
+}
+
+impl Watcher {
+    pub fn begin(collect: Collect, process: u32, files: &Path) -> Result<Watcher, String> {
+        let turn = turn()?;
+        let (instrument, settings, _) = plan(collect);
+        let [trace, options, said] = ["trace", "json", "txt"].map(|end| files.with_extension(end));
+        let failed = |e: std::io::Error| format!("cannot run xctrace: {e}");
+        fs::write(&options, json!({ instrument: settings }).to_string()).map_err(failed)?;
+        let name = format!("amy.profile.{process}");
+        let notice = Notice::of(&name).ok_or("the system has no notifications")?;
+        let log = File::create(&said).map_err(failed)?;
+        let mut tool = Command::new("xcrun");
+        tool.args(["xctrace", "record", "--quiet", "--no-prompt", "--instrument", instrument, "--notify-tracing-started", &name, "--attach", &process.to_string()]);
+        tool.arg("--recording-options").arg(&options).arg("--output").arg(&trace);
+        let tool = tool.stdin(Stdio::null()).stdout(log.try_clone().map_err(failed)?).stderr(log).spawn().map_err(failed)?;
+        let mut watcher = Watcher { collect, tool, trace, options, said, _turn: turn };
+        let start = Instant::now();
+        while !notice.came() {
+            if watcher.tool.try_wait().map_err(failed)?.is_some() || start.elapsed() > TO_BEGIN || asked_to_end().is_some() {
+                return Err(watcher.failure("did not begin"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(watcher)
+    }
+
+    /// What it said last, or else only what it did not do.
+    fn failure(&self, what: &str) -> String {
+        let said = fs::read_to_string(&self.said).unwrap_or_default();
+        let last = said.lines().rev().map(str::trim).find(|line| !line.is_empty());
+        format!("xctrace {what}{}", last.map_or(String::new(), |line| format!(": {line}")))
+    }
+
+    pub fn end(mut self) -> Result<Seen, String> {
+        let start = Instant::now();
+        while self.tool.try_wait().map_err(|e| format!("cannot wait for xctrace: {e}"))?.is_none() {
+            if start.elapsed() > TO_WRITE {
+                return Err(self.failure("did not end"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // How it ended also says how the program did, so only what it wrote counts.
+        if !self.trace.exists() {
+            return Err(self.failure("wrote nothing"));
+        }
+        let (_, _, table) = plan(self.collect);
+        let mut export = Command::new("xcrun");
+        export.args(["xctrace", "export", "--xpath", &format!("/trace-toc/run/data/table[@schema=\"{table}\"]"), "--input"]).arg(&self.trace);
+        let mut export = export.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("cannot run xctrace: {e}"))?;
+        let seen = read(self.collect, BufReader::with_capacity(1 << 16, export.stdout.take().expect("it is a pipe")));
+        let _ = export.kill();
+        let _ = export.wait();
+        seen
+    }
+}
+
+fn read(collect: Collect, table: impl BufRead) -> Result<Seen, String> {
+    let mut slices = Slices::default();
+    rows(table, |row| slices.add(row)).map_err(|e| format!("cannot read what xctrace wrote: {e}"))?;
+    let slices = slices.finish();
+    if slices.is_empty() {
+        return Err("nothing was counted: another program has the counters, such as Instruments, or this is a virtual machine without any".into());
+    }
+    let mut seen = Seen::default();
+    match collect {
+        Collect::Counters => seen.totals = shares(&slices),
+        Collect::Time | Collect::Memory | Collect::Counts => {}
+    }
+    Ok(seen)
+}
+
+/// The values of each piece of time, by their names.
+#[derive(Default)]
+struct Slices {
+    /// Those of 10 ms, and those of 1 ms, which not all processors may have.
+    all: [HashMap<u64, HashMap<String, f64>>; 2],
+}
+
+impl Slices {
+    fn add(&mut self, row: &Row) {
+        let (Some(start), Some(name)) = (row.number("timestamp"), row.get("metric-name")) else { return };
+        // Counts are whole, and shares are not. The other one is 0.
+        let value = ["metric-value-int", "metric-value-double"].iter().filter_map(|column| row.number(column)).sum();
+        let precise = row.number("is-precise") == Some(1.0);
+        self.all[usize::from(precise)].entry(start as u64).or_default().insert(name.text.clone(), value);
+    }
+
+    fn finish(self) -> Vec<HashMap<String, f64>> {
+        let [long, short] = self.all;
+        if short.is_empty() { long } else { short }.into_values().collect()
+    }
+}
+
+/// What the processor did with its cycles. The shares of a piece of time are only in proportion to each other: their sum
+/// is as large as the number of measurements in it. A piece with more cycles counts more.
+fn shares(slices: &[HashMap<String, f64>]) -> std::collections::BTreeMap<&'static str, f64> {
+    let (mut parts, mut all) = ([0.0; 4], 0.0);
+    for slice in slices {
+        let here = SHARES.map(|name| slice.get(name).copied().unwrap_or(0.0));
+        let (sum, cycles) = (here.iter().sum::<f64>(), slice.get("cycle").copied().unwrap_or(0.0));
+        if sum > 0.0 {
+            all += cycles;
+            parts.iter_mut().zip(here).for_each(|(part, share)| *part += share / sum * cycles);
+        }
+    }
+    let shares = SHARES.into_iter().zip(parts).filter(|_| all > 0.0).map(|(name, part)| (name, part / all));
+    shares.chain([("counted_cycles", all)]).collect()
+}
+
+/// An element of XML, as far as anyone here wants to know it.
+#[derive(Default)]
+struct Element {
+    kind: String,
+    text: String,
+    inside: Vec<Rc<Element>>,
+}
+
+struct Row<'a> {
+    columns: &'a [String],
+    values: &'a [Rc<Element>],
+}
+
+impl Row<'_> {
+    fn get(&self, column: &str) -> Option<&Element> {
+        self.values.get(self.columns.iter().position(|name| name == column)?).map(|value| &**value)
+    }
+
+    fn number(&self, column: &str) -> Option<f64> {
+        self.get(column)?.text.parse().ok()
+    }
+}
+
+/// Goes through the rows of a table. An element that was there before, wherever that was, is only a `ref` to its `id`.
+fn rows(mut table: impl BufRead, mut each: impl FnMut(&Row)) -> std::io::Result<()> {
+    let mut known: HashMap<String, Rc<Element>> = HashMap::new();
+    let mut columns = Vec::new();
+    // Elements that did not end yet, with their `id`.
+    let mut open: Vec<(Element, Option<String>)> = Vec::new();
+    let (mut text, mut tag) = (Vec::new(), Vec::new());
+    loop {
+        text.clear();
+        tag.clear();
+        table.read_until(b'<', &mut text)?;
+        if table.read_until(b'>', &mut tag)? == 0 {
+            return Ok(());
+        }
+        let tag = String::from_utf8_lossy(&tag);
+        let tag = tag.trim_end_matches('>');
+        let (tag, whole) = (tag.trim_end_matches('/'), tag.ends_with('/'));
+        if let Some((element, _)) = open.last_mut() {
+            element.text.push_str(&plain(&String::from_utf8_lossy(&text[..text.len() - 1])));
+        }
+        let mut same = None;
+        if tag.starts_with(['?', '!']) {
+            continue;
+        } else if !tag.starts_with('/') {
+            let (kind, attributes) = tag.split_once(' ').unwrap_or((tag, ""));
+            let (element, mut id) = (Element { kind: kind.into(), ..Element::default() }, None);
+            let mut pieces = attributes.split('"');
+            while let (Some(name), Some(value)) = (pieces.next(), pieces.next()) {
+                match name.trim().trim_end_matches('=') {
+                    "id" => id = Some(value.into()),
+                    "ref" => same = known.get(value).cloned(),
+                    _ => {}
+                }
+            }
+            open.push((element, id));
+            if !whole {
+                continue;
+            }
+        }
+        let Some((element, id)) = open.pop() else { continue };
+        match &*element.kind {
+            "mnemonic" => columns.push(element.text),
+            "row" => each(&Row { columns: &columns, values: &element.inside }),
+            _ => {
+                let element = same.unwrap_or_else(|| Rc::new(element));
+                if let Some(id) = id {
+                    known.insert(id, element.clone());
+                }
+                // Only what is in a row matters. The table around it would keep them all.
+                if open.iter().any(|(outer, _)| outer.kind == "row") {
+                    open.last_mut().expect("there is a row").0.inside.push(element);
+                }
+            }
+        }
+    }
+}
+
+/// Text without the names that XML has for its own signs.
+fn plain(text: &str) -> String {
+    [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")].iter().fold(text.into(), |text: String, (name, sign)| if text.contains('&') { text.replace(name, sign) } else { text })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first piece of `words.amy r`, one that has more cycles, and one of 10 ms that has both.
+    const TABLE: &str = r#"<?xml version="1.0"?>
+<trace-query-result>
+<node xpath='//trace-toc[1]/run[1]/data[1]/table[19]'><schema name="MetricAggregationForProcess"><col><mnemonic>timestamp</mnemonic><name>Timestamp</name></col><col><mnemonic>process</mnemonic><name>Process</name></col><col><mnemonic>metric-value-int</mnemonic><name>Metric Value Int</name></col><col><mnemonic>metric-value-double</mnemonic><name>D</name></col><col><mnemonic>metric-name</mnemonic><name>N</name></col><col><mnemonic>is-precise</mnemonic><name>P</name></col></schema><row><start-time id="1" fmt="0">280</start-time><process id="3" fmt="a &lt;b&gt; (1)"><pid id="4" fmt="1">1</pid></process><uint64 id="6" fmt="0">0</uint64><fixed-decimal id="7" fmt="0,5">0.5</fixed-decimal><string id="8" fmt="useful">useful</string><boolean id="9" fmt="Yes">1</boolean></row>
+<row><start-time ref="1"/><process ref="3"/><uint64 ref="6"/><fixed-decimal id="10" fmt="1,5">1.5</fixed-decimal><string id="11" fmt="discarded">discarded</string><boolean ref="9"/></row>
+<row><start-time ref="1"/><process ref="3"/><uint64 id="12" fmt="100">100</uint64><fixed-decimal id="13" fmt="0">0.0</fixed-decimal><string id="14" fmt="cycle">cycle</string><boolean ref="9"/></row>
+<row><start-time id="15" fmt="1">281</start-time><process ref="3"/><uint64 ref="6"/><fixed-decimal ref="7"/><string ref="8"/><boolean ref="9"/></row>
+<row><start-time ref="15"/><process ref="3"/><uint64 id="16" fmt="300">300</uint64><fixed-decimal ref="13"/><string ref="14"/><boolean ref="9"/></row>
+<row><start-time ref="1"/><process ref="3"/><uint64 ref="6"/><fixed-decimal ref="10"/><string id="17" fmt="delivery">delivery</string><boolean id="18" fmt="No">0</boolean></row>
+</node></trace-query-result>"#;
+
+    #[test]
+    fn shares_count_by_cycles() {
+        let seen = read(Collect::Counters, TABLE.as_bytes()).unwrap();
+        // A quarter of 100 cycles and all of 300, and the rest.
+        let expected = [("counted_cycles", 400.0), ("delivery", 0.0), ("discarded", 0.1875), ("processing", 0.0), ("useful", 0.8125)];
+        assert_eq!(seen.totals.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn nothing_counted_is_not_none() {
+        let empty = &TABLE[..TABLE.find("<row>").unwrap()];
+        assert!(read(Collect::Counters, empty.as_bytes()).unwrap_err().contains("nothing was counted"));
+    }
+}
