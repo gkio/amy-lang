@@ -1,0 +1,130 @@
+//! What characters mean in JavaScript, and what escapes stand for.
+import { nameParts, nameStarts } from "./tables"
+
+export function isDigit(byte: u8): bool { return byte >= "0" && byte <= "9" }
+export function isHex(byte: u8): bool { return isDigit(byte) || (byte | 32) >= "a" && (byte | 32) <= "f" }
+export function hexValue(byte: u8): u8 { return isDigit(byte) ? byte - "0" : (byte | 32) - "a" + 10 }
+export function isPlainPart(byte: u8): bool { return isDigit(byte) || (byte | 32) >= "a" && (byte | 32) <= "z" || byte == "_" || byte == "$" }
+export function isLineBreak(point: u32): bool { return point == 0x2028 || point == 0x2029 }
+export function isSpace(point: u32): bool {
+  return point == 0xa0 || point == 0xfeff || point == 0x1680 || point >= 0x2000 && point <= 0x200a || isLineBreak(point) || point == 0x202f || point == 0x205f || point == 0x3000
+}
+
+/// By its first byte.
+export function sizeOfCharacter(byte: u8): i64 { return byte < 0xc0 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4 }
+
+export function canBeName(point: u32, inside: bool): bool {
+  if (point < 128) return isPlainPart(point as u8) && (inside || !isDigit(point as u8))
+  return isIn(nameStarts, point) || inside && isIn(nameParts, point)
+}
+
+/// Whether one of the ranges has this character.
+function isIn(ranges: u32[], point: u32): bool {
+  let low = 0
+  let high = ranges.length
+  while (low < high) {
+    const middle = (low + high) / 2
+    if (ranges[middle] <= point) low = middle + 1
+    else high = middle
+  }
+  return low % 2 == 1
+}
+
+/// What an escape stands for, and where it ends. `point` is -1 for the end of a line, which is not part of the string.
+export struct Escape { point: i64, end: i64 }
+
+/// Reads the escape that starts with the `\` at `at`. The scanner has checked that it is complete.
+export function escapeAt(source: string, at: i64): Escape {
+  const kind = source[at + 1]
+  let end = at + 2
+  let point = -1
+  switch (kind) {
+    case "n": point = 10
+    case "r": point = 13
+    case "t": point = 9
+    case "b": point = 8
+    case "f": point = 12
+    case "v": point = 11
+    case "\n": return { point: -1, end }
+    case "\r": return { point: -1, end: end < source.length && source[end] == "\n" ? end + 1 : end }
+    case "x": case "u":
+      point = 0
+      if (kind == "u" && source[end] == "{") while (source[end - 1] != "}") end += 1
+      else end += kind == "x" ? 2 : 4
+      for (let i = at + 2; i < end; i++) if (isHex(source[i])) point = point * 16 + hexValue(source[i]) as i64
+    default:
+      if (kind >= "0" && kind <= "7") {
+        // Up to three digits, but no more than 255.
+        const most = at + (kind <= "3" ? 4 : 3)
+        point = (kind - "0") as i64
+        while (end < most && end < source.length && source[end] >= "0" && source[end] <= "7") {
+          point = point * 8 + (source[end] - "0") as i64
+          end += 1
+        }
+        return { point, end }
+      }
+      point = pointAt(source, at + 1)
+      end = at + 1 + sizeOfCharacter(kind)
+      if (isLineBreak(point as u32)) point = -1
+  }
+  return { point, end }
+}
+
+/// The character that starts there. Bytes that are no character count as one each.
+export function pointAt(text: string, at: i64): i64 {
+  const first = text[at]
+  const size = sizeOfCharacter(first)
+  if (size == 1 || at + size > text.length) return first as i64
+  let point = (first & (size == 2 ? 31 : size == 3 ? 15 : 7)) as i64
+  for (let i = at + 1; i < at + size; i++) point = point << 6 | (text[i] & 63) as i64
+  return point
+}
+
+/// The value of a name, or of what is between the quotes of a string.
+export function unescaped(source: string): string {
+  let out = ""
+  let at = 0
+  let high = 0
+  while (at < source.length) {
+    if (source[at] != "\\") {
+      const end = source.indexOf("\\", at) ?? source.length
+      if (high != 0) addPoint(mut out, high as u32)
+      high = 0
+      out.push(source.slice(at, end))
+      at = end
+      continue
+    }
+    const escape = escapeAt(source, at)
+    let point = escape.point
+    at = escape.end
+    if (point < 0) continue
+    // Two halves are one character.
+    const isLow = point >= 0xdc00 && point <= 0xdfff
+    if (high != 0 && isLow) point = 0x10000 + (high - 0xd800) * 1024 + point - 0xdc00
+    else if (high != 0) addPoint(mut out, high as u32)
+    high = point >= 0xd800 && point <= 0xdbff ? point : 0
+    if (high == 0) addPoint(mut out, point as u32)
+  }
+  if (high != 0) addPoint(mut out, high as u32)
+  return out
+}
+
+/// Adds a character as UTF-8. Half of a pair becomes three bytes as well, which is how other tools keep it.
+export function addPoint(mut out: string, point: u32) {
+  if (point < 0x80) { addByte(mut out, point); return }
+  if (point < 0x800) addByte(mut out, 0xc0 | point >> 6)
+  else {
+    if (point < 0x10000) addByte(mut out, 0xe0 | point >> 12)
+    else {
+      addByte(mut out, 0xf0 | point >> 18)
+      addByte(mut out, 0x80 | point >> 12 & 63)
+    }
+    addByte(mut out, 0x80 | point >> 6 & 63)
+  }
+  addByte(mut out, 0x80 | point & 63)
+}
+
+function addByte(mut out: string, byte: u32) {
+  const bytes = [byte as u8]
+  unsafe { out.push(__text(__address(bytes[0]), 1)) }
+}

@@ -1,0 +1,1186 @@
+//! Writes a tree as JSON with the nodes of ESTree, which most tools for JavaScript use. There are two forms of it: what
+//! Acorn makes of JavaScript, and what TypeScript-ESLint makes of TypeScript, where many nodes have more fields.
+//!
+//! Positions in the tree count bytes. In JSON they count units of UTF-16, as JavaScript does.
+import { addPoint, escapeAt, hexValue, isHex, unescaped } from "./characters"
+import { entities } from "./tables"
+import { operatorText, Token } from "./token"
+import {
+  ABSTRACT, ABSTRACT_MEMBER, ASSERTS, ASYNC, AWAIT, AWAIT_USING, COMPUTED, CONST, CONST_ENUM, CONST_PARAMETER, CONSTRUCTOR,
+  DECLARE, DECLARED, DEFER, DEFINITE, DELEGATE, DIRECTIVE, ESCAPED, GENERATOR, GET, GLOBAL, HAS_BODY, HAS_CLOSING,
+  HAS_CONSTRAINT, HAS_DECLARATION, HAS_DEFAULT, HAS_FINALLY, HAS_INIT, HAS_NAME, HAS_OPTIONS, HAS_PARAMETER, HAS_PARENT,
+  HAS_TEST, HAS_UPDATE, HAS_VALUE, IN, INCREMENT, JSX, Kind, LET, METHOD, MODULE, NAMESPACE, OPTIONAL, OPTIONAL_MINUS,
+  OPTIONAL_PLAIN, OPTIONAL_PLUS, OUT, OVERRIDE, PREFIX, PRIVATE, PROTECTED, PUBLIC, READONLY, READONLY_MEMBER,
+  READONLY_MINUS, READONLY_PLAIN, READONLY_PLUS, SET, SHORTHAND, SOURCE, STATIC, TAIL, Tree, TYPE, USING, VAR
+} from "./tree"
+
+/// What a pattern gets from the nodes around it.
+struct Around { decorators: i64[], annotation: i64 = 0, optional: bool = false, end: i64 = -1 }
+
+/// Where in the text of a node the text of another one belongs.
+struct Gap { at: i64, node: i64 }
+
+/// A node that is not written yet, if it is not 0, and what comes behind it.
+struct Rest { node: i64, behind: string }
+
+/// Writes one node at a time, without those in it. So no tree is too deep, since no function calls itself.
+struct Writer {
+  out: string
+  gaps: Gap[]
+  /// The form for TypeScript.
+  typescript: bool
+  /// Whether parentheses are nodes of their own.
+  parens: bool
+  /// How many bytes more than units there are in front of each part of 64 bytes. Empty if there are none at all.
+  more: i64[]
+}
+
+/// Fails if the tree has a problem.
+export function toJson(tree: Tree, typescript: bool, parens: bool): string throws {
+  const problem = tree.problem
+  if (problem != null) throw new Error(problem.message, "NO_PROGRAM")
+  let writer: Writer = { out: "", gaps: [], typescript, parens, more: extraBytes(tree.text) }
+  let json = ""
+  const rest: Rest[] = [{ node: tree.root(), behind: "" }]
+  for (let next = rest.pop(); next != null; next = rest.pop()) {
+    if (next.node == 0) { json.push(next.behind); continue }
+    writer.out.clear()
+    writer.gaps.clear()
+    writer.any(tree, next.node)
+    if (next.behind != "") rest.push({ node: 0, behind: next.behind })
+    let end = writer.out.length
+    for (let i = writer.gaps.length - 1; i >= 0; i--) {
+      const gap = writer.gaps[i]
+      rest.push({ node: gap.node, behind: writer.out.slice(gap.at, end) })
+      end = gap.at
+    }
+    json.push(writer.out.slice(0, end))
+  }
+  return json
+}
+
+function extraBytes(text: string): i64[] {
+  const more: i64[] = [0]
+  let sum = 0
+  for (let at = 0; at < text.length; at++) {
+    sum += extraOf(text[at])
+    if (at % 64 == 63) more.push(sum)
+  }
+  if (sum == 0) more.clear()
+  return more
+}
+/// Every byte is a unit, except for the later ones of a character. Four bytes are two units.
+function extraOf(byte: u8): i64 { return (byte & 0xc0) == 0x80 ? 1 : byte >= 0xf0 ? -1 : 0 }
+
+extend Writer {
+  // Text
+
+  mut place(tree: Tree, at: i64): void {
+    let units = at
+    if (this.more.length > 0) {
+      units -= this.more[at / 64]
+      for (let i = at & ~63; i < at; i++) units -= extraOf(tree.text[i])
+    }
+    this.out.push(`${units}`)
+  }
+  mut open(tree: Tree, type: string, start: i64, end: i64): void {
+    this.out.push("{\"type\":\"")
+    this.out.push(type)
+    this.out.push("\",\"start\":")
+    this.place(tree, start)
+    this.out.push(",\"end\":")
+    this.place(tree, end)
+  }
+  mut openNode(tree: Tree, type: string, node: i64): void { this.open(tree, type, tree.start(node), tree.end(node)) }
+  mut close(): void { this.out.push("}") }
+  mut field(name: string): void {
+    this.out.push(",\"")
+    this.out.push(name)
+    this.out.push("\":")
+  }
+  mut yes(name: string, value: bool): void {
+    this.field(name)
+    this.out.push(value ? "true" : "false")
+  }
+  mut nothing(name: string): void {
+    this.field(name)
+    this.out.push("null")
+  }
+  mut word(name: string, value: string): void {
+    this.field(name)
+    this.out.push("\"")
+    this.out.push(value)
+    this.out.push("\"")
+  }
+  mut text(name: string, value: string): void {
+    this.field(name)
+    this.quoted(value)
+  }
+  mut quoted(value: string): void {
+    this.out.push("\"")
+    let from = 0
+    for (let at = 0; at < value.length; at++) {
+      const byte = value[at]
+      if (byte >= " " && byte != "\"" && byte != "\\") continue
+      this.out.push(value.slice(from, at))
+      this.unit(byte as u32)
+      from = at + 1
+    }
+    this.out.push(value.slice(from, value.length))
+    this.out.push("\"")
+  }
+  /// A character as an escape of four digits.
+  mut unit(point: u32): void {
+    this.out.push("\\u")
+    for (const shift of [12, 8, 4, 0]) {
+      const digit = (point >> shift as u32 & 15) as i64
+      this.out.push("0123456789abcdef".slice(digit, digit + 1))
+    }
+  }
+  mut character(point: u32): void {
+    if (point < 32 || point == 34 || point == 92 || point >= 0xd800 && point <= 0xdfff) this.unit(point)
+    else addPoint(mut this.out, point)
+  }
+
+  // Parts
+
+  mut part(tree: Tree, name: string, node: i64): void {
+    this.field(name)
+    if (node == 0) this.out.push("null")
+    else this.node(node)
+  }
+  mut list(tree: Tree, name: string, nodes: i64[]): void {
+    this.field(name)
+    this.out.push("[")
+    for (let i = 0; i < nodes.length; i++) {
+      if (i > 0) this.out.push(",")
+      if (tree.kind(nodes[i]) == Kind.Hole) this.out.push("null")
+      else this.node(nodes[i])
+    }
+    this.out.push("]")
+  }
+  mut none(name: string): void {
+    this.field(name)
+    this.out.push("[]")
+  }
+
+  /// A node that has nothing but these parts, one for each name.
+  mut simple(tree: Tree, type: string, node: i64, names: string[]): void {
+    const parts = tree.parts(node)
+    this.openNode(tree, type, node)
+    for (let i = 0; i < names.length; i++) this.part(tree, names[i], i < parts.length ? parts[i] : 0)
+    this.close()
+  }
+  /// A node whose parts are all in one list.
+  mut whole(tree: Tree, type: string, node: i64, name: string): void {
+    this.openNode(tree, type, node)
+    this.list(tree, name, tree.parts(node))
+    this.close()
+  }
+
+  /// Leaves a gap for another node.
+  mut node(node: i64): void { this.gaps.push({ at: this.out.length, node }) }
+
+  /// Writes what is a node's own.
+  mut any(tree: Tree, node: i64): void {
+    const flags = tree.flags(node)
+    const kind = tree.kind(node)
+    switch (kind) {
+      case Kind.Nothing: case Kind.Hole: case Kind.Modifiers: this.out.push("null")
+      case Kind.Program: this.program(tree, node)
+      case Kind.Hashbang:
+        this.openNode(tree, "Hashbang", node)
+        this.text("value", tree.text.slice(tree.start(node) + 2, tree.end(node)))
+        this.close()
+
+      case Kind.Block: this.whole(tree, "BlockStatement", node, "body")
+      case Kind.Empty: this.simple(tree, "EmptyStatement", node, [])
+      case Kind.Debugger: this.simple(tree, "DebuggerStatement", node, [])
+      case Kind.ExpressionStatement:
+        this.openNode(tree, "ExpressionStatement", node)
+        this.part(tree, "expression", node - 1)
+        if ((flags & DIRECTIVE) != 0) this.text("directive", tree.text.slice(tree.start(node - 1) + 1, tree.end(node - 1) - 1))
+        else if (this.typescript) this.nothing("directive")
+        this.close()
+      case Kind.If: this.simple(tree, "IfStatement", node, ["test", "consequent", "alternate"])
+      case Kind.For:
+        const parts = tree.parts(node)
+        let next = 0
+        this.openNode(tree, "ForStatement", node)
+        const names = ["init", "test", "update"]
+        for (let i = 0; i < 3; i++) {
+          const has = (flags & (1 << i as u8)) != 0
+          this.part(tree, names[i], has ? parts[next] : 0)
+          if (has) next += 1
+        }
+        this.part(tree, "body", node - 1)
+        this.close()
+      case Kind.ForIn: this.simple(tree, "ForInStatement", node, ["left", "right", "body"])
+      case Kind.ForOf:
+        const parts = tree.parts(node)
+        this.openNode(tree, "ForOfStatement", node)
+        this.yes("await", (flags & AWAIT) != 0)
+        this.part(tree, "left", parts[0])
+        this.part(tree, "right", parts[1])
+        this.part(tree, "body", parts[2])
+        this.close()
+      case Kind.While: this.simple(tree, "WhileStatement", node, ["test", "body"])
+      case Kind.DoWhile: this.simple(tree, "DoWhileStatement", node, ["body", "test"])
+      case Kind.Return: this.simple(tree, "ReturnStatement", node, ["argument"])
+      case Kind.Throw: this.simple(tree, "ThrowStatement", node, ["argument"])
+      case Kind.Break: this.simple(tree, "BreakStatement", node, ["label"])
+      case Kind.Continue: this.simple(tree, "ContinueStatement", node, ["label"])
+      case Kind.Labeled: this.simple(tree, "LabeledStatement", node, ["label", "body"])
+      case Kind.With: this.simple(tree, "WithStatement", node, ["object", "body"])
+      case Kind.Switch:
+        const parts = tree.parts(node)
+        this.openNode(tree, "SwitchStatement", node)
+        this.part(tree, "discriminant", parts[0])
+        this.list(tree, "cases", parts.slice(1, parts.length))
+        this.close()
+      case Kind.Case:
+        const parts = tree.parts(node)
+        const from = (flags & HAS_TEST) != 0 ? 1 : 0
+        this.openNode(tree, "SwitchCase", node)
+        this.part(tree, "test", from == 1 ? parts[0] : 0)
+        this.list(tree, "consequent", parts.slice(from, parts.length))
+        this.close()
+      case Kind.Try:
+        const parts = tree.parts(node)
+        const last = parts[parts.length - 1]
+        this.openNode(tree, "TryStatement", node)
+        this.part(tree, "block", parts[0])
+        this.part(tree, "handler", tree.kind(parts[1]) == Kind.Catch ? parts[1] : 0)
+        this.part(tree, "finalizer", (flags & HAS_FINALLY) != 0 ? last : 0)
+        this.close()
+      case Kind.Catch:
+        const parts = tree.parts(node)
+        this.openNode(tree, "CatchClause", node)
+        this.part(tree, "param", (flags & HAS_PARAMETER) != 0 ? parts[0] : 0)
+        this.part(tree, "body", node - 1)
+        this.close()
+      case Kind.Variables:
+        this.openNode(tree, "VariableDeclaration", node)
+        const kind = flags & 7
+        this.word("kind", kind == VAR ? "var" : kind == LET ? "let" : kind == CONST ? "const" : kind == USING ? "using" : "await using")
+        this.list(tree, "declarations", tree.parts(node))
+        if (this.typescript) this.yes("declare", (flags & DECLARE) != 0)
+        this.close()
+      case Kind.Declarator:
+        const parts = tree.parts(node)
+        this.openNode(tree, "VariableDeclarator", node)
+        this.part(tree, "id", parts[0])
+        this.part(tree, "init", (flags & HAS_VALUE) != 0 ? parts[1] : 0)
+        if (this.typescript) this.yes("definite", (flags & DEFINITE) != 0)
+        this.close()
+
+      case Kind.Function:
+        this.functionLike(tree, (flags & HAS_BODY) == 0 ? "TSDeclareFunction" : "FunctionDeclaration", node)
+      case Kind.FunctionExpression:
+        this.functionLike(tree, (flags & HAS_BODY) == 0 ? "TSEmptyBodyFunctionExpression" : "FunctionExpression", node)
+      case Kind.Arrow: this.functionLike(tree, "ArrowFunctionExpression", node)
+      case Kind.Parameter: this.parameter(tree, node)
+      case Kind.Class: this.classLike(tree, "ClassDeclaration", node)
+      case Kind.ClassExpression: this.classLike(tree, "ClassExpression", node)
+      case Kind.ClassBody: this.whole(tree, "ClassBody", node, "body")
+      case Kind.Method: case Kind.Field: case Kind.Accessor: this.member(tree, node)
+      case Kind.StaticBlock: this.whole(tree, "StaticBlock", node, "body")
+      case Kind.Decorator: this.simple(tree, "Decorator", node, ["expression"])
+
+      case Kind.Import:
+        const parts = tree.parts(node)
+        let source = 0
+        while (tree.kind(parts[source]) != Kind.String) source += 1
+        this.openNode(tree, "ImportDeclaration", node)
+        this.list(tree, "specifiers", parts.slice(0, source))
+        this.part(tree, "source", parts[source])
+        this.phase(flags)
+        this.list(tree, "attributes", parts.slice(source + 1, parts.length))
+        if (this.typescript) this.word("importKind", (flags & TYPE) != 0 ? "type" : "value")
+        this.close()
+      case Kind.ImportDefault: this.simple(tree, "ImportDefaultSpecifier", node, ["local"])
+      case Kind.ImportNamespace: this.simple(tree, "ImportNamespaceSpecifier", node, ["local"])
+      case Kind.ImportSpecifier: case Kind.ExportSpecifier:
+        const parts = tree.parts(node)
+        const isImport = kind == Kind.ImportSpecifier
+        this.openNode(tree, isImport ? "ImportSpecifier" : "ExportSpecifier", node)
+        this.part(tree, isImport ? "imported" : "local", parts[0])
+        this.part(tree, isImport ? "local" : "exported", parts[parts.length - 1])
+        if (this.typescript) this.word(isImport ? "importKind" : "exportKind", (flags & TYPE) != 0 ? "type" : "value")
+        this.close()
+      case Kind.ImportAttribute: this.simple(tree, "ImportAttribute", node, ["key", "value"])
+      case Kind.ExportNamed: this.exportNamed(tree, node)
+      case Kind.ExportDefault:
+        this.openNode(tree, "ExportDefaultDeclaration", node)
+        this.part(tree, "declaration", node - 1)
+        if (this.typescript) this.word("exportKind", "value")
+        this.close()
+      case Kind.ExportAll:
+        const parts = tree.parts(node)
+        const from = (flags & HAS_NAME) != 0 ? 1 : 0
+        this.openNode(tree, "ExportAllDeclaration", node)
+        this.part(tree, "exported", from == 1 ? parts[0] : 0)
+        this.part(tree, "source", parts[from])
+        this.list(tree, "attributes", parts.slice(from + 1, parts.length))
+        if (this.typescript) this.word("exportKind", (flags & TYPE) != 0 ? "type" : "value")
+        this.close()
+
+      case Kind.Name: case Kind.ObjectPattern: case Kind.ArrayPattern: case Kind.Default: case Kind.Rest:
+        this.pattern(tree, node, { decorators: [] })
+      case Kind.Typed: this.typed(tree, node, [])
+      case Kind.PrivateName:
+        this.openNode(tree, "PrivateIdentifier", node)
+        this.name(tree, tree.start(node) + 1, tree.end(node), (flags & ESCAPED) != 0)
+        this.close()
+      case Kind.This: this.simple(tree, "ThisExpression", node, [])
+      case Kind.Super: this.simple(tree, "Super", node, [])
+      case Kind.Null: this.literal(tree, node, "null")
+      case Kind.True: this.literal(tree, node, "true")
+      case Kind.False: this.literal(tree, node, "false")
+      case Kind.Number: this.literal(tree, node, numberText(tree.source(node)))
+      case Kind.BigInt:
+        this.openNode(tree, "Literal", node)
+        this.nothing("value")
+        this.text("raw", tree.source(node))
+        this.word("bigint", wholeNumber(tree.source(node)))
+        this.close()
+      case Kind.String:
+        this.openNode(tree, "Literal", node)
+        this.field("value")
+        const inner = tree.text.slice(tree.start(node) + 1, tree.end(node) - 1)
+        if ((flags & JSX) != 0) this.jsxText(inner)
+        else this.cooked(inner)
+        this.text("raw", tree.source(node))
+        this.close()
+      case Kind.Regex: this.regex(tree, node)
+      case Kind.Template: this.template(tree, "TemplateLiteral", "expressions", node)
+      case Kind.TemplateElement:
+        const tail = (flags & TAIL) != 0
+        const before = this.typescript ? 1 : 0
+        this.open(tree, "TemplateElement", tree.start(node) - before, tree.end(node) + before * (tail ? 1 : 2))
+        const raw = withLineFeeds(tree.source(node))
+        this.field("value")
+        this.out.push("{\"raw\":")
+        this.quoted(raw)
+        this.field("cooked")
+        if (hasBadEscape(raw)) this.out.push("null")
+        else this.cooked(raw)
+        this.out.push("}")
+        this.yes("tail", tail)
+        this.close()
+      case Kind.Tagged:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TaggedTemplateExpression", node)
+        this.part(tree, "tag", parts[0])
+        if (this.typescript) this.part(tree, "typeArguments", parts.length == 3 ? parts[1] : 0)
+        this.part(tree, "quasi", node - 1)
+        this.close()
+      case Kind.Array: this.whole(tree, "ArrayExpression", node, "elements")
+      case Kind.Object: this.whole(tree, "ObjectExpression", node, "properties")
+      case Kind.Property:
+        const parts = tree.parts(node)
+        const kindOf = flags & 3
+        const short = (flags & SHORTHAND) != 0
+        this.openNode(tree, "Property", node)
+        this.word("kind", kindOf == GET ? "get" : kindOf == SET ? "set" : "init")
+        this.field("key")
+        // `{ a = 1 }` has the name in its value.
+        if (short && tree.kind(parts[0]) == Kind.Default) this.node(tree.parts(parts[0])[0])
+        else this.node(parts[0])
+        this.part(tree, "value", node - 1)
+        this.yes("method", kindOf == METHOD)
+        this.yes("shorthand", short)
+        this.yes("computed", (flags & COMPUTED) != 0)
+        if (this.typescript) this.yes("optional", false)
+        this.close()
+      case Kind.Spread: this.simple(tree, "SpreadElement", node, ["argument"])
+      case Kind.Unary:
+        this.openNode(tree, "UnaryExpression", node)
+        this.operator(flags)
+        this.part(tree, "argument", node - 1)
+        this.yes("prefix", true)
+        this.close()
+      case Kind.Update:
+        this.openNode(tree, "UpdateExpression", node)
+        this.word("operator", (flags & INCREMENT) != 0 ? "++" : "--")
+        this.yes("prefix", (flags & PREFIX) != 0)
+        this.part(tree, "argument", node - 1)
+        this.close()
+      case Kind.Binary: this.operation(tree, "BinaryExpression", node)
+      case Kind.Logical: this.operation(tree, "LogicalExpression", node)
+      case Kind.Assign: this.operation(tree, "AssignmentExpression", node)
+      case Kind.Conditional: this.simple(tree, "ConditionalExpression", node, ["test", "consequent", "alternate"])
+      case Kind.Await: this.simple(tree, "AwaitExpression", node, ["argument"])
+      case Kind.Yield:
+        this.openNode(tree, "YieldExpression", node)
+        this.yes("delegate", (flags & DELEGATE) != 0)
+        this.part(tree, "argument", tree.last(node))
+        this.close()
+      case Kind.Sequence: this.whole(tree, "SequenceExpression", node, "expressions")
+      case Kind.Paren:
+        if (this.parens) this.simple(tree, "ParenthesizedExpression", node, ["expression"])
+        else this.node(node - 1)
+      case Kind.Call: case Kind.New:
+        const parts = tree.parts(node)
+        const typed = parts.length > 1 && tree.kind(parts[1]) == Kind.TypeArguments
+        this.openNode(tree, kind == Kind.Call ? "CallExpression" : "NewExpression", node)
+        this.part(tree, "callee", parts[0])
+        if (this.typescript) this.part(tree, "typeArguments", typed ? parts[1] : 0)
+        this.list(tree, "arguments", parts.slice(typed ? 2 : 1, parts.length))
+        if (kind == Kind.Call) this.yes("optional", (flags & OPTIONAL) != 0)
+        this.close()
+      case Kind.Member: case Kind.Index:
+        const parts = tree.parts(node)
+        this.openNode(tree, "MemberExpression", node)
+        this.part(tree, "object", parts[0])
+        this.part(tree, "property", parts[1])
+        this.yes("optional", (flags & OPTIONAL) != 0)
+        this.yes("computed", kind == Kind.Index)
+        this.close()
+      case Kind.Chain: this.simple(tree, "ChainExpression", node, ["expression"])
+      case Kind.ImportCall:
+        const parts = tree.parts(node)
+        this.openNode(tree, "ImportExpression", node)
+        this.part(tree, "source", parts[0])
+        this.part(tree, "options", parts.length > 1 ? parts[1] : 0)
+        this.phase(flags)
+        this.close()
+      case Kind.ImportMeta: this.meta(tree, node, "import", "meta")
+      case Kind.NewTarget: this.meta(tree, node, "new", "target")
+
+      case Kind.JsxElement: case Kind.JsxFragment:
+        const parts = tree.parts(node)
+        const isElement = kind == Kind.JsxElement
+        const closed = !isElement || (flags & HAS_CLOSING) != 0
+        this.openNode(tree, isElement ? "JSXElement" : "JSXFragment", node)
+        this.part(tree, isElement ? "openingElement" : "openingFragment", parts[0])
+        this.list(tree, "children", parts.slice(1, closed ? parts.length - 1 : parts.length))
+        this.part(tree, isElement ? "closingElement" : "closingFragment", closed ? node - 1 : 0)
+        this.close()
+      case Kind.JsxOpening: this.jsxOpening(tree, node)
+      case Kind.JsxClosing: this.simple(tree, "JSXClosingElement", node, ["name"])
+      case Kind.JsxOpeningFragment:
+        this.openNode(tree, "JSXOpeningFragment", node)
+        // Acorn writes these two for a fragment as well.
+        if (!this.typescript) {
+          this.none("attributes")
+          this.yes("selfClosing", false)
+        }
+        this.close()
+      case Kind.JsxClosingFragment: this.simple(tree, "JSXClosingFragment", node, [])
+      case Kind.JsxAttribute: this.simple(tree, "JSXAttribute", node, ["name", "value"])
+      case Kind.JsxSpreadAttribute: this.simple(tree, "JSXSpreadAttribute", node, ["argument"])
+      case Kind.JsxName:
+        this.openNode(tree, "JSXIdentifier", node)
+        this.text("name", tree.source(node))
+        this.close()
+      case Kind.JsxMember: this.simple(tree, "JSXMemberExpression", node, ["object", "property"])
+      case Kind.JsxNamespaced: this.simple(tree, "JSXNamespacedName", node, ["namespace", "name"])
+      case Kind.JsxContainer: this.simple(tree, "JSXExpressionContainer", node, ["expression"])
+      case Kind.JsxEmpty: this.simple(tree, "JSXEmptyExpression", node, [])
+      case Kind.JsxSpreadChild: this.simple(tree, "JSXSpreadChild", node, ["expression"])
+      case Kind.JsxText:
+        this.openNode(tree, "JSXText", node)
+        this.field("value")
+        this.jsxText(tree.source(node))
+        this.text("raw", tree.source(node))
+        this.close()
+      default: this.typeNode(tree, node)
+    }
+  }
+
+  // What needs more than one line
+
+  mut program(tree: Tree, node: i64): void {
+    const parts = tree.parts(node)
+    const from = parts.length > 0 && tree.kind(parts[0]) == Kind.Hashbang ? 1 : 0
+    this.open(tree, "Program", 0, tree.end(node))
+    this.list(tree, "body", parts.slice(from, parts.length))
+    this.word("sourceType", tree.has(node, MODULE) ? "module" : "script")
+    this.part(tree, "hashbang", from == 1 ? parts[0] : 0)
+    this.close()
+  }
+
+  mut name(tree: Tree, start: i64, end: i64, escaped: bool): void {
+    const source = tree.text.slice(start, end)
+    if (escaped) this.text("name", unescaped(source))
+    else this.text("name", source)
+  }
+  mut operator(flags: u8): void {
+    this.field("operator")
+    this.out.push("\"")
+    this.out.push(operatorOf(flags))
+    this.out.push("\"")
+  }
+  mut operation(tree: Tree, type: string, node: i64): void {
+    const parts = tree.parts(node)
+    this.openNode(tree, type, node)
+    this.operator(tree.flags(node))
+    this.part(tree, "left", parts[0])
+    this.part(tree, "right", parts[1])
+    this.close()
+  }
+  mut phase(flags: u8): void {
+    if ((flags & (DEFER | SOURCE)) == 0) this.nothing("phase")
+    else this.word("phase", (flags & DEFER) != 0 ? "defer" : "source")
+  }
+
+  /// Names and other patterns, which have more fields in TypeScript.
+  mut pattern(tree: Tree, node: i64, around: Around): void {
+    const kind = tree.kind(node)
+    const parts = tree.parts(node)
+    const type = kind == Kind.Name ? "Identifier" : kind == Kind.ObjectPattern ? "ObjectPattern" : kind == Kind.ArrayPattern ? "ArrayPattern" : kind == Kind.Rest ? "RestElement" : "AssignmentPattern"
+    // Of all patterns, only this one starts with its decorators.
+    const start = kind == Kind.Rest && around.decorators.length > 0 ? tree.start(around.decorators[0]) : tree.start(node)
+    this.open(tree, type, start, around.end < 0 ? tree.end(node) : around.end)
+    if (this.typescript) this.list(tree, "decorators", around.decorators)
+    if (kind == Kind.Name) this.name(tree, tree.start(node), tree.end(node), tree.has(node, ESCAPED))
+    else if (kind == Kind.ObjectPattern) this.list(tree, "properties", parts)
+    else if (kind == Kind.ArrayPattern) this.list(tree, "elements", parts)
+    else if (kind == Kind.Rest) this.part(tree, "argument", parts[0])
+    else {
+      this.part(tree, "left", parts[0])
+      this.part(tree, "right", parts[1])
+    }
+    if (this.typescript) {
+      this.yes("optional", around.optional)
+      this.part(tree, "typeAnnotation", around.annotation)
+      if (kind == Kind.Rest) this.nothing("value")
+    }
+    this.close()
+  }
+  mut typed(tree: Tree, node: i64, own decorators: i64[]): void {
+    const parts = tree.parts(node)
+    this.pattern(tree, parts[0], { decorators, annotation: parts.length > 1 ? parts[1] : 0, optional: tree.has(node, OPTIONAL), end: tree.end(node) })
+  }
+
+  mut parameter(tree: Tree, node: i64): void {
+    let decorators: i64[] = []
+    let modifiers = 0
+    for (const part of tree.parts(node)) {
+      if (tree.kind(part) == Kind.Decorator) decorators.push(part)
+      if (tree.kind(part) == Kind.Modifiers) modifiers = part
+    }
+    const pattern = node - 1
+    if (modifiers == 0) {
+      if (tree.kind(pattern) == Kind.Typed) this.typed(tree, pattern, decorators)
+      else this.pattern(tree, pattern, { decorators })
+      return
+    }
+    const flags = tree.flags(modifiers)
+    this.openNode(tree, "TSParameterProperty", node)
+    this.access("accessibility", flags)
+    this.list(tree, "decorators", decorators)
+    this.yes("override", (flags & OVERRIDE) != 0)
+    this.part(tree, "parameter", pattern)
+    this.yes("readonly", (flags & READONLY) != 0)
+    this.yes("static", false)
+    this.close()
+  }
+  mut access(name: string, flags: u8): void {
+    const access = flags & 3
+    if (access == 0) this.nothing(name)
+    else this.word(name, access == PUBLIC ? "public" : access == PRIVATE ? "private" : "protected")
+  }
+
+  mut functionLike(tree: Tree, type: string, node: i64): void {
+    const flags = tree.flags(node)
+    const parts = tree.parts(node)
+    const isArrow = tree.kind(node) == Kind.Arrow
+    let from = 0
+    let to = parts.length
+    let name = 0
+    let types = 0
+    let result = 0
+    let body = 0
+    if (!isArrow && (flags & HAS_NAME) != 0) { name = parts[0]; from = 1 }
+    if (from < to && tree.kind(parts[from]) == Kind.TypeParameters) { types = parts[from]; from += 1 }
+    if (isArrow || (flags & HAS_BODY) != 0) { to -= 1; body = parts[to] }
+    if (to > from && tree.kind(parts[to - 1]) == Kind.TypeAnnotation) { to -= 1; result = parts[to] }
+    this.openNode(tree, type, node)
+    this.part(tree, "id", name)
+    this.yes("expression", isArrow && (flags & HAS_BODY) == 0)
+    this.yes("generator", !isArrow && (flags & GENERATOR) != 0)
+    this.yes("async", (flags & ASYNC) != 0)
+    if (this.typescript) {
+      if (!isArrow) this.yes("declare", (flags & DECLARE) != 0)
+      this.part(tree, "typeParameters", types)
+      this.part(tree, "returnType", result)
+    }
+    this.list(tree, "params", parts.slice(from, to))
+    this.part(tree, "body", body)
+    this.close()
+  }
+
+  mut classLike(tree: Tree, type: string, node: i64): void {
+    const flags = tree.flags(node)
+    const parts = tree.parts(node)
+    let at = 0
+    while (tree.kind(parts[at]) == Kind.Decorator) at += 1
+    const decorators = at
+    this.openNode(tree, type, node)
+    this.list(tree, "decorators", parts.slice(0, decorators))
+    const named = (flags & HAS_NAME) != 0
+    this.part(tree, "id", named ? parts[at] : 0)
+    if (named) at += 1
+    const types = tree.kind(parts[at]) == Kind.TypeParameters ? parts[at] : 0
+    if (types != 0) at += 1
+    const parent = (flags & HAS_PARENT) != 0 ? parts[at] : 0
+    if (parent != 0) at += 1
+    this.part(tree, "superClass", parent)
+    if (this.typescript) {
+      const parentTypes = tree.kind(parts[at]) == Kind.TypeArguments ? parts[at] : 0
+      if (parentTypes != 0) at += 1
+      this.part(tree, "typeParameters", types)
+      this.part(tree, "superTypeArguments", parentTypes)
+      this.list(tree, "implements", parts.slice(at, parts.length - 1))
+      this.yes("abstract", (flags & ABSTRACT) != 0)
+      this.yes("declare", (flags & DECLARE) != 0)
+    }
+    this.part(tree, "body", node - 1)
+    this.close()
+  }
+
+  mut member(tree: Tree, node: i64): void {
+    const flags = tree.flags(node)
+    const kind = tree.kind(node)
+    const parts = tree.parts(node)
+    let at = 0
+    while (tree.kind(parts[at]) == Kind.Decorator) at += 1
+    const decorators = at
+    let modifiers: u8 = 0
+    if (tree.kind(parts[at]) == Kind.Modifiers) { modifiers = tree.flags(parts[at]); at += 1 }
+    const abstract = (modifiers & ABSTRACT_MEMBER) != 0
+    const key = parts[at]
+    at += 1
+    const type = kind == Kind.Method ? "MethodDefinition" : kind == Kind.Accessor ? "AccessorProperty" : "PropertyDefinition"
+    this.openNode(tree, abstract ? `TSAbstract${type}` : type, node)
+    this.list(tree, "decorators", parts.slice(0, decorators))
+    this.part(tree, "key", key)
+    this.yes("computed", (flags & COMPUTED) != 0)
+    this.yes("static", (flags & STATIC) != 0)
+    if (this.typescript) {
+      this.access("accessibility", modifiers)
+      this.yes("override", (modifiers & OVERRIDE) != 0)
+      this.yes("optional", (flags & OPTIONAL) != 0)
+    }
+    if (kind == Kind.Method) {
+      const kindOf = flags & 3
+      this.word("kind", kindOf == GET ? "get" : kindOf == SET ? "set" : kindOf == CONSTRUCTOR ? "constructor" : "method")
+      this.part(tree, "value", node - 1)
+    } else {
+      const annotation = at < parts.length && tree.kind(parts[at]) == Kind.TypeAnnotation ? parts[at] : 0
+      if (this.typescript) {
+        this.part(tree, "typeAnnotation", annotation)
+        this.yes("definite", (flags & DEFINITE) != 0)
+        this.yes("readonly", (modifiers & READONLY) != 0)
+        this.yes("declare", (modifiers & DECLARED) != 0)
+      }
+      this.part(tree, "value", (flags & HAS_VALUE) != 0 ? node - 1 : 0)
+    }
+    this.close()
+  }
+
+  mut exportNamed(tree: Tree, node: i64): void {
+    const flags = tree.flags(node)
+    const parts = tree.parts(node)
+    const declares = (flags & HAS_DECLARATION) != 0
+    let source = 0
+    while (source < parts.length && tree.kind(parts[source]) == Kind.ExportSpecifier) source += 1
+    this.openNode(tree, "ExportNamedDeclaration", node)
+    this.part(tree, "declaration", declares ? node - 1 : 0)
+    this.list(tree, "specifiers", parts.slice(0, declares ? 0 : source))
+    this.part(tree, "source", !declares && source < parts.length ? parts[source] : 0)
+    this.list(tree, "attributes", parts.slice(!declares && source < parts.length ? source + 1 : parts.length, parts.length))
+    if (this.typescript) {
+      const inner = tree.kind(node - 1)
+      const isType = declares ? inner == Kind.Interface || inner == Kind.TypeAlias || isDeclared(tree, node - 1) : (flags & TYPE) != 0
+      this.word("exportKind", isType ? "type" : "value")
+    }
+    this.close()
+  }
+
+  mut jsxOpening(tree: Tree, node: i64): void {
+    const parts = tree.parts(node)
+    const typed = parts.length > 1 && tree.kind(parts[1]) == Kind.TypeArguments
+    this.openNode(tree, "JSXOpeningElement", node)
+    this.part(tree, "name", parts[0])
+    if (this.typescript) this.part(tree, "typeArguments", typed ? parts[1] : 0)
+    this.list(tree, "attributes", parts.slice(typed ? 2 : 1, parts.length))
+    // The next node is what is behind this in the element, or the element itself.
+    this.yes("selfClosing", tree.kind(node + 1) == Kind.JsxElement && !tree.has(node + 1, HAS_CLOSING))
+    this.close()
+  }
+
+  mut template(tree: Tree, type: string, others: string, node: i64): void {
+    let texts: i64[] = []
+    let between: i64[] = []
+    for (const part of tree.parts(node)) {
+      if (tree.kind(part) == Kind.TemplateElement) texts.push(part)
+      else between.push(part)
+    }
+    this.openNode(tree, type, node)
+    this.list(tree, "quasis", texts)
+    this.list(tree, others, between)
+    this.close()
+  }
+
+  mut meta(tree: Tree, node: i64, first: string, second: string): void {
+    const start = tree.start(node)
+    const end = tree.end(node)
+    this.openNode(tree, "MetaProperty", node)
+    this.field("meta")
+    this.plainName(tree, start, start + first.length, first)
+    this.field("property")
+    this.plainName(tree, end - second.length, end, second)
+    this.close()
+  }
+  mut plainName(tree: Tree, start: i64, end: i64, name: string): void {
+    this.open(tree, "Identifier", start, end)
+    this.word("name", name)
+    if (this.typescript) {
+      this.none("decorators")
+      this.yes("optional", false)
+      this.nothing("typeAnnotation")
+    }
+    this.close()
+  }
+
+  // Values
+
+  mut literal(tree: Tree, node: i64, value: string): void {
+    this.openNode(tree, "Literal", node)
+    this.field("value")
+    this.out.push(value)
+    this.text("raw", tree.source(node))
+    this.close()
+  }
+
+  mut regex(tree: Tree, node: i64): void {
+    const source = tree.source(node)
+    let slash = source.length - 1
+    while (source[slash] != "/") slash -= 1
+    this.openNode(tree, "Literal", node)
+    this.nothing("value")
+    this.text("raw", source)
+    this.field("regex")
+    this.out.push("{\"pattern\":")
+    this.quoted(source.slice(1, slash))
+    this.field("flags")
+    this.out.push("\"")
+    for (const flag of ["d", "g", "i", "m", "s", "u", "v", "y"]) if (source.slice(slash + 1, source.length).includes(flag)) this.out.push(flag)
+    this.out.push("\"}")
+    this.close()
+  }
+
+  /// A string or template without its escapes.
+  mut cooked(source: string): void {
+    this.out.push("\"")
+    let at = 0
+    let from = 0
+    while (at < source.length) {
+      const byte = source[at]
+      if (byte >= " " && byte != "\"" && byte != "\\") { at += 1; continue }
+      this.out.push(source.slice(from, at))
+      if (byte != "\\") { this.unit(byte as u32); at += 1; from = at; continue }
+      const escape = escapeAt(source, at)
+      if (escape.point >= 0) this.character(escape.point as u32)
+      at = escape.end
+      from = at
+    }
+    this.out.push(source.slice(from, source.length))
+    this.out.push("\"")
+  }
+
+  /// Text of JSX, where `&lt;` and `&#60;` are characters.
+  mut jsxText(source: string): void {
+    this.out.push("\"")
+    let at = 0
+    let from = 0
+    while (at < source.length) {
+      const byte = source[at]
+      if (byte >= " " && byte != "\"" && byte != "\\" && byte != "&") { at += 1; continue }
+      if (byte != "&") { this.out.push(source.slice(from, at)); this.unit(byte as u32); at += 1; from = at; continue }
+      const end = source.indexOf(";", at)
+      const point = end == null ? null : entity(source.slice(at + 1, end))
+      if (end == null || point == null) { at += 1; continue }
+      this.out.push(source.slice(from, at))
+      this.character(point)
+      at = end + 1
+      from = at
+    }
+    this.out.push(source.slice(from, source.length))
+    this.out.push("\"")
+  }
+
+  // Types
+
+  mut typeNode(tree: Tree, node: i64): void {
+    const flags = tree.flags(node)
+    const kind = tree.kind(node)
+    switch (kind) {
+      case Kind.As: this.simple(tree, "TSAsExpression", node, ["expression", "typeAnnotation"])
+      case Kind.Satisfies: this.simple(tree, "TSSatisfiesExpression", node, ["expression", "typeAnnotation"])
+      case Kind.TypeAssertion: this.simple(tree, "TSTypeAssertion", node, ["typeAnnotation", "expression"])
+      case Kind.NonNull: this.simple(tree, "TSNonNullExpression", node, ["expression"])
+      case Kind.Instantiation: this.simple(tree, "TSInstantiationExpression", node, ["expression", "typeArguments"])
+
+      case Kind.Interface:
+        const parts = tree.parts(node)
+        const typed = tree.kind(parts[1]) == Kind.TypeParameters
+        this.openNode(tree, "TSInterfaceDeclaration", node)
+        this.part(tree, "id", parts[0])
+        this.part(tree, "typeParameters", typed ? parts[1] : 0)
+        this.list(tree, "extends", parts.slice(typed ? 2 : 1, parts.length - 1))
+        this.part(tree, "body", node - 1)
+        this.yes("declare", (flags & DECLARE) != 0)
+        this.close()
+      case Kind.InterfaceHeritage: this.simple(tree, "TSInterfaceHeritage", node, ["expression", "typeArguments"])
+      case Kind.Implements: this.simple(tree, "TSClassImplements", node, ["expression", "typeArguments"])
+      case Kind.InterfaceBody: this.whole(tree, "TSInterfaceBody", node, "body")
+      case Kind.TypeAlias:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSTypeAliasDeclaration", node)
+        this.part(tree, "id", parts[0])
+        this.part(tree, "typeParameters", parts.length == 3 ? parts[1] : 0)
+        this.part(tree, "typeAnnotation", node - 1)
+        this.yes("declare", (flags & DECLARE) != 0)
+        this.close()
+      case Kind.Enum:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSEnumDeclaration", node)
+        this.part(tree, "id", parts[0])
+        this.part(tree, "body", parts[1])
+        this.yes("const", (flags & CONST_ENUM) != 0)
+        this.yes("declare", (flags & DECLARE) != 0)
+        this.close()
+      case Kind.EnumBody: this.whole(tree, "TSEnumBody", node, "members")
+      case Kind.EnumMember:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSEnumMember", node)
+        this.part(tree, "id", parts[0])
+        this.part(tree, "initializer", parts.length > 1 ? parts[1] : 0)
+        this.yes("computed", (flags & COMPUTED) != 0)
+        this.close()
+      case Kind.Module:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSModuleDeclaration", node)
+        this.part(tree, "id", parts[0])
+        if (parts.length > 1) this.part(tree, "body", parts[1])
+        this.word("kind", (flags & GLOBAL) != 0 ? "global" : (flags & NAMESPACE) != 0 ? "namespace" : "module")
+        this.yes("declare", (flags & DECLARE) != 0)
+        this.yes("global", (flags & GLOBAL) != 0)
+        this.close()
+      case Kind.ModuleBlock: this.whole(tree, "TSModuleBlock", node, "body")
+      case Kind.ImportEquals:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSImportEqualsDeclaration", node)
+        this.part(tree, "id", parts[0])
+        this.part(tree, "moduleReference", parts[1])
+        this.word("importKind", (flags & TYPE) != 0 ? "type" : "value")
+        this.close()
+      case Kind.ExternalModule: this.simple(tree, "TSExternalModuleReference", node, ["expression"])
+      case Kind.ExportAssignment: this.simple(tree, "TSExportAssignment", node, ["expression"])
+      case Kind.NamespaceExport: this.simple(tree, "TSNamespaceExportDeclaration", node, ["id"])
+
+      case Kind.TypeAnnotation:
+        let inner = node - 1
+        while (!this.parens && tree.kind(inner) == Kind.ParenType) inner -= 1
+        // Behind `is`, where no `:` is in front of it, it is only as long as the type.
+        if (tree.start(node) == tree.start(node - 1)) {
+          this.openNode(tree, "TSTypeAnnotation", inner)
+          this.part(tree, "typeAnnotation", inner)
+          this.close()
+        } else this.simple(tree, "TSTypeAnnotation", node, ["typeAnnotation"])
+      case Kind.KeywordType: this.simple(tree, keywordType(flags), node, [])
+      case Kind.ThisType: this.simple(tree, "TSThisType", node, [])
+      case Kind.TypeReference: this.simple(tree, "TSTypeReference", node, ["typeName", "typeArguments"])
+      case Kind.QualifiedName: this.simple(tree, "TSQualifiedName", node, ["left", "right"])
+      case Kind.TypeArguments: this.whole(tree, "TSTypeParameterInstantiation", node, "params")
+      case Kind.TypeParameters: this.whole(tree, "TSTypeParameterDeclaration", node, "params")
+      case Kind.TypeParameter:
+        const parts = tree.parts(node)
+        const constrained = (flags & HAS_CONSTRAINT) != 0
+        this.openNode(tree, "TSTypeParameter", node)
+        this.part(tree, "name", parts[0])
+        this.part(tree, "constraint", constrained ? parts[1] : 0)
+        this.part(tree, "default", (flags & HAS_DEFAULT) != 0 ? node - 1 : 0)
+        this.yes("in", (flags & IN) != 0)
+        this.yes("out", (flags & OUT) != 0)
+        this.yes("const", (flags & CONST_PARAMETER) != 0)
+        this.close()
+      case Kind.ArrayType: this.simple(tree, "TSArrayType", node, ["elementType"])
+      case Kind.TupleType: this.whole(tree, "TSTupleType", node, "elementTypes")
+      case Kind.TupleMember:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSNamedTupleMember", node)
+        this.part(tree, "label", parts[0])
+        this.part(tree, "elementType", parts[1])
+        this.yes("optional", (flags & OPTIONAL) != 0)
+        this.close()
+      case Kind.OptionalType: this.simple(tree, "TSOptionalType", node, ["typeAnnotation"])
+      case Kind.RestType: this.simple(tree, "TSRestType", node, ["typeAnnotation"])
+      case Kind.Union: this.whole(tree, "TSUnionType", node, "types")
+      case Kind.Intersection: this.whole(tree, "TSIntersectionType", node, "types")
+      case Kind.ConditionalType: this.simple(tree, "TSConditionalType", node, ["checkType", "extendsType", "trueType", "falseType"])
+      case Kind.InferType: this.simple(tree, "TSInferType", node, ["typeParameter"])
+      case Kind.ParenType:
+        if (this.parens) this.simple(tree, "TSParenthesizedType", node, ["typeAnnotation"])
+        else this.node(node - 1)
+      case Kind.FunctionType: this.signature(tree, "TSFunctionType", node)
+      case Kind.ConstructorType: this.signature(tree, "TSConstructorType", node)
+      case Kind.CallSignature: this.signature(tree, "TSCallSignatureDeclaration", node)
+      case Kind.ConstructSignature: this.signature(tree, "TSConstructSignatureDeclaration", node)
+      case Kind.MethodSignature: this.signature(tree, "TSMethodSignature", node)
+      case Kind.TypeOperator:
+        this.openNode(tree, "TSTypeOperator", node)
+        this.operator(flags)
+        this.part(tree, "typeAnnotation", node - 1)
+        this.close()
+      case Kind.TypeQuery: this.simple(tree, "TSTypeQuery", node, ["exprName", "typeArguments"])
+      case Kind.IndexedAccess: this.simple(tree, "TSIndexedAccessType", node, ["objectType", "indexType"])
+      case Kind.MappedType:
+        const parts = tree.parts(node)
+        const named = (flags & HAS_NAME) != 0
+        this.openNode(tree, "TSMappedType", node)
+        this.part(tree, "key", parts[0])
+        this.part(tree, "constraint", parts[1])
+        this.part(tree, "nameType", named ? parts[2] : 0)
+        this.part(tree, "typeAnnotation", (flags & HAS_VALUE) != 0 ? node - 1 : 0)
+        const optional = flags & OPTIONAL_MINUS
+        this.field("optional")
+        this.out.push(optional == 0 ? "false" : optional == OPTIONAL_PLAIN ? "true" : optional == OPTIONAL_PLUS ? "\"+\"" : "\"-\"")
+        const readonly = flags & READONLY_MINUS
+        this.field("readonly")
+        this.out.push(readonly == 0 ? "null" : readonly == READONLY_PLAIN ? "true" : readonly == READONLY_PLUS ? "\"+\"" : "\"-\"")
+        this.close()
+      case Kind.LiteralType: this.simple(tree, "TSLiteralType", node, ["literal"])
+      case Kind.TemplateType: this.template(tree, "TSTemplateLiteralType", "types", node)
+      case Kind.ImportType:
+        const parts = tree.parts(node)
+        let at = 1
+        this.openNode(tree, "TSImportType", node)
+        this.part(tree, "source", parts[0])
+        const configured = (flags & HAS_OPTIONS) != 0
+        this.part(tree, "options", configured ? parts[1] : 0)
+        if (configured) at = 2
+        const qualified = at < parts.length && tree.kind(parts[at]) != Kind.TypeArguments
+        this.part(tree, "qualifier", qualified ? parts[at] : 0)
+        if (qualified) at += 1
+        this.part(tree, "typeArguments", at < parts.length ? parts[at] : 0)
+        this.close()
+      case Kind.TypePredicate:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSTypePredicate", node)
+        this.part(tree, "parameterName", parts[0])
+        this.yes("asserts", (flags & ASSERTS) != 0)
+        this.part(tree, "typeAnnotation", parts.length > 1 ? parts[1] : 0)
+        this.close()
+      case Kind.TypeLiteral: this.whole(tree, "TSTypeLiteral", node, "members")
+      case Kind.PropertySignature:
+        const parts = tree.parts(node)
+        this.openNode(tree, "TSPropertySignature", node)
+        this.yes("computed", (flags & COMPUTED) != 0)
+        this.yes("optional", (flags & OPTIONAL) != 0)
+        this.yes("readonly", (flags & READONLY_MEMBER) != 0)
+        this.part(tree, "key", parts[0])
+        this.part(tree, "typeAnnotation", parts.length > 1 ? parts[1] : 0)
+        this.nothing("accessibility")
+        this.yes("static", false)
+        this.close()
+      case Kind.IndexSignature:
+        const parts = tree.parts(node)
+        const modified = tree.kind(parts[0]) == Kind.Modifiers
+        const typed = tree.kind(node - 1) == Kind.TypeAnnotation
+        this.openNode(tree, "TSIndexSignature", node)
+        this.list(tree, "parameters", parts.slice(modified ? 1 : 0, typed ? parts.length - 1 : parts.length))
+        this.part(tree, "typeAnnotation", typed ? node - 1 : 0)
+        this.yes("readonly", (flags & READONLY_MEMBER) != 0)
+        this.yes("static", (flags & STATIC) != 0)
+        this.access("accessibility", modified ? tree.flags(parts[0]) : 0)
+        this.close()
+      case Kind.JsDocNullable: case Kind.JsDocNonNull:
+        this.openNode(tree, kind == Kind.JsDocNullable ? "TSJSDocNullableType" : "TSJSDocNonNullableType", node)
+        this.part(tree, "typeAnnotation", node - 1)
+        this.yes("postfix", (flags & PREFIX) == 0)
+        this.close()
+      case Kind.JsDocUnknown: this.simple(tree, "TSJSDocUnknownType", node, [])
+      default: this.out.push("null")
+    }
+  }
+
+  mut signature(tree: Tree, type: string, node: i64): void {
+    const flags = tree.flags(node)
+    const kind = tree.kind(node)
+    const parts = tree.parts(node)
+    let from = 0
+    let to = parts.length
+    this.openNode(tree, type, node)
+    if (kind == Kind.MethodSignature) {
+      const kindOf = flags & 3
+      from = 1
+      this.part(tree, "key", parts[0])
+      this.yes("computed", (flags & COMPUTED) != 0)
+      this.yes("optional", (flags & OPTIONAL) != 0)
+      this.word("kind", kindOf == GET ? "get" : kindOf == SET ? "set" : "method")
+      this.nothing("accessibility")
+      this.yes("readonly", false)
+      this.yes("static", false)
+    }
+    if (kind == Kind.ConstructorType) this.yes("abstract", (flags & ABSTRACT) != 0)
+    const types = from < to && tree.kind(parts[from]) == Kind.TypeParameters ? parts[from] : 0
+    if (types != 0) from += 1
+    const result = to > from && tree.kind(parts[to - 1]) == Kind.TypeAnnotation ? parts[to - 1] : 0
+    if (result != 0) to -= 1
+    this.part(tree, "typeParameters", types)
+    this.list(tree, "params", parts.slice(from, to))
+    this.part(tree, "returnType", result)
+    this.close()
+  }
+}
+
+function isDeclared(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.Variables: case Kind.Function: case Kind.Class: case Kind.Interface: case Kind.TypeAlias: case Kind.Enum: case Kind.Module: return tree.has(node, DECLARE)
+    default: return false
+  }
+}
+
+/// The operator of a node, which keeps its Token as a number.
+export function operatorOf(flags: u8): string {
+  for (const token of operators) if (token as u8 == flags) return operatorText(token)
+  return ""
+}
+const operators: Token[] = [
+  Token.Assign, Token.Plus, Token.Minus, Token.Same, Token.NotSame, Token.Both, Token.Either, Token.And, Token.Or, Token.Less,
+  Token.Greater, Token.LessEqual, Token.GreaterEqual, Token.Star, Token.Slash, Token.Percent, Token.Equal, Token.NotEqual,
+  Token.Coalesce, Token.Xor, Token.ShiftLeft, Token.ShiftRight, Token.ShiftRightZero, Token.Power, Token.In, Token.Instanceof,
+  Token.Bang, Token.Tilde, Token.Typeof, Token.Void, Token.Delete, Token.PlusAssign, Token.MinusAssign, Token.StarAssign,
+  Token.SlashAssign, Token.PercentAssign, Token.PowerAssign, Token.ShiftLeftAssign, Token.ShiftRightAssign,
+  Token.ShiftRightZeroAssign, Token.AndAssign, Token.OrAssign, Token.XorAssign, Token.BothAssign, Token.EitherAssign,
+  Token.CoalesceAssign, Token.Keyof, Token.Unique, Token.Readonly
+]
+
+function keywordType(flags: u8): string {
+  if (flags == Token.Any as u8) return "TSAnyKeyword"
+  if (flags == Token.BigIntType as u8) return "TSBigIntKeyword"
+  if (flags == Token.Boolean as u8) return "TSBooleanKeyword"
+  if (flags == Token.Intrinsic as u8) return "TSIntrinsicKeyword"
+  if (flags == Token.Never as u8) return "TSNeverKeyword"
+  if (flags == Token.Null as u8) return "TSNullKeyword"
+  if (flags == Token.NumberType as u8) return "TSNumberKeyword"
+  if (flags == Token.Object as u8) return "TSObjectKeyword"
+  if (flags == Token.StringType as u8) return "TSStringKeyword"
+  if (flags == Token.Symbol as u8) return "TSSymbolKeyword"
+  if (flags == Token.Undefined as u8) return "TSUndefinedKeyword"
+  if (flags == Token.Unknown as u8) return "TSUnknownKeyword"
+  return "TSVoidKeyword"
+}
+
+/// Templates count every line break as one line feed.
+function withLineFeeds(source: string): string { return source.includes("\r") ? source.replaceAll("\r\n", "\n").replaceAll("\r", "\n") : source }
+
+/// Whether a template has an escape that means nothing.
+function hasBadEscape(source: string): bool {
+  for (let at = 0; at < source.length; at++) {
+    if (source[at] != "\\") continue
+    at += 1
+    const next = source[at]
+    if (next >= "0" && next <= "9" && (next != "0" || at + 1 < source.length && source[at + 1] >= "0" && source[at + 1] <= "9")) return true
+    if (next == "x" && !(hexAt(source, at + 1) && hexAt(source, at + 2))) return true
+    if (next != "u") continue
+    if (at + 1 < source.length && source[at + 1] == "{") {
+      let end = at + 2
+      let point = 0
+      while (hexAt(source, end) && point <= 0x10ffff) { point = point * 16 + hexValue(source[end]) as i64; end += 1 }
+      if (end == at + 2 || point > 0x10ffff || end >= source.length || source[end] != "}") return true
+    } else for (let i = 1; i < 5; i++) if (!hexAt(source, at + i)) return true
+  }
+  return false
+}
+function hexAt(source: string, at: i64): bool { return at < source.length && isHex(source[at]) }
+
+/// The character that `lt`, `#60` or `#x3c` stands for.
+function entity(name: string): u32 | null {
+  if (name.length < 2 || name.length > 10) return null
+  if (name[0] != "#") {
+    for (const known of entities) if (known.name == name) return known.point
+    return null
+  }
+  const isHexadecimal = name[1] == "x"
+  let point = 0
+  for (let i = isHexadecimal ? 2 : 1; i < name.length; i++) {
+    if (!isHex(name[i]) || !isHexadecimal && name[i] > "9") return null
+    point = point * (isHexadecimal ? 16 : 10) + hexValue(name[i]) as i64
+  }
+  return point > 0x10ffff || isHexadecimal && name.length == 2 ? null : point as u32
+}
+
+/// What the base of a number is, by how it starts.
+function baseOf(source: string): i64 {
+  if (source.length < 2 || source[0] != "0") return 10
+  const second = source[1] | 32
+  if (second == "x") return 16
+  if (second == "o") return 8
+  if (second == "b") return 2
+  if (source[1] < "0" || source[1] > "9") return 10
+  // `017` is an old way to write 15, but `019` is 19.
+  for (let i = 1; i < source.length; i++) if (source[i] > "7" || source[i] < "0") return 10
+  return 8
+}
+
+/// A number as JSON has it.
+function numberText(source: string): string {
+  const base = baseOf(source)
+  let value = 0.0
+  if (base == 10) {
+    let plain = source.replaceAll("_", "")
+    while (plain.length > 1 && plain[0] == "0" && plain[1] >= "0" && plain[1] <= "9") plain = plain.slice(1, plain.length)
+    if (plain[0] == ".") plain = `0${plain}`
+    plain = plain.replaceAll(".e", "e").replaceAll(".E", "E")
+    if (plain.endsWith(".")) plain = plain.slice(0, plain.length - 1)
+    value = parseFloat(plain) ?? 0.0
+  } else {
+    // The first 64 bits, how many follow, and whether one of those is not 0, which decides how to round.
+    let bits: u64 = 0
+    let dropped = 0
+    const each = base == 16 ? 4 : base == 8 ? 3 : 1
+    for (let i = source[1] >= "0" && source[1] <= "9" ? 1 : 2; i < source.length; i++) {
+      if (source[i] == "_") continue
+      for (let bit = each - 1; bit >= 0; bit--) {
+        const one = hexValue(source[i]) as u64 >> bit as u64 & 1
+        if (bits >> 63 == 0) bits = bits << 1 | one
+        else { dropped += 1; bits |= one }
+      }
+    }
+    value = bits as f64
+    for (let i = 0; i < dropped; i++) value *= 2.0
+  }
+  if (value > 1.7976931348623157e308) return "1e+400"
+  return `${value}`
+}
+
+/// A bigint with ten digits, whatever its base.
+function wholeNumber(source: string): string {
+  const plain = source.slice(0, source.length - 1).replaceAll("_", "")
+  const base = baseOf(plain)
+  if (base == 10) return plain
+  // From the last digit on, nine in each.
+  let digits: i64[] = [0]
+  for (let i = 2; i < plain.length; i++) {
+    let carry = hexValue(plain[i]) as i64
+    for (mut digit of digits) {
+      const next = digit * base + carry
+      digit = next % 1000000000
+      carry = next / 1000000000
+    }
+    if (carry > 0) digits.push(carry)
+  }
+  let out = `${digits[digits.length - 1]}`
+  for (let i = digits.length - 2; i >= 0; i--) {
+    const part = `${digits[i]}`
+    out += "000000000".slice(0, 9 - part.length)
+    out += part
+  }
+  return out
+}

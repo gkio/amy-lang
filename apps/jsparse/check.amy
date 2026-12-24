@@ -1,0 +1,524 @@
+//! Finds what is wrong in a program although its tree could be made: what depends on whether the text is strict, or on what
+//! is further out, such as a `break` without a loop. Those who trust their programs, as bundlers do, can leave it out.
+//!
+//! It goes through the nodes from the last to the first, so it meets each before its parts, and always knows what is
+//! around it without calling itself. What needs scopes, such as two `let` with the same name, is not found here.
+import { unescaped } from "./characters"
+import { regexProblem } from "./regex"
+import { Language } from "./scan"
+import { Token } from "./token"
+import {
+  ASYNC, COMPUTED, CONSTRUCTOR, DECLARE, DIRECTIVE, ESCAPED, GENERATOR, GET, HAS_BODY, HAS_DECLARATION, HAS_NAME, HAS_PARENT,
+  HAS_VALUE, JSX, Kind, MODULE, Problem, SET, SHORTHAND, STATIC, Tree, USING, VAR
+} from "./tree"
+import { wrongInTypeScript } from "./typescript"
+
+/// What holds for all nodes from `first` on, up to the one that this belongs to.
+struct Frame {
+  first: i64
+  strict: bool
+  /// Nothing here is run, as in `declare`.
+  ambient: bool
+  /// What can be here.
+  returns: bool = false
+  newTarget: bool = false
+  superMember: bool = false
+  superCall: bool = false
+  /// What cannot be a name here.
+  await: bool = false
+  yield: bool = false
+  arguments: bool = false
+}
+
+struct Checker {
+  typescript: bool
+  declarations: bool
+  frames: Frame[]
+  /// The nodes around this one, from the outside to the inside.
+  around: i64[]
+  /// The names with a `#` of all classes around this, and for each class where its own begin.
+  privates: string[]
+  classes: Class[]
+  problem: Problem | null
+}
+struct Class { first: i64, names: i64 }
+
+/// The last mistake in a tree without a problem of its own, or null.
+export function check(tree: Tree, language: Language): Problem | null {
+  const old = tree.problem
+  if (old != null) return { message: old.message, at: old.at }
+  const root = tree.root()
+  let checker: Checker = { typescript: language >= Language.TypeScript, declarations: language == Language.Declarations, frames: [], around: [], privates: [], classes: [], problem: null }
+  const strict = tree.has(root, MODULE) || hasUseStrict(tree, tree.nodes[root].first as i64)
+  checker.frames.push({ first: 0, strict, ambient: language == Language.Declarations, await: tree.has(root, MODULE) })
+  for (let node = root; node > 0 && checker.problem == null; node--) checker.visit(tree, node)
+  return checker.problem
+}
+
+extend Checker {
+  mut fail(tree: Tree, message: string, node: i64): void { this.problem = { message, at: tree.start(node) } }
+
+  frame(): Frame { return this.frames[this.frames.length - 1] }
+  /// The node that this many levels further out, or 0.
+  outer(levels: i64): i64 { return this.around.length > levels ? this.around[this.around.length - 1 - levels] : 0 }
+
+  mut visit(tree: Tree, node: i64): void {
+    while (this.around.length > 0 && tree.nodes[this.outer(0)].first as i64 > node) this.around.pop()
+    while (this.frame().first > node) this.frames.pop()
+    while (this.classes.length > 0 && this.classes[this.classes.length - 1].first > node) {
+      const names = this.classes[this.classes.length - 1].names
+      while (this.privates.length > names) this.privates.pop()
+      this.classes.pop()
+    }
+    if (this.typescript) this.problem = wrongInTypeScript(tree, node, this.around, this.frame().ambient, this.declarations)
+    if (this.problem != null) return
+    this.enter(tree, node)
+    this.look(tree, node)
+    if (tree.last(node) != 0) this.around.push(node)
+  }
+
+  /// Adds a frame if something else holds inside of this node.
+  mut enter(tree: Tree, node: i64): void {
+    const kind = tree.kind(node)
+    const flags = tree.flags(node)
+    const first = tree.nodes[node].first as i64
+    const outer = this.outer(0)
+    const outerKind = tree.kind(outer)
+    let frame = this.frame()
+    let changes = true
+    const isValue = node == outer - 1 && (outerKind == Kind.Field || outerKind == Kind.Accessor) && tree.has(outer, HAS_VALUE)
+    if (isValue) this.frames.push({ first, strict: true, ambient: frame.ambient, newTarget: true, superMember: true, await: frame.await, yield: frame.yield, arguments: true })
+    // What an arrow function has in front of `=>` still belongs to the function around it.
+    if (outerKind == Kind.Arrow && node == outer - 1) {
+      frame.first = first
+      frame.await = tree.has(outer, ASYNC) || this.frames[0].await
+      frame.yield = false
+      this.frames.push(frame)
+    }
+    frame = this.frame()
+    frame.first = first
+    switch (kind) {
+      case Kind.Function: case Kind.FunctionExpression:
+        const isMethod = outerKind == Kind.Method || outerKind == Kind.Property && (tree.flags(outer) & 3) != 0 && node == outer - 1
+        const isConstructor = outerKind == Kind.Method && (tree.flags(outer) & 3) == CONSTRUCTOR
+        // The class is around its body, which is around the method.
+        const hasParent = isConstructor && tree.has(this.outer(2), HAS_PARENT)
+        frame = {
+          first, strict: frame.strict || (flags & HAS_BODY) != 0 && hasUseStrict(tree, tree.nodes[node - 1].first as i64),
+          ambient: frame.ambient || (flags & (DECLARE | HAS_BODY)) != HAS_BODY, returns: true, newTarget: true, superMember: isMethod,
+          superCall: hasParent, await: (flags & ASYNC) != 0 || this.frames[0].await, yield: (flags & GENERATOR) != 0
+        }
+      case Kind.Arrow:
+        frame.strict = frame.strict || (flags & HAS_BODY) != 0 && hasUseStrict(tree, tree.nodes[node - 1].first as i64)
+        frame.returns = true
+        frame.await = frame.await || (flags & ASYNC) != 0
+      case Kind.Class: case Kind.ClassExpression:
+        // Decorators are in front of it.
+        for (const part of tree.parts(node)) if (tree.kind(part) == Kind.Decorator) frame.first = part + 1
+        frame.strict = true
+        frame.ambient = frame.ambient || (flags & DECLARE) != 0
+      case Kind.StaticBlock: frame = { first, strict: true, ambient: frame.ambient, newTarget: true, superMember: true, await: true, arguments: true }
+      case Kind.Variables: case Kind.Module: frame.ambient = frame.ambient || (flags & DECLARE) != 0
+      default: changes = false
+    }
+    if (changes) this.frames.push(frame)
+  }
+
+  mut look(tree: Tree, node: i64): void {
+    const flags = tree.flags(node)
+    const frame = this.frame()
+    const kind = tree.kind(node)
+    switch (kind) {
+      case Kind.Name: this.name(tree, node)
+      case Kind.PrivateName:
+        const outer = this.outer(0)
+        const declares = tree.kind(outer) == Kind.Method || tree.kind(outer) == Kind.Field || tree.kind(outer) == Kind.Accessor
+        const isInside = tree.kind(outer) == Kind.Binary && tree.flags(outer) == Token.In as u8 && tree.nodes[outer].first as i64 == node
+        if (!declares && tree.kind(outer) != Kind.Member && !isInside) return this.fail(tree, "only `in` can be behind this", node)
+        if (tree.kind(outer) == Kind.Member && tree.kind(outer - 2) == Kind.Super) return this.fail(tree, "`super` has no private members", node)
+        if (!declares && !this.privates.includes(nameOf(tree, node))) this.fail(tree, "no class around this has this name", node)
+      case Kind.Number:
+        const source = tree.source(node)
+        if (frame.strict && source.length > 1 && source[0] == "0" && source[1] >= "0" && source[1] <= "9") this.fail(tree, "a number in strict code cannot start with 0", node)
+      case Kind.String: if (frame.strict && (flags & JSX) == 0 && hasOldEscape(tree.source(node))) this.fail(tree, "strict code cannot have this escape", node)
+      case Kind.Regex:
+        const problem = regexProblem(tree.source(node))
+        if (problem != null) this.problem = { message: problem.message, at: tree.start(node) + problem.at }
+
+      case Kind.Return: if (!frame.returns) this.fail(tree, "`return` can only be in a function", node)
+      case Kind.NewTarget: if (!frame.newTarget) this.fail(tree, "`new.target` can only be in a function", node)
+      case Kind.Super:
+        const outer = this.outer(0)
+        const isCall = tree.kind(outer) == Kind.Call && tree.nodes[outer].first as i64 == node
+        if (tree.kind(outer) == Kind.New) return this.fail(tree, "`super` itself cannot be made with `new`", node)
+        if (isCall && !frame.superCall) this.fail(tree, "`super()` can only be in the constructor of a class that extends another", node)
+        if (!isCall && !frame.superMember) this.fail(tree, "`super` can only be in a method", node)
+      case Kind.Await: case Kind.Yield: this.waits(tree, node)
+      case Kind.Break: case Kind.Continue: this.jump(tree, node)
+      case Kind.Labeled:
+        const name = nameOf(tree, tree.nodes[node].first as i64)
+        for (let i = this.around.length - 1; i >= 0 && !isBoundary(tree.kind(this.around[i])); i--) {
+          const outer = this.around[i]
+          if (tree.kind(outer) == Kind.Labeled && nameOf(tree, tree.nodes[outer].first as i64) == name) return this.fail(tree, "a label around this has the same name", node)
+        }
+        if (frame.strict && tree.kind(node - 1) == Kind.Function) this.fail(tree, "a function cannot have a label in strict code", node)
+
+      case Kind.If:
+        for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+          if (tree.kind(part) == Kind.Function && frame.strict) this.fail(tree, "a declaration cannot be here without a block", part)
+          this.body(tree, part)
+        }
+      case Kind.For: case Kind.While: case Kind.With:
+        if (kind == Kind.With && frame.strict) return this.fail(tree, "strict code cannot have `with`", node)
+        this.body(tree, node - 1)
+      case Kind.DoWhile: this.body(tree, tree.parts(node)[0])
+      case Kind.ForIn: case Kind.ForOf:
+        this.body(tree, node - 1)
+        const left = tree.parts(node)[0]
+        if (tree.kind(left) != Kind.Variables) return this.target(tree, left, false)
+        if (kind != Kind.ForIn) return
+        if ((tree.flags(left) & 7) >= USING) this.fail(tree, "names cannot be disposed of", left)
+        if (frame.strict && tree.has(left - 1, HAS_VALUE)) this.fail(tree, "this variable cannot have a value", left)
+      case Kind.Case:
+        for (const part of tree.parts(node)) if (tree.kind(part) == Kind.Variables && (tree.flags(part) & 7) >= USING) this.fail(tree, "this needs a block around it", part)
+      case Kind.Declarator:
+        const pattern = tree.kind(tree.parts(node)[0])
+        const isDisposed = (tree.flags(this.outer(0)) & 7) >= USING
+        if (isDisposed && tree.kind(this.outer(1)) == Kind.Program && !tree.has(this.outer(1), MODULE) && !this.typescript) this.fail(tree, "this needs a block around it", node)
+        if (isDisposed && (pattern == Kind.ObjectPattern || pattern == Kind.ArrayPattern)) this.fail(tree, "this needs a name", node)
+      case Kind.Catch:
+        if (tree.parts(node).length < 2) return
+        let names: i64[] = []
+        addNames(tree, tree.parts(node)[0], names)
+        this.unique(tree, names)
+
+      case Kind.Assign:
+        const operator = flags as i64
+        this.target(tree, tree.parts(node)[0], operator >= Token.BothAssign as i64 && operator <= Token.CoalesceAssign as i64)
+      case Kind.Update: this.target(tree, node - 1, false)
+      case Kind.Unary: if (flags == Token.Delete as u8) this.remove(tree, node)
+      case Kind.Object: this.prototypes(tree, node)
+      case Kind.Decorator: this.decorator(tree, node)
+
+      case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: this.parameters(tree, node)
+      case Kind.ClassBody: this.classBody(tree, node)
+      case Kind.Method:
+        if ((flags & (STATIC | COMPUTED)) == STATIC && !frame.ambient && keyOf(tree, tree.before(node, node - 1)) == "prototype") this.fail(tree, "a class cannot have a method with this name", node)
+
+      case Kind.Program: if (!this.typescript && (flags & MODULE) != 0) this.exports(tree, node)
+      case Kind.Import: case Kind.ExportNamed: case Kind.ExportAll:
+        let keys: string[] = []
+        for (const part of tree.parts(node)) if (tree.kind(part) == Kind.ImportAttribute) {
+          const key = keyOf(tree, tree.nodes[part].first as i64)
+          if (keys.includes(key)) this.fail(tree, "this is there twice", part)
+          keys.push(key)
+        }
+      default: return
+    }
+  }
+
+  // Names
+
+  mut name(tree: Tree, node: i64): void {
+    const length = tree.end(node) - tree.start(node)
+    const escaped = tree.has(node, ESCAPED)
+    // Nearly all names are none of these.
+    if (!escaped && (length < 3 || length > 10)) return
+    const name = nameOf(tree, node)
+    const isLimited = isReserved(name)
+    const isSpecial = name == "eval" || name == "arguments"
+    if (!isLimited && !isSpecial && name != "await") return
+    const outer = this.outer(0)
+    const outerKind = tree.kind(outer)
+    const isFirst = tree.nodes[outer].first as i64 == node
+    let frame = this.frame()
+    const isDeclared = isFirst && (outerKind == Kind.ImportEquals || outerKind == Kind.Enum || outerKind == Kind.Module)
+    if (outerKind == Kind.Function && tree.has(outer, HAS_NAME) && isFirst) {
+      // The name of a function belongs to what is around it.
+      const further = this.frames[this.frames.length - 2]
+      frame.ambient = further.ambient || tree.has(outer, DECLARE)
+      frame.await = further.await
+      frame.yield = further.yield
+    }
+    if (frame.ambient || outerKind >= Kind.Interface && !isDeclared || isOnlyText(tree, outer, node)) return
+    if (name == "await" && frame.await || name == "yield" && (frame.yield || frame.strict) || isLimited && name != "yield" && frame.strict) return this.fail(tree, "this name is reserved here", node)
+    const isLabel = outerKind == Kind.Labeled && isFirst || outerKind == Kind.Break || outerKind == Kind.Continue
+    if (name == "arguments" && frame.arguments && !isLabel) return this.fail(tree, "`arguments` does not exist here", node)
+    if (isSpecial && frame.strict && this.changes(tree, node)) return this.fail(tree, "strict code cannot change this", node)
+    if (name == "let" && this.changes(tree, node)) {
+      for (let i = this.around.length - 1; i >= 0; i--) if (tree.kind(this.around[i]) == Kind.Variables) {
+        if ((tree.flags(this.around[i]) & 7) != VAR) this.fail(tree, "this name is reserved here", node)
+        return
+      }
+    }
+  }
+
+  /// Whether this name gets a value, or is declared.
+  changes(tree: Tree, name: i64): bool {
+    let inner = name
+    for (let i = this.around.length - 1; i >= 0; i--) {
+      const outer = this.around[i]
+      const isFirst = tree.nodes[inner].first == tree.nodes[outer].first
+      const isLast = inner == outer - 1
+      switch (tree.kind(outer)) {
+        case Kind.Paren: case Kind.NonNull: case Kind.Typed: case Kind.Parameter: case Kind.ObjectPattern: case Kind.ArrayPattern:
+        case Kind.Rest: inner = outer
+        case Kind.Default: if (!isFirst) return false
+        case Kind.Property: if (!isLast || tree.kind(this.around[i - 1]) != Kind.ObjectPattern) return false
+        case Kind.Declarator: case Kind.Assign: case Kind.ForIn: case Kind.ForOf: return isFirst
+        case Kind.Update: case Kind.ImportDefault: case Kind.ImportNamespace: return true
+        case Kind.ImportSpecifier: return isLast
+        case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: return !isLast
+        case Kind.Catch: return !isLast
+        case Kind.Class: case Kind.ClassExpression: return tree.has(outer, HAS_NAME) && inner == this.classNameOf(tree, outer)
+        default: return false
+      }
+      inner = outer
+    }
+    return false
+  }
+  classNameOf(tree: Tree, node: i64): i64 {
+    for (const part of tree.parts(node)) if (tree.kind(part) != Kind.Decorator) return part
+    return 0
+  }
+
+  mut unique(tree: Tree, names: i64[]): void {
+    for (let i = 1; i < names.length; i++) {
+      const name = nameOf(tree, names[i])
+      for (let j = 0; j < i; j++) if (nameOf(tree, names[j]) == name) return this.fail(tree, "this name is there twice", names[i])
+    }
+  }
+
+  // Statements
+
+  /// What a loop or a condition does cannot be a function, even with a label.
+  mut body(tree: Tree, node: i64): void {
+    let inner = node
+    while (tree.kind(inner) == Kind.Labeled) inner -= 1
+    if (inner != node && tree.kind(inner) == Kind.Function) this.fail(tree, "a declaration cannot be here without a block", inner)
+  }
+
+  mut jump(tree: Tree, node: i64): void {
+    const label = tree.last(node)
+    const isContinue = tree.kind(node) == Kind.Continue
+    for (let i = this.around.length - 1; i >= 0; i--) {
+      const outer = this.around[i]
+      const kind = tree.kind(outer)
+      if (isBoundary(kind)) break
+      if (label == 0) {
+        if (isLoop(kind) || kind == Kind.Switch && !isContinue) return
+      } else if (kind == Kind.Labeled && nameOf(tree, tree.nodes[outer].first as i64) == nameOf(tree, label)) {
+        let inner = outer - 1
+        while (tree.kind(inner) == Kind.Labeled) inner -= 1
+        if (!isContinue || isLoop(tree.kind(inner))) return
+        return this.fail(tree, "this label is not that of a loop", label)
+      }
+    }
+    if (label != 0) this.fail(tree, "nothing around this has this label", label)
+    else this.fail(tree, isContinue ? "`continue` can only be in a loop" : "`break` can only be in a loop or `switch`", node)
+  }
+
+  // Expressions
+
+  /// Parameters cannot wait for something.
+  mut waits(tree: Tree, node: i64): void {
+    let inner = node
+    for (let i = this.around.length - 1; i >= 0; i--) {
+      const outer = this.around[i]
+      const kind = tree.kind(outer)
+      if (kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow) {
+        if (inner != outer - 1) this.fail(tree, "parameters cannot wait for something", node)
+        return
+      }
+      if (kind == Kind.StaticBlock) return
+      if (kind == Kind.EnumMember) return this.fail(tree, "the value in an enum cannot wait for something", node)
+      inner = outer
+    }
+  }
+
+  /// Old programs may write `f() = 1`, which stops them only when they come to it.
+  mut target(tree: Tree, node: i64, isLogical: bool): void {
+    let inner = node
+    while (tree.kind(inner) == Kind.Paren) inner -= 1
+    if (tree.kind(inner) == Kind.Call && (isLogical || this.frame().strict)) this.fail(tree, "nothing can be assigned to this", node)
+  }
+
+  mut remove(tree: Tree, node: i64): void {
+    let inner = node - 1
+    while (tree.kind(inner) == Kind.Paren || tree.kind(inner) == Kind.Chain) inner -= 1
+    if (tree.kind(inner) == Kind.Name && this.frame().strict) this.fail(tree, "strict code cannot delete a variable", node)
+    if (tree.kind(inner) == Kind.Member && tree.kind(inner - 1) == Kind.PrivateName) this.fail(tree, "this cannot be deleted", node)
+  }
+
+  mut prototypes(tree: Tree, node: i64): void {
+    let found = false
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+      if (tree.kind(part) != Kind.Property || (tree.flags(part) & (COMPUTED | SHORTHAND | 3)) != 0) continue
+      const key = tree.before(part, part - 1)
+      const size = tree.end(key) - tree.start(key)
+      if (size < 9 || keyOf(tree, key) != "__proto__") continue
+      if (found) return this.fail(tree, "`__proto__` is there twice", part)
+      found = true
+    }
+  }
+
+  // Functions and classes
+
+  /// `@a.b.c()`. Anything else needs parentheses.
+  mut decorator(tree: Tree, node: i64): void {
+    let inner = node - 1
+    let canCall = true
+    while (tree.kind(inner) != Kind.Name && tree.kind(inner) != Kind.Paren) {
+      const kind = tree.kind(inner)
+      const isCall = kind == Kind.Call
+      if (!isCall && kind != Kind.Member && kind != Kind.NonNull && kind != Kind.Instantiation || isCall && !canCall) return this.fail(tree, "put parentheses around this", node - 1)
+      if (isCall || kind == Kind.Member) canCall = false
+      inner = tree.parts(inner)[0]
+    }
+  }
+
+  mut parameters(tree: Tree, node: i64): void {
+    const kind = tree.kind(node)
+    const parts = tree.parts(node)
+    const frame = this.frame()
+    const to = kind == Kind.Arrow || tree.has(node, HAS_BODY) ? parts.length - 1 : parts.length
+    let isSimple = true
+    let count = 0
+    let hasRest = false
+    let names: i64[] = []
+    for (let i = kind != Kind.Arrow && tree.has(node, HAS_NAME) ? 1 : 0; i < to; i++) {
+      const part = tree.kind(parts[i])
+      if (part == Kind.TypeParameters || part == Kind.TypeAnnotation) continue
+      // `this` only says a type.
+      if (tree.source(tree.nodes[parts[i]].first as i64) != "this") count += 1
+      if (part == Kind.Rest) hasRest = true
+      if (part == Kind.ObjectPattern || part == Kind.ArrayPattern || part == Kind.Default || part == Kind.Rest) isSimple = false
+      addNames(tree, parts[i], names)
+    }
+    const outer = this.outer(0)
+    if (node == outer - 1 && (tree.kind(outer) == Kind.Method || tree.kind(outer) == Kind.Property)) {
+      const role = tree.flags(outer) & 3
+      if (role == GET && count > 0) return this.fail(tree, "a getter cannot have parameters", node)
+      if (role == SET && (count != 1 || hasRest)) return this.fail(tree, "a setter needs one parameter", node)
+    }
+    if (!isSimple && tree.has(node, HAS_BODY) && hasUseStrict(tree, tree.nodes[node - 1].first as i64)) return this.fail(tree, "a function with such parameters cannot have `use strict`", node)
+    if (names.length > 1 && !frame.ambient && (frame.strict || !isSimple || kind == Kind.Arrow || frame.superMember)) this.unique(tree, names)
+  }
+
+  mut classBody(tree: Tree, node: i64): void {
+    const start = this.privates.length
+    this.classes.push({ first: tree.nodes[node].first as i64, names: start })
+    let kinds: u8[] = []
+    for (const member of tree.parts(node)) {
+      const kind = tree.kind(member)
+      if (kind != Kind.Method && kind != Kind.Field && kind != Kind.Accessor) continue
+      for (const part of tree.parts(member)) {
+        if (tree.kind(part) != Kind.PrivateName) continue
+        const flags = tree.flags(member) & (3 | STATIC)
+        const isPart = kind == Kind.Method && ((flags & 3) == GET || (flags & 3) == SET)
+        const name = nameOf(tree, part)
+        for (let i = start; i < this.privates.length; i++) {
+          // Reading and writing are one member together.
+          if (this.privates[i] == name && !this.typescript && (!isPart || kinds[i - start] != (flags ^ 3))) this.fail(tree, "this name is there twice", part)
+        }
+        this.privates.push(name)
+        kinds.push(isPart ? flags : 255)
+      }
+    }
+  }
+
+  // Modules
+
+  mut exports(tree: Tree, root: i64): void {
+    const seen = new Map<string, bool>()
+    for (const statement of tree.parts(root)) {
+      let names: string[] = []
+      switch (tree.kind(statement)) {
+        case Kind.ExportDefault: names.push("default")
+        case Kind.ExportAll: if (tree.has(statement, HAS_NAME)) names.push(keyOf(tree, tree.nodes[statement].first as i64))
+        case Kind.ExportNamed:
+          if (tree.has(statement, HAS_DECLARATION)) {
+            let found: i64[] = []
+            addNames(tree, statement - 1, found)
+            for (const name of found) names.push(nameOf(tree, name))
+          } else for (const part of tree.parts(statement)) if (tree.kind(part) == Kind.ExportSpecifier) names.push(keyOf(tree, part - 1))
+        default: continue
+      }
+      for (const name of names) {
+        if (seen.get(name) ?? false) this.fail(tree, "this name is exported twice", statement)
+        seen.set(name, true)
+      }
+    }
+  }
+}
+
+/// All names that a pattern or declaration gives to something.
+function addNames(tree: Tree, node: i64, names: i64[]): void {
+  const parts = tree.parts(node)
+  switch (tree.kind(node)) {
+    case Kind.Name: names.push(node)
+    case Kind.Variables: case Kind.ArrayPattern: case Kind.ObjectPattern: for (const part of parts) addNames(tree, part, names)
+    case Kind.Declarator: case Kind.Default: case Kind.Typed: addNames(tree, parts[0], names)
+    case Kind.Property: case Kind.Rest: case Kind.Parameter: addNames(tree, node - 1, names)
+    case Kind.Function: if (tree.has(node, HAS_NAME)) names.push(parts[0])
+    case Kind.Class:
+      if (!tree.has(node, HAS_NAME)) return
+      let at = 0
+      while (tree.kind(parts[at]) == Kind.Decorator) at += 1
+      names.push(parts[at])
+    default: return
+  }
+}
+
+/// Whether the statements that start with this node start with `"use strict"`, or have it behind other texts.
+function hasUseStrict(tree: Tree, first: i64): bool {
+  let node = first
+  if (tree.kind(node) == Kind.Hashbang) node += 1
+  while (tree.kind(node) == Kind.String && node + 1 < tree.nodes.length && tree.kind(node + 1) == Kind.ExpressionStatement && tree.has(node + 1, DIRECTIVE)) {
+    const source = tree.source(node)
+    if (source == "\"use strict\"" || source == "'use strict'") return true
+    node += 2
+  }
+  return false
+}
+
+function nameOf(tree: Tree, node: i64): string { return tree.has(node, ESCAPED) ? unescaped(tree.source(node)) : tree.source(node) }
+/// The name of a property, whether it has quotes or not.
+function keyOf(tree: Tree, node: i64): string {
+  return tree.kind(node) == Kind.String ? unescaped(tree.text.slice(tree.start(node) + 1, tree.end(node) - 1)) : nameOf(tree, node)
+}
+
+/// Whether a name is only the text of a property and stands for no variable.
+function isOnlyText(tree: Tree, outer: i64, node: i64): bool {
+  const isFirst = tree.nodes[outer].first as i64 == node
+  const flags = tree.flags(outer)
+  switch (tree.kind(outer)) {
+    case Kind.Member: return node == outer - 1
+    case Kind.Property: return isFirst && (flags & (COMPUTED | SHORTHAND)) == 0
+    case Kind.Method: return (flags & COMPUTED) == 0
+    case Kind.Field: case Kind.Accessor: return (flags & COMPUTED) == 0 && (node != outer - 1 || (flags & HAS_VALUE) == 0)
+    case Kind.ImportSpecifier: return isFirst && node != outer - 1
+    case Kind.ExportSpecifier: case Kind.ExportAll: case Kind.ImportAttribute: return true
+    default: return false
+  }
+}
+
+/// Names that strict code cannot use.
+function isReserved(name: string): bool {
+  switch (name) {
+    case "implements": case "interface": case "let": case "package": case "private": case "protected": case "public": case "static": case "yield": return true
+    default: return false
+  }
+}
+function isLoop(kind: Kind): bool { return kind == Kind.For || kind == Kind.ForIn || kind == Kind.ForOf || kind == Kind.While || kind == Kind.DoWhile }
+function isBoundary(kind: Kind): bool { return kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow || kind == Kind.StaticBlock }
+
+/// `\1` and `\08`, which only old code can have. `\0` is fine.
+function hasOldEscape(source: string): bool {
+  for (let at = source.indexOf("\\") ?? source.length; at < source.length; at++) {
+    if (source[at] != "\\") continue
+    at += 1
+    if (source[at] >= "0" && source[at] <= "9" && (source[at] != "0" || source[at + 1] >= "0" && source[at + 1] <= "9")) return true
+  }
+  return false
+}

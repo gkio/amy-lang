@@ -1,0 +1,3075 @@
+//! Makes a tree of a program in JavaScript or TypeScript.
+//!
+//! Every function here starts at the first token of what it is for, and leaves its node as the last one in the list. What
+//! only turns out later to be a pattern, as in `[a, b] = c`, is read as an expression first and changed where it stands.
+//! Where TypeScript cannot be told apart in that way, the parser tries one meaning and goes back if it does not fit.
+//!
+//! What is wrong only because of something further away, such as a second `let` with the same name, is for others to find.
+import { escapeAt, unescaped } from "./characters"
+import { BEFORE_COLON, finish, Goal, Language, NO_CONDITIONAL, NO_IN, Parser, startParser } from "./scan"
+import { powers } from "./tables"
+import { Token } from "./token"
+import {
+  ABSTRACT, ABSTRACT_MEMBER, ASSERTS, ASYNC, AWAIT, AWAIT_USING, COMPUTED, CONST, CONST_ENUM, CONST_PARAMETER, CONSTRUCTOR,
+  DECLARE, DECLARED, DEFER, DEFINITE, DELEGATE, DIRECTIVE, ESCAPED, GENERATOR, GET, GLOBAL, HAS_BODY, HAS_CLOSING,
+  HAS_CONSTRAINT, HAS_DECLARATION, HAS_DEFAULT, HAS_FINALLY, HAS_INIT, HAS_NAME, HAS_OPTIONS, HAS_PARAMETER, HAS_PARENT,
+  HAS_TEST, HAS_UPDATE, HAS_VALUE, IN, INCREMENT, JSX, Kind, LET, METHOD, MODULE, NAMESPACE, OPTIONAL, OPTIONAL_MINUS,
+  OPTIONAL_PLAIN, OPTIONAL_PLUS, OUT, OVERRIDE, PREFIX, PRIVATE, PROTECTED, PUBLIC, READONLY, READONLY_MEMBER,
+  READONLY_MINUS, READONLY_PLAIN, READONLY_PLUS, SET, SHORTHAND, SOURCE, STATIC, TAIL, Tree, TYPE, USING, VAR
+} from "./tree"
+
+/// How deep things can contain each other. Each level takes some hundred bytes of the stack.
+const DEEPEST = 2000
+
+/// The tree of a text. If it is no program, `problem` of the tree says why.
+export function parse(own text: string, language: Language, goal: Goal): Tree {
+  return parseAgain({ text, nodes: [], long: [], comments: [], problem: null }, language, goal)
+}
+
+/// The same for the text that is in a tree now. It uses the memory of that tree again.
+export function parseAgain(own old: Tree, language: Language, goal: Goal): Tree {
+  let parser = startParser(old, language, goal)
+  parser.program()
+  // In a module, `await` waits and `<!--` is no comment, but that something is one can turn out only behind it.
+  const again = goal == Goal.Either && parser.onlyScript && (parser.imports || parser.tree.problem != null)
+  const tree = finish(parser)
+  return again ? parseAgain(tree, language, Goal.Module) : tree
+}
+
+enum Head { Yes, No, Maybe }
+
+/// What can have two meanings, so that the parser tries one of them. There can be more of these inside, which it reads
+/// again after going back. If it had to try each time, every level would double the work.
+enum Guess { AsyncArrow, GenericArrow, TypedArrow, TypeArguments, Constraint, FunctionType }
+
+extend Parser {
+  mut program(): void {
+    this.tree.add(Kind.Nothing, 0, 0, 0, 0)
+    if (this.size > 0xffffffff) return this.fail("this text is too long", 0)
+    if (this.tree.text.startsWith("\u{feff}")) this.end = 3
+    if (this.byteAt(this.end) == "#" && this.byteAt(this.end + 1) == "!") {
+      const from = this.end
+      this.end = this.lineComment(from)
+      this.tree.comments.pop()
+      this.tree.add(Kind.Hashbang, 0, from, this.end, 1)
+    }
+    this.next()
+    this.statements(Token.End, true)
+    if (this.shorthands > 0) this.failShorthand()
+    if (this.tree.problem == null) this.tree.add(Kind.Program, this.module || this.imports ? MODULE : 0, 0, this.size, 1)
+  }
+
+  /// Where the text is wrong, or -1.
+  problemAt(): i64 {
+    const problem = this.tree.problem
+    return problem == null ? -1 : problem.at
+  }
+
+  // Nodes and tokens
+
+  /// The place of the next node.
+  here(): i64 { return this.tree.nodes.length }
+  /// Adds this token as a node and goes to the next.
+  mut leaf(kind: Kind, flags: u8 = 0): void {
+    this.tree.add(kind, flags, this.start, this.end, this.here())
+    this.next()
+  }
+  /// Adds a node that ends with the last token. All nodes since `first` belong to it.
+  mut close(kind: Kind, flags: u8, start: i64, first: i64): void { this.tree.add(kind, flags, start, this.before, first) }
+
+  mut accept(token: Token): bool {
+    if (this.token != token) return false
+    this.next()
+    return true
+  }
+  mut expect(token: Token, message: string): void {
+    if (this.token == token) this.next()
+    else this.fail(message, this.start)
+  }
+  mut unexpected(): void { this.fail(this.token == Token.End ? "the text ends too early" : "this is not expected here", this.start) }
+
+  /// The token after this one.
+  mut peek(): Token {
+    const mark = this.mark()
+    this.next()
+    const token = this.token
+    this.back(mark)
+    return token
+  }
+  /// The same, or `End` if it is on another line.
+  mut peekOnLine(): Token {
+    const mark = this.mark()
+    this.next()
+    const token = this.newLine() ? Token.End : this.token
+    this.back(mark)
+    return token
+  }
+
+  /// Where a guess is made, with everything that decides what comes out.
+  guess(guess: Guess): i64 {
+    const words = (this.await ? 1 : 0) + (this.yield ? 2 : 0)
+    return this.start << 16 | (guess as i64) << 12 | words << 8 | this.limits as i64
+  }
+
+  /// A statement ends with a `;`, before a `}`, or with its line.
+  mut semicolon(): void {
+    if (this.token == Token.Semicolon) this.next()
+    else if (this.token != Token.CloseBrace && this.token != Token.End && !this.newLine()) this.fail("expected `;` or a new line", this.start)
+  }
+
+  /// Everything that can contain itself goes through here.
+  mut deeper(): bool {
+    this.depth += 1
+    if (this.depth > DEEPEST) this.fail("this is nested too deeply", this.start)
+    return this.depth <= DEEPEST
+  }
+
+  canBeName(token: Token): bool {
+    if (token < Token.EscapedName || token > Token.Await) return false
+    if (token < Token.Yield) return true
+    return token == Token.Yield ? !this.yield : !this.await && !this.module
+  }
+  mut name(): void {
+    if (this.canBeName(this.token)) this.leaf(Kind.Name, this.token == Token.EscapedName ? ESCAPED : 0)
+    else this.fail("expected a name", this.start)
+  }
+  /// A name that can also be a reserved word.
+  mut anyName(): void {
+    if (this.token >= Token.EscapedWord) this.leaf(Kind.Name, this.token < Token.Name ? ESCAPED : 0)
+    else this.fail("expected a name", this.start)
+  }
+  mut privateName(): void {
+    const start = this.start
+    let escaped = false
+    for (let at = start; at < this.end; at++) if (this.byteAt(at) == "\\") escaped = true
+    this.leaf(Kind.PrivateName, escaped ? ESCAPED : 0)
+  }
+
+  // Statements
+
+  mut statements(until: Token, directives: bool): void {
+    let prologue = directives
+    while (this.token != until && this.token != Token.End) {
+      const text = prologue && this.token == Token.String ? this.here() : -1
+      this.statement()
+      const last = this.here() - 1
+      prologue = text >= 0 && last == text + 1 && this.tree.kind(last) == Kind.ExpressionStatement && this.tree.kind(text) == Kind.String
+      if (prologue) this.tree.nodes[last].flags = DIRECTIVE
+    }
+  }
+
+  mut statement(): void {
+    const start = this.start
+    const first = this.here()
+    if (!this.deeper()) return
+    switch (this.token) {
+      case Token.OpenBrace: this.block()
+      case Token.Semicolon: this.leaf(Kind.Empty)
+      case Token.Var: this.variables(VAR, start, first)
+      case Token.Const: this.constants(0, start, first)
+      case Token.Let:
+        if (startsName(this.peek())) this.variables(LET, start, first)
+        else this.expressionStatement()
+      case Token.Function: this.functionLike(Kind.Function, 0, start, first)
+      case Token.Class: this.classLike(Kind.Class, 0, start, first)
+      case Token.At: this.decorated()
+      case Token.If: this.ifStatement()
+      case Token.For: this.forStatement()
+      case Token.While:
+        this.next()
+        this.condition()
+        this.body(false)
+        this.close(Kind.While, 0, start, first)
+      case Token.Do: this.doStatement()
+      case Token.Return:
+        this.next()
+        if (!this.endsStatement()) this.expression()
+        this.semicolon()
+        this.close(Kind.Return, 0, start, first)
+      case Token.Break: this.jump(Kind.Break)
+      case Token.Continue: this.jump(Kind.Continue)
+      case Token.Throw:
+        this.next()
+        if (this.newLine()) return this.fail("what is thrown has to be on the same line", this.before)
+        this.expression()
+        this.semicolon()
+        this.close(Kind.Throw, 0, start, first)
+      case Token.Try: this.tryStatement()
+      case Token.Switch: this.switchStatement()
+      case Token.With:
+        this.next()
+        this.condition()
+        this.body(false)
+        this.close(Kind.With, 0, start, first)
+      case Token.Debugger:
+        this.next()
+        this.semicolon()
+        this.close(Kind.Debugger, 0, start, first)
+      case Token.Import:
+        const next = this.peek()
+        if (next == Token.OpenParen || next == Token.Dot) this.expressionStatement()
+        else this.importDeclaration(start, first)
+      case Token.Export: this.exportDeclaration(start, first)
+      case Token.Name: this.expressionStatement()
+      case Token.Async:
+        if (this.peekOnLine() == Token.Function) this.functionLike(Kind.Function, 0, start, first)
+        else this.expressionStatement()
+      case Token.Using:
+        if (this.startsUsing()) this.variables(USING, start, first)
+        else this.expressionStatement()
+      case Token.Await:
+        if (this.startsAwaitUsing()) { this.next(); this.variables(AWAIT_USING, start, first) }
+        else this.expressionStatement()
+      default: if (!this.typescript || !this.declaration(0, start, first)) this.expressionStatement()
+    }
+    this.depth -= 1
+  }
+
+  mut startsUsing(): bool {
+    const next = this.peekOnLine()
+    return next >= Token.EscapedName && next <= Token.Await
+  }
+  /// In `for (using of a)`, `using` is a name. In `for (using of = a;;)`, `of` is.
+  mut usesOf(): bool {
+    const mark = this.mark()
+    this.next()
+    const found = this.token == Token.Of
+    this.next()
+    const isName = this.token == Token.Assign
+    this.back(mark)
+    return found && !isName
+  }
+  mut startsAwaitUsing(): bool {
+    const mark = this.mark()
+    this.next()
+    const found = this.token == Token.Using && !this.newLine() && this.startsUsing()
+    this.back(mark)
+    return found && this.canWait()
+  }
+  /// Outside of `async` functions, only modules can wait. So `for await` and `await using` show that this is one.
+  mut canWait(): bool {
+    if (this.await || this.goal != Goal.Either) return this.await
+    this.onlyScript = true
+    this.imports = true
+    return true
+  }
+  mut endsStatement(): bool {
+    return this.token == Token.Semicolon || this.token == Token.CloseBrace || this.token == Token.End || this.newLine()
+  }
+
+  mut expressionStatement(): void {
+    const start = this.start
+    const first = this.here()
+    this.expression()
+    if (this.token == Token.Colon && this.here() == first + 1 && this.tree.kind(first) == Kind.Name) {
+      this.next()
+      this.body(true)
+      this.close(Kind.Labeled, 0, start, first)
+      return
+    }
+    this.semicolon()
+    this.close(Kind.ExpressionStatement, 0, start, first)
+  }
+
+  /// The statement of a loop or a condition. That can be no declaration, except for functions in some places.
+  mut body(functions: bool): void {
+    let wrong = false
+    switch (this.token) {
+      case Token.Class: case Token.Import: case Token.Export: case Token.At: wrong = this.token != Token.Import || !this.startsImportExpression()
+      case Token.Const: wrong = !this.typescript || this.peek() != Token.Enum
+      case Token.Function: wrong = !functions || this.peek() == Token.Star
+      case Token.Async: wrong = this.peekOnLine() == Token.Function
+      case Token.Let:
+        const next = this.peek()
+        wrong = next == Token.OpenBracket || startsName(this.peekOnLine())
+        // On another line, it is a name of its own.
+        if (!wrong) return this.expressionStatement()
+      case Token.Using: wrong = this.startsUsing()
+      case Token.Await: wrong = this.startsAwaitUsing()
+      default: wrong = false
+    }
+    if (wrong) return this.fail("a declaration cannot be here without a block", this.start)
+    this.statement()
+  }
+  mut startsImportExpression(): bool {
+    const next = this.peek()
+    return next == Token.OpenParen || next == Token.Dot
+  }
+
+  mut block(): void {
+    const start = this.start
+    const first = this.here()
+    const inside = this.inside
+    this.inside = true
+    this.expect(Token.OpenBrace, "expected `{`")
+    this.statements(Token.CloseBrace, false)
+    this.inside = inside
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(Kind.Block, 0, start, first)
+  }
+
+  /// An expression in parentheses that are not part of it.
+  mut condition(): void {
+    this.expect(Token.OpenParen, "expected `(`")
+    this.expression()
+    this.expect(Token.CloseParen, "expected `)`")
+  }
+
+  mut ifStatement(): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    this.condition()
+    this.body(true)
+    if (this.accept(Token.Else)) this.body(true)
+    this.close(Kind.If, 0, start, first)
+  }
+
+  mut doStatement(): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    this.body(false)
+    this.expect(Token.While, "expected `while`")
+    this.condition()
+    // Here, a `;` can always be left out.
+    this.accept(Token.Semicolon)
+    this.close(Kind.DoWhile, 0, start, first)
+  }
+
+  mut jump(kind: Kind): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    if (!this.endsStatement()) this.name()
+    this.semicolon()
+    this.close(kind, 0, start, first)
+  }
+
+  mut tryStatement(): void {
+    const start = this.start
+    const first = this.here()
+    let flags: u8 = 0
+    this.next()
+    this.block()
+    const catchStart = this.start
+    const catchFirst = this.here()
+    if (this.accept(Token.Catch)) {
+      if (this.accept(Token.OpenParen)) {
+        flags = HAS_PARAMETER
+        const patternStart = this.start
+        const patternFirst = this.here()
+        this.binding()
+        this.typed(patternStart, patternFirst, false)
+        this.expect(Token.CloseParen, "expected `)`")
+      }
+      this.block()
+      this.close(Kind.Catch, flags, catchStart, catchFirst)
+      flags = 0
+    } else if (this.token != Token.Finally) return this.fail("expected `catch` or `finally`", this.start)
+    if (this.accept(Token.Finally)) {
+      flags = HAS_FINALLY
+      this.block()
+    }
+    this.close(Kind.Try, flags, start, first)
+  }
+
+  mut switchStatement(): void {
+    const start = this.start
+    const first = this.here()
+    const inside = this.inside
+    let hasDefault = false
+    this.next()
+    this.condition()
+    this.inside = true
+    this.expect(Token.OpenBrace, "expected `{`")
+    while (this.token != Token.CloseBrace && this.token != Token.End) {
+      const caseStart = this.start
+      const caseFirst = this.here()
+      let flags: u8 = 0
+      if (this.accept(Token.Case)) {
+        flags = HAS_TEST
+        this.expression()
+      } else {
+        if (hasDefault) return this.fail("there is already a `default`", this.start)
+        hasDefault = true
+        this.expect(Token.Default, "expected `case` or `default`")
+      }
+      this.expect(Token.Colon, "expected `:`")
+      while (this.token != Token.Case && this.token != Token.Default && this.token != Token.CloseBrace && this.token != Token.End) this.statement()
+      this.close(Kind.Case, flags, caseStart, caseFirst)
+    }
+    this.inside = inside
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(Kind.Switch, 0, start, first)
+  }
+
+  mut forStatement(): void {
+    const start = this.start
+    const first = this.here()
+    let flags: u8 = 0
+    this.next()
+    const waits = this.token == Token.Await
+    if (waits) {
+      if (!this.canWait()) return this.fail("only `async` functions and modules can wait for something", this.start)
+      this.next()
+    }
+    this.expect(Token.OpenParen, "expected `(`")
+    const partStart = this.start
+    const partFirst = this.here()
+    const part = this.token
+    if (part != Token.Semicolon) {
+      const limits = this.limits
+      this.limits |= NO_IN
+      flags = HAS_INIT
+      let declares = true
+      if (part == Token.Var) this.declarators(VAR, true)
+      else if (part == Token.Const) this.declarators(CONST, true)
+      else if (part == Token.Let && startsName(this.peek())) this.declarators(LET, true)
+      else if (part == Token.Using && this.startsUsing() && !this.usesOf()) this.declarators(USING, true)
+      else if (part == Token.Await && this.startsAwaitUsing()) {
+        this.next()
+        this.declarators(AWAIT_USING, true)
+        if (this.tree.problem == null) {
+          this.tree.cut(this.here() - 1)
+          this.close(Kind.Variables, AWAIT_USING, partStart, partFirst)
+        }
+      }
+      else { declares = false; this.expression() }
+      this.limits = limits
+      const isOf = this.token == Token.Of
+      if (isOf || this.token == Token.In) {
+        if (isOf && !waits && part == Token.Async && this.before == partStart + 5) return this.fail("`for (async of` could be the start of a function", partStart)
+        if (isOf && part == Token.Let && !declares) return this.fail("`let` cannot be here", partStart)
+        if (declares) this.checkLoopVariables(isOf)
+        else this.target(this.here() - 1)
+        this.next()
+        if (isOf) this.assignment()
+        else this.expression()
+        if (!isOf && waits) return this.fail("expected `of`", this.start)
+        this.expect(Token.CloseParen, "expected `)`")
+        this.body(false)
+        this.close(isOf ? Kind.ForOf : Kind.ForIn, waits ? AWAIT : 0, start, first)
+        return
+      }
+      if (declares) this.checkVariables()
+    }
+    if (waits) return this.fail("expected `of`", this.start)
+    this.expect(Token.Semicolon, "expected `;`")
+    if (this.token != Token.Semicolon) { flags |= HAS_TEST; this.expression() }
+    this.expect(Token.Semicolon, "expected `;`")
+    if (this.token != Token.CloseParen) { flags |= HAS_UPDATE; this.expression() }
+    this.expect(Token.CloseParen, "expected `)`")
+    this.body(false)
+    this.close(Kind.For, flags, start, first)
+  }
+
+  // Variables
+
+  mut variables(flags: u8, start: i64, first: i64): void {
+    this.declarators(flags, false)
+    this.checkVariables()
+    this.semicolon()
+    // The `;` belongs to it, and so does a word in front.
+    const node = this.here() - 1
+    if (this.tree.problem != null) return
+    this.tree.cut(node)
+    this.close(Kind.Variables, flags, start, first)
+  }
+
+  /// `const`, or `const enum` in TypeScript.
+  mut constants(flags: u8, start: i64, first: i64): void {
+    if (this.typescript && this.peek() == Token.Enum) {
+      this.next()
+      this.enumDeclaration(flags | CONST_ENUM, start, first)
+    } else this.variables(flags | CONST, start, first)
+  }
+
+  /// The declaration without its `;`.
+  mut declarators(flags: u8, inLoop: bool): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    while (true) {
+      const partStart = this.start
+      const partFirst = this.here()
+      let has: u8 = 0
+      this.binding()
+      if (this.typescript && this.token == Token.Bang && !this.newLine()) { this.next(); has = DEFINITE }
+      this.typed(partStart, partFirst, false)
+      if (this.accept(Token.Assign)) { has |= HAS_VALUE; this.assignment() }
+      this.close(Kind.Declarator, has, partStart, partFirst)
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.close(Kind.Variables, flags, start, first)
+  }
+
+  /// Patterns and constants need a value.
+  mut checkVariables(): void {
+    const node = this.here() - 1
+    if (this.tree.problem != null || this.ambient) return
+    const kind = this.tree.flags(node) & 7
+    for (let part = this.tree.last(node); part != 0; part = this.tree.before(node, part)) {
+      if (this.tree.has(part, HAS_VALUE)) continue
+      const pattern = this.tree.kind(this.tree.nodes[part].first as i64)
+      let target = this.tree.last(part)
+      if (this.tree.kind(target) == Kind.Typed) target = this.tree.parts(target)[0]
+      const isPattern = this.tree.kind(target) != Kind.Name
+      if (isPattern || kind >= CONST && pattern != Kind.Nothing) return this.fail("this needs a value", this.tree.end(part))
+    }
+  }
+
+  /// `for (var a of b)` has one variable without a value. Old programs have one in `for (var a = 1 in b)`.
+  mut checkLoopVariables(isOf: bool): void {
+    const node = this.here() - 1
+    if (this.tree.problem != null) return
+    const part = this.tree.last(node)
+    if (this.tree.before(node, part) != 0) return this.fail("a loop like this has one variable", this.tree.start(part))
+    if (!this.tree.has(part, HAS_VALUE)) return
+    const isName = this.tree.kind(this.tree.parts(part)[0]) == Kind.Name
+    if (isOf || this.tree.flags(node) != VAR || !isName) this.fail("this variable cannot have a value", this.tree.start(part))
+  }
+
+  // Patterns
+
+  /// What a declaration or a parameter gives names to.
+  mut binding(): void {
+    switch (this.token) {
+      case Token.OpenBracket: this.arrayPattern()
+      case Token.OpenBrace: this.objectPattern()
+      default: this.name()
+    }
+  }
+
+  mut bindingOrDefault(): void {
+    const start = this.start
+    const first = this.here()
+    this.binding()
+    this.defaultValue(start, first)
+  }
+  mut defaultValue(start: i64, first: i64): void {
+    if (!this.accept(Token.Assign)) return
+    const limits = this.limits
+    this.limits = 0
+    this.assignment()
+    this.limits = limits
+    this.close(Kind.Default, 0, start, first)
+  }
+
+  mut arrayPattern(): void {
+    const start = this.start
+    const first = this.here()
+    if (!this.deeper()) return
+    this.next()
+    while (this.token != Token.CloseBracket && this.token != Token.End) {
+      if (this.token == Token.Comma) this.hole()
+      else if (this.token == Token.Dots) { this.rest(); break }
+      else this.bindingOrDefault()
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.expect(Token.CloseBracket, "expected `]`")
+    this.close(Kind.ArrayPattern, 0, start, first)
+    this.depth -= 1
+  }
+  /// Nothing, in front of a comma.
+  mut hole(): void { this.tree.add(Kind.Hole, 0, this.start, this.start, this.here()) }
+
+  mut rest(): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    this.binding()
+    this.close(Kind.Rest, 0, start, first)
+  }
+
+  mut objectPattern(): void {
+    const start = this.start
+    const first = this.here()
+    if (!this.deeper()) return
+    this.next()
+    while (this.token != Token.CloseBrace && this.token != Token.End) {
+      const partStart = this.start
+      const partFirst = this.here()
+      if (this.token == Token.Dots) {
+        this.next()
+        this.name()
+        this.close(Kind.Rest, 0, partStart, partFirst)
+        break
+      }
+      const word = this.token
+      const flags = this.key()
+      if (this.accept(Token.Colon)) {
+        this.bindingOrDefault()
+        this.close(Kind.Property, flags, partStart, partFirst)
+      } else {
+        if (!this.canBeName(word)) return this.unexpected()
+        this.defaultValue(partStart, partFirst)
+        this.close(Kind.Property, SHORTHAND, partStart, partFirst)
+      }
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(Kind.ObjectPattern, 0, start, first)
+    this.depth -= 1
+  }
+
+  /// Gives the pattern in front of it a type, if there is one, or a `?`.
+  mut typed(start: i64, first: i64, canBeOptional: bool): void {
+    if (!this.typescript) return
+    const optional = canBeOptional && this.accept(Token.Question)
+    if (this.token == Token.Colon) this.annotation(false)
+    else if (!optional) return
+    this.close(Kind.Typed, optional ? OPTIONAL : 0, start, first)
+  }
+
+  /// Makes a pattern of what was taken for an expression. One that gives names to something has fewer forms than one that
+  /// gives a value to what is there already.
+  mut toPattern(node: i64, binding: bool): void {
+    const kind = this.tree.kind(node)
+    switch (kind) {
+      case Kind.Name: return
+      case Kind.Member: case Kind.Index: if (binding) this.wrongPattern(node)
+      case Kind.Object: case Kind.ObjectPattern:
+        if (kind == Kind.ObjectPattern && !binding) return
+        this.tree.nodes[node].kind = Kind.ObjectPattern
+        let part = this.tree.last(node)
+        const last = part
+        while (part != 0) {
+          if (this.tree.kind(part) == Kind.Property) {
+            const flags = this.tree.flags(part)
+            if ((flags & METHOD) != 0) return this.wrongPattern(part)
+            const value = this.tree.last(part)
+            // The parser of expressions has made these already.
+            if (kind == Kind.Object && (flags & SHORTHAND) != 0 && this.tree.kind(value) == Kind.Default) {
+              this.shorthands -= 1
+              if (!binding) { part = this.tree.before(node, part); continue }
+            }
+            this.toPattern(value, binding)
+          } else {
+            if (part != last || !this.toRest(part, binding)) return this.wrongPattern(part)
+            const inner = this.tree.kind(part - 1)
+            if (inner == Kind.ObjectPattern || inner == Kind.ArrayPattern) return this.wrongPattern(part - 1)
+          }
+          part = this.tree.before(node, part)
+        }
+      case Kind.Array: case Kind.ArrayPattern:
+        if (kind == Kind.ArrayPattern && !binding) return
+        this.tree.nodes[node].kind = Kind.ArrayPattern
+        let part = this.tree.last(node)
+        const last = part
+        while (part != 0) {
+          const inner = this.tree.kind(part)
+          if (inner == Kind.Spread || inner == Kind.Rest) { if (part != last || !this.toRest(part, binding)) return this.wrongPattern(part) }
+          else if (inner != Kind.Hole) this.toPattern(part, binding)
+          part = this.tree.before(node, part)
+        }
+      case Kind.Assign: case Kind.Default:
+        if (kind == Kind.Assign && this.tree.flags(node) != Token.Assign as u8) return this.wrongPattern(node)
+        this.tree.nodes[node].kind = Kind.Default
+        this.tree.nodes[node].flags = 0
+        // The target of an assignment is one already.
+        if (binding) this.toPattern(this.tree.before(node, node - 1), true)
+      case Kind.Paren: case Kind.NonNull: case Kind.As: case Kind.Satisfies: case Kind.TypeAssertion:
+        if (binding) return this.wrongPattern(node)
+        this.simpleTarget(node)
+      // Old programs may do this, and stop when they come to it.
+      case Kind.Call: if (binding || this.typescript || this.goal == Goal.Module) this.wrongPattern(node)
+      default: this.wrongPattern(node)
+    }
+  }
+  /// `...a`, which has to be the last one, without a comma behind it.
+  mut toRest(node: i64, binding: bool): bool {
+    if (this.tree.kind(node) == Kind.Spread && this.tree.flags(node) != 0) return false
+    this.tree.nodes[node].kind = Kind.Rest
+    if (this.tree.kind(node - 1) == Kind.Assign) return false
+    this.toPattern(node - 1, binding)
+    return true
+  }
+  mut wrongPattern(node: i64): void {
+    if (this.tree.problem == null) this.fail("nothing can be assigned to this", this.tree.start(node))
+  }
+
+  /// `<T>a` can only get a value inside of parentheses.
+  isAsserted(): bool { return this.tree.problem == null && this.tree.kind(this.here() - 1) == Kind.TypeAssertion }
+
+  /// Checks what is in front of `=`, or of `of` and `in`.
+  mut target(node: i64): void {
+    if (this.tree.problem != null) return
+    const kind = this.tree.kind(node)
+    if (kind == Kind.Assign || kind == Kind.Default) this.wrongPattern(node)
+    else this.toPattern(node, false)
+  }
+  /// The same for `+=` and `++`, which take no patterns.
+  mut simpleTarget(node: i64): void {
+    if (this.tree.problem != null) return
+    let inner = node
+    while (true) {
+      switch (this.tree.kind(inner)) {
+        case Kind.Name: case Kind.Member: case Kind.Index: return
+        case Kind.Paren: case Kind.NonNull: case Kind.TypeAssertion: inner = inner - 1
+        case Kind.As: case Kind.Satisfies: inner = this.tree.before(inner, inner - 1)
+        case Kind.Call: return this.toPattern(inner, false)
+        default: return this.wrongPattern(node)
+      }
+    }
+  }
+  mut failShorthand(): void {
+    for (let node = 1; node < this.here(); node++) {
+      if (this.tree.kind(node) != Kind.Object) continue
+      for (let part = this.tree.last(node); part != 0; part = this.tree.before(node, part)) {
+        if (this.tree.kind(part) == Kind.Property && this.tree.has(part, SHORTHAND) && this.tree.kind(part - 1) == Kind.Default) {
+          return this.fail("only a pattern can have a default here", this.tree.start(part))
+        }
+      }
+    }
+  }
+
+  // Expressions
+
+  mut expression(): void {
+    const start = this.start
+    const first = this.here()
+    this.assignment()
+    if (this.token != Token.Comma) return
+    while (this.accept(Token.Comma)) this.assignment()
+    this.close(Kind.Sequence, 0, start, first)
+  }
+
+  mut assignment(): void {
+    const start = this.start
+    const first = this.here()
+    if (!this.deeper()) return
+    let done = false
+    switch (this.token) {
+      // Names are the most frequent, and what is behind them often ends the expression.
+      case Token.Name: this.nameAndSuffix(start, first)
+      case Token.OpenParen: case Token.Async: case Token.Yield: case Token.Less: done = this.arrowOrValue(start, first)
+      default: this.unary()
+    }
+    // What usually ends an expression comes before all operators.
+    if (!done && this.token > Token.Dots) this.operators(start, first)
+    this.depth -= 1
+  }
+  /// What can start an arrow function or a `yield`. Returns whether it was one, behind which no operator can be.
+  mut arrowOrValue(start: i64, first: i64): bool {
+    switch (this.token) {
+      case Token.OpenParen:
+        if (this.parenthesized(start, first, true)) return true
+        this.suffix(start, first)
+      case Token.Async:
+        if (this.asyncArrow(start, first)) return true
+        this.unary()
+      case Token.Yield:
+        if (this.yield) { this.yieldExpression(start, first); return true }
+        this.unary()
+      default:
+        if (this.typescript && this.genericArrow(start, first)) return true
+        this.unary()
+    }
+    return false
+  }
+  mut nameAndSuffix(start: i64, first: i64): void {
+    __inline()
+    this.leaf(Kind.Name)
+    if (this.token > Token.Tilde) this.suffix(start, first)
+    else if (this.token == Token.OpenParen || this.token == Token.OpenBracket) this.suffix(start, first)
+  }
+  /// Everything behind the first operand of an expression.
+  mut operators(start: i64, first: i64): void {
+    const token = this.token
+    if (token == Token.Arrow) {
+      if (this.here() == first + 1 && this.tree.kind(first) == Kind.Name && !this.newLine()) this.arrowRest(start, first, 0)
+      return
+    }
+    if (token >= Token.Assign && token <= Token.CoalesceAssign) {
+      if (this.isAsserted()) return this.wrongPattern(this.here() - 1)
+      if (token == Token.Assign) this.target(this.here() - 1)
+      else this.simpleTarget(this.here() - 1)
+      this.next()
+      this.assignment()
+      this.close(Kind.Assign, token as u8, start, first)
+      return
+    }
+    this.binary(start, first, 0)
+    if (this.token == Token.Question) this.conditional(start, first)
+  }
+
+  mut conditional(start: i64, first: i64): void {
+    const limits = this.limits
+    this.next()
+    this.limits = BEFORE_COLON
+    this.assignment()
+    this.limits = limits
+    this.expect(Token.Colon, "expected `:`")
+    this.assignment()
+    this.close(Kind.Conditional, 0, start, first)
+  }
+
+  mut yieldExpression(start: i64, first: i64): void {
+    let flags: u8 = 0
+    this.next()
+    if (!this.newLine()) {
+      if (this.accept(Token.Star)) { flags = DELEGATE; this.assignment() }
+      else if (!this.endsYield()) this.assignment()
+    }
+    this.close(Kind.Yield, flags, start, first)
+  }
+
+  /// Whether this cannot be the value of a `yield`.
+  endsYield(): bool {
+    switch (this.token) {
+      case Token.CloseParen: case Token.CloseBracket: case Token.CloseBrace: case Token.Colon: case Token.Comma:
+      case Token.Semicolon: case Token.End: case Token.In: case Token.Of: return true
+      default: return false
+    }
+  }
+
+  /// The operators behind a value that is there already, as long as they hold together more strongly than `least`.
+  mut binary(start: i64, first: i64, least: u8): void {
+    while (true) {
+      const token = this.token
+      const power = powers[token as i64]
+      if (power <= least) return
+      if (token == Token.In && (this.limits & NO_IN) != 0) return
+      if (token == Token.As || token == Token.Satisfies) {
+        if (!this.typescript || this.newLine()) return
+        const operand = this.here() - 1
+        while ((this.token == Token.As || this.token == Token.Satisfies) && !this.newLine()) {
+          const kind = this.token == Token.As ? Kind.As : Kind.Satisfies
+          this.next()
+          if (kind == Kind.As && this.token == Token.Const) this.constReference()
+          else this.type()
+          this.close(kind, 0, start, first)
+        }
+        this.checkErased(operand)
+        continue
+      }
+      this.next()
+      const rightStart = this.start
+      const rightFirst = this.here()
+      this.unary()
+      // `**` starts with the one on the right.
+      const own = token == Token.Power ? power - 1 : power
+      if (powers[this.token as i64] > own) {
+        if (!this.deeper()) return
+        this.binary(rightStart, rightFirst, own)
+        this.depth -= 1
+      }
+      if (token >= Token.Coalesce && token <= Token.Both) {
+        this.checkMixed(token, first)
+        this.close(Kind.Logical, token as u8, start, first)
+      } else this.close(Kind.Binary, token as u8, start, first)
+    }
+  }
+
+  /// `a + b as T * c` would mean something else without its type, so TypeScript refuses it.
+  mut checkErased(operand: i64): void {
+    if (this.tree.problem != null || this.tree.kind(operand) != Kind.Binary) return
+    const sign = this.tree.flags(operand)
+    const power = powers[sign as i64]
+    if (powers[this.token as i64] > (sign == Token.Power as u8 ? power - 1 : power)) this.fail("put parentheses around what is in front of this", this.start)
+  }
+
+  /// `??` needs parentheses next to `||` and `&&`.
+  mut checkMixed(token: Token, first: i64): void {
+    const right = this.here() - 1
+    if (this.tree.problem != null) return
+    const left = this.tree.nodes[right].first as i64 - 1
+    for (const node of [left, right]) {
+      if (node < first || this.tree.kind(node) != Kind.Logical) continue
+      const inner = this.tree.flags(node)
+      if (inner != token as u8 && (inner == Token.Coalesce as u8 || token == Token.Coalesce)) this.fail("put parentheses around one of them, since `??` is as strong as `||` and `&&`", this.tree.start(node))
+    }
+  }
+
+  /// `const` in `as const` is a type with that name.
+  mut constReference(): void {
+    const start = this.start
+    const first = this.here()
+    this.leaf(Kind.Name)
+    this.close(Kind.TypeReference, 0, start, first)
+  }
+
+  mut unary(): void {
+    const start = this.start
+    const first = this.here()
+    const token = this.token
+    switch (token) {
+      case Token.Name:
+        this.nameAndSuffix(start, first)
+      case Token.Bang: case Token.Tilde: case Token.Plus: case Token.Minus: case Token.Typeof: case Token.Void: case Token.Delete:
+        if (!this.deeper()) return
+        this.next()
+        this.unary()
+        this.depth -= 1
+        if (this.token == Token.Power) return this.fail("put parentheses around what is in front of `**`", this.start)
+        this.close(Kind.Unary, token as u8, start, first)
+      case Token.PlusPlus: case Token.MinusMinus:
+        if (!this.deeper()) return
+        this.next()
+        this.unary()
+        this.depth -= 1
+        if (this.isAsserted()) return this.wrongPattern(this.here() - 1)
+        this.simpleTarget(this.here() - 1)
+        this.close(Kind.Update, token == Token.PlusPlus ? PREFIX | INCREMENT : PREFIX, start, first)
+      case Token.Await:
+        if (!this.await) { this.onlyScript = true; this.primary(); this.suffix(start, first); return }
+        if (!this.deeper()) return
+        this.next()
+        this.unary()
+        this.depth -= 1
+        if (this.token == Token.Power) return this.fail("put parentheses around what is in front of `**`", this.start)
+        this.close(Kind.Await, 0, start, first)
+      case Token.Less:
+        if (this.jsx) { this.jsxElement(); this.suffix(start, first); return }
+        if (!this.typescript) return this.unexpected()
+        if (!this.deeper()) return
+        this.next()
+        if (this.token == Token.Const) this.constReference()
+        else this.type()
+        this.closeAngle()
+        this.unary()
+        this.depth -= 1
+        if (this.token == Token.Power) return this.fail("put parentheses around what is in front of `**`", this.start)
+        this.close(Kind.TypeAssertion, 0, start, first)
+      default:
+        this.primary()
+        this.suffix(start, first)
+    }
+  }
+
+  /// What is behind a value: members, calls, `++`.
+  mut suffix(start: i64, first: i64): void {
+    __inline()
+    this.calls(start, first, true, true)
+    if ((this.token == Token.PlusPlus || this.token == Token.MinusMinus) && !this.newLine()) {
+      this.simpleTarget(this.here() - 1)
+      const flags: u8 = this.token == Token.PlusPlus ? INCREMENT : 0
+      this.next()
+      this.close(Kind.Update, flags, start, first)
+    }
+  }
+
+  /// `new a.b()` takes the call for itself, and `@a [b]` in a class has two parts.
+  mut calls(start: i64, first: i64, withCalls: bool, withIndex: bool): void {
+    __inline()
+    let chain = false
+    let more = true
+    while (more) {
+      switch (this.token) {
+        case Token.Dot:
+          this.next()
+          this.member()
+          this.close(Kind.Member, 0, start, first)
+        case Token.OpenParen:
+          if (!withCalls) return
+          this.arguments()
+          this.close(Kind.Call, 0, start, first)
+        case Token.OpenBracket:
+          if (!withIndex) return
+          this.index()
+          this.close(Kind.Index, 0, start, first)
+        case Token.QuestionDot:
+          if (!withCalls) return this.fail("`new` cannot have `?.` behind it", this.start)
+          chain = true
+          this.next()
+          this.optionalPart(start, first)
+        case Token.Template: case Token.TemplateHead:
+          if (chain) return this.fail("a template cannot be behind `?.`", this.start)
+          this.template(true)
+          this.close(Kind.Tagged, 0, start, first)
+        case Token.Bang:
+          more = this.typescript && !this.newLine()
+          if (!more) continue
+          this.next()
+          this.close(Kind.NonNull, 0, start, first)
+        case Token.Less: case Token.ShiftLeft:
+          const mark = this.mark()
+          more = this.typescript && this.tryTypeArguments()
+          if (!more) continue
+          if (this.token == Token.OpenParen && withCalls) { this.arguments(); this.close(Kind.Call, 0, start, first); continue }
+          if (this.token == Token.Template || this.token == Token.TemplateHead) {
+            if (chain) return this.fail("a template cannot be behind `?.`", this.start)
+            this.template(true)
+            this.close(Kind.Tagged, 0, start, first)
+            continue
+          }
+          if (this.token == Token.OpenParen) return
+          if (chain) {
+            // It ends in front of the types.
+            this.back(mark)
+            this.close(Kind.Chain, 0, start, first)
+            chain = false
+            this.typeArguments()
+          }
+          this.close(Kind.Instantiation, 0, start, first)
+        default: more = false
+      }
+    }
+    if (chain) this.close(Kind.Chain, 0, start, first)
+  }
+
+  /// The same where it is seldom needed, so that it is there only once.
+  mut callsApart(start: i64, first: i64, withCalls: bool, withIndex: bool): void { this.calls(start, first, withCalls, withIndex) }
+
+  /// What is behind a dot.
+  mut member(): void {
+    if (this.token == Token.PrivateName) this.privateName()
+    else this.anyName()
+  }
+
+  /// What is in brackets.
+  mut index(): void {
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    this.expression()
+    this.limits = limits
+    this.expect(Token.CloseBracket, "expected `]`")
+  }
+
+  mut arguments(): void {
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    while (this.token != Token.CloseParen && this.token != Token.End) {
+      if (this.token == Token.Dots) this.spread()
+      else this.assignment()
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.limits = limits
+    this.expect(Token.CloseParen, "expected `,` or `)`")
+  }
+
+  /// Its flags are not 0 if a comma follows, which a pattern cannot have there.
+  mut spread(): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    this.assignment()
+    this.close(Kind.Spread, this.token == Token.Comma ? 1 : 0, start, first)
+  }
+
+  /// What is behind `?.`.
+  mut optionalPart(start: i64, first: i64): void {
+    switch (this.token) {
+      case Token.OpenParen:
+        this.arguments()
+        this.close(Kind.Call, OPTIONAL, start, first)
+      case Token.OpenBracket:
+        this.index()
+        this.close(Kind.Index, OPTIONAL, start, first)
+      case Token.Less: case Token.ShiftLeft:
+        if (!this.typescript) return this.unexpected()
+        this.typeArguments()
+        if (this.token != Token.OpenParen) return this.fail("expected `(`", this.start)
+        this.arguments()
+        this.close(Kind.Call, OPTIONAL, start, first)
+      case Token.Template: case Token.TemplateHead: this.fail("a template cannot be behind `?.`", this.start)
+      default:
+        this.member()
+        this.close(Kind.Member, OPTIONAL, start, first)
+    }
+  }
+
+  /// `<` can start types or compare. It starts types if they are followed by something that could not be compared with them.
+  mut tryTypeArguments(): bool {
+    const guess = this.guess(Guess.TypeArguments)
+    if (this.guesses.has(guess)) return false
+    const mark = this.mark()
+    this.typeArguments()
+    // In `a<b>=c` and `a<b>>c`, the `>` belongs to another sign.
+    if (this.tree.problem == null && this.byteAt(this.before) != "=" && this.byteAt(this.start) != ">" && this.canFollowTypes()) return true
+    // Most are comparisons with something short, which has no other guess in it.
+    if (this.start - mark.start > 16) this.guesses.set(guess, false)
+    this.back(mark)
+    return false
+  }
+  mut canFollowTypes(): bool {
+    switch (this.token) {
+      case Token.OpenParen: case Token.Template: case Token.TemplateHead: return true
+      case Token.Less: case Token.Plus: case Token.Minus: return false
+      default: return this.newLine() || powers[this.token as i64] > 0 || !this.startsExpression()
+    }
+  }
+  startsExpression(): bool {
+    switch (this.token) {
+      case Token.OpenBrace: case Token.OpenParen: case Token.OpenBracket: case Token.Tilde: case Token.Bang: case Token.At:
+      case Token.PlusPlus: case Token.MinusMinus: case Token.Plus: case Token.Minus: case Token.Slash: case Token.SlashAssign:
+      case Token.Less: case Token.Number: case Token.BigInt: case Token.String: case Token.Template: case Token.TemplateHead:
+      case Token.PrivateName: case Token.Class: case Token.Function: case Token.New: case Token.Null: case Token.Super:
+      case Token.This: case Token.True: case Token.False: case Token.Typeof: case Token.Void: case Token.Delete: case Token.Import: return true
+      default: return this.token >= Token.EscapedName && this.token <= Token.Await
+    }
+  }
+
+  mut primary(): void {
+    const start = this.start
+    const first = this.here()
+    switch (this.token) {
+      case Token.Name: this.leaf(Kind.Name)
+      case Token.Number: this.leaf(Kind.Number)
+      case Token.String: this.leaf(Kind.String)
+      case Token.This: this.leaf(Kind.This)
+      case Token.Null: this.leaf(Kind.Null)
+      case Token.True: this.leaf(Kind.True)
+      case Token.False: this.leaf(Kind.False)
+      case Token.BigInt: this.leaf(Kind.BigInt)
+      case Token.OpenParen: this.parenthesized(start, first, false)
+      case Token.OpenBrace: this.object()
+      case Token.OpenBracket: this.array()
+      case Token.Function: this.functionLike(Kind.FunctionExpression, 0, start, first)
+      case Token.New: this.newExpression()
+      case Token.Template: case Token.TemplateHead: this.template(false)
+      case Token.Slash: case Token.SlashAssign:
+        this.regex()
+        if (this.token == Token.Regex) this.leaf(Kind.Regex)
+      case Token.Async:
+        if (this.peekOnLine() == Token.Function) this.functionLike(Kind.FunctionExpression, 0, start, first)
+        else this.name()
+      case Token.Class: this.classLike(Kind.ClassExpression, 0, start, first)
+      case Token.At:
+        this.decorators()
+        this.classLike(Kind.ClassExpression, 0, start, first)
+      case Token.Super:
+        this.leaf(Kind.Super)
+        if (this.token != Token.OpenParen && this.token != Token.Dot && this.token != Token.OpenBracket) this.fail("expected `(`, `.` or `[` behind `super`", this.start)
+      case Token.Import: this.importExpression()
+      case Token.PrivateName:
+        this.privateName()
+        if (this.token != Token.In || (this.limits & NO_IN) != 0) this.fail("expected `in`", this.start)
+      default:
+        if (this.canBeName(this.token)) this.name()
+        else this.unexpected()
+    }
+  }
+
+  mut array(): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    while (this.token != Token.CloseBracket && this.token != Token.End) {
+      if (this.token == Token.Comma) this.hole()
+      else if (this.token == Token.Dots) this.spread()
+      else this.assignment()
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.limits = limits
+    this.expect(Token.CloseBracket, "expected `,` or `]`")
+    this.close(Kind.Array, 0, start, first)
+  }
+
+  mut object(): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    while (this.token != Token.CloseBrace && this.token != Token.End) {
+      this.property()
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.limits = limits
+    this.expect(Token.CloseBrace, "expected `,` or `}`")
+    this.close(Kind.Object, 0, start, first)
+  }
+
+  mut property(): void {
+    const start = this.start
+    const first = this.here()
+    if (this.token == Token.Dots) return this.spread()
+    const word = this.token
+    let own: u8 = 0
+    let flags: u8 = 0
+    if (word == Token.Star) { this.next(); own = GENERATOR; flags = this.key() | METHOD }
+    else {
+      flags = this.key()
+      switch (this.token) {
+        case Token.Colon:
+          this.next()
+          this.assignment()
+          return this.close(Kind.Property, flags, start, first)
+        case Token.Comma: case Token.CloseBrace: case Token.Assign:
+          if (!this.canBeName(word)) return this.unexpected()
+          if (this.accept(Token.Assign)) {
+            this.assignment()
+            this.close(Kind.Default, 0, start, first)
+            this.shorthands += 1
+          }
+          return this.close(Kind.Property, SHORTHAND, start, first)
+        case Token.OpenParen: case Token.Less: flags |= METHOD
+        default:
+          // `get a() {}`: the word in front of the name was none itself.
+          if (word != Token.Get && word != Token.Set && (word != Token.Async || this.newLine())) return this.unexpected()
+          this.tree.cut(first)
+          flags = word == Token.Get ? GET : word == Token.Set ? SET : METHOD
+          if (word == Token.Async) own = this.accept(Token.Star) ? ASYNC | GENERATOR : ASYNC
+          flags |= this.key()
+      }
+    }
+    this.method(own)
+    this.needsBody()
+    this.close(Kind.Property, flags, start, first)
+  }
+
+  /// The function behind the name of a method. It starts at the parenthesis.
+  mut method(flags: u8): void {
+    if (this.token != Token.OpenParen && (this.token != Token.Less || !this.typescript)) return this.fail("expected `(`", this.start)
+    this.functionRest(Kind.FunctionExpression, flags, this.start, this.here())
+  }
+
+  /// The name of a property or a member. Returns whether it is COMPUTED.
+  mut key(): u8 {
+    switch (this.token) {
+      case Token.String: this.leaf(Kind.String)
+      case Token.Number: this.leaf(Kind.Number)
+      case Token.BigInt: this.leaf(Kind.BigInt)
+      case Token.OpenBracket:
+        const limits = this.limits
+        this.limits = 0
+        this.next()
+        this.assignment()
+        this.limits = limits
+        this.expect(Token.CloseBracket, "expected `]`")
+        return COMPUTED
+      default: this.anyName()
+    }
+    return 0
+  }
+
+  mut template(tagged: bool): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    this.limits = 0
+    while (true) {
+      const last = this.token == Token.Template || this.token == Token.TemplateTail
+      if (this.badEscape >= 0 && !tagged) return this.fail("this escape means nothing", this.badEscape)
+      this.tree.add(Kind.TemplateElement, last ? TAIL : 0, this.start + 1, last ? this.end - 1 : this.end - 2, this.here())
+      this.next()
+      if (last) break
+      this.expression()
+      if (this.token != Token.CloseBrace) return this.fail("expected `}`", this.start)
+      this.scanTemplate(this.start)
+      if (this.token == Token.End) return
+    }
+    this.limits = limits
+    this.close(Kind.Template, 0, start, first)
+  }
+
+  mut newExpression(): void {
+    const start = this.start
+    const first = this.here()
+    if (!this.deeper()) return
+    this.next()
+    if (this.token == Token.Dot) {
+      this.next()
+      if (this.tree.text.slice(this.start, this.end) != "target") return this.fail("expected `target`", this.start)
+      this.next()
+      this.close(Kind.NewTarget, 0, start, first)
+      this.depth -= 1
+      return
+    }
+    const calleeStart = this.start
+    const calleeFirst = this.here()
+    if (this.token == Token.New) this.newExpression()
+    else if (this.token == Token.Import) {
+      this.importExpression()
+      if (this.tree.problem == null && this.tree.kind(this.here() - 1) == Kind.ImportCall) return this.fail("put parentheses around `import()`", calleeStart)
+    } else this.primary()
+    this.callsApart(calleeStart, calleeFirst, false, true)
+    // `new a<T>` without parentheses ends as `a<T>`, which is the same for this.
+    if (this.tree.problem == null && this.tree.kind(this.here() - 1) == Kind.Instantiation && this.before == this.tree.end(this.here() - 1)) this.tree.cut(this.here() - 1)
+    if (this.token == Token.OpenParen) this.arguments()
+    this.close(Kind.New, 0, start, first)
+    this.depth -= 1
+  }
+
+  /// `import("a")` or `import.meta`.
+  mut importExpression(): void {
+    const start = this.start
+    const first = this.here()
+    let flags: u8 = 0
+    this.next()
+    if (this.accept(Token.Dot)) {
+      const word = this.tree.text.slice(this.start, this.end)
+      if (word == "meta") {
+        if (this.goal == Goal.Script) return this.fail("only a module has `import.meta`", start)
+        if (this.goal == Goal.Either) this.imports = true
+        this.next()
+        return this.close(Kind.ImportMeta, 0, start, first)
+      }
+      if (word != "defer" && word != "source") return this.fail("expected `meta`", this.start)
+      flags = word == "defer" ? DEFER : SOURCE
+      this.next()
+    }
+    if (this.token != Token.OpenParen) return this.fail("expected `(`", this.start)
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    this.assignment()
+    if (this.accept(Token.Comma) && this.token != Token.CloseParen) {
+      this.assignment()
+      this.accept(Token.Comma)
+    }
+    this.limits = limits
+    this.expect(Token.CloseParen, "expected `)`")
+    this.close(Kind.ImportCall, flags, start, first)
+  }
+
+  // Parentheses and arrow functions
+
+  /// Something in parentheses. Returns whether it was the parameters of an arrow function, which is read as well then.
+  mut parenthesized(start: i64, first: i64, canBeArrow: bool): bool {
+    if (!canBeArrow || !this.typescript) return this.parentheses(start, first, canBeArrow)
+    const head = this.arrowHead()
+    if (head == Head.No) return this.parentheses(start, first, false)
+    const guess = this.guess(Guess.TypedArrow)
+    let isTyped: bool | null = head == Head.Yes ? true : this.guesses.get(guess)
+    if (isTyped == null) {
+      const mark = this.mark()
+      if (this.parentheses(start, first, true)) return true
+      const problem = this.problemAt()
+      // As in `(a): T => a`. Behind a `?`, the colon can also belong to the condition.
+      if (problem < 0 && this.token != Token.Colon) return false
+      this.back(mark)
+      const beforeColon = (this.limits & BEFORE_COLON) != 0
+      this.typedArrow(start, first, 0)
+      const second = this.problemAt()
+      const fits = second < 0 ? problem >= 0 || !beforeColon || this.token == Token.Colon : problem >= 0 && second > problem
+      this.guesses.set(guess, fits)
+      if (fits) return true
+      this.back(mark)
+      isTyped = false
+    }
+    if (!isTyped) return this.parentheses(start, first, true)
+    this.typedArrow(start, first, 0)
+    return true
+  }
+
+  /// Whether the types of TypeScript show that this starts an arrow function, by the next tokens.
+  mut arrowHead(): Head {
+    const mark = this.mark()
+    this.next()
+    let head = Head.No
+    switch (this.token) {
+      case Token.CloseParen:
+        this.next()
+        if (this.token == Token.Arrow || this.token == Token.Colon || this.token == Token.OpenBrace) head = Head.Yes
+      case Token.Dots: head = Head.Yes
+      case Token.OpenBracket: case Token.OpenBrace: head = Head.Maybe
+      default:
+        if (this.token == Token.This || this.token >= Token.EscapedName && this.token <= Token.Await) {
+          this.next()
+          if (this.token == Token.Colon) head = Head.Yes
+          else if (this.token == Token.Comma || this.token == Token.Assign || this.token == Token.CloseParen) head = Head.Maybe
+          else if (this.token == Token.Question) {
+            this.next()
+            if (this.token == Token.Colon || this.token == Token.Comma || this.token == Token.Assign || this.token == Token.CloseParen) head = Head.Yes
+          }
+        }
+    }
+    this.back(mark)
+    return head
+  }
+
+  mut parentheses(start: i64, first: i64, canBeArrow: bool): bool {
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    const innerStart = this.start
+    let count = 0
+    let onlyParameters = false
+    while (this.token != Token.CloseParen && this.token != Token.End) {
+      count += 1
+      if (this.token == Token.Dots) { onlyParameters = true; this.rest(); break }
+      this.assignment()
+      if (this.token != Token.Comma) break
+      this.next()
+      if (this.token == Token.CloseParen) onlyParameters = true
+    }
+    this.limits = limits
+    const innerEnd = this.before
+    this.expect(Token.CloseParen, "expected `)`")
+    if (this.token == Token.Arrow && canBeArrow && !this.newLine()) {
+      let part = this.here() - 1
+      while (part >= first) {
+        if (this.tree.kind(part) != Kind.Rest) this.toPattern(part, true)
+        part = this.tree.nodes[part].first as i64 - 1
+      }
+      this.arrowRest(start, first, 0)
+      return true
+    }
+    if (count == 0 || onlyParameters) { this.fail("expected `=>`", this.start); return false }
+    if (count > 1) this.tree.add(Kind.Sequence, 0, innerStart, innerEnd, first)
+    this.close(Kind.Paren, 0, start, first)
+    return false
+  }
+
+  /// An arrow function whose parameters can have types.
+  mut typedArrow(start: i64, first: i64, flags: u8): void {
+    if (this.token == Token.Less) this.typeParameters()
+    this.parameters()
+    if (this.typescript && this.token == Token.Colon) this.annotation(true)
+    if (this.token != Token.Arrow || this.newLine()) return this.fail("expected `=>`", this.start)
+    this.arrowRest(start, first, flags)
+  }
+
+  /// `=>` and what is behind it.
+  mut arrowRest(start: i64, first: i64, own: u8): void {
+    const await = this.await
+    const yield = this.yield
+    let flags = own
+    this.await = (own & ASYNC) != 0
+    this.yield = false
+    this.next()
+    if (this.token == Token.OpenBrace) { flags |= HAS_BODY; this.functionBody() }
+    else this.assignment()
+    this.await = await
+    this.yield = yield
+    this.close(Kind.Arrow, flags, start, first)
+  }
+
+  /// `async` can also be a name, or a function that is called.
+  mut asyncArrow(start: i64, first: i64): bool {
+    const guess = this.guess(Guess.AsyncArrow)
+    if (this.guesses.has(guess)) return false
+    const mark = this.mark()
+    const await = this.await
+    const yield = this.yield
+    this.next()
+    if (!this.newLine()) {
+      if (this.token >= Token.EscapedName && this.token < Token.Await) {
+        this.name()
+        if (this.token == Token.Arrow && !this.newLine()) { this.arrowRest(start, first, ASYNC); return true }
+      } else if (this.token == Token.OpenParen || this.token == Token.Less && this.typescript) {
+        this.await = true
+        if (this.token == Token.Less) this.typeParameters()
+        this.parameters()
+        if (this.typescript && this.token == Token.Colon) this.annotation(true)
+        this.await = await
+        if (this.token == Token.Arrow && !this.newLine()) { this.arrowRest(start, first, ASYNC); return true }
+        this.guesses.set(guess, false)
+      }
+    }
+    this.back(mark)
+    this.await = await
+    this.yield = yield
+    return false
+  }
+
+  /// `<T>(a: T) => a`. In a file with JSX, there has to be something that a tag cannot have.
+  mut genericArrow(start: i64, first: i64): bool {
+    const guess = this.guess(Guess.GenericArrow)
+    if (this.guesses.has(guess)) return false
+    const mark = this.mark()
+    if (this.jsx) {
+      this.next()
+      if (this.token == Token.Const) this.next()
+      let isTag = this.token < Token.EscapedName || this.token > Token.Await
+      this.next()
+      if (this.token == Token.Extends) {
+        this.next()
+        isTag = isTag || this.token == Token.Assign || this.token == Token.Greater || this.token == Token.Slash
+      } else isTag = isTag || this.token != Token.Comma && this.token != Token.Assign
+      this.back(mark)
+      if (isTag) return false
+    }
+    this.typeParameters()
+    if (this.token == Token.OpenParen) {
+      this.parameters()
+      if (this.token == Token.Colon) this.annotation(true)
+      if (this.token == Token.Arrow && !this.newLine()) { this.arrowRest(start, first, 0); return true }
+      this.guesses.set(guess, false)
+    }
+    this.back(mark)
+    return false
+  }
+
+  // Functions
+
+  /// From `function` or `async` on.
+  mut functionLike(kind: Kind, given: u8, start: i64, first: i64): void {
+    let flags = given
+    if (this.accept(Token.Async)) flags |= ASYNC
+    this.next()
+    if (this.accept(Token.Star)) flags |= GENERATOR
+    if (kind == Kind.Function) {
+      this.name()
+      flags |= HAS_NAME
+    } else if (this.token >= Token.EscapedName && this.token <= Token.Await) {
+      // The name of an expression belongs to its own inside.
+      const await = this.await
+      const yield = this.yield
+      this.await = (flags & ASYNC) != 0
+      this.yield = (flags & GENERATOR) != 0
+      this.name()
+      this.await = await
+      this.yield = yield
+      flags |= HAS_NAME
+    }
+    this.functionRest(kind, flags, start, first)
+    if (kind == Kind.FunctionExpression) this.needsBody()
+  }
+  /// Only declarations and the members of classes can be without a body in TypeScript.
+  mut needsBody(): void {
+    if (this.tree.problem == null && !this.tree.has(this.here() - 1, HAS_BODY)) this.fail("expected `{`", this.before)
+  }
+
+  /// The parameters, the type of the result and the body.
+  mut functionRest(kind: Kind, given: u8, start: i64, first: i64): void {
+    const await = this.await
+    const yield = this.yield
+    const limits = this.limits
+    let flags = given
+    this.await = (flags & ASYNC) != 0
+    this.yield = (flags & GENERATOR) != 0
+    this.limits = 0
+    if (this.typescript && this.token == Token.Less) this.typeParameters()
+    this.parameters()
+    if (this.typescript && this.token == Token.Colon) this.annotation(true)
+    if (this.token == Token.OpenBrace) { flags |= HAS_BODY; this.functionBody() }
+    else if (this.typescript) this.semicolon()
+    else this.fail("expected `{`", this.start)
+    this.await = await
+    this.yield = yield
+    this.limits = limits
+    this.close(kind, flags, start, first)
+  }
+
+  mut functionBody(): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    const ambient = this.ambient
+    const inside = this.inside
+    this.limits = 0
+    this.inside = true
+    this.next()
+    this.statements(Token.CloseBrace, true)
+    this.inside = inside
+    this.limits = limits
+    this.ambient = ambient
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(Kind.Block, 0, start, first)
+  }
+
+  mut parameters(): void {
+    this.expect(Token.OpenParen, "expected `(`")
+    while (this.token != Token.CloseParen && this.token != Token.End) {
+      const isRest = this.parameter()
+      if (this.token != Token.Comma || isRest) break
+      this.next()
+    }
+    this.expect(Token.CloseParen, "expected `,` or `)`")
+  }
+
+  mut parameter(): bool {
+    const start = this.start
+    const first = this.here()
+    let special = false
+    if (this.token == Token.At && this.typescript) { special = true; this.decorators() }
+    if (this.typescript && this.token >= Token.Name && this.token < Token.Yield) special = this.modifiers() || special
+    const patternStart = this.start
+    const patternFirst = this.here()
+    const isRest = this.token == Token.Dots
+    if (isRest) {
+      this.rest()
+      this.typed(patternStart, patternFirst, true)
+    } else {
+      if (this.token == Token.This && this.typescript) this.leaf(Kind.Name)
+      else this.binding()
+      this.typed(patternStart, patternFirst, true)
+      this.defaultValue(patternStart, patternFirst)
+    }
+    if (special) this.close(Kind.Parameter, 0, start, first)
+    return isRest
+  }
+
+  /// `private readonly` in front of a parameter. Any of these words can also be the name.
+  mut modifiers(): bool {
+    const start = this.start
+    let found: u8 = 0
+    let rank = 0
+    while (true) {
+      const flag = modifierOf(this.token)
+      if (flag == 0) break
+      const next = this.peekOnLine()
+      if (next != Token.OpenBrace && next != Token.OpenBracket && next < Token.EscapedName) break
+      this.order(this.token, rank, found, flag, this.start)
+      if (rankOf(this.token) > rank) rank = rankOf(this.token)
+      found |= flag
+      this.next()
+    }
+    if (found == 0) return false
+    this.tree.add(Kind.Modifiers, found, start, this.before, this.here())
+    return true
+  }
+
+  /// Stops at a modifier that is there already, or that has to be further in front.
+  mut order(word: Token, rank: i64, found: u8, flag: u8, at: i64): void {
+    if ((found & flag) != 0 || flag <= PROTECTED && (found & PROTECTED) != 0) return this.fail("this is there twice", at)
+    const isLate = rankOf(word) < rank && word != Token.Declare && (word != Token.Abstract || (found & OVERRIDE) != 0)
+    if (isLate) this.fail("this has to be in front of the other words", at)
+  }
+
+  // Classes
+
+  mut decorators(): void {
+    while (this.token == Token.At) {
+      const start = this.start
+      const first = this.here()
+      if (!this.deeper()) return
+      this.next()
+      const valueStart = this.start
+      if (this.token == Token.OpenParen) this.parenthesized(valueStart, first, false)
+      else this.primary()
+      this.callsApart(valueStart, first, true, false)
+      this.close(Kind.Decorator, 0, start, first)
+      this.depth -= 1
+    }
+  }
+
+  /// A class or an `export` with a class behind decorators.
+  mut decorated(): void {
+    const start = this.start
+    const first = this.here()
+    this.decorators()
+    // It starts at `export`, although what is in front of that belongs to the class.
+    if (this.token == Token.Export) {
+      this.exportDeclaration(this.start, first)
+      if (this.tree.problem == null && this.tree.kind(this.here() - 2) != Kind.Class) this.fail("only a class can have decorators", start)
+    }
+    else if (this.token == Token.Class) this.classLike(Kind.Class, 0, start, first)
+    else if (this.typescript && (this.token == Token.Abstract || this.token == Token.Declare) && this.declaration(0, start, first)) {
+      if (this.tree.problem == null && this.tree.kind(this.here() - 1) != Kind.Class) this.fail("only a class can have decorators", start)
+    }
+    else this.fail("expected a class", this.start)
+  }
+
+  /// From `class` on.
+  mut classLike(kind: Kind, given: u8, start: i64, first: i64): void {
+    let flags = given
+    this.expect(Token.Class, "expected `class`")
+    if (this.canBeName(this.token) && (this.token != Token.Implements || !this.typescript || this.isClassName())) { this.name(); flags |= HAS_NAME }
+    else if (kind == Kind.Class) return this.fail("a class needs a name", this.start)
+    if (this.typescript && this.token == Token.Less) this.typeParameters()
+    if (this.accept(Token.Extends)) {
+      flags |= HAS_PARENT
+      const parentStart = this.start
+      const parentFirst = this.here()
+      this.primary()
+      this.callsApart(parentStart, parentFirst, true, true)
+      if (this.typescript && this.token == Token.Less) this.typeArguments()
+      else if (this.tree.problem == null && this.tree.kind(this.here() - 1) == Kind.Instantiation) this.tree.cut(this.here() - 1)
+    }
+    if (this.typescript && this.accept(Token.Implements)) this.heritage(Kind.Implements)
+    this.classBody()
+    this.close(kind, flags, start, first)
+  }
+  /// `class implements {}` has that name, but `class implements A {}` has none.
+  mut isClassName(): bool {
+    const next = this.peek()
+    return next == Token.OpenBrace || next == Token.Extends || next == Token.Less || next == Token.Implements
+  }
+
+  mut classBody(): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    if (!this.deeper()) return
+    this.limits = 0
+    this.expect(Token.OpenBrace, "expected `{`")
+    let constructors = 0
+    while (this.token != Token.CloseBrace && this.token != Token.End) {
+      if (this.accept(Token.Semicolon)) continue
+      this.classMember()
+      const node = this.here() - 1
+      if (this.tree.problem == null && this.tree.kind(node) == Kind.Method && (this.tree.flags(node) & 3) == CONSTRUCTOR && this.tree.has(node - 1, HAS_BODY)) {
+        constructors += 1
+        if (constructors > 1) this.fail("a class has only one constructor", this.tree.start(node))
+      }
+    }
+    this.limits = limits
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(Kind.ClassBody, 0, start, first)
+    this.depth -= 1
+  }
+
+  mut classMember(): void {
+    const start = this.start
+    const first = this.here()
+    let flags: u8 = 0
+    let own: u8 = 0
+    let modifiers: u8 = 0
+    let modifiersStart = -1
+    let modifiersEnd = 0
+    let isAccessor = false
+    let rank = 0
+    this.decorators()
+    // Every one of these words can also be the name. That shows only behind it.
+    let nameStart = -1
+    let nameEnd = 0
+    let name = Token.End
+    while (nameStart < 0 && (flags & 3) == 0 && own == 0 && this.token > Token.Name && this.token < Token.Yield) {
+      const word = this.token
+      const modifier = this.typescript ? modifierOf(word) : 0 as u8
+      const isKnown = modifier != 0 || word == Token.Static || word == Token.Async || word == Token.Get || word == Token.Set || word == Token.Accessor
+      if (!isKnown) break
+      const wordStart = this.start
+      const wordEnd = this.end
+      this.next()
+      const ends = this.endsKey() || this.newLine() && word != Token.Static && word != Token.Get && word != Token.Set
+      if (ends || this.token == Token.Star && word != Token.Async && word != Token.Static && modifier == 0) {
+        nameStart = wordStart
+        nameEnd = wordEnd
+        name = word
+        continue
+      }
+      switch (word) {
+        case Token.Static:
+          if (this.token == Token.OpenBrace) return rank == 0 && modifiers == 0 ? this.staticBlock(start, first) : this.unexpected()
+          if ((flags & STATIC) != 0) return this.fail("this is there twice", wordStart)
+          if (rank > 2) return this.fail("this has to be in front of the other words", wordStart)
+          flags |= STATIC
+        case Token.Async: own |= ASYNC
+        case Token.Get: flags |= GET
+        case Token.Set: flags |= SET
+        case Token.Accessor: isAccessor = true
+        default:
+          this.order(word, rank, modifiers, modifier, wordStart)
+          if (this.tree.problem != null) return
+          modifiers |= modifier
+          if (modifiersStart < 0) modifiersStart = wordStart
+          modifiersEnd = wordEnd
+      }
+      if (rankOf(word) > rank) rank = rankOf(word)
+    }
+    if (modifiers != 0) this.tree.add(Kind.Modifiers, modifiers, modifiersStart, modifiersEnd, this.here())
+    if (nameStart < 0 && (flags & 3) == 0 && this.token == Token.Star) { this.next(); own |= GENERATOR }
+    const keyNode = this.here()
+    if (nameStart >= 0) this.tree.add(Kind.Name, 0, nameStart, nameEnd, keyNode)
+    else if (this.token == Token.PrivateName) this.privateName()
+    else {
+      if (this.typescript && this.token == Token.OpenBracket && own == 0 && (flags & 3) == 0 && !isAccessor && this.isIndexSignature()) return this.indexSignature((flags & STATIC) | ((modifiers & READONLY) != 0 ? READONLY_MEMBER : 0), start, first)
+      flags |= this.key()
+    }
+    if (this.tree.problem != null) return
+    if (this.typescript) {
+      if (this.accept(Token.Question)) flags |= OPTIONAL
+      else if (this.token == Token.Bang && !this.newLine()) { this.next(); flags |= DEFINITE }
+    }
+    if ((flags & DEFINITE) == 0 && (this.token == Token.OpenParen || this.token == Token.Less) || (flags & 3) != 0 || own != 0) {
+      if (isAccessor) return this.fail("only a field can be an `accessor`", start)
+      const isConstructor = (flags & (STATIC | COMPUTED)) == 0 && this.isNamed(keyNode, "constructor")
+      if (isConstructor) {
+        if ((flags & 3) != 0 || own != 0) return this.fail("a constructor cannot be this", start)
+        flags |= CONSTRUCTOR
+      }
+      if (this.tree.kind(keyNode) == Kind.PrivateName && this.tree.source(keyNode) == "#constructor") return this.fail("nothing can have this name", this.tree.start(keyNode))
+      this.method(own)
+      this.close(Kind.Method, flags, start, first)
+      return
+    }
+    if ((flags & COMPUTED) == 0) {
+      if (this.isNamed(keyNode, "constructor") || this.tree.source(keyNode) == "#constructor") return this.fail("a field cannot have this name", this.tree.start(keyNode))
+      if ((flags & STATIC) != 0 && !this.ambient && this.isNamed(keyNode, "prototype")) return this.fail("a field cannot have this name", this.tree.start(keyNode))
+    }
+    if (this.typescript && this.token == Token.Colon) this.annotation(false)
+    if (this.accept(Token.Assign)) {
+      const await = this.await
+      const yield = this.yield
+      this.await = false
+      this.yield = false
+      flags |= HAS_VALUE
+      this.assignment()
+      this.await = await
+      this.yield = yield
+    }
+    this.semicolon()
+    this.close(isAccessor ? Kind.Accessor : Kind.Field, flags, start, first)
+  }
+
+  /// Whether the word in front was the name of a member.
+  endsKey(): bool {
+    switch (this.token) {
+      case Token.OpenParen: case Token.Semicolon: case Token.Assign: case Token.CloseBrace: case Token.End: return true
+      case Token.Colon: case Token.Question: case Token.Bang: case Token.Less: case Token.Comma: return this.typescript
+      default: return false
+    }
+  }
+
+  isNamed(node: i64, name: string): bool {
+    const kind = this.tree.kind(node)
+    if (kind != Kind.Name && kind != Kind.String) return false
+    const quote = kind == Kind.String ? 1 : 0
+    const source = this.tree.text.slice(this.tree.start(node) + quote, this.tree.end(node) - quote)
+    return source == name || source.includes("\\") && unescaped(source) == name
+  }
+
+  mut staticBlock(start: i64, first: i64): void {
+    const await = this.await
+    const yield = this.yield
+    const inside = this.inside
+    this.inside = true
+    this.await = false
+    this.yield = false
+    this.next()
+    this.statements(Token.CloseBrace, false)
+    this.inside = inside
+    this.await = await
+    this.yield = yield
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(Kind.StaticBlock, 0, start, first)
+  }
+
+  // Modules
+
+  /// Only modules can have `import` and `export`.
+  mut needsModule(): void {
+    if (this.goal == Goal.Script) this.fail("only a module can have this", this.start)
+    if (this.inside) this.fail("this can only be at the top level", this.start)
+    if (this.goal == Goal.Either && this.depth < 2) this.imports = true
+  }
+
+  mut importDeclaration(start: i64, first: i64): void {
+    let flags: u8 = 0
+    this.next()
+    if (this.token == Token.String || !this.typescript) this.needsModule()
+    if (this.token != Token.String) {
+      flags = this.importKind()
+      if (this.token >= Token.EscapedName && this.token <= Token.Await) {
+        const nameStart = this.start
+        const nameFirst = this.here()
+        this.name()
+        if (this.typescript && this.token == Token.Assign) return this.importEquals(flags, start, first)
+        this.close(Kind.ImportDefault, 0, nameStart, nameFirst)
+        if (this.token != Token.Comma) return this.importSource(flags, start, first)
+        this.next()
+      }
+      if (this.token == Token.Star) {
+        const partStart = this.start
+        const partFirst = this.here()
+        this.next()
+        this.expect(Token.As, "expected `as`")
+        this.name()
+        this.close(Kind.ImportNamespace, 0, partStart, partFirst)
+      } else {
+        this.expect(Token.OpenBrace, "expected `{`")
+        this.specifiers(Kind.ImportSpecifier)
+      }
+      return this.importSource(flags, start, first)
+    }
+    this.sourceAndAttributes()
+    this.close(Kind.Import, flags, start, first)
+  }
+
+  mut importSource(flags: u8, start: i64, first: i64): void {
+    this.needsModule()
+    this.expect(Token.From, "expected `from`")
+    this.sourceAndAttributes()
+    this.close(Kind.Import, flags, start, first)
+  }
+
+  /// `type`, `defer` and `source`, unless that is the name of what is imported.
+  mut importKind(): u8 {
+    const word = this.token
+    if (word != Token.Defer && word != Token.Source && (word != Token.Type || !this.typescript)) return 0
+    const mark = this.mark()
+    this.next()
+    let found = false
+    if (word == Token.Defer) found = this.token == Token.Star
+    else if (this.token == Token.OpenBrace || this.token == Token.Star) found = word == Token.Type
+    else if (this.token == Token.From) { const next = this.peek(); found = next == Token.From || word == Token.Type && next == Token.Assign }
+    else found = this.token >= Token.EscapedName && this.token <= Token.Await
+    if (found) return word == Token.Type ? TYPE : word == Token.Defer ? DEFER : SOURCE
+    this.back(mark)
+    return 0
+  }
+
+  mut sourceAndAttributes(): void {
+    if (this.token != Token.String) return this.fail("expected the name of a module in quotes", this.start)
+    this.leaf(Kind.String)
+    if (this.token == Token.With || this.token == Token.Name && !this.newLine() && this.tree.text.slice(this.start, this.end) == "assert") {
+      this.next()
+      this.expect(Token.OpenBrace, "expected `{`")
+      while (this.token != Token.CloseBrace && this.token != Token.End) {
+        const start = this.start
+        const first = this.here()
+        if (this.token == Token.String) this.leaf(Kind.String)
+        else this.anyName()
+        this.expect(Token.Colon, "expected `:`")
+        if (this.token != Token.String) return this.fail("expected a string", this.start)
+        this.leaf(Kind.String)
+        this.close(Kind.ImportAttribute, 0, start, first)
+        if (this.token != Token.Comma) break
+        this.next()
+      }
+      this.expect(Token.CloseBrace, "expected `}`")
+    }
+    this.semicolon()
+  }
+
+  /// What is in braces, behind the first of them. Returns whether one has a name that only another module can have.
+  mut specifiers(kind: Kind): i64 {
+    let onlyFrom = -1
+    while (this.token != Token.CloseBrace && this.token != Token.End) {
+      const start = this.start
+      const first = this.here()
+      const flags: u8 = this.typescript && this.token == Token.Type && this.isTypeSpecifier() ? TYPE : 0
+      if (flags != 0) this.next()
+      const word = this.token
+      const wordStart = this.start
+      this.moduleName()
+      if (kind == Kind.ExportSpecifier && !this.canBeName(word) && onlyFrom < 0) onlyFrom = wordStart
+      if (this.accept(Token.As)) {
+        if (kind == Kind.ImportSpecifier) this.name()
+        else this.moduleName()
+      } else if (kind == Kind.ImportSpecifier && !this.canBeName(word)) { this.fail("this needs `as` and a name", wordStart); return -1 }
+      this.close(kind, flags, start, first)
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.expect(Token.CloseBrace, "expected `,` or `}`")
+    return onlyFrom
+  }
+
+  /// `type a`, but not `type`, `type as a` and `type as as`.
+  mut isTypeSpecifier(): bool {
+    const mark = this.mark()
+    this.next()
+    let found = this.token == Token.String || this.token >= Token.EscapedWord
+    if (this.token == Token.As) {
+      this.next()
+      if (this.token == Token.As) { this.next(); found = this.token == Token.String || this.token >= Token.EscapedWord }
+      else found = this.token != Token.String && this.token < Token.EscapedWord
+    }
+    this.back(mark)
+    return found
+  }
+
+  /// The name of something in a module, which can be any text.
+  mut moduleName(): void {
+    if (this.token == Token.String) {
+      if (!isWellFormed(this.tree.text.slice(this.start, this.end))) return this.fail("this name has half of a character", this.start)
+      this.leaf(Kind.String)
+    } else this.anyName()
+  }
+
+  mut exportDeclaration(start: i64, first: i64): void {
+    let flags: u8 = 0
+    this.needsModule()
+    this.next()
+    if (this.here() != first && this.token != Token.Class && this.token != Token.Default && this.token != Token.Abstract) return this.fail("expected a class", this.start)
+    if (this.typescript) {
+      if (this.accept(Token.Assign)) {
+        this.expression()
+        this.semicolon()
+        return this.close(Kind.ExportAssignment, 0, start, first)
+      }
+      if (this.token == Token.As) {
+        this.next()
+        this.expect(Token.Namespace, "expected `namespace`")
+        this.name()
+        this.semicolon()
+        return this.close(Kind.NamespaceExport, 0, start, first)
+      }
+      if (this.token == Token.Type) {
+        const next = this.peek()
+        if (next == Token.OpenBrace || next == Token.Star) { this.next(); flags = TYPE }
+      }
+    }
+    switch (this.token) {
+      case Token.Default: this.exportDefault(start, first)
+      case Token.Star:
+        this.next()
+        if (this.accept(Token.As)) { flags |= HAS_NAME; this.moduleName() }
+        this.expect(Token.From, "expected `from`")
+        this.sourceAndAttributes()
+        this.close(Kind.ExportAll, flags, start, first)
+      case Token.OpenBrace:
+        this.next()
+        const onlyFrom = this.specifiers(Kind.ExportSpecifier)
+        if (this.accept(Token.From)) this.sourceAndAttributes()
+        else {
+          if (onlyFrom >= 0) return this.fail("this can only be exported from another module", onlyFrom)
+          this.semicolon()
+        }
+        this.close(Kind.ExportNamed, flags, start, first)
+      default:
+        // With decorators in front, the class starts where they do.
+        const inner = this.here() != first ? first : this.here()
+        const innerStart = this.start
+        let found = true
+        switch (this.token) {
+          case Token.Var: this.variables(VAR, innerStart, inner)
+          case Token.Let: this.variables(LET, innerStart, inner)
+          case Token.Const: this.constants(0, innerStart, inner)
+          case Token.Function: this.functionLike(Kind.Function, 0, innerStart, inner)
+          case Token.Class: this.classLike(Kind.Class, 0, innerStart, inner)
+          case Token.At:
+            this.decorators()
+            if (this.token == Token.Abstract) this.declaration(0, innerStart, inner)
+            else this.classLike(Kind.Class, 0, innerStart, inner)
+          case Token.Async:
+            found = this.peekOnLine() == Token.Function
+            if (found) this.functionLike(Kind.Function, 0, innerStart, inner)
+          case Token.Import:
+            found = this.typescript
+            if (found) this.importDeclaration(innerStart, inner)
+            if (this.tree.problem == null && this.tree.kind(this.here() - 1) != Kind.ImportEquals) return this.fail("this cannot be exported", innerStart)
+          default: found = this.typescript && this.declaration(0, innerStart, inner)
+        }
+        if (!found) return this.unexpected()
+        this.close(Kind.ExportNamed, HAS_DECLARATION, start, first)
+    }
+  }
+
+  mut exportDefault(start: i64, first: i64): void {
+    const decorated = this.here() != first
+    this.next()
+    const innerStart = this.start
+    const inner = decorated ? first : this.here()
+    const token = this.token
+    if (token == Token.Function || token == Token.Async && this.peekOnLine() == Token.Function) this.defaultFunction(innerStart, inner)
+    else if (token == Token.Class || token == Token.At || this.typescript && token == Token.Abstract && this.peek() == Token.Class) this.defaultClass(innerStart, inner)
+    else if (this.typescript && token == Token.Interface && this.declaration(0, innerStart, inner)) {}
+    else {
+      this.assignment()
+      this.semicolon()
+    }
+    this.close(Kind.ExportDefault, 0, start, first)
+  }
+
+  /// A class that needs no name.
+  mut defaultClass(start: i64, first: i64): void {
+    this.decorators()
+    this.classLike(Kind.ClassExpression, this.typescript && this.accept(Token.Abstract) ? ABSTRACT : 0, start, first)
+    if (this.tree.problem == null) this.tree.nodes[this.here() - 1].kind = Kind.Class
+  }
+
+  /// A function that needs no name.
+  mut defaultFunction(start: i64, first: i64): void {
+    let flags: u8 = 0
+    if (this.accept(Token.Async)) flags |= ASYNC
+    this.next()
+    if (this.accept(Token.Star)) flags |= GENERATOR
+    if (this.token != Token.OpenParen && this.token != Token.Less) { flags |= HAS_NAME; this.name() }
+    this.functionRest(Kind.Function, flags, start, first)
+  }
+
+  // JSX
+
+  mut jsxElement(): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    this.jsxRest(start, first)
+    this.next()
+  }
+
+  /// An element behind its `<`. Its last `>` stays the token, since what is behind that can be text.
+  mut jsxRest(start: i64, first: i64): void {
+    if (!this.deeper()) return
+    if (this.isAngle()) {
+      this.tree.add(Kind.JsxOpeningFragment, 0, start, this.end, this.here())
+      const closing = this.jsxChildren()
+      if (!this.isAngle()) return this.fail("expected `</>`", this.start)
+      this.tree.add(Kind.JsxClosingFragment, 0, closing, this.end, this.here())
+      this.tree.add(Kind.JsxFragment, 0, start, this.end, first)
+      this.depth -= 1
+      return
+    }
+    const nameStart = this.start
+    this.jsxElementName()
+    const nameEnd = this.before
+    if (this.typescript && this.token == Token.Less) this.typeArguments()
+    while (this.token != Token.Slash && this.token != Token.End && this.byteAt(this.start) != ">") this.jsxAttribute()
+    if (this.token == Token.Slash) {
+      this.next()
+      if (!this.isAngle()) return this.fail("expected `>`", this.start)
+      this.tree.add(Kind.JsxOpening, 0, start, this.end, first)
+      this.tree.add(Kind.JsxElement, 0, start, this.end, first)
+      this.depth -= 1
+      return
+    }
+    if (!this.isAngle()) return this.fail("expected `>`", this.start)
+    this.tree.add(Kind.JsxOpening, 0, start, this.end, first)
+    const closing = this.jsxChildren()
+    const closingFirst = this.here()
+    const closingName = this.start
+    this.jsxElementName()
+    if (!this.isAngle()) return this.fail("expected `>`", this.start)
+    if (!this.sameName(nameStart, nameEnd, closingName, this.before)) return this.fail("this closes another element", closing)
+    this.tree.add(Kind.JsxClosing, 0, closing, this.end, closingFirst)
+    this.tree.add(Kind.JsxElement, HAS_CLOSING, start, this.end, first)
+    this.depth -= 1
+  }
+
+  /// Whether this starts with a `>`, which is then the whole token.
+  mut isAngle(): bool {
+    if (this.token == Token.End || this.byteAt(this.start) != ">") return false
+    this.split(Token.Greater)
+    return true
+  }
+  /// The `>` behind types.
+  mut closeAngle(): void {
+    if (this.isAngle()) this.next()
+    else this.fail("expected `>`", this.start)
+  }
+
+  /// Compares names that can have spaces between their parts.
+  sameName(from: i64, to: i64, otherFrom: i64, otherTo: i64): bool {
+    if (this.tree.text.slice(from, to) == this.tree.text.slice(otherFrom, otherTo)) return true
+    let at = from
+    let other = otherFrom
+    while (at < to || other < otherTo) {
+      if (at < to && this.byteAt(at) <= " ") { at += 1; continue }
+      if (other < otherTo && this.byteAt(other) <= " ") { other += 1; continue }
+      if (at == to || other == otherTo || this.byteAt(at) != this.byteAt(other)) return false
+      at += 1
+      other += 1
+    }
+    return true
+  }
+
+  mut jsxWord(): void {
+    this.jsxName()
+    if (this.token != Token.Name) return this.fail("expected a name", this.start)
+    this.leaf(Kind.JsxName)
+  }
+
+  mut jsxElementName(): void {
+    const start = this.start
+    const first = this.here()
+    this.jsxWord()
+    if (this.accept(Token.Colon)) {
+      this.jsxWord()
+      return this.close(Kind.JsxNamespaced, 0, start, first)
+    }
+    while (this.accept(Token.Dot)) {
+      this.jsxWord()
+      this.close(Kind.JsxMember, 0, start, first)
+    }
+  }
+
+  mut jsxAttribute(): void {
+    const start = this.start
+    const first = this.here()
+    if (this.accept(Token.OpenBrace)) {
+      this.expect(Token.Dots, "expected `...`")
+      this.assignment()
+      this.expect(Token.CloseBrace, "expected `}`")
+      return this.close(Kind.JsxSpreadAttribute, 0, start, first)
+    }
+    this.jsxWord()
+    if (this.accept(Token.Colon)) {
+      this.jsxWord()
+      this.close(Kind.JsxNamespaced, 0, start, first)
+    }
+    if (this.token == Token.Assign) {
+      this.jsxValue()
+      if (this.token == Token.String) this.leaf(Kind.String, JSX)
+      else if (this.token == Token.Less) this.jsxElement()
+      else {
+        this.jsxContainer(false)
+        this.next()
+      }
+    }
+    this.close(Kind.JsxAttribute, 0, start, first)
+  }
+
+  /// `{a}`. The last brace stays the token.
+  mut jsxContainer(canSpread: bool): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    let kind = Kind.JsxContainer
+    this.limits = 0
+    this.expect(Token.OpenBrace, "expected a value")
+    if (this.token == Token.CloseBrace) {
+      if (!canSpread) return this.fail("expected a value", this.start)
+      this.tree.add(Kind.JsxEmpty, 0, start + 1, this.start, first)
+    } else {
+      if (canSpread && this.accept(Token.Dots)) kind = Kind.JsxSpreadChild
+      this.assignment()
+    }
+    this.limits = limits
+    if (this.token != Token.CloseBrace) return this.fail("expected `}`", this.start)
+    this.tree.add(kind, 0, start, this.end, first)
+  }
+
+  /// Everything up to the `</` that ends the element. Returns where that is, with the token behind it.
+  mut jsxChildren(): i64 {
+    while (true) {
+      this.jsxChild()
+      const start = this.start
+      switch (this.token) {
+        case Token.JsxText: this.tree.add(Kind.JsxText, 0, start, this.end, this.here())
+        case Token.OpenBrace: this.jsxContainer(true)
+        case Token.Less:
+          const first = this.here()
+          this.next()
+          if (this.accept(Token.Slash)) return start
+          this.jsxRest(start, first)
+        default: return start
+      }
+    }
+  }
+
+  // TypeScript: declarations
+
+  /// Whatever starts with a word that is only sometimes one of these. Returns whether there was one.
+  mut declaration(flags: u8, start: i64, first: i64): bool {
+    const token = this.token
+    switch (token) {
+      case Token.Interface:
+        if (!isWord(this.peekOnLine())) return false
+        this.next()
+        this.name()
+        if (this.token == Token.Less) this.typeParameters()
+        if (this.accept(Token.Extends)) this.heritage(Kind.InterfaceHeritage)
+        this.members(Kind.InterfaceBody)
+        this.close(Kind.Interface, flags, start, first)
+      case Token.Type:
+        if (!isWord(this.peekOnLine())) return false
+        this.next()
+        this.name()
+        if (this.token == Token.Less) this.typeParameters()
+        this.expect(Token.Assign, "expected `=`")
+        // Only here, `intrinsic` is not the name of a type.
+        if (this.token == Token.Intrinsic && this.peek() != Token.Dot) this.leaf(Kind.KeywordType, Token.Intrinsic as u8)
+        else this.type()
+        this.semicolon()
+        this.close(Kind.TypeAlias, flags, start, first)
+      case Token.Enum: this.enumDeclaration(flags, start, first)
+      case Token.Module: case Token.Namespace:
+        const next = this.peekOnLine()
+        // `module in a` is an expression.
+        if ((next < Token.EscapedName || next > Token.Await) && (next != Token.String || token == Token.Namespace)) return false
+        this.next()
+        if (this.token == Token.String) this.leaf(Kind.String)
+        else this.entityName(false)
+        this.moduleRest(token == Token.Namespace ? flags | NAMESPACE : flags, start, first)
+      case Token.Global:
+        const next = this.peek()
+        if (next != Token.OpenBrace) return false
+        this.leaf(Kind.Name)
+        this.moduleRest(flags | GLOBAL, start, first)
+      case Token.Abstract:
+        if (this.peekOnLine() != Token.Class) return false
+        this.next()
+        this.classLike(Kind.Class, flags | ABSTRACT, start, first)
+      case Token.Declare:
+        const next = this.peekOnLine()
+        if (!isWord(next) && next < Token.Name) return false
+        if ((flags & DECLARE) != 0) { this.fail("this is there twice", this.start); return true }
+        const mark = this.mark()
+        const ambient = this.ambient
+        this.next()
+        this.ambient = true
+        const found = this.declared(flags | DECLARE, start, first)
+        this.ambient = ambient
+        if (!found) this.back(mark)
+        return found
+      default: return false
+    }
+    return true
+  }
+
+  /// What is behind `declare`.
+  mut declared(flags: u8, start: i64, first: i64): bool {
+    switch (this.token) {
+      case Token.Var: this.variables(flags | VAR, start, first)
+      case Token.Let: this.variables(flags | LET, start, first)
+      case Token.Const: this.constants(flags, start, first)
+      case Token.Using: this.variables(flags | USING, start, first)
+      case Token.Function: this.functionLike(Kind.Function, flags, start, first)
+      case Token.Async:
+        if (this.peekOnLine() != Token.Function) return false
+        this.functionLike(Kind.Function, flags, start, first)
+      case Token.Class: this.classLike(Kind.Class, flags, start, first)
+      case Token.Import:
+        this.importDeclaration(start, first)
+        if (this.tree.problem == null) this.fail("`declare` cannot be in front of this", start)
+      default: return this.declaration(flags, start, first)
+    }
+    return true
+  }
+
+  mut moduleRest(flags: u8, start: i64, first: i64): void {
+    if (this.token == Token.OpenBrace) {
+      const bodyStart = this.start
+      const bodyFirst = this.here()
+      this.next()
+      this.statements(Token.CloseBrace, true)
+      this.expect(Token.CloseBrace, "expected `}`")
+      this.close(Kind.ModuleBlock, 0, bodyStart, bodyFirst)
+    } else if (this.tree.kind(this.here() - 1) == Kind.String) this.semicolon()
+    else return this.fail("expected `{`", this.start)
+    this.close(Kind.Module, flags, start, first)
+  }
+
+  mut enumDeclaration(flags: u8, start: i64, first: i64): void {
+    this.next()
+    this.name()
+    const bodyStart = this.start
+    const bodyFirst = this.here()
+    this.expect(Token.OpenBrace, "expected `{`")
+    while (this.token != Token.CloseBrace && this.token != Token.End) {
+      const memberStart = this.start
+      const memberFirst = this.here()
+      const key = this.key()
+      if (this.accept(Token.Assign)) this.assignment()
+      this.close(Kind.EnumMember, key, memberStart, memberFirst)
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.expect(Token.CloseBrace, "expected `,` or `}`")
+    this.close(Kind.EnumBody, 0, bodyStart, bodyFirst)
+    this.close(Kind.Enum, flags, start, first)
+  }
+
+  /// `import a = require("b")` or `import a = b.c`, from the `=` on.
+  mut importEquals(flags: u8, start: i64, first: i64): void {
+    if (flags > TYPE) return this.fail("expected `from`", this.start)
+    if (this.inside) return this.fail("this can only be at the top level", start)
+    this.next()
+    const valueStart = this.start
+    const valueFirst = this.here()
+    if (this.token == Token.Require && this.peek() == Token.OpenParen) {
+      this.needsModule()
+      this.next()
+      this.next()
+      if (this.token != Token.String) return this.fail("expected a string", this.start)
+      this.leaf(Kind.String)
+      this.expect(Token.CloseParen, "expected `)`")
+      this.close(Kind.ExternalModule, 0, valueStart, valueFirst)
+    } else this.entityName(false)
+    this.semicolon()
+    this.close(Kind.ImportEquals, flags, start, first)
+  }
+
+  /// What is behind `extends` of an interface and `implements` of a class.
+  mut heritage(kind: Kind): void {
+    while (true) {
+      const start = this.start
+      const first = this.here()
+      this.name()
+      while (this.accept(Token.Dot)) {
+        this.anyName()
+        this.close(Kind.Member, 0, start, first)
+      }
+      if (this.token == Token.Less) this.typeArguments()
+      this.close(kind, 0, start, first)
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+  }
+
+  // Types
+
+  /// A type with the `:` or `=>` in front of it. That of a result can also say what a parameter is.
+  mut annotation(isResult: bool): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    if (isResult) this.result()
+    else this.type()
+    this.limits = limits
+    this.close(Kind.TypeAnnotation, 0, start, first)
+  }
+
+  /// The type of a result, or `a is T`. That shows only behind the `a`, which looks like a type.
+  mut result(): void {
+    const start = this.start
+    const first = this.here()
+    const token = this.token
+    if (token == Token.Asserts || token == Token.Infer || token == Token.Unique || token == Token.Keyof || token == Token.Readonly || token == Token.Abstract) {
+      if (!this.predicate()) this.type()
+      return
+    }
+    this.type()
+    if (this.token != Token.Is || token < Token.EscapedName || token > Token.Await || this.newLine()) return
+    const last = this.here() - 1
+    if (last == first && this.tree.kind(first) == Kind.KeywordType) this.becomesName(first)
+    else if (last == first + 1 && this.tree.kind(last) == Kind.TypeReference) this.tree.cut(last)
+    else return
+    this.predicateIs(0, start, first)
+  }
+
+  /// `a is T`.
+  mut predicate(): bool {
+    if (this.token < Token.EscapedName || this.token > Token.Await) return false
+    const start = this.start
+    const first = this.here()
+    const mark = this.mark()
+    if (this.token == Token.Asserts) {
+      this.next()
+      if (!this.newLine() && (this.token == Token.This || this.token != Token.Is && this.token >= Token.EscapedName && this.token <= Token.Await)) {
+        this.predicateRest(ASSERTS, start, first)
+        return true
+      }
+      this.back(mark)
+    }
+    if (this.peekOnLine() != Token.Is) return false
+    this.predicateRest(0, start, first)
+    return true
+  }
+  mut predicateRest(flags: u8, start: i64, first: i64): void {
+    if (this.token == Token.This) this.leaf(Kind.ThisType)
+    else this.anyName()
+    this.predicateIs(flags, start, first)
+  }
+  mut predicateIs(flags: u8, start: i64, first: i64): void {
+    if (this.token == Token.Is && !this.newLine()) {
+      this.next()
+      const typeStart = this.start
+      const typeFirst = this.here()
+      this.type()
+      this.close(Kind.TypeAnnotation, 0, typeStart, typeFirst)
+    }
+    this.close(Kind.TypePredicate, flags, start, first)
+  }
+
+  mut type(): void {
+    const start = this.start
+    const first = this.here()
+    if (!this.deeper()) return
+    const token = this.token
+    const canBeFunction = token == Token.OpenParen || token == Token.Less || token == Token.New || token == Token.Abstract
+    if (canBeFunction && this.startsFunctionType()) this.functionType()
+    else {
+      if (token == Token.Or || token == Token.And) this.union()
+      else {
+        this.operatorType()
+        if (this.token == Token.Or || this.token == Token.And) this.joined(start, first)
+      }
+      if (this.token == Token.Extends && (this.limits & NO_CONDITIONAL) == 0 && !this.newLine()) this.conditionalType(start, first)
+    }
+    this.depth -= 1
+  }
+  mut conditionalType(start: i64, first: i64): void {
+    const limits = this.limits
+    this.next()
+    this.limits |= NO_CONDITIONAL
+    this.type()
+    this.limits = limits
+    this.expect(Token.Question, "expected `?`")
+    this.type()
+    this.expect(Token.Colon, "expected `:`")
+    this.type()
+    this.close(Kind.ConditionalType, 0, start, first)
+  }
+
+  mut startsFunctionType(): bool {
+    switch (this.token) {
+      case Token.Less: case Token.New: return true
+      case Token.Abstract: return this.peek() == Token.New
+      case Token.OpenParen:
+        const guess = this.guess(Guess.FunctionType)
+        const known = this.guesses.get(guess)
+        if (known != null) return known
+        const mark = this.mark()
+        const found = this.startsParameters()
+        // Only a pattern can have more in it, and that is longer than the other forms.
+        if (this.start - mark.start > 16) this.guesses.set(guess, found)
+        this.back(mark)
+        return found
+      default: return false
+    }
+  }
+  /// Whether a `(` starts parameters. Leaves the parser somewhere behind it.
+  mut startsParameters(): bool {
+    this.next()
+    if (this.token == Token.CloseParen || this.token == Token.Dots) return true
+    while (modifierOf(this.token) != 0) {
+      const next = this.peek()
+      if (next < Token.EscapedName && next != Token.OpenBrace && next != Token.OpenBracket) break
+      this.next()
+    }
+    if (this.token == Token.This || this.token >= Token.EscapedName && this.token <= Token.Await) this.next()
+    else if (this.token == Token.OpenBrace || this.token == Token.OpenBracket) {
+      this.binding()
+      if (this.tree.problem != null) return false
+    } else return false
+    switch (this.token) {
+      case Token.Colon: case Token.Comma: case Token.Question: case Token.Assign: return true
+      case Token.CloseParen:
+        this.next()
+        return this.token == Token.Arrow
+      default: return false
+    }
+  }
+
+  mut functionType(): void {
+    const start = this.start
+    const first = this.here()
+    let kind = Kind.FunctionType
+    let flags: u8 = 0
+    if (this.accept(Token.Abstract)) flags = ABSTRACT
+    if (this.accept(Token.New)) kind = Kind.ConstructorType
+    if (this.token == Token.Less) this.typeParameters()
+    this.parameters()
+    if (this.token != Token.Arrow) return this.fail("expected `=>`", this.start)
+    const limits = this.limits
+    const annotationStart = this.start
+    const annotationFirst = this.here()
+    this.limits = 0
+    this.next()
+    this.result()
+    this.limits = limits
+    this.close(Kind.TypeAnnotation, 0, annotationStart, annotationFirst)
+    this.close(kind, flags, start, first)
+  }
+
+  mut union(): void {
+    const start = this.start
+    const first = this.here()
+    const leading = this.accept(Token.Or)
+    this.intersection()
+    if (this.token != Token.Or && !leading) return
+    while (this.accept(Token.Or)) this.intersection()
+    this.close(Kind.Union, 0, start, first)
+  }
+  /// The `&` and `|` behind the first type.
+  mut joined(start: i64, first: i64): void {
+    if (this.token == Token.And) {
+      while (this.accept(Token.And)) this.operatorType()
+      this.close(Kind.Intersection, 0, start, first)
+    }
+    if (this.token != Token.Or) return
+    while (this.accept(Token.Or)) this.intersection()
+    this.close(Kind.Union, 0, start, first)
+  }
+  mut intersection(): void {
+    const start = this.start
+    const first = this.here()
+    const leading = this.accept(Token.And)
+    this.operatorType()
+    if (this.token != Token.And && !leading) return
+    while (this.accept(Token.And)) this.operatorType()
+    this.close(Kind.Intersection, 0, start, first)
+  }
+
+  mut operatorType(): void {
+    const start = this.start
+    const first = this.here()
+    const token = this.token
+    switch (token) {
+      case Token.Keyof: case Token.Unique: case Token.Readonly:
+        if (!this.deeper()) return
+        this.next()
+        this.operatorType()
+        this.close(Kind.TypeOperator, token as u8, start, first)
+        this.depth -= 1
+      case Token.Infer:
+        this.next()
+        this.inferred()
+        this.close(Kind.InferType, 0, start, first)
+      default: this.postfixType()
+    }
+  }
+
+  /// The parameter behind `infer`. A `?` behind its `extends` shows that this belongs to a condition.
+  mut inferred(): void {
+    const start = this.start
+    const first = this.here()
+    this.name()
+    const guess = this.guess(Guess.Constraint)
+    if (this.token == Token.Extends && !this.guesses.has(guess)) {
+      const mark = this.mark()
+      const limits = this.limits
+      this.next()
+      this.limits |= NO_CONDITIONAL
+      this.type()
+      this.limits = limits
+      if (this.tree.problem == null && ((limits & NO_CONDITIONAL) != 0 || this.token != Token.Question)) return this.close(Kind.TypeParameter, HAS_CONSTRAINT, start, first)
+      this.guesses.set(guess, false)
+      this.back(mark)
+    }
+    this.close(Kind.TypeParameter, 0, start, first)
+  }
+
+  mut postfixType(): void {
+    const start = this.start
+    const first = this.here()
+    this.primaryType()
+    while ((this.token == Token.OpenBracket || this.token == Token.Bang || this.token == Token.Question) && !this.newLine()) {
+      if (this.token == Token.OpenBracket) {
+        const limits = this.limits
+        this.next()
+        if (this.accept(Token.CloseBracket)) { this.close(Kind.ArrayType, 0, start, first); continue }
+        this.limits = 0
+        if (!this.startsType()) return this.fail("expected `]`", this.start)
+        this.type()
+        this.limits = limits
+        this.expect(Token.CloseBracket, "expected `]`")
+        this.close(Kind.IndexedAccess, 0, start, first)
+      } else if (this.token == Token.Bang) {
+        this.next()
+        this.close(Kind.JsDocNonNull, 0, start, first)
+      } else if (this.token == Token.Question) {
+        // Otherwise it belongs to a condition.
+        const mark = this.mark()
+        this.next()
+        const isCondition = this.startsType()
+        this.back(mark)
+        if (isCondition) return
+        this.next()
+        this.close(Kind.JsDocNullable, 0, start, first)
+      } else return
+    }
+  }
+  mut startsType(): bool {
+    switch (this.token) {
+      case Token.OpenBrace: case Token.OpenBracket: case Token.OpenParen: case Token.Less: case Token.Or: case Token.And:
+      case Token.Number: case Token.BigInt: case Token.String: case Token.Template: case Token.TemplateHead: case Token.Minus:
+      case Token.New: case Token.This: case Token.Null: case Token.Void: case Token.True: case Token.False: case Token.Typeof:
+      case Token.Star: case Token.Question: case Token.Bang: case Token.Dots: case Token.Import: case Token.Function: return true
+      default: return this.token >= Token.EscapedName && this.token <= Token.Await
+    }
+  }
+
+  mut primaryType(): void {
+    const start = this.start
+    const first = this.here()
+    const token = this.token
+    switch (token) {
+      case Token.Name: this.typeReference()
+      case Token.Any: case Token.BigIntType: case Token.Boolean: case Token.Never: case Token.NumberType: case Token.Object:
+      case Token.StringType: case Token.Symbol: case Token.Undefined: case Token.Unknown:
+        this.leaf(Kind.KeywordType, token as u8)
+        // As in `string.a`, which is the name of something else.
+        if (this.token == Token.Dot) { this.becomesName(first); this.qualified(start, first); this.referenceRest(start, first) }
+      case Token.Void: case Token.Null: this.leaf(Kind.KeywordType, token as u8)
+      case Token.This:
+        this.leaf(Kind.ThisType)
+        if (this.token == Token.Is && !this.newLine()) this.predicateIs(0, start, first)
+      case Token.String: case Token.Number: case Token.BigInt: case Token.True: case Token.False:
+        this.leaf(token == Token.String ? Kind.String : token == Token.Number ? Kind.Number : token == Token.BigInt ? Kind.BigInt : token == Token.True ? Kind.True : Kind.False)
+        this.close(Kind.LiteralType, 0, start, first)
+      case Token.Minus:
+        this.next()
+        if (this.token != Token.Number && this.token != Token.BigInt) return this.fail("expected a number", this.start)
+        this.leaf(this.token == Token.Number ? Kind.Number : Kind.BigInt)
+        this.close(Kind.Unary, Token.Minus as u8, start, first)
+        this.close(Kind.LiteralType, 0, start, first)
+      case Token.OpenParen:
+        const limits = this.limits
+        this.limits = 0
+        this.next()
+        this.type()
+        this.limits = limits
+        this.expect(Token.CloseParen, "expected `)`")
+        this.close(Kind.ParenType, 0, start, first)
+      case Token.OpenBrace:
+        if (this.isMappedType()) this.mappedType()
+        else this.members(Kind.TypeLiteral)
+      case Token.OpenBracket: this.tuple()
+      case Token.Typeof:
+        this.next()
+        if (this.token == Token.Import) this.importType()
+        else {
+          this.entityName(true)
+          if (this.token == Token.Less && !this.newLine()) this.typeArguments()
+        }
+        this.close(Kind.TypeQuery, 0, start, first)
+      case Token.Import: this.importType()
+      case Token.Template: this.templateType()
+      case Token.TemplateHead: this.templateType()
+      case Token.Question:
+        this.next()
+        if (this.startsType()) { this.type(); this.close(Kind.JsDocNullable, PREFIX, start, first) }
+        else this.close(Kind.JsDocUnknown, 0, start, first)
+      case Token.Bang:
+        if (!this.deeper()) return
+        this.next()
+        this.primaryType()
+        this.close(Kind.JsDocNonNull, PREFIX, start, first)
+        this.depth -= 1
+      case Token.Asserts:
+        if (!this.predicate()) this.typeReference()
+      default:
+        // As TypeScript does, take reserved words here as well.
+        if (token >= Token.EscapedName) this.typeReference()
+        else this.fail("expected a type", this.start)
+    }
+  }
+
+  mut typeReference(): void {
+    const start = this.start
+    const first = this.here()
+    this.entityName(false)
+    this.referenceRest(start, first)
+  }
+  mut referenceRest(start: i64, first: i64): void {
+    if ((this.token == Token.Less || this.token == Token.ShiftLeft) && !this.newLine()) this.typeArguments()
+    this.close(Kind.TypeReference, 0, start, first)
+  }
+
+  /// `a.b.c`.
+  mut entityName(canBeThis: bool): void {
+    const start = this.start
+    const first = this.here()
+    if (canBeThis && this.token == Token.This) this.leaf(Kind.This)
+    else this.anyName()
+    if (this.token == Token.Dot) this.qualified(start, first)
+  }
+  mut qualified(start: i64, first: i64): void {
+    while (this.accept(Token.Dot)) {
+      this.member()
+      this.close(Kind.QualifiedName, 0, start, first)
+    }
+  }
+  /// Takes the word of a keyword type for a name.
+  mut becomesName(node: i64): void {
+    this.tree.nodes[node].kind = Kind.Name
+    this.tree.nodes[node].flags = 0
+  }
+
+  mut templateType(): void {
+    const start = this.start
+    const first = this.here()
+    if (this.token == Token.Template) {
+      this.template(false)
+      return this.close(Kind.LiteralType, 0, start, first)
+    }
+    const limits = this.limits
+    this.limits = 0
+    while (true) {
+      const last = this.token == Token.TemplateTail
+      if (this.badEscape >= 0) return this.fail("this escape means nothing", this.badEscape)
+      this.tree.add(Kind.TemplateElement, last ? TAIL : 0, this.start + 1, last ? this.end - 1 : this.end - 2, this.here())
+      this.next()
+      if (last) break
+      this.type()
+      if (this.token != Token.CloseBrace) return this.fail("expected `}`", this.start)
+      this.scanTemplate(this.start)
+      if (this.token == Token.End) return
+    }
+    this.limits = limits
+    this.close(Kind.TemplateType, 0, start, first)
+  }
+
+  mut importType(): void {
+    const start = this.start
+    const first = this.here()
+    let flags: u8 = 0
+    this.next()
+    this.expect(Token.OpenParen, "expected `(`")
+    if (this.token != Token.String) return this.fail("expected a string", this.start)
+    this.leaf(Kind.String)
+    if (this.accept(Token.Comma) && this.token != Token.CloseParen) {
+      if (this.token != Token.OpenBrace) return this.fail("expected `{`", this.start)
+      const mark = this.mark()
+      this.next()
+      if (this.token != Token.With && this.tree.text.slice(this.start, this.end) != "assert") return this.fail("expected `with`", this.start)
+      this.back(mark)
+      this.object()
+      flags = HAS_OPTIONS
+      this.accept(Token.Comma)
+    }
+    this.expect(Token.CloseParen, "expected `)`")
+    if (this.accept(Token.Dot)) {
+      const nameStart = this.start
+      const nameFirst = this.here()
+      this.anyName()
+      while (this.accept(Token.Dot)) {
+        this.anyName()
+        this.close(Kind.QualifiedName, 0, nameStart, nameFirst)
+      }
+    }
+    if ((this.token == Token.Less || this.token == Token.ShiftLeft) && !this.newLine()) this.typeArguments()
+    this.close(Kind.ImportType, flags, start, first)
+  }
+
+  mut tuple(): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    this.limits = 0
+    this.next()
+    while (this.token != Token.CloseBracket && this.token != Token.End) {
+      const partStart = this.start
+      const partFirst = this.here()
+      const isRest = this.accept(Token.Dots)
+      const innerStart = this.start
+      if (this.isTupleName()) {
+        this.anyName()
+        const optional = this.accept(Token.Question)
+        this.expect(Token.Colon, "expected `:`")
+        this.type()
+        this.close(Kind.TupleMember, optional ? OPTIONAL : 0, innerStart, partFirst)
+      } else {
+        this.type()
+        // `T?` was taken for the nullable type of JSDoc, which looks the same.
+        const node = this.here() - 1
+        if (this.tree.problem == null && this.tree.kind(node) == Kind.JsDocNullable && !this.tree.has(node, PREFIX) && !isRest) this.tree.nodes[node].kind = Kind.OptionalType
+        else if (this.token == Token.Question) { this.next(); this.close(Kind.OptionalType, 0, partStart, partFirst) }
+      }
+      if (isRest) this.close(Kind.RestType, 0, partStart, partFirst)
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.limits = limits
+    this.expect(Token.CloseBracket, "expected `,` or `]`")
+    this.close(Kind.TupleType, 0, start, first)
+  }
+  /// `a: T` or `a?: T`.
+  mut isTupleName(): bool {
+    if (this.token < Token.EscapedWord) return false
+    const mark = this.mark()
+    this.next()
+    if (this.token == Token.Question) this.next()
+    const found = this.token == Token.Colon
+    this.back(mark)
+    return found
+  }
+
+  /// `{ readonly [K in T as U]?: V }`.
+  mut isMappedType(): bool {
+    const mark = this.mark()
+    this.next()
+    let found = false
+    if (this.token == Token.Plus || this.token == Token.Minus) {
+      this.next()
+      found = this.token == Token.Readonly
+    } else {
+      if (this.token == Token.Readonly) this.next()
+      if (this.token == Token.OpenBracket) {
+        this.next()
+        const isName = this.token >= Token.EscapedName && this.token <= Token.Await
+        this.next()
+        found = isName && this.token == Token.In
+      }
+    }
+    this.back(mark)
+    return found
+  }
+  mut mappedType(): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    let flags: u8 = 0
+    this.limits = 0
+    this.next()
+    if (this.token == Token.Plus || this.token == Token.Minus) {
+      flags = this.token == Token.Plus ? READONLY_PLUS : READONLY_MINUS
+      this.next()
+      this.next()
+    } else if (this.accept(Token.Readonly)) flags = READONLY_PLAIN
+    this.expect(Token.OpenBracket, "expected `[`")
+    this.name()
+    this.expect(Token.In, "expected `in`")
+    this.type()
+    if (this.accept(Token.As)) { flags |= HAS_NAME; this.type() }
+    this.expect(Token.CloseBracket, "expected `]`")
+    if (this.token == Token.Plus || this.token == Token.Minus) {
+      flags |= this.token == Token.Plus ? OPTIONAL_PLUS : OPTIONAL_MINUS
+      this.next()
+      this.expect(Token.Question, "expected `?`")
+    } else if (this.accept(Token.Question)) flags |= OPTIONAL_PLAIN
+    if (this.accept(Token.Colon)) { flags |= HAS_VALUE; this.type() }
+    this.limits = limits
+    if (!this.accept(Token.Comma)) this.semicolon()
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(Kind.MappedType, flags, start, first)
+  }
+
+  /// What is in the braces of an interface or of a type.
+  mut members(kind: Kind): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    if (!this.deeper()) return
+    this.limits = 0
+    this.expect(Token.OpenBrace, "expected `{`")
+    while (this.token != Token.CloseBrace && this.token != Token.End) this.signature()
+    this.limits = limits
+    this.expect(Token.CloseBrace, "expected `}`")
+    this.close(kind, 0, start, first)
+    this.depth -= 1
+  }
+  mut endSignature(): void { if (!this.accept(Token.Comma)) this.semicolon() }
+
+  mut signature(): void {
+    const start = this.start
+    const first = this.here()
+    if (this.token == Token.OpenParen || this.token == Token.Less) return this.callSignature(Kind.CallSignature, start, first)
+    if (this.token == Token.New) {
+      const next = this.peek()
+      if (next == Token.OpenParen || next == Token.Less) { this.next(); return this.callSignature(Kind.ConstructSignature, start, first) }
+    }
+    let flags: u8 = 0
+    while (this.token == Token.Readonly || this.token == Token.Get || this.token == Token.Set) {
+      const word = this.token
+      const mark = this.mark()
+      this.next()
+      const next = this.token
+      const isName = next < Token.EscapedWord && next != Token.OpenBracket && next != Token.String && next != Token.Number && next != Token.BigInt
+      if (isName || word == Token.Readonly && this.newLine()) { this.back(mark); break }
+      if (word == Token.Readonly) { flags = READONLY_MEMBER; continue }
+      flags |= word == Token.Get ? GET : SET
+      break
+    }
+    if (this.token == Token.OpenBracket && this.isIndexSignature()) return this.indexSignature(flags, start, first)
+    if (this.token == Token.PrivateName) this.privateName()
+    else flags |= this.key()
+    if (this.accept(Token.Question)) flags |= OPTIONAL
+    if (this.token == Token.OpenParen || this.token == Token.Less) return this.callSignature(Kind.MethodSignature, start, first, flags)
+    if ((flags & 3) != 0) return this.fail("expected `(`", this.start)
+    if (this.token == Token.Colon) this.annotation(false)
+    this.endSignature()
+    this.close(Kind.PropertySignature, flags, start, first)
+  }
+
+  mut callSignature(kind: Kind, start: i64, first: i64, flags: u8 = 0): void {
+    if (this.token == Token.Less) this.typeParameters()
+    this.parameters()
+    if (this.token == Token.Colon) this.annotation(true)
+    this.endSignature()
+    this.close(kind, flags, start, first)
+  }
+
+  /// `[a: string]` and not a name that is worked out.
+  mut isIndexSignature(): bool {
+    const mark = this.mark()
+    this.next()
+    let found = false
+    if (this.token == Token.Dots || this.token == Token.CloseBracket) found = true
+    else if (this.token >= Token.EscapedName && this.token <= Token.Await) {
+      this.next()
+      if (this.token == Token.Colon || this.token == Token.Comma) found = true
+      else if (this.token == Token.Question) {
+        this.next()
+        found = this.token == Token.Colon || this.token == Token.Comma || this.token == Token.CloseBracket
+      }
+    }
+    this.back(mark)
+    return found
+  }
+  mut indexSignature(flags: u8, start: i64, first: i64): void {
+    this.next()
+    while (this.token != Token.End) {
+      this.parameter()
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.expect(Token.CloseBracket, "expected `]`")
+    if (this.token == Token.Colon) this.annotation(false)
+    this.endSignature()
+    this.close(Kind.IndexSignature, flags, start, first)
+  }
+
+  mut typeParameters(): void {
+    const start = this.start
+    const first = this.here()
+    this.next()
+    while (this.token != Token.End && this.byteAt(this.start) != ">") {
+      this.typeParameter()
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    if (this.here() == first) return this.fail("expected a name", this.start)
+    this.closeAngle()
+    this.close(Kind.TypeParameters, 0, start, first)
+  }
+  mut typeParameter(): void {
+    const start = this.start
+    const first = this.here()
+    let flags: u8 = 0
+    while (this.token == Token.Const || this.token == Token.In || this.token == Token.Out) {
+      if (this.token == Token.Out) {
+        const next = this.peek()
+        if (next < Token.EscapedName || next == Token.Extends) break
+      }
+      const flag = this.token == Token.Const ? CONST_PARAMETER : this.token == Token.In ? IN : OUT
+      if ((flags & flag) != 0) return this.fail("this is there twice", this.start)
+      if (flag == IN && (flags & OUT) != 0) return this.fail("`in` has to be in front of `out`", this.start)
+      flags |= flag
+      this.next()
+    }
+    this.name()
+    if (this.accept(Token.Extends)) { flags |= HAS_CONSTRAINT; this.type() }
+    if (this.accept(Token.Assign)) { flags |= HAS_DEFAULT; this.type() }
+    this.close(Kind.TypeParameter, flags, start, first)
+  }
+
+  mut typeArguments(): void {
+    const start = this.start
+    const first = this.here()
+    const limits = this.limits
+    if (this.token == Token.ShiftLeft) this.split(Token.Less)
+    this.limits = 0
+    this.next()
+    while (this.token != Token.End) {
+      this.type()
+      if (this.token != Token.Comma) break
+      this.next()
+    }
+    this.limits = limits
+    this.closeAngle()
+    this.close(Kind.TypeArguments, 0, start, first)
+  }
+}
+
+/// Which of the modifiers of TypeScript this word is, or 0.
+function modifierOf(token: Token): u8 {
+  switch (token) {
+    case Token.Public: return PUBLIC
+    case Token.Private: return PRIVATE
+    case Token.Protected: return PROTECTED
+    case Token.Override: return OVERRIDE
+    case Token.Readonly: return READONLY
+    case Token.Declare: return DECLARED
+    case Token.Abstract: return ABSTRACT_MEMBER
+    default: return 0
+  }
+}
+
+/// Modifiers have to be in this order.
+function rankOf(token: Token): i64 {
+  switch (token) {
+    case Token.Public: case Token.Private: case Token.Protected: return 1
+    case Token.Static: case Token.Abstract: return 2
+    case Token.Override: return 3
+    case Token.Readonly: case Token.Async: case Token.Accessor: return 4
+    default: return 0
+  }
+}
+
+/// Whether a string has no half of a character that takes two units in UTF-16.
+function isWellFormed(source: string): bool {
+  let at = 0
+  let high = false
+  while (at < source.length) {
+    let point = 0
+    if (source[at] == "\\") {
+      const escape = escapeAt(source, at)
+      point = escape.point
+      at = escape.end
+    } else at += 1
+    const low = point >= 0xdc00 && point <= 0xdfff
+    if (high != low) return false
+    high = point >= 0xd800 && point <= 0xdbff
+  }
+  return !high
+}
+
+function isWord(token: Token): bool { return token >= Token.EscapedName }
+
+/// Whether `let` in front of this declares something.
+function startsName(token: Token): bool {
+  return token >= Token.EscapedWord && token <= Token.Await || token == Token.OpenBracket || token == Token.OpenBrace
+}

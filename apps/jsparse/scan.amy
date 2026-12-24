@@ -1,0 +1,650 @@
+//! Splits a text into tokens, one at a time and only when the parser asks for the next one, since what a `/`, a `}` or a
+//! `<` starts depends on what is around it.
+//!
+//! Where words end is known for the next 8 KiB at once, as one bit for each byte. So the processor need not guess the length
+//! of each, which it often gets wrong. Yuku does the same for 64 bytes.
+import { canBeName, escapeAt, hexValue, isDigit, isHex, isLineBreak, isPlainPart, isSpace, sizeOfCharacter, unescaped } from "./characters"
+import { FACTOR, starts, words } from "./tables"
+import { Token } from "./token"
+import { Kind, Tree } from "./tree"
+
+extern function malloc(size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>
+extern function amy_trailingZeros(n: u64): i64
+/// Which of the 64 bytes at `text` are this one, as a bit for each.
+extern function amy_same(text: Ptr<u8>, byte: u8): u64
+/// Which of them are one of these four after setting `bits`. The last hexadecimal digits of the four have to be different.
+extern function amy_marks(text: Ptr<u8>, bits: u8, a: u8, b: u8, c: u8, d: u8): u64
+/// Which of them are a letter or digit of ASCII, `_` or `$`.
+extern function amy_words(text: Ptr<u8>): u64
+/// Which of them are `a` with a `b` at the same place of `two`.
+extern function amy_matches(one: Ptr<u8>, two: Ptr<u8>, a: u8, b: u8): u64
+
+/// How many bytes are looked at together.
+const WINDOW = 8192
+/// How many more can be read behind them, so that nobody has to ask for every byte.
+const AHEAD = 192
+
+/// What is kept of a word with a certain length to find it in `words`: up to eight bytes, and up to three more. Words that
+/// are longer than all of those lose everything.
+struct Mask { low: u64, high: u32 }
+const masks: Mask[] = [
+  { low: 0, high: 0 }, { low: 0xff, high: 0 }, { low: 0xffff, high: 0 }, { low: 0xffffff, high: 0 },
+  { low: 0xffffffff, high: 0 }, { low: 0xffffffffff, high: 0 }, { low: 0xffffffffffff, high: 0 },
+  { low: 0xffffffffffffff, high: 0 }, { low: 0xffffffffffffffff, high: 0 }, { low: 0xffffffffffffffff, high: 0xff },
+  { low: 0xffffffffffffffff, high: 0xffff }, { low: 0xffffffffffffffff, high: 0xffffff }, { low: 0, high: 0 }
+]
+
+/// `in` ends an expression, as in `for (a in b)`.
+export const NO_IN: u8 = 1
+/// This is what comes behind the `?` of a condition, so a `:` belongs to that.
+export const BEFORE_COLON: u8 = 2
+/// `extends` ends a type.
+export const NO_CONDITIONAL: u8 = 4
+
+export enum Language { JavaScript, Jsx, TypeScript, Tsx, Declarations }
+
+/// What a text is. `Either` is a module if it imports or exports something, as TypeScript sees it.
+export enum Goal { Script, Module, Either }
+
+/// A place to come back to.
+export struct Mark { start: i64, end: i64, before: i64, token: Token, nodes: i64, comments: i64, shorthands: i64 }
+
+export struct Parser {
+  tree: Tree
+  /// The text, and its last part with zeros behind it. `from` is one of them, moved so that positions are the same in both.
+  text: Ptr<u8>
+  tail: Ptr<u8>
+  from: Ptr<u8>
+  size: i64
+  /// Where the window starts, and which of its bytes can be part of a word.
+  base: i64
+  parts: Ptr<u8>
+
+  /// The token that comes next, and where the one before it ended.
+  token: Token
+  start: i64
+  end: i64
+  before: i64
+  /// Where the last template has an escape that means nothing, or -1.
+  badEscape: i64
+
+  typescript: bool
+  jsx: bool
+  module: bool
+  goal: Goal
+  /// Whether something shows that this is a module.
+  imports: bool
+  /// Whether something was read as only a script can have it: `await` as a name, or `<!--` as a comment.
+  onlyScript: bool
+  /// Whether this is part of a block, which cannot import or export anything.
+  inside: bool
+  /// Nothing here has a value: a file with declarations, or something behind `declare`.
+  ambient: bool
+  /// What cannot be here because of something around it: NO_IN, BEFORE_COLON, NO_CONDITIONAL.
+  limits: u8
+  /// Whether these two are words with a meaning.
+  await: bool
+  yield: bool
+  /// How many `{ a = 1 }` there are that have not turned out to be patterns.
+  shorthands: i64
+  depth: i64
+  /// What came out where the parser had to go back, so that it knows when it comes there again. See `Guess`.
+  guesses: Map<i64, bool>
+
+  /// Goes to the next token.
+  mut next() {
+    this.before = this.end
+    this.scan(this.end)
+  }
+
+  mut scan(from: i64) {
+    let at = from
+    while (true) {
+      if ((at - this.base) as u64 >= WINDOW) this.fill(at)
+      unsafe {
+        const text = this.from
+        let byte = text[at]
+        if (byte == " ") { at += 1; byte = text[at] }
+        const kind = starts[byte as i64]
+        if (kind == Token.Name) return this.word(at)
+        if (kind <= Token.Tilde) {
+          this.start = at
+          this.end = at + 1
+          this.token = kind
+          return
+        }
+        if (kind == Token.Space) {
+          // Most often a new line and a few spaces. Eight bytes at once are cheaper than 64.
+          let next: u64 = 0
+          memcpy(__address(next) as Ptr<u8>, __address(text[at + 1]), 8)
+          const spaces = amy_trailingZeros(next ^ 0x2020202020202020) >> 3
+          at += 1 + spaces
+          if (spaces == 8) at = this.skip(at)
+          continue
+        }
+      }
+      at = this.other(at)
+      if (at < 0) return
+    }
+  }
+
+  /// Looks at the next part of the text.
+  mut fill(at: i64) {
+    __rarely()
+    const base = at & ~63
+    const left = this.size - base
+    this.base = base
+    unsafe {
+      this.from = this.text
+      if (left < WINDOW + AHEAD) {
+        if (left > 0) memcpy(this.tail, __address(this.text[base]), left)
+        memset(__address(this.tail[left]), 0, WINDOW + AHEAD - left)
+        this.from = __address(this.tail[-base])
+      }
+      const blocks = left < WINDOW ? left / 64 + 2 : WINDOW / 64 + 1
+      const parts = this.parts as Ptr<u64>
+      for (let i = 0; i < blocks; i++) parts[i] = amy_words(__address(this.from[base + i * 64]))
+      parts[blocks] = 0
+    }
+  }
+
+  /// The address of the byte at `at`. The next 64 can be read as well.
+  mut ahead(at: i64): Ptr<u8> {
+    if ((at - this.base) as u64 >= WINDOW) this.fill(at)
+    unsafe { return __address(this.from[at]) }
+  }
+
+  /// The byte at `at`, or 0 behind the end.
+  byteAt(at: i64): u8 { unsafe { return at < this.size ? this.text[at] : 0 } }
+
+  /// Where the next byte is that is no space.
+  mut skip(from: i64): i64 {
+    __noInline()
+    let at = from
+    while (true) unsafe {
+      const others = ~amy_marks(this.ahead(at), 0, " ", "\t", "\n", "\r")
+      if (others != 0) return at + amy_trailingZeros(others)
+      at += 64
+    }
+  }
+
+  /// How many bytes from here on can be part of a word. More than 56 are not counted.
+  lengthAt(at: i64): i64 {
+    const place = at - this.base
+    let bits: u64 = 0
+    unsafe {
+      memcpy(__address(bits) as Ptr<u8>, __address(this.parts[place >> 3]), 8)
+      return amy_trailingZeros(~(bits >> (place & 7) as u64))
+    }
+  }
+
+  mut word(at: i64) {
+    const length = this.lengthAt(at)
+    unsafe {
+      const after = this.from[at + length]
+      if (length > 56 || after >= 128 || after == "\\") return this.longWord(at)
+      let low: u64 = 0
+      let high: u32 = 0
+      memcpy(__address(low) as Ptr<u8>, __address(this.from[at]), 8)
+      memcpy(__address(high) as Ptr<u8>, __address(this.from[at + 8]), 4)
+      const mask = masks[length < 12 ? length : 12]
+      low &= mask.low
+      high &= mask.high
+      const word = words[((low + high) * FACTOR >> 55) as i64]
+      this.start = at
+      this.end = at + length
+      this.token = word.low == low && word.high == (high | (length as u32) << 24) ? word.token : Token.Name
+    }
+  }
+
+  /// A word with an escape, a character that is not ASCII, or many bytes. Other characters than those of a name end it.
+  mut longWord(from: i64) {
+    __noInline()
+    const end = this.nameEnd(from)
+    this.start = from
+    if (end < 0) return
+    this.end = end
+    this.token = Token.Name
+    let escaped = false
+    for (let at = from; at < end; at++) if (this.byteAt(at) == "\\") escaped = true
+    if (escaped) this.token = Token.EscapedName
+    // No word that means something is longer.
+    if (!escaped && end - from > 11) return
+    const name = this.tree.text.slice(from, end)
+    const plain = escaped ? unescaped(name) : name
+    for (const word of words) {
+      if (!isWord(plain, word.low, word.high)) continue
+      if (!escaped) this.token = word.token
+      else if (word.token >= Token.Break) this.token = Token.EscapedWord
+    }
+  }
+
+  /// Where the name that starts here ends, or -1 after an error.
+  mut nameEnd(from: i64): i64 {
+    let at = from
+    if (!isDigit(this.byteAt(from))) while (at - this.base < WINDOW) {
+      // Up to 57 are known for sure.
+      const length = this.lengthAt(at)
+      at += length < 56 ? length : 56
+      if (length <= 56) break
+    }
+    while (true) {
+      const byte = this.byteAt(at)
+      if (isPlainPart(byte) && (at > from || !isDigit(byte))) { at += 1; continue }
+      if (byte != "\\" && byte < 128) break
+      let next = at + sizeOfCharacter(byte)
+      let point: u32 = 0
+      if (byte == "\\") {
+        next = this.byteAt(at + 1) == "u" ? this.escapeEnd(at) : -1
+        if (next < 0) { this.fail("this is no escape that a name can have", at); return -1 }
+        point = escapeAt(this.tree.text, at).point as u32
+      } else point = this.pointAt(at)
+      if (!canBeName(point, at > from)) {
+        if (byte != "\\" && at > from) break
+        this.fail("this character cannot be in a name", at)
+        return -1
+      }
+      at = next
+    }
+    if (at == from) { this.fail("expected a name", at); return -1 }
+    return at
+  }
+
+  /// The character that starts here. Text that is no UTF-8 gives one that nothing allows.
+  pointAt(at: i64): u32 {
+    const size = sizeOfCharacter(this.byteAt(at))
+    if (size == 1) return this.byteAt(at) < 128 ? this.byteAt(at) as u32 : 0xffffffff
+    let point = this.byteAt(at) as u32 & (0x7f >> size as u32)
+    for (let i = 1; i < size; i++) {
+      const byte = this.byteAt(at + i)
+      if ((byte & 0xc0) != 0x80) return 0xffffffff
+      point = point << 6 | (byte & 0x3f) as u32
+    }
+    return point
+  }
+
+  /// Everything that takes more than one look. Returns where to go on behind a comment, or -1 if there is a token.
+  mut other(at: i64): i64 {
+    const first = this.byteAt(at)
+    const second = this.byteAt(at + 1)
+    const third = this.byteAt(at + 2)
+    switch (first) {
+      case "\"": case "'": return this.string(at, first)
+      case ".":
+        if (isDigit(second)) return this.number(at)
+        return second == "." && third == "." ? this.set(at, 3, Token.Dots) : this.set(at, 1, Token.Dot)
+      case "=":
+        if (second == "=") return third == "=" ? this.set(at, 3, Token.Same) : this.set(at, 2, Token.Equal)
+        return second == ">" ? this.set(at, 2, Token.Arrow) : this.set(at, 1, Token.Assign)
+      case "!":
+        if (second != "=") return this.set(at, 1, Token.Bang)
+        return third == "=" ? this.set(at, 3, Token.NotSame) : this.set(at, 2, Token.NotEqual)
+      case "`": return this.scanTemplate(at)
+      case "/":
+        if (second == "/") return this.lineComment(at)
+        if (second == "*") return this.blockComment(at)
+        return second == "=" ? this.set(at, 2, Token.SlashAssign) : this.set(at, 1, Token.Slash)
+      case "&":
+        if (second == "&") return third == "=" ? this.set(at, 3, Token.BothAssign) : this.set(at, 2, Token.Both)
+        return second == "=" ? this.set(at, 2, Token.AndAssign) : this.set(at, 1, Token.And)
+      case "|":
+        if (second == "|") return third == "=" ? this.set(at, 3, Token.EitherAssign) : this.set(at, 2, Token.Either)
+        return second == "=" ? this.set(at, 2, Token.OrAssign) : this.set(at, 1, Token.Or)
+      case "?":
+        if (second == "?") return third == "=" ? this.set(at, 3, Token.CoalesceAssign) : this.set(at, 2, Token.Coalesce)
+        return second == "." && !isDigit(third) ? this.set(at, 2, Token.QuestionDot) : this.set(at, 1, Token.Question)
+      case "+":
+        if (second == "+") return this.set(at, 2, Token.PlusPlus)
+        return second == "=" ? this.set(at, 2, Token.PlusAssign) : this.set(at, 1, Token.Plus)
+      case "-":
+        if (second == "-") {
+          if (third == ">" && !this.module && !this.typescript && this.startsLine(at)) { this.onlyScript = true; return this.lineComment(at) }
+          return this.set(at, 2, Token.MinusMinus)
+        }
+        return second == "=" ? this.set(at, 2, Token.MinusAssign) : this.set(at, 1, Token.Minus)
+      case "<":
+        if (second == "<") return third == "=" ? this.set(at, 3, Token.ShiftLeftAssign) : this.set(at, 2, Token.ShiftLeft)
+        if (second == "!" && third == "-" && this.byteAt(at + 3) == "-" && !this.module && !this.typescript) { this.onlyScript = true; return this.lineComment(at) }
+        return second == "=" ? this.set(at, 2, Token.LessEqual) : this.set(at, 1, Token.Less)
+      case ">":
+        if (second == ">") {
+          if (third == ">") return this.byteAt(at + 3) == "=" ? this.set(at, 4, Token.ShiftRightZeroAssign) : this.set(at, 3, Token.ShiftRightZero)
+          return third == "=" ? this.set(at, 3, Token.ShiftRightAssign) : this.set(at, 2, Token.ShiftRight)
+        }
+        return second == "=" ? this.set(at, 2, Token.GreaterEqual) : this.set(at, 1, Token.Greater)
+      case "*":
+        if (second == "*") return third == "=" ? this.set(at, 3, Token.PowerAssign) : this.set(at, 2, Token.Power)
+        return second == "=" ? this.set(at, 2, Token.StarAssign) : this.set(at, 1, Token.Star)
+      case "%": return second == "=" ? this.set(at, 2, Token.PercentAssign) : this.set(at, 1, Token.Percent)
+      case "^": return second == "=" ? this.set(at, 2, Token.XorAssign) : this.set(at, 1, Token.Xor)
+      case "#":
+        this.start = at
+        const end = this.nameEnd(at + 1)
+        if (end >= 0) this.set(at, end - at, Token.PrivateName)
+        return -1
+      default:
+        if (isDigit(first)) return this.number(at)
+        if (at >= this.size) return this.set(this.size, 0, Token.End)
+        if (first >= 128 && isSpace(this.pointAt(at))) return at + sizeOfCharacter(first)
+        if (first < 128 && first != "\\") { this.start = at; this.fail("this character means nothing here", at); return -1 }
+        this.longWord(at)
+        return -1
+    }
+  }
+
+  mut set(at: i64, size: i64, token: Token): i64 {
+    this.start = at
+    this.end = at + size
+    this.token = token
+    return -1
+  }
+
+  /// Whether there is a line break between the last token and this one, also inside of a comment.
+  newLine(): bool { return this.breaks(this.before, this.start) }
+  breaks(from: i64, to: i64): bool {
+    unsafe {
+      for (let at = from; at < to; at++) {
+        const byte = this.text[at]
+        if (byte == "\n" || byte == "\r" || byte == 0xe2 && isLineBreak(this.pointAt(at))) return true
+      }
+    }
+    return false
+  }
+  /// Only comments and spaces are in front of this on its line.
+  startsLine(at: i64): bool { return this.before == 0 || this.before == 3 && this.tree.text.startsWith("\u{feff}") || this.breaks(this.before, at) }
+
+  mut lineComment(from: i64): i64 {
+    let at = from
+    while (true) unsafe {
+      const found = amy_marks(this.ahead(at), 0, "\n", "\r", 0xe2, 0)
+      if (found == 0) { at += 64; continue }
+      at += amy_trailingZeros(found)
+      if (at >= this.size) { at = this.size; break }
+      const byte = this.byteAt(at)
+      if (byte == "\n" || byte == "\r" || isLineBreak(this.pointAt(at))) break
+      at += 1
+    }
+    this.tree.comments.push({ start: from as u32, end: at as u32 })
+    return at
+  }
+
+  mut blockComment(from: i64): i64 {
+    let at = from + 2
+    while (at < this.size) unsafe {
+      const text = this.ahead(at)
+      const found = amy_matches(text, __address(text[1]), "*", "/")
+      if (found == 0) { at += 64; continue }
+      at += amy_trailingZeros(found) + 2
+      this.tree.comments.push({ start: from as u32, end: at as u32 })
+      return at
+    }
+    this.start = from
+    this.fail("this comment does not end", from)
+    return -1
+  }
+
+  mut string(from: i64, quote: u8): i64 {
+    let at = from + 1
+    while (at < this.size) unsafe {
+      const found = amy_marks(this.ahead(at), 0, quote, "\\", "\n", "\r")
+      if (found == 0) { at += 64; continue }
+      at += amy_trailingZeros(found)
+      const byte = this.byteAt(at)
+      if (byte == quote) return this.set(from, at + 1 - from, Token.String)
+      if (byte != "\\") break
+      const next = this.escapeEnd(at)
+      if (next < 0) { this.start = from; this.fail("this escape means nothing", at); return -1 }
+      at = next
+    }
+    this.start = from
+    this.fail("this string does not end", from)
+    return -1
+  }
+
+  /// Where the escape that starts here ends, or -1 if it is wrong. Those with octal digits are not allowed everywhere.
+  escapeEnd(at: i64): i64 {
+    const byte = this.byteAt(at + 1)
+    if (byte == "x") return isHex(this.byteAt(at + 2)) && isHex(this.byteAt(at + 3)) ? at + 4 : -1
+    if (byte == "\r" && this.byteAt(at + 2) == "\n") return at + 3
+    if (byte != "u") return at + 1 + sizeOfCharacter(byte)
+    let next = at + 2
+    if (this.byteAt(next) != "{") {
+      for (let i = 0; i < 4; i++) if (!isHex(this.byteAt(next + i))) return -1
+      return next + 4
+    }
+    let point = 0
+    next += 1
+    while (isHex(this.byteAt(next))) {
+      point = point * 16 + hexValue(this.byteAt(next)) as i64
+      if (point > 0x10ffff) return -1
+      next += 1
+    }
+    return this.byteAt(next) == "}" && next > at + 3 ? next + 1 : -1
+  }
+
+  /// A template from its start, or from the `}` behind an expression.
+  mut scanTemplate(from: i64): i64 {
+    const isStart = this.byteAt(from) == "`"
+    this.badEscape = -1
+    let at = from + 1
+    while (at < this.size) unsafe {
+      const found = amy_marks(this.ahead(at), 0, "`", "\\", "$", 1)
+      if (found == 0) { at += 64; continue }
+      at += amy_trailingZeros(found)
+      const byte = this.byteAt(at)
+      if (byte == "`") return this.set(from, at + 1 - from, isStart ? Token.Template : Token.TemplateTail)
+      if (byte == "$" && this.byteAt(at + 1) == "{") return this.set(from, at + 2 - from, isStart ? Token.TemplateHead : Token.TemplateMiddle)
+      if (byte != "\\") { at += 1; continue }
+      const next = this.escapeEnd(at)
+      const second = this.byteAt(at + 1)
+      const octal = isDigit(second) && (second != "0" || isDigit(this.byteAt(at + 2)))
+      if ((next < 0 || octal) && this.badEscape < 0) this.badEscape = at
+      at = next < 0 ? at + 2 : next
+    }
+    this.start = from
+    this.fail("this template does not end", from)
+    return -1
+  }
+
+  /// A regular expression, from the `/` that the last token starts with.
+  mut regex() {
+    const from = this.start
+    let at = from + 1
+    let inClass = false
+    while (true) {
+      const byte = this.byteAt(at)
+      if (at >= this.size || byte == "\n" || byte == "\r" || byte == 0xe2 && isLineBreak(this.pointAt(at))) return this.fail("this regular expression does not end", from)
+      if (byte == "/" && !inClass) break
+      if (byte == "[") inClass = true
+      if (byte == "]") inClass = false
+      // Whatever is escaped is looked at in the next round if it is not ASCII.
+      at += byte == "\\" && this.byteAt(at + 1) >= " " && this.byteAt(at + 1) < 128 ? 2 : 1
+    }
+    at += 1
+    const flags = at
+    let seen: u32 = 0
+    while (isPlainPart(this.byteAt(at))) {
+      const flag = "dgimsuvy".indexOf(this.tree.text.slice(at, at + 1))
+      if (flag == null) return this.fail("there is no such flag", at)
+      const bit = 1 << flag as u32
+      if ((seen & bit) != 0) return this.fail("this flag is there twice", at)
+      seen |= bit
+      at += 1
+    }
+    if ((seen & 0x60) == 0x60) return this.fail("a regular expression cannot have both flags `u` and `v`", flags)
+    if (this.byteAt(at) == "\\") return this.fail("a flag cannot be escaped", at)
+    this.set(from, at - from, Token.Regex)
+  }
+
+  mut number(from: i64): i64 {
+    const first = this.byteAt(from)
+    const second = this.byteAt(from + 1) | 32
+    let at = from
+    let token = Token.Number
+    this.start = from
+    if (first == "0" && (second == "x" || second == "o" || second == "b")) {
+      at = this.digits(from + 2, second == "x" ? 16 : second == "o" ? 8 : 2)
+      if (at == from + 2) { this.fail("expected digits", at); return -1 }
+      if (this.byteAt(at) == "n") { at += 1; token = Token.BigInt }
+    } else {
+      // Old octal numbers have no fraction, unless one of their digits shows that they are none.
+      const old = first == "0" && isDigit(second)
+      let octal = old
+      if (old) for (let i = from; isDigit(this.byteAt(i)); i++) if (this.byteAt(i) > "7") octal = false
+      if (first != ".") at = this.digits(from, old ? 0 : 10)
+      if (first == "0" && this.byteAt(from + 1) == "_") this.fail("a separator cannot be here", from + 1)
+      if (this.byteAt(at) == "n" && !old && first != ".") { at += 1; token = Token.BigInt }
+      else if (!octal) {
+        if (this.byteAt(at) == ".") at = this.digits(at + 1, 10)
+        if ((this.byteAt(at) | 32) == "e") {
+          const sign = this.byteAt(at + 1)
+          const digits = sign == "+" || sign == "-" ? at + 2 : at + 1
+          at = this.digits(digits, 10)
+          if (at == digits) { this.fail("expected digits", at); return -1 }
+        }
+      }
+    }
+    if (this.tree.problem != null) return -1
+    const after = this.byteAt(at)
+    if (isPlainPart(after) || after == "\\" || after >= 128 && canBeName(this.pointAt(at), false)) {
+      this.fail("a number cannot be right in front of a name", at)
+      return -1
+    }
+    return this.set(from, at - from, token)
+  }
+
+  /// Where the digits end that start here. With 0 as the base, there cannot be a `_` between them.
+  mut digits(from: i64, base: u8): i64 {
+    let at = from
+    while (true) {
+      const byte = this.byteAt(at)
+      if (byte == "_" && base > 0) {
+        const next = this.byteAt(at + 1)
+        if (at == from || !isHex(next) || hexValue(next) >= base) this.fail("a separator has to be between two digits", at)
+      } else if (!isHex(byte) || hexValue(byte) >= (base == 0 ? 10 : base)) return at
+      at += 1
+    }
+  }
+
+  /// Makes a token shorter that is made of several signs, for `>>` behind types.
+  mut split(token: Token) {
+    this.end = this.start + 1
+    this.token = token
+  }
+
+  /// What is between the tags of JSX: text, or the `<` or `{` that ends it.
+  mut jsxChild() {
+    this.before = this.end
+    const from = this.end
+    const first = this.byteAt(from)
+    if (first == "<") { this.set(from, 1, Token.Less); return }
+    if (first == "{") { this.set(from, 1, Token.OpenBrace); return }
+    let at = from
+    while (at < this.size) unsafe {
+      const found = amy_marks(this.ahead(at), 0, "<", "{", ">", "}") | amy_same(this.ahead(at), "}")
+      if (found == 0) { at += 64; continue }
+      at += amy_trailingZeros(found)
+      const byte = this.byteAt(at)
+      if (byte == "<" || byte == "{") { this.set(from, at - from, Token.JsxText); return }
+      return this.fail(byte == ">" ? "write `{'>'}` for this" : "write `{'}'}` for this", at)
+    }
+    this.start = this.size
+    this.fail("this element does not end", this.size)
+  }
+
+  /// The names of JSX can have a `-`.
+  mut jsxName() {
+    if (this.token < Token.EscapedWord) return
+    if (this.tree.text.slice(this.start, this.end).includes("\\")) return this.fail("a name in JSX has no escapes", this.start)
+    while (this.byteAt(this.end) == "-") {
+      this.end += 1
+      if (!isPlainPart(this.byteAt(this.end)) && this.byteAt(this.end) < 128) continue
+      while (isPlainPart(this.byteAt(this.end))) this.end += 1
+    }
+    this.token = Token.Name
+  }
+
+  /// The value of an attribute of JSX. Its strings have no escapes.
+  mut jsxValue() {
+    let start = this.skip(this.end)
+    while (start > 0 && this.byteAt(start) == "/" && (this.byteAt(start + 1) == "/" || this.byteAt(start + 1) == "*")) {
+      start = this.other(start)
+      if (start > 0) start = this.skip(start)
+    }
+    if (start < 0) return
+    const quote = this.byteAt(start)
+    if (quote != "\"" && quote != "'") return this.next()
+    let at = start + 1
+    while (at < this.size && this.byteAt(at) != quote) at += 1
+    if (at == this.size) return this.fail("this string does not end", start)
+    this.before = this.end
+    this.set(start, at + 1 - start, Token.String)
+  }
+
+  /// Stops at the first error: everything behind it is taken as the end of the text, so that all functions return soon.
+  mut fail(message: string, at: i64) {
+    __rarely()
+    if (this.tree.problem == null) this.tree.problem = { message, at }
+    this.token = Token.End
+    this.start = this.size
+    this.end = this.size
+  }
+
+  mark(): Mark {
+    return {
+      start: this.start, end: this.end, before: this.before, token: this.token, nodes: this.tree.nodes.length,
+      comments: this.tree.comments.length, shorthands: this.shorthands
+    }
+  }
+  mut back(mark: Mark) {
+    this.start = mark.start
+    this.end = mark.end
+    this.before = mark.before
+    this.token = mark.token
+    this.shorthands = mark.shorthands
+    this.tree.problem = null
+    this.tree.cut(mark.nodes)
+    while (this.tree.comments.length > mark.comments) this.tree.comments.pop()
+  }
+}
+
+/// Gives the tree back.
+export function finish(own parser: Parser): Tree {
+  unsafe { free(parser.tail) }
+  return parser.tree
+}
+
+/// Takes over the memory that the tree has, for the text that is in it.
+export function startParser(own tree: Tree, language: Language, goal: Goal): Parser {
+  tree.nodes.clear()
+  tree.long.clear()
+  tree.comments.clear()
+  tree.problem = null
+  const size = tree.text.length
+  tree.nodes.reserve(size / 3 + 16)
+  unsafe {
+    const tail = malloc(WINDOW + AHEAD + WINDOW / 8 + 32)
+    let text = tail
+    if (size > 0) text = __address(tree.text.bytes()[0])
+    const declarations = language == Language.Declarations
+    return {
+      tree, text, tail, from: tail, size, base: -1 << 40, parts: __address(tail[WINDOW + AHEAD]), token: Token.End, start: 0, end: 0,
+      before: 0, badEscape: -1, typescript: language >= Language.TypeScript,
+      jsx: language == Language.Jsx || language == Language.Tsx, module: goal == Goal.Module, goal, imports: false, onlyScript: false, inside: false, ambient: declarations, limits: 0,
+      await: goal == Goal.Module, yield: false,
+      shorthands: 0, depth: 0, guesses: new Map()
+    }
+  }
+}
+
+function isWord(name: string, low: u64, high: u32): bool {
+  if (name.length != (high >> 24) as i64) return false
+  for (let i = 0; i < name.length; i++) {
+    const byte = i < 8 ? low >> (i * 8) as u64 & 255 : (high >> ((i - 8) * 8) as u32 & 255) as u64
+    if (name[i] as u64 != byte) return false
+  }
+  return true
+}

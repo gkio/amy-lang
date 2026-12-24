@@ -1,0 +1,342 @@
+//! The syntax tree, as one list of small nodes. The parts of a node come before it, each with its own parts in front, so
+//! that everything below a node is what lies between `first` and the node itself. The last part of a node is the one right
+//! before it, and the part before another ends where that one begins. No node needs a list of its parts, and going through
+//! the list from the start meets every part before the node it belongs to. Carbon keeps its trees like this as well.
+
+/// What a node is. Behind each kind are its parts, in this order: `?` may be missing, `*` can be any number. Where that
+/// leaves open which part is which, a flag says so.
+export enum Kind {
+  /// Only the first in the list, so that 0 can stand for no node.
+  Nothing,
+  Program,              // Hashbang? statement*
+  Hashbang,
+
+  // Statements
+  Block,                // statement*
+  Empty,
+  Debugger,
+  ExpressionStatement,  // expression; DIRECTIVE
+  If,                   // test then else?
+  For,                  // init? test? update? body; HAS_INIT HAS_TEST HAS_UPDATE
+  ForIn,                // left right body
+  ForOf,                // left right body; AWAIT
+  While,                // test body
+  DoWhile,              // body test
+  Return,               // expression?
+  Throw,                // expression
+  Break,                // Name?
+  Continue,             // Name?
+  Labeled,              // Name body
+  With,                 // object body
+  Switch,               // expression Case*
+  Case,                 // test? statement*; HAS_TEST
+  Try,                  // Block Catch? Block?; HAS_FINALLY
+  Catch,                // pattern? Block; HAS_PARAMETER
+  Variables,            // Declarator*; the flags are VAR to AWAIT_USING, and DECLARE
+  Declarator,           // pattern value?; HAS_VALUE DEFINITE
+
+  // Functions and classes
+  Function,             // Name? TypeParameters? parameter* TypeAnnotation? Block?; HAS_NAME ASYNC GENERATOR HAS_BODY DECLARE
+  FunctionExpression,   // the same. Methods have one as well, which starts at the parenthesis.
+  Arrow,                // TypeParameters? parameter* TypeAnnotation? body; ASYNC, and HAS_BODY if it is a Block
+  Parameter,            // Decorator* Modifiers? pattern. Only for parameters that have one of these.
+  Class,                // Decorator* Name? TypeParameters? (parent TypeArguments?)? Implements* ClassBody; HAS_NAME
+  ClassExpression,      //   HAS_PARENT ABSTRACT DECLARE
+  ClassBody,            // member*
+  Method,               // Decorator* Modifiers? key FunctionExpression; GET SET CONSTRUCTOR COMPUTED STATIC OPTIONAL
+  Field,                // Decorator* Modifiers? key TypeAnnotation? value?; HAS_VALUE COMPUTED STATIC OPTIONAL DEFINITE
+  Accessor,             // the same
+  StaticBlock,          // statement*
+  Decorator,            // expression
+  Modifiers,            // PUBLIC PRIVATE PROTECTED OVERRIDE READONLY DECLARED ABSTRACT_MEMBER
+
+  // Modules
+  Import,               // (ImportDefault | ImportNamespace | ImportSpecifier)* String ImportAttribute*; TYPE DEFER SOURCE
+  ImportDefault,        // Name
+  ImportNamespace,      // Name
+  ImportSpecifier,      // imported Name?; TYPE
+  ImportAttribute,      // key String
+  ExportNamed,          // declaration, or ExportSpecifier* String? ImportAttribute*; HAS_DECLARATION TYPE
+  ExportSpecifier,      // local exported?; TYPE
+  ExportDefault,        // declaration or expression
+  ExportAll,            // exported? String ImportAttribute*; HAS_NAME TYPE
+
+  // Expressions
+  Name,                 // ESCAPED
+  PrivateName,          // ESCAPED
+  This, Super, Null, True, False,
+  Number, BigInt, String, Regex,
+  Template,             // TemplateElement (expression TemplateElement)*
+  TemplateElement,      // TAIL
+  Tagged,               // tag TypeArguments? Template
+  Array,                // (expression | Spread | Hole)*
+  Hole,
+  Object,               // (Property | Spread)*
+  Property,             // key value; GET SET METHOD COMPUTED, or only a value with SHORTHAND
+  Spread,               // expression
+  Unary,                // expression; the flags are its Token
+  Update,               // expression; INCREMENT PREFIX
+  Binary,               // left right; the flags are its Token
+  Logical,              // left right; the flags are its Token
+  Assign,               // target value; the flags are its Token
+  Conditional,          // test then else
+  Await,                // expression
+  Yield,                // expression?; DELEGATE
+  Sequence,             // expression*
+  Paren,                // expression
+  Call,                 // callee TypeArguments? argument*; OPTIONAL
+  New,                  // callee TypeArguments? argument*
+  Member,               // object (Name | PrivateName); OPTIONAL
+  Index,                // object expression; OPTIONAL
+  Chain,                // the Call, Member or Index that something with OPTIONAL in it ends with
+  ImportCall,           // source options?; DEFER SOURCE
+  ImportMeta,
+  NewTarget,
+
+  // Patterns
+  ObjectPattern,        // (Property | Rest)*
+  ArrayPattern,         // (pattern | Rest | Hole)*
+  Default,              // pattern value
+  Rest,                 // pattern
+  Typed,                // pattern TypeAnnotation?; OPTIONAL. Only for patterns that have one of these.
+
+  // JSX
+  JsxElement,           // JsxOpening child* JsxClosing?; HAS_CLOSING
+  JsxOpening,           // name TypeArguments? (JsxAttribute | JsxSpreadAttribute)*
+  JsxClosing,           // name
+  JsxFragment,          // JsxOpeningFragment child* JsxClosingFragment
+  JsxOpeningFragment,
+  JsxClosingFragment,
+  JsxAttribute,         // name value?
+  JsxSpreadAttribute,   // expression
+  JsxName,
+  JsxMember,            // object JsxName
+  JsxNamespaced,        // JsxName JsxName
+  JsxContainer,         // expression or JsxEmpty
+  JsxEmpty,
+  JsxSpreadChild,       // expression
+  JsxText,
+
+  // TypeScript: expressions
+  As,                   // expression type
+  Satisfies,            // expression type
+  TypeAssertion,        // type expression
+  NonNull,              // expression
+  Instantiation,        // expression TypeArguments
+
+  // Declarations
+  Interface,            // Name TypeParameters? InterfaceHeritage* InterfaceBody; DECLARE
+  InterfaceHeritage,    // expression TypeArguments?
+  InterfaceBody,        // signature*
+  Implements,           // expression TypeArguments?
+  TypeAlias,            // Name TypeParameters? type; DECLARE
+  Enum,                 // Name EnumBody; CONST_ENUM DECLARE
+  EnumBody,             // EnumMember*
+  EnumMember,           // key value?; COMPUTED
+  Module,               // (Name | QualifiedName | String) ModuleBlock?; NAMESPACE GLOBAL DECLARE
+  ModuleBlock,          // statement*
+  ImportEquals,         // Name (Name | QualifiedName | ExternalModule); TYPE
+  ExternalModule,       // String
+  ExportAssignment,     // expression
+  NamespaceExport,      // Name
+
+  // Types
+  TypeAnnotation,       // type, with the colon or arrow in front
+  KeywordType,          // the flags are its Token
+  ThisType,
+  TypeReference,        // (Name | QualifiedName) TypeArguments?
+  QualifiedName,        // left Name
+  TypeArguments,        // type*
+  TypeParameters,       // TypeParameter*
+  TypeParameter,        // Name constraint? default?; HAS_CONSTRAINT HAS_DEFAULT IN OUT CONST
+  ArrayType,            // type
+  TupleType,            // (type | OptionalType | RestType | TupleMember)*
+  TupleMember,          // Name type; OPTIONAL
+  OptionalType,         // type
+  RestType,             // type
+  Union,                // type*
+  Intersection,         // type*
+  ConditionalType,      // check extends then else
+  InferType,            // TypeParameter
+  ParenType,            // type
+  FunctionType,         // TypeParameters? parameter* TypeAnnotation
+  ConstructorType,      // the same; ABSTRACT
+  TypeOperator,         // type; the flags are its Token
+  TypeQuery,            // (Name | QualifiedName | ImportType) TypeArguments?
+  IndexedAccess,        // object index
+  MappedType,           // Name constraint name? type?; HAS_NAME HAS_VALUE, OPTIONAL_* and READONLY_*
+  LiteralType,          // String, Number, BigInt, True, False, Template or Unary
+  TemplateType,         // TemplateElement (type TemplateElement)*
+  ImportType,           // String Object? (Name | QualifiedName)? TypeArguments?; HAS_OPTIONS
+  TypePredicate,        // (Name | ThisType) TypeAnnotation?; ASSERTS
+  TypeLiteral,          // signature*
+  PropertySignature,    // key TypeAnnotation?; COMPUTED OPTIONAL READONLY_MEMBER
+  MethodSignature,      // key TypeParameters? parameter* TypeAnnotation?; GET SET COMPUTED OPTIONAL
+  CallSignature,        // TypeParameters? parameter* TypeAnnotation?
+  ConstructSignature,   // the same
+  IndexSignature,       // Modifiers? parameter TypeAnnotation?; STATIC READONLY_MEMBER
+  JsDocNullable,        // type; PREFIX
+  JsDocNonNull,         // type; PREFIX
+  JsDocUnknown
+}
+
+// What the flags of a node mean depends on its kind. Those of kinds that are alike have the same number.
+export const DIRECTIVE: u8 = 1
+/// A program.
+export const MODULE: u8 = 1
+/// A string in the tag of an element, where `\\` means nothing, but `&lt;` is one.
+export const JSX: u8 = 1
+export const AWAIT: u8 = 1
+export const TAIL: u8 = 1
+export const ESCAPED: u8 = 1
+export const DELEGATE: u8 = 1
+export const HAS_INIT: u8 = 1
+export const HAS_TEST: u8 = 2
+export const HAS_UPDATE: u8 = 4
+export const HAS_FINALLY: u8 = 1
+export const HAS_PARAMETER: u8 = 1
+export const HAS_CLOSING: u8 = 1
+export const HAS_OPTIONS: u8 = 1
+export const HAS_DECLARATION: u8 = 1
+export const ASSERTS: u8 = 1
+/// Modules. TYPE is `import type`.
+export const TYPE: u8 = 2
+export const DEFER: u8 = 4
+export const SOURCE: u8 = 8
+/// `??=` to `+=`, `++` and `--`.
+export const INCREMENT: u8 = 1
+export const PREFIX: u8 = 2
+/// Whatever has a name and can be declared.
+export const HAS_NAME: u8 = 1
+export const ASYNC: u8 = 2
+export const GENERATOR: u8 = 4
+export const HAS_BODY: u8 = 8
+export const HAS_PARENT: u8 = 2
+export const ABSTRACT: u8 = 4
+export const CONST_ENUM: u8 = 2
+export const NAMESPACE: u8 = 2
+export const GLOBAL: u8 = 4
+export const DECLARE: u8 = 128
+/// Variables. The lowest three bits are one of these.
+export const VAR: u8 = 0
+export const LET: u8 = 1
+export const CONST: u8 = 2
+export const USING: u8 = 3
+export const AWAIT_USING: u8 = 4
+/// Properties, members and signatures. METHOD is for those of objects.
+export const GET: u8 = 1
+export const SET: u8 = 2
+export const CONSTRUCTOR: u8 = 3
+export const METHOD: u8 = 3
+export const COMPUTED: u8 = 4
+export const STATIC: u8 = 8
+export const OPTIONAL: u8 = 16
+export const DEFINITE: u8 = 32
+export const HAS_VALUE: u8 = 64
+export const SHORTHAND: u8 = 128
+export const READONLY_MEMBER: u8 = 32
+/// Modifiers. The lowest two bits are one of the first three, or 0.
+export const PUBLIC: u8 = 1
+export const PRIVATE: u8 = 2
+export const PROTECTED: u8 = 3
+export const OVERRIDE: u8 = 4
+export const READONLY: u8 = 8
+export const DECLARED: u8 = 16
+export const ABSTRACT_MEMBER: u8 = 32
+/// Type parameters.
+export const HAS_CONSTRAINT: u8 = 1
+export const HAS_DEFAULT: u8 = 2
+export const IN: u8 = 4
+export const OUT: u8 = 8
+export const CONST_PARAMETER: u8 = 16
+/// Mapped types: how `?` and `readonly` are written. HAS_NAME and HAS_VALUE are as above.
+export const OPTIONAL_PLAIN: u8 = 2
+export const OPTIONAL_PLUS: u8 = 4
+export const OPTIONAL_MINUS: u8 = 6
+export const READONLY_PLAIN: u8 = 8
+export const READONLY_PLUS: u8 = 16
+export const READONLY_MINUS: u8 = 24
+
+/// The length of a node that has its end in `long`.
+const LONG = 65535
+
+export struct Node {
+  start: u32
+  /// The first node that belongs to this one. If it has no parts, that is the node itself.
+  first: u32
+  size: u16
+  kind: Kind
+  flags: u8
+}
+
+struct Long { node: u32, end: u32 }
+export struct Comment { start: u32, end: u32 }
+
+/// Why a text is no program. Nobody can use the tree then.
+export struct Problem { message: string, at: i64 }
+
+export struct Tree {
+  text: string
+  /// The last one is the program.
+  nodes: Node[]
+  /// Where the nodes end that are too long for 16 bits, in the order of the nodes.
+  long: Long[]
+  comments: Comment[]
+  problem: Problem | null
+
+  root(): i64 { return this.nodes.length - 1 }
+  kind(node: i64): Kind { return this.nodes[node].kind }
+  flags(node: i64): u8 { return this.nodes[node].flags }
+  has(node: i64, flag: u8): bool { return (this.nodes[node].flags & flag) != 0 }
+  /// Positions count bytes, as everywhere in Amy.
+  start(node: i64): i64 { return this.nodes[node].start as i64 }
+  end(node: i64): i64 {
+    const size = this.nodes[node].size as i64
+    return size == LONG ? this.longEnd(node) : this.start(node) + size
+  }
+  /// What stands there in the text. Of a name, that is the name, unless it is ESCAPED.
+  source(node: i64): ref string { return this.text.slice(this.start(node), this.end(node)) }
+
+  /// The last part of a node, or 0.
+  last(node: i64): i64 { return this.nodes[node].first as i64 == node ? 0 : node - 1 }
+  /// The part of `node` before `part`, or 0.
+  before(node: i64, part: i64): i64 {
+    const first = this.nodes[part].first as i64
+    return first == this.nodes[node].first as i64 ? 0 : first - 1
+  }
+  /// The parts of a node, in the order of the text.
+  parts(node: i64): i64[] {
+    let parts: i64[] = []
+    for (let part = this.last(node); part != 0; part = this.before(node, part)) parts.push(part)
+    for (let i = 0; i < parts.length / 2; i++) parts.swap(i, parts.length - 1 - i)
+    return parts
+  }
+
+  longEnd(node: i64): i64 {
+    let low = 0
+    let high = this.long.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (node > this.long[middle].node as i64) low = middle + 1
+      else high = middle
+    }
+    return this.long[low].end as i64
+  }
+
+  /// Adds a node. All that was added since `first` belongs to it.
+  mut add(kind: Kind, flags: u8, start: i64, end: i64, first: i64) {
+    const size = end - start
+    const node = this.nodes.length
+    this.nodes.push({ start: start as u32, first: first as u32, size: (size < LONG ? size : LONG) as u16, kind, flags })
+    if (size >= LONG) this.addLong(node, end)
+  }
+  mut addLong(node: i64, end: i64) {
+    __rarely()
+    this.long.push({ node: node as u32, end: end as u32 })
+  }
+  /// Forgets all nodes from this one on.
+  mut cut(node: i64) {
+    while (this.nodes.length > node) this.nodes.pop()
+    while (this.long.length > 0 && this.long[this.long.length - 1].node as i64 >= node) this.long.pop()
+  }
+}

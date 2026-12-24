@@ -1,0 +1,104 @@
+//! The parts that a text is made of. Their order matters: ranges of them have a meaning, see the comments.
+
+export enum Token {
+  End,
+  // One byte each.
+  OpenBrace, CloseBrace, OpenParen, CloseParen, OpenBracket, CloseBracket, Semicolon, Comma, Colon, At, Tilde,
+  // What the first byte only announces. The scanner never returns these four.
+  Space, Digit, Quote, Other,
+  Dot, Dots, QuestionDot, Question, Arrow, Bang, PlusPlus, MinusMinus,
+  // All that give something a value.
+  Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign, PowerAssign, ShiftLeftAssign,
+  ShiftRightAssign, ShiftRightZeroAssign, AndAssign, OrAssign, XorAssign, BothAssign, EitherAssign, CoalesceAssign,
+  // All between two values. `in` and `instanceof` are words.
+  Coalesce, Either, Both, Or, Xor, And, Equal, NotEqual, Same, NotSame, Less, Greater, LessEqual, GreaterEqual,
+  ShiftLeft, ShiftRight, ShiftRightZero, Plus, Minus, Star, Slash, Percent, Power,
+  Number, BigInt, String, Regex,
+  /// The parts of a template: all of it, up to the first `${`, between two, and after the last `}`.
+  Template, TemplateHead, TemplateMiddle, TemplateTail,
+  PrivateName, JsxText,
+  /// A reserved word with an escape, which can only name a property, and any other word with one. All words are from here on.
+  EscapedWord, EscapedName,
+  // From `EscapedName` to `Await`, they can be names.
+  Name,
+  Abstract, Accessor, Any, As, Asserts, Async, BigIntType, Boolean, Constructor, Declare, Defer, From, Get, Global,
+  Infer, Intrinsic, Is, Keyof, Module, Namespace, Never, NumberType, Object, Of, Out, Override, Readonly, Require,
+  Satisfies, Set, Source, StringType, Symbol, Type, Undefined, Unique, Unknown, Using,
+  // Not in strict code.
+  Implements, Interface, Let, Package, Private, Protected, Public, Static, Yield,
+  Await,
+  // Reserved everywhere.
+  Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export, Extends, False,
+  Finally, For, Function, If, Import, In, Instanceof, New, Null, Return, Super, Switch, This, Throw, True, Try, Typeof,
+  Var, Void, While, With
+}
+
+/// How an operator is written, or a word that a node keeps as its operator.
+export function operatorText(token: Token): string {
+  switch (token) {
+    case Token.Tilde: return "~"
+    case Token.Bang: return "!"
+    case Token.PlusPlus: return "++"
+    case Token.MinusMinus: return "--"
+    case Token.Assign: return "="
+    case Token.PlusAssign: return "+="
+    case Token.MinusAssign: return "-="
+    case Token.StarAssign: return "*="
+    case Token.SlashAssign: return "/="
+    case Token.PercentAssign: return "%="
+    case Token.PowerAssign: return "**="
+    case Token.ShiftLeftAssign: return "<<="
+    case Token.ShiftRightAssign: return ">>="
+    case Token.ShiftRightZeroAssign: return ">>>="
+    case Token.AndAssign: return "&="
+    case Token.OrAssign: return "|="
+    case Token.XorAssign: return "^="
+    case Token.BothAssign: return "&&="
+    case Token.EitherAssign: return "||="
+    case Token.CoalesceAssign: return "??="
+    case Token.Coalesce: return "??"
+    case Token.Either: return "||"
+    case Token.Both: return "&&"
+    case Token.Or: return "|"
+    case Token.Xor: return "^"
+    case Token.And: return "&"
+    case Token.Equal: return "=="
+    case Token.NotEqual: return "!="
+    case Token.Same: return "==="
+    case Token.NotSame: return "!=="
+    case Token.Less: return "<"
+    case Token.Greater: return ">"
+    case Token.LessEqual: return "<="
+    case Token.GreaterEqual: return ">="
+    case Token.ShiftLeft: return "<<"
+    case Token.ShiftRight: return ">>"
+    case Token.ShiftRightZero: return ">>>"
+    case Token.Plus: return "+"
+    case Token.Minus: return "-"
+    case Token.Star: return "*"
+    case Token.Slash: return "/"
+    case Token.Percent: return "%"
+    case Token.Power: return "**"
+    case Token.In: return "in"
+    case Token.Instanceof: return "instanceof"
+    case Token.Typeof: return "typeof"
+    case Token.Void: return "void"
+    case Token.Delete: return "delete"
+    case Token.Keyof: return "keyof"
+    case Token.Unique: return "unique"
+    case Token.Readonly: return "readonly"
+    case Token.Any: return "any"
+    case Token.BigIntType: return "bigint"
+    case Token.Boolean: return "boolean"
+    case Token.Intrinsic: return "intrinsic"
+    case Token.Never: return "never"
+    case Token.Null: return "null"
+    case Token.NumberType: return "number"
+    case Token.Object: return "object"
+    case Token.StringType: return "string"
+    case Token.Symbol: return "symbol"
+    case Token.Undefined: return "undefined"
+    case Token.Unknown: return "unknown"
+    default: return ""
+  }
+}

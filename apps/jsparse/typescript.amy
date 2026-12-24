@@ -1,0 +1,338 @@
+//! What TypeScript refuses although its form is right: where its modifiers, decorators, parameters and declarations can be.
+//! Nothing here depends on what a type or a name means.
+import { unescaped } from "./characters"
+import { Token } from "./token"
+import {
+  ABSTRACT, ABSTRACT_MEMBER, ASYNC, COMPUTED, CONST, CONST_PARAMETER, CONSTRUCTOR, DECLARE, DECLARED, DEFINITE, ESCAPED,
+  GENERATOR, GET, GLOBAL, HAS_BODY, HAS_DECLARATION, HAS_NAME, HAS_VALUE, IN, Kind, OPTIONAL, OUT, OVERRIDE, PRIVATE, Problem,
+  READONLY, READONLY_MEMBER, SET, STATIC, Tree, TYPE, USING
+} from "./tree"
+
+/// What is wrong with a node, or null. `around` has the nodes that it is in, the closest last. `ambient` says whether these
+/// only describe what exists somewhere else, as in `declare`, and `declarations` whether the whole file does.
+export function wrongInTypeScript(tree: Tree, node: i64, around: i64[], ambient: bool, declarations: bool): Problem | null {
+  const flags = tree.flags(node)
+  const kind = tree.kind(node)
+  const outer = at(around, 0)
+  switch (kind) {
+    case Kind.Member: if (tree.kind(tree.before(node, node - 1)) == Kind.Instantiation) return wrong(tree, "nothing can be read from this, since it has types behind it", node)
+    case Kind.Default: if (!isImplemented(tree, node, around)) return wrong(tree, "only a function with a body can have a default here", node)
+
+    case Kind.Function:
+      const problem = wrongDeclare(tree, node, outer, ambient, declarations)
+      if (problem != null) return problem
+      return wrongFunction(tree, node, outer, ambient || (flags & DECLARE) != 0)
+    case Kind.FunctionExpression: case Kind.Arrow: case Kind.FunctionType: case Kind.ConstructorType: case Kind.CallSignature:
+    case Kind.ConstructSignature: case Kind.MethodSignature:
+      return wrongFunction(tree, node, outer, ambient)
+    case Kind.TypeParameter: return wrongTypeParameter(tree, node, tree.kind(at(around, 1)))
+    case Kind.Class: case Kind.ClassExpression: case Kind.Interface: case Kind.TypeAlias: case Kind.Enum: case Kind.ImportEquals:
+      if (kind != Kind.ImportEquals && kind != Kind.ClassExpression) {
+        const problem = wrongDeclare(tree, node, outer, ambient, declarations && (kind == Kind.Class || kind == Kind.Enum))
+        if (problem != null) return problem
+      }
+      if (kind == Kind.ImportEquals) {
+        const isModule = tree.kind(node - 1) == Kind.ExternalModule
+        if (isModule && isInNamespace(tree, around)) return wrong(tree, "a namespace cannot import a module", node)
+        if (!isModule && (flags & TYPE) != 0) return wrong(tree, "`import type` needs a module", node)
+      }
+      if (needsBlock(tree.kind(outer)) && kind != Kind.ClassExpression && kind != Kind.Enum) return wrong(tree, "a declaration cannot be here without a block", node)
+      if (kind == Kind.ImportEquals) return null
+      if (kind != Kind.Class && kind != Kind.ClassExpression) return wrongTypeName(tree, tree.nodes[node].first as i64)
+      if ((flags & HAS_NAME) != 0) for (const part of tree.parts(node)) if (tree.kind(part) == Kind.Name) return wrongTypeName(tree, part)
+
+    case Kind.Method: case Kind.Field: case Kind.Accessor: return wrongMember(tree, node, at(around, 1), ambient)
+    case Kind.StaticBlock: for (const part of tree.parts(node)) if (tree.kind(part) == Kind.Decorator) return wrong(tree, NO_DECORATOR, part)
+    case Kind.IndexSignature: return wrongIndex(tree, node)
+    case Kind.EnumMember:
+      const key = keyOf(tree, node)
+      const keyKind = tree.kind(key)
+      if (keyKind == Kind.Number || keyKind == Kind.BigInt) return wrong(tree, "the name in an enum cannot be a number", key)
+      if ((flags & COMPUTED) != 0 && keyKind != Kind.String && (keyKind != Kind.Template || tree.nodes[key].first as i64 != key - 1)) return wrong(tree, "the name in an enum cannot be worked out", key)
+
+    case Kind.Variables:
+      const problem = wrongDeclare(tree, node, outer, ambient, declarations)
+      if (problem != null) return problem
+      if ((ambient || (flags & DECLARE) != 0) && (flags & 7) >= USING) return wrong(tree, "what is only declared cannot be disposed of", node)
+    case Kind.Declarator:
+      const typed = tree.kind(tree.parts(node)[0]) == Kind.Typed
+      if ((flags & DEFINITE) != 0) return wrongDefinite(tree, node, typed, (flags & HAS_VALUE) != 0 || ambient)
+      if (ambient && (flags & HAS_VALUE) != 0 && !canBeAmbient(tree, node - 1, typed, (tree.flags(outer) & 7) == CONST)) return wrong(tree, NO_VALUE, node - 1)
+
+    case Kind.Module:
+      const problem = wrongDeclare(tree, node, outer, ambient, declarations)
+      if (problem != null) return problem
+      const isExported = tree.kind(outer) == Kind.ExportNamed
+      const place = tree.kind(isExported ? at(around, 1) : outer)
+      if (place != Kind.Program && place != Kind.ModuleBlock) return wrong(tree, "this can only be at the top level or in a namespace", node)
+      if (tree.kind(tree.nodes[node].first as i64) != Kind.String) return null
+      if (!ambient && (flags & DECLARE) == 0) return wrong(tree, "only `declare module` can have a name in quotes", node)
+      if (isInNamespace(tree, around)) return wrong(tree, "a module with a name in quotes cannot be in a namespace", node)
+    case Kind.Import:
+      if (isInNamespace(tree, around)) return wrong(tree, "a namespace cannot import a module", node)
+      if ((flags & TYPE) != 0) return wrongTypeImport(tree, node)
+    case Kind.ExportNamed:
+      if ((flags & HAS_DECLARATION) != 0) return null
+      const hasSource = tree.kind(node - 1) == Kind.String || tree.kind(node - 1) == Kind.ImportAttribute
+      if ((hasSource || !ambient) && isInNamespace(tree, around)) return wrong(tree, "a namespace can only export declarations", node)
+      if ((flags & TYPE) != 0) for (const part of tree.parts(node)) if (tree.kind(part) == Kind.ExportSpecifier && tree.has(part, TYPE)) return wrong(tree, "`type` is there twice", part)
+    case Kind.NamespaceExport: if (tree.kind(outer) != Kind.Program) return wrong(tree, "this can only be at the top level", node)
+    case Kind.ExportAll: case Kind.ExportDefault: case Kind.ExportAssignment: if (isInNamespace(tree, around)) return wrong(tree, "a namespace can only export declarations", node)
+
+    case Kind.TupleType: return wrongTuple(tree, node)
+    case Kind.TypeOperator:
+      const inner = tree.kind(node - 1)
+      if (flags == Token.Readonly as u8 && inner != Kind.ArrayType && inner != Kind.TupleType) return wrong(tree, "`readonly` can only be in front of an array or a tuple", node)
+      if (flags == Token.Unique as u8 && (inner != Kind.KeywordType || tree.flags(node - 1) != Token.Symbol as u8)) return wrong(tree, "`unique` can only be in front of `symbol`", node)
+
+    case Kind.Block: case Kind.Empty: case Kind.Debugger: case Kind.ExpressionStatement: case Kind.If: case Kind.For: case Kind.ForIn:
+    case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.Return: case Kind.Throw: case Kind.Break: case Kind.Continue:
+    case Kind.Labeled: case Kind.With: case Kind.Switch: case Kind.Try:
+      if (ambient && (tree.kind(outer) == Kind.Program || tree.kind(outer) == Kind.ModuleBlock)) return wrong(tree, "nothing is run here, so only declarations can be here", node)
+    default: return null
+  }
+  return null
+}
+
+const NO_DECORATOR = "a decorator cannot be here"
+const NO_VALUE = "what is only declared cannot have a value"
+
+function wrong(tree: Tree, message: string, node: i64): Problem | null { return { message, at: tree.start(node) } }
+
+/// The node that is this many levels further out, or 0.
+function at(around: i64[], levels: i64): i64 { return around.length > levels ? around[around.length - 1 - levels] : 0 }
+
+// Declarations
+
+function needsBlock(outer: Kind): bool {
+  switch (outer) {
+    case Kind.If: case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.With: case Kind.Labeled: return true
+    default: return false
+  }
+}
+/// At the top level of a file with declarations, everything that has a value needs `declare` or `export`.
+function wrongDeclare(tree: Tree, node: i64, outer: i64, ambient: bool, isNeeded: bool): Problem | null {
+  const place = tree.kind(outer)
+  if (!tree.has(node, DECLARE)) return isNeeded && place == Kind.Program ? wrong(tree, "this needs `declare` or `export` in front", node) : null
+  if (ambient && place == Kind.ModuleBlock) return wrong(tree, "this is inside of a `declare` already", node)
+  return needsBlock(place) ? wrong(tree, "a declaration cannot be here without a block", node) : null
+}
+
+/// Whether this is directly in a namespace. `declare module "a"` and `declare global` are none.
+function isInNamespace(tree: Tree, around: i64[]): bool {
+  // `export import a = b` is one level deeper.
+  const level = tree.kind(at(around, 0)) == Kind.ExportNamed ? 1 : 0
+  if (tree.kind(at(around, level)) != Kind.ModuleBlock) return false
+  const module = at(around, level + 1)
+  return !tree.has(module, GLOBAL) && tree.kind(tree.nodes[module].first as i64) != Kind.String
+}
+
+function wrongTypeImport(tree: Tree, node: i64): Problem | null {
+  let hasDefault = false
+  for (const part of tree.parts(node)) {
+    const kind = tree.kind(part)
+    if (kind == Kind.ImportDefault) hasDefault = true
+    else if (hasDefault && (kind == Kind.ImportSpecifier || kind == Kind.ImportNamespace)) return wrong(tree, "`import type` can have a default or names, but not both", part)
+    if (kind == Kind.ImportSpecifier && tree.has(part, TYPE)) return wrong(tree, "`type` is there twice", part)
+  }
+  return null
+}
+
+/// The names of types that exist already.
+function wrongTypeName(tree: Tree, name: i64): Problem | null {
+  const size = tree.end(name) - tree.start(name)
+  if (tree.kind(name) != Kind.Name || size < 3 || size > 9) return null
+  switch (tree.source(name)) {
+    case "any": case "unknown": case "never": case "number": case "bigint": case "boolean": case "string": case "symbol": case "void":
+    case "object": case "undefined": return wrong(tree, "this is the name of a type that exists already", name)
+    default: return null
+  }
+}
+
+function wrongTypeParameter(tree: Tree, node: i64, owner: Kind): Problem | null {
+  const flags = tree.flags(node)
+  if ((flags & (IN | OUT)) != 0) switch (owner) {
+    case Kind.Class: case Kind.ClassExpression: case Kind.Interface: case Kind.TypeAlias: {}
+    default: return wrong(tree, "only a class, an interface or a type can have `in` and `out`", node)
+  }
+  if ((flags & CONST_PARAMETER) != 0 && (owner == Kind.Interface || owner == Kind.TypeAlias)) return wrong(tree, "only a function or a class can have `const` here", node)
+  return wrongTypeName(tree, tree.nodes[node].first as i64)
+}
+
+/// A `!` says that something gets its value later.
+function wrongDefinite(tree: Tree, node: i64, typed: bool, hasValue: bool): Problem | null {
+  if (hasValue) return wrong(tree, "with `!`, this cannot have a value", node)
+  return typed ? null : wrong(tree, "with `!`, this needs a type", node)
+}
+
+/// Whether the value of something that is only declared is allowed, since it says which one a constant has.
+function canBeAmbient(tree: Tree, value: i64, typed: bool, isConstant: bool): bool {
+  if (typed || !isConstant) return false
+  switch (tree.kind(value)) {
+    case Kind.String: case Kind.Number: case Kind.BigInt: case Kind.True: case Kind.False: case Kind.Member: case Kind.Index: return true
+    case Kind.Template: return tree.nodes[value].first as i64 == value - 1
+    case Kind.Unary: return tree.flags(value) == Token.Minus as u8 && (tree.kind(value - 1) == Kind.Number || tree.kind(value - 1) == Kind.BigInt)
+    default: return false
+  }
+}
+
+// Functions
+
+function wrongFunction(tree: Tree, node: i64, outer: i64, ambient: bool): Problem | null {
+  const kind = tree.kind(node)
+  const flags = tree.flags(node)
+  const isFunction = kind == Kind.Function || kind == Kind.FunctionExpression
+  const isMethod = tree.kind(outer) == Kind.Method && node == outer - 1
+  const hasBody = kind == Kind.Arrow || isFunction && (flags & HAS_BODY) != 0
+  if (isFunction) {
+    if (ambient && hasBody) return wrong(tree, "what is only declared cannot have a body", node)
+    if (!hasBody && (flags & GENERATOR) != 0) return wrong(tree, "a generator needs a body", node)
+    if (ambient && (flags & ASYNC) != 0) return wrong(tree, "what is only declared cannot be `async`", node)
+  }
+  if (kind == Kind.MethodSignature && (flags & READONLY_MEMBER) != 0) return wrong(tree, "only a field can have this", node)
+  const role = kind == Kind.MethodSignature ? flags & 3 : isMethod || tree.kind(outer) == Kind.Property && node == outer - 1 ? tree.flags(outer) & 3 : 0 as u8
+  const isConstructor = isMethod && role == CONSTRUCTOR
+  const isAccessor = role == GET || role == SET
+  const parts = tree.parts(node)
+  const from = kind == Kind.MethodSignature || kind == Kind.Function && (flags & HAS_NAME) != 0 || kind == Kind.FunctionExpression && (flags & HAS_NAME) != 0 ? 1 : 0
+  const to = kind == Kind.Arrow || isFunction && hasBody ? parts.length - 1 : parts.length
+  let hasOptional = false
+  let count = 0
+  for (let i = from; i < to; i++) {
+    const part = parts[i]
+    if (tree.kind(part) == Kind.TypeParameters) {
+      if (isConstructor || isAccessor) return wrong(tree, "this cannot have types as parameters", part)
+      continue
+    }
+    if (tree.kind(part) == Kind.TypeAnnotation) {
+      if (isConstructor || role == SET) return wrong(tree, "this has no result that could have a type", part)
+      continue
+    }
+    count += 1
+    const isDecorated = tree.kind(part) == Kind.Parameter
+    let inner = isDecorated ? part - 1 : part
+    const hasDefault = tree.kind(inner) == Kind.Default
+    if (hasDefault) inner = tree.before(inner, inner - 1)
+    const isOptional = tree.kind(inner) == Kind.Typed && tree.has(inner, OPTIONAL)
+    if (tree.kind(inner) == Kind.Typed) inner = tree.parts(inner)[0]
+    const isRest = tree.kind(inner) == Kind.Rest
+    const isPattern = tree.kind(inner) == Kind.ObjectPattern || tree.kind(inner) == Kind.ArrayPattern
+    const isThis = tree.kind(inner) == Kind.Name && !tree.has(inner, ESCAPED) && tree.source(inner) == "this"
+
+    if (isDecorated) for (const word of tree.parts(part)) {
+      const canDecorate = isMethod && hasBody && role != GET && !isThis
+      if (tree.kind(word) == Kind.Decorator && !canDecorate) return wrong(tree, NO_DECORATOR, word)
+      if (tree.kind(word) != Kind.Modifiers) continue
+      if (!isConstructor || !hasBody) return wrong(tree, "only the constructor of a class can have this", word)
+      if (!isPattern && !isRest && tree.source(inner) == "constructor") return wrong(tree, "a field cannot have this name", inner)
+      if (isPattern || isRest) return wrong(tree, "this needs a name of its own", part)
+      if ((tree.flags(word) & (DECLARED | ABSTRACT_MEMBER)) != 0) return wrong(tree, "a parameter cannot have this", word)
+    }
+    if (isThis && (count > 1 || kind == Kind.Arrow || isConstructor || isAccessor)) return wrong(tree, "`this` can only be the first parameter of a function with its own", part)
+    if (isOptional && hasDefault) return wrong(tree, "a parameter with a default has no `?`", part)
+    if (isOptional && isRest) return wrong(tree, "a parameter with `...` has no `?`", part)
+    if (isOptional && isPattern && hasBody) return wrong(tree, "a pattern cannot have `?` in a function with a body", part)
+    if (role == SET && (isOptional || hasDefault)) return wrong(tree, "the parameter of a setter always has a value", part)
+    if (isOptional) hasOptional = true
+    else if (hasOptional && !hasDefault && !isRest) return wrong(tree, "a parameter without `?` cannot be behind one with it", part)
+  }
+  if (kind == Kind.MethodSignature && (role == GET && count > 0 || role == SET && count != 1)) return wrong(tree, "a getter has no parameters, and a setter has one", node)
+  return null
+}
+
+/// Whether the parameter that this default belongs to is one of a function with a body. Other defaults always are fine.
+function isImplemented(tree: Tree, node: i64, around: i64[]): bool {
+  for (let i = around.length - 1; i >= 0; i--) switch (tree.kind(around[i])) {
+    case Kind.Parameter: case Kind.Typed: case Kind.Rest: case Kind.Property: case Kind.ObjectPattern: case Kind.ArrayPattern: continue
+    case Kind.Function: case Kind.FunctionExpression: return tree.has(around[i], HAS_BODY)
+    case Kind.FunctionType: case Kind.ConstructorType: case Kind.CallSignature: case Kind.ConstructSignature: case Kind.MethodSignature: return false
+    default: return true
+  }
+  return true
+}
+
+// Members
+
+/// The name of a member, which is behind its decorators and modifiers.
+function keyOf(tree: Tree, member: i64): i64 {
+  for (const part of tree.parts(member)) if (tree.kind(part) != Kind.Decorator && tree.kind(part) != Kind.Modifiers) return part
+  return 0
+}
+
+function wrongMember(tree: Tree, node: i64, owner: i64, ambient: bool): Problem | null {
+  const kind = tree.kind(node)
+  const flags = tree.flags(node)
+  const isMethod = kind == Kind.Method
+  const role = isMethod ? flags & 3 : 0 as u8
+  const hasBody = isMethod && tree.has(node - 1, HAS_BODY)
+  let modifiers: u8 = 0
+  let isDecorated = false
+  let isTyped = false
+  let isPrivate = false
+  for (const part of tree.parts(node)) switch (tree.kind(part)) {
+    case Kind.Decorator: isDecorated = true
+    case Kind.Modifiers: modifiers = tree.flags(part)
+    case Kind.TypeAnnotation: isTyped = true
+    case Kind.PrivateName: if (part == keyOf(tree, node)) isPrivate = true
+    default: {}
+  }
+  const isAbstract = (modifiers & ABSTRACT_MEMBER) != 0
+  if (isAbstract) {
+    if (!tree.has(owner, ABSTRACT)) return wrong(tree, "only an abstract class can have this", node)
+    if (role == CONSTRUCTOR) return wrong(tree, "a constructor cannot be abstract", node)
+    if ((flags & STATIC) != 0 || (modifiers & 3) == PRIVATE || isPrivate) return wrong(tree, "nobody could implement this", node)
+    if (hasBody || (flags & HAS_VALUE) != 0) return wrong(tree, "what is abstract has no body and no value", node)
+    if (isMethod && tree.has(node - 1, ASYNC)) return wrong(tree, "what is abstract cannot be `async`", node)
+  }
+  if (isPrivate && (modifiers & (3 | DECLARED)) != 0) return wrong(tree, "a name with `#` is private already", node)
+  if (kind != Kind.Field && (modifiers & (DECLARED | READONLY)) != 0) return wrong(tree, "only a field can have this", node)
+  if ((modifiers & OVERRIDE) != 0 && (role == CONSTRUCTOR || (modifiers & DECLARED) != 0)) return wrong(tree, "this cannot be `override`", node)
+  if (role != 0 && (flags & OPTIONAL) != 0) return wrong(tree, "this cannot have a `?`", node)
+  if ((role == GET || role == SET) && !hasBody && !isAbstract && !ambient) return wrong(tree, "this needs a body", node)
+  if (isDecorated && isMethod && (role == CONSTRUCTOR || !hasBody)) return wrong(tree, NO_DECORATOR, node)
+  if (isMethod) return null
+  const isOnlyDeclared = ambient || (modifiers & DECLARED) != 0
+  if ((flags & DEFINITE) != 0) return wrongDefinite(tree, node, isTyped, (flags & (HAS_VALUE | STATIC)) != 0 || isOnlyDeclared || isAbstract)
+  if (isOnlyDeclared && (flags & HAS_VALUE) != 0 && !canBeAmbient(tree, node - 1, isTyped, (modifiers & READONLY) != 0)) return wrong(tree, NO_VALUE, node - 1)
+  return null
+}
+
+/// `[key: string]: T` has exactly one parameter, with a type and nothing else.
+function wrongIndex(tree: Tree, node: i64): Problem | null {
+  let count = 0
+  let hasType = false
+  for (const part of tree.parts(node)) switch (tree.kind(part)) {
+    case Kind.Decorator: return wrong(tree, NO_DECORATOR, part)
+    case Kind.Modifiers: if ((tree.flags(part) & ~READONLY) != 0) return wrong(tree, "this cannot be here", part)
+    case Kind.TypeAnnotation: hasType = true
+    default:
+      count += 1
+      if (count > 1) return wrong(tree, "there can only be one parameter here", part)
+      if (tree.kind(part) != Kind.Typed || tree.kind(part - 1) != Kind.TypeAnnotation) return wrong(tree, "this needs a type", part)
+      const type = part - 2
+      const isKey = tree.kind(type) != Kind.KeywordType && tree.kind(type) != Kind.LiteralType || tree.flags(type) == Token.StringType as u8 || tree.flags(type) == Token.NumberType as u8 || tree.flags(type) == Token.Symbol as u8
+      if (tree.has(part, OPTIONAL) || tree.kind(tree.parts(part)[0]) != Kind.Name) return wrong(tree, "there can only be a name with a type here", part)
+      if (!isKey) return wrong(tree, "a key can only be a string, a number or a symbol", type)
+  }
+  return hasType ? null : wrong(tree, "this needs a type", node)
+}
+
+/// First what is always there, then what can be missing, then one `...` of any length.
+function wrongTuple(tree: Tree, node: i64): Problem | null {
+  let hasOptional = false
+  let hasRest = false
+  for (const part of tree.parts(node)) {
+    const kind = tree.kind(part)
+    if (kind == Kind.RestType) {
+      const inner = tree.kind(part - 1) == Kind.TupleMember ? part - 2 : part - 1
+      if (tree.kind(inner) != Kind.ArrayType) continue
+      if (hasRest) return wrong(tree, "there can only be one array with `...` here", part)
+      hasRest = true
+    } else if (kind == Kind.OptionalType || kind == Kind.TupleMember && tree.has(part, OPTIONAL)) {
+      if (hasRest) return wrong(tree, "what can be missing has to be in front of `...`", part)
+      hasOptional = true
+    } else if (kind == Kind.TupleMember && tree.kind(part - 1) == Kind.JsDocNullable) return wrong(tree, "the `?` has to be behind the name", part)
+    else if (hasOptional) return wrong(tree, "what is always there has to be in front of what can be missing", part)
+  }
+  return null
+}

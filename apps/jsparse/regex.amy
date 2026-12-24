@@ -1,0 +1,451 @@
+//! Finds mistakes in regular expressions. No tree is made of them, only their rules are checked.
+import { canBeName, escapeAt, hexValue, isDigit, isHex, pointAt, sizeOfCharacter } from "./characters"
+import { regexBinary, regexCategories, regexScripts, regexStrings } from "./tables"
+import { Problem } from "./tree"
+
+/// One of the alternatives of a group: `a|b` has the numbers 0 and 1.
+struct Branch { group: i64, number: i64, canRepeat: bool }
+struct Named { name: string, branches: Branch[] }
+struct Reference { name: string, at: i64 }
+
+/// What a part of a class is: a character, from what a range can start and where one can end, or -1. Only without `u`,
+/// where a character can be two units, these are not the same.
+struct Item { from: i64, to: i64, strings: bool = false }
+
+/// How deep classes can contain each other.
+const DEEPEST = 200
+
+struct Reader {
+  source: string
+  at: i64
+  end: i64
+  /// With `u` or `v`, everything that means nothing is a mistake.
+  strict: bool
+  sets: bool
+  /// Whether a group has a name, which makes `\k` mean something.
+  hasNames: bool
+  groups: i64
+  largest: i64
+  largestAt: i64
+  names: Named[]
+  references: Reference[]
+  problem: Problem | null
+}
+
+/// `source` is `/pattern/flags`.
+export function regexProblem(source: string): Problem | null {
+  let end = source.length - 1
+  while (source[end] != "/") end -= 1
+  const flags = source.slice(end, source.length)
+  let reader: Reader = {
+    source, at: 1, end, strict: flags.includes("u") || flags.includes("v"), sets: flags.includes("v"), hasNames: false, groups: 0,
+    largest: 0, largestAt: 0, names: [], references: [], problem: null
+  }
+  reader.count()
+  reader.pattern()
+  return reader.problem
+}
+
+extend Reader {
+  mut fail(message: string, at: i64): void {
+    if (this.problem == null) this.problem = { message, at }
+    this.at = this.end
+  }
+  /// The byte that this many places further on, or 0 behind the end.
+  byte(further: i64 = 0): u8 { return this.at + further < this.end ? this.source[this.at + further] : 0 }
+
+  /// How many groups there are, which has to be known in front.
+  mut count(): void {
+    let inClass = false
+    for (let at = 1; at < this.end; at++) {
+      const byte = this.source[at]
+      if (byte == "\\") at += 1
+      else if (byte == "[") inClass = true
+      else if (byte == "]") inClass = false
+      else if (byte == "(" && !inClass) {
+        const isNamed = this.source.slice(at, this.end).startsWith("(?<") && this.source[at + 3] != "=" && this.source[at + 3] != "!"
+        if (isNamed) this.hasNames = true
+        if (isNamed || this.source[at + 1] != "?") this.groups += 1
+      }
+    }
+  }
+
+  mut pattern(): void {
+    let open: Branch[] = [{ group: 0, number: 0, canRepeat: false }]
+    let groups = 0
+    while (this.at < this.end) {
+      const start = this.at
+      const byte = this.byte()
+      let canRepeat = true
+      switch (byte) {
+        case "|":
+          open[open.length - 1].number += 1
+          this.at += 1
+          canRepeat = false
+        case "(":
+          groups += 1
+          canRepeat = this.group(open)
+          open.push({ group: groups, number: 0, canRepeat })
+          continue
+        case ")":
+          if (open.length == 1) return this.fail("this closes no group", start)
+          canRepeat = open[open.length - 1].canRepeat
+          open.pop()
+          this.at += 1
+        case "^": case "$":
+          this.at += 1
+          canRepeat = false
+        case "*": case "+": case "?": return this.fail("there is nothing to repeat", start)
+        case "{":
+          if (this.strict || this.repeats()) return this.fail("there is nothing to repeat", start)
+          this.at = start + 1
+        case "}": case "]":
+          if (this.strict) return this.fail("this needs a `\\` in front", start)
+          this.at += 1
+        case "[":
+          if (this.sets) this.set(0)
+          else this.class()
+        case "\\":
+          canRepeat = this.byte(1) != "b" && this.byte(1) != "B"
+          if (canRepeat) this.escape(false)
+          else this.at += 2
+        default: this.at += sizeOfCharacter(byte)
+      }
+      if (!canRepeat) continue
+      const next = this.byte()
+      if (next == "*" || next == "+" || next == "?") this.at += 1
+      else if (next != "{" || !this.repeats()) continue
+      if (this.byte() == "?") this.at += 1
+    }
+    if (this.problem != null) return
+    if (open.length > 1) return this.fail("a group does not end", this.end)
+    if (this.strict && this.largest > this.groups) return this.fail("there is no such group", this.largestAt)
+    for (let i = 0; i < this.references.length; i++) {
+      let isFound = false
+      for (const named of this.names) if (named.name == this.references[i].name) isFound = true
+      if (!isFound) return this.fail("no group has this name", this.references[i].at)
+    }
+  }
+
+  /// `{2}`, `{2,}` or `{2,3}`. If it is none of these, the place stays the same.
+  mut repeats(): bool {
+    const start = this.at
+    this.at += 1
+    const least = this.wholeNumber()
+    let most = least
+    if (this.byte() == ",") {
+      this.at += 1
+      most = this.byte() == "}" ? 9000000000000000 : this.wholeNumber()
+    }
+    if (least < 0 || most < 0 || this.byte() != "}") { this.at = start; return false }
+    this.at += 1
+    if (least > most) this.fail("the smaller number has to be the first", start)
+    return true
+  }
+  /// Or -1.
+  mut wholeNumber(): i64 {
+    let value = isDigit(this.byte()) ? 0 : -1
+    while (isDigit(this.byte())) {
+      if (value < 900000000000000) value = value * 10 + (this.byte() - "0") as i64
+      this.at += 1
+    }
+    return value
+  }
+
+  /// From `(` up to what is in the group. Returns whether the group can be repeated.
+  mut group(open: Branch[]): bool {
+    const start = this.at
+    this.at += 1
+    if (this.byte() != "?") return true
+    this.at += 2
+    const kind = this.byte(-1)
+    if (kind == ":") return true
+    if (kind == "=" || kind == "!") return !this.strict
+    if (kind == "<") {
+      if (this.byte() == "=" || this.byte() == "!") { this.at += 1; return false }
+      const name = this.groupName()
+      if (this.problem != null) return true
+      let isTaken = false
+      for (const other of this.names) if (other.name == name && !areApart(other.branches, open)) isTaken = true
+      if (isTaken) this.fail("another group has this name", start)
+      this.names.push({ name, branches: open.map(branch => branch) })
+      return true
+    }
+    // `(?i-m:`
+    this.at -= 1
+    let seen = ""
+    let minus = -1
+    while (this.byte() != ":") {
+      const flag = this.byte()
+      if (flag == "-" && minus < 0) minus = seen.length
+      else if (flag != "i" && flag != "m" && flag != "s" || seen.includes(this.source.slice(this.at, this.at + 1))) {
+        this.fail("this is no kind of group", start)
+        return true
+      } else seen += this.source.slice(this.at, this.at + 1)
+      this.at += 1
+    }
+    if (seen == "") this.fail("this is no kind of group", start)
+    else this.at += 1
+    return true
+  }
+
+  /// From behind the `<` to behind the `>`.
+  mut groupName(): string {
+    const start = this.at
+    let name = ""
+    while (this.byte() != ">") {
+      let point = 0
+      if (this.at >= this.end) { this.fail("this name does not end", start); return "" }
+      if (this.byte() == "\\") {
+        const escape = this.at
+        point = this.unicodeEscape(true)
+        if (point < 0) { this.fail("this escape means nothing", escape); return "" }
+      } else {
+        point = pointAt(this.source, this.at)
+        this.at += sizeOfCharacter(this.byte())
+      }
+      if (!canBeName(point as u32, name != "")) { this.fail("this name cannot have this character", this.at); return "" }
+      name += `${point} `
+    }
+    if (name == "") this.fail("expected a name", start)
+    this.at += 1
+    return name
+  }
+
+  /// `\u0061` or `\u{61}`. Two halves of a character are one. Returns -1 if it is none, and stays there.
+  mut unicodeEscape(strict: bool): i64 {
+    const start = this.at
+    if (this.byte(1) != "u") return -1
+    if (this.byte(2) == "{" && strict) {
+      let point = 0
+      this.at += 3
+      while (isHex(this.byte())) {
+        if (point <= 0x10ffff) point = point * 16 + hexValue(this.byte()) as i64
+        this.at += 1
+      }
+      if (this.byte() == "}" && this.at > start + 3 && point <= 0x10ffff) { this.at += 1; return point }
+      this.at = start
+      return -1
+    }
+    for (let i = 2; i < 6; i++) if (!isHex(this.byte(i))) return -1
+    const high = escapeAt(this.source, start).point
+    this.at += 6
+    if (!strict || high < 0xd800 || high > 0xdbff || this.byte() != "\\" || this.byte(1) != "u") return high
+    for (let i = 2; i < 6; i++) if (!isHex(this.byte(i))) return high
+    const low = escapeAt(this.source, this.at).point
+    if (low < 0xdc00 || low > 0xdfff) return high
+    this.at += 6
+    return 0x10000 + (high - 0xd800) * 1024 + low - 0xdc00
+  }
+
+  /// Something with a `\` in front.
+  mut escape(inClass: bool): Item {
+    const start = this.at
+    const kind = this.byte(1)
+    const whole: Item = { from: -1, to: -1 }
+    this.at += 2
+    switch (kind) {
+      case "d": case "D": case "s": case "S": case "w": case "W": return whole
+      case "n": return single(10)
+      case "r": return single(13)
+      case "t": return single(9)
+      case "f": return single(12)
+      case "v": return single(11)
+      case "c":
+        const letter = this.byte()
+        const isLetter = (letter | 32) >= "a" && (letter | 32) <= "z"
+        if (isLetter || inClass && !this.strict && (isDigit(letter) || letter == "_")) { this.at += 1; return single((letter & 31) as i64) }
+        if (this.strict) this.fail("this escape means nothing", start)
+        // The `\` stands for itself.
+        else this.at = start + 1
+        return single(92)
+      case "x":
+        if (isHex(this.byte()) && isHex(this.byte(1))) { this.at += 2; return single(escapeAt(this.source, start).point) }
+        if (this.strict) this.fail("this escape means nothing", start)
+        return single(120)
+      case "u":
+        this.at = start
+        const point = this.unicodeEscape(this.strict)
+        if (point >= 0) return single(point)
+        this.at = start + 2
+        if (this.strict) this.fail("this escape means nothing", start)
+        return single(117)
+      case "k":
+        if (!this.strict && !this.hasNames) return single(107)
+        if (inClass || this.byte() != "<") { this.fail("expected the name of a group", start); return whole }
+        this.at += 1
+        const name = this.groupName()
+        this.references.push({ name, at: start })
+        return whole
+      case "p": case "P":
+        if (!this.strict) return single(kind as i64)
+        return this.property(kind == "P", start)
+      default:
+        if (isDigit(kind)) return this.numbered(inClass, start)
+        if (inClass && kind == "b") return single(8)
+        if (inClass && kind == "-" && this.strict) return single(45)
+        if (this.strict && !isSyntax(kind) && kind != "/" && !(this.sets && inClass && isDouble(kind))) { this.fail("this escape means nothing", start); return whole }
+        this.at = start + 1 + sizeOfCharacter(kind)
+        return single(pointAt(this.source, start + 1))
+    }
+  }
+
+  /// `\1` is a group, but can be a character as well where not strict.
+  mut numbered(inClass: bool, start: i64): Item {
+    if (this.strict) {
+      const isZero = this.byte(-1) == "0"
+      if (isZero && !isDigit(this.byte())) return single(0)
+      this.at = start + 1
+      const number = this.wholeNumber()
+      if (inClass || isZero) this.fail("this escape means nothing", start)
+      if (number > this.largest) { this.largest = number; this.largestAt = start }
+      return { from: -1, to: -1 }
+    }
+    const escape = escapeAt(this.source, start)
+    this.at = escape.end
+    return single(escape.point)
+  }
+
+  /// `\p{Letter}` and `\p{Script=Greek}`.
+  mut property(isNot: bool, start: i64): Item {
+    const end = this.source.indexOf("}", this.at) ?? this.end
+    if (this.byte() != "{" || end >= this.end) { this.fail("expected `{` and the name of a property", start); return { from: -1, to: -1 } }
+    const text = this.source.slice(this.at + 1, end)
+    const equals = text.indexOf("=")
+    let known = false
+    let strings = false
+    if (equals == null) {
+      strings = this.sets && !isNot && regexStrings.includes(text)
+      known = strings || regexCategories.includes(text) || regexBinary.includes(text)
+    } else {
+      const value = text.slice(equals + 1, text.length)
+      switch (text.slice(0, equals)) {
+        case "General_Category": case "gc": known = regexCategories.includes(value)
+        case "Script": case "sc": case "Script_Extensions": case "scx": known = regexScripts.includes(value)
+        default: known = false
+      }
+    }
+    if (!known) this.fail("there is no such property", start)
+    else this.at = end + 1
+    return { from: -1, to: -1, strings }
+  }
+
+  /// `[a-z]`
+  mut class(): void {
+    const start = this.at
+    this.at += this.byte(1) == "^" ? 2 : 1
+    while (this.byte() != "]") {
+      if (this.at >= this.end) return this.fail("this class does not end", start)
+      const itemStart = this.at
+      const from = this.classItem()
+      if (this.byte() != "-" || this.byte(1) == "]") continue
+      this.at += 1
+      if (this.at >= this.end) return this.fail("this class does not end", start)
+      const to = this.classItem()
+      if (from.from < 0 || to.to < 0) { if (this.strict) return this.fail("a range needs two characters", itemStart) }
+      else if (from.from > to.to) return this.fail("the smaller character has to be the first", itemStart)
+    }
+    this.at += 1
+  }
+  mut classItem(): Item {
+    if (this.byte() == "\\") return this.escape(true)
+    const point = pointAt(this.source, this.at)
+    this.at += sizeOfCharacter(this.byte())
+    if (point < 0x10000 || this.strict) return single(point)
+    // Two units, of which each is one item.
+    return { from: 0xdc00 + (point & 1023), to: 0xd800 + (point - 0x10000 >> 10) }
+  }
+
+  /// `[[a-z]--[aeiou]]`, only with `v`. Returns whether it can be more than one character.
+  mut set(depth: i64): bool {
+    const start = this.at
+    const isNot = this.byte(1) == "^"
+    this.at += isNot ? 2 : 1
+    if (depth > DEEPEST) { this.fail("this is nested too deeply", start); return false }
+    // 0 is none, 1 is `&&` and 2 is `--`.
+    let operator = 0
+    let count = 0
+    let strings = false
+    while (this.byte() != "]") {
+      if (this.at >= this.end) { this.fail("this class does not end", start); return false }
+      if (count > 0) {
+        const found = this.byte() == "&" && this.byte(1) == "&" ? 1 : this.byte() == "-" && this.byte(1) == "-" ? 2 : 0
+        if (count > 1 && found != operator) { this.fail("a class cannot have different operators", this.at); return false }
+        operator = found
+        if (found != 0) this.at += 2
+        if (found == 1 && this.byte() == "&") { this.fail("this needs a `\\` in front", this.at); return false }
+      }
+      const itemStart = this.at
+      const from = this.setItem(depth)
+      count += 1
+      strings = count == 1 ? from.strings : operator == 0 ? strings || from.strings : operator == 1 ? strings && from.strings : strings
+      if (operator != 0 || this.byte() != "-" || this.byte(1) == "-") continue
+      this.at += 1
+      const to = this.setItem(depth)
+      if (from.from < 0 || to.to < 0) { this.fail("a range needs two characters", itemStart); return false }
+      if (from.from > to.to) { this.fail("the smaller character has to be the first", itemStart); return false }
+      // An operator cannot follow.
+      count += 1
+    }
+    this.at += 1
+    if (isNot && strings) this.fail("only single characters can be excluded", start)
+    return strings && !isNot
+  }
+  mut setItem(depth: i64): Item {
+    const start = this.at
+    const byte = this.byte()
+    if (byte == "[") return { from: -1, to: -1, strings: this.set(depth + 1) }
+    if (byte == "\\") {
+      if (this.byte(1) != "q" || this.byte(2) != "{") return this.escape(true)
+      this.at += 3
+      let length = 0
+      let strings = false
+      while (this.byte() != "}") {
+        if (this.at >= this.end) { this.fail("this does not end", start); return single(0) }
+        if (this.byte() == "|") {
+          if (length != 1) strings = true
+          length = 0
+          this.at += 1
+          continue
+        }
+        if (this.byte() == "[" || this.setItem(depth).from < 0) this.fail("only characters can be here", start)
+        length += 1
+      }
+      this.at += 1
+      return { from: -1, to: -1, strings: strings || length != 1 }
+    }
+    if (byte == "(" || byte == ")" || byte == "]" || byte == "{" || byte == "}" || byte == "/" || byte == "-" || byte == "|" || isDouble(byte) && this.byte(1) == byte) {
+      this.fail("this needs a `\\` in front", start)
+      return single(0)
+    }
+    if (this.at >= this.end) { this.fail("this class does not end", start); return single(0) }
+    this.at += sizeOfCharacter(byte)
+    return single(pointAt(this.source, start))
+  }
+}
+
+function single(point: i64): Item { return { from: point, to: point } }
+
+/// Whether two groups are in different alternatives, so that never both have a value.
+function areApart(one: Branch[], other: Branch[]): bool {
+  for (let i = 0; i < one.length && i < other.length; i++) {
+    if (one[i].group != other[i].group) return false
+    if (one[i].number != other[i].number) return true
+  }
+  return false
+}
+
+function isSyntax(byte: u8): bool {
+  switch (byte) {
+    case "^": case "$": case "\\": case ".": case "*": case "+": case "?": case "(": case ")": case "[": case "]": case "{": case "}": case "|": return true
+    default: return false
+  }
+}
+/// What means nothing yet when it is there twice in a class with `v`.
+function isDouble(byte: u8): bool {
+  switch (byte) {
+    case "&": case "!": case "#": case "$": case "%": case "*": case "+": case ",": case ".": case ":": case ";": case "<": case "=": case ">": case "?":
+    case "@": case "^": case "`": case "~": return true
+    default: return false
+  }
+}
