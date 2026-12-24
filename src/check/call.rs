@@ -119,6 +119,11 @@ impl Checker<'_> {
         if name.text() == "__parts" && self.modules[self.module].standard {
             return self.parts(span);
         }
+        if let "__same" | "__hash" | "__keep" = name.text()
+            && self.modules[self.module].standard
+        {
+            return self.of_whole(name.text(), args, span);
+        }
         let (kind, wants_type, wants) = match name.text() {
             "__size" => (Size, true, 0),
             "__needsDrop" => (NeedsDrop, true, 0),
@@ -231,11 +236,15 @@ impl Checker<'_> {
     }
 
     pub(super) fn method(&mut self, mut base: E, name: Name, at: Span) -> Res<Target> {
+        // A map keeps what it was given, and not what stands in for it.
+        let itself = matches!(name.text(), "_keep" | "_told");
         // As in TypeScript, an enum has the methods of a number, and prints as one. `inspect` shows the name instead.
-        if matches!(self.types.kind(base.ty), T::Enum(_)) && !name.text().starts_with("_show") {
+        if matches!(self.types.kind(base.ty), T::Enum(_)) && !itself && !name.text().starts_with("_show") {
             base = node(K::Cast(base.into()), I64, at);
         }
-        base = self.unfixed(base);
+        if !itself {
+            base = self.unfixed(base);
+        }
         // Otherwise the first `extend` of any integer type would decide what a literal is.
         if self.types.is_int_var(base.ty) {
             self.types.unify(base.ty, I64);

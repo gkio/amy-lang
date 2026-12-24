@@ -1,0 +1,4 @@
+struct Holder { all: Map<string, i64> }
+function f(a: Holder, b: Holder): bool { return a == b }
+//! 2: Holder cannot be compared: nothing says when one Map<string, i64> is the same as another
+//? one report

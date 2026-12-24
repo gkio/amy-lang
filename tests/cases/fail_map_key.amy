@@ -1,4 +1,4 @@
 const m = new Map<f64, i64>()
 m.set(1.5, 1)
-//! 1: the keys of a map are text or whole numbers, and not f64
+//! 1: f64 cannot be the key of a map: f64 has NaN, which is not even equal to itself
 //? one report

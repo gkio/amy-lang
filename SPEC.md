@@ -58,6 +58,15 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - Shifts use the amount modulo the width of the type.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
+- It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
+  they are the same one. A value that has something in it that cannot be compared, such as a `Map`, cannot be either.
+
+```ts
+struct Point { x: i64, y: i64 }
+const a: Point = { x: 1, y: 2 }
+print(a == { x: 1, y: 2 })             // true
+print([a].includes({ x: 1, y: 3 }))    // false
+```
 
 ```ts
 print(7 / 2)                     // 3
@@ -479,6 +488,19 @@ const bo = players.getOrInsert("Bo", { health: 5 })
 players.delete("Bo")             // error: cannot use `players` here
 bo.health = 0
 ```
+
+A key is a text, a whole number, a `bool` or an enum, or a struct, an array, a union or a `T | null` made of these. Two keys are
+the same if `==` says so:
+
+```ts
+struct Place { x: i64, y: i64 }
+const visits = new Map<Place, i64>()
+visits.getOrInsert({ x: 1, y: 2 }, 0) += 1
+print(visits.get({ x: 1, y: 2 }) ?? 0)    // 1
+```
+
+In JavaScript, that finds nothing, because it is another object. The map keeps a copy of each key. Numbers with a fraction
+cannot be in a key: `NaN` is not even equal to itself, so it would never be found again.
 
 ## Strings
 
@@ -1263,7 +1285,7 @@ written, and a test can use the variables around it and change them. `t` cannot 
 
 | | |
 | --- | --- |
-| `t.is(actual, expected)` | checks that `actual == expected`; does not compile for types without `==`, such as arrays and structs |
+| `t.is(actual, expected)` | checks that `actual == expected`; does not compile for types without `==`, such as `Map` |
 | `t.ok(condition)` | checks that a `bool` is true |
 
 A failed check does not end its test, unlike in most languages: Amy cannot leave a function from inside another one. Of each test,
@@ -1294,7 +1316,7 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 
 ## Not implemented
 
-These do not exist yet: storing and returning functions, sets, comparing whole structs or arrays,
+These do not exist yet: storing and returning functions, sets,
 destructuring, `finally`, tasks without a group, waiting for one of several channels, HTTP requests to others, regular expressions, a formatter and a package manager.
 
 Classes with inheritance, prototypes, `any`, `undefined` and `eval` are not planned.

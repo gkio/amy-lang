@@ -542,11 +542,47 @@ extend string {
   _keep(): string { return this.clone(); }
 }
 
-extend<T> T {
-  _hash(): u64 { unsafe { return mix(this as u64 ^ amy_secrets()[0], amy_secrets()[1]); } }
-  /// A key for a map to keep.
-  _keep(): T { return this; }
+extend<T> T[] {
+  _same(other: T[]): bool {
+    if (this.length != other.length) return false;
+    for (let i = 0; i < this.length; i++) if (this[i] != other[i]) return false;
+    return true;
+  }
+  _hash(): u64 {
+    let hash = hashNumber(this.length as u64);
+    for (let i = 0; i < this.length; i++) hash = hashMore(hash, this[i]._hash());
+    return hash;
+  }
+  _keep(): T[] {
+    let kept: T[] = [];
+    kept.reserve(this.length);
+    for (let i = 0; i < this.length; i++) kept.push(this[i]._keep());
+    return kept;
+  }
 }
+
+extend<T> T | null {
+  _same(other: T | null): bool {
+    if (this == null) return other == null;
+    return other != null && this == other;
+  }
+  _hash(): u64 { return this == null ? 0 : this._hash(); }
+  _keep(): T | null { return this == null ? null : this._keep(); }
+}
+
+/// Everything else. What the compiler puts here goes through the parts of the type.
+extend<T> T {
+  _same(other: T): bool { return __same(this, other); }
+  /// The same for all values that are the same.
+  _hash(): u64 { return __hash(this); }
+  /// A key for a map to keep.
+  _keep(): T { return __keep(this); }
+}
+
+function hashNumber(n: u64): u64 { unsafe { return mix(n ^ amy_secrets()[0], amy_secrets()[1]); } }
+
+/// Adds the hash of another part. Each of them already depends on how long its part is, so `"ab", "c"` is not `"a", "bc"`.
+function hashMore(hash: u64, next: u64): u64 { unsafe { return mix(hash ^ next, hash + amy_secrets()[1]); } }
 
 /// How many of the highest or lowest bits of a number are 0.
 function leadingZeros(n: u64): i64 { unsafe { return amy_leadingZeros(n); } }

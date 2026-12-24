@@ -1,0 +1,46 @@
+// A map with structs as keys does what a list of entries does, whatever happens to it. Few different keys, so that many
+// operations meet one that is there, and texts that say the same if put together.
+struct Key { a: string, b: string, n: i64, kind: Kind, more: i64[] | null }
+enum Kind { One, Two }
+struct Entry { key: Key, value: i64 }
+
+let state: i64 = 12345
+function next(mut state: i64, below: i64): i64 {
+  state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+  return (state >> 8) % below
+}
+function key(mut state: i64): Key {
+  const texts = ["", "a", "ab", "abc", "b", "bc", "c", "a long text that needs memory of its own"]
+  const lists: (i64[] | null)[] = [null, [], [0], [0, 0], [1]]
+  return {
+    a: texts[next(mut state, 8)], b: texts[next(mut state, 8)], n: next(mut state, 2),
+    kind: next(mut state, 2) == 0 ? Kind.One : Kind.Two, more: copy(lists[next(mut state, 5)]),
+  }
+}
+function copy(list: i64[] | null): i64[] | null { return list == null ? null : list.slice(0, list.length).map(x => x) }
+
+const map = new Map<Key, i64>()
+const list: Entry[] = []
+let wrong = 0
+let met = 0
+for (let i = 0; i < 6000; i++) {
+  const wanted = key(mut state)
+  const at = list.findIndex(entry => entry.key == wanted)
+  if (at != null) met++
+  const found = map.get(wanted)
+  if (at == null ? found != null : found != list[at].value) wrong++
+  const what = next(mut state, 10)
+  if (what < 5) {
+    map.set(wanted, i)
+    if (at == null) list.push({ key: wanted, value: i }); else list[at].value = i
+  } else if (what < 7) {
+    if (map.delete(wanted) != (at != null)) wrong++
+    if (at != null) {
+      const last = list.pop()
+      if (last != null && at < list.length) list[at] = last
+    }
+  }
+  if (map.size != list.length) wrong++
+}
+print(`${wrong} ${met > 1000} ${map.size > 200}`)
+//= 0 true true

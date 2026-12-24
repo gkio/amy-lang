@@ -1465,8 +1465,14 @@ impl Checker<'_> {
     }
 
     /// Applies an operator to two values that are not null.
-    fn operate(&mut self, op: BinOp, a: E, b: E, span: Span) -> Res<E> {
+    pub(super) fn operate(&mut self, op: BinOp, a: E, b: E, span: Span) -> Res<E> {
         use BinOp::*;
+        if let Eq | Ne = op
+            && (self.is_whole(a.ty) || self.is_whole(b.ty))
+        {
+            let same = self.same(a, b, span)?;
+            return Ok(if op == Eq || same.ty == NEVER { same } else { node(K::Un(UnOp::Not, same.into()), BOOL, span) });
+        }
         self.require_one(&a)?;
         self.require_one(&b)?;
         if a.ty == NEVER || b.ty == NEVER {

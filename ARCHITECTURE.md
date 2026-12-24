@@ -163,6 +163,10 @@ an address and a length, like a slice. So `core.amy` knows nothing of these arra
 could reach over it. Functions with more than a page of variables have LLVM's `probe-stack`, which costs nothing if the
 frame turns out small. The code for `amy test` does the same.
 
+**Equality and hashes are methods in Amy.** `core.amy` has `_same`, `_hash` and `_keep` for arrays, for `T | null` and for all other
+types. The body of the last ones is made in `whole.rs`, which calls the same methods for each part. So they are ordinary
+functions, compiled for each type that needs them, and only a type that contains itself makes one call itself.
+
 **No drop flags.** If a value is moved in one branch, the compiler drops it at the end of the other. So
 at every point it is known whether a variable holds a value, and nothing has to be remembered while
 the program runs.

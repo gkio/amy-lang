@@ -63,6 +63,7 @@ pub const I64: Ty = Ty(4);
 pub const U8: Ty = Ty(5);
 pub const F64: Ty = Ty(6);
 pub const STR: Ty = Ty(7);
+pub const U64: Ty = Ty(13);
 
 /// The structs behind `T[]` and `string`, and `Map`. The core library declares them first.
 pub const ARRAY: usize = 0;
@@ -433,7 +434,7 @@ mod tests {
 
     #[test]
     fn named_constants_match_the_table() {
-        let expected = [("void", VOID), ("never", NEVER), ("null", NULL), ("bool", BOOL), ("i64", I64), ("u8", U8), ("f64", F64), ("string", STR)];
+        let expected = [("void", VOID), ("never", NEVER), ("null", NULL), ("bool", BOOL), ("i64", I64), ("u8", U8), ("f64", F64), ("string", STR), ("u64", U64)];
         for (name, ty) in expected {
             assert_eq!(named(name), ty, "{name}");
         }

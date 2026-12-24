@@ -15,6 +15,7 @@ mod keep;
 mod own;
 mod part;
 mod send;
+mod whole;
 
 use crate::ast::*;
 use crate::hir::{Binding, Callee, Function, Local, E, K, L};
@@ -29,6 +30,7 @@ pub use keep::Kept;
 use ask::Question;
 use closure::{Closure, FnType, Outer};
 use fail::CANNOT_FAIL;
+use whole::Use;
 use group::Work;
 use std::ops::Range;
 use std::rc::Rc;
@@ -1307,9 +1309,10 @@ impl<'a> Checker<'a> {
                 return err(span, format!("this keeps creating larger types without end, such as {}", self.show(t)));
             }
             if let T::Struct(MAP, args) = self.types.kind(t)
-                && !(args[0] == STR || self.types.is_int(args[0]))
+                && let key = args[0]
+                && let Some(why) = self.unfit(key, Use::Key, &mut Vec::new())?
             {
-                return err(span, format!("the keys of a map are text or whole numbers, and not {}", self.show(args[0])));
+                return err(span, format!("{} cannot be the key of a map: {why}", self.show(key)));
             }
             if !matches!(self.types.kind(t), T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..)) {
                 found.extend(self.types.kind(t).parts());

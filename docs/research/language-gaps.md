@@ -2,6 +2,9 @@
 
 One section for each finished item of the list in issue 27. Baseline: `e8b87e0`.
 
+**Memory** is the peak that Linux reports for a process. It counts that of the parent before `exec` too, so a small C program
+starts the others, and not Python, whose 11 MiB would be the answer for all of them.
+
 **[C]** = counted exactly with `amy profile run --collect counts`, so the load of the machine does not matter.
 
 ## 2. Changing values in a map
@@ -64,13 +67,13 @@ followed like any borrow, and no lifetimes have to be written.
 
 **A scanner** that looks up each of its tokens, 60 times over 1 MB: `python3 benchmarks/borrow/run.py`. The counts are for one
 time over it with `amy profile run --collect memory`. The times are from a computer with other work (load 46 on 16 cores),
-15 runs of each in turn, so only the order means something.
+15 runs of each in turn, so only the order means something. Nine more runs of each had the same order.
 
-| Token | Allocations | Copied | User time: least | median | Program |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `ref struct` with the text | 7 | 3.14 MB | 97 ms | 151 ms | 44,088 B |
-| two offsets | 7 | 3.14 MB | 135 ms | 235 ms | 44,088 B |
-| struct with a copy | 20,007 | 4.17 MB | 154 ms | 328 ms | 44,048 B |
+| Token | Allocations | Copied | User time: least | median | Memory | Program |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ref struct` with the text | 7 | 3.14 MB | 97 ms | 151 ms | 3.0 MiB | 44,088 B |
+| two offsets | 7 | 3.14 MB | 135 ms | 235 ms | 3.0 MiB | 44,088 B |
+| struct with a copy | 20,007 | 4.17 MB | 154 ms | 328 ms | 3.1 MiB | 44,048 B |
 
 The 3.14 MB are from making the source. Offsets have to be checked against the source again each time. In a first version
 that only looked at the length and the first byte of a token, LLVM removed the copies altogether.
@@ -107,12 +110,50 @@ the one that other programs disturbed least.
 
 | | CPU time: least | median | Memory |
 | --- | ---: | ---: | ---: |
-| Rust, `[u8; 24]` | 105 ms | 172 ms | 11.0 MiB |
-| Amy, `u8[24]` | 116 ms | 269 ms | 11.0 MiB |
-| Go, `[24]byte` | 153 ms | 286 ms | 11.0 MiB |
-| Amy, `u8[]` | 202 ms | 329 ms | 11.0 MiB |
-| Bun, `Uint8Array` | 3,181 ms | 4,332 ms | 33.0 MiB |
+| Rust, `[u8; 24]` | 105 ms | 172 ms | 1.8 MiB |
+| Amy, `u8[24]` | 116 ms | 269 ms | 1.0 MiB |
+| Go, `[24]byte` | 153 ms | 286 ms | 1.9 MiB |
+| Amy, `u8[]` | 202 ms | 329 ms | 1.0 MiB |
+| Bun, `Uint8Array` | 3,181 ms | 4,332 ms | 33.2 MiB |
 
 Rust, Go and Amy with `u8[24]` are too close for this computer to put them in order. With 30 million numbers, Amy had the least
 time (1,143 ms, Rust 1,575, Go 1,626; five runs). The numbers do not fit in 32 bits, so Bun divides floating-point numbers, and makes
 an object for each buffer.
+
+**Checked.** 19 cases, the whole suite, and the LLVM IR of 102 older programs: 101 are the same as before, and `math_reference`
+has the attribute for stack probes, because its top level has more than 4 KiB of variables.
+
+## 5. Comparing whole values, and using them as keys
+
+**Decision.** `==` compares structs, arrays, unions and `T | null` by what is in them, if everything in them can be compared,
+as [Go does for structs](https://github.com/golang/go/blob/e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0/doc/go_spec.html#L5275-L5280).
+Nobody has to ask for it. In JavaScript, `==` of objects asks whether it is the same object. Amy has no names for that:
+every value has one owner.
+
+- **Floats** compare as always, so a struct with `NaN` is not equal to itself, and `0.0` equals `-0.0`. They cannot be in a
+  key, which would never be found again.
+- **Keys** are whole numbers, `bool`, texts, enums, and structs, arrays, unions and `T | null` made of these. A map keeps
+  a copy, as it does of texts. So a struct with `drop` cannot be one, and arrays of a fixed length only with numbers.
+- **Library types** such as `Map` cannot be compared: what is in them does not say it. Neither can a `ref struct`.
+- **The hash** goes from part to part. That of a text or an array has its length in it, so `"ab", "c"` and `"a", "bc"` differ. The
+  bytes between fields are never read.
+- `includes`, `indexOf` and `t.is` use `==`, and needed no change for this. A failed `t.is` shows the values like `inspect`.
+
+The compiler only goes through the parts of a type (`whole.rs`); arrays and `null` are three methods each in `core.amy`.
+
+**Not done.** `<` for structs, as nothing says which field counts first. An own `equals` or `hash` for a type. A fast way
+for arrays of numbers: it compares one after the other.
+
+**A map with places on a grid as keys**, 4,000,000 times `getOrInsert`: `benchmarks/keys`. Five runs of each in turn, load 25 to 39
+on 16 cores.
+
+| | CPU time: least | median | Memory |
+| --- | ---: | ---: | ---: |
+| Amy, `struct Place { x, y }` | 100 ms | 121 ms | 2.5 MiB |
+| Go, `struct` | 436 ms | 958 ms | 5.6 MiB |
+| Rust, `HashMap` as it comes | 591 ms | 679 ms | 4.2 MiB |
+| Amy, `${x},${y}` as a text | 732 ms | 807 ms | 2.7 MiB |
+| Bun, `${x},${y}` as a text | 5,394 ms | 6,706 ms | 44.4 MiB |
+
+Rust's own hash is SipHash, which is slower and harder to attack than Amy's; other crates are faster. JavaScript finds an object only
+by that same object, so a text is the usual way there. A number, `x * 200 + y`, would be faster in all of them.
