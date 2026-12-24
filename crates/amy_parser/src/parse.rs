@@ -339,8 +339,9 @@ impl Parser<'_> {
         if self.is_word("extern") && self.next_is(Function) {
             self.bump();
             self.bump();
-            let name = self.ident()?;
-            m.funcs.push(self.func(name, None, exported, false)?);
+            let symbol = self.ident()?;
+            let name = if self.eat(As) { self.ident()? } else { symbol };
+            m.funcs.push(Func { symbol, ..self.func(name, None, exported, false)? });
             return self.end_statement();
         }
         if !exported && self.is_word("extern") && self.next_is_ident() {
@@ -545,7 +546,7 @@ impl Parser<'_> {
         if self.fails && exported && !throws {
             self.mistake(span, format!("`{name}` can fail, so it needs `throws` after its return type"))?;
         }
-        Ok(Func { name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, exported, span })
+        Ok(Func { name, symbol: name, tparams, params, ret, body, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, exported, span })
     }
 
     fn param(&mut self, typed: bool) -> Res<Param> {
@@ -870,7 +871,20 @@ impl Parser<'_> {
             self.fails = true;
             StmtKind::Throw(self.expr_id()?)
         } else {
-            StmtKind::Expr(self.expr_id()?)
+            let lo = self.span();
+            let value = if self.eat(Try) {
+                self.attempt(lo, true)?
+            } else {
+                let value = self.expr()?;
+                self.with_block(value)?
+            };
+            let value = self.add(value);
+            // Like any other statement that ends with a block, it needs nothing after that.
+            if self.ends_with_block(value) {
+                self.eat(Semi);
+                return Ok(StmtKind::Expr(value));
+            }
+            StmtKind::Expr(value)
         };
         self.end_statement()?;
         Ok(kind)
@@ -977,12 +991,7 @@ impl Parser<'_> {
             return self.arrow();
         }
         if self.eat(Try) {
-            let outer = self.fails;
-            let value = self.expr_id()?;
-            let caught = self.eat(Catch);
-            self.fails = outer || !caught;
-            let other = if caught { Some(self.expr_id()?) } else { None };
-            return Ok(self.node(lo, ExprKind::Try(value, other)));
+            return self.attempt(lo, false);
         }
         let left = self.ternary()?;
         let op = match self.peek() {
@@ -1004,6 +1013,45 @@ impl Parser<'_> {
         }
         let right = self.expr_id()?;
         Ok(self.node(lo, ExprKind::Assign(op, left, right)))
+    }
+
+    /// What comes after `try`. If it stands `alone`, as a statement, a block can follow a call.
+    fn attempt(&mut self, lo: Span, alone: bool) -> Res<Expr> {
+        let outer = self.fails;
+        let mut value = self.expr()?;
+        if alone {
+            value = self.with_block(value)?;
+        }
+        let value = self.add(value);
+        let caught = self.eat(Catch);
+        self.fails = outer || !caught;
+        let other = if caught { Some(self.expr_id()?) } else { None };
+        Ok(self.node(lo, ExprKind::Try(value, other)))
+    }
+
+    /// `f(a) { ... }` and `f { ... }` at the start of a statement: the block is one more argument. It has to begin in the
+    /// same line, since a block on its own is a statement as well.
+    fn with_block(&mut self, e: Expr) -> Res<Expr> {
+        if !self.is(LBrace) || self.at(0).nl {
+            return Ok(e);
+        }
+        let (callee, args) = match e.kind {
+            ExprKind::Call(callee, args) => (callee, args),
+            ExprKind::Ident(_) | ExprKind::Member(..) => (self.add(e), List::default()),
+            _ => return Ok(e),
+        };
+        let mut args = self.ast.exprs[args].to_vec();
+        args.push(self.arrow_body(self.span(), Vec::new(), None, true)?);
+        let args = self.ast.exprs.add_list(args);
+        Ok(self.node(e.span, ExprKind::Call(callee, args)))
+    }
+
+    fn ends_with_block(&self, e: Id<Expr>) -> bool {
+        match self.ast.exprs[e].kind {
+            ExprKind::Call(_, args) => matches!(self.ast.exprs[args].last(), Some(Expr { kind: ExprKind::Arrow(arrow), .. }) if self.ast.arrows[*arrow].follows),
+            ExprKind::Try(value, None) => self.ends_with_block(value),
+            _ => false,
+        }
     }
 
     /// `x => ...`, `(a, b) => ...` or `(a): T => ...`.
@@ -1032,6 +1080,10 @@ impl Parser<'_> {
             (vec![self.param(false)?], None)
         };
         self.expect(Arrow)?;
+        self.arrow_body(lo, params, ret, false)
+    }
+
+    fn arrow_body(&mut self, lo: Span, params: Vec<Param>, ret: Option<TyExpr>, follows: bool) -> Res<Expr> {
         // What happens in here belongs to the arrow, not to the function around it.
         let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take());
         let body = if self.is(LBrace) {
@@ -1044,7 +1096,7 @@ impl Parser<'_> {
         };
         let returns_value = self.returns_value;
         (self.returns_value, self.fails, self.case) = outer;
-        let arrow = self.ast.arrows.add(amy_ast::Arrow { params, ret, body, returns_value });
+        let arrow = self.ast.arrows.add(amy_ast::Arrow { params, ret, body, returns_value, follows });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))
     }
 
@@ -1374,6 +1426,16 @@ mod tests {
             function e() { try { throw e } catch { a() } return try a() catch 1 } function f() { try { a() } catch (e) { throw e } }";
         assert_eq!(fails(functions).unwrap(), [true, true, true, false, false, true]);
         assert!(fails("export function a() { throw e }").is_err());
+    }
+
+    #[test]
+    fn blocks_after_calls() {
+        check("f(a) { b() }", &["f(a,arrow/0)"]);
+        check("a.f { b() }; f<T>(a) { }", &["a.f(arrow/0)", "f<1>(a,arrow/0)"]);
+        check("try f(a) { b() } catch c", &["(try f(a,arrow/0) catch c)"]);
+        let ok = |src: &str| module(src).is_ok();
+        assert!(ok("if (a) f { b() } else f(c) { }; while (a) f { }; for (const x of f()) { }; switch (f()) { case 1: f { } }"));
+        assert!(!ok("x = f() { }") && !ok("const x = f() { }") && !ok("a + f() { }") && !ok("f(a { })"));
     }
 
     #[test]

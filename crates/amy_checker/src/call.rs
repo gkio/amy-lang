@@ -328,7 +328,7 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
+    pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, mut args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
         let Target { decl: id, mut targs, receiver } = target;
         let Decl { func, module, .. } = self.decls[id];
         let ast = &self.modules[module].module.ast;
@@ -364,6 +364,7 @@ impl Checker<'_> {
             let (this, _) = params.next().unwrap();
             checked.push(self.pass_to(this, receiver)?);
         }
+        self.place_block(func, checked.len(), &mut args)?;
         // The places of calls come last, and the compiler fills them in.
         let is_place = |p: &Param| p.default.is_some_and(|value| matches!(ast.exprs[value].kind, ExprKind::Ident(_)));
         let (most, given) = (params.clone().filter(|(p, _)| !is_place(p)).count(), args.len());
@@ -373,7 +374,6 @@ impl Checker<'_> {
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
         }
-        let mut args = args;
         let rest = args.split_off(given.min(most));
         let args = args.into_iter().chain(defaults.skip(given.min(most) - least).map(Arg::Default));
         let mut functions = Vec::new();
@@ -436,6 +436,26 @@ impl Checker<'_> {
             T::Ref(inner) => node(K::Deref(call.into()), inner, span),
             _ => call,
         })
+    }
+
+    /// Moves a block that was written after the call to where the function wants it: `row({ gap: 4 }) { ... }` is
+    /// `row(() => { ... }, { gap: 4 })`. `before` says how many arguments are there already.
+    fn place_block(&self, func: &Func, before: usize, args: &mut Vec<Arg>) -> Res<()> {
+        let Some(Arg::Written(last)) = args.last() else { return Ok(()) };
+        let Expr { kind: ExprKind::Arrow(arrow), span } = self.ast().exprs[*last] else { return Ok(()) };
+        if !self.ast().arrows[arrow].follows {
+            return Ok(());
+        }
+        let takes = |p: &Param| matches!(p.ty, Some(TyExpr { kind: TyKind::Fn(..), .. }));
+        match func.params[before..].iter().position(takes) {
+            Some(at) if at < args.len() => {
+                let block = args.pop().expect("it was the last");
+                args.insert(at, block);
+                Ok(())
+            }
+            Some(at) => err(span, format!("`{}` needs {at} argument{} before this block", func.name, if at == 1 { "" } else { "s" })),
+            None => err(span, format!("`{}` takes no function, so no block can follow it", func.name)),
+        }
     }
 
     /// Checks a written argument for a parameter. For a function that is a value, all that is known of that is its mode.

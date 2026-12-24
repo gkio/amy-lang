@@ -199,6 +199,26 @@ add(2)
 print(sum)                       // 3
 ```
 
+A block after a call is one more argument, for functions that take a function without parameters:
+
+```ts
+function twice(label: string, run: () => void) {
+  print(label)
+  run()
+  run()
+}
+
+let count = 0
+twice("add") { count++ }         // the same as: twice("add", () => { count++ })
+print(count)                     // 2
+```
+
+- It works for a call that is a statement of its own, or one after `try`. The block has to begin in the same line. If there
+  is nothing in the parentheses, they can be left out: `row { ... }`.
+- It becomes the first parameter that is a function, wherever that is. So with `function row(body: () => void, gap: i64 = 8)`,
+  `row(4) { ... }` means `row(() => { ... }, 4)`.
+- It is an arrow function: `return` leaves the block, and `break` cannot leave it.
+
 The function that is called is compiled again for every arrow function, so that LLVM can build the one into the
 other. A loop with `map` or `reduce` is as fast as the same loop written by hand.
 
@@ -960,6 +980,15 @@ unsafe {
 - C may call it on a thread of its own. `print` and maps work there, and a panic ends the program, as anywhere. Nothing
   checks that both threads do not use the same data at the same time. Whether the function may wait or allocate is up to
   the library: one that fills a sound buffer must do neither.
+
+### Other names for C functions
+
+After `as` comes the name that this file uses. One function of C can be declared several times this way, with different types:
+
+```ts
+extern function objc_msgSend as sendText(to: Ptr<u8>, what: Ptr<u8>, text: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as sendNumber(to: Ptr<u8>, what: Ptr<u8>, number: f64): void
+```
 
 ### Libraries
 
