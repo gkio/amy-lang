@@ -109,7 +109,7 @@ export struct Texts {
     return this.items.length - 1;
   }
 
-  /// Forgets what has not been used for long. Only between the passes, since nodes know the numbers.
+  /// Forgets what has not been used for long. Only before `arrange`, since nodes know the numbers.
   mut prune() {
     this.now += 1;
     if (this.now % PATIENCE != 0) return;

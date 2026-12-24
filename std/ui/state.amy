@@ -216,6 +216,8 @@ export function settle(ui: Ptr<Ui>) {
       describe(ui);
       if (own.error != null || own.closed) return;
       if (own.again) continue;
+      // Right before the nodes get their texts: this gives other numbers to those that are left.
+      own.texts.prune();
       arrange(own);
       const rolled = own.rolled;
       own.rolled = false;
@@ -223,7 +225,6 @@ export function settle(ui: Ptr<Ui>) {
     }
     own.again = false;
     own.stale = true;
-    own.texts.prune();
     if (own.slots.items.length > own.trees[1].nodes.length * 2 + 64) tidy(own);
   }
 }

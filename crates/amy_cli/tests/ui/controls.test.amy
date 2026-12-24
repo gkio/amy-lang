@@ -198,3 +198,22 @@ test("the cursor follows text from right to left", t => {
   screen.show(() => write(mut name))
   t.is(name, "ab xשלום")
 })
+
+function counted(mut screen: Screen, mut name: string, count: i64) {
+  screen.show(() => { text(`${count}`); input(mut name, "Name"); text(`${count} times`) })
+}
+
+test("texts that come and go do not change what the others look like", t => {
+  let screen = new Screen(300, 200)
+  let name = "a name that is longer than the other texts"
+  counted(mut screen, mut name, 0)
+  screen.click("Name")
+  counted(mut screen, mut name, 0)
+  const cursor = screen.cursor()
+  let wrong = 0
+  for (let i = 1; i < 300; i++) {
+    counted(mut screen, mut name, i)
+    if (screen.cursor() != cursor) wrong++
+  }
+  t.is(wrong, 0)
+})
