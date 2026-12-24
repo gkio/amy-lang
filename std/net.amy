@@ -96,8 +96,8 @@ export struct Socket {
       const me = usePool();
       takeTurn(me);
       const side = __address(this._source[0].read);
+      text._outside(16384);
       mut bytes = text._bytes;
-      bytes.reserve(16384);
       const room = bytes._room - bytes.length;
       while (true) {
         const seen = signalsOf(side);

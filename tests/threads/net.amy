@@ -40,6 +40,19 @@ function manyClients(clients: i64) throws {
   for (let i = 0; i < clients; i++) try group.task(socket => try echo(socket), try ear.accept());
 }
 
+/// Reads to the end of texts of many lengths. Short ones have no memory of their own.
+function append() throws {
+  let ear = try listen(0);
+  let one = try connectTo(ear.port);
+  let other = try ear.accept();
+  for (let length = 0; length < 40; length++) {
+    let text = "x".repeat(length);
+    try one.write("hello");
+    while (text.length < length + 5) if (try other.read(mut text) == 0) { print("the connection ended early"); return; }
+    if (text != "x".repeat(length) + "hello") print(`${text} after ${length}`);
+  }
+}
+
 /// A text that is larger than all buffers of the system together: the one that sends has to wait for the one that reads.
 function large(size: i64) throws {
   let ear = try listen(0);
@@ -83,6 +96,7 @@ const rounds = parseInt(args()[0]) ?? 1;
 for (let i = 0; i < rounds; i++) {
   try manyClients(1 + i * 7 % 30);
   try large(3000000);
+  try append();
   try { try failures(); } catch (error) { if (error.code != "CANCELLED") print(error.message); }
 }
 // The port is free again, and nobody is there.
