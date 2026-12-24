@@ -1,0 +1,9 @@
+ref struct View { item: i64[], n: i64 }
+function view(xs: i64[]): View { return { item: xs, n: 1 } }
+const xs = [1, 2]
+const v = view(xs)
+const runs: (() => i64)[] = []
+runs.push(() => v.item[0])
+print(runs[0]())
+//! 6: `v` only borrows its value; a function that is kept needs a value of its own
+//? one report

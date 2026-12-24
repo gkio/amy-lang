@@ -146,6 +146,10 @@ impl Machine {
         self.word(0xd420_0020);
     }
 
+    pub fn fence(&mut self) {
+        self.word(0xd503_3bbf);
+    }
+
     fn relocate(&mut self, kind: Kind, symbol: Symbol, plus: i32) {
         self.relocations.push(Relocation { at: self.code.len() as u32, kind, symbol, plus });
     }

@@ -1,0 +1,190 @@
+// Functions that somebody owns: in variables, fields, arrays, results and `own` parameters.
+struct Route { path: string, run: (name: string) => string }
+const route: Route = { path: "/", run: name => `Hello ${name}` }
+print(route.run("Ada"))
+//= Hello Ada
+function adder(by: i64): (x: i64) => i64 { return x => x + by }
+print(adder(2)(3))
+//= 5
+
+function long(mark: string): string { return `a text of more than 23 bytes, ${mark}` }
+
+// What it took lasts as long as the function, whatever became of the variables, and it can run any number of times.
+function greeter(own name: string, own marks: string[], times: i64): () => string {
+  return () => {
+    let out = name
+    for (let i = 0; i < times; i++) out += marks[i]
+    return out
+  }
+}
+function later(): () => string { const inner = greeter(long("later"), ["!", "?"], 2); return inner }
+const greet = later()
+print(greet())
+//= a text of more than 23 bytes, later!?
+print(greet())
+//= a text of more than 23 bytes, later!?
+
+// In a variable that gets another one. The first is dropped then, and once.
+let change = (x: i64) => x + 1
+print(change(1))
+//= 2
+const text = long("moved")
+change = x => x * text.length
+print(change(2))
+//= 70
+change = adder(change(1))
+print(change(1))
+//= 36
+
+// In arrays, of different sorts at once: with values of their own, without any, and declared ones.
+function double(x: i64): i64 { return x * 2 }
+let steps: ((x: i64) => i64)[] = [x => x + 1, double, adder(10)]
+for (let i = 0; i < 3; i++) steps.push(x => x * i)
+steps.push(change)
+let value = 1
+for (const step of steps) value = step(value)
+print(value)
+//= 35
+print(steps.map(step => step(1)))
+//= [2, 2, 11, 0, 1, 2, 36]
+steps[1] = x => -x
+print(steps[1](5))
+//= -5
+const last = steps.pop()
+if (last != null) print(last(1) + steps.length)
+//= 42
+
+// Handed over.
+struct Desk {
+  handlers: ((name: string) => string)[]
+  mut on(own handler: (name: string) => string) { this.handlers.push(handler) }
+  all(name: string) { for (const handler of this.handlers) print(handler(name)) }
+}
+let desk: Desk = { handlers: [] }
+const before = long("before ")
+desk.on(name => before + name)
+desk.on(name => name)
+desk.on(greeting)
+function greeting(name: string): string { return "Hi " + name }
+desk.all("Bo")
+//= a text of more than 23 bytes, before Bo
+//= Bo
+//= Hi Bo
+
+// Passed to a parameter that only borrows: once for all kept functions of a type.
+const plus = adder(100)
+print([1, 2].map(x => plus(x)))
+//= [101, 102]
+function twice(f: (x: i64) => i64, x: i64): i64 { return f(f(x)) }
+print(twice(plus, 1) + twice(adder(5), 1) + twice(x => x + 1, 1) + twice(double, 1))
+//= 219
+let down = (a: i64, b: i64) => b - a
+let numbers = [2, 3, 1]
+numbers.sort(down)
+print(numbers)
+//= [3, 2, 1]
+
+// Early returns, errors and branches on the way to one.
+function pick(n: i64): (x: i64) => string {
+  const name = long(`${n}`)
+  if (n == 0) return x => name
+  if (n == 1) return x => `${x}`
+  return x => `${x} of ${n}`
+}
+print(pick(0)(7))
+//= a text of more than 23 bytes, 0
+print(pick(1)(7))
+//= 7
+print(pick(2)(7))
+//= 7 of 2
+
+function perhaps(n: i64): () => i64 {
+  const taken = [n, n]
+  if (n < 0) throw new Error("negative")
+  return () => taken[0] + taken[1]
+}
+print(try perhaps(4)() catch 0)
+//= 8
+print(try perhaps(-4)() catch 0)
+//= 0
+let kept = (x: i64) => x
+try {
+  const taken = [1, 2, 3]
+  kept = x => x + taken.length
+  kept = perhaps2(() => 1)
+} catch (e) { print(e.message) }
+//= too early
+print(kept(1))
+//= 4
+function perhaps2(own f: () => i64): (x: i64) => i64 {
+  if (f() == 1) throw new Error("too early")
+  return x => x + f()
+}
+
+// One in another, and one that is or is not there.
+function compose(own f: (x: i64) => i64, own g: (x: i64) => i64): (x: i64) => i64 { return x => f(g(x)) }
+print(compose(adder(1), compose(double, adder(3)))(4))
+//= 15
+struct Button { label: string, onClick: (() => void) | null }
+let buttons: Button[] = [{ label: "a", onClick: null }, { label: "b", onClick: () => print("clicked") }]
+for (const button of buttons) {
+  const click = button.onClick
+  if (click != null) click()
+}
+//= clicked
+
+// A choice between two, and one that stands for its name.
+const up = numbers.length > 5
+const pickOne: (x: i64) => i64 = up ? x => x + 1 : x => x - 1
+print(pickOne(5))
+//= 4
+const same = pickOne
+print(same(6) + pickOne(6))
+//= 10
+
+// Both `mut` and `own` parameters. What a function changes is what it was given.
+struct Count { n: i64 }
+const bump = (mut count: Count, own marks: string[]) => { count.n += marks.length }
+let count: Count = { n: 1 }
+bump(mut count, ["a", "b"])
+bump(mut count, [])
+print(count.n)
+//= 3
+let grow: (mut n: i64) => void = (mut n) => { n *= 2 }
+let small = 4
+grow(mut small)
+print(small)
+//= 8
+
+// A text that is used again after a function took it is copied, as anywhere else.
+const twiceUsed = long("used twice")
+const shows = [() => twiceUsed, () => twiceUsed + "!"]
+print(twiceUsed)
+//= a text of more than 23 bytes, used twice
+print(shows[0]())
+//= a text of more than 23 bytes, used twice
+print(shows[1]())
+//= a text of more than 23 bytes, used twice!
+
+// Each round of a loop has a variable of its own, as in JavaScript.
+let rounds: (() => i64)[] = []
+for (let i = 0; i < 3; i++) rounds.push(() => i)
+for (let i = 5; i < 7; i++) { const twice = i * 2; rounds.push(() => twice + i) }
+print(rounds.map(f => f()))
+//= [0, 1, 2, 15, 18]
+
+// Called where it is made.
+print(((x: i64) => x * x)(7))
+//= 49
+
+// In a map, a generic struct and a union.
+struct Box<T> { value: T }
+let box: Box<() => i64> = { value: () => 5 }
+print(box.value())
+//= 5
+let table: Map<string, (x: i64) => i64> = new Map()
+table.set("double", double)
+table.set("next", x => x + 1)
+const found = table.get("next")
+if (found != null) print(found(1))
+//= 2

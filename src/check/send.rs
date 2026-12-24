@@ -78,16 +78,26 @@ impl Checker<'_> {
 
     /// Whether a value of type `t` is or has such an end, so that somebody can wait until it goes away.
     pub(super) fn has_end(&self, t: Ty) -> bool {
-        fn search(c: &Checker, t: Ty, seen: &mut HashSet<Ty>) -> bool {
+        self.holds(t, false)
+    }
+
+    /// The same, or whether nobody can tell because it is or has a function that is kept.
+    pub(super) fn may_have_end(&self, t: Ty) -> bool {
+        self.holds(t, true)
+    }
+
+    fn holds(&self, t: Ty, function: bool) -> bool {
+        fn search(c: &Checker, t: Ty, function: bool, seen: &mut HashSet<Ty>) -> bool {
             match c.types.kind(t) {
+                T::Function(..) => function,
                 T::Struct(id, _) if c.is_end(*id) => true,
-                T::Struct(ARRAY | STRING | MAP, args) => args.iter().any(|arg| search(c, *arg, seen)),
-                T::Ref(inner) | T::Mut(inner) | T::Option(inner) => search(c, *inner, seen),
-                T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Closure(..) if seen.insert(t) => c.shapes.fields.get(&t).is_some_and(|fields| fields.iter().any(|(_, field)| search(c, *field, seen))),
+                T::Struct(ARRAY | STRING | MAP, args) => args.iter().any(|arg| search(c, *arg, function, seen)),
+                T::Ref(inner) | T::Mut(inner) | T::Option(inner) => search(c, *inner, function, seen),
+                T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Closure(..) if seen.insert(t) => c.shapes.fields.get(&t).is_some_and(|fields| fields.iter().any(|(_, field)| search(c, *field, function, seen))),
                 _ => false,
             }
         }
-        search(self, t, &mut HashSet::new())
+        search(self, t, function, &mut HashSet::new())
     }
 
     /// Why no other thread may use a value of type `t`, if that is so.
@@ -103,6 +113,7 @@ impl Checker<'_> {
             T::Mut(inner) => self.stays(inner, way, seen),
             // What goes through a channel changes hands, and a lock protects the rest of it.
             T::Struct(id, args) if self.is_end(id) => args.into_iter().find_map(|arg| self.stays(arg, Moved, seen)),
+            T::Function(..) => Some("nothing shows what a function that is kept has taken with it; pass that, and write the function in there".into()),
             // These have a `Ptr`, but to memory of their own that only changes when they do.
             T::Struct(ARRAY | STRING | MAP, args) => args.into_iter().find_map(|arg| self.stays(arg, way, seen)),
             T::Closure(id, _) if way == Shared && self.closures[id].exclusive() => Some("it changes a variable".into()),

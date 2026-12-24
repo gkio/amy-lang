@@ -3,7 +3,7 @@
 //!
 //! C gets the address of a function and nothing else, so it cannot be one that uses variables around it. What it needs
 //! goes through a pointer that C hands back, as C programs do it.
-use super::closure::FnType;
+use super::closure::{FnType, Use};
 use super::{node, Checker, Decl, Item};
 use crate::ast::{Expr, ExprKind, Mode, Signature, TyExpr, TyKind};
 use crate::intern::Name;
@@ -25,7 +25,7 @@ impl Checker<'_> {
         let mut types = Vec::new();
         for (i, t) in written.iter().enumerate() {
             let result = i + 1 == written.len();
-            if matches!(t.kind, TyKind::Own(_) | TyKind::Ref(_) | TyKind::Fn(_)) || result && error.is_some() {
+            if matches!(t.kind, TyKind::Own(_) | TyKind::Mut(_) | TyKind::Ref(_) | TyKind::Fn(_)) || result && error.is_some() {
                 return err(t.span, "a function that C calls takes and returns only numbers and pointers, and cannot fail");
             }
             let ty = self.ty(*t)?;
@@ -51,9 +51,9 @@ impl Checker<'_> {
         match kind {
             ExprKind::Null if null => Ok(node(K::Null, want, span)),
             ExprKind::Null => err(span, "this function cannot be left out; if C allows that, declare the parameter as `(...) | null`"),
-            ExprKind::Arrow(arrow) => {
-                let wanted = FnType { params: types.into_iter().map(|t| (t, Mode::Borrow)).collect(), ret, error: None, task: false };
-                let closure = self.arrow(arrow, wanted, span)?;
+            ExprKind::Arrow(_) => {
+                let wanted = FnType { params: types.into_iter().map(|t| (t, Mode::Borrow)).collect(), ret, error: None, how: Use::Passed };
+                let closure = self.closure(id, wanted)?;
                 let T::Closure(made, _) = *self.types.kind(closure.ty) else { unreachable!("an arrow function has a type of its own") };
                 if let Some((name, _)) = self.closures[made].captured.first() {
                     return err(span, format!("C only gets the address of this function, so it cannot use `{name}` from around it; pass a pointer that C hands back"));
@@ -115,12 +115,16 @@ impl Checker<'_> {
     /// Checks a call of `atEnd`, which keeps a function longer than the variables around that may exist.
     pub(super) fn check_cleanup(&self, decl: usize, targs: &[Ty], span: Span) -> Res<()> {
         let Decl { func, module, .. } = self.decls[decl];
-        let captured = |t: &Ty| if let T::Closure(id, _) = self.types.kind(*t) { self.closures[*id].captured.first().map(|(name, _)| *name) } else { None };
-        match targs.iter().find_map(captured) {
-            Some(name) if func.name.text() == "atEnd" && self.modules[module].standard => {
-                err(span, format!("this function can run after `{name}` is gone; pass what it needs as the first argument"))
-            }
-            _ => Ok(()),
+        if func.name.text() != "atEnd" || !self.modules[module].standard {
+            return Ok(());
+        }
+        let action = *targs.last().expect("it takes a function");
+        match self.types.kind(action) {
+            T::Closure(id, _) => match self.closures[*id].captured.first() {
+                Some((name, _)) => err(span, format!("this function can run after `{name}` is gone; pass what it needs as the first argument")),
+                None => Ok(()),
+            },
+            _ => err(span, "`atEnd` keeps no value but its first argument; write the function here, and call yours in it"),
         }
     }
 }

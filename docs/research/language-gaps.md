@@ -7,6 +7,17 @@ starts the others, and not Python, whose 11 MiB would be the answer for all of t
 
 **[C]** = counted exactly with `amy profile run --collect counts`, so the load of the machine does not matter.
 
+## 1. Functions that are stored and returned
+
+Done in its own branch (#22). [closures.md](closures.md) has the decisions, the cases and the experiments. Together with the rest of
+this list, three things are added:
+
+- A kept function cannot take a `ref struct` (section 3) that is around it. Each of the two branches was right alone; together,
+  `() => view.item[0]` could outlive the array it reads. Three programs that did are now cases.
+- Functions can be the values of a map and the items of an array of a fixed length. They cannot be compared, so a struct with one
+  has no `==` and cannot be a key.
+- A method of an interface can take a function.
+
 ## 2. Changing values in a map
 
 **Decision.** What a function returns with `ref` can be changed if what it was called with can. The compiler makes a
@@ -171,8 +182,8 @@ by that same object, so a text is the usual way there. A number, `x * 200 + y`, 
 
 **Which bodies are checked where they are written.** Those whose type parameters all have `extends`. With `<T extends Shape, N>`,
 nothing says what an `N` can do, and refusing `n + n` would take away what generics can do today. So these are checked for each use
-as before, and only the call is compared with the interface. The same goes for functions that take a function; that can change
-once functions can be stored (section 1), because then a type stands for any function.
+as before, and only the call is compared with the interface. The same goes for functions that take a function. A kept function could
+stand for any other there, but it cannot go to other threads, where one that is passed can.
 
 **Not done:** interfaces with type parameters or fields, one interface that extends another, `extends` with a union, and `this` as a
 type, which `compare(other: this)` needs. Nothing in the library or the examples needs them yet.

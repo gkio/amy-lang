@@ -1,0 +1,11 @@
+import { args } from "process"
+const count = parseInt(args()[0]) ?? 0
+const rounds = parseInt(args()[1]) ?? 0
+function make(own name: string, by: i64): () => i64 { return () => name.length + by }
+let check = 0
+for (let round = 0; round < rounds; round++) {
+  let all: (() => i64)[] = []
+  for (let i = 0; i < count; i++) all.push(make("a text that needs memory of its own, number " + i, i))
+  check = (check * 31 + all[count / 2]()) & 0xffffffffffff
+}
+print(check)

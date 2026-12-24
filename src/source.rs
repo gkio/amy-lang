@@ -192,7 +192,7 @@ impl Sources {
 const MIN_COLUMNS: usize = 40;
 
 /// How messages name a file: from the current folder if it is in there, and without the name of the home folder.
-fn shown(path: &Path) -> String {
+pub fn shown(path: &Path) -> String {
     let mut short = std::path::PathBuf::new();
     for part in path.components() {
         // `a/..` is not always the folder that `a` is in.

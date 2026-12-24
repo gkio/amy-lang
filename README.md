@@ -159,6 +159,23 @@ error cannot change `rows` here
 
 Unlike in Rust, there are no lifetimes, `&` or `&mut` to write. The price is that borrows cannot be stored in structs.
 
+**Functions are values.** One that is only passed on uses the variables around it directly and costs nothing. One that is
+stored or returned takes them along:
+
+```ts
+struct Route {
+  path: string
+  run: (name: string) => string
+}
+
+const greeting = "Hello"
+const routes: Route[] = [
+  { path: "/", run: name => `${greeting} ${name}` },
+  { path: "/bye", run: name => `Bye ${name}` },
+]
+for (const route of routes) print(route.run("Ada"))     // Hello Ada, then Bye Ada
+```
+
 **Errors cannot be forgotten.** A call that can fail needs a `try`, in front of it or around it:
 
 ```ts
@@ -425,19 +442,22 @@ does. This is the first finding on a Linux server, shortened:
 | what allocates and copies, and what is still held | `amy profile run --collect memory app.amy` |
 | exactly how often each function and loop runs | `amy profile run --collect counts app.amy` |
 | why only some runs are slow | `amy profile run --repeat 20 app.amy` |
-| whether a change made it faster | `amy profile compare old.amy new.amy` |
+| whether a change is right, faster and does less, and what is slowest now | `amy profile check old.amy new.amy` |
+| what gets slow with more input | `amy profile grow app.amy -- few.txt -- many.txt` |
+| only whether one of two programs is faster | `amy profile compare old.amy new.amy` |
 | what changed between two runs | `amy profile diff app-1 app-2` |
 | why compiling takes long, or the executable is large | `amy profile build app.amy` |
 | what a word, a unit or an exit status means | `amy profile help` |
 
-**`run` says where to look, only `compare` says whether it helped.** Watching a program costs time: a few percent where it
-computes, up to half more where it allocates a lot. `compare` runs ordinary builds in turns, without watching them, and says so
-if the difference is too small to know.
+**`run` says where to look, only `check` says whether it helped.** Watching a program costs time: a few percent where it
+computes, up to half more where it allocates a lot. So `check` first runs ordinary builds in turns, without watching them, and
+says so if the difference is too small to know. Then it counts what both do: a change can be faster for another reason than you
+think, or save something that never took the time.
 
 **For an agent**, one line in `AGENTS.md` or `CLAUDE.md` is enough:
 
 ```text
-To find out why an Amy program is slow or needs much memory, start with `amy profile help`.
+To find out why an Amy program is slow or needs much memory, start with `amy profile help`. After each change, run `amy profile check OLD.amy NEW.amy`.
 ```
 
 Ordinary builds have nothing of this in them, and nothing leaves your computer. It works on macOS and Linux; on Linux it knows
@@ -542,7 +562,7 @@ Amy wrote all programs: if one can be better in your language, please open an is
 | | Works | Missing |
 | --- | --- | --- |
 | **Values** | numbers, strings, arrays, structs, enums, `A \| B`, `T \| null` | copying, comparing and printing whole structs; destructuring |
-| **Functions** | generics, methods, `extend`, arrow functions as arguments | storing and returning functions |
+| **Functions** | generics, methods, `extend`, arrow functions that are passed, stored or returned | arrow functions that change what they took along; methods as values |
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
 | **Memory** | owners and borrows, checked when compiling; arrays of a fixed length, stored in place; constant tables; `ref struct` for structs that borrow; `atEnd` for what has to be undone also after a panic | |
 | **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |

@@ -11,8 +11,8 @@ use crate::types::{ARRAY, Ty, BOOL, I64, NEVER, STR, T, U8, VOID};
 pub(super) struct Target {
     pub decl: usize,
     /// Type arguments known so far: those of the struct or `extend` the function belongs to.
-    targs: Vec<Ty>,
-    receiver: Option<E>,
+    pub targs: Vec<Ty>,
+    pub receiver: Option<E>,
 }
 
 /// An argument as written, or one the compiler supplies.
@@ -34,7 +34,8 @@ impl Checker<'_> {
         if let ExprKind::Ident(name) = kind
             && let Some(l) = self.local(name)
         {
-            return self.call_closure(l, args, span);
+            let function = self.known_place(l, None, at)?;
+            return self.call_value(function, args, span);
         }
         let target = match kind {
             ExprKind::Ident(name) => match self.lookup(name) {
@@ -63,13 +64,20 @@ impl Checker<'_> {
                         return Ok(call);
                     }
                     let base = self.expr(base, None)?;
+                    if self.holds_function(&base, name) {
+                        let function = self.field(base, name, at)?;
+                        return self.call_value(function, args, span);
+                    }
                     if self.members_have(base.ty, name, at)? {
                         return self.call_members(base, name, at, span, &mut |c, target| c.apply(target, explicit, written(args), hint, span));
                     }
                     self.method(base, name, at)?
                 }
             },
-            _ => return err(at, "this is not a function"),
+            _ => {
+                let function = self.expr(callee, None)?;
+                return self.call_value(function, args, span);
+            }
         };
         self.apply(target, explicit, written(args), hint, span)
     }
@@ -321,7 +329,9 @@ impl Checker<'_> {
     pub(super) fn find(&mut self, ty: Ty, name: Name, at: Span) -> Res<Option<(usize, Vec<Ty>)>> {
         let ty = if matches!(self.types.kind(ty), T::Enum(_)) && !is_for_enums(name) { I64 } else { self.types.head(ty) };
         let mut found = None;
-        if let T::Struct(id, targs) = self.types.kind(ty).clone() {
+        if let T::Struct(id, mut targs) = self.types.kind(ty).clone() {
+            // The argument of an interface only tells two parameters apart.
+            targs.truncate(self.structs[id].decl.tparams.len());
             found = self.find_method(self.structs[id].methods.clone(), name).map(|decl| (decl, targs));
         }
         // A private method does not hide one with the same name that can be called here.
@@ -427,7 +437,7 @@ impl Checker<'_> {
         }
     }
 
-    fn apply(&mut self, target: Target, explicit: List<TyExpr>, args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
+    pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
         let Target { decl: id, mut targs, receiver } = target;
         let Decl { func, module, .. } = self.decls[id];
         let ast = &self.modules[module].module.ast;
@@ -486,7 +496,7 @@ impl Checker<'_> {
                 continue;
             }
             checked.push(match arg {
-                Arg::Written(arg) => self.argument(arg, Some(param), ty)?,
+                Arg::Written(arg) => self.argument(arg, Ok(param), ty)?,
                 Arg::Made(arg) => {
                     let arg = self.coerce(arg, ty)?;
                     self.pass_to(param, arg)?
@@ -494,6 +504,10 @@ impl Checker<'_> {
                 Arg::Default(_) if is_place(param) => {
                     let place = Name::unique(self.sources.place(span));
                     self.pass_to(param, node(K::Str(place), STR, span))?
+                }
+                // It sees none of the variables here, which only a function could ask for.
+                Arg::Default(value) if matches!(ast.exprs[value].kind, ExprKind::Arrow(_)) => {
+                    self.apart(self.decls[id].module, |c| c.value(value, ty))?
                 }
                 Arg::Default(value) => {
                     let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty))?;
@@ -505,7 +519,7 @@ impl Checker<'_> {
             let function = match arg {
                 Arg::Written(arg) => self.function_argument(arg, wanted)?,
                 Arg::Default(arrow) => self.apart(self.decls[id].module, |c| c.function_argument(arrow, wanted))?,
-                Arg::Made(_) => unreachable!("the compiler passes no functions"),
+                Arg::Made(_) => return err(span, format!("`{}` takes a function, so it can only be called; call it in a new function: `x => ...`", func.name)),
             };
             targs[hidden + i] = function.ty;
             checked[at] = self.pass(function, Mode::Borrow)?;
@@ -534,8 +548,8 @@ impl Checker<'_> {
         })
     }
 
-    /// Checks a written argument for `param`, or for a function that was passed in.
-    pub(super) fn argument(&mut self, id: Id<Expr>, param: Option<&Param>, want: Ty) -> Res<E> {
+    /// Checks a written argument for a parameter. For a function that is a value, all that is known of that is its mode.
+    pub(super) fn argument(&mut self, id: Id<Expr>, param: Result<&Param, Mode>, want: Ty) -> Res<E> {
         let (id, marked) = match self.ast().exprs[id].kind {
             ExprKind::Mut(place) => (place, true),
             _ => (id, false),
@@ -548,20 +562,21 @@ impl Checker<'_> {
         }
         let span = self.ast().exprs[id].span;
         let mut e = self.expr(id, Some(want))?;
-        if param.is_none_or(|p| self.mode(p, e.ty) != Mode::Mut) {
+        let mode = param.map_or_else(|mode| mode, |p| self.mode(p, e.ty));
+        if mode != Mode::Mut {
             if marked {
                 return err(span, "this parameter is not `mut`");
             }
-            let e = if matches!(self.types.kind(want), T::Struct(ARRAY, _)) && param.is_none_or(|p| self.mode(p, e.ty) == Mode::Borrow) { self.unfixed(e) } else { e };
+            let e = if matches!(self.types.kind(want), T::Struct(ARRAY, _)) && mode == Mode::Borrow { self.unfixed(e) } else { e };
             let e = self.coerce(e, want)?;
             return match param {
-                Some(p) => self.pass_to(p, e),
-                None => self.pass(e, Mode::Borrow),
+                Ok(p) => self.pass_to(p, e),
+                Err(mode) => self.pass(e, mode),
             };
         }
         // In JavaScript, a function can change what is in an object, but nothing else its caller would notice.
         let unlike = |p: &Param| p.mode == Mode::Mut && (p.replaced || !self.is_object(e.ty));
-        if !marked && param.is_some_and(unlike) {
+        if !marked && param.map_or(true, unlike) {
             return err(span, "the function changes this argument; pass it as `mut`");
         }
         // Writes go through to the caller, so the type must match exactly, without widening.

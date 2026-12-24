@@ -1,0 +1,6 @@
+struct App { hits: i64 }
+const f = (mut app: App) => { app.hits += 1 }
+let app: App = { hits: 0 }
+f(app)
+//! 4: `mut`
+//? one report

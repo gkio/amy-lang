@@ -1,0 +1,8 @@
+function maker(): () => i64 {
+  let n = 1
+  const f = () => n
+  return f
+}
+print(maker()())
+//! 4: `f` borrows `n`, so it cannot be kept
+//? one report

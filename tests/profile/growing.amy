@@ -1,0 +1,21 @@
+// Prints how many different words a file has. `isKnown` looks through all of them for each word, `mix` does the same for
+// each, however many there are.
+import { readFile } from "fs";
+import { args } from "process";
+function isKnown(known: string[], word: string): bool {
+  for (let i = 0; i < known.length; i++) if (known[i] == word) return true;
+  return false;
+}
+function mix(length: i64): i64 {
+  let x = length;
+  for (let i = 0; i < 2000; i++) x = (x * 31 + i) % 1000003;
+  return x;
+}
+const text = try readFile(args()[0]) catch "";
+const known: string[] = [];
+let sum = 0;
+for (const word of text.split(" ")) {
+  if (!isKnown(known, word)) known.push(word);
+  sum += mix(word.length);
+}
+print(`${known.length} ${sum > 0}`);

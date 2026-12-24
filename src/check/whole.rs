@@ -8,7 +8,7 @@ use crate::types::{BOOL, U64};
 
 /// What a value has to be good for.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Use {
+pub(super) enum Need {
     Compare,
     /// Has to be equal to itself, and to a copy of itself.
     Key,
@@ -137,7 +137,7 @@ impl Checker<'_> {
         if a.ty == NEVER || b.ty == NEVER {
             return Ok(node(K::Block(vec![a, b]), NEVER, span));
         }
-        if let Some(why) = self.unfit(a.ty, Use::Compare, &mut Vec::new())? {
+        if let Some(why) = self.unfit(a.ty, Need::Compare, &mut Vec::new())? {
             return err(span, format!("{} cannot be compared: {why}", self.show(a.ty)));
         }
         let b = self.unfixed(b);
@@ -145,13 +145,13 @@ impl Checker<'_> {
     }
 
     /// Why values of type `t` cannot be used like this, if so.
-    pub(super) fn unfit(&mut self, t: Ty, used: Use, seen: &mut Vec<Ty>) -> Res<Option<String>> {
+    pub(super) fn unfit(&mut self, t: Ty, used: Need, seen: &mut Vec<Ty>) -> Res<Option<String>> {
         let t = self.types.resolve(t);
         if seen.contains(&t) {
             return Ok(None);
         }
         seen.push(t);
-        let key = used == Use::Key;
+        let key = used == Need::Key;
         let parts: Vec<Ty> = match self.types.kind(t).clone() {
             T::Bool | T::Int { .. } | T::Enum(_) | T::Never | T::Var(_) => return Ok(None),
             T::Struct(STRING, _) => return Ok(None),

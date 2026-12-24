@@ -1,0 +1,5 @@
+import { atEnd } from "cleanup"
+function plan(own run: (n: i64) => void) { const plan = atEnd(0, run) }
+plan(n => {})
+//! 2: `atEnd` keeps no value but its first argument
+//? one report

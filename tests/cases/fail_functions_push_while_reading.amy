@@ -1,0 +1,5 @@
+let xs = [1, 2]
+xs.forEach(x => xs.push(x))
+//! 2: cannot change `xs` here
+//! this still borrows it
+//? one report

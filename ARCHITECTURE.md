@@ -189,6 +189,22 @@ its own type, and a parameter that is a function is a hidden type parameter. So 
 compiled for that one arrow, and LLVM builds it in. The price is more code: each `map` in a program is compiled
 separately.
 
+It holds one pointer for each variable, and the ownership pass one loan for each part of it that the body uses. So
+`this.items.forEach(x => { this.sum += x })` works, and the struct does not grow. A pointer needs no permission; only
+the loan does.
+
+**A function that is kept is one pointer to a block `[call, drop, captures…]`.** It is the same struct with values instead
+of borrows, behind two addresses: a small function `@kept.N` that hands that struct to the code of the arrow, and one that
+drops it. One that captures nothing is a constant with an empty `drop`, so storing it allocates nothing. The second way, a
+pair of code and environment, saves a load in each call and costs 8 bytes for each value;
+[closures.md](docs/research/closures.md) has the measurements. Its type says only how it is called. What a call may reach
+and what a drop may free is therefore known for all functions of a type together, which `stops` in `codegen.rs` uses. A
+kept function never changes what it took, so a call needs no more than a shared borrow.
+
+**After a function took a variable, that variable no longer changes.** JavaScript would show the change in the function. The
+ownership pass keeps a list of these variables as part of the flow, next to those that were moved, so branches and loops
+need no rules of their own.
+
 **An error is a second result.** A function that can fail returns the address of an error in a register next to its
 value, or null, and every call of it is followed by one branch. The alternative, unwinding the stack as C++ does, costs
 nothing until something fails and then over 100 times more ([sources](docs/research/errors.md)). It also needs tables
@@ -266,7 +282,9 @@ others, because waking one takes about as long.
 must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
 `async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
-stacks for the next tasks.
+stacks for the next tasks. It gets them from the system 64 at a time, and those it does not keep only lose their memory,
+not their addresses. Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all
+threads of a program share one list of what addresses are for.
 
 - *Who wakes a task.* Each wait has a number. A sender, the clock, the system and whoever cancels can all try to end it.
   They exchange the number for a reason in one atomic step, which only one can do, and only that one makes the task ready.
@@ -280,13 +298,20 @@ stacks for the next tasks.
   oldest task, so nothing waits for ever.
 - *Who looks when a thread is busy.* Each thread waits for its own sockets and moments, and looks at them between tasks.
   While a task calculates, one more thread does that for it: it asks every 10 ms which threads have not looked since the
-  last time. A request next to a long calculation took as long as that, 2.35 s in a test, and takes 0.5 ms now. While
+  last time. A request next to a long calculation took as long as that, 2.35 s in a test, and takes 0.5 ms now. It also
+  hands the task that the calculating one has woken to a free thread, which takes up to 20 ms instead of all the time. While
   all threads sleep, so does this one.
 - *Sleeping.* A thread without tasks looks 40 times if the last thing it took from another was a new task, since more often
   follow, and else twice. Then it says that it sleeps, looks once more, and waits in `epoll` or
   `kqueue`. Looking longer cost a web server on eight threads 3 µs more for each request, and idle threads took tasks that were
   just woken, which would have gone on sooner where they were. Whoever starts a task first puts it where others look, and
-  then asks whether somebody sleeps. So one of the two sees the other. An earlier version looked before it said so. With one thread and sanitizers, that hung.
+  then asks whether somebody sleeps. So one of the two sees the other, if a fence is between the two steps on both sides. Asking
+  with an addition of 0 instead of a fence and a read did the same, but took that number away from all other processors for each
+  task: that was 71 % of the processor time of Skynet on eight threads. An earlier version looked before it said so. With one
+  thread and sanitizers, that hung.
+- *Taking tasks from others.* A thread without tasks takes the oldest of another, and up to half of the rest for later, 32 at most.
+  All tasks from outside go to the first thread. When each got one after the other, all were awake for a little: with eight threads,
+  starting a task took three times as long. A thread that has no socket does not ask the system for news of any.
 - *Locks.* Channels and lists of tasks have locks of one number. They are held for a few instructions, and never while
   a task changes. With those of the system, eight tasks on one thread that send to one took 1.4 times as long. Whoever waits for
   one asks after twice as long each time. When they asked without a break, the lock went to another processor for almost every
@@ -423,8 +448,8 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
   is boxed.
 - Freeing a tree calls a function for each level, other than for the last field. Roc and Koka need no stack for that,
   because they have room for a link in front of every value.
-- A closure borrows whole variables. `this.items.forEach(x => { this.sum += x })` is refused, although the two
-  fields have nothing to do with each other.
+- A function that is kept takes whole variables. For one field of a struct, write `const port = config.port` first.
+- A `T | null` of a function takes 16 bytes, although the address could be null instead.
 - Functions that take functions are only checked when they are used, like generic ones.
 - Plain structs, which own no memory, are copied by `const p = points[0]` and `let p = points[0]`. A later change to
   one is not seen in the other, unlike in JavaScript. Only a `const` that is itself changed stands for the original.

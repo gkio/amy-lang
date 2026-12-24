@@ -1,0 +1,5 @@
+struct Button { onClick: (() => void) | null }
+const button: Button = { onClick: null }
+button.onClick()
+//! 3: this may be null
+//? one report

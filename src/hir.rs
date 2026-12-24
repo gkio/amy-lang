@@ -60,6 +60,9 @@ pub enum K {
     /// An arrow function: borrows of the outer variables it uses, or copies of numbers. Its type says which function
     /// it is.
     Closure(Vec<E>),
+    /// A function that is kept: its index into `Program::functions`, and the closure it was made from, whose captures
+    /// are values that it takes with it.
+    Keep(usize, B),
     Assign(B, B),
     /// Drops what the place holds, then assigns.
     Replace(B, B),
@@ -93,6 +96,8 @@ pub enum Callee {
     Fn(usize),
     /// Index into `Program::externs`.
     Extern(usize),
+    /// Whichever function the first argument borrows, which is a kept one.
+    Kept,
 }
 
 /// The primitives unsafe code is built on, applied to a type or a place.
@@ -137,6 +142,8 @@ pub enum Binding {
     Fixed,
     /// Stands for an outer variable that an arrow function uses.
     Captured,
+    /// The same in a function that is kept, which has the value for itself.
+    Taken,
     /// Added by the compiler.
     Temporary,
 }
@@ -157,7 +164,7 @@ macro_rules! children {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Code(..) | K::Table(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Throw(_) => {}
             K::Field(a, _) | K::Member(a, _) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
-            | K::IsMember(a, _) | K::Choice(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
+            | K::IsMember(a, _) | K::Choice(_, a) | K::Keep(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
             K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
             | K::Check(a, _, b) | K::Catch(a, b) => {
                 $f(a);

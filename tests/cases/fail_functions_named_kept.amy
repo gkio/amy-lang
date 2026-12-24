@@ -1,0 +1,6 @@
+let n = 0
+const f = () => { n += 1 }
+function keep(own run: () => void) { run() }
+keep(f)
+//! 4: `f` borrows `n`, so it cannot be kept; write the function here instead of its name
+//? one report

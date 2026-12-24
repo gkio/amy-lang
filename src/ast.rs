@@ -144,7 +144,7 @@ impl Param {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
     Borrow,
     Mut,
@@ -167,10 +167,12 @@ pub enum TyKind {
     Null(Id<TyExpr>),
     /// `ref T`: a borrow. Legal only in return types and local annotations.
     Ref(Id<TyExpr>),
-    /// `(x: T) => U`. Legal only as the type of a parameter.
+    /// `(x: T) => U`. A parameter that is neither `mut` nor `own` only borrows the function.
     Fn(Id<Signature>),
     /// `own T`: what the function gets becomes its own. Legal only in the type of a function.
     Own(Id<TyExpr>),
+    /// `mut T`: the function can change what it gets. Legal only in the type of a function.
+    Mut(Id<TyExpr>),
     /// The type of a function that C calls, and whether it can be `null`. A parameter of an `extern` function has it
     /// that is written like one that takes a function.
     ForC(Id<Signature>, bool),
@@ -271,6 +273,8 @@ pub struct Arrow {
     pub params: Vec<Param>,
     pub ret: Option<TyExpr>,
     pub body: Block,
+    /// Whether its body returns a value somewhere.
+    pub returns_value: bool,
 }
 
 #[derive(Clone, Copy)]

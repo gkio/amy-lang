@@ -1,0 +1,3 @@
+const f = x => x
+//! 1: cannot tell the type of `x`; write it, as in `(x: i64) => ...`
+//? one report

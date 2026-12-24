@@ -1,0 +1,7 @@
+struct K { run: () => i64 }
+function one(): i64 { return 1 }
+const a: K = { run: one }
+const b: K = { run: one }
+print(a == b)
+//! 5: K cannot be compared: nothing says when one () => i64 is the same as another
+//? one report

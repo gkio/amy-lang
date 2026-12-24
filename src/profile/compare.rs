@@ -1,16 +1,17 @@
 //! Says whether one program is faster than another, by running both many times in turns without observing them.
-use super::collect::{Output, compiled, folder, watch};
+use super::collect::{Input, Output, compiled, folder, watch};
 use super::help::SCHEMA;
 use super::recording::{Recording, ms, whole};
-use super::system::{Ending, Used, signal_name};
+use super::system::{Ending, SMALL, Used, signal_name};
 use super::tables::rounded;
 use super::{Failure, Kind, report, store};
 use crate::build::{self, Mode};
 use crate::cache;
 use serde_json::{Value, json};
 use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 pub struct Trial<'a> {
@@ -20,8 +21,10 @@ pub struct Trial<'a> {
     /// What change matters, as a part of the first.
     pub threshold: f64,
     pub limit: Duration,
-    /// A file that each run gets as its input.
-    pub input: Option<&'a str>,
+    /// What each run reads.
+    pub input: Input<'a>,
+    /// Whether to measure nothing if the first run of each already says that there is nothing to compare.
+    pub early: bool,
 }
 
 const NAMES: [&str; 2] = ["a", "b"];
@@ -35,19 +38,15 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
     let (paths, made_of): (Vec<PathBuf>, Vec<u64>) = paths.into_iter().unzip();
     let run = |which: usize, output: &Output| -> Result<(Used, bool), Failure> {
         let mut command = Command::new(&paths[which]);
-        command.args(trial.args).stdin(match trial.input {
-            None => Stdio::null(),
-            Some(path) => File::open(path).map_err(|e| Failure::usage(format!("cannot read {path}: {e}")))?.into(),
-        });
+        command.args(trial.args).stdin(trial.input.open()?);
         let (used, timed_out, _) = watch(&mut command, trial.limit, output)?;
         Ok((used, timed_out))
     };
     // The first start of a new program takes the system longer, so it does not count. It shows whether both do the same.
-    let mut printed = Vec::new();
+    let printed = NAMES.map(|name| folder.join(format!("{name}.stdout")));
     let mut said = json!({ "schema": SCHEMA, "kind": "compare", "run": name, "status": "ok", "a": trial.programs[0], "b": trial.programs[1] });
     let (mut endings, mut first) = (Vec::new(), Vec::new());
-    for (which, name) in NAMES.iter().enumerate() {
-        let path = folder.join(format!("{name}.stdout"));
+    for (which, path) in printed.iter().enumerate() {
         let (used, timed_out) = run(which, &Output::File(path.clone(), true))?;
         if timed_out || matches!(used.ending, Ending::Signal(_)) {
             said["status"] = json!(if timed_out { "timeout" } else { "killed" });
@@ -55,14 +54,16 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
             said["hint"] = json!("nothing was compared");
             return finish(said, Vec::new(), &folder, &paths);
         }
-        printed.push(cache::hash(&std::fs::read(&path).unwrap_or_default()));
         endings.push(used.ending);
         first.push(used.elapsed.map(ms));
-        let _ = std::fs::remove_file(path);
     }
-    let same = printed[0] == printed[1] && endings[0] == endings[1];
+    let different = first_difference(&printed);
+    printed.iter().for_each(|path| drop(std::fs::remove_file(path)));
+    let same = different.is_none() && endings[0] == endings[1];
+    let is_one = made_of[0] == made_of[1];
+    let runs = if trial.early && (!same || is_one) { 0 } else { trial.runs };
     let mut trials: [Vec<Used>; 2] = Default::default();
-    for round in 0..trial.runs {
+    for round in 0..runs {
         // What warms up or slows down over time is the same for both this way.
         for which in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
             let (used, timed_out) = run(which, &Output::Nowhere)?;
@@ -83,10 +84,12 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
         ("instructions", |used| used.instructions.map(|n| n as f64)),
         ("peak_resident_bytes", |used| Some(used.resident as f64)),
     ];
+    // Next to a large program, a small one counts with the most that it can have had.
+    let small = trials.iter().flatten().all(|used| used.small);
     let mut results = Vec::new();
-    for (metric, of) in metrics {
+    for (metric, of) in metrics.into_iter().filter(|(metric, _)| !(small && *metric == "peak_resident_bytes")) {
         let [a, b] = [0, 1].map(|which| trials[which].iter().filter_map(of).collect::<Vec<f64>>());
-        if a.len() == trial.runs && b.len() == trial.runs {
+        if runs > 0 && a.len() == runs && b.len() == runs {
             let mut result = judge(a, b, trial.threshold);
             result["metric"] = json!(metric);
             results.push(result);
@@ -98,10 +101,17 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
     let mut spots = Vec::new();
     if !same {
         said["verdict"] = json!("not-comparable");
-        spots.push(json!({ "what": "different-result", "fact": "the programs do not print the same, or end differently; one of them is wrong, or they do different work" }));
+        let how = different.map_or("the programs end differently".into(), |line| format!("the programs print something else from line {line} on"));
+        spots.push(json!({ "what": "different-result", "fact": format!("{how}; one of them is wrong, or they do different work") }));
     }
-    if made_of[0] == made_of[1] {
+    if is_one {
+        if runs == 0 && same {
+            said["verdict"] = json!("unchanged");
+        }
         spots.push(json!({ "what": "same-program", "fact": "both are the same code; a change that should be between them is not in there" }));
+    }
+    if small && runs > 0 {
+        spots.push(json!({ "what": "small-program", "fact": SMALL }));
     }
     if said["verdict"] == "regressed" {
         said["status"] = json!("regressed");
@@ -112,7 +122,7 @@ pub fn compare(trial: &Trial) -> Result<(Recording, Value), Failure> {
     }
     // A change that only helps from the second run on, because it keeps something, shows here.
     said["first_run_ms"] = json!(first);
-    said["runs_each"] = json!(trial.runs);
+    said["runs_each"] = json!(runs);
     said["threshold"] = json!(trial.threshold);
     said["same_result"] = json!(same);
     said["metrics"] = json!(results);
@@ -133,6 +143,25 @@ fn finish(said: Value, trials: Vec<Value>, folder: &Path, paths: &[PathBuf]) -> 
     let recording = Recording { info, frames: Vec::new(), stacks: Vec::new() };
     store::save(folder, &recording)?;
     Ok((recording, said))
+}
+
+/// The first line in which two files differ, counted from 1.
+fn first_difference(paths: &[PathBuf; 2]) -> Option<usize> {
+    let mut files = paths.each_ref().map(|path| File::open(path).ok().map(BufReader::new));
+    for line in 1.. {
+        let [a, b] = files.each_mut().map(|file| {
+            let mut text = Vec::new();
+            let _ = file.as_mut().map(|file| file.read_until(b'\n', &mut text));
+            text
+        });
+        if a != b {
+            return Some(line);
+        }
+        if a.is_empty() {
+            break;
+        }
+    }
+    None
 }
 
 /// An `.amy` file is compiled the ordinary way. Everything else has to run by itself. Also tells different code apart.
@@ -156,7 +185,7 @@ fn rows(trials: &[Vec<Used>; 2]) -> Vec<Value> {
         for used in trials {
             rows.push(json!({
                 "id": format!("tr{}", rows.len() + 1), "of": NAMES[which], "elapsed_ms": used.elapsed.map(ms), "cpu_ms": ms(used.user + used.system), "cycles": used.cycles.map(whole),
-                "instructions": used.instructions.map(whole), "peak_resident_bytes": whole(used.resident), "queued_ms": used.queued.map(ms),
+                "instructions": used.instructions.map(whole), "peak_resident_bytes": (!used.small).then(|| whole(used.resident)), "queued_ms": used.queued.map(ms),
                 "fast_core_share": used.fast_share.map(rounded), "page_faults": used.faults[0], "involuntary_switches": used.switches[1],
             }));
         }

@@ -3,6 +3,7 @@ import { nanoseconds } from "clock/system";
 
 extern function sysconf(name: i32): i64;
 extern function pthread_main_np(): i32;
+extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, offset: i64): Ptr<u8>;
 
 /// Nanoseconds since some moment in the past.
 export function now(): i64 { return nanoseconds(); }
@@ -12,6 +13,10 @@ export function processors(): i64 { unsafe { return sysconf(58); } }
 
 /// How to ask for memory that is not a file and belongs to this program alone.
 export function ownMemory(): i32 { return 0x1002; }
+
+/// Gives the memory of these pages back, but not their addresses. They are empty when they are used again. `madvise` would
+/// take three quarters of the time, but the system goes on counting the memory as that of this program until it is short of it.
+export function lendPages(memory: Ptr<u8>, size: i64) { unsafe { mmap(memory, size, 3, ownMemory() | 16, -1, 0); } }
 
 /// Whether this is the thread that the program started with.
 export function isFirstThread(): bool { unsafe { return pthread_main_np() != 0; } }

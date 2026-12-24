@@ -1,6 +1,6 @@
 //! Runs a program many times, for problems that come and go. Says how much the runs differ, and keeps three things: the
 //! worst run, one like most, and what was seen in all of them together.
-use super::collect::{self, Built, Collect, Output};
+use super::collect::{self, Built, Collect, Input, Output};
 use super::compare::median;
 use super::diff::number;
 use super::help::EXACT;
@@ -33,7 +33,7 @@ pub fn repeat(built: &Built, run: &Run, folder: &Path, times: usize) -> Result<R
     let (mut worst, mut worst_rank) = (0, (false, -1.0));
     let mut ended_well = Vec::new();
     for number in 0..times {
-        let ran = collect::run(built, run.args, run.collect, run.limit, &output, &folder.join("raw"))?;
+        let ran = collect::run(built, run.args, run.collect, run.limit, Input::Shared, &output, &folder.join("raw"))?;
         let recording = report::recording(&Run { output: &output, ..*run }, built, &ran)?;
         let failed = !["ok", "partial"].iter().any(|status| recording.info["status"] == *status);
         let elapsed = recording.info["metrics"]["elapsed_ms"].as_f64().unwrap_or(0.0);

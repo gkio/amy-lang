@@ -719,13 +719,20 @@ impl Parser<'_> {
         self.expect(LParen)?;
         let params = self.list(RParen, |p| {
             let lo = p.span();
-            let own = p.next_is_ident() && p.eat_word("own");
+            let named = p.next_is_ident() || p.next_is(LParen);
+            let how: Option<fn(Id<TyExpr>) -> TyKind> = if named && p.eat_word("own") {
+                Some(TyKind::Own)
+            } else if named && p.eat_word("mut") {
+                Some(TyKind::Mut)
+            } else {
+                None
+            };
             if p.next_is(Colon) {
                 p.ident()?;
                 p.expect(Colon)?;
             }
             let ty = p.ty()?;
-            Ok(if own { p.wrap_ty(lo, ty, TyKind::Own) } else { ty })
+            Ok(if let Some(how) = how { p.wrap_ty(lo, ty, how) } else { ty })
         })?;
         self.expect(Arrow)?;
         let params = self.ast.types.add_list(params);
@@ -1098,16 +1105,18 @@ impl Parser<'_> {
         };
         self.expect(Arrow)?;
         // What happens in here belongs to the arrow, not to the function around it.
-        let outer = (self.returns_value, self.fails, self.case.take());
+        let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take());
         let body = if self.is(LBrace) {
             self.block()?
         } else {
             let value = self.expr()?;
+            self.returns_value = true;
             let kind = StmtKind::Return(Some(self.add(value)));
             self.ast.stmts.add_list(vec![Stmt { kind, span: value.span }])
         };
+        let returns_value = self.returns_value;
         (self.returns_value, self.fails, self.case) = outer;
-        let arrow = self.ast.arrows.add(crate::ast::Arrow { params, ret, body });
+        let arrow = self.ast.arrows.add(crate::ast::Arrow { params, ret, body, returns_value });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))
     }
 

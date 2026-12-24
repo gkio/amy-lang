@@ -1,0 +1,4 @@
+function giver(own names: string[]): () => string[] { return () => names }
+print(giver(["a"])())
+//! 1: this function is kept and can run again, so it cannot give `names` away; make a copy instead
+//? one report

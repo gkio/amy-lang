@@ -1,0 +1,5 @@
+struct K { run: () => i64 }
+const m = new Map<K, i64>()
+print(m.size)
+//! 2: K cannot be the key of a map: nothing says when one () => i64 is the same as another
+//? one report

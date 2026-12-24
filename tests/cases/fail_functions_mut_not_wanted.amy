@@ -1,0 +1,5 @@
+struct App { hits: i64 }
+function each(run: (app: App) => void) { run({ hits: 1 }) }
+each((mut app) => { app.hits += 1 })
+//! 3: the function is called as (App) => void, so this parameter cannot be `mut`
+//? one report

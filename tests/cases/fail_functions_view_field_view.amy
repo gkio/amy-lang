@@ -1,0 +1,7 @@
+ref struct View { item: i64[], n: i64 }
+function view(xs: i64[]): View { return { item: xs, n: 1 } }
+struct Holder { run: () => i64 }
+function hold(own xs: i64[]): Holder { const v = view(xs); return { run: () => v.n } }
+print(hold([1]).run())
+//! 4: `v` only borrows its value; a function that is kept needs a value of its own
+//? one report

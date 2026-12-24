@@ -47,6 +47,7 @@ impl Checker<'_> {
                 code.push(self.write(to, "_member", vec![text(declared.name.text()), text(members.join("\n").leak()), value], span)?);
             }
             T::Ptr(_) => code.push(self.write(to, "_write", vec![text("<pointer>")], span)?),
+            T::Function(..) => code.push(self.write(to, "_write", vec![text("<function>")], span)?),
             _ => {
                 let to = self.place_of(to, span);
                 code.push(self.call_method(self.place_of(this, span), "_number", vec![to], span)?);

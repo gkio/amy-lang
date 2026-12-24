@@ -1,0 +1,18 @@
+// A task that wakes another and then calculates does not keep that one waiting, if there are other threads. This one goes on
+// until there is a file, which the other one writes.
+import { Channel } from "channels";
+import { exists, remove, writeFile } from "fs";
+import { args } from "process";
+import { Group, sleep } from "tasks";
+
+function handOver(file: string) throws {
+  let there = new Channel<i64>(1);
+  const out = there.sender();
+  const group = new Group();
+  try group.task(own => { try own.receive(); try writeFile(file, "received"); }, there);
+  try group.task(own => { try sleep(1); try own.send(1); while (!exists(file)) {} }, out);
+}
+
+const file = args()[0];
+for (let i = 0; i < 3; i++) { try handOver(file); try remove(file); }
+print("done");

@@ -1,4 +1,5 @@
 //! Interned types. A `Ty` is an index, so comparing and copying types is free.
+use crate::ast::Mode;
 use crate::intern::{Map, Name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,6 +42,9 @@ pub enum T {
     /// The address of a function that C can call: the types of its parameters and its result, and whether it can be
     /// `null`. Only parameters of `extern` functions have it.
     ForC(Vec<Ty>, bool),
+    /// A function that is kept: the types of its parameters and its result, and how it gets each parameter. It has one
+    /// owner, and is the address of a block that starts with what to call and how to drop it.
+    Function(Vec<Ty>, Vec<Mode>),
     Var(usize),
 }
 
@@ -49,7 +53,7 @@ impl T {
     pub fn parts(&self) -> &[Ty] {
         match self {
             T::Ptr(a) | T::Ref(a) | T::Mut(a) | T::Option(a) | T::Fixed(a, _) => std::slice::from_ref(a),
-            T::Struct(_, args) | T::Union(_, args) | T::Closure(_, args) | T::ForC(args, _) => args,
+            T::Struct(_, args) | T::Union(_, args) | T::Closure(_, args) | T::ForC(args, _) | T::Function(args, _) => args,
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => &[],
         }
     }
@@ -154,6 +158,11 @@ impl Types {
         t
     }
 
+    /// How many types there are. They are numbered from 0.
+    pub fn len(&self) -> usize {
+        self.infos.len()
+    }
+
     pub fn array(&mut self, item: Ty) -> Ty {
         self.add(T::Struct(ARRAY, vec![item]))
     }
@@ -192,7 +201,7 @@ impl Types {
         match self.kind(t) {
             T::Ref(_) | T::Mut(_) | T::Closure(..) => true,
             T::Option(inner) => self.is_borrow(*inner),
-            T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
+            T::Struct(..) | T::Fixed(..) | T::Union(..) | T::Ptr(_) | T::ForC(..) | T::Function(..) | T::Var(_) | T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) => false,
         }
     }
 
@@ -254,6 +263,7 @@ impl Types {
             T::Union(id, args) => T::Union(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::Closure(id, args) => T::Closure(id, args.into_iter().map(|a| f(self, a)).collect()),
             T::ForC(args, null) => T::ForC(args.into_iter().map(|a| f(self, a)).collect(), null),
+            T::Function(args, modes) => T::Function(args.into_iter().map(|a| f(self, a)).collect(), modes),
             T::Void | T::Never | T::Null | T::Bool | T::Int { .. } | T::Float(_) | T::Enum(_) | T::Var(_) => return self.head(t),
         };
         self.add(kind)
@@ -371,6 +381,7 @@ impl Types {
             (T::Struct(i, xs), T::Struct(j, ys)) | (T::Union(i, xs), T::Union(j, ys)) => {
                 i == j && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y))
             }
+            (T::Function(xs, how), T::Function(ys, wanted)) => how == wanted && xs.into_iter().zip(ys).all(|(x, y)| self.unify(x, y)),
             _ => false,
         }
     }
@@ -406,15 +417,16 @@ impl Types {
         }
         let show = |t: &Ty| self.show_nested(*t, name, level + 1);
         let list = |ts: &[Ty]| ts.iter().map(show).collect::<Vec<_>>().join(", ");
+        let part = |t: &Ty| if let T::Function(..) = self.kind(*t) { format!("({})", show(t)) } else { show(t) };
         match self.kind(t) {
             T::Ptr(a) => format!("Ptr<{}>", show(a)),
             T::Ref(a) => format!("ref {}", show(a)),
             T::Mut(a) => format!("mut {}", show(a)),
-            T::Option(a) => format!("{} | null", show(a)),
+            T::Option(a) => format!("{} | null", part(a)),
             T::Struct(ARRAY, args) if matches!(self.kind(args[0]), T::Option(_)) => format!("({})[]", show(&args[0])),
-            T::Struct(ARRAY, args) => format!("{}[]", show(&args[0])),
+            T::Struct(ARRAY, args) => format!("{}[]", part(&args[0])),
             T::Fixed(item, length) if matches!(self.kind(*item), T::Option(_)) => format!("({})[{length}]", show(item)),
-            T::Fixed(item, length) => format!("{}[{length}]", show(item)),
+            T::Fixed(item, length) => format!("{}[{length}]", part(item)),
             T::Struct(STRING, _) => "string".into(),
             t @ T::Struct(id, _) if self.interfaces.contains(id) => name(t),
             t @ (T::Struct(_, args) | T::Union(_, args)) if args.is_empty() => name(t),
@@ -424,6 +436,15 @@ impl Types {
             T::ForC(types, _) => {
                 let (ret, params) = types.split_last().expect("the result is always there");
                 format!("({}) => {}", list(params), show(ret))
+            }
+            T::Function(types, modes) => {
+                let (ret, params) = types.split_last().expect("the result is always there");
+                let params: Vec<_> = params.iter().zip(modes).map(|(t, how)| match how {
+                    Mode::Borrow => show(t),
+                    Mode::Mut => format!("mut {}", show(t)),
+                    Mode::Own => format!("own {}", show(t)),
+                }).collect();
+                format!("({}) => {}", params.join(", "), show(ret))
             }
             T::Var(v) if self.vars[*v].int => "integer".into(),
             T::Var(_) => "unknown".into(),

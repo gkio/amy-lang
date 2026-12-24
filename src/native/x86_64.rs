@@ -186,6 +186,10 @@ impl Machine {
         self.bytes(&[0x0f, 0x0b]);
     }
 
+    pub fn fence(&mut self) {
+        self.bytes(&[0x0f, 0xae, 0xf0]);
+    }
+
     fn relocate(&mut self, kind: Kind, symbol: Symbol, plus: i32) {
         self.relocations.push(Relocation { at: self.code.len() as u32, kind, symbol, plus });
     }

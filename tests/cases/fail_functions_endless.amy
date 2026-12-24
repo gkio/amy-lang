@@ -1,0 +1,9 @@
+struct Tree { items: Tree[] }
+function walk(tree: Tree, visit: (n: i64) => void) {
+  visit(tree.items.length)
+  for (const child of tree.items) walk(child, n => visit(n))
+}
+const tree: Tree = { items: [] }
+walk(tree, n => print(n))
+//! 4: this keeps creating larger types without end; pass `visit` itself
+//? one report

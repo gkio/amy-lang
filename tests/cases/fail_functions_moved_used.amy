@@ -1,0 +1,6 @@
+const names = ["a"]
+const f: (() => i64)[] = [() => names.length]
+print(names)
+//! 3: `names` no longer has a value here
+//! it was moved here
+//? one report

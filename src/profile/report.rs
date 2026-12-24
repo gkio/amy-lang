@@ -144,7 +144,11 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
         }
         (_, None) => return Err(Failure::tool("the debug information that clang made is of an unknown kind")),
     }
-    put("peak_resident_bytes", whole(used.resident));
+    if used.small {
+        spots.push(json!({ "what": "small-program", "fact": system::SMALL }));
+    } else {
+        put("peak_resident_bytes", whole(used.resident));
+    }
     for (name, value) in [("instructions", used.instructions), ("cycles", used.cycles)] {
         if let Some(value) = value {
             put(name, whole(value));

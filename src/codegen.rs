@@ -181,6 +181,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_publish", PUBLISH),
     ("amy_checks", "define internal i64 @amy_checks() alwaysinline ATTRIBUTES { ret i64 CHECKS }\n"),
     ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    ("amy_settle", "define internal void @amy_settle() alwaysinline ATTRIBUTES {\n  fence seq_cst\n  ret void\n}\n"),
     ("amy_relax", RELAX),
     ("amy_mine", MINE),
     ("amy_setMine", SET_MINE),
@@ -517,6 +518,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
                 Wanted::Drop(ty) => format!("drop.{}", ty.0),
                 Wanted::DropBox(ty) => format!("dropBox.{}", ty.0),
                 Wanted::ForC(id) => format!("forC.{id}"),
+                Wanted::Kept(id) => format!("kept.{id}"),
+                Wanted::Any(ty) => format!("any.{}", ty.0),
                 Wanted::Table(id) => format!("table.{id}"),
             };
             timed("generate a function", name, || match id {
@@ -524,6 +527,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
                 Wanted::Drop(ty) => g.drop_function(ty, false),
                 Wanted::DropBox(ty) => g.drop_function(ty, true),
                 Wanted::ForC(id) => g.function_for_c(id),
+                Wanted::Kept(id) => g.kept_function(id),
+                Wanted::Any(_) => unreachable!("only `stops` asks for it"),
                 Wanted::Table(id) => g.table(id),
             });
         }
@@ -643,6 +648,10 @@ enum Wanted {
     DropBox(Ty),
     /// What C calls to call a function.
     ForC(usize),
+    /// What a kept function needs besides its code: see `kept_function`.
+    Kept(usize),
+    /// Whichever kept function of this type a call reaches.
+    Any(Ty),
     /// Index into `Program::tables`.
     Table(usize),
 }
@@ -740,6 +749,28 @@ const TAGS: &str = r#"
 /// The number after the last one in `TAGS`.
 const FIRST_LOOP: usize = 7;
 
+/// Before what a kept function took with it, there are the addresses of what to call and of what drops it.
+const TAKEN: u64 = 16;
+
+/// The kept functions of each type, with the type of what each took with it.
+fn kept(program: &Program) -> Map<Ty, Vec<(usize, Ty)>> {
+    fn visit(e: &E, found: &mut Map<Ty, Vec<(usize, Ty)>>) {
+        if let K::Keep(id, closure) = &e.k {
+            found.entry(e.ty).or_default().push((*id, closure.ty));
+        }
+        e.each(&mut |child| visit(child, found));
+    }
+    let mut found = Map::default();
+    program.functions.iter().chain(&program.mains).for_each(|f| visit(&f.code, &mut found));
+    found
+}
+
+/// The type that a borrow is of.
+fn borrowed(program: &Program, t: Ty) -> Ty {
+    let T::Ref(inner) = *program.types.kind(t) else { unreachable!("a kept function is borrowed for a call") };
+    inner
+}
+
 /// Where the program can fail: the functions that look at who called them, those that check an index or a divisor, and
 /// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
 /// out of memory is not a reason: nearly everything can. Also returns what each function calls, and which functions do
@@ -770,11 +801,19 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
             match &e.k {
                 // Whoever gets the address of a function calls it at some time.
                 K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => called.push(Wanted::Function(*id)),
+                K::Call(Callee::Kept, args) => called.push(Wanted::Any(borrowed(program, args[0].ty))),
                 K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
                 _ => {}
             }
         });
         calls.insert(id, called);
+    }
+    let kept = kept(program);
+    let functions = (0..program.types.len()).map(|t| Ty(t as u32)).filter(|t| matches!(program.types.kind(*t), T::Function(..)));
+    for ty in functions {
+        let these = kept.get(&ty).map_or(&[][..], |these| these);
+        calls.insert(Wanted::Any(ty), these.iter().map(|(id, _)| Wanted::Function(*id)).collect());
+        calls.insert(Wanted::Drop(ty), these.iter().filter(|(_, taken)| program.shapes.needs_drop(*taken)).map(|(_, taken)| Wanted::Drop(*taken)).collect());
     }
     for (ty, fields) in &program.shapes.fields {
         let parts = fields.iter().filter(|(_, field)| program.shapes.needs_drop(*field)).map(|(_, field)| Wanted::Drop(*field));
@@ -793,8 +832,10 @@ fn stops(program: &Program, mode: Mode) -> (Set<Wanted>, Map<Wanted, Vec<Wanted>
     let mut next: Vec<Wanted> = program.shapes.drops.values().map(|id| Wanted::Function(*id)).collect();
     for main in &program.mains {
         visit(&main.code, &mut |e| {
-            if let K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) = e.k {
-                next.push(Wanted::Function(id));
+            match &e.k {
+                K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => next.push(Wanted::Function(*id)),
+                K::Call(Callee::Kept, args) => next.push(Wanted::Any(borrowed(program, args[0].ty))),
+                _ => {}
             }
         });
     }
@@ -814,19 +855,22 @@ fn hands_over(program: &Program) -> Set<usize> {
     if !program.starts_threads {
         return Set::default();
     }
-    fn visit(e: &E, takes: &mut bool, calls: &mut Vec<usize>) {
+    fn visit(e: &E, takes: &mut bool, calls: &mut Vec<usize>, kept: &dyn Fn(Ty) -> Vec<usize>) {
         match &e.k {
             K::Code(_, true) | K::ForC(..) => *takes = true,
             K::Call(Callee::Fn(id), _) => calls.push(*id),
+            K::Call(Callee::Kept, args) => calls.extend(kept(args[0].ty)),
             // This only runs if there are threads, so it is no reason to have them.
-            K::If(cond, _, other) if matches!(cond.k, K::Intrinsic(Intrinsic::Threaded, ..)) => return visit(other, takes, calls),
+            K::If(cond, _, other) if matches!(cond.k, K::Intrinsic(Intrinsic::Threaded, ..)) => return visit(other, takes, calls, kept),
             _ => {}
         }
-        e.each(&mut |child| visit(child, takes, calls));
+        e.each(&mut |child| visit(child, takes, calls, kept));
     }
+    let kept = kept(program);
+    let any = |t| kept.get(&borrowed(program, t)).into_iter().flatten().map(|(id, _)| *id).collect();
     let look = |f: &Function| {
         let (mut takes, mut calls) = (false, Vec::new());
-        visit(&f.code, &mut takes, &mut calls);
+        visit(&f.code, &mut takes, &mut calls, &any);
         (takes, calls)
     };
     let mains = program.mains.iter().flat_map(|main| look(main).1);
@@ -1333,6 +1377,81 @@ impl Gen<'_> {
         writeln!(self.module, "define internal{ext} {ret} @forC.{id}({params}) {}{FRAME} {{\n  %none = alloca i64\n  {result}call {ret} {function}({args})\n  ret {ret}{returned}\n}}", self.attributes).unwrap();
     }
 
+    /// Generates what a kept function needs besides its code: `@kept.N`, which its callers call with the block that it is,
+    /// and which hands over what is in there; `@dropKept.N`, which drops that and frees the block; and if there is
+    /// nothing in it, the block itself, a constant that needs no drop.
+    fn kept_function(&mut self, id: usize) {
+        self.want(Wanted::Function(id));
+        let (program, function) = (self.p, self.symbol(id));
+        let f = &program.functions[id];
+        let (taken, params) = f.params.split_last().expect("what it took comes last");
+        let taken = borrowed(program, f.locals[*taken].ty);
+        let is_constant = program.shapes.fields[&taken].is_empty();
+
+        self.code = Code::default();
+        let described = self.describe(|g| format!("{} (kept)", g.shown(id)), &format!("@kept.{id}"), Some(f.code.span));
+        let (mut given, mut args) = (Vec::new(), Vec::new());
+        if let Some(Layout { size, align, .. }) = self.layout(f.ret) {
+            given.push(format!("ptr noalias nocapture align {align} dereferenceable({size}) %ret"));
+            args.push("ptr %ret".to_string());
+        }
+        for l in params {
+            let ty = f.locals[*l].ty;
+            if self.ll(ty) == VIEW {
+                given.push(format!("ptr{} %p{l}, i64 %p{l}.length", self.promises(ty)));
+                args.push(format!("ptr %p{l}, i64 %p{l}.length"));
+            } else {
+                given.push(format!("{}{} %p{l}", self.ll(ty), self.promises(ty)));
+                args.push(format!("{} %p{l}", self.ll(ty)));
+            }
+        }
+        let inside = self.offset("%block", TAKEN);
+        args.push(format!("ptr {inside}"));
+        let (returned, args) = (self.returned(f.ret, false), args.join(", "));
+        if returned == "void" {
+            emit!(self, "call void {function}({args})");
+            emit!(self, "ret void");
+        } else {
+            let result = self.op(format_args!("call {returned} {function}({args})"));
+            emit!(self, "ret {returned} {result}");
+        }
+        given.push("ptr %block".into());
+        let (body, frame) = (std::mem::take(&mut self.code.body), self.frame(Some(Wanted::Function(id))));
+        write!(self.module, "\ndefine internal {returned} @kept.{id}({}) {}{frame}{described} {{\n{body}}}\n", given.join(", "), self.attributes).unwrap();
+        if is_constant {
+            writeln!(self.module, "@keptBlock.{id} = internal unnamed_addr constant <{{ ptr, ptr }}> <{{ ptr @kept.{id}, ptr null }}>, align 8").unwrap();
+            return;
+        }
+
+        self.code = Code::default();
+        let described = self.describe(|g| format!("drop {} (kept)", g.shown(id)), &format!("@dropKept.{id}"), None);
+        if program.shapes.needs_drop(taken) {
+            let inside = self.offset("%block", TAKEN);
+            self.drop_at(taken, &inside, Span::default());
+        }
+        self.want(Wanted::Function(program.free_box));
+        emit!(self, "call void {}(ptr %block, i64 {})", self.symbol(program.free_box), TAKEN + self.size(taken));
+        emit!(self, "ret void");
+        let (body, frame) = (&self.code.body, self.frame(Some(Wanted::Drop(taken))));
+        write!(self.module, "\ndefine internal void @dropKept.{id}(ptr %block) {}{frame}{described} {{\n{body}}}\n", self.attributes).unwrap();
+    }
+
+    /// Makes a function that is kept, and returns the address of its block.
+    fn keep(&mut self, id: usize, closure: &E) -> String {
+        self.want(Wanted::Kept(id));
+        if self.p.shapes.fields[&closure.ty].is_empty() {
+            return format!("@keptBlock.{id}");
+        }
+        self.want(Wanted::Function(self.p.take_box));
+        let block = self.op(format_args!("call ptr {}(i64 {})", self.symbol(self.p.take_box), TAKEN + self.size(closure.ty)));
+        emit!(self, "store ptr @kept.{id}, ptr {block}");
+        let drop = self.offset(&block, 8);
+        emit!(self, "store ptr @dropKept.{id}, ptr {drop}");
+        let inside = self.offset(&block, TAKEN);
+        self.write(closure, &inside);
+        block
+    }
+
     /// The texts from which a failure learns where it is, in the form of a struct with four strings.
     fn texts(&mut self) {
         let texts = self.places.texts(self.sources);
@@ -1724,7 +1843,7 @@ impl Gen<'_> {
             T::Float(32) => "float",
             T::Float(_) => "double",
             T::Ref(inner) if self.p.types.is_slice(*inner) => VIEW,
-            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) => "ptr",
+            T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::Struct(..) | T::Fixed(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::ForC(..) | T::Function(..) => "ptr",
             t => unreachable!("no value has type {t:?}"),
         }
     }
@@ -2006,6 +2125,7 @@ impl Gen<'_> {
                 self.want(Wanted::ForC(*id));
                 format!("@forC.{id}")
             }
+            K::Keep(id, closure) => self.keep(*id, closure),
             K::Intrinsic(Intrinsic::NoInline, ..) => {
                 self.code.no_inline = true;
                 String::new()
@@ -2196,6 +2316,19 @@ impl Gen<'_> {
             self.drop_at(item, "%item", Span::default());
             emit!(self, "br label %{test}");
             self.label(done);
+            self.end_drop(in_box);
+        } else if let T::Function(..) = program.types.kind(ty) {
+            let block = self.op(format_args!("load ptr, ptr %p"));
+            let drop = self.offset(&block, 8);
+            let drop = self.op(format_args!("load ptr, ptr {drop}"));
+            let [taken, none] = ["taken", "none"].map(|label| self.name(label));
+            let nothing = self.op(format_args!("icmp eq ptr {drop}, null"));
+            emit!(self, "br i1 {nothing}, label %{none}, label %{taken}");
+            self.label(taken);
+            let place = if self.stops.contains(&Wanted::Drop(ty)) { self.place(Span::default(), false) } else { String::new() };
+            emit!(self, "call void {drop}(ptr {block}){place}");
+            emit!(self, "br label %{none}");
+            self.label(none);
             self.end_drop(in_box);
         } else {
             if let Some(id) = program.shapes.drops.get(&ty) {
@@ -2811,7 +2944,7 @@ impl Gen<'_> {
     fn call(&mut self, call: &E, into: Option<&str>) -> String {
         let K::Call(callee, args) = &call.k else { unreachable!("only for calls") };
         let ret = call.ty;
-        let values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
+        let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
         let (mut tail, mut place) = ("", String::new());
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
@@ -2830,6 +2963,17 @@ impl Gen<'_> {
                 }
                 let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
                 (if external.variadic { format!("({}, ...) @{}", fixed.join(", "), external.name) } else { format!("@{}", external.name) }, true, false)
+            }
+            Callee::Kept => {
+                let (_, _, Passed::Whole(function)) = values.remove(0) else { unreachable!("not a view") };
+                let block = self.op(format_args!("load ptr, ptr {function}"));
+                let code = self.op(format_args!("load ptr, ptr {block}"));
+                if self.stops.contains(&Wanted::Any(borrowed(self.p, args[0].ty))) {
+                    place = self.place(call.span, false);
+                }
+                // It finds what it took in its block.
+                values.push(("ptr", "", Passed::Whole(block)));
+                (code, false, false)
             }
             Callee::Pending { .. } => unreachable!("resolved by the checker"),
         };

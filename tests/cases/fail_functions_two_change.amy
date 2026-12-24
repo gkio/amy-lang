@@ -1,0 +1,9 @@
+let n = 0
+const a = () => { n += 1 }
+const b = () => { n += 1 }
+a()
+b()
+a()
+//! 3: cannot use `n` here
+//! this can still change it; put it in a struct with a `mut` method
+//? one report

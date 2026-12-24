@@ -14,14 +14,17 @@ amy profile run --collect memory program.amy     # every allocation, free, copy,
 amy profile run --collect counts program.amy     # exact calls and loop rounds; for short programs
 amy profile run --repeat 20 program.amy          # for what is slow now and then: shows the worst run, and how it differs
 amy profile build program.amy                    # what each step of compiling costs; never runs the program
+amy profile check old.amy new.amy -- arg1        # after a change: same output? faster? less work? what is slowest now?
+amy profile grow program.amy -- few.txt -- many.txt   # which loops grow faster than the input
 amy profile diff wc-1 wc-2                       # where two recorded runs differ
 amy profile compare old.amy new.amy -- arg1      # is it faster? ordinary builds, in turns, with statistics
 amy profile export latest stacks.pb              # for pprof, Perfetto and Speedscope; stacks.txt for flame graphs
 amy profile help                                 # every name, number, unit, status and limit, as JSON
 ```
 
-A good order: `run`, then `show --focus F1`, then change one thing, then `compare`. Times of `run` say where to look.
-Only `compare` says whether a change helped, because it runs ordinary builds that nobody observes.
+A good order: `run`, then `show --focus F1`, then change one thing in a copy, then `check`. Times of `run` say where to
+look. Only `compare`, which `check` starts with, says whether a change helped, because it runs ordinary builds that nobody
+observes.
 
 What a finding says:
 
@@ -39,6 +42,26 @@ What a finding says:
 - `saves_at_most`: how much shorter the run would be if this cost nothing. While several threads run, time is shared
   among them, so what runs next to others saves less than its `cpu_ms`.
 
+## After a change
+
+`check OLD.amy NEW.amy` answers four questions, each only if the one before allows it:
+
+1. Do both print the same and end the same way? If not, the status is `incompatible`, and it says from which line on they
+   differ. Nothing else is measured. If both are the same code, it stops as well.
+2. Is the new one faster? That is `compare`, with its options: ordinary builds, in turns, 15 times each.
+3. Does it do less? `work` compares exact counts: runs of functions and loops, allocations, reads and writes. `changed` has
+   those that count, `rows` the functions with the largest differences.
+4. What takes the time now? `findings` are the first three about the new program.
+
+`meaning` says whether 2 and 3 fit together. "It does less, but is not faster" means that the change saves something that
+does not take the time. "Nothing changed that can be measured with this input" can mean that it is never reached.
+It also says so if the new program needs more memory.
+
+The answer holds for this input. `grow` says more about others: it runs a program with a small and a large input and compares
+how often everything ran. `power` is 1 for what grows with the input and 2 for what grows with its square; from 1.3 on, it is
+a finding. How much larger the second input is, it sees by the bytes that the program read, or `--times N` says so. Counts
+are exact, so this also works on a busy computer.
+
 ## Which question, which table
 
 `show RUN --focus TABLE`, after a `run` unless it says otherwise:
@@ -52,6 +75,7 @@ What a finding says:
 | What allocates, and is it kept, or gone at once? | `operations` after `--collect memory`: `temporary_allocations`, `peak_live_bytes`, `freed_elsewhere` |
 | Why is one run slower than the others? | `trials` after `--repeat`, then `diff TYPICAL WORST` |
 | What did LLVM not do, and why? | `remarks`, `asm:FUNCTION` |
+| Will it stay fast with more input? | `grow` |
 | What makes compiling slow, or the executable large? | `phases`, `compiled`, `sizes` after `build` |
 
 ## Exit statuses
@@ -64,8 +88,8 @@ What a finding says:
 | `exited`, `killed`, `timeout` | 10, 11, 12 | the program ended that way; the profile until then is there |
 | `partial` | 13 | parts are missing; `blind_spots` says which |
 | `build-failure` | 20 | `message` has the errors of the compiler |
-| `regressed` | 30 | `diff` or `compare`: the second is worse |
-| `incompatible` | 31 | `diff`: the runs were recorded in different ways |
+| `regressed` | 30 | `diff`, `compare` or `check`: the second is worse |
+| `incompatible` | 31 | `diff`: the runs were recorded in different ways. `check`: the programs do not do the same |
 
 The program's output goes to a file whose path is in `target.stdout`, its errors and input are those of the command. To
 put the profiler where the program stands in a script, use `--report FILE`: then output and exit status are the
@@ -93,6 +117,10 @@ These interfere, so each run has one of them.
 
 ## Limits
 
+- `check` and `grow` run a program many times or twice, so only use them for programs that can run again. Without `--stdin`,
+  these get no input.
+- `grow` counts rounds of loops, not what each costs, and not what the functions of the system do inside. It says nothing of
+  what ran only with the large input.
 - LLVM merges and moves instructions, so a line can carry the cost of its neighbours.
 - Fewer than 30 samples (30 ms of work) give no ranking but `unresolved`. Use `--collect counts` or more input.
 - Calls inside the system's own libraries are not seen, nor cache misses and wrong guesses of branches: without the
@@ -112,6 +140,8 @@ These interfere, so each run has one of them.
   1.1 to 1.5 times for three that allocate a lot, 1.2 times for one that reads byte by byte; `memory` 2 to 8 times where much
   is allocated, and its times mean nothing; `counts` 1.02 to 2.7 times. `time` on Linux: up to 1.3 times. `cpu_ms` leaves the
   part of the profiler out, and was within 5 % of ordinary runs, on Linux within 9 %. `elapsed_ms` has it.
+- On Linux, a process starts with the peak of the one that started it. So there is no `peak_resident_bytes` for programs
+  that need less than the profiler itself, about 10 MiB. `peak_live_bytes` is exact.
 - On Linux, functions of the system have no names except those that the runtime watches, and there are no numbers of
   instructions, cycles and energy. `queued_ms` is there if the kernel has `schedstat`.
 - Reports have names, paths and lines of the program, but no source, arguments, input, environment or output. They are in

@@ -1,0 +1,4 @@
+function hi(name: string): () => string { return () => name }
+print(hi("Ada")())
+//! 1: `name` only borrows its value; declare the parameter `own` to take it over, or use a copy, as in `const copy = name.clone()`
+//? one report

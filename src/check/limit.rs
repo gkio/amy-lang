@@ -32,7 +32,8 @@ impl<'a> Checker<'a> {
     }
 
     /// The interfaces that the type parameters of a function extend, if it can be checked where it is written: all of them do.
-    // ponytail: one that takes a function is only checked for the types it is used with, as nothing stands for any function.
+    // ponytail: one that takes a function is only checked for the types it is used with. A kept function could stand for any, but
+    // that cannot go to other threads, for example, where one that is passed can.
     pub(super) fn limits(&self, decl: usize) -> Option<Vec<usize>> {
         let Decl { func, owner, module, lends } = self.decls[decl];
         if lends || func.body.is_none() || self.modules[module].standard || func.params.iter().any(|p| p.takes_function()) {
@@ -62,6 +63,12 @@ impl<'a> Checker<'a> {
         self.instance_ids.retain(|_, id| *id < first);
         self.works.retain(|id, _| *id < first);
         self.shapes.drops.retain(|_, id| *id < first);
+    }
+
+    /// The signature of a method of an interface.
+    pub(super) fn abstract_signature(&mut self, decl: usize) -> Res<Rc<Parameters>> {
+        // Nobody passes a function here, so nothing stands for its type.
+        self.signature(decl, &vec![VOID; self.tparams(decl).len()])
     }
 
     /// Checks that `t` has what `param` needs.
@@ -97,7 +104,7 @@ impl<'a> Checker<'a> {
             return Ok(other);
         }
         targs.resize(self.tparams(decl).len(), VOID);
-        let (has, needs) = (self.signature(decl, &targs)?, self.signature(wanted, &[])?);
+        let (has, needs) = (self.signature(decl, &targs)?, self.abstract_signature(wanted)?);
         let ret = match has.ret {
             Some(ret) => ret,
             None => self.inferred_return(decl, &targs, span)?,

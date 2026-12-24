@@ -1,0 +1,10 @@
+import { args } from "process"
+const count = parseInt(args()[0]) ?? 0
+const rounds = parseInt(args()[1]) ?? 0
+let check = 0
+for (let round = 0; round < rounds; round++) {
+  let all: ((x: i64) => i64)[] = []
+  for (let i = 0; i < count; i++) all.push(x => x * 3 + 1)
+  check = (check * 31 + all[count / 2](round)) & 0xffffffffffff
+}
+print(check)

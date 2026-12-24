@@ -56,6 +56,25 @@ pub enum Output {
     Nowhere,
 }
 
+/// Where what the program reads comes from.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Input<'a> {
+    /// From where this command reads as well.
+    Shared,
+    Nothing,
+    File(&'a str),
+}
+
+impl Input<'_> {
+    pub fn open(self) -> Result<Stdio, Failure> {
+        Ok(match self {
+            Input::Shared => Stdio::inherit(),
+            Input::Nothing => Stdio::null(),
+            Input::File(path) => File::open(path).map_err(|e| Failure::usage(format!("cannot read {path}: {e}")))?.into(),
+        })
+    }
+}
+
 /// A counter, with its place as text.
 pub struct Counted {
     pub kind: &'static str,
@@ -254,9 +273,9 @@ pub struct Ran {
     pub dropped_output: u64,
 }
 
-pub fn run(built: &Built, args: &[&str], collect: Collect, limit: Duration, output: &Output, raw: &Path) -> Result<Ran, Failure> {
+pub fn run(built: &Built, args: &[&str], collect: Collect, limit: Duration, input: Input, output: &Output, raw: &Path) -> Result<Ran, Failure> {
     let mut command = Command::new(&built.executable);
-    command.args(args).env("AMY_PROFILE", raw);
+    command.args(args).stdin(input.open()?).env("AMY_PROFILE", raw);
     command.env("AMY_PROFILE_RATE", if collect == Collect::Memory { 0 } else { RATE }.to_string());
     let (used, timed_out, dropped_output) = watch(&mut command, limit, output)?;
     let seen = fs::read(raw).ok().and_then(|bytes| Raw::read(&bytes));

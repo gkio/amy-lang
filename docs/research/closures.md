@@ -1,17 +1,19 @@
 # Closures: source-level notes and a design
 
-Snapshot 2026-12-23. Code links are pinned to the commit read. **[M]** = measured here by counting instructions in generated code; nothing was timed. "Claim" = the authors say so. **Inference** = our reasoning. Everything under "Rec" and in the second half is our recommendation. No closure compiles in Amy today: the examples show the intended behaviour.
+Snapshot 2026-12-23. Code links are pinned to the commit read. **[M]** = measured here by counting instructions in generated code; nothing was timed. "Claim" = the authors say so. **Inference** = our reasoning. Everything under "Rec" and in the second half is our recommendation. When it was written, no closure compiled in Amy.
 
 **The design in one paragraph.** Where a function is written decides what it is. Passed to an ordinary parameter, or named with `const`, it *borrows* the variables it uses, costs no allocation, and the function that receives it is compiled once per closure. Passed to an `own` parameter, or stored, returned or named with `let`, it is *kept*: it takes over what it uses and lives behind one pointer. Nobody writes a capture list: the compiler sees in the body what is read and what is changed.
 
-**Built so far, 23 December 2026:** arrow functions written as an argument, borrowing what they use, and the array
-methods that need them. Three things differ from the design below:
+**Built, 24 December 2026:** all of the design, with every row of "Must compile" and "Must be rejected" as a test
+(`tests/cases/functions_design.amy` and `fail_functions_*.amy`). [SPEC.md](../../SPEC.md) says how it behaves. The rest of
+this page is the design as it was before, so "today" in it means 23 December. What came out differently:
 
-- A closure borrows whole variables, not the fields it uses. So `trim` below is still refused. Field by field comes
-  next, now that the random programs contain closures.
-- Naming a function with `const`, passing a declared function by its name, and `mut` and `own` in function types
-  are not done yet, and neither are kept functions.
+- The rule for copied variables is part of the flow through the function, not a search for names (experiment 5).
 - A type argument for the closure is not solved but filled in, so its captures never contain open types.
+- A kept function that fails, a method as a value and `==` between functions are refused, with a message of their own.
+- `T | null` of a kept function needs 16 bytes, not 8: the empty pointer is not used for `null`.
+
+[Results of the experiments](#results-of-the-experiments) are at the end.
 
 Experiment 2 is done: one million numbers through `map`, `filter`, `reduce` and `forEach`, 300 times, need 1,762 million
 cycles with closures and 1,777 with loops (Rust's iterators 2,259, Bun 5,718; Apple M1 Max, fastest of 5). No call through
@@ -225,10 +227,77 @@ A published cost per closure. A compiler with one pointer per captured variable 
 
 ## Weak points
 
-- No speed was measured. The equal results are for three small functions.
+- The equal results of section 5 are for three small functions.
 - The rule "one pointer per root" rests on our reading of LLVM's rules, not on a precedent.
 - Blood's design is a plan, not code. We read only parts of Mojo's closure compiler.
 - The order in check.rs was worked out by reading and is not tried.
 - A function that takes a function is checked per instance, like generic code: never called, it is never checked. A closure's type includes the type arguments around it, so it has the cost of rust#46477 too.
 - Errors inside a library function appear per instance as well: a closure that changes something can make `std` code fail to check. The message must point at the call; not designed yet.
 - Rule 2 is stricter than JavaScript, and `const` against `let` now matters more. No user has tried either.
+
+## Results of the experiments
+
+Measured on 24 December 2026 on a shared server (x86-64 Linux, LLVM 23.1.8). Other work ran on it all the time, so times
+are processor time of ordinary builds that took turns, and only large differences count: the same program against itself
+differed by up to 10 % in the median of the pairs. Sizes, allocations and generated code are exact. Programs, the script and the patch
+for the pair are in `benchmarks/functions`:
+
+```sh
+cd benchmarks/functions
+python3 measure.py 80 calls_borrowed.amy=AMY calls_kept.amy=AMY -- 50 600     # experiment 3
+git apply pair.patch                                                          # experiment 4: build a second compiler
+python3 measure.py 60 table.amy=AMY table.amy=PAIR -- 0 6000000               # calls; `15000 0` creates tables
+```
+
+**1. One pointer per variable, loans per field: right.** `trim` compiles, and a closure that uses two fields of `this` is 8
+bytes. The random programs of `ownership_fuzz.rs` now have closures over fields and kept functions. `-O0`, `-O3` and
+AddressSanitizer agree on all seeds that ran.
+
+**Existing callbacks cost what they did.** 114 programs without kept functions give the same LLVM IR before and after, but for
+the numbers in the names of drop functions. The nine benchmarks, `callbacks.amy` and `calls_borrowed.amy` give the same
+executable, byte for byte.
+
+**3. Code size.** 50 `map` and 20 `sort`, each with a function of its own:
+
+| | Borrowed | Kept |
+|---|---|---|
+| executable | 173,568 bytes | 81,536 bytes |
+| machine code | 130,845 bytes | 48,093 bytes |
+| copies of `quicksort` | 20 | 1 |
+| build, processor time | 6.2 to 9.4 s | 1.7 to 4.5 s |
+| 50 numbers, 600 rounds: fastest, median of 80 | 11.0, 20.0 ms | 24.8, 47.1 ms |
+| 2,000 numbers, 15 rounds: fastest, median of 80 | 34.0, 67.6 ms | 49.7, 98.1 ms |
+| peak memory, for these two inputs | 1,280 and 1,928 KiB | 1,152 and 1,832 KiB |
+
+40 more pairs gave 2.3 and 1.5 times the time for the kept ones, after 2.3 and 1.3 here (median of the pairs). So the default
+is right: a borrowed function is 1.3 to 2.3 times as fast, and a kept one is the way to about a third of the code.
+
+**4. One pointer against a pair.** 100 handlers. Times are the fastest of 60. The last column has the median of the pairs of
+three measurements: the pointer first, the pair first, and the pointer first again with 40:
+
+| | One pointer | Pair | Pair / pointer |
+|---|---|---|---|
+| table | 800 bytes | 1,600 bytes | 2 |
+| allocations, 1,000 tables, with captures | 101,105 | 101,105 | 1 |
+| allocations, 1,000 tables, without | 1,005 | 1,005 | 1 |
+| allocated bytes, with captures | 4,420,640 | 5,637,856 | 1.28 |
+| allocated bytes, without | 2,018,240 | 4,036,256 | 2 |
+| most bytes alive, with captures | 3,456 | 3,680 | 1.06 |
+| most bytes alive, without | 1,056 | 2,080 | 1.97 |
+| machine code, with captures | 40,511 bytes | 41,099 bytes | 1.01 |
+| machine code, without | 26,363 bytes | 27,487 bytes | 1.04 |
+| 6,000,000 calls, with captures | 61.6 ms | 62.6 ms | 1.09, 1.09, 1.14 |
+| 6,000,000 calls, without | 35.9 ms | 34.6 ms | 0.86, 1.13, 0.78 |
+| 15,000 tables, with captures | 16.3 ms | 22.4 ms | 1.35, 1.45, 1.05 |
+| 15,000 tables, without | 5.7 ms | 8.3 ms | 1.21, 1.30, 0.98 |
+| 1,000 functions 6,000 times, nothing else | 16.3 ms | 12.9 ms | 0.91, 0.81, 0.95 |
+
+The call through the table is `mov (table,i,8),%rsi; call *(%rsi)` with one pointer and
+`mov 8(table,i),%rsi; call *(table,i)` with the pair: two loads each, but with one pointer the second waits for the first.
+No time here is certain enough to decide: calls through the table show no clear winner, and where a loop does nothing but call (last
+row), the pair was ahead twice by 10 to 20 % and once by no more than the noise. What is certain is that the pair makes tables twice as large.
+**One pointer stays.** Reasons to look again: a real program that spends its time on calls through tables too large for the
+cache, which this did not test, or a quiet computer that shows a clear gain.
+
+**5. The rule for copied variables** was never built on `ast.changed`. It is in the flow state: only a change that can come
+after the function was made is refused. All programs of the repository compile as before.

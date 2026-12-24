@@ -1,0 +1,17 @@
+// The three callbacks that borrow what they use, with input that comes from outside, so nothing is known beforehand.
+import { args } from "process"
+function mapped(xs: i64[], by: i64): i64[] { return xs.map(x => x * by + 1) }
+function total(xs: i64[]): i64 { let sum = 0; xs.forEach(x => { sum += x }); return sum }
+function sorted(mut xs: i64[], by: i64) { xs.sort((a, b) => (a ^ by) - (b ^ by)) }
+const count = parseInt(args()[0]) ?? 0
+const rounds = parseInt(args()[1]) ?? 0
+let xs: i64[] = []
+let seed = count
+for (let i = 0; i < count; i++) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; xs.push(seed >> 8) }
+let check = 0
+for (let round = 0; round < rounds; round++) {
+  let ys = mapped(xs, round)
+  sorted(mut ys, round)
+  check = (check * 31 + total(ys) + ys[count / 2]) & 0xffffffffffff
+}
+print(check)

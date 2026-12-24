@@ -218,6 +218,8 @@ pub enum Instruction {
     AtomicSwap { to: u32, place: Operand, value: Operand },
     /// The first value is what was there, the second whether it was replaced.
     AtomicReplace { to: u32, place: Operand, old: Operand, new: Operand },
+    /// All threads see what is before it before this one reads anything after it.
+    Fence,
     Jump(u32),
     Branch { condition: Operand, yes: u32, no: u32 },
     /// Pairs of a constant and a block.
@@ -1455,8 +1457,13 @@ impl<'a> Reader<'a> {
                 Instruction::Return(values)
             }
             b"unreachable" => Instruction::Unreachable,
-            // For the atomic store after it. Every one of those here comes after all that is before it anyway.
-            b"fence" => return self.word(b"release").then_some(()),
+            b"fence" => {
+                // For the atomic store after it. Every one of those here comes after all that is before it anyway.
+                if self.word(b"release") {
+                    return Some(());
+                }
+                self.word(b"seq_cst").then_some(Instruction::Fence)?
+            }
             b"call" => return self.call(f, b""),
             b"tail" => {
                 self.word(b"call").then_some(())?;

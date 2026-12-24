@@ -1,4 +1,4 @@
 function f(run: () => void) { const all = [run] }
 f(() => {})
-//! 1: found a function
+//! 1: `run` only borrows its value; declare the parameter `own` to take it over
 //? one report
