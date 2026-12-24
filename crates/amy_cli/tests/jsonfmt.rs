@@ -1,4 +1,4 @@
-//! The JSON formatter in examples/jsonfmt. `benchmarks/jsonfmt/check.py` compares it with other programs on many more texts.
+//! The JSON formatter in apps/jsonfmt. `benchmarks/jsonfmt/check.py` compares it with other programs on many more texts.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -10,7 +10,7 @@ fn root() -> PathBuf {
 fn build(name: &str, flags: &[&str]) -> PathBuf {
     let program = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
-    let output = amy.arg("build").args(flags).arg(root().join("examples/jsonfmt/main.amy")).arg("-o").arg(&program).output().unwrap();
+    let output = amy.arg("build").args(flags).arg(root().join("apps/jsonfmt/main.amy")).arg("-o").arg(&program).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     program
 }
@@ -113,7 +113,7 @@ fn formats_sanitized() {
 fn formats_at_once() {
     let start = || {
         let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
-        amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).arg("run").arg(root().join("examples/jsonfmt/main.amy"));
+        amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).arg("run").arg(root().join("apps/jsonfmt/main.amy"));
         amy
     };
     for (options, text, expected) in GOOD {
@@ -139,4 +139,98 @@ fn formats_long_texts() {
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.starts_with(&format!("standard input: line 1, column {column}: ")), "{error}, not {column}");
     assert!(output.stdout.is_empty());
+}
+
+/// Files that are changed in place, by several threads.
+fn check_write(name: &str, flags: &[&str]) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let program = build(name, flags);
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-files"));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("folder")).unwrap();
+    let put = |file: &str, text: &str| std::fs::write(folder.join(file), text).unwrap();
+    let get = |file: &str| std::fs::read_to_string(folder.join(file)).unwrap();
+    // In some containers, it is a matter of luck whether the race detector can start: see `threads.rs`.
+    let output = |command: &mut Command| loop {
+        let output = command.current_dir(&folder).output().unwrap();
+        if !String::from_utf8_lossy(&output.stderr).contains("incompatible memory layout") {
+            return output;
+        }
+    };
+    let write = |files: &[&str]| {
+        let output = output(Command::new(&program).args(["--width", "20", "--write"]).args(files));
+        assert!(output.stdout.is_empty());
+        (output.status.code(), String::from_utf8(output.stderr).unwrap())
+    };
+
+    // What is wrong with some of them comes in their order, and the others are formatted.
+    let names: Vec<String> = (0..200).map(|i| format!("{i}.json")).collect();
+    for (i, name) in names.iter().enumerate() {
+        put(name, &format!("[{i}{}2]", if i % 50 == 7 { ",," } else { "," }));
+    }
+    let mut files: Vec<&str> = names.iter().map(String::as_str).collect();
+    files.extend(["none.json", "folder"]);
+    let wrong: String = [7, 57, 107, 157].map(|i| format!("{i}.json: line 1, column {}: expected a value, found `,`\n", i.to_string().len() + 3)).concat();
+    assert_eq!(write(&files), (Some(1), format!("{wrong}cannot open none.json: No such file or directory\ncannot open folder: Is a directory\n")));
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(get(name), if i % 50 == 7 { format!("[{i},,2]") } else { format!("[{i}, 2]\n") });
+    }
+
+    // It stays the same file, and is not touched if nothing changes.
+    put("real.json", "[1,2]");
+    std::fs::set_permissions(folder.join("real.json"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink("real.json", folder.join("link.json")).unwrap();
+    let before = std::fs::metadata(folder.join("real.json")).unwrap();
+    assert_eq!(write(&["link.json"]), (Some(0), String::new()));
+    let after = std::fs::metadata(folder.join("real.json")).unwrap();
+    assert_eq!((get("real.json").as_str(), after.ino(), after.mode()), ("[1, 2]\n", before.ino(), before.mode()));
+    assert!(folder.join("link.json").is_symlink());
+    let old = std::time::SystemTime::UNIX_EPOCH;
+    std::fs::File::options().write(true).open(folder.join("real.json")).unwrap().set_modified(old).unwrap();
+    assert_eq!(write(&["real.json"]).0, Some(0));
+    assert_eq!(std::fs::metadata(folder.join("real.json")).unwrap().modified().unwrap(), old);
+
+    // The same file several times, once shorter than before and once with a text that several threads share.
+    let entries = |space: &str| (0..150_000).map(|i| format!("{{{space}\"id\":{space}{i}{space}}}")).collect::<Vec<_>>();
+    let long = format!("[\n  {}\n]\n", entries(" ").join(",\n  "));
+    for _ in 0..3 {
+        put("short.json", &format!("[1,{}2]", " ".repeat(100_000)));
+        put("long.json", &format!("[{}]", entries("").join(",")));
+        assert_eq!(write(&["long.json", "short.json", "./short.json", "long.json", "short.json", "./long.json"]), (Some(0), String::new()));
+        assert_eq!(get("short.json"), "[1, 2]\n");
+        assert!(get("long.json") == long);
+    }
+
+    // Nothing can be written after so many bytes, as on a full disk. Either way, the text from before is still there.
+    let longer = format!("[{}1]", "[1],".repeat(4000));
+    let shorter = format!("[{}1]", "[1],     ".repeat(4000));
+    for text in [longer, shorter] {
+        put("full.json", &text);
+        let mut limited = Command::new("sh");
+        limited.args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$0\" --width 20 --write full.json"]).arg(&program);
+        let output = output(&mut limited);
+        assert_eq!((output.status.code(), String::from_utf8_lossy(&output.stderr).as_ref()), (Some(1), "cannot write full.json: File too large\n"));
+        assert!(get("full.json") == text);
+    }
+
+    // Without `--write`, it takes one file, and with it at least one.
+    for arguments in [&["real.json", "link.json"][..], &["--write"]] {
+        let output = output(Command::new(&program).args(arguments));
+        assert!(output.status.code() == Some(2) && output.stderr.starts_with(b"usage: "));
+    }
+}
+
+#[test]
+fn writes_files() {
+    check_write("jsonfmt-write", &[]);
+}
+
+#[test]
+fn writes_files_sanitized() {
+    check_write("jsonfmt-write-sanitized", &["--sanitize"]);
+}
+
+#[test]
+fn writes_files_without_races() {
+    check_write("jsonfmt-write-races", &["--sanitize=thread"]);
 }

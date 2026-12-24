@@ -1,0 +1,121 @@
+//! What earlier runs found, so that only what was added to a log since then is read. The notes are one file: for each log its path
+//! and what is in `Found`, the requests as they are in memory. They can be deleted at any time.
+import { readFile, writeFile } from "fs"
+import { systemError } from "system"
+import { Entry, Found } from "./entry"
+
+extern function stat(path: Ptr<u8>, to: Ptr<u8>): i32
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+extern function amy_onMac(): bool
+
+/// Changes with what is in the notes, or how a log is understood. Older ones are ignored then.
+const VERSION = 3
+
+/// What the system says about a file: when it changed, and its size, or -1.
+export struct State { size: i64, changed: i64 }
+
+export function stateOf(path: string): State {
+  const name = `${path}\0`
+  let bytes: i64[24]
+  unsafe {
+    if (stat(__address(name.bytes()[0]), __address(bytes[0]) as Ptr<u8>) != 0) return { size: -1, changed: 0 }
+    return amy_onMac() ? { size: bytes[12], changed: bytes[6] * 1000000000 + bytes[7] } : { size: bytes[6], changed: bytes[11] * 1000000000 + bytes[12] }
+  }
+}
+
+/// In front of the path, the folder, the names of the models and the requests of a log.
+struct Head {
+  size: i64, changed: i64, end: i64, id: u64, parent: u64, forkedAt: i64, ownFrom: i64, foreignFrom: i64
+  path: i64, cwd: i64, models: i64, entries: i64
+}
+
+export struct Notes { text: string, places: Map<string, i64> }
+
+export function openNotes(path: string): Notes {
+  const places = new Map<string, i64>()
+  try {
+    const text = readFile(path)
+    const start = `amyusage ${VERSION} ${__size<Entry>()}\n`
+    if (!text.startsWith(start)) return { text: "", places }
+    let at = (start.length + 7) / 8 * 8
+    while (at + __size<Head>() <= text.length) {
+      const head = headAt(text, at)
+      const name = at + __size<Head>()
+      const next = after(head, at)
+      // A file that ends too early was not written by `save`.
+      if (head.path < 0 || head.cwd < 0 || head.models < 0 || head.entries < 0 || next > text.length) return { text: "", places: new Map() }
+      places.set(text.slice(name, name + head.path), at)
+      at = next
+    }
+    return { text, places }
+  } catch { return { text: "", places } }
+}
+
+function headAt(text: string, at: i64): Head { unsafe { return (__address(text.bytes()[at]) as Ptr<Head>)[0] } }
+/// Every part starts at a multiple of 8.
+function entriesAt(head: Head, at: i64): i64 { return (at + __size<Head>() + head.path + head.cwd + head.models + 7) / 8 * 8 }
+function after(head: Head, at: i64): i64 { return entriesAt(head, at) + head.entries * __size<Entry>() }
+
+extend Notes {
+  /// What is known of a log, and whether that is all. Nothing is if the file is not what it was, except that a log that `grows`
+  /// can be longer now.
+  find(path: string, state: State, grows: bool): [Found, bool] {
+    const at = this.places.get(path)
+    if (at == null) return [{}, false]
+    const head = headAt(this.text, at)
+    const isSame = head.size == state.size && head.changed == state.changed
+    if (!isSame && (!grows || state.size < head.size)) return [{}, false]
+    const cwdAt = at + __size<Head>() + head.path
+    const modelsAt = cwdAt + head.cwd
+    const models = head.models == 0 ? [] : this.text.slice(modelsAt, modelsAt + head.models).split("\n")
+    const entries: Entry[] = Array.withRoom(head.entries)
+    if (head.entries > 0) unsafe {
+      const from = __address(this.text.bytes()[entriesAt(head, at)]) as Ptr<Entry>
+      for (let i = 0; i < head.entries; i++) entries.push(from[i])
+    }
+    const found: Found = {
+      entries, models, end: head.end, cwd: this.text.slice(cwdAt, modelsAt).clone(),
+      id: head.id, parent: head.parent, forkedAt: head.forkedAt, ownFrom: head.ownFrom, foreignFrom: head.foreignFrom,
+    }
+    return [found, isSame]
+  }
+}
+
+export struct Writer {
+  text: string
+
+  static new(): Writer { return { text: `amyusage ${VERSION} ${__size<Entry>()}\n` } }
+
+  mut add(path: string, state: State, found: Found) {
+    const models = found.models.join("\n")
+    this._align()
+    const head: Head = {
+      size: state.size, changed: state.changed, end: found.end, id: found.id, parent: found.parent, forkedAt: found.forkedAt,
+      ownFrom: found.ownFrom, foreignFrom: found.foreignFrom,
+      path: path.length, cwd: found.cwd.length, models: models.length, entries: found.entries.length,
+    }
+    unsafe { this.text += __text(__address(head) as Ptr<u8>, __size<Head>()) }
+    this.text += path
+    this.text += found.cwd
+    this.text += models
+    this._align()
+    unsafe { if (found.entries.length > 0) this.text += __text(__address(found.entries[0]) as Ptr<u8>, found.entries.length * __size<Entry>()) }
+  }
+
+  mut _align() { while (this.text.length % 8 != 0) this.text += "\0" }
+
+  /// Replaces the notes at once, so that nobody ever reads half of them.
+  save(folder: string, path: string) throws {
+    // Other people have no business in the names of projects: 0o700.
+    const name = `${folder}\0`
+    const cache = `${folder.slice(0, folder.length - 9)}\0`
+    const next = `${path}.next`
+    const from = `${next}\0`
+    const to = `${path}\0`
+    unsafe { mkdir(__address(cache.bytes()[0]), 0o755); mkdir(__address(name.bytes()[0]), 0o700) }
+    try writeFile(next, this.text)
+    unsafe { if (rename(__address(from.bytes()[0]), __address(to.bytes()[0])) != 0) throw systemError("cannot rename", next) }
+  }
+}

@@ -1,0 +1,243 @@
+//! The logs of Codex: events in the order they happened. The number of tokens comes after each answer, as what the answer
+//! used and as the sum so far. The same event can be there twice, and a fork starts with those of its parent.
+import { Entry, Found, dayNumber, hash, numberOf, parseTime } from "./entry"
+import { Lines } from "./lines"
+
+struct Tokens {
+  input_tokens: i64 | null
+  cached_input_tokens: i64 | null
+  cache_write_input_tokens: i64 | null
+  output_tokens: i64 | null
+  reasoning_output_tokens: i64 | null
+  total_tokens: i64 | null
+}
+struct Info { last_token_usage: Tokens | null, total_token_usage: Tokens | null }
+struct Settings { service_tier: string | null }
+struct Payload {
+  type: string | null
+  info: Info | null
+  model: string | null
+  response_id: string | null
+  compaction_response_id: string | null
+  thread_id: string | null
+  usage: Tokens | null
+  thread_token_usage: Tokens | null
+  thread_settings: Settings | null
+}
+struct Line { timestamp: string | null, type: string | null, payload: Payload | null }
+
+struct Spawn { parent_thread_id: string | null }
+struct Subagent { thread_spawn: Spawn | null }
+struct Source { subagent: Subagent | null }
+struct Base { thread_id: string | null }
+struct Meta { id: string | null, forked_from_id: string | null, cwd: string | null, history_base: Base | null }
+struct MetaLine { timestamp: string | null, payload: Meta | null }
+struct SpawnMeta { source: Source | null }
+struct SpawnLine { payload: SpawnMeta | null }
+
+/// Tokens without `null`, and with parts that are not larger than the whole.
+struct Count { input: i64 = 0, cached: i64 = 0, write: i64 = 0, output: i64 = 0, reasoning: i64 = 0, total: i64 = 0 }
+
+function count(t: Tokens): Count {
+  const input = t.input_tokens ?? 0
+  const cached = t.cached_input_tokens ?? 0
+  const write = t.cache_write_input_tokens ?? 0
+  const read = cached < input ? cached : input
+  return {
+    input, cached: read, write: write < input - read ? write : input - read,
+    output: t.output_tokens ?? 0, reasoning: t.reasoning_output_tokens ?? 0, total: t.total_tokens ?? 0,
+  }
+}
+function above(a: i64, b: i64): i64 { return a > b ? a - b : 0 }
+function sign(c: Count): u64 {
+  let h: u64 = 0xcbf29ce484222325
+  for (const n of [c.input, c.cached, c.write, c.output, c.reasoning, c.total]) h = (h ^ n as u64) * 0x9e3779b97f4a7c15 ^ h >> 29
+  return h
+}
+
+/// An answer that was used to compact a session. It counts only once the log says that this is what it was for.
+struct Pending { id: u64, count: Count, thread: Count, entry: Entry }
+
+struct State {
+  found: Found
+  model: string = ""
+  fast: bool = false
+  before: Count
+  hasBefore: bool = false
+  pending: Pending[]
+  compacted: u64[]
+  first: bool = true
+  spawned: bool = false
+  own: u64 = 0
+}
+
+export function readCodex(mut lines: Lines, path: string): Found throws {
+  let state: State = { found: {}, before: {}, pending: [], compacted: [] }
+  const end = try lines.each(path, text => {
+    // The type of a line is near its start. Most lines are what was said, and need nothing more than this look.
+    const head = text.slice(0, text.length < 220 ? text.length : 220)
+    const at = head.indexOf(`"type":"`)
+    if (at == null) return
+    const rest = head.slice(at + 8, head.length)
+    if (rest.startsWith("event_msg")) {
+      if (!head.includes(`"token_count"`) && !head.includes(`"thread_settings_applied"`)) return
+    } else if (rest.startsWith("session_meta")) {
+      if (state.first) readMeta(mut state, text, path)
+      return
+    } else if (!rest.startsWith("turn_context") && !rest.startsWith("token_usage_record") && !rest.startsWith("compacted")) return
+    try { step(mut state, JSON.parse<Line>(text)) } catch { }
+  })
+  let found = state.found
+  found.end = end
+  return found
+}
+
+function readMeta(mut state: State, text: string, path: string) {
+  state.first = false
+  let parent = ""
+  // `source` is a text for sessions that a person started, so it is read on its own.
+  try {
+    const spawned = JSON.parse<SpawnLine>(text)
+    const spawn = spawned.payload
+    if (spawn != null) {
+      const source = spawn.source
+      if (source != null) {
+        const agent = source.subagent
+        if (agent != null) {
+          const thread = agent.thread_spawn
+          if (thread != null) parent = thread.parent_thread_id ?? ""
+        }
+      }
+    }
+  } catch { }
+  state.spawned = parent != ""
+  try {
+    const line = JSON.parse<MetaLine>(text)
+    const meta = line.payload
+    if (meta == null) return
+    const id = meta.id ?? ""
+    state.found.cwd = meta.cwd ?? ""
+    state.own = id == "" ? 0 : hash(id)
+    state.found.id = state.own
+    const from = meta.forked_from_id ?? ""
+    if (from != "") parent = from
+    // With a base, the parent's events are not in this file. The same goes for `rollout-<time>-<thread>_<rollout>`.
+    const isPart = id != "" && path.includes(`${id}_`)
+    if (parent == "" || meta.history_base != null || isPart) return
+    state.found.parent = hash(parent)
+    state.found.forkedAt = parseTime(line.timestamp ?? "") ?? 0
+  } catch { }
+}
+
+function step(mut state: State, line: Line) {
+  const payload = line.payload
+  if (payload == null) return
+  const type = line.type ?? ""
+  if (type == "turn_context") {
+    const model = payload.model ?? ""
+    if (model != "") state.model = model
+    return
+  }
+  if (type == "compacted") {
+    const id = payload.compaction_response_id ?? ""
+    if (id == "") return
+    const name = hash(id)
+    state.compacted.push(name)
+    const at = state.pending.findIndex(p => p.id == name)
+    if (at != null) state.found.entries.push(state.pending[at].entry)
+    return
+  }
+  const isRecord = type == "token_usage_record"
+  const kind = payload.type ?? ""
+  if (isRecord || kind == "thread_settings_applied") notice(mut state, payload.thread_id ?? "", isRecord)
+  if (!isRecord && kind == "thread_settings_applied") {
+    const settings = payload.thread_settings
+    if (settings != null) {
+      const tier = settings.service_tier ?? ""
+      if (tier != "") state.fast = tier == "fast" || tier == "priority"
+    }
+    return
+  }
+  const time = parseTime(line.timestamp ?? "")
+  if (isRecord) {
+    const id = payload.response_id ?? ""
+    const usage = payload.usage
+    if (id == "" || usage == null || time == null) return
+    const name = hash(id)
+    if (state.pending.some(p => p.id == name)) return
+    const used = count(usage)
+    let entry = entryOf(mut state, used, time)
+    entry.key = name
+    entry.replay = 0
+    const thread = payload.thread_token_usage
+    if (state.compacted.includes(name)) state.found.entries.push(entry)
+    state.pending.push({ id: name, count: used, thread: thread == null ? {} : count(thread), entry })
+    return
+  }
+  const info = payload.info
+  if (kind != "token_count" || info == null) return
+  const last = info.last_token_usage
+  const sum = info.total_token_usage
+  let used: Count = {}
+  let advanced = true
+  if (sum != null) {
+    const all = count(sum)
+    advanced = !state.hasBefore || all != state.before
+    const b = state.before
+    if (last != null && advanced) used = count(last)
+    else used = {
+      input: above(all.input, b.input), cached: above(all.cached, b.cached), write: above(all.write, b.write),
+      output: above(all.output, b.output), reasoning: above(all.reasoning, b.reasoning), total: above(all.total, b.total),
+    }
+    state.before = all
+    state.hasBefore = true
+  } else if (last != null) used = count(last)
+  if (time == null || used.input + used.output + used.reasoning == 0) return
+  // What a compaction used is in the sum too, if there is one after it.
+  const latest = state.pending.length - 1
+  if (advanced && latest >= 0) {
+    const p = state.pending[latest]
+    if (p.count == used || (sum != null && p.thread == state.before)) state.pending.pop()
+  }
+  state.found.entries.push(entryOf(mut state, used, time))
+}
+
+/// A line that names its session says whether what comes before it is from the parent.
+function notice(mut state: State, thread: string, isRecord: bool) {
+  if (state.found.parent == 0 || state.found.ownFrom >= 0) return
+  const at = state.found.entries.length
+  if (thread == "") { if (isRecord && state.spawned) state.found.ownFrom = at }
+  else if (hash(thread) == state.own) state.found.ownFrom = at
+  else if (state.own != 0 && state.found.foreignFrom < 0) state.found.foreignFrom = at
+}
+
+function entryOf(mut state: State, used: Count, time: i64): Entry {
+  const name = state.model == "" ? "gpt-5" : state.model == "codex-auto-review" ? reviewer(time) : state.model
+  const signature = sign(used)
+  return {
+    key: hash(name, signature ^ (time as u64 * 0x9e3779b97f4a7c15)),
+    replay: signature,
+    time,
+    input: (used.input - used.cached - used.write) as u32,
+    output: used.output as u32,
+    read: used.cached as u32,
+    write: used.write as u32,
+    writeHour: 0,
+    model: numberOf(state.found.models, name),
+    sidechain: false,
+    fast: state.fast,
+    detail: state.fast ? 1 : 0,
+  }
+}
+
+/// The log does not say which model reviews, only when it did.
+function reviewer(time: i64): string {
+  const day = time / 86400000
+  if (day >= dayNumber(2026, 7, 30)) return "gpt-5.6-luna"
+  if (day >= dayNumber(2026, 3, 5)) return "gpt-5.4"
+  if (day >= dayNumber(2026, 2, 5)) return "gpt-5.3-codex"
+  if (day >= dayNumber(2025, 12, 11)) return "gpt-5.2-codex"
+  if (day >= dayNumber(2025, 11, 13)) return "gpt-5.1-codex"
+  if (day >= dayNumber(2025, 9, 15)) return "gpt-5-codex"
+  return "gpt-5"
+}

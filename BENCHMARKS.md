@@ -5,7 +5,7 @@
 [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON,
 `benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/jsparse/run.py` [parsing JavaScript and TypeScript](#parsing-javascript-and-typescript),
 `benchmarks/log/run.py` messages
-and failures, `benchmarks/calls/run.py` a [larger program](examples/calls/README.md), `benchmarks/game/run.py`
+and failures, `benchmarks/tree/run.py` printing what is in a folder, `benchmarks/calls/run.py` a [larger program](apps/calls/README.md), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
@@ -517,7 +517,7 @@ and `sonic-rs` were set up for speed as their documentation says.
 
 ## Formatting JSON
 
-[amyjsonfmt](examples/jsonfmt/README.md) puts new spaces and lines into a JSON text and changes nothing else.
+[amyjsonfmt](apps/jsonfmt/README.md) puts new spaces and lines into a JSON text and changes nothing else.
 `benchmarks/jsonfmt/run.py` compares it with formatters and libraries that write the same bytes: the number in brackets is
 their time divided by Amy's. Cycles for each byte, on one core. [All results](benchmarks/jsonfmt/RESULTS.md), and
 [how they were measured](benchmarks/jsonfmt/README.md).
@@ -554,8 +554,16 @@ The commands, from start to end, at 80 columns:
 ¹ writes another layout, ² also writes some numbers in another way. Texts from 1 MB on are cut into parts that all
 processors format at once: of the 15.9 ms for `large`, formatting takes 5.7, and 24.7 on one processor.
 
-**Where it is behind.** Biome and Oxfmt format many files in one process: 300 small ones take them 27 and 61 ms, and
-starting `amyjsonfmt` 300 times takes 854. In memory, no other program needs less time for any of the 24 files.
+Many files at once, formatted in place at 80 columns, with the most memory:
+
+| | 300 small files | 5000 small files | 24 files, 33.5 MB |
+| --- | ---: | ---: | ---: |
+| Amy | 9.9 ms, 2 MiB | 83.0 ms, 2 MiB | 19.9 ms, 48 MiB |
+| Amy, one thread | 18.8 ms (1.9×), 2 MiB | 247.3 ms (3.0×), 2 MiB | 72.7 ms (3.7×), 33 MiB |
+| Biome | 27.0 ms (2.7×), 17 MiB | 285.9 ms (3.4×), 45 MiB | 368.5 ms (18.5×), 548 MiB |
+| Oxfmt | 61.8 ms (6.2×), 26 MiB | 320.8 ms (3.9×), 29 MiB | 131.7 ms (6.6×), 467 MiB |
+
+In memory, no other program needs less time for any of the 24 files.
 
 ## Parsing JavaScript and TypeScript
 
@@ -603,6 +611,29 @@ twice, which `check` does not.
 **The trees are right.** All 39 of acorn-jsx, all 47,812 of Test262 and 10,311 of 10,315 of TypeScript's own tests are the same as those of
 Acorn and TypeScript-ESLint. In [the other four](benchmarks/jsparse/README.md#what-is-not-the-same), the expected tree is wrong.
 
+## Many small objects
+
+`benchmarks/run.sh expressions` builds 20 expressions of 524,287 parts each, evaluates and frees them. Each part is an object of
+its own, as programs have them that work with trees, and [Amy puts such objects on pages](ARCHITECTURE.md) instead of asking `malloc`. The one tuned by hand has all parts of an expression in one array instead.
+On the M1 Max, with amy db0b27b:
+
+| | Cycles, in millions | Fastest time, in ms | Peak memory, in MiB |
+| --- | ---: | ---: | ---: |
+| **Amy** | 168 | 55 | 9.7 |
+| Rust | 676 | 220 | 18.0 |
+| Rust, tuned by hand | 142 | 49 | 11.9 |
+| C++ | 550 | 191 | 9.7 |
+| Zig, unchecked | 330 | 114 | 9.9 |
+| Zig, checked | 362 | 121 | 10.0 |
+| Go | 991 | 202 | 27.6 |
+| Swift | 945 | 304 | 18.2 |
+| Mojo | 1407 | 447 | 21.3 |
+| Java | 533 | 120 | 159.5 |
+| JavaScript, Bun | 861 | 168 | 141.1 |
+| JavaScript, Node | 1448 | 397 | 326.3 |
+
+It is not one of the nine programs above, and not part of their averages.
+
 ## Messages and failures
 
 `benchmarks/log/run.py`: what `log` costs next to `log/slog` in Go, `eprintln!` in Rust and `console` in Bun, and what an
@@ -612,41 +643,41 @@ the rows in milliseconds. A language is only named as the fastest if it is ahead
 
 | | Amy | Rust | Go | Bun | Fastest |
 | --- | ---: | ---: | ---: | ---: | --- |
-| start | 4.0 ms (p95 4.5) | 4.3 ms (p95 5.7) | 4.9 ms (p95 5.6) | 15.2 ms (p95 16.6) | inconclusive |
-| disabled debug | 0.8 ns (p95 0.8) | 2.2 ns (p95 2.2) | 21.2 ns (p95 21.7) | 1.1 ns (p95 1.2) | Amy |
-| message, same bytes | 531.5 ns (p95 565.3) | 605.6 ns (p95 675.8) | 621.3 ns (p95 675.3) | 691.6 ns (p95 765.1) | Amy |
-| message, idiomatic | 528.9 ns (p95 590.1) | 1,295.9 ns (p95 1,543.0) | 1,076.7 ns (p95 1,197.9) | 657.4 ns (p95 854.1) | Amy |
-| coloured message, same bytes | 1,267.4 ns (p95 1,432.3) | 1,405.2 ns (p95 1,606.1) | 1,373.2 ns (p95 1,472.8) | 1,426.8 ns (p95 1,604.7) | Amy |
-| list, same bytes | 50.0 ns (p95 52.0) | 81.5 ns (p95 83.7) | 33.7 ns (p95 35.7) | 35.8 ns (p95 37.5) | Go |
-| list, idiomatic | 53.2 ns (p95 59.0) | 84.8 ns (p95 90.0) | 218.1 ns (p95 221.9) | 305.3 ns (p95 310.5) | Amy |
-| nested value, idiomatic | 2,333.2 ns (p95 2,399.7) | 6,463.5 ns (p95 6,539.3) | 2,728.6 ns (p95 2,798.5) | 5,501.9 ns (p95 5,710.9) | Amy |
-| caught error | 19.4 ns (p95 20.6) | 14.2 ns (p95 15.8) | 16.0 ns (p95 16.8) | 241.5 ns (p95 244.8) | Rust |
-| uncaught, 1 call deep | 3.9 ms (p95 4.7) | 6.8 ms (p95 7.5) | 7.3 ms (p95 8.3) | 15.1 ms (p95 16.3) | Amy |
-| uncaught, 10 calls deep | 3.9 ms (p95 5.2) | 7.0 ms (p95 7.9) | 7.5 ms (p95 8.5) | 14.9 ms (p95 16.3) | Amy |
-| uncaught, 100 calls deep | 4.4 ms (p95 14.8) | 8.7 ms (p95 28.3) | 8.8 ms (p95 29.4) | 16.5 ms (p95 29.7) | Amy |
+| start | 3.3 ms (p95 4.1) | 3.5 ms (p95 5.2) | 4.3 ms (p95 5.6) | 13.1 ms (p95 13.7) | inconclusive |
+| disabled debug | 0.8 ns (p95 0.8) | 2.2 ns (p95 2.3) | 20.6 ns (p95 21.3) | 1.1 ns (p95 1.2) | Amy |
+| message, same bytes | 493.2 ns (p95 601.7) | 595.6 ns (p95 671.7) | 608.0 ns (p95 690.9) | 688.2 ns (p95 809.0) | Amy |
+| message, idiomatic | 520.8 ns (p95 625.3) | 1,254.4 ns (p95 1,419.7) | 1,117.6 ns (p95 1,245.8) | 721.4 ns (p95 818.2) | Amy |
+| coloured message, same bytes | 1,358.4 ns (p95 1,458.2) | 1,464.8 ns (p95 1,596.9) | 1,467.0 ns (p95 1,611.6) | 1,626.8 ns (p95 1,813.3) | Amy |
+| list, same bytes | 38.4 ns (p95 41.4) | 82.9 ns (p95 86.4) | 34.8 ns (p95 37.0) | 38.4 ns (p95 41.2) | Go |
+| list, idiomatic | 39.1 ns (p95 45.2) | 84.5 ns (p95 92.8) | 215.8 ns (p95 223.6) | 300.1 ns (p95 315.6) | Amy |
+| nested value, idiomatic | 1,903.7 ns (p95 2,022.6) | 6,427.3 ns (p95 6,818.6) | 2,749.4 ns (p95 3,044.2) | 5,524.1 ns (p95 5,929.9) | Amy |
+| caught error | 14.2 ns (p95 16.7) | 14.4 ns (p95 16.9) | 16.1 ns (p95 19.4) | 237.6 ns (p95 251.8) | inconclusive |
+| uncaught, 1 call deep | 3.7 ms (p95 5.2) | 6.1 ms (p95 7.4) | 6.8 ms (p95 8.8) | 12.9 ms (p95 14.6) | Amy |
+| uncaught, 10 calls deep | 3.6 ms (p95 5.6) | 6.2 ms (p95 8.1) | 6.9 ms (p95 8.3) | 13.2 ms (p95 15.1) | Amy |
+| uncaught, 100 calls deep | 3.5 ms (p95 5.4) | 7.1 ms (p95 8.6) | 8.1 ms (p95 10.0) | 12.9 ms (p95 14.9) | Amy |
 
 The same runs in other units, and what they needed:
 
 | | Amy | Rust | Go | Bun |
 | --- | ---: | ---: | ---: | ---: |
-| message, same bytes: messages/s | 1,881,554 | 1,651,153 | 1,609,564 | 1,445,950 |
+| message, same bytes: messages/s | 2,027,712 | 1,678,958 | 1,644,618 | 1,453,152 |
 | bytes each, writes for ten | 25.8, 10 | 25.8, 10 | 25.8, 10 | 25.8, 10 |
-| message, idiomatic: messages/s | 1,890,620 | 771,684 | 928,772 | 1,521,115 |
+| message, idiomatic: messages/s | 1,919,974 | 797,223 | 894,790 | 1,386,141 |
 | bytes each, writes for ten | 25.8, 10 | 19.8, 30 | 77.8, 10 | 19.8, 10 |
-| coloured message, same bytes: messages/s | 788,988 | 711,640 | 728,202 | 700,866 |
+| coloured message, same bytes: messages/s | 736,150 | 682,666 | 681,668 | 614,718 |
 | bytes each, writes for ten | 34.6, 10 | 34.6, 10 | 34.6, 10 | 34.6, 10 |
-| start: most memory | 1,760 KiB | 1,856 KiB | 4,448 KiB | 11,712 KiB |
-| message, same bytes: most memory | 1,792 KiB | 1,952 KiB | 5,984 KiB | 30,144 KiB |
-| nested value, idiomatic: most memory | 1,872 KiB | 2,096 KiB | 10,864 KiB | 26,944 KiB |
-| uncaught, 100 calls deep: most memory | 1,920 KiB | 5,472 KiB | 4,544 KiB | 13,392 KiB |
-| program | 87 KiB | 532 KiB | 2,971 KiB | – |
+| start: most memory | 1,744 KiB | 1,856 KiB | 4,432 KiB | 11,648 KiB |
+| message, same bytes: most memory | 1,776 KiB | 1,952 KiB | 6,000 KiB | 30,080 KiB |
+| nested value, idiomatic: most memory | 1,856 KiB | 2,096 KiB | 10,720 KiB | 26,864 KiB |
+| uncaught, 100 calls deep: most memory | 1,920 KiB | 5,408 KiB | 4,544 KiB | 13,328 KiB |
+| program | 101 KiB | 531 KiB | 2,971 KiB | – |
 
 Rust has no levels, so its disabled message is a check of a variable. Its programs were built with line numbers and run
 with `RUST_BACKTRACE=1`. Errors in Rust and Go are values without a list of calls, which is what makes them cheap.
 
-**Amy loses twice.** Go and Bun need about 30 % less time to make the same text from a list. And an error that is caught costs
-Amy 21 to 37 % more than Go and Rust, since each `throw` notes which calls led there. Before short texts were stored in
-place, it was more than three times as much.
+**Amy loses once.** Go needs 9 % less time to make the same text from a list, and Bun as much as Amy. An error that is caught
+costs as much as in Rust, although each `throw` notes which calls led there. All of this was measured with amy 1cf946c, on a
+computer in use.
 
 ### What it costs programs that never fail
 
@@ -1076,5 +1107,5 @@ types of `twitter` grows from 453 to 503 KB, and building it takes a sixth longe
 
 ## Not measured yet
 
-Hash maps and sorting functions in all languages; many small objects; several threads on Linux with nothing else to do;
+Hash maps and sorting functions in all languages; folders and many small files, for which `benchmarks/tree/run.py` is a start; several threads on Linux with nothing else to do;
 other processors than Apple's; how a game looks in a real terminal and how late a real loudspeaker is.

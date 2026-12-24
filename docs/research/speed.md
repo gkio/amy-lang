@@ -56,4 +56,4 @@ function has a variable of its own.
 - **`atEnd` takes twice as long as `Drop` in Rust.** Its list is what a panic on any thread goes through.
 - **`inspect` of a small list** takes 5 % longer than a loop in Go that was written for it. The last attempts brought no
   more. Reading `twitter`, which was 5 % behind simdjson as well, needs 20 % less than it since `amy_foresee`.
-- **`examples/calls`** spends 38 % of its time in the system, opening files and folders.
+- **`apps/calls`** spends 38 % of its time in the system, opening files and folders.
