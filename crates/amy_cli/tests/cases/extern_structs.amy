@@ -49,6 +49,14 @@ let sorted: Gaps[] = [b, a, { small: 0, large: 50, middle: 0 }]
 unsafe { qsort(__address(sorted[0]), sorted.length, 24, (a, b) => { unsafe { return a[0].large < b[0].large ? -1 : 1 } }) }
 print(sorted.map(it => it.large))
 
+// The address of a function with a name for C is the one that C calls: Amy returns structs in another way.
+extern function interrupted(number: i32) {}
+extern function signal(number: i32, handler: (number: i32) => void): Ptr<u8>
+unsafe {
+  signal(2, interrupted)
+  print(signal(2, interrupted) == __codeHere(interrupted(0)))
+}
+
 //= 4 rest 7
 //= -4 -7
 //= -1
@@ -58,3 +66,4 @@ print(sorted.map(it => it.large))
 //= 1 2 3 | 1 7 8 9 1.5 3 2.5
 //= 4 -5 6 | 2 17 -18 19 3.5 6 4.5
 //= [2, 50, 100]
+//= true
