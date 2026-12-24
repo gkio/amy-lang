@@ -390,7 +390,10 @@ error. An enum takes one byte, so it can have up to 256 members.
 
 A terminal shows every printed line at once. A file or another program gets them together: when there are 64 KiB, when
 the program waits for input or a request, and when it ends, however it does. The same happens before every call of a C
-function, except for those that only take and return `f32` and `f64`.
+function, except for those that only take and return `f32` and `f64`, and some that nobody can notice, such as `memcpy`.
+
+If the system does not take the text, for example because the disk is full, the program says so at its end and exits with
+code 101.
 
 `printError(x)` writes to standard error instead, at once.
 
@@ -631,7 +634,7 @@ const failed = readPort("port.txt")            // error: `readPort` can fail; wr
   is handled prints nothing. An error has no field for another error that caused it.
 - Everything a function owns is freed when an error leaves it, as with `return`. A variable that some errors find moved
   has no value in `catch`.
-- `drop` and `format` cannot fail.
+- Methods called `drop` and `format` cannot fail, because they run where nobody can write `try`.
 
 An error can leave an arrow function if the function that is called allows it, with `throws` and a name after the type.
 It then fails with whatever the arrow fails with, and cannot fail if the arrow cannot:

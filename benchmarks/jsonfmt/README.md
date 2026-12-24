@@ -10,8 +10,8 @@ benchmarks/jsonfmt/run.py memory report      # one part: memory, held, threads, 
 ```
 
 Before anything is measured, the result of each program is compared with Amy's: ¹ has another layout, ² has other tokens,
-which means that it changed numbers or texts, as those that read into a tree can. Only the same bytes get a ratio, which is the other program's time divided
-by Amy's: 2.00× needs twice as long. Each program runs in a process of its own with one round, and with as many as fit
+which means that it changed numbers or texts, as those that read into a tree can. Only the same bytes get a ratio, which
+is the other program's time divided by Amy's: 2.00× needs twice as long. Each program runs in a process of its own with one round, and with as many as fit
 into 25 ms. The difference is what counts, so that starting and reading the file cost nothing. The programs take turns,
 ten times, every second time in the other order, and the median counts. Cycles are those of the fast cores.
 
