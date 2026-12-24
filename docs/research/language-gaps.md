@@ -586,3 +586,31 @@ So there is nothing to compare with Rust, Go and Bun either. Regular expressions
 - **Packages.** No program imports one from elsewhere, and there is none to import.
 - **Linux from macOS.** What is missing are the files of the other system. This work was done on Linux, where that direction cannot be tried, and a build that nobody ran proves nothing.
 - **Debugger.** A panic and an error say the line and all calls that led there, and `amy profile` uses the line information. No program here needed more so far.
+
+## All of it together
+
+Three compilers on the same sources and in turns: the baseline `e8b87e0`, `main` as it was at the end (`4c1041c`), and `main` with this work. CPU time in ms, least / median. The computer was shared, with a load of 4 to 23, so
+differences of less than a third say nothing here. No program that existed before is slower beyond that, and none needs more memory.
+
+| | baseline | `main` | with this |
+| --- | ---: | ---: | ---: |
+| `fib` | 189 / 230 | 253 / 307 | 160 / 212 |
+| `collatz` | 208 / 256 | 190 / 208 | 188 / 223 |
+| `sieve` | 505 / 592 | 474 / 584 | 432 / 485 |
+| `sort` | 758 / 1167 | 841 / 979 | 798 / 1699 |
+| `matrix` | 194 / 276 | 181 / 206 | 188 / 272 |
+| `strings` | 214 / 282 | 181 / 267 | 175 / 249 |
+| `lines` | 181 / 314 | 229 / 293 | 212 / 413 |
+| `text` | 461 / 626 | 460 / 553 | 455 / 530 |
+| `wc`, whole file | 174 / 214 | 152 / 209 | 175 / 205 |
+| `examples/calls`, npm | 186 / 395 | 194 / 328 | 169 / 244 |
+| light tasks: 1,000,000 messages | 159 / 276 | 156 / 250 | 153 / 199 |
+| light tasks: start 200,000 | 901 / 1421 | 438 / 593 | 470 / 510 |
+| tasks: `fib 27` | 26 / 105 | 24 / 55 | 27 / 90 |
+
+**Size of programs** that use nothing new, in bytes: `hello` 16,528 → 16,656, `sort` 31,552 → 31,648, `text` 44,160 → 44,256, `tasks` 67,112 → 67,192, `calls` 286,320 → 298,984. `main` alone has 298,944 for the last one.
+Light tasks: 131,176 → 147,792 (`main`: 143,696), since time limits are part of how they wait.
+
+**The compiler** has 5,224,560 → 6,253,368 bytes (`main`: 5,738,312). To check a program and write its IR, it needs about 0.5 MiB more than `main`: 12.8 → 13.3 MiB and 128 → 140 ms for `examples/calls`, 7.3 → 8.0 MiB and 36 → 38 ms for `hello`.
+
+**Not run:** macOS and ARM.
