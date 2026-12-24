@@ -195,7 +195,7 @@ fn parts(phases: &mut BTreeMap<&str, Phase>, details: &Details, ir: &str) -> Vec
 
 /// The name of a function without the number that tells its copies for different types apart.
 fn base(name: &str) -> &str {
-    name.rsplit_once('.').filter(|(_, number)| number.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(base, _)| base)
+    name.rsplit_once(['.', ':']).filter(|(_, number)| number.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(base, _)| base)
 }
 
 /// How long the machine code of each function in an executable is.

@@ -1,0 +1,43 @@
+//! What Amy makes of a program: that its code gets out whole, and what it costs. Costs are counted or compared with
+//! those of a similar program, so nothing here depends on how fast the computer is.
+use std::fmt::Write;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn source(name: &str, code: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("generated_{name}.amy"));
+    std::fs::write(&path, code).unwrap();
+    path
+}
+
+fn amy() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+    command.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"));
+    command
+}
+
+fn build(name: &str, code: &str) -> PathBuf {
+    let path = source(name, code);
+    let program = path.with_extension("");
+    let output = amy().arg("build").arg(&path).arg("-o").arg(&program).output().unwrap();
+    assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+    program
+}
+
+/// Functions of a program may have the names of what the compiler adds, and as many as it adds.
+#[test]
+fn names_are_not_taken() {
+    let mut texts = String::from("function text(): i64 { return 1 }\nprint(text())\n");
+    for i in 0..600 {
+        writeln!(texts, "print(\"text {i}\")").unwrap();
+    }
+    let mut drops = String::from("struct Node { name: string, next: Node | null }\nfunction drop<T>(value: T): string { return \"kept\" }\nconst list: Node[] = [{ name: \"a\", next: { name: \"b\", next: null } }]\nprint(list.length)\n");
+    for i in 0..300 {
+        writeln!(drops, "struct S{i} {{ n: i64 }}\nprint(drop<S{i}>({{ n: {i} }}))").unwrap();
+    }
+    for (name, code, lines) in [("texts", texts, 601), ("drops", drops, 301)] {
+        let output = Command::new(build(name, &code)).output().unwrap();
+        assert!(output.status.success(), "{name}");
+        assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), lines, "{name}");
+    }
+}

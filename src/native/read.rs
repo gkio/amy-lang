@@ -91,7 +91,7 @@ pub enum Operand {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Symbol {
-    /// `@"name.12"`: a function of the program.
+    /// `@"name:12"`: a function of the program.
     Function(u32),
     /// `@drop.12`: what drops a type.
     Drop(u32),
@@ -534,7 +534,7 @@ impl<'a> Reader<'a> {
         };
         let numbered = |name: &[u8]| number_of(name).map(|n| n as u32);
         let symbol = if quoted {
-            numbered(&name[name.iter().rposition(|b| *b == b'.')? + 1..]).map(Symbol::Function)
+            numbered(&name[name.iter().rposition(|b| *b == b':')? + 1..]).map(Symbol::Function)
         } else if let Some(dot) = name.iter().position(|b| *b == b'.') {
             let kind: Option<fn(u32) -> Symbol> = match &name[..dot] {
                 b"text" | b"items" => Some(Symbol::Text),

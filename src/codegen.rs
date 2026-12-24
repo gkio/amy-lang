@@ -1298,8 +1298,10 @@ impl Gen<'_> {
         writeln!(self.module, "define internal ptr @{POWERS}() alwaysinline nounwind {{\n  ret ptr @amy.powers\n}}").unwrap();
     }
 
+    /// The name of a function in the IR. No name of the compiler's own, such as `@text.12`, has a colon, so a function
+    /// can be called `text` as well.
     fn symbol(&self, id: usize) -> String {
-        let mut symbol = ["@\"", &self.p.names[id], "."].concat();
+        let mut symbol = ["@\"", &self.p.names[id], ":"].concat();
         push_number(&mut symbol, id);
         symbol.push('"');
         symbol
