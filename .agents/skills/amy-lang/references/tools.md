@@ -110,6 +110,7 @@ amy profile run app.amy -- arg1                        # which lines take the ti
 amy profile show latest --focus F1                     # callers and possible causes of the first; runs nothing
 amy profile run --collect memory app.amy -- arg1       # allocations, copies, what was held at the peak
 amy profile run --collect waste app.amy -- arg1        # which of it nobody needed, by line, and what a fix saves
+amy profile run --collect path app.amy -- arg1         # with threads or tasks: what the end of the program waited for
 amy profile without checks,frees,copies app.amy -- a   # how much could be gained at most, before you change anything
 amy profile check old.amy app.amy -- arg1              # after a change: same output? faster? less work?
 ```
@@ -120,7 +121,8 @@ amy profile check old.amy app.amy -- arg1              # after a change: same ou
    unclear; status 30 is worse, and 31 means that the output differs.
    `amy profile compare` has the reason in `cause`: more work and in which function, the kernel, waiting, or `layout`, which
    means that code only moved. `--runs 0` says what changed in the machine code, `--before AMY` compares two compilers.
-4. Again from 1, until nothing stands out. Report the numbers before and after: `elapsed_ms`, `peak_resident_bytes`.
+4. Try the input that your change could make slower: empty, very short, one item, nothing that passes a test. Undo what did not help.
+5. Again from 1, until nothing stands out. Report the numbers before and after: `elapsed_ms`, `peak_resident_bytes`.
 
 Compare `allocations`, `allocated_bytes`, `copied_bytes` and `peak_live_bytes` between two runs with `--collect memory`:
 `amy profile diff app-1 app-2`. Times and `peak_resident_bytes` mean nothing there, only in `check`.
@@ -128,6 +130,15 @@ Compare `allocations`, `allocated_bytes`, `copied_bytes` and `peak_live_bytes` b
 For CI, `amy profile export latest base.json` saves a run, and `amy profile diff base.json latest` compares with it: status 30 if
 it needs more, 31 if arguments, input, output, settings or computer differ. With `--collect memory` and one thread, one more is
 too many.
+
+How to read the answers:
+
+- `waste`: `enough` says what would have done, `borrow` or `move`, and `why` what made the compiler copy. That is what happened in
+  this run, so look whether it always is. `untouched` is no waste. The finding `nothing` means: stop looking for memory here.
+- `path`: `path_ms` of all lines adds up to `elapsed_ms`. In `path_work_ms` it worked, in `path_outside_ms` it waited for the clock, a
+  file or a connection, in `path_ready_ms` it could go on but had no thread. Making something faster that is `beside` gains nothing.
+- `without`: `found` is the most that a cost can be, not what you will win. `unclear` and `nothing`: leave that cost alone.
+- `check` and `compare`: `inconclusive` or `busy-computer` is no result. Wait until the computer is quiet, and never run two at once.
 
 The line is known, but not why it is slow? Go by what you see:
 
@@ -155,7 +166,7 @@ real computer: containers and virtual machines often have no such counters.
 | `amy profile show latest --focus lines`, `functions`, `waits`, `threads` | tables of the last run |
 | `amy profile help`, `amy profile help copied_bytes` | what a word, a number or a status means |
 
-`check`, `grow` and `--repeat` run the program many times: not for programs that change something outside. A server does not
+`check`, `compare`, `without`, `grow` and `--repeat` run the program many times: not for programs that change something outside. A server does not
 end by itself: `--timeout 10`.
 
 ## What costs time and memory
