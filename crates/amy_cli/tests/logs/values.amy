@@ -74,6 +74,8 @@ const list: List = { item: Color.Red, rest: { item: null, rest: null } };
 show(list);
 const panel: Panel = { title: "a" };
 show(panel);
+const pair: [i64, string] = [1, "x"];
+show(pair);
 // Characters count, not bytes.
 show(["é".repeat(40)]);
 let page: Page = { rows: [], after: [1, 2, 3], total: 7 };
