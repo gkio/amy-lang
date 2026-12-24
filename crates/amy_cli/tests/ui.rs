@@ -16,7 +16,7 @@ fn amy(args: &[&str]) -> (String, Option<i32>) {
 
 #[test]
 fn people_can_use_the_controls() {
-    for folder in ["crates/amy_cli/tests/ui", "examples/ui"] {
+    for folder in ["crates/amy_cli/tests/ui", "examples/ui", "examples/video"] {
         let (said, status) = amy(&["test", folder]);
         assert_eq!(status, Some(0), "{said}");
     }

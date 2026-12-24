@@ -325,8 +325,8 @@ error Could not save scores
 ```
 
 **A window**, drawn by the graphics processor. The body runs again whenever something happened, so there is no state to
-keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen. Only on
-macOS so far:
+keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen.
+[`examples/video`](examples/video/main.amy) is a small video editor. Only on macOS so far:
 
 ```ts
 import { button, row, text, window } from "ui"

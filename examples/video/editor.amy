@@ -1,0 +1,231 @@
+//! The whole window of the editor: files and preview above, the timeline below. `media.amy` gives it real videos.
+import { Align, Justify, Key, Pen, Pointer, Style, Theme, block, button, canvas, dark, fade, heading, highContrast, input, key, light, list, look, mix, option, row, separator, shortcut, slider, space, splitter, text, theme, themed } from "ui"
+import { max, min } from "math"
+import { Drag, Editor, Media, go } from "./state"
+import { timeline } from "./timeline"
+import { Title, between } from "./edits"
+import { timecode, whole } from "./time"
+
+/// Three looks. The rest of the program knows nothing of them.
+function design(number: i64): Theme {
+  if (number == 2) return highContrast(true)
+  let own = number == 1 ? light() : dark()
+  own.margin = 0.0
+  own.gap = 0.0
+  own.size = 13.0
+  if (number == 1) { own.accent = 0x7a3ff2; own.focus = 0x7a3ff2; own.radius = 12.0; own.background = 0xf4f1fa; own.border = 0xddd6ea; return own }
+  own.background = 0x131315
+  own.surface = 0x1f1f23
+  own.field = 0x17171a
+  own.border = 0x2e2e34
+  own.accent = 0xff7a45
+  own.onAccent = 0x1a0d06
+  own.focus = 0xffa27d
+  return own
+}
+
+export function editor<M extends Media>(mut state: Editor, mut media: M) {
+  let own = design(state.design)
+  own.margin = 0.0
+  own.gap = 0.0
+  look(own)
+  keys(mut state)
+  row({ grow: 1, wrap: false, align: Align.Stretch, minHeight: 200 }) {
+    files(mut state, mut media)
+    splitter("Width of the files", mut state.bin, 180, 420)
+    preview(mut state, mut media)
+    splitter("Width of the details", mut state.inspector, 190, 380, true)
+    details(mut state)
+  }
+  splitter("Height of the timeline", mut state.lower, 230, 480, true)
+  block({ height: state.lower }) {
+    tools(mut state)
+    timeline(mut state, mut media)
+  }
+}
+
+/// What works wherever the keyboard is, unless somebody writes.
+function keys(mut state: Editor) {
+  if (shortcut("space")) play(mut state)
+  if (shortcut("left")) go(mut state, state.playhead - 1)
+  if (shortcut("right")) go(mut state, state.playhead + 1)
+  if (shortcut("shift+left")) go(mut state, state.playhead - 10)
+  if (shortcut("shift+right")) go(mut state, state.playhead + 10)
+  if (shortcut("home")) go(mut state, 0)
+  if (shortcut("end")) go(mut state, state.project.length())
+  if (shortcut("main+z")) undo(mut state)
+  if (shortcut("main+shift+z")) redo(mut state)
+  if (shortcut("main+b") || shortcut("s")) state.project.split(state.playhead)
+  if (shortcut("backspace") || shortcut("delete")) remove(mut state)
+  if (shortcut("main+=")) state.zoom(1.5, state.width / 2.0)
+  if (shortcut("main+-")) state.zoom(1.0 / 1.5, state.width / 2.0)
+}
+
+function play(mut state: Editor) {
+  if (state.playhead >= state.project.length()) state.playhead = 0
+  state.playing = !state.playing && state.project.length() > 0
+}
+function undo(mut state: Editor) { if (state.project.undo()) go(mut state, state.playhead) }
+function redo(mut state: Editor) { if (state.project.redo()) go(mut state, state.playhead) }
+
+function remove(mut state: Editor) {
+  const index = state.project.indexOf(state.chosen)
+  if (index >= 0) state.project.remove(index)
+  else if (state.chosen == -1 && state.project.edit.title.length > 0) { state.project.remember(); state.project.edit.title.length = 0 }
+  state.chosen = 0
+  go(mut state, state.playhead)
+}
+
+function primary(): Style { return { background: theme().accent, border: theme().accent, color: theme().onAccent, bold: true } }
+
+function files<M extends Media>(mut state: Editor, mut media: M) {
+  block({ width: state.bin, padding: 12, gap: 10 }) {
+    text("Media", { bold: true })
+    input(mut state.search, "Search")
+    let found: i64[] = []
+    for (let i = 0; i < state.project.files.length; i++) if (state.project.files[i].name.includes(state.search)) found.push(i)
+    list(found.length, 52, index => {
+      const at = found[index]
+      const file = state.project.files[at]
+      key(at) {
+        const chosen = option(file.name, state.file == at, () => {
+          canvas((pen: Pen) => media.thumbnail(pen, at, file.frames / 3, 0.0, 0.0, pen.width, pen.height), { width: 64, height: 36, radius: 4 })
+          block({ gap: 2 }) {
+            text(file.name)
+            text(timecode(file.frames, state.rate), { size: 11, color: theme().muted, mono: true })
+          }
+        }, { height: 48, grow: 1, gap: 10 })
+        if (chosen) state.file = at
+      }
+    }, { gap: 0 })
+    if (button("Add to timeline", { disabled: state.file < 0 })) state.chosen = state.project.append(state.file)
+  }
+}
+
+function preview<M extends Media>(mut state: Editor, mut media: M) {
+  block({ grow: 1, minWidth: 260, padding: 12, gap: 10 }) {
+    canvas((pen: Pen) => {
+      const [wide, high] = state.size
+      const scale = min(pen.width / wide, pen.height / high)
+      const [width, height] = [wide * scale, high * scale]
+      const [x, y] = [(pen.width - width) / 2.0, (pen.height - height) / 2.0]
+      pen.box(x, y, width, height, { color: 0x000000, radius: 4 })
+      const shown = media.picture(pen, x, y, width, height)
+      place(mut state, mut media, pen, x, y, width, height, scale)
+      // The picture is from another moment than the playhead: the right one is still being decoded.
+      if (shown >= 0 && shown != state.playhead && !state.playing && state.playhead < state.project.length()) {
+        pen.box(x + width - 26.0, y + 10.0, 16, 16, { border: 0xffffff, thick: 2, radius: 8 })
+        pen.box(x + width - 21.0, y + 15.0, 6, 6, { color: 0xffffff, radius: 3 })
+      }
+      if (pen.pressed && pen.clicks == 2) play(mut state)
+    }, { grow: 1 }, "Preview")
+    row({ align: Align.Center, gap: 6, wrap: false }) {
+      text(timecode(state.playhead, state.rate), { mono: true, size: 15 })
+      text(`/ ${timecode(state.project.length(), state.rate)}`, { mono: true, size: 12, color: theme().muted })
+      space()
+      if (button("Back")) go(mut state, state.playhead - 1)
+      if (button(state.playing ? "Pause" : "Play", { minWidth: 72 })) play(mut state)
+      if (button("Next")) go(mut state, state.playhead + 1)
+    }
+  }
+}
+
+/// Shows the title over the picture. It can be dragged there, and the details show where it is.
+function place<M extends Media>(mut state: Editor, mut media: M, pen: Pen, x: f64, y: f64, width: f64, height: f64, scale: f64) {
+  const { from, length } = state.project.edit.title
+  if (state.playhead < from || state.playhead >= from + length || state.project.edit.title.text == "") return
+  const [wide, high] = media.titleSize(state.project.edit.title.text)
+  // Where its upper left corner is, now and after a drag.
+  const at = (title: Title): [f64, f64] => [x + title.x * width - wide * scale / 2.0, y + title.y * height - high * scale / 2.0]
+  const [left, top] = at(state.project.edit.title)
+  const over = pen.x >= left && pen.x < left + wide * scale && pen.y >= top && pen.y < top + high * scale
+  if (over || state.drag == Drag.Title && pen.held) pen.look(Pointer.Hand)
+  if (pen.pressed && over) {
+    state.drag = Drag.Title
+    state.chosen = -1
+    state.moved = false
+    state.grip = pen.x
+    state.gripY = pen.y
+    state.title = [state.project.edit.title.x, state.project.edit.title.y]
+  }
+  if (pen.held && pen.moved && state.drag == Drag.Title) {
+    if (!state.moved) { state.moved = true; state.project.remember() }
+    state.project.edit.title.x = max(0.0, min(1.0, state.title[0] + (pen.x - state.grip) / width))
+    state.project.edit.title.y = max(0.0, min(1.0, state.title[1] + (pen.y - state.gripY) / height))
+  }
+  if (pen.released) state.drag = Drag.None
+  const [across, down] = at(state.project.edit.title)
+  pen.clip(x, y, width, height, inside => media.title(inside, across, down, wide * scale, high * scale))
+  if (state.chosen == -1) pen.box(across, down, wide * scale, high * scale, { border: theme().accent, thick: 1.5, radius: 3 })
+}
+
+/// A name and what belongs to it.
+function detail(name: string, value: string) {
+  row({ wrap: false }) { text(name, { color: theme().muted }); space(); text(value, { mono: true }) }
+}
+
+function details(mut state: Editor) {
+  block({ width: state.inspector, padding: 12, gap: 10, scroll: true }) {
+    const index = state.project.indexOf(state.chosen)
+    if (index >= 0) {
+      const clip = state.project.edit.clips[index]
+      const file = state.project.files[clip.file]
+      text(file.name, { bold: true })
+      detail("Start", timecode(state.project.start(index), state.rate))
+      detail("Length", timecode(clip.length, state.rate))
+      detail("From", timecode(clip.from, state.rate))
+      detail("To", timecode(clip.from + clip.length, state.rate))
+      separator()
+      // The exact way to do what the pointer does on the timeline.
+      row({ gap: 6 }) {
+        if (button("Start −1")) { state.project.remember(); state.project.trimStart(index, clip.from - 1) }
+        if (button("Start +1")) { state.project.remember(); state.project.trimStart(index, clip.from + 1) }
+        if (button("End −1")) { state.project.remember(); state.project.trimEnd(index, clip.length - 1) }
+        if (button("End +1")) { state.project.remember(); state.project.trimEnd(index, clip.length + 1) }
+        if (button("Earlier", { disabled: index == 0 })) { state.project.remember(); state.project.move(index, index - 1) }
+        if (button("Later", { disabled: index == state.project.edit.clips.length - 1 })) { state.project.remember(); state.project.move(index, index + 1) }
+      }
+    } else if (state.chosen == -1 && state.project.edit.title.length > 0) {
+      text("Title", { bold: true })
+      let words = state.project.edit.title.text.clone()
+      if (input(mut words, "Text of the title")) { state.project.remember("text"); state.project.edit.title.text = words }
+      detail("Start", timecode(state.project.edit.title.from, state.rate))
+      detail("Length", timecode(state.project.edit.title.length, state.rate))
+      text("Across", { color: theme().muted })
+      let [across, down] = [state.project.edit.title.x, state.project.edit.title.y]
+      if (slider("Across", mut across)) { state.project.remember("across"); state.project.edit.title.x = across }
+      text("Down", { color: theme().muted })
+      if (slider("Down", mut down)) { state.project.remember("down"); state.project.edit.title.y = down }
+    } else {
+      text("Details", { bold: true })
+      text("Choose a clip or the title on the timeline.", { color: theme().muted })
+    }
+    space()
+    separator()
+    row({ gap: 6 }) { for (const [name, number] of [["Dark", 0] as [string, i64], ["Violet", 1], ["Contrast", 2]]) if (button(name, { size: 11, paddingX: 8, border: state.design == number ? theme().accent : theme().border })) state.design = number }
+  }
+}
+
+function tools(mut state: Editor) {
+  row({ paddingX: 12, paddingY: 8, gap: 6, align: Align.Center, wrap: false }) {
+    const empty = state.project.edit.clips.length == 0
+    if (button("Split", { disabled: empty })) state.project.split(state.playhead)
+    if (button("Delete", { disabled: state.chosen == 0 })) remove(mut state)
+    if (button("Add title", { disabled: empty || state.project.edit.title.length > 0 })) {
+      state.project.remember()
+      const each = whole(state.rate)
+      const from = between(state.playhead - each, 0, state.project.length() - 1)
+      state.project.edit.title = { text: "Title", from, length: between(each * 2, 1, state.project.length() - from) }
+      state.chosen = -1
+    }
+    if (button("Undo", { disabled: state.project.past.length == 0 })) undo(mut state)
+    if (button("Redo", { disabled: state.project.future.length == 0 })) redo(mut state)
+    text(state.message, { color: theme().muted, size: 12 })
+    space()
+    if (button("−")) state.zoom(1.0 / 1.5, state.width / 2.0)
+    if (button("+")) state.zoom(1.5, state.width / 2.0)
+    let look = primary()
+    look.disabled = empty || state.exports
+    if (button(state.exports ? "Exporting" : "Export", look)) state.exports = true
+  }
+}

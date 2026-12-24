@@ -1,0 +1,239 @@
+//! The timeline: a ruler, the title, the clips with thumbnails and sound, and the playhead. It draws only what can be seen.
+import { Pen, Pointer, canvas, fade, mix, theme } from "ui"
+import { floor, max, min } from "math"
+import { Drag, Editor, Media, edge, go } from "./state"
+import { Clip, between } from "./edits"
+import { timecode, whole } from "./time"
+
+const RULER = 26.0
+const TITLES = 28.0
+const VIDEO = 58.0
+const SOUND = 34.0
+const LEFT = 12.0
+/// How close to an edge the pointer takes it, or something snaps to it.
+const NEAR = 7.0
+const THUMBNAIL = 104.0
+
+export function timeline<M extends Media>(mut editor: Editor, mut media: M) {
+  canvas((pen: Pen) => {
+    editor.width = pen.width
+    follow(mut editor, pen)
+    drag(mut editor, pen)
+    draw(mut editor, mut media, pen)
+  }, { grow: 1, minHeight: 170 }, "Timeline")
+}
+
+function placeOf(editor: Editor, frame: i64): f64 { return LEFT + frame as f64 * editor.scale - editor.left }
+function frameUnder(editor: Editor, x: f64): i64 { return max(floor((x - LEFT + editor.left) / editor.scale + 0.5), 0.0) as i64 }
+
+/// Scrolls and zooms. What is under the pointer stays there.
+function follow(mut editor: Editor, pen: Pen) {
+  const zoom = pen.zoom + (pen.main ? -pen.wheelY / 200.0 : 0.0)
+  if (zoom != 0.0) editor.zoom(1.0 + zoom, pen.x - LEFT)
+  else editor.left += pen.wheelX + pen.wheelY
+  const most = max(editor.project.length() as f64 * editor.scale + 200.0 - pen.width, 0.0)
+  // While it plays, the playhead turns the page.
+  const head = placeOf(editor, editor.playhead)
+  if (editor.playing && (head > pen.width - 20.0 || head < 0.0)) editor.left += head - LEFT - 40.0
+  editor.left = max(0.0, min(editor.left, most))
+}
+
+/// What is at a place: the clip with its number, the title, or nothing but time.
+function under(editor: Editor, x: f64, y: f64): [Drag, i64] {
+  const title = editor.project.edit.title
+  if (y >= RULER && y < RULER + TITLES && title.length > 0) {
+    const kind = edge(x, placeOf(editor, title.from), placeOf(editor, title.from + title.length), NEAR)
+    if (kind != 0) return [kind == 1 ? Drag.TitleStart : kind == 2 ? Drag.TitleEnd : Drag.Title, -1]
+  }
+  if (y < RULER + TITLES || y >= RULER + TITLES + VIDEO + SOUND) return [Drag.Scrub, -1]
+  let start = 0
+  for (let i = 0; i < editor.project.edit.clips.length; i++) {
+    const end = start + editor.project.edit.clips[i].length
+    const kind = edge(x, placeOf(editor, start), placeOf(editor, end), i == editor.project.edit.clips.length - 1 ? NEAR : 0.0)
+    if (kind != 0) return [kind == 1 ? Drag.TrimStart : kind == 2 ? Drag.TrimEnd : Drag.Clip, i]
+    start = end
+  }
+  return [Drag.Scrub, -1]
+}
+
+/// The closest cut, title edge or playhead, if one is near.
+function snap(mut editor: Editor, frame: i64, title: bool): i64 {
+  let best = frame
+  let least = NEAR
+  const look = (at: i64) => {
+    const away = editor.scale * (at > frame ? at - frame : frame - at) as f64
+    if (away < least) { least = away; best = at }
+  }
+  look(editor.playhead)
+  if (title) {
+    let start = 0
+    look(0)
+    for (const clip of editor.project.edit.clips) { start += clip.length; look(start) }
+  } else if (editor.project.edit.title.length > 0) {
+    look(editor.project.edit.title.from)
+    look(editor.project.edit.title.from + editor.project.edit.title.length)
+  }
+  editor.snapped = least < NEAR ? best : -1
+  return best
+}
+
+function drag(mut editor: Editor, pen: Pen) {
+  const [kind, index] = under(editor, pen.x, pen.y)
+  const shown = pen.held ? editor.drag : kind
+  if (shown == Drag.TrimStart || shown == Drag.TrimEnd || shown == Drag.TitleStart || shown == Drag.TitleEnd) pen.look(Pointer.Sideways)
+  if (pen.pressed && pen.button == 0) {
+    editor.drag = kind
+    editor.grip = pen.x
+    editor.moved = false
+    if (kind == Drag.Scrub) { if (pen.y > RULER) editor.chosen = 0 } else if (index < 0) editor.chosen = -1
+    else editor.chosen = editor.project.edit.clips[index].id
+    const title = editor.project.edit.title
+    editor.before = index < 0 ? { id: 0, file: 0, from: title.from, length: title.length } : editor.project.edit.clips[index]
+  }
+  if (pen.held && editor.drag == Drag.Scrub) go(mut editor, frameUnder(editor, pen.x))
+  if (pen.held && pen.moved && editor.drag != Drag.Scrub) pull(mut editor, pen)
+  if (pen.released) { editor.drag = Drag.None; editor.snapped = -1 }
+}
+
+/// Moves or trims what is held. The first real move is what `undo` goes back to.
+function pull(mut editor: Editor, pen: Pen) {
+  if (!editor.moved && max(pen.x - editor.grip, editor.grip - pen.x) < 3.0) return
+  if (!editor.moved) { editor.moved = true; editor.project.remember() }
+  const by = floor((pen.x - editor.grip) / editor.scale + 0.5) as i64
+  const before = editor.before
+  const index = editor.project.indexOf(editor.chosen)
+  mut title = editor.project.edit.title
+  const all = editor.project.length()
+  switch (editor.drag) {
+    case Drag.TrimStart: editor.project.trimStart(index, before.from + by)
+    case Drag.TrimEnd: {
+      const start = editor.project.start(index)
+      editor.project.trimEnd(index, snap(mut editor, start + before.length + by, false) - start)
+    }
+    case Drag.Clip: {
+      // It takes the place of the one whose middle it has passed.
+      const middle = frameUnder(editor, pen.x)
+      let start = 0
+      let to = 0
+      for (let i = 0; i < editor.project.edit.clips.length; i++) {
+        const length = editor.project.edit.clips[i].length
+        if (i != index && start + length / 2 < middle) to++
+        start += length
+      }
+      editor.project.move(index, to)
+    }
+    case Drag.Title: {
+      const from = snap(mut editor, before.from + by, true)
+      const to = snap(mut editor, before.from + by + before.length, true)
+      const best = from != before.from + by ? from : to - before.length
+      editor.project.edit.title.from = between(best, 0, all - 1)
+    }
+    case Drag.TitleStart: {
+      const end = before.from + before.length
+      const from = between(snap(mut editor, before.from + by, true), 0, end - 1)
+      editor.project.edit.title.from = from
+      editor.project.edit.title.length = end - from
+    }
+    case Drag.TitleEnd: editor.project.edit.title.length = between(snap(mut editor, before.from + before.length + by, true) - before.from, 1, all)
+    default: {}
+  }
+}
+
+function draw<M extends Media>(mut editor: Editor, mut media: M, pen: Pen) {
+  const look = theme()
+  pen.box(0, 0, pen.width, pen.height, { color: look.background })
+  ruler(editor, pen)
+  let start = 0
+  for (let i = 0; i < editor.project.edit.clips.length; i++) {
+    const clip = editor.project.edit.clips[i]
+    const x = placeOf(editor, start)
+    const width = clip.length as f64 * editor.scale
+    start += clip.length
+    if (x > pen.width) break
+    if (x + width < 0.0) continue
+    drawClip(mut editor, mut media, pen, clip, x, width)
+  }
+  const title = editor.project.edit.title
+  if (title.length > 0) {
+    const x = placeOf(editor, title.from)
+    const width = title.length as f64 * editor.scale
+    const chosen = editor.chosen == -1
+    pen.box(x, RULER + 3.0, max(width - 1.0, 2.0), TITLES - 6.0, { color: mix(look.surface, look.accent, chosen ? 0.55 : 0.3), border: chosen ? look.accent : -1, thick: 1.5, radius: 5 })
+    pen.clip(x, RULER, max(width - 6.0, 0.0), TITLES, inside => inside.text(title.text == "" ? "Title" : title.text, x + 8.0, RULER + 6.0, { color: look.text, size: 11 }))
+    if (pen.part(`Title ${title.text}`, x, RULER + 3.0, width, TITLES - 6.0, chosen)) editor.chosen = -1
+  }
+  if (editor.snapped >= 0) pen.line(placeOf(editor, editor.snapped), RULER, placeOf(editor, editor.snapped), pen.height, { color: look.accent, thick: 1 })
+  tip(editor, pen)
+  const x = placeOf(editor, editor.playhead)
+  pen.line(x, 14, x, pen.height, { color: look.text, thick: 1.5 })
+  pen.box(x - 5.0, 8, 10, 10, { color: look.text, radius: 3 })
+}
+
+/// A line with a time wherever there is room for one.
+function ruler(editor: Editor, pen: Pen) {
+  const look = theme()
+  const each = whole(editor.rate)
+  let step = 1
+  for (const next of [1, 5, 10, each, each * 2, each * 5, each * 10, each * 30, each * 60, each * 300, each * 1800]) {
+    step = next
+    if (next as f64 * editor.scale >= 74.0) break
+  }
+  for (let frame = frameUnder(editor, 0.0) / step * step; placeOf(editor, frame) < pen.width; frame += step) {
+    const x = placeOf(editor, frame)
+    pen.line(x, 18, x, RULER, { color: look.border, thick: 1 })
+    pen.text(timecode(frame, editor.rate), x + 4.0, 6, { color: look.muted, size: 10, mono: true })
+  }
+}
+
+function drawClip<M extends Media>(mut editor: Editor, mut media: M, pen: Pen, clip: Clip, x: f64, width: f64) {
+  const look = theme()
+  const file = editor.project.files[clip.file]
+  const chosen = editor.chosen == clip.id
+  const top = RULER + TITLES
+  // A point less, so that a cut can be seen.
+  const wide = max(width - 1.0, 1.0)
+  pen.box(x, top, wide, VIDEO + SOUND, { color: mix(look.surface, file.color, 0.35), radius: 6 })
+  pen.clip(x, top, wide, VIDEO + SOUND, inside => {
+    // Thumbnails stay at their frames of the file, whatever is cut away before them.
+    const step = THUMBNAIL / editor.scale
+    const first = max(floor(((-x) / editor.scale + clip.from as f64) / step), floor(clip.from as f64 / step))
+    for (let i = first; true; i += 1.0) {
+      const at = x + (i * step - clip.from as f64) * editor.scale
+      if (at > pen.width || at > x + width) break
+      media.thumbnail(inside, clip.file, between((i * step) as i64, 0, file.frames - 1), at, top, THUMBNAIL, VIDEO)
+    }
+    if (file.sound) {
+      const middle = top + VIDEO + SOUND / 2.0
+      const color = mix(file.color, look.text, 0.55)
+      const from = max(-x / 3.0, 0.0) as i64
+      const to = min(width / 3.0, (pen.width - x) / 3.0 + 1.0) as i64
+      for (let i = from; i < to; i++) {
+        const loud = media.loudness(clip.file, clip.from + (i as f64 * 3.0 / editor.scale) as i64, clip.from + ((i + 1) as f64 * 3.0 / editor.scale) as i64 + 1)
+        const high = max(loud * (SOUND - 8.0), 1.0)
+        inside.box(x + i as f64 * 3.0, middle - high / 2.0, 2, high, { color, radius: 1 })
+      }
+    }
+    inside.box(max(x, 0.0) + 6.0, top + 5.0, inside.widthOf(file.name, { size: 11 }) + 10.0, 17, { color: fade(0x000000, 0.55), radius: 4 })
+    inside.text(file.name, max(x, 0.0) + 11.0, top + 6.0, { color: 0xffffff, size: 11 })
+  })
+  if (chosen) {
+    pen.box(x, top, wide, VIDEO + SOUND, { border: look.accent, thick: 2, radius: 6 })
+    pen.box(x + 3.0, top + VIDEO / 2.0 - 9.0, 3, 18, { color: look.accent, radius: 1.5 })
+    pen.box(x + wide - 6.0, top + VIDEO / 2.0 - 9.0, 3, 18, { color: look.accent, radius: 1.5 })
+  }
+  if (pen.part(file.name, x, top, wide, VIDEO + SOUND, chosen)) editor.chosen = clip.id
+}
+
+/// Shows how long a clip or title is now while somebody trims it, and by how much it changed.
+function tip(editor: Editor, pen: Pen) {
+  if (!editor.moved || editor.drag == Drag.None || editor.drag == Drag.Scrub || editor.drag == Drag.Clip || editor.drag == Drag.Title) return
+  const index = editor.project.indexOf(editor.chosen)
+  const length = index < 0 ? editor.project.edit.title.length : editor.project.edit.clips[index].length
+  const change = length - editor.before.length
+  const words = `${timecode(length, editor.rate)}  ${change >= 0 ? "+" : ""}${timecode(change, editor.rate)}`
+  const look = theme()
+  const width = pen.widthOf(words, { size: 11, mono: true }) + 14.0
+  const x = max(4.0, min(pen.x + 12.0, pen.width - width - 4.0))
+  pen.box(x, RULER + TITLES - 24.0, width, 20, { color: look.accent, radius: 5 })
+  pen.text(words, x + 7.0, RULER + TITLES - 21.0, { color: look.onAccent, size: 11, mono: true })
+}

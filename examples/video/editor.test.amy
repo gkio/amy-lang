@@ -1,0 +1,146 @@
+//! Uses the editor as people do, without a window, a decoder or files.
+import { test } from "test"
+import { Key, Pen, Screen } from "ui"
+import { editor } from "./editor"
+import { Editor } from "./state"
+
+/// Files that show and sound the same everywhere.
+struct Fake { thumbnails: i64 = 0, shown: i64 = -1
+  mut thumbnail(pen: Pen, file: i64, frame: i64, x: f64, y: f64, width: f64, height: f64) { this.thumbnails++ }
+  loudness(file: i64, from: i64, to: i64): f64 { return 0.5 }
+  mut picture(pen: Pen, x: f64, y: f64, width: f64, height: f64): i64 { return this.shown }
+  mut titleSize(text: string): [f64, f64] { return [400.0, 100.0] }
+  mut title(pen: Pen, x: f64, y: f64, width: f64, height: f64) { pen.box(x, y, width, height, { color: 0xffffff }) }
+}
+
+struct Bench { state: Editor, media: Fake, screen: Screen
+  static new(): Bench {
+    let bench: Bench = { state: new Editor({ number: 60, of: 1 }), media: {}, screen: new Screen(1200, 760) }
+    bench.state.project.files.push({ name: "beach.mp4", path: "", frames: 300 })
+    bench.state.project.files.push({ name: "city.mp4", path: "", frames: 200 })
+    bench.show()
+    return bench
+  }
+  mut show() { this.screen.show(() => editor(mut this.state, mut this.media)) }
+  mut click(label: string, which: i64 = 0) { this.screen.click(label, which); this.show() }
+  mut key(key: Key, shift: bool = false, main: bool = false, text: string = "") { this.screen.type(key, shift, main, false, text); this.show() }
+  /// Pulls something from a place to another one, in steps.
+  mut drag(x: f64, y: f64, dx: f64, dy: f64 = 0.0) {
+    this.screen.moveTo(x, y)
+    this.screen.press()
+    for (let i = 1; i <= 10; i++) { this.screen.moveTo(x + dx * i as f64 / 10.0, y + dy * i as f64 / 10.0); this.show() }
+    this.screen.release()
+    this.show()
+  }
+  shape(): string { return this.state.project.edit.clips.map(clip => `${clip.file}:${clip.from}+${clip.length}`).join(" ") }
+}
+
+function twoClips(): Bench {
+  let bench = new Bench()
+  bench.click("beach.mp4")
+  bench.click("Add to timeline")
+  bench.click("city.mp4")
+  bench.click("Add to timeline")
+  return bench
+}
+
+test("two clips are put together, trimmed, split and reordered, and all of it can be taken back", t => {
+  let bench = twoClips()
+  t.is(bench.shape(), "0:0+300 1:0+200")
+  const { x, y, width } = bench.screen.place("Timeline")
+  t.is(bench.state.scale, 2.0)
+  // The end of the first clip is at 300 frames, two points each, after 12 points.
+  bench.drag(x + 12.0 + 598.0, y + 100.0, -100)
+  t.is(bench.shape(), "0:0+250 1:0+200")
+  // It snaps to the playhead.
+  bench.state.playhead = 200
+  bench.drag(x + 12.0 + 498.0, y + 100.0, -96)
+  t.is(bench.shape(), "0:0+200 1:0+200")
+  bench.key(Key.Right)
+  for (let i = 0; i < 9; i++) bench.key(Key.Right, true)
+  t.is(bench.state.playhead, 291)
+  bench.click("Split")
+  t.is(bench.shape(), "0:0+200 1:0+91 1:91+109")
+  // Takes the last piece to the front.
+  bench.drag(x + 12.0 + 700.0, y + 100.0, -650)
+  t.is(bench.shape(), "1:91+109 0:0+200 1:0+91")
+  for (let i = 0; i < 4; i++) bench.key(Key.Other, false, true, "z")
+  t.is(bench.shape(), "0:0+300 1:0+200")
+  for (let i = 0; i < 4; i++) bench.key(Key.Other, true, true, "z")
+  t.is(bench.shape(), "1:91+109 0:0+200 1:0+91")
+})
+
+test("the playhead stays under the pointer", t => {
+  let bench = twoClips()
+  const { x, y } = bench.screen.place("Timeline")
+  bench.screen.moveTo(x + 112.0, y + 10.0)
+  bench.screen.press()
+  let wrong = 0
+  for (let i = 0; i < 200; i++) {
+    bench.screen.moveTo(x + 112.0 + i as f64 * 2.0, y + 10.0)
+    bench.show()
+    if (bench.state.playhead != 50 + i) wrong++
+  }
+  t.is(wrong, 0)
+  t.ok(bench.screen.has("0:04:09"))
+})
+
+test("zooming keeps what is under the pointer, and only what can be seen is drawn", t => {
+  let bench = twoClips()
+  const { x, y, width } = bench.screen.place("Timeline")
+  bench.screen.moveTo(x + 412.0, y + 80.0)
+  // Frame 200 is there.
+  for (let i = 0; i < 6; i++) { bench.screen.pinch(0.3); bench.show() }
+  t.ok(bench.state.scale > 9.0)
+  const under = (400.0 + bench.state.left) / bench.state.scale
+  t.ok(under > 199.9 && under < 200.1)
+  bench.media.thumbnails = 0
+  bench.show()
+  // One for each 104 points, and those of the two files in the list.
+  t.ok(bench.media.thumbnails <= (width / 104.0) as i64 + 4)
+})
+
+test("a title is written, dragged over the picture, and moved over the cut", t => {
+  let bench = twoClips()
+  bench.state.playhead = 300
+  bench.click("Add title")
+  t.is(bench.state.project.edit.title.from, 240)
+  bench.click("Text of the title")
+  bench.key(Key.Other, false, true, "a")
+  bench.screen.write("Hello")
+  bench.show()
+  t.is(bench.state.project.edit.title.text, "Hello")
+  // What was written is one step.
+  bench.key(Key.Escape)
+  bench.click("Undo")
+  t.is(bench.state.project.edit.title.text, "Title")
+  bench.click("Redo")
+  const { x, y, width, height } = bench.screen.place("Preview")
+  const scale = width / 1920.0 < height / 1080.0 ? width / 1920.0 : height / 1080.0
+  // Its middle, and 192 points of the video to the left: a tenth.
+  bench.drag(x + width / 2.0, y + height / 2.0 + 0.3 * 1080.0 * scale, -192.0 * scale)
+  t.ok(bench.state.project.edit.title.x > 0.399 && bench.state.project.edit.title.x < 0.401)
+  const line = bench.screen.place("Title Hello")
+  bench.drag(line.x + 100.0, line.y + 5.0, 40)
+  t.is(bench.state.project.edit.title.from, 260)
+  bench.key(Key.Other, false, true, "z")
+  t.is(bench.state.project.edit.title.from, 240)
+})
+
+test("searching keeps what is chosen, and the keyboard reaches everything", t => {
+  let bench = twoClips()
+  bench.click("beach.mp4")
+  bench.click("Search")
+  bench.screen.write("city")
+  bench.show()
+  t.is(bench.state.file, 0)
+  // Space belongs to the text here, and plays elsewhere.
+  bench.key(Key.Space)
+  t.ok(!bench.state.playing)
+  bench.key(Key.Escape)
+  bench.drag(700, 700, 1)
+  bench.key(Key.Space)
+  t.ok(bench.state.playing)
+  bench.key(Key.Left)
+  t.ok(!bench.state.playing)
+})

@@ -1,0 +1,74 @@
+import { test } from "test"
+import { Project } from "./edits"
+import { Rate, frameAt, timeOf, timecode } from "./time"
+
+test("no frame of an hour is lost on the way to a time and back", t => {
+  for (const rate of [{ number: 60, of: 1 } as Rate, { number: 30000, of: 1001 }]) {
+    const frames = 3600 * rate.number / rate.of
+    let wrong = 0
+    for (let frame = 0; frame <= frames; frame++) {
+      const time = timeOf(frame, rate)
+      // The nanosecond before belongs to the frame before.
+      if (frameAt(time, rate) != frame || frame > 0 && frameAt(time - 1, rate) != frame - 1) wrong++
+    }
+    t.is(wrong, 0)
+  }
+  t.is(timecode(60 * 62 + 7, { number: 60, of: 1 }), "1:02:07")
+  t.is(timecode(-31, { number: 30000, of: 1001 }), "-0:01:01")
+})
+
+function project(): Project {
+  let project = new Project()
+  project.files.push({ name: "beach.mp4", path: "", frames: 100 })
+  project.files.push({ name: "city.mp4", path: "", frames: 80 })
+  project.append(0)
+  project.append(1)
+  return project
+}
+
+/// File, first frame and length of each clip.
+function shape(project: Project): string { return project.edit.clips.map(clip => `${clip.file}:${clip.from}+${clip.length}`).join(" ") }
+
+test("trim, split and reorder keep every frame that was not cut away", t => {
+  let edited = project()
+  edited.remember()
+  edited.trimStart(0, 10)
+  edited.trimEnd(0, 60)
+  t.is(shape(edited), "0:10+60 1:0+80")
+  t.ok(edited.split(90))
+  t.is(shape(edited), "0:10+60 1:0+30 1:30+50")
+  // A cut is there already, and nothing comes after the end.
+  t.ok(!edited.split(60) && !edited.split(140))
+  edited.remember()
+  edited.move(2, 0)
+  t.is(shape(edited), "1:30+50 0:10+60 1:0+30")
+  t.is(edited.length(), 140)
+  t.is(edited.at(49), 0)
+  t.is(edited.at(50), 1)
+
+  // No file has more frames than it has, and one is always left.
+  edited.trimEnd(0, 1000)
+  edited.trimStart(1, -5)
+  edited.trimEnd(2, -5)
+  t.is(shape(edited), "1:30+50 0:0+70 1:0+1")
+})
+
+test("everything can be taken back and done again", t => {
+  let edited = project()
+  const states = [shape(edited)]
+  edited.split(30)
+  states.push(shape(edited))
+  edited.remove(1)
+  states.push(shape(edited))
+  edited.remember()
+  edited.edit.title.text = "Hello"
+  t.ok(edited.undo() && edited.undo())
+  t.is(edited.edit.title.text, "")
+  t.is(shape(edited), states[1])
+  t.ok(edited.undo())
+  t.is(shape(edited), states[0])
+  t.ok(edited.redo() && edited.redo() && edited.redo())
+  t.is(shape(edited), states[2])
+  t.is(edited.edit.title.text, "Hello")
+  t.ok(!edited.redo())
+})

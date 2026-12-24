@@ -1,0 +1,222 @@
+//! Real files: decoding, sound, thumbnails and export through `media/media.m`, which `media/build.sh` makes a library of.
+import { Image, Pen } from "ui"
+import { Clip, File, Project } from "./edits"
+import { Editor } from "./state"
+import { Rate } from "./time"
+
+extern library "amymedia"
+extern struct MediaRate { number: i64, of: i64 }
+extern struct MediaInfo { frames: i64, rate: MediaRate, width: i32, height: i32, sound: i32 }
+extern struct Piece { media: Ptr<u8>, from: i64, length: i64 }
+extern struct Letters { points: Ptr<u8>, width: i64, height: i64, from: i64, length: i64, x: f64, y: f64 }
+extern function media_open(path: Ptr<u8>, timeline: MediaRate, info: Ptr<MediaInfo>, error: Ptr<u8>, room: i64): Ptr<u8>
+extern function media_close(media: Ptr<u8>): void
+extern function media_thumbnail(media: Ptr<u8>, frame: i64): Ptr<u8>
+extern function media_waveform(media: Ptr<u8>, into: Ptr<f32>, count: i64): i32
+extern function media_player(rate: MediaRate, width: i32, height: i32): Ptr<u8>
+extern function media_player_close(player: Ptr<u8>): void
+extern function media_player_set(player: Ptr<u8>, pieces: Ptr<Piece>, count: i64): void
+extern function media_player_seek(player: Ptr<u8>, frame: i64): void
+extern function media_player_play(player: Ptr<u8>, yes: i32): void
+extern function media_player_now(player: Ptr<u8>): i64
+extern function media_player_picture(player: Ptr<u8>, frame: Ptr<i64>): Ptr<u8>
+extern function media_letters(text: Ptr<u8>, size: f64, width: Ptr<i64>, height: Ptr<i64>): Ptr<u8>
+extern function media_free(points: Ptr<u8>): void
+extern function media_export_start(pieces: Ptr<Piece>, count: i64, title: Ptr<Letters>, rate: MediaRate, width: i32, height: i32, path: Ptr<u8>): Ptr<u8>
+extern function media_export_state(running: Ptr<u8>, progress: Ptr<f64>, error: Ptr<u8>, room: i64): i32
+extern function media_release(picture: Ptr<u8>): void
+extern function media_wait(): i32
+extern function media_stop(): void
+
+/// Waits until something was decoded. Returns false once `stop` was called.
+export function decoded(): bool { unsafe { return media_wait() != 0 } }
+export function stop() { unsafe { media_stop() } }
+
+/// Thumbnails that were drawn lately stay as images, so that the graphics processor keeps them.
+struct Thumbnail { file: i64, frame: i64, image: Image, used: i64 }
+const THUMBNAILS = 256
+/// Thumbnails are half a second apart, so that zooming does not ask for each frame of a file.
+const APART = 30
+const WAVES = 200
+
+export struct Files {
+  _rate: Rate
+  _size: [i64, i64]
+  _open: Ptr<u8>[] = []
+  _waves: f32[][] = []
+  _heard: bool[] = []
+  _thumbnails: Thumbnail[] = []
+  _places: Map<i64, i64>
+  _clock: i64 = 0
+  _player: Ptr<u8> = null
+  _picture: Image
+  _shown: i64 = -1
+  _version: i64 = -1
+  _wanted: i64 = -1
+  _plays: bool = false
+  _letters: string = ""
+  _title: Image
+  /// The points of the title, which the export blends in as well.
+  _points: u8[] = []
+  _export: Ptr<u8> = null
+
+  static new(rate: Rate, width: i64, height: i64): Files {
+    return { _rate: rate, _size: [width, height], _places: new Map(), _picture: new Image(width, height), _title: new Image(1, 1) }
+  }
+
+  /// Reads what a file is, for `Project.files`.
+  mut open(path: string): File throws {
+    let info: MediaInfo = { frames: 0, rate: { number: 0, of: 1 }, width: 0, height: 0, sound: 0 }
+    unsafe {
+      const ending = `${path}\0`
+      const name = ending.bytes()
+      const why = zeros(300)
+      const media = media_open(__address(name[0]), { number: this._rate.number, of: this._rate.of }, __address(info), __address(why[0]), why.length)
+      if (media == null) throw new Error(`${path}: ${endingAt0(why)}`, "EMEDIA")
+      this._open.push(media)
+    }
+    this._waves.push([])
+    this._heard.push(false)
+    const parts = path.split("/")
+    const colors = [0x4f7cc4, 0xc4704f, 0x5aa36b, 0x9a6bc4, 0xc4a94f]
+    return { name: parts[parts.length - 1].clone(), path: path.clone(), frames: info.frames, sound: info.sound != 0, color: colors[this._open.length % colors.length] }
+  }
+
+  /// Tells the decoder what changed since the last time: other clips, another frame, playing or not. Then gets the newest
+  /// picture. Returns the frame that is heard now, which is what the playhead follows while it plays.
+  mut follow(project: Project, playhead: i64, playing: bool): i64 {
+    unsafe {
+      const rate: MediaRate = { number: this._rate.number, of: this._rate.of }
+      if (this._player == null) this._player = media_player(rate, this._size[0] as i32, this._size[1] as i32)
+      if (this._version != project.version) {
+        this._version = project.version
+        const pieces = this._pieces(project.edit.clips)
+        media_player_set(this._player, pieces.length == 0 ? null : __address(pieces[0]), pieces.length)
+        this._wanted = -1
+      }
+      if (this._wanted != playhead && !this._plays) { this._wanted = playhead; media_player_seek(this._player, playhead) }
+      if (this._plays != playing) { this._plays = playing; media_player_play(this._player, playing ? 1 : 0) }
+      let frame = 0
+      const picture = media_player_picture(this._player, __address(frame))
+      if (picture != null) { this._picture.take(picture, __codeHere(letGo(null, null))); this._shown = frame }
+      return this._plays ? media_player_now(this._player) : playhead
+    }
+  }
+
+  _pieces(clips: Clip[]): Piece[] { return clips.map(clip => { return { media: this._open[clip.file], from: clip.from, length: clip.length } as Piece }) }
+
+  mut thumbnail(pen: Pen, file: i64, frame: i64, x: f64, y: f64, width: f64, height: f64) {
+    const wanted = frame / APART * APART
+    const key = file << 40 | wanted
+    this._clock++
+    let at = this._places.get(key) ?? -1
+    if (at < 0) {
+      unsafe {
+        const picture = media_thumbnail(this._open[file], wanted)
+        if (picture == null) return
+        let image = new Image(192, 108)
+        image.take(picture, __codeHere(letGo(null, null)))
+        at = this._thumbnails.length
+        if (at < THUMBNAILS) this._thumbnails.push({ file, frame: wanted, image, used: 0 })
+        else {
+          // The one that was not drawn for longest makes room.
+          at = 0
+          for (let i = 1; i < this._thumbnails.length; i++) if (this._thumbnails[i].used < this._thumbnails[at].used) at = i
+          this._places.delete(this._thumbnails[at].file << 40 | this._thumbnails[at].frame)
+          this._thumbnails[at] = { file, frame: wanted, image, used: 0 }
+        }
+        this._places.set(key, at)
+      }
+    }
+    this._thumbnails[at].used = this._clock
+    pen.image(this._thumbnails[at].image, x, y, width, height)
+  }
+
+  loudness(file: i64, from: i64, to: i64): f64 {
+    const waves = this._waves[file]
+    if (waves.length == 0) return 0.0
+    let most = 0.0 as f32
+    const last = to * WAVES * this._rate.of / this._rate.number
+    for (let i = from * WAVES * this._rate.of / this._rate.number; i <= last && i < waves.length; i++) if (waves[i] > most) most = waves[i]
+    return most as f64
+  }
+
+  /// Reads the sound of files that have none yet, as far as it is there.
+  mut listen(files: File[]) {
+    for (let i = 0; i < files.length; i++) {
+      if (this._heard[i]) continue
+      const count = files[i].frames * WAVES * this._rate.of / this._rate.number + 1
+      let waves: f32[] = []
+      for (let j = 0; j < count; j++) waves.push(0.0)
+      unsafe { if (media_waveform(this._open[i], __address(waves[0]), count) == 0) continue }
+      this._waves[i] = waves
+      this._heard[i] = true
+    }
+  }
+
+  mut picture(pen: Pen, x: f64, y: f64, width: f64, height: f64): i64 {
+    if (this._shown >= 0) pen.image(this._picture, x, y, width, height)
+    return this._shown
+  }
+
+  mut titleSize(text: string): [f64, f64] {
+    if (text != this._letters) {
+      unsafe {
+        const ending = `${text}\0`
+        const name = ending.bytes()
+        let [width, height] = [0, 0]
+        const points = media_letters(__address(name[0]), this._size[1] as f64 / 12.0, __address(width), __address(height))
+        let bytes: u8[] = []
+        for (let i = 0; i < width * height * 4; i++) bytes.push(points[i])
+        media_free(points)
+        this._title = new Image(width, height)
+        this._title.set(bytes)
+        this._points = bytes
+        this._letters = text.clone()
+      }
+    }
+    return [this._title.width as f64, this._title.height as f64]
+  }
+
+  /// Begins to write the video, or says how far it is.
+  mut save(mut state: Editor) {
+    unsafe {
+      if (this._export == null) {
+        const pieces = this._pieces(state.project.edit.clips)
+        const title = state.project.edit.title
+        const [width, height] = this.titleSize(title.text)
+        // The same points that the preview shows.
+        const letters: Letters = {
+          points: this._points.length == 0 ? null : __address(this._points[0]), width: width as i64, height: height as i64, from: title.from, length: title.text == "" ? 0 : title.length,
+          x: title.x * this._size[0] as f64 - width / 2.0, y: title.y * this._size[1] as f64 - height / 2.0,
+        }
+        const path = "export.mp4\0".bytes()
+        this._export = media_export_start(__address(pieces[0]), pieces.length, __address(letters), { number: this._rate.number, of: this._rate.of }, this._size[0] as i32, this._size[1] as i32, __address(path[0]))
+      }
+      let progress = 0.0
+      const why = zeros(300)
+      const done = media_export_state(this._export, __address(progress), __address(why[0]), why.length)
+      state.message = done == 0 ? `Exporting ${(progress * 100.0) as i64} %` : done == 1 ? "Saved as export.mp4" : endingAt0(why)
+      if (done == 0) return
+      this._export = null
+      state.exports = false
+    }
+  }
+
+  mut title(pen: Pen, x: f64, y: f64, width: f64, height: f64) { pen.image(this._title, x, y, width, height) }
+}
+
+/// Called once nobody shows a picture any more.
+function letGo(picture: Ptr<u8>, unused: Ptr<u8>) { unsafe { media_release(picture) } }
+
+function zeros(count: i64): u8[] {
+  let bytes: u8[] = []
+  for (let i = 0; i < count; i++) bytes.push(0)
+  return bytes
+}
+
+function endingAt0(bytes: u8[]): string {
+  let end = 0
+  while (end < bytes.length && bytes[end] != 0) end++
+  unsafe { return __text(__address(bytes[0]), end).clone() }
+}

@@ -1,0 +1,23 @@
+//! Times of a video are numbers of frames. A frame of 30000/1001 a second has no exact time in seconds, so a frame is only
+//! turned into a time to show it or to tell a decoder, and never added up in seconds.
+
+/// So many frames for each second: 60/1 or 30000/1001.
+export struct Rate { number: i64, of: i64 }
+
+const SECOND = 1000000000
+
+/// The first whole nanosecond that belongs to a frame, and the frame that a nanosecond belongs to.
+export function timeOf(frame: i64, rate: Rate): i64 { return (frame * rate.of * SECOND + rate.number - 1) / rate.number }
+export function frameAt(time: i64, rate: Rate): i64 { return time * rate.number / (rate.of * SECOND) }
+
+/// How many frames a second has on a clock that counts only whole ones: 30 for 30000/1001.
+export function whole(rate: Rate): i64 { return (rate.number + rate.of - 1) / rate.of }
+
+/// Minutes, seconds and frames, as in `1:02:15`.
+export function timecode(frame: i64, rate: Rate): string {
+  const each = whole(rate)
+  const size = frame < 0 ? -frame : frame
+  return `${frame < 0 ? "-" : ""}${size / each / 60}:${two(size / each % 60)}:${two(size % each)}`
+}
+
+function two(n: i64): string { return n < 10 ? `0${n}` : `${n}` }
