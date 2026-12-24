@@ -1,0 +1,224 @@
+import { args } from "process"
+const count = parseInt(args()[0]) ?? 0
+const rounds = parseInt(args()[1]) ?? 0
+
+function work(xs: i64[], by: i64): i64 {
+  let check = 0
+  let f1: (x: i64, i: i64) => i64 = x => (x ^ by) - 1
+  let m1 = xs.map(f1)
+  check = (check * 31 + m1[by % xs.length]) & 0xffffffffffff
+  let f2: (x: i64, i: i64) => i64 = x => x + (by << 3)
+  let m2 = xs.map(f2)
+  check = (check * 31 + m2[by % xs.length]) & 0xffffffffffff
+  let f3: (x: i64, i: i64) => i64 = x => x - by * 3
+  let m3 = xs.map(f3)
+  check = (check * 31 + m3[by % xs.length]) & 0xffffffffffff
+  let f4: (x: i64, i: i64) => i64 = x => (x >> 5) + by
+  let m4 = xs.map(f4)
+  check = (check * 31 + m4[by % xs.length]) & 0xffffffffffff
+  let f5: (x: i64, i: i64) => i64 = x => x * by + 5
+  let m5 = xs.map(f5)
+  check = (check * 31 + m5[by % xs.length]) & 0xffffffffffff
+  let f6: (x: i64, i: i64) => i64 = x => (x ^ by) - 6
+  let m6 = xs.map(f6)
+  check = (check * 31 + m6[by % xs.length]) & 0xffffffffffff
+  let f7: (x: i64, i: i64) => i64 = x => x + (by << 1)
+  let m7 = xs.map(f7)
+  check = (check * 31 + m7[by % xs.length]) & 0xffffffffffff
+  let f8: (x: i64, i: i64) => i64 = x => x - by * 8
+  let m8 = xs.map(f8)
+  check = (check * 31 + m8[by % xs.length]) & 0xffffffffffff
+  let f9: (x: i64, i: i64) => i64 = x => (x >> 3) + by
+  let m9 = xs.map(f9)
+  check = (check * 31 + m9[by % xs.length]) & 0xffffffffffff
+  let f10: (x: i64, i: i64) => i64 = x => x * by + 10
+  let m10 = xs.map(f10)
+  check = (check * 31 + m10[by % xs.length]) & 0xffffffffffff
+  let f11: (x: i64, i: i64) => i64 = x => (x ^ by) - 11
+  let m11 = xs.map(f11)
+  check = (check * 31 + m11[by % xs.length]) & 0xffffffffffff
+  let f12: (x: i64, i: i64) => i64 = x => x + (by << 6)
+  let m12 = xs.map(f12)
+  check = (check * 31 + m12[by % xs.length]) & 0xffffffffffff
+  let f13: (x: i64, i: i64) => i64 = x => x - by * 13
+  let m13 = xs.map(f13)
+  check = (check * 31 + m13[by % xs.length]) & 0xffffffffffff
+  let f14: (x: i64, i: i64) => i64 = x => (x >> 1) + by
+  let m14 = xs.map(f14)
+  check = (check * 31 + m14[by % xs.length]) & 0xffffffffffff
+  let f15: (x: i64, i: i64) => i64 = x => x * by + 15
+  let m15 = xs.map(f15)
+  check = (check * 31 + m15[by % xs.length]) & 0xffffffffffff
+  let f16: (x: i64, i: i64) => i64 = x => (x ^ by) - 16
+  let m16 = xs.map(f16)
+  check = (check * 31 + m16[by % xs.length]) & 0xffffffffffff
+  let f17: (x: i64, i: i64) => i64 = x => x + (by << 4)
+  let m17 = xs.map(f17)
+  check = (check * 31 + m17[by % xs.length]) & 0xffffffffffff
+  let f18: (x: i64, i: i64) => i64 = x => x - by * 18
+  let m18 = xs.map(f18)
+  check = (check * 31 + m18[by % xs.length]) & 0xffffffffffff
+  let f19: (x: i64, i: i64) => i64 = x => (x >> 6) + by
+  let m19 = xs.map(f19)
+  check = (check * 31 + m19[by % xs.length]) & 0xffffffffffff
+  let f20: (x: i64, i: i64) => i64 = x => x * by + 20
+  let m20 = xs.map(f20)
+  check = (check * 31 + m20[by % xs.length]) & 0xffffffffffff
+  let f21: (x: i64, i: i64) => i64 = x => (x ^ by) - 21
+  let m21 = xs.map(f21)
+  check = (check * 31 + m21[by % xs.length]) & 0xffffffffffff
+  let f22: (x: i64, i: i64) => i64 = x => x + (by << 2)
+  let m22 = xs.map(f22)
+  check = (check * 31 + m22[by % xs.length]) & 0xffffffffffff
+  let f23: (x: i64, i: i64) => i64 = x => x - by * 23
+  let m23 = xs.map(f23)
+  check = (check * 31 + m23[by % xs.length]) & 0xffffffffffff
+  let f24: (x: i64, i: i64) => i64 = x => (x >> 4) + by
+  let m24 = xs.map(f24)
+  check = (check * 31 + m24[by % xs.length]) & 0xffffffffffff
+  let f25: (x: i64, i: i64) => i64 = x => x * by + 25
+  let m25 = xs.map(f25)
+  check = (check * 31 + m25[by % xs.length]) & 0xffffffffffff
+  let f26: (x: i64, i: i64) => i64 = x => (x ^ by) - 26
+  let m26 = xs.map(f26)
+  check = (check * 31 + m26[by % xs.length]) & 0xffffffffffff
+  let f27: (x: i64, i: i64) => i64 = x => x + (by << 7)
+  let m27 = xs.map(f27)
+  check = (check * 31 + m27[by % xs.length]) & 0xffffffffffff
+  let f28: (x: i64, i: i64) => i64 = x => x - by * 28
+  let m28 = xs.map(f28)
+  check = (check * 31 + m28[by % xs.length]) & 0xffffffffffff
+  let f29: (x: i64, i: i64) => i64 = x => (x >> 2) + by
+  let m29 = xs.map(f29)
+  check = (check * 31 + m29[by % xs.length]) & 0xffffffffffff
+  let f30: (x: i64, i: i64) => i64 = x => x * by + 30
+  let m30 = xs.map(f30)
+  check = (check * 31 + m30[by % xs.length]) & 0xffffffffffff
+  let f31: (x: i64, i: i64) => i64 = x => (x ^ by) - 31
+  let m31 = xs.map(f31)
+  check = (check * 31 + m31[by % xs.length]) & 0xffffffffffff
+  let f32: (x: i64, i: i64) => i64 = x => x + (by << 5)
+  let m32 = xs.map(f32)
+  check = (check * 31 + m32[by % xs.length]) & 0xffffffffffff
+  let f33: (x: i64, i: i64) => i64 = x => x - by * 33
+  let m33 = xs.map(f33)
+  check = (check * 31 + m33[by % xs.length]) & 0xffffffffffff
+  let f34: (x: i64, i: i64) => i64 = x => (x >> 7) + by
+  let m34 = xs.map(f34)
+  check = (check * 31 + m34[by % xs.length]) & 0xffffffffffff
+  let f35: (x: i64, i: i64) => i64 = x => x * by + 35
+  let m35 = xs.map(f35)
+  check = (check * 31 + m35[by % xs.length]) & 0xffffffffffff
+  let f36: (x: i64, i: i64) => i64 = x => (x ^ by) - 36
+  let m36 = xs.map(f36)
+  check = (check * 31 + m36[by % xs.length]) & 0xffffffffffff
+  let f37: (x: i64, i: i64) => i64 = x => x + (by << 3)
+  let m37 = xs.map(f37)
+  check = (check * 31 + m37[by % xs.length]) & 0xffffffffffff
+  let f38: (x: i64, i: i64) => i64 = x => x - by * 38
+  let m38 = xs.map(f38)
+  check = (check * 31 + m38[by % xs.length]) & 0xffffffffffff
+  let f39: (x: i64, i: i64) => i64 = x => (x >> 5) + by
+  let m39 = xs.map(f39)
+  check = (check * 31 + m39[by % xs.length]) & 0xffffffffffff
+  let f40: (x: i64, i: i64) => i64 = x => x * by + 40
+  let m40 = xs.map(f40)
+  check = (check * 31 + m40[by % xs.length]) & 0xffffffffffff
+  let f41: (x: i64, i: i64) => i64 = x => (x ^ by) - 41
+  let m41 = xs.map(f41)
+  check = (check * 31 + m41[by % xs.length]) & 0xffffffffffff
+  let f42: (x: i64, i: i64) => i64 = x => x + (by << 1)
+  let m42 = xs.map(f42)
+  check = (check * 31 + m42[by % xs.length]) & 0xffffffffffff
+  let f43: (x: i64, i: i64) => i64 = x => x - by * 43
+  let m43 = xs.map(f43)
+  check = (check * 31 + m43[by % xs.length]) & 0xffffffffffff
+  let f44: (x: i64, i: i64) => i64 = x => (x >> 3) + by
+  let m44 = xs.map(f44)
+  check = (check * 31 + m44[by % xs.length]) & 0xffffffffffff
+  let f45: (x: i64, i: i64) => i64 = x => x * by + 45
+  let m45 = xs.map(f45)
+  check = (check * 31 + m45[by % xs.length]) & 0xffffffffffff
+  let f46: (x: i64, i: i64) => i64 = x => (x ^ by) - 46
+  let m46 = xs.map(f46)
+  check = (check * 31 + m46[by % xs.length]) & 0xffffffffffff
+  let f47: (x: i64, i: i64) => i64 = x => x + (by << 6)
+  let m47 = xs.map(f47)
+  check = (check * 31 + m47[by % xs.length]) & 0xffffffffffff
+  let f48: (x: i64, i: i64) => i64 = x => x - by * 48
+  let m48 = xs.map(f48)
+  check = (check * 31 + m48[by % xs.length]) & 0xffffffffffff
+  let f49: (x: i64, i: i64) => i64 = x => (x >> 1) + by
+  let m49 = xs.map(f49)
+  check = (check * 31 + m49[by % xs.length]) & 0xffffffffffff
+  let f50: (x: i64, i: i64) => i64 = x => x * by + 50
+  let m50 = xs.map(f50)
+  check = (check * 31 + m50[by % xs.length]) & 0xffffffffffff
+  let o1: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 1)) - (b ^ (by + 1))
+  m1.sort(o1)
+  check = (check * 31 + m1[by % xs.length]) & 0xffffffffffff
+  let o2: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 2)) - (b ^ (by + 2))
+  m2.sort(o2)
+  check = (check * 31 + m2[by % xs.length]) & 0xffffffffffff
+  let o3: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 3)) - (b ^ (by + 3))
+  m3.sort(o3)
+  check = (check * 31 + m3[by % xs.length]) & 0xffffffffffff
+  let o4: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 4)) - (b ^ (by + 4))
+  m4.sort(o4)
+  check = (check * 31 + m4[by % xs.length]) & 0xffffffffffff
+  let o5: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 5)) - (b ^ (by + 5))
+  m5.sort(o5)
+  check = (check * 31 + m5[by % xs.length]) & 0xffffffffffff
+  let o6: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 6)) - (b ^ (by + 6))
+  m6.sort(o6)
+  check = (check * 31 + m6[by % xs.length]) & 0xffffffffffff
+  let o7: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 7)) - (b ^ (by + 7))
+  m7.sort(o7)
+  check = (check * 31 + m7[by % xs.length]) & 0xffffffffffff
+  let o8: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 8)) - (b ^ (by + 8))
+  m8.sort(o8)
+  check = (check * 31 + m8[by % xs.length]) & 0xffffffffffff
+  let o9: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 9)) - (b ^ (by + 9))
+  m9.sort(o9)
+  check = (check * 31 + m9[by % xs.length]) & 0xffffffffffff
+  let o10: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 10)) - (b ^ (by + 10))
+  m10.sort(o10)
+  check = (check * 31 + m10[by % xs.length]) & 0xffffffffffff
+  let o11: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 11)) - (b ^ (by + 11))
+  m11.sort(o11)
+  check = (check * 31 + m11[by % xs.length]) & 0xffffffffffff
+  let o12: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 12)) - (b ^ (by + 12))
+  m12.sort(o12)
+  check = (check * 31 + m12[by % xs.length]) & 0xffffffffffff
+  let o13: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 13)) - (b ^ (by + 13))
+  m13.sort(o13)
+  check = (check * 31 + m13[by % xs.length]) & 0xffffffffffff
+  let o14: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 14)) - (b ^ (by + 14))
+  m14.sort(o14)
+  check = (check * 31 + m14[by % xs.length]) & 0xffffffffffff
+  let o15: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 15)) - (b ^ (by + 15))
+  m15.sort(o15)
+  check = (check * 31 + m15[by % xs.length]) & 0xffffffffffff
+  let o16: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 16)) - (b ^ (by + 16))
+  m16.sort(o16)
+  check = (check * 31 + m16[by % xs.length]) & 0xffffffffffff
+  let o17: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 17)) - (b ^ (by + 17))
+  m17.sort(o17)
+  check = (check * 31 + m17[by % xs.length]) & 0xffffffffffff
+  let o18: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 18)) - (b ^ (by + 18))
+  m18.sort(o18)
+  check = (check * 31 + m18[by % xs.length]) & 0xffffffffffff
+  let o19: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 19)) - (b ^ (by + 19))
+  m19.sort(o19)
+  check = (check * 31 + m19[by % xs.length]) & 0xffffffffffff
+  let o20: (a: i64, b: i64) => i64 = (a, b) => (a ^ (by + 20)) - (b ^ (by + 20))
+  m20.sort(o20)
+  check = (check * 31 + m20[by % xs.length]) & 0xffffffffffff
+  return check
+}
+let xs: i64[] = []
+let seed = count
+for (let i = 0; i < count; i++) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; xs.push(seed >> 8) }
+let check = 0
+for (let round = 0; round < rounds; round++) check = (check * 31 + work(xs, round)) & 0xffffffffffff
+print(check)

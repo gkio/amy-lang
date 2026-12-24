@@ -51,6 +51,18 @@ struct Gen {
     /// How many groups are open, and whether something in them can fail.
     groups: usize,
     failing: bool,
+    /// The functions that are kept in a variable in scope.
+    runs: Vec<Run>,
+    /// Boxes that a function took over, so nothing else can be put there.
+    taken: Vec<String>,
+}
+
+struct Run {
+    name: String,
+    /// Whether it probably still has its value.
+    here: bool,
+    /// In how many loops, and with how many boxes outside of the arrow function, it was declared.
+    place: (usize, usize),
 }
 
 #[derive(Clone)]
@@ -181,13 +193,14 @@ impl Gen {
     }
 
     fn block(&mut self, depth: usize) {
-        let (boxes, refs) = (self.boxes.len(), self.refs.clone());
+        let (boxes, runs, refs) = (self.boxes.len(), self.runs.len(), self.refs.clone());
         self.code.push_str("{\n");
         for _ in 0..1 + self.rng.below(4) {
             self.statement(depth + 1);
         }
         self.code.push_str("}\n");
         self.boxes.truncate(boxes);
+        self.runs.truncate(runs);
         let left = std::mem::take(&mut self.refs);
         self.refs = refs.into_iter().filter(|r| left.iter().any(|l| l.name == r.name)).collect();
     }
@@ -220,7 +233,18 @@ impl Gen {
         let r = self.name("t");
         let maybe = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); if ({r} != null)");
         let chosen = format!("let {r}: Box<i64> | null = maybe(n, Box.new(n)); const {r}b = {r} ?? list[0];");
-        let code = match self.rng.below(30) {
+        let code = match self.rng.below(41) {
+            30 => format!("let {r} = Box.new(n); runs.push(() => {r}.get()); n += look({r});"),
+            31 => format!("let {r} = Box.new(n); const {r}f: () => bool = () => take({r}); if ({r}f() && {r}f()) n += 1;"),
+            32 => format!("{{ const {r} = Box.new(n); const {r}f = () => {r}.get(); runs.push({r}f); }} n += runs[runs.length - 1]();"),
+            33 => format!("const {r} = list[0]; runs.push(() => look({r})); renew(mut list, n); n += runs[runs.length - 1]();"),
+            34 => format!("const {r} = Box.new(n); for (let i = 0; i < 2; i++) runs.push(() => {r}.get());"),
+            35 => "n += meanwhile(runs[0], () => { runs = [() => 1]; return 0; });".into(),
+            36 => format!("let {r} = holds(Box.new(n)); n += meanwhile({r}, () => {{ {r} = () => 1; return 0; }});"),
+            37 => format!("const {r} = runs[0]; runs = [holds(Box.new(n))]; n += {r}();"),
+            38 => format!("let {r} = Box.new(n); const {r}f = holds2({r}, () => {{ {r} = Box.new(n); return 0; }}); n += {r}f();"),
+            39 => format!("const {r} = holder.run; holder = {{ run: () => 1, box: Box.new(n) }}; n += {r}();"),
+            40 => format!("let {r} = Box.new(n); const {r}f: () => i64 = () => {r}.get(); {r} = Box.new(n + 1); n += {r}f() + {r}.get();"),
             25 => "if (any instanceof Pair) { any = n; n += look(any.right); }".into(),
             26 => format!("if (any instanceof Pair) {{ for (let {r} = 0; {r} < 2; {r}++) {{ n += look(any.right); settle(mut any, Box.new(n)); }} }}"),
             27 => format!("if (any instanceof Pair) {{ mut {r}: Any | null = any; {r} = n; n += look(any.right); }}"),
@@ -501,6 +525,101 @@ impl Gen {
         writeln!(self.code, "{code}").unwrap();
     }
 
+    /// An expression that hands over a function. `copy` is a number that nothing changes any more.
+    fn run(&mut self, copy: &str, depth: usize) -> String {
+        match self.rng.below(if depth > 2 { 6 } else { 11 }) {
+            0 => ["() => 5", "fixed"][self.rng.below(2)].into(),
+            1 => format!("() => {copy} * 3"),
+            2 | 3 => match self.pick(true) {
+                Some(i) => {
+                    self.boxes[i].1 = false;
+                    let name = self.boxes[i].0.clone();
+                    self.changes(&name);
+                    self.taken.push(name.clone());
+                    match self.rng.below(3) {
+                        0 => format!("() => look({name}) + {copy}"),
+                        1 => format!("() => {{ const inner = holds(Box.new({copy})); return inner() + look({name}); }}"),
+                        _ => format!("() => [{copy}, 2].map(x => x * 2 + look({name})).reduce((a, b) => a + b, 0)"),
+                    }
+                }
+                None => format!("() => {copy} + 1"),
+            },
+            4 => {
+                let value = self.owned(depth + 1);
+                format!("holds({value})")
+            }
+            5 | 6 => {
+                let place = (self.loops.len(), self.outside);
+                match self.runs.iter_mut().find(|run| run.here && run.place == place) {
+                    Some(run) => {
+                        run.here = false;
+                        run.name.clone()
+                    }
+                    None => format!("() => {copy}"),
+                }
+            }
+            7 => format!("joined({}, {})", self.run(copy, depth + 1), self.run(copy, depth + 1)),
+            8 => format!("chosen({copy}, {}, {})", self.run(copy, depth + 1), self.run(copy, depth + 1)),
+            9 => format!("({} ? {} : {})", self.condition(), self.run(copy, depth + 1), self.run(copy, depth + 1)),
+            _ => {
+                let outer = std::mem::replace(&mut self.can_fail, false);
+                let value = self.owned(depth + 1);
+                self.can_fail = outer;
+                format!("(try late({copy}, {value}) catch {})", self.run(copy, depth + 1))
+            }
+        }
+    }
+
+    /// Makes, calls, replaces or hands over functions that somebody owns.
+    fn kept(&mut self) {
+        let (copy, name) = (self.name("m"), self.name("k"));
+        writeln!(self.code, "const {copy} = n;").unwrap();
+        let here = self.runs.iter().position(|run| run.here);
+        let code = match self.rng.below(14) {
+            0..4 => {
+                let value = self.run(&copy, 0);
+                self.runs.push(Run { name: name.clone(), here: true, place: (self.loops.len(), self.outside) });
+                format!("let {name}: () => i64 = {value};")
+            }
+            4 | 5 if let Some(i) = here => {
+                let run = self.runs[i].name.clone();
+                [format!("n += {run}() + {run}();"), format!("n += twice({run});"), format!("n += passOn(() => {run}());")][self.rng.below(3)].clone()
+            }
+            6 if let Some(i) = here => {
+                let run = self.runs[i].name.clone();
+                match self.rng.below(2) {
+                    0 => format!("{run} = {};", self.run(&copy, 0)),
+                    _ => format!("instead(mut {run}, {});", self.owned(0)),
+                }
+            }
+            7 if let Some(i) = here => {
+                // Gone in one of two branches, or both.
+                let (place, condition) = ((self.loops.len(), self.outside), self.condition());
+                if self.runs[i].place != place && !self.wild() {
+                    return;
+                }
+                self.runs[i].here = false;
+                let run = self.runs[i].name.clone();
+                format!("if ({condition}) n += finish({run}); else {{ {run} = () => {copy}; n += {run}(); }}")
+            }
+            8 | 9 => format!("runs.push({});", self.run(&copy, 0)),
+            10 => format!("runs[0] = {};", self.run(&copy, 0)),
+            11 => {
+                let value = self.run(&copy, 0);
+                match self.rng.below(2) {
+                    0 => format!("holder.run = {value};"),
+                    _ => format!("holder = {{ run: {value}, box: {} }};", self.owned(0)),
+                }
+            }
+            12 => {
+                let (a, _) = self.look();
+                format!("const {name} = () => look({a}) + {copy}; n += {name}() + twice({name});")
+            }
+            _ => format!("n += changed(mut holder.box, (mut b, x) => {{ b.set(x + {copy}); }}, {copy});"),
+        };
+        writeln!(self.code, "{code}\nn += runAll(runs) + holder.run() + look(holder.box);\nif (runs.length > 4) runs = [runs.pop() ?? fixed];").unwrap();
+    }
+
     /// Uses text without a thought for who owns it. All of this has to be accepted.
     fn text(&mut self) {
         let any = |g: &mut Self| ["text", "note", "words[0]", "words[words.length - 1]", "words[0].slice(0, 1)", "`${n}`"][g.rng.below(6)];
@@ -545,6 +664,8 @@ impl Gen {
             8 | 9 if depth <= 4 => return self.try_catch(depth),
             15 | 16 if self.threads && depth <= 3 => return self.tasks(depth),
             17 if self.threads => return self.parallel(),
+            // Other threads cannot use these.
+            18 | 19 if self.groups == 0 => return self.kept(),
             _ => {}
         }
         let mut kind = self.rng.below(if depth > 4 { 12 } else { 17 });
@@ -561,6 +682,9 @@ impl Gen {
             2 => {
                 let i = self.rng.below(self.boxes.len());
                 let name = self.boxes[i].0.clone();
+                if self.taken.contains(&name) && !self.wild() {
+                    return self.text();
+                }
                 self.changes(&name);
                 let value = self.owned(0);
                 self.boxes[i].1 = true;
@@ -728,6 +852,23 @@ function sizeOf(any: Any): i64 {
 }
 function next(n: i64, own b: Box<i64>): Any | null { return n % 5 == 4 ? null : some(n, b); }
 function settle(mut any: Any | null, own b: Box<i64>) { any = next(b.get() + 1, b.again()); }
+// Functions that somebody owns, with a box in them or not.
+struct Holder { run: () => i64, box: Box<i64> }
+function fixed(): i64 { return 7; }
+function holds(own b: Box<i64>): () => i64 { return () => b.get(); }
+function holds2(b: Box<i64>, run: () => i64): () => i64 { const before = b.item(); const after = run(); return () => before + after; }
+function joined(own a: () => i64, own b: () => i64): () => i64 { return () => (a() * 3 + b()) % 1000; }
+function chosen(n: i64, own a: () => i64, own b: () => i64): () => i64 { if (n % 2 == 0) return a; return b; }
+function late(n: i64, own b: Box<i64>): () => i64 { const run = holds(b); if (n % 5 == 3) throw new Error(`late ${n}`); return run; }
+function instead(mut run: () => i64, own b: Box<i64>) { run = () => b.get() + 1; }
+function finish(own run: () => i64): i64 { return run(); }
+function meanwhile(run: () => i64, other: () => i64): i64 { const before = run(); return other() + run() - before; }
+function changed(mut b: Box<i64>, own change: (mut b: Box<i64>, x: i64) => void, x: i64): i64 { change(mut b, x); change(mut b, b.get() % 9); return b.get(); }
+function runAll(runs: (() => i64)[]): i64 {
+  let sum = 0;
+  for (const run of runs) sum = (sum * 7 + run()) % 100003;
+  return sum;
+}
 struct Cell { value: i64 }
 // 0 unless both are the same cell, which is what the optimizer is told cannot be.
 function touch(mut a: Cell, b: Cell): i64 { __noInline(); const before = b.value; a.value += 1; return b.value - before; }
@@ -771,8 +912,10 @@ fn function(id: usize, rng: &mut Rng, threads: bool, certain: bool) -> String {
         certain,
         groups: 0,
         failing: false,
+        runs: Vec::new(),
+        taken: Vec::new(),
     };
-    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\n").unwrap();
+    write!(g.code, "function f{id}(seed: i64, own p: Box<i64>): i64 {{\nlet n = 0;\nlet list = [Box.new(seed)];\nlet cell: Cell = {{ value: seed }};\nconst other: Cell = {{ value: 1 }};\nconst cells: Cell[] = [{{ value: 1 }}];\nlet text = `text ${{seed}}`;\nlet note = text;\nlet words = [text, note];\nlet any = next(seed, Box.new(seed));\nlet runs: (() => i64)[] = [fixed];\nlet holder: Holder = {{ run: () => 1, box: Box.new(seed) }};\n").unwrap();
     for _ in 0..4 + g.rng.below(7) {
         g.statement(0);
     }
