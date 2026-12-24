@@ -19,6 +19,9 @@ const SLOW: (f64, f64) = (1.5, 1.0);
 /// Says nothing that the length of the run does not.
 const DULL: &[&str] = &["elapsed_ms", "samples", "startup_ms", "profiler_cpu_ms", "cycles", "instructions"];
 
+/// What `repeated.shown` says of the recording that has the numbers of all runs together.
+pub const SUM: &str = "all runs, added up";
+
 /// Metrics that are no amounts, so that their sum means nothing.
 const RATIOS: &[&str] = &["parallelism", "fast_core_share"];
 
@@ -92,7 +95,7 @@ pub fn repeat(built: &Built, run: &Run, folder: &Path, times: usize) -> Result<R
         info["blind_spots"] = json!([{ "what": "added-up", "fact": "sums over all runs, but peaks and threads are those of the largest run, and parallelism and fast_core_share medians" }]);
         (info["status"], info["target"]) = (json!("ok"), json!({}));
         info.as_object_mut().map(|info| info.remove("timeline"));
-        said["all"] = json!(keep(Recording { info, frames, stacks }, "all runs, added up", &said)?);
+        said["all"] = json!(keep(Recording { info, frames, stacks }, SUM, &said)?);
     }
     (0..trials.len()).for_each(|number| drop(fs::remove_file(kept(number))));
     said["shown"] = json!(if worst_rank.0 { "one that ended badly" } else { "the slowest" });

@@ -21,6 +21,7 @@ amy profile check old.amy new.amy -- arg1        # after a change: same output? 
 amy profile grow program.amy -- few.txt -- many.txt   # which loops grow faster than the input
 amy profile diff wc-1 wc-2                       # where two recorded runs differ
 amy profile compare old.amy new.amy -- arg1      # is it faster? ordinary builds, in turns, with statistics
+amy profile export latest base.json              # a baseline to commit; later `diff base.json latest`
 amy profile export latest stacks.pb              # for pprof, Perfetto and Speedscope; stacks.txt for flame graphs
 amy profile help                                 # every name, number, unit, status and limit, as JSON
 ```
@@ -67,6 +68,30 @@ how often everything ran. `power` is 1 for what grows with the input and 2 for w
 a finding. How much larger the second input is, it sees by the bytes that the program read, or `--times N` says so. Counts
 are exact, so this also works on a busy computer.
 
+## In CI
+
+Keep a recording as a file, commit it, and compare each change with it:
+
+```sh
+amy profile run --collect memory program.amy -- arg1
+amy profile export latest base.json              # once, and again after a change that is meant to need more
+
+amy profile run --collect memory program.amy -- arg1
+amy profile diff base.json latest                # 0: not worse, 30: regressed, 31: cannot be compared
+```
+
+- `judged` is `exactly` if both are from `--collect memory` and had one thread. Then the program and its input alone decide the
+  numbers, and one more allocation, copy or byte than before is a regression. With several threads or another `--collect`, it is
+  `roughly`: counts are worse from 1 % and some on, times from 10 %. In CI, only rely on `exactly`; for times, use `compare` on
+  a computer that does nothing else.
+- `metrics` has `base`, `candidate`, `delta` and `ratio`. If the base is 0, `ratio` is null, `from_zero` is true, and `delta` says
+  how many there are now. `rows` has the lines that they come from.
+- Both have to be recorded with the same arguments, input, `--collect` and number of runs, on the same system and kind of
+  processor, and print the same. So record the baseline where CI runs.
+- The file has names of functions and paths of sources, but neither what the program printed nor its arguments.
+
+To set a limit for one function instead of a whole program, use [`t.within`](../SPEC.md#tests) in a test.
+
 ## Which question, which table
 
 `show RUN --focus TABLE`, after a `run` unless it says otherwise:
@@ -97,7 +122,7 @@ are exact, so this also works on a busy computer.
 | `partial` | 13 | parts are missing; `blind_spots` says which |
 | `build-failure` | 20 | `message` has the errors of the compiler |
 | `regressed` | 30 | `diff`, `compare` or `check`: the second is worse |
-| `incompatible` | 31 | `diff`: the runs were recorded in different ways. `check`: the programs do not do the same |
+| `incompatible` | 31 | `diff`: other arguments, input, output, settings or computer; `message` says which. `check`: the programs do not do the same |
 
 The program's output goes to a file whose path is in `target.stdout`, its errors and input are those of the command. To
 put the profiler where the program stands in a script, use `--report FILE`: then output and exit status are the

@@ -99,7 +99,8 @@ pub const METRICS: &[(&str, &str, &str, &str)] = &[
     ("shared_by", "count", EXACT, "How many threads, one after the other, the numbers of a row are of. After the first 256, new ones go on with the row of one that ended."),
     ("runs", "count", EXACT, "How often a function was entered or a loop went round, with `--collect counts`. How often a phase ran. In `repeated`, how often the program ran."),
     ("first_run_ms", "ms", EXACT, "How long the first run of each program took, which does not count. If only that one is slow, the program keeps something between runs."),
-    ("ratio", "ratio", DERIVED, "value / what `of` names. In `input` of `grow`: how many times as large the second input was."),
+    ("ratio", "ratio", DERIVED, "value / what `of` names. In `diff`: candidate / base, or null with from_zero if the base is 0; then delta says all there is. In `input` of `grow`: how many times as large the second input was."),
+    ("delta", "", DERIVED, "In `diff`: candidate - base, in the unit of the metric."),
     ("small", "", EXACT, "In `grow`: the number in the run with the small input. The name of that run at the top."),
     ("large", "", EXACT, "In `grow`: the number in the run with the large input. The name of that run at the top."),
     ("grew", "ratio", DERIVED, "In `grow`: value / small."),
@@ -442,7 +443,7 @@ pub const STATUSES: &[(&str, u8, &str)] = &[
     ("partial", 13, "the program ended well, but parts of the profile are missing; see blind_spots"),
     ("build-failure", 20, "the program does not compile; it did not run"),
     ("regressed", 30, "diff, compare or check: the candidate is worse"),
-    ("incompatible", 31, "diff: the two cannot be compared. check: they print something else or end differently"),
+    ("incompatible", 31, "diff: the two did not do the same work or were not recorded in the same way; message says how they differ. check: they print something else or end differently"),
 ];
 
 pub fn exit_of(status: &str) -> u8 {
@@ -534,9 +535,9 @@ fn everything(amy: &str) -> Value {
                 "focus": "a finding (F1), a row (fn3, st12), a table (see tables), the name of a function, ir:FUNCTION or asm:FUNCTION for its LLVM IR or machine code; built_into names the callers if it has none of its own" },
             "check": { "usage": "check OLD.amy NEW.amy [options of compare] [-- ARGS...]", "does": "after a change: same output? faster? less work? what is slow now?" },
             "grow": { "usage": "grow FILE.amy [--times N] [--stdin SMALL --stdin LARGE] -- SMALL ARGS -- LARGE ARGS", "does": "what grows faster than the input?" },
-            "diff": { "usage": "diff BASE CANDIDATE [--limit N]", "does": "where two runs of `run` or `build` differ" },
+            "diff": { "usage": "diff BASE CANDIDATE [--limit N]", "does": "where two runs differ. BASE can be a FILE.json of `export`" },
             "compare": { "usage": "compare A B [--runs N] [--threshold PERCENT] [--timeout SECONDS] [--stdin FILE] [-- ARGS...]", "does": "is B faster? Runs both (.amy or executables) in turns, WITHOUT profiling. Default: 15 runs, 2 %" },
-            "export": { "usage": "export RUN FILE.pb|FILE.txt", "does": "for pprof, Perfetto and Speedscope (.pb) or flame graphs (.txt)" },
+            "export": { "usage": "export RUN FILE.json|FILE.pb|FILE.txt", "does": "for `diff` (.json), pprof, Perfetto and Speedscope (.pb), flame graphs (.txt)" },
             "help": { "usage": "help [TOPIC|WORD|all]", "does": "explains a word of a report, or everything" },
         },
         "collect": {
@@ -564,6 +565,8 @@ fn everything(amy: &str) -> Value {
         "meaning": {
             "work": "In `check`: whether exact counts went down. less, more, same, mixed if some went up and others down, or unknown if a program was too slow to be counted. `changed` has those that count: runs of loops and functions, allocations, reads and writes.",
             "meaning": "In `check`: whether time and work fit together. A change that helps for another reason than expected, or that never runs, shows here.",
+            "judged": "In `diff`: `exactly` if both are from `--collect memory` and had one thread. Then one more allocation, copy or byte is worse. Otherwise `roughly`: counts by 1 % and some, times by 10 %.",
+            "from_zero": "In `diff`: the base had none, so there is no ratio.",
             "recorded": "In `check`: the runs it is based on, for `show` and `diff`: the old and the new program with exact counts, and the new one that `findings` are about.",
             "input": "In `grow`: how many times as large the second input was, and what says so: the bytes that were read, or --times.",
             "in-proportion": "In `grow`: nothing that happened 1000 times or more has a power of 1.3 or above.",

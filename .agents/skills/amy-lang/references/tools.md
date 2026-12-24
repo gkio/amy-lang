@@ -51,7 +51,10 @@ function isSmall(t: Test, n: i64) { t.ok(n < 10) }     // a check of your own
 for (const n of [1, 2]) test(`${n} is small`, t => isSmall(t, n))
 ```
 
-- There is only `test`, `t.is` and `t.ok`: no `describe`, `expect`, hooks or snapshots.
+- `t.within({ allocations: 0, copies: 0 }, () => work())` fails if `work` needs more, and says which line did. It runs once
+  before to warm up (`warmUps = 1`). A limit that is left out is none. Called functions and all threads count, copies only over
+  16 bytes. Tasks need some memory themselves, so leave room with threads. Budgets cannot be nested.
+- There is only `test`, `t.is`, `t.ok` and `t.within`: no `describe`, `expect`, hooks or snapshots.
 - A test file is an ordinary program that runs from top to bottom. A failed check does not end its test. A test fails too
   if an error leaves it, so `t.is(try parse("5"), 5)` needs no `catch`, or if it checks nothing. A panic ends the whole file, so it cannot be tested for.
 - `name.test.amy` imports what `name.amy` exports. That file cannot have statements at the top level.
@@ -78,6 +81,10 @@ amy profile check old.amy app.amy -- arg1              # after a change: same ou
 
 Compare `allocations`, `allocated_bytes`, `copied_bytes` and `peak_live_bytes` between two runs with `--collect memory`:
 `amy profile diff app-1 app-2`. Times and `peak_resident_bytes` mean nothing there, only in `check`.
+
+For CI, `amy profile export latest base.json` saves a run, and `amy profile diff base.json latest` compares with it: status 30 if
+it needs more, 31 if arguments, input, output, settings or computer differ. With `--collect memory` and one thread, one more is
+too many.
 
 The line is known, but not why it is slow? Go by what you see:
 

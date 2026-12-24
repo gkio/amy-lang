@@ -196,7 +196,7 @@ impl Checker<'static> {
         self.completed.clone_from(&mark.completed);
         self.signatures.clone_from(&mark.signatures);
         (self.f, self.user, self.module) = (Frame::new(VOID), Span::default(), 0);
-        (self.endless, self.question, self.prepare) = (None, None, None);
+        (self.endless, self.question, self.prepare, self.spend) = (None, None, None, None);
         self.errors.clear();
         self.targs.clear();
         self.found.clear();

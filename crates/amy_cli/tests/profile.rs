@@ -303,7 +303,7 @@ fn tells_apart_how_it_ended() {
     }
     let run = |how: &str| end(how).0["run"].as_str().unwrap().to_string();
     let (said, status) = amy.ask(&["diff", &run("no"), &run("quit")]);
-    assert_eq!((said["verdict"].as_str(), status), (Some("not-comparable"), 0), "{said}");
+    assert_eq!((said["verdict"].as_str(), status), (Some("not-comparable"), 31), "{said}");
     for (args, status, exit) in [
         (&["run", "tests/cases/fail_callback_arity.amy"][..], "build-failure", 20),
         (&["run", "there/is/none.amy"], "build-failure", 20),
@@ -374,8 +374,8 @@ fn finds_what_changed() {
     };
     let (few, many, again) = (run(4000), run(8000), run(8000));
     // They print the count, so the program has to say that it did something else.
-    let (said, _) = amy.ask(&["diff", &few, &many]);
-    assert_eq!(said["verdict"], "not-comparable", "{said}");
+    let (said, status) = amy.ask(&["diff", &few, &many]);
+    assert_eq!((said["verdict"].as_str(), status), (Some("not-comparable"), 31), "{said}");
     let row = said["rows"].as_array().unwrap().iter().find(|row| row["key"].as_str().unwrap().starts_with("implicit-copy|")).unwrap();
     assert_eq!((row["base"].as_u64(), row["candidate"].as_u64(), row["ratio"].as_f64()), (Some(4_000_000), Some(8_000_000), Some(2.0)));
     let (said, status) = amy.ask(&["diff", &many, &again]);
@@ -393,6 +393,44 @@ fn finds_what_changed() {
     assert_eq!((said["verdict"].as_str(), status), (Some("improved"), 0), "{said}");
     let other = amy.run(&["tests/profile/words.amy"]);
     assert_eq!(amy.ask(&["diff", &less, other["run"].as_str().unwrap()]).1, 31);
+}
+
+/// A baseline is a file, so it can be compared on another computer. With exact counts, one more is worse.
+#[test]
+fn compares_with_a_saved_baseline() {
+    let amy = Profiler::new("baseline");
+    let [program, base] = ["program.amy", "base.json"].map(|name| amy.0.join(name).to_str().unwrap().to_string());
+    let text = "import { args } from \"process\"\nlet sum = 0\nfor (let i = 0; i < 1000; i++) sum += [i, 1].length\nprint(sum)\nif (args().length > 9) print(args().length)\n";
+    let record = |text: &str, more: &[&str]| {
+        fs::write(&program, text).unwrap();
+        amy.ask(&[&["run", "--collect", "memory", &program], more].concat());
+    };
+    record(text, &[]);
+    assert_eq!(amy.ask(&["export", "latest", &base]).0["format"], "baseline");
+    let saved = fs::read_to_string(&base).unwrap();
+    assert!(!saved.contains("/runs/") && !saved.contains("/objects/"), "{saved}");
+    // Nothing is needed but the file.
+    fs::remove_dir_all(amy.0.join("amy/profile/runs")).unwrap();
+    let against = |text: &str, more: &[&str]| {
+        record(text, more);
+        amy.ask(&["diff", &base, "latest"])
+    };
+    let one_more = text.replace("print(sum)", "let list = [sum]\nfor (let i = 0; i < 9; i++) list.push(i)\nprint(list[0])");
+    for (text, verdict, exit) in [(text, "unchanged", 0), (&one_more, "regressed", 30), (text, "unchanged", 0)] {
+        let (said, status) = against(text, &[]);
+        assert_eq!((said["verdict"].as_str(), said["judged"].as_str(), status), (Some(verdict), Some("exactly"), exit), "{said}");
+        if exit == 30 {
+            let change = |name: &str| said["metrics"].as_array().unwrap().iter().find(|row| row["metric"] == name).unwrap_or_else(|| panic!("no {name}: {said}"));
+            assert_eq!(change("allocations")["delta"], 1, "{said}");
+            // Nothing grew before, so there is a difference, but no ratio.
+            let grown = change("reallocations");
+            assert!(grown["base"] == 0 && grown["delta"].as_u64() > Some(0) && grown["ratio"].is_null() && grown["from_zero"] == true, "{said}");
+        }
+    }
+    let (said, status) = against(text, &["--", "x"]);
+    assert_eq!((said["message"].as_str(), status), (Some("they had other arguments"), 31), "{said}");
+    fs::write(&base, &saved[..saved.len() / 2]).unwrap();
+    assert_eq!(amy.ask(&["diff", &base, "latest"]).1, 1);
 }
 
 #[test]

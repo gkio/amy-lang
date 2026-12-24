@@ -64,6 +64,9 @@ const MAX_LEAVES: usize = 1 << 12;
 /// The modules that every program can use without importing them. They are loaded first, in this order.
 pub const EVERYWHERE: [&str; 2] = ["core", "json"];
 
+/// Where `std/test.amy` calls this, the program calls `spend` before each allocation and copy.
+const COUNTS: &str = "amy_counts";
+
 /// The name of the type parameter that stands for a function passed to a parameter. No program can use it.
 const FUNCTION: &str = "(function)";
 
@@ -97,6 +100,8 @@ pub struct Program {
     pub prepare: Option<usize>,
     /// The functions that C can call by these names.
     pub for_c: Vec<(Name, usize)>,
+    /// What has to run before each allocation and copy, if a test has a budget for them.
+    pub spend: Option<usize>,
     pub shapes: Shapes,
     /// What each file does by itself that runs.
     pub mains: Vec<Function>,
@@ -237,7 +242,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, starts_threads })
+    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, starts_threads })
 }
 
 struct Checker<'a> {
@@ -269,6 +274,7 @@ struct Checker<'a> {
     filling: Vec<Span>,
     prepare: Option<usize>,
     for_c: Vec<(Name, usize)>,
+    spend: Option<usize>,
     extends: Vec<Group<&'a Extend>>,
     /// The names of all methods that are generators.
     generators: Set<Name>,
@@ -516,6 +522,7 @@ impl<'a> Checker<'a> {
             filling: Vec::new(),
             prepare: None,
             for_c: Vec::new(),
+            spend: None,
             extends: Vec::new(),
             generators: Set::default(),
             jumped: None,
