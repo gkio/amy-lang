@@ -405,7 +405,13 @@ const CUT_LARGE: &str = "  %more = add i64 %size, 16
   ret ptr %new
 ";
 
+/// The first time, a map has nothing that it could make larger.
 const CUT_AGAIN: &str = "  %new = call ptr @without.malloc(i64 %size)
+  %is_none = icmp eq ptr %old, null
+  br i1 %is_none, label %none, label %some
+none:
+  ret ptr %new
+some:
   %start = getelementptr i8, ptr %old, i64 -16
   %had = load i64, ptr %start
   %less = icmp ult i64 %had, %size

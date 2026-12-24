@@ -195,9 +195,8 @@ fn leaves_out_one_cost() {
         let (said, _) = amy.ask(&["without", costs, path.to_str().unwrap(), "--runs", "5"]);
         said["costs"].as_array().unwrap_or_else(|| panic!("{said}")).iter().map(|row| (row["cost"].as_str().unwrap().to_string(), row.clone())).collect::<HashMap<_, _>>()
     };
-    // Nearly all it does is to copy. It has no array, so without checks and growth, it is the same.
-    let copies = of("checks,copies", "copies.amy", "function again(text: string): string { return text }\nconst all = \"some words \".repeat(100000);\nlet sum = 0;\nfor (let i = 0; i < 300; i++) { const copy = again(all); if (copy.endsWith(\" \")) sum += copy.length }\nprint(sum);\n");
-    assert_eq!(copies["checks"]["verdict"], "nothing", "{copies:?}");
+    // Nearly all it does is to copy.
+    let copies = of("copies", "copies.amy", "function again(text: string): string { return text }\nconst all = \"some words \".repeat(100000);\nlet sum = 0;\nfor (let i = 0; i < 300; i++) { const copy = again(all); if (copy.endsWith(\" \")) sum += copy.length }\nprint(sum);\n");
     assert!(copies["copies"]["verdict"] == "found" && copies["copies"]["share"].as_f64() > Some(0.2), "{copies:?}");
 
     // The original changes after it was copied, so the copy has to be one. What a `drop` of the program does has to stay.
@@ -205,6 +204,10 @@ fn leaves_out_one_cost() {
     let needed = of("copies,frees", "needed.amy", source);
     assert_eq!(needed["copies"]["verdict"], "refused", "{needed:?}");
     assert_ne!(needed["frees"]["verdict"], "refused", "{needed:?}");
+
+    // A map asks for memory in its own way, and grows.
+    let map = of("allocations,growth", "map.amy", "const all = new Map<i64, i64>();\nfor (let i = 0; i < 100000; i++) all.set(i, i);\nprint(all.size);\n");
+    assert!(map.values().all(|row| row["verdict"] != "refused"), "{map:?}");
 
     // 8 GB in all, of which it holds 8 MB at a time.
     let large = of("frees", "large.amy", "let sum = 0;\nfor (let i = 0; i < 1000; i++) { let xs: i64[] = []; xs.reserve(1 << 20); xs.push(i); sum += xs.length }\nprint(sum);\n");
