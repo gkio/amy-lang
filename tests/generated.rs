@@ -77,3 +77,23 @@ fn endless_types_are_found_early() {
     let endless = peak(amy().arg("ir").arg(cases.join("fail_generic_fan.amy")));
     assert!(endless < 3 * small, "{endless} instead of {small}");
 }
+
+/// Memory of small values that were freed serves others of any size.
+#[test]
+fn memory_is_used_again() {
+    let code = |rounds: u32| {
+        let round = |fields: usize, count: u32| {
+            let (name, fields) = (format!("N{fields}"), (0..fields).map(|i| format!("f{i}")).collect::<Vec<_>>());
+            let of = |value: &str| fields.iter().map(|f| format!("{f}: {value}")).collect::<Vec<_>>().join(", ");
+            let ty = format!("struct {name} {{ {}, next: {name} | null }}\n", of("i64"));
+            (ty, format!("  let list{0}: {name} | null = null\n  for (let i = 0; i < {count}; i++) list{0} = {{ {1}, next: list{0} }}\n  if (list{0} != null) total += list{0}.f0\n  list{0} = null\n", fields.len(), of("i")))
+        };
+        let (types, body): (String, String) = [(1, 200_000), (4, 100_000), (8, 50_000)].map(|(fields, count)| round(fields, count)).into_iter().unzip();
+        format!("{types}let total = 0\nfor (let round = 0; round < {rounds}; round++) {{\n{body}}}\nprint(total)\n")
+    };
+    let [once, often] = [1, 8].map(|rounds| build(&format!("rounds_{rounds}"), &code(rounds)));
+    // Where the system puts the memory differs between starts, and with luck some of it is used again anyway.
+    let peaks = |program: &PathBuf| (0..4).map(|_| peak(&mut Command::new(program))).collect::<Vec<_>>();
+    let (once, often) = (*peaks(&once).iter().min().unwrap(), *peaks(&often).iter().max().unwrap());
+    assert!(often * 4 < once * 5, "{often} instead of {once}");
+}

@@ -357,6 +357,8 @@ takes 226 (Rust's `Box`: 665). One list for all pages would be simpler. But afte
 it hands out places all over the memory, and building a tree in those was 15 times slower than with `malloc`. With a list
 for each page it stays faster than `malloc`: 400 million cycles instead of 929, and in the worst case 680 instead of 1,326.
 Arrays and texts of up to 1 KiB come from pages as well, and a page without any box in use is free for another size.
+It never goes back to `malloc`, which rarely finds a use for such a block: reading a file full of numbers again and again
+took 14 MiB that way and 11 without. Of more than 256 empty pages, the system gets the memory back, but not the addresses.
 A page belongs to one thread, so programs that start threads use `malloc`.
 
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals

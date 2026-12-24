@@ -584,7 +584,8 @@ function sameBytes(a: Ptr<u8>, b: Ptr<u8>, count: i64): bool {
 /// boxes of one size. A page keeps a list of its free boxes, and new ones come from one page as long as it has any.
 /// So what is made together is stored together, also after many others were freed in any order.
 ///
-/// A page without any boxes in use is given back, so that its memory can serve something else.
+/// A page without any boxes in use serves boxes of any other size next. It never goes back to `malloc`, which rarely finds
+/// a use for it: programs that free and take the same pages again and again needed a third more memory that way.
 struct Page {
   /// Other pages with free boxes of this size.
   next: Ptr<Page>
@@ -602,7 +603,7 @@ struct Page {
 /// Where new boxes of one size come from: this page, and then those.
 struct Shelf { page: Ptr<Page>, others: Ptr<Page> }
 
-/// Empty pages that are kept, since a program that frees much often needs it again.
+/// The empty pages.
 struct Spares {
   first: Ptr<Page>
   count: i32
@@ -612,7 +613,9 @@ struct Spares {
 
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
 const PAGE = 65536;
-const MOST_SPARES = 16;
+/// So many empty pages keep their memory, since a program that frees much often needs it again. The system gets that of
+/// more, which costs time if they are used again.
+const MOST_SPARES = 256;
 /// Of larger boxes, too few would fit in a page.
 const LARGEST_BOX = 1024;
 const LARGE_BLOCK = 4194304;
@@ -734,7 +737,7 @@ function sortIn(page: Ptr<Page>, size: i64) {
     }
     leaveShelf(mut shelf, page);
     mut spares = (amy_shelves() as Ptr<Spares>)[0];
-    if (spares.count >= MOST_SPARES) { free(page as Ptr<u8>); return; }
+    if (spares.count >= MOST_SPARES) amy_giveBack(__address((page as Ptr<u8>)[__size<Page>()]), PAGE - __size<Page>());
     page[0].next = spares.first;
     spares.first = page;
     spares.count += 1;

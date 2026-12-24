@@ -1236,21 +1236,28 @@ impl Gen<'_> {
         let flag = if cfg!(target_os = "linux") { 0x800 } else { 4 };
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
-        // Tells macOS that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE`.
-        let give_back = if cfg!(target_os = "macos") && !self.mode.checks() {
+        // Tells the system that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE` on macOS, and
+        // `MADV_DONTNEED` on Linux. There, `free` gives large blocks back itself, which leaves those from `PAGE`.
+        let (page, advice, most) = if cfg!(target_os = "macos") { (16384, 7, i64::MAX) } else { (4096, 4, 65536) };
+        let give_back = if self.mode.checks() {
+            String::new()
+        } else {
             self.declare("madvise", "i32 @madvise(ptr, i64, i32)");
-            "  %address = ptrtoint ptr %memory to i64
-  %over = add i64 %address, 16383
-  %start = and i64 %over, -16384
+            format!("  %known = icmp sgt i64 %size, {most}
+  br i1 %known, label %done, label %give
+give:
+  %address = ptrtoint ptr %memory to i64
+  %over = add i64 %address, {}
+  %start = and i64 %over, -{page}
   %after = add i64 %address, %size
-  %end = and i64 %after, -16384
+  %end = and i64 %after, -{page}
   %length = sub i64 %end, %start
   %skipped = sub i64 %start, %address
   %first = getelementptr i8, ptr %memory, i64 %skipped
-  %result = call i32 @madvise(ptr %first, i64 %length, i32 7)
-"
-        } else {
-            ""
+  %result = call i32 @madvise(ptr %first, i64 %length, i32 {advice})
+  br label %done
+done:
+", page - 1)
         };
         writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
 {give_back}  ret void
