@@ -65,9 +65,7 @@ extern function amy_runtime(): Ptr<Ptr<Threads>>;
 /// Calls the function at `code`, which `__code` returned.
 extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
 
-/// As much stack as the first thread has, so that a recursion that works there works anywhere. The system provides
-/// memory only for what is used. The upper end of it is for when the rest is full.
-const STACK = 8388608;
+const STACK = THREAD_STACK;
 /// What lies below a stack. Whoever runs into it stops there, and does not change what belongs to somebody else. This
 /// is one page of a Mac and four of most other computers.
 const GUARD = 16384;

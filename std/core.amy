@@ -2026,6 +2026,9 @@ function writeFailure(text: Ptr<u8>, length: i64) {
 /// How much stack a light task has. Only pages that it used take memory. More than this would cost more even so: the
 /// system describes the pages of 2 MB together, and eight tasks share such a description this way.
 const LIGHT_STACK = 262144;
+/// As much stack as the first thread usually has, so that a recursion that works there works on any thread. The system
+/// provides memory only for what is used. The upper end of it is for when the rest is full.
+const THREAD_STACK = 8388608;
 /// What each thread has aside for saying that its stack is full: memory for the report, closed pages, a stack for what
 /// writes the report and for what `atEnd` was told to do, and a stack for `faulted`. As long as nobody uses it, it takes
 /// no memory.
@@ -2148,7 +2151,7 @@ function sayFull() {
     const memory = words as Ptr<u8>;
     let message = textIn(__address(memory[MESSAGE]), NUMBERS - MESSAGE);
     message.push("Too many calls inside of each other: the stack ");
-    pushSize(mut message, mine.light ? LIGHT_STACK : stackSize());
+    pushSize(mut message, mine.light ? LIGHT_STACK : memory as i64 == amy_aside() as i64 ? firstStack() : THREAD_STACK);
     message.push("is full");
     words[0] = message.length;
     // SIGILL, SIGTRAP and SIGABRT: what happens if `malloc` notices that it was in the middle of something.
@@ -2177,8 +2180,8 @@ function sayShortly(number: i32) {
   }
 }
 
-/// How large the stack of a thread is. Those that the library starts have as much as the first one usually has.
-function stackSize(): i64 {
+/// How large the stack of the first thread can get.
+function firstStack(): i64 {
   unsafe {
     let limit: Run = { address: 0, count: 0 };
     getrlimit(3, __address(limit) as Ptr<i64>);

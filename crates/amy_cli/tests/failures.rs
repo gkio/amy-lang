@@ -143,13 +143,14 @@ fn from_the_cache() {
 /// A full stack is a failure like others, whatever was going on, and other accesses that are not allowed are not one.
 #[test]
 fn says_that_the_stack_is_full() {
-    const FULL: &str = "error Too many calls inside of each other: the stack of";
+    // How large the first stack is depends on the computer.
+    const FULL: &str = "error Too many calls inside of each other: the stack of ";
     let program = build("deep.amy", "failures-deep", &[]);
     for start in [&|| Command::new(&program), &|| run("deep.amy")] as [&dyn Fn() -> Command; 2] {
-        for (how, size, caller) in [("depth", "8 MB", "main"), ("thread", "8 MB", "arrow function"), ("task", "256 KB", "arrow function"), ("end", "8 MB", "main")] {
-            let report = failure(start(), &format!("{how} 1000000"), 101);
+        for (how, size, caller) in [("depth", " MB", "main"), ("thread", "8 MB", "arrow function"), ("task", "256 KB", "arrow function"), ("end", " MB", "main")] {
+            let report = failure(start(), &format!("{how} 10000000"), 101);
             let place = "deep.amy:13:10\n  13 │ return depth(n - 1) + below.length;\n     │        ^^^^^^^^^^^^\n";
-            assert!(report.starts_with(&format!("{FULL} {size} is full\n  {place}")), "{how}: {report}");
+            assert!(report.starts_with(FULL) && report.contains(&format!("{size} is full\n  {place}")), "{how}: {report}");
             let calls = calls(&report);
             assert!(calls[0].starts_with("depth deep.amy:13:10 ") && calls[0].ends_with(" times"), "{how}: {report}");
             assert!(calls[1].starts_with(&format!("{caller} deep.amy:")), "{how}: {report}");
@@ -159,11 +160,12 @@ fn says_that_the_stack_is_full() {
         assert!(["walk", "step", "forEach", "main"].iter().all(|name| names.iter().any(|n| n == name)), "{report}");
         assert!(report.contains("\n  the last ") && report.lines().count() < 20, "{report}");
         let report = failure(start(), "free 10000000", 101);
-        assert!(report.starts_with(&format!("{FULL} 8 MB is full\n  deep.amy:46:")), "{report}");
+        assert!(report.starts_with(FULL) && report.contains(" MB is full\n  deep.amy:46:"), "{report}");
         // If the stack is full again while `atEnd` does its work, the message is all there is.
-        assert_eq!(failure(start(), "twice 1000000", 101), format!("{FULL} 8 MB is full\n"));
+        let report = failure(start(), "twice 10000000", 101);
+        assert!(report.starts_with(FULL) && report.ends_with(" MB is full\n") && report.lines().count() == 1, "{report}");
     }
-    let output = Command::new(&program).args(["end", "1000000"]).output().unwrap();
+    let output = Command::new(&program).args(["end", "10000000"]).output().unwrap();
     assert_eq!(text(&output.stdout), "before end\nundone, in a text that needs memory\n");
     for how in [["far", "20000"], ["far", "100000000"], ["sent", "0"]] {
         let output = Command::new(&program).args(how).output().unwrap();
