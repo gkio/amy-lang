@@ -19,6 +19,8 @@ does not exist.**
 4. Tests go into `name.test.amy` next to `name.amy`; `amy test` runs all of them. Only the file being run can have
    statements at the top level, so keep logic in a file that tests can import, and `args()`, printing and `quit` in another.
 5. To make a program faster or smaller, measure first: `amy profile run file.amy`, see [tools.md](references/tools.md).
+6. Code that must not allocate or copy more than now? Say so in a test: `t.within({ allocations: 0, copies: 0 }, () => work())`. For a
+   whole program, save a profile and compare with it, see [tools.md](references/tools.md).
 
 ## What to write instead
 
