@@ -111,7 +111,7 @@ fn output(file: &str, library: bool) -> PathBuf {
 
 fn build(file: &str, mode: Mode, cpu: Option<&str>, library: bool, output: &Path) -> Result<(), String> {
     let (compiled, mut clang) = if library {
-        (on_big_stack(|| amy_driver::compile_library(file, mode))?, clang::library(mode))
+        (on_big_stack(|| amy_driver::compile_library(file, mode))?, clang::library(mode, output))
     } else {
         (compile(file, mode, &mut Vec::new())?, clang::command(mode))
     };

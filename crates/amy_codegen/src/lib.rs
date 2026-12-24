@@ -565,15 +565,18 @@ stop:
 finish:
 ";
 
-/// What a library does when a program loads it, and when that ends or lets go of it.
+/// What a library does when a program loads it, and when that ends or lets go of it. As `clang` does it for C on macOS, which
+/// does not call what is in `llvm.global_dtors`.
 const LIBRARY: &str = "
 @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @amy.open, ptr null }]
-@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @amy.close, ptr null }]
+@__dso_handle = external hidden global i8
+declare i32 @__cxa_atexit(ptr, ptr, ptr)
 define internal void @amy.open(i32 %count, ptr %arguments) nounwind {
   store ptr %arguments, ptr @amy.arguments
+  call i32 @__cxa_atexit(ptr @amy.close, ptr null, ptr @__dso_handle)
   ret void
 }
-define internal void @amy.close() nounwind {
+define internal void @amy.close(ptr %unused) nounwind {
   call void @amy.finish()
   ret void
 }
@@ -795,8 +798,13 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
     let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
     let stop = if g.called.contains("amy_runtime") { STOP_THREADS } else { "" };
-    let main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
+    let mut main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
     let prepare = prepare.map(|id| format!("  call ptr {}()\n", g.symbol(id))).unwrap_or_default();
+    if cfg!(target_os = "macos") && mode == Mode::Sanitized && g.called.contains("qsort") {
+        // The one of AddressSanitizer keeps 16 bytes from its first call on, which would look like a leak.
+        g.declare("qsort", "void @qsort(ptr, i64, i64, ptr)");
+        main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
+    }
     let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
     let mut main = main.replacen(before, &format!("{prepare}{before}"), 1);
     if mode.is_observed() {
