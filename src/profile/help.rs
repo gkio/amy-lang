@@ -420,8 +420,8 @@ fn everything(amy: &str) -> Value {
             "help": { "usage": "help [TOPIC|WORD|all]", "does": "without a word, this; `help peak_live_bytes` explains one word of a report; `help all` is everything, 19 KB" },
         },
         "collect": {
-            "time": "samples about 1000 times per second of processor time, watches calls that wait, counts all allocations and records some. Costs 3 to 5 %, 6 ns for each malloc and free and 70 ns for each read, write or wait: up to 1.5 times the time. cpu_ms is without that",
-            "memory": "records every allocation, free and copy with its call stack. Exact: small values do not share blocks then; programs that allocate much get 2 to 8 times slower, so its times mean little",
+            "time": "samples about 1000 times per second of processor time, watches calls that wait, counts all allocations and records some. Costs 3 to 5 %, up to 50 % with many allocations or reads. cpu_ms is without that",
+            "memory": "records every allocation, free and copy with its call stack. Exact; programs that allocate much get 2 to 8 times slower, so its times mean little",
             "counts": "counts exactly how often each function and loop runs. Best for programs that are too short to sample, and equal from run to run. Costs 2 % to 3 times the time",
         },
         "options": {

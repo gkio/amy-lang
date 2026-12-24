@@ -483,7 +483,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, in_memory: bool) -> 
     }
     let finish = g.symbol(program.finish);
     g.want(Wanted::Function(program.finish));
-    g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{\n  call void {finish}()\n  ret void\n}}\n"));
+    // `debug.rs` goes through it line by line.
+    let [start, end] = if mode.is_observed() { ["\n  ", "\n"] } else { [" "; 2] };
+    g.module.push_str(&format!("define internal void @amy.finish() alwaysinline nounwind {{{start}call void {finish}(){start}ret void{end}}}\n"));
     // Only what the program can reach. Generating one function can ask for more.
     let mut prepare = None;
     loop {

@@ -1,4 +1,6 @@
-// Threads that begin and end all the time, so that some are seen while their stack is already gone.
+// Threads that begin and end all the time, so that some are seen while their stack is already gone. Prints how many
+// there were: some computers need 8 ms for each.
+import { now } from "clock";
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (argument: Ptr<u8>) => Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
 function spin(rounds: i64): i64 {
@@ -11,11 +13,14 @@ function short(argument: Ptr<u8>): Ptr<u8> {
   return argument;
 }
 let failed = 0;
-for (let i = 0; i < 3000; i++) {
+let started = 0;
+const start = now();
+while (started < 12000 && (started < 1000 || now() - start < 5000000000)) {
   unsafe {
     const threads = [0, 0, 0, 0];
     for (let j = 0; j < 4; j++) failed += pthread_create(__address(threads[j]), null, short, null) as i64;
     for (let j = 0; j < 4; j++) failed += pthread_join(threads[j], null) as i64;
+    started += 4;
   }
 }
-print(`${failed}`);
+print(`${failed == 0 ? started : 0}`);

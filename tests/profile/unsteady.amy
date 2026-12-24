@@ -7,7 +7,7 @@ function spin(rounds: i64): i64 {
   return x;
 }
 function usual(): i64 { return spin(6000000); }
-function rare(): i64 { return spin(60000000); }
+function rare(): i64 { return spin(300000000); }
 const path = args()[0];
 const before = try readFile(path) catch "";
 try writeFile(path, before + "x");
