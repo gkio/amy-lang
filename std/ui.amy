@@ -16,7 +16,11 @@
 //! Whatever needs to be recognized, such as the button that has the keyboard, is known by the place in the source, the
 //! blocks around it, and its number if a place is used several times. In lists that change, give each item a `key`.
 import { What } from "ui/events";
-import { Ui, add, amy_ui, close, current, edit, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
+import { Ui, add, amy_ui, arrange, close, current, edit, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
+import { closeFonts, draw, newFonts, shape } from "ui/fonts";
+import { closeGpu, drawApart, nameOf, openGpu, put, renew } from "ui/gpu";
+import { newPainter, paint } from "ui/paint";
+import { runWindow } from "ui/system";
 import { shapePlain } from "ui/text";
 import { join } from "ui/tree";
 import { floor, max, min } from "math";
@@ -60,6 +64,29 @@ export struct Style {
   mono: bool | null = null
   disabled: bool = false
 }
+
+// ---- windows ----
+
+/// `height` is as large as everything in the window needs if it is left out.
+export struct WindowOptions { width: f64 = 480.0, height: f64 = 0.0 }
+
+/// Shows a window until it is closed. The body describes what is in it, and runs again whenever something happened.
+export function window<E>(title: string, body: () => void throws E, options: WindowOptions | null = null): void throws {
+  unsafe {
+    const wanted: WindowOptions = {};
+    const error = try runWindow(__code(run(null, body)), __address(body) as Ptr<u8>, title, options == null ? wanted.width : options.width, options == null ? 0.0 : options.height);
+    if (error != null) throw unboxError(error);
+  }
+}
+
+/// Closes the window, as its button does. The program goes on after `window`.
+export function closeWindow() { unsafe { current("closeWindow")[0].closed = true; } }
+
+/// Runs the body again for the next picture, as often as the screen shows one. Say it as long as something moves.
+export function animate() { unsafe { current("animate")[0].lively = true; } }
+
+/// What draws the window, such as "Metal, Apple M4 Pro".
+export function graphics(): string { unsafe { return current("graphics")[0].gpu.clone(); } }
 
 // ---- blocks ----
 
@@ -419,6 +446,38 @@ export struct Screen {
     }
   }
 
+  /// Draws what is on the screen with the graphics processor and the fonts of this computer, without a window.
+  /// `scale` is 2 for screens with small points.
+  mut photo(scale: f64 = 1.0): Photo throws {
+    unsafe {
+      const ui = __address(this._ui);
+      let fonts = newFonts();
+      let gpu = try openGpu();
+      let painter = newPainter();
+      painter.fonts = __address(fonts) as Ptr<u8>;
+      painter.gpu = __address(gpu) as Ptr<u8>;
+      painter.draw = __codeHere(draw(null, null));
+      painter.renew = __codeHere(renew(null, null));
+      painter.put = __codeHere(put(null, null));
+      ui[0].texts.shape = __codeHere(shape(null, null));
+      ui[0].texts.fonts = painter.fonts;
+      ui[0].texts.forget(true);
+      ui[0].scale = scale;
+      arrange(ui[0]);
+      paint(ui[0], painter);
+      const width = (ui[0].width * scale) as i64;
+      const height = (ui[0].height * scale) as i64;
+      const photo: Photo = { width: width, height: height, points: drawApart(gpu, painter, width, height, ui[0].themes[0].background), gpu: nameOf(gpu) };
+      closeGpu(gpu);
+      closeFonts(fonts);
+      ui[0].texts.shape = __codeHere(shapePlain(null, null));
+      ui[0].texts.fonts = null;
+      ui[0].texts.forget(true);
+      arrange(ui[0]);
+      return photo;
+    }
+  }
+
   /// Clicks on what has this label or name. If there are several, `which` counts them from 0.
   mut click(label: string, which: i64 = 0) {
     const at = this._find(label, which);
@@ -460,6 +519,14 @@ export struct Screen {
   focused(): string {
     const node = this._ui.nodeOf(this._ui.focus);
     return node < 0 ? "" : this._label(node).clone();
+  }
+
+  /// How far the cursor of the input that has the keyboard is from the start of its text.
+  cursor(): f64 {
+    const node = this._ui.nodeOf(this._ui.focus);
+    if (node < 0 || this._ui.trees[1].nodes[node].role != Role.Input) return -1.0;
+    const own = this._ui.trees[1].nodes[node];
+    return this._ui.texts.items[own.paragraph].xOf(this._ui.editors[this._ui.slots.items[own.slot].editor].cursor);
   }
 
   /// What was put into the clipboard last.
@@ -513,6 +580,8 @@ export struct Screen {
   }
 }
 
+/// `points` has four bytes for each: blue, green, red and opacity.
+export struct Photo { width: i64, height: i64, points: u8[], gpu: string }
 export struct Place { x: f64, y: f64, width: f64, height: f64 }
 struct Found { x: f64, y: f64, left: f64, top: f64, width: f64, height: f64 }
 

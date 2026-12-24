@@ -30,6 +30,8 @@ export struct Ui {
   slots: Slots
   texts: Texts
   themes: Theme[]
+  /// The look that a window begins with.
+  given: Theme
   opens: Open[] = []
   editors: Editor[] = []
   /// The function that describes the window, with what it captured.
@@ -59,6 +61,10 @@ export struct Ui {
   moving: bool = false
   /// Set while the body runs, which can open a dialog with events of its own.
   busy: bool = false
+  /// Whether the body wants to run again for the next picture.
+  lively: bool = false
+  /// What draws the window.
+  gpu: string = ""
 
   // The pointer: where it is, what it is over, and what it holds.
   x: f64 = -1.0
@@ -98,7 +104,7 @@ export struct Ui {
 
 export function newUi(shape: Ptr<u8>): Ui {
   return {
-    trees: [{}, {}], slots: { places: new Map() }, texts: { places: new Map(), shape: shape }, themes: [light()],
+    trees: [{}, {}], slots: { places: new Map() }, texts: { places: new Map(), shape: shape }, themes: [light()], given: light(),
     width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, counts: {},
   };
 }
@@ -174,8 +180,10 @@ function describe(ui: Ptr<Ui>) {
     own.trees[0].nodes.clear();
     own.trees[0].letters.clear();
     own.trees[0].marks.clear();
-    while (own.themes.length > 1) own.themes.pop();
-    const theme = own.themes[0];
+    own.themes.clear();
+    own.themes.push(own.given);
+    own.lively = false;
+    const theme = own.given;
     own.trees[0].nodes.push({
       id: 1, slot: own.slots.take(0, 1, own.pass), shape: Shape.Column, scroll: true, left: theme.margin, right: theme.margin,
       top: theme.margin, bottom: theme.margin, gap: theme.gap, size: theme.size, color: theme.text,
@@ -203,7 +211,7 @@ function describe(ui: Ptr<Ui>) {
 export function settle(ui: Ptr<Ui>) {
   unsafe {
     mut own = ui[0];
-    if (own.busy) return;
+    if (own.busy || own.error != null || own.closed) return;
     for (let i = 0; i < MOST_PASSES; i++) {
       describe(ui);
       if (own.error != null || own.closed) return;
@@ -219,7 +227,7 @@ export function settle(ui: Ptr<Ui>) {
 }
 
 /// Finds a place for everything in the last tree.
-function arrange(mut ui: Ui) {
+export function arrange(mut ui: Ui) {
   ui.counts.layouts += 1;
   layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
   keepFocus(ui);
@@ -273,6 +281,14 @@ extend Ui {
   cursorShows(): bool {
     const rests = this.time - this.touchedAt;
     return this.still || rests > BLINKS || rests % (2 * BLINK) < BLINK;
+  }
+
+  /// In how many nanoseconds the cursor of an input shows or hides, or -1 if none does.
+  blinksIn(now: i64): i64 {
+    const node = this.nodeOf(this.focus);
+    const rests = now - this.touchedAt;
+    if (node < 0 || this.trees[1].nodes[node].role != Role.Input || !this.active || rests > BLINKS) return -1;
+    return BLINK - rests % BLINK;
   }
 
   inside(): bool { return this.x >= 0.0 && this.y >= 0.0 && this.x < this.width && this.y < this.height; }
@@ -423,6 +439,7 @@ function movePointer(mut ui: Ui, own event: Event): bool {
 function pressPointer(mut ui: Ui, own event: Event): bool {
   ui.x = event.x;
   ui.y = event.y;
+  if (!ui.inside()) return false;
   if (ui.byKey) release(ui);
   ui.showFocus = false;
   ui.stale = true;
@@ -598,7 +615,15 @@ function nextFocus(mut ui: Ui, back: bool): bool {
   }
   if (ids.length == 0) return false;
   if (now < 0) now = ui.focusPlace == 0 ? (back ? 0 : -1) : (back ? ui.focusPlace : ui.focusPlace - 1);
-  focusOn(ui, ids[(now + (back ? -1 : 1) + ids.length) % ids.length], true);
+  const next = ids[(now + (back ? -1 : 1) + ids.length) % ids.length];
+  focusOn(ui, next, true);
+  // Of an input, all text is chosen, so that typing replaces it.
+  const node = ui.nodeOf(next);
+  const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
+  if (editor >= 0 && ui.trees[1].nodes[node].role == Role.Input) {
+    ui.editors[editor].place(0, false);
+    if (!ui.trees[1].nodes[node].checked) ui.editors[editor].place(ui.trees[1].nodes[node].to - ui.trees[1].nodes[node].from, true);
+  }
   return true;
 }
 

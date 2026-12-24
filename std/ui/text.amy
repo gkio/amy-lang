@@ -48,6 +48,8 @@ export struct Shaping {
   mono: bool
   /// Lines are not longer than this, unless a word is.
   room: f64
+  /// What the function of the system knows about fonts.
+  fonts: Ptr<u8>
 }
 
 /// What a glyph looks like, as the system draws it.
@@ -60,9 +62,12 @@ export struct Picture {
   /// From where the glyph stands to the upper left corner, in points.
   left: i64 = 0
   top: i64 = 0
+  /// For the function that takes it to the graphics processor.
+  gpu: Ptr<u8> = null
 }
 
-export struct GlyphWanted { font: i64, id: i64, /** In quarters of a point to the right. */ quarter: i64, scale: f64 }
+/// `quarter` says how far to the right it is, in quarters of a point.
+export struct GlyphWanted { font: i64, id: i64, quarter: i64, scale: f64, fonts: Ptr<u8> }
 
 export extern function amy_call as amy_shape(code: Ptr<u8>, wanted: Ptr<Shaping>, into: Ptr<Paragraph>): void;
 export extern function amy_call as amy_draw(code: Ptr<u8>, wanted: Ptr<GlyphWanted>, into: Ptr<Picture>): void;
@@ -74,8 +79,9 @@ const PATIENCE = 120;
 export struct Texts {
   items: Paragraph[] = []
   places: Map<i64, i64>
-  /// The function of the system that shapes.
+  /// The function of the system that shapes, and what it knows about fonts.
   shape: Ptr<u8>
+  fonts: Ptr<u8> = null
   /// Counts passes, for what is still in use.
   now: i64 = 0
   /// How many were shaped, for measuring.
@@ -94,7 +100,7 @@ export struct Texts {
     let paragraph: Paragraph = { key: key, used: this.now };
     const bytes = text._bytes;
     unsafe {
-      const wanted: Shaping = { text: bytes._items, length: bytes.length, size: size, bold: bold, mono: mono, room: room };
+      const wanted: Shaping = { text: bytes._items, length: bytes.length, size: size, bold: bold, mono: mono, room: room, fonts: this.fonts };
       amy_shape(this.shape, __address(wanted), __address(paragraph));
     }
     this.shaped += 1;
@@ -140,7 +146,9 @@ extend Paragraph {
   xOf(at: i64): f64 {
     if (this.lines.length == 0) return 0.0;
     const line = this.lines[this.lineOf(at)];
+    // Glyphs are in the order in which they are seen, so the last one before `at` can be anywhere.
     let after = 0.0;
+    let last = -1;
     for (let i = line.first; i < line.last; i++) {
       const glyph = this.glyphs[i];
       // Of several letters in one glyph, each gets the same part of it.
@@ -149,7 +157,7 @@ extend Paragraph {
         const share = (at - glyph.at) as f64 / (next - glyph.at) as f64;
         return glyph.x + (glyph.back ? 1.0 - share : share) * glyph.width;
       }
-      if (next <= at) after = glyph.back ? glyph.x : glyph.x + glyph.width;
+      if (next <= at && next > last) { last = next; after = glyph.back ? glyph.x : glyph.x + glyph.width; }
     }
     return at <= line.from && line.first < line.last && !this.glyphs[line.first].back ? 0.0 : after;
   }
@@ -224,6 +232,7 @@ export function shapePlain(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
         x += width;
         if (text[i] != " ") seen = x;
       }
+      turnBack(paragraph, text, first);
       // Spaces at the end of a line that goes on do not count.
       const over = to >= length || text[to] == "\n";
       if (over) seen = x;
@@ -231,6 +240,29 @@ export function shapePlain(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
       if (seen > paragraph.width) paragraph.width = seen;
       if (to >= length) return;
       from = text[to] == "\n" ? to + 1 : to;
+    }
+  }
+}
+
+/// Hebrew and Arabic are read from right to left: puts each word of them the other way around.
+// ponytail: single words, and not the whole order of Unicode, which the systems know.
+function turnBack(mut paragraph: Paragraph, text: Ptr<u8>, first: i64) {
+  unsafe {
+    for (let from = first; from < paragraph.glyphs.length; from++) {
+      let to = from;
+      while (to < paragraph.glyphs.length && text[paragraph.glyphs[to].at] >= 0xd6 && text[paragraph.glyphs[to].at] <= 0xdb) to += 1;
+      if (to == from) continue;
+      for (let i = 0; from + i < to; i++) {
+        const other = to - 1 - i;
+        if (from + i < other) {
+          paragraph.glyphs.swap(from + i, other);
+          const x = paragraph.glyphs[from + i].x;
+          paragraph.glyphs[from + i].x = paragraph.glyphs[other].x;
+          paragraph.glyphs[other].x = x;
+        }
+        paragraph.glyphs[from + i].back = true;
+      }
+      from = to;
     }
   }
 }

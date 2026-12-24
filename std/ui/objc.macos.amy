@@ -1,0 +1,105 @@
+//! Calls Objective-C, which the windows, letters and graphics of macOS speak. Every method is called through the one
+//! function `objc_msgSend`, so it is declared once for each kind of arguments. Structs such as a rectangle are passed as
+//! the numbers in them, as processors of Apple do it.
+
+extern library "objc";
+extern framework "CoreFoundation";
+extern function objc_getClass(name: Ptr<u8>): Ptr<u8>;
+extern function sel_registerName(name: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as ask(to: Ptr<u8>, what: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as ask1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as ask2(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as ask3(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>, c: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as ask4(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>, c: Ptr<u8>, d: Ptr<u8>): Ptr<u8>;
+extern function objc_msgSend as askNumber(to: Ptr<u8>, what: Ptr<u8>, a: i64): Ptr<u8>;
+extern function objc_msgSend as askNumbers(to: Ptr<u8>, what: Ptr<u8>, a: i64, b: i64): Ptr<u8>;
+extern function objc_msgSend as askRect(to: Ptr<u8>, what: Ptr<u8>, x: f64, y: f64, width: f64, height: f64): Ptr<u8>;
+extern function objc_msgSend as askSize(to: Ptr<u8>, what: Ptr<u8>, width: f64, height: f64): Ptr<u8>;
+extern function objc_msgSend as askFloat(to: Ptr<u8>, what: Ptr<u8>, a: f64): Ptr<u8>;
+extern function objc_msgSend as number(to: Ptr<u8>, what: Ptr<u8>): i64;
+extern function objc_msgSend as number1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): i64;
+extern function objc_msgSend as float(to: Ptr<u8>, what: Ptr<u8>): f64;
+extern function objc_msgSend as yes(to: Ptr<u8>, what: Ptr<u8>): bool;
+extern function objc_msgSend as yes1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): bool;
+extern function objc_msgSend as readStruct(to: Ptr<u8>, what: Ptr<u8>, into: Ptr<f64>, size: i64): void;
+
+extern function objc_autoreleasePoolPush(): Ptr<u8>;
+extern function objc_autoreleasePoolPop(pool: Ptr<u8>): void;
+extern function objc_allocateClassPair(parent: Ptr<u8>, name: Ptr<u8>, extra: i64): Ptr<u8>;
+extern function objc_registerClassPair(class: Ptr<u8>): void;
+extern function class_addMethod(class: Ptr<u8>, what: Ptr<u8>, code: Ptr<u8>, types: Ptr<u8>): bool;
+extern function class_addProtocol(class: Ptr<u8>, protocol: Ptr<u8>): bool;
+extern function objc_getProtocol(name: Ptr<u8>): Ptr<u8>;
+extern function CFStringCreateWithBytes(allocator: Ptr<u8>, bytes: Ptr<u8>, length: i64, encoding: u32, external: bool): Ptr<u8>;
+extern function CFAutorelease(thing: Ptr<u8>): Ptr<u8>;
+extern function CFRelease(thing: Ptr<u8>): void;
+extern function CFRetain(thing: Ptr<u8>): Ptr<u8>;
+extern function dlsym(library: i64, name: Ptr<u8>): Ptr<Ptr<u8>>;
+extern function strlen(text: Ptr<u8>): i64;
+
+export function send(to: Ptr<u8>, what: string): Ptr<u8> { unsafe { return ask(to, selector(what)); } }
+export function send1(to: Ptr<u8>, what: string, a: Ptr<u8>): Ptr<u8> { unsafe { return ask1(to, selector(what), a); } }
+export function send2(to: Ptr<u8>, what: string, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8> { unsafe { return ask2(to, selector(what), a, b); } }
+export function send3(to: Ptr<u8>, what: string, a: Ptr<u8>, b: Ptr<u8>, c: Ptr<u8>): Ptr<u8> { unsafe { return ask3(to, selector(what), a, b, c); } }
+export function send4(to: Ptr<u8>, what: string, a: Ptr<u8>, b: Ptr<u8>, c: Ptr<u8>, d: Ptr<u8>): Ptr<u8> { unsafe { return ask4(to, selector(what), a, b, c, d); } }
+export function sendNumber(to: Ptr<u8>, what: string, a: i64): Ptr<u8> { unsafe { return askNumber(to, selector(what), a); } }
+export function sendNumbers(to: Ptr<u8>, what: string, a: i64, b: i64): Ptr<u8> { unsafe { return askNumbers(to, selector(what), a, b); } }
+export function sendFloat(to: Ptr<u8>, what: string, a: f64): Ptr<u8> { unsafe { return askFloat(to, selector(what), a); } }
+export function sendSize(to: Ptr<u8>, what: string, width: f64, height: f64): Ptr<u8> { unsafe { return askSize(to, selector(what), width, height); } }
+export function sendRect(to: Ptr<u8>, what: string, x: f64, y: f64, width: f64, height: f64): Ptr<u8> { unsafe { return askRect(to, selector(what), x, y, width, height); } }
+export function getNumber(from: Ptr<u8>, what: string): i64 { unsafe { return number(from, selector(what)); } }
+export function getFloat(from: Ptr<u8>, what: string): f64 { unsafe { return float(from, selector(what)); } }
+export function isTrue(from: Ptr<u8>, what: string): bool { unsafe { return yes(from, selector(what)); } }
+export function isTrue1(from: Ptr<u8>, what: string, a: Ptr<u8>): bool { unsafe { return yes1(from, selector(what), a); } }
+
+/// Names of the system end with a 0 here, so that nothing has to be copied for a call.
+export function chars(name: string): Ptr<u8> {
+  if (name.length == 0 || name[name.length - 1] != 0) panic(`\`${name}\` has to end with \\0`);
+  unsafe { return name._bytes._items; }
+}
+
+export function selector(name: string): Ptr<u8> { unsafe { return sel_registerName(chars(name)); } }
+export function classOf(name: string): Ptr<u8> { unsafe { return objc_getClass(chars(name)); } }
+export function make(name: string): Ptr<u8> { return send(send(classOf(name), "alloc\0"), "init\0"); }
+
+/// Reads a property that is a struct of `count` numbers, which no function here could return.
+export function getStruct(from: Ptr<u8>, name: string, into: Ptr<f64>, count: i64) {
+  unsafe { readStruct(send1(from, "valueForKey:\0", textFor(name)), selector("getValue:size:\0"), into, count * 8); }
+}
+
+/// A text of the system, which it frees by itself at the end of the event.
+export function textFor(text: string): Ptr<u8> {
+  // 0x08000100 is UTF-8.
+  unsafe { return CFAutorelease(CFStringCreateWithBytes(null, text._bytes._items, text.length, 0x08000100, false)); }
+}
+
+export function textOf(text: Ptr<u8>): string {
+  if (text == null) return "";
+  unsafe {
+    const bytes = send(text, "UTF8String\0");
+    return bytes == null ? "" : __text(bytes, strlen(bytes)).clone();
+  }
+}
+
+/// A constant of a framework, which is a variable there.
+export function constant(name: string): Ptr<u8> {
+  unsafe {
+    // -2 looks everywhere.
+    const at = dlsym(-2, chars(name));
+    return at == null ? null : at[0];
+  }
+}
+
+/// Runs something, and frees whatever the system made for it on the way.
+export function openPool(): Ptr<u8> { unsafe { return objc_autoreleasePoolPush(); } }
+export function closePool(pool: Ptr<u8>) { unsafe { objc_autoreleasePoolPop(pool); } }
+export function release(thing: Ptr<u8>) { unsafe { if (thing != null) CFRelease(thing); } }
+export function retain(thing: Ptr<u8>): Ptr<u8> { unsafe { return thing == null ? null : CFRetain(thing); } }
+
+/// A class of our own. Returns null if it is there already.
+export function newClass(name: string, parent: string): Ptr<u8> {
+  unsafe { return objc_getClass(chars(name)) != null ? null : objc_allocateClassPair(classOf(parent), chars(name), 0); }
+}
+export function method(class: Ptr<u8>, name: string, types: string, code: Ptr<u8>) { unsafe { class_addMethod(class, selector(name), code, chars(types)); } }
+export function follows(class: Ptr<u8>, protocol: string) { unsafe { class_addProtocol(class, objc_getProtocol(chars(protocol))); } }
+export function finishClass(class: Ptr<u8>) { unsafe { objc_registerClassPair(class); } }

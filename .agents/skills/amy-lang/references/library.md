@@ -2,7 +2,7 @@
 
 [Everywhere](#everywhere) · [Arrays](#arrays) · [Text](#text) · [Maps](#maps) · [JSON](#json) · [`"fs"`](#fs) ·
 [`"process"`](#process) · [`"log"`](#log) · [`"math"`](#math) · [`"clock"`](#clock) · [`"terminal"`](#terminal) ·
-[`"audio"`](#audio) · [Other modules](#other-modules) · [Not there](#not-there)
+[`"audio"`](#audio) · [`"ui"`](ui.md) · [Other modules](#other-modules) · [Not there](#not-there)
 
 This is all there is. A name in quotes is a module: `import { readFile } from "fs"`. What `throws` needs a `try`.
 
@@ -181,6 +181,7 @@ for as long as the sound should last. `Sound` and `Voice` are what `add` and `pl
 
 ## Other modules
 
+- `"ui"`: windows with text, buttons and inputs, see [ui.md](ui.md).
 - `"test"`: `test(name, t => { t.is(actual, expected); t.ok(condition) })`, `t.within(budget, work)` with a `Budget`, see [tools.md](tools.md#tests).
 - `"tasks"`: `Group`, `sleep`, `checkCancelled`, `restart`; `"shared"`: `Mutex`, `Atomic`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
   `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Answer`: see [concurrency.md](concurrency.md).

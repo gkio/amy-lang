@@ -176,3 +176,25 @@ test("text can be written, chosen, copied and taken back", t => {
   screen.show(() => write(mut name))
   t.ok(screen.has("Hello Ann 日"))
 })
+
+test("the cursor follows text from right to left", t => {
+  let name = "ab שלום"
+  let screen = new Screen(400, 200)
+  screen.show(() => write(mut name))
+  screen.type(Key.Tab)
+  screen.type(Key.End)
+  screen.show(() => write(mut name))
+  // Each letter is 7 wide. The word ends on its left, right after "ab ".
+  t.is(screen.cursor(), 21.0)
+  screen.type(Key.Left)
+  screen.show(() => write(mut name))
+  t.is(screen.cursor(), 28.0)
+  // A click on the right half of the first letter goes before it, which is on its right.
+  const place = screen.place("Name")
+  screen.moveTo(place.x + 8.0 + 47.0, place.y + 10.0)
+  screen.press()
+  screen.release()
+  screen.write("x")
+  screen.show(() => write(mut name))
+  t.is(name, "ab xשלום")
+})

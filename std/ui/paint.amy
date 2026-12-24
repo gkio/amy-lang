@@ -6,7 +6,8 @@ import { GlyphWanted, Paragraph, Picture, amy_draw } from "ui/text";
 import { Theme, fade, mix } from "ui/theme";
 import { Clip, Mark, MarkKind, Node, Role, Shape } from "ui/tree";
 
-export extern function amy_call as amy_put(code: Ptr<u8>, picture: Ptr<Picture>, spot: Ptr<Spot>): void;
+extern function amy_call as amy_renew(code: Ptr<u8>, gpu: Ptr<u8>, painter: Ptr<Painter>): void;
+extern function amy_call as amy_put(code: Ptr<u8>, picture: Ptr<Picture>, spot: Ptr<Spot>): void;
 
 export const BOX = 0;
 export const LETTER = 1;
@@ -49,25 +50,27 @@ export struct Painter {
   spots: Map<i64, Spot>
   /// The two textures.
   shelves: Shelf[]
-  /// How many times they were started anew, which tells the system to do so.
-  fresh: i64 = 0
   full: bool = false
-  /// The function of the system that puts a glyph into its texture, or null.
-  put: Ptr<u8> = null
+  /// The functions of the system that draw a glyph, make both textures, and put a glyph there, and what they need. Null
+  /// if nothing is to be seen.
   draw: Ptr<u8> = null
-  scale: f64 = 1.0
+  renew: Ptr<u8> = null
+  put: Ptr<u8> = null
+  fonts: Ptr<u8> = null
+  gpu: Ptr<u8> = null
+  scale: f64 = 0.0
   /// How many glyphs the system drew, for measuring.
   drawn: i64 = 0
 }
 
-export function newPainter(draw: Ptr<u8>, put: Ptr<u8>): Painter {
-  return { spots: new Map(), shelves: [{ size: 1024 }, { size: 512 }], put: put, draw: draw };
+export function newPainter(): Painter {
+  return { spots: new Map(), shelves: [{ size: 1024 }, { size: 512 }] };
 }
 
 /// Paints the last tree. Returns whether anything looks different than before.
 export function paint(mut ui: Ui, mut painter: Painter): bool {
   ui.counts.paints += 1;
-  if (painter.scale != ui.scale) { painter.scale = ui.scale; painter.spots.clear(); restart(painter); }
+  if (painter.scale != ui.scale) { painter.scale = ui.scale; restart(painter); }
   for (let i = 0; i < 4; i++) {
     painter.quads.clear();
     painter.batches.clear();
@@ -85,8 +88,8 @@ export function paint(mut ui: Ui, mut painter: Painter): bool {
 
 function restart(mut painter: Painter) {
   painter.spots.clear();
-  painter.fresh += 1;
   for (let i = 0; i < painter.shelves.length; i++) painter.shelves[i] = { size: painter.shelves[i].size };
+  unsafe { if (painter.renew != null) amy_renew(painter.renew, painter.gpu, __address(painter)); }
 }
 
 function changed(mut painter: Painter): bool {
@@ -102,9 +105,7 @@ function changed(mut painter: Painter): bool {
 }
 
 function paintTree(mut ui: Ui, mut painter: Painter) {
-  const theme = ui.themes[0];
-  const nodes = ui.trees[1].nodes;
-  for (let i = 0; i < nodes.length; i++) {
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) {
     const node = ui.trees[1].nodes[i];
     const clip = ui.trees[1].clips[node.clip];
     // Whatever cannot be seen is left out, and with it everything inside, unless that can be elsewhere.
@@ -143,8 +144,10 @@ function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
   }
   const focused = ui.focus == node.id && node.id != 0;
   if (color >= 0 || node.border >= 0) {
-    const border = focused && node.role == Role.Input ? theme.focus : node.border;
-    box(painter, node.x, node.y, node.width, node.height, { color: color, border: border, thick: border < 0 ? 0.0 : node.borderWidth, radius: node.radius }, clip);
+    // An input shows by its border that it has the keyboard, also after a click.
+    const writing = focused && node.role == Role.Input;
+    const border = writing ? theme.focus : node.border;
+    box(painter, node.x, node.y, node.width, node.height, { color: color, border: border, thick: writing ? 2.0 : border < 0 ? 0.0 : node.borderWidth, radius: node.radius }, clip);
   }
   if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(painter, node, theme, clip);
   else if (node.role == Role.Slider) paintSlider(painter, node, theme, clip);
@@ -152,7 +155,7 @@ function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
     if (node.role == Role.Input) paintInput(ui, painter, node, theme, clip, focused);
     else letters(painter, ui.texts.items[node.paragraph], node.x + node.left, node.y + node.top, node.width - node.left - node.right, centers(ui, node), node.color, clip);
   } else if (node.shape == Shape.Canvas && node.marksTo > node.marksFrom) paintMarks(ui, painter, node, clip);
-  if (focused && ui.showFocus && ui.active) {
+  if (focused && ui.showFocus && ui.active && node.role != Role.Input) {
     box(painter, node.x - 3.0, node.y - 3.0, node.width + 6.0, node.height + 6.0, { border: theme.focus, thick: 2.0, radius: node.radius + 3.0 }, grown(clip, 3.0));
   }
 }
@@ -270,12 +273,13 @@ function find(mut painter: Painter, font: i64, id: i64, quarter: i64): Spot {
   let spot: Spot = { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, colored: false };
   unsafe {
     if (painter.put != null) {
-      const wanted: GlyphWanted = { font: font, id: id, quarter: quarter, scale: painter.scale };
+      const wanted: GlyphWanted = { font: font, id: id, quarter: quarter, scale: painter.scale, fonts: painter.fonts };
       amy_draw(painter.draw, __address(wanted), __address(picture));
       painter.drawn += 1;
       if (picture.width > 0) {
         spot = room(painter, picture);
         if (painter.full) return spot;
+        picture.gpu = painter.gpu;
         amy_put(painter.put, __address(picture), __address(spot));
       }
     }
@@ -325,8 +329,9 @@ function paintSlider(mut painter: Painter, node: Node, theme: Theme, clip: Clip)
   const width = node.width - 16.0;
   const at = node.x + 8.0 + width * max(0.0, min(1.0, node.value));
   box(painter, node.x, y - 2.0, node.width, 4.0, { color: mix(theme.border, theme.text, 0.1), radius: 2.0 }, clip);
-  box(painter, node.x, y - 2.0, at - node.x, 4.0, { color: theme.accent, radius: 2.0 }, clip);
-  box(painter, at - 8.0, y - 8.0, 16.0, 16.0, { color: theme.dark ? theme.text : theme.surface, border: mix(theme.border, theme.text, 0.3), thick: 1.0, radius: 8.0 }, clip);
+  box(painter, node.x, y - 2.0, at - node.x, 4.0, { color: node.disabled ? mix(theme.surface, theme.accent, 0.35) : theme.accent, radius: 2.0 }, clip);
+  const knob = theme.dark ? node.disabled ? mix(theme.surface, theme.text, 0.4) : theme.text : theme.surface;
+  box(painter, at - 8.0, y - 8.0, 16.0, 16.0, { color: knob, border: mix(theme.border, theme.text, node.disabled ? 0.0 : 0.3), thick: 1.0, radius: 8.0 }, clip);
 }
 
 function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, outer: Clip, focused: bool) {

@@ -17,7 +17,8 @@ const text = try readFile("notes.txt") catch ""
 print(`${text.length} bytes`)
 ```
 
-`export` makes a function, struct, enum or constant available to other files. Files cannot import each other in a
+`export` makes a function, struct, enum or constant available to other files. `export { area } from "./shapes"` passes on what
+another file has. Files cannot import each other in a
 circle. Only the entry file's top-level statements run. A file that is imported can only declare things.
 
 ## Types
@@ -1719,6 +1720,54 @@ of all sounds is cut off there. 32 can play; one more ends the oldest that does 
 device has 256 calls to catch up with. A sound is heard about 32 ms after `play`, and later if the device takes time.
 
 On Linux, building a program that calls `Audio.open` needs the package `libasound2-dev`, or `alsa-lib-devel` on Fedora.
+
+### Windows
+
+`"ui"` shows windows that a graphics processor draws:
+
+```ts
+import { button, row, text, window } from "ui"
+
+let count = 0
+try window("Counter") {
+  text(`Count: ${count}`)
+  row {
+    if (button("Add one")) count++
+    if (button("Reset")) count = 0
+  }
+}
+```
+
+The body describes what the window shows. It runs again whenever something happened: a press, a key, a new size. After a
+control has returned `true`, it runs once more before anything is drawn, so all of it shows the new values, and the
+control returns `false` again. While nothing happens, nothing runs. `window` returns when the window is closed, or throws
+what the body throws. The body is only borrowed until then.
+
+| | |
+| --- | --- |
+| `window(title, options) { }` | opens it; fails with `ENODEV` without a graphics processor, and with `ENOSYS` on Linux, for now |
+| `block(style) { }`, `row(style) { }` | put things below or beside each other. Both are as wide as there is room, and as high as what is in them; a row goes on below if it is full |
+| `scroll(style) { }` | a block that takes the height that is left, and scrolls |
+| `text`, `heading`, `separator`, `space` | show something |
+| `button(label)` | returns `true` once for each press, with the pointer or with Space or Enter |
+| `checkbox(label, mut on)`, `radio(label, mut value, choice)`, `slider(label, mut value, from, to)`, `input(mut text, hint, lines)` | change a variable, and return whether they did just now |
+| `key(value) { }` | says to which item of a list something belongs |
+| `look(theme)`, `themed(theme) { }`, `theme()` | change and read colors and sizes. Without them, a window looks as the system does: light, dark, or with high contrast |
+| `animate()`, `closeWindow()`, `graphics()` | runs the body again for the next picture; closes the window; names what draws |
+| `new Screen(width, height)` | shows a body without a window, for tests |
+
+**What stays the same.** A control is known by its place in the source, by the blocks around it, and by its number if that
+place is used several times. That is how the keyboard, the position of something that scrolls and the cursor of an input
+survive that the body runs again. In a list whose items change places, `key(item.id) { }` makes the identity of the item
+count instead of its number. If what has the keyboard is gone, Tab goes on from there.
+
+**Sizes** are in points, which are as large on every screen, and edges are where the points of the screen begin. A `Style`
+changes a block or control: `{ padding: 16, gap: 8, background: 0x202020 }`. Its text fields `color`, `size`, `bold` and `mono` also
+hold for what is inside.
+
+**The keyboard**: Tab and Shift-Tab go through everything that can be used, in the order of the body. Space presses when it
+is let go, and Enter at once. Whoever moves the pointer away before letting go, or presses Escape, has pressed nothing.
+Screen readers get the same parts, names and values, and can do the same.
 
 `"http"`: a server for HTTP/1.1.
 

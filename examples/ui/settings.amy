@@ -1,5 +1,5 @@
-//! A settings panel: groups inside of each other, and a row that is used several times.
-import { Align, block, button, checkbox, heading, input, radio, row, scroll, separator, slider, space, text, theme } from "ui"
+//! A settings panel: groups inside of each other, and a row that is used several times. `panel.amy` shows it.
+import { block, button, checkbox, dark, heading, input, light, look, radio, row, separator, slider, space, text, theme } from "ui"
 
 export struct Settings {
   name: string = "Ada"
@@ -31,6 +31,8 @@ function setting(name: string, hint: string, control: () => void) {
 }
 
 export function settings(mut state: Settings) {
+  if (state.look == 1) look(light())
+  if (state.look == 2) look(dark())
   heading("Settings")
   group("Profile") {
     setting("Name", "How others see you") { input(mut state.name, "Your name", 1, { width: 200 }) }

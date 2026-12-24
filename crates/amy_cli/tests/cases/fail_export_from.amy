@@ -1,0 +1,3 @@
+import { hidden } from "./lib/passes_on"
+//! 1: does not export `hidden`
+print(hidden())

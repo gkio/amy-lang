@@ -49,9 +49,23 @@ pub const MODULES: &[(&str, &str)] = &[
     ("ui", include_str!("ui.amy")),
     ("ui/edit", include_str!("ui/edit.amy")),
     ("ui/events", include_str!("ui/events.amy")),
+    #[cfg(target_os = "linux")]
+    ("ui/fonts", include_str!("ui/fonts.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/fonts", include_str!("ui/fonts.macos.amy")),
+    #[cfg(target_os = "linux")]
+    ("ui/gpu", include_str!("ui/gpu.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/gpu", include_str!("ui/gpu.macos.amy")),
     ("ui/layout", include_str!("ui/layout.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/objc", include_str!("ui/objc.macos.amy")),
     ("ui/paint", include_str!("ui/paint.amy")),
     ("ui/state", include_str!("ui/state.amy")),
+    #[cfg(target_os = "linux")]
+    ("ui/system", include_str!("ui/system.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/system", include_str!("ui/system.macos.amy")),
     ("ui/text", include_str!("ui/text.amy")),
     ("ui/theme", include_str!("ui/theme.amy")),
     ("ui/tree", include_str!("ui/tree.amy")),
