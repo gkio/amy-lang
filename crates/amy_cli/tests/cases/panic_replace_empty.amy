@@ -1,0 +1,5 @@
+// docs/core-audit.md: T24. There is no place in a text that an empty part marks.
+print("abc".replaceAll("b", ""))
+//= ac
+print("abc".replaceAll("", "-"))
+//! 4: cannot replace an empty string

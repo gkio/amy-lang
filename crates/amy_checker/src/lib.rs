@@ -38,6 +38,7 @@ use own::Used;
 use fail::CANNOT_FAIL;
 use whole::Need;
 use group::Work;
+use std::collections::hash_map;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -791,10 +792,8 @@ impl<'a> Checker<'a> {
                 self.errors.extend(result.err());
             }
         }
-        for id in extends..self.extends.len() {
-            let result = self.check_hidden(id);
-            self.errors.extend(result.err());
-        }
+        let result = self.check_hidden(extends);
+        self.errors.extend(result.err());
         for id in decls..self.decls.len() {
             self.check_limits(id);
             if self.is_abstract(id) {
@@ -838,18 +837,27 @@ impl<'a> Checker<'a> {
         first..self.decls.len()
     }
 
-    /// Reports the methods of an `extend` that nobody could call, because the type has others with their names.
-    fn check_hidden(&mut self, extend: usize) -> Res<()> {
-        let Group { decl, module, ref methods } = self.extends[extend];
-        if self.modules[module].standard {
+    /// Reports the methods of every `extend` from `first` on that nobody could call, because the type has others with their
+    /// names.
+    fn check_hidden(&mut self, first: usize) -> Res<()> {
+        let own: Vec<usize> = self.extends[first..].iter().filter(|e| !self.modules[e.module].standard).flat_map(|e| e.methods.clone()).collect();
+        if own.is_empty() {
             return Ok(());
         }
-        // Types that nothing else fits stand for the type parameters.
-        let any = std::iter::successors(Some(VOID), |t| Some(self.types.add(T::Ptr(*t)))).skip(1).take(decl.tparams.len()).collect::<Vec<_>>();
-        let env = decl.tparams.iter().map(|p| p.name).zip(any).collect();
-        for method in methods.clone() {
-            let Func { name, span, .. } = self.decls[method].func;
-            let found = self.within(module, Vec::clone(&env), |c| {
+        let mut count = Map::default();
+        for decl in self.decls.iter().filter(|decl| !matches!(decl.owner, Owner::None)) {
+            *count.entry(decl.func.name).or_insert(0) += 1;
+        }
+        for method in own {
+            let Decl { func: Func { name, span, .. }, module, owner, .. } = self.decls[method];
+            let Owner::Extend(decl) = owner else { unreachable!("these are methods of an `extend`") };
+            if count[name] == 1 {
+                continue;
+            }
+            // Types that nothing else fits stand for the type parameters.
+            let any = std::iter::successors(Some(VOID), |t| Some(self.types.add(T::Ptr(*t)))).skip(1).take(decl.tparams.len()).collect::<Vec<_>>();
+            let env = decl.tparams.iter().map(|p| p.name).zip(any).collect();
+            let found = self.within(module, env, |c| {
                 let ty = c.ty(decl.target)?;
                 c.find(ty, *name, *span)
             })?;
@@ -867,11 +875,9 @@ impl<'a> Checker<'a> {
     }
 
     fn define(&mut self, name: Name, item: Item, exported: bool, span: Span) {
-        let scope = &mut self.scopes[self.module];
-        if scope.contains_key(&name) {
-            self.errors.push(Diag::new(span, format!("`{name}` is already defined")));
-        } else {
-            scope.insert(name, Named { item, exported });
+        match self.scopes[self.module].entry(name) {
+            hash_map::Entry::Vacant(place) => _ = place.insert(Named { item, exported }),
+            hash_map::Entry::Occupied(_) => self.errors.push(Diag::new(span, format!("`{name}` is already defined"))),
         }
     }
 
@@ -971,8 +977,8 @@ impl<'a> Checker<'a> {
         let e = self.statement(stmt.span, |c| c.stmt_node(*stmt))?;
         self.require_new(0, outer)?;
         // Functions see what the file declares wherever that is written, so nothing else can have such a name.
-        for l in self.f.visible[outer..].to_vec() {
-            let Local { name, span, .. } = self.f.locals[l];
+        for i in outer..self.f.visible.len() {
+            let Local { name, span, .. } = self.f.locals[self.f.visible[i]];
             let other = self.scopes[self.module].get(&name);
             if other.is_some_and(|other| !matches!(other.item, Item::Const(id) if self.constants[id].span == stmt.span)) {
                 self.mistake(span, format!("`{name}` is already defined"))?;

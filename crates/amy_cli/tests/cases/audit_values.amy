@@ -1,4 +1,4 @@
-// docs/core-audit.md: V2, V12, V27, V31, V32. Values, operators and the order in which things happen.
+// docs/core-audit.md: V2, V12, V27, V31, V32, V33, C7. Values, operators and the order in which things happen.
 print(0xff + 0xFF + 0b1010 + 0o17 + 1_000_000)
 //= 1000535
 print(`${-7.5 % 2.0} ${7.5 % -2.0} ${5.0 % (0.0 / 0.0)}`)
@@ -9,6 +9,24 @@ const smallest: i8 = -128
 let running: i8 = -128
 print(`${-smallest} ${-running} ${smallest - 1}`)
 //= -128 -128 127
+
+let n: u8 = 200
+let steps = ""
+n += 100; steps += `${n} `
+n -= 45; steps += `${n} `
+n *= 3; steps += `${n} `
+n /= 2; steps += `${n} `
+n %= 100; steps += `${n} `
+n <<= 3; steps += `${n} `
+n >>= 2; steps += `${n} `
+n |= 65; steps += `${n} `
+n &= 71; steps += `${n} `
+n ^= 255; steps += `${n}`
+print(steps)
+//= 44 255 253 126 26 208 52 117 69 186
+function known(value: bool | null): string { return `${value ?? false || true} ${value ?? true && false}` }
+print(`${known(null)}, ${known(true)}, ${known(false)}`)
+//= true false, true true, false false
 
 const order: string[] = []
 const step = (name: string, value: i64): i64 => {

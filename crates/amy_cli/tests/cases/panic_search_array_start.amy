@@ -1,0 +1,6 @@
+// docs/core-audit.md: A13. A place before the start of an array is a mistake, unlike one after its end.
+const xs = [1, 2]
+print(xs.indexOf(1, 3))
+//= null
+print(xs.indexOf(1, -1))
+//! 5: Index -1 is outside

@@ -1,0 +1,6 @@
+// docs/core-audit.md: T18. A place before the start of a text is a mistake, unlike one after its end.
+print("abc".indexOf("a", 4))
+//= null
+const from = "ab".length - 3
+print("abc".indexOf("a", from))
+//! 5: slice out of bounds
