@@ -12,6 +12,9 @@ amy profile run program.amy -- arg1 "arg 2"      # compile, run once, overview w
 amy profile show latest --focus F1               # lines, callers, stacks and possible causes of the first finding
 amy profile run --collect memory program.amy     # every allocation, free, copy, and who held what at the peak
 amy profile run --collect counts program.amy     # exact calls and loop rounds; for short programs
+amy profile run --collect counters program.amy   # why the processor needs its cycles: wrong guesses, memory, code
+amy profile run --collect branches program.amy   # which lines have the wrong guesses; `misses` for the cache and the TLB
+amy profile run --collect kernel program.amy     # what the system does inside of calls such as `open`
 amy profile run --repeat 20 program.amy          # for what is slow now and then: shows the worst run, and how it differs
 amy profile build program.amy                    # what each step of compiling costs; never runs the program
 amy profile check old.amy new.amy -- arg1        # after a change: same output? faster? less work? what is slowest now?
@@ -36,8 +39,10 @@ What a finding says:
 
 - `metric`, `value`, `of`, `share`, `method`, `evidence`: facts. `hypothesis` and `or`: two explanations that fit. `check`: what tells them apart.
 - `requested_by`: the line of the program that asked. `via`: what it called. `done_in`: where the work was done.
+- `try`: what helps if the hypothesis is right.
 - `operation`: what it was for. `implicit-copy`, `implicit-drop` and `growth` are costs that no line of the program names.
-- `layer`: who could change it: `application`, `library` (Amy's), `generated` (by the compiler), `system`.
+- `layer`: who could change it: `application`, `library` (Amy's), `generated` (by the compiler), `system`, and with
+  `--collect kernel` also `kernel`.
 - Findings of one kind never overlap, so their shares add up to at most 1.
 - `saves_at_most`: how much shorter the run would be if this cost nothing. While several threads run, time is shared
   among them, so what runs next to others saves less than its `cpu_ms`.
@@ -70,6 +75,9 @@ are exact, so this also works on a busy computer.
 | --- | --- |
 | Which function, which line, called by whom? | `functions`, `lines`, `tree`; `--focus NAME` of a function has its callers |
 | Did the program compute, or wait? For what? | `metrics` of the overview (`user_cpu_ms`, `system_cpu_ms`, `idle_ms`, `queued_ms`), `waits` |
+| Why does computing take so long? | `useful`, `discarded`, `processing` and `delivery` after `--collect counters` |
+| Which line does the processor guess wrong, or wait for memory at? | `lines` and the findings after `--collect branches` or `--collect misses` |
+| Why does a call of the system take so long? | the findings after `--collect kernel`: `call`, and what is `inside` of it |
 | Do the threads share the work? | `threads`, `timeline` (`parallelism`); finding `uneven` |
 | Who holds the lock that others wait for? | finding `holding` |
 | What allocates, and is it kept, or gone at once? | `operations` after `--collect memory`: `temporary_allocations`, `peak_live_bytes`, `freed_elsewhere` |
@@ -111,6 +119,15 @@ memory, so a crash or a kill loses nothing.
   about 64 KiB of them, `memory` records all. Values of up to 1 KiB share blocks of 64 KiB in programs with one thread:
   `time` and `counts` leave that as it is and only see the blocks, `memory` gives each value a block of its own.
 - **Counts.** The compiler adds a counter to each function and loop. A run always gives the same numbers.
+- **From outside.** For `counters`, `branches`, `misses` and `kernel`, the program stops before its first statement
+  until somebody else watches it: Xcode's `xctrace` on a Mac, which may read the counters of the processor without the
+  rights of an administrator, and `perf_event_open(2)` on Linux. The profiler does nothing inside of the program then, so
+  only the program is counted. The counters are for what is outside of the kernel. `xctrace` counts for each
+  millisecond, and one with more cycles weighs more. For `branches` and `misses`, the processor stops at one in about
+  10,000 of these events and says which instruction it was. All of them are counted, so numbers of places are estimates
+  and sums are exact. `kernel` has a sample for each millisecond of work, with the functions of the kernel. The
+  recording of `xctrace`, of 10 MB and more, is deleted at once. On a Mac, the counters are there once for the whole
+  computer: a second `amy profile` waits for the first, but while Instruments has them, there is no answer.
 - **Build.** The steps of the compiler are timed in place. What clang does comes from its own `-ftime-trace`.
 
 These interfere, so each run has one of them.
@@ -123,8 +140,18 @@ These interfere, so each run has one of them.
   what ran only with the large input.
 - LLVM merges and moves instructions, so a line can carry the cost of its neighbours.
 - Fewer than 30 samples (30 ms of work) give no ranking but `unresolved`. Use `--collect counts` or more input.
-- Calls inside the system's own libraries are not seen, nor cache misses and wrong guesses of branches: without the
-  rights of an administrator, macOS does not count them and containers rarely may.
+- Calls that the system's own libraries make themselves are only seen with `--collect kernel`, which names many functions of
+  the kernel, but not all: `(unnamed)`.
+- On a Mac, `counters`, `branches`, `misses` and `kernel` need Xcode; the command line tools are not enough. They take
+  about 6 seconds more than the program, and longer for long ones. If they cannot work, the answer says why and has no
+  numbers. `help this_system` says it before.
+- On a Mac, `branches` and `misses` do not know who called a function. One of the library or the system stands alone
+  there, unless it was built into its caller.
+- On Linux, these four need the right to use `perf_event_open(2)`, which containers often do not give: the capability `PERFMON`
+  and a seccomp profile with that call. `kernel` also needs the names in `/proc/kallsyms`, for which the capability `SYSLOG`
+  can be necessary. Virtual machines often have no counters. `counters` needs a processor of Intel with `topdown-retiring`
+  in `/sys/bus/event_source/devices/cpu/events`. So far, only `kernel` has run on Linux, on Arm; the other three have been
+  tested without real counters. A place can be some instructions after the one that did it.
 - Who woke whom is not recorded. `waits` says where a thread waited, `holding` who kept a lock.
   Of the time that several wait, each place that gives the lock back answers for the part since the last one did.
 - A program can have any number of threads, but no more than 256 rows: later threads go on with the rows of ended ones.

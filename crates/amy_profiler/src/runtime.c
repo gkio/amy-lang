@@ -120,6 +120,7 @@ enum { TAKEN = 1, MAX_THREADS = 256, MAX_STACKS = 1 << 15, MAX_ADDRESSES = 1 << 
 // The register that holds where a function returns to is not always in use. This marks an address from it.
 #define MAYBE (1ull << 63)
 #define WHOLE 256
+#define MAGIC_NUMBER 0x31464f5250594d41ull // "AMYPROF1"
 // Addresses have 48 bits. Above, processors of Arm can keep signatures.
 #define ADDRESS 0xffffffffffff
 
@@ -169,6 +170,9 @@ static atomic_int over;
 static pthread_t looker; // The thread that looks at the others, or 0.
 static pid_t parent; // Whoever asked for this. Without it, nobody would stop the program.
 static u64 rate; // Bytes from one recorded allocation to the next, or 0 to record all.
+// The file, while someone looks from outside, see `outside.rs`. Then `file` is NULL, so nothing here does more than to
+// pass calls on: what it did would be counted as well.
+static struct File *held;
 
 static u64 now(void) {
 #ifdef __APPLE__
@@ -1163,7 +1167,7 @@ static struct {
   u64 size;
 } counters;
 static void forked(void) {
-  file = NULL, looker = 0;
+  file = held = NULL, looker = 0;
 #ifndef __APPLE__
   timer = -1; // It has none, and one that it makes can get the same number.
 #endif
@@ -1171,13 +1175,14 @@ static void forked(void) {
 }
 
 void amy_profile_begin(void *main, void *counts, u64 counts_size) {
-  const char *path = getenv("AMY_PROFILE"), *every = getenv("AMY_PROFILE_RATE");
+  const char *path = getenv("AMY_PROFILE"), *every = getenv("AMY_PROFILE_RATE"), *hold = getenv("AMY_PROFILE_HOLD");
   if (!path) return;
   int target = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   rate = every ? strtoull(every, NULL, 10) : 0;
   // The program and what it starts should not see these.
   unsetenv("AMY_PROFILE");
   unsetenv("AMY_PROFILE_RATE");
+  unsetenv("AMY_PROFILE_HOLD");
   parent = getppid();
   u64 size = (sizeof(struct File) + PAGE - 1) / PAGE * PAGE;
   if (target < 0 || ftruncate(target, size + counts_size)) return;
@@ -1203,6 +1208,15 @@ void amy_profile_begin(void *main, void *counts, u64 counts_size) {
   // From the first function here to the last. Clang puts static ones after the first that uses them.
   atomic_store(&file->header[OWN_CODE], (u64)OWN(malloc));
   atomic_store(&file->header[OWN_CODE_END], (u64)OWN(_exit) + 64);
+  if (hold) {
+    held = file, file = NULL;
+    pthread_atfork(NULL, NULL, forked);
+    // Whoever looks from outside is not ready yet, and says when to go on.
+    raise(SIGSTOP);
+    atomic_store(&held->header[BEGIN], now());
+    atomic_store(&held->header[MAGIC], MAGIC_NUMBER);
+    return;
+  }
   mine();
   atomic_store(&file->header[BEGIN], now());
   pthread_atfork(NULL, NULL, forked);
@@ -1212,10 +1226,11 @@ void amy_profile_begin(void *main, void *counts, u64 counts_size) {
   pthread_sigmask(SIG_SETMASK, &all, &before);
   start_looking();
   pthread_sigmask(SIG_SETMASK, &before, NULL);
-  atomic_store(&file->header[MAGIC], 0x31464f5250594d41ull); // "AMYPROF1"
+  atomic_store(&file->header[MAGIC], MAGIC_NUMBER);
 }
 
 void amy_profile_end(void) {
+  if (held) atomic_store(&held->header[END], now());
   if (!file || atomic_exchange(&over, 1)) return;
   u64 *me = mine();
   thread_ended(me);

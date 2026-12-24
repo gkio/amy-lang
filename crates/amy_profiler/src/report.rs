@@ -1,13 +1,13 @@
 //! Puts a run into words: the recording that is kept, and the overview of it.
 use super::collect::{Built, Collect, Effort, Output, Ran};
 use super::dwarf::Places;
-use super::help::{OVERVIEW, SCHEMA};
+use super::help::{OVERVIEW, SCHEMA, UNUSED};
 use super::object::Image;
 use super::raw::{Moment, Raw};
 use super::recording::{Cost, Recording, ms, resolve, whole};
 use super::system::{self, Ending};
 use super::tables::{ENOUGH, rounded};
-use super::{Failure, store};
+use super::{Failure, outside, store};
 use amy_driver::cache;
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -37,6 +37,35 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
     let process = used.elapsed.unwrap_or(0);
     let (mut lost, mut queued) = (false, used.queued);
     match (&ran.raw, &known) {
+        (Some(raw), Some((image, places))) if ran.seen.is_some() => {
+            (frames, stacks, _) = resolve(raw, image, linked.as_ref(), places);
+            put("elapsed_ms", ms(raw.end.map_or(process, |end| end.saturating_sub(raw.begin))));
+            for (name, time) in [("cpu_ms", used.user + used.system), ("user_cpu_ms", used.user), ("system_cpu_ms", used.system)] {
+                put(name, ms(time));
+            }
+            // One sample is a millisecond, so there is something wrong if a program works for so many and has none.
+            if run.collect == Collect::Kernel && stacks.is_empty() && used.user + used.system > ENOUGH * 1_000_000 {
+                lost = true;
+                spots.push(json!({ "what": "no-samples", "fact": "the program was at work, but nobody saw it; another program can be in the way, such as Instruments" }));
+            }
+            for (name, count) in [("voluntary_switches", used.switches[0]), ("involuntary_switches", used.switches[1]), ("page_faults", used.faults[0]), ("disk_page_faults", used.faults[1])] {
+                put(name, whole(count));
+            }
+            match &ran.seen {
+                Some(Ok(seen)) => seen.totals.iter().for_each(|(name, number)| put(name, if number.fract() == 0.0 && *number > 1.0 { whole(*number as u64) } else { json!(rounded(*number)) })),
+                Some(Err(why)) => {
+                    lost = true;
+                    spots.push(json!({ "what": "no-counters", "fact": why }));
+                }
+                None => {}
+            }
+            if run.collect != Collect::Counters {
+                put("samples", whole(stacks.iter().map(|row| row.cost.get("samples")).sum()));
+            }
+            if raw.end.is_none() {
+                spots.push(stopped());
+            }
+        }
         (Some(raw), Some((image, places))) => {
             let own;
             (frames, stacks, own) = resolve(raw, image, linked.as_ref(), places);
@@ -126,7 +155,7 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
                 spots.push(json!({ "what": "no-samples", "fact": "the program could not be sampled; counts are complete" }));
             }
             if raw.end.is_none() {
-                spots.push(json!({ "what": "stopped", "fact": "the program did not come to its end; all until then is here" }));
+                spots.push(stopped());
             }
             let own = raw.own_cpu + own;
             if run.collect == Collect::Time && own * 10 > cpu && own > 5_000_000 {
@@ -207,6 +236,10 @@ pub fn recording(run: &Run, built: &Built, ran: &Ran) -> Result<Recording, Failu
     Ok(Recording { info, frames, stacks })
 }
 
+fn stopped() -> Value {
+    json!({ "what": "stopped", "fact": "the program did not come to its end; all until then is here" })
+}
+
 /// What happened between two moments, for each two that follow each other.
 fn timeline(raw: &Raw) -> Vec<Value> {
     let start = Moment { when: raw.begin, ..Moment::default() };
@@ -257,7 +290,7 @@ pub fn overview(recording: &Recording, amy: &str) -> Value {
     let mut said = Value::Object(said);
     // None of anything is not worth the room.
     if let Some(metrics) = said["metrics"].as_object_mut() {
-        let always = ["elapsed_ms", "cpu_ms", "samples", "allocations", "live_at_exit_bytes"];
+        let always = ["elapsed_ms", "cpu_ms", "samples", "allocations", "live_at_exit_bytes", "useful", "discarded", "processing", "delivery", "wrong_guesses", "load_misses", "store_misses", "tlb_misses"];
         metrics.retain(|name, value| always.contains(&&**name) || *value != json!(0) && *value != json!(0.0));
     }
     if info["kind"] == "run" && info["collect"] == "time" && recording.total().get("samples") >= ENOUGH {
@@ -355,7 +388,7 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
         next.push(json!({ "why": format!("{why} {id}"), "argv": [amy, "profile", "show", run, "--focus", id], "runs_program": false }));
     }
     let few = |spot: &Value| spot["what"] == "few-samples";
-    if repeated.is_null() && (kind("unresolved") || info["blind_spots"].as_array().is_some_and(|spots| spots.iter().any(few))) {
+    if text("collect") == "time" && repeated.is_null() && (kind("unresolved") || info["blind_spots"].as_array().is_some_and(|spots| spots.iter().any(few))) {
         next.push(json!({ "why": format!("more samples, and whether it is always the same; only if it can run many times{again}"), "argv": [amy, "profile", "run", "--repeat", "20", program], "runs_program": true }));
     }
     let mut collect = |why: String, what: &str| next.push(json!({ "why": why + again, "argv": [amy, "profile", "run", "--collect", what, program], "runs_program": true }));
@@ -368,11 +401,25 @@ fn next(recording: &Recording, findings: &[Value], amy: &str) -> Value {
             if !leading || kind("unresolved") {
                 collect("exact number of calls and loop rounds".into(), "counts");
             }
+            let computes = findings.iter().find(|f| f["kind"] == "cpu").is_some_and(|f| f["operation"] == "compute");
+            if computes && outside::missing(Collect::Counters).is_none() {
+                collect("why the processor needs so many cycles: wrong guesses, memory, or code".into(), "counters");
+            }
+            let metric = |name: &str| info["metrics"][name].as_f64().unwrap_or(0.0);
+            if kind("cpu") && metric("system_cpu_ms") > 0.3 * metric("cpu_ms") && outside::missing(Collect::Kernel).is_none() {
+                collect("what the system does inside of the calls".into(), "kernel");
+            }
             if kind("unresolved") && !kind("build") {
                 next.push(compile);
             }
         }
-        "memory" | "counts" => collect("what this costs in time".into(), "time"),
+        "counters" => {
+            if let Some(what) = findings.iter().find_map(|finding| UNUSED.iter().find(|unused| finding["kind"] == unused.name)?.lines) {
+                collect("which lines that is".into(), what);
+            }
+            collect("which functions the time goes to".into(), "time");
+        }
+        "memory" | "counts" | "branches" | "misses" | "kernel" => collect("what this costs in time".into(), "time"),
         _ if info["kind"] == "build" => {
             next.push(json!({ "why": "the slowest files, functions and passes", "argv": [amy, "profile", "show", run, "--focus", "compiled"], "runs_program": false }));
             next.push(json!({ "why": "what the program itself costs", "argv": [amy, "profile", "run", program], "runs_program": true }));

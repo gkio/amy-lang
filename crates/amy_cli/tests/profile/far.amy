@@ -1,0 +1,7 @@
+// Each number says where the next one is, far away from it.
+const size = 8388608
+let next: i64[] = []
+for (let i = 0; i < size; i++) next.push((i * 5 + 4194301) % size)
+let at = 0
+for (let i = 0; i < 10000000; i++) at = next[at]
+print(at)

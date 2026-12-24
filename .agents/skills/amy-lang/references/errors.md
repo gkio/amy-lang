@@ -1,0 +1,117 @@
+# Messages of the compiler and what to do
+
+[Ownership](#ownership) · [Null and types](#null-and-types) · [Errors and `try`](#errors-and-try) ·
+[Functions](#functions) · [Tasks](#tasks) · [Names and syntax](#names-and-syntax) · [While running](#while-running)
+
+A message has the place, the line, and often a second place that explains it ("it was moved here", "this still borrows
+it"). Read that one first. `(in ... with T = P)` means that a generic function does not fit the type you gave it. Fix the
+first message, run again. `...` stands for a name or a type here.
+
+## Ownership
+
+| Message | Do |
+| --- | --- |
+| `` `x` no longer has a value here`` | it was moved by `let b = x`, `push(x)`, a field, `return` or an `own` parameter. Use it before that, borrow with `const b = x`, or give away a copy |
+| `` `x` only borrows its value; declare the parameter `own` to take it over`` | you store or return a parameter. Write `own x`, or return a copy; to only lend it on, use the result type `ref T` |
+| `` `x` only borrows its value; declare it with `let` to take it over`` | `x` stands for an item of something else: store a copy, or take the item out with `pop()` |
+| `this value is part of a larger one and cannot be moved out of it` | `let x = xs[0]`, `filter` on structs, `return this.items`. Use `const x = xs[0]`, or copy the fields into a new struct |
+| `this value is borrowed and cannot be moved` | the same for what `slice`, `find`, `at`, `get` return: copy it with `.map(x => x)`, or shorten the array itself with `pop()` |
+| `cannot change ... here` + `this still borrows it` | a `const` into it is used further down. Move that use up, keep an index, or copy the value |
+| `cannot use ... here` | something that changes it is still in use: a `mut` variable, an arrow function or a task |
+| `cannot change a borrowed value` | an item of a slice. Keep an index into the array |
+| `... is moved inside a loop` | make the value inside the loop, or copy it in each round |
+| `... is passed twice, and the function changes it` | pass a copy as one of them |
+| `this method only borrows this` | you give away a field of `this`. Declare the method `own`, or return a copy |
+| `... ends with this function, so a borrow of it cannot be returned` | return the value itself: remove `ref` |
+| `this value would be freed before it is used; store it in a variable first` | give the temporary text or array a name with `const` |
+
+## Null and types
+
+| Message | Do |
+| --- | --- |
+| `this may be null; compare it with null first` | `if (x == null) return ...` before, or `x ?? other` |
+| `this may be null; store it in a const, and compare it with null first` | it is a field, an item or a call: `const next = node.next`. |
+| `this can be ... or ...; find out which` | `switch (x) { case Circle: ... }` or `x instanceof Circle`, on a variable |
+| `string is never null` | remove the comparison; for text that may be missing, the type is `string \| null` |
+| `expected i64, found f64`, `expected integer, found f64` | `n as f64`, or write the literal as `2.0` |
+| `expected i32, found i64; convert it with as` | `x as i32` keeps the low bits |
+| `expected bool, found ...` | compare: `n != 0`, `text != ""`, `x != null` |
+| `cannot tell which struct this is` | `const p: P = { ... }` or `{ ... } as P` |
+| `cannot infer T`, `x needs a type` | `const xs: i64[] = []`, `let x: string \| null = null` |
+| `P has no method format` | `print` of a struct or a function: add `format(mut out: string)`, or print `inspect(p)` from `"log"` |
+| `this operator does not apply to ...` | no `<` for `bool`, arrays and structs; no `==` for functions and types of the library such as `Map`: compare parts |
+| `nothing in ... has exactly these fields` | the object fits no member of the `type`: check the names, or add `as Member` |
+| `this switch has no case for ...` | add it, or a `default` |
+| `... contains itself, so it would have infinite size` | put `T \| null` or an array in between |
+
+## Errors and `try`
+
+| Message | Do |
+| --- | --- |
+| `` `f` can fail; write `try` before the expression`` | `try f()`, `try f() catch other`, or put the statements into `try { } catch (e) { }` |
+| `` `try` goes before the whole expression`` | `try -f(x)`, `const n = try a() + b()` |
+| `` nothing here can fail; remove `try` `` | remove it. Panics, such as an index out of bounds, cannot be caught |
+| `` `f` can fail, so it needs `throws` after its return type`` | `export function f(): i64 throws { ... }` |
+| `an error cannot leave a function that is passed on; handle it in there` | `map`, `forEach` and the like: use a `for` loop, or `try ... catch` inside. Tests, tasks and handlers of a server may fail |
+| `expected Error, found string` | `throw new Error("message", "CODE")` |
+
+## Functions
+
+| Message | Do |
+| --- | --- |
+| `` the function changes this argument; pass it as `mut` `` | `f(mut x)` |
+| `` `f` changes `x`, and others can call it, so it has to say so`` | exported functions and methods: `mut x: T`, or `mut method()` |
+| `` cannot change `x`; declare it with `let` `` | for a parameter: `let y = x`, or `mut x: T` if the caller should see it |
+| `` `x` is not defined here: it is no constant`` | functions do not see variables of the top level: pass it |
+| `` `f` calls itself, so it needs an explicit return type`` | add it. An arrow function cannot call itself: use `function` |
+| `... must return ... on every path` | a `return` at the end, or `panic("...")` where it cannot come |
+| `` `slice` takes 2 arguments, but 1 were given`` | `s.slice(from, s.length)` |
+| `` `x` would hold no value`` | `sort`, `push` and `reserve` return nothing |
+| `this function is kept, so it cannot change ...` | put what changes into a struct with a `mut` method |
+| `cannot change ...: the function here has its own copy` | the function was made before the change: make it after that, or pass the value as a parameter |
+| `expected (integer, i64) => unknown, found (i64) => i64` | `xs.map(f)` with `f` in a variable: `xs.map(x => f(x))` |
+| `... is private to the module that declares it` | names with `_`. A struct with such a field needs a function in its own file that makes it |
+
+## Tasks
+
+| Message | Do |
+| --- | --- |
+| `... cannot change here, because several threads run this function at once` | return a value and combine the results, or put it into a `Mutex` or an `Atomic` from `"shared"` |
+| `this task can go on after the end of ...` | pass the value as the argument: `group.task(own => f(own), value)` |
+| `cannot use ... here` + `this task can still change it` | `join` the task first, or end the block of the group |
+| `a group needs a block to end with`, `a group stays in the block that made it` | `const group = new Group()` where it is used, never as a parameter or field |
+| `` this gives it a mutex, a connection or an end of a channel; use `task` or `thread` `` | `run` and `parallelMap` are for work that never waits |
+
+## Names and syntax
+
+| Message | Do |
+| --- | --- |
+| `string has no method ...`, `i64[] has no method ...` | it does not exist: see [library.md](library.md) |
+| `there is no standard module ...` | names are short: `"fs"`, `"process"`, `"http"`, not `"node:fs"` or `"std/fs"` |
+| `expected ; or a new line, found ...` | a keyword that does not exist, such as `class`, `async`, `var` |
+| `expected a name, found {` | `type P = { ... }`, which is `struct P { ... }`, or a pattern as a parameter: take the value apart inside |
+| `expected an expression, found ...` | spread, a regular expression, `function` or `if` as a value |
+| `only the file being run can have top-level statements` | move the statements out of the imported file |
+| `cannot loop over string` | `for (const byte of text.bytes())`, or an index |
+| `... is an extern function; call it inside unsafe { }` | [unsafe.md](unsafe.md) |
+
+## While running
+
+```text
+error Index 3 is outside an array of length 3
+  src/scores.amy:8:10
+  8 │ return scores[index];
+    │        ^^^^^^^^^^^^^
+  at scoreAt  src/scores.amy:8:10
+  at main     main.amy:4:7
+```
+
+| What happens | Why |
+| --- | --- |
+| status 101 | a panic: an index or slice out of bounds, division by zero, `panic()`. The place at the top is in your code |
+| status 1 with a message | an error that nobody handled, or a program that does not compile |
+| `Segmentation fault`, status 139, or nothing at all | recursion without an end or too deep, or a mistake in `unsafe`: run it with `--sanitize` |
+| it hangs | tasks that wait for each other, or a [sender that still exists](concurrency.md#traps) |
+
+If a program that has no `unsafe` crashes in another way, or the compiler itself stops, it is a bug in Amy: make the program
+as small as you can and report it at https://github.com/gkio/amy-lang/issues, after asking the person you work for.

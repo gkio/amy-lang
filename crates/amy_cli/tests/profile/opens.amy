@@ -1,0 +1,10 @@
+// Opens the same small file again and again, which is nearly all work of the system.
+import { readFile } from "fs"
+import { args } from "process"
+function load(path: string): i64 {
+  const text = try readFile(path) catch panic("cannot read it")
+  return text.length
+}
+let total = 0
+for (let i = 0; i < 100000; i++) total += load(args()[0])
+print(total)

@@ -1,6 +1,9 @@
 //! What `amy profile` asks the system, without a library for it. Everything unsafe of it is here.
+#[cfg(target_os = "linux")]
+pub mod events;
+
 #[cfg(target_os = "macos")]
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, c_char};
 use std::ffi::{c_int, c_long, c_void};
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
@@ -59,6 +62,9 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn proc_pid_rusage(process: c_int, flavor: c_int, information: *mut u64) -> c_int;
     fn mach_timebase_info(base: *mut [u32; 2]) -> c_int;
+    fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
+    fn notify_check(token: c_int, came: *mut c_int) -> u32;
+    fn notify_cancel(token: c_int) -> u32;
     fn dladdr(address: *const c_void, found: *mut Found) -> c_int;
 }
 
@@ -96,20 +102,36 @@ pub struct Used {
 }
 
 const WAIT_FOR_EXIT: c_int = 4;
+const WAIT_FOR_STOP: c_int = if cfg!(target_os = "macos") { 8 } else { 2 };
 const LEAVE_IT: c_int = if cfg!(target_os = "macos") { 0x20 } else { 0x0100_0000 };
+/// The signal that lets a stopped process go on.
+pub const GO_ON: i32 = if cfg!(target_os = "macos") { 19 } else { 18 };
+
+/// Waits until one of `events` happens to a process and leaves that for others to see. Says what it was: `CLD_STOPPED` is
+/// 5.
+fn wait_for(process: u32, events: c_int) -> i32 {
+    let mut information = [0u32; 64];
+    // SAFETY: `siginfo_t` has at most 128 bytes, and there are 256.
+    while unsafe { waitid(1, process, information.as_mut_ptr().cast(), events | LEAVE_IT) } != 0 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+    // After two other numbers on both systems.
+    information[2] as i32
+}
+
+/// Waits until a process stops itself. `false` if it ended instead.
+pub fn stopped(child: &Child) -> bool {
+    wait_for(child.id(), WAIT_FOR_EXIT | WAIT_FOR_STOP) == 5
+}
 
 /// Tells when a process has ended, which leaves it there for `collect`.
 pub fn ended(child: &Child) -> Receiver<()> {
     let process = child.id();
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut information = [0u64; 32];
-        // SAFETY: `siginfo_t` has at most 128 bytes, and there are 256.
-        while unsafe { waitid(1, process, information.as_mut_ptr().cast(), WAIT_FOR_EXIT | LEAVE_IT) } != 0 {
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                break;
-            }
-        }
+        wait_for(process, WAIT_FOR_EXIT);
         // Nobody listens if this program is about to end.
         let _ = tell.send(());
     });
@@ -205,6 +227,38 @@ pub fn name_of(address: u64) -> Option<String> {
         // The rest is somebody's own, and stands where it does by chance.
         let shared = file.starts_with("/usr/lib/") || file.starts_with("/System/");
         shared.then(|| CStr::from_ptr(found.name).to_string_lossy().into_owned())
+    }
+}
+
+/// Something that another program can tell all others about.
+#[cfg(target_os = "macos")]
+pub struct Notice(c_int);
+
+#[cfg(target_os = "macos")]
+impl Notice {
+    pub fn of(name: &str) -> Option<Notice> {
+        let (name, mut token) = (CString::new(name).ok()?, 0);
+        // SAFETY: the name ends with a 0, and the token is a number that the function writes.
+        let known = unsafe { notify_register_check(name.as_ptr(), &mut token) } == 0;
+        let notice = known.then_some(Notice(token))?;
+        // The first question is always answered with yes.
+        notice.came();
+        Some(notice)
+    }
+
+    /// Whether it was told since the last time that someone asked.
+    pub fn came(&self) -> bool {
+        let mut came = 0;
+        // SAFETY: the token is one that `notify_register_check` gave.
+        unsafe { notify_check(self.0, &mut came) == 0 && came != 0 }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Notice {
+    fn drop(&mut self) {
+        // SAFETY: as in `came`, and nobody uses it after this.
+        unsafe { notify_cancel(self.0) };
     }
 }
 

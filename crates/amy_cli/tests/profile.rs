@@ -92,6 +92,10 @@ fn finds_the_caller_that_is_expensive() {
 #[test]
 #[cfg(target_os = "linux")]
 fn each_thread_has_a_timer() {
+    // Only kernels with CHECKPOINT_RESTORE have it. That of Docker on a Mac has not.
+    if !Path::new("/proc/self/timers").exists() {
+        return eprintln!("skipped: this kernel does not list the timers of a process");
+    }
     let amy = Profiler::new("timers");
     let program = amy.0.join("timers.amy");
     let code = r#"import { readFile } from "fs"
@@ -418,38 +422,49 @@ fn explains_every_name_it_uses() {
     }
     assert_eq!(amy.ask(&["help", "peak_live_bytes"]).0["metrics"]["peak_live_bytes"], help["metrics"]["peak_live_bytes"]);
     assert_eq!(amy.ask(&["help", "nonsense"]).1, 2);
-    let known: HashSet<&str> = help["metrics"].as_object().unwrap().keys().map(String::as_str).collect();
     // What is written for people has the same names.
     let written = include_str!("../../../docs/profiler.md").split('`').skip(1).step_by(2).filter(|name| name.contains('_') && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
     let all = help.to_string();
     written.for_each(|name| assert!(all.contains(&format!("\"{name}\"")) || ["requested_by", "done_in"].contains(&name), "{name} is only in the documentation"));
+    let mut from_outside = HashSet::new();
     let programs = [&["run", "tests/profile/memory.amy"][..], &["run", "--collect", "memory", "tests/profile/copies.amy"], &["run", "--collect", "counts", "tests/profile/callers.amy"], &["run", "tests/profile/threads.amy"], &["run", "tests/profile/holding.amy"], &["run", "--repeat", "3", "tests/profile/uneven.amy"], &["build", "tests/profile/words.amy"]];
     for args in programs {
         let (run, _) = amy.ask(args);
-        assert!(run.to_string().len() <= help["limits"]["overview_bytes"].as_u64().unwrap() as usize);
-        for name in run["metrics"].as_object().unwrap().keys() {
-            assert!(known.contains(name.as_str()), "{name} has no meaning");
-        }
-        for table in help["tables"].as_object().unwrap().keys() {
-            for row in amy.rows(&run, table) {
-                let names = row.as_object().unwrap().iter().filter(|(_, value)| value.is_number()).map(|(name, _)| name);
-                names.for_each(|name| assert!(known.contains(name.as_str()) || name.ends_with("_share"), "{name} in {table} has no meaning"));
-            }
-        }
-        for finding in run["findings"].as_array().unwrap() {
-            assert!(help["findings"].get(finding["kind"].as_str().unwrap()).is_some());
-            assert!(finding["operation"].is_null() || help["operations"].get(finding["operation"].as_str().unwrap()).is_some());
-            for id in finding["evidence"].as_array().into_iter().flatten() {
-                let (said, status) = amy.ask(&["show", run["run"].as_str().unwrap(), "--focus", id.as_str().unwrap()]);
-                assert_eq!((&said["row"]["id"], status), (id, 0), "{said}");
-            }
-        }
+        all_is_explained(&amy, &help, &run);
         // What it proposes works as it is.
         for next in run["next"].as_array().unwrap() {
             let argv: Vec<&str> = next["argv"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
             assert_eq!(argv[..2], [env!("CARGO_BIN_EXE_amy"), "profile"]);
+            // Not every computer lets its processor count. It takes long, so once is enough.
+            if let Some(what) = argv.iter().find(|arg| ["counters", "branches", "misses", "kernel"].contains(arg)) {
+                assert!(!from_outside.insert(what.to_string()) || [0, 1, 13].contains(&amy.ask(&argv[2..]).1), "{next}");
+                continue;
+            }
             // What was slower the second time is an answer, too.
             assert!([0, 30].contains(&amy.ask(&argv[2..]).1), "{next}");
+        }
+    }
+}
+
+/// Nothing is in the overview or a table of a run that `help` does not know, and each row that proves something is there.
+fn all_is_explained(amy: &Profiler, help: &Value, run: &Value) {
+    let known = help["metrics"].as_object().unwrap();
+    assert!(run.to_string().len() <= help["limits"]["overview_bytes"].as_u64().unwrap() as usize);
+    for name in run["metrics"].as_object().unwrap().keys() {
+        assert!(known.contains_key(name), "{name} has no meaning");
+    }
+    for table in help["tables"].as_object().unwrap().keys() {
+        for row in amy.rows(run, table) {
+            let names = row.as_object().unwrap().iter().filter(|(_, value)| value.is_number()).map(|(name, _)| name);
+            names.for_each(|name| assert!(known.contains_key(name) || name.ends_with("_share"), "{name} in {table} has no meaning"));
+        }
+    }
+    for finding in run["findings"].as_array().unwrap() {
+        assert!(help["findings"].get(finding["kind"].as_str().unwrap()).is_some(), "{finding}");
+        assert!(finding["operation"].is_null() || help["operations"].get(finding["operation"].as_str().unwrap()).is_some());
+        for id in finding["evidence"].as_array().into_iter().flatten() {
+            let (said, status) = amy.ask(&["show", run["run"].as_str().unwrap(), "--focus", id.as_str().unwrap()]);
+            assert_eq!((&said["row"]["id"], status), (id, 0), "{said}");
         }
     }
 }
@@ -866,4 +881,81 @@ fn checks_a_change() {
     assert_eq!((said["verdict"].as_str(), said["runs_each"].as_u64(), status), (Some("unchanged"), Some(0), 0), "{said}");
     assert!(said["meaning"].as_str().unwrap().contains("the same code"), "{said}");
     assert_eq!(amy.ask(&["check", "/bin/ls", old]).1, 2);
+}
+
+/// Runs a program and has the processor counted, which not every computer can do. Then the answer has to say so and have
+/// no numbers, and there is nothing to test.
+fn counted(amy: &Profiler, args: &[&str]) -> Option<Value> {
+    let (said, status) = amy.ask(&[&["run", "--collect"], args].concat());
+    if (said["status"].as_str(), status) == (Some("ok"), 0) {
+        all_is_explained(amy, &amy.ask(&["help", "all"]).0, &said);
+        return Some(said);
+    }
+    let spot = |spot: &&Value| ["no-counters", "no-samples"].contains(&spot["what"].as_str().unwrap());
+    let why = if status == 13 { said["blind_spots"].as_array().unwrap().iter().find(spot).and_then(|spot| spot["fact"].as_str()) } else { said["message"].as_str() };
+    assert!([1, 13].contains(&status) && why.is_some_and(|why| !why.is_empty()), "{said}");
+    for name in ["useful", "discarded", "processing", "delivery", "wrong_guesses", "load_misses", "store_misses", "tlb_misses"] {
+        assert!(said["metrics"][name].is_null(), "{said}");
+    }
+    eprintln!("skipped: {}", why.unwrap());
+    None
+}
+
+/// Both runs do about the same, but with `r`, nothing says where the next word ends.
+#[test]
+fn says_why_the_processor_needs_its_cycles() {
+    let amy = Profiler::new("counters");
+    let Some(regular) = counted(&amy, &["counters", "tests/profile/guesses.amy"]) else { return };
+    let random = counted(&amy, &["counters", "tests/profile/guesses.amy", "--", "r"]).unwrap();
+    let discarded = |run: &Value| run["metrics"]["discarded"].as_f64().unwrap();
+    assert!(discarded(&regular) < 0.05 && discarded(&random) > 0.25, "{regular} {random}");
+    let first = finding(&random, "discarded");
+    assert!(first["id"] == "F1" && first["try"].as_str().unwrap().contains("without branches"), "{random}");
+    assert!(regular["findings"].as_array().unwrap().iter().all(|finding| finding["kind"] != "discarded"), "{regular}");
+    for run in [&regular, &random] {
+        let all: f64 = ["useful", "discarded", "processing", "delivery"].iter().map(|name| run["metrics"][name].as_f64().unwrap()).sum();
+        assert!((all - 1.0).abs() < 0.01, "{run}");
+    }
+    // A program that is watched from outside still has its own output and status.
+    assert_eq!(fs::read_to_string(random["target"]["stdout"]["path"].as_str().unwrap()).unwrap().lines().count(), 1);
+    let left: Vec<_> = fs::read_dir(amy.0.join("amy/profile/runs/guesses-1")).unwrap().map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(left.len(), 2, "more than the report and the output is left: {left:?}");
+}
+
+#[test]
+fn names_the_line_of_wrong_guesses() {
+    let amy = Profiler::new("branches");
+    let Some(run) = counted(&amy, &["branches", "tests/profile/guesses.amy", "--", "r"]) else { return };
+    let first = finding(&run, "wrong-guesses");
+    assert!(first["requested_by"]["at"].as_str().unwrap().starts_with("tests/profile/guesses.amy:17:"), "{run}");
+    // 200,000 words, 300 times, and the end of nearly each is a surprise.
+    assert!((40e6..70e6).contains(&run["metrics"]["wrong_guesses"].as_f64().unwrap()) && first["share"].as_f64() > Some(0.9), "{run}");
+}
+
+/// What to change differs, so these must not be one number.
+#[test]
+fn tells_apart_what_was_not_close_by() {
+    let amy = Profiler::new("misses");
+    let Some(run) = counted(&amy, &["misses", "tests/profile/far.amy"]) else { return };
+    for (kind, line) in [("cache-misses", 6), ("tlb-misses", 6), ("store-misses", 4)] {
+        assert!(finding(&run, kind)["requested_by"]["at"].as_str().unwrap().starts_with(&format!("tests/profile/far.amy:{line}:")), "{run}");
+    }
+    // Each of the ten million steps goes to another page.
+    assert!(["load_misses", "tlb_misses"].iter().all(|name| (9e6..11e6).contains(&run["metrics"][name].as_f64().unwrap())), "{run}");
+}
+
+#[test]
+fn looks_inside_of_calls() {
+    let amy = Profiler::new("kernel");
+    let Some(run) = counted(&amy, &["kernel", "tests/profile/opens.amy", "--", "tests/profile/opens.amy"]) else { return };
+    // Linux has another name for it.
+    let opens = |finding: &&Value| finding["kind"] == "kernel" && (finding["call"] == "open" || finding["call"] == "openat");
+    let open = run["findings"].as_array().unwrap().iter().find(opens).unwrap_or_else(|| panic!("{run}"));
+    assert_eq!((open["requested_by"]["function"].as_str(), open["operation"].as_str()), (Some("load"), Some("input-output")), "{run}");
+    let inside = open["inside"].as_array().unwrap();
+    let all: f64 = inside.iter().map(|part| part["share"].as_f64().unwrap()).sum();
+    assert!(inside.iter().all(|part| part["part"].as_str().unwrap().starts_with("system:kernel")) && (0.5..1.01).contains(&all), "{run}");
+    // The time of the kernel is still that of the line that asked for it.
+    let (load, _) = amy.ask(&["show", "latest", "--focus", "load"]);
+    assert!(load["rows"][0]["total_share"].as_f64() > Some(0.8) && load["rows"][0]["self_share"].as_f64() < Some(0.1), "{load}");
 }

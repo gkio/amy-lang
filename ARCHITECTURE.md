@@ -71,6 +71,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
+| `xctrace.rs`, `perf.rs` | what watches a program from outside, on macOS and Linux: counters of the processor and the inside of the kernel |
 | **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels, `net` and `shared.amy` with its mutex are built on them |
 | `*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
 

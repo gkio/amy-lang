@@ -1,6 +1,6 @@
 //! Works out from the stacks of a recording who caused which cost, and what stands out.
-use super::help::{DERIVED, EXACT, OPERATIONS, SAMPLED};
-use super::recording::{Cost, Frame, Recording, Row, shown};
+use super::help::{DERIVED, EXACT, OPERATIONS, SAMPLED, SLOWED, Slowed, UNUSED, Unused};
+use super::recording::{Cost, Frame, KERNEL, Recording, Row, shown};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -9,6 +9,9 @@ pub const ENOUGH: u64 = 30;
 
 /// What is less than this part of the whole is not worth a finding.
 const WORTHWHILE: f64 = 0.05;
+/// The same for the parts of what the processor could have done. No program has none of them, and Apple's tool speaks up
+/// at about as much.
+const MUCH_UNUSED: f64 = 0.2;
 /// How Amy programs end after a panic.
 const PANIC: i32 = 101;
 /// Milliseconds that a build has to take to be worth a word. Small programs take 100 to 300.
@@ -77,6 +80,11 @@ impl Recording {
     }
 
     pub fn causes(&self) -> Vec<Caused> {
+        self.causes_of(0..self.stacks.len())
+    }
+
+    /// Only of some stacks.
+    fn causes_of(&self, stacks: impl Iterator<Item = usize>) -> Vec<Caused> {
         #[derive(Default)]
         struct Found {
             cost: Cost,
@@ -86,7 +94,8 @@ impl Recording {
             stacks: Vec<usize>,
         }
         let mut causes: BTreeMap<Cause, Found> = BTreeMap::new();
-        for (number, row) in self.stacks.iter().enumerate() {
+        for number in stacks {
+            let row = &self.stacks[number];
             let (cause, asked) = self.cause(row);
             let found = causes.entry(cause).or_default();
             found.cost.add(&row.cost);
@@ -185,8 +194,7 @@ impl Recording {
             own: Cost,
             children: BTreeMap<(&'a str, &'a str), usize>,
         }
-        let memory = self.info["collect"] == "memory";
-        let metric = if memory { "allocated_bytes" } else { "cpu_ms" };
+        let metric = self.main_cost();
         let mut nodes = vec![Node::default()];
         for row in &self.stacks {
             let mut at = 0;
@@ -220,10 +228,13 @@ impl Recording {
             }
             let Node { total, own, .. } = &nodes[at];
             let mut row = json!({ "id": format!("tn{}", rows.len() + 1), "depth": depth, "function": names.join(" > "), "total_share": rounded(total.get(metric) as f64 / all as f64) });
-            if memory {
-                (row["allocated_bytes"], row["allocations"]) = (shown(metric, total.get(metric)), shown("allocations", total.get("allocations")));
-            } else {
+            if metric == "cpu_ms" {
                 (row["total_ms"], row["self_ms"]) = (shown(metric, total.get(metric)), shown(metric, own.get(metric)));
+            } else {
+                row[metric] = shown(metric, total.get(metric));
+            }
+            if metric == "allocated_bytes" {
+                row["allocations"] = shown("allocations", total.get("allocations"));
             }
             rows.push(row);
             open.extend(below(at).into_iter().map(|found| (depth + 1, found)));
@@ -257,6 +268,9 @@ impl Recording {
             _ if self.info["kind"] == "build" => super::compile::findings(&self.info),
             Some("memory") => self.memory(),
             Some("counts") => self.counts(),
+            Some("counters") => self.counters(),
+            Some("branches" | "misses") => self.events(),
+            Some("kernel") => self.kernel(),
             _ => self.time(),
         };
         // What a program cost that did not do its work says little.
@@ -363,11 +377,7 @@ impl Recording {
             }));
         }
         if unknown {
-            findings.push(json!({
-                "kind": "unresolved", "metric": "samples", "value": samples, "method": EXACT,
-                "fact": format!("the whole program took {elapsed} ms; {samples} samples, and {ENOUGH} are needed to say where time goes"),
-                "check": "if this is how it is used, there is little to gain; if not, give it more work or use --collect counts",
-            }));
+            findings.push(unresolved(samples, elapsed));
         }
         findings
     }
@@ -431,6 +441,137 @@ impl Recording {
         findings
     }
 
+    /// What kept the processor from doing more, the largest part first.
+    fn counters(&self) -> Vec<Value> {
+        // Without this, nothing was measured, and a blind spot says why.
+        if self.info["metrics"]["useful"].is_null() {
+            return Vec::new();
+        }
+        let mut large: Vec<_> = UNUSED.iter().filter(|unused| self.metric(unused.name) >= MUCH_UNUSED).collect();
+        large.sort_by(|a, b| self.metric(b.name).total_cmp(&self.metric(a.name)));
+        if large.is_empty() {
+            return vec![json!({
+                "kind": "nothing", "metric": "useful", "value": self.info["metrics"]["useful"], "method": SAMPLED,
+                "fact": "the processor is busy with the program and hardly waits, so only fewer instructions make it faster",
+                "check": "`--collect time` says which lines have most of them",
+            })];
+        }
+        let finding = |unused: &Unused| json!({
+            "kind": unused.name, "metric": unused.name, "value": self.info["metrics"][unused.name], "method": SAMPLED,
+            "hypothesis": unused.hypothesis, "or": unused.alternative, "check": unused.experiment, "try": unused.remedy,
+        });
+        large.into_iter().map(finding).collect()
+    }
+
+    /// What the kernel did below the calls that took long.
+    fn kernel(&self) -> Vec<Value> {
+        let (total, all) = (self.total(), self.causes());
+        let (samples, cpu) = (total.get("samples"), total.get("cpu_ms"));
+        if samples < ENOUGH {
+            return vec![unresolved(samples, self.metric("elapsed_ms"))];
+        }
+        let mut calls: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (number, row) in self.stacks.iter().enumerate() {
+            let mut stack = self.stack(row).into_iter().skip_while(|frame| frame.layer() == "kernel").peekable();
+            if self.layer(row) == "kernel" {
+                calls.entry(stack.next_if(|frame| frame.layer() == "system").map_or("", |call| &call.function)).or_default().push(number);
+            }
+        }
+        let mut findings = Vec::new();
+        for (call, stacks) in calls {
+            for caused in self.causes_of(stacks.into_iter()) {
+                let share = caused.cost.get("cpu_ms") as f64 / cpu as f64;
+                if share < WORTHWHILE {
+                    continue;
+                }
+                let number = all.iter().position(|other| other.cause == caused.cause).unwrap_or(0);
+                let mut finding = self.finding("kernel", number, &caused, "cpu_ms", share, SAMPLED);
+                (finding["samples"], finding["share_95"]) = (json!(caused.cost.get("samples")), json!(interval(share, samples)));
+                finding["inside"] = self.parts_of_kernel(&caused);
+                let words = if call.is_empty() {
+                    ["memory is used for the first time, page by page", "interrupts for other work of the computer", "page_faults says how many pages that were", "use memory again instead of new memory"]
+                } else {
+                    finding["call"] = json!(call);
+                    ["each call costs this whatever the program does, so only fewer calls help", "one call has much to do, as with large files", "`--collect counts` gives the number of calls; divide the value by it", "call it less often: do more with each, or keep the result"]
+                };
+                ["hypothesis", "or", "check", "try"].iter().zip(words).for_each(|(name, text)| finding[*name] = json!(text));
+                findings.push(finding);
+            }
+        }
+        if findings.is_empty() {
+            return vec![json!({
+                "kind": "nothing", "metric": "system_cpu_ms", "value": self.info["metrics"]["system_cpu_ms"], "method": EXACT,
+                "fact": "no call of the system takes much of the time", "check": "`--collect time` says where it goes instead",
+            })];
+        }
+        findings.sort_by(|a, b| b["share"].as_f64().unwrap_or(0.0).total_cmp(&a["share"].as_f64().unwrap_or(0.0)));
+        findings
+    }
+
+    /// Which parts of the kernel took the most. An extension that it asks, such as the one that checks whether something is
+    /// allowed, has all that is done for it. Otherwise it is the functions where the ways part.
+    fn parts_of_kernel(&self, caused: &Caused) -> Value {
+        // The outermost first.
+        let stacks: Vec<(Vec<&Frame>, u64)> = caused.stacks.iter().map(|number| {
+            let row = &self.stacks[*number];
+            let mut kernel: Vec<&Frame> = self.stack(row).into_iter().take_while(|frame| frame.layer() == "kernel").collect();
+            kernel.reverse();
+            (kernel, row.cost.get("cpu_ms"))
+        }).collect();
+        let all: u64 = stacks.iter().map(|(_, cpu)| cpu).sum();
+        let at = |depth: usize| {
+            let mut parts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+            for (kernel, cpu) in &stacks {
+                if let Some(part) = kernel.iter().find(|frame| frame.file != KERNEL).or(kernel.get(depth)).or(kernel.last()) {
+                    *parts.entry((&part.file, &part.function)).or_default() += cpu;
+                }
+            }
+            parts
+        };
+        let deepest = stacks.iter().map(|(kernel, _)| kernel.len()).max().unwrap_or(1) - 1;
+        let parts = |depth: usize| at(depth).into_values().max().unwrap_or(0) * 10 < all * 9;
+        let parts = at((0..deepest).find(|depth| parts(*depth)).unwrap_or(deepest));
+        let mut parts: Vec<_> = parts.into_iter().collect();
+        parts.sort_by_key(|(_, cpu)| std::cmp::Reverse(*cpu));
+        let share = |cpu: u64| rounded(cpu as f64 / caused.cost.get("cpu_ms").max(1) as f64);
+        parts.into_iter().take(3).map(|((file, function), cpu)| json!({ "part": file, "function": function, "share": share(cpu) })).collect()
+    }
+
+    /// Where the processor guessed wrong or did not find what it needed close by.
+    fn events(&self) -> Vec<Value> {
+        let (causes, cycles, samples) = (self.causes(), self.metric("counted_cycles"), self.total().get("samples"));
+        let mut findings = Vec::new();
+        // The first of these is what the run is about, and the one to name if there are few of all.
+        let counted: Vec<_> = SLOWED.iter().filter(|slowed| !self.info["metrics"][slowed.metric].is_null()).collect();
+        let rate = |slowed: &Slowed| format!("one in {:.0} cycles", cycles / self.metric(slowed.metric).max(1.0));
+        for slowed in counted.iter().filter(|slowed| self.metric(slowed.metric) * slowed.cycles >= WORTHWHILE * cycles) {
+            if samples < ENOUGH {
+                findings.push(json!({
+                    "kind": "unresolved", "metric": slowed.metric, "value": self.info["metrics"][slowed.metric], "method": EXACT,
+                    "fact": format!("{}, but only {samples} samples, and {ENOUGH} are needed to say where", rate(slowed)), "check": "give it more work",
+                }));
+                continue;
+            }
+            let mut places: Vec<_> = causes.iter().enumerate().map(|(i, caused)| (i, caused, caused.cost.get(slowed.metric) as f64 / self.metric(slowed.metric))).collect();
+            places.sort_by(|a, b| b.2.total_cmp(&a.2));
+            for (i, caused, share) in places.into_iter().take(2).filter(|(.., share)| *share >= 2.0 * WORTHWHILE) {
+                let mut finding = self.finding(slowed.kind, i, caused, slowed.metric, share, SAMPLED);
+                (finding["fact"], finding["hypothesis"], finding["or"]) = (json!(rate(slowed)), json!(slowed.hypothesis), json!(slowed.alternative));
+                (finding["check"], finding["try"]) = (json!(slowed.experiment), json!(slowed.remedy));
+                findings.push(finding);
+            }
+        }
+        if let Some(first) = counted.first().filter(|_| findings.is_empty()) {
+            return vec![json!({
+                "kind": "nothing", "metric": first.metric, "value": self.info["metrics"][first.metric], "method": EXACT,
+                "fact": format!("{}, which is too rare to cost much", rate(first)), "check": "`--collect counters` says what else keeps the processor",
+            })];
+        }
+        let count = |finding: &Value| finding["value"].as_f64().unwrap_or(0.0);
+        findings.sort_by(|a, b| count(b).total_cmp(&count(a)));
+        findings
+    }
+
     fn finding(&self, kind: &str, number: usize, caused: &Caused, metric: &str, share: f64, method: &str) -> Value {
         let Cause { operation, function, via, .. } = &caused.cause;
         let what = OPERATIONS.iter().find(|o| o.name == *operation).expect("each operation is in the table");
@@ -481,13 +622,23 @@ impl Recording {
 
 impl Cost {
     /// What rows are sorted by.
-    fn order(&self) -> [u64; 6] {
-        ["cpu_ms", "allocated_bytes", "wait_ms", "io_ms", "copied_bytes", "frees"].map(|name| self.get(name))
+    fn order(&self) -> [u64; 10] {
+        ["cpu_ms", "allocated_bytes", "wait_ms", "io_ms", "copied_bytes", "frees", "wrong_guesses", "load_misses", "tlb_misses", "store_misses"].map(|name| self.get(name))
     }
+}
+
+fn unresolved(samples: u64, elapsed: f64) -> Value {
+    json!({
+        "kind": "unresolved", "metric": "samples", "value": samples, "method": EXACT,
+        "fact": format!("the whole program took {elapsed} ms; {samples} samples, and {ENOUGH} are needed to say where time goes"),
+        "check": "if this is how it is used, there is little to gain; if not, give it more work or use --collect counts",
+    })
 }
 
 /// What the functions that a line of the program called were busy with. The outermost that says so counts.
 fn operation(inside: &[&Frame]) -> &'static str {
+    // What the kernel does is for whoever called it.
+    let inside = &inside[inside.iter().take_while(|frame| frame.layer() == "kernel").count()..];
     if inside.is_empty() {
         return "compute";
     }
@@ -505,7 +656,7 @@ fn operation(inside: &[&Frame]) -> &'static str {
             "malloc" | "calloc" => "allocation",
             "free" => "release",
             "memcpy" | "memmove" | "platform_memmove" => "copy",
-            "read" | "write" | "writev" | "recv" | "send" | "open" | "close" | "pread" | "fstat" | "stat" => "input-output",
+            "read" | "write" | "writev" | "recv" | "send" | "open" | "openat" | "close" | "pread" | "fstat" | "stat" => "input-output",
             "accept" | "poll" | "select" | "sleep" | "kevent" | "epoll_wait" | "pthread_join" | "pthread_cond_wait" => "wait",
             "pthread_mutex_lock" | "pthread_mutex_unlock" => "lock",
             _ => "system",

@@ -40,6 +40,9 @@ pub const OBSERVED: &[&str] = &["malloc", "calloc", "realloc", "free", "read", "
 ];
 pub const COPIES: &[&str] = &["memcpy", "memmove"];
 
+/// What the processor can say of an instruction that it slowed down, by the names in `help.rs`.
+pub const EVENTS: [&str; 4] = ["wrong_guesses", "load_misses", "store_misses", "tlb_misses"];
+
 /// Times are in nanoseconds.
 #[derive(Default, Debug)]
 pub struct Raw {
@@ -130,6 +133,8 @@ pub struct Stack {
     pub returns: Vec<u64>,
     /// Whether there are more that did not fit.
     pub cut: bool,
+    /// What the kernel was doing for all of that, the innermost first: functions, and the parts of it that they are of.
+    pub kernel: Vec<(String, String)>,
     pub values: Values,
 }
 
@@ -158,6 +163,8 @@ pub struct Values {
     pub freed_elsewhere: u64,
     /// How long others waited for a lock until it was given back here.
     pub others_waited: u64,
+    /// How many of each of `EVENTS`. Only someone outside of the program can see these, see `outside.rs`.
+    pub events: [u64; EVENTS.len()],
 }
 
 impl Raw {
@@ -210,7 +217,7 @@ impl Raw {
             let values = Values {
                 samples: n(2)?, cpu: n(3)?, allocations: n(4)?, allocated: n(5)?, held_bytes: n(7)?, held_at_peak: n(8)?, moves: n(9)?,
                 moved: n(10)?, freed: n(11)?, calls: n(13)? + copies, call_bytes: n(14)? + copied, call_time: n(15)?, recorded: n(16)?, first_time: n(17)?,
-                wall: n(18)?, temporary: n(19)?, freed_elsewhere: n(20)?, others_waited: n(21)?,
+                wall: n(18)?, temporary: n(19)?, freed_elsewhere: n(20)?, others_waited: n(21)?, events: Default::default(),
             };
             if place == 0 && values.samples + values.recorded + values.calls + values.freed == 0 {
                 continue;

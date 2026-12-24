@@ -53,12 +53,14 @@ impl<'a> Checker<'a> {
     pub(super) fn declare_constants(&mut self, runs: bool) {
         let m = &self.modules[self.module].module;
         for stmt in &m.main {
-            if let StmtKind::Let { bind: Bind::Const, name, init: Some(value), .. } = stmt.kind {
+            if let StmtKind::Let { bind: Bind::Const, name, ty, init: Some(value) } = stmt.kind {
                 let kind = self.constancy(value);
                 // Whoever uses it does not wait for the statements around it, so functions make it while compiling.
                 let shared = !runs || m.exported.contains(&self.declared(name).0) || self.implied.contains(&Implied::Table(stmt.span));
                 if kind.is_ok() || shared {
-                    self.declare_constant(stmt, kind.unwrap_or(Kind::Table), kind.is_err());
+                    // Only what stands in a place can be compared with `null` first and used afterwards.
+                    let in_place = ty.is_some_and(|ty| self.has_choices(ty));
+                    self.declare_constant(stmt, if in_place { Kind::Table } else { kind.unwrap_or(Kind::Table) }, kind.is_err());
                     continue;
                 }
             }
@@ -107,6 +109,15 @@ impl<'a> Checker<'a> {
         let is_later = self.modules[self.module].module.main.iter().any(variable);
         let more = if is_later { " here: it is no constant, so only the statements after it can use it" } else { "" };
         err(span, format!("`{name}` is not defined{more}"))
+    }
+
+    /// Whether a value of this type can be one of several: `T | null`, or a `type`.
+    fn has_choices(&self, ty: Id<TyExpr>) -> bool {
+        match self.ast().types[ty].kind {
+            TyKind::Null(_) => true,
+            TyKind::Name(name, _) => matches!(self.lookup(name), Some(Item::Union(_))),
+            _ => false,
+        }
     }
 
     /// Checks the constants from `first` on, once every name is known.

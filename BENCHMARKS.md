@@ -326,6 +326,32 @@ one [below](#light-tasks), without channels.
 fast with `parallelMap`. Skynet does not get faster from four threads to eight: at 5 ms, waking the others is a large part of it.
 A program normally starts goroutines and not threads in Go, so that row is empty there.
 
+### The items of an array
+
+`benchmarks/parallel/run.py` compares `parallelMap` with `map` and with Rayon: nine rounds in turns, the median, on 2026-12-24, load average 6.
+A cheap item is one multiplication and one addition.
+
+| Items | `map` | Rust, one thread | Amy, 4 | Rayon, 4 | Amy, 8 | Rayon, 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 cheap ones | 595 ns | 299 ns | 2.4 µs | 6.3 µs | 2.4 µs | 17.8 µs |
+| 100,000 cheap ones | 56.6 µs | 26.5 µs | 46.2 µs | 28.6 µs | 63.2 µs | 68.3 µs |
+| 10 million cheap ones | 11.9 ms | 3.97 ms | 5.39 ms | 2.65 ms | 4.82 ms | 2.60 ms |
+| 10 of 1.9 µs | 19.0 µs | 18.9 µs | 12.5 µs | 9.8 µs | 13.0 µs | 14.4 µs |
+| 100 of 1.9 µs | 189.2 µs | 189.3 µs | 58.4 µs | 55.6 µs | 44.1 µs | 54.2 µs |
+| 10,000 of 1.9 µs | 18.8 ms | 18.7 ms | 4.85 ms | 4.88 ms | 2.60 ms | 2.78 ms |
+| 10,000, each takes longer than the one before | 18.6 ms | 18.8 ms | 4.84 ms | 4.83 ms | 2.63 ms | 2.69 ms |
+| 10,000, the last 100 take 1,000 times as long | 20.4 ms | 20.4 ms | 5.71 ms | 8.18 ms | 4.96 ms | 3.13 ms |
+| 100 of 1.9 µs, the first time | 186.0 µs | 191.2 µs | 119.0 µs | 75.0 µs | 137.0 µs | 77.5 µs |
+
+**Where Amy loses:**
+
+- *Cheap items.* One thread already needs two to three times as long as Rust for them, and more threads cannot make up for that. For 1,000 of
+  them, `map` is the right choice in both languages.
+- *A lot of work at the very end*, on eight threads. Who waits for a part helps only the thread that took it. If that gave the work to a third one, there
+  is nothing to help with, and after 0.2 ms the thread sleeps. Looking further along that chain, and for six times as long, made this
+  case 18 % faster, but keeps processors busy for nothing in all others, so it is not in Amy.
+- *The first time.* Amy starts its threads when the first map takes long enough, and Rayon had them before the clock started.
+
 ## Light tasks
 
 `benchmarks/light/run.py` compares [light tasks](SPEC.md#light-tasks) and channels with goroutines, Tokio, and `async`

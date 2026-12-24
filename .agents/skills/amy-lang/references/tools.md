@@ -1,0 +1,149 @@
+# The command `amy`
+
+[Commands](#commands) · [Tests](#tests) · [Profiler](#profiler) · [What costs time and memory](#what-costs-time-and-memory) ·
+[Sanitizers](#sanitizers) · [Settings](#settings) · [Editors](#editors) · [Install](#install)
+
+## Commands
+
+| | |
+| --- | --- |
+| `amy -e 'print(2 + 3)' [args]` | runs a line of code; the best way to try something. Imports of files start in the current folder |
+| `amy run file.amy [args]` | compiles if anything changed, and runs. All that comes after the file goes to `args()` |
+| `amy watch file.amy [args]` | runs again after each change; does not end by itself, so start it in the background |
+| `amy test [file or folder]` | runs `*.test.amy` |
+| `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |
+| `amy profile ...` | what takes time and memory, as JSON |
+| `amy ir file.amy` | LLVM IR, thousands of lines. Its status says whether the program compiles, without running it: `amy ir file.amy > /dev/null` |
+| `amy lsp` | a language server on standard input and output |
+
+There is no `amy help`, `amy fmt`, `amy check` or `amy --version`; `amy` alone prints how it is used.
+
+Status of `run`: that of the program; 1 if it does not compile or an error was not handled, 101 after a panic, 2 if the command is
+wrong. Output that is not a terminal is written in blocks of 64 KiB, when the program waits, and at its end.
+
+## Tests
+
+```ts
+import { test, Test } from "test"
+
+function add(a: i64, b: i64): i64 { return a + b }
+function parse(text: string): i64 throws {
+  const n = parseInt(text)
+  if (n == null) throw new Error(`${text} is no number`, "BAD")
+  return n
+}
+
+test("adds", t => {
+  t.is(add(2, 3), 5)                                   // actual, expected
+  t.ok(add(-4, 1) < 0)
+})
+
+test("compares arrays and structs as text", t => {
+  t.is([1, 2].map(x => x * 2).join(), "2,4")           // `is` needs types that have `==`
+  t.is(JSON.stringify(["a"]), `["a"]`)
+})
+
+test("fails as it should", t => {
+  try { parse("x"); t.ok(false) } catch (e) { t.is(e.code, "BAD") }
+})
+
+function isSmall(t: Test, n: i64) { t.ok(n < 10) }     // a check of your own
+for (const n of [1, 2]) test(`${n} is small`, t => isSmall(t, n))
+```
+
+- There is only `test`, `t.is` and `t.ok`: no `describe`, `expect`, hooks or snapshots.
+- A test file is an ordinary program that runs from top to bottom. A failed check does not end its test. A test fails too
+  if an error leaves it, so `t.is(try parse("5"), 5)` needs no `catch`, or if it checks nothing. A panic ends the whole file, so it cannot be tested for.
+- `name.test.amy` imports what `name.amy` exports. That file cannot have statements at the top level.
+- Status: 0 all passed, 1 something failed, 2 there were no tests.
+- `amy test file.amy` runs one file. A single test cannot be chosen by name.
+
+## Profiler
+
+Made for agents: every command prints one line of JSON. **Do not guess what is slow.**
+
+```sh
+cp app.amy old.amy                                     # keep the version before
+amy profile run app.amy -- arg1                        # which lines take the time: `findings`, the largest first
+amy profile show latest --focus F1                     # callers and possible causes of the first; runs nothing
+amy profile run --collect memory app.amy -- arg1       # allocations, copies, what was held at the peak
+amy profile check old.amy app.amy -- arg1              # after a change: same output? faster? less work?
+```
+
+1. `run`, then `show` the first finding. `requested_by` is the line, `operation` what it was for.
+2. Change one thing.
+3. `check`. Only that says whether it helped, since it runs ordinary builds in turns. `verdict` is `improved`, `regressed` or
+   unclear; status 30 is worse, and 31 means that the output differs.
+4. Again from 1, until nothing stands out. Report the numbers before and after: `elapsed_ms`, `peak_resident_bytes`.
+
+Compare `allocations`, `allocated_bytes`, `copied_bytes` and `peak_live_bytes` between two runs with `--collect memory`:
+`amy profile diff app-1 app-2`. Times and `peak_resident_bytes` mean nothing there, only in `check`.
+
+The line is known, but not why it is slow? Go by what you see:
+
+| What you see | `--collect` | Says | What helps |
+| --- | --- | --- | --- |
+| the line calculates | `counters` | how the processor spends its cycles: `useful`, `discarded`, `processing`, `delivery` | the rows below |
+| `discarded` is large | `branches` | which line it guesses wrong | calculate instead of `if`, or first collect the indexes of what matters |
+| `processing` is large | `misses` | which line waits for memory | smaller items (`u16` instead of `i64`), going through them in order |
+| `useful` is large | `counts` | how often each loop runs | only less work |
+| `system_cpu_ms` is large | `kernel` | what the system does inside of a call such as `open` | only fewer calls |
+
+`amy profile help this_system` lists under `collect` what this version on this computer can do. `counters`, `branches`,
+`misses` and `kernel` need Xcode on a Mac, and on Linux the right to use `perf_event_open`. Run one profile at a time, and on a
+real computer: containers and virtual machines often have no such counters.
+
+| Also | |
+| --- | --- |
+| `amy profile run --collect counts app.amy` | exact numbers of calls and rounds, for programs that run less than 30 ms |
+| `amy profile grow app.amy -- small.txt -- large.txt` | loops that grow faster than the input |
+| `amy profile run --repeat 20 app.amy` | why only some runs are slow |
+| `amy profile build app.amy` | why compiling takes long, or the executable is large |
+| `amy profile show latest --focus lines`, `functions`, `waits`, `threads` | tables of the last run |
+| `amy profile help`, `amy profile help copied_bytes` | what a word, a number or a status means |
+
+`check`, `grow` and `--repeat` run the program many times: not for programs that change something outside. A server does not
+end by itself: `--timeout 10`.
+
+## What costs time and memory
+
+| Looks harmless | Instead |
+| --- | --- |
+| `out = out + part` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
+| `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
+| `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
+| a text that is stored in a struct or an array: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own |
+| all items in an array only to go over them once | handle each item where it is made |
+| `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
+| `i64` in millions of items | `u8`, `u16`, `u32`; Amy orders the fields itself |
+| a new text or array in each round | one before the loop, and `clear()` |
+| `xs.map(f)` with `f` from a field or an array | an arrow function written there is built into the loop |
+| one processor for work on many items | `parallelMap` |
+
+## Sanitizers
+
+`amy run --sanitize file.amy` and `amy test --sanitize` stop at invalid memory accesses and report leaks. Needed after each
+change in `unsafe`; in safe code, all it can find is recursion that is too deep. `--sanitize=thread` finds races in `unsafe`. The flag comes right after
+the command.
+
+## Settings
+
+There is no project file. Environment variables: `AMY_DEBUG=1` shows `debug(...)` of `"log"`, `AMY_WORKERS=n` is the number of
+threads, `AMY_CLANG` another `clang`, `LIBRARY_PATH` folders with C libraries, `NO_COLOR` turns colours off. Compiled programs
+and profiles are kept in `~/Library/Caches/amy` on a Mac and `~/.cache/amy` on Linux, or in `$XDG_CACHE_HOME/amy`.
+
+## Editors
+
+`amy lsp` shows errors, types and definitions, and completes names. The repository has an extension for VS Code in
+`editors/vscode`; others start `amy lsp` for files that end in `.amy`.
+
+## Install
+
+macOS or Linux, with `clang` and [Rust](https://rustup.rs) 1.88 or later:
+
+```sh
+git clone https://github.com/gkio/amy-lang && cd amy-lang
+cargo install --path crates/amy_cli --locked           # puts `amy` into ~/.cargo/bin; again after each update
+```
+
+If `amy` does not know a command from this page, such as `-e`, it is older than this page: install it again.

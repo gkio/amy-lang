@@ -82,10 +82,10 @@ struct Server {
 
 impl Server {
     fn start(name: &str, program: &str) -> Server {
-        Server::start_with(name, program, &["--sanitize"])
+        Server::start_with(name, program, &["--sanitize"], &[])
     }
 
-    fn start_with(name: &str, program: &str, options: &[&str]) -> Server {
+    fn start_with(name: &str, program: &str, options: &[&str], settings: &[(&str, &str)]) -> Server {
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("http-{name}"));
         std::fs::create_dir_all(&folder).unwrap();
         let (source, binary) = (folder.join("main.amy"), folder.join("main"));
@@ -95,7 +95,7 @@ impl Server {
         // With room for few connections, so that a test can use them up.
         let mut limited = Command::new("sh");
         limited.args(["-c", "ulimit -n 128; exec \"$0\""]).arg(&binary);
-        let mut process = limited.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut process = limited.envs(settings.iter().copied()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(process.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
         Server { process, port: line.trim().parse().unwrap() }
@@ -513,7 +513,8 @@ fn closes_connections_of_silent_clients() {
 /// A server runs for months. What a connection needed has to be free again long before its group is over.
 #[test]
 fn needs_no_more_memory_after_many_connections() {
-    let server = Server::start_with("churn", AT_ONCE, &[]);
+    // Every thread keeps some freed memory for itself, so with many of them it grows for the first 10,000 connections.
+    let server = Server::start_with("churn", AT_ONCE, &[], &[("AMY_WORKERS", "1")]);
     let churn = || {
         for _ in 0..1000 {
             assert!(server.send(b"GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").ends_with("GET /a [] -"));

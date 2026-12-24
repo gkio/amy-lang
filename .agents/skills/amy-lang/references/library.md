@@ -1,0 +1,271 @@
+# The library
+
+[Everywhere](#everywhere) · [Arrays](#arrays) · [Text](#text) · [Maps](#maps) · [JSON](#json) · [`"fs"`](#fs) ·
+[`"process"`](#process) · [`"log"`](#log) · [`"math"`](#math) · [`"clock"`](#clock) · [`"terminal"`](#terminal) ·
+[`"audio"`](#audio) · [Other modules](#other-modules) · [Not there](#not-there)
+
+This is all there is. A name in quotes is a module: `import { readFile } from "fs"`. What `throws` needs a `try`.
+
+## Everywhere
+
+| | |
+| --- | --- |
+| `print(value)` | one value and a line break, to standard output. Numbers, text, `bool`, `null`, arrays, maps, and structs that have `format` |
+| `printError(value)` | the same to standard error |
+| `parseInt(text)`, `parseFloat(text)` | `i64 \| null` and `f64 \| null`; `null` if there is anything else in the text, also spaces or `0x` |
+| `value.toString()` | what `print` would write |
+| `panic(message)` | ends the program with status 101 |
+| `new Error(message, code = "")` | has `.message` and `.code` |
+
+Floats print with the fewest digits that say the same number, and without `.0`: `print(5.0)` is `5`.
+Very large and small ones look as in JavaScript: `1e+21`, `1e-7`. `parseFloat` reads them all.
+
+## Arrays
+
+`T[]`. `xs[i]` and `xs[i] = x` stop the program if there is no item `i`; assigning never adds an item.
+
+| | |
+| --- | --- |
+| `xs.length` | cannot be assigned |
+| `xs.push(x)`, `xs.pop(): T \| null` | at the end; there is no `shift`, `unshift`, `splice`, `concat` or `reverse` |
+| `xs.at(i): T \| null` | borrows; `-1` is the last one |
+| `xs.slice(from, to)` | borrows a part, both numbers from 0 to `length`; copy it with `.map(x => x)` |
+| `xs.indexOf(x, from = 0): i64 \| null`, `xs.includes(x)` | for types that have `==` |
+| `xs.find(test)`, `xs.findIndex(test)` | the item, borrowed, or `null`; its index or `null` |
+| `xs.some(test)`, `xs.every(test)` | |
+| `xs.map((x, i) => ...)`, `xs.forEach((x, i) => ...)` | |
+| `xs.filter((x, i) => ...)` | copies, so only for text and types without memory of their own |
+| `xs.reduce((sum, x, i) => ..., start)` | `start` is needed |
+| `xs.sort((a, b) => ...)` | in place and stable, returns nothing; the result is a number below 0 if `a` comes first. `string[]` can do without a function |
+| `xs.join(separator = ",")` | |
+| `xs.swap(i, j)`, `xs.fill(x)`, `xs.clear()`, `xs.reserve(more)` | `clear` keeps the memory; `fill` only changes items that exist |
+| `Array.withRoom(n)` | empty, with memory for `n` items: `const xs: i64[] = Array.withRoom(1000)` |
+| `xs.parallelMap(f)` | `map` on all processors, see [concurrency.md](concurrency.md) |
+
+`n` zeros: `const xs: i64[] = []`, then a loop with `push`. If `n` is known when compiling: `let xs: i64[64]`, without memory of its own.
+
+## Text
+
+Positions and lengths are bytes. What borrows costs nothing; a text that you store or return is copied when needed.
+
+| | |
+| --- | --- |
+| `s.length`, `s[i]: u8`, `s.bytes()` | `bytes()` borrows them as `u8[]` |
+| `s.slice(from, to)` | borrows; both are needed, `0 <= from <= to <= length`, otherwise the program stops |
+| `s.indexOf(part, from = 0): i64 \| null`, `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
+| `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrow; without spaces, tabs and line ends, also `\r` |
+| `s.split(separator): string[]` | the separator cannot be empty; `"".split(",")` has one empty text |
+| `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | new text; there is no `replace` |
+| `s += other`, `s.push(other)`, `s.clear()` | change a `let` |
+
+## Maps
+
+`new Map<K, V>()`, or `new Map()` where the type is known. Keys are text, whole numbers, `bool`, enums, or structs, arrays and tuples
+of these, such as `Map<[i64, i64], string>`; no floats. They keep their order. A field cannot have a map as its default.
+
+| | |
+| --- | --- |
+| `m.size`, `m.has(k)`, `m.clear()` | |
+| `m.get(k): V \| null` | borrows; what is in it can be changed there |
+| `m.getOrInsert(k, v)` | borrows the value, and adds `v` first if there is none |
+| `m.set(k, v)`, `m.delete(k): bool` | |
+| `for (const [k, v] of m)`, `m.forEach((v, k) => ...)` | the map cannot change meanwhile. There is no `keys`, `values` or `entries` |
+
+Counting: `m.getOrInsert(k, 0) += 1`. Grouping: `m.getOrInsert(k, []).push(x)` for a `Map<string, i64[]>`.
+
+## JSON
+
+```ts
+struct User { name: string, age: i64 | null, tags: string[] }
+
+const user: User = try JSON.parse(`{ "name": "Ann", "tags": ["a"], "more": 1 }`)
+const numbers = try JSON.parse<i64[]>("[1, 2]")
+print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["a"]}
+print(numbers.length)
+```
+
+- The type says what the text has to look like: structs, arrays, `Map<string, T>`, `T | null`, text, numbers, `bool`.
+- A missing field is `null` if its type allows that. Otherwise it is an error, **even if the struct has a default for it**:
+  declare such a field as `T | null`, and use `??` when you read it.
+- Unknown fields are skipped. Comments and a comma at the end are allowed. The error code is `BAD_JSON`, and the message
+  has the line and column.
+- Enums can be written, as numbers, but not read. A `type` with several members can do neither: use a struct with fields
+  that can be `null`.
+
+## `"fs"`
+
+| | |
+| --- | --- |
+| `readFile(path): string throws`, `writeFile(path, text) throws` | whole files; `writeFile` replaces what was there, and a crash in the middle leaves half a file: for data that matters, write another one and [rename](#not-there) it |
+| `exists(path): bool`, `remove(path) throws` | |
+| `readFolder(path): FolderEntry[] throws` | `entry.name` without the folder, `entry.isFolder`; sort them yourself |
+
+| `openFile(path): File throws`, `file.read(mut text): i64 throws` | for large files: adds up to 64 KiB to `text`, returns how many bytes, 0 at the end; `text.clear()` in between |
+| `readInput(): string throws` | all of standard input |
+| `writeOutput(text) throws` | to standard output as it is, without a line break; fails at once if that does not work |
+
+Error codes are those of C, such as `ENOENT` and `EACCES`.
+
+## `"process"`
+
+`args(): string[]`, without the name of the program. `quit(status)` ends it at once, after `atEnd` and after what was
+printed is written.
+
+## `"log"`
+
+| | |
+| --- | --- |
+| `info(value)`, `warn(value)`, `error(value)` | a line on standard error; they change neither the flow nor the status |
+| `debug(value)` | only if `AMY_DEBUG=1` is set; shows any value, also structs |
+| `inspect(value): string` | any value as text: `P { x: 1, tags: ["a"] }`; use it to look at structs, arrays and enums |
+
+## `"math"`
+
+All for `f64`: `PI`, `E`, `sqrt`, `pow(x, y)`, `hypot(x, y)`, `exp`, `log` (natural), `sin`, `cos`, `tan`, `asin`, `acos`,
+`atan`, `atan2(y, x)`, `floor`, `ceil`, `round` (`round(-2.5)` is -3), `abs`, `min(a, b)`, `max(a, b)`.
+
+`fma(x, y, z)` is `x * y + z`, rounded once.
+
+For integers use `?:`, as in `a < b ? a : b`. To get one: `floor(x) as i64`. Whole numbers wrap around: `a.checkedAdd(b)`, `checkedSub` and
+`checkedMul` return `null` instead, `saturatingAdd`, `saturatingSub` and `saturatingMul` the largest or smallest number. Bits: `countOnes()`,
+`rotateLeft(places)`, `rotateRight(places)`.
+
+## `"clock"`
+
+`now()` is nanoseconds since some moment, for measuring: `(now() - start) / 1000000` are milliseconds. `sleep(ms)` and
+`sleepUntil(time)` wait and keep the thread; in tasks, use `sleep` from `"tasks"`.
+
+## `"terminal"`
+
+For programs that draw their screen. The terminal is given back however the program ends.
+
+```ts
+import { Key, Terminal } from "terminal"
+
+let terminal = try Terminal.open()             // fails with ENOTTY if input or output is not a terminal
+let x = 0
+while (true) {
+  const press = terminal.readKey(16)           // waits up to 16 ms; 0 does not wait, -1 waits for ever
+  if (press != null) {
+    if (press.key == Key.Escape || press.key == Key.Closed || press.text == "q") break
+    if (press.key == Key.Right) x += 1
+  }
+  terminal.clear()
+  terminal.moveTo(x, 0)                        // column, row; from 0
+  terminal.write("@")
+  terminal.flush()                             // nothing shows before this
+}
+```
+
+`press.key` is one of `Text`, `Up`, `Down`, `Left`, `Right`, `Enter`, `Tab`, `Backspace`, `Escape`, `Interrupt` (Ctrl-C, which
+does not end the program), `Closed`, `Unknown`; with `Text`, `press.text` is the character. A `Press` is what `readKey`
+returns. `terminal.size()` is a `Size` with `columns` and `rows`. `showCursor(visible)`, `close()`. `isTerminal()` says whether `open` can work.
+
+## `"audio"`
+
+```ts
+import { Audio, RATE } from "audio"
+import { PI, sin } from "math"
+
+const beep: f32[] = []
+for (let i = 0; i < RATE / 10; i++) beep.push(sin(i as f64 / RATE as f64 * 440.0 * 2.0 * PI) as f32)
+let audio = try Audio.open() catch Audio.offline()       // `offline` where there is no device
+const sound = try audio.add(beep)                        // takes the array; also (samples, channels, rate)
+const voice = audio.play(sound, 0.5, -1.0)               // volume, pan from -1 to 1, and `true` to repeat
+if (voice != null) audio.stop(voice)
+```
+
+Only 48,000 frames a second, 1 or 2 channels, samples from -1 to 1. `play` returns at once, so the program has to go on
+for as long as the sound should last. `Sound` and `Voice` are what `add` and `play` return. `audio.mix(mut block)` fills an
+`f32[]` when offline; `mixed()` and `late()` count frames and gaps; `close()`.
+
+## Other modules
+
+- `"test"`: `test(name, t => { t.is(actual, expected); t.ok(condition) })`, see [tools.md](tools.md#tests).
+- `"tasks"`: `Group`, `sleep`, `checkCancelled`, `restart`; `"shared"`: `Mutex`, `Atomic`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
+  `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Answer`: see [concurrency.md](concurrency.md).
+- `"cleanup"`: `atEnd(data, action)` returns a `Cleanup` with `run()` and `disarm()`, see [language.md](language.md#panics).
+- `"system"`: `systemError("cannot open", path)` makes an `Error` right after a C function has failed, see [unsafe.md](unsafe.md).
+
+## Not there
+
+Copy what you need:
+
+```ts
+import { systemError } from "system"
+
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+extern function time(at: Ptr<i64>): i64
+extern function getentropy(to: Ptr<u8>, size: i64): i32
+
+/// An environment variable.
+function environment(name: string): string | null {
+  const key = `${name}\0`                              // text for C ends with \0 and needs a variable
+  const bytes = key.bytes()
+  unsafe {
+    const value = getenv(__address(bytes[0]))
+    return value == null ? null : __text(value, strlen(value)).clone()
+  }
+}
+
+/// Gives a file another name, and replaces a file that has it already.
+function renameFile(from: string, to: string) throws {
+  const a = `${from}\0`
+  const b = `${to}\0`
+  const old = a.bytes()
+  const next = b.bytes()
+  unsafe { if (rename(__address(old[0]), __address(next[0])) != 0) throw systemError("cannot rename", from) }
+}
+
+/// Seconds since 1970.
+function unixTime(): i64 { unsafe { return time(null) } }
+
+/// Random numbers from one start: `let random: Random = { state: seed() }`, then `random.below(6)`.
+struct Random {
+  state: u64
+  mut next(): u64 {
+    this.state += 0x9e3779b97f4a7c15
+    let z = this.state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+  }
+  mut below(limit: i64): i64 { return (this.next() % limit as u64) as i64 }
+}
+function seed(): u64 {
+  let n: u64 = 0
+  unsafe { getentropy(__address(n) as Ptr<u8>, 8) }
+  return n
+}
+
+function upperCase(text: string): string {              // only a to z
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let out = ""
+  for (let i = 0; i < text.length; i++) {
+    const at = text[i] as i64 - 97
+    out += at >= 0 && at < 26 ? letters.slice(at, at + 1) : text.slice(i, i + 1)
+  }
+  return out
+}
+
+/// `toFixed`, for at least one digit.
+function fixed(x: f64, digits: i64): string {
+  let scale = 1
+  for (let i = 0; i < digits; i++) scale *= 10
+  const n = (x * scale as f64 + (x < 0.0 ? -0.5 : 0.5)) as i64
+  const size = n < 0 ? -n : n
+  const rest = (size % scale + scale).toString()
+  return `${n < 0 ? "-" : ""}${size / scale}.${rest.slice(1, rest.length)}`
+}
+
+let random: Random = { state: seed() }
+print(random.below(6) < 6 && unixTime() > 1700000000 && environment("NO_SUCH_NAME") == null)     // true
+print(`${upperCase("héllo")} ${fixed(3.14159, 2)} ${fixed(-0.5, 1)}`)                            // HéLLO 3.14 -0.5
+```
+
+- A set is a `Map<string, bool>`. A queue is an array and an index of its first item. `padStart` is
+  `" ".repeat(width - text.length) + text`, where a number below 0 gives an empty text.
+- Regular expressions: go through the bytes with an index, or use `indexOf` and `split`.
+- Starting programs, dates, sockets by name, TLS: call C, see [unsafe.md](unsafe.md), or do that part outside of Amy.

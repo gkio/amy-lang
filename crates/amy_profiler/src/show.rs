@@ -1,6 +1,7 @@
 //! Answers questions about a recording without running anything.
 use super::collect::folder;
 use super::help::{ANSWER, PHASES, SCHEMA, TABLES, operation};
+use super::raw::EVENTS;
 use super::recording::{Cost, Recording, ms};
 use super::report::{self, share};
 use super::tables::Part;
@@ -130,9 +131,15 @@ fn table(recording: &Recording, name: &str) -> Result<Vec<Value>, Failure> {
 /// All rows of a table, the largest first.
 pub fn rows(recording: &Recording, table: &str) -> Vec<Value> {
     let total = recording.total();
-    let cpu = |cost: &Cost| share(cost.get("cpu_ms"), total.get("cpu_ms"));
+    // Those that only count events have no times.
+    let events = EVENTS.contains(&recording.main_cost());
+    let metric = if events { recording.main_cost() } else { "cpu_ms" };
+    let part_of = |cost: &Cost| share(cost.get(metric), total.get(metric));
     let part = |id: &str, part: Part| {
-        let mut row = json!({ "id": id, "function": part.frame.function, "layer": part.frame.layer(), "self_ms": ms(part.own.get("cpu_ms")), "total_ms": ms(part.total.get("cpu_ms")), "self_share": cpu(&part.own), "total_share": cpu(&part.total) });
+        let mut row = json!({ "id": id, "function": part.frame.function, "layer": part.frame.layer(), "self_share": part_of(&part.own), "total_share": part_of(&part.total) });
+        if !events {
+            (row["self_ms"], row["total_ms"]) = (ms(part.own.get(metric)), ms(part.total.get(metric)));
+        }
         row.as_object_mut().expect("made as one").extend(report::costs(&part.total, &["cpu_ms"]));
         row
     };
@@ -150,7 +157,7 @@ pub fn rows(recording: &Recording, table: &str) -> Vec<Value> {
                 if let Some((frame, _)) = caused.work.first() {
                     row["done_in"] = json!(format!("{} ({})", frame.function, frame.layer()));
                 }
-                row["cpu_share"] = cpu(&caused.cost);
+                row[if events { "share" } else { "cpu_share" }] = part_of(&caused.cost);
                 row.as_object_mut().expect("made as one").extend(report::costs(&caused.cost, &[]));
                 rows.push(row);
             }
