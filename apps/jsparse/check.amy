@@ -36,8 +36,8 @@ struct Checker {
   frames: Frame[]
   /// The nodes around this one, from the outside to the inside.
   around: i64[]
-  /// Where the innermost of them starts.
-  first: i64
+  /// The node that they are around.
+  at: i64
   /// The names with a `#` of all classes around this, and for each class where its own begin.
   privates: string[]
   classes: Class[]
@@ -50,7 +50,7 @@ export function check(tree: Tree, language: Language): Problem | null {
   const old = tree.problem
   if (old != null) return { message: old.message, at: old.at }
   const root = tree.root()
-  let checker: Checker = { typescript: language >= Language.TypeScript, declarations: language == Language.Declarations, frames: [], around: [], first: 0, privates: [], classes: [], problem: null }
+  let checker: Checker = { typescript: language >= Language.TypeScript, declarations: language == Language.Declarations, frames: [], around: [], at: root, privates: [], classes: [], problem: null }
   const strict = tree.has(root, MODULE) || hasUseStrict(tree, tree.nodes[root].first as i64)
   checker.frames.push({ first: 0, strict, ambient: language == Language.Declarations, await: tree.has(root, MODULE) })
   for (let node = root; node > 0 && checker.problem == null; node--) checker.visit(tree, node)
@@ -64,42 +64,61 @@ extend Checker {
   /// The node that this many levels further out, or 0.
   outer(levels: i64): i64 { return this.around.length > levels ? this.around[this.around.length - 1 - levels] : 0 }
 
+  /// Most nodes have no rule, and then nothing else is worked out for them.
   mut visit(tree: Tree, node: i64): void {
-    if (node < this.first) this.leave(tree, node)
-    while (this.frames[this.frames.length - 1].first > node) this.frames.pop()
+    __inline()
     const kind = tree.kind(node)
-    if (node == this.outer(0) - 1) this.enterLast(tree, node)
-    if (kind == Kind.Name) this.name(tree, node)
-    else if (hasRules(kind)) {
-      if (this.typescript) this.problem = wrongInTypeScript(tree, node, this.around, this.frame().ambient, this.declarations)
-      if (this.problem != null) return
-      this.enter(tree, node)
-      this.look(tree, node)
+    if (kind == Kind.Name) {
+      const size = tree.nodes[node].size as i64
+      const start = tree.start(node)
+      const isSpecial = canBe(FIRST, tree.text[start], size) && canBe(LAST, tree.text[start + size - 1], size)
+      if (isSpecial || tree.has(node, ESCAPED)) this.name(tree, node)
+    } else if (hasRules(kind)) this.rules(tree, node)
+  }
+
+  mut rules(tree: Tree, node: i64): void {
+    // `0`, `1.5`, but not `017`.
+    if (tree.kind(node) == Kind.Number && (tree.nodes[node].size == 1 || tree.text[tree.start(node)] != "0")) return
+    this.leaveFrames(node)
+    if (needsAround(tree.kind(node), this.typescript)) this.goTo(tree, node)
+    if (this.typescript) this.problem = wrongInTypeScript(tree, node, this.around, this.frame().ambient, this.declarations)
+    if (this.problem != null) return
+    this.enter(tree, node)
+    this.look(tree, node)
+    this.enterLast(tree, node)
+  }
+
+  mut leaveFrames(node: i64): void { while (this.frames[this.frames.length - 1].first > node) this.frames.pop() }
+
+  /// Finds what is around this node, starting with what was around the last one. It jumps over everything that is neither.
+  mut goTo(tree: Tree, node: i64): void {
+    let at = this.at
+    while (this.around.length > 0) {
+      const first = tree.nodes[this.outer(0)].first as i64
+      if (first <= node) break
+      at = first - 1
+      this.around.pop()
     }
-    if (tree.last(node) == 0) return
-    this.around.push(node)
-    this.first = tree.nodes[node].first as i64
+    while (at > node) {
+      const first = tree.nodes[at].first as i64
+      if (first <= node) { this.around.push(at); at -= 1 }
+      else at = first - 1
+    }
+    this.at = node
   }
 
-  /// Forgets what was around the last node, but is not around this one.
-  mut leave(tree: Tree, node: i64): void {
-    while (this.around.length > 0 && tree.nodes[this.outer(0)].first as i64 > node) this.around.pop()
-    this.first = this.around.length > 0 ? tree.nodes[this.outer(0)].first as i64 : 0
-  }
-
-  /// Adds a frame for the value of a field and for what an arrow function does.
+  /// Adds a frame for the last part of this node: what an arrow function does, or the value of a field.
   mut enterLast(tree: Tree, node: i64): void {
-    const outer = node + 1
-    const kind = tree.kind(outer)
+    const kind = tree.kind(node)
     if (kind != Kind.Arrow && kind != Kind.Field && kind != Kind.Accessor) return
     let frame = this.frame()
-    const first = tree.nodes[node].first as i64
+    const first = tree.nodes[node - 1].first as i64
     if (kind == Kind.Arrow) {
       // What it has in front of `=>` still belongs to the function around it.
       frame.first = first
-      frame.await = tree.has(outer, ASYNC) || this.frames[0].await
+      frame.await = tree.has(node, ASYNC) || this.frames[0].await
       frame.yield = false
-    } else if (tree.has(outer, HAS_VALUE)) {
+    } else if (tree.has(node, HAS_VALUE)) {
       frame = { first, strict: true, ambient: frame.ambient, newTarget: true, superMember: true, await: frame.await, yield: frame.yield, arguments: true }
     } else return
     this.frames.push(frame)
@@ -203,11 +222,15 @@ extend Checker {
         for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
           if (tree.kind(part) == Kind.Variables && (tree.flags(part) & 7) >= USING) this.fail(tree, "this needs a block around it", part)
         }
-      case Kind.Declarator:
-        const pattern = tree.kind(tree.firstPart(node))
-        const isDisposed = (tree.flags(this.outer(0)) & 7) >= USING
-        if (isDisposed && tree.kind(this.outer(1)) == Kind.Program && !tree.has(this.outer(1), MODULE) && !this.typescript) this.fail(tree, "this needs a block around it", node)
-        if (isDisposed && (pattern == Kind.ObjectPattern || pattern == Kind.ArrayPattern)) this.fail(tree, "this needs a name", node)
+      case Kind.Variables:
+        if ((flags & 7) < USING) return
+        this.goTo(tree, node)
+        const outer = this.outer(0)
+        for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+          const pattern = tree.kind(tree.firstPart(part))
+          if (tree.kind(outer) == Kind.Program && !tree.has(outer, MODULE) && !this.typescript) this.fail(tree, "this needs a block around it", part)
+          if (pattern == Kind.ObjectPattern || pattern == Kind.ArrayPattern) this.fail(tree, "this needs a name", part)
+        }
       case Kind.Catch:
         if (tree.parts(node).length < 2) return
         let names: i64[] = []
@@ -242,11 +265,12 @@ extend Checker {
   // Names
 
   mut name(tree: Tree, node: i64): void {
-    if (!tree.has(node, ESCAPED) && !canBeSpecial(tree.text[tree.start(node)], tree.nodes[node].size as i64)) return
     const name = nameOf(tree, node)
     const isLimited = isReserved(name)
     const isSpecial = name == "eval" || name == "arguments"
     if (!isLimited && !isSpecial && name != "await") return
+    this.leaveFrames(node)
+    this.goTo(tree, node)
     const outer = this.outer(0)
     const outerKind = tree.kind(outer)
     const isFirst = tree.nodes[outer].first as i64 == node
@@ -299,8 +323,14 @@ extend Checker {
 
   mut unique(tree: Tree, names: i64[]): void {
     for (let i = 1; i < names.length; i++) {
-      const name = nameOf(tree, names[i])
-      for (let j = 0; j < i; j++) if (nameOf(tree, names[j]) == name) return this.fail(tree, "this name is there twice", names[i])
+      const it = tree.nodes[names[i]]
+      const first = tree.text[it.start as i64]
+      for (let j = 0; j < i; j++) {
+        const other = tree.nodes[names[j]]
+        // Nearly all differ in their length or first letter already.
+        if (((it.flags | other.flags) & ESCAPED) == 0 && (it.size != other.size || tree.text[other.start as i64] != first)) continue
+        if (nameOf(tree, names[j]) == nameOf(tree, names[i])) return this.fail(tree, "this name is there twice", names[i] > names[j] ? names[i] : names[j])
+      }
     }
   }
 
@@ -394,21 +424,21 @@ extend Checker {
 
   mut parameters(tree: Tree, node: i64): void {
     const kind = tree.kind(node)
-    const parts = tree.parts(node)
     const frame = this.frame()
-    const to = kind == Kind.Arrow || tree.has(node, HAS_BODY) ? parts.length - 1 : parts.length
+    // The body is behind them, and the name in front.
+    const body = kind == Kind.Arrow || tree.has(node, HAS_BODY)
+    const end = body ? tree.before(node, node - 1) : tree.last(node)
+    const name = kind != Kind.Arrow && tree.has(node, HAS_NAME) ? tree.firstPart(node) : 0
     let isSimple = true
     let count = 0
     let hasRest = false
-    let names: i64[] = []
-    for (let i = kind != Kind.Arrow && tree.has(node, HAS_NAME) ? 1 : 0; i < to; i++) {
-      const part = tree.kind(parts[i])
-      if (part == Kind.TypeParameters || part == Kind.TypeAnnotation) continue
+    for (let part = end; part != name; part = tree.before(node, part)) {
+      const it = tree.kind(part)
+      if (it == Kind.TypeParameters || it == Kind.TypeAnnotation) continue
       // `this` only says a type.
-      if (tree.source(tree.nodes[parts[i]].first as i64) != "this") count += 1
-      if (part == Kind.Rest) hasRest = true
-      if (part == Kind.ObjectPattern || part == Kind.ArrayPattern || part == Kind.Default || part == Kind.Rest) isSimple = false
-      addNames(tree, parts[i], names)
+      if (tree.source(tree.nodes[part].first as i64) != "this") count += 1
+      if (it == Kind.Rest) hasRest = true
+      if (it == Kind.ObjectPattern || it == Kind.ArrayPattern || it == Kind.Default || it == Kind.Rest) isSimple = false
     }
     const outer = this.outer(0)
     if (node == outer - 1 && (tree.kind(outer) == Kind.Method || tree.kind(outer) == Kind.Property)) {
@@ -417,7 +447,12 @@ extend Checker {
       if (role == SET && (count != 1 || hasRest)) return this.fail(tree, "a setter needs one parameter", node)
     }
     if (!isSimple && tree.has(node, HAS_BODY) && hasUseStrict(tree, tree.nodes[node - 1].first as i64)) return this.fail(tree, "a function with such parameters cannot have `use strict`", node)
-    if (names.length > 1 && !frame.ambient && (frame.strict || !isSimple || kind == Kind.Arrow || frame.superMember)) this.unique(tree, names)
+    if (frame.ambient || !(frame.strict || !isSimple || kind == Kind.Arrow || frame.superMember)) return
+    // A single one can have several names in it as well, but not if it is only a name.
+    if (count < 2 && (count == 0 || tree.kind(end) == Kind.Name)) return
+    let names: i64[] = []
+    for (let part = end; part != name; part = tree.before(node, part)) addNames(tree, part, names)
+    this.unique(tree, names)
   }
 
   /// Forgets the names with a `#` of all classes that this node is not in.
@@ -511,6 +546,7 @@ function hasUseStrict(tree: Tree, first: i64): bool {
 /// Whether there is any rule about nodes of this kind, here or in `wrongInTypeScript`. Most nodes have none.
 function hasRules(kind: Kind): bool {
   switch (kind) {
+    case Kind.Block: case Kind.Empty: case Kind.Debugger: case Kind.ExpressionStatement: case Kind.Throw: case Kind.Switch: case Kind.Try:
     case Kind.This: case Kind.Null: case Kind.True: case Kind.False: case Kind.BigInt: case Kind.Template: case Kind.TemplateElement:
     case Kind.Tagged: case Kind.Array: case Kind.Hole: case Kind.Property: case Kind.Spread: case Kind.Binary: case Kind.Logical:
     case Kind.Conditional: case Kind.Sequence: case Kind.Paren: case Kind.Call: case Kind.New: case Kind.Member: case Kind.Index:
@@ -519,6 +555,17 @@ function hasRules(kind: Kind): bool {
     case Kind.JsxText: case Kind.As: case Kind.NonNull: case Kind.TypeAnnotation: case Kind.KeywordType: case Kind.TypeReference:
     case Kind.QualifiedName: case Kind.TypeArguments: case Kind.TypeParameters: case Kind.ArrayType: case Kind.Union:
     case Kind.Intersection: case Kind.LiteralType: case Kind.TypeLiteral: case Kind.PropertySignature: case Kind.InterfaceBody: return false
+    default: return true
+  }
+}
+
+/// Whether a rule about nodes of this kind asks what is around them.
+function needsAround(kind: Kind, typescript: bool): bool {
+  switch (kind) {
+    case Kind.Return: case Kind.If: case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.With:
+    case Kind.Case: case Kind.Catch: case Kind.Assign: case Kind.Update: case Kind.Unary: case Kind.Object: case Kind.String:
+    case Kind.Number: case Kind.Regex: case Kind.Program: case Kind.ClassBody: return false
+    case Kind.Variables: case Kind.Declarator: case Kind.Arrow: return typescript
     default: return true
   }
 }
@@ -546,11 +593,13 @@ function isOnlyText(tree: Tree, outer: i64, node: i64): bool {
 
 /// For each length, the first letters of the names that can have a meaning of their own, `a` in the second lowest bit:
 /// let, eval, await, yield, public, static, package, private, arguments, interface, protected, implements.
-const SPECIAL: i64[] = [0, 0, 0, 0x1000, 0x20, 0x2000002, 0x90000, 0x10000, 0, 0x10202, 0x200, 0, 0, 0, 0, 0]
+const FIRST: i64[] = [0, 0, 0, 0x1000, 0x20, 0x2000002, 0x90000, 0x10000, 0, 0x10202, 0x200, 0, 0, 0, 0, 0]
+/// The same for their last letters.
+const LAST: i64[] = [0, 0, 0, 0x100000, 0x1000, 0x100010, 0x8, 0x20, 0, 0x80030, 0x80000, 0, 0, 0, 0, 0]
 
 /// Whether a name can be one of these. Nearly all cannot, and this is much cheaper than to compare them. It takes some
 /// longer names for shorter ones, which does no harm and saves a condition.
-function canBeSpecial(first: u8, length: i64): bool { return (SPECIAL[length & 15] >> (first & 31) as i64 & 1) != 0 }
+function canBe(letters: i64[], letter: u8, length: i64): bool { return (letters[length & 15] >> (letter & 31) as i64 & 1) != 0 }
 
 /// Names that strict code cannot use.
 function isReserved(name: string): bool {

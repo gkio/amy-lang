@@ -85,10 +85,11 @@ export function wrongInTypeScript(tree: Tree, node: i64, around: i64[], ambient:
       if (flags == Token.Readonly as u8 && inner != Kind.ArrayType && inner != Kind.TupleType) return wrong(tree, "`readonly` can only be in front of an array or a tuple", node)
       if (flags == Token.Unique as u8 && (inner != Kind.KeywordType || tree.flags(node - 1) != Token.Symbol as u8)) return wrong(tree, "`unique` can only be in front of `symbol`", node)
 
-    case Kind.Block: case Kind.Empty: case Kind.Debugger: case Kind.ExpressionStatement: case Kind.If: case Kind.For: case Kind.ForIn:
-    case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.Return: case Kind.Throw: case Kind.Break: case Kind.Continue:
-    case Kind.Labeled: case Kind.With: case Kind.Switch: case Kind.Try:
-      if (ambient && (tree.kind(outer) == Kind.Program || tree.kind(outer) == Kind.ModuleBlock)) return wrong(tree, "nothing is run here, so only declarations can be here", node)
+    case Kind.Program: case Kind.ModuleBlock:
+      if (!ambient) return null
+      for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+        if (isRun(tree.kind(part))) return wrong(tree, "nothing is run here, so only declarations can be here", part)
+      }
     default: return null
   }
   return null
@@ -104,6 +105,15 @@ function at(around: i64[], levels: i64): i64 { return around.length > levels ? a
 
 // Declarations
 
+/// Statements that do something and declare nothing.
+function isRun(kind: Kind): bool {
+  switch (kind) {
+    case Kind.Block: case Kind.Empty: case Kind.Debugger: case Kind.ExpressionStatement: case Kind.If: case Kind.For: case Kind.ForIn:
+    case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.Return: case Kind.Throw: case Kind.Break: case Kind.Continue:
+    case Kind.Labeled: case Kind.With: case Kind.Switch: case Kind.Try: return true
+    default: return false
+  }
+}
 function needsBlock(outer: Kind): bool {
   switch (outer) {
     case Kind.If: case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.With: case Kind.Labeled: return true
