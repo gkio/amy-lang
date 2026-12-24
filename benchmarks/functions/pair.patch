@@ -1,0 +1,134 @@
+diff --git a/src/check.rs b/src/check.rs
+index cb09f7c..71e20a0 100644
+--- a/src/check.rs
++++ b/src/check.rs
+@@ -1279,6 +1279,12 @@ impl<'a> Checker<'a> {
+                 return err(span, format!("the keys of a map are text or whole numbers, and not {}", self.show(args[0])));
+             }
+             if !matches!(self.types.kind(t), T::Struct(..) | T::Option(_) | T::Union(..)) {
++                // Experiment: the address of the code and that of what it took.
++                if let T::Function(..) = self.types.kind(t) {
++                    let address = self.types.add(T::Ptr(U8));
++                    self.shapes.fields.insert(t, Arc::new([(Name::new("code"), address), (Name::new("taken"), address)]));
++                    new.push(t);
++                }
+                 found.extend(self.types.kind(t).parts());
+                 continue;
+             }
+diff --git a/src/codegen.rs b/src/codegen.rs
+index 219cfb3..49c6fa7 100644
+--- a/src/codegen.rs
++++ b/src/codegen.rs
+@@ -744,7 +744,7 @@ const TAGS: &str = r#"
+ const FIRST_LOOP: usize = 7;
+ 
+ /// Before what a kept function took with it, there are the addresses of what to call and of what drops it.
+-const TAKEN: u64 = 16;
++const TAKEN: u64 = 8;
+ 
+ /// The kept functions of each type, with the type of what each took with it.
+ fn kept(program: &Program) -> Map<Ty, Vec<(usize, Ty)>> {
+@@ -1413,7 +1413,6 @@ impl Gen<'_> {
+         let (body, frame) = (std::mem::take(&mut self.code.body), self.frame(Some(Wanted::Function(id))));
+         write!(self.module, "\ndefine internal {returned} @kept.{id}({}) {}{frame}{described} {{\n{body}}}\n", given.join(", "), self.attributes).unwrap();
+         if is_constant {
+-            writeln!(self.module, "@keptBlock.{id} = internal unnamed_addr constant <{{ ptr, ptr }}> <{{ ptr @kept.{id}, ptr null }}>, align 8").unwrap();
+             return;
+         }
+ 
+@@ -1431,19 +1430,22 @@ impl Gen<'_> {
+     }
+ 
+     /// Makes a function that is kept, and returns the address of its block.
+-    fn keep(&mut self, id: usize, closure: &E) -> String {
++    fn keep(&mut self, id: usize, closure: &E, to: &str) {
+         self.want(Wanted::Kept(id));
+         if self.p.shapes.fields[&closure.ty].is_empty() {
+-            return format!("@keptBlock.{id}");
++            emit!(self, "store ptr @kept.{id}, ptr {to}");
++            let taken = self.offset(to, 8);
++            emit!(self, "store ptr null, ptr {taken}");
++            return;
+         }
+         self.want(Wanted::Function(self.p.take_box));
+         let block = self.op(format_args!("call ptr {}(i64 {})", self.symbol(self.p.take_box), TAKEN + self.size(closure.ty)));
+-        emit!(self, "store ptr @kept.{id}, ptr {block}");
+-        let drop = self.offset(&block, 8);
+-        emit!(self, "store ptr @dropKept.{id}, ptr {drop}");
++        emit!(self, "store ptr @dropKept.{id}, ptr {block}");
+         let inside = self.offset(&block, TAKEN);
+         self.write(closure, &inside);
+-        block
++        emit!(self, "store ptr @kept.{id}, ptr {to}");
++        let taken = self.offset(to, 8);
++        emit!(self, "store ptr {block}, ptr {taken}");
+     }
+ 
+     /// The texts from which a failure learns where it is, in the form of a struct with four strings.
+@@ -2111,7 +2113,6 @@ impl Gen<'_> {
+                 self.want(Wanted::ForC(*id));
+                 format!("@forC.{id}")
+             }
+-            K::Keep(id, closure) => self.keep(*id, closure),
+             K::Intrinsic(Intrinsic::NoInline, ..) => {
+                 self.code.no_inline = true;
+                 String::new()
+@@ -2287,13 +2288,13 @@ impl Gen<'_> {
+         if program.types.is_choice(ty) {
+             self.drop_choice("%p", ty, in_box);
+         } else if let T::Function(..) = program.types.kind(ty) {
+-            let block = self.op(format_args!("load ptr, ptr %p"));
+-            let drop = self.offset(&block, 8);
+-            let drop = self.op(format_args!("load ptr, ptr {drop}"));
++            let taken = self.offset("%p", 8);
++            let block = self.op(format_args!("load ptr, ptr {taken}"));
+             let [taken, none] = ["taken", "none"].map(|label| self.name(label));
+-            let nothing = self.op(format_args!("icmp eq ptr {drop}, null"));
++            let nothing = self.op(format_args!("icmp eq ptr {block}, null"));
+             emit!(self, "br i1 {nothing}, label %{none}, label %{taken}");
+             self.label(taken);
++            let drop = self.op(format_args!("load ptr, ptr {block}"));
+             let place = if self.stops.contains(&Wanted::Drop(ty)) { self.place(Span::default(), false) } else { String::new() };
+             emit!(self, "call void {drop}(ptr {block}){place}");
+             emit!(self, "br label %{none}");
+@@ -2600,6 +2601,10 @@ impl Gen<'_> {
+                     }
+                     return String::new();
+                 }
++                K::Keep(id, closure) => {
++                    self.keep(*id, closure, to);
++                    return String::new();
++                }
+                 K::Closure(captures) => {
+                     for (i, borrow) in captures.iter().enumerate() {
+                         let field = self.field(to, e.ty, i);
+@@ -2915,8 +2920,9 @@ impl Gen<'_> {
+             }
+             Callee::Kept => {
+                 let (_, _, Passed::Whole(function)) = values.remove(0) else { unreachable!("not a view") };
+-                let block = self.op(format_args!("load ptr, ptr {function}"));
+-                let code = self.op(format_args!("load ptr, ptr {block}"));
++                let code = self.op(format_args!("load ptr, ptr {function}"));
++                let taken = self.offset(&function, 8);
++                let block = self.op(format_args!("load ptr, ptr {taken}"));
+                 if self.stops.contains(&Wanted::Any(borrowed(self.p, args[0].ty))) {
+                     place = self.place(call.span, false);
+                 }
+diff --git a/src/layout.rs b/src/layout.rs
+index 8fed9dd..134934a 100644
+--- a/src/layout.rs
++++ b/src/layout.rs
+@@ -40,11 +40,11 @@ pub fn sharing(types: &Types, shapes: &Shapes) -> Set<Ty> {
+ pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
+     let size = match types.kind(t) {
+         T::Void | T::Never => return Some((0, 1)),
+-        T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) => return None,
++        T::Struct(..) | T::Option(_) | T::Union(..) | T::Closure(..) | T::Function(..) => return None,
+         T::Ref(inner) if types.is_slice(*inner) => return Some((16, 8)),
+         T::Bool | T::Enum(_) => 1,
+         T::Int { bits, .. } | T::Float(bits) => *bits as u64 / 8,
+-        T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::ForC(..) | T::Function(..) => 8,
++        T::Ptr(_) | T::Ref(_) | T::Mut(_) | T::ForC(..) => 8,
+         t => unreachable!("{t:?} has no size yet"),
+     };
+     Some((size, size))

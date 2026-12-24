@@ -2,7 +2,8 @@
 
 measure.py RUNS A.amy=AMY B.amy=AMY -- ARGS...
 Builds both, checks that they print the same, and says for each the median, the fastest and the spread (from the first to
-the third quartile) of the processor time, the peak memory and the size, and how often the second was the faster one."""
+the third quartile) of the processor time, the peak memory and the size, and how often the second was the faster one.
+`profile compare` does that too, but not for two compilers."""
 import os
 import resource
 import statistics
@@ -13,18 +14,10 @@ from pathlib import Path
 
 
 def run(program: str, args: list[str]) -> tuple[str, float, int]:
-    """What it prints, its processor time in ms and its peak memory in KiB (bytes on macOS)."""
-    read, write = os.pipe()
-    child = os.fork()
-    if child == 0:
-        os.dup2(write, 1)
-        os.execv(program, [program, *args])
-    os.close(write)
-    with os.fdopen(read) as out:
-        text = out.read()
-    _, status, used = os.wait4(child, 0)
-    assert status == 0, f"{program} failed"
-    return text, (used.ru_utime + used.ru_stime) * 1000, used.ru_maxrss
+    """What it prints, its processor time in ms and its peak memory in KiB."""
+    done = subprocess.run([launch, program, *args], check=True, capture_output=True, text=True)
+    us, kib = done.stderr.split()
+    return done.stdout, int(us) / 1000, int(kib)
 
 
 def section(program: str) -> int:
@@ -36,6 +29,8 @@ runs = int(sys.argv[1])
 split = sys.argv.index("--")
 sides, args = [side.split("=") for side in sys.argv[2:split]], sys.argv[split + 1:]
 with tempfile.TemporaryDirectory() as folder:
+    launch = str(Path(folder) / "launch")
+    subprocess.run(["clang", "-O2", "-o", launch, Path(__file__).with_name("launch.c")], check=True)
     programs, builds = [], [[], []]
     for i, (source, amy) in enumerate(sides):
         programs.append(str(Path(folder) / f"program{i}"))
