@@ -1,0 +1,67 @@
+//! From what a file says to a path below the root, and back into a URL.
+
+/// Whether it is for somebody else: `https://…`, `data:…`, `//host/…` or only a fragment.
+export function isExternal(spec: string): bool {
+  if (spec.startsWith("//") || spec.startsWith("#") || spec == "") return true
+  const colon = spec.indexOf(":")
+  return colon != null && colon < (spec.indexOf("/") ?? spec.length)
+}
+
+/// The path from the root, starting with `/`, that `spec` means in the file `from`. `null` if it leaves the root.
+export function joinPath(from: string, spec: string): string | null {
+  const end = spec.indexOf("?") ?? spec.indexOf("#") ?? spec.length
+  const relative = decode(spec.slice(0, end))
+  let base = ""
+  if (!relative.startsWith("/")) {
+    let slash = from.length - 1
+    while (slash > 0 && from[slash] != "/") slash--
+    base = from.slice(0, slash).clone()
+  }
+  const parts: string[] = []
+  for (const part of `${base}/${relative}`.split("/")) {
+    if (part == "" || part == ".") continue
+    if (part != "..") parts.push(part.clone())
+    else if (parts.pop() == null) return null
+  }
+  return `/${parts.join("/")}`
+}
+
+/// `%20` and so on as what they stand for.
+export function decode(part: string): string {
+  if (!part.includes("%")) return part.clone()
+  const bytes: u8[] = []
+  for (let i = 0; i < part.length; i++) {
+    const escaped = part[i] == "%" && i + 2 < part.length && digit(part[i + 1]) >= 0 && digit(part[i + 2]) >= 0
+    if (escaped) {
+      bytes.push((digit(part[i + 1]) * 16 + digit(part[i + 2])) as u8)
+      i += 2
+    } else bytes.push(part[i])
+  }
+  return textOf(bytes)
+}
+
+/// The URL of a path, with its version if it has changed since the start.
+export function urlOf(path: string, version: i64): string {
+  let url = ""
+  for (let i = 0; i < path.length; i++) {
+    const byte = path[i]
+    if (byte > " " && byte < 127 && byte != "\"" && byte != "'" && byte != "\\" && byte != "#" && byte != "?" && byte != "%" && byte != "<" && byte != ">" && byte != "(" && byte != ")") {
+      url.push(path.slice(i, i + 1))
+    } else {
+      const hex = "0123456789ABCDEF"
+      url += `%${hex.slice(byte as i64 / 16, byte as i64 / 16 + 1)}${hex.slice(byte as i64 % 16, byte as i64 % 16 + 1)}`
+    }
+  }
+  return version == 0 ? url : `${url}?v=${version}`
+}
+
+export function textOf(bytes: u8[]): string {
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+function digit(byte: u8): i64 {
+  if (byte >= "0" && byte <= "9") return (byte - "0") as i64
+  const lower = byte | 32
+  return lower >= "a" && lower <= "f" ? lower as i64 - 87 : -1
+}

@@ -1,0 +1,27 @@
+import { args, quit } from "process"
+import { openProject } from "./project"
+import { serve } from "./server"
+
+const words = args()
+let folder = "."
+let port = 5173
+let named = false
+for (let i = 1; i < words.length; i++) {
+  if (words[i] == "--port" && i + 1 < words.length) {
+    i++
+    port = parseInt(words[i]) ?? -1
+  } else if (!words[i].startsWith("-") && !named) {
+    folder = words[i].clone()
+    named = true
+  } else port = -1
+}
+if (words.length == 0 || words[0] != "dev" || port < 0 || port > 65535) {
+  printError("usage: amybuild dev [folder] [--port N]")
+  quit(2)
+}
+try {
+  serve(openProject(folder), port)
+} catch (e) {
+  printError(e)
+  quit(1)
+}

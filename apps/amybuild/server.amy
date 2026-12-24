@@ -1,0 +1,186 @@
+//! The development server. One thread looks at the files, one serves each connection, and they take turns with the
+//! project, so that nobody sees it half changed. Threads, not light tasks: the parser needs the stack.
+
+import { Channel, Sender } from "channels"
+import { Mutex } from "shared"
+import { Socket, listen } from "net"
+import { sleep } from "clock"
+import { Group } from "tasks"
+import { client } from "./client"
+import { Change } from "./graph"
+import { Project } from "./project"
+import { acceptKey, textFrame } from "./websocket"
+
+struct Update { boundary: string, path: string, url: string }
+struct Message { type: string, path: string = "", message: string = "", updates: Update[] = [], disposed: string[] = [] }
+
+/// How often the files are looked at, in milliseconds.
+// ponytail: reads every file that was served, which is nothing for hundreds and too slow for 100,000. Then `std` needs to
+// say what changed (kqueue, inotify).
+const EVERY = 5
+
+/// The project, and the pages that want to hear about it.
+struct Hub {
+  project: Project
+  clients: Sender<string>[] = []
+  /// The problems that the pages show.
+  told: string = ""
+
+  mut look() {
+    const change = this.project.poll()
+    const problems = this.project.problems()
+    if (problems != this.told) {
+      this.told = problems.clone()
+      send(mut this.clients, { type: "errors", message: problems })
+    }
+    announce(this.project, change, mut this.clients)
+  }
+
+  mut join(own client: Sender<string>) {
+    this.clients.push(client)
+    if (this.told != "") send(mut this.clients, { type: "errors", message: this.told.clone() })
+  }
+}
+
+function announce(project: Project, change: Change, mut clients: Sender<string>[]) {
+  if (change.reload) {
+    print("reload")
+    send(mut clients, { type: "reload" })
+    return
+  }
+  for (const id of change.styles) {
+    print(`style ${project.graph.modules[id].path}`)
+    send(mut clients, { type: "css", path: project.url(id) })
+  }
+  if (change.updates.length == 0) return
+  const updates: Update[] = []
+  for (const update of change.updates) {
+    const path = project.graph.modules[update.path].path.clone()
+    print(`update ${path}`)
+    updates.push({ boundary: project.graph.modules[update.boundary].path.clone(), path, url: project.url(update.path) })
+  }
+  const disposed: string[] = []
+  for (const id of change.replaced) disposed.push(project.graph.modules[id].path.clone())
+  send(mut clients, { type: "update", updates, disposed })
+}
+
+function send(mut clients: Sender<string>[], message: Message) {
+  const frame = textFrame(JSON.stringify(message))
+  for (let i = clients.length - 1; i >= 0; i--) {
+    try { try clients[i].send(frame.clone()) } catch (gone) {
+      clients.swap(i, clients.length - 1)
+      clients.pop()
+    }
+  }
+}
+
+struct Connection { socket: Socket, port: i64 }
+
+/// The value of a header of a request, or an empty text.
+function header(head: string, name: string): ref string {
+  let at = head.indexOf("\r\n") ?? head.length
+  while (at + 2 < head.length) {
+    const end = head.indexOf("\r\n", at + 2) ?? head.length
+    const colon = head.indexOf(":", at + 2) ?? end
+    if (colon < end && sameName(head.slice(at + 2, colon), name)) return head.slice(colon + 1, end).trim()
+    at = end
+  }
+  return head.slice(0, 0)
+}
+
+function sameName(a: string, b: string): bool {
+  if (a.length != b.length) return false
+  for (let i = 0; i < a.length; i++) if ((a[i] | 32) != (b[i] | 32)) return false
+  return true
+}
+
+/// Only this computer, by the names that it has for itself: a page on the web must not read the files through a name of
+/// its own that leads here.
+function isLocal(host: string, port: i64): bool {
+  return host == `localhost:${port}` || host == `127.0.0.1:${port}`
+}
+
+function answer(mut socket: Socket, status: string, type: string, body: string, headOnly: bool) throws {
+  let out = `HTTP/1.1 ${status}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length}\r\nCache-Control: no-store\r\n\r\n`
+  if (!headOnly) out.push(body)
+  try socket.write(out)
+}
+
+function talk(mut connection: Connection, hub: Mutex<Hub>) throws {
+  let request = ""
+  while (true) {
+    let end = request.indexOf("\r\n\r\n")
+    while (end == null) {
+      if (request.length > 65536) return
+      const count = try connection.socket.read(mut request)
+      if (count == 0) return
+      end = request.indexOf("\r\n\r\n")
+    }
+    const head = request.slice(0, end + 2)
+    const line = head.slice(0, head.indexOf("\r\n") ?? 0).split(" ")
+    if (line.length != 3 || !isLocal(header(head, "host"), connection.port)) {
+      try answer(mut connection.socket, "403 Forbidden", "text/plain", "Only from this computer", false)
+      return
+    }
+    const method = line[0].clone()
+    if (method != "GET" && method != "HEAD") {
+      try answer(mut connection.socket, "405 Method Not Allowed", "text/plain", "Only GET", false)
+      return
+    }
+    const target = line[1].slice(0, line[1].indexOf("?") ?? line[1].length)
+    if (target == "/@amybuild/socket") {
+      const origin = header(head, "origin")
+      if (!origin.startsWith("http://") || !isLocal(origin.slice(7, origin.length), connection.port)) return
+      const key = header(head, "sec-websocket-key").clone()
+      try listenFor(mut connection, hub, key)
+      return
+    }
+    if (target == "/@amybuild/client.js") {
+      try answer(mut connection.socket, "200 OK", "text/javascript", client, method == "HEAD")
+    } else {
+      const page = hub.use(state => state.project.get(target))
+      const status = page.status == 200 ? "200 OK" : page.status == 404 ? "404 Not Found" : "500 Internal Server Error"
+      try answer(mut connection.socket, status, page.type, page.body, method == "HEAD")
+    }
+    request = request.slice(end + 4, request.length).clone()
+  }
+}
+
+function listenFor(mut connection: Connection, hub: Mutex<Hub>, key: string) throws {
+  try connection.socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`)
+  const messages = new Channel<string>(64)
+  hub.use(state => state.join(messages.sender()))
+  while (true) {
+    const message = try messages.receive()
+    if (message == null) return
+    const group = new Group()
+    try group.limit(5000)
+    try connection.socket.write(message)
+  }
+}
+
+/// A connection that breaks is nobody's problem.
+function serveOne(own connection: Connection, hub: Mutex<Hub>) {
+  try { try talk(mut connection, hub) } catch (gone) {}
+}
+
+export function serve(own project: Project, port: i64) throws {
+  let ear = try listen(port)
+  print(`amybuild serves ${project.root} at http://localhost:${ear.port}`)
+  const hub = new Mutex({ project } as Hub)
+  const group = new Group()
+  group.thread(() => {
+    let wait = EVERY
+    while (true) {
+      sleep(wait)
+      wait = hub.use(state => {
+        state.look()
+        return state.project.unsettled ? 1 : EVERY
+      })
+    }
+  })
+  while (true) {
+    const socket = try ear.accept()
+    group.thread(connection => serveOne(connection, hub), { socket, port: ear.port } as Connection)
+  }
+}

@@ -1,0 +1,88 @@
+import { test } from "test"
+import { Change, Graph, Type } from "./graph"
+import { Found, problemAt, scanPage, scanScript, scanStyle } from "./scan"
+import { joinPath, urlOf } from "./url"
+import { acceptKey, textFrame } from "./websocket"
+
+/// main → a → shared ← b ← main, and main accepts `a`.
+function diamond(): Graph {
+  let graph: Graph = { ids: new Map() }
+  for (const name of ["/index.html", "/main.js", "/a.js", "/b.js", "/shared.js"]) {
+    graph.id(name, name == "/index.html" ? Type.Page : Type.Script)
+  }
+  graph.link(0, [1], [], false)
+  graph.link(1, [2, 3], [2], false)
+  graph.link(2, [4], [], false)
+  graph.link(3, [4], [], false)
+  return graph
+}
+
+function changed(mut graph: Graph, id: i64): Change {
+  let change: Change = {}
+  graph.change(id, mut change)
+  return change
+}
+
+test("a change is taken only if every way up is accepted", t => {
+  let graph = diamond()
+  const a = changed(mut graph, 2)
+  t.ok(!a.reload)
+  t.is(a.updates.length, 1)
+  t.is(graph.modules[2].version, 1)
+  t.is(graph.modules[1].version, 0)
+  // `b` is not accepted, so what both import cannot be.
+  t.ok(changed(mut graph, 4).reload)
+  graph.link(3, [4], [], true)
+  const shared = changed(mut graph, 4)
+  t.ok(!shared.reload)
+  t.is(shared.updates.length, 2)
+})
+
+test("a cycle loads the page again, and what nothing imports any more does nothing", t => {
+  let graph = diamond()
+  graph.link(4, [2], [], false)
+  t.ok(changed(mut graph, 4).reload)
+  graph.link(4, [], [], false)
+  graph.link(3, [], [], false)
+  graph.link(1, [2], [2], false)
+  const orphan = changed(mut graph, 3)
+  t.ok(!orphan.reload)
+  t.is(orphan.updates.length, 0)
+})
+
+test("finds what files import and accept", t => {
+  let script: Found = {}
+  scanScript(`import a from "./a.js"\nexport * from "./b.js"\nif (import.meta.hot) import.meta.hot.accept(["./a.js"], () => import("./c.js"))\n`, 0, mut script)
+  t.is(script.refs.map(x => x.spec).join(), "./a.js,./b.js,./c.js,./a.js")
+  t.is(script.accepts.join(), "./a.js")
+  t.ok(!script.self)
+
+  let style: Found = {}
+  scanStyle(`/* @import "no.css"; */ @import "a.css"; @import url( b.css ); p::after { content: "@import 'no'" }`, mut style)
+  t.is(style.refs.map(x => x.spec).join(), "a.css,b.css")
+
+  let page: Found = {}
+  scanPage(`<!-- <script type=module src=no.js></script> --><link rel="stylesheet" href="a.css"><script type="module">import "./b.js"</script><script type=module src=c.js></script>`, mut page)
+  t.is(page.refs.map(x => x.spec).join(), "a.css,./b.js,c.js")
+})
+
+test("says where a file is broken", t => {
+  let found: Found = {}
+  scanScript("let a = 1\nlet = )\n", 0, mut found)
+  t.ok(found.error.startsWith("2:"))
+  t.is(problemAt("ab\ncd", 4, "no"), "2:2: no\n\ncd\n ^")
+})
+
+test("paths stay below the root", t => {
+  t.is(joinPath("/src/a.js", "../b%20c.js?x") ?? "", "/b c.js")
+  t.ok(joinPath("/a.js", "../b.js") == null)
+  t.ok(joinPath("/a.js", "%2e%2e/b.js") == null)
+  t.is(urlOf("/b c.js", 2), "/b%20c.js?v=2")
+})
+
+test("speaks WebSocket", t => {
+  // The example of RFC 6455.
+  t.is(acceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+  t.is(textFrame("hi").length, 4)
+  t.is(textFrame("x".repeat(200)).length, 204)
+})

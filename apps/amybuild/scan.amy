@@ -1,0 +1,175 @@
+//! What a file refers to. Pure: text in, places out.
+
+import { unescaped } from "../jsparse/characters"
+import { check } from "../jsparse/check"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { Kind, Tree } from "../jsparse/tree"
+
+/// A URL in a file, and where it stands, without its quotes.
+export struct Ref { start: i64, end: i64, spec: string }
+
+export struct Found {
+  refs: Ref[] = []
+  /// What `import.meta.hot.accept` names.
+  accepts: string[] = []
+  /// Whether it accepts itself.
+  self: bool = false
+  /// Empty if there is nothing wrong.
+  error: string = ""
+}
+
+/// `text`, with `:line:column` and the line in front of the reason.
+export function problemAt(text: string, at: i64, message: string): string {
+  let line = 1
+  let start = 0
+  for (let i = 0; i < at && i < text.length; i++) {
+    if (text[i] == "\n") { line++; start = i + 1 }
+  }
+  const end = text.indexOf("\n", start) ?? text.length
+  const column = at - start
+  return `${line}:${column + 1}: ${message}\n\n${text.slice(start, end)}\n${" ".repeat(column)}^`
+}
+
+/// What a JavaScript module imports and accepts. Positions are moved by `offset`, for scripts inside a page.
+export function scanScript(text: string, offset: i64, mut found: Found) {
+  const tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  const problem = check(tree, Language.JavaScript)
+  if (problem != null) {
+    found.error = problemAt(text, problem.at, problem.message)
+    return
+  }
+  for (let node = 1; node < tree.nodes.length; node++) {
+    const kind = tree.kind(node)
+    if (kind == Kind.Import || kind == Kind.ExportNamed || kind == Kind.ExportAll || kind == Kind.ImportCall) {
+      // The source is the only text among the parts.
+      for (const part of tree.parts(node)) {
+        if (tree.kind(part) != Kind.String) continue
+        addString(tree, part, offset, mut found.refs)
+        break
+      }
+    }
+    if (kind != Kind.Call) continue
+    const parts = tree.parts(node)
+    const callee = tree.source(parts[0])
+    if (callee != "import.meta.hot.accept" && callee != "import.meta.hot?.accept") continue
+    const first = parts.length > 1 ? parts[1] : 0
+    const firstKind = tree.kind(first)
+    if (firstKind == Kind.String) {
+      accept(tree, first, offset, mut found)
+    } else if (firstKind == Kind.Array) {
+      for (const item of tree.parts(first)) if (tree.kind(item) == Kind.String) accept(tree, item, offset, mut found)
+    } else found.self = true
+  }
+}
+
+function addString(tree: Tree, node: i64, offset: i64, mut refs: Ref[]) {
+  const source = tree.source(node)
+  const spec = unescaped(source.slice(1, source.length - 1))
+  refs.push({ start: offset + tree.start(node) + 1, end: offset + tree.end(node) - 1, spec })
+}
+
+/// An accepted dependency has to be the same module as the imported one, so its URL is rewritten as well.
+function accept(tree: Tree, node: i64, offset: i64, mut found: Found) {
+  addString(tree, node, offset, mut found.refs)
+  found.accepts.push(found.refs[found.refs.length - 1].spec.clone())
+}
+
+/// What a style sheet imports: `@import "a.css"` and `@import url(a.css)`.
+export function scanStyle(text: string, mut found: Found) {
+  let at = 0
+  while (at < text.length) {
+    if (text.slice(at, text.length).startsWith("/*")) {
+      at = (text.indexOf("*/", at + 2) ?? text.length - 2) + 2
+      continue
+    }
+    if (text[at] == "\"" || text[at] == "'") {
+      at = closing(text, at + 1, text[at]) + 1
+      continue
+    }
+    if (!text.slice(at, text.length).startsWith("@import")) { at++; continue }
+    at = skipSpace(text, at + 7)
+    const url = text.slice(at, text.length).startsWith("url(")
+    if (url) at = skipSpace(text, at + 4)
+    if (at >= text.length) return
+    const quote = text[at]
+    if (quote == "\"" || quote == "'") {
+      const end = closing(text, at + 1, quote)
+      found.refs.push({ start: at + 1, end, spec: text.slice(at + 1, end).clone() })
+      at = end + 1
+    } else if (url) {
+      const end = text.indexOf(")", at) ?? text.length
+      found.refs.push({ start: at, end, spec: text.slice(at, end).trim().clone() })
+      at = end
+    }
+  }
+}
+
+/// The module scripts and style sheets of a page. The content of other scripts and comments is left alone.
+export function scanPage(text: string, mut found: Found) {
+  let at = 0
+  while (true) {
+    const open = text.indexOf("<", at)
+    if (open == null) return
+    if (text.slice(open, text.length).startsWith("<!--")) {
+      at = (text.indexOf("-->", open + 4) ?? text.length - 3) + 3
+      continue
+    }
+    let i = open + 1
+    while (i < text.length && isNamePart(text[i])) i++
+    const tag = text.slice(open + 1, i)
+    let kind = ""
+    let rel = ""
+    let url: Ref | null = null
+    while (i < text.length && text[i] != ">") {
+      if (!isNamePart(text[i])) { i++; continue }
+      const nameStart = i
+      while (i < text.length && isNamePart(text[i])) i++
+      const name = text.slice(nameStart, i)
+      i = skipSpace(text, i)
+      if (i >= text.length || text[i] != "=") continue
+      i = skipSpace(text, i + 1)
+      if (i >= text.length) break
+      let start = i
+      let end = i
+      if (text[i] == "\"" || text[i] == "'") {
+        start = i + 1
+        end = closing(text, start, text[i])
+        i = end + 1
+      } else {
+        while (i < text.length && text[i] > " " && text[i] != ">") i++
+        end = i
+      }
+      const value = text.slice(start, end < text.length ? end : text.length)
+      if (name == "type") kind = value.clone()
+      if (name == "rel") rel = value.clone()
+      if (name == "src" && tag == "script" || name == "href" && tag == "link") url = { start, end, spec: value.clone() }
+    }
+    at = i + 1
+    if (tag == "link" && rel == "stylesheet" && url != null) found.refs.push({ start: url.start, end: url.end, spec: url.spec.clone() })
+    if (tag != "script" && tag != "style") continue
+    const close = text.indexOf(`</${tag}`, at) ?? text.length
+    if (tag == "script" && kind == "module") {
+      if (url != null) found.refs.push({ start: url.start, end: url.end, spec: url.spec.clone() })
+      else if (at < close) scanScript(text.slice(at, close), at, mut found)
+      if (found.error != "") return
+    }
+    at = close
+  }
+}
+
+function isNamePart(byte: u8): bool {
+  return byte > " " && byte != "=" && byte != ">" && byte != "<" && byte != "/" && byte != "\"" && byte != "'"
+}
+
+function skipSpace(text: string, at: i64): i64 {
+  let i = at
+  while (i < text.length && text[i] <= " ") i++
+  return i
+}
+
+function closing(text: string, at: i64, quote: u8): i64 {
+  let i = at
+  while (i < text.length && text[i] != quote) i++
+  return i
+}

@@ -1,0 +1,225 @@
+// Drives headless Chrome over its DevTools protocol against `amybuild dev`, on a copy of test/app. No packages.
+//
+//   node browser.mjs <amybuild program> [--times]
+import { spawn } from 'node:child_process'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+
+const program = path.resolve(process.argv[2])
+const chrome = process.env.CHROME ?? [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/usr/bin/google-chrome', '/usr/bin/chromium',
+].find((file) => fs.existsSync(file))
+if (!chrome) { console.log('skipped: no Chrome'); process.exit(0) }
+
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'amybuild-'))
+const root = path.join(temporary, 'app')
+fs.cpSync(new URL('app', import.meta.url).pathname, root, { recursive: true })
+fs.writeFileSync(path.join(temporary, 'secret.txt'), 'secret')
+fs.writeFileSync(path.join(root, '.env'), 'secret')
+fs.symlinkSync(path.join(temporary, 'secret.txt'), path.join(root, 'link.txt'))
+const file = (name) => path.join(root, name)
+const write = (name, text) => fs.writeFileSync(file(name), text)
+
+const running = []
+const stop = () => { for (const child of running) child.kill('SIGKILL') }
+process.on('exit', stop)
+
+/** Starts a program and waits for a line of its output that matches. */
+function start(command, args, expected) {
+  const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+  running.push(child)
+  return new Promise((resolve, reject) => {
+    let text = ''
+    const read = (data) => {
+      text += data
+      const found = text.match(expected)
+      if (found) resolve({ child, found })
+    }
+    child.stdout.on('data', read)
+    child.stderr.on('data', read)
+    child.on('exit', (code) => reject(new Error(`${command} ended with ${code}: ${text}`)))
+  })
+}
+
+const serve = (port) => start(program, ['dev', root, '--port', String(port)], /localhost:(\d+)/)
+let server = await serve(0)
+const port = Number(server.found[1])
+const site = `http://localhost:${port}`
+
+const browser = await start(chrome, ['--headless=new', '--remote-debugging-port=0', '--no-first-run', '--no-sandbox',
+  `--user-data-dir=${path.join(temporary, 'profile')}`, 'about:blank'], /DevTools listening on (ws:\S+)/)
+const debugPort = new URL(browser.found[1]).port
+
+async function openPage() {
+  const target = await (await fetch(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(site)}`, { method: 'PUT' })).json()
+  const socket = new WebSocket(target.webSocketDebuggerUrl)
+  await new Promise((resolve) => { socket.onopen = resolve })
+  const waiting = new Map()
+  let next = 0
+  socket.onmessage = (event) => {
+    const message = JSON.parse(event.data)
+    waiting.get(message.id)?.(message)
+    waiting.delete(message.id)
+  }
+  return async (expression) => {
+    const id = ++next
+    const answer = new Promise((resolve) => waiting.set(id, resolve))
+    socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }))
+    const { result } = await answer
+    if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description)
+    return result?.result.value
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+async function until(page, expression, expected) {
+  let actual
+  for (const end = Date.now() + 5000; Date.now() < end; await sleep(10)) {
+    // A page that is just being loaded again has no answer.
+    actual = await page(expression).catch(String)
+    if (actual === expected) return
+  }
+  assert.equal(actual, expected, expression)
+}
+
+const text = (id) => `document.querySelector('#${id}')?.textContent`
+const color = `getComputedStyle(document.querySelector('#out')).color`
+const overlay = `document.querySelector('amybuild-overlay')?.textContent ?? ''`
+const state = `[document.querySelector('#name').value, window.marker ?? 0].join()`
+const snapshot = `[${text('out')}, ${text('self')}, ${text('cycle')}, ${color}].join('|')`
+
+const page = await openPage()
+/** Types into the input and leaves a mark that only survives without a reload. */
+const mark = async () => {
+  await until(page, `document.readyState`, 'complete')
+  await until(page, `performance.getEntriesByType('resource').some((r) => r.name.endsWith('client.js'))`, true)
+  await sleep(200)
+  await page(`document.querySelector('#name').value = 'typed'; window.marker = 1`)
+}
+const kept = async () => assert.equal(await page(state), 'typed,1')
+
+await until(page, text('out'), 'hello world')
+await until(page, text('cycle'), 'a1b1')
+await mark()
+
+// A style sheet that another one imports.
+write('colors.css', '#out { color: rgb(255, 0, 0) }\n')
+await until(page, color, 'rgb(255, 0, 0)')
+await kept()
+
+// A dependency that is accepted, and one below it.
+write('greet.js', 'import { word } from "./words.js"\nexport const greet = () => word + " there"\n')
+await until(page, text('out'), 'hello there')
+await kept()
+write('words.js', 'export const word = "hi"\n')
+await until(page, text('out'), 'hi there')
+await kept()
+
+// A module that accepts itself.
+write('self.js', 'document.querySelector("#self").textContent = "self 2"\nif (import.meta.hot) import.meta.hot.accept()\n')
+await until(page, text('self'), 'self 2')
+await kept()
+
+// A syntax error is shown with its place, and goes away again.
+write('words.js', 'export const word = "hi"\nexport const = 1\n')
+await until(page, `(${overlay}).includes('/words.js:2:')`, true)
+assert.equal(await page(text('out')), 'hi there')
+write('words.js', 'export const word = "hey"\n')
+await until(page, text('out'), 'hey there')
+assert.equal(await page(overlay), '')
+await kept()
+
+// Many edits in a row end with the last one.
+for (let i = 0; i <= 30; i++) { write('words.js', `export const word = "n${i}"\n`); await sleep(i % 3 * 4) }
+await until(page, text('out'), 'n30 there')
+await kept()
+
+// A file that is deleted and comes back.
+fs.renameSync(file('words.js'), file('away.js'))
+await until(page, `(${overlay}).includes('/words.js was deleted')`, true)
+fs.renameSync(file('away.js'), file('words.js'))
+await until(page, overlay, '')
+await kept()
+
+// A file that is imported before it exists. Then the old name goes.
+write('greet.js', 'import { word } from "./terms.js"\nexport const greet = () => word + " there"\n')
+await until(page, `(${overlay}).includes('cannot resolve "./terms.js"')`, true)
+write('terms.js', 'export const word = "new"\n')
+await until(page, text('out'), 'new there')
+await until(page, overlay, '')
+await kept()
+fs.rmSync(file('words.js'))
+await sleep(100)
+assert.equal(await page(overlay), '')
+await kept()
+
+// What no update can do loads the page again: a cycle, and a module that nobody accepts.
+write('b.js', 'import { a } from "./a.js"\nexport const b = () => "b2"\nexport const back = () => a()\n')
+await until(page, text('cycle'), 'a1b2')
+await until(page, `window.marker ?? 0`, 0)
+await mark()
+write('main.js', fs.readFileSync(file('main.js'), 'utf8').replace('show(greet())', 'show(greet() + "!")'))
+await until(page, text('out'), 'new there!')
+await until(page, `window.marker ?? 0`, 0)
+
+// After all of this, the page is what a fresh one is.
+await mark()
+write('greet.js', 'export const greet = () => "last"\n')
+write('colors.css', '#out { color: rgb(0, 128, 0) }\n')
+await until(page, text('out'), 'last')
+await until(page, color, 'rgb(0, 128, 0)')
+await kept()
+const fresh = await openPage()
+// The fresh page ran `main.js`, which adds the mark to the first greeting only.
+await until(fresh, text('out'), 'last!')
+assert.equal((await fresh(snapshot)).replace('last!', 'last'), await page(snapshot))
+
+// The server goes and comes back with other files.
+server.child.kill()
+await new Promise((resolve) => server.child.on('exit', resolve))
+write('greet.js', 'export const greet = () => "again"\n')
+server = await serve(port)
+await until(page, text('out'), 'again!')
+
+// Nothing outside, nothing hidden, and nobody else.
+const status = (target, headers = {}) => new Promise((resolve, reject) =>
+  http.get({ port, host: '127.0.0.1', path: target, headers }, (answer) => { answer.resume(); resolve(answer.statusCode) }).on('error', reject))
+assert.equal(await status('/greet.js'), 200)
+assert.equal(await status('/../secret.txt'), 404)
+assert.equal(await status('/%2e%2e/secret.txt'), 404)
+assert.equal(await status('/link.txt'), 404)
+assert.equal(await status('/.env'), 404)
+assert.equal(await status('/%2eenv'), 404)
+assert.equal(await status('/greet.js', { host: 'evil.example' }), 403)
+
+if (process.argv.includes('--times')) {
+  // The page in front, since one behind draws no frames.
+  const times = { change: [], frame: [] }
+  for (let i = 0; i < 200; i++) {
+    const seen = fresh(`new Promise((done) => new MutationObserver((_, observer) => { observer.disconnect(); done(1) })
+      .observe(document.querySelector('#out'), { childList: true }))`)
+    const framed = fresh(`new Promise((done) => new MutationObserver((_, observer) => { observer.disconnect(); requestAnimationFrame(() => done(1)) })
+      .observe(document.querySelector('#out'), { childList: true }))`)
+    await sleep(20 + Math.random() * 10)
+    const from = performance.now()
+    write('greet.js', `export const greet = () => "t${i}"\n`)
+    await seen
+    times.change.push(performance.now() - from)
+    await framed
+    times.frame.push(performance.now() - from)
+  }
+  for (const [name, all] of Object.entries(times)) {
+    all.sort((a, b) => a - b)
+    const at = (p) => all[Math.floor(p * (all.length - 1))].toFixed(1)
+    console.log(`write to ${name}, ${all.length} edits: p50 ${at(0.5)} ms, p95 ${at(0.95)} ms, p99 ${at(0.99)} ms`)
+  }
+}
+
+console.log('ok')
+stop()
+fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+process.exit(0)

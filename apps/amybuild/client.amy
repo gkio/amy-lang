@@ -1,0 +1,97 @@
+//! The script that every page gets. It is JavaScript in an Amy text, so it uses no `${` and no backticks.
+
+export const client = `
+const registry = new Map()
+let queue = Promise.resolve()
+let stale = false
+
+export function createHot(path) {
+  const data = registry.get(path)?.data ?? {}
+  const entry = { self: [], deps: [], dispose: [], data }
+  registry.set(path, entry)
+  return {
+    data,
+    accept(deps, callback) {
+      if (typeof deps === 'function' || deps === undefined) entry.self.push(deps)
+      else entry.deps.push({ deps: [].concat(deps).map((dep) => new URL(dep, location.origin + path).pathname), callback, list: Array.isArray(deps) })
+    },
+    dispose(callback) { entry.dispose.push(callback) },
+  }
+}
+
+function overlay(message) {
+  let box = document.querySelector('amybuild-overlay')
+  if (!message) return box?.remove()
+  if (!box) {
+    box = document.createElement('amybuild-overlay')
+    box.style.cssText = 'position:fixed;inset:0;z-index:2147483647;overflow:auto;padding:2rem;margin:0;white-space:pre-wrap;font:14px ui-monospace,monospace;color:#ff8fab;background:rgba(20,10,15,.94)'
+    document.documentElement.append(box)
+  }
+  box.textContent = message
+}
+
+function restyle(path) {
+  for (const link of document.querySelectorAll('link[rel=stylesheet]')) {
+    const url = new URL(link.href)
+    if (url.origin !== location.origin || url.pathname !== path.split('?')[0]) continue
+    const next = link.cloneNode()
+    next.href = path
+    next.onload = () => link.remove()
+    link.after(next)
+  }
+}
+
+async function update(message) {
+  // Without somebody who takes it, the old page is all there is.
+  const jobs = message.updates.map((one) => {
+    const entry = registry.get(one.boundary)
+    const self = one.boundary === one.path
+    const callbacks = !entry ? [] : self
+      ? entry.self.map((callback) => ({ callback, list: false }))
+      : entry.deps.filter((dep) => dep.deps.includes(one.path))
+    return { ...one, callbacks }
+  })
+  if (stale || jobs.some((job) => job.callbacks.length === 0)) return location.reload()
+  for (const path of message.disposed) {
+    const entry = registry.get(path)
+    if (!entry) continue
+    for (const dispose of entry.dispose.splice(0)) dispose(entry.data)
+  }
+  for (const job of jobs) {
+    const module = await import(job.url)
+    for (const { callback, list, deps } of job.callbacks) {
+      callback?.(list ? deps.map((dep) => dep === job.path ? module : undefined) : module)
+    }
+  }
+}
+
+function handle(message) {
+  if (message.type === 'reload') return location.reload()
+  if (message.type === 'errors') return overlay(message.message)
+  if (message.type === 'css') return restyle(message.path)
+  return update(message)
+}
+
+let connected = false
+function connect() {
+  const socket = new WebSocket('ws://' + location.host + '/@amybuild/socket')
+  socket.onopen = () => {
+    // Whatever changed while the connection was gone is unknown.
+    if (connected) location.reload()
+    connected = true
+  }
+  socket.onmessage = (event) => {
+    const message = JSON.parse(event.data)
+    queue = queue.then(() => handle(message)).catch((error) => {
+      // A module that failed half way leaves a page that only a reload repairs.
+      stale = true
+      overlay(String(error?.stack ?? error))
+    })
+  }
+  socket.onclose = () => setTimeout(connected ? reconnect : connect, 200)
+}
+function reconnect() {
+  fetch('/@amybuild/client.js').then(() => location.reload(), () => setTimeout(reconnect, 200))
+}
+connect()
+`
