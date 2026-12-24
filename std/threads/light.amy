@@ -9,7 +9,7 @@
 //! the task waits for, the clock, or whoever cancels the group. The winner then makes the task ready, once.
 import {
   CANCELLED, Child, Pool, Space, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_store, amy_swap, freeStack,
-  freeWorker, hold, isCancelled, newStack, noSpace, plainWorker, release, rest, runTaken, startOn, thisWorker, usePool, wake, workers,
+  freeStacks, freeWorker, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, startOn, thisWorker, usePool, wake, workers,
 } from "threads/pool";
 import { closePoller, ended, newEvents, newPoller, poll, readable, sourceOf, wakePoller, watch, writable } from "threads/poller";
 import { now } from "threads/system";
@@ -34,7 +34,9 @@ extern function amy_forget(known: Ptr<u8>): void;
 /// How much stack a light task has. Only pages that it used take memory. More than this would cost more even so: the
 /// system describes the pages of 2 MB together, and eight tasks share such a description this way.
 const STACK = 262144;
-/// How many stacks a thread keeps for the next tasks.
+/// How many stacks a thread gets from the system at once, and how many it keeps ready for the next tasks. It keeps more,
+/// but gives their memory back.
+const STACKS = 64;
 const SPARE = 64;
 /// How often a task can go on without waiting, although it uses what it could have to wait for, before others get a turn.
 const TURNS = 128;
@@ -54,6 +56,7 @@ const PATIENCE = 12;
 const YIELDS = 100;
 /// How long a thread can do something else than look at its sockets and the clock before another one does it, in nanoseconds.
 const NEGLECT = 10000000;
+const TOO_MANY = "too many light tasks wait at once: the system has no memory for another stack";
 
 /// `amy_change` knows the first five.
 struct Stack {
@@ -88,10 +91,13 @@ struct Light {
   events: Ptr<i64>
   /// The task to begin with now.
   task: Ptr<Child>
-  /// Fibers without a task, how many of them there are, and those that have no stack either.
+  /// Fibers without a task, how many of them there are, and those whose stack has no memory either.
   spare: Ptr<Fiber>
   spares: i64
   bare: Ptr<Fiber>
+  /// Where its stacks are, `STACKS` at each place, and how many of the last ones it has opened.
+  stacks: Ptr<u8>[]
+  opened: i64
   /// The one that it goes on with once another thread has left it.
   wanted: Ptr<Fiber>
   /// The one that it has just left, and the same if that is for good.
@@ -336,7 +342,7 @@ function addLight(lights: Ptr<Lights>): bool {
     const light = malloc(__size<Light>()) as Ptr<Light>;
     if (light == null) panic("out of memory");
     __write(light[0], {
-      lights: lights, poller: poller, events: events, task: null, spare: null, spares: 0, bare: null, wanted: null, left: null, gone: null,
+      lights: lights, poller: poller, events: events, task: null, spare: null, spares: 0, bare: null, stacks: [], opened: STACKS, wanted: null, left: null, gone: null,
       root: null, round: 0, rounds: 0, turns: TURNS, kept: false, victim: null, looking: true, patient: true, thread: 0, next: lastLight(lights), gap: noSpace(), made: 0, soon: 0,
       changes: 0, seen: -1, looked: 0, noted: -1, lock: 0, ready: 0, fresh: 0, readyLast: null, tasks: [], oldest: 0, asleep: false, called: false, times: [], first: 0, gap2: noSpace(),
     });
@@ -405,13 +411,11 @@ function freeLight(light: Ptr<Light>) {
     let fiber = amy_pointer(light[0].made) as Ptr<Fiber>;
     while (fiber != null) {
       const next = fiber[0].made;
-      if (fiber[0].stack.bottom != null) {
-        if (fiber != light[0].root) amy_forget(fiber[0].stack.known);
-        freeStack(fiber[0].stack.bottom, STACK);
-      }
+      if (fiber[0].stack.known != null && fiber != light[0].root) amy_forget(fiber[0].stack.known);
       freeWorker(__address(fiber[0].worker));
       fiber = next;
     }
+    for (const stacks of light[0].stacks) freeStacks(stacks, STACK, STACKS);
     closePoller(light[0].poller, light[0].events);
     __drop(light[0]);
     free(light as Ptr<u8>);
@@ -428,7 +432,7 @@ function newFiber(light: Ptr<Light>): Ptr<Fiber> {
       fiber = malloc(__size<Fiber>()) as Ptr<Fiber>;
       if (fiber == null) panic("out of memory");
       __write(fiber[0], {
-        worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: null, size: STACK, last: 0, known: null }, light: light, next: null,
+        worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: nextStack(light), size: STACK, last: 0, known: null }, light: light, next: null,
         away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>,
       });
       fiber[0].worker.waits = __address(light[0].lights[0].waits);
@@ -436,10 +440,24 @@ function newFiber(light: Ptr<Light>): Ptr<Fiber> {
       fiber[0].worker.places = __address(fiber[0].worker.none);
       amy_store(__address(light[0].made), fiber as i64);
     }
-    fiber[0].stack.bottom = newStack(STACK);
-    if (fiber[0].stack.bottom == null) panic("too many light tasks wait at once: the system has no memory for another stack");
     fiber[0].stack.last = 0;
     return fiber;
+  }
+}
+
+/// A stack that was not used yet.
+function nextStack(light: Ptr<Light>): Ptr<u8> {
+  unsafe {
+    if (light[0].opened == STACKS) {
+      const stacks = newStacks(STACK, STACKS);
+      if (stacks == null) panic(TOO_MANY);
+      light[0].stacks.push(stacks);
+      light[0].opened = 0;
+    }
+    const stack = openStack(light[0].stacks[light[0].stacks.length - 1], STACK, light[0].opened);
+    if (stack == null) panic(TOO_MANY);
+    light[0].opened += 1;
+    return stack;
   }
 }
 
@@ -514,14 +532,14 @@ function leave(me: Ptr<Fiber>, other: Ptr<Fiber>) {
   }
 }
 
-/// Frees the stack that this thread has just left for good.
+/// Gives back the memory of the stack that this thread has just left for good.
 function bury(light: Ptr<Light>) {
   unsafe {
     const gone = light[0].gone;
     light[0].gone = null;
     amy_forget(gone[0].stack.known);
-    freeStack(gone[0].stack.bottom, STACK);
-    gone[0].stack.bottom = null;
+    gone[0].stack.known = null;
+    lendStack(gone[0].stack.bottom, STACK);
     gone[0].next = light[0].bare;
     light[0].bare = gone;
   }
@@ -792,8 +810,9 @@ function take(light: Ptr<Light>, events: Ptr<i64>, count: i64): bool {
 // ---- the watcher ----
 
 /// What one more thread does. A thread only looks at its sockets and the clock between tasks. While one of them calculates
-/// or calls C, others that wait there would wait for that as well, although threads are free. So this one asks from time to
-/// time which threads have not looked since the last time, and looks in their place. While all sleep, it rests.
+/// or calls C, others that wait there would wait for that as well, although threads are free, and so would one that this
+/// task has woken. So this one asks from time to time which threads have not looked since the last time, and looks in their
+/// place. While all sleep, it rests.
 ///
 /// ponytail: news for one busy thread come at once, and for a second one after up to `NEGLECT`. Waiting for the pollers of
 /// all of them together would change that.
@@ -821,7 +840,13 @@ function watchOver(lights: Ptr<Lights>): Ptr<u8> {
         const asleep = light[0].asleep;
         unlock(light);
         const looked = amy_peek(__address(light[0].looked));
-        if (!asleep && looked == light[0].noted) { lookFor(light, events, 0); busy = light; }
+        if (!asleep && looked == light[0].noted) {
+          // What its task has woken waits for that task to stop.
+          const other = takeSoon(light);
+          if (other != null) offerFiber(light, other);
+          lookFor(light, events, 0);
+          busy = light;
+        }
         light[0].noted = asleep ? -1 : looked;
       }
     }
@@ -950,9 +975,8 @@ export function takeTurn(me: Ptr<Worker>) {
   unsafe {
     if (me[0].waits == null) return;
     const light = (me as Ptr<Fiber>)[0].light;
-    // This task woke another and goes on instead of waiting for it, so that one can go on elsewhere.
-    // ponytail: only noticed when the task does something like this again. If it computes for long instead, the other one
-    // waits, unless a thread happens to look; one that wakes from time to time could look after this and the sockets.
+    // This task woke another and goes on instead of waiting for it, so that one can go on elsewhere. This only notices when
+    // the task does something like this again. If it calculates instead, the watcher does.
     if (light[0].kept) {
       light[0].kept = false;
       const other = takeSoon(light);

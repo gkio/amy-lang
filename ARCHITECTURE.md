@@ -233,7 +233,9 @@ others, because waking one takes about as long.
 must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
 `async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
-stacks for the next tasks.
+stacks for the next tasks. It gets them from the system 64 at a time, and those it does not keep only lose their memory,
+not their addresses. Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all
+threads of a program share one list of what addresses are for.
 
 - *Who wakes a task.* Each wait has a number. A sender, the clock, the system and whoever cancels can all try to end it.
   They exchange the number for a reason in one atomic step, which only one can do, and only that one makes the task ready.
@@ -247,7 +249,8 @@ stacks for the next tasks.
   oldest task, so nothing waits for ever.
 - *Who looks when a thread is busy.* Each thread waits for its own sockets and moments, and looks at them between tasks.
   While a task calculates, one more thread does that for it: it asks every 10 ms which threads have not looked since the
-  last time. A request next to a long calculation took as long as that, 2.35 s in a test, and takes 0.5 ms now. While
+  last time. A request next to a long calculation took as long as that, 2.35 s in a test, and takes 0.5 ms now. It also
+  hands the task that the calculating one has woken to a free thread, which takes up to 20 ms instead of all the time. While
   all threads sleep, so does this one.
 - *Sleeping.* A thread without tasks looks 40 times if the last thing it took from another was a new task, since more often
   follow, and else twice. Then it says that it sleeps, looks once more, and waits in `epoll` or

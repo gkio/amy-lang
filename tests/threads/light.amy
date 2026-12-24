@@ -94,6 +94,37 @@ function cancelled(way: i64) throws {
   try kept.send(0);
 }
 
+/// Two that would never end. When they are cancelled, one ends first, and the other finds nobody to send to. That is no
+/// error of its own.
+function endless() throws {
+  let there = new Channel<i64>(1);
+  let back = new Channel<i64>(1);
+  const balls = there.sender();
+  const one: Player = { balls: there, back: back.sender() };
+  const other: Player = { balls: back, back: balls };
+  const group = new Group();
+  try group.task(own => try play(own), one);
+  try group.task(own => { try own.back.send(0); try play(own); }, other);
+  try sleep(0);
+  try group.cancel();
+}
+
+/// Tasks that wait to send are cancelled. The channel forgets them, and goes on with others.
+function abandoned() throws {
+  let texts = new Channel<string>(0);
+  const out = texts.sender();
+  try {
+    const group = new Group();
+    for (let i = 0; i < 5; i++) try group.task(own => try own.send(`nobody waits for text ${i}, which is long`), texts.sender());
+    try sleep(1);
+    try group.cancel();
+  } catch (error) { if (error.code != "CANCELLED") throw error; }
+  const group = new Group();
+  try group.task(own => { for (let i = 0; i < 3; i++) try own.send(`${i}`); }, out);
+  for (let i = 0; i < 3; i++) { const text = try texts.receive() ?? "nothing"; if (text != `${i}`) print(`abandoned: ${text}`); }
+  if (try texts.receive() != null) print("abandoned: one too many");
+}
+
 /// One end goes away while others wait for it.
 function dropped(senders: i64) throws {
   const group = new Group();
@@ -117,6 +148,8 @@ for (let round = 0; round < rounds; round++) {
     }
     if (now() - start > 50000000000) print(`${way}: waited until the end`);
   }
+  for (let i = 0; i < 20; i++) try { try endless(); print("endless: no error"); } catch (error) { if (error.code != "CANCELLED") print(`endless: ${error.message}`); }
+  try abandoned();
   try dropped(1 + round % 5);
 }
 print("done");

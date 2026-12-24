@@ -120,6 +120,17 @@ fn connections() {
     try_schedules("net", &["1"]);
 }
 
+/// A task that calculates does not keep others waiting, as long as there are other threads.
+#[test]
+fn others_go_on_while_one_calculates() {
+    let program = build("stuck", &["--sanitize"]);
+    for schedule in 1..=9 {
+        let file = std::env::temp_dir().join(format!("amy-stuck-{}-{schedule}", std::process::id()));
+        let output = run(&program, &[file.to_str().unwrap()], [2, 3, 8][schedule % 3], schedule).unwrap_or_else(|e| panic!("schedule {schedule}: {e}"));
+        assert_eq!(output.stdout, b"done\n", "schedule {schedule}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
 /// Lines stay whole and in the order of their thread, and none that was printed before the end gets lost.
 #[test]
 fn prints_whole_lines() {
