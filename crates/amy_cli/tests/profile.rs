@@ -906,7 +906,7 @@ fn counted(amy: &Profiler, args: &[&str]) -> Option<Value> {
 fn says_why_the_processor_needs_its_cycles() {
     let amy = Profiler::new("counters");
     let Some(regular) = counted(&amy, &["counters", "tests/profile/guesses.amy"]) else { return };
-    let random = counted(&amy, &["counters", "tests/profile/guesses.amy", "--", "r"]).unwrap();
+    let Some(random) = counted(&amy, &["counters", "tests/profile/guesses.amy", "--", "r"]) else { return };
     let discarded = |run: &Value| run["metrics"]["discarded"].as_f64().unwrap();
     assert!(discarded(&regular) < 0.05 && discarded(&random) > 0.25, "{regular} {random}");
     let first = finding(&random, "discarded");

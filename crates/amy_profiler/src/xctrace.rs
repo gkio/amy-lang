@@ -13,9 +13,14 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// How long it may take to begin, which is about two seconds on an idle computer, and to write down what it saw.
+/// How long it may take to begin, which is about two seconds on an idle computer.
 const TO_BEGIN: Duration = Duration::from_secs(60);
-const TO_WRITE: Duration = Duration::from_secs(600);
+/// How long to write down what it saw, to which `SLOWER` times as long as it watched is added. Sometimes a service of the system
+/// never answers it, and it would wait forever.
+const TO_WRITE: Duration = Duration::from_secs(90);
+const SLOWER: u32 = 20;
+/// How long to wait until nobody else counts.
+const FOR_OTHERS: Duration = Duration::from_secs(600);
 
 /// The four parts of what the processor could have done, as `xctrace` calls them and `help.rs` as well.
 const SHARES: [&str; 4] = ["useful", "discarded", "processing", "delivery"];
@@ -35,6 +40,7 @@ pub struct Watcher {
     options: PathBuf,
     /// What the tool says, which is only of interest if it fails.
     said: PathBuf,
+    began: Instant,
     /// Held until this one is done.
     _turn: File,
 }
@@ -49,7 +55,7 @@ fn turn() -> Result<File, String> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::Error(e)) => return Err(failed(e)),
-            Err(TryLockError::WouldBlock) if start.elapsed() > TO_WRITE || asked_to_end().is_some() => return Err("another `amy profile` still uses the counters of the processor".into()),
+            Err(TryLockError::WouldBlock) if start.elapsed() > FOR_OTHERS || asked_to_end().is_some() => return Err("another `amy profile` still uses the counters of the processor".into()),
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
@@ -107,7 +113,7 @@ impl Watcher {
         tool.args(["xctrace", "record", "--quiet", "--no-prompt", "--instrument", instrument, "--notify-tracing-started", &name, "--attach", &process.to_string()]);
         tool.arg("--recording-options").arg(&options).arg("--output").arg(&trace);
         let tool = tool.stdin(Stdio::null()).stdout(log.try_clone().map_err(failed)?).stderr(log).spawn().map_err(failed)?;
-        let mut watcher = Watcher { collect, tool, trace, options, said, _turn: turn };
+        let mut watcher = Watcher { collect, tool, trace, options, said, began: Instant::now(), _turn: turn };
         let start = Instant::now();
         while !notice.came() {
             if watcher.tool.try_wait().map_err(failed)?.is_some() || start.elapsed() > TO_BEGIN || asked_to_end().is_some() {
@@ -126,9 +132,9 @@ impl Watcher {
     }
 
     pub fn end(mut self) -> Result<Seen, String> {
-        let start = Instant::now();
+        let (start, limit) = (Instant::now(), TO_WRITE + self.began.elapsed() * SLOWER);
         while self.tool.try_wait().map_err(|e| format!("cannot wait for xctrace: {e}"))?.is_none() {
-            if start.elapsed() > TO_WRITE {
+            if start.elapsed() > limit {
                 return Err(self.failure("did not end"));
             }
             std::thread::sleep(Duration::from_millis(5));
