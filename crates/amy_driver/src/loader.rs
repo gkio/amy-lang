@@ -232,15 +232,19 @@ impl Loader {
         reached
     }
 
-    /// What was read for a program without mistakes.
-    pub fn contents(&self) -> Contents {
+    /// What was read for a program without mistakes. `None` if files are embedded in it: whether they may be depends on more
+    /// than what is in them.
+    pub fn contents(&self) -> Option<Contents> {
+        if !self.embedded.is_empty() {
+            return None;
+        }
         let mut hashes = Hashes::default();
         let content = |(path, _): &(PathBuf, Stamp)| {
             let key = &self.keys[path];
             let id = self.loaded[key].expect("it was read completely");
             (path.to_string_lossy().into(), hashes.next(key.clone(), self.modules[id].source.text.as_bytes()))
         };
-        self.loads.iter().map(content).collect()
+        Some(self.loads.iter().map(content).collect())
     }
 
     /// Whether a file adds methods to types, which are there for all files of a program.

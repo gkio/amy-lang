@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(unchanged(), None);
         let mut loader = Loader::default();
         loader.load(&main).unwrap();
-        programs.remember(input, &loader.contents());
+        programs.remember(input, &loader.contents().unwrap());
         assert_eq!(unchanged(), None, "the program was deleted");
         let program = programs.place(7, &programs.libraries);
         fs::write(&program, "").unwrap();

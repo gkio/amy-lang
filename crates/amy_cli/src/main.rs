@@ -305,7 +305,9 @@ fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String
     } else {
         let (compiled, contents) = on_big_stack(|| amy_driver::compile_noted(input, mode))?;
         let program = programs.program(&compiled)?;
-        programs.remember(input, &contents);
+        if let Some(contents) = contents {
+            programs.remember(input, &contents);
+        }
         program
     };
     // Returns only if the program cannot take the place of this process.
