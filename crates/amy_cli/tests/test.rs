@@ -515,6 +515,11 @@ test(\"a text behind another\", t => {
     text = text + \", and \" + 2 + \" others\"
   })
 })
+
+test(\"counts without a list\", t => {
+  const list = [1, 2, 3]
+  t.within({ allocations: 0, copies: 0 }, () => { list.filter(x => x > 1).length })
+})
 ";
     project.write("work.test.amy", tests);
     project.write("work.amy", library);
@@ -545,7 +550,7 @@ test(\"a text behind another\", t => {
     for args in [&["test"][..], &["test", "--sanitize"]] {
         project.write("work.amy", library);
         let ran = project.run(args);
-        assert_eq!((ran.out, &*ran.err, ran.status), (format!("  ✔ reuses\n  ✔ at the limit\n{over}  ✔ a text behind another\n\n  3 passed   1 failed   4 total   TIME\n"), "", Some(1)), "{args:?}");
+        assert_eq!((ran.out, &*ran.err, ran.status), (format!("  ✔ reuses\n  ✔ at the limit\n{over}  ✔ a text behind another\n  ✔ counts without a list\n\n  4 passed   1 failed   5 total   TIME\n"), "", Some(1)), "{args:?}");
         project.write("work.amy", &library.replace("push(n)", "push(n + \"a text that is too long to be stored in place\".clone().length)"));
         let ran = project.run(args);
         assert!(ran.out.contains(injected) && ran.status == Some(1), "{args:?}\n{}", ran.out);
