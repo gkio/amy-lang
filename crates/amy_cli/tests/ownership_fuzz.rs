@@ -2,7 +2,8 @@
 //! control flow, with calls that fail at times and tasks on other threads. Functions the compiler rejects are left out;
 //! the rest must run without an invalid access, a leak or a data race, whichever paths they take.
 //!
-//! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops.
+//! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops. A third one gives away texts
+//! that are parts of structs, which the compiler moves if it can and copies otherwise.
 use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
@@ -1331,6 +1332,83 @@ function grid(): Grid { return { rows: [[1, 2, 3], [4, 5, 6, 7, 8], []], count: 
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rows-{seed}.amy"));
     std::fs::write(&file, source).unwrap();
     compare(seed, &file, true);
+}
+
+/// Statements that give away parts of `p` and `q`, and of `next` in a loop that has it. `COPY` stands where a program could ask
+/// for a copy.
+fn texts(rng: &mut Rng, places: &[&str], loops: usize, depth: usize) -> String {
+    let mut code = String::new();
+    for _ in 0..1 + rng.below(3) {
+        let (from, to) = (places[rng.below(places.len())], places[rng.below(2)]);
+        let condition = format!("(n + sum) % {} == 0", 2 + rng.below(3));
+        let inner = |rng: &mut Rng| texts(rng, places, loops, depth + 1);
+        code += &match rng.below(if depth < 3 { 16 } else { 10 }) {
+            0..3 => format!("out.push({from}.name COPY);"),
+            3 => format!("{{ const city = {from}.city; if (city != null) out.push(city COPY); }}"),
+            4 => format!("{to}.name = {from}.name COPY;"),
+            5 => format!("{to}.city = text(n + 50);"),
+            6 => format!("people.push({to}); {to} = person(sum);"),
+            7 => format!("{to} = person(n + 60);"),
+            8 if loops > 0 => format!("if ({condition}) {};", ["continue", "break"][rng.below(2)]),
+            8 => format!("if ({condition}) return sum;"),
+            9 => format!("if ({condition}) throw new Error({from}.name COPY);"),
+            10 => format!("{{ const part = {from}.name.slice(0, 9); out.push({from}.name COPY); sum += part.length + (part[8] as i64); }}"),
+            11 => format!("{{ const size = () => {from}.name.length; out.push({from}.name COPY); sum += size(); }}"),
+            12 | 13 => format!("if ({condition}) {{\n{}}} else {{\n{}}}", inner(rng), inner(rng)),
+            14 => format!("for (let i = 0; i < 2; i++) {{\nsum += i;\n{}}}", texts(rng, places, loops + 1, depth + 1)),
+            _ if places.len() < 3 => {
+                let round = texts(rng, &["p", "q", "next"], loops + 1, depth + 1);
+                format!("for (let next = rest.pop(); next != null; next = rest.pop()) {{\nsum += next.age;\n{round}}}")
+            }
+            _ => format!("sum += {from}.name.length;"),
+        };
+        code.push('\n');
+    }
+    code
+}
+
+/// Every such program is right, and does the same as one with a copy wherever a text is given away.
+fn check_texts(seed: u64) {
+    let mut rng = Rng(seed);
+    let mut source = "struct Person { name: string, city: string | null, age: i64 }
+function text(i: i64): string { return `a text that needs memory of its own, ${i}`; }
+function person(i: i64): Person { return { name: text(i), city: i % 2 == 0 ? null : text(i + 100), age: i }; }
+"
+    .to_string();
+    for id in 0..FUNCTIONS / 4 {
+        writeln!(source, "function f{id}(mut out: string[], n: i64): i64 throws {{\nlet p = person(n);\nlet q = person(n + 1);").unwrap();
+        writeln!(source, "let people: Person[] = [];\nlet rest: Person[] = [person(n + 2), person(n + 3)];\nlet sum = 0;").unwrap();
+        // Too large a number does nothing, and tells the compiler that anything here can fail.
+        source += "if (n > 1000) throw new Error(text(n));\n";
+        for _ in 0..3 {
+            source += &texts(&mut rng, &["p", "q"], 0, 0);
+        }
+        source += "return sum + p.name.length + people.length;\n}\n";
+    }
+    source += "let out: string[] = [];\n";
+    for id in 0..FUNCTIONS / 4 {
+        writeln!(source, "for (let n = 0; n < 5; n++) {{\ntry {{ print(`f{id} ${{try f{id}(mut out, n)}}`); }} catch (e) {{ print(e.message); }}\nprint(out); out.clear();\n}}").unwrap();
+    }
+    let [moved, copied] = [("moved", ""), ("copied", ".clone()")].map(|(name, copy)| {
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("texts-{seed}-{name}.amy"));
+        std::fs::write(&file, source.replace(" COPY", copy)).unwrap();
+        file
+    });
+    compare(seed, &moved, true);
+    let [(ok, out, errors), (_, wanted, _)] = [&moved, &copied].map(|file| amy(&["run"], file));
+    assert!(ok, "seed {seed}, program {}:\n{errors}", moved.display());
+    let differs = out.lines().zip(wanted.lines()).find(|(a, b)| a != b);
+    assert!(out == wanted, "seed {seed}, program {}: copies change {differs:?}", moved.display());
+}
+
+#[test]
+fn giving_away_a_text_does_the_same_as_a_copy() {
+    let first = std::env::var("AMY_FUZZ_SEED").map_or(1, |s| s.parse().unwrap());
+    std::thread::scope(|s| {
+        for seed in first..first + PROGRAMS {
+            s.spawn(move || check_texts(seed));
+        }
+    });
 }
 
 #[test]

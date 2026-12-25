@@ -575,7 +575,7 @@ fn budgets_count_in_all_threads_until_the_work_ends() {
     project.tests(
         "a.test.amy",
         "import { Group } from \"tasks\"
-function lists(count: i64) { for (let i = 0; i < count; i++) [i].length }
+function lists(count: i64) { for (let i = 0; i < count; i++) { const list: i64[] = []; list.push(i) } }
 function label(n: i64): string { return `an order with a rather long name ${n}` }
 const name = \"a name that is too long to be stored in place\"
 function constant(): string { return `an order with a rather long name ${name}` }

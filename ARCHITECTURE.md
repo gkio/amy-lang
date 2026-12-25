@@ -205,6 +205,11 @@ either, since a function could then put a borrow into a variable of its caller, 
 every item, so everything that asks what a type is made of needs no case for it. Whatever only reads gets a view of it,
 an address and a length, like a slice. So `core.amy` knows nothing of these arrays.
 
+**A short array that is only read becomes one of these** (`stack.rs`), so `for (const x of [a, b])` and `const xs = [a, b, c]` need no
+memory of their own, and LLVM can keep the items in registers. Go and HotSpot do the same for what never leaves a function, and have to
+prove that. Here the ownership check has already said who takes a value over, lets it grow or drops it early, and any of these keeps the
+array as it is. One function gives at most 1 KiB of its frame to them. `amy tla` gets the program without this step.
+
 **A large frame touches each of its pages.** The page that guards a stack only helps if it is hit, and an array of 64 KiB
 could reach over it. Functions with more than a page of variables have LLVM's `probe-stack`, which costs nothing if the
 frame turns out small. The code for `amy test` does the same.

@@ -9,7 +9,7 @@ extern function getpid(): i32;
 // Most of the time, this is full inside of `malloc`.
 function depth(n: i64): i64 {
   if (n == 0) return 0;
-  const below = [n];
+  const below: i64[] = []; below.push(n);
   return depth(n - 1) + below.length;
 }
 

@@ -630,6 +630,15 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// The same for a part of a variable.
+    fn part_copied_instead(&mut self, path: &Path, at: Span, used: Span) -> bool {
+        let types = path.steps.iter().try_fold(self.locals[path.root].ty, |ty, step| match step {
+            Step::Field(i) | Step::Member(i) | Step::Boxed(i) => Some(self.c.shapes.fields[&ty][*i].1),
+            _ => None,
+        });
+        types.is_some_and(|ty| self.is_text(ty)) && self.c.imply_copy(Implied::Copied(at), "it is given away here and used again", used, true)
+    }
+
     fn has_value(&mut self, l: L, span: Span) -> Res<()> {
         match self.flow.moved.iter().find(|(m, _)| *m == l).copied() {
             Some((_, at)) if !self.copied_instead(l, at, span) => {
@@ -643,8 +652,7 @@ impl Pass<'_, '_> {
     /// Checks that nothing is gone from what `path` names.
     fn is_there(&mut self, path: &Path, span: Span) -> Res<()> {
         let Some((gone, at)) = self.flow.parts.iter().find(|(gone, _)| gone.overlaps(path)).cloned() else { return Ok(()) };
-        // Only a text that a pattern names twice is moved out of anything.
-        if self.locals[path.root].name.text() == WHOLE && self.c.imply_copy(Implied::Copied(at), "a pattern names it twice", span, true) {
+        if self.part_copied_instead(&gone, at, span) {
             return Ok(());
         }
         let msg = if gone.contains(path) {
@@ -672,11 +680,9 @@ impl Pass<'_, '_> {
         text.trim_start_matches('.').into()
     }
 
-    /// Whether `e` is a text that is copied out of what it is in. One in a value that only a pattern takes apart has no
-    /// other use.
+    /// Whether `e` is a text that is copied out of what it is in, since that keeps it.
     fn stays_text(&self, e: &E) -> bool {
-        let taken_apart = |path: Path| self.locals[path.root].name.text() == WHOLE && self.locals[path.root].binding == Binding::Let;
-        self.is_text(e.ty) && !Path::of(e, self.c).is_some_and(taken_apart)
+        self.is_text(e.ty) && !self.is_part(e)
     }
 
     /// Whether `e` is a part of a variable that owns it and can do without it.
@@ -748,7 +754,8 @@ impl Pass<'_, '_> {
             K::Field(..) if (last || !self.stays_text(e))
                 && self.is_part(e)
                 && let Some(path) = Path::of(e, self.c)
-                && !self.is_over(path.root) =>
+                // A text stays a part, so that it can become a copy if it turns out to be needed again.
+                && (self.is_text(e.ty) || !self.is_over(path.root)) =>
             {
                 self.writable(e, "move")?;
                 self.flow.parts.push((path, e.span));
@@ -1487,10 +1494,13 @@ impl Pass<'_, '_> {
     }
 
     /// Drops for what is gone in `all` but not in `flow`, at the end of the way that `flow` is about.
-    fn missing(&self, all: &Flow, flow: &Flow) -> Res<Vec<E>> {
+    fn missing(&mut self, all: &Flow, flow: &Flow) -> Res<Vec<E>> {
         let mut drops = Vec::new();
         for (path, at) in self.gone_only(all, flow) {
             if let Some(Lent { loan, .. }) = flow.lent.iter().find(|lent| lent.loan.path.overlaps(&path)) {
+                if self.part_copied_instead(&path, at, loan.span) {
+                    continue;
+                }
                 let msg = format!("`{}` is moved here, so it has to end on the other ways as well, but a task can still use it there", self.name_of(&path));
                 return Err(Diag { span: at, msg, note: still(loan, at) });
             }
@@ -1623,7 +1633,7 @@ impl Pass<'_, '_> {
             return Ok(());
         };
         let all = ways().skip(1).fold(first.clone(), |all, flow| all.union(flow));
-        let missing = |pass: &Self, flow: &Flow| if flow.dead { Ok(Vec::new()) } else { pass.missing(&all, flow) };
+        let missing = |pass: &mut Self, flow: &Flow| if flow.dead { Ok(Vec::new()) } else { pass.missing(&all, flow) };
         let drops: Vec<_> = continues.iter().map(|flow| missing(self, flow)).collect::<Res<_>>()?;
         if drops.iter().any(|drops| !drops.is_empty()) {
             before_continues(body, &mut drops.into_iter());
@@ -1648,12 +1658,15 @@ impl Pass<'_, '_> {
                 return err(at, msg);
             }
         }
-        let entry = &self.loops.last().unwrap().entry;
-        if let Some((path, at)) = self.gone_only(&self.flow, entry).into_iter().find(|(path, _)| !path.steps.is_empty()) {
+        let entry = self.loops.last().unwrap().entry.clone();
+        for (path, at) in self.gone_only(&self.flow, &entry).into_iter().filter(|(path, _)| !path.steps.is_empty()) {
+            if self.part_copied_instead(&path, at, at) {
+                continue;
+            }
             let msg = format!("`{}` is moved inside a loop, so the next round would not have it", self.name_of(&path));
             return err(at, msg);
         }
-        let drops = self.missing(entry, &self.flow)?;
+        let drops = self.missing(&entry, &self.flow.clone())?;
         let innermost = self.loops.last_mut().unwrap();
         for lent in &self.flow.lent {
             if !innermost.lent.contains(lent) {

@@ -1,0 +1,80 @@
+// A text in a struct is given away without a copy if nothing needs it afterwards, and copied if something does.
+import { Group } from "tasks"
+
+struct Person { name: string, city: string | null, age: i64 }
+function person(i: i64): Person { return { name: `a name that needs memory of its own ${i}`, city: i % 2 == 0 ? null : `a city that needs memory too ${i}`, age: i } }
+let out: string[] = []
+function show(mut out: string[]): string { const all = out.map(text => text.slice(text.length - 6, text.length).trim()).join("|"); out.clear(); return all }
+
+// The last use, a part in a loop, and a check for null before it.
+for (let i = 0; i < 4; i++) {
+  const p = person(i)
+  out.push(p.name)
+  const city = p.city
+  if (city != null) out.push(city)
+}
+print(show(mut out))
+//= own 0|own 1|too 1|own 2|own 3|too 3
+let rest: Person[] = [person(5), person(6), person(7)]
+for (let next = rest.pop(); next != null; next = rest.pop()) { if (next.age == 6) continue; out.push(next.name); if (next.age == 5) out.push(`${next.age} years`) }
+print(show(mut out))
+//= own 7|own 5|years
+
+// Read again: directly, as a whole, in the next round, by a slice, and by a function that sees it.
+function again(mut out: string[]): i64 {
+  const a = person(1)
+  out.push(a.name)
+  out.push(a.name + "!")
+  const b = person(2)
+  out.push(b.name)
+  const whole = [b]
+  const c = person(3)
+  for (let i = 0; i < 2; i++) out.push(c.name)
+  const d = person(4)
+  const part = d.name.slice(0, 6)
+  out.push(d.name)
+  out.push(part.clone() + "......")
+  const e = person(5)
+  const length = () => e.name.length
+  out.push(e.name)
+  return whole[0].name.length + length()
+}
+print(again(mut out))
+//= 74
+print(show(mut out))
+//= own 1|own 1!|own 2|own 3|own 3|own 4|......|own 5
+
+// In one of two ways, before a return, and before an error; everything else is still dropped, once.
+function maybe(mut out: string[], p: i64, way: i64): string throws {
+  const given = person(p)
+  if (way == 0) out.push(given.name)
+  else if (way == 1) return given.name
+  else if (way == 2) { out.push(given.name); throw new Error(`no ${given.age}`) }
+  return `${way} is left`
+}
+for (let way = 0; way < 4; way++) try { const text = try maybe(mut out, way, way); out.push(text) } catch (e) { out.push(`error ${e.message}`) }
+print(show(mut out))
+//= own 0|s left|own 1|own 2|r no 2|s left
+
+// It gets a new value, or the struct does, or a task still reads it on the other way.
+function refilled(mut out: string[]): string {
+  let p = person(1)
+  out.push(p.name)
+  p.name = "a new name that is long enough for memory"
+  out.push(p.name)
+  p = person(8)
+  return p.name
+}
+const filled = refilled(mut out)
+out.push(filled)
+print(show(mut out))
+//= own 1|memory|own 8
+function shared(mut out: string[], way: bool): i64 {
+  const p = person(9)
+  const group = new Group()
+  if (way) out.push(p.name)
+  else { const size = group.run(() => p.name.length); return size.join() }
+  return out.length
+}
+print([shared(mut out, true), shared(mut out, false)])
+//= [1, 37]
