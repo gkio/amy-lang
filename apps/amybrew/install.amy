@@ -2,7 +2,7 @@
 //! that anybody else can see has changed, and brew can still do all of it instead.
 import { readFolder, writeFile, writeOutput } from "fs"
 import { Settings, systemNumber } from "./settings"
-import { Packages, packagesAge } from "./packages"
+import { Packages } from "./packages"
 import { Json, Type } from "./json"
 import { Answer, arrow, leave, isPlainName, LEAVE } from "./answer"
 import { Board, Look, Row, Tone, loading, sized, timed } from "./look"
@@ -12,7 +12,7 @@ import { Bottle, bottleOf, sizesIn, unpack, prepare } from "./bottle"
 import { arrived, fetch, loaded, copyOf } from "./fetch"
 import { now } from "clock"
 import { survey } from "./installed"
-import { isDeprecated, isDisabled } from "./search"
+import { isDeprecated, isDisabled } from "./state"
 import { foldersIn, isFromCore, linkedVersion, receipt, LINKED, OPT } from "./cellar"
 import {
   Part, Action, measure, readableSize, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries,
@@ -33,7 +33,6 @@ export function install(settings: Settings, packages: Packages, names: string[],
     throw leave(`there is no formula ${name}`)
   }
   if (packages.hasCask(name) && !wishes.formula) throw leave(`there is a cask ${name} too`)
-  if (settings.updateAfter >= 0 && packagesAge(settings) > settings.updateAfter) throw leave("brew updates itself first")
   if (entryAt(`${settings.cellar}/${name}`).kind != Kind.None) return try alreadyThere(settings, packages, name)
   if (cleanupIsDue(settings)) throw leave("brew cleans up after this")
 

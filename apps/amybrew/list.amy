@@ -3,10 +3,13 @@ import { readFile } from "fs"
 import { Settings } from "./settings"
 import { Json, plain } from "./json"
 import { Answer, isPlainName, leave } from "./answer"
-import { Look, Row, counted } from "./look"
-import { Rack, racks, foldersIn, linkedVersion, caskVersion, OPT, LINKED, PINNED } from "./cellar"
+import { Group, Look, Row, Shade, counted } from "./look"
+import { Packages, loadPackages } from "./packages"
+import { endOf } from "./search"
+import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from "./state"
+import { Rack, racks, foldersIn, isCaskFromCore, isFromCore, linkedVersion, caskVersion, OPT, LINKED, PINNED } from "./cellar"
 import { taps } from "./taps"
-import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf } from "./unix"
+import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf, today } from "./unix"
 
 /// Where a formula is or would be, or the folder of all.
 export function place(settings: Settings, cellar: bool, names: string[]): Answer throws {
@@ -51,24 +54,52 @@ export function versions(settings: Settings, names: string[], formulae: bool, ca
     }
     return { out: settings.terminal ? Look.of(settings).table(rows) : out }
   }
-  if (settings.terminal) {
-    const look = Look.of(settings)
-    const packages: Row[] = formulae ? racks(settings).map(rack => ({ name: rack.name, beside: rack.versions.join(" ") }) as Row) : []
-    const apps: Row[] = []
-    if (casks) for (const token of try caskTokens(settings)) apps.push({ name: token, beside: caskVersion(settings, token) })
-    const first = packages.length == 0 ? "" : `${look.bold("Formulae")}\n${look.table(packages)}\n`
-    const second = apps.length == 0 ? "" : `${look.bold("Casks")}\n${look.table(apps)}\n`
-    const counts: string[] = []
-    if (formulae) counts.push(packages.length == 1 ? "1 formula" : `${packages.length} formulae`)
-    if (casks) counts.push(counted(apps.length, "cask"))
-    return { out: `${first}${second}${counts.join(", ")}\n` }
-  }
+  if (settings.terminal) return try shown(settings, formulae, casks)
   if (formulae) for (const rack of racks(settings)) out += `${rack.name} ${rack.versions.join(" ")}\n`
   if (casks) {
     if (!formulae && !isFolder(settings.caskroom)) throw leave("there are no casks")
     for (const token of try caskTokens(settings)) out += `${token} ${caskVersion(settings, token)}\n`
   }
   return { out }
+}
+
+/// What has a newer version first, and what is on its way out last.
+function shown(settings: Settings, formulae: bool, casks: bool): Answer throws {
+  const look = Look.of(settings)
+  const day = today()
+  const groups: Group[] = [
+    { title: "Outdated", shade: Shade.Warning }, { title: "Formulae", shade: Shade.Main }, { title: "Casks", shade: Shade.Main },
+    { title: "Deprecated", shade: Shade.Warning }, { title: "Disabled", shade: Shade.Bad },
+  ]
+  // Without them only the versions are known.
+  let packages: Packages | null = null
+  try { packages = loadPackages(settings) } catch (e) { }
+  const add = (name: string, here: string, isCask: bool) => {
+    let versions = here
+    let trouble = ""
+    let time = ""
+    if (packages != null) {
+      const about = isCask ? packages.aboutCask(name) : packages.aboutFormula(name)
+      if (about != null) {
+        versions = isCask ? caskVersions(packages, name, here) : formulaVersions(packages, name, here)
+        trouble = troubleOf(about, day)
+        time = timeOf(about, trouble)
+        // A tap can have something else under the same name.
+        if ((versions != here || trouble != "") && !(isCask ? isCaskFromCore(settings, name) : isFromCore(settings, name))) { versions = here; trouble = "" }
+      }
+    }
+    const at = trouble == "Deprecated" ? 3 : trouble == "Disabled" ? 4 : versions != here ? 0 : isCask ? 2 : 1
+    groups[at].items.push({ name: name.clone(), state: `${versions}${time == "" || trouble == "" ? "" : `, ${time}`}`, about: at == 1 || at == 2 ? "" : isCask ? "cask" : "formula" })
+  }
+  const all = formulae ? racks(settings) : []
+  for (const rack of all) add(rack.name, rack.versions.length == 1 ? rack.versions[0] : versionHere(settings, rack.name), false)
+  const tokens = casks ? try caskTokens(settings) : []
+  for (const token of tokens) add(token, caskVersion(settings, token), true)
+  const counts: string[] = []
+  if (formulae) counts.push(all.length == 1 ? "1 formula" : `${all.length} formulae`)
+  if (casks) counts.push(counted(tokens.length, "cask"))
+  const text = look.groups(groups, false)
+  return { out: `${text}${text == "" ? "" : "\n"}${counts.join(", ")}${endOf(look, groups)}\n` }
 }
 
 function caskTokens(settings: Settings): string[] throws {

@@ -1,10 +1,10 @@
 //! AmyBrew: the everyday commands of Homebrew without waiting for Ruby. Whatever it does not know for certain, brew does.
 import { args, quit } from "process"
 import { writeOutput } from "fs"
-import { environment, setEnvironment, become, entryAt, realPath, Kind } from "./unix"
+import { environment, setEnvironment, become, entryAt, isTerminal, realPath, Kind } from "./unix"
 import { Settings, readSettings } from "./settings"
 import { Answer, LEAVE, leave } from "./answer"
-import { Look } from "./look"
+import { Board, Look } from "./look"
 import { Packages, loadPackages, packagesAge } from "./packages"
 import { hasOwnTap } from "./taps"
 import { place, versions, versionsAsJson } from "./list"
@@ -12,10 +12,8 @@ import { search } from "./search"
 import { uninstall } from "./uninstall"
 import { install } from "./install"
 import { update } from "./update"
+import { refresh } from "./refresh"
 import { installCask, uninstallCasks } from "./cask"
-
-/// Seconds after which brew loads the packages again before any command: 7 days.
-const OLD = 604800
 
 /// The words of a command: `flags` in the order given, and `names`.
 struct Words { command: string, flags: string[], names: string[] }
@@ -35,10 +33,17 @@ function flagsOf(words: Words, known: string[]): bool[] throws {
   return known.map(flag => words.flags.some(other => other == flag))
 }
 
-function packagesFor(settings: Settings): Packages throws {
+/// The packages, not older than `limit` seconds unless there is no way to Homebrew. Before any command, brew asks after 7 days.
+function packagesFor(settings: Settings, limit: i64 = 604800): Packages throws {
   const age = packagesAge(settings)
-  if (age < 0) throw leave("there are no packages in the cache yet")
-  if (age > OLD && settings.updateAfter >= 0) throw leave("the packages are older than a week")
+  if (age < 0 || age > limit && settings.updateAfter >= 0) {
+    let board: Board = { look: Look.of(settings) }
+    if (settings.terminal) board.show(board.look.grey("asking Homebrew for new packages\n"))
+    const trouble = try refresh(settings)
+    if (settings.terminal) board.show("")
+    if (trouble != "" && age < 0) throw leave(trouble)
+    if (trouble != "") printError(`Warning: ${trouble}, so this is the list of packages from ${age / 86400} ${age / 86400 == 1 ? "day" : "days"} ago.`)
+  }
   try { return loadPackages(settings) } catch (e) { throw leave(e.message) }
 }
 
@@ -88,7 +93,7 @@ function answer(settings: Settings, words: Words): Answer throws {
   }
   if (words.command == "install") {
     const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "--cask", "--casks"])
-    const packages = try packagesFor(settings)
+    const packages = try packagesFor(settings, settings.updateAfter)
     const isCask = words.names.length == 1 && !packages.hasFormula(words.names[0]) && packages.hasCask(words.names[0])
     if (given[5] || given[6] || isCask && !given[2] && !given[3]) {
       if (given[2] || given[3] || words.names.length != 1) throw leave("only one cask at a time is done here")
@@ -96,7 +101,7 @@ function answer(settings: Settings, words: Words): Answer throws {
     }
     return try install(settings, packages, words.names, { dry: given[0] || given[1], formula: given[2] || given[3], asks: !given[4] })
   }
-  throw leave("AmyBrew has no such command")
+  throw leave("AmyBrew cannot do it yet")
 }
 
 function listFlags(words: Words): [bool, bool, bool, bool, bool, bool] throws {
@@ -139,5 +144,7 @@ try {
     quit(1)
   }
   if (explains) printError(`amybrew: left to brew: ${e.message}`)
+  // Or else it is not clear why this command takes longer than others.
+  else if (settings.terminal && isTerminal(2)) printError(Look.of(settings).grey(`brew does this: ${e.message}`))
   leaveToBrew(settings, words)
 }

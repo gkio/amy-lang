@@ -8,6 +8,7 @@ import { Look, timed } from "./look"
 import { now } from "clock"
 import { Json, parseJson } from "./json"
 import { packagesPath } from "./packages"
+import { addressOf } from "./refresh"
 import { foldersIn } from "./cellar"
 import { compareVersions } from "./version"
 import { workFolder, cleanWork } from "./keg"
@@ -29,7 +30,7 @@ export function update(settings: Settings): Answer throws {
   const version = commit == "" ? "" : readFirstLine(`${git}/describe-cache/${commit}`)
   if (!isRelease(version)) throw leave("Homebrew is at no release")
   const path = packagesPath(settings)
-  const address = `https://formulae.brew.sh/api/internal/packages.${settings.tag}.jws.json`
+  const address = addressOf(settings)
   const mark = readFirstLine(`${path}.etag`)
   if (mark == "" || readFirstLine(`${path}.etag.url`) != address || !exists(path)) throw leave("it is not known which packages these are")
 

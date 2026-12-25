@@ -1,0 +1,49 @@
+//! Asks Homebrew for a newer list of packages. Brew does this in the same way between two updates of itself, with the same files
+//! beside the list and the same lock. Its own update takes longer, as it asks the repository of every tap with git.
+import { exists, writeFile } from "fs"
+import { Settings } from "./settings"
+import { packagesPath, takeOut } from "./packages"
+import { leave } from "./answer"
+import { folderOf, lockFile, makeFolders, readFirstLine, removeFile, renamePath, run, touch } from "./unix"
+
+export function addressOf(settings: Settings): string { return `https://formulae.brew.sh/api/internal/packages.${settings.tag}.jws.json` }
+
+/// Returns "" if the list is the newest one now, or else why not. Then the old list is still there.
+export function refresh(settings: Settings): string throws {
+  if (settings.tag == "") throw leave("this Mac has no Apple silicon")
+  const path = packagesPath(settings)
+  const address = addressOf(settings)
+  const locks = `${settings.prefix}/var/homebrew/locks`
+  try makeFolders(locks)
+  try makeFolders(folderOf(path))
+  if (!(try lockFile(`${locks}/packages.${settings.tag}.jws.json.download.lock`))) throw leave("another update is running")
+  const next = `${path}.new`
+  const code = `${next}.code`
+  const words = [
+    "/usr/bin/curl", "--disable", "--silent", "--fail", "--compressed", "--proto", "=https", "--connect-timeout", "10", "--speed-limit", "1000",
+    "--speed-time", "15", "--retry", "2", "--user-agent", "AmyBrew", "--write-out", "%{http_code}\n", "--etag-save", `${next}.etag`, "--output", next,
+  ]
+  if (exists(path) && readFirstLine(`${path}.etag`) != "" && readFirstLine(`${path}.etag.url`) == address) {
+    words.push("--etag-compare")
+    words.push(`${path}.etag`)
+  }
+  words.push(address)
+  let trouble = ""
+  try {
+    const status = run(words, code, "/dev/null")
+    const answer = readFirstLine(code)
+    if (status != 0) trouble = "Homebrew cannot be reached"
+    else if (answer == "304") touch(path)
+    else if (answer == "200") {
+      takeOut(next)
+      // From here on, and until the last line, brew would load the whole list again.
+      if (exists(`${path}.etag`)) removeFile(`${path}.etag`)
+      renamePath(next, path)
+      renamePath(`${next}.payload`, `${path}.payload`)
+      writeFile(`${path}.etag.url`, address)
+      renamePath(`${next}.etag`, `${path}.etag`)
+    } else trouble = `Homebrew answered ${answer}`
+  } catch (e) { trouble = e.message }
+  for (const end of ["", ".etag", ".code", ".payload"]) if (exists(`${next}${end}`)) try removeFile(`${next}${end}`)
+  return trouble
+}
