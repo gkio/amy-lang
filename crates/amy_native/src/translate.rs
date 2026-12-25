@@ -3,7 +3,7 @@
 //! A value lives in a register from where it is made to its last use, unless a call or a shortage of registers sends it
 //! to the frame. What another block uses is always in the frame as well, so that every block starts with empty registers.
 use super::cpu::{self, ARGUMENTS, CALLEE, FRAME, Machine, OUTGOING, POOL, R, RESULTS, TEMPORARY};
-use super::read::{Argument, Binary, Callee, FromC, Function, Instruction, Life, List, Operand, Scalar, Symbol, Test, Type};
+use super::read::{Argument, Binary, Callee, FromC, Function, Instruction, Life, List, Operand, Role, Scalar, Symbol, Test, Type};
 
 const NONE: u32 = u32::MAX;
 /// How many numbers of registers there are.
@@ -25,6 +25,70 @@ enum Source {
     Register(R, i32),
     /// Anything that is in no register.
     Other(Operand),
+}
+
+/// Where a part of an argument or of a result is.
+#[derive(Clone, Copy)]
+enum Way {
+    Register(R),
+    /// A register for floats.
+    Float(R),
+    /// How far from the first argument on the stack, and how many bytes.
+    Stack(u32, u32),
+}
+
+/// How much of what there is for arguments the first of them have taken.
+#[derive(Default)]
+struct Taken {
+    numbers: u32,
+    floats: u32,
+    stack: u32,
+    /// How many arguments these were.
+    count: u32,
+    /// Whether the last one is on the stack.
+    on_stack: bool,
+}
+
+impl Taken {
+    /// The way of the next part of what a C function gets, which has at least `fixed` arguments if it takes any number.
+    fn next(&mut self, ty: Scalar, role: Role, fixed: Option<u32>) -> Way {
+        const FLOATS: u32 = 8;
+        let extra = !cpu::VARIADIC_IN_REGISTERS && fixed.is_some_and(|fixed| self.count >= fixed);
+        // Only Apple does not give each of them eight bytes.
+        let size = if cpu::PACKED && !extra || ty.is_float() { ty.size() } else { 8 };
+        let (taken, all) = if ty.is_float() { (&mut self.floats, FLOATS) } else { (&mut self.numbers, ARGUMENTS.len() as u32) };
+        match role {
+            Role::Result(register) => return Way::Register(register),
+            Role::First(parts) => {
+                self.count += 1;
+                self.on_stack = extra || *taken + parts > all;
+                if self.on_stack && !extra {
+                    // Nothing that comes later gets what is left.
+                    *taken = all;
+                }
+                if self.on_stack && (extra || !cpu::PACKED) {
+                    self.stack = self.stack.next_multiple_of(8);
+                }
+            }
+            Role::Other => {}
+        }
+        if self.on_stack {
+            let at = self.stack.next_multiple_of(size);
+            self.stack = at + size;
+            return Way::Stack(at, size);
+        }
+        *taken += 1;
+        if ty.is_float() { Way::Float(*taken as R - 1) } else { Way::Register(ARGUMENTS[*taken as usize - 1]) }
+    }
+}
+
+/// Where the parts of a result are. Only for C, floats have registers of their own.
+fn returned(parts: &[Scalar], c: bool) -> impl Iterator<Item = Way> + '_ {
+    let (mut numbers, mut floats) = (RESULTS.into_iter(), 0..);
+    parts.iter().map(move |part| match part.is_float() && c {
+        true => Way::Float(floats.next().expect("there are enough")),
+        false => Way::Register(numbers.next().expect("a value has no more parts")),
+    })
 }
 
 /// What is known about the function being translated. One is used for all, since most functions are short.
@@ -54,6 +118,8 @@ pub struct Translator {
     /// Jumps from a block to another that first need to set what joins there.
     edges: Vec<(usize, u32, u32)>,
     moves: Vec<Move>,
+    /// The ways of the arguments of a call.
+    ways: Vec<Way>,
     /// Where calls return to that a failure can come from, and the numbers of their places in the source.
     pub calls: Vec<(u32, u32)>,
     copies: Vec<(Operand, u32)>,
@@ -77,15 +143,11 @@ impl Default for Translator {
             jumps: Vec::new(),
             edges: Vec::new(),
             moves: Vec::new(),
+            ways: Vec::new(),
             copies: Vec::new(),
             calls: Vec::new(),
         }
     }
-}
-
-/// Whether there is more than one part, and a float among them.
-fn has_floats(ty: Type) -> bool {
-    ty.parts().len() > 1 && ty.parts().iter().any(|part| part.is_float())
 }
 
 /// Whether numbers of this type need all of a register.
@@ -135,7 +197,7 @@ impl Translator {
         let memory: u32 = f.slots.iter().map(|(size, _)| size).sum();
         (1..=memory / 4096).for_each(|page| m.touch(page));
         if let Some(FromC { parameters, .. }) = &f.from_c {
-            self.take_from_c(m, parameters)?;
+            self.take_from_c(m, parameters);
         }
         for id in if f.from_c.is_some() { 0..0 } else { 0..f.parameters } {
             if !f.values[id as usize].is_used() {
@@ -183,27 +245,21 @@ impl Translator {
     }
 
     /// Saves what C passed. It leaves anything in the bits that a small number does not have.
-    fn take_from_c(&mut self, m: &mut Machine, parameters: &[Scalar]) -> Result<(), &'static str> {
-        const MANY: &str = "a function with many parameters that C calls";
-        /// How many registers there are for them.
-        const FLOATS: R = 8;
-        let (mut numbers, mut floats) = (ARGUMENTS.iter(), 0);
-        for (id, scalar) in parameters.iter().enumerate() {
+    fn take_from_c(&mut self, m: &mut Machine, parameters: &[(Scalar, Role)]) {
+        let mut taken = Taken::default();
+        for (id, (scalar, role)) in parameters.iter().enumerate() {
             let at = self.room(8, 8);
             self.places[id].slot = Some(at);
-            if scalar.is_float() {
-                if floats == FLOATS {
-                    return Err(MANY);
+            match taken.next(*scalar, *role, None) {
+                Way::Float(register) => m.float_to_bits(TEMPORARY, register, is_wide(*scalar)),
+                Way::Register(register) => m.cut(TEMPORARY, register, scalar.bits()),
+                Way::Stack(above, _) => {
+                    let (base, first) = cpu::INCOMING;
+                    m.load(TEMPORARY, base, first + above as i32, scalar.size());
                 }
-                m.float_to_bits(TEMPORARY, floats, is_wide(*scalar));
-                floats += 1;
-            } else {
-                let register = numbers.next().ok_or(MANY)?;
-                m.cut(TEMPORARY, *register, scalar.bits());
             }
             m.store(TEMPORARY, FRAME, at, 8);
         }
-        Ok(())
     }
 
     // ---- registers and places in the frame ----
@@ -509,8 +565,6 @@ impl Translator {
             }
             // Those who jump here did it.
             Instruction::Join { .. } => {}
-            // ponytail: only structs of C come back like this. Whoever wants them here has to look at what has which register.
-            Instruction::Call { ty, callee: Callee::Symbol(Symbol::External(_)), .. } if has_floats(ty) => return Err("several floats from C"),
             Instruction::Call { to, ty, callee, arguments, fixed, place } => {
                 self.call(f, m, callee, arguments, fixed);
                 self.calls.extend(place.map(|place| (m.code.len() as u32, place)));
@@ -588,24 +642,26 @@ impl Translator {
                 }
                 self.jump(f, m, other);
             }
-            Instruction::Return((at, 1)) if let Some(FromC { result, signed, .. }) = &f.from_c => {
-                let (value, scalar) = (self.quick(f, m, f.operands[at as usize]), result.parts()[0]);
-                if scalar.is_float() {
-                    m.bits_to_float(0, value, is_wide(scalar));
-                } else if *signed {
-                    m.extend(RESULTS[0], value, scalar.size());
-                } else {
-                    m.copy(RESULTS[0], value);
+            Instruction::Return((start, count)) => {
+                // Without them, all go where the program expects them.
+                let c = f.from_c.as_ref().map_or(&[][..], |c| c.result.parts());
+                let values = &f.operands[start as usize..(start + count) as usize];
+                for ((value, scalar), way) in values.iter().zip(c).zip(returned(c, true)) {
+                    if let Way::Float(register) = way {
+                        let value = self.quick(f, m, *value);
+                        m.bits_to_float(register, value, is_wide(*scalar));
+                        self.pinned = 0;
+                    }
                 }
-                m.leave();
-            }
-            Instruction::Return(_) if f.from_c.as_ref().is_some_and(|c| has_floats(c.result)) => return Err("several floats for C"),
-            Instruction::Return(values) => {
                 self.moves.clear();
-                for (at, register) in (values.0..values.0 + values.1).zip(RESULTS) {
-                    self.plan(f, f.operands[at as usize], register);
+                let numbers = values.iter().enumerate().filter(|(part, _)| !c.get(*part).is_some_and(|scalar| scalar.is_float()));
+                for ((_, value), register) in numbers.zip(RESULTS) {
+                    self.plan(f, *value, register);
                 }
                 self.make_moves(m);
+                if let Some(FromC { signed: true, .. }) = f.from_c {
+                    m.extend(RESULTS[0], RESULTS[0], c[0].size());
+                }
                 m.leave();
             }
             Instruction::Fence => m.fence(),
@@ -756,41 +812,50 @@ impl Translator {
                 self.save(m, id);
             }
         }
-        let registers = fixed.filter(|_| !cpu::VARIADIC_IN_REGISTERS).map_or(ARGUMENTS.len(), |fixed| fixed as usize);
         let arguments = &f.arguments[start as usize..(start + count) as usize];
-        let in_register = |argument: &&Argument| !(external && argument.ty.is_float());
+        let (mut ways, mut taken) = (std::mem::take(&mut self.ways), Taken::default());
+        ways.clear();
+        ways.extend(arguments.iter().enumerate().map(|(n, argument)| match ARGUMENTS.get(n) {
+            _ if external => taken.next(argument.ty, argument.role, fixed),
+            Some(register) => Way::Register(*register),
+            None => Way::Stack(8 * (n - ARGUMENTS.len()) as u32, 8),
+        }));
+        let extended = |argument: &Argument| external && argument.signed && argument.ty.size() < 4;
         // First what needs no register for long, then the registers that arguments are in.
-        let mut floats = 0;
-        for argument in arguments.iter().filter(|argument| !in_register(argument)) {
-            let register = self.quick(f, m, argument.operand);
-            m.bits_to_float(floats, register, is_wide(argument.ty));
-            self.pinned = 0;
-            floats += 1;
-        }
-        for (above, argument) in arguments.iter().filter(in_register).skip(registers).enumerate() {
-            let mut register = self.quick(f, m, argument.operand);
-            if external && argument.signed && argument.ty.size() < 4 {
-                m.extend(TEMPORARY, register, argument.ty.size());
-                register = TEMPORARY;
+        for (argument, way) in arguments.iter().zip(&ways) {
+            match *way {
+                Way::Register(_) => continue,
+                Way::Float(to) => {
+                    let register = self.quick(f, m, argument.operand);
+                    m.bits_to_float(to, register, is_wide(argument.ty));
+                }
+                Way::Stack(at, size) => {
+                    let mut register = self.quick(f, m, argument.operand);
+                    if extended(argument) {
+                        m.extend(TEMPORARY, register, argument.ty.size());
+                        register = TEMPORARY;
+                    }
+                    m.store(register, OUTGOING, at as i32, size);
+                }
             }
-            m.store(register, OUTGOING, 8 * above as i32, 8);
             self.pinned = 0;
         }
         self.moves.clear();
-        for (argument, register) in arguments.iter().filter(in_register).take(registers).zip(ARGUMENTS) {
-            self.plan(f, argument.operand, register);
+        for (argument, way) in arguments.iter().zip(&ways) {
+            if let Way::Register(register) = *way {
+                self.plan(f, argument.operand, register);
+            }
         }
         self.make_moves(m);
-        if external {
-            for (argument, register) in arguments.iter().filter(in_register).take(registers).zip(ARGUMENTS) {
-                if argument.signed && argument.ty.size() < 4 {
-                    m.extend(register, register, argument.ty.size());
-                }
+        for (argument, way) in arguments.iter().zip(&ways) {
+            if let Way::Register(register) = *way && extended(argument) {
+                m.extend(register, register, argument.ty.size());
             }
-            if fixed.is_some() {
-                // How many registers for floats have an argument. Only some processors want to know.
-                m.constant(TEMPORARY, u64::from(floats));
-            }
+        }
+        self.ways = ways;
+        if external && fixed.is_some() {
+            // How many registers for floats have an argument. Only some processors want to know.
+            m.constant(TEMPORARY, taken.floats.into());
         }
         match callee {
             Callee::Symbol(symbol) => m.call(symbol),
@@ -802,24 +867,26 @@ impl Translator {
     /// Takes over what a function returned.
     fn results(&mut self, f: &Function, m: &mut Machine, to: u32, ty: Type, external: bool) {
         // First all that stay where they are.
-        for (part, register) in (to..).zip(RESULTS).take(ty.parts().len()) {
-            if f.values[part as usize].is_used() {
+        for (part, way) in (to..).zip(returned(ty.parts(), external)) {
+            if let Way::Register(register) = way && f.values[part as usize].is_used() {
                 self.pinned |= 1 << register;
             }
         }
-        for ((part, from), scalar) in (to..).zip(RESULTS).zip(ty.parts()) {
+        for ((part, way), scalar) in (to..).zip(returned(ty.parts(), external)).zip(ty.parts()) {
             if !f.values[part as usize].is_used() {
                 continue;
             }
-            let register = if POOL.contains(&from) { from } else { self.allocate(m) };
+            let register = match way {
+                Way::Register(from) if POOL.contains(&from) => from,
+                _ => self.allocate(m),
+            };
             self.claim(register, part);
-            if external && scalar.is_float() {
-                m.float_to_bits(register, 0, is_wide(*scalar));
-            } else if external && !is_wide(*scalar) {
+            match way {
+                Way::Float(from) => m.float_to_bits(register, from, is_wide(*scalar)),
                 // C leaves anything in the other bits.
-                m.cut(register, from, scalar.bits());
-            } else {
-                m.copy(register, from);
+                Way::Register(from) if external && !is_wide(*scalar) => m.cut(register, from, scalar.bits()),
+                Way::Register(from) => m.copy(register, from),
+                Way::Stack(..) => unreachable!("results are in registers"),
             }
             self.finish(f, m, part);
         }

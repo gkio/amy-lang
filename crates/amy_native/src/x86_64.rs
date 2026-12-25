@@ -31,8 +31,12 @@ pub const ARGUMENTS: [R; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 pub const INCOMING: (R, i32) = (RBP, 16);
 /// C uses only the first two.
 pub const RESULTS: [R; 4] = [RAX, RDX, RCX, R11];
+/// The address for a larger result is an argument, and a result as well. `clang` can do that.
+pub const RESULT_ADDRESS: Option<R> = None;
 /// Whether further arguments of a C function that takes any number of them go where the others do.
 pub const VARIADIC_IN_REGISTERS: bool = true;
+/// Whether arguments of a C function that are on the stack only take as many bytes there as they have.
+pub const PACKED: bool = false;
 
 /// The code of a unit.
 #[derive(Default)]
