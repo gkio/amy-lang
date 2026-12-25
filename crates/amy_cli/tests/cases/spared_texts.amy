@@ -1,0 +1,119 @@
+// A text that is only named is not copied if the functions called meanwhile leave it alone. Here, each of them changes it in
+// another way, or something around it, and what the name stands for stays as it was. Run sanitized, a text that should have been
+// a copy is memory that was freed.
+import { Group } from "tasks";
+struct Note { name: string, size: i64
+  mut rename() { this.name = long("renamed"); }
+}
+struct Page { title: string, text: string, hint: string | null, note: Note, names: string[], at: i64
+  shown(): ref string { return this.text; }
+  noted(): ref Note { return this.note; }
+  named(): ref string { return this.note.name; }
+  mut skip() { this.at += 1; }
+  mut forget() { this.hint = null; }
+  mut reset(): i64 { this.text = long("reset"); return this.at; }
+  mut renamed() { this.note.rename(); }
+  mut aliased() { const names = this.names; unsafe { __address(names[1])[0] = long("aliased"); } }
+  mut inside() { [1].forEach(x => { this.title = long("inside"); }); }
+  mut even(n: i64) { if (n > 0) this.odd(n - 1); }
+  mut odd(n: i64) { if (n > 0) this.even(n - 1); else this.text = long("deep"); }
+  mut with(text: string): string { this.skip(); return `${text} ${this.at}`; }
+  mut without(text: string): string { this.text = long("gone"); return `${text} ${this.at}`; }
+}
+function long(name: string): string { return `${name}, and long enough to need memory of its own`; }
+function page(text: string): Page { return { title: text, text, hint: text, note: { name: text, size: 1 }, names: [text], at: 0 }; }
+function swap(mut a: string, mut b: string) { const c = a.clone(); a = b.clone(); b = c; }
+function replace(mut old: Page) { old = page(long("replaced")); }
+function both(text: string, n: i64): string { return `${text} ${n}`; }
+
+function run(start: string) {
+  let p = page(start);
+  { const text = p.text; p.skip(); print(text); }
+  { const text = p.text; p.even(3); print(text); }
+  { const text = p.shown(); swap(mut p.text, mut p.title); print(text); }
+  { const { text, title } = p; swap(mut p.text, mut p.title); print(`${text}, ${title}`); }
+  { const text = p.text; replace(mut p); print(text); }
+  { const hint = p.hint ?? "none"; const drop = () => { p.hint = null; }; drop(); print(hint); }
+  { const name = p.note.name; p.note.rename(); print(name); }
+  { const name = p.named(); p.note.name = "x".clone(); print(name); }
+  { const name = p.named(); p.renamed(); print(name); }
+  { const title = p.title; p.inside(); print(title); }
+  { const name = p.note.name; p.noted().name = long("noted"); print(name); }
+  { const name = p.names[0]; for (let i = 0; i < 9; i++) p.names.push("more"); print(name); }
+  { const name = p.names[1]; p.names.swap(0, 1); print(name); }
+  { const part = p.text.slice(0, 4); [1, 2].forEach(x => { p.skip(); p.text += "!"; }); print(part); }
+  { const text = p.text; mut same = p; same.text = long("same"); print(text); }
+  print(p.with(p.text));
+  print(p.without(p.text));
+  print(both(p.text, p.reset()));
+  { const name = p.names[1]; p.aliased(); const other = long("instead!"); print(`${name}; ${other}`); }
+}
+
+// A task that uses a text can need the copy that a function does not.
+function inTask(mut p: Page): i64 {
+  const text = p.text;
+  p.skip();
+  const group = new Group();
+  const task = group.run(() => text.length);
+  p.skip();
+  return task.join();
+}
+
+// A text behind a check is a part of the field, which can become null.
+function checked(mut p: Page) {
+  if (p.hint != null) { const hint = p.hint; p.skip(); print(hint); }
+  if (p.hint != null) { let rest = p.hint; while (rest.length > 3) { p.skip(); rest = rest.slice(1, rest.length); } print(rest); }
+  if (p.hint != null) { let rest = p.hint; p.forget(); rest = rest.slice(1, rest.length); print(rest); }
+  p.hint = long("again");
+  if (p.hint != null) { const hint = p.hint; p.forget(); print(`${hint} ${p.hint ?? "none"}`); }
+}
+
+run("short");
+run(long("long"));
+let last = page("last");
+print(inTask(mut last));
+let hinted = page(long("hint"));
+checked(mut hinted);
+//= short
+//= short
+//= deep, and long enough to need memory of its own
+//= short, deep, and long enough to need memory of its own
+//= deep, and long enough to need memory of its own
+//= replaced, and long enough to need memory of its own
+//= replaced, and long enough to need memory of its own
+//= renamed, and long enough to need memory of its own
+//= x
+//= replaced, and long enough to need memory of its own
+//= renamed, and long enough to need memory of its own
+//= replaced, and long enough to need memory of its own
+//= more
+//= repl
+//= replaced, and long enough to need memory of its own!!
+//= same, and long enough to need memory of its own 3
+//= same, and long enough to need memory of its own 3
+//= gone, and long enough to need memory of its own 3
+//= replaced, and long enough to need memory of its own; instead!, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= deep, and long enough to need memory of its own
+//= long, and long enough to need memory of its own, deep, and long enough to need memory of its own
+//= deep, and long enough to need memory of its own
+//= replaced, and long enough to need memory of its own
+//= replaced, and long enough to need memory of its own
+//= renamed, and long enough to need memory of its own
+//= x
+//= replaced, and long enough to need memory of its own
+//= renamed, and long enough to need memory of its own
+//= replaced, and long enough to need memory of its own
+//= more
+//= repl
+//= replaced, and long enough to need memory of its own!!
+//= same, and long enough to need memory of its own 3
+//= same, and long enough to need memory of its own 3
+//= gone, and long enough to need memory of its own 3
+//= replaced, and long enough to need memory of its own; instead!, and long enough to need memory of its own
+//= 4
+//= hint, and long enough to need memory of its own
+//= own
+//= int, and long enough to need memory of its own
+//= again, and long enough to need memory of its own none

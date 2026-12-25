@@ -220,6 +220,21 @@ fn first_maps_of_several_threads() {
     }
 }
 
+/// Nobody reads for a second. Threads that want to print, or to write what was printed before they sleep, wait without
+/// using a processor.
+#[test]
+fn waiting_for_the_output_costs_nothing() {
+    let mut child = Command::new(build("blocked", &[])).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let mut lines = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut lines).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success() && lines.lines().count() == 160_000, "{output:?}");
+    let microseconds: u64 = String::from_utf8(output.stderr).unwrap().trim().parse().unwrap();
+    // Several seconds if they do not sleep, and less than 0.2 on a computer with far too much to do.
+    assert!(microseconds < 500_000, "{microseconds} us of processor time");
+}
+
 /// A failure in a task names the line where it was, and an error also the one where it left the group.
 #[test]
 fn failures_say_where_they_were() {

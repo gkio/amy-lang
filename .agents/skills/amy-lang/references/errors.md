@@ -37,9 +37,9 @@ first message, run again. `...` stands for a name or a type here.
 
 | Message | Do |
 | --- | --- |
-| `this may be null; compare it with null first` | `if (x == null) return ...` before, or `x ?? other` |
-| `this may be null; store it in a const, and compare it with null first` | it is a field, an item or a call: `const next = node.next`. |
-| `this can be ... or ...; find out which` | `switch (x) { case Circle: ... }` or `x instanceof Circle`, on a variable |
+| `this may be null; compare it with null first` | `if (x == null) return ...` before, or `x ?? other`. If it was compared, the note names what may have changed it since: compare again after that |
+| `this may be null; store it in a const, and compare it with null first` | it is an item or a call, which can be another one each time: `const next = nodes[i].next`. |
+| `this can be ... or ...; find out which` | `switch (x) { case Circle: ... }` or `x instanceof Circle`, on a variable; `instanceof` also on a field |
 | `string is never null` | remove the comparison; for text that may be missing, the type is `string \| null` |
 | `expected i64, found f64`, `expected integer, found f64` | `n as f64`, or write the literal as `2.0` |
 | `expected i32, found i64; convert it with as` | `x as i32` keeps the low bits |

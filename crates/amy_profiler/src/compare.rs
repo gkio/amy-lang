@@ -45,6 +45,16 @@ const INSTRUCTIONS: f64 = 0.001;
 /// How many executables are linked at the same time.
 const LINKERS: usize = 4;
 
+/// The system puts the environment below the end of the stack, so its length decides where the stack of the program begins, and that alone made one
+/// program take 143 to 208 million cycles. Linux moves it by itself for each start, macOS only by whole pages. hyperfine does the same.
+const ROOM: &str = "AMY_COMPARE_ROOM";
+const PAGE: usize = 4096;
+
+/// How much longer the environment is in a round. Both programs get the same, and the rounds are spread over a page whatever their number is.
+fn room(round: usize) -> String {
+    "x".repeat(round * 2531 % PAGE)
+}
+
 /// The first start of a new file takes macOS up to 200 ms longer.
 const SLOW_START: bool = cfg!(target_os = "macos");
 
@@ -94,7 +104,7 @@ pub fn measure(trial: &Trial, programs: [&Program; 2], empties: Option<[Option<R
         return finish(said, Vec::new(), &folder);
     }
 
-    // Each round has files of its own, whose names are equally long: also the place of the stack depends on that.
+    // Each round has files of its own, whose names are equally long: also the place of the stack depends on that, see `ROOM`.
     let rounds = if same_code && programs[0].made().is_some() { 0 } else { trial.runs };
     let place = |which: usize, seed: usize| match &programs[which] {
         Program::Made(_) => folder.join(format!("{}{seed:03}", NAMES[which])),
@@ -113,9 +123,9 @@ pub fn measure(trial: &Trial, programs: [&Program; 2], empties: Option<[Option<R
         Program::Executable(..) => Ok(()),
     })?;
 
-    let start = |path: &Path, args: &[&str], output: &Output| -> Result<(Used, bool), Failure> {
+    let start = |path: &Path, args: &[&str], output: &Output, round: usize| -> Result<(Used, bool), Failure> {
         let mut command = Command::new(path);
-        command.args(args).stdin(trial.input.open()?);
+        command.args(args).stdin(trial.input.open()?).env(ROOM, room(round));
         let (used, timed_out, _) = watch(&mut command, trial.limit, output, None)?;
         Ok((used, timed_out))
     };
@@ -123,7 +133,7 @@ pub fn measure(trial: &Trial, programs: [&Program; 2], empties: Option<[Option<R
     let printed = NAMES.map(|name| folder.join(format!("{name}.stdout")));
     let (mut endings, mut exits, mut first) = (Vec::new(), Vec::new(), Vec::new());
     for (which, path) in printed.iter().enumerate() {
-        let (used, timed_out) = start(&place(which, 0), trial.args, &Output::File(path.clone(), true))?;
+        let (used, timed_out) = start(&place(which, 0), trial.args, &Output::File(path.clone(), true), 0)?;
         if timed_out || matches!(used.ending, Ending::Signal(_)) {
             said["status"] = json!(if timed_out { "timeout" } else { "killed" });
             said["message"] = json!(format!("{} did not come to its end: {}", trial.programs[which], if let Ending::Signal(signal) = used.ending { signal_name(signal) } else { "it took too long".into() }));
@@ -146,16 +156,16 @@ pub fn measure(trial: &Trial, programs: [&Program; 2], empties: Option<[Option<R
     let mut trials: [Vec<Used>; 2] = Default::default();
     let mut starts: [Vec<Used>; 2] = Default::default();
     if SLOW_START && rounds > 0 {
-        empties.iter().flatten().try_for_each(|path| start(path, &[], &Output::Nowhere).map(drop))?;
+        empties.iter().flatten().try_for_each(|path| start(path, &[], &Output::Nowhere, 0).map(drop))?;
     }
     for round in 0..rounds {
         // What warms up or slows down over time is the same for both this way.
         let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
         for which in order.into_iter().filter(|which| SLOW_START && programs[*which].made().is_some()) {
-            start(&place(which, round + 1), trial.args, &Output::Nowhere)?;
+            start(&place(which, round + 1), trial.args, &Output::Nowhere, round)?;
         }
         for which in order {
-            let (used, timed_out) = start(&place(which, round + 1), trial.args, &Output::Nowhere)?;
+            let (used, timed_out) = start(&place(which, round + 1), trial.args, &Output::Nowhere, round)?;
             if timed_out || used.ending != endings[which] {
                 said["status"] = json!(if timed_out { "timeout" } else { "exited" });
                 said["message"] = json!(format!("run {} of {} ended differently than the first: {:?}", round + 1, trial.programs[which], used.ending));
@@ -166,7 +176,7 @@ pub fn measure(trial: &Trial, programs: [&Program; 2], empties: Option<[Option<R
         }
         for which in order {
             if let Some(path) = &empties[which] {
-                starts[which].push(start(path, &[], &Output::Nowhere)?.0);
+                starts[which].push(start(path, &[], &Output::Nowhere, round)?.0);
             }
         }
     }

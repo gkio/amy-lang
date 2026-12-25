@@ -1,0 +1,41 @@
+// These calls come last too, but a loop would show, so they stay calls.
+struct Loud { n: i64, mut drop() { print(`end of ${this.n}`) } }
+function loud(n: i64): i64 {
+  if (n == 0) return 0
+  const it: Loud = { n }
+  return loud(n - 1)
+}
+print(loud(2))
+//= end of 1
+//= end of 2
+//= 0
+
+// The items of an array count as well.
+function many(n: i64): i64 {
+  if (n == 0) return 0
+  const all: Loud[] = [{ n }, { n: n * 10 }]
+  return many(n - 1)
+}
+print(many(2))
+//= end of 1
+//= end of 10
+//= end of 2
+//= end of 20
+//= 0
+
+// An argument is a part of a variable that is freed at the end.
+function longest(n: i64, text: string): i64 {
+  if (n == 0) return text.length
+  const mine = `${text} and ${n} in a text of its own`
+  return longest(n - 1, mine)
+}
+print(longest(3, "start"))
+//= 86
+
+// The error of the call is caught here, and not by the caller.
+function careful(n: i64): i64 {
+  if (n == 0) throw new Error("none left")
+  return try careful(n - 1) catch n * 100
+}
+print(try careful(3) catch -1)
+//= 100

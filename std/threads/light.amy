@@ -1113,6 +1113,9 @@ function append(light: Ptr<Light>, fiber: Ptr<Fiber>): i64 {
   }
 }
 
+/// A task that waits is put aside, so nobody has to know what it holds. On the web that is different.
+export function noteMutex(me: Ptr<Worker>, more: i64) {}
+
 /// Lets other tasks of the thread go on from time to time. Whatever could wait calls this first, even if it need not.
 export function takeTurn(me: Ptr<Worker>) {
   unsafe {

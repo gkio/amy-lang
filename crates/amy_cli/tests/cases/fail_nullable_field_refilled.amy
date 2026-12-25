@@ -1,0 +1,16 @@
+// A part that was moved out gets a new value. What it is in was checked before, but the round before took that away.
+struct Note { name: string }
+struct Page {
+  note: Note | null
+  mut lose() { this.note = null }
+}
+const page: Page = { note: { name: "a" } }
+if (page.note != null) {
+  let name = page.note.name
+  for (let i = 0; i < 2; i++) {
+    page.note.name = "b"
+    page.lose()
+  }
+}
+//! 11: this may be null; compare it with `null` first
+//! it was checked, but this may have changed it since

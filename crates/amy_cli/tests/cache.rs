@@ -1,8 +1,8 @@
 //! `amy run` builds a program once and then runs it from its cache.
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 #[test]
@@ -37,7 +37,156 @@ fn builds_only_what_changed() {
     fs::write(&source, program("one")).unwrap();
     assert_eq!(run(&[]), ("one word\n".into(), Some(3), 2));
     assert_eq!(run(&["--sanitize"]), ("one word\n".into(), Some(3), 3));
-    assert_eq!(fs::read_dir(folder.join("amy")).unwrap().count(), 3);
+    // Three programs, and what the last one that needs no sanitizer was made of.
+    assert_eq!(fs::read_dir(folder.join("amy")).unwrap().count(), 4);
+    let another = folder.join("another-clang");
+    fs::copy(&clang, &another).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_amy")).env("XDG_CACHE_HOME", &folder).env("AMY_CLANG", &another).arg("run").arg(&source).arg("word").output().unwrap();
+    assert_eq!((output.stdout, fs::read_to_string(&calls).unwrap().lines().count()), (b"one word\n".to_vec(), 4));
+}
+
+/// The same name can be another file, and what can be read only once is left to the compiler.
+#[test]
+fn reads_what_it_was_told_to() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unchanged-test");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("other")).unwrap();
+    let run = |within: &Path, file: &str, input: Stdio| {
+        let output = Command::new(env!("CARGO_BIN_EXE_amy")).current_dir(within).env("XDG_CACHE_HOME", &folder).args(["run", file]).stdin(input).output().unwrap();
+        String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap()
+    };
+    let program = |n: i64| format!("import {{ n }} from \"./n\"\nprint(n() + {n})\n");
+    let number = |n: i64| format!("export function n(): i64 {{ return {n} }}\n");
+    let other = folder.join("other");
+    for (within, n) in [(&folder, 1), (&other, 2)] {
+        fs::write(within.join("main.amy"), program(n)).unwrap();
+        fs::write(within.join("n.amy"), number(10 * n)).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(run(&folder, "main.amy", Stdio::null()), "11\n");
+        assert_eq!(run(&other, "main.amy", Stdio::null()), "22\n");
+    }
+    let input = folder.join("input.amy");
+    for n in [1, 1, 5, 5] {
+        fs::write(&input, format!("print({n})\n")).unwrap();
+        assert_eq!(run(&folder, "/dev/stdin", File::open(&input).unwrap().into()), format!("{n}\n"));
+    }
+}
+
+/// Each step changes something after a program was noted, in a way that is easy to miss: no time and no size tells the files apart.
+/// The first run after it compiles, the second one may take what was kept, and both have to say what is so now.
+#[test]
+fn never_runs_an_old_program() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("old-test");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("deep/n")).unwrap();
+    let write = |path: &str, text: &[u8]| {
+        fs::write(folder.join(path), text).unwrap();
+        File::open(folder.join(path)).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    };
+    let number = |path: &str, n: i64| write(path, format!("export function n(): i64 {{ return {n} }}\n").as_bytes());
+    let command = |amy: &Path, args: &[&str]| {
+        let mut command = Command::new(amy);
+        command.current_dir(&folder).env("XDG_CACHE_HOME", &folder).args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    };
+    let twice = |what: &str, command: &mut Command, wanted: &str| {
+        for _ in 0..2 {
+            let output = command.output().unwrap();
+            let said = String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
+            assert!(said.contains(wanted), "{what}: {said}");
+        }
+    };
+    let amy = Path::new(env!("CARGO_BIN_EXE_amy"));
+    let main = |what: &str, wanted: &str| twice(what, &mut command(amy, &["run", "main.amy"]), wanted);
+
+    write("main.amy", b"import { PI } from \"math\"\nimport { n } from \"./deep/n\"\nprint(`${n()} and ${PI}`)\n");
+    number("deep/n.amy", 1);
+    main("the first time", "1 and 3.14");
+    for path in ["deep/n.linux.amy", "deep/n.macos.amy", "deep/n/index.amy", "n.amy", "math.amy"] {
+        number(path, 2);
+    }
+    main("files that an import does not name", "1 and 3.14");
+    number("deep/n.amy", 3);
+    main("another text", "3 and 3.14");
+
+    let import = folder.join("deep/n.amy");
+    fs::remove_file(&import).unwrap();
+    main("no file", "cannot read ./deep/n.amy");
+    fs::create_dir(&import).unwrap();
+    main("a folder", "cannot read ./deep/n.amy");
+    fs::remove_dir(&import).unwrap();
+    symlink("n.linux.amy", &import).unwrap();
+    main("a link", "2 and 3.14");
+    fs::remove_file(&import).unwrap();
+    number("deep/other.amy", 4);
+    symlink("other.amy", &import).unwrap();
+    main("a link to another file", "4 and 3.14");
+    fs::rename(folder.join("deep"), folder.join("before")).unwrap();
+    fs::create_dir(folder.join("after")).unwrap();
+    number("after/n.amy", 5);
+    symlink("after", folder.join("deep")).unwrap();
+    main("a link to another folder", "5 and 3.14");
+
+    for file in fs::read_dir(folder.join("amy")).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|kind| kind == "note")) {
+        let file = File::options().write(true).open(file).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+    }
+    main("notes that were cut off", "5 and 3.14");
+    for n in 10..13 {
+        number("deep/n.amy", n);
+        let all = [(); 4].map(|()| command(amy, &["run", "main.amy"]).spawn().unwrap());
+        for one in all {
+            assert_eq!(String::from_utf8(one.wait_with_output().unwrap().stdout).unwrap(), format!("{n} and 3.141592653589793\n"), "several at once");
+        }
+    }
+
+    // Another standard library, of which the source of the compiler and its version say nothing.
+    let mut bytes = fs::read(amy).unwrap();
+    let copy = folder.join("compiler");
+    let install = |bytes: &[u8]| {
+        let _ = fs::remove_file(&copy);
+        write("compiler", bytes);
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(Command::new("codesign").args(["--force", "--sign", "-"]).arg(&copy).output().unwrap().status.success());
+        }
+    };
+    install(&bytes);
+    twice("a compiler", &mut command(&copy, &["run", "main.amy"]), "12 and 3.14");
+    let pi = b"PI = 3.141592653589793";
+    let places: Vec<usize> = bytes.windows(pi.len()).enumerate().filter(|(_, part)| part == pi).map(|(at, _)| at).collect();
+    places.iter().for_each(|at| bytes[at + 7] = b'5');
+    install(&bytes);
+    twice("a compiler with another library", &mut command(&copy, &["run", "main.amy"]), "12 and 3.54");
+
+    // Reports show paths from the current folder or the home folder.
+    write("fail.amy", b"const all: i64[] = []\nfunction at(i: i64): i64 { return all[i] }\nprint(at(3))\n");
+    let fail = folder.join("fail.amy");
+    let fail = |within: &str, home: &str, wanted: &str| twice("a report", command(amy, &["run", fail.to_str().unwrap()]).current_dir(folder.join(within)).env("HOME", folder.join(home)), wanted);
+    fail("", "", " fail.amy:2");
+    fail("after", "", " ~/fail.amy:2");
+    fail("after", "before", &format!(" {}:2", folder.join("fail.amy").display()));
+
+    // Libraries that end up in the program.
+    write("own.amy", b"extern library \"own\"\nextern function own_number(): i32\nfunction own(): i32 { unsafe { return own_number() } }\nprint(own())\n");
+    let library = |to: &str, n: i64| {
+        fs::write(folder.join("own.c"), format!("int own_number(void) {{ return {n}; }}")).unwrap();
+        let _ = fs::remove_file(folder.join("own.a"));
+        for (tool, args) in [("clang", &["-c", "own.c", "-o", "own.o"][..]), ("ar", &["rcs", "own.a", "own.o"])] {
+            assert!(Command::new(tool).current_dir(&folder).args(args).output().unwrap().status.success(), "{tool}");
+        }
+        fs::create_dir_all(folder.join(to)).unwrap();
+        write(&format!("{to}/libown.a"), &fs::read(folder.join("own.a")).unwrap());
+    };
+    let own = |what: &str, folders: &str, wanted: &str| twice(what, command(amy, &["run", "own.amy"]).env("LIBRARY_PATH", folder.join(folders)), wanted);
+    library("one", 7);
+    own("a library", "one", "7\n");
+    library("one", 8);
+    own("a new version of it", "one", "8\n");
+    library("two", 9);
+    own("one from another folder", "two", "9\n");
+    own("the first one again", "one", "8\n");
 }
 
 /// The answer has to be the same, and a recording must never be taken for a program that has changed since.

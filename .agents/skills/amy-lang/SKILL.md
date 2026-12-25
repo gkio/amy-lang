@@ -33,7 +33,7 @@ does not exist.**
 | `let x = null`, `let x: i64` | `let x: i64 \| null = null`, `let x = 0`: a type and a value. `const xs = []` is fine if a `push` follows that says what is in it |
 | `"a" \| "b"`, `{ kind: "circle" }` | `enum`, or `type Shape = Circle \| Square` with `switch (shape) { case Circle: ... }` |
 | `if (text)`, `a \|\| b`, `!list.length` | conditions are `bool`: `text != ""`, `a ?? b`, `list.length == 0` |
-| `a?.b`, `a.b != null && a.b.c` | `const b = a.b`, then `if (b != null) print(b.c)`; only variables are narrowed, not fields |
+| `a?.b` | `if (a != null) print(a.b)`. `a.b != null && a.b.c == 1` works until something may change `a`; for `xs[i].b` and `f().b`, first `const b = xs[i].b` |
 | `3 / 2.0`, `n * 1.5` with an integer `n` | `n as f64 * 1.5`; no number converts to a float by itself, except a literal: `const x: f64 = 3` |
 | `[...xs, x]`, `{ ...o }`, `const { a = 1 } = o` | no spread, and no defaults in patterns: `push`, name the fields. `const { a, b } = o` and `const [a, b] = pair` work |
 | `for (const c of text)`, `text[i]` as text | `text[i]` is a byte (`u8`); one character of ASCII text is `text.slice(i, i + 1)` |

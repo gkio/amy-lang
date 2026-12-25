@@ -9,10 +9,15 @@ extern function amy_heap(): Ptr<i64>;
 extern function amy_morePages(count: i64): i64;
 extern function amy_heapStart(): i64;
 
+extern function pthread_mutex_lock(lock: Ptr<u8>): i32;
+extern function pthread_mutex_unlock(lock: Ptr<u8>): i32;
+
 const UNUSED = 118;
 const END = 119;
 /// Where `powersOfTen` has its table, or 0.
 const POWERS = 120;
+/// For programs with threads.
+const LOCK = 121;
 /// In front of each block is its size, with room so that all blocks begin at a multiple of 16.
 const HEAD = 16;
 
@@ -27,6 +32,18 @@ function fitOf(size: i64): Fit {
 }
 
 function takeBlock(size: i64): Ptr<u8> {
+  lockHeap();
+  const block = findBlock(size);
+  unlockHeap();
+  return block;
+}
+
+// ponytail: one lock for all threads. Lists of free blocks for each, if a program that makes many texts at once waits for it.
+function lockHeap() { unsafe { if (__threaded()) pthread_mutex_lock(__address(amy_heap()[LOCK]) as Ptr<u8>); } }
+function unlockHeap() { unsafe { if (__threaded()) pthread_mutex_unlock(__address(amy_heap()[LOCK]) as Ptr<u8>); } }
+
+/// Whoever calls this and those below has the lock.
+function findBlock(size: i64): Ptr<u8> {
   unsafe {
     const fit = fitOf(size);
     const heap = amy_heap();
@@ -67,6 +84,12 @@ function reach(end: i64): bool {
 
 function freeBlock(block: Ptr<u8>) {
   if (block == null) return;
+  lockHeap();
+  returnBlock(block);
+  unlockHeap();
+}
+
+function returnBlock(block: Ptr<u8>) {
   unsafe {
     const heap = amy_heap();
     const at = block as i64;
@@ -87,11 +110,12 @@ function resizeBlock(block: Ptr<u8>, size: i64): Ptr<u8> {
     const wanted = fitOf(size).size;
     const at = block as i64;
     // The last one only gets longer, so a program that fills one array never copies it.
-    if (at + old == amy_heap()[UNUSED]) {
-      if (!reach(at + wanted)) return null;
-      (block as Ptr<i64>)[-1] = wanted;
-      return block;
-    }
+    lockHeap();
+    const last = at + old == amy_heap()[UNUSED];
+    const longer = last && reach(at + wanted);
+    if (longer) (block as Ptr<i64>)[-1] = wanted;
+    unlockHeap();
+    if (last) return longer ? block : null;
     const moved = takeBlock(size);
     if (moved == null) return null;
     memcpy(moved, block, old);
@@ -102,9 +126,11 @@ function resizeBlock(block: Ptr<u8>, size: i64): Ptr<u8> {
 
 /// Only for what is never freed, the pages of small boxes, so it has no size in front of it. It ends at a multiple of 16.
 function takeAligned(step: i64, size: i64): Ptr<u8> {
+  lockHeap();
   const at = unused() + step - 1 & -step;
-  if (!reach(at + (size + 15 & -16))) return null;
-  unsafe { return amy_pointer(at); }
+  const fits = reach(at + (size + 15 & -16));
+  unlockHeap();
+  unsafe { return fits ? amy_pointer(at) : null; }
 }
 
 function takeEmpty(count: i64, size: i64): Ptr<u8> {
@@ -168,7 +194,8 @@ function lengthOfText(text: Ptr<u8>): i64 {
 function powersOfTen(): Ptr<u64> {
   unsafe {
     const heap = amy_heap();
-    if (heap[POWERS] != 0) return amy_pointer(heap[POWERS]) as Ptr<u64>;
+    const known = amy_load(__address(heap[POWERS]));
+    if (known != 0) return amy_pointer(known) as Ptr<u64>;
     const table = takeBlock(617 * 16) as Ptr<u64>;
     // Whole numbers in parts of 32 bits, the lowest first.
     const parts = takeBlock(40 * 8) as Ptr<u64>;
@@ -199,7 +226,8 @@ function powersOfTen(): Ptr<u64> {
       if (carry > 0) { parts[count] = carry; count += 1; }
     }
     freeBlock(parts as Ptr<u8>);
-    heap[POWERS] = table as i64;
+    // If two threads were at it, both tables are the same.
+    amy_store(__address(heap[POWERS]), table as i64);
     return table;
   }
 }

@@ -1,12 +1,13 @@
 //! Statements and expressions.
 use super::{node, Checker, Decl, Implied, Item, Known, MAX_LEAVES};
+use super::follow::{Root, Spot};
 use super::pattern::{Plain, Shape};
 use amy_ast::*;
 use amy_hir::{Binding, Callee, Local, E, K, L};
 use amy_ast::intern::Name;
 use amy_ast::symbol::CALLER;
 use amy_common::pool::{Id, List};
-use amy_common::source::{err, Res, Span};
+use amy_common::source::{err, Diag, Res, Span};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, NULL, STR, STRING, T, TUPLE, U8, VOID};
 use std::collections::BTreeMap;
 
@@ -341,6 +342,7 @@ impl Checker<'_> {
             return err(span, format!("`{name}` would hold no value"));
         }
         let changed = bind == Bind::Const && self.is_changed(span);
+        let claimed = self.f.followed.contains(&init.span).then_some(init.span);
         if changed && self.chooses(&init) {
             // `map.get(key) ?? []`
             if matches!(&init.k, K::Seq(_, choice) if matches!(&choice.k, K::If(_, _, other) if matches!(&other.k, K::Deref(table) if matches!(table.k, K::Table(_))))) {
@@ -381,8 +383,9 @@ impl Checker<'_> {
         let present = self.is_present(&init);
         let local = self.declare(name, ty, binding, span);
         self.introduce(local, at);
+        self.f.claimed.extend(claimed.map(|at| (local, at)));
         if present {
-            self.f.known.push((local, 0));
+            self.f.known.push((Spot::of(local), 0));
         }
         Ok(node(K::Let(local, Some(init.into())), VOID, span))
     }
@@ -630,25 +633,41 @@ impl Checker<'_> {
         }
         if let ExprKind::Is(value, ty) = kind {
             let mut code = Vec::new();
-            let l = self.subject(value, &mut code)?;
-            let whole = self.place_of(l, span);
+            let (whole, spot) = self.asked(value, &mut code)?;
+            let whole = E { span, ..whole };
             let tag = self.type_tag(whole.ty, self.ast().types[ty]).map(Some);
             let Some(tag) = self.go_on(tag, None)? else {
                 return Ok((node(K::Void, NEVER, span), self.f.known.clone(), self.f.known.clone()));
             };
+            let of = whole.ty;
             let test = self.has_tag(whole, tag, span)?;
-            let (yes, no) = self.split(l, tag);
+            let (yes, no) = self.split(spot, of, tag);
             let test = if code.is_empty() { test } else { node(K::Seq(code, test.into()), BOOL, span) };
             return Ok((test, yes, no));
         }
         let e = self.value(id, BOOL)?;
         let (mut yes, mut no) = (self.f.known.clone(), self.f.known.clone());
         if let ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) = kind
-            && let Some(l) = self.against_null(a, b).and_then(|operand| self.named(operand))
+            && self.against_null(a, b).is_some()
         {
-            if op == BinOp::Eq { &mut no } else { &mut yes }.push((l, 0));
+            self.note_null(&e, op == BinOp::Eq, &mut yes, &mut no);
         }
         Ok((e, yes, no))
+    }
+
+    /// What an `instanceof` looks at: a place that can be followed, or a new local that holds it.
+    fn asked(&mut self, id: Id<Expr>, code: &mut Vec<E>) -> Res<(E, Spot)> {
+        if self.named(id).is_none() {
+            let e = self.expr(id, None)?;
+            let e = self.whole_field(e);
+            if self.types.is_choice(e.ty) && let Some(spot) = self.spot(&e, true) {
+                return Ok((e, spot));
+            }
+            let K::Local(l) = self.keep(e, Binding::Const, code).k else { unreachable!() };
+            return Ok((self.place_of(l, Span::default()), Spot::of(l)));
+        }
+        let l = self.subject(id, code)?;
+        Ok((self.place_of(l, Span::default()), Spot::of(l)))
     }
 
     /// The local that holds what a `switch` or an `instanceof` looks at. What has no name is kept in a new one.
@@ -734,12 +753,12 @@ impl Checker<'_> {
         Ok(node(K::If(present.into(), is(value, tag - 1).into(), no.into()), BOOL, span))
     }
 
-    /// What is known where the value of a local is what has the number `tag`, and where it is not.
-    pub(super) fn split(&self, l: L, tag: usize) -> (Known, Known) {
+    /// What is known where the value of a place, whose type is `ty`, is what has the number `tag`, and where it is not.
+    pub(super) fn split(&self, spot: Spot, ty: Ty, tag: usize) -> (Known, Known) {
         let (mut yes, mut no) = (self.f.known.clone(), self.f.known.clone());
-        yes.retain(|(known, _)| *known != l);
-        yes.extend(self.tags(self.place_of(l, Span::default()).ty).filter(|other| *other != tag).map(|other| (l, other)));
-        no.push((l, tag));
+        yes.retain(|(known, _)| *known != spot);
+        yes.extend(self.tags(ty).filter(|other| *other != tag).map(|other| (spot, other)));
+        no.push((spot, tag));
         (yes, no)
     }
 
@@ -761,7 +780,7 @@ impl Checker<'_> {
         let ty = self.place_of(l, span).ty;
         let (all, before) = (self.tags(ty), self.f.known.clone());
         let looks_inside = cases.any(|case| self.looks_inside(case, ty));
-        let mut rows: Vec<Shape> = self.excluded(l).iter().map(|tag| Shape::Tag(*tag, Shape::Any.into())).collect();
+        let mut rows: Vec<Shape> = self.excluded(Spot::of(l)).iter().map(|tag| Shape::Tag(*tag, Shape::Any.into())).collect();
         let (mut ways, mut ends, mut default, mut values) = (Vec::new(), Vec::new(), None, Vec::new());
         let mut texts = Vec::new();
         for arm in arms {
@@ -802,7 +821,7 @@ impl Checker<'_> {
             // One with a condition is no `case` for it.
             self.left_out(&rows, ty, &Shape::Any, span)?.map(|value| if value == "_" { "every value".into() } else { format!("every `{value}`") })
         } else {
-            let excluded = self.excluded(l);
+            let excluded = self.excluded(Spot::of(l));
             let left: Vec<_> = all.clone().filter(|tag| !excluded.contains(tag)).collect();
             if left.is_empty() { None } else { Some(self.tag_names(ty, &left)?.join(" and ")) }
         };
@@ -896,10 +915,10 @@ impl Checker<'_> {
             values.extend(matches!(shape, Shape::Value(Some(_))).then_some(shape));
             return Ok((test, self.f.known.clone(), self.f.known.clone()));
         };
-        if self.excluded(l).contains(&tag) {
+        if self.excluded(Spot::of(l)).contains(&tag) {
             self.mistake(span, "this cannot be the case any more, so it never runs")?;
         }
-        let (yes, no) = self.split(l, tag);
+        let (yes, no) = self.split(Spot::of(l), self.place_of(l, at).ty, tag);
         Ok((test, yes, no))
     }
 
@@ -980,10 +999,14 @@ impl Checker<'_> {
         shown && self.changed(span).iter().all(|(_, name)| *name != local.name)
     }
 
-    /// Forgets what is known about locals that something within `span` changes.
+    /// Forgets what is known about locals that something within `span` changes. For a field, that is the local it is in.
     pub(super) fn forget_changed(&mut self, span: Span) {
         let mut known = std::mem::take(&mut self.f.known);
-        known.retain(|(l, tag)| self.lasts(self.f.locals[*l], *tag, span));
+        known.retain(|(spot, tag)| match spot.root {
+            Root::Local(l) if spot.is_field() => self.lasts(self.f.locals[l], 0, span),
+            Root::Local(l) => self.lasts(self.f.locals[l], *tag, span),
+            Root::Table(_) => true,
+        });
         self.f.known = known;
     }
 
@@ -1015,21 +1038,7 @@ impl Checker<'_> {
 
     /// The place a local names, or the part of it that its value is known to be, unless the context wants the whole.
     pub(super) fn known_place(&mut self, l: L, hint: Option<Ty>, span: Span) -> Res<E> {
-        let (mut place, excluded) = (self.place_of(l, span), self.excluded(l));
-        let whole = |c: &mut Self, ty| hint.is_some_and(|t| c.types.is_choice(t) && c.types.can_unify(ty, t));
-        if self.types.nullable(place.ty).is_some() {
-            if !excluded.contains(&0) || whole(self, place.ty) {
-                return Ok(place);
-            }
-            place = self.member(place, 0)?;
-        }
-        if self.types.is_union(place.ty) && !whole(self, place.ty) {
-            let left: Vec<_> = self.tags(place.ty).filter(|tag| !excluded.contains(tag)).collect();
-            if let [only] = left[..] {
-                return self.member(place, only - 1);
-            }
-        }
-        Ok(place)
+        self.part_known(self.place_of(l, span), &self.excluded(Spot::of(l)), hint)
     }
 
     // ---- expressions ----
@@ -1245,7 +1254,9 @@ impl Checker<'_> {
 
     /// `a ?? b`: the value of `a`, or `b` where that is null.
     fn coalesce(&mut self, a: Id<Expr>, b: Id<Expr>, hint: Option<Ty>, span: Span) -> Res<E> {
-        let mut a = self.expr(a, None)?;
+        let a = self.expr(a, None)?;
+        // It can be known already, but asking again is no mistake.
+        let mut a = if self.types.nullable(a.ty).is_none() { self.whole_field(a) } else { a };
         if self.is_changed(a.span) && self.types.is_borrow(a.ty) {
             self.lend_out(&mut a)?;
         }
@@ -1600,12 +1611,14 @@ impl Checker<'_> {
             }
             ExprKind::Member(base, name) => {
                 let base = self.expr(base, None)?;
-                self.field(base, name, span)?
+                let field = self.field(base, name, span)?;
+                self.known_field(field, hint)?
             }
             ExprKind::Index(base, i) if let Some(field) = self.key(i) => {
                 self.look(i);
                 let base = self.expr(base, None)?;
-                self.field(base, field, span)?
+                let field = self.field(base, field, span)?;
+                self.known_field(field, hint)?
             }
             ExprKind::Index(base, i) => {
                 let (base, i) = (self.expr(base, None)?, self.value(i, I64)?);
@@ -1613,7 +1626,10 @@ impl Checker<'_> {
                 let item = match self.types.kind(base.ty) {
                     T::Struct(ARRAY, args) => args[0],
                     T::Struct(TUPLE, parts) => match i.k {
-                        K::Int(at) if (0..parts.len() as i128).contains(&at) => return self.part_of(base, at as usize, span),
+                        K::Int(at) if (0..parts.len() as i128).contains(&at) => {
+                            let part = self.part_of(base, at as usize, span)?;
+                            return self.known_field(part, hint);
+                        }
                         K::Int(at) => return err(i.span, format!("there is no part {at} in {}, which starts with part 0", self.show(base.ty))),
                         _ => return err(i.span, "which part of a tuple this is has to be written as a number, since each has its own type; for others, use an array"),
                     },
@@ -1743,10 +1759,9 @@ impl Checker<'_> {
     }
 
     pub(super) fn borrow(&mut self, e: E, exclusive: bool) -> E {
-        let named = if let K::Deref(borrow) = &e.k { borrow } else { &e };
-        if let (true, K::Local(l)) = (exclusive, &named.k) {
+        if exclusive {
             // Through the borrow, it can become null or another member.
-            self.f.known.retain(|(known, _)| known != l);
+            self.forget(&e);
         }
         let (ty, span) = (e.ty, e.span);
         let ty = self.types.add(if exclusive { T::Mut(ty) } else { T::Ref(ty) });
@@ -1903,21 +1918,19 @@ impl Checker<'_> {
 
     /// Checks that it is known what `e` is, if it can be one of several.
     pub(super) fn require_one(&mut self, e: &E) -> Res<()> {
-        // Only variables are followed. Another place could be changed by anything that has it.
-        let mut whole = e;
-        while let K::Deref(from) | K::Member(from, _) = &whole.k {
-            whole = from;
+        if !self.types.is_choice(e.ty) {
+            return Ok(());
         }
-        let first = if matches!(whole.k, K::Local(_)) { "" } else { "store it in a `const`, and " };
-        if self.types.nullable(e.ty).is_some() {
-            return err(e.span, format!("this may be null; {first}compare it with `null` first"));
-        }
-        if self.types.is_union(e.ty) {
+        // Items are not followed: which one an index means can change, and so can the array.
+        let first = if self.can_follow(e) { "" } else { "store it in a `const`, and " };
+        let msg = if self.types.nullable(e.ty).is_some() {
+            format!("this may be null; {first}compare it with `null` first")
+        } else {
             let tags: Vec<_> = self.tags(e.ty).collect();
             let names = self.tag_names(e.ty, &tags)?.join(" or ");
-            return err(e.span, format!("this can be {names}; {first}find out which with `switch` or `instanceof` first"));
-        }
-        Ok(())
+            format!("this can be {names}; {first}find out which with `switch` or `instanceof` first")
+        };
+        Err(Diag { span: e.span, msg, note: self.changed_by(e) })
     }
 
     pub(super) fn local(&mut self, name: Name) -> Option<L> {
@@ -1956,6 +1969,8 @@ impl Checker<'_> {
             if let (Some(l), None) = (named, self.types.nullable(operand.ty)) {
                 // It can be known already, but asking again is no mistake.
                 operand = self.place_of(l, span);
+            } else if self.types.nullable(operand.ty).is_none() {
+                operand = self.whole_field(operand);
             }
             let not = |e: E| node(K::Un(UnOp::Not, e.into()), BOOL, span);
             if self.types.nullable(operand.ty).is_some() {
@@ -1963,6 +1978,9 @@ impl Checker<'_> {
                 return Ok(if op == Eq { not(present) } else { present });
             }
             if !matches!(self.types.kind(operand.ty), T::Ptr(_)) {
+                if named.is_some_and(|l| self.doubt(l)) {
+                    return Ok(node(K::Bool(op == Ne), BOOL, span));
+                }
                 return err(span, format!("{} is never null", self.show(operand.ty)));
             }
             let null = node(K::IsNull(operand.into()), BOOL, span);
@@ -2045,17 +2063,24 @@ impl Checker<'_> {
             let named = self.named(place);
             let mut target = match named {
                 Some(l) => self.place_of(l, self.ast().exprs[place].span),
-                None => self.expr(place, None)?,
+                None => {
+                    let place = self.expr(place, None)?;
+                    self.whole_field(place)
+                }
             };
             self.require_mutable(&mut target, false)?;
             if self.types.borrows(target.ty) {
                 // Whoever lent it something would not know that it now holds something else.
                 return err(target.span, format!("a {} keeps what it borrows; make a new one with `const`", self.show(target.ty)));
             }
-            let value = self.value(value, target.ty)?;
-            self.f.known.retain(|(l, _)| Some(*l) != named);
+            let value = match self.value(value, target.ty) {
+                Err(_) if named.is_some_and(|l| self.doubt(l)) => return Ok(node(K::Void, VOID, span)),
+                value => value?,
+            };
+            self.forget(&target);
             if self.is_present(&value) {
-                self.f.known.extend(named.map(|l| (l, 0)));
+                let spot = self.spot(&target, true);
+                self.f.known.extend(spot.map(|spot| (spot, 0)));
             }
             return Ok(node(K::Assign(target.into(), value.into()), VOID, span));
         };

@@ -565,6 +565,24 @@ fn compares_without_observing() {
     assert!(said["blind_spots"].as_array().unwrap().iter().any(|spot| spot["what"] == "same-program") && said["first_run_ms"].as_array().unwrap().len() == 2, "{said}");
 }
 
+/// The size of the environment decides where the stack begins, which can decide how fast a program is.
+#[test]
+fn compares_at_many_places_of_the_stack() {
+    use std::os::unix::fs::PermissionsExt;
+    let amy = Profiler::new("room");
+    let [a, b] = ["a", "b"].map(|name| {
+        let path = amy.0.join(name);
+        fs::write(&path, format!("#!/bin/sh\nenv | wc -c >> \"$0.sizes\" # {name}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    });
+    amy.ask(&["compare", "--runs", "9", &a, &b]);
+    let [a, b] = [a, b].map(|path| fs::read_to_string(path + ".sizes").unwrap().lines().map(|size| size.trim().parse().unwrap()).collect::<Vec<u64>>());
+    assert_eq!(a, b, "both programs get the same");
+    // The first run only shows what they print.
+    assert_eq!(a[1..].iter().collect::<HashSet<_>>().len(), 9, "{a:?}");
+}
+
 #[test]
 fn explains_every_name_it_uses() {
     let amy = Profiler::new("names");

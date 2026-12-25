@@ -11,9 +11,10 @@ use amy_checker::Entry;
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::target::Target;
-use crate::loader::{Loader, Loads};
+use crate::loader::{Contents, Loader, Loads};
 use std::path::Path;
 
+#[derive(Clone, Copy, Hash)]
 pub enum Input<'a> {
     File(&'a str),
     Eval(&'a str),
@@ -28,12 +29,24 @@ pub fn compile(input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Genera
 pub fn compile_for(target: Target, input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     let mut loader = Loader::default();
     loader.target = target;
-    let entry = match input {
-        Input::File(path) => loader.load(Path::new(path)),
-        Input::Eval(text) => loader.eval(text).map_err(|d| loader.report(&d)),
-    };
+    let generated = generate(&mut loader, input, mode);
     loads.append(&mut loader.loads);
-    let files = loader.files(&[Entry::whole(entry?)], false)?;
+    generated
+}
+
+/// The same for this computer, and what the program was made of, if `is_unchanged` can tell.
+pub fn compile_noted(input: Input<'_>, mode: Mode) -> Result<(Generated, Option<Contents>), String> {
+    let mut loader = Loader::default();
+    let generated = generate(&mut loader, input, mode)?;
+    Ok((generated, loader.contents()))
+}
+
+fn generate(loader: &mut Loader, input: Input<'_>, mode: Mode) -> Result<Generated, String> {
+    let entry = match input {
+        Input::File(path) => loader.load(Path::new(path))?,
+        Input::Eval(text) => loader.eval(text).map_err(|d| loader.report(&d))?,
+    };
+    let files = loader.files(&[Entry::whole(entry)], false)?;
     Ok(amy_codegen::generate(&files.check()?, files.sources, mode))
 }
 

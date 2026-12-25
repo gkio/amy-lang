@@ -1,0 +1,104 @@
+// A `let` text that only ever becomes a part of itself borrows, so taking words from the start of a long one copies nothing. What
+// it was a part of may still change or end, and it may get another value: then it has a text of its own, as any `let`. Run
+// sanitized, one that should have had that is memory that was freed.
+struct Page { text: string, at: i64
+  mut words(): string[] {
+    let rest = this.text;
+    let words: string[] = [];
+    while (rest.length > 0) { const end = rest.indexOf(" ") ?? rest.length; words.push(rest.slice(0, end)); this.at += end; rest = rest.slice(end + 1 < rest.length ? end + 1 : rest.length, rest.length); }
+    return words;
+  }
+  mut clear(): i64 { this.text = "cleared, and the old text is gone"; return 1; }
+  mut last(): i64 { let rest = this.text; rest = rest.slice(1, rest.length); return both(rest, this.clear()); }
+  mut parts(): i64 { let rest = this.text; rest = rest.slice(1, rest.length); const part = rest.slice(0, 20); this.clear(); return both(part, 1); }
+  mut cleared(): i64 {
+    let rest = this.text; let n = 0;
+    while (rest.length > 3) { this.text = "cleared, and the old text is gone"; rest = rest.slice(3, rest.length); n += rest.length; }
+    return n;
+  }
+}
+function long(name: string): string { return `${name} and long enough to need memory of its own`; }
+function both(text: string, n: i64): i64 { return text.length * 10 + (text.endsWith("own") ? 1 : 0) + n; }
+function trimmed(text: string): i64 { let rest = text; rest = rest.trimStart(); rest = rest.trimEnd(); return rest.length; }
+function either(a: string, b: string): ref string { return a.length > b.length ? a : b; }
+
+function made(n: i64): i64 {
+  let rest = long(`${n}`);
+  let sum = 0;
+  while (rest.length > 0) {
+    if (rest.startsWith("need")) { sum += 1000; break; }
+    const first = rest.slice(0, 1);
+    rest = rest.startsWith(" ") ? rest.trimStart() : rest.slice(1, rest.length);
+    sum += first.length;
+  }
+  return sum + rest.length;
+}
+function replaced(start: string): string {
+  let rest = start; let seen = "";
+  for (let i = 0; i < 3; i++) { rest = rest.slice(1, rest.length); if (i == 1) rest = long("another"); seen = `${seen}|${rest}`; }
+  return seen;
+}
+function inner(): string {
+  let rest = long("outer"); let seen = "";
+  for (let i = 0; i < 3; i++) { const other = long(`longer ${i}`); rest = either(rest, other); seen += rest.slice(0, 5); }
+  return `${seen} ${rest}`;
+}
+function kept(start: string): string[] {
+  let rest = start; let all: string[] = [];
+  while (rest.length > 40) { all.push(rest); rest = rest.slice(1, rest.length); }
+  return all;
+}
+function without(text: string, start: string): string { let rest = text; while (rest.startsWith(start)) rest = rest.slice(start.length, rest.length); return rest; }
+function shared(start: string): string[] { let rest = start; rest = rest.slice(5, rest.length); let all = [rest, rest]; rest = rest.slice(0, 3); all.push(rest); return all; }
+function moved(): i64 {
+  let whole = long("moved"); let rest = whole; let all: string[] = [];
+  while (rest.length > 40) { rest = rest.slice(1, rest.length); if (rest.length == 42) all.push(whole); }
+  return rest.length + all.length;
+}
+function counted(text: string): i64 { let n = 0; for (let rest = text; rest != ""; rest = rest.slice(1, rest.length)) if (rest[0] == "o") n += 1; return n; }
+function used(): i64 { let rest = long("used"); let n = 0; while (rest.length > 40) { rest = rest.slice(1, rest.length); [1, 2].forEach(x => { n += x * rest.length; }); } return n; }
+function short(text: string): i64 { let rest = text; let n = 0; rest = rest.slice(text.length - 3, text.length); [1, 2].forEach(x => { n += x * (rest[0] as i64) + rest.length; }); return n; }
+function renew(mut text: string) { text = long("changed"); }
+function renewed(text: string): string { let rest = text; rest = rest.slice(1, rest.length); renew(mut rest); return `${rest}, not ${text}`; }
+function failing(text: string): string throws { let rest = text; while (true) { if (rest == "") throw new Error("nothing left"); rest = rest.slice(1, rest.length); } }
+// Nobody can tell how long a text behind a pointer stays, so this is a copy.
+function raw(): string {
+  const whole = `a text behind a ${"pointer"}`;
+  const bytes = whole.bytes();
+  unsafe {
+    const at = __address(bytes[0]);
+    let first = __text(at, bytes.length);
+    if (first.length > 90) first = first.slice(1, first.length);
+    at[0] = 33;
+    return `${first}!`;
+  }
+}
+
+let page: Page = { text: long("a page"), at: 0 };
+print(page.words());
+print(`${page.at} ${page.last()} ${page.cleared()} ${page.text}`);
+let other: Page = { text: long("parts"), at: 0 };
+print(other.parts());
+print(`${trimmed("  spaces around it  ")} ${made(1)} ${made(22)}`);
+print(replaced(long("replaced")));
+print(inner());
+print(kept(long("kept")));
+print(without(`////${long("path")}`, "/"));
+print(shared("some words"));
+print(`${moved()} ${counted(long("ooo"))} ${used()} ${short(long("short"))}`);
+print(renewed(long("lent")));
+print(raw());
+try { print(failing(long("failing"))); } catch (error) { print(error.message); }
+//= [a, page, and, long, enough, to, need, memory, of, its, own]
+//= 38 472 165 cleared, and the old text is gone
+//= 201
+//= 16 1043 1044
+//= |eplaced and long enough to need memory of its own|another and long enough to need memory of its own|nother and long enough to need memory of its own
+//= longelongelonge longer 2 and long enough to need memory of its own
+//= [kept and long enough to need memory of its own, ept and long enough to need memory of its own, pt and long enough to need memory of its own, t and long enough to need memory of its own,  and long enough to need memory of its own, and long enough to need memory of its own]
+//= path and long enough to need memory of its own
+//= [words, words, wor]
+//= 41 9 765 339
+//= changed and long enough to need memory of its own, not lent and long enough to need memory of its own
+//= a text behind a pointer!
+//= nothing left

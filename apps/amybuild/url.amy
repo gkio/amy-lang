@@ -7,6 +7,12 @@ export function isExternal(spec: string): bool {
   return colon != null && colon < (spec.indexOf("/") ?? spec.length)
 }
 
+/// Whether an import of a script leads out of the project. Others such as `virtual:name` have to be in `paths`.
+export function isElsewhere(spec: string): bool {
+  for (const start of ["//", "http:", "https:", "data:", "blob:"]) if (spec.startsWith(start)) return true
+  return false
+}
+
 /// A path without `?raw` and the like.
 export function plain(path: string): string {
   for (const query of ["?raw", "?url", "?inline"]) if (path.endsWith(query)) return path.slice(0, path.length - query.length).clone()

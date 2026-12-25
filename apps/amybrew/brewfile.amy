@@ -30,6 +30,10 @@ export struct Entry {
   }
 }
 
+export function copyOfEntry(entry: Entry): Entry {
+  return { kind: entry.kind, name: entry.name, full: entry.full, options: entry.options.map(option => ({ key: option.key, values: option.values.map(value => value) }) as Option), from: entry.from, to: entry.to }
+}
+
 export const KINDS = ["tap", "brew", "cask", "mas", "vscode", "npm", "cargo", "go", "uv", "krew", "flatpak", "winget"]
 
 enum Part { Word, Key, Text, Sign, Line, End }
@@ -218,6 +222,8 @@ struct Reader {
       for (const option of options) this.args.push({ key: `args.${option.key}`, values: option.values.map(value => value) })
       return this.at
     }
+    const wrong = wrongOptions(kind, options)
+    if (wrong != "") throw mistake(this.text, from, wrong)
     if (kind == "cask") for (const option of this.args) if (!options.some(other => other.key == option.key)) options.push({ key: option.key.clone(), values: option.values.map(value => value) })
     this.entries.push({ kind, name: nameFor(kind, full), full, options, from, to: end.from })
     return this.at
@@ -254,6 +260,22 @@ struct Reader {
     }
     return this.at
   }
+}
+
+/// What is wrong with the options of a line for another package manager, or "".
+function wrongOptions(kind: string, options: Option[]): string {
+  if (["tap", "brew", "cask", "flatpak", "winget"].some(other => other == kind)) return ""
+  const known = kind == "mas" ? ["id"] : kind == "cargo" ? ["source"] : kind == "uv" ? ["with", "source"] : []
+  for (const option of options) if (!known.some(key => key == option.key)) return `\`${kind}\` has no option \`${option.key}\``
+  if (kind == "mas") return options.length == 1 && parseInt(options[0].values.join(" ")) != null ? "" : "`mas` needs the number of the app: `id: 497799835`"
+  for (const option of options) if (option.key == "source") {
+    const source = option.values.join(" ")
+    const isUrl = ["ssh://", "git://", "http://", "https://"].some(start => source.startsWith(start))
+    if (kind == "cargo" && source != "" && (!isUrl || source.includes("?") && !["branch=", "tag=", "rev="].some(key => source.split("?")[1].startsWith(key)))) return "`source` has to be the address of a Git repository, with `?branch=`, `?tag=`, `?rev=` or nothing behind it"
+    const path = source.startsWith("git+") ? source.slice(4, source.length) : source
+    if (kind == "uv" && ["file://", "/", "./", "../"].some(start => path.startsWith(start))) return "`source` is a folder of one Mac, which means nothing on another one"
+  }
+  return ""
 }
 
 /// The name that brew uses for what is written.

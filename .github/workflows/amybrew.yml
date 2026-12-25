@@ -79,6 +79,7 @@ jobs:
         run: ALONE=1 python3 apps/amybrew/transactions.py "$LAB" amybrew $CASES
         env:
           CASES: ${{ matrix.cases }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
       - name: Is nothing left half done if it is killed?
         if: ${{ !cancelled() }}
         run: ALONE=1 EXACT=1 KILL=60 python3 apps/amybrew/transactions.py "$LAB" amybrew "$ONE" "$TWO" "$THREE"
