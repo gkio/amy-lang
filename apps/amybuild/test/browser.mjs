@@ -67,6 +67,11 @@ const builds = [['--no-minify'], []].map((flags, i) => {
   }).listen(0, 'localhost')
 })
 
+// A page that names a script which is not there cannot be built.
+write('lost.html', '<script type="module" src="./nowhere.js"></script>')
+assert.throws(() => execFileSync(program, ['build', root, '--out', path.join(temporary, 'none'), '--page', 'lost.html'], { stdio: 'pipe' }), /nowhere\.js/)
+fs.rmSync(file('lost.html'))
+
 const serve = (port) => start(program, ['dev', root, '--port', String(port)], /localhost:(\d+)/)
 let server
 server = await serve(0)

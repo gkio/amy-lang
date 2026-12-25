@@ -1,151 +1,87 @@
 //! `amybuild build`: reads a project, lets `bundle` make the chunks, and writes files that any server can hand out. Everything
 //! but the pages has a hash of its content in its name, so browsers can keep it for ever.
 
-import { writeFile, readFolder, exists, readFile, remove } from "fs"
-import { Bundle, Chunk, bundle, closure, fileOf, hashOf } from "./bundle"
-import { scopeStyle, shrinkStyle } from "./css"
+import { exists, readFile, readFolder, remove, writeFile } from "fs"
+import { Chunk, bundle, closure, fileOf } from "./bundle"
+import { shrinkStyle } from "./css"
 import { Type } from "./graph"
 import { Form } from "./link"
-import { Project, environment, find, isFolder, isScoped, openProject, suffixOf } from "./project"
+import { Project, environment, find, isFolder, openProject } from "./project"
+import { readJs } from "./read"
 import { realOf } from "./resolve"
-import { Link, Part, scanPage, scanStyle } from "./scan"
-import { Script } from "./script"
-import { Known, readSource } from "./source"
-import { decode, isExternal, joinPath, plain } from "./url"
+import { Part, scanPage } from "./scan"
+import { Known } from "./source"
+import { ASSETS, Hashes, assetOf, filled, hashesOf } from "./stamp"
+import { addressOf, sheetOf } from "./style"
+import { isExternal, joinPath } from "./url"
 
 extern function mkdir(path: Ptr<u8>, mode: i32): i32
 
 /// `pages` are files below `folder`, and `base` is where the result will stand on its server.
-export struct Plan { folder: string = ".", pages: string[], out: string = "dist", base: string = "/", minify: bool = true, maps: bool = false }
+export struct Plan { folder: string = ".", pages: string[], base: string = "/", minify: bool = true, maps: bool = false }
 
-/// A file of the result, below `out`.
+/// A file of the result, below its folder.
 export struct Output { path: string, text: string }
 
-export struct Built { root: string, outputs: Output[], chunks: Chunk[], project: Project }
+export struct Built { root: string, outputs: Output[], modules: i64 }
 
 struct Builder {
   project: Project
   base: string
   minify: bool
   outputs: Output[] = []
-  /// Files that keep their content, by their path, with what they are called now.
-  assets: Map<string, string>
-  /// The rules of each style sheet. The text of its module is what a script gets of it.
-  rules: Map<i64, string>
-  problems: string = ""
-
-  mut blame(problem: string) { this.problems += `${this.problems == "" ? "" : "\n\n"}${problem}` }
+  /// What each file that keeps its content is called now, by its module, and the same for the style sheets of pages.
+  assets: Map<i64, string>
 
   mut put(path: string, own text: string) { this.outputs.push({ path: path.clone(), text }) }
 
-  /// The name below `out` that a file gets, or `null` if there is no such file.
-  mut asset(file: string): string | null {
-    const known = this.assets.get(file)
-    if (known != null) return known.clone()
-    if (isFolder(file)) return null
+  /// Hands out all files that only their address matters of.
+  mut collect() throws {
+    for (let id = 0; id < this.project.units.length; id++) {
+      if (this.project.units[id].form != Form.Url) continue
+      const file = this.project.fileOf(this.project.units[id].path)
+      const text = try readFile(file)
+      const name = assetOf(file, text)
+      // The same file can be two modules, `a.svg` and `a.svg?url`.
+      if (!this.outputs.some(one => one.path == name)) this.put(name, text)
+      this.assets.set(id, name)
+    }
+  }
+
+  /// The rules of style sheets, one behind the other. They stand beside all that they show.
+  sheets(ids: i64[]): string {
+    const units = this.project.units
+    const assets = this.assets
     let text = ""
-    try { text = try readFile(file) } catch { return null }
-    const parts = file.split("/")
-    const full = parts[parts.length - 1]
-    const dot = lastDot(full)
-    const name = `assets/${full.slice(0, dot)}-${shortHash(text)}${full.slice(dot, full.length)}`
-    this.assets.set(file.clone(), name.clone())
-    this.put(name, text)
-    return name
-  }
-
-  /// What a page or a style sheet says instead of `spec`. From a file in `assets/`, others there are right beside it.
-  mut address(from: string, spec: string, isBeside: bool): string {
-    if (spec == "" || spec.startsWith("#") || isExternal(spec)) return spec.clone()
-    const cut = spec.indexOf("?") ?? spec.indexOf("#") ?? spec.length
-    const path = joinPath(from, spec.slice(0, cut))
-    if (path == null) return spec.clone()
-    const rest = spec.slice(cut, spec.length)
-    const name = this.asset(this.project.fileOf(path))
-    if (name != null) return isBeside ? `./${name.slice(7, name.length)}${rest}` : `${this.base}${name}${rest}`
-    // What is in `public` keeps its name, and all else is the business of the server.
-    return spec.startsWith("/") ? `${this.base}${spec.slice(1, spec.length)}` : spec.clone()
-  }
-
-  /// The rules of a style sheet with those that it imports in their places. `outside` gets the `@import`s of other servers,
-  /// which have to be in front of everything.
-  mut style(id: i64, above: i64[], mut outside: string): string {
-    const text = (this.rules.get(id) ?? "").clone()
-    const path = this.project.units[id].path.clone()
-    let out = ""
-    let done = 0
-    for (const ref of scanStyle(text)) {
-      if (ref.link == Link.Address) {
-        out.push(text.slice(done, ref.start))
-        out.push(this.address(path, ref.spec, true))
-        done = ref.end
-        continue
-      }
-      out.push(text.slice(done, ref.from))
-      done = ref.to
-      if (isExternal(ref.spec)) { outside += `${text.slice(ref.from, ref.to).trim()}\n`; continue }
-      const to = this.project.styleAt(id, ref.spec)
-      if (to < 0 || to == id || above.includes(to)) continue
-      const all = above.map(x => x)
-      all.push(id)
-      const inner = this.style(to, all, mut outside)
-      out.push(ref.link == Link.Import ? inner : wrapped(inner, text.slice(ref.end, ref.to)))
-    }
-    out.push(text.slice(done, text.length))
-    return isScoped(path) ? scopeStyle(out, this.suffix(path)).text : out
-  }
-
-  /// The same on every computer, wherever the project is.
-  suffix(path: string): string { return suffixOf(path.slice(path.indexOf("/node_modules/") ?? 0, path.length)) }
-
-  /// The names of a CSS module as a script gets them: what each class is called now, with all that it composes.
-  classes(id: i64, depth: i64): Map<string, string> {
-    const names = new Map<string, string>()
-    if (depth > 16 || !isScoped(this.project.units[id].path)) return names
-    const made = scopeStyle(this.rules.get(id) ?? "", this.suffix(this.project.units[id].path))
-    for (const local of made.locals) {
-      let value = ""
-      for (const part of local.parts) {
-        const to = part.from == "" ? -1 : this.project.styleAt(id, part.from)
-        const theirs = to < 0 ? null : this.classes(to, depth + 1)
-        const name = theirs == null ? part.name.clone() : (theirs.get(part.name) ?? part.name).clone()
-        value += `${value == "" ? "" : " "}${name}`
-      }
-      names.set(local.name.clone(), value)
-    }
-    return names
+    for (const id of ids) text += `${sheetOf(units, id, this.base, to => `./${(assets.get(to) ?? "").slice(ASSETS.length, (assets.get(to) ?? "").length)}`).text}\n`
+    return this.minify ? shrinkStyle(text) : text
   }
 
   /// Gives all modules that are no JavaScript a text that is some.
-  mut translate(known: Known) {
+  mut translate(known: Known | null) throws {
+    const texts: string[] = []
     for (let id = 0; id < this.project.units.length; id++) {
-      if (this.project.graph.modules[id].type == Type.Style) this.rules.set(id, this.project.units[id].text.clone())
-    }
-    for (let id = 0; id < this.project.units.length; id++) {
-      const path = this.project.units[id].path.clone()
+      const unit = this.project.units[id]
       let text = ""
-      switch (this.project.units[id].form) {
-        case Form.Json: text = `export default ${this.project.units[id].text}`
-        case Form.Text: text = `export default ${JSON.stringify(this.project.units[id].text)}`
+      switch (unit.form) {
+        case Form.Json: text = `export default ${unit.text}`
+        case Form.Text: text = `export default ${JSON.stringify(unit.text)}`
         case Form.Empty: text = "export default {}"
-        case Form.Url:
-          const file = this.project.fileOf(path)
-          const name = this.asset(file)
-          text = `export default ${JSON.stringify(`${this.base}${name ?? path}`)}`
-        case Form.Style:
-          let all = ""
-          for (const [name, value] of this.classes(id, 0)) all += `${JSON.stringify(name)}:${JSON.stringify(value)},`
-          text = `export default {${all}}`
-        case Form.External: {}
-        default: continue
+        case Form.Url: text = `export default ${JSON.stringify(`${this.base}${this.assets.get(id) ?? ""}`)}`
+        case Form.Style: text = `export default ${JSON.stringify(sheetOf(this.project.units, id, "", _ => "").names)}`
+        default: {}
       }
-      let script: Script = {}
-      const source = readSource(text, known, mut script)
-      if (script.error != "") this.blame(`${path}:${script.error}`)
+      texts.push(text)
+    }
+    for (let id = 0; id < texts.length; id++) {
+      const form = this.project.units[id].form
+      if (form == Form.Script || form == Form.Common || form == Form.None) continue
+      let { text, script, source } = readJs(texts[id].clone(), known)
+      if (script.error != "") throw new Error(`${this.project.units[id].path}:${script.error}`)
       this.project.units[id].text = text
-      this.project.units[id].calm = this.project.units[id].form != Form.Style && this.project.units[id].form != Form.External
       this.project.units[id].script = script
       this.project.units[id].source = source
+      this.project.units[id].calm = form != Form.Style && form != Form.External
     }
   }
 
@@ -153,145 +89,58 @@ struct Builder {
   mut page(id: i64, chunks: Chunk[]): string {
     const text = this.project.units[id].text.clone()
     const path = this.project.units[id].path.clone()
+    const targets = this.project.units[id].targets.map(x => x)
     let tags = ""
     const chunk = chunks.findIndex(one => one.page == id)
     if (chunk != null) {
-      tags += `<script type="module" crossorigin src="${this.base}assets/${fileOf(chunks, chunk, false)}"></script>`
+      const place = `${this.base}${ASSETS}`
       const all = closure(chunks, chunk)
-      for (const one of all) if (one != chunk) tags += `<link rel="modulepreload" crossorigin href="${this.base}assets/${fileOf(chunks, one, false)}">`
-      for (const one of all) if (chunks[one].styles.length > 0) tags += `<link rel="stylesheet" crossorigin href="${this.base}assets/${fileOf(chunks, one, true)}">`
+      tags += `<script type="module" crossorigin src="${place}${fileOf(chunks, chunk, false)}"></script>`
+      for (const one of all) if (one != chunk) tags += `<link rel="modulepreload" crossorigin href="${place}${fileOf(chunks, one, false)}">`
+      for (const one of all) if (chunks[one].styles.length > 0) tags += `<link rel="stylesheet" crossorigin href="${place}${fileOf(chunks, one, true)}">`
     }
     let out = ""
     let done = 0
-    let place = -1
-    for (const ref of scanPage(text)) {
+    let first = -1
+    const refs = scanPage(text)
+    for (let i = 0; i < refs.length; i++) {
+      const ref = refs[i]
       if (ref.part == Part.Script && isExternal(ref.spec)) continue
       if (ref.part == Part.Script || ref.part == Part.Inline) {
         out.push(text.slice(done, ref.from))
-        if (place < 0) place = out.length
+        if (first < 0) first = out.length
         done = ref.to
         continue
       }
       out.push(text.slice(done, ref.start))
       done = ref.end
-      const style = ref.part == Part.Style && !isExternal(ref.spec) ? this.project.styleAt(id, decode(ref.spec)) : -1
-      if (style >= 0) out.push(`${this.base}${this.sheet(style)}`)
-      else out.push(this.address(path, ref.spec, false))
+      if (ref.part == Part.Style && targets[i] >= 0) this.sheet(targets[i])
+      const name = targets[i] < 0 ? null : this.assets.get(targets[i])
+      out.push(addressOf(path, ref.spec, name == null ? "" : `${this.base}${name}`, this.base))
     }
     out.push(text.slice(done, text.length))
-    const head = out.indexOf("</head>") ?? place
+    const head = out.indexOf("</head>") ?? first
     return tags == "" || head < 0 ? out : `${out.slice(0, head)}${tags}${out.slice(head, out.length)}`
   }
 
-  /// A style sheet of a page as a file of its own.
-  mut sheet(id: i64): string {
-    const file = this.project.fileOf(this.project.units[id].path)
-    const known = this.assets.get(file)
-    if (known != null) return known.clone()
-    let outside = ""
-    const rules = this.style(id, [], mut outside)
-    const text = this.minify ? shrinkStyle(`${outside}${rules}`) : `${outside}${rules}`
-    const parts = file.split("/")
-    const full = parts[parts.length - 1]
-    const name = `assets/${full.slice(0, lastDot(full))}-${shortHash(text)}.css`
-    this.assets.set(file, name.clone())
+  /// A style sheet of a page becomes a file of its own.
+  mut sheet(id: i64) {
+    if (this.assets.has(id)) return
+    const text = this.sheets([id])
+    const name = assetOf(this.project.units[id].path, text)
+    this.assets.set(id, name)
     this.put(name, text)
-    return name
   }
-}
-
-/// The rules of `@import "a.css" layer(b) supports(c) screen` as rules inside of conditions.
-function wrapped(rules: string, own conditions: string): string {
-  let rest = conditions
-  while (rest.length > 0 && (rest[0] <= " " || rest[0] == "\"" || rest[0] == "'" || rest[0] == ")")) rest = rest.slice(1, rest.length)
-  if (rest.endsWith(";")) rest = rest.slice(0, rest.length - 1)
-  rest = rest.trim()
-  let out = rules.clone()
-  let layer: string | null = null
-  let supports = ""
-  if (rest.startsWith("layer(")) {
-    const end = rest.indexOf(")") ?? rest.length - 1
-    layer = rest.slice(6, end).clone()
-    rest = rest.slice(end + 1, rest.length).trim()
-  } else if (rest == "layer" || rest.startsWith("layer ")) {
-    layer = ""
-    rest = rest.slice(5, rest.length).trim()
-  }
-  if (rest.startsWith("supports(")) {
-    let depth = 0
-    let end = 8
-    while (end < rest.length) {
-      if (rest[end] == "(") depth++
-      if (rest[end] == ")") depth--
-      end++
-      if (depth == 0) break
-    }
-    supports = rest.slice(8, end).clone()
-    rest = rest.slice(end, rest.length).trim()
-  }
-  if (rest != "") out = `@media ${rest}{${out}}`
-  if (supports != "") out = `@supports ${supports}{${out}}`
-  return layer == null ? out : `@layer ${layer}{${out}}`
-}
-
-function lastDot(name: string): i64 {
-  let at = name.length
-  for (let i = 1; i < name.length; i++) if (name[i] == ".") at = i
-  return at
-}
-
-function hash(text: string): u64 {
-  let hash: u64 = 14695981039346656037
-  for (const byte of text.bytes()) hash = (hash ^ byte as u64) * 1099511628211
-  return hash
-}
-
-/// As long as what stands for it until it is known, so that no column moves.
-export function shortHash(text: string): string {
-  const digits = "abcdefghijklmnopqrstuvwxyz012345"
-  let rest = hash(text)
-  // The upper bits of this hash are better than the lower ones.
-  rest ^= rest >> 29
-  let out = ""
-  for (let i = 0; i < 9; i++) {
-    const digit = (rest & 31) as i64
-    out.push(digits.slice(digit, digit + 1))
-    rest = rest >> 5
-  }
-  return out
-}
-
-/// The number of a chunk in `~c100012~` at `at`, or -1.
-function chunkAt(text: string, at: i64): i64 {
-  if (at + 9 > text.length || text[at + 8] != "~" || text[at + 1] != "c" && text[at + 1] != "s") return -1
-  return (parseInt(text.slice(at + 2, at + 8)) ?? 99999) - 100000
-}
-
-/// `text` with the hashes, now that all are known.
-function filled(text: string, scripts: string[], styles: string[]): string {
-  let out = ""
-  let done = 0
-  let at = text.indexOf("~")
-  while (at != null) {
-    const chunk = chunkAt(text, at)
-    if (chunk >= 0 && chunk < scripts.length) {
-      out.push(text.slice(done, at))
-      out.push(text[at + 1] == "s" ? styles[chunk] : scripts[chunk])
-      done = at + 9
-      at = text.indexOf("~", done)
-    } else at = text.indexOf("~", at + 1)
-  }
-  out.push(text.slice(done, text.length))
-  return out
 }
 
 export function build(plan: Plan): Built throws {
   const root = realOf(plan.folder)
   if (root == null) throw new Error(`${plan.folder} is not a folder`)
   const base = plan.base.endsWith("/") ? plan.base.clone() : `${plan.base}/`
-  const known: Known = { env: environment(root, "production", base), minify: plan.minify }
-  const again: Known = { env: environment(root, "production", base), minify: plan.minify }
-  let builder: Builder = { project: try openProject(plan.folder, known), base, minify: plan.minify, assets: new Map(), rules: new Map() }
+  const known: Known | null = { env: environment(root, "production", base), minify: plan.minify }
+  let builder: Builder = {
+    project: try openProject(plan.folder, { env: environment(root, "production", base), minify: plan.minify }), base, minify: plan.minify, assets: new Map(),
+  }
   let pages: i64[] = []
   for (const page of plan.pages) {
     const path = joinPath("/", page) ?? ""
@@ -299,59 +148,34 @@ export function build(plan: Plan): Built throws {
     pages.push(builder.project.idOf(path))
   }
   builder.project.crawl(pages.map(x => x))
-  const wrong = builder.project.problems()
+  let wrong = builder.project.problems()
+  for (let id = 0; id < builder.project.units.length; id++) {
+    const gap = builder.project.gap(id)
+    if (gap != "") wrong += `${wrong == "" ? "" : "\n\n"}${builder.project.units[id].path}:${gap}`
+  }
   if (wrong != "") throw new Error(wrong)
-  builder.translate(again)
-  if (builder.problems != "") throw new Error(builder.problems)
-  let made = bundle(builder.project.units, pages, plan.minify, plan.maps)
-  if (made.problems != "") throw new Error(made.problems)
-  let { chunks } = made
 
-  // The hash of a chunk covers all whose names are in it, and all whose names are in those.
-  const styles: string[] = []
-  const texts: string[] = []
-  for (const chunk of chunks) {
-    let outside = ""
-    let rules = ""
-    for (const id of chunk.styles) rules += `${builder.style(id, [], mut outside)}\n`
-    const text = plan.minify ? shrinkStyle(`${outside}${rules}`) : `${outside}${rules}`
-    styles.push(shortHash(text))
-    texts.push(text)
-  }
-  const own = chunks.map(chunk => shortHash(chunk.text))
-  const refs = chunks.map(chunk => {
-    const all: i64[] = []
-    let at = chunk.text.indexOf("~")
-    while (at != null) {
-      const to = chunkAt(chunk.text, at)
-      if (to >= 0 && to < chunks.length && !all.includes(to)) all.push(to)
-      at = chunk.text.indexOf("~", at + 1)
-    }
-    return all
-  })
-  const scripts: string[] = []
-  for (let c = 0; c < chunks.length; c++) {
-    const all = [c]
-    const seen = chunks.map(_ => false)
-    seen[c] = true
-    let text = ""
-    for (let i = 0; i < all.length; i++) {
-      text += `${own[all[i]]}${styles[all[i]]}`
-      for (const to of refs[all[i]]) if (!seen[to]) { seen[to] = true; all.push(to) }
-    }
-    scripts.push(shortHash(text))
-  }
+  try builder.collect()
+  const texts = builder.project.units.map(unit => unit.form == Form.Style ? unit.text.clone() : "")
+  try builder.translate(known)
+  let { chunks, problems } = bundle(builder.project.units, pages, plan.minify, plan.maps)
+  if (problems != "") throw new Error(problems)
+  // From here on, a style sheet is one again.
+  for (let id = 0; id < texts.length; id++) if (builder.project.units[id].form == Form.Style) builder.project.units[id].text = texts[id].clone()
+
+  const styles = chunks.map(chunk => chunk.styles.length == 0 ? "" : builder.sheets(chunk.styles))
+  const hashes = hashesOf(chunks.map(chunk => chunk.text.clone()), styles)
   for (const page of pages) {
-    const text = builder.page(page, chunks)
-    builder.put(builder.project.units[page].path.slice(1, builder.project.units[page].path.length), filled(text, scripts, styles))
+    const path = builder.project.units[page].path.clone()
+    builder.put(path.slice(1, path.length), filled(builder.page(page, chunks), hashes))
   }
   for (let c = 0; c < chunks.length; c++) {
-    if (chunks[c].text.trim() != "" || chunks[c].entry >= 0) builder.put(`assets/${filled(fileOf(chunks, c, false), scripts, styles)}`, filled(chunks[c].text, scripts, styles))
-    if (chunks[c].styles.length > 0) builder.put(`assets/${filled(fileOf(chunks, c, true), scripts, styles)}`, texts[c].clone())
+    if (chunks[c].text.trim() != "" || chunks[c].entry >= 0) builder.put(`${ASSETS}${filled(fileOf(chunks, c, false), hashes)}`, filled(chunks[c].text, hashes))
+    if (styles[c] != "") builder.put(`${ASSETS}${filled(fileOf(chunks, c, true), hashes)}`, styles[c].clone())
   }
   copyPublic(`${root}/public`, "", mut builder)
   let { outputs, project } = builder
-  return { root: root.clone(), outputs, chunks, project }
+  return { root: root.clone(), outputs, modules: project.units.length }
 }
 
 /// What is in `public` goes along as it is, unless a page has the same name.
@@ -365,9 +189,12 @@ function copyPublic(folder: string, path: string, mut builder: Builder) {
   } catch {}
 }
 
+/// Which files the last build has written.
+const LIST = ".amybuild"
+
 /// Writes the files into `folder`, and removes those of the last time that are none any more.
 export function store(built: Built, folder: string) throws {
-  const list = `${folder}/.amybuild`
+  const list = `${folder}/${LIST}`
   let before: string[] = []
   if (exists(list)) for (const line of (try readFile(list)).split("\n")) if (line != "") before.push(line.clone())
   let names = ""

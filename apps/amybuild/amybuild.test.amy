@@ -4,8 +4,13 @@ import { alternatives, fits } from "./glob"
 import { Change, Graph, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit } from "./link"
 import { scanPage, scanStyle } from "./scan"
-import { Edit, problemAt, readScript } from "./script"
+import { Edit, Use, problemAt, readScript } from "./script"
 import { replaceUses } from "./scope"
+import { bundle } from "./bundle"
+import { read } from "./read"
+import { Known } from "./source"
+import { filled, hashesOf, markOf } from "./stamp"
+import { asksOf, sheetOf } from "./style"
 import { compile } from "./types"
 import { Language } from "../jsparse/scan"
 import { joinPath, urlOf } from "./url"
@@ -167,6 +172,8 @@ export { type B, x as z }
   t.is(lines[4].trim(), "let y = c;")
   t.is(lines[6], "export {         x as z }")
   t.ok(compile("let a = 1\nlet b: = 2\n", Language.TypeScript, {}).error.startsWith("2:8"))
+  // Several children are one call as well, for which there is a function only in production.
+  t.ok(compile("<a><b/><i/></a>", Language.Jsx, {}).text.includes("__jsx(\"a\""))
 })
 
 test("a CSS module renames its own names, and nothing that only looks like one", t => {
@@ -189,4 +196,67 @@ test("a glob means the files of its pattern", t => {
   for (const path of ["/p/a.tsx", "/q/a.ts", "/p/a.ts/b"]) t.ok(!fits("/p/**/*.ts", path))
   t.ok(fits("/[a-c]?[!x]*", "/b12"))
   t.ok(!fits("/[a-c]?[!x]*", "/b1x"))
+})
+
+/// The modules of these files, `[path, text]` each, as `project.amy` makes them. A page loads all that stands in it.
+function unitsOf(files: string[][], minify: bool): Unit[] {
+  const units: Unit[] = []
+  const at = (from: string, spec: string): i64 => files.findIndex(file => file[0] == (joinPath(from, spec) ?? "")) ?? -1
+  for (const file of files) {
+    const known: Known | null = { env: new Map(), minify }
+    const path = file[0]
+    let { text, script, source } = read(path, file[1].clone(), {}, known)
+    let unit = newUnit(path)
+    if (path.endsWith(".html")) unit.deps = text.split(" ").map(spec => at(path, spec))
+    else if (path.endsWith(".css")) {
+      unit.form = Form.Style
+      unit.targets = asksOf(path, text).map(ask => at(path, ask.spec))
+    } else {
+      unit.form = script.common ? Form.Common : Form.Script
+      unit.targets = script.requests.map(one => at(path, one.spec))
+      for (let i = 0; i < unit.targets.length; i++) if (script.requests[i].use == Use.Static) unit.deps.push(unit.targets[i])
+    }
+    unit.text = text
+    unit.script = script
+    unit.source = source
+    units.push(unit)
+  }
+  return units
+}
+
+test("a chunk has only what is needed, with a name of its own for each", t => {
+  const made = bundle(unitsOf([["/index.html", "./main.ts"],
+    ["/main.ts", `import { count, up } from "./count.js"\nimport * as all from "./more.js"\nconst text: string = "main"\nup()\nconsole.log(text, count, all.used)\nimport("./late.js")\n`],
+    ["/count.js", `export let count = 0\nexport function up() { count++ }\nexport const never = 1\n`],
+    ["/more.js", `const text = "more"\nexport const used = text\nexport const unused = [text]\nwindow.runs = 1\n`],
+    ["/late.js", `import { used } from "./more.js"\nexport default used\n`]], false), [0], false, false)
+  t.is(made.problems, "")
+  t.is(made.chunks.map(chunk => chunk.name).join(), "index,late")
+  const main = made.chunks[0].text
+  const has = (part: string): bool => main.includes(part)
+  t.is(["let count = 0", "count++", `text = "more"`, "window.runs = 1", "console.log(text$1, count, used)", `import("./late-${markOf(1, false)}.js")`].filter(part => !has(part)).join(), "")
+  t.is(["never", "unused", "string"].filter(part => has(part)).join(), "")
+  t.is(made.chunks[1].text.split("\n")[0], `import{used}from"./index-${markOf(0, false)}.js";`)
+  const wrong = bundle(unitsOf([["/index.html", "./a.js"], ["/a.js", `import { b } from "./b.js"\nb()`], ["/b.js", "export const c = 1"]], false), [0], false, false)
+  t.is(wrong.problems.split("\n")[0], "/a.js:1:10: /b.js has no export `b`")
+})
+
+test("a style sheet has those in it that it imports, and a CSS module the names of others", t => {
+  const units = unitsOf([
+    ["/a.module.css", `@import "https://x.y/z.css";\n@import "./b.css" layer(base) supports(display: grid) print;\n.a { composes: c from "./c.module.css"; background: url(./i.png?x) }`],
+    ["/b.css", "@import './a.module.css'; .b { cursor: url(/up.cur) }"], ["/c.module.css", ".c { composes: d } .d { left: 0 }"], ["/i.png", ""]], false)
+  const made = sheetOf(units, 0, "/base/", id => `[${id}]`)
+  const own = (made.names.get("a") ?? "").split(" ")[0]
+  t.is(made.text, `@import "https://x.y/z.css";\n\n@layer base{@supports (display: grid){@media print{ .b${own.slice(1, own.length)} { cursor: url(/base/up.cur) }}}}\n.${own} {  background: url([3]?x) }`)
+  const other = sheetOf(units, 2, "/", _ => "")
+  t.is(made.names.get("a") ?? "", `${own} ${other.names.get("c") ?? ""}`)
+  t.is((made.names.get("a") ?? "").split(" ").length, 3)
+})
+
+test("the name of a chunk changes with all that it leads to", t => {
+  // The first one leads to the second, and both to each other's style sheets.
+  const name = (text: string): string => filled(markOf(0, false), hashesOf([`import "./b-${markOf(1, false)}.js"`, text], ["", "a{}"]))
+  t.is(name("1").length, markOf(0, false).length)
+  t.ok(name("1") != name("2"))
+  t.is(name("1"), name("1"))
 })

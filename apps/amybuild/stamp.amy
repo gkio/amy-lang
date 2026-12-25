@@ -1,0 +1,92 @@
+//! What the files of a production build are called. Each has a hash of its content in its name, and a chunk has the names of
+//! others in its content. So a chunk is written with a mark in the place of each hash, as long as the hash itself, and all
+//! are filled in at the end. Pure: texts in, texts out.
+
+/// Where they all are, below the folder of the result.
+export const ASSETS = "assets/"
+
+/// Stands for the hash of chunk 12, or that of its style sheet: `~c100012~` or `~s100012~`.
+export function markOf(chunk: i64, isStyle: bool): string { return `~${isStyle ? "s" : "c"}${(100000 + chunk).toString()}~` }
+
+/// The hashes of all chunks and of their style sheets.
+export struct Hashes { scripts: string[], styles: string[] }
+
+/// The hash of a chunk covers its text, and that of all whose names are in it, and in those, and so on.
+export function hashesOf(scripts: string[], styles: string[]): Hashes {
+  const own = scripts.map(text => hashOf(text))
+  const sheets = styles.map(text => hashOf(text))
+  const refs = scripts.map(text => marksIn(text))
+  const all: string[] = []
+  for (let c = 0; c < scripts.length; c++) {
+    const path = [c]
+    const seen = scripts.map(_ => false)
+    seen[c] = true
+    let text = ""
+    for (let i = 0; i < path.length; i++) {
+      text += `${own[path[i]]}${sheets[path[i]]}`
+      for (const to of refs[path[i]]) if (to < seen.length && !seen[to]) { seen[to] = true; path.push(to) }
+    }
+    all.push(hashOf(text))
+  }
+  return { scripts: all, styles: sheets }
+}
+
+/// `text` with the hashes in the places of their marks.
+export function filled(text: string, hashes: Hashes): string {
+  let out = ""
+  let done = 0
+  let at = text.indexOf("~")
+  while (at != null) {
+    const chunk = markAt(text, at)
+    if (chunk >= 0 && chunk < hashes.scripts.length) {
+      out.push(text.slice(done, at))
+      out.push(text[at + 1] == "s" ? hashes.styles[chunk] : hashes.scripts[chunk])
+      done = at + 9
+      at = text.indexOf("~", done)
+    } else at = text.indexOf("~", at + 1)
+  }
+  out.push(text.slice(done, text.length))
+  return out
+}
+
+/// `/pictures/logo.svg` with this content is `assets/logo-k3j5h2g4a.svg`.
+export function assetOf(path: string, content: string): string {
+  const parts = path.split("/")
+  const name = parts[parts.length - 1]
+  let dot = name.length
+  for (let i = 1; i < name.length; i++) if (name[i] == ".") dot = i
+  return `${ASSETS}${name.slice(0, dot)}-${hashOf(content)}${name.slice(dot, name.length)}`
+}
+
+/// As long as a mark, so that no column moves.
+function hashOf(text: string): string {
+  let hash: u64 = 14695981039346656037
+  for (const byte of text.bytes()) hash = (hash ^ byte as u64) * 1099511628211
+  // The upper bits of this one are better than the lower ones.
+  hash ^= hash >> 29
+  const digits = "abcdefghijklmnopqrstuvwxyz012345"
+  let out = ""
+  for (let i = 0; i < 9; i++) {
+    const digit = (hash & 31) as i64
+    out.push(digits.slice(digit, digit + 1))
+    hash = hash >> 5
+  }
+  return out
+}
+
+function marksIn(text: string): i64[] {
+  const all: i64[] = []
+  let at = text.indexOf("~")
+  while (at != null) {
+    const chunk = markAt(text, at)
+    if (chunk >= 0 && !all.includes(chunk)) all.push(chunk)
+    at = text.indexOf("~", at + 1)
+  }
+  return all
+}
+
+/// The chunk whose mark is at `at`, or -1.
+function markAt(text: string, at: i64): i64 {
+  if (at + 9 > text.length || text[at + 8] != "~" || text[at + 1] != "c" && text[at + 1] != "s") return -1
+  return (parseInt(text.slice(at + 2, at + 8)) ?? 99999) - 100000
+}

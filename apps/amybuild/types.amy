@@ -72,7 +72,7 @@ export function compile(text: string, language: Language, options: Options): Com
   const problem = check(tree, language)
   if (problem != null) return { error: problemAt(text, problem.at, problem.message) }
   const typed = language != Language.Jsx
-  let work: Work = { define: options.define, production: options.production || !typed }
+  let work: Work = { define: options.define, production: options.production }
   if (typed) {
     for (const one of tree.parts(tree.nodes.length - 1)) {
       if (tree.kind(one) == Kind.ImportEquals) work.imported.push(tree.source(tree.firstPart(one)).clone())

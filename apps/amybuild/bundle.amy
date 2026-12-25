@@ -10,9 +10,7 @@ import { Role } from "./names"
 import { Mark, Printed, Words, print } from "./print"
 import { Use, problemAt } from "./script"
 import { DEFAULT, INTEROP, SPACE, WRAPPER, Source } from "./source"
-
-/// Where the hash of chunk 12 goes once it is known, and that of its style sheet.
-export function hashOf(chunk: i64, isStyle: bool): string { return `~${isStyle ? "s" : "c"}${(100000 + chunk).toString()}~` }
+import { markOf } from "./stamp"
 
 export struct Chunk {
   name: string
@@ -147,6 +145,8 @@ struct Linker {
           this.link(id, to)
           this.run(units, to)
         }
+        // What a CSS module composes from comes before it.
+        if (unit.form == Form.Style) for (const to of unit.deps) { this.link(id, to); this.run(units, to) }
         const source = unit.source
         if (source != null) for (let part = 0; part < source.parts.length; part++) if (!source.parts[part].pure || unit.form == Form.Common) this.want(id, part)
         continue
@@ -506,7 +506,7 @@ function shortName(count: i64): string {
 struct Job { chunk: i64, module: i64, words: Words }
 
 /// Where somebody else finds the file of a chunk, from another one.
-export function fileOf(chunks: Chunk[], at: i64, isStyle: bool): string { return `${chunks[at].name}-${hashOf(at, isStyle)}.${isStyle ? "css" : "js"}` }
+export function fileOf(chunks: Chunk[], at: i64, isStyle: bool): string { return `${chunks[at].name}-${markOf(at, isStyle)}.${isStyle ? "css" : "js"}` }
 
 /// The chunk itself, and all that have to be there before it.
 export function closure(chunks: Chunk[], at: i64): i64[] {

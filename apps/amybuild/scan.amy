@@ -1,7 +1,8 @@
 //! What a style sheet and a page refer to. Pure: text in, places out.
 
 /// `Import` is `@import` of a style sheet without conditions, `Rule` one that has some, and `Address` any other `url()`.
-export enum Link { Import, Rule, Address }
+/// `Names` are the classes of another file, which only a CSS module can ask for.
+export enum Link { Import, Rule, Address, Names }
 
 /// A URL between `start` and `end`, and the whole `@import` from `from` to `to`.
 export struct StyleRef { start: i64, end: i64, from: i64, to: i64, spec: string, link: Link }
