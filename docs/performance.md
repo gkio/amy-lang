@@ -56,6 +56,7 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 | Three editors "scrolled" with 60 of 60 answers, and none had moved: a cursor that blinks makes new pictures too | Look at the last picture of each program. Count only pictures whose text changed |
 | The median of typing was the same, 20 ms, while 35 of 80 letters came too late | Count the answers that are late or missing, not only the middle |
 | A fix that is fast on ARM and 30 to 55 % slower on x86-64 | Check both. No branch is not always better than a branch |
+| A text of 150 KB, written again and again, was 7 times faster. One of 8 MB only twice: the processor had learned the first one by heart | Measure code with branches on an input that is large and real, too |
 
 ## The causes behind the findings
 
@@ -314,6 +315,24 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** `/usr/bin/env HOME=...` in front of each program, as brew does it. One more program to start took 1.3 ms for each step, 14 % of a short one. `start` gives the variables to `posix_spawn` instead.
 - **Numbers:** 200 steps, before the home folder and after both: 47,663 → 35,663 allocations, 7.4 → 7.8 MB allocated, a peak of 11.4 → 13.6 KB, and the same time (1.83 and 1.85 s, ordinary builds in turns).
 
+### JSON escapes do not depend on where they are
+
+- **Why:** `JSON.stringify` loaded 16 bytes, used the first of them that needs an escape, and loaded the next 16 behind it. So each step waited for the one before, at every quote and line break in source code, logs or HTML.
+- **Decision:** the next 16 bytes are always 16 further on. On ARM, `amy_widen` puts all backslashes between them at once, with a table that says where each of 8 bytes goes, so no branch depends on the text. x86-64 goes through a mask with one bit
+  for each escape and looks up what each byte becomes, since the older ones cannot move bytes by a table. So does ARM for bytes that become `\u0001`.
+- **Not taken:** only the mask, also on ARM. That is about 150 lines less, and as fast on a text of 150 KB that is written again and again. On 8 MB of source code it took 0.54 instead of 0.19 ns.
+- **Cost:** about 6 KB in programs that write texts as JSON, most of it two tables. Allocations are the same.
+- **Numbers:** the least of several rounds in turns, M1 Max in use. Not measured on x86-64.
+
+| ns for each byte | Before | After |
+| --- | ---: | ---: |
+| 8 MB of source code, one of 28 bytes | 1.05 | 0.19 |
+| 1.2 MB of HTML, JavaScript and Markdown, one of 47 | 0.81 | 0.15 |
+| 7.5 KB, one of 30 | 0.76 | 0.16 |
+| 1.6 MB, every second byte | 4.96 | 0.16 |
+| 12 bytes with a line break | 1.74 | 0.94 |
+| 1.6 MB without any | 0.05 | 0.06 |
+
 ### A large program is compiled in units ([#6](https://github.com/gkio/amy-lang/issues/6))
 
 - **Why:** one `clang` uses one processor. `amy run` of AmyBuild took 17 s after an edit on a busy M1 Max, nearly all of it there.
@@ -385,7 +404,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
 | 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 9 | [Workers of tasks that are over](#9-light-tasks-that-used-grouprun-stay-in-a-list) | 300 times the processor time after a burst | medium to high | code |
-| 10 | [JSON texts with many escapes](#10-jsonstringify-of-texts-with-many-escapes) | 7 to 17 times slower than Bun | low to medium | run |
 | 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
@@ -432,12 +450,6 @@ struct Lexer { text: string
 - **Case:** 16,000 waiting tasks that each used `group.run` once, then 3 seconds of nothing: 1.8 to 2.1 s of processor time, 6 ms without them.
 - **Cause:** `addWorker` puts the task into the list that idle threads search for work, and nobody takes it out.
 - **Fix:** lend places from a list of free ones when the first group of a task starts something, and take them back when its last group ends. Other threads read these places without a lock, so write a model with `amy tla` first.
-
-### 10. `JSON.stringify` of texts with many escapes
-
-- **Case:** source code, logs, HTML or JSON inside of a JSON text. A text of 1.6 MB in which every second byte needs an escape takes 17 times as long as one without any. Against Bun it was 7 to 17 times on long texts, 2.5 on a chat message of 7.5 KB.
-- **Cause:** 16 bytes are loaded, only the first special one of them is used, and the next load starts behind it. Each step waits for the one before.
-- **Fix:** keep the mask of all special bytes in the 16 and go through its bits, with a table of what each byte becomes. In C that took 0.21 to 0.43 ns for a byte instead of 1.0 to 2.5.
 
 ### 11. A read behind a condition prevents SIMD
 
