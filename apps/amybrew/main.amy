@@ -10,6 +10,7 @@ import { place, versions, versionsAsJson } from "./list"
 import { search } from "./search"
 import { uninstall } from "./uninstall"
 import { install } from "./install"
+import { update } from "./update"
 import { installCask, uninstallCasks } from "./cask"
 
 /// Seconds after which brew loads the packages again before any command: 7 days.
@@ -58,6 +59,11 @@ function answer(settings: Settings, words: Words): Answer throws {
       if (json || words.names.length > 0 && (cask || casks) || (formula || formulae) && (cask || casks)) throw leave("these flags together")
       return try versions(settings, words.names, !cask && !casks, !formula && !formulae)
     }
+  }
+  if (words.command == "update") {
+    try flagsOf(words, [])
+    if (words.names.length > 0) throw leave("update with names")
+    return try update(settings)
   }
   if (hasOwnTap(settings)) throw leave("Homebrew's own formulae are tapped")
   switch (words.command) {

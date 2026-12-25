@@ -13,6 +13,7 @@ extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
 extern function symlink(target: Ptr<u8>, path: Ptr<u8>): i32
 extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
 extern function renamex_np(from: Ptr<u8>, to: Ptr<u8>, how: u32): i32
+extern function utimes(path: Ptr<u8>, times: Ptr<u8>): i32
 extern function unlink(path: Ptr<u8>): i32
 extern function mkdir(path: Ptr<u8>, mode: i32): i32
 extern function rmdir(path: Ptr<u8>): i32
@@ -287,6 +288,12 @@ export function readFirstLine(path: string): string {
 export function setMode(path: string, mode: i64) throws {
   const name = `${path}\0`
   unsafe { if (chmod(__address(name.bytes()[0]), mode as i32) != 0) throw systemError("cannot change", path) }
+}
+
+/// Gives a file the time of now.
+export function touch(path: string) throws {
+  const name = `${path}\0`
+  unsafe { if (utimes(__address(name.bytes()[0]), null) != 0) throw systemError("cannot change", path) }
 }
 
 /// Deletes a file, a link, or a folder with all that is in it. Nothing happens if there is nothing.
