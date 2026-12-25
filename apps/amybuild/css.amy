@@ -181,7 +181,16 @@ function declaration(text: string, start: i64, end: i64, after: i64, mut reader:
     if (text[at] == "(" || text[at] == "\"" || text[at] == "'") { at = skipped(text, at); continue }
     if (!isName(text[at])) { at++; continue }
     const stop = nameEnd(text, at)
-    reader.words.push({ start: at, end: stop, text: text.slice(at, stop).clone() })
+    const word = text.slice(at, stop)
+    if ((word == "global" || word == "local") && stop < end && text[stop] == "(") {
+      // `global(name)` means the keyframes of any file.
+      const close = skipped(text, stop) - 1
+      reader.edits.push({ start: at, end: stop + 1, text: "" })
+      reader.edits.push({ start: close, end: close + 1, text: "" })
+      at = word == "local" ? stop + 1 : close + 1
+      continue
+    }
+    reader.words.push({ start: at, end: stop, text: word.clone() })
     at = stop
   }
 }
@@ -225,6 +234,28 @@ function nameEnd(text: string, at: i64): i64 {
 
 function word(text: string, at: i64): ref string { return text.slice(at, nameEnd(text, at)) }
 
+/// What Safari 16.4 or Chrome 111 only know with `-webkit-`, the oldest that Vite builds for as well.
+const PREFIXED = ["user-select", "mask", "mask-image", "mask-position", "mask-repeat", "mask-size", "mask-clip", "mask-origin", "backdrop-filter", "text-decoration", "box-decoration-break", "hyphens", "print-color-adjust", "text-size-adjust"]
+
+/// The declaration at `at` as such browsers know it, or nothing if they need no other one or the block has it. `out` is what
+/// was written so far.
+// ponytail: `mask-composite` has other values there, and new syntax such as nested rules stays as it is
+function prefixed(text: string, at: i64, out: string): string {
+  const name = word(text, at)
+  if (!PREFIXED.includes(name)) return ""
+  let end = at + name.length
+  while (end < text.length && text[end] != ";" && text[end] != "}") {
+    if (text[end] == "{") return ""
+    end = text[end] == "(" || text[end] == "\"" || text[end] == "'" || text[end] == "/" && end + 1 < text.length && text[end + 1] == "*" ? skipped(text, end) : end + 1
+  }
+  if (end > text.length) return ""
+  const value = shrinkStyle(text.slice(at + name.length, end))
+  if (!value.startsWith(":") || name == "text-decoration" && !value.includes(" ") && !value.includes("var(")) return ""
+  let from = out.length
+  while (from > 0 && out[from - 1] != "{" && out[from - 1] != "}") from--
+  return out.slice(from, out.length).includes(`-webkit-${name}:`) ? "" : `-webkit-${name}${value}`
+}
+
 /// The same rules without comments, and without spaces that mean nothing.
 export function shrinkStyle(text: string): string {
   let out = ""
@@ -254,6 +285,11 @@ export function shrinkStyle(text: string): string {
       continue
     }
     held = false
+    const before: u8 = out.length > 0 ? out[out.length - 1] : 0x7b
+    if ((before == "{" || before == "}" || before == ";") && byte >= "a" && byte <= "z") {
+      const other = prefixed(text, at, out)
+      if (other != "") { out.push(other); out.push(";"); space = false }
+    }
     if (space && (isEmpty || !isTight(last, true) && !isTight(byte, false))) out.push(" ")
     space = false
     let end = at + 1

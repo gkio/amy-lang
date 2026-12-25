@@ -10,7 +10,9 @@ import './main.scss'
 import styles, { box } from './box.module.css'
 import raw from './data.json?raw'
 import address from './shape.ts?url'
+import { full } from './shelf.js'
 
+if (!full) throw new Error('what is it?')
 const props: AppProps = { title: `${name} ${data.name}` }
 window.log = [...log, old(), said, code, Object.keys(all).sort(), both, inner, import.meta.env.MODE, import.meta.env.VITE_OPEN, import.meta.env.HIDDEN ?? 'hidden',
   raw, address]

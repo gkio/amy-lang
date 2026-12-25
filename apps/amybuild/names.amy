@@ -9,8 +9,9 @@ import { Token } from "../jsparse/token"
 import { COMPUTED, CONST, ESCAPED, HAS_BODY, HAS_NAME, HAS_PARAMETER, HAS_TEST, Kind, SHORTHAND, Tree, VAR } from "../jsparse/tree"
 
 /// How a use is written when the variable has another name. `Short` is `{ a }`, which becomes `{ a: b }`, and `Called` is
-/// `a()`, where a function must not get what is in front of a dot as `this`. `Member` is `a.b` of an `import * as a`.
-export enum Role { Plain, Short, Called, Declared, Member, MemberCalled }
+/// `a()`, where a function must not get what is in front of a dot as `this`. `Member` is `a.b` of
+/// an `import`: if `a` is all of a module, only `b` of it is meant.
+export enum Role { Plain, Short, Called, Declared, Member }
 
 /// `slot` is -1 for one that all of the module can see. `name` is a place in `names`.
 /// `at` is where it is declared first, and `again` if that is not the only place. A `fixed` one is a constant.

@@ -59,10 +59,13 @@ process.on('uncaughtException', (error) => {
 const kinds = { html: 'text/html', js: 'text/javascript', css: 'text/css' }
 const builds = [['--no-minify'], []].map((flags, i) => {
   const out = path.join(temporary, `dist${i}`)
-  execFileSync(program, ['build', root, '--out', out, '--page', 'index.html', '--page', 'forms/index.html', '--page', 'typed/index.html', '--page', 'short/index.html', ...flags])
+  execFileSync(program, ['build', root, '--out', out, '--page', 'index.html', '--page', 'forms/index.html', '--page', 'typed/index.html', '--page', 'short/index.html', '--page', 'waits/index.html', ...flags])
   const short = fs.readFileSync(path.join(out, 'short/index.html'), 'utf8').match(/src="\/?(.*?)"/)[1]
   const run = (from) => execFileSync(process.execPath, ['--input-type=module', '-'], { input: fs.readFileSync(from), encoding: 'utf8' })
   assert.equal(run(path.join(out, short)), run(file('short/main.js')))
+  // Rules that nobody can use are not there.
+  const styles = fs.readdirSync(path.join(out, 'assets')).filter((name) => name.endsWith('.css')).map((name) => fs.readFileSync(path.join(out, 'assets', name), 'utf8')).join('')
+  assert.deepEqual([styles.includes('box'), styles.includes('lonely')], [true, false])
   return http.createServer((request, response) => {
     const name = path.join(out, request.url.endsWith('/') ? `${request.url}index.html` : request.url)
     if (!fs.existsSync(name)) return response.writeHead(404).end()
@@ -272,7 +275,8 @@ assert.equal(await typed(`getComputedStyle(document.querySelector('#title')).col
 // What was built does the same, with all in few files that say in their names what is in them.
 for (const built of builds) {
   const site = `http://localhost:${built.address().port}`
-  const [plain, all, app] = await Promise.all(['/', '/forms/', '/typed/'].map((name) => openPage(site + name)))
+  const [plain, all, app, waits] = await Promise.all(['/', '/forms/', '/typed/', '/waits/'].map((name) => openPage(site + name)))
+  await until(waits, `window.finished ?? ''`, 'late ready,ready,2')
   await until(plain, `[${text('out')}, ${text('self')}, ${text('cycle')}].join('|')`, 'hello world|self 1|a1b1')
   assert.equal(await plain(color), 'rgb(0, 0, 255)')
   await until(all, `window.finished ?? 0`, 1)
@@ -347,6 +351,9 @@ assert.equal(await status('/../secret.txt'), 404)
 assert.equal(await status('/%2e%2e/secret.txt'), 404)
 assert.equal(await status('/link.txt'), 404)
 assert.equal(await status('/.env'), 404)
+// Whoever wants a page gets the main one, whose router knows the address.
+assert.equal(await status('/people/7', { accept: 'text/html,*/*' }), 200)
+assert.equal(await status('/people/7'), 404)
 assert.equal(await status('/%2eenv'), 404)
 assert.equal(await status('/greet.js', { host: 'evil.example' }), 403)
 
