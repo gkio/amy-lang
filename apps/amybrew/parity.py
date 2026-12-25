@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Runs commands with brew and with AmyBrew and compares output, errors and status, through a pipe and in a terminal.
+"""Runs commands with brew and with AmyBrew and compares output, errors and status, through a pipe. In a terminal AmyBrew has a look
+of its own, see screens.py.
 
 parity.py LAB AMYBREW [words of one command]
 """
-import concurrent.futures, select, datetime, fcntl, glob, hashlib, json, os, pty, re, struct, subprocess, sys, termios
+import concurrent.futures, datetime, glob, hashlib, json, os, subprocess, sys
 
 lab, amybrew = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 prefix = f"{lab}/prefix"
@@ -69,33 +70,12 @@ def piped(program, words):
     return done.returncode, done.stdout.decode(), done.stderr.decode()
 
 
-def in_terminal(program, words):
-    """Standard output and input are a terminal with 100 columns; errors go into a pipe, to compare them on their own."""
-    controller, terminal = pty.openpty()
-    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
-    child = subprocess.Popen([program, *words], env=ENVIRONMENT, stdin=terminal, stdout=terminal, stderr=subprocess.PIPE, start_new_session=True)
-    with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        errors = pool.submit(child.stderr.read)
-        out = b""
-        # The terminal stays open here until all is read: macOS throws away what is left when the last program closes it.
-        while True:
-            over = child.poll() is not None
-            piece = os.read(controller, 65536) if select.select([controller], [], [], 0 if over else 0.02)[0] else b""
-            out += piece
-            if over and not piece:
-                break
-        errors = errors.result()
-    os.close(terminal)
-    os.close(controller)
-    return child.wait(), out.decode().replace("\r\r\n", "\n").replace("\r\n", "\n"), errors.decode()
-
-
-def reference(line, how):
+def reference(line):
     """What brew says. For the same command and the same state it is only asked once, unless FRESH=1."""
-    path = f"{lab}/reference/{hashlib.sha256(repr((line, how.__name__, STATE)).encode()).hexdigest()}.json"
+    path = f"{lab}/reference/{hashlib.sha256(repr((line, "piped", STATE)).encode()).hexdigest()}.json"
     if os.path.exists(path) and "FRESH" not in os.environ:
         return tuple(json.load(open(path)))
-    found = how(f"{prefix}/bin/brew", line.split())
+    found = piped(f"{prefix}/bin/brew", line.split())
     os.makedirs(f"{lab}/reference", exist_ok=True)
     json.dump(found, open(path, "w"))
     return found
@@ -108,16 +88,14 @@ def differing(a, b):
     return repr(a[at:at + 200]), repr(b[at:at + 200])
 
 
-def check(job):
-    line, how = job
-    words = line.split()
-    status, out, errors = how(amybrew, words)
+def check(line):
+    status, out, errors = piped(amybrew, line.split())
     first, _, rest = errors.partition("\n")
     native = first == "amybrew: done without brew"
     reason = first.removeprefix("amybrew: left to brew: ")
-    theirs = reference(line, how)
+    theirs = reference(line)
     same = (status, out, rest) == theirs
-    return line, how is in_terminal, native, reason, same, (status, out, rest), theirs
+    return line, native, reason, same, (status, out, rest), theirs
 
 
 def tree():
@@ -131,8 +109,8 @@ if __name__ == "__main__":
     STATE = [str(datetime.date.today()), sorted(before.items()), [os.stat(path).st_mtime_ns for path in glob.glob(f"{lab}/cache/api/internal/*.jws.json")], open(f"{prefix}/.git/HEAD").read()]
     wrong = 0
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        for line, terminal, native, reason, same, mine, theirs in pool.map(check, [(line, how) for line in lines for how in (piped, in_terminal)]):
-            print(f"{'same     ' if same else 'DIFFERENT'} {'native' if native else 'brew  '} {'terminal' if terminal else 'pipe    '} {line}{'' if native else f'   ({reason})'}") if not same or not native or "VERBOSE" in os.environ else None
+        for line, native, reason, same, mine, theirs in pool.map(check, lines):
+            print(f"{'same     ' if same else 'DIFFERENT'} {'native' if native else 'brew  '} {line}{'' if native else f'   ({reason})'}") if not same or not native or "VERBOSE" in os.environ else None
             if not same:
                 wrong += 1
                 for name, a, b in zip(("status", "out", "errors"), mine, theirs):

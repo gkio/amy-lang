@@ -3,6 +3,7 @@ import { readFile } from "fs"
 import { Settings } from "./settings"
 import { Json, plain } from "./json"
 import { Answer, isPlainName, leave } from "./answer"
+import { Look, Row, counted } from "./look"
 import { Rack, racks, foldersIn, linkedVersion, caskVersion, OPT, LINKED, PINNED } from "./cellar"
 import { taps } from "./taps"
 import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf } from "./unix"
@@ -41,11 +42,26 @@ export function versions(settings: Settings, names: string[], formulae: bool, ca
   if (names.length > 0) {
     const sorted = names.map(name => name)
     sorted.sort()
+    const rows: Row[] = []
     for (const name of sorted) {
       if (!isPlainName(name) || !isFolder(`${settings.cellar}/${name}`) || isLink(`${settings.cellar}/${name}`)) throw leave(`${name} is not installed under this name`)
-      out += `${name} ${foldersIn(`${settings.cellar}/${name}`).join(" ")}\n`
+      const found = foldersIn(`${settings.cellar}/${name}`).join(" ")
+      out += `${name} ${found}\n`
+      rows.push({ name, beside: found })
     }
-    return { out }
+    return { out: settings.terminal ? Look.of(settings).table(rows) : out }
+  }
+  if (settings.terminal) {
+    const look = Look.of(settings)
+    const packages: Row[] = formulae ? racks(settings).map(rack => ({ name: rack.name, beside: rack.versions.join(" ") }) as Row) : []
+    const apps: Row[] = []
+    if (casks) for (const token of try caskTokens(settings)) apps.push({ name: token, beside: caskVersion(settings, token) })
+    const first = packages.length == 0 ? "" : `${look.table(packages)}\n`
+    const second = apps.length == 0 ? "" : `${look.table(apps)}\n`
+    const counts: string[] = []
+    if (formulae) counts.push(counted(packages.length, "package"))
+    if (casks) counts.push(counted(apps.length, "cask"))
+    return { out: `${first}${second}${counts.join(", ")}\n` }
   }
   if (formulae) for (const rack of racks(settings)) out += `${rack.name} ${rack.versions.join(" ")}\n`
   if (casks) {

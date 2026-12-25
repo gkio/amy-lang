@@ -86,11 +86,12 @@ export function today(): string {
 
 export function isTerminal(file: i64): bool { unsafe { return isatty(file as i32) == 1 } }
 
-/// How many columns the terminal at standard input has, or 0 if it is none.
-export function terminalWidth(): i64 {
+/// How many columns and rows the terminal at standard output has, or 80 and 24 if it does not say.
+export function terminalSize(): [i64, i64] {
   let size: u16[4]
   // TIOCGWINSZ
-  unsafe { return ioctl(0, 0x40087468, __address(size[0])) == 0 ? size[1] as i64 : 0 }
+  unsafe { if (ioctl(1, 0x40087468, __address(size[0])) != 0) return [80, 24] }
+  return [size[1] > 0 ? size[1] as i64 : 80, size[0] > 0 ? size[0] as i64 : 24]
 }
 
 /// Such as "27.0" for `kern.osproductversion`.
@@ -460,8 +461,20 @@ function quoted(path: string): string {
 export function wait(id: i64): i64 {
   let status: i32 = 0
   unsafe { while (waitpid(id as i32, __address(status), 0) < 0) { } }
+  return outcome(status)
+}
+
+function outcome(status: i32): i64 {
   const signal = status & 0x7f
   return signal != 0 ? 128 + signal as i64 : (status >> 8) as i64 & 0xff
+}
+
+/// The same without waiting: null as long as it runs.
+export function ended(id: i64): i64 | null {
+  let status: i32 = 0
+  // WNOHANG
+  unsafe { if (waitpid(id as i32, __address(status), 1) == 0) return null }
+  return outcome(status)
 }
 
 /// Runs a program to its end.

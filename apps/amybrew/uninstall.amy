@@ -2,12 +2,14 @@
 import { readFolder } from "fs"
 import { Settings } from "./settings"
 import { Packages } from "./packages"
-import { Answer, Look, leave, isPlainName } from "./answer"
+import { Answer, arrow, leave, isPlainName } from "./answer"
+import { Look, Row, Tone, counted, sized, timed } from "./look"
+import { now } from "clock"
 import { Installed, survey, neededByCasks, unneeded } from "./installed"
 import { caskVersion, linkedVersion, LINKED, OPT, PINNED, receipt } from "./cellar"
 import { isHead } from "./version"
 import {
-  partsOf, measure, linksTo, unlinkFiles, hasListedManuals, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
+  partsOf, measure, weigh, linksTo, unlinkFiles, hasListedManuals, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
 } from "./keg"
 import { Kind, entryAt, targetAt, isWritable, isLink, removeFile, removeEmptyFolder, renamePath, setInterruptible, folderOf } from "./unix"
 
@@ -35,8 +37,30 @@ export function uninstall(settings: Settings, packages: Packages, names: string[
   for (const name of names) try canRemove(settings, all, name)
   for (const name of more) try canRemove(settings, all, name)
 
-  const look = Look.of(settings)
   let answer: Answer = {}
+  if (settings.terminal) {
+    const rows: Row[] = []
+    let links = 0
+    for (let i = 0; i < names.length + more.length; i++) {
+      const name = i < names.length ? names[i] : more[i - names.length]
+      const version = versionOf(all, name)
+      const keg = `${settings.cellar}/${name}/${version}`
+      const parts = try partsOf(keg)
+      const [_, size] = weigh(keg, parts)
+      let folders: string[] = []
+      if (dry) links += linksTo(settings, keg, parts, mut folders).length
+      rows.push({ name, beside: version, size, got: size, asked: i < names.length, tone: Tone.Quiet })
+    }
+    let size = 0
+    for (const row of rows) size += row.size
+    if (dry) {
+      answer.out = `${tableOf(settings, rows)}\nWould remove ${rows.length} with ${counted(links, "link")}, ${sized(size)}\n`
+      return answer
+    }
+    try removeAll(settings, packages, all, names, more, mut answer)
+    answer.out = `${tableOf(settings, rows)}\n${rows.length} removed in ${timed(now() - settings.began)}, ${sized(size)} free again\n`
+    return answer
+  }
   const kind = more.length == 1 ? "formula" : "formulae"
   if (dry) {
     for (const name of names) {
@@ -46,15 +70,25 @@ export function uninstall(settings: Settings, packages: Packages, names: string[
       const parts = try partsOf(keg)
       for (const link of linksTo(settings, keg, parts, mut folders)) answer.out += `${link}\n`
     }
-    if (more.length > 0) answer.out += `${look.title(`Would autoremove ${more.length} unneeded ${kind}:`)}\n${more.join("\n")}\n`
+    if (more.length > 0) answer.out += `${arrow(`Would autoremove ${more.length} unneeded ${kind}:`)}${more.join("\n")}\n`
     return answer
   }
+  try removeAll(settings, packages, all, names, more, mut answer)
+  return answer
+}
+
+function tableOf(settings: Settings, rows: Row[]): string {
+  const look = Look.of(settings)
+  return look.table(look.fitting(rows, "nothing else needs"))
+}
+
+function removeAll(settings: Settings, packages: Packages, all: Installed[], names: string[], more: string[], mut answer: Answer) throws {
   try lockFormulae(settings, more, `brew uninstall ${names.join(" ")}`)
   const work = try workFolder(settings)
   setInterruptible(false)
   for (const name of names) try remove(settings, packages, name, versionOf(all, name), work, mut answer)
   if (more.length > 0) {
-    answer.out += `${look.title(`Autoremoving ${more.length} unneeded ${kind}:`)}\n${more.join("\n")}\n`
+    answer.out += `${arrow(`Autoremoving ${more.length} unneeded ${more.length == 1 ? "formula" : "formulae"}:`)}${more.join("\n")}\n`
     for (const name of more) try remove(settings, packages, name, versionOf(all, name), work, mut answer)
     if (settings.hints) {
       answer.out += "Software built outside Homebrew may have used these formulae.\nTo restore one, run `brew install <formula>`.\n"
@@ -62,7 +96,6 @@ export function uninstall(settings: Settings, packages: Packages, names: string[
     }
   }
   cleanWork(work)
-  return answer
 }
 
 function versionOf(all: Installed[], name: string): string {

@@ -1,0 +1,214 @@
+//! How AmyBrew looks in a terminal: tables in which pink is what the command is about, and grey what stands beside it. While
+//! something is loaded, pink runs through the letters of its name. In a pipe none of this is used: there it says what brew says.
+import { writeOutput } from "fs"
+import { Settings } from "./settings"
+
+/// How many rows a table has at most. Larger ones show what was asked for, and one row for the rest.
+const MOST = 14
+/// Below this width nothing moves, because lines that wrap cannot be painted over.
+const NARROW = 48
+
+export enum Tone { Plain, Main, Quiet, Wrong, Filling }
+
+/// One line of a table: a name, what stands beside it, and a size in bytes if there is one. `got` is how much of it is here.
+export struct Row { name: string, beside: string = "", size: i64 = 0, got: i64 = 0, asked: bool = false, tone: Tone = Tone.Plain }
+
+export struct Look {
+  color: bool
+  /// Whether what was printed can be painted over.
+  live: bool
+  width: i64
+  height: i64
+  pinkCode: string
+
+  static of(settings: Settings): Look {
+    return {
+      color: settings.color, live: settings.terminal && settings.moves && settings.width >= NARROW, width: settings.width, height: settings.height,
+      // One pink for dark and light terminals: 4.2 to 1 on a dark one, 3.5 to 1 on a light one.
+      pinkCode: settings.allColors ? "38;2;227;77;135" : "38;5;168",
+    }
+  }
+
+  paint(code: string, text: string): string { return this.color && text != "" ? `\x1b[${code}m${text}\x1b[0m` : text }
+  pink(text: string): string { return this.paint(this.pinkCode, text) }
+  main(text: string): string { return this.paint(`1;${this.pinkCode}`, text) }
+  grey(text: string): string { return this.paint("38;5;245", text) }
+  red(text: string): string { return this.paint("31", text) }
+  bold(text: string): string { return this.paint("1", text) }
+
+  nameOf(row: Row): string {
+    switch (row.tone) {
+      case Tone.Main: return this.main(row.name)
+      case Tone.Quiet: return this.grey(row.name)
+      case Tone.Wrong: return this.red(row.name)
+      case Tone.Filling: {
+        if (row.size > 0 && row.got >= row.size) return row.asked ? this.main(row.name) : row.name
+        const at = row.size == 0 ? 0 : startOf(row.name, shownLength(row.name) * row.got / row.size)
+        return `${this.pink(row.name.slice(0, at))}${this.grey(row.name.slice(at, row.name.length))}`
+      }
+      default: return row.name
+    }
+  }
+
+  /// The rows below each other. If the terminal is too narrow, first the sizes are missing, and then what stands beside the names.
+  table(rows: Row[]): string {
+    let first = 0
+    let second = 15
+    for (const row of rows) {
+      first = larger(first, shownLength(row.name))
+      if (row.size > 0) second = larger(second, shownLength(row.beside))
+    }
+    first += 3
+    let out = ""
+    for (const row of rows) {
+      let line = this.nameOf(row)
+      if (row.size > 0 && first + second + 12 <= this.width) {
+        const size = sized(row.size)
+        line = `${padded(line, first)}${padded(this.grey(row.beside), second + 3)}${" ".repeat(9 - size.length)}${this.grey(size)}`
+      } else if (row.beside != "" && first + 8 <= this.width) line = `${padded(line, first)}${this.grey(shortened(row.beside, this.width - first))}`
+      out += `${line}\n`
+    }
+    return out
+  }
+
+  /// How many rows fit, with a line for the command and two for what stands below the table.
+  most(): i64 { return this.height - 4 < MOST ? larger(this.height - 4, 1) : MOST }
+
+  /// The same rows, or if they are too many: those that were asked for, and one for all others.
+  fitting(rows: Row[], others: string): Row[] {
+    const found: Row[] = []
+    const all = rows.length <= this.most()
+    let count = 0
+    let size = 0
+    for (const row of rows) {
+      if (all || row.asked) { found.push(copyOf(row)); continue }
+      count += 1
+      size += row.size
+    }
+    if (count > 0) found.push({ name: `${count} ${others}`, size, got: size, tone: rows[0].tone })
+    return found
+  }
+
+  /// The texts below each other in as many columns as fit.
+  columns(texts: string[]): string {
+    let most = 0
+    for (const text of texts) most = larger(most, shownLength(text))
+    const fitting = (this.width + 2) / (most + 2)
+    if (texts.length == 0 || fitting < 2) return `${texts.join("\n")}\n`
+    const rows = (texts.length + fitting - 1) / fitting
+    let out = ""
+    for (let row = 0; row < rows; row++) {
+      for (let i = row; i < texts.length; i += rows) out += i + rows < texts.length ? padded(texts[i], most + 2) : texts[i]
+      out += "\n"
+    }
+    return out
+  }
+}
+
+/// A text at the end of the output that can be replaced by another one.
+export struct Board {
+  look: Look
+  shown: string = ""
+
+  /// Without a terminal that can do this, nothing is seen before `last`.
+  mut show(text: string) { if (this.look.live) this.replace(text) }
+  mut last(text: string) { this.replace(text) }
+
+  mut replace(text: string) {
+    if (text == this.shown) return
+    if (!this.look.live) { this.write(text); return }
+    let up = 0
+    for (const c of this.shown.bytes()) if (c == "\n") up += 1
+    // The terminal shows everything at once, or if it does not know how, line by line. Nothing has to be set right again
+    // if the user stops it in between.
+    this.write(`\x1b[?2026h\r${up > 0 ? `\x1b[${up}A` : ""}${text.replaceAll("\n", "\x1b[K\n")}\x1b[J\x1b[?2026l`)
+    this.shown = text
+  }
+
+  write(text: string) { try { writeOutput(text) } catch (e) { } }
+}
+
+/// What is seen while packages are loaded.
+export function loading(look: Look, rows: Row[]): string {
+  let got = 0
+  let all = 0
+  let here = 0
+  let known = true
+  for (const row of rows) {
+    got += row.got
+    all += row.size
+    if (row.size == 0) known = false
+    else if (row.got >= row.size) here += 1
+  }
+  const amount = known ? `${sizedAs(got, all)} of ${sized(all)}` : sized(got)
+  if (rows.length <= look.most()) return `${look.table(rows)}\n${look.grey(amount)}\n`
+  const moving: Row[] = []
+  for (const row of rows) if (row.got > 0 && row.got < row.size && moving.length < look.most() - 2) moving.push(copyOf(row))
+  return `${look.table(moving)}\n${here} of ${rows.length} here ${look.grey(amount)}\n`
+}
+
+export function copyOf(row: Row): Row {
+  return { name: row.name, beside: row.beside, size: row.size, got: row.got, asked: row.asked, tone: row.tone }
+}
+
+/// Such as `26.0 MB`, `359 MB` and `80 kB`.
+export function sized(bytes: i64): string { return bytes < 99500 ? `${bytes == 0 ? 0 : larger(1, (bytes + 500) / 1000)} kB` : `${sizedAs(bytes, bytes)} ${unitOf(bytes)}` }
+
+/// The number alone, in the unit of another size.
+function sizedAs(bytes: i64, all: i64): string {
+  if (all < 99500) return `${(bytes + 500) / 1000}`
+  if (all >= 99500000 && all < 999500000) return `${(bytes + 500000) / 1000000}`
+  const tenth = all < 99500000 ? 100000 : 100000000
+  const count = (bytes + tenth / 2) / tenth
+  return `${count / 10}.${count % 10}`
+}
+
+function unitOf(bytes: i64): string { return bytes < 99500 ? "kB" : bytes < 999500000 ? "MB" : "GB" }
+
+/// Nanoseconds, such as `80 ms` and `1.4 s`.
+export function timed(time: i64): string {
+  if (time < 99500000) return `${(time + 500000) / 1000000} ms`
+  const tenths = (time + 50000000) / 100000000
+  return `${tenths / 10}.${tenths % 10} s`
+}
+
+/// `1 package` or `3 packages`.
+export function counted(count: i64, thing: string): string { return `${count} ${thing}${count == 1 ? "" : "s"}` }
+
+/// How many characters are seen, without those that only change the colour.
+export function shownLength(text: string): i64 {
+  let count = 0
+  let hidden = false
+  for (const c of text.bytes()) {
+    if (c == 27) hidden = true
+    else if (hidden) { if (c == "m") hidden = false }
+    else if ((c & 0xc0) != 0x80) count += 1
+  }
+  return count
+}
+
+export function padded(text: string, width: i64): string { return `${text}${" ".repeat(larger(0, width - shownLength(text)))}` }
+
+/// A text without colours that is not longer than that. If something is missing, it ends after a word, and with `…`.
+export function shortened(text: string, width: i64): string {
+  if (shownLength(text) <= width) return text
+  if (width < 2) return ""
+  let end = startOf(text, width - 1)
+  let word = end
+  while (word > 0 && text[word] != " ") word -= 1
+  if (word > 0) end = word
+  return `${text.slice(0, end)}…`
+}
+
+/// Where a character starts, counted from 0.
+function startOf(text: string, count: i64): i64 {
+  let seen = 0
+  for (let i = 0; i < text.length; i++) {
+    if ((text[i] & 0xc0) == 0x80) continue
+    if (seen == count) return i
+    seen += 1
+  }
+  return text.length
+}
+
+function larger(a: i64, b: i64): i64 { return a > b ? a : b }

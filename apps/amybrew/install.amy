@@ -4,10 +4,13 @@ import { readFolder, writeFile, writeOutput } from "fs"
 import { Settings, systemNumber } from "./settings"
 import { Packages, packagesAge } from "./packages"
 import { Json, Type } from "./json"
-import { Answer, Look, leave, isPlainName, LEAVE } from "./answer"
+import { Answer, arrow, leave, isPlainName, LEAVE } from "./answer"
+import { Board, Look, Row, Tone, loading, sized, timed } from "./look"
+import { isUnknown, unknown } from "./search"
 import { Formula, formulaOf, closureOf } from "./formula"
-import { Bottle, bottleOf, sizeOf, unpack, prepare } from "./bottle"
-import { fetch, copyOf } from "./fetch"
+import { Bottle, bottleOf, sizesIn, unpack, prepare } from "./bottle"
+import { arrived, fetch, loaded, copyOf } from "./fetch"
+import { now } from "clock"
 import { survey } from "./installed"
 import { isDeprecated, isDisabled } from "./search"
 import { foldersIn, isFromCore, linkedVersion, receipt, LINKED, OPT } from "./cellar"
@@ -25,7 +28,10 @@ export struct Wishes { dry: bool = false, asks: bool = true, formula: bool = fal
 export function install(settings: Settings, packages: Packages, names: string[], wishes: Wishes): Answer throws {
   if (names.length != 1 || !isPlainName(names[0])) throw leave("only one formula by its name is done here")
   const name = names[0]
-  if (!packages.hasFormula(name)) throw leave(`there is no formula ${name}`)
+  if (!packages.hasFormula(name)) {
+    if (settings.terminal && isUnknown(settings, packages, name)) return unknown(settings, packages, name, "install")
+    throw leave(`there is no formula ${name}`)
+  }
   if (packages.hasCask(name) && !wishes.formula) throw leave(`there is a cask ${name} too`)
   if (settings.updateAfter >= 0 && packagesAge(settings) > settings.updateAfter) throw leave("brew updates itself first")
   if (entryAt(`${settings.cellar}/${name}`).kind != Kind.None) return try alreadyThere(settings, packages, name)
@@ -45,49 +51,133 @@ export function install(settings: Settings, packages: Packages, names: string[],
   }
   try packages.check()
 
-  const look = Look.of(settings)
+  let view = View.of(settings, bottles)
   const asks = wishes.asks && bottles.length > 1 && isTerminal(0) && settings.terminal
   if (wishes.dry || asks) {
     try fetch(settings, bottles.map(bottle => copyOf(bottle.manifest)))
-    if (wishes.dry) return { out: try planText(settings, look, bottles) }
-    try writeOutput(try planText(settings, look, bottles))
-    if (!asked(look)) return { status: 1 }
+    view.refresh(settings, bottles)
+    if (wishes.dry) return { out: settings.terminal ? view.plan() : try planText(settings, bottles) }
+    if (!view.asked()) return { status: 1 }
   }
-  printError(look.headline(`Fetching downloads for: ${name}`))
+  if (!settings.terminal) printError(`==> Fetching downloads for: ${name}`)
   const downloads = bottles.map(bottle => copyOf(bottle.manifest))
   for (const bottle of bottles) downloads.push(copyOf(bottle.file))
-  try fetch(settings, downloads)
-  printError(`${look.green("✔︎")} Bottle ${name} (${bottles[bottles.length - 1].formula.version})`)
-  for (const bottle of bottles) if (!bottle.asked) printError(`${look.green("✔︎")} Bottle ${bottle.formula.name} (${bottle.formula.version})`)
+  try fetch(settings, downloads, view.look.live, () => {
+    view.refresh(settings, bottles)
+    view.board.show(loading(view.look, view.rows))
+  })
+  view.refresh(settings, bottles)
+  if (settings.terminal) view.unpacking()
+  else {
+    printError(`✔︎ Bottle ${name} (${bottles[bottles.length - 1].formula.version})`)
+    for (const bottle of bottles) if (!bottle.asked) printError(`✔︎ Bottle ${bottle.formula.name} (${bottle.formula.version})`)
+  }
 
   const work = try workFolder(settings)
   let caveats = ""
   try {
     makeReady(settings, packages, bottles, work)
-    caveats = caveatsOf(settings, look, `${work}/${name}/${bottles[bottles.length - 1].formula.version}`, name)
+    caveats = caveatsOf(settings, `${work}/${name}/${bottles[bottles.length - 1].formula.version}`, name)
   } catch (e) {
     cleanWork(work)
     throw e
   }
-  if (bottles.length > 1 && !asks) try writeOutput(try planText(settings, look, bottles))
+  if (bottles.length > 1 && !settings.terminal) try writeOutput(try planText(settings, bottles))
   setInterruptible(false)
   try {
     makeFixedFolders(settings)
-    if (bottles.length > 2) {
-      writeOutput(`${look.title(`Installing dependencies for ${name}:`)} ${sentence(bottles.map(bottle => bottle.formula.name).filter(other => other != name))}\n`)
+    if (bottles.length > 2 && !settings.terminal) {
+      writeOutput(arrow(`Installing dependencies for ${name}: ${sentence(bottles.map(bottle => bottle.formula.name).filter(other => other != name))}`))
     }
     for (const bottle of bottles) {
-      if (!bottle.asked) writeOutput(`${look.title(`Installing ${name} dependency: ${bottle.formula.name} (${bottle.formula.version})`)}\n`)
-      else if (bottles.length > 1) writeOutput(`${look.title(`Installing ${name}`)}\n`)
-      writeOutput(`${look.headline(`Pouring ${bottle.file.name}`)}\n`)
-      writeOutput(`${putInPlace(settings, bottle, work)}\n`)
+      if (settings.terminal) { putInPlace(settings, bottle, work); continue }
+      if (!bottle.asked) writeOutput(arrow(`Installing ${name} dependency: ${bottle.formula.name} (${bottle.formula.version})`))
+      else if (bottles.length > 1) writeOutput(arrow(`Installing ${name}`))
+      writeOutput(arrow(`Pouring ${bottle.file.name}`))
+      putInPlace(settings, bottle, work)
+      writeOutput(`${told(settings, bottle)}\n`)
     }
   } catch (e) {
     cleanWork(work)
     throw e
   }
+  if (settings.terminal) view.done(caveats)
   cleanWork(work)
-  return { out: caveats }
+  return { out: settings.terminal || caveats == "" ? "" : `${arrow("Caveats")}${caveats}` }
+}
+
+/// What is seen of an installation in a terminal.
+struct View {
+  look: Look
+  board: Board
+  rows: Row[]
+  /// How many bytes everything takes when it is unpacked.
+  disk: i64 = 0
+  began: i64
+
+  static of(settings: Settings, bottles: Bottle[]): View {
+    const look = Look.of(settings)
+    const rows = bottles.map(bottle => ({ name: bottle.formula.name, beside: bottle.formula.version, asked: bottle.asked, tone: Tone.Filling }) as Row)
+    return { look, board: { look: Look.of(settings) }, rows, began: settings.began }
+  }
+
+  /// Looks how much is here. How large something will be is known when its manifest is here.
+  mut refresh(settings: Settings, bottles: Bottle[]) {
+    if (!settings.terminal) return
+    for (let i = 0; i < bottles.length; i++) {
+      if (this.rows[i].size == 0) {
+        const path = arrived(settings, bottles[i].manifest)
+        if (path == "") continue
+        try {
+          const sizes = sizesIn(path)
+          this.rows[i].size = sizes.file
+          this.disk += sizes.disk
+        } catch (e) { }
+      }
+      this.rows[i].got = loaded(settings, bottles[i].file)
+    }
+  }
+
+  table(tone: Tone): string {
+    for (let i = 0; i < this.rows.length; i++) this.rows[i].tone = tone == Tone.Plain && this.rows[i].asked ? Tone.Main : tone
+    const text = this.look.table(this.look.fitting(this.rows, "it needs"))
+    for (let i = 0; i < this.rows.length; i++) this.rows[i].tone = Tone.Filling
+    return text
+  }
+
+  amounts(): string {
+    let size = 0
+    for (const row of this.rows) size += row.size
+    return `${sized(size)} to download, ${sized(this.disk)} on disk`
+  }
+
+  plan(): string { return `${this.table(Tone.Quiet)}\nWould install ${this.rows.length}: ${this.amounts()}\n` }
+
+  /// Whether the user presses y.
+  mut asked(): bool {
+    const table = this.table(Tone.Quiet)
+    const question = `Install these ${this.rows.length}?`
+    const fits = question.length + this.amounts().length + 8 < this.look.width
+    this.board.last(`${table}\n${question} ${fits ? `${this.look.grey(this.amounts())} ` : ""}[y/n] `)
+    while (true) {
+      const key = readKey()
+      if (key == "y" || key == "Y") break
+      if (key == "n" || key == "N" || key == 27 || key < 5) {
+        this.board.last(this.look.live ? `${table}\nNothing was changed\n` : "\nNothing was changed\n")
+        return false
+      }
+    }
+    if (!this.look.live) this.board.last("\n")
+    this.began = now()
+    return true
+  }
+
+  mut unpacking() { this.board.show(`${this.table(Tone.Plain)}\n${this.look.grey("unpacking")}\n`) }
+
+  mut done(caveats: string) {
+    const end = `${this.rows.length} installed in ${timed(now() - this.began)}, ${sized(this.disk)} on disk\n`
+    this.board.last(`${this.table(Tone.Plain)}\n${end}${caveats == "" ? "" : `\n${this.look.grey(caveats.slice(0, caveats.length - 1))}\n`}`)
+  }
 }
 
 /// What brew says if the newest version is there and linked. Anything else is for brew.
@@ -97,6 +187,7 @@ function alreadyThere(settings: Settings, packages: Packages, name: string): Ans
   if (!isFromCore(settings, name) || linkedVersion(settings, OPT, name) != version) throw leave(`another ${name} is installed`)
   if (!formula.entry.has("keg_only_args") && linkedVersion(settings, LINKED, name) != version) throw leave(`${name} is not linked`)
   if (!(try receipt(settings, name, version)).isTrue("installed_on_request")) throw leave(`${name} came for something else, and is asked for now`)
+  if (settings.terminal) return { out: `${Look.of(settings).table([{ name, beside: version }])}\nAlready installed, and nothing newer is there\n` }
   return { errors: `Warning: ${name} ${version} is already installed and up-to-date.\nTo reinstall ${version}, run:\n  brew reinstall ${name}\n` }
 }
 
@@ -194,7 +285,7 @@ export function brewVersion(settings: Settings): string throws {
 }
 
 /// Moves a keg to the Cellar and links it. If that fails, it is gone again.
-function putInPlace(settings: Settings, bottle: Bottle, work: string): string throws {
+function putInPlace(settings: Settings, bottle: Bottle, work: string) throws {
   const name = bottle.formula.name
   const version = bottle.formula.version
   const keg = `${settings.cellar}/${name}/${version}`
@@ -216,17 +307,21 @@ function putInPlace(settings: Settings, bottle: Bottle, work: string): string th
     throw new Error(`${name} could not be linked, and was taken away again: ${e.message}`, "LINK")
   }
   forgetLibraries(settings, keg)
-  return `${settings.emoji ? `${environment("HOMEBREW_INSTALL_BADGE") ?? "🍺"}  ` : ""}${keg}: ${measure(keg, parts)}`
 }
 
-// ---- What the user reads ----
+// ---- What brew says ----
 
-function planText(settings: Settings, look: Look, bottles: Bottle[]): string throws {
+function told(settings: Settings, bottle: Bottle): string throws {
+  const keg = `${settings.cellar}/${bottle.formula.name}/${bottle.formula.version}`
+  return `${settings.emoji ? `${environment("HOMEBREW_INSTALL_BADGE") ?? "🍺"}  ` : ""}${keg}: ${measure(keg, try partsOf(keg))}`
+}
+
+function planText(settings: Settings, bottles: Bottle[]): string throws {
   const last = bottles[bottles.length - 1]
-  let text = `${look.headline("Would install 1 formula:")}\n${last.formula.name} ${last.formula.version} (${readableSize(try sizeOf(settings, last))})\n`
+  let text = `${arrow("Would install 1 formula:")}${last.formula.name} ${last.formula.version} (${readableSize((try sizesIn(last.manifest.path(settings))).file)})\n`
   const count = bottles.length - 1
   if (count == 0) return text
-  text += `${look.headline(`Would install ${count} ${count == 1 ? "dependency" : "dependencies"} for ${last.formula.name}:`)}\n`
+  text += arrow(`Would install ${count} ${count == 1 ? "dependency" : "dependencies"} for ${last.formula.name}:`)
   let width = 0
   for (const bottle of bottles) if (!bottle.asked && bottle.formula.name.length > width) width = bottle.formula.name.length
   for (const bottle of bottles) {
@@ -236,17 +331,6 @@ function planText(settings: Settings, look: Look, bottles: Bottle[]): string thr
   return text
 }
 
-/// Whether the user presses y.
-function asked(look: Look): bool {
-  print(look.headline("Do you want to proceed with the installation? [y/n]"))
-  while (true) {
-    const key = readKey()
-    if (key == "y" || key == "Y") return true
-    if (key == "n" || key == "N" || key == 27 || key < 5) return false
-    print("Invalid input. Please press 'y' to proceed, or 'n' to abort.")
-  }
-}
-
 function sentence(names: string[]): string {
   let text = ""
   for (let i = 0; i < names.length; i++) text += i == 0 ? names[i] : i + 1 == names.length ? ` and ${names[i]}` : `, ${names[i]}`
@@ -254,7 +338,7 @@ function sentence(names: string[]): string {
 }
 
 /// What brew says about completions, and an error if a program would not be the one that the shell finds: brew explains that.
-function caveatsOf(settings: Settings, look: Look, root: string, name: string): string throws {
+function caveatsOf(settings: Settings, root: string, name: string): string throws {
   const path = (environment("PATH") ?? "").split(":")
   for (const folder of ["bin", "sbin"]) for (const program of filesIn(`${root}/${folder}`)) {
     for (const place of path) {
@@ -279,7 +363,7 @@ function caveatsOf(settings: Settings, look: Look, root: string, name: string): 
   if (filesIn(`${root}/${lisp}`).some(file => file.endsWith(".el") || file.endsWith(".elc"))) {
     text += `Emacs Lisp files have been installed to:\n  ${settings.prefix}/share/emacs/site-lisp/${name}\n`
   }
-  return text == "" ? "" : `${look.title("Caveats")}\n${text}`
+  return text
 }
 
 function completionsFor(settings: Settings, root: string, shell: string): string {

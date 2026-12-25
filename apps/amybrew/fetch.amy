@@ -1,8 +1,10 @@
 //! Downloads into the cache of brew, under the names that brew gives them, so that each of the two finds what the other has.
-import { exists } from "fs"
+import { exists, readFile } from "fs"
+import { sleep } from "clock"
 import { Settings } from "./settings"
 import { sha256, sha256OfText } from "./verify"
-import { run, makeFolders, makeLink, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
+import { small } from "./spelling"
+import { ended, start, wait, makeFolders, makeLink, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
 
 /// `sum` is the SHA-256 that it has to have. `name` is how brew calls the file, and `link` the short name for it.
 export struct Download {
@@ -14,8 +16,9 @@ export struct Download {
   path(settings: Settings): string { return `${settings.cache}/downloads/${sha256OfText(this.url)}--${this.name}` }
 }
 
-/// Loads what is not there yet, everything at the same time. Nothing gets its name before its sum is right.
-export function fetch(settings: Settings, downloads: Download[]) throws {
+/// Loads what is not there yet, everything at the same time. Nothing gets its name before its sum is right. While it loads,
+/// `watch` is called about 50 times per second, if there is somebody who looks.
+export function fetch(settings: Settings, downloads: Download[], live: bool = false, watch: () => void = () => { }) throws {
   try makeFolders(`${settings.cache}/downloads`)
   if (downloads.some(one => one.link.startsWith("Cask/"))) try makeFolders(`${settings.cache}/Cask`)
   const missing: Download[] = []
@@ -32,12 +35,12 @@ export function fetch(settings: Settings, downloads: Download[]) throws {
   }
   if (missing.length > 0) {
     // What is left of an interrupted download goes on where it was. If that does not work out, it starts again.
-    const status = try load(settings, missing)
+    const status = try load(settings, missing, live, watch)
     if (status != 0 || missing.some(one => !isRight(settings, one))) {
       for (const one of missing) if (!isRight(settings, one) && exists(partOf(one.path(settings)))) try removeFile(partOf(one.path(settings)))
       const rest: Download[] = []
       for (const one of missing) if (!isRight(settings, one)) rest.push(copyOf(one))
-      const again = try load(settings, rest)
+      const again = try load(settings, rest, live, watch)
       if (again != 0) throw new Error("Download failed. Nothing was changed.", "DOWNLOAD")
     }
     for (const one of missing) {
@@ -60,7 +63,36 @@ function isRight(settings: Settings, one: Download): bool {
   try { return sha256(partOf(one.path(settings))) == one.sum } catch (e) { return false }
 }
 
-function load(settings: Settings, downloads: Download[]): i64 throws {
+/// Where a download is if all of it is here, or "".
+export function arrived(settings: Settings, one: Download): string {
+  const path = one.path(settings)
+  return exists(path) ? path : isRight(settings, one) ? partOf(path) : ""
+}
+
+/// How many bytes of a download are here.
+export function loaded(settings: Settings, one: Download): i64 {
+  const whole = entryAt(one.path(settings))
+  return whole.kind == Kind.File ? whole.size : entryAt(partOf(one.path(settings))).size
+}
+
+/// How many bytes it has altogether, or 0 as long as the server has not said so. Only known for a download on its own.
+export function announced(settings: Settings, one: Download): i64 {
+  let size = 0
+  try {
+    for (const raw of readFile(headOf(one.path(settings))).split("\n")) {
+      const line = small(raw.trim())
+      // What a server says that only leads to another one does not count.
+      if (line.startsWith("http/")) size = 0
+      if (line.startsWith("content-length: ")) size = parseInt(line.slice(16, line.length)) ?? 0
+      if (line.startsWith("content-range: bytes ")) return parseInt(line.slice((line.indexOf("/") ?? 0) + 1, line.length)) ?? 0
+    }
+  } catch (e) { }
+  return size
+}
+
+function headOf(path: string): string { return `${path}.amybrew.head.incomplete` }
+
+function load(settings: Settings, downloads: Download[], live: bool, watch: () => void): i64 throws {
   // One process for all, so that they share connections.
   const words = [
     "/usr/bin/curl", "--disable", "--fail", "--location", "--proto", "=https", "--silent", "--show-error", "--retry", "3",
@@ -70,12 +102,24 @@ function load(settings: Settings, downloads: Download[]): i64 throws {
     // What GitHub gives to everybody. Nobody else gets to see it.
     for (const word of ["--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*", "--header", "Authorization: Bearer QQ=="]) words.push(word)
   }
+  const head = headOf(downloads[0].path(settings))
+  if (live && downloads.length == 1) for (const word of ["--dump-header", head]) words.push(word)
   for (const one of downloads) {
     words.push("--output")
     words.push(partOf(one.path(settings)))
     words.push(one.url)
   }
-  return try run(words)
+  const id = try start(words)
+  if (!live) return wait(id)
+  while (true) {
+    const status = ended(id)
+    watch()
+    if (status != null) {
+      if (downloads.length == 1 && exists(head)) try removeFile(head)
+      return status
+    }
+    sleep(20)
+  }
 }
 
 /// The short name in the cache. Without it brew takes the file for something that nobody uses, and deletes it.

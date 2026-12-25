@@ -5,7 +5,7 @@
 //! installed has to be right in any case: `check` looks at the signature again.
 import { readFile, writeFile } from "fs"
 import { Settings } from "./settings"
-import { Json, parseJson, plain, plainEnd } from "./json"
+import { Json, parseJson, plain, plainEnd, unescaped } from "./json"
 import { isSigned, KEY_NAME } from "./verify"
 import { targetAt, Kind, Entry, Mapped, renamePath, makeFolders, folderOf, unixTime } from "./unix"
 
@@ -37,6 +37,15 @@ export struct Packages {
   target(part: string, name: string): string {
     const at = this.lineOf(part, name)
     return at == null ? "" : this.names.slice(at + name.length + 1, this.names.indexOf("\n", at) ?? this.names.length)
+  }
+
+  /// What a package says about itself, or "".
+  describe(about: Package): string {
+    const text = this.payload.text(about.from, about.to)
+    const key = "\"desc\":\""
+    const from = (text.indexOf(key) ?? text.length) + key.length
+    if (from >= text.length) return ""
+    try { return unescaped(text.slice(from, plainEnd(text, from))) } catch (e) { return "" }
   }
 
   eachFormula(visit: (name: string) => void) { this.each(FORMULAE, (name, rest) => visit(name)) }

@@ -4,6 +4,8 @@
 import { exists, readFile } from "fs"
 import { Settings } from "./settings"
 import { Answer, leave } from "./answer"
+import { Look, timed } from "./look"
+import { now } from "clock"
 import { Json, parseJson } from "./json"
 import { packagesPath } from "./packages"
 import { foldersIn } from "./cellar"
@@ -42,7 +44,9 @@ export function update(settings: Settings): Answer throws {
   // Everybody can see now that somebody has looked.
   try touch(path)
   if (exists(`${git}/FETCH_HEAD`)) try touch(`${git}/FETCH_HEAD`)
-  return { out: "Already up-to-date.\n" }
+  if (!settings.terminal) return { out: "Already up-to-date.\n" }
+  const table = Look.of(settings).table([{ name: "packages", beside: "nothing new" }, { name: "homebrew", beside: `nothing newer than ${version}` }])
+  return { out: `${table}\nUp to date, checked in ${timed(now() - settings.began)}\n` }
 }
 
 /// What is new, or "".

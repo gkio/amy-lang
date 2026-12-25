@@ -4,6 +4,7 @@ import { writeOutput } from "fs"
 import { environment, setEnvironment, become, entryAt, realPath, Kind } from "./unix"
 import { Settings, readSettings } from "./settings"
 import { Answer, LEAVE, leave } from "./answer"
+import { Look } from "./look"
 import { Packages, loadPackages, packagesAge } from "./packages"
 import { hasOwnTap } from "./taps"
 import { place, versions, versionsAsJson } from "./list"
@@ -50,7 +51,8 @@ function answer(settings: Settings, words: Words): Answer throws {
     }
     case "list": case "ls": {
       const [all, json, formula, formulae, cask, casks] = try listFlags(words)
-      if (!all) throw leave("list without --versions")
+      // In a terminal the versions are always there. The files of one package are for brew.
+      if (!all && (!settings.terminal || words.names.length > 0)) throw leave("list without --versions")
       if (json && settings.terminal) throw leave("brew gives JSON colours in a terminal")
       const both = !formula && !formulae && !cask && !casks
       if (json && words.names.length == 0 && !(formula || formulae) == (cask || casks) || json && both) {
@@ -127,12 +129,13 @@ const explains = environment("AMYBREW_EXPLAIN") != null
 try {
   const found = answer(settings, wordsOf(words))
   if (explains) printError("amybrew: done without brew")
+  if (settings.terminal) writeOutput(found.out)
   if (found.errors != "") printError(found.errors.slice(0, found.errors.length - 1))
-  writeOutput(found.out)
+  if (!settings.terminal) writeOutput(found.out)
   quit(found.status as i32)
 } catch (e) {
   if (e.code != LEAVE) {
-    printError(`Error: ${e.message}`)
+    printError(`${Look.of(settings).red("Error:")} ${e.message}`)
     quit(1)
   }
   if (explains) printError(`amybrew: left to brew: ${e.message}`)

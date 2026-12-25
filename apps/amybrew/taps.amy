@@ -36,12 +36,9 @@ export function aliasNames(tap: Tap): string[] {
   return names
 }
 
-/// Whether a tap says that a formula of this name is elsewhere now.
-export function movedInTap(settings: Settings, name: string): bool {
-  for (const tap of taps(settings)) {
-    try { if (readFile(`${tap.path}/tap_migrations.json`).includes(`"${name}"`)) return true } catch (e) { }
-  }
-  return false
+/// Whether a tap says that some names have become others.
+export function changesNames(tap: Tap): bool {
+  return ["formula_renames", "cask_renames", "tap_migrations"].some(name => exists(`${tap.path}/${name}.json`))
 }
 
 function rubyFiles(folder: string, deep: bool): string[] {

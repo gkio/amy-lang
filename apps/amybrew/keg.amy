@@ -39,6 +39,12 @@ function collect(root: string, folder: string, parts: Part[]) throws {
 
 /// How brew describes the size of a keg, such as `20 files, 1.2MB`.
 export function measure(root: string, parts: Part[]): string {
+  const [files, bytes] = weigh(root, parts)
+  return files > 1 ? `${withCommas(files)} files, ${readableSize(bytes)}` : readableSize(bytes)
+}
+
+/// How many files and bytes it has.
+export function weigh(root: string, parts: Part[]): [i64, i64] {
   let files = 0
   let bytes = entryAt(root).size
   const seen = new Map<i64, bool>()
@@ -53,7 +59,7 @@ export function measure(root: string, parts: Part[]): string {
     }
     bytes += part.entry.size
   }
-  return files > 1 ? `${withCommas(files)} files, ${readableSize(bytes)}` : readableSize(bytes)
+  return [files, bytes]
 }
 
 export function readableSize(bytes: i64): string {

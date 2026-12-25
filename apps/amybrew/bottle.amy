@@ -50,7 +50,7 @@ export function bottleOf(settings: Settings, own formula: Formula, own needs: st
 function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
 
 /// What Homebrew wrote about a bottle when it built it.
-struct Notes { tab: Json, supplement: Json, size: i64 }
+struct Notes { tab: Json, supplement: Json }
 
 function notesOf(settings: Settings, bottle: Bottle): Notes throws {
   const manifest = try parseJson(try readFile(bottle.manifest.path(settings)))
@@ -58,14 +58,20 @@ function notesOf(settings: Settings, bottle: Bottle): Notes throws {
   const tab = at < 0 ? "" : manifest.items[at].textAt("sh.brew.tab")
   if (tab == "") throw leave(`the bottle of ${bottle.formula.name} does not say how it was built`)
   const more = manifest.items[at].textAt("sh.brew.sbom.supplement")
-  return {
-    tab: try parseJson(tab), supplement: more == "" ? Json.object() : try parseJson(more),
-    size: parseInt(manifest.items[at].textAt("sh.brew.bottle.size")) ?? 0,
-  }
+  return { tab: try parseJson(tab), supplement: more == "" ? Json.object() : try parseJson(more) }
 }
 
-/// How many bytes the download has.
-export function sizeOf(settings: Settings, bottle: Bottle): i64 throws { return (try notesOf(settings, bottle)).size }
+/// How many bytes the download has, and how many it takes when it is unpacked.
+export struct Sizes { file: i64 = 0, disk: i64 = 0 }
+
+/// What a manifest says about them.
+export function sizesIn(path: string): Sizes throws {
+  const manifest = try parseJson(try readFile(path))
+  const at = manifest.place("annotations")
+  if (at < 0) return {}
+  const notes = manifest.items[at]
+  return { file: parseInt(notes.textAt("sh.brew.bottle.size")) ?? 0, disk: parseInt(notes.textAt("sh.brew.bottle.installed_size")) ?? 0 }
+}
 
 /// Starts to unpack a bottle into a folder.
 export function unpack(settings: Settings, bottle: Bottle, folder: string): i64 throws {

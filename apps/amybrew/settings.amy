@@ -1,6 +1,7 @@
 //! Where Homebrew has its things, and what the user has set.
 import { readFile } from "fs"
-import { environment, setEnvironment, environmentLines, folderOf, realPath, isFolder, isTerminal, terminalWidth, systemValue } from "./unix"
+import { now } from "clock"
+import { environment, setEnvironment, environmentLines, folderOf, realPath, isFolder, isTerminal, terminalSize, systemValue } from "./unix"
 
 /// What AmyBrew takes into account itself, or what cannot change what it does itself. Every other variable of Homebrew that has
 /// a value leaves the command to brew.
@@ -33,6 +34,12 @@ export struct Settings {
   color: bool
   terminal: bool
   width: i64
+  height: i64
+  /// Whether the terminal can go back to an earlier line, and whether it has more than 256 colours.
+  moves: bool
+  allColors: bool
+  /// When the command started, by `now()`.
+  began: i64
   cleanup: bool
   upgradesOnInstall: bool
   /// Whether what nobody needs any more goes too.
@@ -63,6 +70,7 @@ export function systemNumber(name: string): i64 {
 }
 
 export function readSettings(): Settings {
+  const began = now()
   const home = environment("HOME") ?? ""
   let prefix = environment("AMYBREW_PREFIX") ?? ""
   if (prefix == "") prefix = environment("HOMEBREW_PREFIX") ?? ""
@@ -80,6 +88,9 @@ export function readSettings(): Settings {
   const cellar = isFolder(`${prefix}/Cellar`) ? `${prefix}/Cellar` : `${repository}/Cellar`
   const cache = environment("HOMEBREW_CACHE") ?? ""
   const terminal = isTerminal(1)
+  const [width, height] = terminal ? terminalSize() : [0, 0]
+  const kind = environment("TERM") ?? ""
+  const colors = environment("COLORTERM") ?? ""
   const seconds = environment("HOMEBREW_API_AUTO_UPDATE_SECS") ?? environment("HOMEBREW_AUTO_UPDATE_SECS") ?? ""
   const system = parseInt(systemValue("kern.osproductversion").split(".")[0]) ?? 0
   const name = systemValue("hw.optional.arm64") == "" ? "" : systemName(system)
@@ -87,15 +98,10 @@ export function readSettings(): Settings {
     prefix, repository, cellar, caskroom: `${prefix}/Caskroom`, brew, cache: cache == "" ? `${home}/Library/Caches/Homebrew` : cache, config,
     tag: name == "" ? "" : `arm64_${name}`, system, updateAfter: isOn("NO_AUTO_UPDATE") ? -1 : parseInt(seconds) ?? 86400,
     hints: !isOn("NO_ENV_HINTS"), emoji: !isOn("NO_EMOJI"),
-    color: terminal && !isOn("NO_COLOR") && ["", "0"].some(value => value == (environment("NO_COLOR") ?? "")),
-    terminal, width: terminal ? columns() : 0, cleanup: !isOn("NO_INSTALL_CLEANUP"), upgradesOnInstall: !isOn("NO_INSTALL_UPGRADE"), autoremove: !isOn("NO_AUTOREMOVE"),
+    color: terminal && kind != "dumb" && !isOn("NO_COLOR") && ["", "0"].some(value => value == (environment("NO_COLOR") ?? "")),
+    terminal, width, height, moves: kind != "" && kind != "dumb", allColors: colors == "truecolor" || colors == "24bit", began, cleanup: !isOn("NO_INSTALL_CLEANUP"), upgradesOnInstall: !isOn("NO_INSTALL_UPGRADE"), autoremove: !isOn("NO_AUTOREMOVE"),
     foreign: name == "" ? "this is no Mac with Apple silicon and a known macOS" : unknownVariable(),
   }
-}
-
-function columns(): i64 {
-  const width = terminalWidth()
-  return width > 0 ? width : 80
 }
 
 /// As brew does: only its own variables and those for proxies, one in each line, and the ones that say where it is not at all.
