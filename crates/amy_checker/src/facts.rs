@@ -45,9 +45,10 @@ pub(super) fn in_words(facts: Facts) -> &'static str {
 }
 
 /// What the core of the library uses for numbers and memory, and nobody notices. The secrets of the hashes are made once.
-const INWARD: [&str; 20] = [
-    "aligned_alloc", "amy_addOverflows", "amy_checks", "amy_giveBack", "amy_hasGrown", "amy_hasPages", "amy_highHalf", "amy_load", "amy_mulOverflows",
-    "amy_mulOverflowsUnsigned", "amy_onMac", "amy_onX86", "amy_pointer", "amy_powersOfTen", "amy_secrets", "amy_shelves", "amy_store", "amy_subOverflows", "getentropy", "strtod",
+const INWARD: [&str; 26] = [
+    "aligned_alloc", "amy_addOverflows", "amy_checks", "amy_depot", "amy_giveBack", "amy_hasGrown", "amy_hasPages", "amy_highHalf", "amy_load",
+    "amy_mulOverflows", "amy_mulOverflowsUnsigned", "amy_onMac", "amy_onX86", "amy_pointer", "amy_powersOfTen", "amy_replace", "amy_secrets", "amy_setShelves",
+    "amy_shares", "amy_shelves", "amy_store", "amy_subOverflows", "amy_swap", "getentropy", "sched_yield", "strtod",
 ];
 
 /// Remembers what it found out about each function.
@@ -182,6 +183,8 @@ impl<'p> Look<'p> {
             K::Drop(place) => self.drop(place.ty),
             K::Keep(..) => self.note(ALLOCATES),
             K::Choice(i, _) if self.program.shapes.is_boxed(e.ty, *i) => self.note(ALLOCATES),
+            // Such as what is called when a thread ends.
+            K::Code(..) if self.trusted => self.raw(),
             K::Code(..) | K::ForC(..) | K::Call(Callee::Kept | Callee::Pending { .. }, _) => self.note(UNKNOWN),
             K::Call(Callee::Fn(id), args) => {
                 let ends = [self.program.panic, self.program.outside, self.program.report];

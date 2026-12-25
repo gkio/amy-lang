@@ -548,6 +548,7 @@ function sleep(me: Ptr<Worker>): bool {
   unsafe {
     const pool = me[0].pool;
     flush();
+    restShelves();
     hold(pool);
     pool[0].sleeping += 1;
     amy_add(__address(pool[0].free), 1);
@@ -877,6 +878,7 @@ function serveOne(me: Ptr<Worker>): Ptr<u8> {
       amy_store(__address(me[0].task[0].taker), me as i64);
       runTaken(me, me[0].task);
       flush();
+      restShelves();
       amy_pause();
       hold(pool);
       me[0].resting = pool[0].resting;

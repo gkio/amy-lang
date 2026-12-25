@@ -675,6 +675,9 @@ function sameBytes(a: Ptr<u8>, b: Ptr<u8>, count: i64): bool {
 ///
 /// A page without any boxes in use serves boxes of any other size next. It never goes back to `malloc`, which rarely finds
 /// a use for it: programs that free and take the same pages again and again needed a third more memory that way.
+///
+/// With several threads, each has shelves of its own, and a page belongs to those that it was made for, as in mimalloc.
+/// So no thread waits for another one to get or free a box. If somebody else frees it, it goes to the `Post` of its owner.
 struct Page {
   /// Other pages with free boxes of this size.
   next: Ptr<Page>
@@ -687,28 +690,58 @@ struct Page {
   used: i64
   /// Whether new boxes come from this page, or will once those before it are full.
   offered: bool
+  /// How large its boxes are, and the shelves that it belongs to. Other threads read these two while a box is in use.
+  room: i64
+  owner: Ptr<Shelf>
 }
 
 /// Where new boxes of one size come from: this page, and then those.
 struct Shelf { page: Ptr<Page>, others: Ptr<Page> }
 
-/// The empty pages.
-struct Spares { first: Ptr<Page>, count: i32 }
+/// The boxes that other threads freed, each with the address of the next. It has a place among the shelves that is far
+/// from them, so that writing here does not take them away from the processor that uses them.
+struct Post { freed: i64, next: Ptr<Shelf> }
+const POST = 136;
+
+/// What all threads share: the empty pages, and shelves of threads that have ended, for the next ones.
+struct Depot {
+  lock: i64
+  /// Empty pages that kept their memory, and how many there are.
+  spares: Ptr<Page>
+  count: i64
+  /// So many more than `FEWEST_SPARES` may keep it.
+  more: i64
+  /// Those whose memory the system has back.
+  bare: Ptr<Page>
+  shelves: Ptr<Shelf>
+  /// Where the pages begin that were never used, and how many there are.
+  fresh: Ptr<Page>
+  left: i64
+}
 
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
 const PAGE = 65536;
 /// So many empty pages keep their memory, since a program that frees much often needs it again. The system gets that of
-/// more, which costs time if they are used again.
-const MOST_SPARES = 256;
+/// more. If one of those is needed after all, the program frees and takes more than this again and again, so from then on it
+/// may keep one more. Asking for that memory each time took half of the time, and with eight threads most of it.
+/// ponytail: that never becomes less again. If a long-lived program should shrink after bursts, count how many stay unused.
+const FEWEST_SPARES = 256;
+/// So many pages are made at once. While the system makes some for one thread, others cannot even use new memory.
+const PAGES = 16;
 /// Of larger boxes, too few would fit in a page.
 const LARGEST_BOX = 1024;
 const LARGE_BLOCK = 4194304;
 
-/// Whether boxes come from pages. Not in programs with several threads, since a page belongs to one, nor in those that
-/// check their own use of memory or tell `amy profile` about it.
+/// Whether boxes come from pages. Not in programs that check their own use of memory or tell `amy profile` about it.
 extern function amy_hasPages(): bool;
-/// The `Shelf` of every size, in steps of 8 bytes. In place of the first are the `Spares`.
+/// Whether there can be several threads.
+extern function amy_shares(): bool;
+/// The `Shelf` of every size, in steps of 8 bytes. Null for a thread that has not needed any so far.
 extern function amy_shelves(): Ptr<Shelf>;
+/// Gives this thread its shelves. When it ends, `leave` is called with them.
+extern function amy_setShelves(shelves: Ptr<Shelf>, leave: Ptr<u8>): void;
+extern function amy_depot(): Ptr<Depot>;
+extern function amy_swap(number: Ptr<i64>, value: i64): i64;
 /// 1 once a large block was made larger. See `release`. Any thread can set it, and nobody takes it back.
 extern function amy_hasGrown(): Ptr<i64>;
 extern function aligned_alloc(step: i64, size: i64): Ptr<u8>;
@@ -720,7 +753,9 @@ function takeBox(size: i64): Ptr<u8> { return present(tryBox(size)); }
 function tryBox(size: i64): Ptr<u8> {
   unsafe {
     if (!amy_hasPages() || size > LARGEST_BOX) return malloc(size);
-    const page = amy_shelves()[(size + 7) / 8].page;
+    const shelves = amy_shelves();
+    if (shelves == null) return firstBox(size);
+    const page = shelves[(size + 7) / 8].page;
     if (page == null || page[0].free == null) return firstBox(size);
     const box = page[0].free;
     page[0].free = box[0] as Ptr<Ptr<u8>>;
@@ -732,14 +767,108 @@ function tryBox(size: i64): Ptr<u8> {
 function freeBox(box: Ptr<u8>, size: i64) {
   unsafe {
     if (!amy_hasPages() || size > LARGEST_BOX) { release(box, size); return; }
-    const page = __address(box[-((box as i64) & (PAGE - 1))]) as Ptr<Page>;
+    const page = pageOf(box);
+    if (amy_shares() && page[0].owner != amy_shelves()) sendBack(page[0].owner, box);
+    else putBack(page, box);
+  }
+}
+
+function pageOf(box: Ptr<u8>): Ptr<Page> { unsafe { return __address(box[-((box as i64) & (PAGE - 1))]) as Ptr<Page>; } }
+
+function putBack(page: Ptr<Page>, box: Ptr<u8>) {
+  unsafe {
     const slot = box as Ptr<Ptr<u8>>;
     slot[0] = page[0].free as Ptr<u8>;
     page[0].free = slot;
     page[0].used -= 1;
-    if (!page[0].offered || page[0].used == 0) sortIn(page, size);
+    if (!page[0].offered || page[0].used == 0) sortIn(page);
   }
 }
+
+/// Leaves a box to the thread that its page belongs to. That takes all of them at once, so none can come back meanwhile
+/// and look like the first one that was there before.
+function sendBack(owner: Ptr<Shelf>, box: Ptr<u8>) {
+  __noInline();
+  unsafe {
+    const freed = __address(postOf(owner)[0].freed);
+    while (true) {
+      const first = amy_load(freed);
+      (box as Ptr<i64>)[0] = first;
+      if (amy_replace(freed, first, box as i64) != 0) return;
+    }
+  }
+}
+
+function postOf(shelves: Ptr<Shelf>): Ptr<Post> { unsafe { return __address(shelves[POST]) as Ptr<Post>; } }
+
+/// Puts the boxes that others freed back into their pages. Returns whether there were any.
+function collect(shelves: Ptr<Shelf>): bool {
+  unsafe {
+    const freed = __address(postOf(shelves)[0].freed);
+    if (amy_load(freed) == 0) return false;
+    let at = amy_swap(freed, 0);
+    while (at != 0) {
+      const box = amy_pointer(at);
+      at = (box as Ptr<i64>)[0];
+      putBack(pageOf(box), box);
+    }
+    return true;
+  }
+}
+
+/// Gives this thread shelves, which others may have left behind. Returns whether there was memory for them.
+function enterShelves(): bool {
+  unsafe {
+    mut depot = holdDepot()[0];
+    let shelves = depot.shelves;
+    if (shelves != null) depot.shelves = postOf(shelves)[0].next;
+    releaseDepot();
+    if (shelves == null) shelves = calloc(POST + 8, __size<Shelf>()) as Ptr<Shelf>;
+    if (shelves == null) return false;
+    amy_setShelves(shelves, __codeHere(leaveShelves(null, null)));
+    return true;
+  }
+}
+
+/// For a thread that is about to sleep. Nobody knows for how long, and what others free meanwhile should not wait for it.
+function restShelves() { unsafe { if (amy_shares() && amy_shelves() != null) leaveShelves(amy_shelves() as Ptr<u8>, null); } }
+
+/// Puts the boxes that were sent to threads that ended or sleep back into their pages. Returns whether there were any.
+function collectForOthers(): bool {
+  unsafe {
+    mut depot = holdDepot()[0];
+    let before: Ptr<Post> = null;
+    let shelves = depot.shelves;
+    while (shelves != null && amy_load(__address(postOf(shelves)[0].freed)) == 0) { before = postOf(shelves); shelves = before[0].next; }
+    if (shelves != null) { if (before == null) depot.shelves = postOf(shelves)[0].next; else before[0].next = postOf(shelves)[0].next; }
+    releaseDepot();
+    if (shelves != null) leaveShelves(shelves as Ptr<u8>, null);
+    return shelves != null;
+  }
+}
+
+/// Leaves the shelves of a thread that ends to the next one.
+function leaveShelves(memory: Ptr<u8>, unused: Ptr<u8>) {
+  unsafe {
+    const shelves = memory as Ptr<Shelf>;
+    if (shelves == amy_shelves()) amy_setShelves(null, __codeHere(leaveShelves(null, null)));
+    collect(shelves);
+    mut depot = holdDepot()[0];
+    postOf(shelves)[0].next = depot.shelves;
+    depot.shelves = shelves;
+    releaseDepot();
+  }
+}
+
+/// Whoever holds it does so for a few instructions.
+function holdDepot(): Ptr<Depot> {
+  unsafe {
+    if (amy_shares()) while (amy_replace(__address(amy_depot()[0].lock), 0, 1) == 0) sched_yield();
+    return amy_depot();
+  }
+}
+
+function releaseDepot() { unsafe { if (amy_shares()) amy_store(__address(amy_depot()[0].lock), 0); } }
 
 /// Makes a block larger that is not from a page.
 function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
@@ -762,11 +891,15 @@ function release(memory: Ptr<u8>, size: i64) {
 function firstBox(size: i64): Ptr<u8> {
   __noInline();
   unsafe {
+    if (amy_shares()) {
+      if (amy_shelves() == null && !enterShelves()) return null;
+      if (collect(amy_shelves())) return tryBox(size);
+    }
     const room = (size + 7) / 8 * 8;
     mut shelf = amy_shelves()[room / 8];
     if (shelf.page == null || shelf.page[0].unused + room > PAGE) {
       if (shelf.page != null) { shelf.page[0].offered = false; shelf.page[0].used -= 1; }
-      if (shelf.others == null) shelf.page = newPage();
+      if (shelf.others == null) shelf.page = newPage(room);
       else {
         shelf.page = shelf.others;
         leaveShelf(mut shelf, shelf.page);
@@ -796,23 +929,38 @@ function divide(page: Ptr<Page>, room: i64) {
   }
 }
 
-function newPage(): Ptr<Page> {
+function newPage(room: i64): Ptr<Page> {
   unsafe {
-    mut spares = (amy_shelves() as Ptr<Spares>)[0];
-    let page = spares.first;
-    if (page == null) page = aligned_alloc(PAGE, PAGE) as Ptr<Page>;
-    else { spares.first = page[0].next; spares.count -= 1; }
+    mut depot = holdDepot()[0];
+    while (amy_shares() && depot.spares == null && depot.bare == null) {
+      releaseDepot();
+      const hasMore = collectForOthers();
+      holdDepot();
+      if (!hasMore) break;
+    }
+    let page = depot.spares;
+    if (page != null) { depot.spares = page[0].next; depot.count -= 1; }
+    else {
+      page = depot.bare;
+      if (page != null) { depot.bare = page[0].next; depot.more += 1; }
+      else {
+        if (depot.left == 0) { depot.fresh = aligned_alloc(PAGE, PAGES * PAGE) as Ptr<Page>; depot.left = depot.fresh == null ? 0 : PAGES; }
+        page = depot.fresh;
+        if (page != null) { depot.left -= 1; depot.fresh = __address((page as Ptr<u8>)[PAGE]) as Ptr<Page>; }
+      }
+    }
+    releaseDepot();
     if (page == null) return null;
-    page[0] = { next: null, previous: null, free: null, unused: __size<Page>(), used: 0, offered: true };
+    page[0] = { next: null, previous: null, free: null, unused: __size<Page>(), used: 0, offered: true, room: room, owner: amy_shelves() };
     return page;
   }
 }
 
 /// Called when a page that was full has a free box again, or when none of its boxes are in use any more.
-function sortIn(page: Ptr<Page>, size: i64) {
+function sortIn(page: Ptr<Page>) {
   __noInline();
   unsafe {
-    mut shelf = amy_shelves()[(size + 7) / 8];
+    mut shelf = page[0].owner[page[0].room / 8];
     if (!page[0].offered) {
       page[0].next = shelf.others;
       page[0].previous = null;
@@ -822,11 +970,17 @@ function sortIn(page: Ptr<Page>, size: i64) {
       return;
     }
     leaveShelf(mut shelf, page);
-    mut spares = (amy_shelves() as Ptr<Spares>)[0];
-    if (spares.count >= MOST_SPARES) amy_giveBack(__address((page as Ptr<u8>)[__size<Page>()]), PAGE - __size<Page>());
-    page[0].next = spares.first;
-    spares.first = page;
-    spares.count += 1;
+    mut depot = holdDepot()[0];
+    const stays = depot.count < FEWEST_SPARES + depot.more;
+    if (stays) { page[0].next = depot.spares; depot.spares = page; depot.count += 1; }
+    releaseDepot();
+    if (stays) return;
+    // That takes long, so not while others wait.
+    amy_giveBack(__address((page as Ptr<u8>)[__size<Page>()]), PAGE - __size<Page>());
+    holdDepot();
+    page[0].next = depot.bare;
+    depot.bare = page;
+    releaseDepot();
   }
 }
 

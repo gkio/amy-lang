@@ -46,8 +46,8 @@ const HELPERS: &str = "
 define internal ptr @amy_output() alwaysinline nounwind { ret ptr @amy.output }
 @amy.secrets = internal global [2 x i64] zeroinitializer
 define internal ptr @amy_secrets() alwaysinline nounwind { ret ptr @amy.secrets }
-@amy.shelves = internal global [129 x [2 x ptr]] zeroinitializer
-define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
+define internal ptr @amy_depot() alwaysinline nounwind { ret ptr @amy.depot }
+@amy.shelves = internal global [144 x [2 x ptr]] zeroinitializer, align 128
 @amy.hasGrown = internal global i64 0
 define internal ptr @amy_hasGrown() alwaysinline nounwind { ret ptr @amy.hasGrown }
 @amy.arguments = internal global ptr null
@@ -590,7 +590,7 @@ const RELAX: &str = if cfg!(target_arch = "aarch64") {
 
 /// The pointer that each thread has for itself.
 const MINE: &str = "declare ptr @pthread_getspecific(i64)\ndefine internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = call ptr @pthread_getspecific(i64 %key)\n  ret ptr %p\n}\n";
-const SET_MINE: &str = "declare i32 @pthread_setspecific(i64, ptr)\ndefine internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  call i32 @pthread_setspecific(i64 %key, ptr %p)\n  ret void\n}\n";
+const SET_MINE: &str = "define internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  call i32 @pthread_setspecific(i64 %key, ptr %p)\n  ret void\n}\n";
 /// What `pthread_getspecific` does on Apple's processors, without the call. Go relies on that as well, in `runtime/tls_arm64.h`.
 /// The assembly has an effect as far as LLVM knows, so it asks again after a light task has changed its thread.
 const DIRECT_MINE: &str = r#"define internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {
@@ -607,6 +607,65 @@ const DIRECT_MINE: &str = r#"define internal ptr @amy_mine(i64 %key) alwaysinlin
 const OWN: &str = "@amy.mine = internal thread_local(localexec) global ptr null\n";
 const OWN_MINE: &str = "define internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = load ptr, ptr @amy.mine\n  ret ptr %p\n}\n";
 const OWN_SET_MINE: &str = "define internal void @amy_setMine(i64 %key, ptr %p) alwaysinline ATTRIBUTES {\n  store ptr %p, ptr @amy.mine\n  ret void\n}\n";
+
+/// Where the shelves of this thread are, for `std/core.amy`.
+const ONE_THREAD_HAS_SHELVES: &str = "
+@amy.depot = internal global [8 x ptr] zeroinitializer
+define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
+define internal void @amy_setShelves(ptr %shelves, ptr %leave) alwaysinline nounwind { ret void }
+";
+/// The first shelves are there for whoever comes first. The key makes the system call `amy.threadEnds`, also for threads
+/// that C started. As it has to be there before the first box, the program starts with that.
+const THREADS_HAVE_SHELVES: &str = "
+@amy.depot = internal global [8 x ptr] [ptr null, ptr null, ptr null, ptr null, ptr null, ptr @amy.shelves, ptr null, ptr null], align 128
+@amy.shelvesKey = internal global i64 0
+@amy.leaveShelves = internal global ptr null
+define internal void @amy.threadEnds(ptr %shelves) nounwind {
+  %leave = load atomic ptr, ptr @amy.leaveShelves monotonic, align 8
+  call void %leave(ptr %shelves, ptr null)
+  ret void
+}
+";
+const KEY_FOR_SHELVES: &str = "  call i32 @pthread_key_create(ptr @amy.shelvesKey, ptr @amy.threadEnds)\n";
+/// See `DIRECT_MINE`.
+const SHELVES_ON_MAC: &str = r#"
+define internal ptr @amy_shelves() alwaysinline nounwind {
+  %register = call i64 asm sideeffect "mrs $0, TPIDRRO_EL0", "=r"()
+  %address = and i64 %register, -8
+  %all = inttoptr i64 %address to ptr
+  %key = load i64, ptr @amy.shelvesKey, !invariant.load !{}
+  %mine = getelementptr ptr, ptr %all, i64 %key
+  %shelves = load ptr, ptr %mine
+  ret ptr %shelves
+}
+define internal void @amy_setShelves(ptr %shelves, ptr %leave) nounwind {
+  store atomic ptr %leave, ptr @amy.leaveShelves monotonic, align 8
+  %key = load i64, ptr @amy.shelvesKey
+  call i32 @pthread_setspecific(i64 %key, ptr %shelves)
+  ret void
+}
+"#;
+/// Assembly here too, since LLVM would use the address of such a variable again after a light task changed its thread.
+const SHELVES_ON_LINUX: &str = r#"
+@amy.ownShelves = internal thread_local(localexec) global ptr null
+@llvm.compiler.used = appending global [1 x ptr] [ptr @amy.ownShelves], section "llvm.metadata"
+define internal ptr @amy_shelves() alwaysinline nounwind {
+  %shelves = call ptr asm sideeffect "OWN", "=r"()
+  ret ptr %shelves
+}
+define internal void @amy_setShelves(ptr %shelves, ptr %leave) noinline nounwind {
+  store atomic ptr %leave, ptr @amy.leaveShelves monotonic, align 8
+  store ptr %shelves, ptr @amy.ownShelves
+  %key = load i64, ptr @amy.shelvesKey
+  call i32 @pthread_setspecific(i64 %key, ptr %shelves)
+  ret void
+}
+"#;
+const OWN_SHELVES: &str = if cfg!(target_arch = "aarch64") {
+    r"mrs $0, tpidr_el0\0Aadd $0, $0, :tprel_hi12:amy.ownShelves\0Aldr $0, [$0, :tprel_lo12_nc:amy.ownShelves]"
+} else {
+    "movq %fs:amy.ownShelves@tpoff, $0"
+};
 
 /// Like `amy_store`. An ARM processor has to finish a releasing store before it can take the number back, which costs
 /// three times as much as this fence. The race detector does not know fences.
@@ -806,7 +865,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         // Who called whom is read from the chain of frames.
         Mode::Profiled | Mode::Traced | Mode::Sized | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
     };
-    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_hasGrown", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
+    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_setShelves", "amy_shares", "amy_depot", "amy_hasGrown", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
     let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
     let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
     let change = ["amy_change"].iter().filter(|_| !in_memory);
@@ -843,6 +902,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
     g.system();
+    let shares = g.pages(kind);
     for external in &program.externs {
         g.external(external);
     }
@@ -919,8 +979,10 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let request = if cfg!(target_os = "linux") { "21523" } else { "1074295912" };
     for (name, definition) in optional {
         if g.called.contains(name) {
-            if *name == "amy_window" {
-                g.declare("ioctl", "i32 @ioctl(i32, i64, ...)");
+            match *name {
+                "amy_window" => g.declare("ioctl", "i32 @ioctl(i32, i64, ...)"),
+                "amy_setMine" => g.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)"),
+                _ => {}
             }
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
             // A library that is loaded later has no such place.
@@ -959,7 +1021,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
     }
     let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
-    let mut main = main.replacen(before, &format!("{watch}{prepare}{before}"), 1);
+    let key = if shares { KEY_FOR_SHELVES } else { "" };
+    let mut main = main.replacen(before, &format!("{key}{watch}{prepare}{before}"), 1);
     if mode.is_observed() {
         // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
         const PAGE: usize = 16 << 10;
@@ -1740,8 +1803,27 @@ done:
         writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
 {give_back}  ret void
 }}").unwrap();
-        writeln!(self.module, "define internal i1 @amy_hasPages() alwaysinline nounwind {{\n  ret i1 {}\n}}", !self.has_threads() && !self.mode.checks() && !self.mode.shows_memory() && self.p.spend.is_none()).unwrap();
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
+    }
+
+    /// Where boxes come from. Returns whether threads have pages of their own.
+    fn pages(&mut self, kind: Kind) -> bool {
+        // `amy test` translates programs without `clang`, and knows neither assembly nor variables of a thread. A library
+        // that is loaded later has no such variables either.
+        let can_share = kind == Kind::Program && self.mode != Mode::Quick && cfg!(any(target_os = "linux", target_arch = "aarch64"));
+        let pages = !self.mode.checks() && !self.mode.shows_memory() && self.p.spend.is_none() && (!self.has_threads() || can_share);
+        let shares = pages && self.has_threads();
+        for (name, value) in [("amy_hasPages", pages), ("amy_shares", shares)] {
+            writeln!(self.module, "define internal i1 @{name}() alwaysinline nounwind {{\n  ret i1 {value}\n}}").unwrap();
+        }
+        let on_linux = SHELVES_ON_LINUX.replace("OWN", OWN_SHELVES);
+        self.module.push_str(if !shares { ONE_THREAD_HAS_SHELVES } else if cfg!(target_os = "macos") { SHELVES_ON_MAC } else { &on_linux });
+        if shares {
+            self.module.push_str(THREADS_HAVE_SHELVES);
+            self.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)");
+            self.declare("pthread_key_create", "i32 @pthread_key_create(ptr, ptr)");
+        }
+        shares
     }
 
     /// Whether the program can have more than one thread.

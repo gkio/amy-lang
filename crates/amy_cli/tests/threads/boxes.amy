@@ -1,0 +1,57 @@
+// Every thread has pages of its own for small values. Whoever frees a value of another one gives it back, and no two values
+// are ever in the same place: each node knows what has to be in it.
+import { Channel, Sender } from "channels"
+import { Group, sleep } from "tasks"
+
+struct Node { value: i64, left: Node | null, right: Node | null, check: i64, name: string }
+
+function build(depth: i64, value: i64): Node {
+  const left = depth == 0 ? null : build(depth - 1, value * 2)
+  const right = depth == 0 ? null : build(depth - 1, value * 2 + 1)
+  return { value: value, left: left, right: right, check: ~value, name: `the node with the number ${value}` }
+}
+function look(node: Node): i64 {
+  if (node.check != ~node.value || node.name != `the node with the number ${node.value}`) print(`a node of ${node.value} was overwritten`)
+  let count = 1
+  const left = node.left
+  if (left != null) count += look(left)
+  const right = node.right
+  if (right != null) count += look(right)
+  return count
+}
+function expect(found: i64, wanted: i64) { if (found != wanted) print(`${found} instead of ${wanted}`) }
+
+// Made on many threads, seen on others, freed by the first.
+const seeds = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+for (let round = 0; round < 3; round++) {
+  const trees = seeds.parallelMap(seed => build(5, seed + round))
+  expect(trees.parallelMap(tree => look(tree) + look(build(3, tree.value))).reduce((a, b) => a + b, 0), 12 * (63 + 15))
+}
+
+// Sent from light tasks and threads to one that frees them, while those that send go on, wait, and free their own.
+function send(out: Sender<Node>, seed: i64) throws {
+  let kept: Node[] = []
+  for (let i = 0; i < 20; i++) {
+    try out.send(build(2, seed + i))
+    kept.push(build(1, i))
+    if (i % 7 == 6) { try sleep(0); for (const node of kept) expect(look(node), 3); kept = [] }
+  }
+}
+function pass() throws {
+  let nodes = new Channel<Node>(4)
+  const group = new Group()
+  for (let i = 0; i < 6; i++) {
+    if (i % 3 == 2) try group.thread(out => try send(out, i * 100), nodes.sender())
+    else try group.task(out => try send(out, i * 100), nodes.sender())
+  }
+  let count = 0
+  while (true) {
+    const node = try nodes.receive()
+    if (node == null) break
+    count += look(node)
+  }
+  expect(count, 6 * 20 * 7)
+}
+try pass()
+
+print("done")

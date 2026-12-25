@@ -120,6 +120,18 @@ fn long_items_begin_together() {
     }
 }
 
+/// Each thread has pages of its own for small values, whoever frees them. The system keeps memory for threads that C starts,
+/// which the sanitizer would report.
+#[test]
+fn values_that_other_threads_free() {
+    try_schedules("boxes", &[]);
+    let program = build("leaving", &[]);
+    for schedule in 1..=20 {
+        let output = run(&program, &[], 4, schedule).unwrap();
+        assert!(output.status.success() && output.stdout == b"done\n", "{output:?}");
+    }
+}
+
 /// Light tasks wait next to each other. What one sends, another receives once, whoever is cancelled or goes away.
 #[test]
 fn light_tasks() {
