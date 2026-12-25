@@ -1,0 +1,45 @@
+//! Paths with `/`. Pure.
+
+/// `folder/path` without `.` and `..`. What leaves the start keeps its `..`, and "." is the folder itself.
+export function joined(folder: string, path: string): string {
+  const isWhole = path.startsWith("/") || folder.startsWith("/")
+  const parts: string[] = []
+  for (const part of (path.startsWith("/") ? path.clone() : `${folder}/${path}`).split("/")) {
+    if (part == "" || part == ".") continue
+    if (part == ".." && parts.length > 0 && parts[parts.length - 1] != "..") parts.pop()
+    else if (part != ".." || !isWhole) parts.push(part.clone())
+  }
+  const text = parts.join("/")
+  return isWhole ? `/${text}` : text == "" ? "." : text
+}
+
+/// The way from one folder to a path, both whole or both from the same place. "" if they are the same.
+export function between(from: string, to: string): string {
+  const a = partsOf(from)
+  const b = partsOf(to)
+  let same = 0
+  while (same < a.length && same < b.length && a[same] == b[same]) same++
+  const parts: string[] = []
+  for (let i = same; i < a.length; i++) parts.push("..")
+  for (let i = same; i < b.length; i++) parts.push(b[i])
+  return parts.join("/")
+}
+function partsOf(path: string): string[] { return path.split("/").filter(part => part != "" && part != ".") }
+
+/// "." for a file at the top.
+export function folderOf(path: string): string {
+  let at = path.length - 1
+  while (at >= 0 && path[at] != "/") at--
+  return at < 0 ? "." : at == 0 ? "/" : path.slice(0, at).clone()
+}
+
+export function nameOf(path: string): string {
+  let at = path.length - 1
+  while (at >= 0 && path[at] != "/") at--
+  return path.slice(at + 1, path.length).clone()
+}
+
+/// `path` is `folder` or in it.
+export function isIn(folder: string, path: string): bool {
+  return folder == "." || path.startsWith(folder) && (path.length == folder.length || path[folder.length] == "/")
+}

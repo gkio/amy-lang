@@ -1,0 +1,10 @@
+//! What everybody has to know about a workspace before they trust a plan for it.
+
+/// Who set a value, and in which file. `by` is empty if somebody wrote it there.
+export struct Source { by: string, file: string }
+
+/// `Open` is a question that only running something could answer. As long as there is one, nothing is skipped because of it.
+export enum Level { Error, Open, Note }
+
+/// `project` is "" if it is about the whole workspace. `line` is 0 if it is about the whole file.
+export struct Problem { level: Level, code: string, message: string, file: string = "", line: i64 = 0, project: string = "" }

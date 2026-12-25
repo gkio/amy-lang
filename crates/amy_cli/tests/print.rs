@@ -1,5 +1,5 @@
 //! What a program prints is collected before it is written. None of it may get lost or come too late.
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -168,4 +168,21 @@ fn copies_input_to_output() {
         let output = amy("to_full_text", code).stdin(std::fs::File::open(&path).unwrap()).stdout(full).output().unwrap();
         assert!(output.stderr.starts_with(b"ENOSPC\n"), "{}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+#[test]
+fn reads_empty_input() {
+    let code = "import { readInput, writeOutput } from \"fs\"\ntry writeOutput(try readInput())\nprint(7)";
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("print_empty_input.txt");
+    std::fs::write(&path, "abc").unwrap();
+    for offset in [3, 10] {
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let output = amy("empty_input_file", code).stdin(file).output().unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        assert_eq!(output.stdout, b"7\n");
+    }
+    let output = amy("empty_input_pipe", code).stdin(Stdio::piped()).output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(output.stdout, b"7\n");
 }

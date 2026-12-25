@@ -256,14 +256,15 @@ fn failures_say_where_they_were() {
     }
 }
 
-/// How many threads run the items of a mapping, and four tasks that each want a thread, for a number of workers.
+/// How many threads run the items of a mapping, and four tasks that each want a thread, for a number of workers. And how many of
+/// four tasks another thread took, each after a pause.
 #[test]
 fn work_runs_on_different_threads() {
     let program = build("distinct", &[]);
     let threads = |workers| String::from_utf8(run(&program, &[], workers, 1).unwrap().stdout).unwrap();
-    assert_eq!(threads(1), "1\n4\n");
+    assert_eq!(threads(1), "1\n4\n0\n");
     // On a busy computer, the others can be done before the last one gets a processor.
-    let several: Vec<_> = (0..20).map(|_| threads(4)).take_while(|seen| seen != "4\n4\n").collect();
+    let several: Vec<_> = (0..20).map(|_| threads(4)).take_while(|seen| seen != "4\n4\n4\n").collect();
     assert!(several.len() < 20, "{several:?}");
 }
 
