@@ -1391,5 +1391,6 @@ function run<E>(ui: Ptr<Ui>, body: () => void throws E) {
   unsafe { try { body() } catch (error) { ui[0].error = keepError(error); } }
 }
 function runPanel<E>(ui: Ptr<Ui>, body: (open: bool) => Sign throws E) {
-  unsafe { try { ui[0].sign = try body(!ui[0].away); if (shortcut("escape")) ui[0].hides = true; } catch (error) { ui[0].error = keepError(error); } }
+  // Before the body, because the last one who asks gets a key: a menu in the panel closes first.
+  unsafe { try { if (shortcut("escape")) ui[0].hides = true; ui[0].sign = try body(!ui[0].away); } catch (error) { ui[0].error = keepError(error); } }
 }

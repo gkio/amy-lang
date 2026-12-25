@@ -887,7 +887,6 @@ function depthOf(ui: Ui): i64 {
   return 0;
 }
 
-/// Whether an input has a use for a key, as `command` has.
 /// What a key means for the text of an input. The cursor moves right here, where it is known which lines can be seen, and
 /// `input` changes the text later. Returns whether it means something.
 function pressText(mut ui: Ui, node: i64, event: Event): bool {

@@ -41,10 +41,11 @@ try window("Settings") {
 
 | | |
 | --- | --- |
-| `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true }`; 0 is as high as its content. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
+| `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true, fits: false, minWidth: 200, minHeight: 100 }`; height 0 is as high as its content when it opens, and with `fits` it stays so: it grows and shrinks with it, up to the height of the screen, where a `scroll()` or `overflow: auto` in it begins to scroll. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
 | `tray(title, open => sign, options)` | a program in the menu bar instead, see [below](#in-the-menu-bar) |
 | `closeWindow()`, `graphics()` | closes it from the body; what draws it: `"Metal, Apple M4 Pro"` |
 | `smooth(goal, pace = 20.0): f64` | a number on its way to `goal`, see [below](#what-moves) |
+| `fold(open, look) { }` | a part that opens and closes, as high as what is in it, see [below](#what-moves) |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
 | `wake()` | runs it again too, and is the only one that any thread can call: when a task has something new to show |
 | `block(look) { }`, `row(look) { }` | things below each other, or beside each other; a row that is full goes on below |
@@ -248,18 +249,21 @@ Most of it moves by itself, a little and quickly. Do not build this again:
   know at once where it ends up. What is there when the window opens does not come in, and neither do rows that are scrolled to.
 - Buttons give way, ticks are drawn, dots grow, the knob of a slider glides after a key, and the ring of the keyboard closes in.
 
-For everything else there is one function. It keeps the number between two pictures, runs the body again until it is there, and turns
-around without a jump:
+What opens and closes goes into a `fold`. It finds out by itself how high its content is, so never write a height for it. The gap next to
+it comes along, and while it is closed its body does not run. With `fits`, the window grows with it:
 
 ```ts
-import { block, checkbox, smooth, text, window } from "ui"
+import { checkbox, fold, text, window } from "ui"
 
 let open = false
-try window("Panel") {
+try window("Panel", { fits: true }) {
   checkbox("More", mut open)
-  block({ height: smooth(open ? 80 : 0), css: "overflow: hidden" }) { text("It opens, and turns around in the middle if asked to.") }
+  fold(open) { text("It opens, and turns around in the middle if asked to.") }
 }
 ```
+
+For everything else there is `smooth(goal)`. It keeps the number between two pictures, runs the body again until it is there, and turns
+around without a jump: `block({ width: smooth(open ? 240 : 0), css: "overflow: hidden" }) { }`.
 
 With a sheet, `transition` and `@keyframes` work as in a browser; an item with one of its own only glides. `Spring` and
 `chase(mut spring, goal, seconds, pace, calm)` are for drawing on a canvas, with `animate()`; a `calm` below 1 goes too far at first.
@@ -295,6 +299,9 @@ to the numbers in a `Mutex`, and wakes its thread through a pipe when it becomes
 
 ## What often goes wrong
 
+- **A window has no fixed size.** Somebody pulls it, so nothing may count on a width: let parts share what there is (`grow`, `flex: 1 1 0`,
+  `min-width: 0`), give the one that can get long `overflow: auto`, and say with `minWidth` where it stops making sense. Check with
+  `screen.resize` at the smallest size and at a large one. The background of `window { }` is seen wherever nothing else is.
 - **A control is known by its place in the source**, the blocks around it, and its number if the place is used several
   times. Two calls on different lines are two controls. In a list that can change its order, wrap items in `key(item.id) { }`.
 - After `button` returned `true`, the body runs once more at once, so text above the button is right as well.
@@ -355,7 +362,7 @@ test("counts", t => {
 
 `print(screen)` shows everything in it with its place. `click(label, which = 0)`, `type(key, shift, main, word, text)` where `main` is
 the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`, `pinch(by)`,
-`resize(width, height)`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
+`resize(width, height)`, `fits(most)` for a window with `fits`, then `height()`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
 the same width everywhere. For letters as in a window, and for many photos one after another, call `real()`
 first. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
 `Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`. Nothing moves by itself in a test: transitions are at their

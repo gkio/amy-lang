@@ -530,6 +530,15 @@ last lies on top. Dear ImGui decides it like this too. So a dialog needs no scop
 anybody wanted the key. Only then the menu gets it, which is why ⌘W can close a tab. The menu "Edit" still comes first, because
 macOS asks people before a program reads the clipboard in any other way. `ui/keys` does not know that there are windows.
 
+**A window and its picture change size in the same moment.** The layer hands its picture over within the transaction of AppKit
+(`presentsWithTransaction`), but only while the size changes, because it costs time in all others. If a picture is late all the same,
+the old one stays at the upper left corner instead of being stretched, and what is uncovered has the color of the theme and not
+black. What Zed does, a view that draws in `displayLayer:`, was worse here. Of the pictures of a screen recording while a program
+changed the size of its window, 24 to 39 % showed something wrong before, and 11 to 20 % do now; for a window of AppKit alone it is
+5 to 12 %. The computer was very busy during these, and both ran in turns. A window with `fits` asks for the height of its content
+in each pass, which is a second layout, and gets it together with the picture. A `fold` is laid out as if it were open, and then only
+a part of its height counts. So nothing in it moves or wraps while it opens.
+
 **Styles are kept by what they are made of, and only by that.** With a sheet, `css/engine.amy` computes a style once for nodes that
 have the same rules, the same style around them and the same fields. A field that changes with every step makes a new one
 every time. So the place of what is on a canvas is not part of the key: the program says where that is, and its style does
