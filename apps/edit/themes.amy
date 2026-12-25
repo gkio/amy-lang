@@ -1,0 +1,76 @@
+//! The colors of the window and of the code in it. A theme is a line of `themes.txt`: 50 of them are the most installed ones of
+//! VS Code whose license allows it, see `NOTICE.md`.
+import { Theme, dark, light, mix } from "ui"
+import { embedText } from "fs"
+
+export struct Colors {
+  name: string
+  /// Its line in `themes.txt`.
+  number: i64
+  dark: bool
+  /// Only black, white and what is between them. Words of the language are bold there, since they have no color.
+  gray: bool
+  back: i64, side: i64, raised: i64, line: i64, text: i64, quiet: i64, faint: i64, accent: i64, chosen: i64
+  /// In the order of `Tone`.
+  tones: i64[]
+}
+
+/// A name, `dark`, `light`, `black` or `white`, and the colors in the order of `Colors`.
+const LINES = embedText("./themes.txt")
+
+/// These two are light or dark like the system. The first one is there if nobody chose another.
+export const AMY = ""
+export const PLAIN = "Black and white"
+
+/// All names, in the order of the list.
+export function themes(): string[] {
+  const names = [AMY.clone(), PLAIN.clone()]
+  for (const line of LINES.trim().split("\n")) names.push(line.slice(0, line.indexOf("|") ?? 0).clone())
+  return names
+}
+
+/// The colors with this name, or the usual ones if there are none.
+export function colorsOf(name: string, isDark: bool): Colors {
+  const wanted = name == PLAIN ? (isDark ? "Black" : "White") : name == AMY ? (isDark ? "Amy Dark" : "Amy Light") : name
+  let number = 0
+  for (const line of LINES.trim().split("\n")) {
+    const parts = line.split("|")
+    if (parts[0] == wanted) {
+      const all = parts[2].split(" ").map(color => colorOf(color))
+      return {
+        name: parts[0].clone(), number, dark: parts[1] == "dark" || parts[1] == "black", gray: parts[1] == "black" || parts[1] == "white",
+        back: all[0], side: all[1], raised: all[2], line: all[3], text: all[4], quiet: all[5], faint: all[6], accent: all[7], chosen: all[8],
+        tones: all.slice(9, all.length).map(color => color),
+      }
+    }
+    number += 1
+  }
+  return colorsOf(AMY, isDark)
+}
+
+function colorOf(text: string): i64 {
+  let color = 0
+  for (const digit of text.bytes()) color = color * 16 + (digit <= "9" ? digit - "0" : digit - "a" + 10) as i64
+  return color
+}
+
+/// What the controls of the library need to know.
+export function controls(look: Colors): Theme {
+  let own = look.dark ? dark() : light()
+  own.background = look.back
+  own.surface = look.raised
+  own.field = look.back
+  own.text = look.text
+  own.muted = look.quiet
+  own.accent = look.accent
+  own.onAccent = on(look.accent)
+  own.border = mix(look.back, look.text, 0.2)
+  own.focus = look.accent
+  return own
+}
+
+/// Black or white, whichever can be read better on a color.
+export function on(color: i64): i64 {
+  const [red, green, blue] = [color >> 16 & 255, color >> 8 & 255, color & 255]
+  return red * 299 + green * 587 + blue * 114 > 140000 ? 0x000000 : 0xffffff
+}

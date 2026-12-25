@@ -197,7 +197,7 @@ amy build --dmg apps/equalizer/main.amy -o AmyEqualizer.dmg
 
 <img align="right" alt="The panel of System Status: storage, battery, processors, memory, network and other disks" src="apps/stats/images/panel.webp" width="190">
 
-[Amy Edit](apps/edit/README.md) is a text editor with many cursors that opens 100 MB in 19 ms.
+[Amy Edit](apps/edit/README.md) is a text editor with many cursors and 56 themes that opens 100 MB in 19 ms.
 [System Status](apps/stats/README.md) shows in the menu bar how a Mac is doing, down to the free space of each disk. Both are
 apps of about 0.5 MB to download:
 
@@ -206,7 +206,7 @@ amy build --dmg apps/edit/main.amy -o AmyEdit.dmg
 amy build --dmg apps/stats/main.amy -o SystemStatus.dmg
 ```
 
-<img alt="Amy Edit: the files of a project, three tabs, colored text with chosen lines, and a small picture of the file" src="apps/edit/images/window.webp" width="520">
+<img alt="Amy Edit: the files of a project with their icons, three tabs, colored text, and a small picture of the file" src="apps/edit/images/window.webp" width="520">
 
 ## A tour
 

@@ -11,7 +11,7 @@ const MOST = 200000
 export struct Entry { path: string, name: string, depth: i64, isFolder: bool }
 
 /// What is in a folder: folders first, and each kind by name.
-export function look(path: string, depth: i64): Entry[] {
+export function entriesOf(path: string, depth: i64): Entry[] {
   let entries: Entry[] = []
   try {
     for (const entry of readFolder(path)) if (entry.name != ".git" && entry.name != ".DS_Store") entries.push({ path: `${path}/${entry.name}`, name: entry.name.clone(), depth, isFolder: entry.isFolder })

@@ -93,9 +93,9 @@ impl Server {
         std::fs::write(&source, program).unwrap();
         let built = Command::new(env!("CARGO_BIN_EXE_amy")).arg("build").args(options).arg(&source).arg("-o").arg(&binary).output().unwrap();
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        // With room for few connections, so that a test can use them up.
+        // With room for few connections, so that a test can use them up. For more than 40, the server has to ask the system.
         let mut limited = Command::new("sh");
-        limited.args(["-c", "ulimit -n 128; exec \"$0\""]).arg(&binary);
+        limited.args(["-c", "ulimit -n 128; ulimit -Sn 40; exec \"$0\""]).arg(&binary);
         let mut process = limited.envs(settings.iter().copied()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(process.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
