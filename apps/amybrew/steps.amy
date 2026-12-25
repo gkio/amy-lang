@@ -1,6 +1,6 @@
 //! What a formula still has to do once its files are in place: settings in `etc` and `var`, and its own last steps, which Homebrew
 //! lists as data. Programs run in a sandbox that can only write where brew lets them.
-import { readFile, readFolder, writeFile } from "fs"
+import { readFile, readFolder, writeFile, writeOutput } from "fs"
 import { Settings } from "./settings"
 import { Json, Type } from "./json"
 import { Formula } from "./formula"
@@ -10,7 +10,7 @@ import { matching } from "./glob"
 import { leave } from "./answer"
 import { scriptFor } from "./bootstrap"
 import {
-  Kind, entryAt, targetAt, environment, folderOf, isFolder, linkTarget, makeFolders, makeLink, nameOf, realPath, relativePath, removeFile, removeTree,
+  Kind, ask, entryAt, targetAt, environment, folderOf, isFolder, linkTarget, makeFolders, makeLink, nameOf, realPath, relativePath, removeFile, removeTree,
   renamePath, run, sandboxed, setMode, touch,
 } from "./unix"
 
@@ -270,11 +270,17 @@ function makeData(settings: Settings, place: Place, kind: string, path: string, 
   try makeFolders(path)
   if (targetAt(`${path}/${mark}`).kind != Kind.None) return
   const user = environment("USER") ?? ""
+  // What the server says about it, such as that everybody on this Mac can use it, is for the user.
+  const words = ["/bin/sh", "-c", "exec \"$@\" 2>&1", "sh"]
   switch (kind) {
-    case "postgresql_initdb": try mustRun(settings, place, [`${place.keg}/bin/initdb`, `--locale=${locale == "" ? "en_US.UTF-8" : locale}`, "-E", "UTF-8", path])
-    case "mysql_initialize": try mustRun(settings, place, [`${place.keg}/bin/mysqld`, "--initialize-insecure", `--user=${user}`, `--basedir=${place.keg}`, `--datadir=${path}`, "--tmpdir=/tmp"])
-    default: try mustRun(settings, place, [`${place.keg}/bin/mysql_install_db`, "--verbose", `--user=${user}`, `--basedir=${place.keg}`, `--datadir=${path}`, "--tmpdir=/tmp"])
+    case "postgresql_initdb": for (const word of [`${place.keg}/bin/initdb`, `--locale=${locale == "" ? "en_US.UTF-8" : locale}`, "-E", "UTF-8", path]) words.push(word)
+    case "mysql_initialize": for (const word of [`${place.keg}/bin/mysqld`, "--initialize-insecure", `--user=${user}`, `--basedir=${place.keg}`, `--datadir=${path}`, "--tmpdir=/tmp"]) words.push(word)
+    default: for (const word of [`${place.keg}/bin/mysql_install_db`, "--verbose", `--user=${user}`, `--basedir=${place.keg}`, `--datadir=${path}`, "--tmpdir=/tmp"]) words.push(word)
   }
+  let said = ""
+  const status = try ask(confined(settings, words), mut said)
+  if (!settings.terminal || status != 0) try writeOutput(said)
+  if (status != 0) throw new Error(`the first database could not be made: ${status}`, "STEP")
 }
 
 /// A command of a formula with everything that it asks for: variables, a file to read from or to write to, and a folder.

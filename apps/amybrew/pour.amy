@@ -171,6 +171,7 @@ function putAll(settings: Settings, order: Order, work: string): Answer throws {
       answer.errors += `Warning: The post-install step did not complete successfully: ${e.message}\nYou can try again using:\n  brew postinstall ${name}\n`
       answer.status = 1
     }
+    if (job.unlinked != "") answer.errors += `Warning: ${name} was installed but not linked because ${job.unlinked}.\nTo link this version, run:\n  brew link ${name}\n`
     if (!quiet) try writeOutput(`${try told(settings, job)}\n`)
   }
   for (const note of order.notes) if (!quiet) try writeOutput(arrow(note))

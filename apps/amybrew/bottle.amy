@@ -108,13 +108,18 @@ export function prepare(settings: Settings, packages: Packages, bottle: Bottle, 
   const home = `${settings.cellar}/${name}/${bottle.formula.version}`
   if (entryAt(root).kind != Kind.Folder) throw leave(`the bottle of ${name} has another version in it`)
   const notes = try notesOf(settings, bottle)
-  for (const key of ["built_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw leave(`the bottle of ${name} has its own ${key}`)
+  for (const key of ["built_prefix", "padded_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw leave(`the bottle of ${name} has its own ${key}`)
   if (!notes.tab.has("changed_files")) throw leave(`the bottle of ${name} does not say which files have paths in them`)
   const parts = try partsOf(root)
   for (const part of parts) {
     if (part.entry.kind == Kind.Link) try turn(settings, root, home, part.path)
   }
-  for (const path of notes.tab.textsAt("changed_files")) try replaceText(settings, `${root}/${path}`)
+  // The same Perl and Java that the formula was built with.
+  const own = notes.tab.place("built_on")
+  const perl = bottle.needs.some(need => need == "perl") ? `${settings.prefix}/opt/perl/bin/perl`
+    : `/usr/bin/perl${own < 0 ? "" : notes.tab.items[own].textAt("preferred_perl")}`
+  const java = bottle.needs.find(need => need == "openjdk" || need.startsWith("openjdk@")) ?? ""
+  for (const path of notes.tab.textsAt("changed_files")) try replaceText(settings, `${root}/${path}`, perl, java)
   if (bottle.formula.entry.has("bottle_cellar")) {
     // Older bottles do not say which programs have paths in them.
     if (notes.tab.has("linkage_files")) for (const path of notes.tab.textsAt("linkage_files")) try connect(settings, bottle, root, home, path)
@@ -139,12 +144,13 @@ function turn(settings: Settings, root: string, home: string, path: string) thro
   try makeLink(relativePath(folderOf(`${home}/${path}`), end), `${root}/${path}`)
 }
 
-function replaceText(settings: Settings, path: string) throws {
+function replaceText(settings: Settings, path: string, perl: string, java: string) throws {
   const entry = entryAt(path)
   if (entry.kind != Kind.File) throw leave(`${path} is no file`)
   const old = try readFile(path)
   if (!old.includes("@@HOMEBREW_")) return
-  const text = filled(settings, old)
+  let text = filled(settings, old).replaceAll("@@HOMEBREW_PERL@@", perl)
+  if (java != "") text = text.replaceAll("@@HOMEBREW_JAVA@@", `${settings.prefix}/opt/${java}/libexec/openjdk.jdk/Contents/Home`)
   if (text.includes("@@HOMEBREW_")) throw leave(`${path} needs a path that only brew knows`)
   try setMode(path, entry.mode | 0o200)
   try writeFile(path, text)
@@ -200,6 +206,8 @@ function writePapers(settings: Settings, packages: Packages, bottle: Bottle, not
   paper.set("used_options", Json.list())
   paper.set("unused_options", Json.list())
   paper.set("built_as_bottle", Json.bool(true))
+  const cellar = entry.textAt("bottle_cellar")
+  if (cellar.startsWith("/")) paper.set("built_prefix", Json.of(folderOf(cellar)))
   paper.set("poured_from_bottle", Json.bool(true))
   paper.set("loaded_from_api", Json.bool(true))
   paper.set("loaded_from_internal_api", Json.bool(true))

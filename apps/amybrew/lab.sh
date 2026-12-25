@@ -21,4 +21,6 @@ END
 chmod +x "$L/brew-lab"
 # Brew loads the packages, and lists their names for the first search.
 "$L/brew-lab" update --force --quiet
+# What AmyBrew says is compared with this version. A newer one may have other words.
+git -C "$P" checkout --quiet --force 56fb96c899
 "$L/brew-lab" search jq

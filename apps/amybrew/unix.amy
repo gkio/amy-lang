@@ -498,6 +498,16 @@ export function ended(id: i64): i64 | null {
   return outcome(status)
 }
 
+/// Runs a program to its end, and gets what it writes to standard output.
+export function ask(words: string[], mut said: string): i64 throws {
+  // ponytail: a file and not a pipe, as nothing here says so much that it matters.
+  const path = `${environment("TMPDIR") ?? "/tmp"}/amybrew.${processId()}`
+  const status = try run(words, path)
+  said = try readFile(path)
+  try removeFile(path)
+  return status
+}
+
 /// Runs a program to its end.
 export function run(words: string[], output: string = "", errors: string = ""): i64 throws {
   return wait(try start(words, output, errors))
