@@ -485,6 +485,12 @@ Swift cannot decide that by itself because its generic code is compiled once for
 ([notes](docs/research/unions.md)). A new value is written straight into its box, and freeing a list is a loop: the last
 field that can hold a box is freed by a jump, after the box around it.
 
+**Null needs no room if the value has some to spare** (`layout.rs`), which Rust calls a niche. The last byte of a text or an array,
+a `bool`, an enum with up to 160 members and the address of a function never are 255, so that is null, and a struct has the spare
+byte of its first field with one. A null around a null is 254. Storing a value then writes no tag at all. Gaps between fields are not
+used, as storing the struct may write to them, nor is anything that C can write. `__zero` makes everything null or empty, so it
+writes these bytes too. 3,000,000 short optional texts take 25 % less memory, and going over them 16 % fewer cycles.
+
 **What a variable is known not to be.** For each variable, the checker keeps a list of what it cannot be at this
 point: null, or some member of a type like `Circle | Square`. If only one is left, that is its type. Conditions,
 `switch` and early exits add to the list, and where two ways meet, only what both know stays. The same list tells what
@@ -658,12 +664,10 @@ This is testing and not a proof. Code in `unsafe` blocks, including the standard
 
 ## Known limits
 
-- A `T | null` takes extra space for a flag even where a spare value such as a null address would do, unless its value
-  is boxed.
+- A `T | null` of a number, or of a struct of numbers only, takes extra space for a flag.
 - Freeing a tree calls a function for each level, other than for the last field. Roc and Koka need no stack for that,
   because they have room for a link in front of every value.
 - A function that is kept takes whole variables. For one field of a struct, write `const port = config.port` first.
-- A `T | null` of a function takes 16 bytes, although the address could be null instead.
 - Functions that take functions are only checked when they are used, like generic ones.
 - Plain structs, which own no memory, are copied by `const p = points[0]` and `let p = points[0]`. A later change to
   one is not seen in the other, unlike in JavaScript. Only a `const` that is itself changed stands for the original.

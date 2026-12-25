@@ -2513,7 +2513,10 @@ done:
                 }
                 self.filled(parts, self.size(e.ty))
             }
-            K::Null if self.layout(e.ty).is_some() => self.filled(Vec::new(), self.size(e.ty)),
+            K::Null if let Some(Layout { size, tag, null, .. }) = self.layout(e.ty) => {
+                let (size, parts) = (*size, tag.map_or(Vec::new(), |tag| vec![gap(tag), (1, ("i8".into(), null.to_string()))]));
+                self.filled(parts, size)
+            }
             K::Choice(i, value) => {
                 let inside = if self.is_boxed(e.ty, *i) {
                     let (ty, inside) = self.constant(value);
@@ -2521,7 +2524,7 @@ done:
                 } else {
                     (self.size(value.ty), self.constant(value))
                 };
-                let Some(tag) = self.layouts[&e.ty].tag.filter(|_| self.nullable_union(e.ty).is_none()) else { return inside.1 };
+                let Some(tag) = self.own_tag(e.ty) else { return inside.1 };
                 let parts = [inside.clone(), gap(tag - inside.0), (1, ("i8".into(), (i + 1).to_string()))];
                 self.filled(parts.into(), self.size(e.ty))
             }
@@ -3128,13 +3131,13 @@ done:
         let ways: Vec<_> = ways.into_iter().map(|(i, member)| (i, member, self.name("member"))).collect();
         let none = self.name("none");
         match self.layouts[&ty].tag {
-            Some(tag) => {
+            Some(tag) if self.p.types.nullable(ty).is_none() => {
                 let tag = self.offset(address, tag);
                 let tag = self.op(format_args!("load i8, ptr {tag}"));
                 let ways: String = ways.iter().map(|(i, _, label)| format!(" i8 {}, label %{label}", i + 1)).collect();
                 emit!(self, "switch i8 {tag}, label %{none} [{ways} ]");
             }
-            None => {
+            _ => {
                 let present = self.is_member(address, ty, 0);
                 emit!(self, "br i1 {present}, label %{}, label %{none}", ways[0].2);
             }
@@ -3432,8 +3435,7 @@ done:
                     } else {
                         self.write(value, to);
                     }
-                    // Without a tag, the address of the box tells, and in a union that can be null, the tag of the union.
-                    if self.layouts[&e.ty].tag.is_some() && self.nullable_union(e.ty).is_none() {
+                    if self.own_tag(e.ty).is_some() {
                         self.mark(e.ty, i + 1, to);
                     }
                     return String::new();
@@ -3478,6 +3480,12 @@ done:
                     };
                     self.declare("llvm.memset.p0.i64", "void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
                     emit!(self, "call void @llvm.memset.p0.i64(ptr {to}, i8 {byte}, i64 {}, i1 false)", self.size(*ty));
+                    if *kind == Intrinsic::Zero {
+                        for (at, null) in self.nulls(*ty) {
+                            let at = self.offset(to, at);
+                            emit!(self, "store i8 {null}, ptr {at}");
+                        }
+                    }
                     return String::new();
                 }
                 K::Call(..) => return self.call(e, Some(to)),
@@ -3524,9 +3532,17 @@ done:
         self.p.types.nullable(ty).filter(|inner| self.p.types.is_union(*inner))
     }
 
+    /// Where the tag of a choice is, if the value in it does not write that. The address of a box tells that there is one, a
+    /// union has a tag itself, and other values may have a byte that null can use.
+    fn own_tag(&self, ty: Ty) -> Option<u64> {
+        let Layout { tag, null, .. } = self.layouts[&ty];
+        tag.filter(|_| null == 0 && self.nullable_union(ty).is_none())
+    }
+
     /// Whether the choice at `address` is its member `i`.
     fn is_member(&mut self, address: &str, ty: Ty, i: usize) -> String {
-        let Some(tag) = self.layouts[&ty].tag else {
+        let Layout { tag, null, .. } = self.layouts[&ty];
+        let Some(tag) = tag else {
             let value = self.op(format_args!("load ptr, ptr {address}"));
             return self.op(format_args!("icmp ne ptr {value}, null"));
         };
@@ -3534,7 +3550,7 @@ done:
         let tag = self.op(format_args!("load i8, ptr {tag}"));
         // For a `T | null`, that it is not null. If the value is a union, the tag also says which member that is.
         let nullable = self.p.types.nullable(ty).is_some();
-        if nullable { self.op(format_args!("icmp ne i8 {tag}, 0")) } else { self.op(format_args!("icmp eq i8 {tag}, {}", i + 1)) }
+        if nullable { self.op(format_args!("icmp ne i8 {tag}, {null}")) } else { self.op(format_args!("icmp eq i8 {tag}, {}", i + 1)) }
     }
 
     /// Where the value of the choice at `address` is, which is its member `i`.
@@ -3542,16 +3558,29 @@ done:
         if self.is_boxed(ty, i) { self.op(format_args!("load ptr, ptr {address}")) } else { address.to_string() }
     }
 
-    /// Notes at `to` which member a choice is, counting from 1. For null, that is 0.
+    /// Notes at `to` which member a choice is, counting from 1, or that it is null if that is 0.
     fn mark(&mut self, ty: Ty, member: usize, to: &str) -> String {
-        match self.layouts[&ty].tag {
+        let Layout { tag, null, .. } = self.layouts[&ty];
+        match tag {
             Some(tag) => {
-                let tag = self.offset(to, tag);
+                let (tag, member) = (self.offset(to, tag), if member == 0 { null as usize } else { member });
                 emit!(self, "store i8 {member}, ptr {tag}");
             }
             None => emit!(self, "store ptr null, ptr {to}"),
         }
         String::new()
+    }
+
+    /// The bytes that are not 0 in a value of which all is null or empty, and what they are.
+    fn nulls(&self, ty: Ty) -> Vec<(u64, u8)> {
+        match (self.layout(ty), self.p.types.kind(ty)) {
+            (Some(Layout { tag: Some(tag), null: null @ 1.., .. }), _) => vec![(*tag, *null)],
+            (Some(layout), T::Struct(..)) => {
+                let fields = self.p.shapes.fields[&ty].iter().zip(&layout.offsets);
+                fields.flat_map(|((_, field), offset)| self.nulls(*field).into_iter().map(move |(at, null)| (offset + at, null))).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Memory for a box, for what is written at `span`.

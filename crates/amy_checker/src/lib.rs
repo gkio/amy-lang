@@ -144,6 +144,8 @@ pub struct Shapes {
     endless: Vec<Ty>,
     /// Structs whose fields stay in the order in which they are written, as in C.
     pub for_c: Set<Ty>,
+    /// Enums with so many members that their byte has no values to spare.
+    crowded: Set<usize>,
     /// For types with a `drop` method, the function it became.
     pub drops: Map<Ty, usize>,
     /// Whether each of these types needs dropping. Remembered, since a small type can contain the
@@ -806,6 +808,9 @@ impl<'a> Checker<'a> {
             }
             for e in &m.enums {
                 self.define(e.name, Item::Enum(self.enums.len()), e.exported, e.span);
+                if e.members.len() > layout::FREE as usize {
+                    self.shapes.crowded.insert(self.enums.len());
+                }
                 self.enums.push(e);
                 if e.members.len() > 256 {
                     self.errors.push(Diag::new(e.span, "an enum can have up to 256 members"));

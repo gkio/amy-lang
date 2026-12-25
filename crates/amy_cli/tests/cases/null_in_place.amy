@@ -1,0 +1,95 @@
+// `T | null` takes no more room than `T` if `T` has a byte with a value that it never uses, which then stands for null.
+import { Group } from "tasks"
+
+enum Colour { Red, Green, Blue }
+struct Token { colour: Colour, from: i64 }
+struct Name { first: string, age: i64 }
+struct Person { name: Name | null, city: string | null, on: bool | null, scores: i64[] | null }
+struct Deep { a: Person | null }
+struct Circle { r: f64 }
+struct Text { text: string }
+type Shape = Circle | Text
+struct Holder { shape: Shape, other: Shape | null }
+
+unsafe { print([__size<string>(), __size<string | null>(), __size<i64[] | null>(), __size<bool | null>(), __size<Colour | null>(), __size<Token>() - __size<Token | null>(), __size<Name>(), __size<Name | null>(), __size<Person>(), __size<Person | null>(), __size<Deep | null>(), __size<Holder>() - __size<Holder | null>(), __size<(() => i64) | null>(), __size<i64 | null>()]) }
+//= [24, 24, 24, 1, 1, 0, 32, 32, 88, 88, 88, 0, 8, 16]
+
+// Every kind of text: in place with each length up to the longest, a literal, and one with memory of its own.
+const LITERAL: string | null = "a literal that is too long to be stored in place"
+const NONE: string | null = null
+const TABLE: (string | null)[] = ["a", null, "a literal that is too long to be stored in place", ""]
+function shown(text: string | null): string { return text == null ? "null" : `${text.length}` }
+function sized(n: i64): string | null { return n < 0 ? null : "x".repeat(n) }
+let texts: (string | null)[] = []
+for (let n = -1; n < 26; n++) texts.push(sized(n))
+print(texts.map(text => shown(text)).join(" "))
+//= null 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25
+print(`${shown(LITERAL)} ${shown(NONE)} ${TABLE.map(text => shown(text)).join(" ")}`)
+//= 48 null 1 null 48 0
+
+// Null, a value, and back, each of which drops what was there once.
+let text: string | null = null
+let sum = 0
+for (let i = 0; i < 40; i++) {
+  text = i % 3 == 0 ? null : "y".repeat(i)
+  if (text != null) { text.push("!"); text += "?"; sum += text.length }
+  if (i % 5 == 0) text = null
+  if (text == null) sum += 1000
+}
+print(`${sum} ${shown(text)}`)
+//= 19559 null
+let flags: (bool | null)[] = [true, null, false]
+flags[0] = null; flags[1] = false; flags[2] = true
+print(flags)
+//= [null, false, true]
+
+let colours: (Colour | null)[] = [Colour.Red, null, Colour.Blue]
+const token: Token | null = { colour: Colour.Green, from: 3 }
+print(`${colours} ${token == null ? -1 : token.from}`)
+//= [0, null, 2] 3
+
+// Parts of parts, each with a null of its own.
+function person(i: i64): Person | null {
+  if (i == 0) return null
+  return { name: i == 1 ? null : { first: i == 2 ? "" : "a first name that needs memory", age: i }, city: i % 2 == 0 ? null : "Paris", on: i == 3 ? null : i > 3, scores: i < 4 ? null : [i, i] }
+}
+let deep: (Deep | null)[] = [null]
+for (let i = 0; i < 5; i++) deep.push({ a: person(i) })
+print(JSON.stringify(deep))
+//= [null,{"a":null},{"a":{"name":null,"city":"Paris","on":false,"scores":null}},{"a":{"name":{"first":"","age":2},"city":null,"on":false,"scores":null}},{"a":{"name":{"first":"a first name that needs memory","age":3},"city":"Paris","on":null,"scores":null}},{"a":{"name":{"first":"a first name that needs memory","age":4},"city":null,"on":true,"scores":[4,4]}}]
+const back = try JSON.parse<(Deep | null)[]>(JSON.stringify(deep))
+print(JSON.stringify(back) == JSON.stringify(deep))
+//= true
+
+// A value that is taken out, and one that a task or a function that is kept has.
+let holders: (Holder | null)[] = [{ shape: { text: "inside of a union, and long" }, other: null }, null, { shape: { r: 1.5 }, other: { text: "z" } }]
+function kind(shape: Shape): string { return shape instanceof Circle ? "circle" : shape.text }
+let taken: string[] = []
+while (holders.length > 0) {
+  const last = holders.pop()
+  if (last == null) break
+  const holder = last
+  if (holder == null) { taken.push("none"); continue }
+  const other = holder.other
+  taken.push(`${kind(holder.shape)} ${other == null ? "null" : kind(other)}`)
+}
+print(taken)
+//= [circle z, none, inside of a union, and long null]
+const group = new Group()
+let run: (() => i64) | null = null
+print(run == null)
+//= true
+const long = "a text for the function that is kept"
+run = () => long.length
+if (run != null) print(run())
+//= 36
+const kept: string | null = sized(30)
+const size = group.run(() => kept == null ? -1 : kept.length)
+print(size.join())
+//= 30
+
+// An enum that uses each value of its byte.
+enum Full { M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22, M23, M24, M25, M26, M27, M28, M29, M30, M31, M32, M33, M34, M35, M36, M37, M38, M39, M40, M41, M42, M43, M44, M45, M46, M47, M48, M49, M50, M51, M52, M53, M54, M55, M56, M57, M58, M59, M60, M61, M62, M63, M64, M65, M66, M67, M68, M69, M70, M71, M72, M73, M74, M75, M76, M77, M78, M79, M80, M81, M82, M83, M84, M85, M86, M87, M88, M89, M90, M91, M92, M93, M94, M95, M96, M97, M98, M99, M100, M101, M102, M103, M104, M105, M106, M107, M108, M109, M110, M111, M112, M113, M114, M115, M116, M117, M118, M119, M120, M121, M122, M123, M124, M125, M126, M127, M128, M129, M130, M131, M132, M133, M134, M135, M136, M137, M138, M139, M140, M141, M142, M143, M144, M145, M146, M147, M148, M149, M150, M151, M152, M153, M154, M155, M156, M157, M158, M159, M160, M161, M162, M163, M164, M165, M166, M167, M168, M169, M170, M171, M172, M173, M174, M175, M176, M177, M178, M179, M180, M181, M182, M183, M184, M185, M186, M187, M188, M189, M190, M191, M192, M193, M194, M195, M196, M197, M198, M199, M200, M201, M202, M203, M204, M205, M206, M207, M208, M209, M210, M211, M212, M213, M214, M215, M216, M217, M218, M219, M220, M221, M222, M223, M224, M225, M226, M227, M228, M229, M230, M231, M232, M233, M234, M235, M236, M237, M238, M239, M240, M241, M242, M243, M244, M245, M246, M247, M248, M249, M250, M251, M252, M253, M254, M255 }
+let full: (Full | null)[] = [Full.M0, null, Full.M160, Full.M255]
+print(full)
+//= [0, null, 160, 255]

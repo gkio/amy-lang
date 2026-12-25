@@ -602,7 +602,7 @@ test(\"inside\", t => { t.within({ copies: 0 }, () => t.within({ copies: 0 }, ()
 ",
     );
     let ran = project.run(&["test"]);
-    has(&ran, &["Exceeded   a.test.amy:3:62 in lists", "An error left the test: stop", "✔ after the error", "✔ a long text", "✔ constants", "It checked nothing", "this work is part of other work that has a budget"]);
+    has(&ran, &["Exceeded   a.test.amy:3:88 in lists", "An error left the test: stop", "✔ after the error", "✔ a long text", "✔ constants", "It checked nothing", "this work is part of other work that has a budget"]);
     assert_eq!(ran.status, Some(1));
     // A task needs some memory itself, and how much depends on what others have given back.
     let made = ran.out.split("Actual     ").nth(1).and_then(|rest| rest.split(' ').next()?.parse().ok());

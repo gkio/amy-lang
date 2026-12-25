@@ -182,10 +182,12 @@ end by itself: `--timeout 10`.
 | a `Map` or a table of your own for fixed words, such as keywords | `switch (word) { case "if": ... }` looks at the length first: 52 words take 4 ns, and nothing is allocated |
 | `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
 | a large text made of another large one, as in `` `<${big}>` `` or `push(x.repeat(n))`: both exist at once, 202 MB for a text of 100 MB | `push` small parts to one text: 104 MB |
-| a text that is stored in a struct or an array: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own |
+| a text that is stored in a struct or an array and used again afterwards, or that something else keeps: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own, and the last use of a text, also as `out.push(person.name)`, moves it |
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
 | `i64` in millions of items | `u8`, `u16`, `u32`; Amy orders the fields itself |
+| `i64 \| null` or `f64 \| null` in millions of items: 16 bytes each | a number that does not occur, such as -1. Texts, arrays, `bool`, enums, functions and structs with one of these need no more room for `null` |
+| a loop that reads one field of millions of large structs: 1.02 ns an item with 64 bytes each | an array for that field alone: 0.10 ns. Not for structs up to 12 bytes, whole items or items in any order: that was as fast or slower |
 | a new text or array in each round | one before the loop, and `clear()` |
 | `xs.map(f)` with `f` from a field or an array | an arrow function written there is built into the loop |
 | one processor for work on many items | `parallelMap` |
