@@ -130,6 +130,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** the exact count in reports deeper than 128 calls. A shallow `throw` has 2 to 10 % more instructions.
 - **Numbers:** 10,240 levels 57,950 → 386 ns for each. `null` instead of an error takes 12, so an error in deep recursion is still expensive.
 
+### Type completion remembers visited types by identity
+
+- **Why:** The completion pass searched an ever-growing list on each revisit.
+- **Decision:** Reuse an interned-type set for membership, clearing it between containment queries. The field traversal and diagnostic order are unchanged.
+- **Measured:** Full `amy ir` on 512 layered types: 3,370 to 408 ms on Linux x86-64 and 1,648 to 273 ms on Apple Silicon. Six alternating measured runs after two warm-ups. Recursive-type diagnostics were identical.
+
 ### A constant is worked out once for each type ([#93](https://github.com/gkio/amy-lang/pull/93))
 
 - **Why:** the value of a constant was put together again at each use, with all constants in it. 32 lines like `const c3 = c2 + c1` took 48 s and 2.3 GB.
