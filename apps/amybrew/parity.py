@@ -3,7 +3,7 @@
 
 parity.py LAB AMYBREW [words of one command]
 """
-import concurrent.futures, datetime, fcntl, glob, hashlib, json, os, pty, re, struct, subprocess, sys, termios
+import concurrent.futures, select, datetime, fcntl, glob, hashlib, json, os, pty, re, struct, subprocess, sys, termios
 
 lab, amybrew = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 prefix = f"{lab}/prefix"
@@ -74,19 +74,18 @@ def in_terminal(program, words):
     controller, terminal = pty.openpty()
     fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
     child = subprocess.Popen([program, *words], env=ENVIRONMENT, stdin=terminal, stdout=terminal, stderr=subprocess.PIPE, start_new_session=True)
-    os.close(terminal)
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         errors = pool.submit(child.stderr.read)
         out = b""
+        # The terminal stays open here until all is read: macOS throws away what is left when the last program closes it.
         while True:
-            try:
-                piece = os.read(controller, 65536)
-            except OSError:
-                break
-            if not piece:
-                break
+            over = child.poll() is not None
+            piece = os.read(controller, 65536) if select.select([controller], [], [], 0 if over else 0.02)[0] else b""
             out += piece
+            if over and not piece:
+                break
         errors = errors.result()
+    os.close(terminal)
     os.close(controller)
     return child.wait(), out.decode().replace("\r\r\n", "\n").replace("\r\n", "\n"), errors.decode()
 
