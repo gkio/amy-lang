@@ -29,7 +29,7 @@ export function fetch(settings: Settings, downloads: Download[], live: bool = fa
 export function fetchAll(settings: Settings, downloads: Download[], live: bool = false, watch: () => void = () => { }): string[] throws {
   try makeFolders(`${settings.cache}/downloads`)
   if (downloads.some(one => one.link.startsWith("Cask/"))) try makeFolders(`${settings.cache}/Cask`)
-  const wrong = downloads.map(one => "")
+  let wrong = downloads.map(one => "")
   const missing: i64[] = []
   const left = unfinished(settings)
   for (let i = 0; i < downloads.length; i++) {
@@ -47,34 +47,58 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
     if (isRight(settings, one)) { try renamePath(partOf(path), path); continue }
     missing.push(i)
   }
-  if (missing.length > 0) {
-    // What is left of an interrupted download goes on where it was. If that does not work out, it starts again.
-    const status = try load(settings, missing.map(i => copyOfDownload(downloads[i])), true, live, watch)
-    const rest: i64[] = []
-    for (const i of missing) if (downloads[i].sum == "" ? status != 0 : !isRight(settings, downloads[i])) rest.push(i)
-    for (const i of rest) if (exists(partOf(downloads[i].path(settings)))) try removeFile(partOf(downloads[i].path(settings)))
-    const again = rest.length == 0 ? 0 : try load(settings, rest.map(i => copyOfDownload(downloads[i])), !mayFallBack(), live, watch)
-    for (const i of missing) {
-      const one = downloads[i]
-      const part = partOf(one.path(settings))
-      if (one.sum == "" && again != 0 && rest.length > 1) {
-        // Without a sum only curl knows whether it is all here, and it speaks of all of them together.
-        if (exists(part)) try removeFile(part)
-        if (try load(settings, [copyOfDownload(one)], !mayFallBack(), live, watch) != 0) wrong[i] = "Download failed."
-      } else if (one.sum == "" && again != 0 || !exists(part)) wrong[i] = "Download failed."
-      if (wrong[i] != "") { wrong[i] += `\n     URL: ${one.url}`; continue }
-      const sum = one.sum == "" ? "" : try sha256(part)
-      if (sum != one.sum) {
-        try removeFile(part)
-        wrong[i] = `SHA-256 mismatch\nExpected: ${one.sum}\n  Actual: ${sum}\n     URL: ${one.url}`
-        continue
-      }
-      try renamePath(part, one.path(settings))
-    }
-  }
+  try loadAll(settings, downloads, missing, live, watch, mut wrong)
   for (let i = 0; i < downloads.length; i++) if (wrong[i] == "" && downloads[i].link != "") try shorten(settings, downloads[i])
   return wrong
 }
+
+/// How it stands with a download. It is asked for elsewhere if the place of the user does not have it, and `again` if all of it was
+/// loaded from its start once more.
+struct Attempt { index: i64, pauses: i64 = 0, again: bool = false, elsewhere: bool = false }
+
+/// Loads until all are here, or nothing helps. A connection can break more than once: the next one goes on where the last one ended, as
+/// long as that brings something.
+function loadAll(settings: Settings, downloads: Download[], missing: i64[], live: bool, watch: () => void, mut wrong: string[]) throws {
+  let open = missing.map(index => ({ index } as Attempt))
+  while (open.length > 0) {
+    const sizes = open.map(attempt => loaded(settings, downloads[attempt.index]))
+    const ends = try load(settings, open.map(attempt => copyOfDownload(downloads[attempt.index])), open.map(attempt => !attempt.elsewhere || !mayFallBack()), live, watch)
+    const next: Attempt[] = []
+    let pause = 0
+    for (let k = 0; k < open.length; k++) {
+      const one = downloads[open[k].index]
+      const part = partOf(one.path(settings))
+      const code = ends[k].code
+      let trouble = "Download failed."
+      if (code == 0 && exists(part)) {
+        const sum = one.sum == "" ? "" : try sha256(part)
+        if (sum == one.sum) { try renamePath(part, one.path(settings)); continue }
+        trouble = `SHA-256 mismatch\nExpected: ${one.sum}\n  Actual: ${sum}`
+      }
+      // Whether to go on with what is here. Without a sum nobody would see that the file is another one by now, and 33 is a server that
+      // only sends all of it.
+      const isGood = one.sum != "" && code != 0 && code != 33
+      const grew = entryAt(part).size > sizes[k]
+      if (!isGood && exists(part)) try removeFile(part)
+      let { index, pauses, again, elsewhere } = open[k]
+      if (isGood && grew) pauses = 0
+      else if (!grew && mayPass(ends[k]) && pauses < 3) { pause = larger(pause, larger(1 << pauses, ends[k].pause)); pauses++ }
+      else if (!isGood && !again) { again = true; elsewhere = true }
+      else if (!elsewhere) elsewhere = true
+      else {
+        // Only now, as a line in between would move the picture of what is loaded.
+        if (ends[k].why != "") printError(`curl: (${code}) ${ends[k].why}`)
+        wrong[index] = `${trouble}\n     URL: ${one.url}`
+        continue
+      }
+      next.push({ index, pauses, again, elsewhere })
+    }
+    for (let i = 0; i < pause * 50; i++) { if (live) watch(); sleep(20) }
+    open = next
+  }
+}
+
+function larger(a: i64, b: i64): i64 { return a > b ? a : b }
 
 /// Brew takes files that end like this for unfinished ones, and deletes old ones. Each program has its own, so that two that load the
 /// same do not write into one file.
@@ -117,7 +141,7 @@ export function loaded(settings: Settings, one: Download): i64 {
 export function announced(settings: Settings, one: Download): i64 {
   let size = 0
   try {
-    for (const raw of readFile(headOf(one.path(settings))).split("\n")) {
+    for (const raw of readFile(asideOf(one.path(settings), "head")).split("\n")) {
       const line = small(raw.trim())
       // What a server says that only leads to another one does not count.
       if (line.startsWith("http/")) size = 0
@@ -128,37 +152,56 @@ export function announced(settings: Settings, one: Download): i64 {
   return size
 }
 
-function headOf(path: string): string { return `${path}.${processId()}.amybrew.head.incomplete` }
+/// A file for what curl says about a download.
+function asideOf(path: string, what: string): string { return `${path}.${processId()}.amybrew.${what}.incomplete` }
 
-/// With `mirrors`, the places that the user has set are asked instead of Homebrew.
-function load(settings: Settings, downloads: Download[], mirrors: bool, live: bool, watch: () => void): i64 throws {
+/// How a transfer ended: the number that curl has for it, or -1 if it said nothing, what the server answered, and how many seconds the
+/// server wants to be left alone.
+struct End { code: i64 = -1, status: i64 = 0, pause: i64 = 0, why: string = "" }
+
+/// Whether the same can work a little later: a name was not found, the time was up, the connection broke, or the server is busy.
+function mayPass(end: End): bool {
+  return [5, 6, 16, 18, 28, 52, 56, 92].includes(end.code) || end.code == 22 && [408, 429, 500, 502, 503, 504].includes(end.status)
+}
+
+/// Asks for each of them once. With `mirrors`, the place that the user has set is asked instead of Homebrew.
+function load(settings: Settings, downloads: Download[], mirrors: bool[], live: bool, watch: () => void): End[] throws {
   // One process for all, so that they share connections.
   const words = curl()
   for (const word of ["--parallel", "--parallel-max", "16"]) words.push(word)
-  const first = words.length
-  const head = headOf(downloads[0].path(settings))
-  for (const one of downloads) {
-    if (words.length > first) words.push("--next")
-    const asked = mirrors ? mirrored(one.url, one.name) : one.url.clone()
+  const head = asideOf(downloads[0].path(settings), "head")
+  const said = asideOf(downloads[0].path(settings), "said")
+  for (let i = 0; i < downloads.length; i++) {
+    const one = downloads[i]
+    if (i > 0) words.push("--next")
+    const asked = mirrors[i] ? mirrored(one.url, one.name) : one.url.clone()
     // An address without encryption is only good if it is known what has to come.
     const ways = one.sum != "" && asked.startsWith("http:") ? "=http,https" : "=https"
-    for (const word of ["--fail", "--location", "--globoff", "--proto", ways, "--silent", "--show-error", "--retry", "3", "--connect-timeout", "15", "--continue-at", "-"]) words.push(word)
+    // Never with `--retry`: curl 8.14, which macOS has, then says 0 for a transfer that broke (curl/curl b42776b4f4). A connection that
+    // brings nothing for a minute is gone, too.
+    for (const word of ["--fail", "--location", "--globoff", "--proto", ways, "--silent", "--retry", "0", "--connect-timeout", "15", "--speed-limit", "1", "--speed-time", "60", "--continue-at", "-"]) words.push(word)
+    // The status of curl is only that of the last one that ended.
+    for (const word of ["--write-out", `${i}\\t%{exitcode}\\t%{http_code}\\t%header{retry-after}\\t%{errormsg}\\n`]) words.push(word)
     for (const word of greeting(one.url, asked)) words.push(word)
     if (live && downloads.length == 1) for (const word of ["--dump-header", head]) words.push(word)
     for (const word of one.words) words.push(word)
     for (const word of ["--output", partOf(one.path(settings)), asked]) words.push(word)
   }
-  const id = try start(words)
-  if (!live) return wait(id)
-  while (true) {
-    const status = ended(id)
+  const id = try start(words, said)
+  let runs = true
+  while (live && runs) {
+    runs = ended(id) == null
     watch()
-    if (status != null) {
-      if (downloads.length == 1 && exists(head)) try removeFile(head)
-      return status
-    }
-    sleep(20)
+    if (runs) sleep(20)
   }
+  if (!live) wait(id)
+  const ends = downloads.map(one => ({} as End))
+  for (const line of (try readFile(said)).split("\n")) {
+    const parts = line.split("\t")
+    if (parts.length == 5) ends[parseInt(parts[0]) ?? 0] = { code: parseInt(parts[1]) ?? -1, status: parseInt(parts[2]) ?? 0, pause: parseInt(parts[3].trim()) ?? 0, why: parts[4].clone() }
+  }
+  for (const file of [said, head]) if (exists(file)) try removeFile(file)
+  return ends
 }
 
 /// The short name in the cache. Without it brew takes the file for something that nobody uses, and deletes it.

@@ -271,6 +271,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** `/usr/bin/env HOME=...` in front of each program, as brew does it. One more program to start took 1.3 ms for each step, 14 % of a short one. `start` gives the variables to `posix_spawn` instead.
 - **Numbers:** 200 steps, before the home folder and after both: 47,663 → 35,663 allocations, 7.4 → 7.8 MB allocated, a peak of 11.4 → 13.6 KB, and the same time (1.83 and 1.85 s, ordinary builds in turns).
 
+### A download goes on where its connection broke ([#55](https://github.com/gkio/amy-lang/issues/55))
+
+- **Why:** AmyBrew deleted what it had when a connection broke, tried once more from zero, and then gave up. A file that is longer than a connection lasts never came.
+- **Decision:** the next connection asks for the rest, as long as each one brings something. Only a wrong sum, or a server that cannot send a part, starts again from zero, and only once. A connection that brings nothing for a minute
+  counts as broken. What is here of a file with a sum stays for the next start of the program.
+- **A wrong result on the way:** a broken download without a sum was taken for whole. With `--retry`, curl 8.14 forgets the error, and with several files its status is only that of the last one. So AmyBrew does the tries itself, and curl
+  says for each file how it ended.
+- **Numbers:** 50 MB over connections that break after 15 MB: 30 MB loaded and failed → 50 MB loaded and here. An undisturbed one is loaded as before, and its sum is worked out once instead of twice.
+- **Not taken:** going on without a sum. Nobody would see that the file on the server is another one by now, so these start again from zero, once. Adding up the sum again after each break: the cost grows with the square of the breaks.
+
 ### A large program is compiled in units ([#6](https://github.com/gkio/amy-lang/issues/6))
 
 - **Why:** one `clang` uses one processor. `amy run` of AmyBuild took 17 s after an edit on a busy M1 Max, nearly all of it there.
