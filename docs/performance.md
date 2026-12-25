@@ -290,6 +290,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### The language server in very large projects
+
+Hardly anybody has one like these yet.
+
+- **A program with more than 2 MB of imports** got a new process for each key, which read all of them again. The limit is there because the compiler never frees what it makes of a text. What the program imports does not count towards
+  it any more, but only once, as the next process would need it too. A key with 2.9 MB in 200 files: 1,505 → 6 M instructions.
+  **Cost:** a process may now hold the imports twice, and 2 MB of other text. It got to 125 instead of 111 MB with these files.
+- **A file with thousands of mistakes** compared each of them with all others, to show those only once that two programs found. A set of them does the same. 2,500 mistakes: 687 → 154 M instructions in the server for a key, 10,000: 9,939 → 618.
+
 ### Other work of the same days
 
 | Change | Commit | Result |

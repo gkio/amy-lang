@@ -93,8 +93,8 @@ impl Job {
     }
 }
 
-/// How many bytes of text a process reads before another one takes its place. The compiler never frees what it makes of
-/// them, which is about ten times as much.
+/// How many bytes of text a process reads before another one takes its place, not counting what the program imports once: the
+/// next process would have to read that as well. The compiler never frees what it makes of them, which is about ten times as much.
 const MAX_READ: usize = 2 << 20;
 
 /// What a process keeps from one job to the next: all that a program imports, read and checked. So only the file that
@@ -104,6 +104,8 @@ pub struct Desk {
     kept: Kept,
     program: Option<Program>,
     read: usize,
+    /// How much of that the program imports.
+    imported: usize,
 }
 
 struct Program {
@@ -122,12 +124,12 @@ impl Desk {
         let mut loader = Loader::default();
         let library = loader.library().leak();
         let sources = Box::leak(Box::new(loader.sources.clone()));
-        Desk { loader, kept: Kept::new(library, sources), program: None, read: 0 }
+        Desk { loader, kept: Kept::new(library, sources), program: None, read: 0, imported: 0 }
     }
 
     /// Whether it should get no more jobs.
     pub fn is_full(&self) -> bool {
-        self.read > MAX_READ
+        self.read > MAX_READ + self.imported
     }
 
     /// Does the job. The answer is the same as that of `Job::run`.
@@ -199,7 +201,8 @@ impl Desk {
         }
         let open: Open = texts.into_iter().filter(|(of, _)| *of != file).map(|(of, text)| (of, &*text.to_string().leak())).collect();
         let modules = self.loader.imports(&path, &file, text, open.clone()).ok()?;
-        self.read += modules.iter().map(|module| module.source.text.len()).sum::<usize>();
+        self.imported = modules.iter().map(|module| module.source.text.len()).sum();
+        self.read += self.imported;
         self.kept.import(modules.leak(), Box::leak(Box::new(self.loader.sources.clone())))?;
         let entry = self.loader.entry(&path, text, partly)?;
         self.program = Some(Program { path, file, open, disk: job.disk, read: read(&self.loader) });
