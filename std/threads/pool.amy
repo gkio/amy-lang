@@ -7,7 +7,7 @@
 //! says where to look first, and if it is out of date, that costs time and never a task.
 //!
 //! The lock of the pool is for what happens rarely: starting and waking threads, waiting for long, and errors.
-import { findSleep, hasThreads, isFirstThread, lendPages, now, processors, ownMemory, waitAtMost } from "threads/system";
+import { findSleep, hasThreads, isFirstThread, lendPages, now, processors, ownMemory, takePages, waitAtMost } from "threads/system";
 
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
@@ -622,9 +622,9 @@ function wakeFor(worker: Ptr<Worker>, unused: Ptr<u8>) {
 export function newStack(size: i64): Ptr<u8> {
   const stacks = newStacks(size, 1);
   if (stacks == null) return null;
-  const stack = openStack(stacks, size, 0);
-  if (stack == null) freeStacks(stacks, size, 1);
-  return stack;
+  if (openStack(stacks, size, 0)) return stackAt(stacks, size, 0);
+  freeStacks(stacks, size, 1);
+  return null;
 }
 
 export function freeStack(stack: Ptr<u8>, size: i64) { unsafe { freeStacks(__address(stack[-GUARD]), size, 1); } }
@@ -638,13 +638,11 @@ export function newStacks(size: i64, count: i64): Ptr<u8> {
   }
 }
 
-/// The stack at a place among these, or null if the system has no memory for it.
-export function openStack(stacks: Ptr<u8>, size: i64, place: i64): Ptr<u8> {
-  unsafe {
-    const stack = __address(stacks[(GUARD + size) * place + GUARD]);
-    return mprotect(stack, size, 3) == 0 ? stack : null;
-  }
-}
+/// The stack at a place among these.
+export function stackAt(stacks: Ptr<u8>, size: i64, place: i64): Ptr<u8> { unsafe { return __address(stacks[(GUARD + size) * place + GUARD]); } }
+
+/// Makes the stack at a place usable. Returns whether the system had memory for it.
+export function openStack(stacks: Ptr<u8>, size: i64, place: i64): bool { unsafe { return mprotect(stackAt(stacks, size, place), size, 3) == 0; } }
 
 export function freeStacks(stacks: Ptr<u8>, size: i64, count: i64) { unsafe { munmap(stacks, (GUARD + size) * count); } }
 
@@ -656,6 +654,9 @@ export function lendStack(stack: Ptr<u8>, size: i64) {
     if (amy_checks() == 1) mmap(stack, size, 3, ownMemory() | 16, -1, 0);
   }
 }
+
+/// Has to be called before a stack is used that `lendStack` gave back.
+export function takeStack(stack: Ptr<u8>, size: i64) { takePages(stack, size); }
 
 // ---- memory of tasks ----
 

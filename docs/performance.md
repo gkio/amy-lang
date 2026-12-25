@@ -191,6 +191,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** one line next to threads that print all the time can take 5 times as long in the median, since the thread has to wake up first.
 - **Numbers:** 8 threads and nobody reading for 4 s, Linux: 23 → 0.3 s of processor time, 7.7 million → 8,216 calls of `sched_yield`. 16 M lines from 8 threads that nothing holds up, least of 9 runs on a busy server: 9.7 → 3.8 s.
 
+### Threads do not wait for one another to get stacks ([#170](https://github.com/gkio/amy-lang/issues/170), P10)
+
+- **Why:** the system locks the addresses of the whole program while it opens a stack (`mprotect`) or puts new memory in its place (`mmap`), and also needs them to give a page that is used for the first time. One stack costs one thread 4 µs.
+  With eight threads that each opened their own stacks one by one, it was 40: they waited for one another in the kernel.
+- **Decided:** a thread opens 16 stacks at once, and only one thread does that at a time. Memory of a stack goes back with `MADV_FREE_REUSABLE` on macOS, which does not lock the addresses, as `MADV_DONTNEED` on Linux.
+  macOS has to hear of it before such a stack is used again (`MADV_FREE_REUSE`), otherwise it never counts that memory again and all numbers look too good.
+- **Not taken:** *64 at once*: no faster than 16, and a program with one task pays for all. *Copying 64 stacks with guards in one call* (`mach_vm_remap`): their memory cannot be given back. *Stacks without guards*: fastest, but a full stack
+  would write into the next one. *Not freeing the stacks at the end*: the system then takes as long for it.
+- **Numbers** (M1 Max, eight threads, in turns, processor time per task): 100,000 tasks that wait at once 21 to 29 → 14 to 15 µs. 5,000 tasks that wait 5 ms, 60 times: 15.2 to 18.8 → 9.2 to 9.6 ms a round (one busy round of 15.4), 30 % fewer instructions.
+- **What it costs:** pages that were given back are freed at the end of the program, by one thread. After 100,000 tasks at once, it takes 0.2 s longer to end. Linux was not measured: there only the opening changed.
+
 ### Quiet C functions do not write the output first ([#88](https://github.com/gkio/amy-lang/pull/88))
 
 - **Why:** what is printed is collected, and written before any call of C, since that could print too. One `snprintf` for each line meant one `write` for each line.
