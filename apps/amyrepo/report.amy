@@ -1,0 +1,287 @@
+//! What a plan looks like: lines for people, and JSON for programs. Fields are only ever added to the JSON, and `version` changes
+//! if one gets another meaning.
+
+import { Cause, Reached, Why, again } from "./affected"
+import { Changes, Kind } from "./changes"
+import { Graph, reasons } from "./graph"
+import { quote, write } from "./json"
+import { Level, Problem } from "./problem"
+import { Tasks, circleIn, clashesIn, idOf, inOrder } from "./tasks"
+import { Workspace } from "./workspace"
+
+const kinds = ["added", "changed", "deleted"]
+const causes = ["none", "file", "setting", "shared", "packages", "everything", "unknown", "needs", "output"]
+const levels = ["error", "open", "note"]
+
+// ---- For people ----
+
+/// Two columns, the first as wide as its longest text, but not wider than 48.
+export function columns(rows: [string, string][]): string {
+  let wide = 0
+  for (const [first, _] of rows) if (first.length > wide && first.length <= 48) wide = first.length
+  let out = ""
+  for (const [first, second] of rows) {
+    out += first
+    if (second != "") { for (let i = first.length; i < wide + 2; i++) out += " "; out += second }
+    out += "\n"
+  }
+  return out
+}
+
+export function problemText(problem: Problem): string {
+  const place = problem.file == "" ? "" : problem.line > 0 ? ` (${problem.file}:${problem.line})` : ` (${problem.file})`
+  const front = problem.level == Level.Error ? "error" : problem.level == Level.Open ? "not known" : "note"
+  return `${front}${problem.project == "" ? "" : ` in ${problem.project}`}: ${problem.message}${place}`
+}
+
+function changeText(changes: Changes, at: i64): string {
+  if (at < 0) return "something changed"
+  const { path, kind } = changes.list[at]
+  return `${path} ${kind == Kind.Added ? "is new" : kind == Kind.Deleted ? "was deleted" : "changed"}`
+}
+
+function ownText(changes: Changes, why: Why): string {
+  switch (why.cause) {
+    case Cause.None: return "nothing that it reads changed"
+    case Cause.File: return changeText(changes, why.change)
+    case Cause.Setting: return `${changeText(changes, why.change)}, which sets it up`
+    case Cause.Shared: return `${changeText(changes, why.change)}, which it names as an input (${why.detail})`
+    case Cause.Packages: return `${changeText(changes, why.change)}, so other packages can be installed`
+    case Cause.Everything: return `${changeText(changes, why.change)}, which can change everything${why.detail == "" ? "" : ` (${why.detail})`}`
+    case Cause.Unknown: return `it cannot be left out: ${why.detail}`
+    default: return ""
+  }
+}
+
+/// Where `from` says that it needs `to`.
+function edgeText(ws: Workspace, graph: Graph, from: i64, to: i64): string {
+  const at = graph.needs[from].findIndex(one => one.to == to)
+  if (at == null) return ""
+  const edge = graph.needs[from][at]
+  return `${reasons[edge.reason as i64]}, ${edge.file}${edge.line > 0 ? `:${edge.line}` : ""}`
+}
+
+export function projectWhy(ws: Workspace, graph: Graph, changes: Changes, whys: Why[], at: i64): string {
+  const why = whys[at]
+  return why.cause == Cause.Needs ? `needs ${ws.projects[why.via].name} (${edgeText(ws, graph, at, why.via)})` : ownText(changes, why)
+}
+
+/// The projects from a task down to the one that changed, and why that one did.
+function wayOf(reached: Reached, start: Why): [i64[], Why] {
+  const way: i64[] = []
+  let why = again(start)
+  while (why.cause == Cause.Needs && way.length < 100000) {
+    const name = why.detail.clone()
+    const place = reached.spreads.findIndex(one => one.name == name)
+    if (place == null) break
+    let project = why.via
+    way.push(project)
+    while (reached.spreads[place].own[project].cause == Cause.None && reached.spreads[place].via[project] >= 0) { project = reached.spreads[place].via[project]; way.push(project) }
+    why = again(reached.spreads[place].own[project])
+  }
+  return [way, why]
+}
+
+export function taskWhy(ws: Workspace, graph: Graph, tasks: Tasks, changes: Changes, reached: Reached, at: i64): string {
+  const why = reached.whys[at]
+  if (why.cause == Cause.Output) return `reads what ${idOf(ws, tasks.list[why.via])} ${tasks.list[why.via].continuous ? "serves" : "writes"}: ${taskWhy(ws, graph, tasks, changes, reached, why.via)}`
+  if (why.cause != Cause.Needs) return ownText(changes, why)
+  const [way, end] = wayOf(reached, why)
+  const first = way.length > 0 ? way[0] : why.via
+  return `reads ^${why.detail} of ${way.map(one => ws.projects[one].name).join(" > ")} (${edgeText(ws, graph, tasks.list[at].project, first)}): ${ownText(changes, end)}`
+}
+
+// ---- For programs ----
+
+/// Writes `"key":` with a comma in front if it is not the first in its object.
+function key(name: string, mut out: string) {
+  if (!out.endsWith("{")) out += ","
+  quote(name, mut out)
+  out += ":"
+}
+function text(name: string, value: string, mut out: string) { key(name, mut out); quote(value, mut out) }
+function flag(name: string, value: bool, mut out: string) { key(name, mut out); out += value ? "true" : "false" }
+function texts(name: string, list: string[], mut out: string) {
+  key(name, mut out)
+  out += "["
+  for (let i = 0; i < list.length; i++) { if (i > 0) out += ","; quote(list[i], mut out) }
+  out += "]"
+}
+
+export function problemsInto(ws: Workspace, mut out: string) {
+  key("problems", mut out)
+  out += "["
+  for (let i = 0; i < ws.problems.length; i++) {
+    const { level, code, message, file, line, project } = ws.problems[i]
+    out += i > 0 ? ",{" : "{"
+    text("level", levels[level as i64], mut out)
+    text("code", code, mut out)
+    text("message", message, mut out)
+    if (project != "") text("project", project, mut out)
+    if (file != "") text("file", file, mut out)
+    if (line > 0) { key("line", mut out); out += `${line}` }
+    out += "}"
+  }
+  out += "]"
+}
+
+function edgesInto(ws: Workspace, graph: Graph, at: i64, mut out: string) {
+  key("needs", mut out)
+  out += "["
+  for (let i = 0; i < graph.needs[at].length; i++) {
+    const { to, reason, file, line, spec } = graph.needs[at][i]
+    out += i > 0 ? ",{" : "{"
+    text("project", ws.projects[to].name, mut out)
+    text("reason", reasons[reason as i64], mut out)
+    text("file", file, mut out)
+    if (line > 0) { key("line", mut out); out += `${line}` }
+    text("as", spec, mut out)
+    out += "}"
+  }
+  out += "]"
+}
+
+export function projectsJson(ws: Workspace, graph: Graph | null, whole: bool): string {
+  let out = "{\"version\":1,\"projects\":["
+  for (let i = 0; i < ws.projects.length; i++) {
+    const { name, root, type, tags, targets } = ws.projects[i]
+    out += i > 0 ? ",{" : "{"
+    text("name", name, mut out)
+    text("root", root, mut out)
+    if (type != "") text("type", type, mut out)
+    texts("tags", tags, mut out)
+    if (whole) {
+      key("targets", mut out)
+      out += "{"
+      for (const target of targets) { key(target.name, mut out); write(target.config, mut out) }
+      out += "}"
+    } else texts("targets", targets.map(one => one.name), mut out)
+    if (graph != null) edgesInto(ws, graph, i, mut out)
+    out += "}"
+  }
+  out += "]"
+  if (graph != null) {
+    key("circles", mut out)
+    out += "["
+    for (let i = 0; i < graph.circles.length; i++) out += `${i > 0 ? "," : ""}[${graph.circles[i].map(one => quoted(ws.projects[one].name)).join(",")}]`
+    out += "]"
+  }
+  problemsInto(ws, mut out)
+  return `${out}}`
+}
+function quoted(value: string): string {
+  let out = ""
+  quote(value, mut out)
+  return out
+}
+
+function whyInto(changes: Changes, why: Why, mut out: string) {
+  text("cause", causes[why.cause as i64], mut out)
+  if (why.change >= 0) text("file", changes.list[why.change].path, mut out)
+  if (why.detail != "") text("detail", why.detail, mut out)
+}
+
+function changesInto(changes: Changes, mut out: string) {
+  text("base", changes.base, mut out)
+  if (changes.head != "") text("head", changes.head, mut out)
+  key("files", mut out)
+  out += "["
+  for (let i = 0; i < changes.list.length; i++) {
+    out += i > 0 ? ",{" : "{"
+    text("path", changes.list[i].path, mut out)
+    text("kind", kinds[changes.list[i].kind as i64], mut out)
+    out += "}"
+  }
+  out += "]"
+}
+
+export function affectedProjectsJson(ws: Workspace, graph: Graph, changes: Changes, whys: Why[]): string {
+  let out = "{\"version\":1"
+  changesInto(changes, mut out)
+  key("projects", mut out)
+  out += "["
+  let count = 0
+  for (let i = 0; i < whys.length; i++) {
+    if (whys[i].cause == Cause.None) continue
+    out += count > 0 ? ",{" : "{"
+    count++
+    text("name", ws.projects[i].name, mut out)
+    whyInto(changes, whys[i], mut out)
+    if (whys[i].via >= 0) text("project", ws.projects[whys[i].via].name, mut out)
+    text("why", projectWhy(ws, graph, changes, whys, i), mut out)
+    out += "}"
+  }
+  out += "]"
+  const skipped: string[] = []
+  for (let i = 0; i < whys.length; i++) if (whys[i].cause == Cause.None) skipped.push(ws.projects[i].name)
+  texts("skipped", skipped, mut out)
+  problemsInto(ws, mut out)
+  return `${out}}`
+}
+
+/// The plan of a run, each task behind those that it needs. With `changes` it says for each task why it is in it.
+export function tasksJson(ws: Workspace, graph: Graph, tasks: Tasks, runs: bool[], changes: Changes | null, reached: Reached | null): string {
+  const ids = tasks.list.map(task => idOf(ws, task))
+  let out = "{\"version\":1"
+  if (changes != null) changesInto(changes, mut out)
+  key("tasks", mut out)
+  out += "["
+  let count = 0
+  for (const i of inOrder(tasks)) {
+    if (!runs[i]) continue
+    const task = tasks.list[i]
+    const { name, root, targets } = ws.projects[task.project]
+    out += count > 0 ? ",{" : "{"
+    count++
+    text("id", ids[i], mut out)
+    text("project", name, mut out)
+    text("target", targets[task.target].name, mut out)
+    if (task.configuration != "") text("configuration", task.configuration, mut out)
+    text("root", root, mut out)
+    text("executor", targets[task.target].config.textAt("executor"), mut out)
+    texts("outputs", task.outputs, mut out)
+    flag("cache", task.cache, mut out)
+    flag("parallel", task.parallel, mut out)
+    flag("continuous", task.continuous, mut out)
+    flag("asked", task.wanted, mut out)
+    key("needs", mut out)
+    out += "["
+    for (let k = 0; k < task.needs.length; k++) {
+      const { to, service, ready, reads } = task.needs[k]
+      out += k > 0 ? ",{" : "{"
+      text("task", ids[to], mut out)
+      text("until", service ? ready ? "ready" : "started" : "done", mut out)
+      if (reads) flag("reads", true, mut out)
+      out += "}"
+    }
+    out += "]"
+    if (changes != null && reached != null) {
+      const why = reached.whys[i]
+      if (why.cause == Cause.None) { text("cause", "before", mut out); text("why", "another task needs it", mut out) }
+      else {
+        whyInto(changes, why, mut out)
+        text("why", taskWhy(ws, graph, tasks, changes, reached, i), mut out)
+      }
+    }
+    out += "}"
+  }
+  out += "]"
+  if (reached != null) {
+    const skipped: string[] = []
+    for (let i = 0; i < runs.length; i++) if (!runs[i] && tasks.list[i].wanted) skipped.push(ids[i])
+    texts("skipped", skipped, mut out)
+  }
+  texts("circle", circleIn(tasks).map(one => ids[one]), mut out)
+  key("clashes", mut out)
+  out += "["
+  const clashes = clashesIn(tasks)
+  for (let i = 0; i < clashes.length; i++) {
+    out += i > 0 ? ",{" : "{"
+    texts("tasks", clashes[i].tasks.map(one => ids[one]), mut out)
+    text("path", clashes[i].path, mut out)
+    out += "}"
+  }
+  out += "]"
+  problemsInto(ws, mut out)
+  return `${out}}`
+}

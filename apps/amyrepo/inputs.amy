@@ -1,0 +1,135 @@
+//! What a task reads, as `inputs` and `namedInputs` say it. Tasks with the same inputs share one `Reads`, since in most
+//! workspaces a handful of lists stand for thousands of tasks.
+
+import { Glob, readGlob } from "./glob"
+import { Json, Type, plain } from "./json"
+import { Workspace } from "./workspace"
+
+/// An input that other projects have: one of `^name`, or `name` of the projects that fit `patterns`.
+export struct Below { name: string, patterns: string[] = [] }
+
+export struct Reads {
+  /// Patterns below the folder of the project, and those that take something away again.
+  own: Glob[] = []
+  notOwn: Glob[] = []
+  /// The same from the top of the workspace.
+  shared: Glob[] = []
+  notShared: Glob[] = []
+  below: Below[] = []
+  /// It reads what the tasks before it wrote.
+  outputs: bool = false
+  /// It names the packages from elsewhere that it uses, and there are none.
+  alone: bool = false
+  /// The first input that nobody understands here, or "". Then any change counts.
+  open: string = ""
+
+  /// The pattern that lets a file in, or nothing. `inner` is its path below the project, if it belongs to that.
+  whyOwn(inner: string): string | null { return why(this.own, this.notOwn, inner) }
+  whyShared(path: string): string | null { return why(this.shared, this.notShared, path) }
+}
+
+function why(yes: Glob[], no: Glob[], path: string): string | null {
+  for (const one of yes) if (one.fits(path)) return no.some(other => other.fits(path)) ? null : one.text.clone()
+  return null
+}
+
+export struct Inputs {
+  all: Reads[] = []
+  /// The number for a list as it is written, in front of it the project if that has its own names.
+  places: Map<string, i64>
+  /// The names of nx.json say something else for each project, as `{projectName}` does.
+  varied: bool | null = null
+
+  static empty(): Inputs { return { places: new Map() } }
+
+  /// The number of what a target of a project reads.
+  mut of(ws: Workspace, project: i64, target: i64): i64 {
+    const list = ws.projects[project].targets[target].config.get("inputs")
+    const text = list == null ? "" : plain(list)
+    const key = `${this.scope(ws, project, text)}${text}`
+    const old = this.places.get(key)
+    if (old != null) return old
+    let reads: Reads = {}
+    if (list == null) {
+      // What Nx takes if nothing is said: all files of the project, and not what the workspace calls `default`.
+      reads.own.push(readGlob("**/*"))
+      reads.below.push({ name: "default" })
+    } else for (const one of list.items) addItem(ws, project, one, mut reads, 0)
+    return this.keep(key, reads)
+  }
+
+  /// The number of what a name, or a pattern, means in a project.
+  mut named(ws: Workspace, project: i64, name: string): i64 {
+    const key = `${this.scope(ws, project, name)}=${name}`
+    const old = this.places.get(key)
+    if (old != null) return old
+    let reads: Reads = {}
+    add(ws, project, name, mut reads, 0)
+    return this.keep(key, reads)
+  }
+
+  mut scope(ws: Workspace, project: i64, text: string): string {
+    if (this.varied == null) {
+      const names = ws.settings.get("namedInputs")
+      this.varied = names != null && varies(plain(names))
+    }
+    return this.varied == true || varies(text) || ws.projects[project].inputs.keys.length > 0 ? `${project} ` : ""
+  }
+
+  mut keep(key: string, own reads: Reads): i64 {
+    this.all.push(reads)
+    this.places.set(key, this.all.length - 1)
+    return this.all.length - 1
+  }
+}
+
+function varies(text: string): bool { return text.includes("{projectName}") || text.includes("/{projectRoot}") }
+
+function addItem(ws: Workspace, project: i64, item: Json, mut reads: Reads, depth: i64) {
+  if (item.type == Type.Text) { add(ws, project, item.text, mut reads, depth); return }
+  const name = item.has("fileset") ? item.textAt("fileset") : item.textAt("input")
+  if (name != "") {
+    const patterns = item.textsAt("projects")
+    if (patterns.length > 0) reads.below.push({ name, patterns })
+    else if (item.isTrue("dependencies")) reads.below.push({ name })
+    else add(ws, project, name, mut reads, depth)
+  } else if (item.has("externalDependencies")) { if (item.textsAt("externalDependencies").length == 0) reads.alone = true }
+  else if (item.has("dependentTasksOutputFiles")) reads.outputs = true
+  // One key of a JSON file. The whole file is more than that, never less.
+  else if (item.has("json")) add(ws, project, item.textAt("json"), mut reads, depth)
+  // A change of a file cannot change these. They count when results are kept.
+  else if (item.has("env") || item.has("runtime") || item.has("workingDirectory")) { }
+  else if (reads.open == "") reads.open = plain(item)
+}
+
+function add(ws: Workspace, project: i64, text: string, mut reads: Reads, depth: i64) {
+  if (text.startsWith("^")) { reads.below.push({ name: text.slice(1, text.length).clone() }); return }
+  const not = text.startsWith("!")
+  const path = not ? text.slice(1, text.length) : text
+  if (path.startsWith("{projectRoot}")) {
+    let inner = path.slice(13, path.length)
+    if (inner.startsWith("/")) inner = inner.slice(1, inner.length)
+    const glob = readGlob(inner == "" ? "**/*" : inner.replaceAll("{projectName}", ws.projects[project].name))
+    if (not) reads.notOwn.push(glob)
+    else reads.own.push(glob)
+    return
+  }
+  if (path.startsWith("{workspaceRoot}")) {
+    let inner = path.slice(15, path.length)
+    if (inner.startsWith("/")) inner = inner.slice(1, inner.length)
+    const glob = readGlob(inner == "" ? "**/*" : inner.replaceAll("{projectRoot}", ws.projects[project].root).replaceAll("{projectName}", ws.projects[project].name))
+    if (not) reads.notShared.push(glob)
+    else reads.shared.push(glob)
+    return
+  }
+  if (depth < 32) {
+    const own = ws.projects[project].inputs.get(text)
+    if (own != null) { for (const one of own.items) addItem(ws, project, one, mut reads, depth + 1); return }
+    const all = ws.settings.get("namedInputs")
+    const list = all == null ? null : all.get(text)
+    if (list != null) { for (const one of list.items) addItem(ws, project, one, mut reads, depth + 1); return }
+  }
+  // There is always one with this name.
+  if (text == "default") reads.own.push(readGlob("**/*"))
+  else if (reads.open == "") reads.open = text.clone()
+}

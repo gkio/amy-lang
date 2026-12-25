@@ -1,0 +1,19 @@
+{
+  "analytics": false,
+  "pluginsConfig": { "@nx/js": { "analyzeSourceFiles": true } },
+  "namedInputs": {
+    "default": ["{projectRoot}/**/*", "{workspaceRoot}/settings/**/*"],
+    "production": ["default", "!{projectRoot}/**/*.test.ts", "!{projectRoot}/README.md"]
+  },
+  "targetDefaults": {
+    "build": {
+      "dependsOn": ["^build", "generate"],
+      "inputs": ["production", "^production"],
+      "outputs": ["{projectRoot}/dist"],
+      "cache": true
+    },
+    "test": { "dependsOn": ["generate"], "inputs": ["default", "^production"], "cache": true },
+    "generate": { "outputs": ["{projectRoot}/src/generated"], "cache": true },
+    "dev": { "dependsOn": ["^build"], "inputs": ["production", "^production"], "continuous": true }
+  }
+}

@@ -1,0 +1,227 @@
+//! AmyRepo: which projects a workspace has, what they need, what a change reaches, and which tasks that means. It reads the
+//! settings of npm, pnpm, yarn, bun and Nx as they are, runs nothing of the repository and writes nothing into it.
+
+import { exists, readFile, writeOutput } from "fs"
+import { args, quit } from "process"
+import { currentFolder } from "../amybrew/unix"
+import { realPath } from "../amyshrink/host"
+import { Cause, Reached, affectedProjects, affectedTasks, toRun } from "./affected"
+import { Changes, changesOf } from "./changes"
+import { Graph, connect } from "./graph"
+import { parseJson } from "./json"
+import { folderOf } from "./path"
+import { Level } from "./problem"
+import { affectedProjectsJson, columns, problemText, projectWhy, projectsJson, taskWhy, tasksJson } from "./report"
+import { Tasks, circleIn, clashesIn, idOf, inOrder, tasksFor } from "./tasks"
+import { Workspace, fitsProject, openWorkspace } from "./workspace"
+
+const USAGE = `usage: amyrepo projects [--json]                       what the workspace has
+       amyrepo graph [--json]                          who needs whom, and where that is written
+       amyrepo run TARGET[,TARGET]... --dry-run        which tasks that means, in which order
+       amyrepo affected [--target TARGET[,TARGET]...]  what a change reaches, and why
+       amyrepo why PROJECT:TASK                        why a task would run, and what for
+  --base REF       compare with the last commit that is also in REF (main, or defaultBase in nx.json)
+  --head REF       up to this commit, instead of the files as they are now
+  --projects LIST  only these: names, folders, tag:NAME, with * and ! for all but these
+  --configuration NAME
+  --root FOLDER    the workspace, if it is not the one around this folder
+  --json           for programs
+It ends with 0, with 1 if the workspace or the plan has a mistake, and with 2 if it was called in a wrong way.`
+
+struct Call { command: string = "", words: string[] = [], targets: string[] = [], projects: string[] = [], base: string = "", head: string = "", configuration: string = "", root: string = "", json: bool = false, dry: bool = false }
+
+function read(words: string[]): Call | null {
+  if (words.length == 0) return null
+  let call: Call = { command: words[0] }
+  for (let i = 1; i < words.length; i++) {
+    let word = words[i]
+    let value = ""
+    const equal = word.startsWith("--") ? word.indexOf("=") : null
+    if (equal != null) { value = word.slice(equal + 1, word.length).clone(); word = word.slice(0, equal) }
+    if (word == "--json") { call.json = true; continue }
+    if (word == "--dry-run") { call.dry = true; continue }
+    if (!word.startsWith("-")) { call.words.push(word.clone()); continue }
+    if (equal == null) { i++; if (i == words.length) return null; value = words[i].clone() }
+    switch (word) {
+      case "--base": call.base = value
+      case "--head": call.head = value
+      case "--root": call.root = value
+      case "--configuration": call.configuration = value
+      case "--target": case "--targets": case "-t": for (const one of value.split(",")) if (one != "") call.targets.push(one.clone())
+      case "--projects": case "-p": for (const one of value.split(",")) if (one != "") call.projects.push(one.clone())
+      default: return null
+    }
+  }
+  const count = call.command == "run" || call.command == "why" ? 1 : 0
+  if (!["projects", "graph", "run", "affected", "why"].includes(call.command) || call.words.length != count) return null
+  if (call.command == "run") for (const one of call.words[0].split(",")) if (one != "") call.targets.push(one.clone())
+  return call
+}
+
+/// The innermost folder around `start` that says it is a workspace.
+function rootAround(start: string): string | null {
+  let folder = start.clone()
+  let found: string | null = null
+  while (true) {
+    if (exists(`${folder}/nx.json`) || exists(`${folder}/pnpm-workspace.yaml`) || exists(`${folder}/lerna.json`)) return folder
+    try { if (parseJson(readFile(`${folder}/package.json`)).has("workspaces")) return folder } catch { }
+    // A single package is a workspace with one project.
+    if (found == null && exists(`${folder}/package.json`)) found = folder.clone()
+    if (folder == "/" || exists(`${folder}/.git`)) return found
+    folder = folderOf(folder)
+  }
+}
+
+function fail(message: string, code: i32 = 1): never { printError(`amyrepo: ${message}`); quit(code) }
+
+/// Nobody reads what is left, for example `amyrepo graph | head`.
+function say(text: string) { try { writeOutput(text.endsWith("\n") ? text : `${text}\n`) } catch { quit(0) } }
+
+/// The projects that a call is about.
+function chosen(ws: Workspace, patterns: string[]): i64[] {
+  const list: i64[] = []
+  for (let i = 0; i < ws.projects.length; i++) if (patterns.length == 0 || fitsProject(patterns, ws.projects[i].name, ws.projects[i].root, ws.projects[i].tags)) list.push(i)
+  return list
+}
+
+function changesFor(ws: Workspace, call: Call): Changes throws {
+  let base = call.base.clone()
+  if (base == "") {
+    const inner = ws.settings.get("affected")
+    base = ws.settings.textAt("defaultBase")
+    if (base == "" && inner != null) base = inner.textAt("defaultBase")
+    if (base == "") base = "main"
+  }
+  const changes = try changesOf(ws.files.root, base, call.head)
+  if (changes.unknown != "") printError(`note: everything counts as changed: ${changes.unknown}`)
+  return changes
+}
+
+/// Says what is wrong with a plan. Returns whether it can run.
+function check(ws: Workspace, tasks: Tasks): bool {
+  for (const [at, name] of tasks.lost) printError(`note: ${idOf(ws, tasks.list[at])} should run after ${name}, and there is no such task`)
+  for (const { path, tasks: writers } of clashesIn(tasks)) {
+    const more = writers.length > 3 ? ` and ${writers.length - 2} more` : ""
+    printError(`note: ${writers.slice(0, writers.length > 3 ? 2 : writers.length).map(one => idOf(ws, tasks.list[one])).join(", ")}${more} write to ${path}`)
+  }
+  const circle = circleIn(tasks)
+  if (circle.length > 0) printError(`error: these tasks wait for each other: ${circle.map(one => idOf(ws, tasks.list[one])).join(" > ")}`)
+  return circle.length == 0
+}
+
+function files(count: i64): string { return count == 1 ? "1 file" : `${count} files` }
+
+function main(call: Call): i32 throws {
+  const root = call.root == "" ? rootAround(currentFolder()) : realPath(call.root)
+  if (root == null) fail(call.root == "" ? "there is no workspace here: no nx.json, pnpm-workspace.yaml or package.json" : `there is no folder ${call.root}`)
+  let ws = try openWorkspace(root)
+  const graph = connect(mut ws)
+  for (const problem of ws.problems) printError(problemText(problem))
+  let isFine = !ws.problems.some(one => one.level == Level.Error)
+  switch (call.command) {
+    case "projects": say(call.json ? projectsJson(ws, null, false) : columns(ws.projects.map(one => [one.name, `${one.root}  ${one.targets.map(target => target.name).join(" ")}`] as [string, string])))
+    case "graph": say(call.json ? projectsJson(ws, graph, true) : graphText(ws, graph))
+    case "run": isFine = plan(ws, graph, call) && isFine
+    case "affected": isFine = (call.targets.length == 0 ? try listProjects(ws, graph, call) : try listTasks(ws, graph, call)) && isFine
+    default: try explain(ws, graph, call)
+  }
+  return isFine ? 0 : 1
+}
+
+function graphText(ws: Workspace, graph: Graph): string {
+  const rows: [string, string][] = []
+  for (let i = 0; i < ws.projects.length; i++) {
+    rows.push([ws.projects[i].name, ""])
+    for (const { to, file, line } of graph.needs[i]) rows.push([`  ${ws.projects[to].name}`, `${file}${line > 0 ? `:${line}` : ""}`])
+  }
+  return columns(rows)
+}
+
+function wantedTasks(ws: Workspace, graph: Graph, call: Call): Tasks {
+  const tasks = tasksFor(ws, graph, chosen(ws, call.projects), call.targets, call.configuration)
+  if (tasks.list.length == 0) fail(`no project has a target ${call.targets.join(" or ")}`)
+  return tasks
+}
+
+function plan(ws: Workspace, graph: Graph, call: Call): bool {
+  if (!call.dry) fail("it can only say what would run so far: add --dry-run", 2)
+  const tasks = wantedTasks(ws, graph, call)
+  const isFine = check(ws, tasks)
+  if (call.json) say(tasksJson(ws, graph, tasks, tasks.list.map(_ => true), null, null))
+  else say(columns(inOrder(tasks).map(at => [idOf(ws, tasks.list[at]), tasks.list[at].needs.length == 0 ? "" : `after ${tasks.list[at].needs.map(need => idOf(ws, tasks.list[need.to])).join(", ")}`] as [string, string])))
+  return isFine
+}
+
+function listProjects(ws: Workspace, graph: Graph, call: Call): bool throws {
+  const changes = try changesFor(ws, call)
+  const whys = affectedProjects(ws, graph, changes)
+  if (call.json) { say(affectedProjectsJson(ws, graph, changes, whys)); return true }
+  const rows: [string, string][] = []
+  for (let i = 0; i < whys.length; i++) if (whys[i].cause != Cause.None) rows.push([ws.projects[i].name, projectWhy(ws, graph, changes, whys, i)])
+  say(`${columns(rows)}${rows.length} of ${ws.projects.length} projects, ${files(changes.list.length)} changed`)
+  return true
+}
+
+function listTasks(ws: Workspace, graph: Graph, call: Call): bool throws {
+  const changes = try changesFor(ws, call)
+  const tasks = wantedTasks(ws, graph, call)
+  const isFine = check(ws, tasks)
+  const reached = affectedTasks(ws, graph, tasks, changes)
+  const runs = toRun(tasks, reached.whys)
+  if (call.json) { say(tasksJson(ws, graph, tasks, runs, changes, reached)); return isFine }
+  const rows: [string, string][] = []
+  let left = 0
+  let asked = 0
+  for (const i of inOrder(tasks)) {
+    if (tasks.list[i].wanted) { asked++; if (!runs[i]) left++ }
+    if (runs[i]) rows.push([idOf(ws, tasks.list[i]), reached.whys[i].cause == Cause.None ? "another task needs it" : taskWhy(ws, graph, tasks, changes, reached, i)])
+  }
+  say(`${columns(rows)}${rows.length} tasks, ${left} of ${asked} left out, ${files(changes.list.length)} changed`)
+  return isFine
+}
+
+/// Everything about one task: who set it up, why it runs, what it waits for and what it writes.
+function explain(ws: Workspace, graph: Graph, call: Call) throws {
+  const word = call.words[0]
+  let project = -1
+  let target = -1
+  // Both names can have a colon.
+  for (let i = 0; i < word.length && target < 0; i++) {
+    if (word[i] != ":") continue
+    project = ws.project(word.slice(0, i))
+    if (project >= 0) target = ws.projects[project].target(word.slice(i + 1, word.length))
+  }
+  if (target < 0) fail(project < 0 ? `there is no project for ${word}` : `${ws.projects[project].name} has no such target, only ${ws.projects[project].targets.map(one => one.name).join(", ")}`)
+  const name = ws.projects[project].targets[target].name.clone()
+  const tasks = tasksFor(ws, graph, [project], [name], call.configuration)
+  const at = tasks.at(project, target)
+  const config = ws.projects[project].targets[target].config
+  const rows: [string, string][] = [["runs", `${config.textAt("executor")}${tasks.list[at].configuration == "" ? "" : ` as ${tasks.list[at].configuration}`}`]]
+  let changes: Changes | null = null
+  try { changes = try changesFor(ws, call) } catch (e) { rows.push(["because", `not known: ${e.message}`]) }
+  if (changes != null) {
+    const reached: Reached = affectedTasks(ws, graph, tasks, changes)
+    const isIn = reached.whys[at].cause != Cause.None
+    rows.push([isIn ? "because" : "left out", taskWhy(ws, graph, tasks, changes, reached, at)])
+  }
+  for (const need of tasks.list[at].needs) {
+    const other = tasks.list[need.to]
+    const edge = graph.needs[project].findIndex(one => one.to == other.project)
+    const place = edge == null ? "" : ` (needs it since ${graph.needs[project][edge].file}:${graph.needs[project][edge].line})`
+    rows.push(["after", `${idOf(ws, other)}${need.service ? need.ready ? ", once it is ready" : ", once it has started" : ""}${place}`])
+  }
+  for (const path of tasks.list[at].outputs) rows.push(["writes", path])
+  rows.push(["kept", tasks.list[at].cache ? "yes, `cache` is on" : "no, `cache` is off"])
+  for (let i = 0; i < config.keys.length; i++) {
+    const place = ws.origin(config.items[i])
+    if (place != "") rows.push([config.keys[i], place])
+  }
+  say(`${idOf(ws, tasks.list[at])}\n${columns(rows)}`)
+}
+
+const call = read(args())
+if (call == null) { printError(USAGE); quit(2) }
+let status: i32 = 1
+try { status = main(call) } catch (e) { fail(e.message) }
+// The system frees all of it at once.
+quit(status)

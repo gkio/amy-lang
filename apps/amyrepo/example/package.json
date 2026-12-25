@@ -1,0 +1,6 @@
+{
+  "name": "example",
+  "private": true,
+  "workspaces": ["apps/*", "libs/*", "e2e"],
+  "devDependencies": { "nx": "24.0.7", "typescript": "6.0.2" }
+}

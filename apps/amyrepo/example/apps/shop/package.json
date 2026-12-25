@@ -1,0 +1,6 @@
+{
+  "name": "shop",
+  "private": true,
+  "scripts": { "build": "node ../../tools/bundle.js", "test": "node --test src", "dev": "node ../../tools/serve.js" },
+  "dependencies": { "@example/api": "*" }
+}

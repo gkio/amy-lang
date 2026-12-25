@@ -1,0 +1,329 @@
+//! What a change reaches, and why. A task is reached if it reads something that changed: its own files, shared ones, or those of
+//! the projects below, as its `inputs` say. A project is reached if one of its files changed, or one that it needs is reached.
+//! Whatever is not understood reaches everything.
+//!
+//! Nx makes a list of all inputs for each task and compares that with the change. Here it goes the other way: from each changed
+//! file up the graph, once for each kind of input. So the work grows with the change, not with tasks times projects.
+
+import { Change, Changes, Kind } from "./changes"
+import { Graph } from "./graph"
+import { isRead } from "./infer"
+import { Inputs } from "./inputs"
+import { Json, Type, copyOf, parseJson, same } from "./json"
+import { folderOf, nameOf } from "./path"
+import { Level } from "./problem"
+import { Tasks } from "./tasks"
+import { Workspace, fitsProject } from "./workspace"
+
+export enum Cause {
+  None,
+  /// One of its own files.
+  File,
+  /// Its settings, or those that a tool makes its targets from.
+  Setting,
+  /// A file elsewhere that it names as an input.
+  Shared,
+  /// Packages from elsewhere, or everything in the workspace.
+  Packages, Everything,
+  /// Something about it is not known.
+  Unknown,
+  /// What it needs was reached: a project, or the output of a task.
+  Needs, Output
+}
+
+export struct Why {
+  cause: Cause = Cause.None
+  /// The change, or -1.
+  change: i64 = -1
+  /// The pattern that fits, or what is not known.
+  detail: string = ""
+  /// The project or task that it came through, or -1.
+  via: i64 = -1
+}
+
+export function again(why: Why): Why { return { cause: why.cause, change: why.change, detail: why.detail.clone(), via: why.via } }
+
+/// What the changes mean, before anybody asks about a project.
+struct Facts {
+  /// For each project its changes.
+  owned: i64[][] = []
+  settings: Why[] = []
+  packages: Why = {}
+  all: Why = {}
+}
+
+const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
+const packageKeys = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions", "pnpm", "packageManager", "engines", "catalog", "catalogs", "patchedDependencies"]
+
+function factsOf(ws: Workspace, changes: Changes): Facts {
+  let facts: Facts = {}
+  for (const _ of ws.projects) { facts.owned.push([]); facts.settings.push({}) }
+  if (changes.unknown != "") facts.all = { cause: Cause.Unknown, detail: changes.unknown }
+  const plugins = pluginsOf(ws)
+  for (let i = 0; i < changes.list.length; i++) {
+    const { path, kind } = changes.list[i]
+    const owner = ws.owner(path)
+    if (owner >= 0) facts.owned[owner].push(i)
+    const name = nameOf(path)
+    const isTop = name.length == path.length
+    if (isTop && (name == "nx.json" || name == ".gitignore" || name == ".nxignore" || name == "pnpm-workspace.yaml" || name == "lerna.json")) reach(mut facts.all, { cause: Cause.Everything, change: i })
+    if (isTop && locks.includes(name)) reach(mut facts.packages, { cause: Cause.Packages, change: i })
+    if (isTop && name == "package.json") readPackage(changes, i, mut facts)
+    if (isTop && (name == "tsconfig.base.json" || name == "tsconfig.json" && !ws.files.has("tsconfig.base.json"))) readAliases(ws, changes, i, mut facts)
+    if (name == "project.json" || name == "package.json") {
+      const root = folderOf(path)
+      // It was a project, and nobody knows any more who needed it.
+      if (kind == Kind.Deleted && ws.roots.get(root) == null) reach(mut facts.all, { cause: Cause.Everything, change: i, detail: `${root} is no project any more` })
+      else if (owner >= 0 && ws.projects[owner].root == root) reach(mut facts.settings[owner], { cause: Cause.Setting, change: i })
+    } else if (owner >= 0 && isRead(plugins, path)) reach(mut facts.settings[owner], { cause: Cause.Setting, change: i })
+  }
+  return facts
+}
+
+/// The first reason stays.
+function reach(mut place: Why, own why: Why) { if (place.cause == Cause.None) place = why }
+
+function pluginsOf(ws: Workspace): string[] {
+  const plugins = ws.settings.get("plugins")
+  return plugins == null ? [] : plugins.items.map(one => one.type == Type.Text ? one.text : one.textAt("plugin"))
+}
+
+/// The package.json at the top is about packages for everybody, about which folders are projects, and about itself.
+function readPackage(changes: Changes, change: i64, mut facts: Facts) {
+  try {
+    const { path } = changes.list[change]
+    const old = parseJson(changes.before(path))
+    const new_ = parseJson(changes.after(path))
+    if (differ(old, new_, "workspaces")) reach(mut facts.all, { cause: Cause.Everything, change, detail: "workspaces" })
+    for (const key of packageKeys) if (differ(old, new_, key)) reach(mut facts.packages, { cause: Cause.Packages, change, detail: key })
+  } catch { reach(mut facts.all, { cause: Cause.Everything, change }) }
+}
+
+function differ(a: Json, b: Json, key: string): bool {
+  const one = a.get(key)
+  const other = b.get(key)
+  if (one == null || other == null) return a.has(key) != b.has(key)
+  return !same(one, other)
+}
+
+/// The tsconfig at the top is for everybody, but an entry of its `paths` only for the projects that it leads to.
+function readAliases(ws: Workspace, changes: Changes, change: i64, mut facts: Facts) {
+  try {
+    const { path } = changes.list[change]
+    let old = parseJson(changes.before(path))
+    let new_ = parseJson(changes.after(path))
+    const oldPaths = takePaths(mut old)
+    const newPaths = takePaths(mut new_)
+    if (!same(old, new_)) { reach(mut facts.all, { cause: Cause.Everything, change }); return }
+    markAliases(ws, oldPaths, newPaths, change, mut facts)
+    markAliases(ws, newPaths, oldPaths, change, mut facts)
+  } catch { reach(mut facts.all, { cause: Cause.Everything, change }) }
+}
+
+/// Marks where the entries of `one` lead that are not the same in `other`.
+function markAliases(ws: Workspace, one: Json, other: Json, change: i64, mut facts: Facts) {
+  for (let i = 0; i < one.keys.length; i++) {
+    if (!differ(one, other, one.keys[i])) continue
+    for (const target of one.textsAt(one.keys[i])) {
+      const owner = ws.owner(target.startsWith("./") ? target.slice(2, target.length) : target)
+      // It led somewhere that is gone, so nobody knows who went there.
+      if (owner < 0) reach(mut facts.all, { cause: Cause.Everything, change, detail: `paths ${one.keys[i]}` })
+      else reach(mut facts.settings[owner], { cause: Cause.Setting, change, detail: `paths ${one.keys[i]}` })
+    }
+  }
+}
+
+/// The `paths`, which are then gone from `json`.
+function takePaths(mut json: Json): Json {
+  const at = json.place("compilerOptions")
+  if (at < 0) return { type: Type.Object }
+  const inner = json.items[at].place("paths")
+  const paths: Json = inner < 0 ? { type: Type.Object } : copyOf(json.items[at].items[inner])
+  json.items[at].set("paths", { type: Type.Null })
+  return paths
+}
+
+// ---- Projects ----
+
+/// For each project why the changes reach it, the shortest way first.
+export function affectedProjects(ws: Workspace, graph: Graph, changes: Changes): Why[] {
+  const facts = factsOf(ws, changes)
+  let whys = ws.projects.map((_, i) => facts.owned[i].length > 0 ? { cause: Cause.File, change: facts.owned[i][0] } as Why : again(facts.settings[i]))
+  const isAll = again(facts.all.cause != Cause.None ? facts.all : facts.packages)
+  const isAny = changes.list.length > 0
+  const wide = isAny ? openAbout(ws, "") : ""
+  let inputs = Inputs.empty()
+  let shared: Why[] = []
+  for (let i = 0; i < ws.projects.length; i++) {
+    if (whys[i].cause != Cause.None) continue
+    for (let k = 0; k < ws.projects[i].targets.length && isAny; k++) {
+      const place = inputs.of(ws, i, k)
+      sharedUpTo(place, inputs, changes.list, mut shared)
+      if (shared[place].cause != Cause.None) { whys[i] = again(shared[place]); break }
+    }
+    if (whys[i].cause != Cause.None) continue
+    if (isAll.cause != Cause.None) { whys[i] = again(isAll); continue }
+    const open = wide != "" ? wide.clone() : isAny ? openAbout(ws, ws.projects[i].name) : ""
+    if (open != "") whys[i] = { cause: Cause.Unknown, detail: open }
+  }
+  let queue: i64[] = []
+  for (let i = 0; i < whys.length; i++) if (whys[i].cause != Cause.None) queue.push(i)
+  for (let i = 0; i < queue.length; i++) {
+    for (const user of graph.users[queue[i]]) {
+      if (whys[user].cause != Cause.None) continue
+      whys[user] = { cause: Cause.Needs, via: queue[i] }
+      queue.push(user)
+    }
+  }
+  return whys
+}
+
+/// Fills in for each kind of inputs what it says about the changes, as far as `place`.
+function sharedUpTo(place: i64, inputs: Inputs, list: Change[], mut shared: Why[]) {
+  while (shared.length <= place) shared.push(sharedIn(inputs, shared.length, list))
+}
+function sharedIn(inputs: Inputs, place: i64, list: Change[]): Why {
+  if (inputs.all[place].shared.length == 0) return {}
+  for (let i = 0; i < list.length; i++) {
+    const pattern = inputs.all[place].whyShared(list[i].path)
+    if (pattern != null) return { cause: Cause.Shared, change: i, detail: pattern }
+  }
+  return {}
+}
+
+/// What is not known about a project, or with "" about the workspace.
+function openAbout(ws: Workspace, project: string): string {
+  const problem = ws.problems.find(one => one.level == Level.Open && one.project == project)
+  return problem == null ? "" : problem.message.clone()
+}
+
+// ---- Tasks ----
+
+/// Where a kind of input changed: in which projects themselves, and for each project through which one below it.
+export struct Spread { name: string, own: Why[], via: i64[] }
+
+struct Search {
+  facts: Facts
+  inputs: Inputs
+  shared: Why[] = []
+  spreads: Spread[] = []
+
+  /// Whether the files changed that a kind of inputs takes from a project itself.
+  mut within(ws: Workspace, list: Change[], place: i64, project: i64): Why {
+    const { root } = ws.projects[project]
+    for (const at of this.facts.owned[project]) {
+      const path = list[at].path
+      const pattern = this.inputs.all[place].whyOwn(root == "." ? path : path.slice(root.length + 1, path.length))
+      if (pattern != null) return { cause: Cause.File, change: at, detail: pattern }
+    }
+    if (this.facts.settings[project].cause != Cause.None) return again(this.facts.settings[project])
+    sharedUpTo(place, this.inputs, list, mut this.shared)
+    return again(this.shared[place])
+  }
+
+  /// The place of the spread of `^name`. It is made when the first task asks for it.
+  mut spread(ws: Workspace, graph: Graph, list: Change[], name: string): i64 {
+    const old = this.spreads.findIndex(one => one.name == name)
+    if (old != null) return old
+    const at = this.spreads.length
+    // It is there before it is filled, so that names that mean each other come to an end.
+    this.spreads.push({ name: name.clone(), own: ws.projects.map(_ => ({}) as Why), via: ws.projects.map(_ => -1) })
+    let queue: i64[] = []
+    for (let i = 0; i < ws.projects.length; i++) {
+      const place = this.inputs.named(ws, i, name)
+      let why = this.within(ws, list, place, i)
+      if (why.cause == Cause.None && this.inputs.all[place].open != "" && list.length > 0) why = { cause: Cause.Unknown, detail: `input ${this.inputs.all[place].open}` }
+      // `production` can say `^other` itself.
+      for (let k = 0; k < this.inputs.all[place].below.length && why.cause == Cause.None; k++) {
+        const inner = this.inputs.all[place].below[k].name.clone()
+        if (inner != name) why = this.below(ws, graph, list, i, inner)
+      }
+      if (why.cause == Cause.None) continue
+      this.spreads[at].own[i] = why
+      queue.push(i)
+    }
+    for (let i = 0; i < queue.length; i++) {
+      for (const user of graph.users[queue[i]]) {
+        if (this.spreads[at].via[user] >= 0) continue
+        this.spreads[at].via[user] = queue[i]
+        if (this.spreads[at].own[user].cause == Cause.None) queue.push(user)
+      }
+    }
+    return at
+  }
+
+  /// Whether `^name` changed for a project.
+  mut below(ws: Workspace, graph: Graph, list: Change[], project: i64, name: string): Why {
+    const at = this.spread(ws, graph, list, name)
+    const via = this.spreads[at].via[project]
+    return via < 0 ? {} : { cause: Cause.Needs, via, detail: name.clone() }
+  }
+
+  mut task(ws: Workspace, graph: Graph, list: Change[], project: i64, target: i64): Why {
+    const place = this.inputs.of(ws, project, target)
+    const why = this.within(ws, list, place, project)
+    if (why.cause != Cause.None) return why
+    for (let i = 0; i < this.inputs.all[place].below.length; i++) {
+      const name = this.inputs.all[place].below[i].name.clone()
+      if (this.inputs.all[place].below[i].patterns.length == 0) {
+        const below = this.below(ws, graph, list, project, name)
+        if (below.cause != Cause.None) return below
+        continue
+      }
+      const at = this.spread(ws, graph, list, name)
+      const { patterns } = this.inputs.all[place].below[i]
+      for (let other = 0; other < ws.projects.length; other++) {
+        if (this.spreads[at].own[other].cause == Cause.None || !fitsProject(patterns, ws.projects[other].name, ws.projects[other].root, ws.projects[other].tags)) continue
+        return { cause: Cause.Needs, via: other, detail: name }
+      }
+    }
+    if (this.facts.packages.cause != Cause.None && !this.inputs.all[place].alone) return again(this.facts.packages)
+    if (this.facts.all.cause != Cause.None) return again(this.facts.all)
+    if (list.length > 0 && this.inputs.all[place].open != "") return { cause: Cause.Unknown, detail: `input ${this.inputs.all[place].open}` }
+    return {}
+  }
+}
+
+/// `whys` has one for each task. A task that is reached through a project below finds the way in the spread of that name.
+export struct Reached { whys: Why[], spreads: Spread[] }
+
+/// For each task why the changes reach it. Those that only come before others are looked at as well, since what they write can
+/// be an input.
+export function affectedTasks(ws: Workspace, graph: Graph, tasks: Tasks, changes: Changes): Reached {
+  let search: Search = { facts: factsOf(ws, changes), inputs: Inputs.empty() }
+  const isAny = changes.list.length > 0
+  const wide = isAny ? openAbout(ws, "") : ""
+  const whys: Why[] = []
+  for (const task of tasks.list) {
+    let why = search.task(ws, graph, changes.list, task.project, task.target)
+    const open = why.cause != Cause.None || !isAny ? "" : wide != "" ? wide.clone() : openAbout(ws, ws.projects[task.project].name)
+    if (open != "") why = { cause: Cause.Unknown, detail: open }
+    whys.push(why)
+  }
+  // From each task to those that read what it writes.
+  const readers: i64[][] = tasks.list.map(_ => [])
+  let queue: i64[] = []
+  for (let i = 0; i < tasks.list.length; i++) {
+    for (const need of tasks.list[i].needs) if (need.reads) readers[need.to].push(i)
+    if (whys[i].cause != Cause.None) queue.push(i)
+  }
+  for (let i = 0; i < queue.length; i++) {
+    for (const reader of readers[queue[i]]) {
+      if (whys[reader].cause != Cause.None) continue
+      whys[reader] = { cause: Cause.Output, via: queue[i] }
+      queue.push(reader)
+    }
+  }
+  return { whys, spreads: search.spreads }
+}
+
+/// The tasks that have to run: those that were asked for and reached, and all that come before them.
+export function toRun(tasks: Tasks, whys: Why[]): bool[] {
+  const runs = tasks.list.map((task, i) => task.wanted && whys[i].cause != Cause.None)
+  let queue: i64[] = []
+  for (let i = 0; i < runs.length; i++) if (runs[i]) queue.push(i)
+  for (let i = 0; i < queue.length; i++) {
+    for (const need of tasks.list[queue[i]].needs) if (!runs[need.to]) { runs[need.to] = true; queue.push(need.to) }
+  }
+  return runs
+}
