@@ -51,7 +51,7 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 | Fewer instructions, and yet slower, or the other way round: one that waits for memory counts as much as any other | `benchmarks/instructions.py` also estimates cycles, with what misses a cache |
 | Two measurements at once | One at a time on a computer, with a lock if several people or agents work there |
 | `--collect waste` said 1 needless copy where 6.2 GB were copied: a slice is not a "whole copy" | Look at `allocated_bytes` and `copied_bytes` in `--collect memory` too |
-| A map with whole numbers as keys took 1.3 to 4 times as many instructions in 1 of 12 runs, with the same build: the random numbers of its hashes are others in each run | Put the same fixed numbers into `findSecrets` of both builds |
+| A map with whole numbers in a row as keys takes at least 1.3 times as many instructions in 2.5 to 9 % of the runs, at worst 31 times, with the same build: the random numbers of its hashes are others in each run | Put the same fixed numbers into `findSecrets` of both builds |
 | Peak memory looked the same with one thread, and was 25 MB more with ten | Compare with ten threads and a large input before you believe a gain |
 | All tests were green and the first version was wrong or slower for constant and very short texts | Try worst cases by hand after each gain, before you push |
 | Three editors "scrolled" with 60 of 60 answers, and none had moved: a cursor that blinks makes new pictures too | Look at the last picture of each program. Count only pictures whose text changed |
