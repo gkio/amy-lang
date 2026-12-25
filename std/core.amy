@@ -353,8 +353,9 @@ export struct Map<K, V> {
   _places: Ptr<u32>
   /// The number of places, which is a power of two, less one. 0 if there is no memory yet.
   _mask: i64
-  /// Which entries were deleted, as far as any were.
-  _deleted: bool[]
+  /// Which entries were deleted, as far as any were: 0 for one that is left. Behind `_gone`, the first and the last of some
+  /// deleted ones in a row say how many these are, so that a loop passes them in one step. Others say anything but 0.
+  _deleted: u32[]
 
   static new(): Map<K, V> {
     return { size: 0, _entries: null, _used: 0, _gone: 0, _places: null, _mask: 0, _deleted: [] };
@@ -416,14 +417,35 @@ export struct Map<K, V> {
       const position = this._position(at);
       __drop(this._entries[position]);
       this._places[at] = (~this._mask) as u32;
-      while (this._deleted.length < this._used) this._deleted.push(false);
-      this._deleted[position] = true;
-      if (position == this._gone) this._gone = this._next(position + 1) as u32;
+      this._mark(position);
     }
     this.size -= 1;
     // Otherwise a loop over few entries would have to pass many deleted ones.
     if (this.size * 4 < this._used) this._rebuild();
     return true;
+  }
+
+  /// Writes down that an entry was deleted, and joins it with deleted ones next to it.
+  mut _mark(position: i64) {
+    // One more than there are, so that there is always one behind it.
+    while (this._deleted.length <= this._used) this._deleted.push(0);
+    unsafe {
+      const row = __address(this._deleted[position]);
+      if (position == this._gone) {
+        // After a row there is one that is left. As a loop, the processor can guess that and need not wait for the number.
+        let next = 1;
+        while (row[next] != 0) next += row[next];
+        row[0] = 1;
+        this._gone += next as u32;
+        return;
+      }
+      const before = row[-1];
+      const after = row[1];
+      const all = before + 1 + after;
+      row[0] = all;
+      row[-(before as i64)] = all;
+      row[after] = all;
+    }
   }
 
   mut clear() {
@@ -488,9 +510,9 @@ export struct Map<K, V> {
   /// The first entry from `i` on that was not deleted.
   _next(i: i64): i64 {
     let at = i;
-    while (at < this._deleted.length && this._deleted[at]) {
+    while (at < this._deleted.length && this._deleted[at] != 0) {
       if (at < this._gone) return this._gone;
-      at++;
+      at += this._deleted[at];
     }
     return at;
   }
