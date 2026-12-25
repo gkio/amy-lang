@@ -1,7 +1,7 @@
 # The library
 
 [Everywhere](#everywhere) · [Arrays](#arrays) · [Text](#text) · [Maps](#maps) · [JSON](#json) · [`"fs"`](#fs) ·
-[`"process"`](#process) · [`"log"`](#log) · [`"math"`](#math) · [`"clock"`](#clock) · [`"terminal"`](#terminal) ·
+[`"process"`](#process) · [`"log"`](#log) · [`"math"`](#math) · [`"bits"`](#bits) · [`"clock"`](#clock) · [`"terminal"`](#terminal) ·
 [`"audio"`](#audio) · [`"ui"`](ui.md) · [Other modules](#other-modules) · [Not there](#not-there)
 
 This is all there is. A name in quotes is a module: `import { readFile } from "fs"`. What `throws` needs a `try`.
@@ -134,6 +134,13 @@ For integers use `?:`, as in `a < b ? a : b`. To get one: `floor(x) as i64`. Who
 `checkedMul` return `null` instead, `saturatingAdd`, `saturatingSub` and `saturatingMul` the largest or smallest number. Bits: `countOnes()`,
 `rotateLeft(places)`, `rotateRight(places)`, and on a `u64` `trailingZeros()`: the position of the lowest bit that is 1, or 64 for 0.
 To visit only the bits that are 1: `while (mask != 0) { use(mask.trailingZeros()); mask &= mask - 1 }`.
+
+## `"bits"`
+
+`new Bits<u64[]>(limit)` is a set of whole numbers from 0 up to `limit`, with a bit for each; `new Bits<u64[4]>(256)` is the same in place, without
+memory of its own. `add(n)`, `delete(n)`, `has(n)`, `count()`, `clear()`, `values()` (a generator, smallest first), and in place `unionWith(other)`,
+`intersectWith(other)`, `differenceWith(other)`. For a million flags, against a `bool[]`: an eighth of the memory, counting and combining about 100 times as fast, going
+through the set ones 24 times if one of 1,000 is, but slower if half of them are. For up to 64, a `u64` is enough.
 
 ## `"clock"`
 

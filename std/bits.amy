@@ -1,0 +1,87 @@
+//! Sets of whole numbers below a limit, with one bit for each of them: a million in 125 KB.
+//!
+//!     let found = new Bits<u64[]>(clips.length);     // as long as it has to be
+//!     let digits = new Bits<u64[4]>(256);            // in place, without memory of its own
+//!
+//! A bit costs an eighth of a `bool`, and 64 of them are looked at in one step. So going through the few numbers of a large
+//! set, counting them, and combining two sets is much faster than with a `bool[]`. For up to 64, a `u64` does the same.
+
+/// The numbers from 0 up to a limit that were added. `W` is where the bits are.
+export struct Bits<W> {
+  /// The bits from `_limit` on are always 0.
+  _words: W
+  _limit: i64
+
+  static new(limit: i64): Bits<W> {
+    unsafe {
+      let words: W = __zero();
+      if (limit < 0) panic("a set of bits cannot have a negative limit");
+      // Only a `u64[]` has something to free. An array of a fixed length has all of its words already.
+      const growing = __address(words) as Ptr<u64[]>;
+      if (__needsDrop<W>()) makeRoom(mut growing[0], (limit + 63) / 64);
+      else if (words.length * 64 < limit) panic(`${words.length} words have no room for ${limit} bits`);
+      return { _words: words, _limit: limit };
+    }
+  }
+
+  has(number: i64): bool {
+    this._check(number);
+    return (this._words[number >> 6] >> (number & 63) as u64 & 1) != 0;
+  }
+
+  mut add(number: i64) {
+    this._check(number);
+    this._words[number >> 6] |= 1 as u64 << (number & 63) as u64;
+  }
+
+  mut delete(number: i64) {
+    this._check(number);
+    this._words[number >> 6] &= ~(1 as u64 << (number & 63) as u64);
+  }
+
+  mut clear() { for (let i = 0; i < this._words.length; i++) this._words[i] = 0; }
+
+  /// How many numbers there are.
+  count(): i64 {
+    let count = 0;
+    for (let i = 0; i < this._words.length; i++) count += this._words[i].countOnes();
+    return count;
+  }
+
+  /// All numbers, from the smallest to the largest.
+  *values(): Generator<i64> {
+    for (let i = 0; i < this._words.length; i++) {
+      for (let word = this._words[i]; word != 0; word &= word - 1) yield i * 64 + word.trailingZeros();
+    }
+  }
+
+  /// Adds all numbers of the other set, which needs the same limit.
+  mut unionWith(other: Bits<W>) {
+    this._compare(other);
+    for (let i = 0; i < this._words.length; i++) this._words[i] |= other._words[i];
+  }
+
+  /// Keeps only the numbers that the other set has too.
+  mut intersectWith(other: Bits<W>) {
+    this._compare(other);
+    for (let i = 0; i < this._words.length; i++) this._words[i] &= other._words[i];
+  }
+
+  /// Deletes all numbers that the other set has.
+  mut differenceWith(other: Bits<W>) {
+    this._compare(other);
+    for (let i = 0; i < this._words.length; i++) this._words[i] &= ~other._words[i];
+  }
+
+  _check(number: i64) { if (number as u64 >= this._limit as u64) refuse(number, this._limit); }
+  _compare(other: Bits<W>) {
+    if (this._limit != other._limit || this._words.length != other._words.length) panic(`one set has a limit of ${this._limit} bits, the other ${other._limit}`);
+  }
+}
+
+function refuse(number: i64, limit: i64): never { panic(`${number} is not below the limit of ${limit} bits`); }
+
+function makeRoom(mut words: u64[], count: i64) {
+  words = Array.withRoom(count);
+  for (let i = 0; i < count; i++) words.push(0);
+}

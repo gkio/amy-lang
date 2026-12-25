@@ -1,0 +1,4 @@
+import { Bits } from "bits"
+//! 65 is not below the limit of 65 bits
+const bits = new Bits<u64[]>(65)
+print(bits.has(65))

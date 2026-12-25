@@ -1,0 +1,66 @@
+// Sets of bits do the same as an array of `bool`, whatever the limit, and wherever the words are.
+import { Bits } from "bits"
+
+struct Random {
+  seed: u64
+  mut below(n: i64): i64 {
+    this.seed ^= this.seed << 13
+    this.seed ^= this.seed >> 7
+    this.seed ^= this.seed << 17
+    return ((this.seed >> 1) as i64) % n
+  }
+}
+
+function numbers(flags: bool[]): i64[] {
+  const found: i64[] = []
+  for (let i = 0; i < flags.length; i++) if (flags[i]) found.push(i)
+  return found
+}
+
+function check<W>(limit: i64) {
+  let bits = new Bits<W>(limit)
+  let other = new Bits<W>(limit)
+  let flags: bool[] = []
+  let others: bool[] = []
+  for (let i = 0; i < limit; i++) { flags.push(false); others.push(false) }
+  let random: Random = { seed: 88172645463325252 }
+  let wrong = 0
+  for (let step = 0; step < 2000 && limit > 0; step++) {
+    const at = random.below(limit)
+    switch (random.below(8)) {
+      case 0: case 1: bits.add(at); flags[at] = true; break
+      case 2: bits.delete(at); flags[at] = false; break
+      case 3: case 4: other.add(at); others[at] = true; break
+      case 5: if (step % 5 == 0) { bits.unionWith(other); for (let i = 0; i < limit; i++) flags[i] = flags[i] || others[i] } break
+      case 6: if (step % 5 == 0) { bits.intersectWith(other); for (let i = 0; i < limit; i++) flags[i] = flags[i] && others[i] } break
+      case 7: if (step % 5 == 0) { bits.differenceWith(other); for (let i = 0; i < limit; i++) flags[i] = flags[i] && !others[i] } break
+    }
+    if (step % 700 == 699) { other.clear(); for (let i = 0; i < limit; i++) others[i] = false }
+    const wanted = numbers(flags)
+    if (bits.has(at) != flags[at] || bits.count() != wanted.length || bits.values().toArray() != wanted) wrong++
+  }
+  print(`${limit}: ${wrong} wrong, ${bits.count() <= limit}`)
+}
+
+for (const limit of [0, 1, 63, 64, 65, 200]) check<u64[]>(limit)
+//= 0: 0 wrong, true
+//= 1: 0 wrong, true
+//= 63: 0 wrong, true
+//= 64: 0 wrong, true
+//= 65: 0 wrong, true
+//= 200: 0 wrong, true
+for (const limit of [0, 1, 63, 64]) check<u64[1]>(limit)
+//= 0: 0 wrong, true
+//= 1: 0 wrong, true
+//= 63: 0 wrong, true
+//= 64: 0 wrong, true
+check<u64[4]>(200)
+//= 200: 0 wrong, true
+
+// All bits of the last word, and a loop that ends early.
+const all = new Bits<u64[]>(130)
+for (let i = 0; i < 130; i++) all.add(i)
+print(all.count())
+//= 130
+for (const n of all.values()) if (n > 127) { print(n); break }
+//= 128

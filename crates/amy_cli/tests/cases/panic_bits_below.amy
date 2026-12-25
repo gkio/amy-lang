@@ -1,0 +1,4 @@
+import { Bits } from "bits"
+//! -1 is not below the limit of 100 bits
+let bits = new Bits<u64[2]>(100)
+bits.add(-1)
