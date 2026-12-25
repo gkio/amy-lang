@@ -24,7 +24,7 @@ export function asksOf(path: string, text: string): Ask[] {
 }
 
 /// A CSS module: its classes are only its own.
-export function isScoped(path: string): bool { return path.endsWith(".module.css") }
+export function isScoped(path: string): bool { return path.endsWith(".module.css") || path.endsWith(".module.scss") }
 
 export struct Sheet {
   text: string

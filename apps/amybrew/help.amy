@@ -10,6 +10,11 @@ const KINDS = "--formula, --cask|only formulae, or only casks"
 const DRY = "-n, --dry-run|only say what would be done"
 const PLACES = "--appdir=, --fontdir= ...|put apps, fonts and so on somewhere else"
 const ASK = "-y, --yes, --no-ask|do not ask"
+const ADOPTS = "--adopt|casks: take over an app that is there already"
+const WITHOUT = "--skip-cask-deps|casks: without what they need"
+const CHECKED = "--require-sha|casks: only with a known checksum"
+const SILENT = "--no-binaries|casks: no commands for the shell"
+const LANGUAGE = "--language=|casks: in this language"
 const BOTTLE = "--force-bottle|a bottle also where it may not fit"
 const TIMES = "--display-times|say how long each of them took"
 const TELLS = "-v, --verbose, -d, --debug|say what took how long"
@@ -28,12 +33,12 @@ const LESS = "--skip-recommended|without what is only recommended"
 
 function commands(): Command[] {
   return [
-    { names: ["install"], after: "NAME ...", does: "install formulae and casks", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", "--adopt|casks: take over an app that is there already", "--skip-cask-deps|casks: without what they need", "--require-sha|casks: only with a known checksum", "--no-binaries|casks: no commands for the shell", PLACES, "--language=|casks: in this language",
+    { names: ["install"], after: "NAME ...", does: "install formulae and casks", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", ADOPTS, WITHOUT, CHECKED, SILENT, PLACES, LANGUAGE,
       "--only-dependencies|formulae: only what they need", "--ignore-dependencies|formulae: without what they need", "--include-test|formulae: also what their tests need", "--as-dependency|they go when nothing needs them any more", "--skip-link|formulae: only in their own folder", "--skip-post-install|formulae: without the last steps", "--overwrite|formulae: replace files that are in the way",
       SOURCE, "--HEAD|formulae: made from the newest source", "--fetch-HEAD|formulae: if that is there already, ask whether there is something newer", SHELL, "-g, --git|formulae: with -i, the source in a Git repository", KEEPS, DEBUGS, "--build-bottle|formulae: make them so that they could become a bottle", "--cc=|formulae: with this compiler, such as gcc-15 or llvm_clang", BOTTLE, TIMES, TELLS] },
     { names: ["uninstall", "remove", "rm", "zap"], after: "NAME ...", does: "remove them, and what only they needed", flags: [KINDS, DRY, "-f, --force|all versions, and casks although something is missing", "--ignore-dependencies|although something else needs it", "--zap|casks: their settings and caches too"] },
-    { names: ["reinstall"], after: "NAME ...", does: "install them again", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", "--zap|casks: remove everything that they have made before", SOURCE, SHELL, "-g, --git|formulae: with -i, the source in a Git repository", KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
-    { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, ASK, GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, HOLES, "--no-quit|casks: leave apps open", "--overwrite|formulae: replace files that are in the way", "--fetch-HEAD|formulae: ask whether there is something newer than what was made from the newest source", SOURCE, SHELL, KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
+    { names: ["reinstall"], after: "NAME ...", does: "install them again", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", "--zap|casks: remove everything that they have made before", ADOPTS, WITHOUT, CHECKED, SILENT, PLACES, LANGUAGE, SOURCE, SHELL, "-g, --git|formulae: with -i, the source in a Git repository", KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
+    { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, ASK, GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, HOLES, "--no-quit|casks: leave apps open", WITHOUT, CHECKED, SILENT, PLACES, LANGUAGE, "--overwrite|formulae: replace files that are in the way", "--fetch-HEAD|formulae: ask whether there is something newer than what was made from the newest source", SOURCE, SHELL, KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
     { names: ["update"], after: "", does: "load the newest list of packages", flags: ["-f, --force, --auto-update|the same: it always looks whether there is something new"] },
     { names: ["tap"], after: "[USER/REPO [URL]]", does: "take packages from another place, or say from which ones", flags: ["--custom-remote|let a tap come from another URL", "--repair|link the pages and completions of all taps again"] },
     { names: ["tap-info"], after: "[USER/REPO ...]", does: "what is in a tap", flags: ["--installed|about all of them", "--json|for programs"] },

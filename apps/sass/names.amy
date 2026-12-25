@@ -1,0 +1,12 @@
+//! What the file can be called that `@use "a/b"` means, from the folder of who says it. Pure.
+
+/// In the order in which they are looked for. Nothing for a module of Sass itself.
+export function namesOf(spec: string): string[] {
+  if (spec.startsWith("sass:")) return []
+  let slash = spec.length
+  while (slash > 0 && spec[slash - 1] != "/") slash--
+  const folder = spec.slice(0, slash)
+  const name = spec.slice(slash, spec.length)
+  if (name.endsWith(".scss") || name.endsWith(".css")) return [spec.clone(), `${folder}_${name}`]
+  return [`${folder}_${name}.scss`, `${spec}.scss`, `${spec}.css`, `${spec}/_index.scss`, `${spec}/index.scss`]
+}

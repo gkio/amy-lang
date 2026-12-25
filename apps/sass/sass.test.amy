@@ -1,0 +1,55 @@
+import { test } from "test"
+import { Compiled, SassFile, compile } from "./compile"
+import { namesOf } from "./names"
+import { parse } from "./parse"
+
+/// Compiles the first of these texts. The names of the others are what it uses.
+function run(texts: string[], names: string[] = []): Compiled {
+  const files: SassFile[] = []
+  for (const text of texts) {
+    const sheet = parse(text.clone())
+    const targets = sheet.needs.map(need => (names.indexOf(need.spec) ?? -2) + 1)
+    files.push({ sheet, targets })
+  }
+  return compile(files, 0)
+}
+/// The CSS on one line, or what is wrong and where.
+function css(texts: string[], names: string[] = []): string {
+  const made = run(texts, names)
+  if (made.problem != "") return `${made.file}:${made.at} ${made.problem}`
+  return made.css.replaceAll("\n", " ").trim().clone()
+}
+
+test("rules are flat, in the order of the text, and only there if they have something in them", t => {
+  t.is(css([".a { x: 1; &:hover, .b & { y: 2 } > .c { .d { z: 3 } } // no\n w: 4 }"]), ".a { x: 1; } .a:hover, .b .a { y: 2; } .a > .c .d { z: 3; } .a { w: 4; }")
+  t.is(css([".a, .b { & + & { x: 1 } &-c { y: 2 } :not(&) { z: 3 } }"]), ".a + .a, .a + .b, .b + .a, .b + .b { x: 1; } .a-c, .b-c { y: 2; } :not(.a, .b) { z: 3; }")
+  t.is(css([".a { @media (width > 1px) { x: 1; .b { y: 2 } } font: { size: 1px; weight: bold } }"]), "@media (width > 1px) { .a { x: 1; } .a .b { y: 2; } } .a { font-size: 1px; font-weight: bold; }")
+  t.is(css(["@layer base {} @keyframes turn { from { top: 0 } 50% { top: 1px } } @font-face { src: url(a;b//c) }"]), "@layer base { } @keyframes turn { from { top: 0; } 50% { top: 1px; } } @font-face { src: url(a;b//c); }")
+})
+
+test("values are calculated, and what is CSS stays as it is", t => {
+  t.is(css(["$a: 4px; .a { b: $a * 2 + 1; c: -$a; d: 1in + 96px; e: 10px -$a; f: 10px - $a; g: 7 % 3; h: 0.1 + 0.2 }"]), ".a { b: 9px; c: -4px; d: 2in; e: 6px; f: 6px; g: 1; h: 0.3; }")
+  t.is(css(["$a: 4px; .a { font: 12px/16px $a; b: calc(100% - #{$a}); c: calc($a + 1em); d: a-$a; e: null; --f: $a #{$a} {} }"]), ".a { font: 12px/16px 4px; b: calc(100% - 4px); c: calc(4px + 1em); d: a- 4px; --f: $a 4px {}; }")
+  t.is(css(["$m: (a: 1, b: 2 3); @each $k, $v in $m { .#{$k} { x: $v; y: map-get($m, a) == $v } } @for $i from 1 through 2 { .n#{$i} { z: $i } }"]), ".a { x: 1; y: true; } .b { x: 2 3; y: false; } .n1 { z: 1; } .n2 { z: 2; }")
+  t.is(css(["@function twice($x) { @if $x > 9 { @return none } @else if $x == 1 { @return one } @return $x * 2 } .a { b: twice(1) twice(2) twice($x: 10); c: rgba(#fff, .5) }"]), ".a { b: one 4 none; c: rgba(255, 255, 255, 0.5); }")
+})
+
+test("a mixin sees its own file, and its content the one that it stands in", t => {
+  const tools = "$size: 1px !default; $-own: 'x'; @mixin box($a, $b: $a * 2, $rest...) { a: $a $b $rest $size $-own; &:hover { @content } }"
+  t.is(css(["@use 'tools' with ($size: 5px); $size: 9px; .a { @include tools.box(1px) { c: $size } }", tools], ["tools"]), ".a { a: 1px 2px 5px \"x\"; } .a:hover { c: 9px; }")
+  t.is(css(["@use 'index' as *; .a { @include box(1px, $b: 3px); d: $size }", "@forward 'tools'", tools], ["index", "tools"]), ".a { a: 1px 3px 1px \"x\"; d: 1px; }")
+  t.is(css(["@use 'a'; @use 'b'; .c { x: 1 }", "@use 'b'; .a { x: 1 }", ".b { x: 1 }"], ["a", "b"]), ".b { x: 1; } .a { x: 1; } .c { x: 1; }")
+  t.is(namesOf("../a/b").join(" "), "../a/_b.scss ../a/b.scss ../a/b.css ../a/b/_index.scss ../a/b/index.scss")
+})
+
+test("what is wrong or not supported is said, with its place", t => {
+  t.is(css([".a { b: $c }"]), "0:8 there is no variable $c")
+  t.is(css(["@use 'a'; .b { @include a.c }", "@mixin c { d: 1px + 1em }"], ["a"]), "1:18 the units of 1px + 1em do not fit together")
+  t.is(css([".a { b: 1 "]), "0:3 this `{` is never closed")
+  t.is(css(["@use 'gone'"]), "0:6 cannot find gone")
+  t.is(css(["@use 'b'", "@use 'c'", "@forward 'b'"], ["b", "c"]), "2:10 b uses this file, so neither can be first")
+  t.is(css(["@mixin a { @include a } .b { @include a }"]), "0:20 a calls itself without an end")
+  t.is(css(["$a: 10px; .a { b: $a / 2 }"]).slice(0, 36), "0:21 `/` may or may not divide here;")
+  t.is(css([".a { @extend .b }"]).slice(0, 28), "0:5 @extend is not supported")
+  t.is(css([".a { color: darken(red, 1%) }"]), "0:12 the function darken() is not supported yet")
+})

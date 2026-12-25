@@ -1,0 +1,1128 @@
+//! Makes a `Sheet` of a text. Pure, and one pass: `end` looks for the end of a statement, since only that tells a rule from a
+//! property, and `isRaw` finds the values that have no Sass in them. Nearly all are like that, and they stay a piece of the text.
+
+import { BRACKETS, COMMA, DEFAULT, GLOBAL, Kind, LITERAL, Need, Node, PLAIN, REST, SLASH, Sheet, THROUGH } from "./sheet"
+
+/// How deep blocks and values can contain each other.
+const DEEPEST = 200
+
+/// What a template can have besides text and `#{}`: nothing, `$name` and calls as in `calc()`, or values as in `(width: $a + 1)`.
+enum Mode { Text, Sums, Query }
+
+struct Parser {
+  sheet: Sheet
+  at: i64 = 0
+  depth: i64 = 0
+  /// Values end here at the latest.
+  limit: i64 = 0
+  /// What `end` has found: the first colon, or -1, and whether there is neither `#{}` nor a comment.
+  colon: i64 = -1
+  plain: bool = true
+}
+
+export function parse(own text: string): Sheet {
+  let parser: Parser = { sheet: { text } }
+  if (parser.sheet.text.length > 0xffffffff) {
+    parser.fail("this file is too long", 0)
+    return parser.sheet
+  }
+  parser.sheet.nodes.reserve(parser.sheet.text.length / 14)
+  parser.sheet.nodes.push({ kind: Kind.Nothing })
+  if (parser.sheet.text.startsWith("\u{feff}")) parser.at = 3
+  const first = parser.statements()
+  if (parser.sheet.problem == "" && parser.at < parser.sheet.text.length) parser.fail("this `}` closes nothing", parser.at)
+  parser.sheet.first = first
+  let { sheet } = parser
+  return sheet
+}
+
+extend Parser {
+  mut fail(message: string, at: i64): void {
+    if (this.sheet.problem != "") return
+    this.sheet.problem = message.clone()
+    this.sheet.at = at
+  }
+  isFine(): bool { return this.sheet.problem == "" }
+
+  mut add(kind: Kind, start: i64, end: i64, child: i64 = 0, flags: u8 = 0): i64 {
+    this.sheet.nodes.push({ kind, flags, start: start as u32, end: end as u32, child: child as u32 })
+    return this.sheet.nodes.length - 1
+  }
+  /// Puts `next` behind `last` and everything that follows it.
+  mut chain(last: i64, next: i64): void {
+    let at = last
+    while (this.sheet.nodes[at].next != 0) at = this.sheet.nodes[at].next as i64
+    this.sheet.nodes[at].next = next as u32
+  }
+
+  byte(at: i64): u8 { return at < this.sheet.text.length ? this.sheet.text[at] : 0 }
+  begins(at: i64, word: string): bool {
+    return at + word.length <= this.sheet.text.length && this.sheet.text.slice(at, at + word.length) == word
+  }
+
+  // ---- finding ends ----
+
+  /// Behind spaces and comments.
+  skip(from: i64): i64 {
+    let i = from
+    while (i < this.sheet.text.length) {
+      const byte = this.sheet.text[i]
+      if (byte <= " ") i++
+      else if (byte == "/" && this.byte(i + 1) == "/") i = this.sheet.text.indexOf("\n", i) ?? this.sheet.text.length
+      else if (byte == "/" && this.byte(i + 1) == "*") i = this.comment(i)
+      else break
+    }
+    return i
+  }
+  comment(at: i64): i64 { return (this.sheet.text.indexOf("*/", at + 2) ?? this.sheet.text.length - 2) + 2 }
+
+  /// Behind a text in quotes. `#{}` in it can have quotes of its own.
+  quoted(at: i64): i64 {
+    const quote = this.byte(at)
+    let i = at + 1
+    while (i < this.sheet.text.length && this.sheet.text[i] != quote) {
+      if (this.sheet.text[i] == "\\") i += 2
+      else if (this.sheet.text[i] == "#" && this.byte(i + 1) == "{") i = this.closing(i + 1)
+      else i++
+    }
+    return i + 1
+  }
+
+  /// Behind the bracket that closes the one at `at`.
+  closing(at: i64): i64 {
+    let depth = 0
+    let i = at
+    while (i < this.sheet.text.length) {
+      const byte = this.sheet.text[i]
+      if (byte == "\"" || byte == "'") { i = this.quoted(i); continue }
+      if (byte == "\\") { i += 2; continue }
+      if (byte == "/" && (this.byte(i + 1) == "*" || this.byte(i + 1) == "/" && this.byte(i - 1) != ":")) { i = this.skip(i); continue }
+      if (byte == "(" || byte == "[" || byte == "{") depth++
+      if (byte == ")" || byte == "]" || byte == "}") depth--
+      i++
+      if (depth == 0) return i
+    }
+    return i
+  }
+
+  /// Behind the parenthesis of a `url(` whose content has no quotes: it can be anything, such as `data:…;base64,//`.
+  address(at: i64): i64 {
+    let i = at
+    while (i < this.sheet.text.length && this.sheet.text[i] != ")") i = this.sheet.text[i] == "#" && this.byte(i + 1) == "{" ? this.closing(i + 1) : i + 1
+    return i + 1
+  }
+  isAddress(at: i64): bool {
+    if (at < 3 || (this.byte(at - 1) | 32) != "l" || (this.byte(at - 2) | 32) != "r" || (this.byte(at - 3) | 32) != "u") return false
+    const next = this.byte(this.space(at + 1))
+    return next != "\"" && next != "'"
+  }
+  space(at: i64): i64 {
+    let i = at
+    while (i < this.sheet.text.length && this.sheet.text[i] <= " ") i++
+    return i
+  }
+
+  /// Where the statement at `from` ends: at its `{`, `;` or `}`, or with the text.
+  mut end(from: i64): i64 {
+    this.colon = -1
+    this.plain = true
+    let depth = 0
+    let i = from
+    const length = this.sheet.text.length
+    while (i < length) {
+      const byte = this.sheet.text[i]
+      if (byte >= "a" && byte <= "z" || byte == " " || byte == "-") { i++; continue }
+      switch (byte) {
+        case "\"": case "'": {
+          const end = this.quoted(i)
+          if (end <= length && this.sheet.text.slice(i, end).includes("#{")) this.plain = false
+          i = end
+          continue
+        }
+        case "#": {
+          if (this.byte(i + 1) == "{") {
+            this.plain = false
+            i = this.closing(i + 1)
+            continue
+          }
+        }
+        case "/": {
+          if (this.byte(i + 1) == "/" || this.byte(i + 1) == "*") {
+            this.plain = false
+            i = this.skip(i)
+            continue
+          }
+        }
+        case "\\": i++
+        case ":": if (depth == 0 && this.colon < 0) this.colon = i
+        case "(": {
+          if (this.isAddress(i)) {
+            const end = this.address(i)
+            if (end <= length && this.sheet.text.slice(i, end).includes("#{")) this.plain = false
+            i = end
+            continue
+          }
+          depth++
+        }
+        case "[": depth++
+        case ")": case "]": depth--
+        case "{": case "}": return i
+        case ";": if (depth <= 0) return i
+        default: {}
+      }
+      i++
+    }
+    return length
+  }
+
+  /// Without spaces at the end.
+  trimmed(from: i64, to: i64): i64 {
+    let i = to
+    while (i > from && this.sheet.text[i - 1] <= " ") i--
+    return i
+  }
+
+  // ---- statements ----
+
+  /// All up to the end of the block, or of the text. Returns the first one.
+  mut statements(): i64 {
+    let first = 0
+    let last = 0
+    while (this.isFine()) {
+      const from = this.at
+      while (this.at < this.sheet.text.length) {
+        const byte = this.sheet.text[this.at]
+        if (byte <= " " || byte == ";") this.at++
+        else if (byte == "/" && (this.byte(this.at + 1) == "/" || this.byte(this.at + 1) == "*" && this.byte(this.at + 2) != "!")) this.at = this.skip(this.at)
+        else break
+      }
+      if (this.at >= this.sheet.text.length || this.sheet.text[this.at] == "}") break
+      const node = this.statement()
+      if (node == 0) continue
+      if (first == 0) first = node
+      else this.sheet.nodes[last].next = node as u32
+      last = node
+    }
+    return first
+  }
+
+  /// The statements between `{` and `}`.
+  mut block(): i64 {
+    const open = this.at
+    this.depth++
+    if (this.depth > DEEPEST) this.fail("there are too many blocks inside of each other", open)
+    this.at++
+    const first = this.statements()
+    if (this.byte(this.at) == "}") this.at++
+    else this.fail("this `{` is never closed", open)
+    this.depth--
+    return first
+  }
+
+  mut statement(): i64 {
+    const start = this.at
+    const byte = this.sheet.text[start]
+    if (byte == "@") return this.directive()
+    if (byte == "/" && this.byte(start + 1) == "*") {
+      this.at = this.comment(start)
+      return this.add(Kind.Comment, start, this.at)
+    }
+    if (byte == "$" || this.isSpaced(start)) return this.variable(start)
+    const end = this.end(start)
+    const colon = this.colon
+    const plain = this.plain
+    if (byte == "-" && this.byte(start + 1) == "-" && colon > 0) return this.custom(start, colon)
+    if (this.byte(end) == "{") {
+      const isPrefix = colon > start && (colon + 1 == end || this.sheet.text[colon + 1] <= " ") && isLetter(byte)
+      if (isPrefix && plain && this.trimmed(colon + 1, end) > colon + 1) return this.valueAndMore(start, colon, end)
+      const to = this.trimmed(start, isPrefix ? colon : end)
+      const name = plain ? 0 : this.template(start, to, Mode.Text)
+      this.at = end
+      const body = this.block()
+      if (name != 0) this.sheet.nodes[name].next = body as u32
+      return this.add(isPrefix ? Kind.Prefix : Kind.Rule, start, to, name != 0 ? name : body, plain ? PLAIN : 0)
+    }
+    if (colon < 0) {
+      this.fail("there should be a `{` or a `:` behind this", start)
+      return 0
+    }
+    const to = this.trimmed(start, colon)
+    const isPlain = plain || !this.sheet.text.slice(start, to).includes("#{") && !this.sheet.text.slice(start, to).includes("/")
+    const name = isPlain ? 0 : this.template(start, to, Mode.Text)
+    const value = this.valueOf(colon + 1, end)
+    if (name != 0) this.sheet.nodes[name].next = value as u32
+    this.at = end
+    return this.add(Kind.Property, start, to, name != 0 ? name : value, isPlain ? PLAIN : 0)
+  }
+
+  /// `font: bold { family: serif }`
+  mut valueAndMore(start: i64, colon: i64, open: i64): i64 {
+    const to = this.trimmed(start, colon)
+    const value = this.valueOf(colon + 1, open)
+    this.at = open
+    const body = this.block()
+    const property = this.add(Kind.Property, start, to, value, PLAIN)
+    const rest = this.add(Kind.Prefix, start, to, body, PLAIN)
+    this.sheet.nodes[property].next = rest as u32
+    return this.add(Kind.Block, start, start, property)
+  }
+
+  /// `--name: anything`. Only `#{}` means something in it, and it can have braces.
+  mut custom(start: i64, colon: i64): i64 {
+    let end = colon + 1
+    while (end < this.sheet.text.length && this.sheet.text[end] != ";" && this.sheet.text[end] != "}") {
+      const byte = this.sheet.text[end]
+      if (byte == "\"" || byte == "'") end = this.quoted(end)
+      else if (byte == "{" || byte == "[" || byte == "(") end = byte == "(" && this.isAddress(end) ? this.address(end) : this.closing(end)
+      else if (byte == "/" && this.byte(end + 1) == "*") end = this.comment(end)
+      else end += byte == "\\" ? 2 : 1
+    }
+    if (end > this.sheet.text.length) end = this.sheet.text.length
+    const to = this.trimmed(start, colon)
+    const isPlain = !this.sheet.text.slice(start, to).includes("#{")
+    const name = isPlain ? 0 : this.template(start, to, Mode.Text)
+    const from = this.space(colon + 1)
+    const value = from >= end ? this.add(Kind.Raw, colon + 1, end) : this.template(from, this.trimmed(from, end), Mode.Text)
+    if (name != 0) this.sheet.nodes[name].next = value as u32
+    this.at = end
+    return this.add(Kind.Property, start, to, name != 0 ? name : value, isPlain ? PLAIN : 0)
+  }
+
+  /// `space.$name: value`, which is not the selector `a.b`.
+  isSpaced(at: i64): bool {
+    let i = at
+    while (isPart(this.byte(i))) i++
+    return i > at && this.byte(i) == "." && this.byte(i + 1) == "$"
+  }
+
+  mut variable(start: i64): i64 {
+    const end = this.end(start)
+    if (this.colon < 0 || this.byte(end) == "{") {
+      this.fail("there should be a `:` behind this name", start)
+      return 0
+    }
+    const colon = this.colon
+    let to = this.trimmed(colon + 1, end)
+    let flags: u8 = 0
+    while (true) {
+      const text = this.sheet.text.slice(colon + 1, to)
+      if (text.endsWith("!default")) { flags |= DEFAULT; to = this.trimmed(colon + 1, to - 8) }
+      else if (text.endsWith("!global")) { flags |= GLOBAL; to = this.trimmed(colon + 1, to - 7) }
+      else break
+    }
+    const value = this.valueOf(colon + 1, to)
+    this.at = end
+    return this.add(Kind.Variable, start + (this.sheet.text[start] == "$" ? 1 : 0), this.trimmed(start, colon), value, flags)
+  }
+
+  mut directive(): i64 {
+    const start = this.at
+    let i = start + 1
+    while (isPart(this.byte(i))) i++
+    const from = this.skip(i)
+    const name = this.sheet.text.slice(start + 1, i).clone()
+    switch (name) {
+      case "use": case "forward": return this.use(name == "use", from)
+      case "import": return this.imports(start, from)
+      case "mixin": return this.definition(Kind.Mixin, from)
+      // The one of CSS has a name with two dashes.
+      case "function": return this.begins(from, "--") ? this.unknown(start, i, from) : this.definition(Kind.Function, from)
+      case "include": return this.include(from)
+      case "content": {
+        this.at = this.end(from)
+        if (this.trimmed(from, this.at) > from) this.fail("@content with values is not supported yet", from)
+        return this.add(Kind.Content, start, i)
+      }
+      case "return": {
+        const end = this.end(from)
+        const value = this.valueOf(from, end)
+        this.at = end
+        return this.add(Kind.Return, start, i, value)
+      }
+      case "if": return this.condition(start, from)
+      case "else": this.fail("this @else has no @if", start)
+      case "each": return this.each(start, from)
+      case "for": return this.counting(from)
+      case "while": {
+        const value = this.valueOf(from, this.end(from))
+        return this.add(Kind.While, start, i, this.withBlock(value, this.end(from)))
+      }
+      case "error": case "warn": case "debug": {
+        const end = this.end(from)
+        const value = name == "error" ? this.valueOf(from, end) : 0
+        this.at = end
+        return value == 0 ? 0 : this.add(Kind.Fail, start, i, value)
+      }
+      case "extend": this.fail("@extend is not supported yet; a mixin or a second class does the same", start)
+      case "at-root": {
+        const end = this.end(from)
+        const selector = this.trimmed(from, end) > from ? this.template(from, this.trimmed(from, end), Mode.Text) : 0
+        if (this.byte(from) == "(") this.fail("@at-root with a query is not supported yet", from)
+        if (this.byte(end) != "{") this.fail("there should be a `{` behind this", start)
+        if (!this.isFine()) return 0
+        this.at = end
+        const body = this.block()
+        if (selector != 0) this.sheet.nodes[selector].next = body as u32
+        return this.add(Kind.AtRoot, start, i, selector != 0 ? selector : body, selector != 0 ? 1 : 0)
+      }
+      default: return this.unknown(start, i, from)
+    }
+    return 0
+  }
+
+  /// `@media` and all others that are for the browser.
+  mut unknown(start: i64, nameEnd: i64, from: i64): i64 {
+    const end = this.end(from)
+    const to = this.trimmed(from, end)
+    const isQuery = this.word(start, "@media") || this.word(start, "@supports")
+    const prelude = to > from ? this.template(from, to, isQuery ? Mode.Query : Mode.Text) : this.add(Kind.Raw, from, from)
+    this.at = end
+    if (this.byte(end) == "{") {
+      const body = this.block()
+      const block = this.add(Kind.Block, end, end, body)
+      this.sheet.nodes[prelude].next = block as u32
+    }
+    return this.add(Kind.At, start + 1, nameEnd, prelude)
+  }
+
+  /// A block as the last child behind `first`, which may be 0. Returns the first child.
+  mut withBlock(first: i64, open: i64): i64 {
+    if (!this.isFine()) return 0
+    if (this.byte(open) != "{") {
+      this.fail("there should be a `{` here", open)
+      return 0
+    }
+    this.at = open
+    const body = this.block()
+    const block = this.add(Kind.Block, open, open, body)
+    if (first == 0) return block
+    this.chain(first, block)
+    return first
+  }
+
+  mut use(isUse: bool, from: i64): i64 {
+    const end = this.end(from)
+    const quote = this.byte(from)
+    const close = this.quoted(from)
+    if (quote != "\"" && quote != "'" || close > end) {
+      this.fail("there should be the name of a file in quotes here", from)
+      return 0
+    }
+    const spec = this.sheet.text.slice(from + 1, close - 1).clone()
+    // The namespace is the last part of the name.
+    let to = close - 1
+    let start = to
+    while (start > from + 1 && this.sheet.text[start - 1] != "/" && this.sheet.text[start - 1] != ":") start--
+    if (this.byte(start) == "_") start++
+    const dot = this.sheet.text.slice(start, to).indexOf(".")
+    if (dot != null) to = start + dot
+    let at = this.skip(close)
+    if (this.word(at, "as")) {
+      start = this.skip(at + 2)
+      to = start
+      while (isPart(this.byte(to)) || this.byte(to) == "*") to++
+      at = this.skip(to)
+      if (!isUse) this.fail("@forward with `as` is not supported yet", start)
+    }
+    if (this.word(at, "show") || this.word(at, "hide")) this.fail("@forward with `show` or `hide` is not supported yet", at)
+    let values = 0
+    if (this.word(at, "with")) {
+      this.at = this.skip(at + 4)
+      values = this.arguments(true)
+      at = this.skip(this.at)
+    }
+    if (at < end) this.fail("this is not expected here", at)
+    this.at = end
+    const node = this.add(isUse ? Kind.Use : Kind.Forward, start, to, values)
+    this.sheet.needs.push({ node, start: from + 1, spec })
+    return node
+  }
+  word(at: i64, word: string): bool { return this.begins(at, word) && !isPart(this.byte(at + word.length)) }
+
+  /// `@import` of other sheets, or the one of CSS.
+  mut imports(start: i64, from: i64): i64 {
+    const end = this.end(from)
+    let at = from
+    let first = 0
+    let last = 0
+    while (at < end && this.isFine()) {
+      const quote = this.byte(at)
+      const close = quote == "\"" || quote == "'" ? this.quoted(at) : at
+      const spec = close > at + 1 ? this.sheet.text.slice(at + 1, close - 1) : ""
+      const next = this.skip(close)
+      if (spec == "" || spec.endsWith(".css") || spec.includes("//") || next < end && this.byte(next) != ",") {
+        // With all that is behind it.
+        const node = this.add(Kind.At, start + 1, start + 7, this.template(at, this.trimmed(at, end), Mode.Text))
+        if (first == 0) first = node
+        else this.sheet.nodes[last].next = node as u32
+        break
+      }
+      const own = spec.clone()
+      const node = this.add(Kind.Import, at, close)
+      this.sheet.needs.push({ node, start: at + 1, spec: own })
+      if (first == 0) first = node
+      else this.sheet.nodes[last].next = node as u32
+      last = node
+      at = this.skip(next + 1)
+    }
+    this.at = end
+    // The others would get lost if this was one statement among others.
+    return first == 0 || this.sheet.nodes[first].next == 0 ? first : this.add(Kind.Block, start, start, first)
+  }
+
+  mut definition(kind: Kind, from: i64): i64 {
+    let to = from
+    while (isPart(this.byte(to))) to++
+    this.at = this.skip(to)
+    if (to == from) this.fail("there should be a name here", from)
+    let first = 0
+    let last = 0
+    if (this.byte(this.at) == "(") {
+      this.at = this.skip(this.at + 1)
+      while (this.isFine() && this.byte(this.at) != ")") {
+        if (this.byte(this.at) != "$") {
+          this.fail("there should be a name with `$` here", this.at)
+          return 0
+        }
+        const start = this.at + 1
+        let end = start
+        while (isPart(this.byte(end))) end++
+        this.at = this.skip(end)
+        let value = 0
+        let flags: u8 = 0
+        if (this.byte(this.at) == ":") {
+          this.at++
+          this.limit = this.sheet.text.length
+          value = this.spaced()
+        } else if (this.begins(this.at, "...")) {
+          flags = REST
+          this.at += 3
+        }
+        const node = this.add(Kind.Parameter, start, end, value, flags)
+        if (first == 0) first = node
+        else this.sheet.nodes[last].next = node as u32
+        last = node
+        this.at = this.skip(this.at)
+        if (this.byte(this.at) == ",") this.at = this.skip(this.at + 1)
+        else if (this.byte(this.at) != ")") this.fail("there should be a `,` or a `)` here", this.at)
+      }
+      this.at = this.skip(this.at + 1)
+    }
+    return this.add(kind, from, to, this.withBlock(first, this.at))
+  }
+
+  mut include(from: i64): i64 {
+    let to = from
+    while (isPart(this.byte(to)) || this.byte(to) == ".") to++
+    this.at = this.skip(to)
+    if (to == from) this.fail("there should be the name of a mixin here", from)
+    let first = this.byte(this.at) == "(" ? this.arguments(false) : 0
+    this.at = this.skip(this.at)
+    if (this.word(this.at, "using")) this.fail("@include with `using` is not supported yet", this.at)
+    const next = this.byte(this.at)
+    if (next == "{") first = this.withBlock(first, this.at)
+    else if (next != ";" && next != "}" && next != 0) this.fail("this is not expected here", this.at)
+    return this.isFine() ? this.add(Kind.Include, from, to, first) : 0
+  }
+
+  /// What is in the parentheses at `at`, up to behind them. In a map of settings, all have names.
+  mut arguments(isSettings: bool): i64 {
+    if (this.byte(this.at) != "(") {
+      this.fail("there should be a `(` here", this.at)
+      return 0
+    }
+    const limit = this.limit
+    this.limit = this.sheet.text.length
+    let first = 0
+    let last = 0
+    this.at = this.skip(this.at + 1)
+    while (this.isFine() && this.byte(this.at) != ")") {
+      let start = this.at
+      let end = this.at
+      if (this.byte(this.at) == "$") {
+        let i = this.at + 1
+        while (isPart(this.byte(i))) i++
+        const colon = this.skip(i)
+        if (this.byte(colon) == ":") {
+          start = this.at + 1
+          end = i
+          this.at = colon + 1
+        }
+      }
+      const value = isSettings ? this.setting() : this.spaced()
+      let flags: u8 = 0
+      this.at = this.skip(this.at)
+      if (this.begins(this.at, "...")) {
+        flags = REST
+        this.at = this.skip(this.at + 3)
+      }
+      if (isSettings && start == end) this.fail("there should be a name with `$` here", start)
+      if (isSettings && this.begins(this.at, "!default")) {
+        flags = DEFAULT
+        this.at = this.skip(this.at + 8)
+      }
+      const node = this.add(Kind.Argument, start, end, value, flags)
+      if (first == 0) first = node
+      else this.sheet.nodes[last].next = node as u32
+      last = node
+      if (this.byte(this.at) == ",") this.at = this.skip(this.at + 1)
+      else if (this.byte(this.at) != ")") this.fail("there should be a `,` or a `)` here", this.at)
+    }
+    this.at++
+    this.limit = limit
+    return first
+  }
+
+  /// A value in `with ()`, which ends before `!default`.
+  mut setting(): i64 {
+    const limit = this.limit
+    const flag = this.sheet.text.indexOf("!default", this.at)
+    const next = this.end(this.at)
+    if (flag != null && flag < next) {
+      let i = this.at
+      while (i < flag && this.sheet.text[i] != "," && this.sheet.text[i] != ")") {
+        const byte = this.sheet.text[i]
+        i = byte == "\"" || byte == "'" ? this.quoted(i) : byte == "(" ? this.closing(i) : i + 1
+      }
+      if (i == flag) this.limit = flag
+    }
+    const value = this.spaced()
+    this.limit = limit
+    return value
+  }
+
+  mut condition(start: i64, from: i64): i64 {
+    const open = this.end(from)
+    const value = this.valueOf(from, open)
+    const first = this.withBlock(value, open)
+    if (!this.isFine()) return 0
+    const next = this.skip(this.at)
+    if (this.begins(next, "@else") && !isPart(this.byte(next + 5))) {
+      const at = this.skip(next + 5)
+      let other = 0
+      if (this.word(at, "if")) other = this.condition(next, this.skip(at + 2))
+      else other = this.withBlock(0, at)
+      if (this.isFine()) this.chain(first, other)
+    }
+    return this.add(Kind.If, start, start + 3, first)
+  }
+
+  mut each(start: i64, from: i64): i64 {
+    let first = 0
+    let at = from
+    while (this.byte(at) == "$") {
+      let end = at + 1
+      while (isPart(this.byte(end))) end++
+      const name = this.add(Kind.Name, at + 1, end)
+      if (first == 0) first = name
+      else this.chain(first, name)
+      at = this.skip(end)
+      if (this.byte(at) == ",") at = this.skip(at + 1)
+    }
+    if (first == 0 || !this.word(at, "in")) {
+      this.fail("this should be `@each $name in list`", start)
+      return 0
+    }
+    const open = this.end(at)
+    const value = this.valueOf(at + 2, open)
+    if (value != 0) this.chain(first, value)
+    return this.add(Kind.Each, start, start + 5, this.withBlock(first, open))
+  }
+
+  mut counting(from: i64): i64 {
+    const open = this.end(from)
+    let end = from + 1
+    while (isPart(this.byte(end))) end++
+    let at = this.skip(end)
+    let middle = at
+    let isThrough = false
+    while (middle < open && !this.word(middle, "to") && !this.word(middle, "through")) {
+      if (isPart(this.byte(middle))) while (isPart(this.byte(middle))) middle++
+      else middle++
+    }
+    if (this.byte(from) != "$" || !this.word(at, "from") || middle >= open) {
+      this.fail("this should be `@for $name from 1 through 3`", from)
+      return 0
+    }
+    isThrough = this.word(middle, "through")
+    const first = this.valueOf(at + 4, middle)
+    const last = this.valueOf(middle + (isThrough ? 7 : 2), open)
+    if (!this.isFine()) return 0
+    this.chain(first, last)
+    at = this.withBlock(first, open)
+    return this.add(Kind.For, from + 1, end, at, isThrough ? THROUGH : 0)
+  }
+
+  // ---- text with values in it ----
+
+  /// The text from `from` to `to` without comments, with a node for each value in it.
+  mut template(from: i64, to: i64, mode: Mode): i64 {
+    let first = 0
+    let last = 0
+    let done = from
+    let at = from
+    while (at < to && this.isFine()) {
+      const byte = this.sheet.text[at]
+      let node = 0
+      let next = at
+      if (byte == "\\") { at += 2; continue }
+      if (byte == "#" && this.byte(at + 1) == "{") {
+        next = this.closing(at + 1)
+        node = this.hole(at, next)
+      } else if (byte == "/" && (this.byte(at + 1) == "*" || this.byte(at + 1) == "/")) next = this.skip(at)
+      else if ((byte == "\"" || byte == "'") && !this.sheet.text.slice(at, min(this.quoted(at), to)).includes("#{")) { at = this.quoted(at); continue }
+      else if (byte == "(" && this.isAddress(at)) {
+        const end = min(this.address(at), to)
+        if (!this.sheet.text.slice(at, end).includes("#{")) { at = end; continue }
+      }
+      else if (byte == "(" && mode == Mode.Query) {
+        // `(name: value)`
+        let colon = this.skip(at + 1)
+        while (isPart(this.byte(colon))) colon++
+        const end = this.closing(at) - 1
+        if (this.byte(this.skip(colon)) == ":" && this.skip(colon) < end) {
+          at = this.skip(this.skip(colon) + 1)
+          if (!this.isRaw(at, end)) {
+            next = end
+            node = this.valueOf(at, end)
+          } else { at = end; continue }
+        }
+      }
+      else if (mode == Mode.Sums && (byte == "$" || isLetter(byte) && !isPart(this.byte(at - 1)))) {
+        let end = at + 1
+        while (isPart(this.byte(end)) || this.byte(end) == "." && !isDigit(this.byte(end + 1)) || this.byte(end) == "$") end++
+        if (byte == "$" || this.sheet.text.slice(at, end).includes(".") || this.byte(end) == "(" && !isSum(this.sheet.text.slice(at, end))) {
+          const limit = this.limit
+          this.limit = to
+          this.at = at
+          node = this.primary()
+          next = this.at
+          this.limit = limit
+        } else { at = end; continue }
+      }
+      if (next == at) { at++; continue }
+      if (at > done) {
+        const piece = this.add(Kind.Raw, done, at)
+        if (first == 0) first = piece
+        else this.sheet.nodes[last].next = piece as u32
+        last = piece
+      }
+      if (node != 0) {
+        if (first == 0) first = node
+        else this.sheet.nodes[last].next = node as u32
+        last = node
+      }
+      at = next
+      done = next
+    }
+    if (done == from) return this.add(Kind.Raw, from, to)
+    if (done < to) {
+      const piece = this.add(Kind.Raw, done, to)
+      if (first == 0) first = piece
+      else this.sheet.nodes[last].next = piece as u32
+    }
+    return this.add(Kind.Template, from, to, first)
+  }
+
+  /// `#{value}` from `at` to `end`.
+  mut hole(at: i64, end: i64): i64 {
+    const back = this.at
+    const value = this.valueOf(at + 2, end - 1)
+    this.at = back
+    return this.add(Kind.Hole, at, end, value)
+  }
+
+  // ---- values ----
+
+  /// All of the text from `from` to `to` as one value.
+  mut valueOf(from: i64, to: i64): i64 {
+    if (!this.isFine()) return 0
+    const start = this.space(from)
+    const end = this.trimmed(start, to)
+    if (start >= end) {
+      this.fail("there should be a value here", from)
+      return 0
+    }
+    if (this.isRaw(start, end)) return this.add(Kind.Raw, start, end)
+    if (this.begins(start, "progid:")) return this.template(start, end, Mode.Text)
+    const limit = this.limit
+    this.limit = end
+    this.at = start
+    const value = this.commas()
+    this.at = this.skip(this.at)
+    if (this.at < end) this.fail("this is not expected here", this.at)
+    this.limit = limit
+    return value
+  }
+
+  /// Whether there is nothing in this value that Sass would change. If in doubt, it says no: that only costs time.
+  isRaw(from: i64, to: i64): bool {
+    let i = from
+    while (i < to) {
+      const byte = this.sheet.text[i]
+      if (isDigit(byte) || byte == "." && isDigit(this.byte(i + 1))) {
+        while (i < to && (isDigit(this.sheet.text[i]) || this.sheet.text[i] == ".")) i++
+        while (i < to && isLetter(this.sheet.text[i])) i++
+        if (this.byte(i) == "%") i++
+        // `2-1` is a sum.
+        if (i < to && (this.sheet.text[i] == "-" || this.sheet.text[i] == "+")) return false
+      } else if (isLetter(byte) || byte == "-" && isPart(this.byte(i + 1))) {
+        const start = i
+        while (i < to && isPart(this.sheet.text[i])) i++
+        const name = this.sheet.text.slice(start, i)
+        const next = i < to ? this.sheet.text[i] : 0
+        if (next == "(") {
+          if (this.isAddress(i)) {
+            const end = this.address(i)
+            if (end > to || this.sheet.text.slice(i, end).includes("#{")) return false
+            i = end
+          } else if (!isCss(name) || name.startsWith("rgb") && this.byte(this.space(i + 1)) == "#") return false
+        } else if (next == "." || name.length < 5 && (name == "null" || name == "not" || name == "and" || name == "or")) return false
+      } else if (byte == "\"" || byte == "'") {
+        const end = this.quoted(i)
+        if (end > to || this.sheet.text.slice(i, end).includes("#{")) return false
+        i = end
+      } else if (byte == "(") {
+        // A call has gone over it, all others can be a sum.
+        if (i == from || !isPart(this.sheet.text[i - 1])) return false
+        i++
+      } else if (byte == "#") {
+        if (this.byte(i + 1) == "{") return false
+        i++
+      } else if (byte == "/") {
+        if (this.byte(i + 1) == "/" || this.byte(i + 1) == "*") return false
+        i++
+      } else if (byte <= " " || byte == "," || byte == ")" || byte == "!" || byte > 127) i++
+      // Sums in `calc()` are the business of the browser.
+      else if ((byte == "+" || byte == "-" || byte == "*") && this.inSum(from, i)) i++
+      else return false
+    }
+    return true
+  }
+  /// Whether `at` is in the parentheses of a `calc()`.
+  inSum(from: i64, at: i64): bool {
+    let depth = 0
+    let i = at
+    while (i > from) {
+      i--
+      if (this.sheet.text[i] == ")") depth++
+      if (this.sheet.text[i] == "(") {
+        depth--
+        if (depth < 0) {
+          let start = i
+          while (start > from && isPart(this.sheet.text[start - 1])) start--
+          if (start < i && isSum(this.sheet.text.slice(start, i))) return true
+          if (start < i) return false
+          depth = 0
+        }
+      }
+    }
+    return false
+  }
+
+  /// `a, b`
+  mut commas(): i64 {
+    const start = this.at
+    return this.rest(start, this.spaced())
+  }
+  /// The list that starts with `first`, if there is a comma behind it.
+  mut rest(start: i64, first: i64): i64 {
+    if (this.byte(this.skip(this.at)) != "," || this.skip(this.at) >= this.limit) return first
+    let last = first
+    while (this.isFine()) {
+      const comma = this.skip(this.at)
+      if (comma >= this.limit || this.byte(comma) != ",") break
+      this.at = this.skip(comma + 1)
+      if (this.isOver()) break
+      const next = this.spaced()
+      if (last != 0) this.sheet.nodes[last].next = next as u32
+      last = next
+    }
+    return this.add(Kind.List, start, this.at, first, COMMA)
+  }
+
+  /// Nothing more can start here.
+  isOver(): bool {
+    if (this.at >= this.limit) return true
+    const byte = this.sheet.text[this.at]
+    return byte == ")" || byte == "]" || byte == "}" || byte == ";" || byte == "," || byte == ":" || this.begins(this.at, "...")
+  }
+
+  /// `a b`
+  mut spaced(): i64 {
+    this.at = this.skip(this.at)
+    const start = this.at
+    const first = this.binary(0)
+    let last = first
+    let count = 1
+    while (this.isFine()) {
+      this.at = this.skip(this.at)
+      if (this.isOver()) break
+      const next = this.binary(0)
+      if (last != 0) this.sheet.nodes[last].next = next as u32
+      last = next
+      count++
+    }
+    return count == 1 ? first : this.add(Kind.List, start, this.at, first)
+  }
+
+  /// How strong the operator at `at` is, or 0 if there is none. `hasSpace` says that there is some before it.
+  strength(at: i64, hasSpace: bool): i64 {
+    if (at >= this.limit) return 0
+    const next = this.byte(at + 1)
+    switch (this.sheet.text[at]) {
+      case "*": case "%": return 6
+      case "/": return next == "/" ? 0 : 6
+      // `a -1` and `a -b` are two values.
+      case "+": return hasSpace && (isDigit(next) || next == ".") ? 0 : 5
+      case "-": return hasSpace && (isDigit(next) || next == "." || isLetter(next) || next == "-" || next == "#") ? 0 : 5
+      case "<": case ">": return 4
+      case "=": return next == "=" ? 3 : 0
+      case "!": return next == "=" ? 3 : 0
+      case "a": return hasSpace && this.word(at, "and") ? 2 : 0
+      case "o": return hasSpace && this.word(at, "or") ? 1 : 0
+      default: return 0
+    }
+  }
+
+  mut binary(above: i64): i64 {
+    let left = this.unary()
+    while (this.isFine()) {
+      const at = this.skip(this.at)
+      const power = this.strength(at, at > this.at)
+      if (power <= above) break
+      const byte = this.sheet.text[at]
+      const size = power == 2 ? 3 : power == 1 || power == 3 || (byte == "<" || byte == ">") && this.byte(at + 1) == "=" ? 2 : 1
+      this.at = this.skip(at + size)
+      const right = this.binary(power)
+      if (!this.isFine()) return 0
+      this.sheet.nodes[left].next = right as u32
+      left = this.add(Kind.Binary, at, at + size, left, byte == "/" && this.isLiteral(left) && this.isLiteral(right) ? LITERAL : 0)
+    }
+    return left
+  }
+  isLiteral(node: i64): bool {
+    const { kind, flags } = this.sheet.nodes[node]
+    return kind == Kind.Number || kind == Kind.Binary && flags == LITERAL
+  }
+
+  mut unary(): i64 {
+    const start = this.at
+    const byte = this.at < this.limit ? this.sheet.text[start] : 0
+    const next = this.byte(start + 1)
+    if (byte == "-" || byte == "+") {
+      const isValue = isDigit(next) || next == "." && isDigit(this.byte(start + 2)) || byte == "-" && (isLetter(next) || next == "-" || next == "#")
+      if (!isValue) {
+        this.at = this.skip(start + 1)
+        const value = this.unary()
+        return this.add(byte == "-" ? Kind.Minus : Kind.Plus, start, start + 1, value)
+      }
+    }
+    if (byte == "n" && this.word(start, "not")) {
+      this.at = this.skip(start + 3)
+      const value = this.unary()
+      return this.add(Kind.Not, start, start + 3, value)
+    }
+    return this.primary()
+  }
+
+  mut primary(): i64 {
+    const start = this.at
+    const byte = this.at < this.limit ? this.sheet.text[start] : 0
+    const next = this.byte(start + 1)
+    if (byte == "(") return this.parenthesis()
+    if (byte == "\"" || byte == "'") {
+      const end = this.quoted(start)
+      this.at = end
+      if (end > this.limit) {
+        this.fail("this text never ends", start)
+        return 0
+      }
+      if (!this.sheet.text.slice(start, end).includes("#{")) return this.add(Kind.Quoted, start + 1, end - 1, 0, PLAIN)
+      const inner = this.template(start + 1, end - 1, Mode.Text)
+      this.at = end
+      return this.add(Kind.Quoted, start + 1, end - 1, this.sheet.nodes[inner].child as i64)
+    }
+    const sign = byte == "-" || byte == "+" ? 1 : 0
+    const digit = this.byte(start + sign)
+    if (isDigit(digit) || digit == "." && isDigit(this.byte(start + sign + 1))) {
+      this.at = numberEnd(this.sheet.text, start)
+      if (this.byte(this.at) == "%") this.at++
+      else if (isLetter(this.byte(this.at))) while (this.at < this.limit && isPart(this.byte(this.at)) && !(this.byte(this.at) == "-" && isDigit(this.byte(this.at + 1)))) this.at++
+      return this.add(Kind.Number, start, this.at)
+    }
+    if (byte == "$") {
+      this.at++
+      while (isPart(this.byte(this.at))) this.at++
+      return this.add(Kind.Get, start + 1, this.at)
+    }
+    if (byte == "&") { this.at++; return this.add(Kind.Parent, start, this.at) }
+    if (byte == "[") {
+      this.at = this.skip(start + 1)
+      const limit = this.limit
+      this.limit = this.closing(start) - 1
+      let inner = this.at >= this.limit ? this.add(Kind.List, start, start) : this.commas()
+      this.at = this.limit + 1
+      this.limit = limit
+      if (!this.isFine()) return 0
+      if (this.sheet.nodes[inner].kind != Kind.List || (this.sheet.nodes[inner].flags & BRACKETS) != 0) inner = this.add(Kind.List, start, this.at, inner)
+      this.sheet.nodes[inner].flags |= BRACKETS
+      return inner
+    }
+    if (byte == "!" || byte == "%") {
+      this.at = this.skip(start + 1)
+      while (isPart(this.byte(this.at))) this.at++
+      return this.add(Kind.Raw, start, this.at)
+    }
+    if (isPart(byte) || byte == "#" || byte == "\\") return this.name(start)
+    this.fail(this.at >= this.limit ? "the value ends too early" : "this is not expected in a value", start)
+    return 0
+  }
+
+  /// A word, maybe with `#{}` in it, a call, or something of another file.
+  mut name(start: i64): i64 {
+    let isPlain = true
+    let at = start
+    while (at < this.limit) {
+      const byte = this.sheet.text[at]
+      if (byte == "#" && this.byte(at + 1) == "{") {
+        isPlain = false
+        at = this.closing(at + 1)
+      } else if (byte == "\\") at += 2
+      else if (isPart(byte) || byte == "#" && at == start) at++
+      else break
+    }
+    const byte = this.byte(at)
+    if (isPlain && byte == "." && (this.byte(at + 1) == "$" || isLetter(this.byte(at + 1)))) {
+      const isVariable = this.byte(at + 1) == "$"
+      at += isVariable ? 2 : 1
+      while (isPart(this.byte(at))) at++
+      this.at = at
+      if (isVariable) return this.add(Kind.Get, start, at)
+      if (this.byte(at) == "(") return this.add(Kind.Call, start, at, this.arguments(false))
+      this.fail("there should be a `$` or a `(` here", at)
+      return 0
+    }
+    if (byte == "(" && at < this.limit) {
+      const name = this.sheet.text.slice(start, at)
+      const isLink = this.isAddress(at)
+      if (isLink || isSum(name) || !isPlain || name == "var" || name == "alpha" || name == "element" || name == "expression") {
+        const mode = isPlain && isSum(name) ? Mode.Sums : Mode.Text
+        const end = isLink ? this.address(at) : this.closing(at)
+        const node = this.template(start, min(end, this.limit), mode)
+        this.at = end
+        return node
+      }
+      this.at = at
+      return this.add(Kind.Call, start, at, this.arguments(false))
+    }
+    this.at = at
+    if (isPlain) return this.add(this.sheet.text.slice(start, at) == "null" ? Kind.Nothing : Kind.Raw, start, at)
+    const node = this.template(start, at, Mode.Text)
+    this.at = at
+    return node
+  }
+
+  /// A value in parentheses, a list, or a map.
+  mut parenthesis(): i64 {
+    const start = this.at
+    this.depth++
+    if (this.depth > DEEPEST) this.fail("there are too many values inside of each other", start)
+    const limit = this.limit
+    const end = this.closing(start)
+    this.limit = end - 1
+    this.at = this.skip(start + 1)
+    let node = 0
+    if (this.at >= this.limit) node = this.add(Kind.List, start, end)
+    else {
+      const first = this.spaced()
+      this.at = this.skip(this.at)
+      if (this.isFine() && this.byte(this.at) == ":" && this.at < this.limit) node = this.map(start, first)
+      else {
+        const inner = this.rest(start + 1, first)
+        node = this.add(Kind.Paren, start, end, inner)
+      }
+      this.at = this.skip(this.at)
+      if (this.at < this.limit) this.fail("this is not expected here", this.at)
+    }
+    this.at = end
+    this.limit = limit
+    this.depth--
+    return node
+  }
+
+  mut map(start: i64, first: i64): i64 {
+    let last = first
+    while (this.isFine()) {
+      if (this.byte(this.at) != ":") this.fail("there should be a `:` here", this.at)
+      this.at++
+      const value = this.spaced()
+      if (!this.isFine()) return 0
+      this.sheet.nodes[last].next = value as u32
+      last = value
+      this.at = this.skip(this.at)
+      if (this.at >= this.limit || this.byte(this.at) != ",") break
+      this.at = this.skip(this.at + 1)
+      if (this.at >= this.limit) break
+      const key = this.spaced()
+      if (!this.isFine()) return 0
+      this.sheet.nodes[last].next = key as u32
+      last = key
+      this.at = this.skip(this.at)
+    }
+    return this.add(Kind.Map, start, this.at, first)
+  }
+}
+
+function min(a: i64, b: i64): i64 { return a < b ? a : b }
+
+export function isDigit(byte: u8): bool { return byte >= "0" && byte <= "9" }
+function isLetter(byte: u8): bool { return (byte | 32) >= "a" && (byte | 32) <= "z" || byte == "_" || byte > 127 }
+/// Can be in a name.
+export function isPart(byte: u8): bool { return isLetter(byte) || isDigit(byte) || byte == "-" }
+
+/// Behind the digits, without the unit.
+export function numberEnd(text: string, from: i64): i64 {
+  let i = from
+  if (text[i] == "-" || text[i] == "+") i++
+  while (i < text.length && isDigit(text[i])) i++
+  if (i + 1 < text.length && text[i] == "." && isDigit(text[i + 1])) {
+    i++
+    while (i < text.length && isDigit(text[i])) i++
+  }
+  // `1e3` is a number, and `1em` has a unit.
+  if (i + 1 < text.length && (text[i] | 32) == "e") {
+    const sign = text[i + 1] == "-" || text[i + 1] == "+" ? 1 : 0
+    if (i + 1 + sign < text.length && isDigit(text[i + 1 + sign])) {
+      i += 1 + sign
+      while (i < text.length && isDigit(text[i])) i++
+    }
+  }
+  return i
+}
+
+/// Functions of CSS with sums in them.
+function isSum(name: string): bool { return name == "calc" || name == "min" || name == "max" || name == "clamp" || name.endsWith("-calc") }
+
+/// The usual functions of CSS, which no style sheet gives another meaning. One that is not here only takes longer.
+function isCss(name: string): bool {
+  switch (name[0]) {
+    case "v": return name == "var"
+    case "c": return isSum(name) || name == "cubic-bezier" || name == "color-mix" || name == "circle" || name == "conic-gradient"
+    case "m": return isSum(name) || name == "minmax" || name == "matrix"
+    case "r": return name == "rgb" || name == "rgba" || name == "rotate" || name == "repeat" || name == "radial-gradient" || name == "repeating-linear-gradient"
+    case "t": return name.startsWith("translate")
+    case "s": return name == "scale" || name == "scaleX" || name == "scaleY" || name == "steps"
+    case "l": return name == "linear-gradient" || name == "linear"
+    case "h": return name == "hsl" || name == "hsla"
+    case "b": return name == "blur" || name == "brightness"
+    case "d": return name == "drop-shadow"
+    case "a": return name == "attr"
+    case "e": return name == "env"
+    case "f": return name == "fit-content"
+    case "o": return name == "oklch"
+    case "p": return name == "polygon"
+    case "i": return name == "inset"
+    default: return false
+  }
+}

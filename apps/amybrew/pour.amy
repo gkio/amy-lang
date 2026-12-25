@@ -19,7 +19,7 @@ import { Order } from "./order"
 import { receipt, LINKED } from "./cellar"
 import { comparePackages, isHead, versionOf } from "./version"
 import {
-  Action, FOLDERS, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, Part, putBack, BUSY,
+  Action, FOLDERS, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, Part, noteTaken, putBack, BUSY,
 } from "./keg"
 import { warningOfTools } from "./xcode"
 import { Claim, claimOf, demandProof, wantsProof } from "./proof"
@@ -247,7 +247,8 @@ function putInPlace(settings: Settings, job: Job, work: string) throws {
   const older = job.old == "" ? "" : `${settings.cellar}/${name}/${job.old}`
   // Other names that lead to the old version: its aliases, and names that it had before.
   const names = older == "" ? [] : namesFor(opt, older)
-  const was: Before = { name, keg, linked: before, older, names, again }
+  let was: Before = { name, keg, linked: before, older, names, again }
+  noteTaken(settings, mut was, formula.entry.textsAt("aliases"))
   try remember(own, was)
   if (before != "") try unlinkFiles(settings, before, try partsOf(before))
   if (again) try renamePath(keg, `${own}/before`)
@@ -281,7 +282,8 @@ function makeInPlace(settings: Settings, packages: Packages, job: Job, work: str
   const own = `${work}/${name}`
   const again = entryAt(keg).kind != Kind.None
   const older = job.old == "" ? "" : `${settings.cellar}/${name}/${job.old}`
-  const was: Before = { name, keg, linked: before, older, names: older == "" ? [] : namesFor(`${settings.prefix}/opt`, older), again }
+  let was: Before = { name, keg, linked: before, older, names: older == "" ? [] : namesFor(`${settings.prefix}/opt`, older), again }
+  noteTaken(settings, mut was, job.bottle.formula.entry.textsAt("aliases"))
   try remember(own, was)
   if (again) {
     if (before != "") try unlinkFiles(settings, before, try partsOf(before))

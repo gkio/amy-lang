@@ -15,7 +15,7 @@ L=$L
 P="\${LAB_PREFIX:-${P/#$L/\$L}}"
 exec /usr/bin/env -i HOME="\$L/home" USER="\$USER" PATH="\$P/bin:/usr/bin:/bin:/usr/sbin:/sbin" TERM=dumb SUDO_ASKPASS=/usr/bin/false HOMEBREW_BROWSER=/bin/echo HOMEBREW_EDITOR=/bin/echo LANG=en_US.UTF-8 \\
   HOMEBREW_CACHE="\$L/cache" HOMEBREW_LOGS="\$L/logs" HOMEBREW_TEMP="\$L/tmp" \\
-  HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_CASK_OPTS="--appdir=\$L/apps" \$LAB_ENV \\
+  HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_CASK_OPTS="--appdir=\$L/apps --no-quarantine" \$LAB_ENV \\
   "\${LAB_BIN:-\$P/bin/brew}" "\$@"
 END
 chmod +x "$L/brew-lab"

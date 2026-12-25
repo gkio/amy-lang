@@ -7,7 +7,7 @@ import { readFile, writeFile } from "fs"
 import { Settings } from "./settings"
 import { Json, copyOf, parseJson, plain, plainEnd, unescaped } from "./json"
 import { isSigned, KEY_NAME } from "./verify"
-import { targetAt, Kind, Entry, Mapped, renamePath, makeFolders, folderOf, unixTime } from "./unix"
+import { targetAt, processId, Kind, Entry, Mapped, renamePath, makeFolders, folderOf, unixTime } from "./unix"
 
 /// The parts of the packages, and how lines about them start in the small file.
 const FORMULAE = "formulae"
@@ -304,8 +304,10 @@ function unpack(path: string, source: Entry) throws {
 
 /// Writes a file next to its place first, so that nobody ever reads half of it.
 export function replaceFile(path: string, text: string) throws {
-  try writeFile(`${path}.amybrew`, text)
-  try renamePath(`${path}.amybrew`, path)
+  // Two programs may write the same at the same time.
+  const next = `${path}.${processId()}.amybrew`
+  try writeFile(next, text)
+  try renamePath(next, path)
 }
 
 /// The lines about all packages. Positions count from `start`.

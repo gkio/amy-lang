@@ -1,6 +1,6 @@
 //! The board: cards in columns, and what can be done with them. It knows nothing of files and connections.
 
-export const columns = ["todo", "doing", "review", "done"]
+export const columns = ["todo", "doing", "review", "github", "done"]
 const LARGEST_TITLE = 300
 const LARGEST_TEXT = 20000
 const LARGEST_NAME = 60

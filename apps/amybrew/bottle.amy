@@ -312,7 +312,7 @@ function copyInto(to: Json, from: Json, key: string) {
   if (at >= 0) to.set(key, copyOf(from.items[at]))
 }
 
-function listOf(texts: string[]): Json {
+export function listOf(texts: string[]): Json {
   const list = Json.list()
   for (const text of texts) list.items.push(Json.of(text))
   return list
