@@ -525,6 +525,10 @@ test(\"a text behind another\", t => {
 test(\"counts without a list\", t => {
   const list = [1, 2, 3]
   t.within({ allocations: 0, copies: 0 }, () => { list.filter(x => x > 1).length })
+  t.within({ allocations: 0, copies: 0 }, () => {
+    const pairs = [[1, 2], [3, 4]]
+    t.is(pairs[list.length - 2][0], 3)
+  })
 })
 ";
     project.write("work.test.amy", tests);
