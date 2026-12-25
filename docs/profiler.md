@@ -199,9 +199,11 @@ byte. `profile/runtime.c` is compiled once and joins only profiled programs. It 
 memory, so a crash or a kill loses nothing.
 
 - **Time.** A thread looks at the others every 0.5 to 1.5 ms, at random distances. On a Mac it stops those that run and
-  follows their frames. On Linux it sends them a signal, and they do so themselves. Each sample counts for the processor
-  time since the one before, so slow and fast processors count alike. Stacks that a thread did not begin with are
-  only read after the system said that they are there.
+  follows their frames. On Linux it sends them a signal, and they do so themselves. There, each thread also has a timer that
+  sends this signal after 2 ms of its own processor time, since on a busy computer the thread that asks gets a processor too
+  late. Each sample counts for the processor time since the one before, so slow and fast processors count alike. On Linux, a
+  gap that is too long for that is shared among all places, as nobody knows what the thread did in it. Stacks that a thread
+  did not begin with are only read after the system said that they are there.
 - **Memory.** `malloc`, `realloc`, `free`, `memcpy` and calls that wait go through the runtime first: a symbol is renamed
   in the object file, which LLVM never sees, so it optimizes as always. `time` counts all allocations and records one in
   about 64 KiB of them, `memory` records all. Values of up to 1 KiB share blocks of 64 KiB in programs with one thread:
