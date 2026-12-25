@@ -1,0 +1,453 @@
+//! A picture of the workspace at one moment: its files, its projects and their targets, and for each value where it comes
+//! from. Nothing of the repository runs for it. What cannot be known without running something becomes a problem that
+//! everybody sees, never a guess.
+
+import { exists, readFile } from "fs"
+import { Files, listFiles } from "./files"
+import { Globs, isPattern, readGlob, readGlobs } from "./glob"
+import { Finds, Link, Site, inferTargets, isKnownPlugin } from "./infer"
+import { Json, Type, copyOf, lineOf, parseJson } from "./json"
+import { areCompatible, desugared, mergeTarget, withoutSpreads } from "./merge"
+import { folderOf, joined, nameOf } from "./path"
+import { Level, Problem, Source } from "./problem"
+import { Settings } from "./config"
+
+export struct Target { name: string, config: Json }
+
+export struct Project {
+  name: string
+  /// "." for the whole workspace.
+  root: string
+  type: string = ""
+  tags: string[] = []
+  /// Patterns of projects it needs without importing them; with a `!`, those it does not need.
+  implicit: string[] = []
+  /// Its own `namedInputs`.
+  inputs: Json
+  targets: Target[] = []
+  /// The name in its package.json.
+  package: string = ""
+
+  target(name: string): i64 { return this.targets.findIndex(one => one.name == name) ?? -1 }
+}
+
+export struct Workspace {
+  files: Files
+  /// nx.json, or an empty object.
+  settings: Json
+  sources: Source[]
+  /// In the order of their names.
+  projects: Project[]
+  problems: Problem[]
+  /// What settings need without an import.
+  links: Link[]
+  /// npm, pnpm, yarn or bun.
+  manager: string
+  /// The projects by their roots and by their names.
+  roots: Map<string, i64>
+  names: Map<string, i64>
+
+  /// The project that a file belongs to: the innermost one around it. -1 if there is none.
+  owner(path: string): i64 {
+    let end = path.length
+    while (end > 0) {
+      const at = this.roots.get(path.slice(0, end))
+      if (at != null) return at
+      end--
+      while (end > 0 && path[end] != "/") end--
+    }
+    return this.roots.get(".") ?? -1
+  }
+  project(name: string): i64 { return this.names.get(name) ?? -1 }
+
+  /// `file:line` of a value, and the rule that made it if nobody wrote it.
+  origin(value: Json): string {
+    if (value.from < 0) return ""
+    const source = this.sources[value.from as i64]
+    if (value.at < 0) return source.by == "" ? source.file : `${source.by} from ${source.file}`
+    let line = 0
+    try { line = lineOf(this.files.read(source.file), value.at as i64) } catch { }
+    return `${source.file}:${line}`
+  }
+  /// Something in it is not known, so that no plan may leave out work because of it.
+  hasOpen(): bool { return this.problems.some(one => one.level == Level.Open) }
+}
+
+/// A project while its layers are put on each other.
+struct Draft { root: string, keys: Json, written: Target[], inferred: Target[], package: string, by: string }
+
+/// What `nx.json` may say without any effect on projects, tasks or what a change reaches.
+const harmless = [
+  "$schema", "namedInputs", "targetDefaults", "plugins", "affected", "defaultBase", "analytics", "nxCloudId", "nxCloudAccessToken", "nxCloudUrl", "nxCloudEncryptionKey", "neverConnectToCloud",
+  "parallel", "cacheDirectory", "generators", "cli", "tui", "release", "sync", "maxCacheSize", "defaultProject", "workspaceLayout", "pluginsConfig", "useDaemonProcess", "installation", "conformance", "implicitDependencies", "tasksRunnerOptions", "useInferencePlugins", "bust", "owners", "polygraph", "captureStderr", "skipNxCache"
+]
+
+/// Fails only if there is no workspace at `root`, or if one of its own files cannot be read as JSON.
+export function openWorkspace(root: string): Workspace throws {
+  let unread: string[] = []
+  const files = try listFiles(root, unread)
+  let ws: Workspace = {
+    files, settings: { type: Type.Object }, sources: [], projects: [], problems: [], links: [], manager: managerOf(root),
+    roots: new Map(), names: new Map()
+  }
+  for (const one of unread) ws.problems.push({ level: Level.Open, code: "UNREADABLE", message: `cannot read the folder ${one}` })
+  if (exists(`${root}/nx.json`)) ws.settings = try readSettings(mut ws, "nx.json")
+  checkSettings(mut ws)
+
+  const drafts = try collectDrafts(mut ws)
+  infer(mut ws, drafts)
+  for (const draft of drafts) finish(mut ws, draft)
+  ws.projects.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.root < b.root ? -1 : 1)
+  for (let i = 0; i < ws.projects.length; i++) {
+    const { name, root } = ws.projects[i]
+    const other = ws.names.get(name)
+    if (other != null) ws.problems.push({ level: Level.Error, code: "SAME_NAME", message: `${root} and ${ws.projects[other].root} are both called ${name}`, project: name })
+    ws.names.set(name, i)
+    ws.roots.set(root, i)
+  }
+  return ws
+}
+
+/// A copy of the object at a key, or an empty one.
+function objectAt(json: Json, key: string): Json {
+  const value = json.get(key)
+  return value == null || value.type != Type.Object ? { type: Type.Object } : copyOf(value)
+}
+
+/// Reads a JSON file and remembers it as a source.
+function readSettings(mut ws: Workspace, path: string): Json throws {
+  ws.sources.push({ by: "", file: path })
+  try { return parseJson(ws.files.read(path), ws.sources.length - 1) }
+  catch (e) { throw new Error(`${path}: ${e.message}`, e.code) }
+}
+
+function managerOf(root: string): string {
+  for (const [file, name] of [["bun.lockb", "bun"], ["bun.lock", "bun"], ["yarn.lock", "yarn"], ["pnpm-lock.yaml", "pnpm"], ["pnpm-workspace.yaml", "pnpm"]] as [string, string][]) if (exists(`${root}/${file}`)) return name
+  return "npm"
+}
+
+function checkSettings(mut ws: Workspace) {
+  for (let i = 0; i < ws.settings.keys.length; i++) {
+    const key = ws.settings.keys[i]
+    if (harmless.includes(key)) continue
+    ws.problems.push({ level: Level.Open, code: "UNKNOWN_SETTING", message: `AmyRepo does not know what \`${key}\` does`, file: "nx.json", line: lineAt(ws, ws.settings.items[i]) })
+  }
+  const plugins = ws.settings.get("plugins")
+  if (plugins == null) return
+  for (const plugin of plugins.items) {
+    const name = plugin.type == Type.Text ? plugin.text : plugin.textAt("plugin")
+    if (isKnownPlugin(name)) continue
+    ws.problems.push({ level: Level.Open, code: "UNKNOWN_PLUGIN", message: `${name} can add projects, targets and dependencies that only running it would show`, file: "nx.json", line: lineAt(ws, plugin) })
+  }
+}
+
+export function lineAt(ws: Workspace, value: Json): i64 {
+  if (value.from < 0 || value.at < 0) return 0
+  try { return lineOf(ws.files.read(ws.sources[value.from as i64].file), value.at as i64) } catch { return 0 }
+}
+
+// ---- Which folders are projects ----
+
+function collectDrafts(mut ws: Workspace): Draft[] throws {
+  const drafts: Draft[] = []
+  const places = new Map<string, i64>()
+  const packages = try packageGlobs(mut ws)
+  const found: string[] = []
+  for (const path of ws.files.all) if (path.endsWith("project.json") && nameOf(path) == "project.json") found.push(path)
+  const others: string[] = []
+  for (const path of ws.files.all) if (path.endsWith("package.json") && nameOf(path) == "package.json") others.push(path)
+  for (const path of found) places.set(folderOf(path), -1)
+  // package.json is the lower layer.
+  for (const path of others) {
+    const root = folderOf(path)
+    if (!places.has(root) && !(packages.yes.length > 0 && packages.fits(path))) continue
+    const json = try readSettings(mut ws, path)
+    places.set(root, drafts.length)
+    drafts.push(fromPackage(ws, root, path, json))
+  }
+  for (const path of found) {
+    const root = folderOf(path)
+    const json = try readSettings(mut ws, path)
+    let at = places.get(root) ?? -1
+    if (at < 0) {
+      at = drafts.length
+      drafts.push({ root, keys: { type: Type.Object }, written: [], inferred: [], package: "", by: path })
+    }
+    mut draft = drafts[at]
+    draft.by = path
+    if (json.textAt("name") == "" && draft.keys.textAt("name") == "") ws.problems.push({ level: Level.Error, code: "NO_NAME", message: "this project has no name", file: path })
+    for (let i = 0; i < json.keys.length; i++) {
+      if (json.keys[i] == "targets") continue
+      // Lists of a package.json and a project.json are joined, everything else is replaced.
+      const below = draft.keys.get(json.keys[i])
+      let value = copyOf(json.items[i])
+      if (below != null && (json.keys[i] == "tags" || json.keys[i] == "implicitDependencies")) {
+        value = copyOf(below)
+        for (const item of json.items[i].items) value.items.push(copyOf(item))
+      }
+      draft.keys.set(json.keys[i], value)
+    }
+    const targets = json.get("targets")
+    if (targets != null) for (let i = 0; i < targets.keys.length; i++) put(draft.written, targets.keys[i], desugared(copyOf(targets.items[i])))
+  }
+  return drafts
+}
+
+/// Puts a target on top of the one with the same name.
+function put(targets: Target[], name: string, own config: Json) {
+  for (mut target of targets) if (target.name == name) { target.config = mergeTarget(target.config, config); return }
+  targets.push({ name: name.clone(), config })
+}
+
+/// Which package.json belong to the workspace, as npm, yarn, bun, pnpm and lerna say it.
+function packageGlobs(mut ws: Workspace): Globs throws {
+  const patterns: string[] = []
+  if (ws.files.has("package.json")) {
+    const json = try readSettings(mut ws, "package.json")
+    const list = json.get("workspaces")
+    if (list != null) for (const one of (list.type == Type.Object ? list.textsAt("packages") : json.textsAt("workspaces"))) patterns.push(one)
+    if (json.has("nx")) patterns.push("package.json")
+  }
+  if (ws.files.has("pnpm-workspace.yaml")) for (const one of yamlList(try ws.files.read("pnpm-workspace.yaml"), "packages")) patterns.push(one)
+  if (ws.files.has("lerna.json")) {
+    const json = try readSettings(mut ws, "lerna.json")
+    const list = json.textsAt("packages")
+    if (list.length == 0) list.push("packages/*")
+    for (const one of list) patterns.push(one)
+  }
+  for (mut one of patterns) {
+    const not = one.startsWith("!")
+    let path = not ? one.slice(1, one.length).clone() : one.clone()
+    if (nameOf(path) != "package.json") path = `${path.endsWith("/") ? path.slice(0, path.length - 1) : path}/package.json`
+    if (path.startsWith("./")) path = path.slice(2, path.length).clone()
+    one = `${not ? "!" : ""}${path}`
+  }
+  if (patterns.length > 0 && patterns.every(one => one.startsWith("!") || one == "package.json")) patterns.push("**/package.json")
+  return readGlobs(patterns)
+}
+
+/// The texts of a list at the top of a YAML file: one per line with a `-`, or all in brackets.
+// ponytail: only this shape, since pnpm and people write nothing else. A YAML reader if a setting needs one.
+export function yamlList(text: string, key: string): string[] {
+  const list: string[] = []
+  let isInside = false
+  for (const raw of text.split("\n")) {
+    const comment = raw.indexOf(" #")
+    const line = (raw.trimStart().startsWith("#") ? "" : comment == null ? raw : raw.slice(0, comment)).trimEnd()
+    if (line == "") continue
+    if (line.startsWith(`${key}:`)) {
+      const rest = line.slice(key.length + 1, line.length).trim()
+      if (rest.startsWith("[") && rest.endsWith("]")) for (const one of rest.slice(1, rest.length - 1).split(",")) if (one.trim() != "") list.push(unquoted(one.trim()))
+      isInside = rest == ""
+      continue
+    }
+    if (!isInside) continue
+    const item = line.trimStart()
+    if (item.startsWith("- ")) list.push(unquoted(item.slice(2, item.length).trim()))
+    else isInside = false
+  }
+  return list
+}
+function unquoted(text: string): string {
+  const isQuoted = text.length >= 2 && (text[0] == "'" || text[0] == "\"") && text[text.length - 1] == text[0]
+  return isQuoted ? text.slice(1, text.length - 1).clone() : text.clone()
+}
+
+function fromPackage(ws: Workspace, root: string, path: string, json: Json): Draft {
+  const draft: Draft = { root: root.clone(), keys: { type: Type.Object }, written: [], inferred: [], package: json.textAt("name"), by: path.clone() }
+  const name = json.get("name")
+  draft.keys.set("name", name == null ? { type: Type.Text, text: nameOf(root), from: json.from, at: json.at } : copyOf(name))
+  const nx = json.get("nx")
+  const tags: Json = { type: Type.List, from: json.from, at: json.at }
+  tags.items.push({ type: Type.Text, text: json.isTrue("private") ? "npm:private" : "npm:public", from: json.from, at: json.at })
+  for (const word of json.textsAt("keywords")) tags.items.push({ type: Type.Text, text: `npm:${word}`, from: json.from, at: json.at })
+  if (nx != null) {
+    for (let i = 0; i < nx.keys.length; i++) if (nx.keys[i] != "targets" && nx.keys[i] != "tags" && nx.keys[i] != "includedScripts") draft.keys.set(nx.keys[i], copyOf(nx.items[i]))
+    const more = nx.get("tags")
+    if (more != null) for (const tag of more.items) tags.items.push(copyOf(tag))
+  }
+  draft.keys.set("tags", tags)
+  const scripts = json.get("scripts")
+  const included = nx == null ? null : nx.get("includedScripts")
+  if (scripts != null) {
+    for (let i = 0; i < scripts.keys.length; i++) {
+      if (included != null && !included.items.some(one => one.text == scripts.keys[i])) continue
+      const from = scripts.items[i].from
+      const at = scripts.items[i].at
+      let options: Json = { type: Type.Object, from, at }
+      options.set("script", { type: Type.Text, text: scripts.keys[i], from, at })
+      let target: Json = { type: Type.Object, from, at }
+      target.set("executor", { type: Type.Text, text: "nx:run-script", from, at })
+      target.set("options", options)
+      draft.written.push({ name: scripts.keys[i], config: target })
+    }
+  }
+  const targets = nx == null ? null : nx.get("targets")
+  if (targets != null) for (let i = 0; i < targets.keys.length; i++) put(draft.written, targets.keys[i], desugared(copyOf(targets.items[i])))
+  if (!json.isTrue("private") && !draft.written.some(one => one.name == "nx-release-publish") && exists(`${ws.files.root}/node_modules/@nx/js/package.json`)) {
+    try { draft.written.push({ name: "nx-release-publish", config: parseJson("{\"executor\":\"@nx/js:release-publish\",\"dependsOn\":[\"^nx-release-publish\"],\"options\":{}}", json.from as i64, true) }) } catch { }
+  }
+  return draft
+}
+
+// ---- Targets ----
+
+/// Lets the rules for each plugin add their targets, in the order of nx.json.
+function infer(mut ws: Workspace, drafts: Draft[]) {
+  const plugins = ws.settings.get("plugins")
+  if (plugins == null) return
+  const places = new Map<string, i64>()
+  const sites: Site[] = []
+  const named = ws.settings.get("namedInputs")
+  const isShared = named != null && named.has("production")
+  for (let i = 0; i < drafts.length; i++) {
+    const own = drafts[i].keys.get("namedInputs")
+    places.set(drafts[i].root, i)
+    sites.push({ root: drafts[i].root, name: drafts[i].keys.textAt("name"), production: isShared || own != null && own.has("production") })
+  }
+  let settings = new Settings(ws.files.root)
+  let finds: Finds = {}
+  const first = ws.sources.length
+  for (const plugin of plugins.items) {
+    inferTargets({
+      plugin: plugin.type == Type.Text ? plugin.text : plugin.textAt("plugin"), options: objectAt(plugin, "options"),
+      include: readGlobs(plugin.textsAt("include")), exclude: readGlobs(plugin.textsAt("exclude")), manager: ws.manager, first
+    }, ws.files, sites, mut settings, mut finds)
+  }
+  for (const found of finds.targets) put(drafts[places.get(found.root) ?? 0].inferred, found.name, desugared(copyOf(found.config)))
+  for (const one of finds.sources) ws.sources.push({ by: one.by, file: one.file })
+  for (const one of finds.links) ws.links.push({ folder: one.folder, spec: one.spec, file: one.file })
+  for (const one of finds.problems) {
+    const at = places.get(one.project)
+    ws.problems.push({ level: one.level, code: one.code, message: one.message, file: one.file, line: one.line, project: at == null ? "" : drafts[at].keys.textAt("name") })
+  }
+}
+
+/// Puts the layers on each other: what plugins found, the defaults of nx.json, and what the project says itself.
+function finish(mut ws: Workspace, draft: Draft) {
+  const name = draft.keys.textAt("name")
+  const project: Project = {
+    name, root: draft.root, type: draft.keys.textAt("projectType"), tags: [], implicit: draft.keys.textsAt("implicitDependencies"),
+    inputs: objectAt(draft.keys, "namedInputs"), package: draft.package
+  }
+  for (const tag of draft.keys.textsAt("tags")) if (!project.tags.includes(tag)) project.tags.push(tag)
+  const names: string[] = []
+  for (const one of draft.inferred) names.push(one.name)
+  for (const one of draft.written) if (!names.includes(one.name)) names.push(one.name)
+  for (const target of names) {
+    const nothing: Json = { type: Type.Object }
+    const below = draft.inferred.find(one => one.name == target)
+    const above = draft.written.find(one => one.name == target)
+    let config = below == null ? copyOf(nothing) : copyOf(below.config)
+    const effective = above == null ? copyOf(config) : mergeTarget(config, above.config)
+    for (const layer of defaultsFor(ws, project, target, effective, below == null ? "" : byOf(ws, below.config))) config = mergeTarget(config, layer)
+    if (above != null) config = mergeTarget(config, above.config)
+    project.targets.push({ name: target, config: normalized(ws, project, withoutSpreads(config)) })
+  }
+  for (const target of project.targets) {
+    const open: string[] = []
+    for (let i = 0; i < target.config.keys.length; i++) if (hasUnknown(target.config.items[i])) open.push(target.config.keys[i])
+    if (open.length > 0) ws.problems.push({ level: Level.Open, code: "UNKNOWN_VALUE", message: `${open.join(" and ")} of ${name}:${target.name} depends on code that AmyRepo does not run`, file: ws.sources[target.config.from < 0 ? 0 : target.config.from as i64].file, project: name })
+  }
+  ws.projects.push(project)
+}
+
+function hasUnknown(json: Json): bool { return json.type == Type.Unknown || json.items.some(item => hasUnknown(item)) }
+function byOf(ws: Workspace, config: Json): string { return config.from < 0 ? "" : ws.sources[config.from as i64].by }
+
+/// The entries of `targetDefaults` for a target. The key is its executor, or its name, or the longest pattern that fits.
+function defaultsFor(ws: Workspace, project: Project, target: string, effective: Json, plugin: string): Json[] {
+  const layers: Json[] = []
+  const all = ws.settings.get("targetDefaults")
+  if (all == null) return layers
+  const executor = effective.textAt("executor")
+  const keys: string[] = []
+  if (executor != "" && all.has(executor)) keys.push(executor)
+  if (all.has(target) && target != executor) keys.push(target)
+  const patterns = all.keys.filter(key => key != target && key != executor && isPattern(key))
+  patterns.sort((a, b) => b.length - a.length)
+  for (const key of patterns) if (readGlob(key).fits(target)) keys.push(key)
+  for (const key of keys) {
+    const value = all.get(key)
+    if (value == null) continue
+    const count = value.type == Type.List ? value.items.length : 1
+    for (let i = 0; i < count; i++) {
+      const entry = value.type == Type.List ? value.items[i] : value
+      const filter = entry.get("filter")
+      if (filter != null) {
+        const wanted = filter.textAt("executor")
+        const from = filter.textAt("plugin")
+        const names = filter.textsAt("projects")
+        if (wanted != "" && wanted != executor || from != "" && from != plugin) continue
+        if (names.length > 0 && !fitsProject(names, project.name, project.root, project.tags)) continue
+      }
+      let layer: Json = { type: Type.Object, from: entry.from, at: entry.at }
+      for (let k = 0; k < entry.keys.length; k++) if (entry.keys[k] != "filter") layer.set(entry.keys[k], copyOf(entry.items[k]))
+      layer = desugared(layer)
+      // An entry for something else that runs under the same name does not count.
+      if (areCompatible(effective, layer)) layers.push(layer)
+    }
+    if (layers.length > 0) return layers
+  }
+  return layers
+}
+
+/// Whether a list of patterns such as `["tag:ui", "!legacy-*"]` means a project.
+export function fitsProject(patterns: string[], name: string, root: string, tags: string[]): bool {
+  let fits = patterns.length > 0 && patterns[0].startsWith("!")
+  for (const one of patterns) {
+    const not = one.startsWith("!")
+    let pattern = not ? one.slice(1, one.length) : one
+    const isTag = pattern.startsWith("tag:")
+    const isFolder = pattern.startsWith("directory:")
+    if (isTag) pattern = pattern.slice(4, pattern.length)
+    else if (isFolder) pattern = pattern.slice(10, pattern.length)
+    else if (pattern.startsWith("name:")) pattern = pattern.slice(5, pattern.length)
+    let holds = pattern == "*"
+    if (!holds && isTag) holds = tags.some(tag => tag == pattern || isPattern(pattern) && readGlob(pattern).fits(tag))
+    else if (!holds) holds = !isFolder && fitsName(pattern, name) || root == pattern || isPattern(pattern) && readGlob(pattern).fits(root)
+    if (holds) fits = !not
+  }
+  return fits
+}
+/// A name also goes by its last part: `button` for `@acme/button`.
+function fitsName(pattern: string, name: string): bool {
+  if (pattern == name) return true
+  return isPattern(pattern) ? readGlob(pattern).fits(name) : name.endsWith(`/${pattern}`) && name.startsWith("@")
+}
+
+/// Fills in what every target has.
+function normalized(ws: Workspace, project: Project, own config: Json): Json {
+  let target = config
+  for (const key of ["options", "configurations"]) if (!target.has(key)) target.set(key, { type: Type.Object })
+  if (!target.has("parallelism")) target.set("parallelism", { type: Type.Bool, text: "true" })
+  if (!target.has("executor")) target.set("executor", { type: Type.Text, text: "nx:noop" })
+  else if (!target.has("continuous") && isServer(ws, target.textAt("executor"))) target.set("continuous", { type: Type.Bool, text: "true" })
+  for (const key of ["options", "configurations"]) {
+    const at = target.place(key)
+    fill(mut target.items[at], project)
+  }
+  return target
+}
+
+function fill(mut json: Json, project: Project) {
+  if (json.type == Type.Text && json.text.includes("{project")) {
+    json.text = json.text.replaceAll("{projectRoot}", project.root).replaceAll("{projectName}", project.name)
+  }
+  for (mut item of json.items) fill(mut item, project)
+}
+
+/// Whether the schema of an executor says that it never ends. Only its JSON files are read.
+function isServer(ws: Workspace, executor: string): bool {
+  const colon = executor.indexOf(":")
+  if (colon == null || executor.startsWith("nx:")) return false
+  const from = executor.startsWith(".") ? joined(ws.files.root, executor.slice(0, colon)) : `${ws.files.root}/node_modules/${executor.slice(0, colon)}`
+  try {
+    const package = parseJson(readFile(`${from}/package.json`))
+    const list = joined(from, package.textAt("executors") != "" ? package.textAt("executors") : package.textAt("builders"))
+    const json = parseJson(readFile(list))
+    const executors = json.get("executors")
+    const one = executors == null ? null : executors.get(executor.slice(colon + 1, executor.length))
+    return one != null && parseJson(readFile(joined(folderOf(list), one.textAt("schema")))).isTrue("continuous")
+  } catch { return false }
+}

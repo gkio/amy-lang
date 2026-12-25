@@ -1,0 +1,237 @@
+//! Settings as they were written: JSON with comments and commas at the end, where each value knows the file and the place it
+//! comes from. So after three layers were merged, everything can still say who set it.
+
+import { plainEnd, unescaped } from "../amybrew/json"
+
+/// `Unknown` is a value that only running code of the repository could tell.
+export enum Type { Null, Bool, Number, Text, List, Object, Unknown }
+
+/// `text` is a text without its escapes, or a number or `true` as it was written. `items` belong to a list, or to the `keys` of
+/// an object.
+export struct Json {
+  type: Type
+  text: string = ""
+  keys: string[] = []
+  items: Json[] = []
+  /// The number of its source, or -1.
+  from: i32 = -1
+  /// The byte in the file of that source, or -1 if a rule made it.
+  at: i32 = -1
+
+  /// The position of a key, or -1.
+  place(key: string): i64 {
+    for (let i = 0; i < this.keys.length; i++) if (this.keys[i] == key) return i
+    return -1
+  }
+  has(key: string): bool { return this.place(key) >= 0 }
+
+  /// What is at a key, or nothing.
+  get(key: string): ref Json | null {
+    const at = this.place(key)
+    if (at < 0) return null
+    return this.items[at]
+  }
+
+  /// The text at a key, or "".
+  textAt(key: string): string {
+    const at = this.place(key)
+    return at >= 0 && this.items[at].type == Type.Text ? this.items[at].text : ""
+  }
+  isTrue(key: string): bool {
+    const at = this.place(key)
+    return at >= 0 && this.items[at].type == Type.Bool && this.items[at].text == "true"
+  }
+  isFalse(key: string): bool {
+    const at = this.place(key)
+    return at >= 0 && this.items[at].type == Type.Bool && this.items[at].text == "false"
+  }
+  /// All texts of the list at a key, or the one text there.
+  textsAt(key: string): string[] {
+    const texts: string[] = []
+    const at = this.place(key)
+    if (at < 0) return texts
+    if (this.items[at].type == Type.Text) texts.push(this.items[at].text)
+    for (const item of this.items[at].items) if (item.type == Type.Text) texts.push(item.text)
+    return texts
+  }
+
+  /// Gives a key a value, at the end if it is new.
+  mut set(key: string, own value: Json) {
+    const at = this.place(key)
+    if (at >= 0) { this.items[at] = value; return }
+    this.keys.push(key)
+    this.items.push(value)
+  }
+}
+
+export function copyOf(json: Json): Json {
+  return { type: json.type, text: json.text, keys: json.keys.map(key => key), items: json.items.map(item => copyOf(item)), from: json.from, at: json.at }
+}
+
+/// The same value, wherever it comes from.
+export function same(a: Json, b: Json): bool {
+  if (a.type != b.type || a.text != b.text || a.items.length != b.items.length) return false
+  if (a.type == Type.Object) {
+    for (let i = 0; i < a.keys.length; i++) {
+      const at = b.place(a.keys[i])
+      if (at < 0 || !same(a.items[i], b.items[at])) return false
+    }
+    return true
+  }
+  for (let i = 0; i < a.items.length; i++) if (!same(a.items[i], b.items[i])) return false
+  return true
+}
+
+/// Nobody nests settings deeper than this.
+const DEPTH = 200
+
+/// Fails with `BAD_JSON` and the line. `from` is the number of the source. If a rule `made` the text, no place in it counts.
+export function parseJson(text: string, from: i64 = -1, made: bool = false): Json throws {
+  let reader: Reader = { text, at: text.startsWith("\u{feff}") ? 3 : 0, from: from as i32, made }
+  const value = try reader.value(0)
+  try reader.space()
+  if (reader.at != text.length) throw reader.wrong()
+  return value
+}
+
+struct Reader {
+  text: string
+  at: i64
+  from: i32
+  made: bool
+
+  wrong(): Error { return new Error(`line ${lineOf(this.text, this.at)}: invalid JSON`, "BAD_JSON") }
+
+  mut space() throws {
+    while (this.at < this.text.length) {
+      const c = this.text[this.at]
+      if (c == " " || c == "\n" || c == "\t" || c == "\r") { this.at += 1; continue }
+      if (c != "/" || this.at + 1 >= this.text.length) return
+      const next = this.text[this.at + 1]
+      if (next == "/") this.at = this.text.indexOf("\n", this.at) ?? this.text.length
+      else if (next == "*") {
+        const end = this.text.indexOf("*/", this.at + 2)
+        if (end == null) throw this.wrong()
+        this.at = end + 2
+      } else return
+    }
+  }
+
+  mut take(c: u8): bool {
+    if (this.at >= this.text.length || this.text[this.at] != c) return false
+    this.at += 1
+    return true
+  }
+
+  mut value(depth: i64): Json throws {
+    try this.space()
+    if (this.at >= this.text.length || depth > DEPTH) throw this.wrong()
+    const c = this.text[this.at]
+    const at = this.made ? -1 : this.at as i32
+    const from = this.from
+    if (c == "\"") return { type: Type.Text, text: try this.string(), from, at }
+    if (c == "{") return try this.object(depth)
+    if (c == "[") return try this.list(depth)
+    const start = this.at
+    while (this.at < this.text.length && isWord(this.text[this.at])) this.at += 1
+    const word = this.text.slice(start, this.at)
+    if (word == "null") return { type: Type.Null, from, at }
+    if (word == "true" || word == "false") return { type: Type.Bool, text: word, from, at }
+    if (parseFloat(word) == null) throw this.wrong()
+    return { type: Type.Number, text: word, from, at }
+  }
+
+  mut object(depth: i64): Json throws {
+    const json: Json = { type: Type.Object, from: this.from, at: this.made ? -1 : this.at as i32 }
+    this.at += 1
+    while (true) {
+      try this.space()
+      if (this.take("}")) return json
+      if (this.at >= this.text.length || this.text[this.at] != "\"") throw this.wrong()
+      const key = try this.string()
+      try this.space()
+      if (!this.take(":")) throw this.wrong()
+      json.set(key, try this.value(depth + 1))
+      try this.space()
+      if (this.take("}")) return json
+      if (!this.take(",")) throw this.wrong()
+    }
+  }
+
+  mut list(depth: i64): Json throws {
+    const json: Json = { type: Type.List, from: this.from, at: this.made ? -1 : this.at as i32 }
+    this.at += 1
+    while (true) {
+      try this.space()
+      if (this.take("]")) return json
+      json.items.push(try this.value(depth + 1))
+      try this.space()
+      if (this.take("]")) return json
+      if (!this.take(",")) throw this.wrong()
+    }
+  }
+
+  mut string(): string throws {
+    const end = try plainEnd(this.text, this.at + 1)
+    const text = this.text.slice(this.at + 1, end)
+    this.at = end + 1
+    return try unescaped(text)
+  }
+}
+
+function isWord(c: u8): bool {
+  return c >= "0" && c <= "9" || c >= "a" && c <= "z" || c == "-" || c == "+" || c == "." || c == "E"
+}
+
+/// Which line a byte is in, from 1.
+export function lineOf(text: string, at: i64): i64 {
+  let line = 1
+  for (let i = 0; i < at && i < text.length; i++) if (text[i] == "\n") line++
+  return line
+}
+
+export function quote(text: string, mut out: string) {
+  out += "\""
+  let done = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c >= " " && c != "\"" && c != "\\") continue
+    out += text.slice(done, i)
+    done = i + 1
+    if (c == "\"") out += "\\\""
+    else if (c == "\\") out += "\\\\"
+    else if (c == "\n") out += "\\n"
+    else if (c == "\t") out += "\\t"
+    else if (c == "\r") out += "\\r"
+    else out += `\\u00${HEX.slice(c as i64 / 16, c as i64 / 16 + 1)}${HEX.slice(c as i64 % 16, c as i64 % 16 + 1)}`
+  }
+  out += text.slice(done, text.length)
+  out += "\""
+}
+const HEX = "0123456789abcdef"
+
+/// In one line. A value that nobody knows is `{"unknown":true}`.
+export function write(json: Json, mut out: string) {
+  switch (json.type) {
+    case Type.Null: out += "null"
+    case Type.Bool: case Type.Number: out += json.text
+    case Type.Text: quote(json.text, mut out)
+    case Type.Unknown: out += "{\"unknown\":true}"
+    case Type.List: case Type.Object: {
+      const isList = json.type == Type.List
+      out += isList ? "[" : "{"
+      for (let i = 0; i < json.items.length; i++) {
+        if (i > 0) out += ","
+        if (!isList) { quote(json.keys[i], mut out); out += ":" }
+        write(json.items[i], mut out)
+      }
+      out += isList ? "]" : "}"
+    }
+  }
+}
+
+export function plain(json: Json): string {
+  let out = ""
+  write(json, mut out)
+  return out
+}

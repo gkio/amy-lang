@@ -202,6 +202,10 @@ one. For other loops over arrays of arrays, only the first round is generated se
 Together this makes a matrix multiplication thirteen times faster. A wrong tag would silently break programs, so
 only these two kinds of access have one, and a test compares random programs with and without optimisation.
 
+**A `bool` in an array is a byte for LLVM.** It reads and writes many bytes at once, but single bits one by one, so with `i1`, no loop
+over a `bool[]` could use SIMD. Variables and fields stay `i1`, which means the same bytes in memory. LLVM follows a variable of one
+bit best, and if it saw a byte in a field, `if (man.active) sum += man.pay` would become a jump for each item.
+
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided
 at compile time and costs nothing extra.
@@ -275,6 +279,11 @@ an address and a length, like a slice. So `core.amy` knows nothing of these arra
 memory of their own, and LLVM can keep the items in registers. Go and HotSpot do the same for what never leaves a function, and have to
 prove that. Here the ownership check has already said who takes a value over, lets it grow or drops it early, and any of these keeps the
 array as it is. One function gives at most 1 KiB of its frame to them. `amy tla` gets the program without this step.
+
+If all items are constants and nothing changes one, the same step makes the array a table, like that of a constant outside of functions,
+however long it is. What changes an item is an assignment, a `mut` borrow or an address of a part of it, also through
+a borrow of the list or in an arrow function that uses it. A struct with a `drop` of its own
+is no constant, since a table never goes away.
 
 **A large frame touches each of its pages.** The page that guards a stack only helps if it is hit, and an array of 64 KiB
 could reach over it. Functions with more than a page of variables have LLVM's `probe-stack`, which costs nothing if the
@@ -426,6 +435,9 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
 - *When memory can be used again.* A task is freed by `join` or the end of its group, when its state says that it is over,
   so never while someone runs it. A thief can still look at a place, or at a list of places that has been replaced by a
   larger one. So the old lists stay until the threads stop.
+- *Where a thread looks.* In a list of stands, each with a worker or empty. A thread keeps its stand. A light task takes one with its first
+  task for others, and gives it back when it stops running with nothing left to take. So thousands of them can wait and nobody goes past
+  them. Workers stay until the program ends, so whoever still looks at one that left finds nothing there, or a new task that it may take.
 - *Waiting.* A thread that waits for a task runs others meanwhile, but only from the thread that took it. Those belong to what it
   waits for, so the wait cannot get longer through something unrelated. It works with one thread as well, since a
   task that nobody took is run by whoever joins it.
@@ -450,7 +462,7 @@ thread that is busy with a long item does not have to.
 must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
 `async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
-stacks for the next tasks. It gets them from the system 64 at a time, and those it does not keep only lose their memory,
+stacks for the next tasks. It gets them from the system 64 at a time, opens 16 at once while no other thread does, and those it does not keep only lose their memory,
 not their addresses. Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all
 threads of a program share one list of what addresses are for.
 
@@ -740,6 +752,14 @@ whether they are some byte, one of four or in a range, and answer with a bit for
 text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 answers into one number, and Amy's own
 sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons. `amy_words` finds all
 bytes that a name can have, with two lookups; [`jsparse`](apps/jsparse) reads names with it.
+
+**Writing a text into JSON goes on by 16 bytes, however many of them need an escape.** It used to go on behind the first of those,
+so each step had to wait until the one before knew where that was, and a text of JSON inside of JSON took 5.7 cycles for a byte. Now
+`amy_escapes` says with a bit for each which of the 16 need one. On ARM, `amy_widen` puts all backslashes between them at once:
+it looks up where each byte goes, 8 at a time, in a table with a row for each of the 256 ways. That has no branch that depends on the
+text and takes 0.5 cycles. Every x86-64 has to do, and the older ones cannot move bytes by a table, so there the writer goes through
+the bits and looks up what each such byte becomes. That is also the way on ARM for the few bytes that become `\u0001`. Texts
+without an escape never get there: they are copied and looked at in one go.
 
 **What is seldom needed stands apart.** `__apart()` as the first statement keeps a function out of its callers and lets it
 save nearly all registers itself (`preserve_mostcc`), so that a loop with such a call in it does not have to. A condition in
