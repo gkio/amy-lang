@@ -1,0 +1,8 @@
+// As many items as threads, and each waits until all have begun. That only ends if nobody waits for an item that is not over.
+import { args } from "process"
+import { Atomic } from "shared"
+
+const items: i64[] = []
+for (let i = 0; i < (parseInt(args()[0]) ?? 0); i++) items.push(i)
+const begun = new Atomic(0)
+print(items.parallelMap(item => { begun.add(1); while (begun.load() < items.length) {} return item }).length)

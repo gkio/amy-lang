@@ -123,6 +123,8 @@ export struct Pool {
   /// These can be read without the lock: how many threads could still be called, and how many look for work.
   free: i64
   searching: i64
+  /// From when on `parallelMap` offers items before the first one again, after it did so in vain. Without the lock too.
+  early: i64
   after: Space
 }
 
@@ -303,7 +305,7 @@ function makePool(unused: Ptr<u8>, unused2: Ptr<u8>) {
     __write(pool[0], {
       threads: { stop: __code(stopPool(null, null)) }, lock: noSpace(), key: 0, workers: 0, most: most, started: 0,
       sleeping: 0, called: 0, work: noSpace(), resting: null, stopping: false, lights: 0, before: noSpace(), free: most,
-      searching: 0, after: noSpace(),
+      searching: 0, early: 0, after: noSpace(),
     });
     pthread_mutex_init(__address(pool[0].lock), null);
     pthread_cond_init(__address(pool[0].work), null);
@@ -515,7 +517,12 @@ function serve(me: Ptr<Worker>): Ptr<u8> {
         continue;
       }
       tries = 0;
-      amy_add(__address(pool[0].searching), -1);
+      // The last one that looks calls the next if there is more. Otherwise that waits until somebody is done. A thread that was
+      // just started can be here before `callThread` has counted it.
+      if (amy_add(__address(pool[0].searching), -1) <= 1 && amy_peek(__address(pool[0].free)) > 0) {
+        amy_settle();
+        if (hasWork(me)) callForTask(pool, null);
+      }
       const start = now();
       runTaken(me, child);
       // Taking one costs both threads more than such a task. If there are only those, the other is faster alone.
@@ -714,7 +721,10 @@ export function offer(me: Ptr<Worker>, child: Ptr<Child>) {
     if (top > at) amy_set(__address(me[0].top), at);
     const pool = me[0].pool;
     // One more thread for every task that waits, until all have come.
-    if (amy_peek(__address(pool[0].free)) > 0 && at - top >= amy_peek(__address(pool[0].searching))) amy_rarely(__code(callForTask(null, null)), pool as Ptr<u8>, null);
+    if (amy_peek(__address(pool[0].free)) == 0) return;
+    // A thread that looks can have found something else just now. This way, it sees the new task or this sees that it is gone.
+    amy_settle();
+    if (at - top >= amy_peek(__address(pool[0].searching))) amy_rarely(__code(callForTask(null, null)), pool as Ptr<u8>, null);
   }
 }
 

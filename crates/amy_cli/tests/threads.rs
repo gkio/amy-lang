@@ -108,6 +108,18 @@ fn tasks_in_any_order() {
     try_schedules("order", &["1"]);
 }
 
+/// A few items that take long keep every thread busy at once, from the first item on.
+#[test]
+fn long_items_begin_together() {
+    let program = build("together", &[]);
+    for schedule in 1..=20 {
+        for workers in [2, 3, 4, 8] {
+            let output = run(&program, &[&workers.to_string()], workers, schedule).unwrap_or_else(|e| panic!("{workers} threads, schedule {schedule}: {e}"));
+            assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{workers}\n"));
+        }
+    }
+}
+
 /// Light tasks wait next to each other. What one sends, another receives once, whoever is cancelled or goes away.
 #[test]
 fn light_tasks() {
