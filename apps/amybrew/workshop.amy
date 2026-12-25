@@ -177,7 +177,7 @@ export function buildShell(settings: Settings, mut words: Words): Answer throws 
   const apart = foldersIn(`${settings.prefix}/opt`).filter(name => isFolder(`${settings.cellar}/${name}`) && !isFolder(`${settings.prefix}/var/homebrew/linked/${name}`))
   const isStandard = way == "std"
   const lines = isStandard ? plainVariables(settings) : try variablesFor(settings, apart)
-  const start = ["/usr/bin/env", "-i"]
+  let start = ["/usr/bin/env", "-i"]
   for (const name of ["HOME", "SHELL", "TERM", "USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "DISPLAY"]) if (environment(name) != null) start.push(`${name}=${environment(name) ?? ""}`)
   let path = ""
   for (const line of lines) {
@@ -196,7 +196,13 @@ export function buildShell(settings: Settings, mut words: Words): Answer throws 
     if (status == 0) return {}
     return { errors: `Error: Failure while executing; \`${shell} ${last.map(word => inShell(word)).join(" ")}\` exited with ${status}.\n`, status: 1 }
   }
-  if (settings.hints) try writeOutput("This shell uses Homebrew's build environment.\nThe system versions of gem and pip may use their own build settings.\nHide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).\nType `exit` to leave.\n")
+  try shellWithSign(settings, mut start, shell, path, "brew", "This shell uses Homebrew's build environment.\nThe system versions of gem and pip may use their own build settings.")
+  return {}
+}
+
+/// Starts the shell of the user with the words `start`, and a prompt that says which one it is. Returns how it ended.
+export function shellWithSign(settings: Settings, mut start: string[], shell: string, path: string, title: string, notice: string): i64 throws {
+  if (settings.hints) try writeOutput(`${notice}\nHide these hints with \`HOMEBREW_NO_ENV_HINTS=1\` (see \`man brew\`).\nType \`exit\` to leave.\n`)
   const own = `${settings.temporary}/brew-prompt-${userId()}`
   try makeFolders(own)
   try setMode(own, 0o700)
@@ -204,17 +210,16 @@ export function buildShell(settings: Settings, mut words: Words): Answer throws 
   const home = environment("HOME") ?? ""
   const last = `export PATH=${inShell(path)}:"$PATH"\n`
   if (nameOf(shell) == "zsh") {
-    try writeFile(`${own}/.zshenv`, `[[ -f ${inShell(home)}/.zshenv ]] && source ${inShell(home)}/.zshenv\n`)
-    try writeFile(`${own}/.zshrc`, `HISTFILE=${inShell(home)}/.zsh_history\n[[ -f ${inShell(home)}/.zshrc ]] && source ${inShell(home)}/.zshrc\nPROMPT="%B%F{green}brew%f %F{blue}$%f%b "\nRPROMPT="[%B%F{red}%~%f%b]"\n${last}`)
+    try writeFile(`${own}/.zshenv`, `[[ ! -f ${inShell(home)}/.zshenv ]] || source ${inShell(home)}/.zshenv\n`)
+    try writeFile(`${own}/.zshrc`, `HISTFILE=${inShell(home)}/.zsh_history\n[[ ! -f ${inShell(home)}/.zshrc ]] || source ${inShell(home)}/.zshrc\nPROMPT="%B%F{green}${title}%f %F{blue}$%f%b "\nRPROMPT="[%B%F{red}%~%f%b]"\n${last}`)
     start.push(`ZDOTDIR=${own}`)
     start.push(shell)
   } else if (nameOf(shell) == "bash") {
-    try writeFile(`${own}/bashrc`, `[[ -f ${inShell(home)}/.bashrc ]] && source ${inShell(home)}/.bashrc\nPS1="\\[\\033[1;32m\\]brew \\[\\033[1;31m\\]\\w \\[\\033[1;34m\\]$\\[\\033[0m\\] "\n${last}`)
+    try writeFile(`${own}/bashrc`, `[[ ! -f ${inShell(home)}/.bashrc ]] || source ${inShell(home)}/.bashrc\nPS1="\\[\\033[1;32m\\]${title} \\[\\033[1;31m\\]\\w \\[\\033[1;34m\\]$\\[\\033[0m\\] "\n${last}`)
     for (const word of [shell, "--rcfile", `${own}/bashrc`]) start.push(word)
   } else {
-    start.push("PS1=brew $ ")
+    start.push(`PS1=${title} $ `)
     start.push(shell)
   }
-  try run(start)
-  return {}
+  return try run(start)
 }

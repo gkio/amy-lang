@@ -6,7 +6,7 @@ import { packagesFor } from "./refresh"
 import { parseJson, Json, Type } from "./json"
 import { Answer, refusal } from "./answer"
 import { Words, placesFrom, unknownFlag } from "./words"
-import { Entry, KINDS, readBrewfile } from "./brewfile"
+import { Entry, KINDS, copyOfEntry, readBrewfile } from "./brewfile"
 import { Installed, needsOfCask, survey } from "./installed"
 import { caskReceipt, caskVersion, foldersIn, isKnown, receipt, tapOf } from "./cellar"
 import { conflictNames, formulaOf, nameOfFormula } from "./formula"
@@ -25,10 +25,13 @@ import { tokenOf } from "./relations"
 import { small } from "./spelling"
 import { counted } from "./look"
 import { remoteOf, taps, wordIn } from "./taps"
-import { believe, invite, tap, trusted } from "./tapping"
+import { believe, invite, tap, trustOnly, trusted, untap } from "./tapping"
+import { Store, carry, installing, linesOf, oldOnes, remove, shops, takesSeveral, visit } from "./foreign"
+import { Way, runInside, shellInside, variables } from "./inside"
+import { edit } from "./running"
 import { Meant, adoptNames, packagesWith } from "./adopt"
 import { confirm } from "./view"
-import { Hush, currentFolder, environment, folderOf, isFolder, isLink, entryAt, Kind, nameOf, run } from "./unix"
+import { Hush, currentFolder, environment, folderOf, isFolder, isLink, entryAt, Kind, nameOf, run, setInterruptible } from "./unix"
 
 /// What the user wants. `kinds` are those that were named, and `not` those that were ruled out.
 struct Want {
@@ -43,6 +46,10 @@ struct Want {
   restarts: bool = true
   first: bool = false
   all: bool = false
+  /// What `exec`, `env` and `sh` can do: look first whether all is there, and start the services meanwhile.
+  looks: bool = false
+  serves: bool = false
+  way: Way = {}
   kinds: string[] = []
   not: string[] = []
 
@@ -58,6 +65,8 @@ export function bundleFor(settings: Settings, words: Words): Answer throws {
   const want = try wantOf(settings, words, words.names.length == 0 ? "install" : words.names[0])
   if (want.command == "add" || want.command == "remove") {
     if (names.length == 0) throw new Error("This subcommand requires at least 1 name.", "USAGE")
+  } else if (want.command == "exec") {
+    if (names.length == 0) throw new Error("No command to execute was specified.", "USAGE")
   } else if (names.length > 0) throw new Error(`\`bundle ${want.command}\` does not take named arguments.`, "USAGE")
   let first: Answer = {}
   if (want.first && want.command != "install") {
@@ -78,6 +87,12 @@ export function bundleFor(settings: Settings, words: Words): Answer throws {
     case "cleanup": answer = try tidy(settings, try withInstalled(settings), try entriesOf(want), want)
     case "add": answer = try addTo(settings, names, want)
     case "remove": answer = try removeFrom(settings, names, want)
+    case "edit": try edit([want.path])
+    case "exec": case "env": case "sh": {
+      if (settings.terminal) try writeOutput(first.out)
+      answer = try enterFor(settings, names, want)
+      if (settings.terminal) first.out = ""
+    }
     default: throw refusal(`AmyBrew has no \`bundle ${want.command}\`. All about this command: amybrew help bundle`)
   }
   return { out: `${first.out}${answer.out}`, errors: `${first.errors}${answer.errors}`, status: answer.status }
@@ -95,6 +110,9 @@ function adoptFor(settings: Settings, mut packages: Packages, entries: Entry[]) 
   }
 }
 
+/// The words behind `trusted:`, and the kind that each means.
+const TRUSTING = ["formula formula", "formulae formula", "cask cask", "casks cask", "command command", "commands command"]
+
 /// Taps what the lines name, and trusts what they say. Returns the names of the taps that are new.
 function tapFor(settings: Settings, entries: Entry[], want: Want, mut answer: Answer): string[] throws {
   const tapped: string[] = []
@@ -102,9 +120,7 @@ function tapFor(settings: Settings, entries: Entry[], want: Want, mut answer: An
     if (isSkipped(entry)) continue
     if (entry.kind == "tap") {
       if (isTrue(entry.at("trusted"))) try believe(settings, "tap", entry.name)
-      for (const [key, kind] of [["formula", "formula"], ["formulae", "formula"], ["cask", "cask"], ["casks", "cask"]].map(pair => [pair[0], pair[1]] as [string, string])) {
-        for (const name of entry.listAt(`trusted.${key}`)) try believe(settings, kind, `${entry.name}/${nameOf(name)}`)
-      }
+      for (const line of TRUSTING) for (const name of entry.listAt(`trusted.${line.split(" ")[0]}`)) try believe(settings, line.split(" ")[1], `${entry.name}/${nameOf(name)}`)
       if (hasTap(settings, entry.name)) continue
       try { tap(settings, entry.name, entry.at("clone_target"), want.details || settings.terminal); tapped.push(entry.name.clone()) } catch (e) { answer.errors += `${e.message}\n` }
     } else if (isForeign(entry)) try { invite(settings, [entry.full], want.details || settings.terminal) } catch (e) { answer.errors += `${e.message}\n` }
@@ -114,7 +130,8 @@ function tapFor(settings: Settings, entries: Entry[], want: Want, mut answer: An
 
 // ---- What the user has written ----
 
-const FLAGS = ["install --upgrade --no-upgrade --force-cleanup --zap", "check --no-upgrade --install", "cleanup --all --zap --install", "dump --no-describe --no-restart --install", "list --all --install", "add --no-describe --install", "remove --install"]
+const FLAGS = ["install --upgrade --no-upgrade --force-cleanup --zap", "check --no-upgrade --install", "cleanup --all --zap --install", "dump --no-describe --no-restart --install", "list --all --install", "add --no-describe --install", "remove --install",
+  "edit --install", "exec --install --services --check --no-secrets --deny-network", "sh --install --services --check --no-secrets", "env --install --check --no-secrets"]
 
 /// What a flag such as `--casks` means, or "".
 function kindOf(flag: string): string {
@@ -126,17 +143,27 @@ function kindOf(flag: string): string {
 function wantOf(settings: Settings, words: Words, given: string): Want throws {
   const isOn = (name: string) => { const value = environment(`HOMEBREW_BUNDLE_${name}`) ?? ""; return value != "" && value != "0" && value != "false" }
   const want: Want = { command: given == "upgrade" ? "install" : given.clone(), path: "", upgrades: !isOn("NO_UPGRADE") || given == "upgrade", describes: !isOn("NO_DESCRIBE") }
-  if (want.command == "dump" || want.command == "cleanup") for (const kind of ["brew", "cask", "tap"]) {
-    if (isOn(`${want.command == "dump" ? "DUMP" : "CLEANUP"}_NO_${kind == "brew" ? "BREW" : kind == "cask" ? "CASK" : "TAP"}`)) want.not.push(kind)
+  if (want.command == "dump" || want.command == "cleanup") for (const line of ["tap TAP", "brew BREW", "cask CASK", "mas MAS", "vscode VSCODE", "npm NPM", "cargo CARGO", "go GO", "uv UV", "krew KREW"]) {
+    if (isOn(`${want.command == "dump" ? "DUMP" : "CLEANUP"}_NO_${line.split(" ")[1]}`)) want.not.push(line.split(" ")[0].clone())
+  }
+  if (["exec", "env", "sh"].some(name => name == want.command)) {
+    want.looks = isOn("CHECK")
+    want.serves = isOn("SERVICES") && want.command != "env"
+    want.way.hidesSecrets = isOn("NO_SECRETS")
   }
   const own = (FLAGS.find(line => line.startsWith(`${want.command} `)) ?? "").split(" ")
   let file = ""
   let everywhere = false
   for (const flag of words.flags) {
     const kind = kindOf(flag)
-    const other = flag.startsWith("--no-") ? kindOf(`--${flag.slice(5, flag.length)}`) : ""
+    // `--no-cask`, or `--no-cleanup-cask`, which is the same.
+    const other = flag.startsWith(`--no-${want.command}-`) ? kindOf(`--${flag.slice(6 + want.command.length, flag.length)}`) : flag.startsWith("--no-") ? kindOf(`--${flag.slice(5, flag.length)}`) : ""
     const choosy = want.command != "install" && want.command != "check"
     if (flag.startsWith("--file=")) file = flag.slice(7, flag.length)
+    else if (flag.startsWith("--sandbox=") && want.command == "exec") {
+      want.way.place = flag.slice(10, flag.length).clone()
+      if (want.way.place == "") throw new Error("`--sandbox` requires a writable path.", "USAGE")
+    }
     else if (flag == "--global" || flag == "-g") everywhere = true
     else if (flag == "--verbose" || flag == "-v") want.details = true
     else if ((flag == "--force" || flag == "-f") && ["install", "cleanup", "dump"].some(name => name == want.command)) want.force = true
@@ -152,9 +179,14 @@ function wantOf(settings: Settings, words: Words, given: string): Want throws {
       case "--all": want.all = true
       case "--no-describe": want.describes = false
       case "--no-restart": want.restarts = false
+      case "--check": want.looks = true
+      case "--services": want.serves = true
+      case "--no-secrets": want.way.hidesSecrets = true
+      case "--deny-network": want.way.isClosed = true
       default: { }
     }
   }
+  if (want.way.isClosed && want.way.place == "") throw new Error("`--deny-network` requires `--sandbox`.", "USAGE")
   if (file != "" && everywhere) throw new Error("--file and --global are mutually exclusive.", "USAGE")
   if (want.zaps && want.command == "install" && !want.cleans) throw new Error("`--zap` cannot be passed without `--force-cleanup`.", "USAGE")
   want.path = try pathOf(settings, file, everywhere, want.command == "dump")
@@ -249,8 +281,14 @@ const OWN = ["homebrew/core", "homebrew/cask", "homebrew/bundle", "homebrew/serv
 
 function hasTap(settings: Settings, name: string): bool { return OWN.some(other => other == name) || taps(settings).some(tap => tap.name == name) }
 
+/// Why nothing on a Mac can do what a line asks for, or "".
+function whyNever(entry: Entry): string { return entry.kind == "flatpak" ? "unsupported on macOS" : entry.kind == "winget" ? "requires WSL" : "" }
+
+function skipping(entry: Entry): string { return `Warning: Skipping ${whyNever(entry) == "" ? entry.name : `${entry.kind} ${entry.name} (${whyNever(entry)})`}\n` }
+
 /// Lines that HOMEBREW_BUNDLE_BREW_SKIP and others say to leave out.
 function isSkipped(entry: Entry): bool {
+  if (whyNever(entry) != "") return true
   const words = (environment(`HOMEBREW_BUNDLE_${entry.kind == "brew" ? "BREW" : entry.kind == "cask" ? "CASK" : entry.kind == "tap" ? "TAP" : entry.kind == "mas" ? "MAS" : "NONE"}_SKIP`) ?? "").split(" ")
   return has(words, entry.name) || entry.at("id") != "" && has(words, entry.at("id"))
 }
@@ -266,7 +304,10 @@ function check(settings: Settings, packages: Packages, entries: Entry[], want: W
   for (const entry of entries) {
     if (entry.kind == "cask" && !isSkipped(entry) && stateOf(here, entry, meant(packages, entry), want.upgrades) != State.Ready) lacks.push(`Cask ${lowered(entry)} ${end}`)
   }
-  for (const entry of entries) if (!CORE.some(kind => kind == entry.kind)) lacks.push(`${entry.kind} ${entry.name} is nothing that AmyBrew can look for.`)
+  for (const entry of entries) if (isSkipped(entry)) answer.errors += skipping(entry)
+  // Other package managers are slow to answer. One thing that is missing is enough if nobody wants to know what else is.
+  const details = want.details || settings.terminal
+  if (details || lacks.length == 0) for (const lack of try lacksOfShops(settings, entries, want, mut answer)) lacks.push(lack.clone())
   let runs = false
   for (const entry of entries) {
     if (entry.kind != "brew" || isSkipped(entry)) continue
@@ -282,13 +323,44 @@ function check(settings: Settings, packages: Packages, entries: Entry[], want: W
     }
   }
   if (lacks.length == 0) { answer.out = "The Brewfile's dependencies are satisfied.\n"; return answer }
-  const details = want.details || settings.terminal
-  answer.errors = `Some Brewfile dependencies are not met.\n${details ? lacks.map(lack => `→ ${lack}\n`).join("") : "Rerun this check with `--verbose` for details.\n"}Run \`${settings.terminal ? "amybrew" : "brew"} bundle install\` to install missing dependencies.\n`
+  answer.errors += `Some Brewfile dependencies are not met.\n${details ? lacks.map(lack => `→ ${lack}\n`).join("") : "Rerun this check with `--verbose` for details.\n"}Run \`${settings.terminal ? "amybrew" : "brew"} bundle install\` to install missing dependencies.\n`
   answer.status = 1
   return answer
 }
 
 const CORE = ["tap", "brew", "cask"]
+
+/// The kinds of these lines that other package managers are for, in the order of the lines.
+function shopsFor(entries: Entry[]): string[] {
+  const kinds: string[] = []
+  for (const entry of entries) if (!CORE.some(kind => kind == entry.kind) && !isSkipped(entry) && !has(kinds, entry.kind)) kinds.push(entry.kind.clone())
+  return kinds
+}
+
+function linesFor(entries: Entry[], kind: string): Entry[] {
+  const lines: Entry[] = []
+  for (const entry of entries) if (entry.kind == kind && !isSkipped(entry)) lines.push(copyOfEntry(entry))
+  return lines
+}
+
+/// What the other package managers lack, the apps of the App Store last.
+function lacksOfShops(settings: Settings, entries: Entry[], want: Want, mut answer: Answer): string[] throws {
+  const lacks: string[] = []
+  const apps: string[] = []
+  for (const store of try visit(settings, shopsFor(entries))) {
+    const lines = linesFor(entries, store.shop.kind)
+    // An extension of VS Code does not say whether it is old.
+    const old = want.upgrades && store.shop.kind != "vscode" ? oldOnes(settings, store, lines, mut answer.errors) : lines.map(line => false)
+    for (let i = 0; i < lines.length; i++) {
+      const isThere = store.find(lines[i]) >= 0
+      if (isThere && !old[i]) continue
+      if (store.shop.kind == "mas") apps.push(`App ${lines[i].name} needs to be installed${want.upgrades ? " or updated" : ""}.`)
+      else lacks.push(`${store.shop.label} ${lines[i].name} needs to be ${isThere ? "upgraded" : "installed"}.`)
+    }
+  }
+  for (const app of apps) lacks.push(app.clone())
+  return lacks
+}
 
 function lowered(entry: Entry): string { return entry.full.split("/").length == 3 ? `${entry.full.split("/")[0]}/${entry.full.split("/")[1]}/${entry.name}` : entry.name }
 
@@ -318,7 +390,7 @@ function fill(settings: Settings, entries: Entry[], want: Want): Answer throws {
   const names = entries.map(entry => entry.kind == "brew" ? meant(packages, entry) : "")
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]
-    if (isSkipped(entry)) { answer.errors += `Warning: Skipping ${entry.name}\n`; continue }
+    if (isSkipped(entry)) { answer.errors += skipping(entry); continue }
     if (entry.kind == "tap") {
       const isNew = has(tapped, entry.name)
       if (isNew || hasTap(settings, entry.name)) { tell(settings, `${isNew ? "Tapping" : "Using"} ${entry.name}\n`, mut answer); done += 1; continue }
@@ -326,11 +398,8 @@ function fill(settings: Settings, entries: Entry[], want: Want): Answer throws {
       failed += 1
       continue
     }
-    if (entry.kind != "brew" && entry.kind != "cask") {
-      answer.errors += `Installing ${entry.name} failed. AmyBrew cannot install anything from ${entry.kind}.\n`
-      failed += 1
-      continue
-    }
+    // Those of others come last, as a formula or cask can bring their package manager.
+    if (entry.kind != "brew" && entry.kind != "cask") continue
     const name = meant(packages, entry)
     const state = stateOf(here, entry, name, want.upgrades)
     const pins = entry.at("pin") == "true" && !isLink(`${settings.prefix}/var/homebrew/${entry.kind == "cask" ? "pinned_casks" : "pinned"}/${name}`)
@@ -361,6 +430,13 @@ function fill(settings: Settings, entries: Entry[], want: Want): Answer throws {
     if (stateOf(try lookAround(settings, packages), entry, line.name, want.upgrades) == State.Ready && settle(settings, packages, entry, line, want, mut answer)) done += 1
     else { answer.errors += `${line.verb} ${entry.name} failed.\n`; failed += 1 }
   }
+  for (const several of [true, false]) for (const kind of shopsFor(entries)) {
+    if (takesSeveral(kind) != several) continue
+    const lines = linesFor(entries, kind)
+    const wrong = fillShop(settings, packages, kind, lines, want, mut answer)
+    failed += wrong
+    done += lines.length - wrong
+  }
   // Whoever writes it down wants it, also if it once came for something else.
   const wished = (try survey(settings, packages)).map(one => !one.asked && has(names, one.name) ? one.name : "").filter(name => name != "")
   if (wished.length > 0) try markAsked(settings, wished.map(name => ({ name, isCask: false }) as Target), true)
@@ -373,6 +449,49 @@ function fill(settings: Settings, entries: Entry[], want: Want): Answer throws {
   if (!want.cleans) return answer
   const more = try tidy(settings, packages, entries, { command: "cleanup", path: want.path, force: true, zaps: want.zaps })
   return { out: `${answer.out}${more.out}`, errors: `${answer.errors}${more.errors}`, status: more.status }
+}
+
+/// Installs what the lines for one other package manager name, and that one first if it is missing. Returns how many did not work.
+function fillShop(settings: Settings, packages: Packages, kind: string, lines: Entry[], want: Want, mut answer: Answer): i64 {
+  let failed = 0
+  try {
+    let stores = visit(settings, [kind])
+    if (stores[0].program == "") {
+      installAll(settings, packages, [stores[0].shop.comes], kind == "vscode", want, [], mut answer)
+      stores = visit(settings, [kind])
+    }
+    if (stores[0].program == "") throw new Error(`Unable to install any ${stores[0].shop.one}. ${stores[0].shop.comes} is not there.`, "SHOP")
+    const isThere = lines.map(line => stores[0].find(line) >= 0)
+    // An extension is installed again, since nobody can say whether it is old.
+    const old = !want.upgrades ? lines.map(line => false) : kind == "vscode" ? isThere.map(one => one) : oldOnes(settings, stores[0], lines, mut answer.errors)
+    // As brew says it: only these two know that it is an upgrade.
+    const verbs = isThere.map(one => one && (kind == "vscode" || kind == "npm") ? "Upgrading" : "Installing")
+    const waiting: i64[] = []
+    for (let i = 0; i < lines.length; i++) {
+      tell(settings, `${isThere[i] && !old[i] ? "Using" : verbs[i]} ${lines[i].name}\n`, mut answer)
+      if (!isThere[i] || old[i]) waiting.push(i)
+    }
+    const shows = settings.terminal || want.details
+    if (waiting.length > 1 && takesSeveral(kind)) {
+      let fine = true
+      for (const command of installing(settings, stores[0], waiting.map(at => copyOfEntry(lines[at])))) fine = carry(settings, stores[0], command, shows, mut answer.out) && fine
+      if (fine) return 0
+      // One that does not work can keep all others away. What is there by now is not tried again.
+      stores = visit(settings, [kind])
+    }
+    for (const at of waiting) {
+      if (!isThere[at] && stores[0].find(lines[at]) >= 0) continue
+      let fine = true
+      try { for (const command of installing(settings, stores[0], [copyOfEntry(lines[at])])) fine = carry(settings, stores[0], command, shows, mut answer.out) && fine } catch (e) { answer.errors += `Error: ${e.message}\n`; fine = false }
+      if (fine) continue
+      answer.errors += `${verbs[at]} ${lines[at].name} failed.\n`
+      failed += 1
+    }
+  } catch (e) {
+    answer.errors += lines.map(line => `Failed to install ${line.name}: ${e.message}\n`).join("")
+    return lines.length
+  }
+  return failed
 }
 
 /// Whether a formula and one that is installed or wanted cannot be linked together.
@@ -466,6 +585,7 @@ function dump(settings: Settings, packages: Packages, want: Want): Answer throws
   for (const line of casks) others.push(line)
   const parts = want.has("tap") ? tapLines(settings, others) : []
   for (const line of others) parts.push(line)
+  for (const store of try visit(settings, shops().map(shop => shop.kind).filter(kind => want.has(kind)))) for (const line of linesOf(store)) parts.push(line)
   const text = `${parts.join("\n")}\n`
   if (want.path == "-") return { out: text }
   try writeFile(want.path, text)
@@ -589,23 +709,43 @@ function tidy(settings: Settings, packages: Packages, entries: Entry[], want: Wa
   for (let i = 0; i < kept.length; i++) for (const one of all) if (one.name == kept[i]) for (const need of one.needs) if (!has(kept, need)) kept.push(need.clone())
   const formulae = want.has("brew") ? all.map(one => has(kept, one.name) ? "" : one.name).filter(name => name != "") : []
   const tokens = want.has("cask") ? casks.filter(token => !has(keptCasks, token)) : []
+  // A tap stays if something in it does, or if a line names it.
+  const homes = OWN.map(name => name)
+  for (const entry of entries) homes.push(entry.kind == "tap" ? entry.name : isForeign(entry) ? folderOf(lowered(entry)) : "")
+  for (const name of kept) homes.push(tapOf(try receipt(settings, name, thereOf(settings, name).used)))
+  for (const token of keptCasks) homes.push(tapOf(caskReceipt(settings, token)))
+  const gone = want.has("tap") ? taps(settings).map(tap => has(homes, tap.name) ? "" : tap.name).filter(name => name != "") : []
+  // Without a line for a package manager, nobody has said that its packages are to be in the Brewfile.
+  const stores = try visit(settings, shopsFor(entries).filter(kind => want.has(kind)))
+  const extra = stores.map(store => {
+    const lines = linesFor(entries, store.shop.kind)
+    const stays = lines.map(line => store.find(line))
+    return store.things.map((thing, i) => stays.some(at => at == i || at >= 0 && store.things[at].name == thing.name && store.things[at].id == thing.id) || lines.some(line => line.name == thing.name) ? -1 : i).filter(i => i >= 0)
+  })
+  const extras = extra.map(list => list.length).reduce((a, b) => a + b, 0)
   let answer: Answer = {}
   if (!want.force) {
     if (tokens.length > 0) answer.out += `Would uninstall casks:\n${tokens.join("\n")}\n`
     if (formulae.length > 0) answer.out += `Would uninstall formulae:\n${formulae.join("\n")}\n`
+    if (gone.length > 0) answer.out += `Would untap:\n${gone.join("\n")}\n`
+    for (let i = 0; i < stores.length; i++) if (extra[i].length > 0) answer.out += `Would uninstall ${stores[i].shop.title}:\n${extra[i].map(at => labelOf(stores[i], at)).join("\n")}\n`
     const rest = (try cleanup(settings, packages, [], { dry: true })).out.split("\n").filter(line => line != "" && !line.startsWith("==> This operation"))
     if (rest.length > 0) answer.out += `Would \`${settings.terminal ? "amybrew" : "brew"} cleanup\`:\n${rest.join("\n")}\n`
-    if (tokens.length + formulae.length + rest.length == 0) return answer
+    const all = tokens.length + formulae.length + gone.length + extras
+    if (all + rest.length == 0) return answer
+    const changes = try trustOnly(settings, trustedIn(entries), false)
+    for (const line of changes) answer.out += `${line}\n`
     if (settings.terminal && settings.asks) {
       try writeOutput(answer.out)
       answer.out = ""
       if (!(try confirm("Remove all this?"))) return answer
     } else {
       answer.out += "Run `brew bundle cleanup --force` with the same options to make these changes.\n"
-      answer.status = tokens.length + formulae.length > 0 ? 1 : 0
+      answer.status = all > 0 ? 1 : 0
       return answer
     }
   }
+  try trustOnly(settings, trustedIn(entries), true)
   if (tokens.length > 0) {
     keep(settings, { command: "", path: "", details: true }, try uninstallCasks(settings, packages, tokens, { force: true, zaps: want.zaps }), mut answer)
     answer.out += `Uninstalled ${counted(tokens.length, "cask")}\n`
@@ -614,8 +754,68 @@ function tidy(settings: Settings, packages: Packages, entries: Entry[], want: Wa
     keep(settings, { command: "", path: "", details: true }, try uninstall(settings, packages, formulae, { force: true }), mut answer)
     answer.out += `Uninstalled ${formulae.length} ${formulae.length == 1 ? "formula" : "formulae"}\n`
   }
+  for (const name of gone) keep(settings, { command: "", path: "", details: true }, try untap(settings, name), mut answer)
+  for (let i = 0; i < stores.length; i++) {
+    if (extra[i].length == 0) continue
+    let removed = 0
+    for (const at of extra[i]) {
+      let fine = false
+      try { fine = remove(settings, stores[i], stores[i].things[at], mut answer.out) } catch (e) { answer.errors += `${e.message}\n` }
+      if (fine) removed += 1
+      else { answer.errors += `Error: Failed to uninstall ${stores[i].shop.title}: ${labelOf(stores[i], at)}\n`; answer.status = 1 }
+    }
+    answer.out += stores[i].shop.kind == "go" ? `Removed ${counted(removed, "Go executable")}\n` : `Uninstalled ${counted(removed, small(stores[i].shop.label))}\n`
+  }
   answer.out += (try cleanup(settings, packages, [], {})).out
   return answer
+}
+
+/// How a thing of another package manager is named where it is to go.
+function labelOf(store: Store, at: i64): string { return store.shop.kind == "mas" ? `${store.things[at].name} (${store.things[at].id})` : store.things[at].name }
+
+/// What the lines say is trusted, as pairs such as `formula` and `user/tap/name`.
+function trustedIn(entries: Entry[]): [string, string][] {
+  const all: [string, string][] = []
+  for (const entry of entries) {
+    if (entry.kind == "tap") {
+      if (isTrue(entry.at("trusted"))) all.push(["tap", entry.name])
+      for (const line of TRUSTING) for (const name of entry.listAt(`trusted.${line.split(" ")[0]}`)) all.push([line.split(" ")[1].clone(), `${entry.name}/${nameOf(name)}`])
+    } else if (isForeign(entry) && isTrue(entry.at("trusted"))) all.push([entry.kind == "brew" ? "formula" : "cask", entry.full])
+  }
+  return all
+}
+
+// ---- exec, env and sh ----
+
+function enterFor(settings: Settings, words: string[], want: Want): Answer throws {
+  const entries = try entriesOf(want)
+  let packages = try packagesFor(settings)
+  adoptFor(settings, mut packages, entries)
+  if (want.looks) {
+    const answer = try check(settings, packages, entries, want)
+    if (answer.status != 0) return answer
+  }
+  const names = entries.map(entry => entry.kind == "brew" ? meant(packages, entry) : "").filter(name => name != "")
+  if (want.command == "env") return try variables(settings, packages, names, want.way)
+  const isShell = want.command == "sh"
+  if (!want.serves) return { status: isShell ? try shellInside(settings, packages, names, want.way) : try runInside(settings, packages, names, words, want.way, false) }
+  // The services of the Brewfile run as long as the program does. Those that cannot run beside them rest meanwhile.
+  const all = try parseJson((try services(settings, packages, "list", [], { json: true })).out)
+  const started = try startedOnes(settings, packages)
+  const mine = all.items.map(one => one.textAt("name")).filter(name => has(names, name) && !has(started, name))
+  const others = started.filter(name => !has(names, name) && mine.some(own => own.split("@")[0] == name.split("@")[0] || clashes(packages, own, [name], [])))
+  let said: Answer = {}
+  if (others.length > 0) keep(settings, want, try services(settings, packages, "stop", others, { keep: true }), mut said)
+  if (mine.length > 0) keep(settings, want, try services(settings, packages, "run", mine, {}), mut said)
+  // Ctrl-C is for the program. This one has to stay for what it has started.
+  let status = 1
+  let wrong = ""
+  setInterruptible(false)
+  try { status = isShell ? shellInside(settings, packages, names, want.way) : runInside(settings, packages, names, words, want.way, true) } catch (e) { wrong = e.message }
+  setInterruptible(true)
+  if (mine.length > 0) keep(settings, want, try services(settings, packages, "stop", mine, { keep: true }), mut said)
+  if (others.length > 0) keep(settings, want, try services(settings, packages, "run", others, {}), mut said)
+  return { out: said.out, errors: `${said.errors}${wrong == "" ? "" : `Error: ${wrong}\n`}`, status }
 }
 
 // ---- add and remove ----
