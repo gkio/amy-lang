@@ -97,6 +97,10 @@ pub fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+pub fn is_number_type(name: &str) -> bool {
+    matches!(name, "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64")
+}
+
 impl Lexer {
     fn new(source: Source) -> Lexer {
         Lexer {
@@ -145,8 +149,17 @@ impl Lexer {
                 }
             }
             Tok::Ident(_) | Tok::Sym(Comma | LBracket | RBracket | Pipe | Null | RParen | Arrow | Colon) => {}
+            Tok::Int(_) if self.is_length() => {}
             _ => self.angles.clear(),
         }
+    }
+
+    /// Whether a number here is the length of a type, as in `u8[4]`, and not a place, as in `f(a < b[4], c > (d))`.
+    fn is_length(&self) -> bool {
+        let [.., Token { tok: Tok::Ident(name), .. }, Token { tok: Tok::Sym(LBracket), .. }] = &self.out.list[..] else { return false };
+        let name = name.text();
+        // `Point` is a type, but `LIMITS` is a constant.
+        is_number_type(name) || name == "bool" || name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase)
     }
 
     fn run(&mut self) -> Res<()> {
@@ -434,7 +447,10 @@ mod tests {
     #[test]
     fn angle_brackets_are_paired() {
         let opens = |src| toks(src).iter().filter(|t| **t == Tok::TypeArgs).count();
-        for (src, n) in [("f<A<B>>(x)", 1), ("x < f<T>(y)", 1), ("a < b && c > (d)", 0), ("a<b>c", 0), ("a < b", 0)] {
+        for (src, n) in [
+            ("f<A<B>>(x)", 1), ("x < f<T>(y)", 1), ("a < b && c > (d)", 0), ("a<b>c", 0), ("a < b", 0),
+            ("f<u64[4], Point[2]>(x)", 1), ("f(a < b[4], c > (d))", 0), ("f(a < LIMITS[0], c > (d))", 0),
+        ] {
             assert_eq!(opens(src), n, "{src}");
         }
     }
