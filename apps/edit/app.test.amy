@@ -6,6 +6,8 @@ import { writeFile } from "fs"
 import { App, Shared, titleOf } from "./app"
 import { Document } from "./document"
 import { LIGHT } from "./view"
+import { Session } from "./session"
+import { languages } from "./syntax"
 import { abs, max } from "math"
 
 test("typing, going to a file, searching, and closing without losing anything", t => {
@@ -79,6 +81,49 @@ test("a file without a name is called like its first line, and its tab stays as 
   t.is([now.x, now.width], [before.x, before.width])
   app.files[0].d.path = "/tmp/notes.md"
   t.is(titleOf(mut app.files[0]), "notes.md")
+})
+
+test("a language is chosen in the status bar, also for a text without a name, and is still there the next time", t => {
+  let app = new App("")
+  app.create()
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  const show = (mut screen: Screen, mut app: App) => { for (let i = 0; i < 2; i++) screen.show(() => app.show(shared, ask)) }
+  show(mut screen, mut app)
+  screen.write("# Title")
+  show(mut screen, mut app)
+  screen.click("Plain text")
+  show(mut screen, mut app)
+  // All of them can be seen and clicked, from A to Z.
+  const names = languages()
+  t.is(`${names.length}: ${names.slice(5, 9)}`, "20: [Java, JavaScript, JSON, Lua]")
+  let before = -1.0
+  for (const name of names) { const at = screen.place(name, name == "Plain text" ? 1 : 0); t.ok(at.x * 1000.0 + at.y > before && at.y + at.height < 575.0); before = at.x * 1000.0 + at.y }
+  screen.write("mark")
+  show(mut screen, mut app)
+  screen.type(Key.Enter)
+  show(mut screen, mut app)
+  t.ok(screen.has("Markdown") && !screen.has("Plain text"))
+  t.is(app.files[0].d.whole(), "# Title")
+
+  let later = new App("")
+  later.restore(app.session())
+  t.is(later.files[0].syntax.name(), "Markdown")
+  // A name that says it better wins, and one that says nothing does not.
+  later.files[0].d.path = ""
+  later.save("/tmp/amyedit-test-language")
+  t.is(later.files[0].syntax.name(), "Markdown")
+  later.save("/tmp/amyedit-test-language.py")
+  t.is(later.files[0].syntax.name(), "Python")
+})
+
+test("a session from before there was a choice still opens", t => {
+  const session: Session = try JSON.parse("{\"folder\":\"\",\"tabs\":[{\"path\":\"\",\"text\":\"kept\",\"cursor\":0,\"y\":0}],\"shown\":0,\"side\":true,\"size\":13}")
+  let app = new App("")
+  app.restore(session)
+  t.is([app.files[0].d.whole(), app.files[0].syntax.name()], ["kept", "Plain text"])
 })
 
 test("the cursor is there at once, the letters are in the middle of what is chosen, and the last line stays at the lower edge", t => {

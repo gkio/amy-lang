@@ -71,3 +71,5 @@ export function atColumn(line: string, column: f64): i64 {
 
 export function isWord(byte: u8): bool { return byte >= 0x80 || byte >= "a" && byte <= "z" || byte >= "A" && byte <= "Z" || byte >= "0" && byte <= "9" || byte == "_" }
 export function isSpace(byte: u8): bool { return byte == " " || byte == "\t" || byte == "\n" }
+/// The small letter for a large one of ASCII.
+export function small(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte }
