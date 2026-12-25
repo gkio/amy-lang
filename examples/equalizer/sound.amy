@@ -1,0 +1,316 @@
+//! Everything about the sound that a window needs, and nothing about windows: what is so, what somebody wants, and the threads that do it.
+//! `look` takes in the news before a picture, and `send` passes on afterwards what was changed.
+import { max, min } from "math"
+import { now, sleep } from "clock"
+import { Atomic, Mutex } from "shared"
+import { Group } from "tasks"
+import { demoReport, demoSound } from "./demo"
+import { Output, Program } from "./devices"
+import { Engine, SOURCES, heard, loudest, newEngine, set, watch } from "./engine"
+import { Report, Route, Shared, Status, Wish, keep, newShared, numberOf, pointer, ring } from "./keeper"
+import { decibelsOf } from "./filters"
+import { Hand, Heard, Loudness, keepLoudness, newLoudness } from "./loudness"
+import { Settings, load, store } from "./state"
+import { SILENT, Spectrum } from "./spectrum"
+
+/// How many points the curve of the sound has.
+export const POINTS = 210
+
+/// What the threads and the window share. `end` is 0 as long as it goes on, 1 once it should end, and 2 once it has.
+export struct Links { shared: Mutex<Shared>, loudness: Mutex<Loudness>, end: Atomic<i64>, demo: bool }
+export function newLinks(demo: bool): Links { return { shared: new Mutex(newShared()), loudness: new Mutex(newLoudness()), end: new Atomic(0), demo } }
+
+/// A volume that belongs to the Mac. It follows only what is new: a device that knows only some steps would otherwise put it back after each
+/// small turn, which would never get it to the next step. `volume` is below 0 if there is none.
+export struct Knob {
+  volume: f64 = -1.0
+  muted: bool = false
+  _heard: Heard
+  _turns: i64 = 0
+  /// Where to, until somebody took it, and the device that was picked.
+  _to: f64 = -1.0
+  _pick: string = ""
+  _held: bool = false
+  /// Whether `volume` is not yet what the Mac says.
+  _late: bool = false
+
+  mut hear(heard: Heard) {
+    if (heard.volume != this._heard.volume) this._late = true
+    this._heard = heard
+    this.muted = heard.muted
+    this._follow()
+  }
+
+  /// `held` says whether the hand is still on it. Can be called for each picture: only another volume is a turn.
+  mut turn(to: f64, held: bool) {
+    if (to != this.volume) { this.volume = to; this._to = to; this._turns += 1 }
+    if (this._held && !held) this._late = true
+    this._held = held
+    this._follow()
+  }
+
+  /// Not while somebody turns it, or as long as the Mac answers an older turn: it would jump back.
+  mut _follow() {
+    if (!this._late || this._held || this._heard.answered != this._turns) return
+    this._late = false
+    this.volume = this._heard.volume
+  }
+
+  /// The device that the Mac should use from now on.
+  mut pick(uid: string) { this._pick = uid.clone() }
+
+  /// Hands over what is to be done, once, and returns whether there was anything. What nobody took yet stays, unless there is something newer.
+  mut give(mut hand: Hand): bool {
+    if (this._to < 0.0 && this._pick == "") return false
+    if (this._to >= 0.0) { hand.volume = this._to; hand.turns = this._turns }
+    if (this._pick != "") hand.pick = this._pick.clone()
+    this._to = -1
+    this._pick = ""
+    return true
+  }
+}
+
+export function newKnob(): Knob { return { _heard: {} } }
+
+export struct Sound {
+  settings: Settings
+  report: Report
+  /// Whether other programs should be taken. Never at the start: it asks for a permission and changes what is heard.
+  on: bool = false
+  output: Knob
+  input: Knob
+  /// The sound of what is watched, and whether there is any.
+  spectrum: Spectrum
+  live: bool = false
+  /// How much the limiter holds back, from 0 to 1.
+  limiting: f64 = 0.0
+  _engine: Ptr<Engine>
+  _routes: Route[]
+  /// Which source of the engine each program has. The first one is all that have nothing of their own.
+  _slots: string[]
+  _levels: f64[]
+  /// The program that is watched, "" for everything, and "-" for nothing.
+  _watched: string = "-"
+  _asks: bool = false
+  _touched: bool = true
+  _unsaved: bool = false
+  _savedAt: i64 = 0
+  _known: i64 = 0
+  _placed: string = ""
+  _heard: i64 = 0
+
+  static new(own settings: Settings, engine: Ptr<Engine>, own report: Report): Sound {
+    let slots = [""]
+    for (const each of settings.faders) if (!each.isUntouched() && slots.length < SOURCES) slots.push(each.id.clone())
+    const levels: f64[] = []
+    for (let i = 0; i <= SOURCES; i++) levels.push(0)
+    let sound: Sound = { settings, report, output: newKnob(), input: newKnob(), spectrum: new Spectrum(POINTS), _engine: engine, _routes: [], _slots: slots, _levels: levels }
+    sound._route()
+    return sound
+  }
+
+  // ---- what somebody does ----
+
+  mut power(on: bool) { if (on != this.on) { this.on = on; this._asks = true } }
+
+  /// Say it after `settings` were changed.
+  mut changed() {
+    for (const each of this.settings.faders) if (!each.isUntouched() && !this._slots.includes(each.id) && this._slots.length < SOURCES) { this._slots.push(each.id.clone()); this._asks = true }
+    if (this._route()) this._asks = true
+    this._touched = true
+    this._unsaved = true
+  }
+
+  /// A device without a volume of its own gets it from the engine.
+  mut turnOutput(to: f64, held: bool) {
+    if (this.output.volume >= 0.0) { this.output.turn(to, held); return }
+    if (to != this.settings.volume) { this.settings.volume = to; this.changed() }
+  }
+  mut turnInput(to: f64, held: bool) { if (this.input.volume >= 0.0) this.input.turn(to, held) }
+  mut pickOutput(uid: string) { this.output.pick(uid) }
+  mut pickInput(uid: string) { this.input.pick(uid) }
+
+  /// Which program can be seen in `spectrum` and `band`: "" is everything, and "-" is nothing. Can be said for each picture.
+  mut watch(id: string) {
+    if (id == this._watched) return
+    this._watched = id.clone()
+    const at = this._slots.indexOf(id) ?? -1
+    for (let i = 0; i <= this._routes.length; i++) watch(this._engineAt(i), at > 0 ? at : -1)
+    this._touched = true
+  }
+
+  /// All that is heard goes back, but not the presets that somebody made, or a device. The volume of the Mac stays too: all the way up would
+  /// be a shock.
+  mut reset() {
+    mut settings = this.settings
+    settings.boost = 0
+    settings.balance = 0
+    for (let i = 0; i < settings.faders.length; i++) { settings.faders[i].volume = 1; settings.faders[i].equalizing = true }
+    const ids = settings.faders.map(each => each.id.clone())
+    for (const id of ids) settings.choosePreset(id, "", "Flat")
+    settings.choose("Flat")
+    this.changed()
+  }
+
+  // ---- what is so ----
+
+  /// From 0 to 1, for a slider: also for a device that has none of its own.
+  volume(): f64 { return this.output.volume >= 0.0 ? this.output.volume : this.settings.volume }
+
+  /// How loud a program is just now, or everything with "", from 0 to 1 as the ear hears it. Those without anything of their own are not
+  /// known one by one.
+  level(id: string): f64 {
+    const at = id == "" ? SOURCES : this._slots.indexOf(id) ?? 0
+    return at == 0 ? 0.0 : this._levels[at]
+  }
+
+  /// How loud it is near a frequency in what is watched, from 0 to 1.
+  band(frequency: f64): f64 { return this.live ? share(this.spectrum.near(frequency), -78.0, -18.0) : 0.0 }
+
+  // ---- between the pictures ----
+
+  /// Takes in what is new. `seconds` is how long ago that was done last. Returns whether something moves, so that there should be another picture.
+  mut look(links: Links, seconds: f64): bool {
+    if (!links.demo) {
+      let news: Report | null = null
+      links.shared.use(s => { if (s.version != this._known) { this._known = s.version; news = s.report.copy() } })
+      if (news != null) this.learn(news)
+      const output = links.loudness.use(s => s.heardOutput)
+      const input = links.loudness.use(s => s.heardInput)
+      this.hear(output, input)
+    }
+    return this.listen(seconds)
+  }
+
+  mut learn(own report: Report) {
+    if (report.status == Status.Failed) this.on = false
+    this.report = report
+    this._touched = true
+  }
+
+  mut hear(output: Heard, input: Heard) {
+    // Who does the volume of the output: the Mac, or the engine.
+    if ((output.volume < 0.0) != (this.output._heard.volume < 0.0)) this._touched = true
+    this.output.hear(output)
+    this.input.hear(input)
+  }
+
+  /// Looks at the sound for as long as there is some.
+  mut listen(seconds: f64): bool {
+    const engine = this._engineOf(this._watched)
+    let loud = 0
+    for (let i = 0; i <= this._routes.length; i++) loud += heard(this._engineAt(i))
+    const fresh = loud != this._heard
+    this._heard = loud
+    const fall = 1.0 / (1.0 + seconds * 9.0)
+    let moves = false
+    for (let i = 0; i <= SOURCES; i++) {
+      let peak = 0.0
+      if (fresh) for (let k = 0; k <= this._routes.length; k++) peak = max(peak, loudest(this._engineAt(k), i == SOURCES ? -1 : i))
+      if (i == SOURCES) this.limiting = max(this.limiting * fall, peak > 1.0 ? 1.0 - 1.0 / peak : 0.0)
+      this._levels[i] = max(this._levels[i] * fall, share(decibels(peak), -54.0, 0.0))
+      if (this._levels[i] < 0.01) this._levels[i] = 0
+      if (this._levels[i] > 0.0) moves = true
+    }
+    const single = this._watched != ""
+    this.live = this._watched != "-" && (!single || this._slots.includes(this._watched)) && (fresh || this.live) && this.spectrum.look(engine, seconds, single)
+    return moves || this.live
+  }
+
+  /// Passes on what was changed. Settings are kept every two seconds.
+  mut send(links: Links) {
+    if (this._touched) this.publish()
+    if (links.demo) return
+    const hands = links.loudness.use(s => {
+      const [output, input] = [this.output.give(mut s.output), this.input.give(mut s.input)]
+      return output || input
+    })
+    if (hands) ring(links.loudness.use(s => s.bell))
+    if (this._asks) {
+      this._asks = false
+      const wish = this.wish()
+      links.shared.use(s => { s.wish = wish.copy() })
+      ring(links.shared.use(s => s.bell))
+    }
+    const time = now()
+    if (this._unsaved && time - this._savedAt > 2000000000) { this._savedAt = time; this._unsaved = false; store(this.settings) }
+  }
+
+  /// The end. The taps should be gone before the program is. If that takes too long, the system removes them anyway, so nobody waits for more
+  /// than 3 seconds.
+  mut close(links: Links) {
+    if (!links.demo) store(this.settings)
+    if (links.end.load() == 0) links.end.store(1)
+    links.shared.use(s => { s.wish.quit = true })
+    ring(links.shared.use(s => s.bell))
+    links.loudness.use(s => { s.quit = true })
+    ring(links.loudness.use(s => s.bell))
+    for (let i = 0; i < 300 && links.end.load() != 2; i++) sleep(10)
+  }
+
+  wish(): Wish {
+    return { on: this.on, slots: this._slots.map(x => x.clone()), places: this._slots.map(id => this.settings.outputOf(id)), routes: this._routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }) }
+  }
+
+  /// Tells the engines how it should sound.
+  mut publish() {
+    this._touched = false
+    const settings = this.settings
+    const slots = this._slots
+    const [left, right] = settings.sides(this.output.volume >= 0.0)
+    const gains = settings.gains(slots)
+    set(this._engine, settings.filters(this.report.rate), left, right, gains, settings.owns(slots, this.report.rate))
+    // On a device of its own, a program has only what is its own.
+    for (const route of this._routes) {
+      const at = this.report.outputs.findIndex(each => each.uid == route.output) ?? -1
+      unsafe { set(pointer(route.engine) as Ptr<Engine>, [], 1, 1, gains, settings.owns(slots, at < 0 ? 48000.0 : this.report.outputs[at].rate)) }
+    }
+  }
+
+  /// Makes an engine for each device that a program has for itself. They stay until the end: there are only as many as devices.
+  mut _route(): bool {
+    let more = false
+    for (const id of this._slots) {
+      const output = this.settings.outputOf(id)
+      if (output == "" || this._routes.some(each => each.output == output)) continue
+      this._routes.push({ output, engine: numberOf(newEngine(48000) as Ptr<u8>) })
+      more = true
+    }
+    const now = this._slots.map(id => this.settings.outputOf(id)).join("\n")
+    if (now != this._placed) { this._placed = now; more = true }
+    return more
+  }
+
+  /// The first one is that of the Mac, and then comes that of each device in `_routes`.
+  _engineAt(i: i64): Ptr<Engine> { if (i == 0) return this._engine; unsafe { return pointer(this._routes[i - 1].engine) as Ptr<Engine> } }
+
+  /// The engine that a program goes through: that of its device, as long as that is there.
+  _engineOf(id: string): Ptr<Engine> {
+    const output = this.settings.outputOf(id)
+    if (output != this.report.usual && this.report.outputs.some(each => each.uid == output)) for (const each of this._routes) if (each.output == output) unsafe { return pointer(each.engine) as Ptr<Engine> }
+    return this._engine
+  }
+}
+
+/// The thread of the taps, or with `demo` that of a made-up sound which nobody hears. Then nothing changes on this Mac.
+export function play(links: Links, engine: i64) {
+  if (links.demo) demoSound(engine, links.end)
+  else keep(links.shared, engine)
+  links.end.store(2)
+}
+
+/// The thread of the volumes and devices of the Mac.
+export function follow(links: Links) { if (!links.demo) keepLoudness(links.loudness) }
+
+/// What the window works with. `engine` is the one that `play` got.
+export function openSound(links: Links, engine: Ptr<Engine>): Sound { return links.demo ? demo(engine) : new Sound(load(), engine, links.shared.use(s => s.report.copy())) }
+
+/// With made-up programs and without threads, for tests and pictures.
+export function demo(engine: Ptr<Engine>): Sound {
+  let sound = new Sound(new Settings(), engine, demoReport())
+  sound.hear({ volume: 0.62 }, { volume: 0.5 })
+  return sound
+}
+
+function share(value: f64, low: f64, high: f64): f64 { return max(0.0, min((value - low) / (high - low), 1.0)) }
+function decibels(gain: f64): f64 { return gain < 0.000001 ? SILENT : decibelsOf(gain) }

@@ -15,7 +15,8 @@ export function demoReport(): Report {
     programs.push({ id: `demo.${names[i]}`, name: names[i].clone(), path, pid: 0, objects: [1], playing: i < 2 })
   }
   const outputs: Output[] = [{ object: 1, uid: "demo.speakers", name: "MacBook Pro Speakers", headphones: false }, { object: 2, uid: "demo.headphones", name: "AirPods Max", headphones: true }]
-  return { status: Status.Off, message: "", programs, outputs, usual: "demo.headphones", rate: 48000 }
+  const inputs: Output[] = [{ object: 3, uid: "demo.microphone", name: "MacBook Pro Microphone", headphones: false }, { object: 2, uid: "demo.headphones", name: "AirPods Max", headphones: true }]
+  return { status: Status.Off, message: "", programs, outputs, inputs, usual: "demo.headphones", usualInput: "demo.microphone", rate: 48000 }
 }
 
 /// Noise that gets quieter towards the high frequencies, as music does, with a beat. As fast as a device would ask for it, until `end` is 1.

@@ -2,7 +2,7 @@
 //! what it had, and this looks at it for each picture.
 import { PI, cos, floor, log, max, min, sin } from "math"
 import { Engine, RING, written } from "./engine"
-import { frequencyAt } from "./filters"
+import { frequencyAt, placeOf } from "./filters"
 
 /// 85 ms at 48,000 frames a second, which tells 12 Hz apart.
 const SIZE = 4096
@@ -35,12 +35,12 @@ export struct Spectrum {
     return made
   }
 
-  /// Looks at the last sound, and returns whether anything can still be seen. It rises at once and falls slowly, `seconds` after the last look.
-  mut look(engine: Ptr<Engine>, seconds: f64): bool {
+  /// Looks at the last sound, or with `single` at that of the program that is watched, and returns whether anything can still be seen. It rises at once and falls slowly, `seconds` after the last look.
+  mut look(engine: Ptr<Engine>, seconds: f64, single: bool = false): bool {
     const until = written(engine)
     if (until < SIZE) return false
     // Every 21 ms is often enough: what was looked at 85 ms long hardly changes sooner, and in between it only moves on.
-    if (until - this._seen >= NEW) { this._seen = until; this._measure(engine); this._still = 0 }
+    if (until - this._seen >= NEW) { this._seen = until; this._measure(engine, single); this._still = 0 }
     else this._still += seconds
     const fall = 1.0 - 1.0 / (1.0 + seconds * 6.0 + seconds * seconds * 18.0)
     // If nothing new comes for a while, there is no sound any more.
@@ -54,10 +54,19 @@ export struct Spectrum {
     return seen
   }
 
-  mut _measure(engine: Ptr<Engine>) {
+  /// The loudest point near a frequency, after the filters, in dB.
+  near(frequency: f64): f64 {
+    const last = this.after.length - 1
+    const middle = (placeOf(frequency) * last as f64 + 0.5) as i64
+    let most = SILENT
+    for (let i = middle - last / 40; i <= middle + last / 40; i++) if (i >= 0 && i <= last) most = max(most, this.after[i])
+    return most
+  }
+
+  mut _measure(engine: Ptr<Engine>, single: bool) {
     unsafe {
       // Both sounds at once: one is the real part, and the other the imaginary one.
-      const [before, after, until] = [engine[0].before, engine[0].after, this._seen]
+      const [before, after, until] = [single ? engine[0].single : engine[0].before, single ? engine[0].single : engine[0].after, this._seen]
       for (let i = 0; i < SIZE; i++) {
         const [at, to] = [(until - SIZE + i) % RING, this._order[i]]
         this._real[to] = before[at] as f64 * this._window[i]

@@ -8,6 +8,7 @@ pink of the `y` in the logo.
 | <img alt="Amy sits and tilts her head" src="sit.webp" height="160"><br>`sit` | <img alt="Amy runs" src="run.webp" height="160"><br>`run` | <img alt="Amy waves with a big paw" src="wave.webp" height="160"><br>`wave` |
 | <img alt="Amy wants you to throw the ball" src="bow.webp" height="160"><br>`bow` | <img alt="Amy, round as a mochi" src="mochi.webp" height="160"><br>`mochi` | <img alt="The head of Amy" src="head.webp" height="160"><br>`head`, for icons |
 | <img alt="Amy raises a mug of beer" src="cheers.webp" height="160"><br>`cheers`, for AmyBrew | <img alt="Amy drinks from a mug of beer" src="sip.webp" height="160"><br>`sip`, for AmyBrew | |
+| <img alt="Amy plays the electric guitar, sewn as a patch" src="rocker.webp" height="160"><br>`rocker` | <img alt="Amy in a leather jacket winks, on a round patch of denim" src="rocker-patch.webp" height="160"><br>`rocker-patch` | |
 
 ## Reference
 
@@ -55,3 +56,14 @@ What the tools have so far:
 | AmyBrew, `sip` | the same mug | the same | sitting, both paws around the mug, eyes closed, foam on the tip of her nose |
 
 If something is wrong, change one thing at a time: "Change only the comb. Keep everything else the same."
+
+## As a patch
+
+Sewn like the patches on jeans, as in the equalizer. Codex drew these two: `codex exec -i reference/t-pose.webp -i reference/expressions.webp`
+with the text above, but this instead of the outline and the flat colours:
+
+```text
+MATERIAL: real embroidery. Dense satin stitch whose direction follows each shape, slightly raised, few clean colour areas,
+a soft sheen on the thread. A thick, even, overlocked (merrowed) edge in brass gold #C9A25A runs all around the patch. It
+must still be readable when it is only 56 pixels high: big simple shapes, strong contrast, no tiny details.
+```

@@ -16,12 +16,13 @@ export function copyOf(setup: Setup): Setup { return { bands: setup.bands.map(x 
 /// One after the other, for new bands.
 export const COLORS = [0xff453a, 0xff9f0a, 0xffd60a, 0x32d74b, 0x63e6e2, 0x64d2ff, 0x0a84ff, 0x5e5ce6, 0xbf5af2, 0xff6482]
 
+/// The bands of `Mode.Advanced` and of each program: 32, 64, 125, 250, ... is how these are called. Each is an octave wide.
+export const OCTAVES = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+
 function octaves(gains: f64[]): Band[] {
   const bands: Band[] = []
   for (let i = 0; i < 10; i++) {
-    // 32, 64, 125, 250, ... are how these are called. Each is an octave wide.
-    const frequency = i < 2 ? 32.0 * (i + 1) as f64 : 125.0 * (1 << i - 2) as f64
-    bands.push({ frequency, gain: gains[i], q: 1.41, color: COLORS[i] })
+    bands.push({ frequency: OCTAVES[i], gain: gains[i], q: 1.41, color: COLORS[i] })
   }
   return bands
 }

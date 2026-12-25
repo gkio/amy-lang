@@ -51,15 +51,16 @@ export struct Tap {
   _live: Ptr<Live> = null
   _running: bool = false
 
-  /// Starts. From then on, everything that programs play goes through the engine to the device with this name.
-  static open(engine: Ptr<Engine>, output: string, groups: Group[]): Tap throws {
+  /// Starts. From then on, what these programs play goes through the engine to the device with this name. With `others`, so does everything
+  /// else, but not the processes in that list.
+  static open(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null): Tap throws {
     let tap: Tap = {}
     // Whatever was made until something fails is taken back by `drop`.
-    try tap._start(engine, output, groups)
+    try tap._start(engine, output, groups, others)
     return tap
   }
 
-  mut _start(engine: Ptr<Engine>, output: string, groups: Group[]) throws {
+  mut _start(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null) throws {
     unsafe {
       this._live = calloc(1, __size<Live>()) as Ptr<Live>
       mut live = this._live[0]
@@ -69,12 +70,12 @@ export struct Tap {
       for (let i = 0; i < SOURCES; i++) engine[0].sources[i] = { left: null, right: null, step: 0 }
       const list: Ptr<u8>[] = []
       // The sound of this program is not taken, or it would go round in circles.
-      const others: Ptr<u8>[] = [numberFor(ownObject())]
-      for (const group of groups) for (const each of group.objects) others.push(numberFor(each))
-      for (let i = 0; i <= groups.length; i++) {
+      const apart: Ptr<u8>[] = [numberFor(ownObject())]
+      if (others != null) for (const each of others) apart.push(numberFor(each))
+      for (let i = 0; i < groups.length + (others != null ? 1 : 0); i++) {
         const last = i == groups.length
         const mine: Ptr<u8>[] = last ? [] : groups[i].objects.map(each => numberFor(each))
-        const about = describe(last ? others : mine, last)
+        const about = describe(last ? apart : mine, last)
         if (about == null) throw new Error("this needs macOS 14.2 or later", "ENOSYS")
         let id = 0 as u32
         const status = AudioHardwareCreateProcessTap(about, __address(id))

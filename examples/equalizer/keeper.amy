@@ -3,7 +3,7 @@
 import { Mutex } from "shared"
 import { now } from "clock"
 import { wake } from "ui"
-import { ALL, Output, Program, SYSTEM, What, code, numbers, outputs, programs, rateOf, usual } from "./devices"
+import { ALL, INPUT, Output, Program, SYSTEM, What, code, inputs, numbers, outputs, programs, usual } from "./devices"
 import { Engine, heard } from "./engine"
 import { pool } from "./objects"
 import { Group, Tap } from "./tap"
@@ -14,17 +14,24 @@ extern function dispatch_semaphore_signal(bell: Ptr<u8>): i64
 extern function dispatch_semaphore_wait(bell: Ptr<u8>, until: u64): i64
 extern function dispatch_time(from: u64, nanoseconds: i64): u64
 
-/// What the window wants. `slots` says which source of the engine each program has; the first one, without a name, is all others.
-export struct Wish { on: bool, output: string, slots: string[], quit: bool = false }
+/// A device that some programs have for themselves, with an engine of its own.
+export struct Route { output: string, engine: i64 }
+/// What is wanted. `slots` says which source of the engine each program has; the first one, without a name, is all others. `places` has
+/// the device of each of them, and "" for the one that the Mac uses.
+export struct Wish {
+  on: bool, slots: string[], places: string[], routes: Route[], quit: bool = false
+
+  copy(): Wish { return { on: this.on, slots: this.slots.map(x => x.clone()), places: this.places.map(x => x.clone()), routes: this.routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }), quit: this.quit } }
+}
 export enum Status { Off, On, Failed }
-/// What is so. `rate` is that of the device that plays, or would.
+/// What is so. `usual` and `usualInput` are what the Mac uses itself, and `rate` is that of the device that plays, or would.
 export struct Report {
-  status: Status, message: string, programs: Program[], outputs: Output[], usual: string, rate: f64
+  status: Status, message: string, programs: Program[], outputs: Output[], inputs: Output[], usual: string, usualInput: string, rate: f64
 
   copy(): Report {
     const programs = this.programs.map(p => { return { id: p.id.clone(), name: p.name.clone(), path: p.path.clone(), pid: p.pid, objects: p.objects.map(x => x), playing: p.playing } as Program })
-    const outputs = this.outputs.map(o => { return { object: o.object, uid: o.uid.clone(), name: o.name.clone(), headphones: o.headphones } as Output })
-    return { status: this.status, message: this.message.clone(), programs, outputs, usual: this.usual.clone(), rate: this.rate }
+    const copies = (all: Output[]) => all.map(o => { return { object: o.object, uid: o.uid.clone(), name: o.name.clone(), headphones: o.headphones, rate: o.rate } as Output })
+    return { status: this.status, message: this.message.clone(), programs, outputs: copies(this.outputs), inputs: copies(this.inputs), usual: this.usual.clone(), usualInput: this.usualInput.clone(), rate: this.rate }
   }
 }
 export struct Shared { wish: Wish, report: Report, version: i64, bell: i64 }
@@ -33,7 +40,7 @@ export struct Shared { wish: Wish, report: Report, version: i64, bell: i64 }
 const PATIENCE = 8
 
 export function newShared(): Shared {
-  unsafe { return { wish: { on: false, output: "", slots: [""] }, report: { status: Status.Off, message: "", programs: [], outputs: [], usual: "", rate: 48000 }, version: 0, bell: numberOf(dispatch_semaphore_create(0)) } }
+  unsafe { return { wish: { on: false, slots: [""], places: [""], routes: [] }, report: { status: Status.Off, message: "", programs: [], outputs: [], inputs: [], usual: "", usualInput: "", rate: 48000 }, version: 0, bell: numberOf(dispatch_semaphore_create(0)) } }
 }
 
 /// Wakes the thread up.
@@ -41,16 +48,52 @@ export function ring(bell: i64) { unsafe { dispatch_semaphore_signal(pointer(bel
 
 function told(object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>): i32 { unsafe { dispatch_semaphore_signal(bell) }; return 0 }
 
-function copyOf(wish: Wish): Wish { return { on: wish.on, output: wish.output.clone(), slots: wish.slots.map(each => each.clone()), quit: wish.quit } }
+/// What plays on one device. `others` has all processes that are not its business, or is `null` if it takes only those in `groups`.
+export struct Part { output: string, engine: i64, rate: f64, groups: Group[], others: i64[] | null
+
+  /// A text that differs if anything does.
+  key(): string {
+    const others = this.others != null ? `all but ${this.others}` : "own"
+    return `${this.output} ${this.rate} ${this.groups.map(each => `${each.slot}:${each.objects}`)} ${others}`
+  }
+}
+struct Running { key: string, tap: Tap, engine: i64 }
+
+/// Which programs play on which device. The first part is that of the Mac, and gets everything that has no place of its own. A device that is
+/// gone, and one that is the same as that of the Mac, need none.
+export function split(wish: Wish, found: Program[], places: Output[], own: string, engine: i64): Part[] {
+  const parts: Part[] = []
+  const at = places.findIndex(each => each.uid == own) ?? -1
+  if (at < 0) return parts
+  const others: i64[] = []
+  const groupsFor = (output: string) => {
+    const groups: Group[] = []
+    for (let i = 1; i < wish.slots.length; i++) {
+      const wanted = wish.places[i]
+      const there = wanted != "" && wanted != own && places.some(each => each.uid == wanted) && wish.routes.some(each => each.output == wanted)
+      if (output != (there ? wanted : "")) continue
+      for (const each of found) if (each.id == wish.slots[i] && each.objects.length > 0) groups.push({ slot: i, objects: each.objects.map(x => x) })
+    }
+    return groups
+  }
+  parts.push({ output: own.clone(), engine, rate: places[at].rate, groups: groupsFor(""), others: null })
+  for (const route of wish.routes) {
+    const groups = route.output == own ? [] : groupsFor(route.output)
+    const to = places.findIndex(each => each.uid == route.output) ?? -1
+    if (groups.length > 0 && to >= 0) parts.push({ output: route.output.clone(), engine: route.engine, rate: places[to].rate, groups, others: null })
+  }
+  for (const part of parts) for (const group of part.groups) for (const each of group.objects) others.push(each)
+  parts[0].others = others
+  return parts
+}
 
 struct Watch {
   engine: Ptr<Engine>
   bell: Ptr<u8>
   /// What the system already tells about.
   asked: string[] = []
-  tap: Tap | null = null
-  /// What is open just now, as a text that differs if anything does.
-  open: string = ""
+  /// What is open just now.
+  running: Running[] = []
   /// Why it does not play, until the next try.
   message: string = ""
   heardAt: i64 = 0
@@ -67,47 +110,51 @@ struct Watch {
     unsafe { AudioObjectAddPropertyListener(object, __address(what), told, this.bell) }
   }
 
-  /// Looks at what there is, and makes the tap fit to what is wanted.
+  /// Looks at what there is, and makes the taps fit to what is wanted.
   mut round(wish: Wish): Report {
     let found = programs()
-    let places = outputs()
-    const own = usual()
+    let [places, recorders] = [outputs(), inputs()]
+    const nameOf = (all: Output[], object: u32) => { const at = all.findIndex(each => each.object == object) ?? -1; return at < 0 ? "" : all[at].uid.clone() }
+    const [own, ownInput] = [nameOf(places, usual()), nameOf(recorders, usual(INPUT))]
     for (const each of numbers(SYSTEM, "prs#")) this.follow(each, "piro")
     for (const each of places) this.follow(each.object, "nsrt")
-    const normal = places.findIndex(each => each.object == own) ?? -1
-    // A device that is gone is replaced by the one that the system uses.
-    const at = places.findIndex(each => each.uid == wish.output) ?? normal
-    const rate = at < 0 ? 48000.0 : rateOf(places[at].object)
-    const groups: Group[] = []
-    for (let i = 1; i < wish.slots.length; i++) for (const each of found) {
-      if (each.id == wish.slots[i] && each.objects.length > 0) groups.push({ slot: i, objects: each.objects.map(x => x) })
-    }
-    if (wish.on && at >= 0) this._open(places[at].uid, rate, groups)
-    else this._close()
-    if (this.tap != null) {
-      if (heard(this.engine) != this.heardAt) this.proven = true
+    if (wish.on) this._fit(split(wish, found, places, own, numberOf(this.engine as Ptr<u8>)))
+    else { this.running.clear(); this.message = "" }
+    if (this.running.length > 0) {
+      if (this._heard() != this.heardAt) this.proven = true
       if (!this.proven && found.some(each => each.playing) && now() - this.startedAt > PATIENCE * 1000000000) {
         // Without the permission, the system hands over silence. Nobody hears anything then, so it is better to stop.
-        this._close()
+        this.running.clear()
         this.message = "Only silence arrives. Allow it in System Settings › Privacy & Security › Screen & System Audio Recording, and switch it on again."
       }
     }
-    const status = this.tap != null ? Status.On : this.message != "" ? Status.Failed : Status.Off
-    const name = normal < 0 ? "" : places[normal].uid.clone()
-    return { status, message: this.message.clone(), programs: found, outputs: places, usual: name, rate }
+    const status = this.running.length > 0 ? Status.On : this.message != "" ? Status.Failed : Status.Off
+    const at = places.findIndex(each => each.uid == own) ?? -1
+    const rate = at < 0 ? 48000.0 : places[at].rate
+    return { status, message: this.message.clone(), programs: found, outputs: places, inputs: recorders, usual: own, usualInput: ownInput, rate }
   }
 
-  mut _open(output: string, rate: f64, groups: Group[]) {
-    const wanted = `${output} ${rate} ${groups.map(each => `${each.slot}:${each.objects}`)}`
-    if (wanted == this.open) return
-    this._close()
-    this.message = ""
-    this.heardAt = heard(this.engine)
-    this.startedAt = now()
-    try { this.tap = Tap.open(this.engine, output, groups); this.open = wanted } catch (error) { this.message = error.message.clone() }
+  /// Closes what is not wanted any more before it opens anything: a program can only be in one tap.
+  mut _fit(parts: Part[]) {
+    const keys = parts.map(each => each.key())
+    const before = this.running.length
+    for (let i = this.running.length - 1; i >= 0; i--) {
+      if (keys.includes(this.running[i].key)) continue
+      // The last one takes its place, and with that the tap is closed.
+      const last = this.running.pop()
+      if (last != null && i < this.running.length) this.running[i] = last
+    }
+    if (this.running.length == keys.length) return
+    if (before == 0) { this.startedAt = now(); this.message = "" }
+    for (let i = 0; i < parts.length; i++) {
+      if (this.running.some(each => each.key == keys[i])) continue
+      try { this.running.push({ key: keys[i].clone(), tap: Tap.open(pointer(parts[i].engine) as Ptr<Engine>, parts[i].output, parts[i].groups, parts[i].others), engine: parts[i].engine }) }
+      catch (error) { this.message = error.message.clone(); this.running.clear(); return }
+    }
+    this.heardAt = this._heard()
   }
 
-  mut _close() { this.tap = null; this.open = "" }
+  _heard(): i64 { let sum = 0; for (const each of this.running) sum += heard(pointer(each.engine) as Ptr<Engine>); return sum }
 }
 
 /// Runs until `quit` is wished. Then the tap is gone.
@@ -115,9 +162,9 @@ export function keep(shared: Mutex<Shared>, engine: i64) {
   unsafe {
     const bell = pointer(shared.use(s => s.bell))
     let watch: Watch = { engine: pointer(engine) as Ptr<Engine>, bell }
-    for (const name of ["prs#", "dev#", "dOut"]) watch.follow(SYSTEM, name)
+    for (const name of ["prs#", "dev#", "dOut", "dIn "]) watch.follow(SYSTEM, name)
     while (true) {
-      const wish = shared.use(s => copyOf(s.wish))
+      const wish = shared.use(s => s.wish.copy())
       if (wish.quit) return
       pool(() => {
         const report = watch.round(wish)
@@ -129,7 +176,7 @@ export function keep(shared: Mutex<Shared>, engine: i64) {
       })
       wake()
       // While it is not sure yet that there is sound, it looks every second.
-      dispatch_semaphore_wait(bell, watch.tap != null && !watch.proven ? dispatch_time(0, 1000000000) : 0xffffffffffffffff)
+      dispatch_semaphore_wait(bell, watch.running.length > 0 && !watch.proven ? dispatch_time(0, 1000000000) : 0xffffffffffffffff)
     }
   }
 }

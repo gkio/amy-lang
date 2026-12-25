@@ -56,24 +56,28 @@ export function words(object: u32, name: string): string {
   return found
 }
 
-/// A device that plays. `uid` is what the system knows it by, also after a restart.
-export struct Output { object: u32, uid: string, name: string, headphones: bool }
+/// A device that plays or records. `uid` is what the system knows it by, also after a restart.
+export struct Output { object: u32, uid: string, name: string, headphones: bool, rate: f64 = 48000.0 }
 
-export function outputs(): Output[] {
+export function outputs(): Output[] { return devices(OUTPUT) }
+export function inputs(): Output[] { return devices(INPUT) }
+
+function devices(scope: u32): Output[] {
   return pool(() => {
     const found: Output[] = []
     for (const device of numbers(SYSTEM, "dev#")) {
-      if (sizeOf(device, "stm#", OUTPUT) == 0 || number(device, "hidn") != 0) continue
+      if (sizeOf(device, "stm#", scope) == 0 || number(device, "hidn") != 0) continue
       const [kind, name] = [number(device, "tran"), words(device, "lnam")]
       // One that somebody put together privately, such as the one of this program, or one that only shares a screen.
       if (kind == code("grup") as i64 && name.startsWith("Amy Equalizer")) continue
-      found.push({ object: device, uid: words(device, "uid "), name, headphones: kind == code("blue") as i64 || kind == code("blea") as i64 || name.includes("eadphone") })
+      found.push({ object: device, uid: words(device, "uid "), name, headphones: kind == code("blue") as i64 || kind == code("blea") as i64 || name.includes("eadphone"), rate: rateOf(device) })
     }
     return found
   })
 }
 
-export function usual(): u32 { return number(SYSTEM, "dOut") as u32 }
+/// What the Mac uses itself.
+export function usual(scope: u32 = 0x6f757470): u32 { return number(SYSTEM, scope == INPUT ? "dIn " : "dOut") as u32 }
 
 /// A program with everything of it that can play, such as the helpers of a browser. `path` is where it is on the disk.
 export struct Program { id: string, name: string, path: string, pid: i64, objects: i64[], playing: bool }
