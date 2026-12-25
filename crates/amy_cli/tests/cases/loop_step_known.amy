@@ -1,0 +1,15 @@
+// The step of a loop knows what the condition says about a value, as the body does.
+struct Item { value: i64, next: Item | null }
+function make(count: i64): Item | null { return count == 0 ? null : { value: count, next: make(count - 1) } }
+const list = make(4)
+let total = 0
+for (let at = list; at != null; at = at.next) {
+  if (at.value == 2) continue
+  total = total * 10 + at.value
+}
+print(total)
+//= 431
+let left: i64 | null = 3
+for (; left != null; left = left > 0 ? left - 1 : null) total += left
+print(`${total} ${left}`)
+//= 437 null

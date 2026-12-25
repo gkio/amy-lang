@@ -1,0 +1,8 @@
+// What the body can change is not known in the step.
+let left: i64 | null = 3
+let sum = 0
+for (; left != null; left = left - 1) { //! 4: this may be null
+  sum += left
+  if (sum > 4) left = null
+}
+print(sum)

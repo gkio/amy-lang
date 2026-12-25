@@ -588,9 +588,13 @@ impl Checker<'_> {
             Some(cond) => self.test(cond)?,
             None => (node(K::Bool(true), BOOL, span), always.clone(), always.clone()),
         };
-        self.f.known = always.clone();
         let step = match step {
-            Some(step) => self.expr(step, None)?,
+            Some(step) => {
+                // It comes after the body, so it knows what the condition says of all that the body leaves alone.
+                self.f.known = yes.clone();
+                self.forget_changed(Span { lo: self.ast().exprs[step].span.hi, ..span });
+                self.expr(step, None)?
+            }
             None => node(K::Void, VOID, span),
         };
         self.f.known = yes;
