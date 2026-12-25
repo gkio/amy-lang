@@ -105,6 +105,7 @@ dependencies = [
 name = "amy_profiler"
 version = "0.1.0"
 dependencies = [
+ "amy_checker",
  "amy_codegen",
  "amy_common",
  "amy_driver",

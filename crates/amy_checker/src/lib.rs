@@ -8,10 +8,12 @@ mod call;
 mod closure;
 mod constant;
 mod evaluate;
+mod facts;
 mod fail;
 mod foreign;
 mod group;
 mod inspect;
+mod join;
 mod keep;
 mod own;
 mod pattern;
@@ -38,6 +40,7 @@ use own::Used;
 use fail::CANNOT_FAIL;
 use whole::Need;
 use group::Work;
+use join::Maker;
 use std::collections::hash_map;
 use std::ops::Range;
 use std::rc::Rc;
@@ -121,6 +124,8 @@ pub struct Program {
     pub watch: usize,
     /// Why the compiler copies the texts at these places.
     pub copied: Vec<(Span, Why)>,
+    /// The calls that go through an array which another call just made, and why that array is still made, if it is.
+    pub joined: Vec<(Span, Option<String>)>,
     /// Whether the program can have more than one thread: anything takes the address of a function for another thread,
     /// which is how the standard library starts them, or C can call its functions.
     pub starts_threads: bool,
@@ -245,11 +250,14 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
     let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
+    let makers = c.makers();
     let (names, functions) = c.instances.into_iter().map(|i| match i.state {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    Ok(Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, copied: copied.into_iter().collect(), starts_threads })
+    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads };
+    program.joined = timed("join", |joined: &Vec<_>| format!("{} calls", joined.len()), || join::join(&mut program, sources, makers));
+    Ok(program)
 }
 
 struct Checker<'a> {
@@ -624,6 +632,16 @@ impl<'a> Checker<'a> {
             }
             *next += 1;
         }
+    }
+
+    /// The instances of the methods with which `join.rs` can do without an array.
+    fn makers(&self) -> Map<usize, Maker> {
+        let maker = |decl: &Decl| match (decl.module, decl.owner, decl.func.name.text()) {
+            (0, Owner::Extend(_), "map") => Some(Maker::Map),
+            (0, Owner::Extend(_), "filter") => Some(Maker::Filter),
+            _ => None,
+        };
+        self.instances.iter().enumerate().filter_map(|(i, instance)| Some((i, maker(&self.decls[instance.decl?])?))).collect()
     }
 
     fn ast(&self) -> &'a Ast {

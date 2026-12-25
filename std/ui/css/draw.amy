@@ -217,7 +217,7 @@ function drawNode(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, at: 
     painter.mask = before;
   }
 
-  if (style.outlineStyle == AUTO) { if (focused && ui.showFocus && ui.active && node.role != Role.Input) ring(ui, painter, node, theme, clip); }
+  if (style.outlineStyle == AUTO) { if (focused && ui.showFocus && ui.active && node.role != Role.Input && node.role != Role.Writer) ring(ui, painter, node, theme, clip); }
   else if (style.outlineStyle != NONE && style.outlineStyle != HIDDEN && style.outlineWidth > 0.0 && style.outline >= 0) {
     const [wide, away] = [max(round(style.outlineWidth * painter.scale), 1.0), style.outlineOffset * painter.scale];
     let own = copyOf(style);

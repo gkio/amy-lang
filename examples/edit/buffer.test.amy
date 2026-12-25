@@ -1,0 +1,32 @@
+import { test } from "test"
+import { Buffer } from "./buffer"
+
+test("a buffer says the same as a plain text after many changes", t => {
+  let plain = "one\ntwo\nthree\n".repeat(9000)
+  let buffer = new Buffer(plain)
+  let random = 7
+  const next = (below: i64): i64 => { random = (random * 1103515245 + 12345) & 0x7fffffff; return random % below }
+  for (let i = 0; i < 120; i++) {
+    const from = next(plain.length + 1)
+    // Now and then a large part goes, or comes.
+    const to = from + next(i % 10 == 0 ? 90000 : 20)
+    const end = to < plain.length ? to : plain.length
+    const added = i % 7 == 0 ? "x\ny".repeat(next(60000)) : "é\n"
+    buffer.replace(from, end, added)
+    plain = plain.slice(0, from) + added + plain.slice(end, plain.length)
+    const line = next(buffer.lines)
+    const start = buffer.lineStart(line)
+    t.is([buffer.length, buffer.lines, buffer.lineOf(start)], [plain.length, plain.split("\n").length, line])
+    t.ok(start == 0 || plain[start - 1] == "\n")
+    t.is(buffer.lineEnd(start), plain.indexOf("\n", start) ?? plain.length)
+  }
+  t.ok(buffer.slice(0, buffer.length) == plain)
+})
+
+test("words are found across two pieces, forwards and backwards", t => {
+  let buffer = new Buffer("a".repeat(65533) + "Needle" + "b".repeat(70000) + "needle")
+  t.is(buffer.search("needle", 0, false), 65533)
+  t.is(buffer.search("needle", 0, true), 135539)
+  t.is(buffer.searchBack("needle", 135539, false), 65533)
+  t.is(buffer.search("nothing", 0, false), -1)
+})

@@ -1,0 +1,132 @@
+//! Where Homebrew has its things, and what the user has set.
+import { readFile } from "fs"
+import { now } from "clock"
+import { environment, setEnvironment, environmentLines, folderOf, realPath, isFolder, isTerminal, terminalSize, systemValue } from "./unix"
+
+/// What AmyBrew takes into account itself, or what cannot change what it does itself. Every other variable of Homebrew that has
+/// a value leaves the command to brew.
+const KNOWN = [
+  "PREFIX", "REPOSITORY", "CELLAR", "CACHE", "LOGS", "TEMP", "NO_ENV_HINTS", "NO_EMOJI", "NO_COLOR", "NO_ANALYTICS", "NO_AUTO_UPDATE",
+  "AUTO_UPDATE_SECS", "API_AUTO_UPDATE_SECS", "NO_INSTALL_CLEANUP", "NO_INSTALL_UPGRADE", "BROWSER", "EDITOR", "BAT", "BAT_THEME",
+  "BAT_CONFIG_PATH", "GITHUB_API_TOKEN", "NO_GITHUB_API", "CASK_OPTS", "CLEANUP_MAX_AGE_DAYS", "CLEANUP_PERIODIC_FULL_DAYS",
+  "MAKE_JOBS", "SSH_CONFIG_PATH", "UPDATE_REPORT_ALL_FORMULAE", "NO_UPDATE_REPORT_NEW", "BUNDLE_FILE", "BUNDLE_FILE_GLOBAL",
+  "BUNDLE_NO_LOCK", "NO_AUTOREMOVE", "NO_INSECURE_REDIRECT", "XDG_CONFIG_HOME", "USER_SET_VARS",
+]
+
+export struct Settings {
+  prefix: string
+  repository: string
+  cellar: string
+  caskroom: string
+  /// The program that commands are left to.
+  brew: string
+  cache: string
+  /// Where trusted taps are listed.
+  config: string
+  /// Which bottles fit, such as `arm64_golden_gate`, or "" if this is no Mac with Apple silicon.
+  tag: string
+  /// The major version, such as 27.
+  system: i64
+  /// Seconds after which a command that updates first loads the metadata again, or -1 if none may.
+  updateAfter: i64
+  hints: bool
+  emoji: bool
+  color: bool
+  terminal: bool
+  width: i64
+  height: i64
+  /// Whether the terminal can go back to an earlier line, and whether it has more than 256 colours.
+  moves: bool
+  allColors: bool
+  /// When the command started, by `now()`.
+  began: i64
+  cleanup: bool
+  upgradesOnInstall: bool
+  /// Whether what nobody needs any more goes too.
+  autoremove: bool
+  /// Why nothing at all can be done without brew, or "".
+  foreign: string
+}
+
+/// Whether a switch of Homebrew is on.
+function isOn(name: string): bool {
+  const value = environment(`HOMEBREW_${name}`) ?? ""
+  return value != "" && !["0", "false", "no", "off", "nil"].some(word => word == value)
+}
+
+const NAMES = ["big_sur", "monterey", "ventura", "sonoma", "sequoia"]
+
+/// The name that Homebrew gives a major version of macOS, or "" for one that this program does not know.
+function systemName(major: i64): string {
+  if (major == 26) return "tahoe"
+  if (major == 27) return "golden_gate"
+  return major >= 11 && major <= 15 ? NAMES[major - 11] : ""
+}
+
+/// The major version that a name stands for, or 0.
+export function systemNumber(name: string): i64 {
+  for (let major = 11; major < 28; major++) if (systemName(major) == name) return major
+  return 0
+}
+
+export function readSettings(): Settings {
+  const began = now()
+  const home = environment("HOME") ?? ""
+  let prefix = environment("AMYBREW_PREFIX") ?? ""
+  if (prefix == "") prefix = environment("HOMEBREW_PREFIX") ?? ""
+  if (prefix == "") prefix = "/opt/homebrew"
+  const xdg = environment("XDG_CONFIG_HOME") ?? ""
+  const config = xdg == "" ? `${home}/.homebrew` : `${xdg}/homebrew`
+  loadFile("/etc/homebrew/brew.env")
+  const systemFirst = (environment("HOMEBREW_SYSTEM_ENV_TAKES_PRIORITY") ?? "") != ""
+  loadFile(`${prefix}/etc/homebrew/brew.env`)
+  loadFile(`${config}/brew.env`)
+  if (systemFirst) loadFile("/etc/homebrew/brew.env")
+
+  const brew = `${prefix}/bin/brew`
+  const repository = folderOf(folderOf(realPath(brew) ?? brew))
+  const cellar = isFolder(`${prefix}/Cellar`) ? `${prefix}/Cellar` : `${repository}/Cellar`
+  const cache = environment("HOMEBREW_CACHE") ?? ""
+  const terminal = isTerminal(1)
+  const [width, height] = terminal ? terminalSize() : [0, 0]
+  const kind = environment("TERM") ?? ""
+  const colors = environment("COLORTERM") ?? ""
+  const seconds = environment("HOMEBREW_API_AUTO_UPDATE_SECS") ?? environment("HOMEBREW_AUTO_UPDATE_SECS") ?? ""
+  const system = parseInt(systemValue("kern.osproductversion").split(".")[0]) ?? 0
+  const name = systemValue("hw.optional.arm64") == "" ? "" : systemName(system)
+  return {
+    prefix, repository, cellar, caskroom: `${prefix}/Caskroom`, brew, cache: cache == "" ? `${home}/Library/Caches/Homebrew` : cache, config,
+    tag: name == "" ? "" : `arm64_${name}`, system, updateAfter: isOn("NO_AUTO_UPDATE") ? -1 : parseInt(seconds) ?? 86400,
+    hints: !isOn("NO_ENV_HINTS"), emoji: !isOn("NO_EMOJI"),
+    color: terminal && kind != "dumb" && !isOn("NO_COLOR") && ["", "0"].some(value => value == (environment("NO_COLOR") ?? "")),
+    terminal, width, height, moves: kind != "" && kind != "dumb", allColors: colors == "truecolor" || colors == "24bit", began, cleanup: !isOn("NO_INSTALL_CLEANUP"), upgradesOnInstall: !isOn("NO_INSTALL_UPGRADE"), autoremove: !isOn("NO_AUTOREMOVE"),
+    foreign: name == "" ? "this is no Mac with Apple silicon and a known macOS" : unknownVariable(),
+  }
+}
+
+/// As brew does: only its own variables and those for proxies, one in each line, and the ones that say where it is not at all.
+function loadFile(path: string) {
+  try {
+    for (const raw of readFile(path).split("\n")) {
+      const line = raw.trim()
+      const at = line.indexOf("=")
+      if (at == null) continue
+      const name = line.slice(0, at)
+      const fixed = ["HOMEBREW_PREFIX", "HOMEBREW_REPOSITORY", "HOMEBREW_LIBRARY", "HOMEBREW_BREW_FILE"].some(other => other == name)
+      if (!fixed && (name.startsWith("HOMEBREW_") || name == "SUDO_ASKPASS" || name.endsWith("_proxy"))) {
+        setEnvironment(name, line.slice(at + 1, line.length))
+      }
+    }
+  } catch (e) { }
+}
+
+function unknownVariable(): string {
+  for (const line of environmentLines()) {
+    if (!line.startsWith("HOMEBREW_")) continue
+    const at = line.indexOf("=") ?? line.length
+    if (at + 1 >= line.length) continue
+    const name = line.slice(9, at)
+    if (!KNOWN.some(known => known == name)) return `HOMEBREW_${name} is set`
+  }
+  return ""
+}

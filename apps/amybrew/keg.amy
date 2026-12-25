@@ -1,0 +1,354 @@
+//! One installed version of a formula: its files, and the links to them in the prefix. Both follow the rules of brew's `keg.rb`.
+import { readFolder, readFile } from "fs"
+import { Settings } from "./settings"
+import { leave } from "./answer"
+import { replaceFile } from "./packages"
+import { Json, parseJson, plain } from "./json"
+import { foldersIn } from "./cellar"
+import {
+  Kind, Entry, entryAt, targetAt, isFolder, linkTarget, makeLink, renamePath, removeFile, removeEmptyFolder, makeFolders, folderOf, nameOf,
+  resolved, tidy, relativePath, removeTree, lockFile, processId, isRunning,
+} from "./unix"
+
+/// The folders whose content is linked into the prefix, in the order of brew.
+const FOLDERS = ["bin", "etc", "include", "lib", "sbin", "share", "var", "Frameworks"]
+/// The folders that stay, also if they are empty.
+const FIXED = ["bin", "etc", "include", "lib", "sbin", "share", "Frameworks", "opt", "var/homebrew/linked"]
+
+/// A file, link or folder. `path` starts at the keg.
+export struct Part { path: string, entry: Entry }
+
+/// Everything in a folder, each folder before what is in it, and by name.
+export function partsOf(root: string): Part[] throws {
+  const parts: Part[] = []
+  try collect(root, "", parts)
+  return parts
+}
+
+function collect(root: string, folder: string, parts: Part[]) throws {
+  const names = (try readFolder(folder == "" ? root : `${root}/${folder}`)).map(entry => entry.name)
+  names.sort()
+  for (const name of names) {
+    const path = folder == "" ? name : `${folder}/${name}`
+    const entry = entryAt(`${root}/${path}`)
+    const goesOn = entry.kind == Kind.Folder
+    parts.push({ path, entry })
+    if (goesOn) try collect(root, path, parts)
+  }
+}
+
+/// How brew describes the size of a keg, such as `20 files, 1.2MB`.
+export function measure(root: string, parts: Part[]): string {
+  const [files, bytes] = weigh(root, parts)
+  return files > 1 ? `${withCommas(files)} files, ${readableSize(bytes)}` : readableSize(bytes)
+}
+
+/// How many files and bytes it has.
+export function weigh(root: string, parts: Part[]): [i64, i64] {
+  let files = 0
+  let bytes = entryAt(root).size
+  const seen = new Map<i64, bool>()
+  for (const part of parts) {
+    const isFolderLink = part.entry.kind == Kind.Link && isFolder(`${root}/${part.path}`)
+    if (part.entry.kind != Kind.Folder && !isFolderLink) {
+      if (nameOf(part.path) != ".DS_Store") files += 1
+      if (part.entry.links > 1) {
+        if (seen.has(part.entry.inode)) continue
+        seen.set(part.entry.inode, true)
+      }
+    }
+    bytes += part.entry.size
+  }
+  return [files, bytes]
+}
+
+export function readableSize(bytes: i64): string {
+  let size = bytes as f64
+  let unit = "B"
+  for (const next of ["KB", "MB", "GB"]) {
+    if (size < 999.95) break
+    size = size / 1000.0
+    unit = next
+  }
+  const tenths = (size * 10.0 + 0.5) as i64
+  return tenths % 10 == 0 ? `${tenths / 10}${unit}` : `${tenths / 10}.${tenths % 10}${unit}`
+}
+
+function withCommas(number: i64): string {
+  const digits = number.toString()
+  let text = ""
+  for (let i = 0; i < digits.length; i++) {
+    if (i > 0 && (digits.length - i) % 3 == 0) text += ","
+    text += digits.slice(i, i + 1)
+  }
+  return text
+}
+
+// ---- Linking ----
+
+export enum Action {
+  /// Make a folder.
+  Folder,
+  /// Make a link at `path` to `from`.
+  Link,
+  /// Delete a link that leads to nothing.
+  Drop,
+  /// Turn a link to the folder `from` of another keg into a real folder with links to what is in it.
+  Split,
+}
+
+export struct Step { action: Action, path: string, from: string = "" }
+
+/// How a file or folder is linked. `Each` makes a real folder, so that several kegs can have something in it.
+enum Way { Link, Each, Skip }
+
+/// What has to be done to link a keg. Its files are at `root` now, and will be at `home`. Changes nothing, and leaves the
+/// command to brew if anything is in the way.
+export function planLinks(settings: Settings, root: string, home: string, parts: Part[]): Step[] throws {
+  const steps: Step[] = []
+  let skip = "/"
+  for (const part of parts) {
+    const slash = part.path.indexOf("/")
+    if (slash == null || part.path.startsWith(skip)) continue
+    const folder = part.path.slice(0, slash)
+    if (folder == "var" || !FOLDERS.some(name => name == folder)) continue
+    const to = `${settings.prefix}/${part.path}`
+    const from = `${home}/${part.path}`
+    const inside = part.path.slice(slash + 1, part.path.length)
+    const there = entryAt(to)
+    if (part.entry.kind == Kind.Folder) {
+      if (there.kind == Kind.Folder) continue
+      const way = folder == "bin" || folder == "sbin" ? Way.Skip : wayOf(folder, inside)
+      if (part.path.endsWith(".app") || way == Way.Skip) { skip = `${part.path}/`; continue }
+      if (there.kind == Kind.Link) {
+        if (targetAt(to).kind == Kind.None) steps.push({ action: Action.Drop, path: to })
+        else {
+          const other = resolved(to)
+          if (!isFolder(other) || !other.startsWith(`${settings.cellar}/`)) throw leave(`${to} is in the way`)
+          steps.push({ action: Action.Split, path: to, from: other })
+          continue
+        }
+      } else if (there.kind != Kind.None) throw leave(`${to} is in the way`)
+      if (way == Way.Each) steps.push({ action: Action.Folder, path: to })
+      else {
+        steps.push({ action: Action.Link, path: to, from })
+        skip = `${part.path}/`
+      }
+      continue
+    }
+    if (nameOf(part.path) == ".DS_Store" || part.path.includes("/site-packages/") && (part.path.endsWith(".pyc") || part.path.endsWith(".pyo"))) continue
+    if (part.entry.kind == Kind.Link) {
+      const target = linkTarget(`${root}/${part.path}`) ?? ""
+      const end = target.startsWith("/") ? tidy(target) : tidy(`${folderOf(from)}/${target}`)
+      if (end == to || leadsToOpt(settings, end, part.path)) continue
+    }
+    if (folder == "share" && isInfo(inside)) {
+      if (nameOf(inside) == "dir") continue
+      if (hasInfoTool(settings)) throw leave("install-info has to add a manual")
+    } else if (wayOf(folder, inside) == Way.Skip) continue
+    if (there.kind == Kind.Link && targetAt(to).kind == Kind.None) steps.push({ action: Action.Drop, path: to })
+    else if (there.kind != Kind.None) throw leave(`${to} is in the way`)
+    steps.push({ action: Action.Link, path: to, from })
+  }
+  return steps
+}
+
+/// Whether a path is `<prefix>/opt/<any name>/<path>`.
+function leadsToOpt(settings: Settings, end: string, path: string): bool {
+  const opt = `${settings.prefix}/opt/`
+  if (!end.startsWith(opt) || !end.endsWith(`/${path}`) || end.length < opt.length + path.length + 2) return false
+  return !end.slice(opt.length, end.length - path.length - 1).includes("/")
+}
+
+function hasInfoTool(settings: Settings): bool {
+  return entryAt("/usr/bin/install-info").kind != Kind.None || isFolder(`${settings.cellar}/texinfo`)
+}
+
+/// `info/x.info`, `info/x.info.gz` and `info/dir`, wherever the `info` is.
+function isInfo(path: string): bool {
+  let at = path.indexOf("info/")
+  while (at != null) {
+    const rest = path.slice(at + 5, path.length)
+    if (rest == "dir" || rest.length > 5 && rest[0] != "." && (rest.endsWith(".info") || rest.length > 8 && rest.endsWith(".info.gz"))) return true
+    at = path.indexOf("info/", at + 1)
+  }
+  return false
+}
+
+const SHARED = [
+  "aclocal", "cps", "doc", "info", "java", "locale", "man", "applications", "gnome", "gnome/help", "icons", "mime", "mime/packages",
+  "mime-info", "pixmaps", "postgresql", "sounds",
+]
+const LIBRARIES = ["cps", "pkgconfig", "cmake", "dtrace", "ghc", "php"]
+const LIBRARY_STARTS = ["gdk-pixbuf", "gio", "lua", "mecab", "node", "ocaml", "perl5", "pypy", "R", "ruby"]
+
+function wayOf(folder: string, path: string): Way {
+  switch (folder) {
+    case "etc": return Way.Each
+    case "include": return isNumbered(path, "postgresql@") ? Way.Each : Way.Link
+    case "share": {
+      if (path == "locale/locale.alias" || path.startsWith("icons/") && path.length > 22 && path.endsWith("/icon-theme.cache")) return Way.Skip
+      if (hasLanguage(path, "locale/") || hasLanguage(path, "man/") || isNumbered(path, "postgresql@")) return Way.Each
+      if (["icons/", "zsh", "fish", "pwsh", "lua/", "guile/", "pypy"].some(start => path.startsWith(start))) return Way.Each
+      return SHARED.some(name => name == path) || isManual(path) ? Way.Each : Way.Link
+    }
+    case "lib": {
+      if (path == "charset.alias") return Way.Skip
+      if (LIBRARIES.some(name => name == path) || LIBRARY_STARTS.some(start => path.startsWith(start))) return Way.Each
+      return isNumbered(path, "postgresql@") || isNumbered(path, "python2.") || isNumbered(path, "python3.") ? Way.Each : Way.Link
+    }
+    case "Frameworks": return path.endsWith(".framework") || path.endsWith(".framework/Versions") ? Way.Each : Way.Link
+    default: return Way.Link
+  }
+}
+
+/// `man/man1` to `man/man8`, and the same with `cat`.
+function isManual(path: string): bool {
+  return path.length == 8 && (path.startsWith("man/man") || path.startsWith("man/cat")) && path[7] >= "1" && path[7] <= "8"
+}
+
+/// Whether a text starts with these characters and a digit.
+function isNumbered(text: string, start: string): bool {
+  return text.length > start.length && text.startsWith(start) && text[start.length] >= "0" && text[start.length] <= "9"
+}
+
+/// Whether `locale/` or `man/` is followed by a language: two small letters, `C` or `POSIX`.
+function hasLanguage(path: string, folder: string): bool {
+  let at = path.indexOf(folder)
+  while (at != null) {
+    const rest = path.slice(at + folder.length, path.length)
+    if (rest.startsWith("C") || rest.startsWith("POSIX")) return true
+    if (rest.length > 1 && rest[0] >= "a" && rest[0] <= "z" && rest[1] >= "a" && rest[1] <= "z") return true
+    at = path.indexOf(folder, at + 1)
+  }
+  return false
+}
+
+/// The folders that brew makes before it installs anything.
+export function makeFixedFolders(settings: Settings) throws {
+  for (const folder of FIXED) try makeFolders(`${settings.prefix}/${folder}`)
+}
+
+export function link(settings: Settings, steps: Step[]) throws {
+  for (const step of steps) {
+    switch (step.action) {
+      case Action.Folder: try makeFolders(step.path)
+      case Action.Drop: try removeFile(step.path)
+      case Action.Link: {
+        try makeFolders(folderOf(step.path))
+        try makeLink(relativePath(folderOf(step.path), step.from), step.path)
+      }
+      case Action.Split: {
+        try removeFile(step.path)
+        try spread(step.from, step.path)
+      }
+    }
+  }
+}
+
+/// Makes a real folder with links to everything in a folder of another keg.
+function spread(from: string, to: string) throws {
+  try makeFolders(to)
+  for (const inside of try readFolder(from)) {
+    const source = `${from}/${inside.name}`
+    if (entryAt(source).kind == Kind.Folder) try spread(source, `${to}/${inside.name}`)
+    else try makeLink(relativePath(to, source), `${to}/${inside.name}`)
+  }
+}
+
+/// Replaces a link such as `opt/jq`, so that there is one at any time.
+export function setLink(path: string, keg: string) throws {
+  try makeFolders(folderOf(path))
+  try makeLink(relativePath(folderOf(path), keg), `${path}.amybrew`)
+  try renamePath(`${path}.amybrew`, path)
+}
+
+/// The links in the prefix to the files of a keg, and the real folders that they may leave empty.
+export function linksTo(settings: Settings, keg: string, parts: Part[], mut folders: string[]): string[] {
+  const links: string[] = []
+  let skip = "/"
+  for (const part of parts) {
+    const first = part.path.slice(0, part.path.indexOf("/") ?? part.path.length)
+    if (part.path.startsWith(skip) || !FOLDERS.some(name => name == first)) continue
+    const to = `${settings.prefix}/${part.path}`
+    const kind = entryAt(to).kind
+    if (kind == Kind.Folder && !FIXED.some(name => name == part.path)) folders.push(to)
+    if (kind != Kind.Link || resolved(to) != `${keg}/${part.path}`) continue
+    if (part.entry.kind == Kind.Folder) skip = `${part.path}/`
+    links.push(to)
+  }
+  return links
+}
+
+export function unlinkFiles(settings: Settings, keg: string, parts: Part[]) throws {
+  let folders: string[] = []
+  for (const link of linksTo(settings, keg, parts, mut folders)) try removeFile(link)
+  for (let i = folders.length - 1; i >= 0; i--) removeEmptyFolder(folders[i])
+}
+
+/// Whether a tool has to be told that manuals are gone.
+export function hasListedManuals(settings: Settings, parts: Part[]): bool {
+  return parts.some(part => part.path.startsWith("share/") && isInfo(part.path)) && hasInfoTool(settings)
+}
+
+/// The names in a folder of links that lead to a keg.
+export function namesFor(folder: string, keg: string): string[] {
+  const names: string[] = []
+  try {
+    for (const entry of readFolder(folder)) {
+      const path = `${folder}/${entry.name}`
+      if (entryAt(path).kind == Kind.Link && resolved(path) == keg) names.push(entry.name)
+    }
+  } catch (e) { }
+  names.sort()
+  return names
+}
+
+/// Brew keeps in a file which libraries each keg uses. What it says about a keg that is new or gone is wrong.
+export function forgetLibraries(settings: Settings, keg: string) {
+  const path = `${settings.cache}/linkage.json`
+  try {
+    const all = parseJson(readFile(path))
+    const at = all.place(keg)
+    if (at < 0) return
+    const rest = Json.object()
+    for (let i = 0; i < all.keys.length; i++) if (i != at) rest.set(all.keys[i].clone(), parseJson(plain(all.items[i])))
+    replaceFile(path, plain(rest))
+  } catch (e) { }
+}
+
+// ---- Working next to others ----
+
+/// The code of an error that means: another brew or AmyBrew is at it.
+export const BUSY = "BUSY"
+
+/// Keeps every brew and AmyBrew away from some formulae until this program ends.
+export function lockFormulae(settings: Settings, names: string[], command: string) throws {
+  const folder = `${settings.prefix}/var/homebrew/locks`
+  try makeFolders(folder)
+  for (const name of names) {
+    if (try lockFile(`${folder}/${name}.formula.lock`)) continue
+    throw new Error(`A \`${command}\` process has already locked ${settings.cellar}/${name}.\nPlease wait for it to finish or terminate it to continue.`, BUSY)
+  }
+}
+
+/// A folder on the same disk as the Cellar, where things are made ready and where they go before they are deleted. What a
+/// process that was killed has left is deleted.
+export function workFolder(settings: Settings): string throws {
+  const all = `${settings.prefix}/var/homebrew/tmp/amybrew`
+  try makeFolders(all)
+  for (const entry of try readFolder(all)) {
+    const id = parseInt(entry.name)
+    if (id != null && id != processId() && !isRunning(id)) try removeTree(`${all}/${entry.name}`)
+  }
+  const mine = `${all}/${processId()}`
+  try makeFolders(mine)
+  return mine
+}
+
+/// Deletes the folder that `workFolder` made. What could not be deleted, the next one deletes.
+export function cleanWork(folder: string) {
+  try { removeTree(folder) } catch (e) { }
+  removeEmptyFolder(folderOf(folder))
+  removeEmptyFolder(folderOf(folderOf(folder)))
+}

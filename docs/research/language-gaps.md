@@ -182,7 +182,8 @@ becomes a function that the generator calls with each value, and `false` from it
   took the errors of the loop, which JavaScript and Go do not allow. Now they are kept outside of it, like the value of a `return`.
   This also made the generators simpler: none of them has a version for loops that can fail.
 - **Eager chains stay eager.** `xs.map(f).filter(g)` runs all of `f` first. Whoever prints in `f`, or changes something that `g`
-  reads, would see another order. That the functions have no effects is not proven anywhere, so nothing is rewritten.
+  reads, would see another order. That the functions have no effects is not proven anywhere, so nothing is rewritten. *(Since
+  2026-12-25 it is, and they become one loop where nobody can tell: see `facts.rs` and `join.rs`.)*
 
 **Not done.**
 
@@ -190,7 +191,8 @@ becomes a function that the generator calls with each value, and `false` from it
 - A generator that goes through itself and changes the values on the way. Each depth would be a function of its own. It is refused with
   a message that says so.
 - `yield` in an interface, and `for (const x of either.walk())` where `either` is a union.
-- `flatMap`, `drop`, `some`, `find` and others of the helpers: a loop with `break` does the same.
+- `flatMap`, `drop`, `some`, `find` and others of the helpers: a loop with `break` does the same. *(`find`, `some` and `every` are there
+  since 2026-12-25. No program here has a use for `drop`, `takeWhile` or `flatMap`.)*
 
 **What it costs.** Three operations (`map`, `filter`, `reduce`) on numbers. Load 6 to 11, five runs of each in turn, CPU time in ms.
 `benchmarks/chains` has the programs.

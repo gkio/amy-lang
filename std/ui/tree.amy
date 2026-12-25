@@ -5,7 +5,7 @@ import { Pixels, letGo } from "ui/image";
 export enum Shape { Column, Row, Text, Canvas }
 
 /// What a node is for the keyboard and for screen readers.
-export enum Role { None, Text, Heading, Button, Checkbox, Radio, Slider, Input, List, Option, Image, Area }
+export enum Role { None, Text, Heading, Button, Checkbox, Radio, Slider, Input, List, Option, Image, Area, Writer }
 
 /// Where things are across the direction of their block. With `Auto`, blocks take all the room, and in a row, everything
 /// else is in the middle.
@@ -193,6 +193,8 @@ export struct Slot {
   /// When it was last there, and how many had the same identity then.
   pass: i64
   count: i64 = 0
+  /// The pass in which it came, after one without it.
+  since: i64 = 0
   /// Where its node is in the last tree that is complete, or -1.
   node: i64 = -1
   /// How far it is scrolled.
@@ -262,12 +264,13 @@ export struct Slots {
       const found = this.places.get(id);
       if (found == null) {
         this.places.set(id, this.items.length);
-        this.items.push({ id: id, pass: pass });
+        this.items.push({ id: id, pass: pass, since: pass });
         return this.items.length - 1;
       }
       const at = found;
       mut slot = this.items[at];
       if (slot.pass != pass) {
+        if (slot.pass < pass - 1) slot.since = pass;
         slot.pass = pass;
         slot.count = 0;
         return at;

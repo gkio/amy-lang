@@ -17,7 +17,8 @@
 //! blocks around it, and its number if a place is used several times. In lists that change, give each item a `key`.
 import { What } from "ui/events";
 import { hold } from "ui/image";
-import { Ui, add, amy_ui, arrange, close, current, edit, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
+import { eventOf, labelOf, namesOf } from "ui/keys";
+import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
@@ -28,6 +29,7 @@ import { PI, abs, cos, floor, max, min, round, sin, tan } from "math";
 export { css } from "ui/css/engine";
 export { Key } from "ui/events";
 export { Image } from "ui/image";
+export { areKeys } from "ui/keys";
 export { Spring, chase } from "ui/motion";
 export { Theme, dark, fade, highContrast, light, mix } from "ui/theme";
 export { Align, Justify, Pointer, Role, Shape } from "ui/tree";
@@ -69,6 +71,10 @@ export struct Style {
   disabled: bool = false
   /// What the pointer looks like over it, if it can be used.
   pointer: Pointer = Pointer.Auto
+  /// Gets the keyboard when it appears.
+  autofocus: bool = false
+  /// The keys that do the same as a click, as `shortcut` takes them.
+  keys: string = ""
   /// Whether it is the one that was picked, as in a row of tabs. Rules see it as `:checked`.
   chosen: bool = false
   /// How many lines an `input` shows, and which numbers a `slider` can take.
@@ -133,6 +139,15 @@ export function smooth(goal: f64, pace: f64 = 20.0, place: string = __caller): f
 /// Runs the bodies of all windows again. Unlike everything else here, it can be called from any thread: when a task has
 /// something new to show.
 export function wake() { wakeAll(); }
+
+/// Puts a text into the clipboard.
+export function copy(text: string) {
+  unsafe {
+    mut ui = current("copy")[0];
+    ui.copied = text.clone();
+    ui.hasCopied = true;
+  }
+}
 
 /// What draws the window, such as "Metal, Apple M4 Pro".
 export function graphics(): string { unsafe { return current("graphics")[0].gpu.clone(); } }
@@ -266,12 +281,18 @@ function applyStyle(mut ui: Ui, node: i64, style: Style) {
   own.bold = style.bold ?? own.bold;
   own.mono = style.mono ?? own.mono;
   own.pointer = style.pointer;
+  if (style.autofocus) appear(ui, ui.trees[0].nodes[node].id, ui.trees[0].nodes[node].slot);
   if (style.disabled) disable(ui, node);
+  else if (ui.pressed && wants(ui, ui.trees[0].nodes[node].id, style.keys, true)) {
+    const id = ui.trees[0].nodes[node].id;
+    if (ui.trees[0].nodes[node].role == Role.Input) focusOn(ui, id, true); else ui.hit = id;
+  }
   if (style.class != "" || style.id != "" || style.css != "") nameFor(ui, node, style.class, style.id, style.css);
   ui.trees[0].nodes[node].given = givenBy(style);
 }
 
 /// Keeps the names that the rules of a sheet ask for.
+function appear(mut ui: Ui, id: i64, slot: i64) { if (ui.slots.items[slot].since == ui.pass) focusOn(ui, id, false); }
 function nameFor(mut ui: Ui, node: i64, classes: string, id: string, css: string) {
   mut tree = ui.trees[0];
   const from = tree.letters.length;
@@ -487,6 +508,11 @@ export function input(mut value: string, hint: string = "", look: Look | null = 
       ui.editors.push({});
     }
     const at = ui.slots.items[slot].editor;
+    // As when Tab goes to it: typing replaces what is there.
+    if (ui.focusedAt == ui.time && ui.focus == ui.trees[0].nodes[node].id && ui.slots.items[slot].since == ui.pass) {
+      ui.editors[at].place(0, false);
+      ui.editors[at].place(value.length, true);
+    }
     const changed = ui.focus == ui.trees[0].nodes[node].id && edit(ui, at, mut value, lines > 1);
     ui.editors[at].fit(value);
     name(ui, node, hint);
@@ -674,6 +700,12 @@ export struct Paint { color: i64 = -1, border: i64 = -1, thick: f64 = 1.0, radiu
 /// `y`. Angles are in degrees.
 export struct Pose { x: f64 = 0.0, y: f64 = 0.0, scaleX: f64 = 1.0, scaleY: f64 = 1.0, angle: f64 = 0.0, skewX: f64 = 0.0, skewY: f64 = 0.0, aboutX: f64 = 0.0, aboutY: f64 = 0.0 }
 
+/// What was typed: a text, or a key that means something. `replaces` says how many bytes before the cursor it takes the place
+/// of, such as the letter that gets an accent.
+export struct Typed { text: string = "", key: Key = Key.Other, shift: bool = false, alt: bool = false, main: bool = false, pasted: bool = false, replaces: i64 = 0 }
+/// `composing` is what an input method shows but has not written yet, and `shows` whether the cursor does right now.
+export struct Writing { typed: Typed[], composing: string, focused: bool, shows: bool }
+
 /// What draws on a canvas, and what the pointer does there. Places count from its upper left corner.
 export struct Pen {
   width: f64
@@ -759,6 +791,36 @@ export struct Pen {
       const node = onCanvas(ui, Role.Button, label, x, y, width, height, place);
       ui.trees[0].nodes[node].checked = chosen;
       return takeHit(ui, node);
+    }
+  }
+
+  /// Lets the canvas take what is typed, as a text editor does: a press on it is enough, and so is that nobody else has the
+  /// keyboard. `line` is the text around the cursor for screen readers and input methods, `from` and `to` what is chosen in
+  /// it with the cursor at `to`, and the others are the place of the cursor. All keys arrive here, but for letters with the
+  /// main key that text has no use for: those are for `shortcut`.
+  writes(label: string, line: string, from: i64, to: i64, x: f64, y: f64, height: f64, place: string = __caller): Writing {
+    unsafe {
+      mut ui = current("writes")[0];
+      const node = onCanvas(ui, Role.Writer, label, x, y, 1.0, height, place);
+      say(ui, node, line);
+      const [id, slot] = [ui.trees[0].nodes[node].id, ui.trees[0].nodes[node].slot];
+      if (ui.slots.items[slot].editor < 0) { ui.slots.items[slot].editor = ui.editors.length; ui.editors.push({}); }
+      if (ui.focus == 0) { ui.focus = id; ui.touchedAt = ui.time; }
+      let out: Writing = { typed: [], composing: "", focused: ui.focus == id && ui.active, shows: ui.cursorShows() };
+      mut editor = ui.editors[ui.slots.items[slot].editor];
+      editor.cursor = to;
+      editor.anchor = from;
+      editor.first = editor.start();
+      out.composing = editor.composing.clone();
+      if (ui.focus != id) return out;
+      for (const event of ui.typed) {
+        out.typed.push({
+          text: event.text.clone(), key: event.key, shift: event.shift, alt: event.alt, main: ui.apple ? event.command : event.control,
+          pasted: event.pasted, replaces: event.at,
+        });
+      }
+      if (ui.typed.length > 0) { ui.again = true; ui.typed.clear(); }
+      return out;
     }
   }
 
@@ -914,30 +976,51 @@ export function image(picture: Image, label: string, look: Look | null = null, p
 
 // ---- keys ----
 
-/// Whether a key was pressed that no control has a use for: `shortcut("space")`, `shortcut("shift+left")`. `main` is the
-/// command key on macOS, and the control key elsewhere: `shortcut("main+z")`. True once for each press.
-export function shortcut(keys: string): bool {
+/// Whether keys were pressed that no control has a use for: `shortcut("space")`, `shortcut("main+shift+z")`, or one after the
+/// other: `shortcut("main+k main+s")`. `main` is the command key on macOS, and the control key elsewhere. True once for each
+/// press, and again while they are held if it `repeats`. If several want the same, the one in the block with the keyboard gets
+/// them, or the last one. Keys with the command key only go to the menu, such as ⌘W, if nobody wants them.
+export function shortcut(keys: string, repeats: bool = true, place: string = __caller): bool {
   unsafe {
     mut ui = current("shortcut")[0];
-    if (!ui.pressed) return false;
-    const event = ui.press;
-    let [shift, alt, main] = [false, false, false];
-    let rest = keys;
-    while (true) {
-      if (rest.startsWith("shift+")) { shift = true; rest = rest.slice(6, rest.length); }
-      else if (rest.startsWith("alt+")) { alt = true; rest = rest.slice(4, rest.length); }
-      else if (rest.startsWith("main+")) { main = true; rest = rest.slice(5, rest.length); }
-      else break;
-    }
-    if (event.shift != shift || event.alt != alt || (ui.apple ? event.command : event.control) != main) return false;
-    if (event.key == Key.Other ? event.text != rest : keyNames[event.key as i64] != rest) return false;
-    ui.pressed = false;
-    ui.again = true;
-    return true;
+    return ui.pressed && wants(ui, (place._hash() * 31 + keys._hash()) as i64 ^ top(ui).seed | 1, keys, repeats);
   }
 }
-/// In the order of `Key`.
-const keyNames = ["", "enter", "space", "tab", "escape", "backspace", "delete", "left", "right", "up", "down", "home", "end", "pageup", "pagedown"];
+
+function wants(mut ui: Ui, who: i64, keys: string, repeats: bool): bool {
+  if (keys == "") return false;
+  if (!areKeys(keys)) panic(`\`${keys}\` are no keys for a shortcut`);
+  return asks(ui, who, keys, repeats);
+}
+
+/// Keys as people read them: `⇧⌘Z` on macOS, and `Ctrl+Shift+Z` elsewhere.
+export function keyLabel(keys: string): string { unsafe { return labelOf(keys, current("keyLabel")[0].apple); } }
+
+/// The keys that were pressed, as `shortcut` takes them, or an empty text. For a program that lets people choose their own:
+/// while it is asked for, nothing else gets a key.
+export function recordKeys(): string {
+  unsafe {
+    mut ui = current("recordKeys")[0];
+    ui.chord.records = true;
+    if (!ui.pressed) return "";
+    ui.pressed = false;
+    ui.again = true;
+    const keys = namesOf(ui.chord.steps, ui.apple);
+    ui.chord.steps.clear();
+    return keys;
+  }
+}
+
+/// The keys that began a sequence, such as `main+k`, while the next one is waited for. Otherwise an empty text.
+export function waitingKeys(): string {
+  unsafe {
+    const ui = current("waitingKeys")[0];
+    return ui.pressed || !ui.chord.waits(ui.time) ? "" : namesOf(ui.chord.steps, ui.apple);
+  }
+}
+
+/// Whether somebody holds the main key and hesitates: the moment to show which keys there are.
+export function hints(): bool { unsafe { const ui = current("hints")[0]; return ui.chord.hints(ui.time); } }
 
 // ---- without a window ----
 
@@ -1039,9 +1122,10 @@ export struct Screen {
   mut release() { this._pointer(What.Up, this._x, this._y); }
   mut turnWheel(by: f64) { this._ui.events.push({ what: What.Wheel, x: this._x, y: this._y, dy: by }); }
 
-  /// Presses and releases a key. `text` is the letter of one that is not in `Key`.
-  mut type(key: Key, shift: bool = false, main: bool = false, word: bool = false, text: string = "") {
-    this._ui.events.push({ what: What.Key, key: key, shift: shift, command: main, alt: word, text: text });
+  /// Presses and releases a key. `text` is the letter of one that is not in `Key`. For keyboards of other countries, `typed` is
+  /// what it says with Shift, and `digit` the one that is on the same key.
+  mut type(key: Key, shift: bool = false, main: bool = false, word: bool = false, text: string = "", typed: string = "", digit: string = "") {
+    this._ui.events.push({ what: What.Key, key: key, shift: shift, command: main, alt: word, text: text, typed: typed, digit: digit });
     this._ui.events.push({ what: What.KeyUp, key: key });
   }
 
@@ -1050,6 +1134,14 @@ export struct Screen {
 
   /// Shows text that an input method has not written yet, with the cursor at a byte of it.
   mut compose(text: string, at: i64) { this._ui.events.push({ what: What.Compose, text: text, at: at }); }
+
+  /// Presses and releases keys, as `shortcut` takes them: `screen.keys("main+k main+s")`. `repeated` is for keys that are held.
+  mut keys(keys: string, repeated: bool = false) {
+    for (const step of keys.split(" ")) { this._ui.events.push(eventOf(step, repeated)); this._ui.events.push({ what: What.KeyUp }); }
+  }
+
+  /// Holds the main key, or lets it go: see `hints`.
+  mut hold(held: bool) { this._ui.events.push({ what: What.Held, command: held }); }
 
   mut resize(width: i64, height: i64) { this._ui.events.push({ what: What.Resize, x: width as f64, y: height as f64 }); }
 
@@ -1174,7 +1266,7 @@ export struct Place { x: f64, y: f64, width: f64, height: f64 }
 struct Found { x: f64, y: f64, left: f64, top: f64, width: f64, height: f64 }
 
 /// In the order of `Role` and of `Shape`.
-const roles = ["none", "text", "heading", "button", "checkbox", "radio", "slider", "input", "list", "option", "image", "area"];
+const roles = ["none", "text", "heading", "button", "checkbox", "radio", "slider", "input", "list", "option", "image", "area", "writer"];
 const shapes = ["block", "row", "text", "canvas"];
 
 function tenth(n: f64): f64 { return floor(n * 10.0 + 0.5) / 10.0; }

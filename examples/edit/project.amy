@@ -1,0 +1,95 @@
+//! The folder that is open: its files, and how well a name fits what somebody typed.
+import { fileInfo, readFile, readFolder } from "fs"
+import { lastOf } from "./syntax"
+import { within } from "./buffer"
+
+/// Folders that nobody searches in.
+const LEFT_OUT = [".git", "node_modules", "target", ".build", "build", "dist", ".next", ".venv", "venv", "__pycache__", ".DS_Store", "DerivedData", ".cache", ".idea"]
+const MOST = 200000
+
+export struct Entry { path: string, name: string, depth: i64, isFolder: bool }
+
+/// What is in a folder: folders first, and each kind by name.
+export function look(path: string, depth: i64): Entry[] {
+  let entries: Entry[] = []
+  try {
+    for (const entry of readFolder(path)) if (entry.name != ".git" && entry.name != ".DS_Store") entries.push({ path: `${path}/${entry.name}`, name: entry.name.clone(), depth, isFolder: entry.isFolder })
+  } catch { }
+  entries.sort((a, b) => a.isFolder != b.isFolder ? (a.isFolder ? -1 : 1) : a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  return entries
+}
+
+/// All files below a folder, by their path from there.
+export function walk(root: string): string[] {
+  let files: string[] = []
+  let folders = [""]
+  let next = 0
+  // The outer folders come first, so what is near the top is found first as well.
+  while (next < folders.length && files.length < MOST) {
+    const folder = folders[next].clone()
+    next += 1
+    try {
+      for (const entry of readFolder(`${root}/${folder}`)) {
+        if (LEFT_OUT.includes(entry.name)) continue
+        const path = folder == "" ? entry.name.clone() : `${folder}/${entry.name}`
+        if (entry.isFolder) folders.push(path)
+        else files.push(path)
+      }
+    } catch { }
+  }
+  return files
+}
+
+/// How well a path fits what was typed, or -1: all letters have to be in it, in this order. Letters that follow each other,
+/// that begin a word and that are in the name count more, and long paths less.
+export function fits(path: string, typed: string): i64 {
+  if (typed == "") return 0
+  const name = lastOf(path, "/") + 1
+  // The end of a path matters most, so it is read from there.
+  let points = 0
+  let at = path.length - 1
+  let last = -2
+  for (let i = typed.length - 1; i >= 0; i--) {
+    const wanted = small(typed[i])
+    if (wanted == " ") continue
+    while (at >= 0 && small(path[at]) != wanted) at -= 1
+    if (at < 0) return -1
+    points += 10
+    if (at == last - 1) points += 15
+    if (at == name || at > 0 && !isLetter(path[at - 1])) points += 12
+    if (at >= name) points += 8
+    last = at
+    at -= 1
+  }
+  // A whole word in the name beats letters here and there.
+  if (within(path, typed, name, false) >= 0) points += 40
+  return points * 100 - path.length
+}
+function small(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte }
+function isLetter(byte: u8): bool { return small(byte) >= "a" && small(byte) <= "z" }
+
+export struct Found { path: string, line: i64, text: string }
+
+/// Searches all files for a text, on all processors.
+export function searchAll(root: string, files: string[], words: string): Found[] {
+  if (words.length < 2) return []
+  const each = files.parallelMap(path => {
+    let found: Found[] = []
+    const info = fileInfo(`${root}/${path}`)
+    if (info == null || info.size > 4000000) return found
+    const text = try readFile(`${root}/${path}`) catch ""
+    let [at, line, counted] = [within(text, words, 0, false), 0, 0]
+    while (at >= 0 && found.length < 20) {
+      while (counted < at) { if (text[counted] == "\n") line += 1; counted += 1 }
+      let from = at
+      while (from > 0 && text[from - 1] != "\n" && at - from < 60) from -= 1
+      const end = text.indexOf("\n", at) ?? text.length
+      found.push({ path: path.clone(), line, text: text.slice(from, end - from > 200 ? from + 200 : end).trim().clone() })
+      at = end < text.length ? within(text, words, end, false) : -1
+    }
+    return found
+  })
+  let all: Found[] = []
+  for (const some of each) for (const one of some) if (all.length < 1000) all.push({ path: one.path.clone(), line: one.line, text: one.text.clone() })
+  return all
+}

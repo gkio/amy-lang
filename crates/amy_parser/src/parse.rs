@@ -813,7 +813,9 @@ impl Parser<'_> {
             TyExpr { kind: TyKind::Tuple(self.ast.types.add_list(parts)), span: self.since(lo) }
         } else {
             let name = self.ident()?;
-            let args = if self.eat_angle() { self.ty_list()? } else { List::default() };
+            // No number has type arguments, so in `a as i64 < b` this compares.
+            let compares = self.is(Lt) && matches!(name.text(), "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64");
+            let args = if !compares && self.eat_angle() { self.ty_list()? } else { List::default() };
             TyExpr { kind: TyKind::Name(name, args), span: self.since(lo) }
         };
         while self.is(LBracket) && !self.at(0).nl {

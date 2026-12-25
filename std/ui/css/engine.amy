@@ -27,9 +27,10 @@ import { placeParts } from "ui/layout";
 import { Align, Justify, Node, Pointer, Role, Shape, Turn, join } from "ui/tree";
 import { atan2, cos, max, min, sin, sqrt, tan } from "math";
 
-/// So much text of sheets and inline styles is kept before everything is read anew, and so many computed styles.
+/// So much text of sheets and inline styles is kept before everything is read anew. Of computed styles, it is this many
+/// and two for each node: something that changes its size leaves one behind for every step.
 const MOST_TEXT = 4000000;
-const MOST_STYLES = 4096;
+const MOST_STYLES = 256;
 
 struct Dresser {
   css: Css
@@ -141,7 +142,7 @@ function typeOf(node: Node): i64 {
     case Role.List: return LISTS;
     case Role.Option: return OPTIONS;
     case Role.Image: return IMAGES;
-    case Role.Area: return CANVASES;
+    case Role.Area: case Role.Writer: return CANVASES;
     case Role.None: return node.shape == Shape.Canvas ? SEPARATORS : node.shape == Shape.Row ? ROWS : BLOCKS;
   }
 }
@@ -167,7 +168,7 @@ function know(mut own: Dresser, ui: Ui) {
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     // The parts of a canvas are only there for the keyboard, and what a list leaves out is not there at all.
-    const part = i > 0 && nodes[node.parent].shape == Shape.Canvas;
+    const part = isPart(nodes, i);
     let one: Known = {
       type: i == 0 ? WINDOW : part || isFiller(nodes, i) ? 0 : typeOf(node), container: NORMAL, classFrom: own.names.length, end: node.end, color: node.color, size: node.size, bold: node.bold, mono: node.mono,
       lastWidth: ui.slots.items[node.slot].width, lastHeight: ui.slots.items[node.slot].height,
@@ -336,6 +337,9 @@ function usualOf(own: Dresser, nodes: Node[], i: i64, outer: Styled): Styled {
     made.color = node.color;
     made.fontSize = node.size;
   }
+  // The ring around what has the keyboard, unless a rule says something else.
+  made.outlineStyle = AUTO;
+  if (isPart(nodes, i)) return made;
   const line = node.borderWidth;
   made.padding = [points(max(node.left - line, 0.0)), points(max(node.top - line, 0.0)), points(max(node.right - line, 0.0)), points(max(node.bottom - line, 0.0))];
   if (line > 0.0) {
@@ -352,8 +356,6 @@ function usualOf(own: Dresser, nodes: Node[], i: i64, outer: Styled): Styled {
   if (node.scroll) made.overflow = [HIDDEN, AUTO];
   made.grow = -1.0;
   made.shrink = -1.0;
-  // The ring around what has the keyboard, unless a rule says something else.
-  made.outlineStyle = AUTO;
   if (node.grow >= 0.0) { made.grow = node.grow; made.basis = points(0.0); }
   if (node.role == Role.Button) made.textAlign = word("center");
   else if (outer.native && node.shape == Shape.Text && (outer.items[1] == AT_CENTER || outer.items[1] == AT_END)) made.textAlign = outer.items[1] == AT_CENTER ? word("center") : word("end");
@@ -392,6 +394,9 @@ function putAll(mut own: Dresser, mut into: Styled, outer: Styled, usual: Styled
 
 function putOne(mut own: Dresser, mut into: Styled, outer: Styled, usual: Styled, at: i64, early: bool) { declare(own.css, own.limits, own.initial, into, outer, usual, at, early); }
 
+/// Whether it is a part of a canvas. The program says where those are, and that is no part of their style.
+function isPart(nodes: Node[], i: i64): bool { return i > 0 && nodes[nodes[i].parent].shape == Shape.Canvas; }
+
 /// A number for all fields of a node that its style depends on.
 function fieldsOf(own: Dresser, nodes: Node[], i: i64, theme: i64): i64 {
   const node = nodes[i];
@@ -400,6 +405,7 @@ function fieldsOf(own: Dresser, nodes: Node[], i: i64, theme: i64): i64 {
   let key = join(node.shape as i64 * 64 + node.role as i64, node.given);
   key = join(key, (node.align as i64) | (node.justify as i64 << 3) | (node.wrap ? 64 : 0) | (node.scroll ? 128 : 0) | (node.disabled ? 256 : 0) | (known.bold != above.bold ? 512 : 0) | (known.mono != above.mono ? 1024 : 0)
     | (known.bold ? 2048 : 0) | (known.mono ? 4096 : 0) | (known.color == above.color ? 8192 : 0) | (known.size == above.size ? 16384 : 0) | (i > 0 && node.theme != nodes[node.parent].theme ? 32768 : 0));
+  if (isPart(nodes, i)) return join(join(join(key, node.color), numberOf(known.size) << 32 | numberOf(above.size)), theme);
   key = join(join(join(key, numberOf(node.left) << 32 | numberOf(node.top)), numberOf(node.right) << 32 | numberOf(node.bottom)), numberOf(node.gap) << 32 | numberOf(node.radius));
   key = join(join(key, numberOf(node.givenWidth) << 32 ^ numberOf(node.givenHeight)), numberOf(node.minWidth) << 32 | numberOf(node.minHeight));
   key = join(join(join(key, numberOf(node.grow) << 32 ^ numberOf(node.borderWidth)), node.background), node.border);
@@ -423,7 +429,7 @@ function dress(mut own: Dresser, mut ui: Ui) {
     forget(own);
   }
   sweep(own.css, ui.pass);
-  if (own.styles.length > MOST_STYLES) forget(own);
+  if (own.styles.length > MOST_STYLES + 2 * ui.trees[1].nodes.length) forget(own);
   know(own, ui);
   own.looks.clear();
   own.outers.clear();

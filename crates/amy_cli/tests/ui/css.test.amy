@@ -267,3 +267,16 @@ test("a text is a class, and rules see which button is chosen", t => {
   t.is(lines.split("90x").length, 4)
   t.is(lines.split("\"Tab\" on  16 81 70x20").length, 2)
 })
+
+struct Clip { step: f64 = 0.0 }
+function track(moving: Clip) {
+  css("canvas { background: #123456 }")
+  canvas((pen: Pen) => { pen.part("Clip", moving.step, 5, 40 + moving.step, 20) }, { height: 40 }, "Track")
+}
+
+test("what moves on a canvas does not leave a style behind for each step", t => {
+  let screen = new Screen(300, 200)
+  let moving: Clip = {}
+  screen.show(() => track(moving))
+  t.within({ allocations: 0, copies: 0 }, () => { moving.step += 1.0; screen.show(() => track(moving)) })
+})

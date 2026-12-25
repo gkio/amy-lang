@@ -79,6 +79,7 @@ pub const MODULES: &[(&str, &str)] = &[
     #[cfg(not(target_os = "linux"))]
     ("ui/gpu", include_str!("ui/gpu.macos.amy")),
     ("ui/image", include_str!("ui/image.amy")),
+    ("ui/keys", include_str!("ui/keys.amy")),
     ("ui/layout", include_str!("ui/layout.amy")),
     #[cfg(not(target_os = "linux"))]
     ("ui/objc", include_str!("ui/objc.macos.amy")),

@@ -1,0 +1,288 @@
+//! The formulae and casks that Homebrew offers, from the signed file that brew loads and keeps in its cache.
+//!
+//! That file has 16 MB, and most commands need a few names. So it is checked once, when it is new, and a small file remembers
+//! every name, what is special about it, and where the rest is. Commands read only that, and the packages they ask for. What is
+//! installed has to be right in any case: `check` looks at the signature again.
+import { readFile, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Json, parseJson, plain, plainEnd, unescaped } from "./json"
+import { isSigned, KEY_NAME } from "./verify"
+import { targetAt, Kind, Entry, Mapped, renamePath, makeFolders, folderOf, unixTime } from "./unix"
+
+/// The parts of the packages, and how lines about them start in the small file.
+const FORMULAE = "formulae"
+const CASKS = "casks"
+const PAIRS = ["formula_aliases", "formula_renames", "cask_renames", "formula_tap_migrations", "cask_tap_migrations"]
+
+/// What the small file says about a package. `deprecated` and `disabled` are the dates from which it is, or "".
+export struct Package { name: string, from: i64, to: i64, incompatible: bool, needsLinux: bool, deprecated: string, disabled: string }
+
+export struct Packages {
+  /// Below a line `#<part>` for each part there is one line for each package: name, first byte, last byte, and flags with two
+  /// dates if there is something to say. For aliases and other names there are only the two names. Tabs stand in between.
+  names: string
+  /// A line about the signature, and then the packages.
+  payload: Mapped
+  /// The first byte of the packages.
+  start: i64
+
+  hasFormula(name: string): bool { return this.lineOf(FORMULAE, name) != null }
+  hasCask(name: string): bool { return this.lineOf(CASKS, name) != null }
+  aboutFormula(name: string): Package | null { return this.about(FORMULAE, name) }
+  aboutCask(name: string): Package | null { return this.about(CASKS, name) }
+  formula(name: string): Json | null throws { return try this.entry(FORMULAE, name) }
+  cask(name: string): Json | null throws { return try this.entry(CASKS, name) }
+
+  /// What another name stands for, such as `python@3.14` for `python3` in `formula_aliases`, or "".
+  target(part: string, name: string): string {
+    const at = this.lineOf(part, name)
+    return at == null ? "" : this.names.slice(at + name.length + 1, this.names.indexOf("\n", at) ?? this.names.length)
+  }
+
+  /// What a package says about itself, or "".
+  describe(about: Package): string {
+    const text = this.payload.text(about.from, about.to)
+    const key = "\"desc\":\""
+    const from = (text.indexOf(key) ?? text.length) + key.length
+    if (from >= text.length) return ""
+    try { return unescaped(text.slice(from, plainEnd(text, from))) } catch (e) { return "" }
+  }
+
+  eachFormula(visit: (name: string) => void) { this.each(FORMULAE, (name, rest) => visit(name)) }
+  eachCask(visit: (name: string) => void) { this.each(CASKS, (name, rest) => visit(name)) }
+  eachAlias(visit: (name: string, target: string) => void) { this.each(PAIRS[0], visit) }
+
+  /// Throws unless Homebrew signed the packages.
+  check() throws {
+    const head = try parseJson(this.payload.text(0, this.start))
+    if (!isSigned(head.textAt("protected"), head.textAt("signature"), this.payload, this.start)) throw notSigned()
+  }
+
+  /// The commit of homebrew/cask that the packages are from. It stands behind all of them.
+  caskHead(): string {
+    const end = this.names.indexOf("\n#", this.names.indexOf(`#${CASKS}\n`) ?? 0) ?? this.names.length
+    let line = end
+    while (line > 0 && this.names[line - 1] != "\n") line -= 1
+    const words = this.names.slice(line, end).split("\t")
+    const from = this.start + (words.length > 2 ? parseInt(words[2]) ?? 0 : 0)
+    const rest = this.payload.text(from, this.payload.size)
+    const key = "\"cask_tap_git_head\":\""
+    const at = rest.indexOf(key)
+    return at == null ? "" : rest.slice(at + key.length, rest.indexOf("\"", at + key.length) ?? rest.length)
+  }
+
+  each(part: string, visit: (name: string, rest: string) => void) {
+    const start = this.names.indexOf(`#${part}\n`)
+    if (start == null) return
+    let at = start + part.length + 2
+    while (at < this.names.length && this.names[at] != "#") {
+      const tab = this.names.indexOf("\t", at) ?? at
+      const end = this.names.indexOf("\n", tab) ?? this.names.length
+      visit(this.names.slice(at, tab), this.names.slice(tab + 1, end))
+      at = end + 1
+    }
+  }
+
+  /// Where the line about a package starts.
+  lineOf(part: string, name: string): i64 | null {
+    const from = this.names.indexOf(`#${part}\n`)
+    if (from == null || name == "") return null
+    const at = this.names.indexOf(`\n${name}\t`, from)
+    // The same name can be in a later part.
+    return at == null || at > (this.names.indexOf("\n#", from + 1) ?? this.names.length) ? null : at + 1
+  }
+
+  about(part: string, name: string): Package | null {
+    const at = this.lineOf(part, name)
+    if (at == null) return null
+    const words = this.names.slice(at, this.names.indexOf("\n", at) ?? this.names.length).split("\t")
+    const flags = words.length > 3 ? words[3] : ""
+    return {
+      name: words[0], from: this.start + (parseInt(words[1]) ?? 0), to: this.start + (parseInt(words[2]) ?? 0),
+      incompatible: flags.includes("i"), needsLinux: flags.includes("l"),
+      deprecated: words.length > 4 ? words[4] : "", disabled: words.length > 5 ? words[5] : "",
+    }
+  }
+
+  entry(part: string, name: string): Json | null throws {
+    const found = this.about(part, name)
+    if (found == null) return null
+    const key = `"${name}":`
+    // The small file is not signed, so that it is only believed if the package with this name really is there.
+    if (this.payload.text(found.from - key.length, found.from) != key) throw new Error("the names of the packages are damaged", "NAMES")
+    return try parseJson(this.payload.text(found.from, found.to))
+  }
+}
+
+export function packagesPath(settings: Settings): string { return `${settings.cache}/api/internal/packages.${settings.tag}.jws.json` }
+
+/// How many seconds ago brew or AmyBrew last asked for packages, or -1 if there are none.
+export function packagesAge(settings: Settings): i64 {
+  const entry = targetAt(packagesPath(settings))
+  return entry.kind != Kind.File || entry.size == 0 ? -1 : unixTime() - entry.modified / 1000000000
+}
+
+/// The packages in the cache, if Homebrew signed them.
+export function loadPackages(settings: Settings): Packages throws {
+  const path = packagesPath(settings)
+  const source = targetAt(path)
+  if (source.kind != Kind.File) throw new Error("there are no packages in the cache", "NO_PACKAGES")
+  const small = `${settings.cache}/amybrew/names.${settings.tag}`
+  try {
+    const names = readFile(small)
+    const words = names.slice(0, names.indexOf("\n") ?? 0).split(" ")
+    if (words.length == 3 && words[0] == stampOf(source, targetAt(`${path}.payload`)) && words[2] == "end") {
+      return { names, payload: Mapped.open(`${path}.payload`), start: parseInt(words[1]) ?? 0 }
+    }
+  } catch (e) { }
+  return try renew(path, source, small)
+}
+
+/// What tells two files apart from all others that were at their places before.
+function stampOf(source: Entry, payload: Entry): string {
+  return `1:${source.size}:${source.modified}:${source.inode}:${payload.size}:${payload.changed}:${payload.inode}`
+}
+
+/// Checks the signature, and writes the small file for the next time.
+function renew(path: string, source: Entry, small: string): Packages throws {
+  // Brew keeps the packages without their envelope next to them, unless it has not looked at them yet.
+  let payload = kept(`${path}.payload`, source)
+  if (payload == null) {
+    try unpack(path, source)
+    payload = kept(`${path}.payload`, source)
+  }
+  if (payload == null) throw notSigned()
+  const start = lineEnd(payload)
+  const names = `${stampOf(source, targetAt(`${path}.payload`))} ${start} end\n${try listed(payload, start)}`
+  // Without this file everything only takes longer.
+  try {
+    makeFolders(folderOf(small))
+    replaceFile(small, names)
+  } catch (e) { }
+  return { names, payload, start }
+}
+
+function lineEnd(payload: Mapped): i64 {
+  const line = payload.text(0, payload.size < 8192 ? payload.size : 8192)
+  return (line.indexOf("\n") ?? -1) + 1
+}
+
+/// The packages at a path, if they belong to the file from Homebrew and if it signed them.
+function kept(path: string, source: Entry): Mapped | null {
+  try {
+    const payload = Mapped.open(path)
+    const start = lineEnd(payload)
+    const head = parseJson(payload.text(0, start))
+    if (head.numberAt("source_size", -1) != source.size || head.numberAt("source_mtime_ns", -1) != source.modified) return null
+    return isSigned(head.textAt("protected"), head.textAt("signature"), payload, start) ? payload : null
+  } catch (e) { return null }
+}
+
+function notSigned(): Error { return new Error("the packages in the cache are not signed by Homebrew", "SIGNATURE") }
+
+/// Takes the packages out of what was loaded, in the way brew does.
+function unpack(path: string, source: Entry) throws {
+  const envelope = try readFile(path)
+  const key = "\"payload\":"
+  const at = envelope.indexOf(key)
+  if (at == null) throw notSigned()
+  const open = envelope.indexOf("\"", at + key.length) ?? 0
+  const close = try plainEnd(envelope, open + 1)
+  const packed = try parseJson(envelope.slice(open, close + 1))
+  const rest = try parseJson(`${envelope.slice(0, open)}""${envelope.slice(close + 1, envelope.length)}`)
+  const signatures = rest.place("signatures")
+  if (signatures < 0) throw notSigned()
+  for (const signature of rest.items[signatures].items) {
+    const header = signature.place("header")
+    if (header < 0 || signature.items[header].textAt("kid") != KEY_NAME) continue
+    const head = Json.object()
+    head.set("protected", Json.of(signature.textAt("protected")))
+    head.set("signature", Json.of(signature.textAt("signature")))
+    head.set("source_size", Json.number(source.size))
+    head.set("source_mtime_ns", Json.number(source.modified))
+    try replaceFile(`${path}.payload`, `${plain(head)}\n${packed.text}`)
+    return
+  }
+  throw notSigned()
+}
+
+/// Writes a file next to its place first, so that nobody ever reads half of it.
+export function replaceFile(path: string, text: string) throws {
+  try writeFile(`${path}.amybrew`, text)
+  try renamePath(`${path}.amybrew`, path)
+}
+
+/// The lines about all packages. Positions count from `start`.
+function listed(payload: Mapped, start: i64): string throws {
+  // ponytail: a view of the mapped file, so that 16 MB need not be copied for a scan; it ends with this function
+  unsafe { return try list(__text(__address(payload.at[start]), payload.size - start)) }
+}
+
+function list(text: string): string throws {
+  let out = ""
+  let at = 1
+  while (at < text.length && text[at] == "\"") {
+    const close = try plainEnd(text, at + 1)
+    const part = text.slice(at + 1, close)
+    const from = close + 2
+    let end = from
+    if (part == FORMULAE || part == CASKS) {
+      out += `#${part}\n`
+      end = try listPart(text, from, mut out)
+    } else {
+      end = try skip(text, from)
+      if (PAIRS.some(name => name == part)) {
+        out += `#${part}\n`
+        const pairs = try parseJson(text.slice(from, end))
+        for (let i = 0; i < pairs.keys.length; i++) out += `${pairs.keys[i]}\t${pairs.items[i].text}\n`
+      }
+    }
+    if (text[end] != ",") break
+    at = end + 1
+  }
+  return out
+}
+
+/// The lines about one part, which starts at `from`. Returns where it ends.
+function listPart(text: string, from: i64, mut out: string): i64 throws {
+  let at = from + 1
+  while (text[at] == "\"") {
+    const close = try plainEnd(text, at + 1)
+    const end = try skip(text, close + 2)
+    out += `${text.slice(at + 1, close)}\t${close + 2}\t${end}`
+    const entry = text.slice(close + 2, end)
+    const incompatible = entry.includes("\"incompatible\":true")
+    // Within a text the quotes would have a backslash.
+    if (incompatible || entry.includes("\"deprecate_args\":") || entry.includes("\"disable_args\":")) {
+      const json = try parseJson(entry)
+      const linux = incompatible && entry.includes("\":linux\"")
+      out += `\t${incompatible ? "i" : ""}${linux ? "l" : ""}\t${dateAt(json, "deprecate_args")}\t${dateAt(json, "disable_args")}`
+    }
+    out += "\n"
+    at = text[end] == "," ? end + 1 : end
+  }
+  return at + 1
+}
+
+function dateAt(json: Json, key: string): string {
+  const at = json.place(key)
+  return at < 0 ? "" : json.items[at].textAt(":date")
+}
+
+/// Where the value that starts at `at` ends.
+function skip(text: string, at: i64): i64 throws {
+  let depth = 0
+  let i = at
+  while (i < text.length) {
+    const c = text[i]
+    if (c == "\"") { i = try plainEnd(text, i + 1); if (depth == 0) return i + 1 }
+    else if (c == "{" || c == "[") depth += 1
+    else if (c == "}" || c == "]") {
+      if (depth == 0) return i
+      depth -= 1
+      if (depth == 0) return i + 1
+    } else if (c == "," && depth == 0) return i
+    i += 1
+  }
+  throw new Error("invalid JSON: a value does not end", "BAD_JSON")
+}

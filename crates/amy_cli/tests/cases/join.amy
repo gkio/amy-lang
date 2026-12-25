@@ -1,0 +1,97 @@
+// Calls that follow each other run as one loop, unless somebody could notice. All of these have to do the same as one by one.
+const xs = [1, 2, 3, 4, 5, 6]
+const none: i64[] = []
+const words = ["a", "Bartholomew the Younger of York", "cc", ""]
+
+print(xs.map(x => x * 3).filter(x => x % 2 == 0).reduce((a, b) => a + b, 0))
+//= 36
+print(xs.filter((x, i) => i > 1).map((x, i) => `${i}:${x}`).join(" "))
+//= 0:3 1:4 2:5 3:6
+print(xs.filter(x => x > 2).filter((x, i) => i % 2 == 0).map(x => x + 1).filter((x, i) => i < 9))
+//= [4, 6]
+print(`${xs.filter(x => x > 2).length} ${xs.filter(x => x > 9).length} ${xs.filter(x => true).length} ${none.filter(x => true).length} ${xs.map(x => x).length}`)
+//= 4 0 6 0 6
+print(`${none.map(x => x + 1).filter(x => true).reduce((a, b) => a + b, 7)} [${none.map(x => `${x}`).join(",")}]`)
+//= 7 []
+
+// Texts: a copy only where the result needs one.
+print(words.filter(w => w.length > 1).map(w => w + "!"))
+//= [Bartholomew the Younger of York!, cc!]
+print(words.map(w => w + w).filter(w => w.length < 5))
+//= [aa, cccc, ]
+print(words.filter(w => w != "a").filter(w => w != "cc"))
+//= [Bartholomew the Younger of York, ]
+print(words)
+//= [a, Bartholomew the Younger of York, cc, ]
+
+// These stop early.
+print(`${xs.map(x => x * x).findIndex(x => x > 10)} ${xs.map(x => x * x).some(x => x == 25)} ${xs.map(x => x * x).every(x => x < 30)} ${words.map(w => w + "?").findIndex(w => w == "cc?")}`)
+//= 3 true false 2
+print(xs.map(x => x * x).find(x => x > 10) ?? 0)
+//= 16
+
+// The order of what somebody notices stays: first all of one function, then all of the next.
+print(xs.map(x => { if (x < 3) print(`map ${x}`); return x }).filter(x => { if (x < 3) print(`filter ${x}`); return x > 4 }).length)
+//= map 1
+//= map 2
+//= filter 1
+//= filter 2
+//= 2
+print(xs.map(x => { if (x < 3) print(`map ${x}`); return x }).some(x => x == 1))
+//= map 1
+//= map 2
+//= true
+
+// One function changes what another one reads, or what the items come from.
+let n = 0
+print(xs.map(x => { n += 1; return x }).filter(x => x > n - 3).length)
+//= 3
+let total = 0
+print(xs.map(x => x + total).filter(x => { total += x; return true }))
+//= [1, 2, 3, 4, 5, 6]
+let grows = [1, 2, 3]
+grows.map(x => x * 10).forEach(x => grows.push(x))
+print(grows)
+//= [1, 2, 3, 10, 20, 30]
+struct Bag { items: i64[], seen: i64 = 0 }
+function fill(mut bag: Bag): i64 {
+  const items = bag.items
+  return items.map(x => x + items.length).filter(x => { bag.seen += 1; return x > 4 }).length + bag.seen
+}
+let bag: Bag = { items: [1, 2, 3] }
+print(fill(mut bag))
+//= 5
+let count = 0
+print(xs.map(x => { count += 1; return x }).reduce((a, b) => a + b, count))
+//= 27
+
+// An array that is used twice is made once, and what makes its items runs once for each.
+let runs = 0
+const costly = xs.map(x => { runs += 1; return x * 2 })
+print(`${costly.filter(x => x > 4).length} ${costly.filter(x => x > 6).length} ${runs}`)
+//= 4 3 6
+
+// Items that say when they go away, and a method with the same name that is not that of an array.
+struct Loud { n: i64, mut drop() { print(`gone ${this.n}`) } }
+function loud(n: i64): Loud { return { n: n } }
+print([1, 2].map(loud).map(l => { print(`see ${l.n}`); return l.n }).length)
+//= see 1
+//= see 2
+//= 2
+//= gone 1
+//= gone 2
+struct Sieve { items: i64[], filter(test: (x: i64) => bool): i64[] { print("mine"); return this.items.filter(x => !test(x)) } }
+const sieve: Sieve = { items: [1, 2, 3] }
+print(sieve.filter(x => x > 1).length)
+//= mine
+//= 1
+
+// One in the function of another, and one that is kept.
+print(xs.map(x => xs.filter(y => y < x).map(y => y * x).reduce((a, b) => a + b, 0)).filter(s => s > 5).join("+"))
+//= 9+24+50+90
+const kept: ((x: i64, i: i64) => bool)[] = [(x, i) => x > 3]
+print(xs.map(x => x + 1).filter(kept[0]).length)
+//= 4
+function risky(x: i64): i64 throws { if (x > 5) throw new Error("too large"); return x }
+print(xs.map(x => x + 1).map(x => try risky(x) catch 0).filter(x => x > 0).length)
+//= 4

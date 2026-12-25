@@ -7,6 +7,7 @@ pink of the `y` in the logo.
 | :---: | :---: | :---: |
 | <img alt="Amy sits and tilts her head" src="sit.webp" height="160"><br>`sit` | <img alt="Amy runs" src="run.webp" height="160"><br>`run` | <img alt="Amy waves with a big paw" src="wave.webp" height="160"><br>`wave` |
 | <img alt="Amy wants you to throw the ball" src="bow.webp" height="160"><br>`bow` | <img alt="Amy, round as a mochi" src="mochi.webp" height="160"><br>`mochi` | <img alt="The head of Amy" src="head.webp" height="160"><br>`head`, for icons |
+| <img alt="Amy raises a mug of beer" src="cheers.webp" height="160"><br>`cheers`, for AmyBrew | <img alt="Amy drinks from a mug of beer" src="sip.webp" height="160"><br>`sip`, for AmyBrew | |
 
 ## Reference
 
@@ -45,5 +46,12 @@ must be recognizable at 32 px. Fully transparent background, PNG.
 
 DO NOT ADD: text, letters other than the braces, watermark, white sticker border, shadow on the ground, scenery, checkerboard.
 ```
+
+What the tools have so far:
+
+| Tool | Object | Colour | Pose |
+| --- | --- | --- | --- |
+| AmyBrew, `cheers` | a rounded glass mug with a white foam crown | golden yellow `#FFC22E`, only in the mug | standing, raising the mug as for a toast, the other paw on her hip, open happy mouth |
+| AmyBrew, `sip` | the same mug | the same | sitting, both paws around the mug, eyes closed, foam on the tip of her nose |
 
 If something is wrong, change one thing at a time: "Change only the comb. Keep everything else the same."

@@ -1,0 +1,54 @@
+//! What other taps than Homebrew's own offer. Only names: what is in their files is Ruby, which brew has to read.
+import { Settings } from "./settings"
+import { readFile, readFolder, exists } from "fs"
+import { foldersIn } from "./cellar"
+
+export struct Tap { name: string, path: string }
+
+export function taps(settings: Settings): Tap[] {
+  const found: Tap[] = []
+  const root = `${settings.repository}/Library/Taps`
+  for (const user of foldersIn(root)) {
+    for (const folder of foldersIn(`${root}/${user}`)) {
+      if (!folder.startsWith("homebrew-")) continue
+      found.push({ name: `${user}/${folder.slice(9, folder.length)}`, path: `${root}/${user}/${folder}` })
+    }
+  }
+  return found
+}
+
+/// With a tap of Homebrew's own formulae or casks, these come from its files and not from the signed metadata.
+export function hasOwnTap(settings: Settings): bool {
+  return exists(`${settings.repository}/Library/Taps/homebrew/homebrew-core`) || exists(`${settings.repository}/Library/Taps/homebrew/homebrew-cask`)
+}
+
+/// The names of the formulae in a tap, without the name of the tap.
+export function formulaNames(tap: Tap): string[] {
+  for (const folder of ["Formula", "HomebrewFormula"]) if (exists(`${tap.path}/${folder}`)) return rubyFiles(`${tap.path}/${folder}`, true)
+  return rubyFiles(tap.path, false)
+}
+
+export function caskNames(tap: Tap): string[] { return rubyFiles(`${tap.path}/Casks`, true) }
+
+export function aliasNames(tap: Tap): string[] {
+  const names: string[] = []
+  try { for (const entry of readFolder(`${tap.path}/Aliases`)) names.push(entry.name) } catch (e) { }
+  return names
+}
+
+/// Whether a tap says that some names have become others.
+export function changesNames(tap: Tap): bool {
+  return ["formula_renames", "cask_renames", "tap_migrations"].some(name => exists(`${tap.path}/${name}.json`))
+}
+
+function rubyFiles(folder: string, deep: bool): string[] {
+  const names: string[] = []
+  try {
+    for (const entry of readFolder(folder)) {
+      if (entry.isFolder) {
+        if (deep) for (const name of rubyFiles(`${folder}/${entry.name}`, true)) names.push(name)
+      } else if (entry.name.endsWith(".rb")) names.push(entry.name.slice(0, entry.name.length - 3))
+    }
+  } catch (e) { }
+  return names
+}

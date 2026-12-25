@@ -413,6 +413,7 @@ pub const PHASES: &[Step] = &[
         ..step("check a function", "round of checking", "find the types in one function, for one set of types")
     },
     step("own", "check a function", "find where values are moved, copied and freed"),
+    step("join", "check", "make one loop of array calls that follow each other"),
     step("generate", "", "make LLVM IR"),
     step("generate a function", "generate", "make the LLVM IR of one function, for one set of types"),
     step("look up", "", "find out whether `amy run` has this program already"),
@@ -506,6 +507,7 @@ pub const TABLES: &[(&str, &str, &str)] = &[
     ("phases", "ph", "the steps of compiling, in their order; `inside` names the step that one is a part of"),
     ("compiled", "co", "what single files and functions cost to compile"),
     ("sizes", "sz", "the machine code of a build by function; copies of a generic one for different types are one row"),
+    ("between", "be", "arrays that one call makes and only the next one reads, as in `xs.map(f).filter(g)`. If both run in one loop, there is no array; else `why` says what somebody could notice then"),
 ];
 
 /// Everything there is to know, or only what `about` names: a table such as `metrics`, or a word from one of them.

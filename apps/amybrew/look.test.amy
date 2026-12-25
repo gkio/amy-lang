@@ -1,0 +1,33 @@
+import { test } from "test"
+import { Look, Row, Tone, loading, shortened, sized, timed } from "./look"
+
+function look(width: i64 = 80, height: i64 = 40, color: bool = false): Look { return { color, live: true, width, height, pinkCode: "35" } }
+
+test("a table loses its sizes first when it gets narrow", t => {
+  const rows: Row[] = [{ name: "gettext", beside: "1.0", size: 10286821 }, { name: "ca-certificates", beside: "2026-12-03", size: 103446 }]
+  t.is(look().table(rows), "gettext           1.0                 10.3 MB\nca-certificates   2026-12-03           0.1 MB\n")
+  t.is(look(40).table(rows), "gettext           1.0\nca-certificates   2026-12-03\n")
+  t.is(look(20).table(rows), "gettext\nca-certificates\n")
+})
+
+test("pink runs through a name", t => {
+  const at = (got: i64) => look(80, 40, true).nameOf({ name: "openssl@4", size: 900, got, asked: false, tone: Tone.Filling })
+  t.is(at(0), "\x1b[38;5;245mopenssl@4\x1b[0m")
+  t.is(at(450), "\x1b[35mopen\x1b[0m\x1b[38;5;245mssl@4\x1b[0m")
+  t.is(at(900), "openssl@4")
+  t.is(look(80, 40, true).nameOf({ name: "Café", size: 4, got: 3, tone: Tone.Filling }), "\x1b[35mCaf\x1b[0m\x1b[38;5;245mé\x1b[0m")
+})
+
+test("more packages than fit show only what moves, and then what was asked for", t => {
+  const rows: Row[] = []
+  for (let i = 0; i < 40; i++) rows.push({ name: `lib${i}`, beside: "1.0", size: 1000000, got: i < 30 ? 1000000 : i < 32 ? 500000 : 0, asked: i == 39, tone: Tone.Filling })
+  t.is(loading(look(), rows), "lib30   1.0                  1.0 MB\nlib31   1.0                  1.0 MB\n\n30 of 40 here 31.0 of 40.0 MB\n")
+  t.is(look().table(look().fitting(rows, "it needs")), "lib39         1.0                  1.0 MB\n39 it needs                       39.0 MB\n")
+})
+
+test("sizes, times and long texts", t => {
+  t.is([0, 400, 80000, 103446, 26000000, 358906302, 1122903159].map(size => sized(size)).join(", "), "0 kB, 1 kB, 80 kB, 0.1 MB, 26.0 MB, 359 MB, 1.1 GB")
+  t.is([400000, 80000000, 99600000, 1449000000].map(time => timed(time)).join(", "), "0 ms, 80 ms, 0.1 s, 1.4 s")
+  t.is(shortened("Analyze how space is used", 14), "Analyze how…")
+  t.is(shortened("Übergroßes", 5), "Über…")
+})

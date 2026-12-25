@@ -1,0 +1,302 @@
+//! JSON of any shape, for what has no fixed one: a dependency is a text or an object, and receipts of old versions lack fields.
+
+export enum Type { Null, Bool, Number, Text, List, Object }
+
+/// `text` is a text without its escapes, or a number or `true` as it was written. `items` belong to a list, or to the `keys` of
+/// an object.
+export struct Json {
+  type: Type
+  text: string = ""
+  keys: string[] = []
+  items: Json[] = []
+
+  static object(): Json { return { type: Type.Object } }
+  static list(): Json { return { type: Type.List } }
+  static of(text: string): Json { return { type: Type.Text, text } }
+  static number(value: i64): Json { return { type: Type.Number, text: value.toString() } }
+  static bool(value: bool): Json { return { type: Type.Bool, text: value ? "true" : "false" } }
+  static nothing(): Json { return { type: Type.Null } }
+
+  /// The position of a key, or -1.
+  place(key: string): i64 {
+    for (let i = 0; i < this.keys.length; i++) if (this.keys[i] == key) return i
+    return -1
+  }
+
+  has(key: string): bool { return this.place(key) >= 0 }
+
+  /// The text at a key, or "" if there is none.
+  textAt(key: string): string {
+    const at = this.place(key)
+    return at >= 0 && this.items[at].type == Type.Text ? this.items[at].text : ""
+  }
+
+  numberAt(key: string, otherwise: i64 = 0): i64 {
+    const at = this.place(key)
+    return at >= 0 && this.items[at].type == Type.Number ? parseInt(this.items[at].text) ?? otherwise : otherwise
+  }
+
+  isTrue(key: string): bool {
+    const at = this.place(key)
+    return at >= 0 && this.items[at].type == Type.Bool && this.items[at].text == "true"
+  }
+
+  /// All texts of the list at a key.
+  textsAt(key: string): string[] {
+    const texts: string[] = []
+    const at = this.place(key)
+    if (at >= 0) for (const item of this.items[at].items) if (item.type == Type.Text) texts.push(item.text)
+    return texts
+  }
+
+  /// Gives a key a value, at the end if it is new.
+  mut set(key: string, own value: Json) {
+    const at = this.place(key)
+    if (at >= 0) { this.items[at] = value; return }
+    this.keys.push(key)
+    this.items.push(value)
+  }
+}
+
+export function copyOf(json: Json): Json {
+  return { type: json.type, text: json.text, keys: json.keys.map(key => key), items: json.items.map(item => copyOf(item)) }
+}
+
+export function parseJson(text: string): Json throws {
+  let reader: Reader = { text, at: 0 }
+  const value = try reader.value(0)
+  reader.space()
+  if (reader.at != text.length) throw reader.wrong()
+  return value
+}
+
+/// Nobody nests receipts or packages deeper than this.
+const DEPTH = 200
+
+struct Reader {
+  text: string
+  at: i64
+
+  wrong(): Error { return new Error(`invalid JSON at byte ${this.at}`, "BAD_JSON") }
+
+  mut space() {
+    while (this.at < this.text.length) {
+      const c = this.text[this.at]
+      if (c != " " && c != "\n" && c != "\t" && c != "\r") return
+      this.at += 1
+    }
+  }
+
+  mut take(c: u8): bool {
+    if (this.at >= this.text.length || this.text[this.at] != c) return false
+    this.at += 1
+    return true
+  }
+
+  mut value(depth: i64): Json throws {
+    this.space()
+    if (this.at >= this.text.length || depth > DEPTH) throw this.wrong()
+    const c = this.text[this.at]
+    if (c == "\"") return { type: Type.Text, text: try this.string() }
+    if (c == "{") return try this.object(depth)
+    if (c == "[") return try this.list(depth)
+    const start = this.at
+    while (this.at < this.text.length && isWord(this.text[this.at])) this.at += 1
+    const word = this.text.slice(start, this.at)
+    if (word == "null") return { type: Type.Null }
+    if (word == "true" || word == "false") return { type: Type.Bool, text: word }
+    if (parseFloat(word) == null) throw this.wrong()
+    return { type: Type.Number, text: word }
+  }
+
+  mut object(depth: i64): Json throws {
+    const json: Json = { type: Type.Object }
+    this.at += 1
+    this.space()
+    if (this.take("}")) return json
+    while (true) {
+      this.space()
+      if (this.at >= this.text.length || this.text[this.at] != "\"") throw this.wrong()
+      json.keys.push(try this.string())
+      this.space()
+      if (!this.take(":")) throw this.wrong()
+      json.items.push(try this.value(depth + 1))
+      this.space()
+      if (this.take("}")) return json
+      if (!this.take(",")) throw this.wrong()
+    }
+  }
+
+  mut list(depth: i64): Json throws {
+    const json: Json = { type: Type.List }
+    this.at += 1
+    this.space()
+    if (this.take("]")) return json
+    while (true) {
+      json.items.push(try this.value(depth + 1))
+      this.space()
+      if (this.take("]")) return json
+      if (!this.take(",")) throw this.wrong()
+    }
+  }
+
+  mut string(): string throws {
+    const end = try plainEnd(this.text, this.at + 1)
+    const text = this.text.slice(this.at + 1, end)
+    this.at = end + 1
+    return try unescaped(text)
+  }
+}
+
+function isWord(c: u8): bool {
+  return c >= "0" && c <= "9" || c >= "a" && c <= "z" || c == "-" || c == "+" || c == "." || c == "E"
+}
+
+/// Where the text that starts at `from` has its closing quote.
+export function plainEnd(text: string, from: i64): i64 throws {
+  let at = from
+  while (true) {
+    const quote = text.indexOf("\"", at)
+    if (quote == null) throw new Error("invalid JSON: a text does not end", "BAD_JSON")
+    let slashes = 0
+    while (quote - slashes > from && text[quote - slashes - 1] == "\\") slashes += 1
+    if (slashes % 2 == 0) return quote
+    at = quote + 1
+  }
+}
+
+/// The text without its escapes.
+export function unescaped(text: string): string throws {
+  let next = text.indexOf("\\")
+  if (next == null) return text.clone()
+  let out = ""
+  let done = 0
+  while (next != null) {
+    out += text.slice(done, next)
+    if (next + 1 >= text.length) throw new Error("invalid JSON: an escape does not end", "BAD_JSON")
+    const c = text[next + 1]
+    done = next + 2
+    if (c == "n") out += "\n"
+    else if (c == "\"" || c == "\\" || c == "/") out += text.slice(next + 1, next + 2)
+    else if (c == "t") out += "\t"
+    else if (c == "r") out += "\r"
+    else if (c == "b") out += "\x08"
+    else if (c == "f") out += "\x0c"
+    else if (c == "u") {
+      let code = try hex(text, done)
+      done += 4
+      // Two halves of one character.
+      if (code >= 0xd800 && code < 0xdc00 && done + 6 <= text.length && text[done] == "\\" && text[done + 1] == "u") {
+        code = 0x10000 + ((code - 0xd800) << 10) + (try hex(text, done + 2)) - 0xdc00
+        done += 6
+      }
+      addCharacter(mut out, code)
+    } else throw new Error("invalid JSON: unknown escape", "BAD_JSON")
+    next = text.indexOf("\\", done)
+  }
+  out += text.slice(done, text.length)
+  return out
+}
+
+function hex(text: string, at: i64): i64 throws {
+  if (at + 4 > text.length) throw new Error("invalid JSON: an escape does not end", "BAD_JSON")
+  let code = 0
+  for (let i = at; i < at + 4; i++) {
+    const c = text[i] as i64
+    const digit = c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1
+    if (digit < 0) throw new Error("invalid JSON: unknown escape", "BAD_JSON")
+    code = code * 16 + digit
+  }
+  return code
+}
+
+function addCharacter(mut out: string, code: i64) {
+  const bytes: u8[] = []
+  if (code < 0x80) bytes.push(code as u8)
+  else if (code < 0x800) { bytes.push((0xc0 | code >> 6) as u8); bytes.push((0x80 | code & 0x3f) as u8) }
+  else if (code < 0x10000) {
+    bytes.push((0xe0 | code >> 12) as u8); bytes.push((0x80 | code >> 6 & 0x3f) as u8); bytes.push((0x80 | code & 0x3f) as u8)
+  } else {
+    bytes.push((0xf0 | code >> 18) as u8); bytes.push((0x80 | code >> 12 & 0x3f) as u8)
+    bytes.push((0x80 | code >> 6 & 0x3f) as u8); bytes.push((0x80 | code & 0x3f) as u8)
+  }
+  unsafe { out += __text(__address(bytes[0]), bytes.length) }
+}
+
+/// As `JSON.pretty_generate` of Ruby writes it, which is how Homebrew writes receipts.
+export function pretty(json: Json): string {
+  let out = ""
+  write(json, "", mut out)
+  return out
+}
+
+function write(json: Json, indent: string, mut out: string) {
+  switch (json.type) {
+    case Type.Null: out += "null"
+    case Type.Bool: case Type.Number: out += json.text
+    case Type.Text: quote(json.text, mut out)
+    case Type.List: case Type.Object: {
+      const isList = json.type == Type.List
+      if (json.items.length == 0) { out += isList ? "[]" : "{}"; return }
+      const inner = `${indent}  `
+      out += isList ? "[\n" : "{\n"
+      for (let i = 0; i < json.items.length; i++) {
+        if (i > 0) out += ",\n"
+        out += inner
+        if (!isList) { quote(json.keys[i], mut out); out += ": " }
+        write(json.items[i], inner, mut out)
+      }
+      out += `\n${indent}${isList ? "]" : "}"}`
+    }
+  }
+}
+
+/// In one line, as `JSON.generate` of Ruby writes it.
+export function plain(json: Json): string {
+  let out = ""
+  writePlain(json, mut out)
+  return out
+}
+
+function writePlain(json: Json, mut out: string) {
+  switch (json.type) {
+    case Type.Null: out += "null"
+    case Type.Bool: case Type.Number: out += json.text
+    case Type.Text: quote(json.text, mut out)
+    case Type.List: case Type.Object: {
+      const isList = json.type == Type.List
+      out += isList ? "[" : "{"
+      for (let i = 0; i < json.items.length; i++) {
+        if (i > 0) out += ","
+        if (!isList) { quote(json.keys[i], mut out); out += ":" }
+        writePlain(json.items[i], mut out)
+      }
+      out += isList ? "]" : "}"
+    }
+  }
+}
+
+export function quote(text: string, mut out: string) {
+  const digits = "0123456789abcdef"
+  out += "\""
+  let done = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c >= 32 && c != "\"" && c != "\\") continue
+    out += text.slice(done, i)
+    done = i + 1
+    if (c == "\"") out += "\\\""
+    else if (c == "\\") out += "\\\\"
+    else if (c == "\n") out += "\\n"
+    else if (c == "\t") out += "\\t"
+    else if (c == "\r") out += "\\r"
+    else if (c == 8) out += "\\b"
+    else if (c == 12) out += "\\f"
+    else {
+      const low = c as i64 & 15
+      out += `\\u00${c >= 16 ? "1" : "0"}${digits.slice(low, low + 1)}`
+    }
+  }
+  out += text.slice(done, text.length)
+  out += "\""
+}

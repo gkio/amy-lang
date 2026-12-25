@@ -121,6 +121,23 @@ project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScrip
 [`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyBuild](apps/amybuild/README.md)
 serves a web app and shows edits in the browser without loading the page again.
 
+### AmyBrew
+
+<img align="right" alt="Amy raises a mug of beer" src="assets/mascot/cheers.webp" width="136" height="150">
+
+[AmyBrew](apps/amybrew/README.md) does the everyday commands of Homebrew without the wait, and leaves the others to `brew`. It
+needs a Mac with Apple silicon and Homebrew, but not Amy:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gkio/amy-lang/main/apps/amybrew/install.sh | sh
+amybrew install ripgrep
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="apps/amybrew/images/speed-dark.svg">
+  <img alt="Bar charts. Searching for wget: AmyBrew 11 ms, Homebrew 501 ms. Installing jq: AmyBrew 80 ms, Homebrew 4.8 s. Installing an app, Sloth: AmyBrew 81 ms, Homebrew 2.1 s." src="apps/amybrew/images/speed-light.svg">
+</picture>
+
 ## A tour
 
 **A value can be one of several types**, and `switch` has to handle all of them. Add a `Triangle` to `Shape`, and the
@@ -331,7 +348,8 @@ error Could not save scores
 **A window**, drawn by the graphics processor. The body runs again whenever something happened, so there is no state to
 keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen.
 [`examples/studio`](examples/studio/main.amy) is a video editor with keyframes, animations and a mixer:
-`examples/studio/footage.sh` gets clips from an open film and starts it. Only on macOS so far:
+`examples/studio/footage.sh` gets clips from an open film and starts it. [`examples/edit`](examples/edit) is a text editor for
+files of any size. Only on macOS so far:
 
 ```ts
 import { button, row, text, window } from "ui"

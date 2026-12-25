@@ -1,0 +1,132 @@
+//! `--prefix`, `--cellar` and `list --versions`.
+import { readFile } from "fs"
+import { Settings } from "./settings"
+import { Json, plain } from "./json"
+import { Answer, isPlainName, leave } from "./answer"
+import { Look, Row, counted } from "./look"
+import { Rack, racks, foldersIn, linkedVersion, caskVersion, OPT, LINKED, PINNED } from "./cellar"
+import { taps } from "./taps"
+import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf } from "./unix"
+
+/// Where a formula is or would be, or the folder of all.
+export function place(settings: Settings, cellar: bool, names: string[]): Answer throws {
+  if (names.length > 1) throw leave("several names")
+  const root = cellar ? settings.cellar : names.length == 0 ? settings.prefix : `${settings.prefix}/opt`
+  if (names.length == 0) return { out: `${root}\n` }
+  const name = names[0]
+  if (!isPlainName(name)) throw leave("not a plain name")
+  // A link in the cellar is what a new name leaves behind.
+  if (taps(settings).length > 0 && !isFolder(`${settings.cellar}/${name}`)) throw leave("the formula may be from a tap")
+  if (isLink(`${settings.cellar}/${name}`)) throw leave("the formula has a new name")
+  const known = try lineOf(`${settings.cache}/api/formula_names.txt`, name, false)
+  if (known != "") return { out: `${root}/${name}\n` }
+  const alias = try lineOf(`${settings.cache}/api/formula_aliases.txt`, `${name}|`, true)
+  if (alias == "") throw leave("the formula is unknown")
+  return { out: `${root}/${alias.slice(name.length + 1, alias.length)}\n` }
+}
+
+/// The line in a file that is or starts with a text, or "".
+function lineOf(path: string, text: string, start: bool): string throws {
+  let file = ""
+  try { file = readFile(path) } catch (e) { throw leave("brew has not listed the names yet") }
+  const key = start ? `\n${text}` : `\n${text}\n`
+  const all = `\n${file}`
+  const at = all.indexOf(key)
+  if (at == null) return ""
+  return all.slice(at + 1, all.indexOf("\n", at + 1) ?? all.length).clone()
+}
+
+/// `name version version` for each formula and cask, or for the ones that are named.
+export function versions(settings: Settings, names: string[], formulae: bool, casks: bool): Answer throws {
+  let out = ""
+  if (names.length > 0) {
+    const sorted = names.map(name => name)
+    sorted.sort()
+    const rows: Row[] = []
+    for (const name of sorted) {
+      if (!isPlainName(name) || !isFolder(`${settings.cellar}/${name}`) || isLink(`${settings.cellar}/${name}`)) throw leave(`${name} is not installed under this name`)
+      const found = foldersIn(`${settings.cellar}/${name}`).join(" ")
+      out += `${name} ${found}\n`
+      rows.push({ name, beside: found })
+    }
+    return { out: settings.terminal ? Look.of(settings).table(rows) : out }
+  }
+  if (settings.terminal) {
+    const look = Look.of(settings)
+    const packages: Row[] = formulae ? racks(settings).map(rack => ({ name: rack.name, beside: rack.versions.join(" ") }) as Row) : []
+    const apps: Row[] = []
+    if (casks) for (const token of try caskTokens(settings)) apps.push({ name: token, beside: caskVersion(settings, token) })
+    const first = packages.length == 0 ? "" : `${look.bold("Formulae")}\n${look.table(packages)}\n`
+    const second = apps.length == 0 ? "" : `${look.bold("Casks")}\n${look.table(apps)}\n`
+    const counts: string[] = []
+    if (formulae) counts.push(packages.length == 1 ? "1 formula" : `${packages.length} formulae`)
+    if (casks) counts.push(counted(apps.length, "cask"))
+    return { out: `${first}${second}${counts.join(", ")}\n` }
+  }
+  if (formulae) for (const rack of racks(settings)) out += `${rack.name} ${rack.versions.join(" ")}\n`
+  if (casks) {
+    if (!formulae && !isFolder(settings.caskroom)) throw leave("there are no casks")
+    for (const token of try caskTokens(settings)) out += `${token} ${caskVersion(settings, token)}\n`
+  }
+  return { out }
+}
+
+function caskTokens(settings: Settings): string[] throws {
+  const tokens: string[] = []
+  for (const token of foldersIn(settings.caskroom)) {
+    if (isLink(`${settings.caskroom}/${token}`)) throw leave("a cask has a new name")
+    // Whether brew still counts it as installed depends on more than its folder.
+    if (caskVersion(settings, token) == "") throw leave(`the cask ${token} has no version`)
+    tokens.push(token)
+  }
+  tokens.sort()
+  return tokens
+}
+
+/// The same as one line of JSON, with what is linked and pinned.
+export function versionsAsJson(settings: Settings, formulae: bool, casks: bool): Answer {
+  const list = Json.list()
+  if (formulae) for (const rack of racks(settings)) {
+    const entry = Json.object()
+    entry.set("name", Json.of(rack.name))
+    entry.set("versions", sortedTexts(rack.versions))
+    entry.set("linked_version", target(settings, LINKED, rack.name))
+    entry.set("optlinked_version", target(settings, OPT, rack.name))
+    entry.set("pinned_version", target(settings, PINNED, rack.name))
+    list.items.push(entry)
+  }
+  const others = Json.list()
+  if (casks) {
+    const tokens = foldersIn(settings.caskroom)
+    tokens.sort()
+    for (const token of tokens) {
+      const root = `${settings.caskroom}/${token}/.metadata`
+      const found = foldersIn(root).filter(version => version != "" && !version.startsWith(".") && foldersIn(`${root}/${version}`).length > 0)
+      if (found.length == 0) continue
+      const entry = Json.object()
+      entry.set("token", Json.of(nameOf(realPath(`${settings.caskroom}/${token}`) ?? token)))
+      entry.set("versions", sortedTexts(found))
+      entry.set("pinned_version", target(settings, "var/homebrew/pinned_casks", token))
+      others.items.push(entry)
+    }
+  }
+  const whole = Json.object()
+  whole.set("formulae", list)
+  whole.set("casks", others)
+  return { out: `${plain(whole)}\n` }
+}
+
+function sortedTexts(texts: string[]): Json {
+  const sorted = texts.map(text => text)
+  sorted.sort()
+  const list = Json.list()
+  for (const text of sorted) list.items.push(Json.of(text))
+  return list
+}
+
+/// The version that a link leads to, or null.
+function target(settings: Settings, folder: string, name: string): Json {
+  const path = `${settings.prefix}/${folder}/${name}`
+  if (!isLink(path) || !isFolder(path)) return Json.nothing()
+  return Json.of(nameOf(realPath(path) ?? ""))
+}

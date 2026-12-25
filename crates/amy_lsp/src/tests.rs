@@ -417,7 +417,7 @@ fn completion_offers_members() {
     let both = "struct A { x: i64\n get(): i64 { return 1 }\n own_() {} }\nstruct B { y: i64\n get(): i64 { return 2 } }\ntype AB = A | B\n";
     completes(&format!("{both}function f(v: AB) {{ v.$0 }}"), &["get"]);
     completes("interface Shape { area(): f64 }\nfunction f<T extends Shape>(shape: T) { shape.$0 }", &["area"]);
-    completes("function* count(n: i64): Generator<i64> { yield n }\ncount(3).$0", &["map", "filter", "take", "reduce", "toArray", "forEach"]);
+    completes("function* count(n: i64): Generator<i64> { yield n }\ncount(3).$0", &["map", "filter", "take", "reduce", "toArray", "forEach", "find", "some", "every"]);
     completes("[1].values().map(x => x).$[f$0$]", &["filter", "forEach"]);
     completes("[1].$0", &["values", "map"]);
     completes_nothing("unknown.$0");

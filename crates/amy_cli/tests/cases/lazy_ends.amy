@@ -1,0 +1,79 @@
+// `find`, `some` and `every` end a chain at the first item that decides.
+const xs = [1, 5, 8, 12, 20]
+let tested = ""
+print(xs.values().filter(x => { tested += `f${x} `; return x > 4 }).find(x => { tested += `t${x} `; return x > 7 }) ?? -1)
+//= 8
+print(tested)
+//= f1 f5 t5 f8 t8 
+
+// A later call would end the program, and never happens.
+print(xs.values().map(x => 100 / (8 - x)).find(x => x > 30) ?? -1)
+//= 33
+print(xs.values().map(x => 100 / (8 - x)).some(x => x > 30))
+//= true
+print(xs.values().map(x => 100 / (8 - x)).every(x => x < 30))
+//= false
+
+// No match, no items, none taken, the first and the last.
+const none: i64[] = []
+print(`${xs.values().find(x => x > 99)} ${none.values().find(x => true)} ${xs.values().take(0).find(x => true)}`)
+//= null null null
+print(`${xs.values().find(x => x == 1)} ${xs.values().find(x => x == 20)} ${xs.values().take(4).find(x => x == 20)}`)
+//= 1 20 null
+print(`${none.values().some(x => true)} ${none.values().every(x => false)} ${xs.values().take(0).some(x => true)}`)
+//= false true false
+print(`${xs.values().every(x => x > 0)} ${xs.values().some(x => x > 20)} ${xs.values().filter(x => x > 5).every(x => x > 5)}`)
+//= true false true
+
+// The index counts what gets to this step.
+print(xs.values().filter(x => x > 4).find((x, i) => i == 2))
+//= 12
+
+// What is found is borrowed from the array, as with `xs.find`, unless a step made it.
+struct Person { name: string, age: i64, tags: string[] = [] }
+const people: Person[] = [{ name: "Ann", age: 31 }, { name: "Bartholomew the Younger of York", age: 52, tags: ["a", "b"] }, { name: "Cy", age: 64 }]
+const old = people.values().filter(p => p.age > 40).find(p => p.tags.length == 2)
+if (old != null) print(`${old.name} ${old.tags}`)
+//= Bartholomew the Younger of York [a, b]
+print(people.values().map(p => `${p.name}, who is ${p.age}`).find(text => text.length > 20) ?? "nobody")
+//= Bartholomew the Younger of York, who is 52
+
+// Over generators, also inside of loops, and with a function that has a name.
+function* walk(names: string[]): Generator<string> { for (const name of names) { print(`give ${name}`); yield name } print("all") }
+const words = ["one", "three", "five"]
+const long = words.length > 1 ? walk(words).find(w => w.length > 4) : null
+print(long ?? "none")
+//= give one
+//= give three
+//= three
+print(walk(words).some(w => w == "six"))
+//= give one
+//= give three
+//= give five
+//= all
+//= false
+let rounds = 0
+for (const word of words) {
+  if (words.values().every(w => w.length >= word.length)) break
+  rounds++
+}
+print(rounds)
+//= 0
+function isEven(n: i64): bool { return n % 2 == 0 }
+print(`${xs.values().find(isEven)} ${xs.values().every(isEven)}`)
+//= 8 false
+
+// Where the items come from is evaluated first, then what the steps need, as in JavaScript.
+function said<T>(own value: T, name: string): T { print(name); return value }
+print(said([1, 2], "array").values().take(said(5, "count")).reduce((a, b) => a + b, said(0, "start")))
+//= array
+//= count
+//= start
+//= 3
+print(walk(said(["x"], "argument")).take(said(5, "count")).reduce((a, b) => a + b, said("", "start")))
+//= argument
+//= count
+//= start
+//= give x
+//= all
+//= x

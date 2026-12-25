@@ -454,9 +454,13 @@ fn shows_what_compiling_costs() {
     let amy = Profiler::new("build");
     let marker = amy.0.join("it-ran");
     let program = amy.0.join("program.amy");
-    fs::write(&program, format!("import {{ writeFile }} from \"fs\";\ntry writeFile(\"{}\", \"x\");\n", marker.display())).unwrap();
+    let calls = "const xs = [1, 2];\nprint(xs.map(x => x + 1).filter(x => { print(x); return true }).length);\nprint(xs.map(x => { print(x); return x }).some(x => x > 1));\n";
+    fs::write(&program, format!("import {{ writeFile }} from \"fs\";\ntry writeFile(\"{}\", \"x\");\n{calls}", marker.display())).unwrap();
     let (built, status) = amy.ask(&["build", program.to_str().unwrap()]);
     assert_eq!((built["status"].as_str(), status), (Some("ok"), 0), "{built}");
+    let between = amy.rows(&built, "between");
+    assert_eq!(between.iter().map(|row| row["array"].as_str().unwrap()).collect::<Vec<_>>(), ["made", "gone"], "{between:?}");
+    assert!(between[0]["at"].as_str().unwrap().ends_with("program.amy:5:7") && between[0]["why"].as_str().unwrap().contains("stops early"), "{between:?}");
     assert!(!marker.exists(), "building ran the program");
     assert_eq!(fs::read_dir(&amy.0).unwrap().count(), 2, "only the program and the store");
     let phases = amy.rows(&built, "phases");

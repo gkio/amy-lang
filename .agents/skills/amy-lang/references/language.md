@@ -278,7 +278,9 @@ cells[0] = 1
 - A tuple `[A, B]` has 2 to 16 parts and needs its type or a function that returns it: `[1, 2]` alone is an array.
 - An interface is only for `<T extends Named>`. Having the methods is enough. For a mixed array, use `type Any = A | B`.
 - A `ref struct` holds borrows. It can be a `const`, a parameter or a result, but not in an array, a map or a `let`.
-- A generator is no value: use it in `for...of`, or with `map`, `filter`, `take`, `toArray`, `reduce`, `forEach` after it.
+- A generator is no value: use it in `for...of`, or with `map`, `filter`, `take`, `toArray`, `reduce`, `forEach`, `find`, `some`, `every` after it.
+- `xs.map(f).filter(g).length` and the like run as one loop without an array in between, unless more than one of the functions does more than
+  compute (prints, changes a variable, indexes, divides). `xs.values().map(f)...` never makes one, and `find`, `some`, `every` then stop it early.
 - A constant can be made by a function of your own, which then runs while compiling: `const table = squares()`. It can read texts, but not put new ones together.
 
 ## Null

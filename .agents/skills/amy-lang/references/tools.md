@@ -163,6 +163,7 @@ real computer: containers and virtual machines often have no such counters.
 | `amy profile grow app.amy -- small.txt -- large.txt` | loops that grow faster than the input |
 | `amy profile run --repeat 20 app.amy` | why only some runs are slow |
 | `amy profile build app.amy` | why compiling takes long, or the executable is large |
+| `amy profile show latest --focus between`, after `build` | where `xs.map(f).filter(g)` still makes an array in between, and why |
 | `amy profile show latest --focus lines`, `functions`, `waits`, `threads` | tables of the last run |
 | `amy profile help`, `amy profile help copied_bytes` | what a word, a number or a status means |
 
@@ -183,6 +184,9 @@ end by itself: `--timeout 10`.
 | a new text or array in each round | one before the loop, and `clear()` |
 | `xs.map(f)` with `f` from a field or an array | an arrow function written there is built into the loop |
 | one processor for work on many items | `parallelMap` |
+| counting from the start for each item: the line of a byte, the byte of a line | keep the last place and its number, and go on from there |
+| looking for one of two bytes with two `indexOf`, if one of them never comes: each search reads up to the end | search in parts of 1 KB |
+| a cache with a key that contains a place, a size or a time: each step adds an entry | leave out of the key what the result does not depend on, and tie the limit to how much is in use |
 
 ## Sanitizers
 

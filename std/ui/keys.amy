@@ -1,0 +1,238 @@
+//! Shortcuts: what `main+shift+z` means, which of several gets a key, and what people read.
+//!
+//! A window is described anew after each event, so nobody signs up for a key. When one is pressed, all shortcuts of the body are
+//! asked first, and in a second pass the one hears of it that is nearest to what has the keyboard, of several the last: what is
+//! drawn last lies on top, and gets the keys as it gets the pointer. Dear ImGui decides it like this too (`SetShortcutRouting`).
+//! The names, the rules for signs and digits and what a sequence does are those of https://tanstack.com/hotkeys.
+
+import { Event, Key, What } from "ui/events";
+
+/// How long the next key of a sequence may take. As long as in VS Code, which says meanwhile what it waits for, as programs can
+/// with `waitingKeys`.
+const PATIENCE = 5000000000;
+/// How long the main key is held before `hints` says so. Who knows a shortcut is faster.
+const HESITATION = 250000000;
+
+const all: Key[] = [Key.Other, Key.Enter, Key.Space, Key.Tab, Key.Escape, Key.Backspace, Key.Delete, Key.Left, Key.Right, Key.Up, Key.Down, Key.Home, Key.End, Key.PageUp, Key.PageDown];
+// In the same order.
+const names = ["", "enter", "space", "tab", "escape", "backspace", "delete", "left", "right", "up", "down", "home", "end", "pageup", "pagedown"];
+const signs = ["", "↩", "Space", "⇥", "⎋", "⌫", "⌦", "←", "→", "↑", "↓", "↖", "↘", "⇞", "⇟"];
+const words = ["", "Enter", "Space", "Tab", "Esc", "Backspace", "Del", "←", "→", "↑", "↓", "Home", "End", "PgUp", "PgDn"];
+
+// What is held.
+const SHIFT = 1;
+const ALT = 2;
+const MAIN = 4;
+const CONTROL = 8;
+
+/// A key that no control has a use for, until somebody has it.
+export struct Chord {
+  /// What was pressed so far: more than one key after the beginning of a sequence.
+  steps: Event[] = []
+  /// Until when the next key may continue that.
+  until: i64 = 0
+  /// What has the keyboard, and what is around it, from the inside to the outside.
+  path: i64[] = []
+  /// Who fits best so far, or 0 for one that only keeps the key from the others, and how well.
+  best: i64 = 0
+  rank: i64 = 0
+  /// Who gets it in the pass that follows.
+  granted: i64 = 0
+  /// Whether a longer sequence goes on with what was pressed, and whether one begins with the last key.
+  continues: bool = false
+  begins: bool = false
+  /// Whether nobody had a use for the last key, so that the menu of the system may have it.
+  unused: bool = false
+  /// Whether the last pass asked for any key.
+  records: bool = false
+  /// Since when the main key is held, or -1.
+  heldAt: i64 = -1
+
+  /// Whether no control gets the next key, because it continues a sequence, or somebody asks for any.
+  takesAll(now: i64): bool { return this.records || this.waits(now); }
+  waits(now: i64): bool { return this.steps.length > 0 && now < this.until; }
+  hints(now: i64): bool { return this.heldAt >= 0 && now - this.heldAt >= HESITATION; }
+
+  /// In how many nanoseconds one of these changes by itself, or -1.
+  changesIn(now: i64): i64 {
+    if (this.waits(now)) return this.until - now;
+    return this.heldAt >= 0 && !this.hints(now) ? this.heldAt + HESITATION - now : -1;
+  }
+
+  mut press(own event: Event, now: i64) {
+    if (now >= this.until) this.steps.clear();
+    this.steps.push(event);
+    this.heldAt = -1;
+    this.best = 0;
+    this.rank = 0;
+    this.granted = 0;
+    this.continues = false;
+    this.begins = false;
+    this.unused = false;
+  }
+
+  /// Notes that somebody wants a key. `depth` says how near it is to what has the keyboard.
+  mut ask(who: i64, keys: string, repeats: bool, depth: i64, apple: bool) {
+    const fit = judge(keys, this.steps, apple);
+    if (fit == CONTINUES) this.continues = true;
+    else if (fit == BEGINS) this.begins = true;
+    if (fit <= 0) return;
+    const rank = (fit == WHOLE ? 1000000 : 0) + depth * 4 + fit;
+    if (rank < this.rank) return;
+    this.rank = rank;
+    this.best = repeats || !this.steps[this.steps.length - 1].repeated ? who : 0;
+  }
+
+  /// After all were asked. Returns whether one of them has to hear of it.
+  mut decide(now: i64): bool {
+    const whole = this.rank >= 1000000;
+    // Whatever continues a sequence belongs to it, although it means something alone as well.
+    const waits = this.continues || !whole && this.begins;
+    const found = this.rank > 0 && (whole || !this.continues);
+    this.unused = !waits && !found;
+    if (!waits) this.steps.clear();
+    else if (!this.continues) {
+      // Only the last key begins it.
+      this.steps.swap(0, this.steps.length - 1);
+      while (this.steps.length > 1) this.steps.pop();
+    }
+    this.until = waits ? now + PATIENCE : 0;
+    this.granted = found ? this.best : 0;
+    return this.granted != 0;
+  }
+}
+
+// How keys such as `main+k main+s` fit what was pressed. Above 0 it is all of them: by where a key is, by what it says, or
+// after others that were pressed before.
+const NOT = 0;
+const EXACT = 2;
+const WHOLE = 3;
+const BEGINS = -1;
+const CONTINUES = -2;
+
+function judge(keys: string, steps: Event[], apple: bool): i64 {
+  if (steps.length > 1) {
+    const fit = follow(keys, steps, 0, apple);
+    if (fit != NOT) return fit > 0 ? WHOLE : CONTINUES;
+  }
+  return follow(keys, steps, steps.length - 1, apple);
+}
+
+/// The same for what was pressed from `first` on.
+function follow(keys: string, steps: Event[], first: i64, apple: bool): i64 {
+  let [at, all] = [0, EXACT];
+  for (let i = first; i < steps.length; i++) {
+    if (at >= keys.length) return NOT;
+    const end = keys.indexOf(" ", at) ?? keys.length;
+    const fit = fits(keys.slice(at, end), steps[i], apple);
+    if (fit == NOT) return NOT;
+    if (fit < all) all = fit;
+    at = end + 1;
+  }
+  return at < keys.length ? BEGINS : all;
+}
+
+function fits(step: string, event: Event, apple: bool): i64 {
+  const [wanted, from] = split(step, apple);
+  const name = step.slice(from, step.length);
+  const held = heldBy(event, apple);
+  if (event.key != Key.Other) return wanted == held && name == names[event.key as i64] ? EXACT : NOT;
+  if (wanted == held && name == event.text) return EXACT;
+  // A sign says by itself whether it takes Shift, which differs between keyboards: `?`, not `shift+/`.
+  if (name.length == 1 && isSign(name[0]) && (wanted | SHIFT) == (held | SHIFT) && name == event.typed) return EXACT;
+  // French keyboards have the digits above signs.
+  if (wanted == held && name != "" && name == event.digit) return 1;
+  return NOT;
+}
+
+/// What is held for a step, and where the name of its key begins.
+function split(step: string, apple: bool): [i64, i64] {
+  let [held, at] = [0, 0];
+  while (true) {
+    const rest = step.slice(at, step.length);
+    if (rest.startsWith("shift+")) { held |= SHIFT; at += 6; }
+    else if (rest.startsWith("alt+")) { held |= ALT; at += 4; }
+    else if (rest.startsWith("main+")) { held |= MAIN; at += 5; }
+    else if (rest.startsWith("control+")) { held |= apple ? CONTROL : MAIN; at += 8; }
+    else return [held, at];
+  }
+}
+
+function heldBy(event: Event, apple: bool): i64 {
+  return (event.shift ? SHIFT : 0) | (event.alt ? ALT : 0) | ((apple ? event.command : event.control) ? MAIN : 0) | ((apple ? event.control : event.command) ? CONTROL : 0);
+}
+
+function isSign(byte: u8): bool { return byte > " " && byte < 0x7f && !(byte >= "0" && byte <= "9") && !(byte >= "a" && byte <= "z") && !(byte >= "A" && byte <= "Z"); }
+
+/// Whether these are keys that `shortcut` knows.
+export function areKeys(keys: string): bool {
+  let at = 0;
+  while (at <= keys.length) {
+    const end = keys.indexOf(" ", at) ?? keys.length;
+    const step = keys.slice(at, end);
+    at = end + 1;
+    const [held, from] = split(step, true);
+    const name = step.slice(from, step.length);
+    // A letter of any language, or a name.
+    const letter = name != "" && !(name[0] >= "A" && name[0] <= "Z") && name.length == (name[0] < 0x80 ? 1 : name[0] < 0xe0 ? 2 : name[0] < 0xf0 ? 3 : 4);
+    if (!letter && (name == "" || !names.includes(name)) && !isFunction(name)) return false;
+  }
+  return true;
+}
+
+/// `f1` to `f24`.
+function isFunction(name: string): bool {
+  if (name.length < 2 || name[0] != "f") return false;
+  const number = parseInt(name.slice(1, name.length)) ?? 0;
+  return number >= 1 && number <= 24;
+}
+
+/// The names of the keys that were pressed, as `shortcut` takes them.
+export function namesOf(steps: Event[], apple: bool): string {
+  let out = "";
+  for (const step of steps) {
+    if (out != "") out += " ";
+    const held = heldBy(step, apple);
+    if ((held & MAIN) != 0) out += "main+";
+    if ((held & CONTROL) != 0) out += "control+";
+    if ((held & ALT) != 0) out += "alt+";
+    if ((held & SHIFT) != 0) out += "shift+";
+    out += step.key != Key.Other ? names[step.key as i64] : step.digit != "" ? step.digit : step.text;
+  }
+  return out;
+}
+
+/// Somebody pressing the keys of one step on a Mac.
+export function eventOf(step: string, repeated: bool): Event {
+  const [held, from] = split(step, true);
+  const name = step.slice(from, step.length);
+  const at = names.indexOf(name) ?? 0;
+  const text = at == 0 ? name : "";
+  return { what: What.Key, key: all[at], repeated, text, typed: text, shift: (held & SHIFT) != 0, alt: (held & ALT) != 0, command: (held & MAIN) != 0, control: (held & CONTROL) != 0 };
+}
+
+/// What people read: `⇧⌘Z` on macOS, in the order in which Apple's guidelines have them, and `Ctrl+Shift+Z` elsewhere.
+export function labelOf(keys: string, apple: bool): string {
+  let out = "";
+  for (const step of keys.split(" ")) {
+    if (out != "") out += " ";
+    const [held, from] = split(step, apple);
+    if (apple) {
+      if ((held & CONTROL) != 0) out += "⌃";
+      if ((held & ALT) != 0) out += "⌥";
+      if ((held & SHIFT) != 0) out += "⇧";
+      if ((held & MAIN) != 0) out += "⌘";
+    } else {
+      if ((held & MAIN) != 0) out += "Ctrl+";
+      if ((held & CONTROL) != 0) out += "Super+";
+      if ((held & ALT) != 0) out += "Alt+";
+      if ((held & SHIFT) != 0) out += "Shift+";
+    }
+    const name = step.slice(from, step.length);
+    const known = name == "" ? null : names.indexOf(name);
+    if (known != null) out += apple ? signs[known] : words[known];
+    else for (let i = 0; i < name.length; i++) out.push(name[i] >= "a" && name[i] <= "z" ? CAPITALS.slice((name[i] - 97) as i64, (name[i] - 96) as i64) : name.slice(i, i + 1));
+  }
+  return out;
+}
+const CAPITALS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";

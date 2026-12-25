@@ -200,7 +200,7 @@ function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
     if (node.role == Role.Input) paintInput(ui, painter, node, theme, clip, focused);
     else letters(painter, ui.texts.items[node.paragraph], node.x + node.left, node.y + node.top, node.width - node.left - node.right, node.lean, node.color, clip);
   } else if (node.shape == Shape.Canvas && node.marksTo > node.marksFrom) paintMarks(ui, painter, node, clip);
-  if (focused && ui.showFocus && ui.active && node.role != Role.Input) ring(ui, painter, node, theme, clip);
+  if (focused && ui.showFocus && ui.active && node.role != Role.Input && node.role != Role.Writer) ring(ui, painter, node, theme, clip);
 }
 
 /// How far the edges of a button give way while it is pressed.

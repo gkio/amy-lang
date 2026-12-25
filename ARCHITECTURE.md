@@ -58,6 +58,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
 | `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
+| `facts.rs` | what a function can do besides returning a value |
+| `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
 | `whole.rs` | equality, hashes and copies of whole values |
 | `limit.rs` | interfaces, and the check of functions where they are written |
 | `layout.rs` | where fields are in memory |
@@ -216,6 +218,13 @@ after which the generator returns if nobody wants more. The body of the loop is 
 [Go](https://github.com/golang/go/blob/e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0/src/cmd/compile/internal/rangefunc/rewrite.go). `return`
 and errors in it are stored in variables around the loop, which goes on with them once the generator is back. Borrows, drops and
 captured variables need no rules of their own. A chain is not a value: its steps are written into the body of the loop.
+
+**Array calls that follow each other become one loop** (`join.rs`). This works on the finished tree, after the ownership check, so it
+cannot make a program wrong that was right, and an editor never waits for it. The methods of arrays are ordinary functions of `core.amy`
+with one loop through `this`. For `xs.filter(f).reduce(g, 0)`, a new function is made from `reduce`, whose loop does what `filter` does
+with an item before its own work; then the call before that one is taken into it as well. It is not done if `facts.rs` says that more than
+one of the functions does more than compute. That works out from the code of each function, and of all it calls, whether it changes
+something of its caller, prints or waits, can end the program, may not end, or cannot be known. Flix has the same in its types.
 
 **Interfaces only exist while checking.** An interface is a struct whose methods have no bodies. A function that only has type
 parameters with `extends` is checked like for any other type, with that struct in the place of each, once everything else is done
@@ -513,6 +522,20 @@ picture is made. What has to survive a pass, such as how far something is scroll
 place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu` and `system` are the only files that differ
 between systems. On macOS they call Core Text, Metal and AppKit through `objc_msgSend`, so there is no C or Objective-C
 to build, and a program without `window` links none of it.
+
+**Nobody signs up for a key.** Other libraries keep a list of shortcuts, and have to notice when one is gone. Here the body asks
+`shortcut("main+w")` in each pass, which only looks at a `bool` while no key is pressed. When one is, all that fit are noted in
+one pass, and the best of them hears of it in a second: the one next to what has the keyboard, or the last, since what is drawn
+last lies on top. Dear ImGui decides it like this too. So a dialog needs no scope, and `system` knows after these passes whether
+anybody wanted the key. Only then the menu gets it, which is why ⌘W can close a tab. The menu "Edit" still comes first, because
+macOS asks people before a program reads the clipboard in any other way. `ui/keys` does not know that there are windows.
+
+**Styles are kept by what they are made of, and only by that.** With a sheet, `css/engine.amy` computes a style once for nodes that
+have the same rules, the same style around them and the same fields. A field that changes with every step makes a new one
+every time. So the place of what is on a canvas is not part of the key: the program says where that is, and its style does
+not depend on it. Before, each step of the cursor in `examples/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
+Sizes that a program animates do belong to a style. For those there is a limit, 256 styles and two for each node, after which all
+are computed anew; it used to be 4,096, which is 10 MB. A test in `css.test.amy` moves something and allows no allocation.
 
 **JSON goes straight into values.** `JSON.parse` is written in Amy, in `std/json.amy`, once for each kind of type.
 `for...in` repeats its body for every field, so every struct gets a reader of its own. It expects the fields in the order

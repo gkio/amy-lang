@@ -1,0 +1,483 @@
+//! What macOS offers and Amy's library does not have: the environment, links, folders, locks, and other programs.
+import { systemError } from "system"
+import { readFile, readFolder } from "fs"
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function setenv(name: Ptr<u8>, value: Ptr<u8>, replace: i32): i32
+extern function strlen(text: Ptr<u8>): i64
+extern function _NSGetEnviron(): Ptr<Ptr<Ptr<u8>>>
+extern function lstat(path: Ptr<u8>, to: Ptr<u8>): i32
+extern function stat(path: Ptr<u8>, to: Ptr<u8>): i32
+extern function readlink(path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
+extern function symlink(target: Ptr<u8>, path: Ptr<u8>): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function renamex_np(from: Ptr<u8>, to: Ptr<u8>, how: u32): i32
+extern function utimes(path: Ptr<u8>, times: Ptr<u8>): i32
+extern function unlink(path: Ptr<u8>): i32
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rmdir(path: Ptr<u8>): i32
+extern function chmod(path: Ptr<u8>, mode: i32): i32
+extern function access(path: Ptr<u8>, mode: i32): i32
+extern function isatty(file: i32): i32
+extern function time(at: Ptr<i64>): i64
+extern function localtime_r(at: Ptr<i64>, to: Ptr<i32>): Ptr<i32>
+extern function execv(path: Ptr<u8>, words: Ptr<Ptr<u8>>): i32
+extern function posix_spawn(to: Ptr<i32>, path: Ptr<u8>, files: Ptr<u8>, options: Ptr<u8>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
+extern function posix_spawn_file_actions_init(files: Ptr<u8>): i32
+extern function posix_spawn_file_actions_addopen(files: Ptr<u8>, file: i32, path: Ptr<u8>, flags: i32, mode: i32): i32
+extern function posix_spawn_file_actions_destroy(files: Ptr<u8>): i32
+extern function waitpid(id: i32, status: Ptr<i32>, options: i32): i32
+extern function sysctlbyname(name: Ptr<u8>, to: Ptr<u8>, size: Ptr<i64>, from: Ptr<u8>, length: i64): i32
+extern function ioctl(file: i32, what: u64, ...): i32
+extern function open(path: Ptr<u8>, flags: i32, ...): i32
+extern function close(file: i32): i32
+extern function flock(file: i32, how: i32): i32
+extern function fstat(file: i32, to: Ptr<u8>): i32
+extern function signal(number: i32, handler: i64): i64
+extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, from: i64): Ptr<u8>
+extern function pwrite(file: i32, from: Ptr<u8>, size: i64, at: i64): i64
+extern function munmap(at: Ptr<u8>, size: i64): i32
+extern function kill(id: i32, number: i32): i32
+extern function getpid(): i32
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function tcgetattr(file: i32, to: Ptr<u8>): i32
+extern function tcsetattr(file: i32, when: i32, from: Ptr<u8>): i32
+extern function cfmakeraw(to: Ptr<u8>)
+
+// ---- The environment ----
+
+export function environment(name: string): string | null {
+  const key = `${name}\0`
+  unsafe {
+    const value = getenv(__address(key.bytes()[0]))
+    return value == null ? null : __text(value, strlen(value)).clone()
+  }
+}
+
+export function setEnvironment(name: string, value: string) {
+  const key = `${name}\0`
+  const text = `${value}\0`
+  unsafe { setenv(__address(key.bytes()[0]), __address(text.bytes()[0]), 1) }
+}
+
+/// Every `NAME=value`.
+export function environmentLines(): string[] {
+  const lines: string[] = []
+  unsafe {
+    const all = _NSGetEnviron()[0]
+    for (let i = 0; all[i] != null; i++) lines.push(__text(all[i], strlen(all[i])).clone())
+  }
+  return lines
+}
+
+/// Seconds since 1970.
+export function unixTime(): i64 { unsafe { return time(null) } }
+
+/// The date here, such as 2026-12-25.
+export function today(): string {
+  let now = unixTime()
+  // `struct tm`: the day, the month from 0 and the years since 1900 are its fourth to sixth number.
+  let parts: i32[14]
+  unsafe { localtime_r(__address(now), __address(parts[0])) }
+  const month = parts[4] + 1
+  return `${parts[5] + 1900}-${month < 10 ? "0" : ""}${month}-${parts[3] < 10 ? "0" : ""}${parts[3]}`
+}
+
+export function isTerminal(file: i64): bool { unsafe { return isatty(file as i32) == 1 } }
+
+/// How many columns and rows the terminal at standard output has, or 80 and 24 if it does not say.
+export function terminalSize(): [i64, i64] {
+  let size: u16[4]
+  // TIOCGWINSZ
+  unsafe { if (ioctl(1, 0x40087468, __address(size[0])) != 0) return [80, 24] }
+  return [size[1] > 0 ? size[1] as i64 : 80, size[0] > 0 ? size[0] as i64 : 24]
+}
+
+/// Such as "27.0" for `kern.osproductversion`.
+export function systemValue(name: string): string {
+  const key = `${name}\0`
+  let room: u8[256]
+  let size = 256
+  unsafe {
+    if (sysctlbyname(__address(key.bytes()[0]), __address(room[0]), __address(size), null, 0) != 0) return ""
+    return __text(__address(room[0]), strlen(__address(room[0]))).clone()
+  }
+}
+
+/// A number that the system knows by a name, or 0.
+export function systemCount(name: string): i64 {
+  const key = `${name}\0`
+  let value: u64[1]
+  let size = 8
+  unsafe {
+    value[0] = 0
+    return sysctlbyname(__address(key.bytes()[0]), __address(value[0]) as Ptr<u8>, __address(size), null, 0) == 0 ? value[0] as i64 : 0
+  }
+}
+
+// ---- Files ----
+
+export enum Kind { None, File, Folder, Link, Other }
+
+/// What is at a path. `modified` is in nanoseconds since 1970, and `mode` has only the permissions.
+/// `links` is how many names the file has. `changed` is when anything about it last changed, which nobody can set.
+export struct Entry { kind: Kind, mode: i64, size: i64, modified: i64, inode: i64, owner: i64, links: i64, changed: i64 }
+
+/// The path itself, also if it is a link.
+export function entryAt(path: string): Entry { return look(path, false) }
+
+/// What the path leads to.
+export function targetAt(path: string): Entry { return look(path, true) }
+
+function look(path: string, follow: bool): Entry {
+  const name = `${path}\0`
+  // `struct stat` of macOS: 144 bytes, with the numbers at the places that are read below.
+  let found: u64[18]
+  unsafe {
+    const at = __address(found[0]) as Ptr<u8>
+    const start = __address(name.bytes()[0])
+    const missing = follow ? stat(start, at) != 0 : lstat(start, at) != 0
+    if (missing) return { kind: Kind.None, mode: 0, size: 0, modified: 0, inode: 0, owner: 0, links: 0, changed: 0 }
+  }
+  const mode = (found[0] >> 32) as i64 & 0xffff
+  const type = mode >> 12
+  const kind = type == 8 ? Kind.File : type == 4 ? Kind.Folder : type == 10 ? Kind.Link : Kind.Other
+  return {
+    kind, mode: mode & 0xfff, size: found[12] as i64, modified: found[6] as i64 * 1000000000 + found[7] as i64,
+    inode: found[1] as i64, owner: found[2] as i64 & 0xffffffff,
+    links: (found[0] >> 48) as i64, changed: found[8] as i64 * 1000000000 + found[9] as i64,
+  }
+}
+
+export function isFolder(path: string): bool { return targetAt(path).kind == Kind.Folder }
+export function isLink(path: string): bool { return entryAt(path).kind == Kind.Link }
+
+/// Whether the user may write to it. Also `false` if there is nothing.
+export function isWritable(path: string): bool {
+  const name = `${path}\0`
+  unsafe { return access(__address(name.bytes()[0]), 2) == 0 }
+}
+
+/// A file that is in memory only as far as somebody looks at it. It stays as it was, also if the path gets another file.
+export struct Mapped {
+  file: i32
+  at: Ptr<u8>
+  size: i64
+
+  static open(path: string): Mapped throws {
+    const name = `${path}\0`
+    unsafe {
+      // O_RDONLY | O_CLOEXEC
+      const file = open(__address(name.bytes()[0]), 0x1000000)
+      if (file < 0) throw systemError("cannot open", path)
+      let found: u64[18]
+      fstat(file, __address(found[0]) as Ptr<u8>)
+      const size = found[12] as i64
+      // PROT_READ and MAP_PRIVATE
+      const at = mmap(null, size, 1, 2, file, 0)
+      if (size == 0 || at as i64 == -1) { close(file); throw new Error(`cannot read ${path}`, "EIO") }
+      return { file, at, size }
+    }
+  }
+
+  /// A copy of a part.
+  text(from: i64, to: i64): string {
+    if (from < 0 || to > this.size || from >= to) return ""
+    unsafe { return __text(__address(this.at[from]), to - from).clone() }
+  }
+
+  /// Shows everything from a byte on, piece by piece, without having more than one in memory.
+  each(from: i64, visit: (at: Ptr<u8>, size: i64) => void) {
+    const most = 1048576
+    for (let start = from - from % most; start < this.size; start += most) {
+      const size = this.size - start < most ? this.size - start : most
+      const skip = from > start ? from - start : 0
+      unsafe {
+        const piece = mmap(null, size, 1, 2, this.file, start)
+        if (piece as i64 == -1) return
+        visit(__address(piece[skip]), size - skip)
+        munmap(piece, size)
+      }
+    }
+  }
+}
+
+/// Changes some bytes of a file, and nothing else about it.
+export function overwrite(path: string, at: i64, bytes: u8[]) throws {
+  const name = `${path}\0`
+  unsafe {
+    // O_WRONLY | O_CLOEXEC
+    const file = open(__address(name.bytes()[0]), 0x1000001)
+    if (file < 0) throw systemError("cannot open", path)
+    const written = pwrite(file, __address(bytes[0]), bytes.length, at)
+    close(file)
+    if (written != bytes.length) throw systemError("cannot write", path)
+  }
+}
+
+/// Where a link leads, as it is written there, or `null` if it is no link.
+export function linkTarget(path: string): string | null {
+  const name = `${path}\0`
+  let room: u8[1024]
+  unsafe {
+    const size = readlink(__address(name.bytes()[0]), __address(room[0]), 1024)
+    return size < 0 ? null : __text(__address(room[0]), size).clone()
+  }
+}
+
+/// The path without links, or `null` if there is nothing.
+export function realPath(path: string): string | null {
+  const name = `${path}\0`
+  let room: u8[1025]
+  unsafe {
+    if (realpath(__address(name.bytes()[0]), __address(room[0])) == null) return null
+    return __text(__address(room[0]), strlen(__address(room[0]))).clone()
+  }
+}
+
+export function makeLink(target: string, path: string) throws {
+  const from = `${target}\0`
+  const to = `${path}\0`
+  unsafe { if (symlink(__address(from.bytes()[0]), __address(to.bytes()[0])) != 0) throw systemError("cannot link", path) }
+}
+
+/// Gives a file or folder another name, and replaces a file that has it already.
+export function renamePath(from: string, to: string) throws {
+  const old = `${from}\0`
+  const next = `${to}\0`
+  unsafe { if (rename(__address(old.bytes()[0]), __address(next.bytes()[0])) != 0) throw systemError("cannot rename", from) }
+}
+
+/// The same, but it fails if there is already something.
+export function moveTo(from: string, to: string) throws {
+  const start = `${from}\0`
+  const end = `${to}\0`
+  // 4 is RENAME_EXCL.
+  unsafe { if (renamex_np(__address(start.bytes()[0]), __address(end.bytes()[0]), 4) != 0) throw systemError("cannot move something to", to) }
+}
+
+export function removeFile(path: string) throws {
+  const name = `${path}\0`
+  unsafe { if (unlink(__address(name.bytes()[0])) != 0) throw systemError("cannot delete", path) }
+}
+
+/// Deletes a folder if it is empty. Whether it was.
+export function removeEmptyFolder(path: string): bool {
+  const name = `${path}\0`
+  unsafe { return rmdir(__address(name.bytes()[0])) == 0 }
+}
+
+/// Makes a folder, and those that it is in.
+export function makeFolders(path: string) throws {
+  if (isFolder(path)) return
+  const parent = folderOf(path)
+  if (parent != "" && parent != path) try makeFolders(parent)
+  const name = `${path}\0`
+  // Another process can have made it in between.
+  unsafe { if (mkdir(__address(name.bytes()[0]), 0o777) != 0 && !isFolder(path)) throw systemError("cannot create", path) }
+}
+
+/// The first line of a small file, or "" if there is none.
+export function readFirstLine(path: string): string {
+  try {
+    const text = readFile(path)
+    return text.slice(0, text.indexOf("\n") ?? text.length)
+  } catch (e) { return "" }
+}
+
+export function setMode(path: string, mode: i64) throws {
+  const name = `${path}\0`
+  unsafe { if (chmod(__address(name.bytes()[0]), mode as i32) != 0) throw systemError("cannot change", path) }
+}
+
+/// Gives a file the time of now.
+export function touch(path: string) throws {
+  const name = `${path}\0`
+  unsafe { if (utimes(__address(name.bytes()[0]), null) != 0) throw systemError("cannot change", path) }
+}
+
+/// Deletes a file, a link, or a folder with all that is in it. Nothing happens if there is nothing.
+export function removeTree(path: string) throws {
+  const entry = entryAt(path)
+  if (entry.kind == Kind.None) return
+  if (entry.kind != Kind.Folder) { try removeFile(path); return }
+  if ((entry.mode & 0o700) != 0o700) try setMode(path, entry.mode | 0o700)
+  for (const inside of try readFolder(path)) try removeTree(`${path}/${inside.name}`)
+  if (!removeEmptyFolder(path)) throw systemError("cannot delete", path)
+}
+
+/// Locks a file as brew does, until this program ends. `false` if another program has it.
+export function lockFile(path: string): bool throws {
+  const name = `${path}\0`
+  while (true) {
+    unsafe {
+      // O_RDWR | O_NOFOLLOW | O_CREAT | O_CLOEXEC
+      const file = open(__address(name.bytes()[0]), 0x1000302, 0o666)
+      if (file < 0) throw systemError("cannot open", path)
+      // LOCK_EX | LOCK_NB
+      if (flock(file, 6) != 0) { close(file); return false }
+      let found: u64[18]
+      fstat(file, __address(found[0]) as Ptr<u8>)
+      // Somebody can have deleted the file in between, and then the lock is on something that nobody else sees.
+      if (found[1] as i64 == entryAt(path).inode) return true
+      close(file)
+    }
+  }
+}
+
+/// Whether Ctrl-C ends this program and those it starts. It does not while something is changed that has to be finished.
+export function setInterruptible(on: bool) { unsafe { signal(2, on ? 0 : 1) } }
+
+export function processId(): i64 { unsafe { return getpid() as i64 } }
+
+/// Whether a process still runs.
+export function isRunning(id: i64): bool { unsafe { return kill(id as i32, 0) == 0 } }
+
+/// Waits for a key, without Enter, and returns its first byte, or 0 at the end of the input.
+export function readKey(): u8 {
+  let before: u64[9]
+  let raw: u64[9]
+  let key: u8 = 0
+  unsafe {
+    const changes = tcgetattr(0, __address(before[0]) as Ptr<u8>) == 0
+    tcgetattr(0, __address(raw[0]) as Ptr<u8>)
+    cfmakeraw(__address(raw[0]) as Ptr<u8>)
+    if (changes) tcsetattr(0, 0, __address(raw[0]) as Ptr<u8>)
+    if (read(0, __address(key), 1) < 1) key = 0
+    if (changes) tcsetattr(0, 0, __address(before[0]) as Ptr<u8>)
+  }
+  return key
+}
+
+/// `/a/b` for `/a/b/c`, and "" if there is no `/`.
+export function folderOf(path: string): string {
+  let at = path.length - 1
+  while (at > 0 && path[at] != "/") at -= 1
+  return at < 0 ? "" : at == 0 ? (path[0] == "/" ? "/" : "") : path.slice(0, at)
+}
+
+/// `c` for `/a/b/c`.
+export function nameOf(path: string): string {
+  let at = path.length
+  while (at > 0 && path[at - 1] != "/") at -= 1
+  return path.slice(at, path.length)
+}
+
+/// Where a link leads, as a path from `/`, without following further links. A path that is no link stays as it is.
+export function resolved(path: string): string {
+  const target = linkTarget(path)
+  if (target == null) return path
+  if (target.startsWith("/")) return target
+  return tidy(`${folderOf(path)}/${target}`)
+}
+
+/// A path without `.` and `..`.
+export function tidy(path: string): string {
+  const parts: string[] = []
+  for (const part of path.split("/")) {
+    if (part == "" || part == ".") continue
+    if (part == "..") parts.pop()
+    else parts.push(part)
+  }
+  return `/${parts.join("/")}`
+}
+
+/// The way from a folder to a path, such as `../Cellar/jq/1.8` from `/p/opt` to `/p/Cellar/jq/1.8`.
+export function relativePath(folder: string, path: string): string {
+  const from = tidy(folder).split("/")
+  const to = tidy(path).split("/")
+  let same = 0
+  while (same < from.length && same < to.length && from[same] == to[same]) same += 1
+  let way = ""
+  for (let i = same; i < from.length; i++) if (from[i] != "") way += "../"
+  for (let i = same; i < to.length; i++) way += i + 1 < to.length ? `${to[i]}/` : to[i]
+  return way
+}
+
+// ---- Other programs ----
+
+/// What runs in place of this program from here on, with its files and environment. Only returns if that does not work.
+export function become(path: string, words: string[]) throws {
+  const texts = words.map(word => `${word}\0`)
+  const name = `${path}\0`
+  const starts = addresses(texts)
+  unsafe { execv(__address(name.bytes()[0]), __address(starts[0])) }
+  throw systemError("cannot run", path)
+}
+
+function addresses(texts: string[]): Ptr<u8>[] {
+  const starts: Ptr<u8>[] = []
+  unsafe {
+    for (const text of texts) starts.push(__address(text.bytes()[0]))
+    starts.push(null)
+  }
+  return starts
+}
+
+/// Starts a program. The first word is its path. What it writes to standard output goes into the file `output`, if that is not
+/// "", and what it says to standard error into `errors`.
+export function start(words: string[], output: string = "", errors: string = ""): i64 throws {
+  const texts = words.map(word => `${word}\0`)
+  const starts = addresses(texts)
+  const out = `${output}\0`
+  const wrong = `${errors}\0`
+  let files: u64[2]
+  let id: i32 = 0
+  unsafe {
+    const actions = __address(files[0]) as Ptr<u8>
+    posix_spawn_file_actions_init(actions)
+    // O_WRONLY | O_CREAT | O_TRUNC
+    if (output != "") posix_spawn_file_actions_addopen(actions, 1, __address(out.bytes()[0]), 0x601, 0o644)
+    if (errors != "") posix_spawn_file_actions_addopen(actions, 2, __address(wrong.bytes()[0]), 0x601, 0o644)
+    const failed = posix_spawn(__address(id), starts[0], actions, null, __address(starts[0]), _NSGetEnviron()[0])
+    posix_spawn_file_actions_destroy(actions)
+    if (failed != 0) throw new Error(`cannot run ${words[0]}`, "ENOEXEC")
+  }
+  return id as i64
+}
+
+/// The same program, but it can only write to one folder, has no network, and cannot read the files of the user apart from `reads`.
+/// Brew does this too with everything that touches a download.
+export function sandboxed(words: string[], writes: string, reads: string[]): string[] {
+  const allowed = reads.map(path => `(subpath ${quoted(path)})`).join(" ")
+  const home = environment("HOME") ?? "/Users"
+  const rules = `(version 1)(allow default)(deny network*)(deny lsopen)(deny appleevent-send)(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership"))
+(deny file-read-data (subpath ${quoted(home)}))(allow file-read-data (subpath ${quoted(writes)}) ${allowed})
+(deny file-write*)(allow file-write* (literal "/dev/null") (subpath ${quoted(writes)}))(deny file-write-setugid)`
+  const all = ["/usr/bin/sandbox-exec", "-p", rules]
+  for (const word of words) all.push(word)
+  return all
+}
+
+/// The rules see where a path really is, and not the links to it.
+function quoted(path: string): string {
+  const real = realPath(path) ?? path
+  return `"${real.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`
+}
+
+/// Waits for a program that was started, and returns its status: 128 and more if a signal ended it.
+export function wait(id: i64): i64 {
+  let status: i32 = 0
+  unsafe { while (waitpid(id as i32, __address(status), 0) < 0) { } }
+  return outcome(status)
+}
+
+function outcome(status: i32): i64 {
+  const signal = status & 0x7f
+  return signal != 0 ? 128 + signal as i64 : (status >> 8) as i64 & 0xff
+}
+
+/// The same without waiting: null as long as it runs.
+export function ended(id: i64): i64 | null {
+  let status: i32 = 0
+  // WNOHANG
+  unsafe { if (waitpid(id as i32, __address(status), 1) == 0) return null }
+  return outcome(status)
+}
+
+/// Runs a program to its end.
+export function run(words: string[], output: string = "", errors: string = ""): i64 throws {
+  return wait(try start(words, output, errors))
+}

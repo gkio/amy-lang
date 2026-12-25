@@ -1,0 +1,167 @@
+//! The programs and libraries of macOS: which libraries they load, and giving these other paths.
+//!
+//! Brew rewrites the whole file and has `codesign` sign it again. The paths are all at the start of the file, and an ad-hoc
+//! signature is only a list with the SHA-256 of each page. So it is enough to write the start, and the sums of the pages that
+//! this changes. The size of the file does not matter then, and no other program has to run.
+import { Mapped, overwrite } from "./unix"
+import { putSha256 } from "./verify"
+import { leave } from "./answer"
+
+/// What a file loads after the change, and whether `codesign` still has to sign it.
+export struct Linkage {
+  /// Its own name if it is a library, or "".
+  id: string = ""
+  libraries: string[] = []
+  folders: string[] = []
+  changed: bool = false
+  unsigned: bool = false
+}
+
+const LC_SEGMENT = 0x19
+const LC_SIGNATURE = 0x1d
+const LC_ID = 0xd
+const LC_FOLDER = 0x8000001c
+/// To load a library: always, if it is there, for others too, later, and upward.
+const LC_LOAD = [0xc, 0x80000018, 0x8000001f, 0x20, 0x80000023]
+
+export function isMachO(path: string): bool {
+  try {
+    const start = Mapped.open(path).text(0, 4)
+    return start.length == 4 && (start[0] == 0xcf && start[1] == 0xfa || start[0] == 0xca && start[1] == 0xfe && start[2] == 0xba)
+  } catch (e) { return false }
+}
+
+/// Gives every path in a file the one that `change` returns, and keeps those for which it returns `null`.
+export function relink(path: string, change: (name: string) => string | null): Linkage throws {
+  const file = try Mapped.open(path)
+  const head = file.text(0, 32)
+  // ponytail: files for several processors are left to brew; bottles for Apple silicon hardly have any
+  if (file.size < 32 || numberAt(head.bytes(), 0) != 0xfeedfacf) throw leave(`${path} has an unusual format`)
+  const count = numberAt(head.bytes(), 16)
+  const size = numberAt(head.bytes(), 20)
+  const old = file.text(32, 32 + size)
+  const bytes = old.bytes()
+  if (bytes.length != size) throw leave(`${path} is damaged`)
+
+  let found: Linkage = {}
+  const next: u8[] = Array.withRoom(size + 1024)
+  let room = file.size
+  let signature = 0
+  let at = 0
+  for (let i = 0; i < count; i++) {
+    if (at + 8 > size) throw leave(`${path} is damaged`)
+    const command = numberAt(bytes, at)
+    const length = numberAt(bytes, at + 4)
+    if (length < 8 || at + length > size) throw leave(`${path} is damaged`)
+    const loads = LC_LOAD.some(kind => kind == command)
+    if (loads || command == LC_ID || command == LC_FOLDER) {
+      const start = numberAt(bytes, at + 8)
+      if (start < 12 || start >= length) throw leave(`${path} is damaged`)
+      let end = at + start
+      while (end < at + length && bytes[end] != 0) end += 1
+      const name = old.slice(at + start, end)
+      const other = change(name)
+      const now = other ?? name
+      if (loads) found.libraries.push(now.clone())
+      else if (command == LC_ID) found.id = now.clone()
+      else found.folders.push(now.clone())
+      if (now != name) {
+        found.changed = true
+        const from = next.length
+        for (let k = at; k < at + start; k++) next.push(bytes[k])
+        for (const c of now.bytes()) next.push(c)
+        next.push(0)
+        while ((next.length - from) % 8 != 0) next.push(0)
+        putNumber(next, from + 4, next.length - from)
+        at += length
+        continue
+      }
+    } else if (command == LC_SEGMENT) room = lowest(bytes, at, length, room)
+    else if (command == LC_SIGNATURE) signature = numberAt(bytes, at + 8)
+    for (let k = at; k < at + length; k++) next.push(bytes[k])
+    at += length
+  }
+  if (!found.changed) return found
+  if (32 + next.length > room) throw leave(`${path} has no room for longer paths`)
+  // What the longer commands cover has to be empty, and what shorter ones uncover becomes empty.
+  const grown = file.text(32 + size, 32 + next.length)
+  if (grown.bytes().some(c => c != 0)) throw leave(`${path} has something behind its commands`)
+  const used = next.length
+  while (next.length < size) next.push(0)
+
+  const sums = signature == 0 ? null : signed(file, signature)
+  // Every page that the change touches, as a whole.
+  const page = sums == null ? 4096 : sums.page
+  const limit = sums == null ? file.size : sums.limit
+  const pages = (32 + next.length + page - 1) / page
+  const start = file.text(0, pages * page < limit ? pages * page : limit)
+  const now: u8[] = start.bytes().map(c => c)
+  putNumber(now, 20, used)
+  for (let i = 0; i < next.length; i++) now[32 + i] = next[i]
+  if (sums == null) found.unsigned = true
+  else {
+    let slots: u8[] = Array.withRoom(pages * 32)
+    for (let i = 0; i < pages * 32; i++) slots.push(0)
+    for (let i = 0; i < pages; i++) putSha256(now, i * page, (i + 1) * page < now.length ? (i + 1) * page : now.length, mut slots, i * 32)
+    try overwrite(path, sums.at, slots)
+  }
+  try overwrite(path, 0, now)
+  return found
+}
+
+/// Where the sums of the pages are, how large a page is, and where the last one ends.
+struct Sums { at: i64, page: i64, limit: i64 }
+
+/// The sums in a signature that is nothing but them. `null` for any other kind, which only `codesign` can renew.
+function signed(file: Mapped, from: i64): Sums | null {
+  const text = file.text(from, from + 4096 < file.size ? from + 4096 : file.size)
+  const bytes = text.bytes()
+  if (bytes.length < 12 || bigAt(bytes, 0) != 0xfade0cc0) return null
+  const count = bigAt(bytes, 8)
+  let sums: Sums | null = null
+  for (let i = 0; i < count; i++) {
+    if (12 + i * 8 + 8 > bytes.length) return null
+    const kind = bigAt(bytes, 12 + i * 8)
+    const at = bigAt(bytes, 16 + i * 8)
+    if (at + 48 > bytes.length) { if (kind == 0) return null; continue }
+    // A real signature by somebody, or a second list of sums.
+    if (kind == 0x10000 && bigAt(bytes, at + 4) > 8 || kind >= 0x1000 && kind < 0x1010) return null
+    if (kind != 0) continue
+    const adHoc = (bigAt(bytes, at + 12) & 2) != 0
+    if (bigAt(bytes, at) != 0xfade0c02 || !adHoc || bytes[at + 36] != 32 || bytes[at + 37] != 2 || bytes[at + 39] < 12 || bytes[at + 39] > 16) return null
+    if (bigAt(bytes, at + 44) != 0) return null
+    sums = { at: from + at + bigAt(bytes, at + 16), page: 1 << (bytes[at + 39] as i64), limit: bigAt(bytes, at + 32) }
+  }
+  if (sums != null && (sums.limit <= 0 || sums.limit > file.size || sums.at < from || sums.at > file.size)) return null
+  return sums
+}
+
+/// The first byte of the file that belongs to a section, so that commands have to end before it.
+function lowest(bytes: u8[], at: i64, length: i64, before: i64): i64 {
+  let low = before
+  const sections = numberAt(bytes, at + 64)
+  if (sections == 0) {
+    const from = numberAt(bytes, at + 40)
+    if (from > 0 && numberAt(bytes, at + 48) > 0 && from < low) low = from
+  }
+  for (let i = 0; i < sections && 72 + (i + 1) * 80 <= length; i++) {
+    const section = at + 72 + i * 80
+    const from = numberAt(bytes, section + 48)
+    const kind = numberAt(bytes, section + 64) & 0xff
+    const isEmpty = numberAt(bytes, section + 40) == 0 && numberAt(bytes, section + 44) == 0
+    if (!isEmpty && kind != 1 && kind != 0xc && kind != 0x12 && from < low) low = from
+  }
+  return low
+}
+
+function numberAt(bytes: u8[], at: i64): i64 {
+  return bytes[at] as i64 | (bytes[at + 1] as i64) << 8 | (bytes[at + 2] as i64) << 16 | (bytes[at + 3] as i64) << 24
+}
+
+function bigAt(bytes: u8[], at: i64): i64 {
+  return (bytes[at] as i64) << 24 | (bytes[at + 1] as i64) << 16 | (bytes[at + 2] as i64) << 8 | bytes[at + 3] as i64
+}
+
+function putNumber(bytes: u8[], at: i64, value: i64) {
+  for (let i = 0; i < 4; i++) bytes[at + i] = (value >> (i * 8) & 0xff) as u8
+}
