@@ -21,6 +21,8 @@ extern function amy_mulOverflows(a: i64, b: i64): bool;
 extern function amy_mulOverflowsUnsigned(a: u64, b: u64): bool;
 extern function amy_trailingZeros(n: u64): i64;
 extern function amy_powersOfTen(): Ptr<u64>;
+/// What each byte becomes in a text of JSON: up to six bytes, and in the highest eight bits how many more than one.
+extern function amy_escaped(): Ptr<u64>;
 extern function amy_output(): Ptr<Output>;
 extern function amy_secrets(): Ptr<u64>;
 extern function getentropy(to: Ptr<u8>, size: i64): i32;

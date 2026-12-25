@@ -1,6 +1,7 @@
 //! Typed IR to textual LLVM IR. Locals live in stack slots; LLVM turns them into registers.
 pub mod abi;
 pub mod debug;
+mod escapes;
 mod mode;
 pub mod places;
 mod powers;
@@ -734,6 +735,8 @@ define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
 
 /// The function returning the table that `powers_of_ten` makes. Few programs need it.
 const POWERS: &str = "amy_powersOfTen";
+/// The same for the table of [`escapes`].
+const ESCAPED: &str = "amy_escaped";
 
 /// What counts as an allocation or a copy for the budget of a test: the number that `spend` in `std/test.amy` has for it.
 /// The last argument of each is a size.
@@ -869,7 +872,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         // Who called whom is read from the chain of frames.
         Mode::Profiled | Mode::Traced | Mode::Sized | Mode::Counted => "nounwind \"frame-pointer\"=\"non-leaf\"",
     };
-    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_setShelves", "amy_shares", "amy_depot", "amy_hasGrown", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS];
+    let own = ["amy_argument", "amy_output", "amy_secrets", "amy_highHalf", "amy_places", "amy_onX86", "amy_neverWait", "amy_shelves", "amy_setShelves", "amy_shares", "amy_depot", "amy_hasGrown", "amy_hasPages", "amy_giveBack", "amy_cleanUp", "amy_pause", "amy_arrive", "amy_watch", "amy_forget", POWERS, ESCAPED];
     let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
     let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
     let change = ["amy_change"].iter().filter(|_| !in_memory);
@@ -971,6 +974,12 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     }
     if g.called.contains(POWERS) && !web {
         g.powers();
+    }
+    if g.called.contains(ESCAPED) {
+        g.module.push_str(&escapes::table());
+    }
+    if !in_memory && g.called.contains("amy_widen") {
+        g.module.push_str(&escapes::widen(program.target.arm));
     }
     let mut places = Vec::new();
     if g.called.contains("amy_places") {

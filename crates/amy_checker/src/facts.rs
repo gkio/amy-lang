@@ -45,8 +45,8 @@ pub(super) fn in_words(facts: Facts) -> &'static str {
 }
 
 /// What the core of the library uses for numbers and memory, and nobody notices. The secrets of the hashes are made once.
-const INWARD: [&str; 26] = [
-    "aligned_alloc", "amy_addOverflows", "amy_checks", "amy_depot", "amy_giveBack", "amy_hasGrown", "amy_hasPages", "amy_highHalf", "amy_load",
+const INWARD: [&str; 27] = [
+    "aligned_alloc", "amy_addOverflows", "amy_checks", "amy_depot", "amy_escaped", "amy_giveBack", "amy_hasGrown", "amy_hasPages", "amy_highHalf", "amy_load",
     "amy_mulOverflows", "amy_mulOverflowsUnsigned", "amy_onMac", "amy_onX86", "amy_pointer", "amy_powersOfTen", "amy_replace", "amy_secrets", "amy_setShelves",
     "amy_shares", "amy_shelves", "amy_store", "amy_subOverflows", "amy_swap", "getentropy", "sched_yield", "strtod",
 ];

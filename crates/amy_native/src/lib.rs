@@ -273,6 +273,28 @@ fn mask(address: u64, count: usize, is_like: impl Fn(u8) -> bool) -> u64 {
     bytes(address, count).iter().enumerate().fold(0, |mask, (at, byte)| mask | u64::from(is_like(*byte)) << at)
 }
 
+/// Copies up to 16 bytes with a backslash in front of those that `special` has a bit for, and says how many those were. Nothing
+/// if one of them has no name of a single letter.
+fn widen(to: u64, bytes: &[u8], special: u64) -> Option<u64> {
+    let name = |byte| match byte {
+        8 => Some(b'b'),
+        9 => Some(b't'),
+        10 => Some(b'n'),
+        12 => Some(b'f'),
+        13 => Some(b'r'),
+        0..32 => None,
+        _ => Some(byte),
+    };
+    let (mut wide, mut length) = ([b'\\'; 32], 0);
+    for (at, byte) in bytes.iter().enumerate() {
+        length += (special >> at & 1) as usize;
+        wide[length] = name(*byte)?;
+        length += 1;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), to as *mut u8, length) };
+    Some((length - bytes.len()) as u64)
+}
+
 /// The smaller of two numbers. As in JavaScript, -0 is smaller than 0, and if one is no number, neither is the result.
 fn least(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
@@ -325,6 +347,7 @@ helpers! {
     "amy_trailingZeros": |n| n.trailing_zeros().into();
     "amy_plainText": |text| count(text, is_plain);
     "amy_escapes": |text| mask(text, 16, |byte| !is_plain(byte));
+    "amy_widen": |to, from, special| widen(to, bytes(from, 16), special).unwrap_or(u64::MAX);
     "amy_foresee": |n| n;
     "amy_hide": |n| n;
     "amy_keep": |value| value;

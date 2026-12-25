@@ -665,6 +665,14 @@ text. simdjson does the same. On arm64, LLVM needs 27 instructions to turn 64 an
 sequence 8. One of four is found with a lookup in a table, which needs less than four comparisons. `amy_words` finds all
 bytes that a name can have, with two lookups; [`jsparse`](apps/jsparse) reads names with it.
 
+**Writing a text into JSON goes on by 16 bytes, however many of them need an escape.** It used to go on behind the first of those,
+so each step had to wait until the one before knew where that was, and a text of JSON inside of JSON took 5.7 cycles for a byte. Now
+`amy_escapes` says with a bit for each which of the 16 need one. On ARM, `amy_widen` puts all backslashes between them at once:
+it looks up where each byte goes, 8 at a time, in a table with a row for each of the 256 ways. That has no branch that depends on the
+text and takes 0.5 cycles. Every x86-64 has to do, and the older ones cannot move bytes by a table, so there the writer goes through
+the bits and looks up what each such byte becomes. That is also the way on ARM for the few bytes that become `\u0001`. Texts
+without an escape never get there: they are copied and looked at in one go.
+
 **What is seldom needed stands apart.** `__apart()` as the first statement keeps a function out of its callers and lets it
 save nearly all registers itself (`preserve_mostcc`), so that a loop with such a call in it does not have to. A condition in
 front of such a call counts as seldom true, and what it leads to is put out of the way. `push` grows an array like this. The
