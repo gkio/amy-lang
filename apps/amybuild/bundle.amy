@@ -503,7 +503,7 @@ function shortName(count: i64): string {
   return name
 }
 
-struct Job { chunk: i64, module: i64, words: Words }
+struct Job { chunk: i64, module: i64, words: Words, opened: bool, open: bool, joins: u8 = 0 }
 
 /// Where somebody else finds the file of a chunk, from another one.
 export function fileOf(chunks: Chunk[], at: i64, isStyle: bool): string { return `${chunks[at].name}-${markOf(at, isStyle)}.${isStyle ? "css" : "js"}` }
@@ -688,12 +688,31 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
   const everywhere: i64[] = []
   for (let c = 0; c < chunks.length; c++) if (chunks[c].page >= 0) for (const one of closure(chunks, c)) everywhere.push(one)
   const jobs: Job[] = []
-  for (let c = 0; c < chunks.length; c++) for (const id of chunks[c].modules) jobs.push({ chunk: c, module: id, words: wordsOf(units, linker, writer, chunks, everywhere, helpers[c], id) })
+  for (let c = 0; c < chunks.length; c++) for (const id of chunks[c].modules) jobs.push({ chunk: c, module: id, words: wordsOf(units, linker, writer, chunks, everywhere, helpers[c], id), opened: false, open: false })
+  // Two modules with a `const` where they meet share it.
+  let left = -1
+  for (let i = 0; i < jobs.length && minify; i++) {
+    const { chunk, module: id } = jobs[i]
+    const source = units[id].source
+    if (source == null || units[id].form == Form.External) continue
+    const first = linker.alive[id].findIndex((isAlive, part) => isAlive && !source.parts[part].gone)
+    if (first == null) continue
+    let last = source.parts.length - 1
+    while (!linker.alive[id][last] || source.parts[last].gone) last--
+    const isPlain = units[id].form == Form.Script || units[id].form != Form.Common && !writer.spaces[id]
+    const joins = isPlain ? source.parts[first].joins : 0
+    if (left >= 0 && jobs[left].chunk == chunk && joins != 0 && joins == jobs[left].joins) {
+      jobs[left].open = true
+      jobs[i].opened = true
+    }
+    jobs[i].joins = isPlain ? source.parts[last].joins : 0
+    left = i
+  }
   let printed = jobs.parallelMap(job => {
     const unit = units[job.module]
     const source = unit.source
     if (source == null) return { text: "", legal: "", marks: [] } as Printed
-    return print(unit.text, source, unit.form == Form.Common, linker.alive[job.module], job.words, slots[job.chunk], minify, mapped)
+    return print(unit.text, source, unit.form == Form.Common, linker.alive[job.module], job.words, slots[job.chunk], minify, mapped, job.opened, job.open)
   })
   let at = 0
   for (let c = 0; c < chunks.length; c++) {
@@ -709,7 +728,7 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
       const { text, legal: comments, marks } = printed[at]
       at++
       if (source == null) continue
-      const before = body.length
+      const size = body.length
       const nameOf = (k: i64): string => writer.tallies[c].textOf(id << 32 | (source.own + k))
       if (comments != "" && !legal.includes(comments)) legal += comments
       if (unit.form == Form.External) {
@@ -729,7 +748,7 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
       let start = body.length
       if (unit.form == Form.Common) {
         const isEval = unit.script.loose
-        const open = `var ${nameOf(WRAPPER)}=${helpers[c][CJS]}(`
+        const before = `var ${nameOf(WRAPPER)}=${helpers[c][CJS]}(`
         const parameters = isEval || source.names.sealed ? "exports,module" : `${minify ? slots[c][0] : "exports"},${minify ? slots[c][1] : "module"}`
         const isFunction = source.hasThis || isEval
         const top = isFunction ? `function(${parameters}){` : `(${parameters})=>{`
@@ -737,16 +756,16 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
           // A chunk is a module, and one place that is none would stop all of it.
           let all = ""
           for (let i = 0; i < unit.script.requests.length; i++) all += `()=>${requestOf(units, writer, chunks, everywhere, helpers[c], c, id, i)},`
-          body += `${open}(0,eval)(${JSON.stringify(`(__r=>${top}${text}\n})`)})([${all}]));${line}`
+          body += `${before}(0,eval)(${JSON.stringify(`(__r=>${top}${text}\n})`)})([${all}]));${line}`
         } else {
-          body += open + top
+          body += before + top
           start = body.length
           body += `${text.endsWith(";") ? text.slice(0, text.length - 1) : text}});${line}`
         }
         if (linker.used[id][source.own + INTEROP]) body += `var ${nameOf(INTEROP)}=${helpers[c][ESM]}(${nameOf(WRAPPER)}());${line}`
         else if (linker.runs[id]) body += `${nameOf(WRAPPER)}();${line}`
       } else if (!writer.spaces[id] || unit.form == Form.Script) body += text
-      chunks[c].sizes.push(body.length - before)
+      chunks[c].sizes.push(body.length - size)
       chunks[c].starts.push(start)
       chunks[c].marks.push(marks.map(x => x))
     }
@@ -760,7 +779,7 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
       }
       head += `import${list == "" ? "" : `{${list}}from`}"./${fileOf(chunks, from, false)}";${line}`
     }
-    for (let i = 0; i < HELPERS.length; i++) if (i == NS ? spaces != "" : body.includes(`${helpers[c][i]}(`)) head += `var ${helpers[c][i]}=${HELPERS[i][1]};${line}`
+    for (let i = 0; i < HELPERS.length; i++) if (i == NS ? spaces != "" : calls(body, helpers[c][i])) head += `var ${helpers[c][i]}=${HELPERS[i][1]};${line}`
     head += spaces
     let given = ""
     for (const [key, name] of writer.exports[c]) {
@@ -778,6 +797,18 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
     chunks[c].text = `${head}${body}${given == "" ? "" : `export{${given}};`}\n${legal}`
     for (mut start of chunks[c].starts) start += head.length
   }
+}
+
+/// Whether a function is called by this name somewhere, which may also be the end of another one.
+function calls(text: string, name: string): bool {
+  const call = `${name}(`
+  let at = text.indexOf(call) ?? -1
+  while (at >= 0) {
+    const before = text[at == 0 ? 0 : at - 1]
+    if (at == 0 || !((before | 32) >= "a" && (before | 32) <= "z" || before >= "0" && before <= "9" || before == "_" || before == "$" || before == ".")) return true
+    at = text.indexOf(call, at + 1) ?? -1
+  }
+  return false
 }
 
 struct Ranked { slot: i64, name: i64, count: i64 }

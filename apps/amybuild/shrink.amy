@@ -1,15 +1,465 @@
-//! Shorter ways to write the same, as edits of the text. Pure.
+//! Shorter ways to write the same, as edits of the text around the parts of a node. A parent comes before its parts. What it
+//! has written for them already is `QUIET`: such a node is left alone, and so is one of which only a part remains. Pure.
 
-import { Kind, Tree } from "../jsparse/tree"
-import { LISTED } from "./names"
+import { ASYNC, COMPUTED, HAS_BODY, HAS_INIT, HAS_TEST, HAS_VALUE, Kind, OPTIONAL, SHORTHAND, Tree, CONST, DIRECTIVE } from "../jsparse/tree"
+import { Token } from "../jsparse/token"
+import { LISTED, Places, QUIET } from "./names"
 import { Edit } from "./script"
 
-export function shrink(tree: Tree, node: i64, meaning: u8, isCommon: bool, mut edits: Edit[]) {
+/// Ends a text that is the end of a statement. It gets a semicolon unless a brace follows.
+export const STOP = "\n"
+
+// How tightly something holds together. In a place that needs more, it has to stand in parentheses.
+const SEQUENCE = 0
+const ASSIGN = 1
+const CHOICE = 2
+const EITHER = 3
+const BOTH = 4
+const PREFIX = 15
+const POSTFIX = 16
+const CALLED = 18
+
+export function shrink(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
+  if ((places.meanings[node] & QUIET) != 0) return
   const start = tree.start(node)
   const end = tree.end(node)
+  const last = tree.last(node)
   switch (tree.kind(node)) {
     // A semicolon alone. As the body of a loop, it must not go with the brace behind it.
-    case Kind.Empty: edits.push({ start, end, text: (meaning & LISTED) != 0 ? "" : ";" })
+    case Kind.Empty: edits.push({ start, end, text: (places.meanings[node] & LISTED) != 0 ? "" : ";" })
+    case Kind.Block: case Kind.Case: statements(tree, node, mut places, mut edits)
+    case Kind.If: choice(tree, node, mut places, mut edits)
+    case Kind.While: case Kind.ForIn: case Kind.ForOf: unwrap(tree, last, false, mut places, mut edits)
+    case Kind.For:
+      unwrap(tree, last, false, mut places, mut edits)
+      // `for (var a = ("b" in c); ; )` needs its parentheses.
+      if (tree.has(node, HAS_INIT)) {
+        const init = tree.firstPart(node)
+        if (tree.source(init).includes("in")) for (let part = tree.nodes[init].first as i64; part <= init; part++) if (tree.kind(part) == Kind.Paren) places.meanings[part] |= QUIET
+      }
+    case Kind.Arrow: arrow(tree, node, mut places, mut edits)
+    case Kind.Return: case Kind.Throw: if (last != 0) bare(tree, last, SEQUENCE, true, mut places, mut edits)
+    case Kind.ExpressionStatement: bare(tree, last, SEQUENCE, false, mut places, mut edits)
+    case Kind.Assign: case Kind.Default: case Kind.Spread: case Kind.Yield: if (last != 0) bare(tree, last, ASSIGN, true, mut places, mut edits)
+    case Kind.Declarator: case Kind.Field: case Kind.Accessor: if (tree.has(node, HAS_VALUE)) bare(tree, last, ASSIGN, true, mut places, mut edits)
+    case Kind.Unary: case Kind.Await: bare(tree, last, PREFIX, true, mut places, mut edits)
+    case Kind.Array: case Kind.Sequence: case Kind.Template:
+      const least = tree.kind(node) == Kind.Template ? SEQUENCE : ASSIGN
+      for (let part = last; part != 0; part = tree.before(node, part)) bare(tree, part, least, tree.start(part) > start, mut places, mut edits)
+    case Kind.Call:
+      for (let part = last; part != 0; part = tree.before(node, part)) {
+        const isCallee = tree.before(node, part) == 0
+        bare(tree, part, isCallee ? CALLED : ASSIGN, !isCallee, mut places, mut edits)
+      }
+    case Kind.New:
+      let part = last
+      for (; tree.before(node, part) != 0; part = tree.before(node, part)) bare(tree, part, ASSIGN, true, mut places, mut edits)
+      if (part == last && tree.end(part) < end && !isFollowed(tree.text, end)) edits.push({ start: tree.end(part), end, text: "" })
+    case Kind.Conditional:
+      const chosen = tree.before(node, last)
+      bare(tree, last, ASSIGN, true, mut places, mut edits)
+      bare(tree, chosen, ASSIGN, true, mut places, mut edits)
+      bare(tree, tree.before(node, chosen), EITHER, false, mut places, mut edits)
+    case Kind.Logical: case Kind.Binary:
+      const left = tree.before(node, last)
+      const least = rank(tree, node)
+      const token = tree.flags(node)
+      if (token != Token.Coalesce as u8) {
+        bare(tree, left, token == Token.Power as u8 ? POSTFIX : least, false, mut places, mut edits)
+        const inner = inside(tree, last)
+        const isSame = tree.kind(node) == Kind.Logical && tree.kind(inner) == Kind.Logical && tree.flags(inner) == token
+        bare(tree, last, isSame ? least : least + 1, true, mut places, mut edits)
+      }
+      compare(tree, node, left, last, mut edits)
+    case Kind.Member: bare(tree, tree.before(node, last), CALLED, false, mut places, mut edits)
+    case Kind.Index:
+      const object = tree.before(node, last)
+      bare(tree, object, CALLED, false, mut places, mut edits)
+      const name = nameIn(tree, last)
+      if (name != "" && tree.kind(object) != Kind.Number) edits.push({ start: tree.end(object), end, text: `${tree.has(node, OPTIONAL) ? "?." : "."}${name}` })
+      else bare(tree, last, SEQUENCE, true, mut places, mut edits)
+    case Kind.Property:
+      if (tree.has(node, SHORTHAND)) return
+      if ((tree.flags(node) & 3) == 0) bare(tree, last, ASSIGN, true, mut places, mut edits)
+      const key = tree.before(node, last)
+      const name = tree.has(node, COMPUTED) || key == 0 ? "" : nameIn(tree, key)
+      // This one has a meaning of its own.
+      if (name != "" && name != "__proto__") edits.push({ start: tree.start(key), end: tree.end(key), text: name })
+    case Kind.True: if (!isFollowed(tree.text, end)) edits.push({ start, end, text: "!0" })
+    case Kind.False: if (!isFollowed(tree.text, end)) edits.push({ start, end, text: "!1" })
+    case Kind.Number:
+      const short = shortNumber(tree.source(node))
+      if (short != "" && !isFollowed(tree.text, end)) edits.push({ start, end, text: short })
     default: {}
   }
 }
+
+/// Whether something is done with the value right away, as in `a.b`, `a()` or `a ** b`.
+export function isFollowed(text: string, end: i64): bool {
+  let at = end
+  while (at < text.length && text[at] <= " ") at++
+  return at < text.length && (text[at] == "." || text[at] == "[" || text[at] == "(" || text[at] == "*" || text[at] == "?" || text[at] == "`")
+}
+
+// ---- expressions ----
+
+function rank(tree: Tree, node: i64): i64 {
+  switch (tree.kind(node)) {
+    case Kind.Sequence: return SEQUENCE
+    case Kind.Assign: case Kind.Arrow: case Kind.Yield: return ASSIGN
+    case Kind.Conditional: return CHOICE
+    case Kind.Logical: case Kind.Binary:
+      const token = tree.flags(node)
+      if (token <= Token.Either as u8) return EITHER
+      if (token == Token.Both as u8) return BOTH
+      if (token <= Token.And as u8) return 5 + (token - Token.Or as u8) as i64
+      if (token <= Token.NotSame as u8) return 8
+      if (token <= Token.GreaterEqual as u8 || token > Token.Power as u8) return 9
+      return token <= Token.ShiftRightZero as u8 ? 10 : token <= Token.Minus as u8 ? 11 : token <= Token.Percent as u8 ? 12 : 13
+    case Kind.Unary: case Kind.Await: return PREFIX
+    case Kind.Update: return POSTFIX
+    // These are not what they seem if a dot or a parenthesis follows.
+    case Kind.Chain: case Kind.Number: case Kind.True: case Kind.False: return CALLED - 1
+    case Kind.New: return tree.text[tree.end(node) - 1] == ")" ? CALLED : CALLED - 1
+    default: return CALLED
+  }
+}
+
+/// What stands in parentheses, or the node itself.
+function inside(tree: Tree, node: i64): i64 {
+  let inner = node
+  while (tree.kind(inner) == Kind.Paren) inner--
+  return inner
+}
+
+/// Whether it would mean something else at the start of a statement or behind an arrow.
+function opens(tree: Tree, node: i64, places: Places): bool {
+  const text = tree.text
+  const start = tree.start(node)
+  if (text[start] == "{") return true
+  for (const word of ["function", "class", "let", "async"]) if (start + word.length <= text.length && text.slice(start, start + word.length) == word) return true
+  if (!places.pruned) return false
+  // What remains of something may begin with anything.
+  for (let at = node; at != 0; at = tree.firstPart(at)) if ((places.meanings[at] & QUIET) != 0) return true
+  return false
+}
+
+/// Takes the parentheses around `node` away, if the place needs no more than `least`. It is at the start of a statement
+/// or may be, unless `isInside`.
+function bare(tree: Tree, node: i64, least: i64, isInside: bool, mut places: Places, mut edits: Edit[]) {
+  if (tree.kind(node) != Kind.Paren || (places.meanings[node] & QUIET) != 0) return
+  const inner = inside(tree, node)
+  const isPruned = (places.meanings[inner] & QUIET) != 0
+  if ((isPruned ? ASSIGN : rank(tree, inner)) < least || !isInside && opens(tree, inner, places)) return
+  // `a || (b ?? c)` is a mistake without them.
+  if (least > EITHER - 1 && tree.kind(inner) == Kind.Logical && tree.flags(inner) == Token.Coalesce as u8) return
+  edits.push({ start: tree.start(node), end: tree.start(inner), text: "" })
+  edits.push({ start: tree.end(inner), end: tree.end(node), text: "" })
+  for (let one = inner + 1; one <= node; one++) places.meanings[one] |= QUIET
+  if (tree.kind(inner) == Kind.New) places.meanings[inner] |= QUIET
+}
+
+/// `typeof a === "undefined"` is `typeof a > "u"`: no other type comes behind that letter.
+function compare(tree: Tree, node: i64, left: i64, right: i64, mut edits: Edit[]) {
+  const token = tree.flags(node)
+  if (tree.kind(node) != Kind.Binary || token < Token.Equal as u8 || token > Token.NotSame as u8) return
+  const isMirrored = tree.kind(left) == Kind.String
+  const type = isMirrored ? right : left
+  const value = isMirrored ? left : right
+  if (tree.kind(value) != Kind.String || tree.kind(type) != Kind.Unary || tree.flags(type) != Token.Typeof as u8) return
+  const isEqual = token == Token.Equal as u8 || token == Token.Same as u8
+  if (tree.end(value) - tree.start(value) == 11 && tree.text.slice(tree.start(value) + 1, tree.end(value) - 1) == "undefined") {
+    if (isMirrored) edits.push({ start: tree.start(left), end: tree.start(right), text: isEqual ? "\"u\"<" : "\"u\">" })
+    else edits.push({ start: tree.end(left), end: tree.end(right), text: isEqual ? ">\"u\"" : "<\"u\"" })
+  } else edits.push({ start: tree.end(left), end: tree.start(right), text: isEqual ? "==" : "!=" })
+}
+
+/// What a string says, if that can be a name.
+function nameIn(tree: Tree, node: i64): string {
+  if (tree.kind(node) != Kind.String) return ""
+  const text = tree.text.slice(tree.start(node) + 1, tree.end(node) - 1)
+  if (text == "" || text[0] >= "0" && text[0] <= "9") return ""
+  for (const byte of text.bytes()) if (!((byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$")) return ""
+  return text.clone()
+}
+
+/// `.5` for `0.5` and `1e3` for `1000`. Nothing if it is short already.
+function shortNumber(text: string): string {
+  if (text.length > 2 && text[0] == "0" && text[1] == ".") return text.slice(1, text.length).clone()
+  if (text.length < 4 || text[0] < "1" || text[0] > "9") return ""
+  let zeros = 0
+  for (const byte of text.bytes()) {
+    if (byte < "0" || byte > "9") return ""
+    zeros = byte == "0" ? zeros + 1 : 0
+  }
+  return zeros < 3 ? "" : `${text.slice(0, text.length - zeros)}e${zeros}`
+}
+
+/// `(a) => { return b }` is `a=>b`.
+function arrow(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
+  const body = tree.last(node)
+  const parameter = tree.before(node, body)
+  if (parameter != 0 && tree.before(node, parameter) == 0 && tree.kind(parameter) == Kind.Name) {
+    const from = tree.start(node) + (tree.has(node, ASYNC) ? 5 : 0)
+    if (tree.text.slice(from, tree.start(parameter)).includes("(")) {
+      edits.push({ start: from, end: tree.start(parameter), text: "" })
+      edits.push({ start: tree.end(parameter), end: arrowAfter(tree.text, tree.end(parameter)), text: "" })
+    }
+  }
+  if (!tree.has(node, HAS_BODY)) { bare(tree, body, ASSIGN, false, mut places, mut edits); return }
+  if (!isValue(tree, body, places)) return
+  let first = body
+  while (tree.kind(first) == Kind.Block || tree.kind(first) == Kind.If || tree.kind(first) == Kind.Return || tree.kind(first) == Kind.ExpressionStatement) first = tree.firstPart(first)
+  const isApart = opens(tree, first, places)
+  let writer: Writer = { from: tree.start(body), glue: isApart ? "(" : "" }
+  value(tree, body, mut writer, mut places, mut edits)
+  writer.end(tree.end(body), isApart ? ")" : "", mut edits)
+}
+
+/// Where `=>` begins.
+function arrowAfter(text: string, from: i64): i64 {
+  let at = from
+  while (text[at] != "=" || text[at + 1] != ">") {
+    if (text[at] == "/" && text[at + 1] == "/") at = text.indexOf("\n", at) ?? at + 1
+    else if (text[at] == "/" && text[at + 1] == "*") at = (text.indexOf("*/", at + 2) ?? at) + 2
+    else at++
+  }
+  return at
+}
+
+// ---- statements ----
+
+/// Strings expressions together that stood in statements. Whatever is between two of them goes.
+struct Writer {
+  from: i64
+  glue: string = ""
+
+  mut piece(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
+    if (this.glue != "" || tree.start(node) > this.from) edits.push({ start: this.from, end: tree.start(node), text: this.glue.clone() })
+    // The text in front was written, so it is at no start any more.
+    bare(tree, node, ASSIGN, this.glue != "", mut places, mut edits)
+    this.from = tree.end(node)
+    this.glue = ""
+  }
+  mut end(at: i64, text: string, mut edits: Edit[]) {
+    this.glue += text
+    if (this.glue != "" || at > this.from) edits.push({ start: this.from, end: at, text: this.glue.clone() })
+  }
+}
+
+/// `then` of an `if` without `else`, or 0.
+function thenOf(tree: Tree, node: i64): i64 {
+  if (tree.kind(node) != Kind.If) return 0
+  const last = tree.last(node)
+  return tree.before(node, tree.before(node, last)) == 0 ? last : 0
+}
+
+/// Whether a statement always returns something, and does nothing else that is no expression.
+function isValue(tree: Tree, node: i64, places: Places): bool {
+  if ((places.meanings[node] & QUIET) != 0) return false
+  switch (tree.kind(node)) {
+    case Kind.Return: return tree.last(node) != 0
+    case Kind.If:
+      const last = tree.last(node)
+      return thenOf(tree, node) == 0 && isValue(tree, last, places) && isValue(tree, tree.before(node, last), places)
+    case Kind.Block:
+      let part = tree.last(node)
+      if (part == 0 || !isValue(tree, part, places)) return false
+      part = tree.before(node, part)
+      while (part != 0 && isEarly(tree, part, places)) part = tree.before(node, part)
+      while (part != 0 && isExpression(tree, part, places)) part = tree.before(node, part)
+      return part == 0
+    default: return false
+  }
+}
+
+/// `if (a) return b`
+function isEarly(tree: Tree, node: i64, places: Places): bool {
+  const then = thenOf(tree, node)
+  return then != 0 && (places.meanings[node] & QUIET) == 0 && isValue(tree, then, places)
+}
+
+function isExpression(tree: Tree, node: i64, places: Places): bool {
+  return tree.kind(node) == Kind.ExpressionStatement && (places.meanings[node] & QUIET) == 0 && !tree.has(node, DIRECTIVE)
+}
+
+/// Writes what a statement returns, as `isValue` allows it.
+function value(tree: Tree, node: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]) {
+  places.meanings[node] |= QUIET
+  switch (tree.kind(node)) {
+    case Kind.Return: operand(tree, tree.last(node), ASSIGN, mut writer, mut places, mut edits)
+    case Kind.If:
+      const parts = tree.parts(node)
+      operand(tree, parts[0], EITHER, mut writer, mut places, mut edits)
+      writer.glue += "?"
+      value(tree, parts[1], mut writer, mut places, mut edits)
+      if (parts.length < 3) return
+      writer.glue += ":"
+      value(tree, parts[2], mut writer, mut places, mut edits)
+    default:
+      const parts = tree.parts(node)
+      const isList = tree.kind(parts[0]) == Kind.ExpressionStatement
+      if (isList) writer.glue += "("
+      for (const part of parts) {
+        if (tree.kind(part) == Kind.ExpressionStatement) {
+          places.meanings[part] |= QUIET
+          operand(tree, tree.last(part), ASSIGN, mut writer, mut places, mut edits)
+          writer.glue += ","
+        } else {
+          value(tree, part, mut writer, mut places, mut edits)
+          if (thenOf(tree, part) != 0) writer.glue += ":"
+        }
+      }
+      if (isList) writer.glue += ")"
+  }
+}
+
+function operand(tree: Tree, node: i64, least: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]) {
+  const isLoose = rank(tree, node) < least
+  if (isLoose) writer.glue += "("
+  writer.piece(tree, node, mut places, mut edits)
+  if (isLoose) writer.glue += ")"
+}
+
+/// Statements in a row.
+function statements(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
+  let next = 0
+  let part = tree.last(node)
+  if (part == 0) return
+  // `if (a) return b; return c` is `return a?b:c`.
+  if (tree.kind(part) == Kind.Return && isValue(tree, part, places)) {
+    let first = part
+    while (tree.before(node, first) != 0 && isEarly(tree, tree.before(node, first), places)) first = tree.before(node, first)
+    if (first != part) {
+      let writer: Writer = { from: tree.start(first), glue: "return" }
+      const all: i64[] = []
+      for (let one = part; one != first; one = tree.before(node, one)) all.push(one)
+      all.push(first)
+      while (all.length > 0) {
+        const one = all.pop() ?? 0
+        value(tree, one, mut writer, mut places, mut edits)
+        if (one != part) writer.glue += ":"
+      }
+      writer.end(tree.end(part), STOP, mut edits)
+    }
+  }
+  // `const a = 1; const b = 2` is `const a=1,b=2`.
+  for (; part != 0; part = tree.before(node, part)) {
+    if (next != 0 && tree.kind(part) == Kind.Variables && tree.kind(next) == Kind.Variables && (tree.flags(part) & 7) == (tree.flags(next) & 7) && (tree.flags(part) & 7) <= CONST) {
+      edits.push({ start: tree.end(tree.last(part)), end: tree.start(tree.firstPart(next)), text: "," })
+      places.meanings[part] |= QUIET
+    }
+    if (tree.kind(node) == Kind.Case && tree.has(node, HAS_TEST) && tree.before(node, part) == 0) return
+    next = part
+  }
+}
+
+/// `{ a() }` as the body of something is `a()`, and `{ a(); b() }` is `a(),b()`.
+function unwrap(tree: Tree, node: i64, hasElse: bool, mut places: Places, mut edits: Edit[]) {
+  if (tree.kind(node) != Kind.Block || (places.meanings[node] & QUIET) != 0) return
+  const last = tree.last(node)
+  if (last == 0 || (places.meanings[last] & QUIET) != 0) return
+  let first = last
+  while (tree.before(node, first) != 0) {
+    if (!isExpression(tree, first, places)) return
+    first = tree.before(node, first)
+  }
+  if (first != last && !isExpression(tree, first, places)) return
+  const kind = tree.kind(last)
+  if (kind == Kind.Function || kind == Kind.Class || kind == Kind.Empty || kind == Kind.Variables && (tree.flags(last) & 7) != 0) return
+  if (hasElse && dangles(tree, last, places)) return
+  places.meanings[node] |= QUIET
+  edits.push({ start: tree.start(node), end: tree.start(first), text: "" })
+  for (let part = last; part != first; part = tree.before(node, part)) {
+    const before = tree.before(node, part)
+    edits.push({ start: tree.end(tree.last(before)), end: tree.start(part), text: "," })
+    places.meanings[before] |= QUIET
+  }
+  edits.push({ start: tree.end(last), end: tree.end(node), text: "" })
+}
+
+/// Whether an `else` behind the statement would belong to something in it.
+function dangles(tree: Tree, node: i64, places: Places): bool {
+  let at = node
+  while (true) {
+    if ((places.meanings[at] & QUIET) != 0) return true
+    switch (tree.kind(at)) {
+      case Kind.If: if (thenOf(tree, at) != 0) return true
+      case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.Labeled: case Kind.With: {}
+      case Kind.Block: if (tree.last(at) == 0 || tree.before(at, tree.last(at)) != 0) return false
+      default: return false
+    }
+    at = tree.last(at)
+  }
+}
+
+/// Whether a branch is nothing but expressions.
+function isPlain(tree: Tree, node: i64, places: Places): bool {
+  if (tree.kind(node) != Kind.Block) return isExpression(tree, node, places)
+  if (tree.last(node) == 0 || (places.meanings[node] & QUIET) != 0) return false
+  for (let part = tree.last(node); part != 0; part = tree.before(node, part)) if (!isExpression(tree, part, places)) return false
+  return true
+}
+
+/// Writes a branch that is plain.
+function branch(tree: Tree, node: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]) {
+  places.meanings[node] |= QUIET
+  const parts = tree.kind(node) == Kind.Block ? tree.parts(node) : [node]
+  if (parts.length > 1) writer.glue += "("
+  for (let i = 0; i < parts.length; i++) {
+    places.meanings[parts[i]] |= QUIET
+    if (i > 0) writer.glue += ","
+    operand(tree, tree.last(parts[i]), ASSIGN, mut writer, mut places, mut edits)
+  }
+  if (parts.length > 1) writer.glue += ")"
+}
+
+function choice(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
+  const parts = tree.parts(node)
+  const test = parts[0]
+  const hasElse = parts.length > 2
+  let writer: Writer = { from: tree.start(node) }
+  if (hasElse && isValue(tree, node, places)) {
+    writer.glue = "return"
+    value(tree, node, mut writer, mut places, mut edits)
+    writer.end(tree.end(node), STOP, mut edits)
+    return
+  }
+  const isPlainThen = isPlain(tree, parts[1], places) && !opens(tree, inside(tree, test), places)
+  if (hasElse && isPlainThen && isPlain(tree, parts[2], places)) {
+    operand(tree, test, EITHER, mut writer, mut places, mut edits)
+    writer.glue += "?"
+    branch(tree, parts[1], mut writer, mut places, mut edits)
+    writer.glue += ":"
+    branch(tree, parts[2], mut writer, mut places, mut edits)
+    writer.end(tree.end(node), STOP, mut edits)
+    return
+  }
+  if (!hasElse && isPlainThen && isShort(tree, test, parts[1], mut writer, mut places, mut edits)) {
+    writer.end(tree.end(node), STOP, mut edits)
+    return
+  }
+  bare(tree, test, SEQUENCE, true, mut places, mut edits)
+  unwrap(tree, parts[1], hasElse, mut places, mut edits)
+  if (hasElse) unwrap(tree, parts[2], false, mut places, mut edits)
+}
+
+/// `if (a) b()` is `a&&b()`, and `if (!a) b()` is `a||b()`. False if that needs parentheses.
+function isShort(tree: Tree, test: i64, then: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]): bool {
+  const only = tree.kind(then) == Kind.Block ? tree.last(then) : then
+  if (tree.kind(then) == Kind.Block && tree.before(then, only) != 0) return false
+  const done = inside(tree, tree.last(only))
+  const isNot = tree.kind(test) == Kind.Unary && tree.flags(test) == Token.Bang as u8
+  const left = isNot ? inside(tree, test - 1) : inside(tree, test)
+  const least = isNot ? EITHER : BOTH
+  if ((places.meanings[left] & QUIET) != 0 || (places.meanings[done] & QUIET) != 0) return false
+  if (rank(tree, left) < least || rank(tree, done) < least || isCoalesce(tree, left) || isCoalesce(tree, done) || opens(tree, left, places)) return false
+  for (let one = left + 1; one <= test; one++) places.meanings[one] |= QUIET
+  for (let one = done + 1; one <= then; one++) places.meanings[one] |= QUIET
+  writer.piece(tree, left, mut places, mut edits)
+  writer.glue = isNot ? "||" : "&&"
+  writer.piece(tree, done, mut places, mut edits)
+  return true
+}
+
+function isCoalesce(tree: Tree, node: i64): bool { return tree.kind(node) == Kind.Logical && tree.flags(node) == Token.Coalesce as u8 }

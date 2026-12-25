@@ -2,7 +2,8 @@
 //! spaces and comments. It goes through the text once, along lists that are in the order of the text. Pure.
 
 import { Role } from "./names"
-import { Source, isRead } from "./source"
+import { isFollowed } from "./shrink"
+import { Source } from "./source"
 
 /// What stands for each symbol that all of the module can see, for each request, and for each use of `a.b` with an
 /// `import * as a`.
@@ -21,9 +22,18 @@ struct Printer {
   legal: string = ""
   marks: Mark[] = []
   marked: bool
+  /// The next word is the `const`, `let` or `var` of the statement before, so a comma does.
+  joined: bool = false
 
   mut put(text: string) {
     if (text == "") return
+    if (this.joined) {
+      this.joined = false
+      this.pending = false
+      if (this.out.length > 0) this.out.push(",")
+      this.out.push(text.slice(text[0] == "c" ? 5 : 3, text.length))
+      return
+    }
     if (this.pending && text[0] != "}") this.out.push(";")
     this.pending = false
     if (this.out.length > 0 && !this.glued && isApart(this.out[this.out.length - 1], text[0])) this.out.push(" ")
@@ -46,17 +56,23 @@ struct Printer {
 
 export struct Printed { text: string, legal: string, marks: Mark[] }
 
-/// `slots` are the names of variables inside of functions, or nothing if they keep theirs.
-export function print(text: string, source: Source, isCommon: bool, alive: bool[], words: Words, slots: string[], minify: bool, marked: bool): Printed {
+/// `slots` are the names of variables inside of functions, or nothing if they keep theirs. `opened` and `open` say that the
+/// module before or behind shares its `const` with this one.
+export function print(text: string, source: Source, isCommon: bool, alive: bool[], words: Words, slots: string[], minify: bool, marked: bool, opened: bool, open: bool): Printed {
   let printer: Printer = { marked }
   const { uses } = source.names
   let edit = 0
   let use = 0
   let raw = 0
   let stop = 0
+  let last: u8 = 0
   for (let i = 0; i < source.parts.length; i++) {
     const part = source.parts[i]
     if (!alive[i] || part.gone) continue
+    if (minify) {
+      printer.joined = printer.out == "" ? opened : part.joins != 0 && part.joins == last && printer.pending
+      last = part.joins
+    }
     let at = part.from
     const end = part.to
     while (true) {
@@ -89,7 +105,10 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
         printer.mark(at)
         const own = one.request >= 0 ? words.requests[one.request] : one.symbol >= 0 ? words.symbols.get(one.symbol) ?? "" : one.text
         printer.torn = true
-        printer.word(own, minify)
+        // The end of a statement, see `shrink`.
+        const isEnd = minify && own.endsWith("\n")
+        printer.word(isEnd ? own.slice(0, own.length - 1) : own, minify)
+        if (isEnd) printer.pending = true
         printer.torn = true
         at = one.end
         edit++
@@ -113,7 +132,7 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
       let name = written
       if (symbol < 0) {
         if (isCommon && written == "global") name = "globalThis"
-        else if (minify && one.role == Role.Plain && written == "undefined" && !isRead(text, at)) name = "void 0"
+        else if (minify && one.role == Role.Plain && written == "undefined" && !isFollowed(text, at)) name = "void 0"
       } else if (one.role == Role.Member || one.role == Role.MemberCalled) name = words.members.get(use) ?? written
       else if (source.names.symbols[symbol].slot < 0) name = words.symbols.get(symbol) ?? written
       else if (slots.length > 0 && !source.names.sealed) name = slots[source.names.symbols[symbol].slot]
@@ -127,7 +146,7 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
     }
     if (!minify && printer.out.length > 0) printer.keep("\n")
   }
-  if (printer.pending) printer.out.push(";")
+  if (printer.pending) printer.out.push(open ? "," : ";")
   let { out, legal, marks } = printer
   return { text: out, legal, marks }
 }

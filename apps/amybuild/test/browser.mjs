@@ -59,7 +59,10 @@ process.on('uncaughtException', (error) => {
 const kinds = { html: 'text/html', js: 'text/javascript', css: 'text/css' }
 const builds = [['--no-minify'], []].map((flags, i) => {
   const out = path.join(temporary, `dist${i}`)
-  execFileSync(program, ['build', root, '--out', out, '--page', 'index.html', '--page', 'forms/index.html', '--page', 'typed/index.html', ...flags])
+  execFileSync(program, ['build', root, '--out', out, '--page', 'index.html', '--page', 'forms/index.html', '--page', 'typed/index.html', '--page', 'short/index.html', ...flags])
+  const short = fs.readFileSync(path.join(out, 'short/index.html'), 'utf8').match(/src="\/?(.*?)"/)[1]
+  const run = (from) => execFileSync(process.execPath, ['--input-type=module', '-'], { input: fs.readFileSync(from), encoding: 'utf8' })
+  assert.equal(run(path.join(out, short)), run(file('short/main.js')))
   return http.createServer((request, response) => {
     const name = path.join(out, request.url.endsWith('/') ? `${request.url}index.html` : request.url)
     if (!fs.existsSync(name)) return response.writeHead(404).end()

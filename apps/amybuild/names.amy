@@ -50,6 +50,8 @@ const CALLED: u8 = 16
 /// The variables in the head of a loop, and a statement that has others beside it.
 export const HEAD: u8 = 32
 export const LISTED: u8 = 64
+/// Whoever stands above has written it already, or only a part of it remains.
+export const QUIET: u8 = 128
 
 export struct Places {
   scopes: Scope[] = []
@@ -58,6 +60,8 @@ export struct Places {
   meanings: u8[]
   /// Nodes that declare a name.
   declared: i64[] = []
+  /// Something in it never runs.
+  pruned: bool = false
 
   mut open(node: i64, first: i64, parent: i64, isFunction: bool, isBody: bool = false): i64 {
     this.scopes.push({ node, first, parent, isFunction, isBody })
