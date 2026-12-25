@@ -351,6 +351,9 @@ assert.equal(await status('/../secret.txt'), 404)
 assert.equal(await status('/%2e%2e/secret.txt'), 404)
 assert.equal(await status('/link.txt'), 404)
 assert.equal(await status('/.env'), 404)
+// Whoever wants a page gets the main one, whose router knows the address.
+assert.equal(await status('/people/7', { accept: 'text/html,*/*' }), 200)
+assert.equal(await status('/people/7'), 404)
 assert.equal(await status('/%2eenv'), 404)
 assert.equal(await status('/greet.js', { host: 'evil.example' }), 403)
 

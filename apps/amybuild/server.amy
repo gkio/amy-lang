@@ -160,7 +160,9 @@ function talk(mut connection: Connection, hub: Mutex<Hub>, routes: Route[]) thro
       try listenFor(mut connection, hub, key, target.slice(18, target.length))
       return
     }
-    const page = openPage(connection.root, target) ?? hub.use(state => state.project.get(target))
+    let page = openPage(connection.root, target) ?? hub.use(state => state.project.get(target))
+    // An address that only the router of the page knows.
+    if (page.status == 404 && header(head, "accept").includes("text/html")) page = openPage(connection.root, "/") ?? page
     try answer(mut connection.socket, page.status == 200 ? "200 OK" : "404 Not Found", page.type, page.body, method == "HEAD")
     // From now on, changes of it matter.
     if (page.path != "") hub.use(state => { state.project.prepare(page.path) })

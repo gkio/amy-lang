@@ -171,6 +171,8 @@ Types are only removed, never checked: that is what `tsc --noEmit` is for. What 
 
 What comes next is in [#45](https://github.com/gkio/amy-lang/issues/45).
 
+**Addresses of a router.** Whoever opens `/people/7` while developing gets `index.html`, if there is no such file. On your own server, set up the same for what was built.
+
 **A server behind it.** `dev` can send some paths on to another program on this computer. Settings from the `.env` files can stand in both, and what
 is added there never reaches the page. If the address is an empty setting, nothing is sent on:
 
