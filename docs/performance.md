@@ -47,7 +47,8 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 | Times on a busy computer or in a container | Count instead: allocations, bytes, system calls, `sched_yield`, rounds of loops (`--collect counts`). Counts are the same on each run |
 | A busy Mac moves programs to its slow cores, which need more cycles for the same work | Compare in turns, take the least, look at instructions too |
 | The same machine code, 15 to 20 % slower on x86-64, because loops moved in memory | Compare `amy ir` first. `amy profile compare` says `layout` then |
-| The length of the environment moves the stack: 143 to 208 M cycles for one program | Run with several lengths |
+| The length of the environment moves the stack: 143 to 208 M cycles for one program | Run with several lengths. `amy profile compare` gives each round another one |
+| Fewer instructions, and yet slower, or the other way round: one that waits for memory counts as much as any other | `benchmarks/instructions.py` also estimates cycles, with what misses a cache |
 | Two measurements at once | One at a time on a computer, with a lock if several people or agents work there |
 | `--collect waste` said 1 needless copy where 6.2 GB were copied: a slice is not a "whole copy" | Look at `allocated_bytes` and `copied_bytes` in `--collect memory` too |
 | Peak memory looked the same with one thread, and was 25 MB more with ten | Compare with ten threads and a large input before you believe a gain |
@@ -78,6 +79,22 @@ Ten causes explain nearly all findings. Look for them first.
 
 Each says why, what was decided, what was not taken, and what it costs. The pull request has all measurements.
 
+### AmyBuild plans its chunks with one bit for each module ([#45](https://github.com/gkio/amy-lang/issues/45))
+
+- **Why:** for each `import()`, two tables say which modules it needs and which are there already. With a byte for each module they were the largest memory of a build with thousands of `import()`s, and
+  comparing them the largest part of its time.
+- **Decision:** rows of `u64`. `there & (reach | there)` handles 64 modules at once, as LLVM's `BitVector` does.
+- **Numbers:** 8,000 `import()`s 1,856 → 977 ms and 195 → 84 MiB, 4,000: 485 → 219 ms and 66 → 47 MiB, medians in turns. Below 1,000, and for a real app with 60 chunks, nothing changes. Same files.
+- **Still open:** each `import()` is compared with all others, so the time still grows with the square.
+
+### AmyBuild leaves out what nobody uses, in smaller pieces ([#45](https://github.com/gkio/amy-lang/issues/45))
+
+- **Why:** the largest gap to Vite was not how names are shortened but what was kept at all: three real apps had 22 to 34 % more JavaScript and up to 2.5 times the CSS. Comparing bytes per package through the source
+  maps of both builds named the causes: one `const a = 1, b = 2, …` with hundreds of names, kept for one of them, modules sent on with `import * as z` and `export { z }`, and CSS modules whose names nobody used.
+- **Decision:** each variable of a declaration at the top is a part of its own, `z.a` follows `a` through any number of modules, and a CSS module comes with the first name that is used.
+- **Numbers:** JavaScript 3.6 % smaller to 2.0 % larger than Vite's, CSS 4 % smaller. Time and memory of the builds stay the same, and so do the files of the generated projects.
+- **Still open:** with gzip up to 5 % larger than Vite's.
+
 ### Sass is compiled without a tree of the result ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** compilers for Sass run a sheet into a tree of CSS and print that, since `@media` and nested rules move out of the rule around them. That is one object for each rule and property.
@@ -87,6 +104,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** nested queries are not joined into one, which browsers read just as well.
 - **Numbers:** 550 sheets on one thread, with reading them: 14 ms, grass (Rust) 60, native Dart Sass 262. Without reading 3.2 ms, so that is where any further gain would be.
 - **No gain in time:** exact room for the list of nodes. It saved 5 % of the allocated bytes.
+
+### Sass CLI indexes discovered import paths
+
+- **Why:** Looking up an import scanned the list of every source file seen so far.
+- **Decision:** Keep the ordered file list and index exact paths by file ID. Resolution and evaluation order are unchanged.
+- **Measured:** For a full 4,000-import CLI run, Linux x86-64 took 38.8 to 20.2 ms and Apple Silicon took 198 to 169 ms. Ten alternating samples after two warm-ups. Small controls were noisy; CSS and error output were identical.
 
 ### Equal parts of a key do not cancel each other out ([#81](https://github.com/gkio/amy-lang/pull/81))
 
@@ -160,6 +183,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** `100 Continue` once, if nothing of the body has arrived. Not for HTTP/1.0 and not for a body that is too large, which gets 413 at once.
 - **Numbers:** 1.1 MB 1,006 → 2.3 ms.
 
+### Threads sleep while another one writes the output ([#86](https://github.com/gkio/amy-lang/pull/86))
+
+- **Why:** whoever has the lock of the output can be in the middle of `write`, which lasts until somebody reads. All threads that print, or that write what was printed before they wait, called `sched_yield` in a loop until then.
+- **Decision:** after 100 tries they sleep in the system (`futex`, on macOS `os_sync_wait_on_address`), and whoever lets go wakes one. One that was woken too late is given the output the next time. Otherwise it waited up to 1.9 s next to threads that print all the time.
+- **Before macOS 14.4** they go on trying, since the system has no such function. It is looked up with `dlsym` before the first thread starts. A weak import does not link with an older Xcode.
+- **Not taken:** see "output" in [Tried and dropped](#tried-and-dropped).
+- **Cost:** one line next to threads that print all the time can take 5 times as long in the median, since the thread has to wake up first.
+- **Numbers:** 8 threads and nobody reading for 4 s, Linux: 23 → 0.3 s of processor time, 7.7 million → 8,216 calls of `sched_yield`. 16 M lines from 8 threads that nothing holds up, least of 9 runs on a busy server: 9.7 → 3.8 s.
+
 ### Quiet C functions do not write the output first ([#88](https://github.com/gkio/amy-lang/pull/88))
 
 - **Why:** what is printed is collected, and written before any call of C, since that could print too. One `snprintf` for each line meant one `write` for each line.
@@ -174,6 +206,38 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   worked out when the first fraction is printed.
 - **Not taken:** `-Oz` for all of it, which is no smaller than this but makes loops of the program slow; `String(x)` of the browser for fractions, since every engine would need a check that it writes them as Amy does.
 - **Numbers:** 220 to 170 KB. Scrolling through 10,000 tasks takes 2.3 to 2.6 ms of work for each picture before and after, in turns, at 60 pictures a second.
+
+### An unchanged program starts without being parsed ([#92](https://github.com/gkio/amy-lang/pull/92))
+
+- **Why:** the kept program is named after a hash of its LLVM IR. So `amy run` had to read, parse, check and generate everything, only to find out that nothing had changed.
+- **Decision:** a note next to the program has a hash of the text of each file it was made of. The next start reads these files again and compares. If all are the same, it starts the program.
+  An import names exactly one path, so no new file can take the place of another. The compiler, the folder and the home folder are in the name of the note. Options, `AMY_CLANG`, `LIBRARY_PATH` and libraries of one's own are looked at on each start.
+- **Never an old program:** each doubt ends in compiling as before. Whoever adds a way to find or read files while compiling has to put it into the note, or prevent the note, as `embedText` does.
+- **Not taken:** the times and sizes of source files. It would save reading them, but an edit can keep both.
+- **Cost:** after an edit, the files are read twice. Without `clang`, that is 0.4 % for AmyBuild and 24 % at worst, for 2,000 files with the change in the last one. Programs with embedded files start as slowly as before.
+- **Not noticed, as before:** another `clang` under the same name, and what it finds through `PATH`, `SDKROOT` or `CPATH`.
+- **Numbers:** the second run on an M1 Max, least of 9 to 15 in turns: one line 39.6 → 9.3 M cycles, AmyBuild 345 → 13, 2,000 imports 465 → 136, of which 104 are to open, read and close the files. Allocations of the compiler for AmyBuild,
+  on Linux: 2.5 million → 178.
+
+### A name for a text in a struct is no copy while methods leave the text alone ([#95](https://github.com/gkio/amy-lang/pull/95))
+
+- **Why:** after `const text = this.text`, a call of `this.skip()` borrows all of `this` for changing. That counted as a change of `text` too, so it was copied, in a lexer once for each token.
+- **Decision:** the ownership pass notes such a text as spared and goes on. When all functions are checked, `change.rs` looks in the code of the called ones, and of those that they pass it on to, for something that changes it.
+  Only then is it copied, in the next round of checking. What cannot be looked into (C, functions that are kept, interfaces, methods of arrays) counts as a change.
+- **Only for texts.** An array in the same place is an error either way, so what a function does inside never decides whether its callers compile.
+- **Found in review:** a `mut` method that changes a text through `__address` of a `const` that borrows it. Now such an address counts as a change of everything that the function got as `mut`. A function that writes through the
+  address of what it only got for reading breaks a rule of unsafe code (SPEC).
+- **Numbers:** a lexer over 1 MB, bytes copied: 199.9 GB → 1.05 MB, 190,655 → 4 allocations, the same as without the name.
+
+### A `let` text that only gets shorter borrows ([#101](https://github.com/gkio/amy-lang/pull/101))
+
+- **Why:** a `let` owned its text, so `rest = rest.slice(end, rest.length)` copied all that was left in each round.
+- **Decision:** if a `let` text only ever becomes a part of itself or a literal, it borrows as a `const` does. What it borrows at first has all that it will ever be, so the rules for a `const` are enough. A new text, as in `let rest = read()`, stays
+  whole in a hidden variable until `rest` ends, but only if it gets shorter in a loop and nobody gets it to keep.
+- **Not taken:** fields (`this.rest = this.rest.slice(...)`), and a `rest` that is also extended, passed as `mut` or used in an arrow function. They copy as before. So does what is seen through a raw pointer (`__text`), since
+  nobody can tell how long that lasts.
+- **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
+- **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
 ### Four small ones: bytes at once, lines in sight, and open files
 
@@ -226,6 +290,25 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | 12 bytes with a line break | 1.74 | 0.94 |
 | 1.6 MB without any | 0.05 | 0.06 |
 
+### A large program is compiled in units ([#6](https://github.com/gkio/amy-lang/issues/6))
+
+- **Why:** one `clang` uses one processor. `amy run` of AmyBuild took 17 s after an edit on a busy M1 Max, nearly all of it there.
+- **Decision:** `units.rs` cuts the IR into up to eight modules, and as many `clang` compile them. Small functions are in each unit that calls them, a function with one caller is in
+  the unit of that caller, and a variable that only one unit uses stays its own. Only for `amy run` and programs of 16,000 lines of IR or more.
+- **Not taken:** `llvm-split`, which copies nothing: `jsonfmt` needed 2.8 times the cycles. Without our copies it was 1.4 times. The same number of functions for each unit, the largest first, instead of the
+  order of calls: 3 % more. Sixteen units: no sooner, since one function of AmyBuild has 7,400 lines. Units for `amy build`: its programs run often.
+- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `amy build`. The same processor time, but all at once, and up to eight processes of 40 to 120 MB instead of one of 60 to 260.
+- **Numbers** (empty cache, M1 Max at load 45, the best of 2 in turns): AmyBuild 17.2 → 6.2 s, `usage` 5.3 → 1.2, `amyshrink` 5.7 → 2.4, `calls` 1.8 → 0.8, `jsonfmt` 1.0 → 0.4. `jsonfmt` then needs 0.98 times the cycles, with `--width 80` 1.04 times
+  (41 and 45 runs in turns).
+
+### A long top level calls its functions ([#64](https://github.com/gkio/amy-lang/issues/64))
+
+- **Why:** LLVM builds a function that is called once into its caller, whatever its size. For a program with 1,600 calls at the top level, `main` became one huge function, and the time for that grew faster than its length.
+- **Decision:** from the 65th call on, calls at the top level that are in no loop are marked `noinline`. The top level runs once, so a call costs nothing there. A call with an arrow function is left alone, since that is only fast as a part of its caller.
+- **Cost:** none found. The IR of 86 programs here is the same.
+- **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
+- **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -251,11 +334,7 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 
 | | What | Gain | What to know |
 | --- | --- | --- | --- |
-| [#95](https://github.com/gkio/amy-lang/pull/95) | `const text = this.text` stays a borrow if the methods called next do not change `text` | a lexer over 1 MB copied 200 GB, then 1 MB | A mistake would be a use of freed memory, so a second review is under way |
-| [#101](https://github.com/gkio/amy-lang/pull/101) | a `let` text that only gets shorter borrows | `rest = rest.slice(...)` over 1 MB: 100 GB → 1 MB copied | The same review. Fields (`this.rest = ...`) still copy |
-| [#92](https://github.com/gkio/amy-lang/pull/92) | `amy run` starts an unchanged program without parsing it | AmyBuild 345 → 13 M cycles | Compares contents, never times. Whoever adds a way to find files has to add it there |
 | [#94](https://github.com/gkio/amy-lang/pull/94) | idle connections let go of buffers over 64 KiB, large answers are sent without a copy | 1,000 clients with 1 MB each: 968 → 12 MiB | Many answers at once took up to 23 % more cycles when last measured. 16 KiB as the limit cost 9 % |
-| [#86](https://github.com/gkio/amy-lang/pull/86) | threads sleep while another one writes the output | 8 threads, 4 s without a reader: 23 → 0.3 s of processor time | One line next to threads that print all the time can take 5 times as long. Must keep working before macOS 14.4 |
 | [#98](https://github.com/gkio/amy-lang/pull/98) | an item of a `bool[]` is read as a byte, so loops use SIMD | 10 to 40 times on x86-64 for counting, inverting, comparing and copying | On x86-64 without AVX2, game of life takes 1.6 times as long and `xs.map(x => x > 500)` 1.7 times |
 | [#99](https://github.com/gkio/amy-lang/pull/99) | a cancelled group wakes only what waits in it | next to 16,000 waiting tasks: 1 ms → 0.2 µs | High risk: a mistake is a task that waits for ever |
 
@@ -273,7 +352,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 9 | [Workers of tasks that are over](#9-light-tasks-that-used-grouprun-stay-in-a-list) | 300 times the processor time after a burst | medium to high | code |
 | 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
-| 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | 35 to 40 times slower than `amy test` starts | high | known, #6 |
+| 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [Tools with one thread](#16-tools-with-one-thread) | `amy test` 8 times, `amy tla` 4.5 | medium | code |
@@ -348,9 +427,10 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 
 ### 13. `amy run` after an edit
 
-- **Size:** 1.4 s for `jsonfmt`, 1.8 for `calls`, 4.2 for AmyBuild, nearly all of it one `clang -O3` on one thread. `amy test` compiles the same programs with Amy's own code generator in 0.04 to 0.1 s. This is [#6](https://github.com/gkio/amy-lang/issues/6) and
+- **Size:** 0.4 s for `jsonfmt` and 0.8 for `calls`, since they are [compiled in units](#a-large-program-is-compiled-in-units-6), but still nearly all of it in `clang -O3`. `amy test` compiles the same programs with Amy's own code generator in 0.04 to 0.1 s. This is [#6](https://github.com/gkio/amy-lang/issues/6) and
   [#40](https://github.com/gkio/amy-lang/issues/40).
 - **Idea:** start with Amy's own code at once and build with `-O3` in the background for the next run. That code can be up to 55 times slower, so a long calculation would suffer the first time.
+- **Next idea:** keep the object file of each unit, so that an edit compiles one of them. For that, names and numbers in the IR may not move when something else changes: today `format:448` and the numbers of calls and texts do.
 - **Tried, not enough:** `clang -O1` (3.8 instead of 7.6 s), and ten parts with `llvm-split` (1.1 s, but then `jsonfmt` needed 2.8 times the cycles).
 
 ### 14. One key in a long text shapes all of it
@@ -397,7 +477,7 @@ Do not start again without new facts.
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
-| `clang -O1`, or the program in ten parts, for a faster `amy run` | see [13](#13-amy-run-after-an-edit) |
+| `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |
 | Each `bool` in a struct as a byte | `if (man.active) sum += man.pay` took ten times as long, since LLVM then read the other fields only behind a check |
 | An exact wake-up for the lock of the output | each `print` in a program with threads was 30 % slower. Nobody sleeps longer than 0.1 s instead |
 | `pthread_mutex_t` for the output | a full stack needs that lock in the handler of a signal, where it must not be used |
@@ -405,6 +485,7 @@ Do not start again without new facts.
 | Hear about disks from the kernel (`com.apple.system.kernel.mount`) | it comes 8 ms before macOS has the disk in its list, so the answer was the old one. AppKit's notice comes in time |
 | Let idle connections go of buffers over 16 KiB | 9 % more instructions for uploads of 20 KB. 64 KiB costs nothing there |
 | Aligning all functions and loops to 64 bytes | hides chance, but `sieve` and `sort` are 5 % slower on Intel |
+| [CodSpeed](https://codspeed.io/docs/instruments/index)'s Valgrind, which weighs each instruction by what it costs on a Zen 4, instead of the misses that every Valgrind counts | For 12 programs that became 5 % faster or slower, the estimate was off by 33 % with instructions alone, 19 % with misses and 17 % with weights too, for 3 to 5 times the work of counting instructions, where misses take twice, and one more thing to install. Reading `twitter` became 10 % faster: misses said 13 %, weights said nothing. Wrong guesses at branches improved nothing either |
 | More threads than processors, larger reads, the largest files first, `mmap` | rarely a gain, see `CLAUDE.md` |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.

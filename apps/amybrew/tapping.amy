@@ -371,6 +371,22 @@ export function fromTaps(settings: Settings, names: string[], isCask: bool): str
 /// Trusts something for as long as nobody says otherwise. `kind` is `tap`, `formula` or `cask`.
 export function believe(settings: Settings, kind: string, name: string): bool throws { return try change(settings, KINDS.indexOf(kind) ?? 0, name, true) }
 
+/// Trusts these, as pairs such as `formula` and `user/tap/name`, and nothing else. Returns what that changes, and changes it if `acts`.
+export function trustOnly(settings: Settings, wanted: [string, string][], acts: bool): string[] throws {
+  const lines: string[] = []
+  const all = store(settings)
+  for (const adds of [false, true]) for (let i = 0; i < KINDS.length; i++) {
+    const now = all.textsAt(KEYS[i])
+    const later = wanted.map(pair => pair[0] == KINDS[i] ? small(pair[1]) : "").filter(name => name != "")
+    const names: string[] = []
+    for (const name of adds ? later : now) if (!(adds ? now : later).some(other => other == name) && !names.some(other => other == name)) names.push(name.clone())
+    if (names.length == 0) continue
+    lines.push(`Would ${adds ? "trust" : "untrust"} ${PLURALS[i]}:`)
+    for (const name of names) { lines.push(name.clone()); if (acts) try change(settings, i, name, adds) }
+  }
+  return lines
+}
+
 /// What is trusted of a kind such as `taps` or `formulae`, in small letters.
 export function trusted(settings: Settings, kind: string): string[] { return store(settings).textsAt(KEYS[PLURALS.indexOf(kind) ?? 0]) }
 

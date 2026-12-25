@@ -1,7 +1,7 @@
 // Uses examples/ui/todo.amy as people do, in Chrome without a window, and compares what scene.amy draws there with what this computer
 // draws. No packages.
 //
-//   node browser.mjs <folder of todo> <folder of scene> [<what scene.amy printed here>]
+//   node browser.mjs <folder of todo> <folder of scene> <folder of threads> [<what scene.amy printed here>]
 import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -9,7 +9,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 
-const [todo, scene, here] = process.argv.slice(2)
+const [todo, scene, threads, here] = process.argv.slice(2)
 const chrome = process.env.CHROME ?? [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/usr/bin/google-chrome', '/usr/bin/chromium',
@@ -18,11 +18,13 @@ if (!chrome) { console.log('skipped: no Chrome'); process.exit(0) }
 
 const sleep = (time) => new Promise((resolve) => setTimeout(resolve, time))
 const kinds = { html: 'text/html', js: 'text/javascript', wasm: 'application/wasm' }
-const serve = (folder) => new Promise((resolve) => {
+/// Only with these headers a page may have threads.
+const isolated = { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' }
+const serve = (folder, headers = {}) => new Promise((resolve) => {
   const server = http.createServer((request, response) => {
     const name = path.join(folder, request.url === '/' ? 'index.html' : request.url)
     if (!fs.existsSync(name)) return response.writeHead(404).end()
-    response.writeHead(200, { 'content-type': kinds[name.split('.').pop()] ?? 'text/plain' }).end(fs.readFileSync(name))
+    response.writeHead(200, { ...headers, 'content-type': kinds[name.split('.').pop()] ?? 'text/plain' }).end(fs.readFileSync(name))
   }).listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}/`))
 })
 
@@ -131,6 +133,21 @@ async function soon(what, expected, said = 'not what was expected') {
   await sleep(1000)
   assert.equal(await run('asked'), asked, 'pictures at rest')
   assert.deepEqual(printed, [])
+}
+
+// ---- threads ----
+for (const [headers, button, said] of [
+  [isolated, 'Close', ['6 done at the end']], [isolated, 'Fail', ['error a task fails']],
+  // Without threads, the tasks begin when the window is closed.
+  [{}, 'Close', ['6 done at the end']],
+]) {
+  const { send, run, printed } = await open(await serve(threads, headers))
+  const names = () => run(`[...document.querySelectorAll('[role=button]')].map((each) => each.ariaLabel)`)
+  await soon(names, [`${headers === isolated ? 6 : 0} done, 4 sums`, 'Close', 'Fail'], `nothing opened: ${printed.join('\n')}`)
+  const [x, y] = await run(`(() => { const b = [...document.querySelectorAll('[role=button]')].find((each) => each.ariaLabel === '${button}').getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2] })()`)
+  for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+  await soon(async () => printed.join('').trim().split('\n'), said)
+  await soon(names, [])
 }
 
 // ---- the pictures ----

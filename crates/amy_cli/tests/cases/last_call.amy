@@ -1,0 +1,74 @@
+// A function that calls itself last is a loop in every build, so none of these fills the stack.
+function sum(n: i64, acc: i64): i64 {
+  return n == 0 ? acc : sum(n - 1, acc + n)
+}
+print(sum(1000000, 0))
+//= 500000500000
+
+// The text is freed before the next round.
+function digits(n: i64, acc: i64): i64 {
+  if (n == 0) return acc
+  const text = `${n} is a text that needs memory of its own`
+  return digits(n - 1, acc + text.length)
+}
+print(digits(300000, 0))
+//= 13388895
+
+// All arguments are worked out before a parameter changes.
+function fibonacci(n: i64, a: i64, b: i64): i64 {
+  return n == 0 ? a : fibonacci(n - 1, b, (a + b) % 1000007)
+}
+print(fibonacci(300000, 0, 1))
+//= 493021
+
+// A parameter that owns memory gets a new value, and the old one is freed.
+function grow(n: i64, own words: string[], own last: string): string[] {
+  if (n == 0) return words
+  const next: string[] = [last, `word number ${n} of all of them`]
+  return grow(n - 1, next, `${words.length} words were there before`)
+}
+print(grow(200000, [], "first").join(", "))
+//= 2 words were there before, word number 1 of all of them
+
+// Nothing is returned, and the call is in a branch at the end.
+function fill(mut xs: i64[], n: i64) {
+  if (n > 0) {
+    const label = `${n}`
+    xs.push(label.length)
+    fill(mut xs, n - 1)
+  } else {
+    xs.push(-1)
+  }
+}
+let xs: i64[] = []
+fill(mut xs, 200000)
+print(`${xs.length} ${xs[0]} ${xs[200000]}`)
+//= 200001 6 -1
+
+// An error of the last round leaves the function as always.
+function check(n: i64, limit: i64): i64 {
+  const text = `round ${n} of at most ${limit}`
+  if (n > limit) throw new Error(`${n} is too much`)
+  if (n == 200000) return text.length
+  return try check(n + 1, limit)
+}
+print(try check(0, 200000) catch -1)
+//= 30
+try {
+  print(try check(0, 150000))
+} catch (e) {
+  print(e.message)
+}
+//= 150001 is too much
+
+// What the caller lent can be passed on in parts.
+struct Item { value: i64, next: Item | null }
+function last(item: Item): i64 {
+  const next = item.next
+  if (next == null) return item.value
+  return last(next)
+}
+let list: Item | null = null
+for (let i = 0; i < 100000; i += 1) list = { value: i, next: list }
+if (list != null) print(last(list))
+//= 0

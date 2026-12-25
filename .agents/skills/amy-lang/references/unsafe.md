@@ -22,7 +22,7 @@ export function checksum(text: string): u64 {
 | `extern function abs as magnitude(n: i32): i32` | calls it `magnitude` here; so one function of C can be declared with several types |
 | `extern library "z"`, `extern framework "AudioToolbox"` | only the name; the linker also looks into `LIBRARY_PATH` |
 | `Ptr<T>` | an address, may be `null`; `p[i]` reads and writes it, `p as Ptr<u8>` changes its type |
-| `__address(x)` | the address of a variable, a field or an item. It is good until that moves: not after a `push` |
+| `__address(x)` | the address of a variable, a field or an item. It is good until that moves: not after a `push`. To change something through it, a function needs that as `mut` |
 | `__text(pointer, length)` | borrows memory as text. Add `.clone()` to keep it |
 | `let b: u8[4096] = __uninit()` | an array of a fixed length without zeros in it, for a buffer that is filled at once: 6 instead of 168 cycles for 4 KB. Write each item before you read it; with `--sanitize` they start as 170. Without `__uninit()`, it always starts with zeros |
 

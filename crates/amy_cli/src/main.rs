@@ -308,8 +308,22 @@ fn record(file: &str, args: &[&str], more: bool) -> Result<ExitCode, String> {
 }
 
 fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
-    let compiled = on_big_stack(|| amy_driver::compile(input, mode, &mut Vec::new()))?;
-    let mut program = cache::Programs::new(mode)?.program(&compiled)?;
+    let mut programs = cache::Programs::new(mode)?;
+    let mut program = if let Some(program) = programs.unchanged(input) {
+        // Nothing was compiled, so there is no memory of the compiler that a new process would be rid of.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(program) = program.to_str() {
+            return object::run(&[&[program], args].concat());
+        }
+        programs.command(&program)?
+    } else {
+        let (compiled, contents) = on_big_stack(|| amy_driver::compile_noted(input, mode))?;
+        let program = programs.program(&compiled)?;
+        if let Some(contents) = contents {
+            programs.remember(input, &contents);
+        }
+        program
+    };
     // Returns only if the program cannot take the place of this process.
     let error = program.args(args).exec();
     Err(look::error(&format!("cannot run {}: {error}", program.get_program().display())))

@@ -1,0 +1,15 @@
+// A checked value is borrowed like any other, so nothing can replace it while something uses it.
+struct City { name: string }
+struct User { city: City | null = null }
+function count(user: User): i64 { user.city = null; return 1 }
+function rename(user: User): string { user.city = null; return "Rome" }
+function show(city: City, n: i64) { print(city.name + n) }
+function two(a: User, b: User) { b.city = null; if (a.city != null) print(a.city.name) }
+function f(user: User) { if (user.city != null) show(user.city, count(user)) }
+function g(user: User) { if (user.city != null) user.city.name = rename(user) }
+f({}); g({})
+const user: User = {}
+two(user, user)
+//! 8: cannot change `user` here
+//! 9: cannot change `user` here
+//! 12: cannot change `user` here

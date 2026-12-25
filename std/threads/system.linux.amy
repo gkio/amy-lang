@@ -12,6 +12,9 @@ extern function madvise(memory: Ptr<u8>, size: i64, what: i32): i32;
 
 struct Time { seconds: i64, nanoseconds: i64 }
 
+/// What threads that wait for the output sleep with is always there.
+export function findSleep() {}
+
 /// Like `pthread_cond_wait`, for at most so many nanoseconds. By the time of day, as the function of the system wants it:
 /// if somebody sets that clock, this takes longer or shorter once.
 export function waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64) {

@@ -7,23 +7,27 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Modules that need something a page does not have.
 const NOT_ON_WEB: [&str; 6] = ["audio", "bench", "fs", "http", "net", "terminal"];
 /// Cases about something else that is not there.
-const OTHERS: [(&str, &str); 12] = [
+const OTHERS: [(&str, &str); 8] = [
     ("call_wishes", "calls C"),
     ("clock", "calls C"),
     ("extern_structs", "calls C"),
     ("foreign", "calls C"),
-    ("channel_events", "needs tasks that take turns"),
     ("error_deep", "needs more stack than browsers give"),
-    ("group_left_first", "needs tasks at the same time"),
-    ("group_limit", "needs tasks that take turns"),
-    ("mutex", "needs tasks that take turns"),
-    ("panic_for_c_parallel", "needs threads"),
-    ("panic_for_c_thread", "needs threads"),
+    ("panic_for_c_parallel", "calls C"),
+    ("panic_for_c_thread", "calls C"),
     ("panic_ui_outside", "needs a window"),
 ];
 
+/// In these, a task waits for one that its thread began earlier, unless each has a thread. A page that may not have any runs them otherwise.
+const NEED_THREADS: [&str; 3] = ["channel_events", "group_left_first", "group_limit"];
+
 fn amy(args: &[&str], file: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_amy")).args(args).arg(file).stdin(Stdio::null()).output().unwrap()
+    run(args, file, 4)
+}
+
+/// With so many threads, however many processors there are.
+fn run(args: &[&str], file: &Path, threads: usize) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_amy")).env("AMY_WORKERS", threads.to_string()).args(args).arg(file).stdin(Stdio::null()).output().unwrap()
 }
 
 /// Whether this computer can make such programs and run them.
@@ -34,8 +38,17 @@ fn can_run() -> bool {
 
 fn check(path: &Path) -> Result<(), String> {
     let source = std::fs::read_to_string(path).unwrap();
+    check_with(path, &source, 4)?;
+    let tasks = ["\"tasks\"", "\"shared\"", "parallelMap"].iter().any(|part| source.contains(part));
+    if !tasks || NEED_THREADS.contains(&path.file_stem().unwrap().to_str().unwrap()) {
+        return Ok(());
+    }
+    check_with(path, &source, 1).map_err(|e| format!("with one thread: {e}"))
+}
+
+fn check_with(path: &Path, source: &str, threads: usize) -> Result<(), String> {
     let expected = |tag| source.lines().filter_map(move |line| line.trim_start().strip_prefix(tag));
-    let output = amy(&["run", "--wasm"], path);
+    let output = run(&["run", "--wasm"], path, threads);
     let (printed, said) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     if !printed.lines().eq(expected("//= ")) {
         return Err(format!("printed:\n{printed}{said}"));
@@ -105,7 +118,7 @@ fn windows_in_a_browser() {
     let made = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let mut browser = Command::new("node");
     browser.arg(tests.join("browser.mjs"));
-    for (name, file) in [("todo", tests.join("../../../../examples/ui/todo.amy")), ("scene", tests.join("scene.amy"))] {
+    for (name, file) in [("todo", tests.join("../../../../examples/ui/todo.amy")), ("scene", tests.join("scene.amy")), ("threads", tests.join("threads.amy"))] {
         let folder = made.join(format!("web-{name}"));
         let output = Command::new(env!("CARGO_BIN_EXE_amy")).args(["build", "--wasm"]).arg(file).arg("-o").arg(&folder).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

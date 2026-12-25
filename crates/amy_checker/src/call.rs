@@ -92,6 +92,7 @@ impl Checker<'_> {
                     }
                     if self.holds_function(&base, name) {
                         let function = self.field(base, name, at)?;
+                        let function = self.known_field(function, None)?;
                         return self.call_value(function, written(args), span);
                     }
                     if self.members_have(base.ty, name, at)? {

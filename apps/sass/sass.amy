@@ -11,6 +11,8 @@ if (words.length != 1) {
   quit(2)
 }
 const paths = [words[0].clone()]
+const ids = new Map<string, i64>()
+ids.set(paths[0], 0)
 const files: SassFile[] = []
 for (let i = 0; i < paths.length; i++) {
   let text = ""
@@ -26,7 +28,7 @@ for (let i = 0; i < paths.length; i++) {
     for (const name of namesOf(need.spec)) {
       const path = `${folder}${name}`
       if (!exists(path)) continue
-      target = paths.indexOf(path) ?? paths.length
+      target = ids.getOrInsert(path, paths.length)
       if (target == paths.length) paths.push(path)
       break
     }

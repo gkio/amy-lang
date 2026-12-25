@@ -1,0 +1,86 @@
+//! While a page is developed, sends requests for some paths on to other servers, as if they stood on this one. What the page
+//! must not know, such as a key, is added here.
+
+import { Socket, connectTo } from "net"
+
+/// `from` is the start of a path, and `to` what stands there instead on the other server. `headers` win over those of the page.
+export struct Route { from: string, address: string, port: i64, to: string, headers: string[] = [] }
+
+/// Each of `proxies` is `/api/=http://127.0.0.1:4300/v1/`, and each of `headers` `/api/=Name: value`. `fill` puts in the settings.
+/// One without an address is none: its setting is empty.
+export function routesOf(proxies: string[], headers: string[], fill: (text: string) => string): Route[] throws {
+  const routes: Route[] = []
+  for (const proxy of proxies) {
+    const equals = proxy.indexOf("=")
+    if (equals == null || !proxy.startsWith("/")) throw new Error(`--proxy ${proxy}: write it as /api/=http://127.0.0.1:4300/`)
+    const url = fill(proxy.slice(equals + 1, proxy.length))
+    if (!url.includes("://")) continue
+    // ponytail: names of other computers and HTTPS need a resolver and TLS, which Amy does not have
+    if (!url.startsWith("http://")) throw new Error(`--proxy ${proxy}: only http:// is supported`)
+    const slash = url.indexOf("/", 7) ?? url.length
+    const place = url.slice(7, slash)
+    const colon = place.indexOf(":") ?? place.length
+    const name = place.slice(0, colon)
+    const port = colon == place.length ? 80 : parseInt(place.slice(colon + 1, place.length)) ?? 0
+    if (port < 1 || port > 65535 || name != "localhost" && !name.split(".").every(part => parseInt(part) != null)) {
+      throw new Error(`--proxy ${proxy}: only localhost or an address such as 127.0.0.1:4300 is supported`)
+    }
+    routes.push({ from: proxy.slice(0, equals).clone(), address: name == "localhost" ? "127.0.0.1" : name.clone(), port, to: slash == url.length ? "/" : url.slice(slash, url.length).clone() })
+  }
+  for (const header of headers) {
+    const equals = header.indexOf("=") ?? 0
+    const from = header.slice(0, equals)
+    if (!proxies.some(proxy => proxy.startsWith(`${from}=`)) || !header.slice(equals, header.length).includes(":")) {
+      throw new Error(`--proxy-header ${from}: write it as /api/=Name: value, with a path that --proxy has`)
+    }
+    const line = fill(header.slice(equals + 1, header.length)).replaceAll("\r", "").replaceAll("\n", "")
+    for (mut route of routes) if (route.from == from) route.headers.push(line.clone())
+  }
+  return routes
+}
+
+/// What the other server gets for a request. `head` has its first line and its headers, each with its end. Pure.
+export function asked(route: Route, head: string): string {
+  const lines = head.split("\r\n")
+  const words = lines[0].split(" ")
+  let out = `${words[0]} ${route.to}${words[1].slice(route.from.length, words[1].length)} HTTP/1.1\r\nHost: ${route.address}:${route.port}\r\nConnection: close\r\n`
+  for (const line of route.headers) out.push(`${line}\r\n`)
+  for (let i = 1; i < lines.length; i++) {
+    const name = lines[i].slice(0, lines[i].indexOf(":") ?? 0)
+    if (name == "" || isName(name, "host") || isName(name, "connection") || isName(name, "upgrade")) continue
+    if (!route.headers.some(line => isName(line.slice(0, line.indexOf(":") ?? 0), name))) out.push(`${lines[i]}\r\n`)
+  }
+  return `${out}\r\n`
+}
+
+/// Sends a request on, and back what the other server says until it is done. `body` is what has come of the `length` bytes
+/// behind the head.
+export function forward(mut socket: Socket, route: Route, head: string, body: string, length: i64) throws {
+  let other = try connectTo(route.port, route.address)
+  try other.write(asked(route, head))
+  let sent = body.length < length ? body.length : length
+  try other.write(body.slice(0, sent))
+  let part = ""
+  while (sent < length) {
+    part.clear()
+    const count = try socket.read(mut part)
+    if (count == 0) return
+    try other.write(part)
+    sent += count
+  }
+  // Nobody can be told of a mistake in the middle of an answer. It only ends.
+  try {
+    while (true) {
+      part.clear()
+      if (try other.read(mut part) == 0) return
+      try socket.write(part)
+    }
+  } catch (gone) {}
+}
+
+/// Headers mean the same in capitals.
+export function isName(a: string, b: string): bool {
+  if (a.length != b.length) return false
+  for (let i = 0; i < a.length; i++) if ((a[i] | 32) != (b[i] | 32)) return false
+  return true
+}

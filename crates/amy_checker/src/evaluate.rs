@@ -283,8 +283,8 @@ impl Checker<'_> {
         }
         match &self.instances[id].state {
             State::Done(function) => {
-                let Function { params, ret, locals, code, fails } = &**function;
-                Ok(Code::Amy(Rc::new(Function { params: params.clone(), ret: *ret, locals: locals.clone(), code: code.clone(), fails: *fails })))
+                let Function { params, ret, locals, code, fails, repeats } = &**function;
+                Ok(Code::Amy(Rc::new(Function { params: params.clone(), ret: *ret, locals: locals.clone(), code: code.clone(), fails: *fails, repeats: *repeats })))
             }
             // It is being checked, and got here by using what is made with it.
             State::InProgress => stop(span, format!("`{}` uses a constant that is made with it", self.instances[id].name)),
@@ -570,6 +570,7 @@ impl Checker<'_> {
             // An error ends all of this where it is made, so nothing here ever gets one.
             K::Check(value, _, _) | K::Catch(value, _) => self.run_code(m, value)?,
             K::Throw(_) => unreachable!("only follows an error"),
+            K::Again => unreachable!("`again.rs` comes later"),
             K::Code(..) | K::ForC(..) | K::Keep(..) => return later(e.span, KEPT),
             K::Constant(_) => unreachable!("the checker replaces it"),
         })
