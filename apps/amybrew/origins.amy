@@ -4,7 +4,7 @@ import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Json, parseJson, pretty } from "./json"
 import { Answer, arrow, refusal } from "./answer"
-import { Words, flagsOf, kindsOf, withKinds } from "./words"
+import { Words, flagsOf, kindsOf, unknownFlag, withKinds } from "./words"
 import { Group, Look, Shade, counted } from "./look"
 import { Tap, Trust, caskNames, fileOf, formulaNames, headOf, isTrusted, notTrusted, remoteOf, taps } from "./taps"
 import { find, git, tapName, trusted } from "./tapping"
@@ -19,7 +19,7 @@ import { placeInCore, signedFile } from "./core"
 import { curl } from "./mirrors"
 import { sha256OfText } from "./verify"
 import { measure, partsOf } from "./keg"
-import { ask, become, isExecutable, isFolder, makeFolders, nameOf, ownPath, readFirstLine } from "./unix"
+import { ask, become, isExecutable, isFolder, makeFolders, nameOf, ownPath, readFirstLine, unixTime } from "./unix"
 import { capitals, small } from "./spelling"
 
 // ---- Taps ----
@@ -164,12 +164,11 @@ function tapAsJson(settings: Settings, name: string): Json throws {
 /// `tap-new`: a tap of your own, with a git repository.
 export function newTap(settings: Settings, words: Words): Answer throws {
   let branch = "main"
-  let hasGit = true
-  for (const flag of words.flags) {
-    if (flag.startsWith("--branch=")) branch = flag.slice(9, flag.length).clone()
-    else if (flag == "--no-git") hasGit = false
-    else throw new Error(`AmyBrew has no flag ${flag} for tap-new. All about this command: amybrew help tap-new`, "USAGE")
-  }
+  const flags = words.flags.filter(flag => !flag.startsWith("--branch="))
+  for (const flag of words.flags) if (flag.startsWith("--branch=")) branch = flag.slice(9, flag.length).clone()
+  for (const flag of flags) if (flag != "--no-git" && flag != "--github-packages") throw unknownFlag("tap-new", flag)
+  const hasGit = !flags.some(flag => flag == "--no-git")
+  const publishes = flags.some(flag => flag == "--github-packages")
   if (words.names.length != 1) throw new Error("This command requires exactly 1 tap argument.", "USAGE")
   const name = try tapName(words.names[0])
   if (name.startsWith("homebrew/")) throw new Error(`Invalid tap name '${name}'`, "USAGE")
@@ -180,25 +179,57 @@ export function newTap(settings: Settings, words: Words): Answer throws {
   const own = name.split("/").map(part => part.length == 0 ? "" : `${capitals(part.slice(0, 1))}${part.slice(1, part.length)}`)
   try writeFile(`${path}/README.md`, `# ${own[0]} ${own[1]}
 
-## How do I install these packages?
+## How do I install packages?
 
-\`amybrew install ${name}/<package>\`, or \`brew install ${name}/<package>\`
+\`brew install ${name}/<package>\`
 
-In a \`Brewfile\`:
+You can also run \`brew tap ${name}\` and then install by name.
+If a formula and a cask share a name, use \`brew install --cask\` to select the cask.
+
+Or, in a \`brew bundle\` \`Brewfile\`:
 
 \`\`\`ruby
 tap "${name}"
 brew "<formula>"
 cask "<cask>"
 \`\`\`
+
+## Documentation
+
+\`brew help\`, \`man brew\` or check [Homebrew's documentation](https://docs.brew.sh).
 `)
+  try makeFolders(`${path}/.github/workflows`)
+  try writeFile(`${path}/.github/dependabot.yml`, "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: \"/\"\n    schedule:\n      interval: weekly\n    groups:\n      github-actions:\n        patterns:\n          - \"*\"\n")
+  for (const file of ["tests.yml", "publish.yml", "autobump.yml"]) try writeFile(`${path}/.github/workflows/${file}`, try workflow(settings, file, branch, publishes ? `https://ghcr.io/v2/${name.split("/")[0]}/${name.split("/")[1]}` : ""))
   if (hasGit) for (const words of [["init", "--quiet", `--initial-branch=${branch}`], ["add", "--all"], ["commit", "--quiet", "-m", `Create ${name} tap`]]) {
     const all = ["-C", path]
     for (const word of words) all.push(word)
     let said = ""
     if (try ask(git(all), mut said, "") != 0) throw new Error(`git could not ${words[0]} in ${path}`, "GIT")
   }
-  return { out: `${arrow(`Created ${name}`)}${path}\nFormulae go into the folder Formula and casks into Casks. Brew also adds workflows for GitHub, which AmyBrew does not.\n` }
+  return { out: `${arrow(`Created ${name}`)}${path}\n\nWhen a cask-only pull request passes CI, you can merge it directly.\nFor formula changes, you can publish the built bottles once CI passes.\nTo do so, run \`brew pr-pull\` locally or run the \`brew pr-pull\`\nworkflow with the pull request number and, optionally, the pull\nrequest's expected head commit SHA.\n` }
+}
+
+/// A workflow for GitHub, made from Homebrew's template. `packages` is where bottles go, or "" for a release of the tap.
+function workflow(settings: Settings, file: string, branch: string, packages: string): string throws {
+  const here = `${settings.repository}/.github/workflows/tap-new-${file}`
+  const text = exists(here) ? try readFile(here) : try pageAt(`https://raw.githubusercontent.com/Homebrew/brew/HEAD/.github/workflows/tap-new-${file}`)
+  if (text == "") throw new Error("Homebrew's templates for GitHub could not be loaded", "NET")
+  // Not all taps at the same time.
+  const time = unixTime() / 7
+  const [hour, minute] = [time % 24, time / 24 % 12 * 5]
+  let all = text.replaceAll("name: tap-new tests template", "name: brew test-bot").replaceAll("name: tap-new publish template", "name: brew pr-pull").replaceAll("name: tap-new autobump template", "name: brew bump")
+  if (file == "tests.yml") all = all.replaceAll("on:\n  workflow_dispatch:\n", `on:\n  push:\n    branches:\n      - ${branch}\n  pull_request:\n`)
+  all = all.replaceAll("this will be changed later and randomised by brew tap-new", `Every day at ${hour}:${minute} UTC`).replaceAll("\"1 1 1 1 1\"", `${minute} ${hour} * * *`)
+  all = all.replaceAll("    if: github.repository == ''\n", "").replaceAll("TAP_NEW_BRANCH", branch).replaceAll("TAP_NEW_ROOT_URL_ARGUMENT", packages == "" ? "" : ` --root-url=${packages}`)
+  const lines: string[] = []
+  let skips = false
+  for (const line of all.split("\n")) {
+    if (line.endsWith("# tap-new-github-packages-start")) skips = packages == ""
+    else if (line.endsWith("# tap-new-github-packages-end")) skips = false
+    else if (!skips) lines.push(line)
+  }
+  return lines.join("\n")
 }
 
 // ---- The files of packages ----

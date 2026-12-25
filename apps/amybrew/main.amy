@@ -3,7 +3,7 @@ import { args, quit } from "process"
 import { writeOutput } from "fs"
 import { openMore, entryAt, folderOf, isTerminal, nameOf, Kind } from "./unix"
 import { Settings, everySystem, readSettings, settingsFor, settingsOf } from "./settings"
-import { Answer, REFUSED, refusal } from "./answer"
+import { Answer, arrow, REFUSED, refusal } from "./answer"
 import { Packages } from "./packages"
 import { hasOwnTap, taps } from "./taps"
 import { endTrust, fromTaps, invite, listTaps, moveTap, tap, trust, untapAll, untrust, warningOfTaps } from "./tapping"
@@ -12,7 +12,8 @@ import { files, filtered, fullNames, names, pinned, place, unbrewed, versions, v
 import { foldersIn } from "./cellar"
 import { Field, namesOf, search, searchDescriptions } from "./search"
 import { Loading, Platform, cachePaths, load } from "./loading"
-import { VERSION, browse, config, doctor, encoded, shellenv } from "./about"
+import { VERSION, browse, config, encoded, shellenv } from "./about"
+import { doctor } from "./health"
 import { help, isChange, isCommand, listCommands, whyNot } from "./help"
 import { uninstall } from "./uninstall"
 import { install, reinstall } from "./install"
@@ -38,7 +39,7 @@ import { extra } from "./extras"
 import { addedCommand, addedCommands, runAdded } from "./running"
 import { linkTap } from "./switches"
 import { linkAll, markAsked, pin, postinstall, unlinkAll, unpin } from "./keeping"
-import { autoremove, cleanup, prunePrefix } from "./cleanup"
+import { autoremove, cleanup, isDue, prunePrefix } from "./cleanup"
 import { Wish, services } from "./services"
 import { recover } from "./work"
 import { actAsTool } from "./compiler"
@@ -259,8 +260,10 @@ function question(settings: Settings, words: Words): Answer | null throws {
       return {}
     }
     case "doctor": case "dr": {
-      try flagsOf(words, [])
-      return try doctor(settings, try packagesWith(settings, mut words.names, Meant.There))
+      const on = try flagsOf(words, ["--list-checks", "--json", "--audit-debug", "-D"])
+      const names = words.names.map(name => name)
+      words.names = []
+      return try doctor(settings, try packagesWith(settings, mut words.names, Meant.There), names, { lists: on[0], json: on[1], times: on[2] || on[3], says: settings.verbose })
     }
     case "services": return try servicesFor(settings, words)
     case "bundle": return try bundleFor(settings, words)
@@ -368,7 +371,7 @@ function change(settings: Settings, words: Words): Answer throws {
   if (done != null) return done
   const kinds = try kindsOf(words)
   switch (words.command) {
-    case "install": case "reinstall": case "upgrade": return try installFor(settings, { command: words.command.clone(), flags: words.flags.map(flag => flag), names: words.names.map(name => name) } as Words)
+    case "install": case "reinstall": case "upgrade": return try thenTidy(settings, words, try installFor(settings, { command: words.command.clone(), flags: words.flags.map(flag => flag), names: words.names.map(name => name) } as Words))
     case "uninstall": case "remove": case "rm": case "zap": return try uninstallFor(settings, words)
     case "update": {
       // It always looks whether there is something new, and has nothing to skip.
@@ -386,9 +389,9 @@ function change(settings: Settings, words: Words): Answer throws {
       return try load(try platformsFor(settings, words, mut how, ["--force", "-f", "--deps", "--verbose", "-v", "--retry", "--test", "--force-bottle", "--build-bottle", "--all-platforms"]), how, kinds.formulae, kinds.casks)
     }
     case "link": case "ln": {
-      const given = try withKinds(words, ["--dry-run", "-n", "--force", "-f", "--overwrite"])
+      const given = try withKinds(words, ["--dry-run", "-n", "--force", "-f", "--overwrite", "--HEAD"])
       const list = try packagesWith(settings, mut words.names, Meant.There)
-      return try linkAll(settings, list, words.names, { dry: given[0] || given[1], force: given[2] || given[3], overwrite: given[4] })
+      return try linkAll(settings, list, words.names, { dry: given[0] || given[1], force: given[2] || given[3], overwrite: given[4], head: given[5] })
     }
     case "unlink": {
       const given = try withKinds(words, ["--dry-run", "-n"])
@@ -435,6 +438,21 @@ function change(settings: Settings, words: Words): Answer throws {
     }
   }
   throw refusal(`AmyBrew has no command ${words.command}`)
+}
+
+/// Cleans up everything once in 30 days, after something was installed.
+function thenTidy(settings: Settings, words: Words, own answer: Answer): Answer throws {
+  if (!isDue(settings)) return answer
+  const dry = words.flags.some(flag => flag == "--dry-run" || flag == "-n")
+  const says = dry ? "Would run `brew cleanup` which has not been run in the last 30 days" : "`brew cleanup` has not been run in the last 30 days, running now..."
+  if (answer.errors != "") printError(answer.errors.trim())
+  // What the user has to know about the packages comes last.
+  const at = answer.out.indexOf("==> Caveats\n") ?? answer.out.length
+  const notes = answer.out.slice(at, answer.out.length)
+  try writeOutput(`${answer.out.slice(0, at)}${arrow(says)}${settings.hints ? "To skip automatic cleanup, set `HOMEBREW_NO_INSTALL_CLEANUP=1`.\nHide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).\n" : ""}`)
+  if (dry) return { out: notes, status: answer.status }
+  const tidied = try cleanup(settings, try packagesWith(settings, mut words.names, Meant.There), [], {})
+  return { out: `${tidied.out}${notes}`, errors: tidied.errors, status: answer.status }
 }
 
 function uninstallFor(settings: Settings, words: Words): Answer throws {

@@ -56,7 +56,8 @@ export function extra(settings: Settings, mut words: Words): Answer | null throw
     }
     case "cat": case "formula": case "edit": case "log": {
       if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
-      if (words.command != "log") try withKinds(words, [])
+      const prints = words.command == "edit" && words.flags.some(flag => flag == "--print-path")
+      if (words.command != "log") try withKinds(words, words.command == "edit" ? ["--print-path"] : [])
       const list = try packagesWith(settings, mut words.names, Meant.Offered)
       let answer: Answer = {}
       const targets = try meant(list, words, mut answer)
@@ -64,7 +65,7 @@ export function extra(settings: Settings, mut words: Words): Answer | null throw
       if (words.command == "cat") return try show(settings, list, targets)
       if (words.command == "log") return try history(settings, list, targets, words)
       const files = try filesOf(settings, list, targets)
-      if (words.command == "formula") return { out: files.map(path => `${path}\n`).join("") }
+      if (words.command == "formula" || prints) return { out: files.map(path => `${path}\n`).join("") }
       try edit(files)
       return {}
     }

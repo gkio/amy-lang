@@ -72,6 +72,12 @@ list --poured-from-bottle -t
 missing --hide=oniguruma
 missing --hide oniguruma,lua jq
 cleanup --prune-prefix --dry-run
+doctor check_homebrew_prefix check_missing_deps check_user_path_1 check_user_path_2 check_user_path_3 check_deprecated_disabled check_deleted_formula check_brew_path
+doctor --json check_homebrew_prefix check_for_unlinked_but_not_keg_only check_for_broken_symlinks check_untrusted_taps
+doctor check_access_directories check_tmpdir check_xcode_up_to_date check_clt_up_to_date check_for_stray_dylibs check_for_stray_headers check_for_iconv check_for_gettext
+doctor check_nothing
+link --HEAD jq
+trust --command
 upgrade --ask
 which-formula rg convert
 which-formula nothinglikethisatall
@@ -342,6 +348,7 @@ def check(line):
     theirs = (theirs[0], re.sub(r"==> Downloading https://raw\.githubusercontent\.com/Homebrew/.*\n", "", theirs[1]), theirs[2])
     theirs = (theirs[0], theirs[1], re.sub(r"Please do not file Homebrew issues.*?discussions\n", "", theirs[2], flags=re.S))
     # Brew notes this time in UTC, and then reads it as if it were local.
+    theirs = (theirs[0], re.sub(r"Please do not file Homebrew issues.*?discussions\n", "", theirs[1], flags=re.S), theirs[2])
     out, said = [re.sub(r'"installed_time": \d+', "", text) for text in (out, theirs[1])]
     # In the order in which the disk has them.
     if line.startswith("cleanup"):

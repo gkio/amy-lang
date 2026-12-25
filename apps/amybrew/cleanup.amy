@@ -10,7 +10,7 @@ import { caskVersion, foldersIn, isKnown, racks } from "./cellar"
 import { isOutdated, thereOf } from "./plan"
 import { comparePackages, isHead } from "./version"
 import { survey, neededByCasks, unneeded } from "./installed"
-import { FIXED, FOLDERS, forgetLibraries, lockFormulae, measure, partsOf, readableSize, weigh } from "./keg"
+import { FIXED, FOLDERS, forgetGone, forgetLibraries, lockFormulae, measure, partsOf, readableSize, weigh } from "./keg"
 import { cleanWork, workFolder } from "./work"
 import { removeKeg } from "./uninstall"
 import { Kind, entryAt, environment, isLink, linkTarget, removeEmptyFolder, removeFile, removeTree, renamePath, resolved, targetAt, touch, unixTime } from "./unix"
@@ -37,7 +37,7 @@ export function cleanup(settings: Settings, packages: Packages, names: string[],
   if (names.length == 0) {
     oldLogs(settings, broom, mut dirt)
     brokenLinks(settings, broom.dry, mut dirt)
-    if (!broom.dry) try writeFile(`${settings.cache}/.cleaned`, "")
+    if (!broom.dry) { forgetGone(settings); try writeFile(`${settings.cache}/.cleaned`, "") }
   }
   if (!broom.dry) cleanWork(work)
   if (settings.terminal) {

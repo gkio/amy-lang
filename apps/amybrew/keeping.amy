@@ -8,7 +8,7 @@ import { Answer, arrow, sentence } from "./answer"
 import { Target } from "./needs"
 import { formulaOf } from "./formula"
 import { thereOf } from "./plan"
-import { comparePackages } from "./version"
+import { comparePackages, isHead } from "./version"
 import { caskVersion, foldersIn, receipt, LINKED, PINNED } from "./cellar"
 import { putFirst } from "./shell"
 import { finish, placeSettings } from "./steps"
@@ -25,13 +25,18 @@ function newestOf(settings: Settings, name: string): string {
 
 function notHere(settings: Settings, name: string): Error { return new Error(`No such keg: ${settings.cellar}/${name}`, "MISSING") }
 
-export struct Force { dry: bool = false, force: bool = false, overwrite: bool = false }
+export struct Force { dry: bool = false, force: bool = false, overwrite: bool = false, head: bool = false }
 
 export function linkAll(settings: Settings, packages: Packages, names: string[], how: Force): Answer throws {
   let answer: Answer = {}
   for (const name of names) {
-    const version = newestOf(settings, name)
+    let version = newestOf(settings, name)
     if (version == "") throw notHere(settings, name)
+    if (how.head) {
+      const heads = thereOf(settings, name).versions.filter(one => isHead(one))
+      version = heads.length == 0 ? "" : heads[0].clone()
+      if (version == "") { answer.errors += `Warning: No HEAD keg installed for ${name}\nTo install, run:\n  brew install --HEAD ${name}\n`; continue }
+    }
     const keg = `${settings.cellar}/${name}/${version}`
     const formula = packages.hasFormula(name) ? try formulaOf(packages, name) : null
     const reasons = formula == null ? [] : formula.entry.textsAt("keg_only_args")
@@ -39,7 +44,7 @@ export function linkAll(settings: Settings, packages: Packages, names: string[],
     const kegOnly = reasons.length > 0 && !versioned
     if (thereOf(settings, name).linked != "") {
       answer.errors += `Warning: Already linked: ${keg}\n`
-      answer.out += `To relink, run:\n  brew unlink ${name} && brew link ${kegOnly ? "--force " : ""}${name}\n`
+      answer.out += `To relink, run:\n  brew unlink ${name} && brew link ${how.head ? "--HEAD " : ""}${kegOnly ? "--force " : ""}${name}\n`
       continue
     }
     const parts = try partsOf(keg)

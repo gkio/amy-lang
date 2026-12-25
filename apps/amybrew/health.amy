@@ -1,0 +1,456 @@
+//! `doctor`: looks for what often goes wrong. Each check has the name and the words that it has in brew.
+import { readFolder } from "fs"
+import { now } from "clock"
+import { Json, pretty } from "./json"
+import { Settings, logsFolder } from "./settings"
+import { Packages } from "./packages"
+import { Answer, arrow } from "./answer"
+import { caskVersion, foldersIn, isFromCore, receipt, tapOf } from "./cellar"
+import { isDeprecated, isDisabled } from "./state"
+import { missing } from "./relations"
+import { formulaOf } from "./formula"
+import { thereOf } from "./plan"
+import { compareVersions } from "./version"
+import { propertiesOf } from "./mac"
+import { FOLDERS } from "./keg"
+import { putFirst } from "./shell"
+import { caskNames, formulaNames, taps } from "./taps"
+import { warningOfTaps } from "./tapping"
+import { textList } from "./values"
+import { sdkFor } from "./compiler"
+import { timed } from "./look"
+import { capitals, small } from "./spelling"
+import { Kind, ask, entryAt, environment, isFolder, isWritable, realPath, targetAt, today } from "./unix"
+
+/// What a check has found. `text` ends as brew's texts do: with a line break if an empty line comes before the advice.
+struct Trouble { text: string, tier: i64 = 1, advice: string = "", commands: string[] = [], affects: string[] = [], links: string[] = [] }
+
+/// The checks, in the order in which they run. The last two take the longest.
+const CHECKS = [
+  "check_access_directories", "check_brew_path", "check_cask_corrupt_dirs", "check_cask_deprecated_disabled", "check_cask_staging_location", "check_clt_minimum_version", "check_clt_up_to_date",
+  "check_deleted_formula", "check_deprecated_disabled", "check_deprecated_official_taps", "check_exist_directories", "check_filesystem_case_sensitive", "check_for_duplicate_casks", "check_for_duplicate_formulae",
+  "check_for_emudhra_certificates", "check_for_gettext", "check_for_git", "check_for_iconv", "check_for_installed_developer_tools", "check_for_multiple_volumes", "check_for_non_prefixed_coreutils",
+  "check_for_non_prefixed_findutils", "check_for_other_frameworks", "check_for_pydistutils_cfg_in_home", "check_for_stray_dylibs", "check_for_stray_headers", "check_for_stray_las", "check_for_stray_pcs",
+  "check_for_stray_static_libs", "check_for_symlinked_cellar", "check_for_unlinked_but_not_keg_only", "check_for_unnecessary_cask_tap", "check_for_unnecessary_core_tap", "check_for_unsupported_macos",
+  "check_git_newline_settings", "check_homebrew_prefix", "check_if_supported_sdk_available", "check_multiple_cellars", "check_pkgconf_macos_sdk_mismatch", "check_tmpdir", "check_tmpdir_sticky_bit", "check_untrusted_taps",
+  "check_user_path_1", "check_user_path_2", "check_user_path_3", "check_xcode_license_approved", "check_xcode_minimum_version", "check_xcode_prefix", "check_xcode_prefix_exists", "check_xcode_select_path", "check_xcode_up_to_date",
+  "check_for_broken_symlinks", "check_missing_deps",
+]
+
+export struct Doctor { json: bool = false, lists: bool = false, quiet: bool = false, times: bool = false, says: bool = false }
+
+export function doctor(settings: Settings, packages: Packages, names: string[], how: Doctor): Answer throws {
+  if (how.lists) { const all = CHECKS.map(name => name); all.sort(); return { out: `${all.join("\n")}\n` } }
+  let answer: Answer = {}
+  const found: Trouble[] = []
+  const room = roomOf()
+  const hasCasks = foldersIn(settings.caskroom).length > 0
+  const all = names.length > 0 ? names.map(name => name) : CHECKS.filter(name => hasCasks || !name.startsWith("check_cask_"))
+  for (const name of all) {
+    if (!CHECKS.some(other => other == name)) { answer.errors += `Error: Unknown check '${name}'. Run \`brew doctor --list-checks\` to see available checks.\n`; answer.status = 1; continue }
+    if (how.says) answer.errors += arrow(`Checking ${name}`)
+    const before = found.length
+    const began = now()
+    try check(settings, packages, room, name, found)
+    if (how.times) answer.errors += `${name}: ${timed(now() - began)}\n`
+    if (found.length == before || how.json) continue
+    if (before == 0 && !how.quiet) answer.errors += "These warnings help maintainers debug issues.\nIf Homebrew is working, you can ignore them.\n"
+    for (let i = before; i < found.length; i++) answer.errors += `${i == before ? "\nWarning: " : ""}${`${found[i].text}\n${adviceOf(found[i]).trim()}`.trimEnd()}\n`
+  }
+  let tier = 1
+  for (const one of found) if (one.tier > tier) tier = one.tier
+  if (found.length > 0) answer.status = 1
+  if (how.json) {
+    const all = Json.object()
+    all.set("tier", Json.number(tier))
+    all.set("findings", Json.list())
+    for (const one of found) all.items[1].items.push(described(one))
+    answer.out = `${pretty(all)}\n`
+  } else if (!how.quiet) {
+    if (answer.status == 0) answer.out = "Your system is ready to brew.\n"
+    else answer.out = tier == 1 ? "\n" : `This is a Tier ${tier} configuration:\n  https://docs.brew.sh/Support-Tiers#tier-${tier}\n`
+  }
+  if (settings.terminal) answer.errors = answer.errors.replaceAll("`brew ", "`amybrew ").replaceAll("  brew ", "  amybrew ")
+  return answer
+}
+
+function adviceOf(one: Trouble): string {
+  return one.advice != "" || one.commands.length == 0 ? one.advice : `You can solve this by running:\n  ${one.commands.join("\n  ")}`
+}
+
+function described(one: Trouble): Json {
+  const all = Json.object()
+  all.set("text", Json.of(one.text))
+  all.set("tier", Json.number(one.tier))
+  all.set("affects", textList(one.affects))
+  all.set("links", textList(one.links))
+  if (one.advice == "" && one.commands.length == 0) all.set("remediation", Json.nothing())
+  else {
+    const way = Json.object()
+    way.set("commands", textList(one.commands))
+    way.set("text", Json.of(one.advice))
+    all.set("remediation", way)
+  }
+  return all
+}
+
+function lined(text: string, all: string[]): string { return `${text}\n${all.map(one => `  ${one}\n`).join("")}` }
+
+// ---- What the checks look at ----
+
+const TOOLS = "/Library/Developer/CommandLineTools"
+
+/// The tools of Apple for making programs. Versions are "" where there is nothing.
+struct Room { paths: string[], developer: string, xcode: string, xcodeVersion: string, toolsVersion: string }
+
+function roomOf(): Room {
+  let developer = ""
+  try { ask(["/usr/bin/xcode-select", "--print-path"], mut developer) } catch (e) { }
+  developer = developer.trim().clone()
+  const own = developer != "" && developer != TOOLS && isFolder(developer)
+  const xcode = own ? developer.clone() : isFolder("/Applications/Xcode.app") ? "/Applications/Xcode.app/Contents/Developer" : ""
+  const version = xcode == "" ? "" : propertiesOf(`${xcode.slice(0, xcode.length - 10)}/version.plist`, ["CFBundleShortVersionString"])[0].clone()
+  let tools = ""
+  if (hasTools()) for (const folder of ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]) if (tools == "") tools = propertiesOf(`${folder}/com.apple.pkg.CLTools_Executables.plist`, ["PackageVersion"])[0].clone()
+  const paths: string[] = []
+  for (const path of (environment("PATH") ?? "").split(":")) if (path != "" && !paths.some(other => other == path)) paths.push(path)
+  return { paths, developer, xcode, xcodeVersion: version, toolsVersion: tools }
+}
+
+function hasTools(): bool { return entryAt(`${TOOLS}/usr/bin/clang`).kind != Kind.None }
+
+/// The oldest and the newest version of Xcode for a version of macOS, and the newest Command Line Tools and their clang.
+function versionsFor(system: i64): string[] {
+  switch (system) {
+    case 27: return ["27.0", "27.0", "27.0", "2100.3.34.2"]
+    case 26: return ["26.0", "27.0", "26.6", "2100.1.1.101"]
+    case 15: return ["16.0", "26.3", "16.4", "1700.0.13.5"]
+    case 14: return ["15.0", "16.2", "16.2", "1600.0.26.6"]
+    case 13: return ["14.1", "15.2", "15.1", "1500.1.0.2.5"]
+    case 12: return ["13.1", "14.2", "14.2", "1400.0.29.202"]
+    case 11: return ["12.2", "13.2.1", "13.2", "1300.0.29.30"]
+    default: return [`${system}.0`, `${system}.0`, `${system}.0`, ""]
+  }
+}
+
+function againTools(system: i64): string {
+  return `Update them from Software Update in ${system > 12 ? "System Settings" : "System Preferences"}.\n\nIf that doesn't show you any updates, run:\n  sudo rm -rf ${TOOLS}\n  sudo xcode-select --install\n\nAlternatively, manually download them from:\n  https://developer.apple.com/download/all/.\nYou should download the Command Line Tools for Xcode ${versionsFor(system)[2]}.\n`
+}
+
+function pathAdvice(folder: string): string { return `Consider setting your PATH for example like so:\n  ${putFirst(folder)}\n` }
+
+function owner(commands: string[]): string { return `If you own this installation, run:\n  ${commands.join("\n  ")}\nFor a managed installation, contact your administrator.\n` }
+
+function user(): string { return environment("USER") ?? "$(whoami)" }
+
+/// Files that somebody has put into `/usr/local`, where compilers look too. `known` are those that are fine, with one `*`.
+function stray(found: Trouble[], folder: string, end: string, what: string, known: string[]) {
+  const all: string[] = []
+  collect(folder, "", end, end == ".h", all)
+  const files: string[] = []
+  for (const path of all) {
+    if (known.some(one => fits(path, one))) continue
+    const shown = `${folder}/${path.includes("/") ? `${path.split("/")[0]}/*` : path}`
+    if (!files.some(other => other == shown)) files.push(shown)
+  }
+  files.sort()
+  if (files.length > 0) found.push({ text: lined(`Files in ${folder} may affect Homebrew builds. If a build fails,\ncheck which software installed these files before moving or removing them.\n\nUnexpected ${what}:`, files) })
+}
+
+function collect(root: string, folder: string, end: string, deep: bool, found: string[]): void {
+  try {
+    for (const entry of readFolder(folder == "" ? root : `${root}/${folder}`)) {
+      const path = folder == "" ? entry.name : `${folder}/${entry.name}`
+      const kind = entryAt(`${root}/${path}`).kind
+      if (kind == Kind.File && path.endsWith(end)) found.push(path.clone())
+      else if (kind == Kind.Folder && deep) collect(root, path, end, deep, found)
+    }
+  } catch (e) { }
+}
+
+function fits(name: string, pattern: string): bool {
+  const at = pattern.indexOf("*")
+  if (at == null) return name == pattern
+  return name.length >= pattern.length - 1 && name.startsWith(pattern.slice(0, at)) && name.endsWith(pattern.slice(at + 1, pattern.length))
+}
+
+/// Links in a folder that lead to nothing. Links to other folders are not followed.
+function findBroken(folder: string, found: string[]): void {
+  try {
+    for (const entry of readFolder(folder)) {
+      const path = `${folder}/${entry.name}`
+      const kind = entryAt(path).kind
+      if (kind == Kind.Link && targetAt(path).kind == Kind.None) found.push(path)
+      else if (kind == Kind.Folder) findBroken(path, found)
+    }
+  } catch (e) { }
+}
+
+/// Files with these names in the prefix and in `/usr/local`.
+function around(settings: Settings, names: string[]): string[] {
+  const found: string[] = []
+  for (const root of [settings.prefix, "/usr/local"]) for (const name of names) if (targetAt(`${root}/${name}`).kind != Kind.None && !found.some(other => other == `${root}/${name}`)) found.push(`${root}/${name}`)
+  return found
+}
+
+/// Packages of other taps that have the name of one of Homebrew's own.
+function doubled(settings: Settings, packages: Packages, isCask: bool, found: Trouble[]) throws {
+  const names: string[] = []
+  const idle: string[] = []
+  const used = foldersIn(isCask ? settings.caskroom : settings.cellar).filter(name => isCask ? caskVersion(settings, name) != "" : true).map(name => isCask ? "" : tapOf(receiptOf(settings, name)))
+  for (const tap of taps(settings)) {
+    if (tap.name.startsWith("homebrew/")) continue
+    const same = (isCask ? caskNames(tap) : formulaNames(tap)).filter(name => isCask ? packages.aboutCask(name) != null : packages.aboutFormula(name) != null)
+    for (const name of same) names.push(`${tap.name}/${name}`)
+    if (same.length > 0 && !used.some(other => other == tap.name)) idle.push(tap.name.clone())
+  }
+  if (names.length == 0) return
+  names.sort()
+  idle.sort()
+  const what = isCask ? "casks" : "formulae"
+  const commands = idle.length == 0 ? [] as string[] : [`brew untap ${idle.join(" ")}`]
+  found.push({
+    text: lined(`The following ${what} have the same name as core ${what}:`, names),
+    advice: idle.length == 0 ? "Their taps are in use, so you must use these full names throughout Homebrew." : lined("Some of these can be resolved with:", commands), commands,
+  })
+}
+
+function receiptOf(settings: Settings, name: string): Json {
+  const there = thereOf(settings, name)
+  if (there.versions.length == 0) return Json.object()
+  try { return receipt(settings, name, there.used != "" ? there.used : there.versions[0]) } catch (e) { return Json.object() }
+}
+
+// ---- The checks ----
+
+function check(settings: Settings, packages: Packages, room: Room, name: string, found: Trouble[]) throws {
+  const prefix = settings.prefix
+  const day = today()
+  const limits = versionsFor(settings.system)
+  switch (name) {
+    case "check_access_directories": {
+      const folders = FOLDERS.map(folder => `${prefix}/${folder}`)
+      for (const folder of ["etc/bash_completion.d", "lib/pkgconfig", "share/aclocal", "share/doc", "share/info", "share/locale", "share/man", "share/man/man1", "share/zsh", "share/zsh/site-functions", "var/log", "opt"]) if (!folders.some(other => other == `${prefix}/${folder}`)) folders.push(`${prefix}/${folder}`)
+      for (const folder of [settings.cache, settings.cellar, `${prefix}/var/homebrew/locks`, logsFolder()]) folders.push(folder.clone())
+      const closed = folders.filter(folder => isFolder(folder) && !isWritable(folder))
+      closed.sort()
+      if (closed.length == 0) return
+      const commands = [`sudo chown -R ${user()} ${closed.join(" ")}`, `chmod u+w ${closed.join(" ")}`]
+      found.push({ text: lined("Homebrew cannot write to the following directories:", closed), advice: owner(commands), commands })
+    }
+    case "check_exist_directories": {
+      if (isWritable(prefix)) return
+      const gone = FOLDERS.map(folder => `${prefix}/${folder}`).filter(folder => !isFolder(folder))
+      if (!isFolder(settings.cellar)) gone.push(settings.cellar.clone())
+      if (gone.length == 0) return
+      const commands = [`sudo mkdir -p ${gone.join(" ")}`, `sudo chown -R ${user()} ${gone.join(" ")}`]
+      found.push({ text: lined("The following directories do not exist:", gone), advice: owner(commands), commands })
+    }
+    case "check_brew_path": {
+      const first = room.paths.find(path => targetAt(`${path}/brew`).kind == Kind.File)
+      if (first == null) return
+      const [other, own] = [targetAt(`${first}/brew`), targetAt(settings.brew)]
+      if (own.kind == Kind.None || other.inode == own.inode) return
+      found.push({ text: `Another \`brew\` shadows this Homebrew installation in your PATH:\n  ${first}/brew\n\nThis may be a helper, wrapper or another Homebrew installation.\n`, advice: pathAdvice(`${prefix}/bin`), commands: [putFirst(`${prefix}/bin`)] })
+    }
+    case "check_user_path_1": {
+      const system = room.paths.findIndex(path => path == "/usr/bin")
+      const own = room.paths.findIndex(path => path == `${prefix}/bin`)
+      if (system == null || own != null && own < system) return
+      const same: string[] = []
+      try { for (const entry of readFolder(`${prefix}/bin`)) if (targetAt(`/usr/bin/${entry.name}`).kind != Kind.None) same.push(entry.name) } catch (e) { }
+      same.sort()
+      if (same.length > 0) found.push({ text: lined(`/usr/bin occurs before ${prefix}/bin in your PATH.\nThis means that system-provided programs will be used instead of those\nprovided by Homebrew.\n\nThe following tools exist at both paths:`, same), advice: pathAdvice(`${prefix}/bin`), commands: [putFirst(`${prefix}/bin`)] })
+    }
+    case "check_user_path_2": if (!room.paths.some(path => path == `${prefix}/bin`)) found.push({ text: "Homebrew's \"bin\" was not found in your PATH.\n", advice: pathAdvice(`${prefix}/bin`), commands: [putFirst(`${prefix}/bin`)] })
+    case "check_user_path_3": {
+      if (room.paths.some(path => path == `${prefix}/sbin`) || !isFolder(`${prefix}/sbin`)) return
+      if ((try readFolder(`${prefix}/sbin`)).every(entry => entry.name == ".keepme")) return
+      found.push({ text: `Homebrew's "sbin" was not found in your PATH but you have installed\nformulae that put executables in ${prefix}/sbin.\n`, advice: pathAdvice(`${prefix}/sbin`), commands: [putFirst(`${prefix}/sbin`)] })
+    }
+    case "check_for_symlinked_cellar": if (entryAt(settings.cellar).kind == Kind.Link) found.push({ text: `Symlinked Cellars can cause problems.\nYour Homebrew Cellar is a symlink: ${settings.cellar}\n                which resolves to: ${realPath(settings.cellar) ?? ""}\n\nThe recommended Homebrew installations are either:\n(A) Have Cellar be a real directory inside of your \`$HOMEBREW_PREFIX\`\n(B) Symlink "bin/brew" into your prefix, but don't symlink "Cellar".\n\nOlder installations of Homebrew may have created a symlinked Cellar, but this can\ncause problems when two formulae install to locations that are mapped on top of each\nother during the linking step.\n` })
+    case "check_multiple_cellars": {
+      const [one, other] = [`${prefix}/Cellar`, `${settings.repository}/Cellar`]
+      if (one != other && isFolder(one) && isFolder(other) && targetAt(one).inode != targetAt(other).inode) found.push({ text: `Homebrew found two Cellars.\nThis installation uses ${settings.cellar}.\nThe other Cellar is at ${settings.cellar == one ? other : one}.\n`, advice: "Check both directories for installed software before moving or deleting files." })
+    }
+    case "check_homebrew_prefix": if (prefix != "/opt/homebrew") found.push({ text: "Your Homebrew's prefix is not /opt/homebrew.\n\nSome of Homebrew's bottles (binary packages) cannot be used with this prefix.\n", tier: 3, advice: "Consider uninstalling Homebrew and reinstalling into the default prefix." })
+    case "check_for_unsupported_macos": if (settings.system < 15) found.push({ text: `You are using macOS ${settings.system}.\nWe (and Apple) do not provide support for this old version.\n`, tier: 3, advice: "Homebrew no longer builds bottles for this configuration.\nConsider MacPorts, which provides binary packages for this macOS version:\n  https://www.macports.org\n" })
+    case "check_tmpdir": { const folder = environment("TMPDIR"); if (folder != null && !isFolder(folder)) found.push({ text: `TMPDIR "${folder}" doesn't exist.\n` }) }
+    case "check_tmpdir_sticky_bit": {
+      const mode = targetAt(settings.temporary).mode
+      if ((mode & 0o777) != 0o777 || (mode & 0o1000) != 0) return
+      const commands = [`sudo chmod +t ${settings.temporary}`]
+      found.push({ text: `${settings.temporary} is world-writable but does not have the sticky bit set.\n`, advice: lined("To set it, run the following command:", commands), commands })
+    }
+    case "check_filesystem_case_sensitive": {
+      const open = [prefix, settings.repository, settings.cellar, settings.temporary].filter(path => isFolder(path) && !(isFolder(capitals(path)) && isFolder(small(path))))
+      if (open.length == 0) return
+      const volumes: string[] = []
+      for (const path of open) { const one = volumeOf(path); if (!volumes.some(other => other == one)) volumes.push(one) }
+      found.push({ text: `The filesystem on ${volumes.join(",")} appears to be case-sensitive.\nThe default macOS filesystem is case-insensitive. Please report any apparent problems.\n` })
+    }
+    case "check_for_multiple_volumes": if (isFolder(settings.cellar) && volumeOf(settings.cellar) != volumeOf(settings.temporary)) found.push({ text: "Your Cellar and TEMP directories are on different volumes.\n\nmacOS won't move relative symlinks across volumes unless the target file already\nexists. Formulae known to be affected by this are Git and Narwhal.\n", tier: 2, advice: "You should set the `$HOMEBREW_TEMP` environment variable to a suitable\ndirectory on the same volume as your Cellar.\n" })
+    case "check_for_broken_symlinks": {
+      const broken: string[] = []
+      for (const folder of FOLDERS) findBroken(`${prefix}/${folder}`, broken)
+      if (broken.length > 0) found.push({ text: lined("Broken symlinks were found:", broken), advice: "Remove them with `brew cleanup`\n", commands: ["brew cleanup"] })
+    }
+    // ---- What is installed ----
+    case "check_missing_deps": {
+      const all = (try missing(settings, packages, [], [], true))
+      if (all.out == "") return
+      const lines = all.errors.split("\n")
+      const line = lines.find(line => line.startsWith("  brew install")) ?? ""
+      const commands = [line.trim().clone()]
+      found.push({ text: lined("Some installed formulae or casks are missing dependencies:", all.out.trim().split("\n")), advice: lined("You should `brew install` the missing dependencies:", commands), commands })
+    }
+    case "check_deprecated_disabled": {
+      const old = foldersIn(settings.cellar).filter(one => { const about = packages.aboutFormula(one); return about != null && (isDisabled(about, day) || isDeprecated(about, day)) })
+      old.sort()
+      if (old.length > 0) found.push({ text: "Some installed formulae are deprecated or disabled.", affects: old.map(one => one), advice: lined("You should find replacements for the following formulae:", old) })
+    }
+    case "check_cask_deprecated_disabled": {
+      const old = foldersIn(settings.caskroom).filter(one => { const about = packages.aboutCask(one); return about != null && caskVersion(settings, one) != "" && (isDisabled(about, day) || isDeprecated(about, day)) })
+      old.sort()
+      if (old.length > 0) found.push({ text: "Some installed casks are deprecated or disabled.", affects: old.map(one => one), advice: lined("You should find replacements for the following casks:", old) })
+    }
+    case "check_deleted_formula": {
+      const gone = foldersIn(settings.cellar).filter(one => packages.aboutFormula(one) == null && packages.target("formula_renames", one) == "" && isFromCore(settings, one))
+      gone.sort()
+      if (gone.length > 0) found.push({ text: "Some installed kegs have no formulae.\nYou should find replacements for the following formulae.\n", affects: gone.map(one => one), advice: lined("Deleted from homebrew/core:", gone) })
+    }
+    case "check_for_unlinked_but_not_keg_only": {
+      const loose: string[] = []
+      for (const one of foldersIn(settings.cellar)) {
+        const there = thereOf(settings, one)
+        if (there.linked == "" && there.versions.length > 0 && packages.hasFormula(one) && !(try formulaOf(packages, one)).entry.has("keg_only_args")) loose.push(one.clone())
+      }
+      loose.sort()
+      if (loose.length > 0) found.push({ text: "Some kegs in your Cellar are not linked.\nFormulae that depend on them may fail to build or run.\n", affects: loose.map(one => one), advice: lined("Run `brew link` on these:", loose), commands: loose.map(one => `brew link ${one}`) })
+    }
+    case "check_cask_corrupt_dirs": {
+      const bad = foldersIn(settings.caskroom).filter(token => !token.startsWith(".") && caskVersion(settings, token) == "")
+      bad.sort()
+      if (bad.length == 0) return
+      const commands = bad.map(token => `brew reinstall --cask --force ${token}`)
+      found.push({ text: lined(`Some directories in the Caskroom do not have valid metadata.\nThe following ${bad.length == 1 ? "cask" : "casks"} cannot be upgraded as-is:`, bad.map(token => `${settings.caskroom}/${token}`)), advice: lined("To fix this, run:", commands), commands })
+    }
+    case "check_cask_staging_location": {
+      if (!isFolder(settings.caskroom) || isWritable(settings.caskroom)) return
+      const commands = [`sudo chown -R ${user()} ${settings.caskroom}`]
+      found.push({ text: `Homebrew cannot write to the staging directory ${settings.caskroom}.`, advice: owner(commands), commands })
+    }
+    // ---- Taps ----
+    case "check_untrusted_taps": { const text = warningOfTaps(settings); if (text != "") found.push({ text: text.startsWith("Warning: ") ? text.slice(9, text.length) : text, links: ["https://docs.brew.sh/Tap-Trust"] }) }
+    case "check_for_duplicate_formulae": try doubled(settings, packages, false, found)
+    case "check_for_duplicate_casks": try doubled(settings, packages, true, found)
+    case "check_deprecated_official_taps": {
+      const old: string[] = []
+      for (const tap of taps(settings)) if (OLD_TAPS.split(" ").some(one => tap.name == `homebrew/${one}`)) old.push(`Homebrew/homebrew-${tap.name.slice(9, tap.name.length)}`)
+      if (old.length > 0) found.push({ text: lined("You have the following deprecated, official taps tapped:", old), advice: "Untap them with `brew untap`.\n", commands: ["brew untap"] })
+    }
+    case "check_for_unnecessary_core_tap": case "check_for_unnecessary_cask_tap": {
+      const isCore = name.endsWith("core_tap")
+      const tap = isCore ? "homebrew/core" : "homebrew/cask"
+      if (environment("HOMEBREW_DEVELOPER") != null || environment("HOMEBREW_NO_INSTALL_FROM_API") != null || !taps(settings).some(one => one.name == tap)) return
+      const commands = [`brew untap ${tap}`]
+      found.push({ text: `You have an unnecessary local ${isCore ? "Core" : "Cask"} tap.\nThis can cause problems installing up-to-date ${isCore ? "formulae" : "casks"}.\n`, advice: lined("Please remove it by running:", commands), commands })
+    }
+    // ---- Tools for making programs ----
+    case "check_for_git": if (!hasTools() && room.xcode == "" && !room.paths.some(path => path != "/usr/bin" && targetAt(`${path}/git`).kind == Kind.File)) found.push({ text: "Git could not be found in your PATH.\nHomebrew uses Git for several internal functions and some formulae use Git\ncheckouts instead of stable tarballs.\n", advice: "You may want to install Git:\n  brew install git\n", commands: ["brew install git"] })
+    case "check_git_newline_settings": {
+      if (!hasTools() && room.xcode == "") return
+      let value = ""
+      if (try ask(["/usr/bin/git", "config", "--global", "--get", "core.autocrlf"], mut value) != 0 || value.trim() != "true") return
+      const commands = ["git config --global core.autocrlf input"]
+      found.push({ text: "Suspicious Git newline settings found.\n\nThe detected Git newline settings will cause checkout problems:\n  core.autocrlf = true\n", advice: lined("If you are not routinely dealing with Windows-based projects,\nconsider removing these by running:", commands), commands })
+    }
+    case "check_for_installed_developer_tools": if (!hasTools() && room.xcode == "") found.push({ text: "No developer tools installed.\n", advice: "Install the Command Line Tools:\n  xcode-select --install\n" })
+    case "check_xcode_minimum_version": if (room.xcodeVersion != "" && compareVersions(room.xcodeVersion, limits[0]) < 0) found.push({ text: `Xcode ${room.xcodeVersion} at ${room.xcode.slice(0, room.xcode.length - 19)} is below the minimum supported version.\n`, advice: `Update to Xcode ${limits[1]} or delete the old version.\nXcode can be updated from the App Store.\n` })
+    case "check_xcode_up_to_date": if (room.xcodeVersion != "" && compareVersions(room.xcodeVersion, limits[0]) >= 0 && compareVersions(room.xcodeVersion, limits[1]) < 0) found.push({ text: `A newer Xcode release is available. You have Xcode ${room.xcodeVersion}.`, tier: 2, advice: `Update to Xcode ${limits[1]} or delete the old version.\n\nXcode can be updated from the App Store.\n` })
+    case "check_clt_minimum_version": if (room.toolsVersion != "" && compareVersions(room.toolsVersion, limits[0]) < 0) found.push({ text: "Your Command Line Tools are below the minimum supported version.\n", advice: againTools(settings.system) })
+    case "check_clt_up_to_date": {
+      if (room.toolsVersion == "" || limits[3] == "" || compareVersions(room.toolsVersion, limits[0]) < 0 || compareVersions(room.toolsVersion.split(".").filter((_, i) => i < 3).join("."), limits[2]) > 0) return
+      let said = ""
+      try ask([`${TOOLS}/usr/bin/clang`, "--version"], mut said)
+      const at = said.indexOf("clang-")
+      if (at == null) return
+      const version = said.slice(at + 6, said.length).split(")")[0]
+      if (compareVersions(version, limits[3]) < 0) found.push({ text: "A newer Command Line Tools release is available.", tier: 2, advice: againTools(settings.system) })
+    }
+    case "check_if_supported_sdk_available": {
+      if (!hasTools() && room.xcode == "" || isFolder(sdkFor(settings.system, !hasTools()))) return
+      const what = hasTools() ? "Command Line Tools (CLT)" : "Xcode"
+      found.push({ text: `Your ${what} does not support macOS ${settings.system}.\nIt is either outdated or was modified.\n`, advice: `Please update your ${what} or delete it if no updates are available.\n${hasTools() ? againTools(settings.system) : "Xcode can be updated from the App Store.\n"}` })
+    }
+    case "check_xcode_prefix": if (room.xcode.includes(" ")) found.push({ text: "Xcode is installed to a directory with a space in the name.\nThis will cause some formulae to fail to build.\n" })
+    case "check_xcode_prefix_exists": if (room.xcode != "" && !isFolder(room.xcode)) found.push({ text: `The directory Xcode is reportedly installed to doesn't exist:\n  ${room.xcode}\n`, advice: "You may need to `xcode-select` the proper path if you have moved Xcode.\n" })
+    case "check_xcode_select_path": {
+      if (hasTools() || room.xcode == "" || targetAt(`${room.developer}/usr/bin/xcodebuild`).kind == Kind.File) return
+      const commands = [`sudo xcode-select --switch ${isFolder("/Applications/Xcode.app") ? "/Applications/Xcode.app" : "/Developer"}`]
+      found.push({ text: "Your Xcode is configured with an invalid path.\n", advice: lined("You should change it to the correct path:", commands), commands })
+    }
+    case "check_xcode_license_approved": {
+      if (room.xcode == "") return
+      let said = ""
+      if (try ask(["/bin/sh", "-c", "/usr/bin/xcrun --find clang 2>&1"], mut said) == 0 || !said.includes("license")) return
+      const commands = ["sudo xcodebuild -license"]
+      found.push({ text: "You have not agreed to the Xcode license.\n", advice: lined("Agree to the license by opening Xcode.app or running:", commands), commands })
+    }
+    case "check_pkgconf_macos_sdk_mismatch": {
+      const own = receiptOf(settings, "pkgconf")
+      const at = own.place("built_on")
+      if (settings.system < 15 || at < 0) return
+      const version = own.items[at].textAt("os_version").replaceAll("macOS ", "")
+      if (version == "" || version.split(".")[0] == settings.system.toString()) return
+      found.push({ text: `You have pkgconf installed that was built on macOS ${version},\n         but you are running macOS ${settings.system}.\n\nThis can cause issues with packages that depend on system libraries, such as libffi.\nTo fix this issue, reinstall pkgconf:\n  brew reinstall pkgconf\n\nFor more information, see: https://github.com/Homebrew/brew/issues/16137\n` })
+    }
+    // ---- What other programs have left ----
+    case "check_for_stray_dylibs": stray(found, "/usr/local/lib", ".dylib", "dylibs", "libfuse.2.dylib libfuse3.*.dylib libfuse_ino64.2.dylib libfuse-t*.dylib libmacfuse_i32.2.dylib libmacfuse_i64.2.dylib libosxfuse_i32.2.dylib libosxfuse_i64.2.dylib libosxfuse.2.dylib libTrAPI.dylib libntfs-3g.*.dylib libntfs.*.dylib libublio.*.dylib libUFSDNTFS.dylib libUFSDExtFS.dylib libecomlodr.dylib libsymsea*.dylib sentinel.dylib sentinel-*.dylib libASAF.dylib JPKI*.dylib".split(" "))
+    case "check_for_stray_static_libs": stray(found, "/usr/local/lib", ".a", "static libraries", "libfuse-t*.a libfuse3.a libntfs-3g.a libntfs.a libublio.a libappfirewall.a libautoblock.a libautosetup.a libconnectionsclient.a liblocationawareness.a libpersonalfirewall.a libtrustedcomponents.a".split(" "))
+    case "check_for_stray_pcs": stray(found, "/usr/local/lib/pkgconfig", ".pc", "'.pc' files", "fuse.pc fuse3.pc fuse-t.pc macfuse.pc osxfuse.pc libntfs-3g.pc libublio.pc".split(" "))
+    case "check_for_stray_las": stray(found, "/usr/local/lib", ".la", "'.la' files", "libfuse.la libfuse_ino64.la libosxfuse_i32.la libosxfuse_i64.la libosxfuse.la libntfs-3g.la libntfs.la libublio.la".split(" "))
+    case "check_for_stray_headers": stray(found, "/usr/local/include", ".h", "header files", "fuse.h fuse/*.h fuse3/*.h macfuse/*.h osxfuse/*.h ntfs/*.h ntfs-3g/*.h".split(" "))
+    case "check_for_other_frameworks": {
+      const all = ["expat.framework", "libexpat.framework", "libcurl.framework"].map(one => `/Library/Frameworks/${one}`).filter(one => isFolder(one))
+      if (all.length > 0) found.push({ text: "Some frameworks can be picked up by CMake's build system and will likely\ncause the build to fail.\n", advice: lined("To compile CMake, you may wish to move these out of the way:", all) })
+    }
+    case "check_for_pydistutils_cfg_in_home": if (entryAt(`${environment("HOME") ?? ""}/.pydistutils.cfg`).kind != Kind.None) found.push({ text: "A '.pydistutils.cfg' file was found in $HOME, which may cause Python\nbuilds to fail. See:\n  https://bugs.python.org/issue6138\n  https://bugs.python.org/issue4655\n", links: ["https://bugs.python.org/issue6138", "https://bugs.python.org/issue4655"] })
+    case "check_for_non_prefixed_coreutils": case "check_for_non_prefixed_findutils": {
+      const one = name.endsWith("coreutils") ? "coreutils" : "findutils"
+      if (room.paths.some(path => path.startsWith(prefix) && path.endsWith("/libexec/gnubin") && path.includes(`/${one}/`))) found.push({ text: `Putting non-prefixed ${one} in your path can cause ${one == "coreutils" ? "GMP" : "python"} builds to fail.\n` })
+    }
+    case "check_for_gettext": {
+      const all = around(settings, ["lib/libgettextlib.dylib", "lib/libintl.dylib", "include/libintl.h"]).filter(path => !(realPath(path) ?? "").startsWith(`${settings.cellar}/gettext`))
+      if (all.length > 0) found.push({ text: "gettext files detected at a system prefix.\nThese files can cause compilation and link failures, especially if they\nare compiled with improper architectures.\n", advice: lined("Consider removing these files:", all) })
+    }
+    case "check_for_iconv": {
+      const all = around(settings, ["lib/libiconv.dylib", "include/iconv.h"])
+      if (all.length == 0) return
+      if (isFolder(`${prefix}/var/homebrew/linked/libiconv`)) found.push({ text: "The linked libiconv formula can conflict with macOS's libiconv\nand cause builds to fail.\n", commands: ["brew unlink libiconv"] })
+      else found.push({ text: "libiconv files detected at a system prefix other than /usr.\nHomebrew doesn't provide a libiconv formula and expects to link against\nthe system version in /usr. libiconv in other prefixes can cause\ncompile or link failure, especially if compiled with improper\narchitectures. macOS itself never installs anything to /usr/local so\nit was either installed by a user or some other third party software.\n\n", advice: lined("Consider removing these files:", all) })
+    }
+    case "check_for_emudhra_certificates": {
+      let said = ""
+      if (environment("GITHUB_ACTIONS") != null) return
+      if (try ask(["/bin/sh", "-c", "/usr/bin/openssl crl2pkcs7 -nocrl -certfile /etc/ssl/cert.pem | /usr/bin/openssl pkcs7 -print_certs -noout"], mut said) != 0) return
+      const page = "https://support.apple.com/en-us/149555"
+      const subjects = said.split("\n").filter(line => line.startsWith("subject"))
+      const roots = ["AAA Certificate Services", "emSign ECC Root CA - G3"].filter(root => subjects.some(line => line.endsWith(`CN=${root}`) || line.endsWith(`CN = ${root}`)))
+      const script = `${settings.repository}/Library/Homebrew/utils/emudhra_certificates.rb`
+      if (roots.length > 0) found.push({ text: lined("Root certificates in /etc/ssl/cert.pem can trust compromised CAs.\nCommand-line tools using this file may accept forged TLS certificates:", roots), links: [page], advice: `${targetAt(script).kind == Kind.None ? "" : `Run this script to create a backup and remove these roots:\n  sudo /usr/bin/ruby ${script}\n\nThe script validates the bundle before replacing it. Removing the roots\ncan break HTTPS connections to some websites.\n\nRun \`brew doctor\` afterwards and after system updates, which can restore\nthe roots.\n`}For details and software update plans, see:\n  ${page}\n` })
+    }
+    default: { }
+  }
+}
+
+const OLD_TAPS = "aliases apache binary bundle cask-drivers cask-eid cask-fonts cask-versions command-not-found completions devel-only dupes emacs formula-analytics fuse games gui head-only linux-fonts livecheck nginx php portable-ruby python science services test-bot tex versions x11"
+
+/// The disk on which something lies, as `df` calls it.
+function volumeOf(path: string): string {
+  let said = ""
+  try { ask(["/bin/df", "-P", path], mut said) } catch (e) { return path.clone() }
+  const lines = said.trim().split("\n")
+  const words = lines[lines.length - 1].split("% ")
+  return words[words.length - 1].trim().clone()
+}

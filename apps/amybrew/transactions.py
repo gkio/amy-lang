@@ -41,6 +41,7 @@ CASES = {
     "link and unlink": (["install jq"], ["unlink --dry-run jq", "unlink jq", "unlink jq", "link --dry-run jq", "link jq", "link jq"]),
     "link, keg-only": (["install sqlite"], ["link sqlite", "link --force sqlite", "unlink sqlite"]),
     "pin": (["install jq"], ["pin jq lua", "pin jq", "list --pinned --versions", "uninstall jq", "unpin jq", "unpin jq", "uninstall jq"]),
+    "cleanup, once a month": (["install lua jq", "OLD lua 5.3"], ["TIDY install --dry-run sqlite", "TIDY install sqlite", "install tree"]),
     "cleanup": (["install lua", "OLD lua 5.3", "upgrade lua"], ["cleanup --dry-run lua", "cleanup lua", "cleanup lua"]),
     "autoremove": (["install jq lua", "tab --no-installed-on-request jq"], ["autoremove --dry-run", "autoremove", "autoremove"]),
     "last steps again": (["install ca-certificates jq"], ["postinstall ca-certificates", "postinstall jq"]),
@@ -297,6 +298,12 @@ def run(program, command):
     if command.startswith("BREW "):
         program, command = f"{PREFIX}/bin/brew", command[5:]
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX}")
+    if command.startswith("TIDY "):
+        # With the cleanup that the lab switches off, and as if the last one had been long ago.
+        command = command[5:]
+        env["LAB_ENV"] += " HOMEBREW_NO_INSTALL_CLEANUP="
+        open(f"{CACHE}/.cleaned", "a").close()
+        os.utime(f"{CACHE}/.cleaned", (time.time() - 40 * 86400,) * 2)
     done = subprocess.run([f"{LAB}/brew-lab", *command.split()], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
     more = "\n" + system() if PREFIX == "/opt/homebrew" and "--cask" in command else ""
     return done.returncode, done.stdout + more, done.stderr

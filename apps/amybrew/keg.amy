@@ -333,14 +333,18 @@ export function namesFor(folder: string, keg: string): string[] {
 }
 
 /// Brew keeps in a file which libraries each keg uses. What it says about a keg that is new or gone is wrong.
-export function forgetLibraries(settings: Settings, keg: string) {
+export function forgetLibraries(settings: Settings, keg: string) { forget(settings, one => one == keg) }
+
+/// The same for all kegs that are gone.
+export function forgetGone(settings: Settings) { forget(settings, one => entryAt(one).kind != Kind.Folder) }
+
+function forget(settings: Settings, isWrong: (keg: string) => bool) {
   const path = `${settings.cache}/linkage.json`
   try {
     const all = parseJson(readFile(path))
-    const at = all.place(keg)
-    if (at < 0) return
+    if (!all.keys.some(one => isWrong(one))) return
     const rest = Json.object()
-    for (let i = 0; i < all.keys.length; i++) if (i != at) rest.set(all.keys[i].clone(), parseJson(plain(all.items[i])))
+    for (let i = 0; i < all.keys.length; i++) if (!isWrong(all.keys[i])) rest.set(all.keys[i].clone(), parseJson(plain(all.items[i])))
     replaceFile(path, plain(rest))
   } catch (e) { }
 }
