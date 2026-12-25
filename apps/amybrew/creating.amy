@@ -1,0 +1,327 @@
+//! `create`: the first draft of a formula or a cask for a download, in a tap of the user. The drafts are those of brew.
+import { exists, readFile, readFolder, writeFile, writeOutput } from "fs"
+import { Settings } from "./settings"
+import { Json, parseJson, plain } from "./json"
+import { Answer } from "./answer"
+import { Words, flagsOf, takeValue } from "./words"
+import { Download, fetch } from "./fetch"
+import { Meant, packagesWith } from "./adopt"
+import { nameOfFormula } from "./formula"
+import { sha256 } from "./verify"
+import { versionIn } from "./urlversion"
+import { find, tapName } from "./tapping"
+import { compareVersions } from "./version"
+import { classOf } from "./past"
+import { edit } from "./running"
+import { nameIn, unpack } from "./crate"
+import { pageAt } from "./web"
+import { wordOfApp } from "./asjson"
+import { small } from "./spelling"
+import { folderOf, isFolder, makeFolders, nameOf, newFolder, readMore, removeAll, wait } from "./unix"
+
+const MODES = ["--autotools", "--cabal", "--cmake", "--crystal", "--go", "--meson", "--node", "--perl", "--python", "--ruby", "--rust", "--zig"]
+
+export function create(settings: Settings, mut words: Words): Answer throws {
+  const name = takeValue(mut words.flags, "--set-name").trim().clone()
+  const version = takeValue(mut words.flags, "--set-version")
+  const license = takeValue(mut words.flags, "--set-license")
+  const tap = takeValue(mut words.flags, "--tap")
+  const known = MODES.map(mode => mode)
+  for (const flag of ["--cask", "--HEAD", "--no-fetch", "--force", "-f"]) known.push(flag)
+  const given = try flagsOf(words, known)
+  const isCask = given[MODES.length]
+  const isHead = given[MODES.length + 1]
+  let mode = ""
+  for (let i = 0; i <= MODES.length; i++) if (given[i]) {
+    if (mode != "") throw new Error(`Options ${mode} and ${known[i]} are mutually exclusive.`, "USAGE")
+    mode = known[i].clone()
+  }
+  if (isCask && (isHead || license != "")) throw new Error(`Options --cask and ${isHead ? "--HEAD" : "--set-license"} are mutually exclusive.`, "USAGE")
+  if (words.names.length != 1) throw new Error("This command requires exactly 1 url argument.", "USAGE")
+  const url = words.names[0]
+  if (!url.startsWith("https://") && !url.startsWith("http://")) throw new Error(`${url} is no address of a download`, "USAGE")
+  const target = tap == "" ? isCask ? "homebrew/cask" : "homebrew/core" : try tapName(tap)
+  const home = find(settings, target)
+  if (home == null) throw new Error(tap == "" ? "Say into which tap: --tap=USER/REPO. `amybrew tap-new USER/REPO` makes one." : `No available tap ${target}.\nRun amybrew tap-new ${target} to create a new ${target} tap.`, "TAP")
+  let draft: Draft = { url: url.clone(), name, version, license, mode, isHead, loads: !given[MODES.length + 2] }
+  const path = isCask ? try draftCask(settings, mut draft, home.path) : try draftFormula(settings, mut draft, home.path, given[MODES.length + 3] || given[MODES.length + 4])
+  const full = `${target}/${nameOf(path).slice(0, nameOf(path).length - 3)}`
+  try writeOutput(isCask ? `To try it: amybrew install --cask ${full}\n` : `To try it: amybrew install --build-from-source --verbose ${full}\n`)
+  try edit([path])
+  return {}
+}
+
+struct Draft { url: string, name: string, version: string, license: string, mode: string, isHead: bool, loads: bool, description: string = "", homepage: string = "", sum: string = "", feed: string = "", kind: string = "" }
+
+/// Asks for a name, with one that is taken if the answer is empty.
+function askedFor(what: string, usual: string): string throws {
+  try writeOutput(`${what} name [${usual}]: `)
+  const said = readMore().split("\n")[0].trim()
+  return said == "" ? usual : said
+}
+
+/// Loads the file and notes its sum.
+function load(settings: Settings, mut draft: Draft): string throws {
+  const file: Download = { url: draft.url.clone(), sum: "", name: nameIn(draft.url), link: "" }
+  const path = file.path(settings)
+  try fetch(settings, [file])
+  draft.sum = try sha256(path)
+  return path
+}
+
+function draftFormula(settings: Settings, mut draft: Draft, home: string, force: bool): string throws {
+  let project = ""
+  const at = draft.url.indexOf("github.com/")
+  if (at != null) {
+    const parts = draft.url.slice(at + 11, draft.url.length).split("/")
+    if (parts.length > 1 && parts[0] != "" && parts[1] != "") {
+      const isClone = parts[1].endsWith(".git")
+      const repo = isClone ? parts[1].slice(0, parts[1].length - 4) : parts[1]
+      if (isClone) draft.isHead = true
+      project = `${parts[0]}/${repo}`
+      if (draft.name == "") draft.name = try askedFor("Formula", repo)
+    }
+  }
+  if (draft.name == "") {
+    const file = nameIn(draft.url)
+    const own = try versionIn(draft.url)
+    const end = own == "" ? null : file.indexOf(own)
+    let stem = end == null ? file.split(".")[0].clone() : file.slice(0, end).clone()
+    while (stem.endsWith("-") || stem.endsWith("_") || stem.endsWith(".") || end != null && stem.endsWith("v") && stem.length > 1 && (stem[stem.length - 2] == "-" || stem[stem.length - 2] == "_")) stem = stem.slice(0, stem.length - 1).clone()
+    draft.name = try askedFor("Formula", stem)
+  }
+  const name = draft.name.clone()
+  if (name == "" || name.startsWith(".") || name.startsWith("-") || !name.bytes().every(c => c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "+" || c == "-" || c == "." || c == "_" || c == "@")) throw new Error(`Invalid formula name "${name}".\nUse only letters, digits and the characters + - . _ @.\nChoose a different name with \`--set-name\`.`, "USAGE")
+  if (classOf(name)[0] < "A" || classOf(name)[0] > "Z") throw new Error(`Invalid formula name "${name}".\nRuby class names must start with an uppercase letter.\nChoose a different name with \`--set-name\`.`, "USAGE")
+  let none: string[] = []
+  const packages = try packagesWith(settings, mut none, Meant.There)
+  if (!force) {
+    let real = ""
+    try { real = nameOfFormula(packages, name).clone() } catch (e) { }
+    if (real != "" && real != name) throw new Error(`The formula '${real}' is already aliased to '${name}'.\nPlease check that you are not creating a duplicate.\nTo force creation use \`--force\`.`, "THERE")
+  }
+  const path = `${home}/${isFolder(`${home}/Formula`) || !isFolder(`${home}/HomebrewFormula`) ? "Formula" : "HomebrewFormula"}/${name}.rb`
+  if (exists(path)) throw new Error(`${path} already exists`, "THERE")
+
+  let isInUrl = draft.version == "" && (try versionIn(draft.url)) != ""
+  if (draft.loads && project != "") {
+    if (draft.version == "" && !isInUrl && !draft.isHead) {
+      const page = try pageAt(`https://api.github.com/repos/${project}/releases/latest`)
+      const tag = page == "" ? "" : (try parseJson(page)).textAt("tag_name").clone()
+      if (tag != "") {
+        draft.url = `https://github.com/${project}/archive/refs/tags/${tag}.tar.gz`
+        const plain = tag.startsWith("v") ? tag.slice(1, tag.length) : tag
+        if ((try versionIn(draft.url)) == plain) isInUrl = true
+        else draft.version = plain.clone()
+      }
+    }
+    const page = try pageAt(`https://api.github.com/repos/${project}`)
+    if (page == "") printError(`Warning: GitHub said nothing about ${project}. Without a token it answers only 60 questions an hour. Description, homepage and license are for you to fill in.`)
+    else {
+      const about = try parseJson(page)
+      draft.description = about.textAt("description").clone()
+      if (draft.description.endsWith(".")) draft.description = draft.description.slice(0, draft.description.length - 1).clone()
+      draft.homepage = about.textAt("homepage") == "" ? `https://github.com/${about.textAt("full_name")}` : about.textAt("homepage").clone()
+      const license = about.place("license")
+      if (draft.license == "" && license >= 0) draft.license = about.items[license].textAt("spdx_id").clone()
+    }
+  }
+  if (draft.version == "" && !isInUrl && !draft.isHead) throw new Error("Version cannot be determined from URL. Explicitly set the version with `--set-version` instead.", "USAGE")
+  if (draft.loads && !draft.isHead) {
+    const file = try load(settings, mut draft)
+    if (isPage(file)) throw new Error("Downloaded URL is not archive", "DOWNLOAD")
+  }
+  let python = ""
+  packages.eachFormula(one => { if (one.startsWith("python@") && (python == "" || compareVersions(one.slice(7, one.length), python.slice(7, python.length)) > 0)) python = one.clone() })
+  try makeFolders(folderOf(path))
+  try writeFile(path, textOf(draft, isInUrl, python))
+  if (draft.mode == "--python") printError("Warning: what it needs from https://pypi.org is still missing. Each of them is a `resource` with url and sha256.")
+  return path
+}
+
+/// A text as Ruby writes it.
+function quoted(text: string): string { return plain(Json.of(text)).replaceAll("#{", "\\#{") }
+
+/// Whether a download is a page that says something instead of a file.
+function isPage(path: string): bool {
+  try { return small(readFile(path).trimStart().slice(0, 14)) == "<!doctype html" } catch (e) { return false }
+}
+
+function textOf(draft: Draft, isInUrl: bool, python: string): string {
+  const mode = draft.mode.replaceAll("--", "")
+  let text = `# Documentation: https://docs.brew.sh/Formula-Cookbook
+#                https://docs.brew.sh/rubydoc/Formula
+# PLEASE REMOVE ALL GENERATED COMMENTS BEFORE SUBMITTING YOUR PULL REQUEST.
+class ${classOf(draft.name)} < Formula
+${mode == "python" ? "  include Language::Python::Virtualenv\n\n" : ""}  desc ${quoted(draft.description)}
+  homepage ${quoted(draft.homepage)}
+`
+  if (!draft.isHead) text += `  url ${quoted(draft.url)}\n${isInUrl ? "" : `  version ${quoted(draft.version.startsWith("v") ? draft.version.slice(1, draft.version.length) : draft.version)}\n`}  sha256 ${quoted(draft.sum)}\n`
+  text += `  license ${quoted(draft.license)}\n${draft.isHead ? `  head ${quoted(draft.url)}\n` : ""}\n`
+  let needs = ""
+  let gets = ""
+  let does = ""
+  switch (mode) {
+    case "cabal": {
+      needs = "depends_on \"cabal-install\" => :build\n  depends_on \"ghc\" => :build\n  depends_on \"gmp\"\n\n  uses_from_macos \"libffi\""
+      gets = "system \"cabal\", \"v2-update\"\n    system \"cabal\", \"v2-install\", \"--only-download\", *std_cabal_v2_args"
+      does = "system \"cabal\", \"v2-install\", *std_cabal_v2_args"
+    }
+    case "cmake": {
+      needs = "depends_on \"cmake\" => :build"
+      does = "system \"cmake\", \"-S\", \".\", \"-B\", \"build\", *std_cmake_args\n    system \"cmake\", \"--build\", \"build\"\n    system \"cmake\", \"--install\", \"build\""
+    }
+    case "crystal": {
+      needs = "depends_on \"crystal\" => :build"
+      gets = "system \"shards\", \"install\", \"--production\", \"--skip-postinstall\""
+      does = `system "shards", "build", *std_shards_args\n    bin.install ${quoted(`bin/${draft.name}`)}`
+    }
+    case "go": {
+      needs = "depends_on \"go\" => :build"
+      gets = "system \"go\", \"mod\", \"download\""
+      does = "system \"go\", \"build\", *std_go_args"
+    }
+    case "meson": {
+      needs = "depends_on \"meson\" => :build\n  depends_on \"ninja\" => :build"
+      does = "system \"meson\", \"setup\", \"build\", *std_meson_args\n    system \"meson\", \"compile\", \"-C\", \"build\", \"--verbose\"\n    system \"meson\", \"install\", \"-C\", \"build\""
+    }
+    case "node": { needs = "depends_on \"node\""; does = "system \"npm\", \"install\", *std_npm_args\n    bin.install_symlink libexec.glob(\"bin/*\")" }
+    case "perl": {
+      needs = "uses_from_macos \"perl\"\n\n  # Add CPAN dependencies as resources\n  # resource \"\" do\n  #   url \"\"\n  #   sha256 \"\"\n  # end"
+      does = "ENV.prepend_create_path \"PERL5LIB\", libexec/\"lib/perl5\"\n    ENV.prepend_path \"PERL5LIB\", libexec/\"lib\"\n\n    # Stage additional dependency (`Makefile.PL` style).\n    # resource(\"\").stage do\n    #   system \"perl\", \"Makefile.PL\", \"INSTALL_BASE=#{libexec}\"\n    #   system \"make\"\n    #   system \"make\", \"install\"\n    # end\n\n    # Stage additional dependency (`Build.PL` style).\n    # resource(\"\").stage do\n    #   system \"perl\", \"Build.PL\", \"--install_base\", libexec\n    #   system \"./Build\"\n    #   system \"./Build\", \"install\"\n    # end\n\n    bin.install name\n    bin.env_script_all_files(libexec/\"bin\", PERL5LIB: ENV[\"PERL5LIB\"])"
+    }
+    case "python": { needs = `depends_on ${quoted(python == "" ? "python" : python)}`; does = "virtualenv_install_with_resources" }
+    case "ruby": {
+      needs = "depends_on \"ruby\""
+      gets = "ENV[\"BUNDLE_PATH\"] = \".bundle\"\n\n    system \"bundle\", \"cache\", \"--no-install\""
+      does = "ENV[\"GEM_HOME\"] = libexec\n\n    system \"bundle\", \"install\", \"--local\"\n    system \"gem\", \"build\", \"#{name}.gemspec\"\n    system \"gem\", \"install\", \"--ignore-dependencies\", \"#{name}-#{version}.gem\"\n\n    bin.install libexec/\"bin/#{name}\"\n    bin.env_script_all_files(libexec/\"bin\", GEM_HOME: ENV[\"GEM_HOME\"])"
+    }
+    case "rust": {
+      needs = "depends_on \"rust\" => :build"
+      gets = "system \"cargo\", \"fetch\", *std_cargo_fetch_args"
+      does = "system \"cargo\", \"install\", *std_cargo_args"
+    }
+    case "zig": { needs = "depends_on \"zig\" => :build"; gets = "system \"zig\", \"build\", \"--fetch\""; does = "system \"zig\", \"build\", *std_zig_args" }
+    default: {
+      if (mode == "") needs = "# depends_on \"cmake\" => :build"
+      does = `# Remove unrecognized options if they cause configure to fail\n    # https://docs.brew.sh/rubydoc/Formula.html#std_configure_args-instance_method\n    system "./configure", "--disable-silent-rules", *std_configure_args\n    ${mode == "" ? "# system \"cmake\", \"-S\", \".\", \"-B\", \"build\", *std_cmake_args" : "system \"make\", \"install\" # if this fails, try separate make/make install steps"}`
+    }
+  }
+  if (needs != "") text += `  ${needs}\n`
+  text += `\n${mode == "node" || mode == "python" ? "" : "  deny_network_access!\n\n"}${gets == "" ? "" : `  def fetch\n    ${gets}\n  end\n\n`}  def install\n    ${does}\n  end\n\n`
+  return `${text}  test do
+    # \`test do\` will create, run in and delete a temporary directory.
+    #
+    # This test will fail and we won't accept that. For Homebrew/homebrew-core
+    # this will need to be a test that verifies the functionality of the
+    # software. Run the test with \`brew test ${draft.name}\`.
+    #
+    # The installed folder is not in the path, so use the entire path to any
+    # executables being tested: \`system bin/"program", "do", "something"\`.
+    system "false"
+  end
+end
+`
+}
+
+// ---- Casks ----
+
+/// `Café Player+` becomes `caf-player-plus`.
+export function tokenOf(name: string): string {
+  const text = small(name).replaceAll("+", "-plus-").replaceAll("·", "-").replaceAll("•", "-")
+  let token = ""
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    const isLine = c == "-" || c == " " || c == "_"
+    if (isLine ? token == "" || token.endsWith("-") : !(c >= "a" && c <= "z" || c >= "0" && c <= "9" || c == "@")) continue
+    token += isLine ? "-" : text.slice(i, i + 1)
+  }
+  return token.endsWith("-") ? token.slice(0, token.length - 1) : token
+}
+
+function draftCask(settings: Settings, mut draft: Draft, home: string): string throws {
+  if (draft.name == "") draft.name = try askedFor("Cask", nameIn(draft.url).split(".")[0])
+  const token = tokenOf(draft.name)
+  if (token == "") throw new Error(`Invalid cask name "${draft.name}".`, "USAGE")
+  const path = `${home}/Casks/${token}.rb`
+  if (exists(path)) throw new Error(`Cask '${token}' already exists.`, "THERE")
+  const version = draft.version == "" ? try versionIn(draft.url.replaceAll(token, "").replaceAll("x86_64", "").replaceAll("x86", "")) : draft.version.clone()
+  let app = ""
+  if (version != "" && draft.loads) app = try appIn(settings, mut draft)
+  try makeFolders(folderOf(path))
+  try writeFile(path, `# Documentation: https://docs.brew.sh/Cask-Cookbook
+# PLEASE REMOVE ALL GENERATED COMMENTS BEFORE SUBMITTING YOUR PULL REQUEST.
+cask "${token}" do
+  version "${version}"
+  sha256 "${draft.sum}"
+
+  url "${version == "" ? draft.url : draft.url.replaceAll(version, "#{version}")}"
+  name ${quoted(draft.name)}
+  desc ""
+  homepage ""
+
+  # Documentation: https://docs.brew.sh/Brew-Livecheck
+  livecheck do
+    url ${quoted(draft.feed)}
+    strategy ${draft.kind == "" ? "\"\"" : draft.kind}
+  end
+
+  depends_on macos: ""
+
+  app "${app}"
+
+  # Install and launch the app, then run \`brew generate-zap ${token}\`.
+  # Documentation: https://docs.brew.sh/Cask-Cookbook#zap-creation
+  zap trash: ""
+end
+`)
+  return path
+}
+
+/// Where an app itself looks for a new version: the feed of Sparkle, or the list that Electron Builder makes.
+/// ponytail: of the ten places of Electron Builder only its own address and GitHub, and not the shops for storage.
+function findFeed(app: string, mut draft: Draft) throws {
+  const feed = wordOfApp(app, "SUFeedURL")
+  if (feed.startsWith("https://") && (try pageAt(feed)) != "") { draft.feed = feed.clone(); draft.kind = ":sparkle"; return }
+  const list = `${app}/Contents/Resources/app-update.yml`
+  if (!exists(list)) return
+  const about = new Map<string, string>()
+  for (const line of try readFile(list).split("\n")) {
+    const end = line.indexOf(": ")
+    if (end != null) about.set(line.slice(0, end), line.slice(end + 2, line.length).trim().replaceAll("'", "").replaceAll("\"", ""))
+  }
+  for (const place of [about.get("url") ?? "", `https://github.com/${about.get("owner") ?? ""}/${about.get("repo") ?? ""}/releases/latest/download`]) {
+    const page = `${place}/latest-mac.yml`
+    if (page.startsWith("https://") && !page.includes(".com//") && (try pageAt(page)) != "") { draft.feed = page; draft.kind = ":electron_builder"; return }
+  }
+}
+
+/// The only app in a download, or "" if there are several or none.
+function appIn(settings: Settings, mut draft: Draft): string throws {
+  const path = try load(settings, mut draft)
+  const work = try newFolder(`${settings.temporary}/create`)
+  let app = ""
+  let closing: i64[] = []
+  try {
+    try makeFolders(`${work}/ready`)
+    unpack(path, nameIn(draft.url), work, `${work}/ready`, mut closing, 0)
+    let folders = [""]
+    while (app == "" && folders.length > 0) {
+      const next: string[] = []
+      const apps: string[] = []
+      for (const folder of folders) for (const one of readFolder(`${work}/ready/${folder}`)) {
+        const inside = folder == "" ? one.name.clone() : `${folder}/${one.name}`
+        if (one.name.endsWith(".app")) apps.push(inside)
+        else if (one.isFolder) next.push(inside)
+      }
+      if (apps.length == 1) app = apps[0].clone()
+      if (apps.length > 0) break
+      folders = next
+    }
+    if (app != "") findFeed(`${work}/ready/${app}`, mut draft)
+  } catch (e) { printError(`Warning: Unable to unpack the download to find its app: ${e.message}`) }
+  // A disk image is put away on the side, and until then nothing of it can be deleted.
+  for (const id of closing) wait(id)
+  try removeAll(work)
+  return app
+}

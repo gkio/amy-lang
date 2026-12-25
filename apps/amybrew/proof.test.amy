@@ -1,0 +1,36 @@
+import { test } from "test"
+import { Claim, judge, signers } from "./proof"
+
+function claim(file: string): Claim {
+  return { name: "jq", version: "1.8.2", manifest: "", file: { url: "https://ghcr.io/v2/homebrew/core/jq/blobs/sha256:d0", sum: "d0", name: file, link: "" } }
+}
+
+/// What `gh` answers, as far as it counts.
+function answer(id: string, branch: string, time: string, sum: string, name: string, runner: string = "github-hosted"): string {
+  return `[{"verificationResult":{"signature":{"certificate":{"sourceRepositoryIdentifier":"${id}","sourceRepositoryOwnerIdentifier":"1503512","sourceRepositoryRef":"refs/heads/${branch}","runnerEnvironment":"${runner}"}},"verifiedTimestamps":[{"timestamp":"${time}"}],"statement":{"subject":[{"name":"${name}","digest":{"sha256":"${sum}"}}]}}}]`
+}
+
+const FILE = "jq--1.8.2.arm64_golden_gate.bottle.1.tar.gz"
+const CORE = "52855516"
+
+test("only a proof of Homebrew about this very file counts", t => {
+  const all = signers()
+  const about = (text: string): string => { try { return judge(claim(FILE), all[0], text) } catch (e) { return e.message } }
+  t.is(about(answer(CORE, "main", "2026-12-01T00:00:00Z", "d0", FILE)), "")
+  t.is(about(answer(CORE, "main", "2026-12-01T00:00:00Z", "d1", FILE)), `no attestation matches subject: ${FILE}`)
+  t.is(about(answer(CORE, "main", "2026-12-01T00:00:00Z", "d0", "lua--5.5.1.arm64_golden_gate.bottle.tar.gz")), `no attestation matches subject: ${FILE}`)
+  t.is(about(answer("1", "main", "2026-12-01T00:00:00Z", "d0", FILE)), "it is signed for another repository")
+  t.is(about(answer(CORE, "main", "2026-12-01T00:00:00Z", "d0", FILE, "self-hosted")), "it was not made on a computer of GitHub")
+  t.is(about(answer(CORE, "other", "2026-12-01T00:00:00Z", "d0", FILE)), "it is from the branch refs/heads/other")
+  t.is(about(answer(CORE, "master", "2026-11-09T23:00:00Z", "d0", FILE)), "")
+  t.is(about(answer(CORE, "master", "2026-11-10T00:00:00Z", "d0", FILE)), "it was signed after master was no longer used for that")
+  t.is(about("[]"), "no attestation bundle")
+})
+
+test("a bottle for all systems is signed under the names of those for each", t => {
+  const all = signers()
+  const about = (name: string): string => { try { return judge(claim("jq--1.8.2.all.bottle.tar.gz"), all[0], answer(CORE, "main", "2026-12-01T00:00:00Z", "d0", name)) } catch (e) { return e.message } }
+  t.is(about("jq--1.8.2.arm64_tahoe.bottle.1.tar.gz"), "")
+  t.ok(about("jq--1.8.20.arm64_tahoe.bottle.tar.gz") != "")
+  t.ok(about("jq--1.8.2.arm64_tahoe.other.tar.gz") != "")
+})

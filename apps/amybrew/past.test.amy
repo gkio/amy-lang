@@ -1,0 +1,17 @@
+import { test } from "test"
+import { classOf, digitsOf, isMeant } from "./past"
+
+test("a short version means the newest one that starts with it", t => {
+  t.ok(isMeant("1.6.2", "1.6"))
+  t.ok(isMeant("1.6", "1.6"))
+  t.ok(!isMeant("1.60", "1.6"))
+  t.ok(!isMeant("1.6", "1.6.2"))
+})
+
+test("names of older versions and their classes are those of brew", t => {
+  t.is(digitsOf("1.7rc2"), "1.7.2")
+  t.is(digitsOf("v3.0-beta"), "3.0")
+  t.is(classOf("openssl@3.0"), "OpensslAT30")
+  t.is(classOf("gtk+3@3.24.38"), "Gtkx3AT32438")
+  t.is(classOf("x86_64-elf-gcc"), "X8664ElfGcc")
+})

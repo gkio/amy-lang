@@ -1,4 +1,5 @@
 //! What is only known in the web: how often packages are installed, pull requests at GitHub, and what other package managers have.
+import { readFile, writeFile } from "fs"
 import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Json, parseJson } from "./json"
@@ -9,7 +10,7 @@ import { encoded } from "./about"
 import { padded } from "./look"
 import { withCommas } from "./keg"
 import { curl } from "./mirrors"
-import { ask, environment, setEnvironment } from "./unix"
+import { ask, environment, run, setEnvironment } from "./unix"
 
 /// What curl needs to ask GitHub as the user, who may ask far more than somebody without a name. As with brew, that is the token in
 /// HOMEBREW_GITHUB_API_TOKEN, or that of the program `gh`.
@@ -32,6 +33,36 @@ export function pageAt(url: string): string throws {
   words.push(url)
   let text = ""
   return try ask(words, mut text) == 0 ? text : ""
+}
+
+export struct Page { url: string, status: i64, text: string }
+
+/// Asks for all of them at the same time, with one program, so that they share connections.
+export function pagesAt(urls: string[], folder: string, more: string[] = []): Page[] throws {
+  const pages: Page[] = []
+  if (urls.length == 0) return pages
+  const words = curl()
+  // The addresses are in a file, as there can be more than fit behind a command.
+  const isGitHub = urls[0].startsWith("https://api.github.com/")
+  for (const word of ["--parallel", "--parallel-max", isGitHub ? "10" : "50", "--silent", "--location", "--compressed", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--connect-timeout", "15", "--max-time", "60"]) words.push(word)
+  if (isGitHub) for (const word of try gitHubToken()) words.push(word)
+  for (const word of more) words.push(word.clone())
+  let list = ""
+  for (let i = 0; i < urls.length; i++) list += `url = "${urls[i]}"\noutput = "${folder}-${i}"\n`
+  try writeFile(`${folder}-list`, list)
+  for (const word of ["--write-out", "%{http_code} %{filename_effective}\\n", "--config", `${folder}-list`]) words.push(word)
+  // It fails if one of them did, and each says so itself.
+  try run(words, `${folder}-codes`, "/dev/null")
+  const codes = new Map<string, i64>()
+  for (const line of (try readFile(`${folder}-codes`)).split("\n")) {
+    const end = line.indexOf(" ")
+    if (end != null) codes.set(line.slice(end + 1, line.length).clone(), parseInt(line.slice(0, end)) ?? 0)
+  }
+  for (let i = 0; i < urls.length; i++) {
+    const status = codes.get(`${folder}-${i}`) ?? 0
+    pages.push({ url: urls[i].clone(), status, text: status == 200 ? try readFile(`${folder}-${i}`) : "" })
+  }
+  return pages
 }
 
 // ---- Statistics ----

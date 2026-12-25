@@ -1,0 +1,9 @@
+import { test } from "test"
+import { tokenOf } from "./creating"
+
+test("a cask gets its name from that of its app", t => {
+  t.is(tokenOf("Some App+"), "some-app-plus")
+  t.is(tokenOf("  Café · Player_2 "), "caf-player-2")
+  t.is(tokenOf("iTerm@3.5"), "iterm@35")
+  t.is(tokenOf("•"), "")
+})

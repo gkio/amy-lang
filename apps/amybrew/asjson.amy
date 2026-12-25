@@ -447,7 +447,7 @@ function caskAsJson(settings: Settings, packages: Packages, token: string): Json
 }
 
 /// What an app says about itself in its `Info.plist`, or "".
-function wordOfApp(path: string, key: string): string {
+export function wordOfApp(path: string, key: string): string {
   let said = ""
   try { if (ask(["/usr/bin/plutil", "-extract", key, "raw", "-o", "-", `${path}/Contents/Info.plist`], mut said) != 0) return "" } catch (e) { return "" }
   return said.trim().clone()

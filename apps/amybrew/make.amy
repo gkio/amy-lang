@@ -199,7 +199,7 @@ export function make(settings: Settings, packages: Packages, bottle: Bottle, bui
 }
 
 /// The file of a formula without its bottles, which say nothing about what was made here.
-function withoutBottles(text: string): string {
+export function withoutBottles(text: string): string {
   const start = text.indexOf("  bottle do\n")
   const end = start == null ? null : text.indexOf("  end\n", start)
   if (start == null || end == null) return text.clone()

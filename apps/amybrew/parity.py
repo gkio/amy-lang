@@ -88,6 +88,15 @@ vulns --no-ignore-patches libssh2 jq
 vulns --fix-type=patch --max-summary=20 libssh2
 vulns --fix-available --no-fix-available
 vulns nothing-of-this-name
+verify
+verify nothing-of-this-name
+version-install
+version-install jq
+extract
+extract jq
+create
+create --go --rust https://example.com/a-1.0.tar.gz
+create --cask --HEAD https://example.com/a-1.0.tar.gz
 --env
 --env jq lua
 --env --plain sqlite

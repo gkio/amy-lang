@@ -1,0 +1,124 @@
+//! `mcp-server`: lets an assistant use AmyBrew, by the Model Context Protocol: one line of JSON for each question and each answer.
+//! The tools are those of brew, without the ones for people who work on Homebrew.
+import { writeOutput } from "fs"
+import { Json, Type, copyOf, parseJson, plain } from "./json"
+import { Answer } from "./answer"
+import { Words, flagsOf } from "./words"
+import { isCommand } from "./help"
+import { VERSION } from "./about"
+import { ask, ownPath, readMore } from "./unix"
+
+const NEWEST = "2025-06-18"
+const TYPE = `"package_type":{"type":"string","enum":["formula","cask"],"description":"Only consider formulae or only casks"}`
+const NAMED = `{"formula_or_cask":{"type":"string","description":"Formula or cask name"},${TYPE}}`
+const READS = `{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}`
+const READS_WEB = `{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}`
+const ADDS = `{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":true}`
+
+function tools(): string {
+  const tool = (name: string, title: string, description: string, properties: string, required: string, hints: string): string =>
+    `{"name":"${name}","title":"${title}","description":"${description}","inputSchema":{"type":"object","properties":${properties}${required == "" ? "" : `,"required":["${required}"]`}},"annotations":${hints}}`
+  return `[${[
+    tool("search", "Search formulae and casks", "Perform a substring search of cask tokens and formula names for <text>. If <text> is flanked by slashes, it is interpreted as a regular expression.", `{"text_or_regex":{"type":"string","description":"Text or regex to search for"},${TYPE}}`, "text_or_regex", READS_WEB),
+    tool("info", "Formula or cask information", "Display brief statistics for your Homebrew installation. If a <formula> or <cask> is provided, show summary of information about it.", NAMED, "", READS_WEB),
+    tool("install", "Install a formula or cask", "Install a <formula> or <cask>.", NAMED, "formula_or_cask", ADDS),
+    tool("update", "Update Homebrew", "Fetch the newest list of all formulae and casks, and the newest version of all taps.", "{}", "", ADDS),
+    tool("upgrade", "Upgrade outdated packages", "Upgrade outdated, unpinned packages. If <cask> or <formula> are specified, upgrade only the given <cask> or <formula> (unless they are pinned).", NAMED, "", `{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":true}`),
+    tool("uninstall", "Uninstall a formula or cask", "Uninstall a <formula> or <cask>.", NAMED, "formula_or_cask", `{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}`),
+    tool("list", "List installed packages", "List all installed formulae and casks. If <formula> is provided, summarise the paths within its current keg. If <cask> is provided, list its artifacts.", NAMED, "", READS),
+    tool("config", "Homebrew configuration", "Show Homebrew and system configuration info useful for debugging. If you file a bug report, you will be required to provide this information.", "{}", "", READS),
+    tool("doctor", "Check for problems", "Check your system for potential problems with Homebrew.", "{}", "", READS),
+    tool("commands", "List brew commands", "Show lists of built-in and external commands.", "{}", "", READS),
+    tool("help", "Show command usage", "Outputs the usage instructions for a built-in `brew` <command>.", `{"command":{"type":"string","description":"Built-in command or alias to get help for"}}`, "", READS),
+  ].join(",")}]`
+}
+
+const TOOLS = ["search", "info", "install", "update", "upgrade", "uninstall", "list", "config", "doctor", "commands", "help"]
+
+export function serve(words: Words): Answer throws {
+  const given = try flagsOf(words, ["--ping", "--debug", "-d"])
+  if (words.names.length > 0) throw new Error("This command does not take named arguments.", "USAGE")
+  printError("==> Started AmyBrew MCP server...")
+  if (given[0]) return { out: `${try reply(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)}\n` }
+  let rest = ""
+  while (true) {
+    const more = readMore()
+    rest += more
+    // The last line may come without its end.
+    if (more == "" && rest != "") rest += "\n"
+    const lines = rest.split("\n")
+    for (let i = 0; i < lines.length - 1; i++) {
+      if (lines[i].trim() == "") continue
+      if (given[1] || given[2]) printError(`Request: ${lines[i]}`)
+      const answer = try reply(lines[i])
+      if (given[1] || given[2]) printError(`Response: ${answer == "" ? "nil" : answer}`)
+      if (answer != "") try writeOutput(`${answer}\n`)
+    }
+    rest = lines[lines.length - 1].clone()
+    if (more == "") return {}
+  }
+}
+
+/// The answer to one line, or "" if there is none.
+export function reply(line: string): string throws {
+  let request = Json.nothing()
+  try { request = parseJson(line) } catch (e) { return wrong("null", -32700, "Parse error") }
+  if (request.type != Type.Object) return wrong("null", -32600, "Invalid request")
+  const at = request.place("id")
+  if (at < 0 || request.items[at].type == Type.Null) return ""
+  if (request.items[at].type != Type.Number && request.items[at].type != Type.Text) return wrong("null", -32600, "Invalid request")
+  const id = plain(request.items[at])
+  const place = request.place("params")
+  const params = place < 0 || request.items[place].type == Type.Null ? Json.object() : copyOf(request.items[place])
+  if (params.type != Type.Object) return wrong(id, -32602, "Invalid params")
+  switch (request.textAt("method")) {
+    case "initialize": {
+      const asked = params.textAt("protocolVersion")
+      return good(id, `{"protocolVersion":"${asked == "2025-03-26" ? asked : NEWEST}","capabilities":{"tools":{"listChanged":false},"prompts":{},"resources":{},"logging":{}},"serverInfo":{"name":"amybrew-mcp-server","version":"${VERSION}"}}`)
+    }
+    case "resources/list": return good(id, `{"resources":[]}`)
+    case "resources/templates/list": return good(id, `{"resourceTemplates":[]}`)
+    case "prompts/list": return good(id, `{"prompts":[]}`)
+    case "ping": case "logging/setLevel": return good(id, "{}")
+    case "notifications/initialized": case "notifications/cancelled": return ""
+    case "tools/list": return good(id, `{"tools":${tools()}}`)
+    case "tools/call": return try call(id, params)
+    default: return wrong(id, -32601, "Method not found")
+  }
+}
+
+/// Runs a tool as a program of its own, so that nothing it does can end the server.
+/// ponytail: no news about the progress, which the protocol leaves open. A thread that reads could send them.
+function call(id: string, params: Json): string throws {
+  const tool = params.textAt("name")
+  if (!TOOLS.some(one => one == tool)) return wrong(id, -32602, "Unknown tool")
+  const place = params.place("arguments")
+  const given = place < 0 || params.items[place].type == Type.Null ? Json.object() : copyOf(params.items[place])
+  if (given.type != Type.Object) return wrong(id, -32602, "Invalid tool arguments")
+  // `upgrade` without a name is about everything, and an empty name is only a mistake.
+  for (const key of ["formula_or_cask", "text_or_regex"]) if (given.has(key) && given.items[given.place(key)].type != Type.Null && given.textAt(key).trim() == "") return told(id, "Empty formula, cask or search argument", true)
+  const kind = given.textAt("package_type")
+  if (kind != "" && kind != "formula" && kind != "cask") return told(id, "Invalid package_type argument: expected formula or cask", true)
+  const words = [ownPath(), tool]
+  if (tool == "help") {
+    const about = given.textAt("command")
+    if (about != "" && !isCommand(about)) return told(id, "Invalid command argument: expected a built-in command", true)
+    if (about != "") words.push(about)
+  } else if (!["update", "config", "doctor", "commands"].some(one => one == tool)) {
+    if (kind != "") words.push(`--${kind}`)
+    const name = given.textAt(tool == "search" ? "text_or_regex" : "formula_or_cask")
+    // Behind `--`, a name such as `--zap` is no flag.
+    if (name != "") { words.push("--"); words.push(name) }
+  }
+  const all = ["/bin/sh", "-c", `exec "$@" 2>&1 < /dev/null`, "sh"]
+  for (const word of words) all.push(word)
+  let said = ""
+  const status = try ask(all, mut said)
+  return told(id, said, status != 0)
+}
+
+function good(id: string, result: string): string { return `{"jsonrpc":"2.0","id":${id},"result":${result}}` }
+
+function wrong(id: string, code: i64, message: string): string { return `{"jsonrpc":"2.0","id":${id},"error":{"code":${code},"message":"${message}"}}` }
+
+function told(id: string, text: string, isError: bool): string { return good(id, `{"content":[{"type":"text","text":${plain(Json.of(text))}}],"isError":${isError}}`) }

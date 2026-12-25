@@ -1,0 +1,145 @@
+//! Whether a bottle was really built by Homebrew: the proof that came with it says which workflow at GitHub made a file with this sum, and
+//! it is signed and in a public log. `gh attestation verify` checks the signatures, without asking GitHub anything. What it has to say
+//! is decided here, with the rules of brew.
+import { readFile, writeFile } from "fs"
+import { sha256OfText } from "./verify"
+import { Settings, isOn } from "./settings"
+import { Json, copyOf, parseJson } from "./json"
+import { Bottle } from "./bottle"
+import { Download, copyOfDownload } from "./fetch"
+import { environment, isExecutable, newFolder, removeAll, start, wait } from "./unix"
+
+/// Who may sign. The numbers stay if somebody else takes over the name of a repository. After the date of a branch, nothing from it counts.
+export struct Signer { repository: string, id: string, owner: string, workflows: string, branches: string[][] }
+
+export function signers(): Signer[] {
+  return [
+    { repository: "Homebrew/homebrew-core", id: "52855516", owner: "1503512", workflows: "publish-commit-bottles|dispatch-build-bottle|dispatch-rebottle|create-replacement-pr", branches: [["main", "9999"], ["master", "2026-11-10"]] },
+    // Bottles that are older than these proofs got them later, all at once.
+    { repository: "trailofbits/homebrew-brew-verify", id: "754716714", owner: "2314423", workflows: "backfill_signatures", branches: [["main", "2024-03-14"], ["backfill", "2024-03-14"]] },
+  ]
+}
+
+/// Whether the user wants this for everything that is installed.
+export function wantsProof(): bool { return isOn("VERIFY_ATTESTATIONS") && !isOn("NO_VERIFY_ATTESTATIONS") }
+
+/// What has to be proven: that this file is the bottle of a formula. `manifest` is the file with the proof.
+export struct Claim { name: string, version: string, file: Download, manifest: string }
+
+/// The claim of a bottle, or null: those of taps have no proof, and what is made here needs none.
+export function claimOf(settings: Settings, bottle: Bottle): Claim | null {
+  if (bottle.made || bottle.formula.entry.has("tap")) return null
+  return { name: bottle.formula.name.clone(), version: bottle.formula.version.clone(), file: copyOfDownload(bottle.file), manifest: bottle.manifest.path(settings) }
+}
+
+/// Stops if there is no proof for one of them. The files have to be loaded.
+export function demandProof(settings: Settings, claims: Claim[]) throws {
+  let said: Json[] = []
+  const wrong = try prove(settings, claims, mut said)
+  for (let i = 0; i < claims.length; i++) if (wrong[i] != "") throw new Error(`The bottle for ${claims[i].name} has ${wrong[i] == NONE ? "no" : "an invalid"} build provenance attestation.
+
+This may indicate that the bottle was not produced by the expected
+tap, or was maliciously inserted into the expected tap's bottle
+storage.
+
+Additional context:
+
+${wrong[i] == NONE ? `attestation not found: none published with ${claims[i].file.name}` : wrong[i]}
+
+To skip attestation verification, set \`HOMEBREW_NO_VERIFY_ATTESTATIONS=1\`.
+Nothing was changed.`, "PROOF")
+}
+
+export const NONE = "none"
+
+/// What is wrong with the proof of each of them: "" if it is good, NONE if there is none. What `gh` says about the good ones goes to `said`.
+export function prove(settings: Settings, claims: Claim[], mut said: Json[]): string[] throws {
+  const wrong = claims.map(one => "")
+  const proofs: string[] = []
+  for (let i = 0; i < claims.length; i++) {
+    let proof = ""
+    const manifest = try parseJson(try readFile(claims[i].manifest))
+    const at = manifest.place("annotations")
+    if (at >= 0) proof = manifest.items[at].textAt("sh.brew.attestation").clone()
+    if (proof == "") wrong[i] = NONE
+    proofs.push(proof)
+  }
+  if (!proofs.some(proof => proof != "")) return wrong
+  const gh = program()
+  if (gh == "") throw new Error("the proof of a bottle is checked with the program `gh`, and it is not here. To get it: HOMEBREW_NO_VERIFY_ATTESTATIONS=1 amybrew install gh", "PROOF")
+  const work = try newFolder(`${settings.temporary}/proof`)
+  try {
+    let left: i64[] = []
+    for (let i = 0; i < proofs.length; i++) if (proofs[i] != "") { left.push(i); writeFile(`${work}/${i}.json`, proofs[i]) }
+    for (const signer of signers()) {
+      const failed: i64[] = []
+      for (let from = 0; from < left.length; from += AT_ONCE) {
+        const some = left.slice(from, from + AT_ONCE < left.length ? from + AT_ONCE : left.length)
+        const running = some.map(i => begin(settings, gh, claims[i], signer, `${work}/${i}`))
+        for (let k = 0; k < some.length; k++) {
+          const i = some[k]
+          const status = wait(running[k])
+          const all = status == 0 ? readFile(`${work}/${i}.out`) : ""
+          const trouble = status == 0 ? judge(claims[i], signer, all) : readFile(`${work}/${i}.err`).trim()
+          if (trouble == "") { wrong[i] = ""; const list = parseJson(all); for (const one of list.items) said.push(copyOf(one)) }
+          else {
+            wrong[i] = `${wrong[i]}${wrong[i] == "" ? "" : "\n"}${signer.repository}: ${trouble}`
+            failed.push(i)
+          }
+        }
+      }
+      left = failed
+    }
+    removeAll(work)
+  } catch (e) {
+    try removeAll(work)
+    throw e
+  }
+  return wrong
+}
+
+const AT_ONCE = 8
+
+function program(): string {
+  for (const folder of (environment("PATH") ?? "").split(":")) if (folder.startsWith("/") && isExecutable(`${folder}/gh`)) return `${folder}/gh`
+  return ""
+}
+
+function begin(settings: Settings, gh: string, claim: Claim, signer: Signer, path: string): i64 {
+  const branches = signer.branches.map(one => one[0]).join("|")
+  const place = `^https://github\\.com/${signer.repository}/\\.github/workflows/(${signer.workflows})\\.yml@refs/heads/(${branches})$`
+  try {
+    return start(["/usr/bin/env", "TZ=UTC", gh, "attestation", "verify", claim.file.path(settings), "--bundle", `${path}.json`, "--repo", signer.repository, "--deny-self-hosted-runners",
+      "--cert-oidc-issuer", "https://token.actions.githubusercontent.com", "--cert-identity-regex", place, "--format", "json"], `${path}.out`, `${path}.err`)
+  } catch (e) { return -1 }
+}
+
+/// What is wrong with an answer of `gh`, whose signatures are good: it can be about another file, or from somebody else.
+export function judge(claim: Claim, signer: Signer, text: string): string throws {
+  const answers = try parseJson(text)
+  if (answers.items.length == 0) return "no attestation bundle"
+  for (const one of answers.items) {
+    const result = part(one, "verificationResult")
+    const who = part(part(result, "signature"), "certificate")
+    if (who.textAt("sourceRepositoryIdentifier") != signer.id || who.textAt("sourceRepositoryOwnerIdentifier") != signer.owner) return "it is signed for another repository"
+    if (who.textAt("runnerEnvironment") != "github-hosted") return "it was not made on a computer of GitHub"
+    const branch = signer.branches.find(branch => who.textAt("sourceRepositoryRef") == `refs/heads/${branch[0]}`)
+    if (branch == null) return `it is from the branch ${who.textAt("sourceRepositoryRef")}`
+    const times = part(result, "verifiedTimestamps")
+    if (times.items.length == 0 || times.items.some(time => time.textAt("timestamp") == "" || time.textAt("timestamp") >= branch[1])) return `it was signed after ${branch[0]} was no longer used for that`
+    if (!part(part(result, "statement"), "subject").items.some(subject => part(subject, "digest").textAt("sha256") == claim.file.sum && isAbout(subject.textAt("name"), claim, signer))) return `no attestation matches subject: ${claim.file.name}`
+  }
+  return ""
+}
+
+/// One bottle for all systems is put together from those for each of them, and signed under their names.
+function isAbout(name: string, claim: Claim, signer: Signer): bool {
+  if (signer.owner != "1503512") return name == `${sha256OfText(claim.file.url)}--${claim.file.name}`
+  if (name == claim.file.name) return true
+  const start = `${claim.name}--${claim.version}.`
+  if (!claim.file.name.startsWith(`${start}all.`) || !name.startsWith(start) || !name.endsWith(".tar.gz")) return false
+  const parts = name.slice(start.length, name.length - 7).split(".")
+  return parts[0] != "" && (parts.length == 2 || parts.length == 3 && parts[2] != "" && parts[2].bytes().every(c => c >= "0" && c <= "9")) && parts[1] == "bottle"
+}
+
+function part(json: Json, key: string): Json { const at = json.place(key); return at < 0 ? Json.object() : copyOf(json.items[at]) }

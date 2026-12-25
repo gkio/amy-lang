@@ -16,6 +16,10 @@ import { update } from "./update"
 import { linkage } from "./linkage"
 import { browse } from "./about"
 import { vulns } from "./holes"
+import { serve } from "./assistant"
+import { create } from "./creating"
+import { verify } from "./proving"
+import { extract, versionInstall } from "./past"
 import { buildShell, showVariables, unpackAll } from "./workshop"
 import { removeAll } from "./unix"
 
@@ -38,6 +42,11 @@ export function extra(settings: Settings, mut words: Words): Answer | null throw
     case "analytics": case "developer": case "completions": return try turn(settings, words)
     case "nodenv-sync": case "pyenv-sync": case "rbenv-sync": return try sync(settings, words)
     case "vulns": return try vulns(settings, mut words)
+    case "mcp-server": return try serve(words)
+    case "create": return try create(settings, mut words)
+    case "verify": return try verify(settings, mut words)
+    case "extract": return try extract(settings, mut words)
+    case "version-install": return try versionInstall(settings, words)
     case "unpack": return try unpackAll(settings, mut words)
     case "--env": case "environment": return try showVariables(settings, mut words)
     case "sh": return try buildShell(settings, mut words)

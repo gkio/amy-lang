@@ -158,6 +158,7 @@ if PREFIX == "/opt/homebrew":
         "system, services and scripts": ([], ["install --cask setshot dnsmonitor", "uninstall --cask --zap setshot dnsmonitor"]),
         "system, kernel extensions": ([], ["install --cask radio-silence", "uninstall --cask radio-silence"]),
         "system, packages by name": ([], ["install --cask jgrasp trezor-bridge-app", "uninstall --cask jgrasp trezor-bridge-app"]),
+        "tap, an older version": (["tap charmbracelet/tap", "trust charmbracelet/tap", "tap-new --no-git test/old"], ["extract charmbracelet/tap/gum test/old --version=0.11", "extract charmbracelet/tap/gum test/old --version=0.11", "extract -f charmbracelet/tap/gum test/old --version 0.11", "extract charmbracelet/tap/gum test/old --version=77", "extract gum homebrew/core"]),
         "tap, dependencies": (["tap charmbracelet/tap", "trust charmbracelet/tap"], ["install --dry-run charmbracelet/tap/vhs", "deps charmbracelet/tap/vhs"]),
         # What these are made with only works there.
         "source, by cargo": ([], ["install -s pfetch-rs"]),

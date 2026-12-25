@@ -22,6 +22,7 @@ import {
   Action, FOLDERS, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, Part, putBack, BUSY,
 } from "./keg"
 import { warningOfTools } from "./xcode"
+import { Claim, claimOf, demandProof, wantsProof } from "./proof"
 import { cleanWork, forget, remember, workFolder } from "./work"
 import {
   Kind, entryAt, targetAt, environment, isLink, makeFolders, folderOf, removeEmptyFolder, removeFile, renamePath, setInterruptible, setMode,
@@ -59,6 +60,11 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
     view.showLoading()
   })
   view.refresh(settings, order)
+  if (wantsProof()) {
+    const claims: Claim[] = []
+    for (const job of jobs) { const claim = claimOf(settings, job.bottle); if (claim != null) claims.push(claim) }
+    try demandProof(settings, claims)
+  }
   if (settings.terminal) view.unpacking()
 
   const work = try workFolder(settings)

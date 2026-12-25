@@ -3,7 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/gkio/amy-lang/main/apps/amybrew/install.sh | sh
 #
-# It needs no password, and changes neither Homebrew nor the settings of your shell. Run it again for a newer version.
+# It changes neither Homebrew nor the settings of your shell. Run it again for a newer version. Only on a Mac without Homebrew it needs
+# your password, once, for the folder /opt/homebrew.
 set -eu
 
 VERSION=0.1.1
@@ -31,8 +32,17 @@ main() {
   mkdir -p "$folder" && mv -f "$temporary/amybrew" "$folder/amybrew" || fail "nothing can be written to $folder"
 
   echo "AmyBrew $VERSION is in $folder"
-  if [ ! -x /opt/homebrew/bin/brew ]; then
-    echo "It works together with Homebrew, which is not here yet: https://brew.sh"
+  # Homebrew does not need to be here, but its folder does: the packages only work there.
+  if [ ! -e /opt/homebrew ]; then
+    echo "The packages go into /opt/homebrew, as those of Homebrew do. To make this folder, macOS asks for your password:"
+    echo "  sudo install -d -o $(id -un) -g admin /opt/homebrew"
+    sudo install -d -o "$(id -un)" -g admin /opt/homebrew || echo "It was not made. Run this line yourself before you install a package."
+  fi
+  # Scripts that call `brew` find AmyBrew, unless there is a Homebrew.
+  if [ -w /opt/homebrew ] && [ ! -e /opt/homebrew/bin/brew ]; then
+    mkdir -p /opt/homebrew/bin && ln -sf "$folder/amybrew" /opt/homebrew/bin/brew
+    echo "The packages are not in your PATH yet. Add this line to ~/.zprofile, and open a new terminal:"
+    echo "  eval \"\$($folder/amybrew shellenv)\""
   fi
   case ":$PATH:" in
     *":$folder:"*) echo "Try: amybrew search sqlite" ;;

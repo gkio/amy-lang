@@ -32,6 +32,22 @@ jobs:
         with:
           name: amybrew
           path: amybrew-macos-arm64.tar.gz
+      - name: Does it work on a Mac without Homebrew?
+        run: |
+          sudo mv /opt/homebrew /opt/homebrew-before
+          sh apps/amybrew/install.sh
+          cp amybrew ~/.local/bin/amybrew # what was just built, and not the last release
+          eval "$(~/.local/bin/amybrew shellenv)"
+          brew install jq
+          jq --version
+          brew install -s tree
+          tree --version
+          brew install --cask sloth
+          test -d /Applications/Sloth.app
+          brew uninstall --cask sloth
+          brew uninstall jq
+          brew doctor || true
+          test "$(brew list)" = tree
   homebrew:
     needs: build
     strategy:
