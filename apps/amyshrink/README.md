@@ -49,8 +49,8 @@ The last packet of Opus sound can last some milliseconds longer in an MP4, which
 
 ## How it works
 
-1. The video is cut at key frames into pieces of 4 to 10 seconds. Each processor is busy: three threads for each encoder, and
-   as many encoders as that makes. For x264 that takes half the time of one encoder with all threads.
+1. The video is cut at key frames into pieces of 4 to 10 seconds. There are three threads for each encoder, and as many
+   encoders as keep all processors busy. That takes about a tenth less time than one x264 with all threads.
 2. A few pieces from all over the video come first. They tell which quality reaches the goal, and in most cases they are already
    part of the result. If the video would not get smaller, this is where it ends.
 3. The pieces are joined by writing the tables of the MP4 anew, with the times of the original. Nothing is rounded.
@@ -97,6 +97,21 @@ larger, so compare sizes only where the quality is alike.
 | x265, as FFmpeg sets it | 94.0 % | 36.0 / 33.6 dB | 82.7 / 77.8 |
 
 FFmpeg 8.1.4 with x264 and x265 on Linux x86-64. The times are not here, because that computer was busy with other work.
+
+A real recording, 3456x2234, 64 seconds, 231.3 MB, on an M1 Max with FFmpeg 8.1. The time of AmyShrink includes 14 seconds in which it
+compares every frame; the others do not check anything.
+
+| | Size | Time | Processor time | PSNR, average / worst | VMAF, average / worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **AmyShrink** | 35.5 MB | 35.5 s | 242 s | 53.7 / 51.5 dB | 100.0 / 100.0 |
+| x264 with the same settings | 35.0 MB | 25.8 s | 168 s | 54.3 / 51.9 dB | 100.0 / 100.0 |
+| Apple's video chip, HEVC, quality 80 | 39.2 MB | 34.0 s | 41 s | 52.2 / 51.0 dB | 100.0 / 99.9 |
+| Apple's video chip, HEVC, quality 65 | 15.2 MB | 34.0 s | 41 s | 47.1 / 46.0 dB | 97.8 / 96.9 |
+| x264, as FFmpeg sets it | 14.7 MB | 46.0 s | 276 s | 49.9 / 47.0 dB | 99.7 / 98.7 |
+| x265, as FFmpeg sets it | 7.7 MB | 150.4 s | 826 s | 45.7 / 43.3 dB | 97.4 / 96.3 |
+| FFmpeg, copied | 231.3 MB | 0.1 s | 0 s | the same | the same |
+
+One run each. PSNR of every sixth frame and VMAF of every thirtieth.
 
 What Amy's own code needs, from `amy profile run --collect memory`: 0.48 MB of memory and 1,182 allocations for a video of 12
 seconds, and 9.1 MB for one of an hour with 108,000 frames. Nearly all processor time is spent in FFmpeg.
