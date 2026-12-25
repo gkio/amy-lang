@@ -32,6 +32,8 @@ pub struct Programs {
     libraries: Vec<String>,
     /// A hash of its IR.
     ir: u64,
+    /// Which compiler this is.
+    build: &'static str,
 }
 
 impl Programs {
@@ -40,7 +42,7 @@ impl Programs {
         // Several threads of a process can build at the same time.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let unfinished = folder.join(format!("unfinished.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        Ok(Programs { mode, folder, unfinished, waiting: None, libraries: Vec::new(), ir: 0 })
+        Ok(Programs { mode, folder, unfinished, waiting: None, libraries: Vec::new(), ir: 0, build: env!("AMY_BUILD") })
     }
 
     fn in_memory(&self) -> bool {
@@ -85,7 +87,7 @@ impl Programs {
     /// Where it is noted what `input` was made of when it was compiled last. The compiler and the folders are in the name:
     /// reports show paths from the current folder or the home folder. `None` for programs that are always compiled again.
     fn note(&self, input: Input<'_>) -> Option<PathBuf> {
-        let what = (env!("AMY_BUILD"), self.mode as u8, input, std::env::current_dir().ok(), std::env::home_dir());
+        let what = (self.build, self.mode as u8, input, std::env::current_dir().ok(), std::env::home_dir());
         (!self.mode.checks()).then(|| self.folder.join(format!("{:016x}.note", hash(&what))))
     }
 
@@ -223,7 +225,7 @@ mod tests {
         write(&one, "export function a(): i64 { return 1 }\nexport function b(): i64 { return 2 }\n");
         symlink("one.amy", &two).unwrap();
 
-        let programs = Programs { mode: Mode::Fast, unfinished: folder.join("unfinished"), folder: folder.clone(), waiting: None, libraries: vec!["z".into()], ir: 7 };
+        let mut programs = Programs { mode: Mode::Fast, build: "this", unfinished: folder.join("unfinished"), folder: folder.clone(), waiting: None, libraries: vec!["z".into()], ir: 7 };
         let input = Input::File(main.to_str().unwrap());
         let unchanged = || programs.unchanged(input);
         assert_eq!(unchanged(), None);
@@ -256,6 +258,12 @@ mod tests {
             fs::write(&note, &whole[..length]).unwrap();
             assert_eq!(unchanged(), None, "with {length} bytes of the note");
         }
+        fs::write(&note, whole).unwrap();
+        assert!(programs.unchanged(input).is_some());
+        programs.build = "another";
+        assert_eq!(programs.unchanged(input), None);
+        (programs.build, programs.mode) = ("this", Mode::Quick);
+        assert_eq!(programs.unchanged(input), None);
         fs::remove_dir_all(&folder).unwrap();
     }
 }

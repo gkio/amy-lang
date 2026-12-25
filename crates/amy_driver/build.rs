@@ -1,23 +1,34 @@
 //! Tells the compiler which one it is, for the notes of `amy run` in `cache.rs`: two that make different programs of the same
-//! source must not take each other's. `AMY_BUILD` is a hash of the source that the compiler is made of, and of the system.
+//! source must not take each other's. A version number is the same for every change in between, and the time of the
+//! executable says nothing about what is in it.
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let mut folders: Vec<PathBuf> = fs::read_dir("..").unwrap().map(|entry| entry.unwrap().path().join("src")).filter(|path| path.is_dir()).collect();
-    folders.push("../../std".into());
-    folders.sort();
-    let mut hasher = DefaultHasher::new();
-    std::env::var("TARGET").unwrap().hash(&mut hasher);
-    for folder in &folders {
+    let root = Path::new("../..");
+    for folder in folders(root) {
         println!("cargo:rerun-if-changed={}", folder.display());
-        add(folder, &mut hasher);
     }
-    println!("cargo:rustc-env=AMY_BUILD={:016x}", hasher.finish());
+    println!("cargo:rustc-env=AMY_BUILD={:016x}", identity(root, &std::env::var("TARGET").unwrap()));
 }
 
-/// Hashes the names and texts of all files in a folder and those inside of it.
+/// A hash of the source that the compiler is made of, with the standard library, and of the system it is for.
+pub fn identity(root: &Path, target: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    target.hash(&mut hasher);
+    folders(root).iter().for_each(|folder| add(folder, &mut hasher));
+    hasher.finish()
+}
+
+/// Those of all crates, since it is no help to know which of them do not matter. Tests are not in them.
+fn folders(root: &Path) -> Vec<PathBuf> {
+    let crates = fs::read_dir(root.join("crates")).unwrap().map(|entry| entry.unwrap().path().join("src"));
+    let mut folders: Vec<PathBuf> = crates.filter(|path| path.is_dir()).chain([root.join("std")]).collect();
+    folders.sort();
+    folders
+}
+
 fn add(folder: &Path, hasher: &mut DefaultHasher) {
     let mut paths: Vec<PathBuf> = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()).collect();
     paths.sort();

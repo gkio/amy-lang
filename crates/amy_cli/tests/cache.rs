@@ -39,6 +39,10 @@ fn builds_only_what_changed() {
     assert_eq!(run(&["--sanitize"]), ("one word\n".into(), Some(3), 3));
     // Three programs, and what the last one that needs no sanitizer was made of.
     assert_eq!(fs::read_dir(folder.join("amy")).unwrap().count(), 4);
+    let another = folder.join("another-clang");
+    fs::copy(&clang, &another).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_amy")).env("XDG_CACHE_HOME", &folder).env("AMY_CLANG", &another).arg("run").arg(&source).arg("word").output().unwrap();
+    assert_eq!((output.stdout, fs::read_to_string(&calls).unwrap().lines().count()), (b"one word\n".to_vec(), 4));
 }
 
 /// Without a change, the files are read before the compiler would read them. What can be read only once is left to it.
