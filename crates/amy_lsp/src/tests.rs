@@ -501,6 +501,31 @@ fn edits_need_an_order() {
     assert!(text.edit(at(1, 0), at(0, 0), "").is_none());
 }
 
+/// An edit only looks for lines in what it changes, and can take a line ending apart or put one together.
+#[test]
+fn edits_know_the_lines_that_a_new_text_has() {
+    let parts = ["a", "é", "\r", "\n"];
+    let mut texts = vec![String::new()];
+    for shorter in 0..85 {
+        texts.extend(parts.map(|part| format!("{}{part}", texts[shorter])));
+    }
+    for text in &texts {
+        let old = Text::new(text.as_str());
+        let places: Vec<Position> = text.char_indices().map(|(i, _)| i).chain([text.len()]).map(|i| old.position(i)).collect();
+        for (i, from) in places.iter().enumerate() {
+            for to in &places[i..] {
+                for with in &texts[..21] {
+                    let edited = old.edit(*from, *to, with).unwrap();
+                    let new = Text::new(edited.content.clone());
+                    for at in 0..=new.content.len() {
+                        assert_eq!(edited.position(at), new.position(at), "{at} after {from:?} to {to:?} of {text:?} became {with:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn addresses_survive_the_way_back() {
     let path = std::path::Path::new("/a b/é%/#1/😀.amy");
