@@ -1,0 +1,143 @@
+//! The board: cards in columns, and what can be done with them. It knows nothing of files and connections.
+
+export const columns = ["todo", "doing", "review", "done"]
+const LARGEST_TITLE = 300
+const LARGEST_TEXT = 20000
+const LARGEST_NAME = 60
+const MOST_CARDS = 2000
+
+export struct Card {
+  id: i64
+  title: string
+  text: string
+  column: string
+  /// Who added it or changed it last.
+  by: string
+  /// Whether nobody has opened it yet.
+  new: bool
+  /// When it was changed, in seconds since 1970.
+  changed: i64
+}
+
+export struct Board {
+  /// Goes up with each change, so that a page can ask whether there was one.
+  version: i64
+  next: i64
+  /// In the order in which each column shows its own.
+  cards: Card[]
+}
+
+export function emptyBoard(): Board { return { version: 1, next: 1, cards: [] } }
+
+/// Does what `action` says, and returns the card as JSON. If it fails, the board is as before.
+export function change(mut board: Board, action: string, fields: Map<string, string>, now: i64): string throws {
+  if (action == "add") {
+    if (!fields.has("title")) throw wrong("title is missing")
+    return try add(mut board, { id: 0, title: "", text: "", column: columns[0], by: "", new: true, changed: 0 }, fields, now)
+  }
+  if (action == "seen" && !fields.has("id")) {
+    for (const card of board.cards) card.new = false
+    board.version += 1
+    return "{\"seen\":\"all\"}"
+  }
+  if (!["copy", "move", "edit", "seen", "delete"].includes(action)) {
+    throw wrong(`there is no action \`${action}\`, only add, move, copy, edit, seen and delete`)
+  }
+
+  const at = try placeOf(board, fields, "id")
+  if (action == "copy") return try add(mut board, twinOf(board.cards[at]), fields, now)
+  if (action == "seen") {
+    board.cards[at].new = false
+    return finish(mut board, at, at)
+  }
+  if (action == "delete") {
+    const gone = JSON.stringify(board.cards[at])
+    shift(mut board.cards, at, board.cards.length - 1)
+    board.cards.pop()
+    board.version += 1
+    return gone
+  }
+  if (action == "move" && !fields.has("column") && !fields.has("before")) throw wrong(`column is missing: ${columns.join(", ")}`)
+  const next = try filled(board.cards[at], fields, now)
+  const moves = action == "move" || next.column != board.cards[at].column
+  const to = moves ? try target(board, fields) : at
+  board.cards[at] = next
+  return finish(mut board, at, to)
+}
+
+function add(mut board: Board, card: Card, fields: Map<string, string>, now: i64): string throws {
+  if (board.cards.length >= MOST_CARDS) throw wrong(`the board is full with ${MOST_CARDS} cards: delete some`)
+  const next = try filled(card, fields, now)
+  const to = try target(board, fields)
+  next.id = board.next
+  board.next += 1
+  board.cards.push(next)
+  return finish(mut board, board.cards.length - 1, to)
+}
+
+function twinOf(card: Card): Card {
+  return { id: 0, title: card.title, text: card.text, column: card.column, by: card.by, new: true, changed: 0 }
+}
+
+/// Brings a changed card from `at` to the place `to`, which was counted while it was still at `at`.
+function finish(mut board: Board, at: i64, to: i64): string {
+  const last = to > at ? to - 1 : to
+  shift(mut board.cards, at, last)
+  board.version += 1
+  return JSON.stringify(board.cards[last])
+}
+
+/// The place of the card that `before` names, or the end.
+function target(board: Board, fields: Map<string, string>): i64 throws {
+  return fields.has("before") ? try placeOf(board, fields, "before") : board.cards.length
+}
+
+function placeOf(board: Board, fields: Map<string, string>, name: string): i64 throws {
+  const text = fields.get(name) ?? ""
+  const id = parseInt(text)
+  if (id == null) throw wrong(`${name} has to be the number of a card`)
+  const at = board.cards.findIndex(card => card.id == id)
+  if (at == null) throw wrong(`there is no card ${id}`)
+  return at
+}
+
+/// `card` with the fields that were sent instead of its own.
+function filled(card: Card, fields: Map<string, string>, now: i64): Card throws {
+  const title = (fields.get("title") ?? card.title).replaceAll("\n", " ").trim()
+  if (title == "") throw wrong("title is empty")
+  const column = fields.get("column") ?? card.column
+  if (!columns.includes(column)) throw wrong(`there is no column \`${column}\`, only ${columns.join(", ")}`)
+  const mark = fields.get("new") ?? (card.new ? "1" : "0")
+  if (!["0", "1", "false", "true"].includes(mark)) throw wrong("new has to be 1 or 0")
+  return {
+    id: card.id, title: try short("title", title, LARGEST_TITLE), text: try short("text", fields.get("text") ?? card.text, LARGEST_TEXT),
+    column, by: try short("by", fields.get("by") ?? card.by, LARGEST_NAME), new: mark == "1" || mark == "true", changed: now,
+  }
+}
+
+function short(name: string, value: string, most: i64): string throws {
+  if (value.length > most) throw wrong(`${name} has ${value.length} bytes, and ${most} is the most`)
+  return value
+}
+
+/// Moves one item to another place. Those in between go one place on.
+function shift(mut cards: Card[], from: i64, to: i64) {
+  for (let i = from; i < to; i++) cards.swap(i, i + 1)
+  for (let i = from; i > to; i--) cards.swap(i, i - 1)
+}
+
+/// The code says that the request is at fault, not the server.
+export function wrong(message: string): Error { return new Error(message, "WRONG") }
+
+/// The board as text, for whoever reads it without a browser.
+export function listing(board: Board): string {
+  let out = ""
+  for (const column of columns) {
+    out += `\n${column}\n`
+    for (const card of board.cards) {
+      if (card.column != column) continue
+      out += `  #${card.id} ${card.new ? "NEW " : ""}${card.title}${card.by == "" ? "" : ` (${card.by})`}\n`
+    }
+  }
+  return out
+}

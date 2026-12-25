@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Kanban</title>
+<style>
+  :root { color-scheme: light dark; --pink: light-dark(#d6336c, #f0679e) }
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; font: 14px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; color: light-dark(#1f2328, #f0f6fc); background: light-dark(#fff, #0d1117) }
+  form { display: grid; gap: 8px; width: min(320px, calc(100vw - 32px)) }
+  h1 { font-size: 20px; margin: 0 0 8px }
+  label { font-weight: 600 }
+  input, button { box-sizing: border-box; width: 100%; height: 36px; padding: 0 12px; font: inherit; border-radius: 6px; border: 1px solid light-dark(#d1d9e0, #3d444d); color: inherit; background: none }
+  button { margin-top: 8px; font-weight: 600; cursor: pointer; color: light-dark(#fff, #0d1117); background: var(--pink); border-color: var(--pink) }
+  :focus-visible { outline: 2px solid var(--pink); outline-offset: 1px }
+  p { margin: 0; color: var(--pink) }
+</style>
+<form>
+  <h1>Kanban</h1>
+  <label for="key">Password</label>
+  <input id="key" type="password" autocomplete="current-password" required autofocus>
+  <p role="alert"></p>
+  <button>Open</button>
+</form>
+<script>
+  if (location.pathname !== '/') document.querySelector('p').textContent = 'That password is not right.'
+  document.querySelector('form').onsubmit = event => {
+    event.preventDefault()
+    location.href = '/' + encodeURIComponent(document.getElementById('key').value.trim())
+  }
+</script>
+</html>

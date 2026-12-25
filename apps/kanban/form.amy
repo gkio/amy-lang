@@ -1,0 +1,54 @@
+//! Fields as forms and addresses send them: `title=Fix+it&column=todo`.
+
+import { wrong } from "./board"
+
+/// Adds the fields of `text` to `fields`.
+export function readFields(text: string, mut fields: Map<string, string>) throws {
+  if (text.startsWith("{")) throw wrong("send fields as title=...&column=..., not as JSON")
+  for (const part of text.split("&")) {
+    if (part == "") continue
+    const end = part.indexOf("=") ?? part.length
+    const value = decode(part.slice(end < part.length ? end + 1 : end, part.length))
+    if (!isUtf8(value.bytes())) throw wrong("this is not UTF-8")
+    fields.set(decode(part.slice(0, end)), value)
+  }
+}
+
+/// `a%20b+c` as `a b c`.
+function decode(part: string): string {
+  if (!part.includes("%") && !part.includes("+")) return part
+  const bytes: u8[] = Array.withRoom(part.length)
+  for (let i = 0; i < part.length; i++) {
+    const escaped = part[i] == "%" && i + 2 < part.length && digit(part[i + 1]) >= 0 && digit(part[i + 2]) >= 0
+    if (escaped) {
+      bytes.push((digit(part[i + 1]) * 16 + digit(part[i + 2])) as u8)
+      i += 2
+    } else bytes.push(part[i] == "+" ? 32 : part[i])
+  }
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+function digit(byte: u8): i64 {
+  if (byte >= "0" && byte <= "9") return (byte - "0") as i64
+  const lower = byte | 32
+  return lower >= "a" && lower <= "f" ? lower as i64 - 87 : -1
+}
+
+/// Whether every browser can read these bytes as text: no parts of characters, none written too long, no surrogates.
+function isUtf8(bytes: u8[]): bool {
+  let i = 0
+  while (i < bytes.length) {
+    const first = bytes[i] as i64
+    const more = first < 0x80 ? 0 : first >= 0xc2 && first < 0xe0 ? 1 : first >= 0xe0 && first < 0xf0 ? 2 : first >= 0xf0 && first < 0xf5 ? 3 : -1
+    if (more < 0 || i + more >= bytes.length) return false
+    for (let k = 1; k <= more; k++) if ((bytes[i + k] & 0xc0) != 0x80) return false
+    if (more > 1) {
+      const second = bytes[i + 1] as i64
+      if (first == 0xe0 && second < 0xa0 || first == 0xed && second > 0x9f) return false
+      if (first == 0xf0 && second < 0x90 || first == 0xf4 && second > 0x8f) return false
+    }
+    i += more + 1
+  }
+  return true
+}
