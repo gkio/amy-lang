@@ -2212,7 +2212,8 @@ done:
         self.code = Code { id, params: f.params.clone(), exit, returned, block: "entry".into(), slots, body, ..Code::default() };
         if self.mode.is_fast() {
             last_calls(&f.code, true, &mut self.code.last);
-            self.code.takes_address = has(&f.code, &|e| matches!(e.k, K::Intrinsic(Intrinsic::Address, ..)));
+            // `own.rs` made a borrow of each `__address`.
+            self.code.takes_address = has(&f.code, &|e| matches!(e.k, K::Borrow(..)) && matches!(self.p.types.kind(e.ty), T::Ptr(_)));
             self.code.views = has(&f.code, &|e| matches!(&e.k, K::View(array, _) if matches!(array.k, K::Borrow(..))));
             self.scanned(&f.code);
         }

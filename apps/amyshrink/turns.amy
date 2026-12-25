@@ -3,7 +3,7 @@ import { Atomic } from "shared"
 import { Group } from "tasks"
 import { processors } from "./host"
 
-/// Threads for each encoder. Four small ones need half the time of one with all processors.
+/// Threads for each encoder. Several small ones are a little faster than one with all processors, much more so with slow settings.
 export const THREADS = 3
 
 export function team(): i64 { const all = processors(); return all < THREADS * 2 ? 1 : (all + 2) / THREADS }

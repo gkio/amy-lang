@@ -69,6 +69,7 @@ with_both! {
     answers_requests
     closes_connections_when_asked
     moves_large_bodies_for_slow_clients
+    asks_for_a_body_that_waits
     refuses_what_others_could_understand_differently
     rests_after_a_client_leaves_in_the_middle_of_an_answer
     goes_on_when_there_are_too_many_connections
@@ -257,6 +258,29 @@ fn moves_large_bodies_for_slow_clients(server: Server) {
     for stream in all {
         assert_eq!(read_answer(&mut BufReader::new(stream)).1, "GET /many [] -");
     }
+    server.stop();
+}
+
+/// `curl` waits a second for this before it sends a large body.
+fn asks_for_a_body_that_waits(server: Server) {
+    let ask = |version: &str, length: usize| format!("POST /echo HTTP/{version}\r\nHost: x\r\nexpect: 100-Continue\r\nContent-Length: {length}\r\n\r\n");
+    let mut stream = BufReader::new(server.connect());
+    // The client only takes the large answer after a while, and then the server looks at what follows it again.
+    write!(stream.get_mut(), "GET /large HTTP/1.1\r\nHost: x\r\n\r\n{}", ask("1.1", 5)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(read_answer(&mut stream).1.len(), 30_000_000);
+    for next in [&ask("1.1", 5), "GET /after HTTP/1.1\r\nHost: x\r\n\r\n"] {
+        assert_eq!(read_answer(&mut stream).0, "HTTP/1.1 100 Continue\r\n\r\n");
+        write!(stream.get_mut(), "hello{next}").unwrap();
+        assert_eq!(read_answer(&mut stream).1, "hello");
+    }
+    assert_eq!(read_answer(&mut stream).1, "GET /after [] -");
+
+    // Who does not wait, cannot understand it, or gets another answer at once.
+    assert!(server.send(format!("{}hello", ask("1.1", 5)).as_bytes()).starts_with("HTTP/1.1 200 "));
+    assert!(server.send(ask("1.1", 0).as_bytes()).starts_with("HTTP/1.1 200 "));
+    assert!(server.send(ask("1.1", 99_999_999).as_bytes()).starts_with("HTTP/1.1 413 "));
+    assert_eq!(server.send(ask("1.0", 5).as_bytes()), "");
     server.stop();
 }
 

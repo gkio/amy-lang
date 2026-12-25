@@ -1,6 +1,6 @@
 //! Encodes a video so that nobody should see a difference, and measures every frame of the result to make sure.
 //!
-//! The pieces between key frames are encoded side by side, which takes half the time of one encoder with all processors. The
+//! The pieces between key frames are encoded side by side, which is a little faster than one encoder with all processors. The
 //! first ones also show how small the video gets, so usually nothing is encoded only to find that out.
 import { now } from "clock"
 import { mapped } from "./copy"
