@@ -7,8 +7,9 @@ import { parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
 import { AWAIT, AWAIT_USING, CONST, HAS_DECLARATION, HAS_NAME, Kind, Tree } from "../jsparse/tree"
 
-/// `Static` is an `import` or `export ... from`, `Dynamic` is `import("...")`, `Accept` is what `hot.accept` names.
-export enum Use { Static, Dynamic, Accept }
+/// `Static` is an `import` or `export ... from`, `Dynamic` is `import("...")`, `Accept` is what `hot.accept` names, and
+/// `Require` is `require("...")`.
+export enum Use { Static, Dynamic, Accept, Require }
 
 /// Another module, by the text between the quotes.
 export struct Request { start: i64, end: i64, spec: string, use: Use }
@@ -46,6 +47,12 @@ export struct Script {
   accepts: bool = false
   /// It has only functions and constants, so nobody can tell whether it ran once or twice.
   plain: bool = false
+  /// It is written for Node: `require` and `module.exports`.
+  common: bool = false
+  /// It does what a module must not, such as `010` or `with`.
+  loose: bool = false
+  /// It was TypeScript.
+  typed: bool = false
   /// Empty if there is nothing wrong.
   error: string = ""
 }
@@ -69,16 +76,27 @@ export function problemAt(text: string, at: i64, message: string): string {
 
 export function readScript(text: string): Script {
   let script: Script = {}
-  const tree = parse(text.clone(), Language.JavaScript, Goal.Module)
-  const problem = check(tree, Language.JavaScript)
+  let tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  let problem = check(tree, Language.JavaScript)
   if (problem != null) {
     script.error = problemAt(text, problem.at, problem.message)
-    return script
+    // Old code for Node may do what a module must not.
+    if (!text.includes("exports")) return script
+    tree = parse(text.clone(), Language.JavaScript, Goal.Script)
+    if (check(tree, Language.JavaScript) != null) return script
+    script.error = ""
+    script.loose = true
   }
+  const dead = text.includes(MODE) ? deadParts(tree, mut script) : []
+  let requires: i64[] = []
   // Names that get another value somewhere, in whatever scope. One too many only makes an export slower.
   let assigned: Span[] = []
   let mayWait = false
   for (let node = 1; node < tree.nodes.length; node++) {
+    if (dead.length > 0) {
+      const at = tree.start(node)
+      if (dead.some(part => at >= part.from as i64 && at < part.to as i64)) continue
+    }
     switch (tree.kind(node)) {
       case Kind.Import: readImport(tree, node, mut script)
       case Kind.ExportNamed: readExport(tree, node, mut script)
@@ -88,7 +106,11 @@ export function readScript(text: string): Script {
       case Kind.ImportMeta:
         script.meta = true
         script.edits.push({ start: tree.start(node), end: tree.end(node), text: "__m" })
-      case Kind.Call: readAccept(tree, node, mut script)
+      case Kind.Call:
+        readAccept(tree, node, mut script)
+        if (tree.source(tree.firstPart(node)) == "require" && tree.kind(node - 1) == Kind.String) requires.push(node - 1)
+      case Kind.Member:
+        if (tree.end(node) - tree.start(node) == MODE.length && tree.source(node) == MODE) script.edits.push({ start: tree.start(node), end: tree.end(node), text: DEVELOPMENT })
       case Kind.Assign: case Kind.Update: bound(tree, tree.firstPart(node), mut assigned)
       case Kind.ForIn: bound(tree, tree.firstPart(node), mut assigned)
       case Kind.ForOf:
@@ -99,8 +121,15 @@ export function readScript(text: string): Script {
       default: {}
     }
   }
+  if (script.requests.every(one => one.use == Use.Dynamic) && script.exports.length == 0 && !script.meta && isCommon(tree)) {
+    script.common = true
+    for (const node of requires) {
+      const to = request(tree, node, Use.Require, mut script)
+      script.edits.push({ start: tree.start(node), end: tree.end(node), text: "", request: to })
+    }
+  }
   if (mayWait) script.waits = waitsOutside(tree)
-  script.plain = tree.parts(tree.nodes.length - 1).every(part => isPlain(tree, part))
+  script.plain = !script.common && tree.parts(tree.nodes.length - 1).every(part => isPlain(tree, part))
   script.edits.sort((a, b) => a.start - b.start)
   for (mut one of script.exports) {
     if (one.request >= 0) continue
@@ -115,6 +144,77 @@ export function readScript(text: string): Script {
     if (one.request < 0 && !one.local.isEmpty()) one.live = assigned.some(name => name.of(text) == one.local.of(text))
   }
   return script
+}
+
+// ---- code for Node ----
+
+const MODE = "process.env.NODE_ENV"
+const DEVELOPMENT = "\"development\""
+
+function isCommon(tree: Tree): bool {
+  for (let node = 1; node < tree.nodes.length; node++) {
+    if (tree.kind(node) == Kind.Import || tree.kind(node) == Kind.ExportNamed) return false
+    if (tree.kind(node) != Kind.Name) continue
+    const name = tree.source(node)
+    if (name == "exports" || name == "module" || name == "require") return true
+  }
+  return false
+}
+
+/// What only runs in production. It goes, so that nobody loads what it asks for.
+function deadParts(tree: Tree, mut script: Script): Span[] {
+  const dead: Span[] = []
+  for (let node = 1; node < tree.nodes.length; node++) {
+    const kind = tree.kind(node)
+    if (kind != Kind.If && kind != Kind.Conditional && kind != Kind.Logical) continue
+    const parts = tree.parts(node)
+    const holds = constant(tree, parts[0])
+    if (holds == null) continue
+    let part = 0
+    let text = "0"
+    if (kind == Kind.Logical) {
+      const isAnd = tree.text.slice(tree.end(parts[0]), tree.start(parts[1])).includes("&&")
+      const isOr = tree.text.slice(tree.end(parts[0]), tree.start(parts[1])).includes("||")
+      if (isAnd && !holds || isOr && holds) part = parts[1]
+    } else if (!holds) part = parts[1]
+    else if (parts.length > 2) part = parts[2]
+    if (part == 0) continue
+    if (kind == Kind.If) text = "{}"
+    dead.push(spanOf(tree, part))
+    let lines = 0
+    for (const byte of tree.source(part).bytes()) if (byte == "\n") lines++
+    script.edits.push({ start: tree.start(part), end: tree.end(part), text: `${text}${"\n".repeat(lines)}` })
+  }
+  if (dead.length < 2) return dead
+  // One inside of another went with it.
+  const outer = dead.filter(one => !dead.some(other => other != one && other.from <= one.from && other.to >= one.to))
+  let i = 0
+  while (i < script.edits.length) {
+    const start = script.edits[i].start
+    const end = script.edits[i].end
+    if (outer.some(one => one.from as i64 == start && one.to as i64 == end)) { i++; continue }
+    script.edits.swap(i, script.edits.length - 1)
+    script.edits.pop()
+  }
+  return outer
+}
+
+/// What a comparison with `process.env.NODE_ENV` comes to, or `null`.
+function constant(tree: Tree, node: i64): bool | null {
+  switch (tree.kind(node)) {
+    case Kind.Paren: return constant(tree, node - 1)
+    case Kind.Binary:
+      const parts = tree.parts(node)
+      const left = tree.source(parts[0])
+      const right = tree.source(parts[1])
+      if (left != MODE && right != MODE) return null
+      const other = left == MODE ? parts[1] : parts[0]
+      const sign = tree.text.slice(tree.end(parts[0]), tree.start(parts[1]))
+      if (tree.kind(other) != Kind.String || !sign.includes("==") && !sign.includes("!=")) return null
+      const same = unescaped(tree.text.slice(tree.start(other) + 1, tree.end(other) - 1)) == "development"
+      return sign.includes("!=") ? !same : same
+    default: return null
+  }
 }
 
 /// Whether a statement only names functions and values that cannot change.

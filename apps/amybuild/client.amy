@@ -1,15 +1,19 @@
 //! The script that every page gets: it runs the modules and puts new versions in their place. It is JavaScript in an Amy
-//! text, so it uses no `${` and no backticks. In front of it stands `const __at="..."`, the version of the project.
+//! text, so it uses no `${` and no backticks. In front of it stands `const __at="...",__env={...};`: the version of
+//! the project, and `import.meta.env`.
 
 export const client = `
 const [__d, __e, __go] = (() => {
-/* By number: [what runs before, the function, 1 circle + 2 waits + 4 uses import.meta + 8 can run twice, its URL]. */
+/* By number: [what runs before, the function, 1 circle + 2 waits + 4 uses import.meta + 8 can run twice + 16 is written for
+   Node + 32 "require" gives its default export, its URL]. */
 const defs = []
 /* What each one exports, 1 once it has started, a promise while it waits, and { error } if it failed. */
 const made = []
 const ran = []
 const hots = []
 const spaces = new WeakMap()
+/* The "module" of those that are written for Node. */
+const nodes = []
 
 /* What "import * as" gives. */
 function ns(id) {
@@ -17,7 +21,7 @@ function ns(id) {
   if (!given || given[Symbol.toStringTag] === 'Module') return given
   let space = spaces.get(given)
   if (!space) {
-    const fields = { [Symbol.toStringTag]: { value: 'Module' } }
+    const fields = { [Symbol.toStringTag]: { value: 'Module' }, __esModule: { value: true } }
     for (const name of Object.keys(given).sort()) fields[name] = { enumerable: true, get: () => given[name] }
     space = Object.preventExtensions(Object.create(null, fields))
     spaces.set(given, space)
@@ -26,6 +30,19 @@ function ns(id) {
 }
 made.ns = ns
 made.load = (id) => Promise.resolve().then(() => need(id)).then(() => ns(id))
+
+function require(id) {
+  if (typeof id !== 'number') throw Object.assign(new Error('Cannot find module ' + JSON.stringify(id)), { code: 'MODULE_NOT_FOUND' })
+  need(id)
+  return nodes[id] ? nodes[id].exports : defs[id][2] & 32 ? made[id].default : ns(id)
+}
+
+/* What "import" sees of a module that is written for Node. */
+function offered(value) {
+  const given = value !== null && (typeof value === 'object' || typeof value === 'function') ? { ...value } : {}
+  if (!value?.__esModule || !('default' in value)) given.default = value
+  return given
+}
 
 /* Runs a module, after all that it imports. Returns a promise only if it has to wait. */
 function need(id) {
@@ -56,7 +73,11 @@ function need(id) {
       return job
     }
     for (const dep of deps) need(dep)
-    if (circle) circle.next()
+    if (kind & 16) {
+      const node = nodes[id] = { exports: {}, id: path }
+      make.call(node.exports, node.exports, node, require, made, globalThis)
+      made[id] = offered(node.exports)
+    } else if (circle) circle.next()
     else made[id] = make(made, meta)
   } catch (error) {
     ran[id] = { error: [error] }
@@ -109,6 +130,14 @@ function metaOf(id, path) {
   const entry = hots[id] = { self: [], deps: [], dispose: [], data }
   return {
     url,
+    env: __env,
+    sheet: (text) => sheet(path, text),
+    refresh: (list) => {
+      for (const [name, type, key, hooks] of list) {
+        if (key) signatures.set(type, { key, hooks })
+        if (name[0] < 'a') register(type, path + ' ' + name)
+      }
+    },
     resolve: (name) => new URL(name, url).href,
     load: (name, options) => loadAt(new URL(name, url), options),
     hot: {
@@ -119,6 +148,79 @@ function metaOf(id, path) {
       },
       dispose(callback) { entry.dispose.push(callback) },
     },
+  }
+}
+
+/* React Refresh: puts the new version of a component where the old one is, and keeps its state if its hooks are the same.
+   Does what the package "react-refresh" does, which nobody has to install for it. */
+const families = new Map()
+const familyOf = new WeakMap()
+const signatures = new WeakMap()
+const renderers = new Map()
+const roots = new Map()
+const broken = new Map()
+const elements = new WeakMap()
+let renewed = []
+function register(type, id) {
+  if (type === null || typeof type !== 'function' && typeof type !== 'object' || familyOf.has(type)) return
+  let family = families.get(id)
+  if (family) renewed.push([family, type])
+  else families.set(id, family = { current: type })
+  familyOf.set(type, family)
+  if (typeof type !== 'object') return
+  if (type.render) register(type.render, id + ' render')
+  if (type.type) register(type.type, id + ' type')
+}
+function keyOf(type) {
+  const signature = signatures.get(type)
+  if (!signature) return ''
+  if (signature.full === undefined) {
+    try { signature.full = signature.key + '(' + (signature.hooks?.() ?? []).map(keyOf).join() + ')' }
+    catch { signature.full = String(Math.random()) }
+  }
+  return signature.full
+}
+function refresh() {
+  if (renewed.length === 0) return
+  const staleFamilies = new Set()
+  const updatedFamilies = new Set()
+  for (const [family, next] of renewed.splice(0)) {
+    const old = family.current
+    family.current = next
+    const same = !old.prototype?.isReactComponent && !next.prototype?.isReactComponent && keyOf(old) === keyOf(next)
+    ;(same ? updatedFamilies : staleFamilies).add(family)
+  }
+  for (const renderer of renderers.values()) renderer.setRefreshHandler((type) => familyOf.get(type))
+  for (const [root, renderer] of [...broken]) if (elements.has(root)) renderer.scheduleRoot(root, elements.get(root))
+  for (const [root, renderer] of [...roots]) renderer.scheduleRefresh(root, { staleFamilies, updatedFamilies })
+}
+{
+  let count = 0
+  const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ ??= { renderers: new Map(), supportsFiber: true, inject: () => ++count, onScheduleFiberRoot() {}, onCommitFiberRoot() {}, onCommitFiberUnmount() {} }
+  const take = (id, renderer) => { if (renderer.scheduleRefresh && renderer.setRefreshHandler) renderers.set(id, renderer) }
+  hook.renderers?.forEach((renderer, id) => take(id, renderer))
+  const { inject, onScheduleFiberRoot, onCommitFiberRoot } = hook
+  hook.inject = function (renderer) {
+    const id = inject.apply(this, arguments)
+    take(id, renderer)
+    return id
+  }
+  hook.onScheduleFiberRoot = function (id, root, element) {
+    elements.set(root, element)
+    return onScheduleFiberRoot?.apply(this, arguments)
+  }
+  hook.onCommitFiberRoot = function (id, root, priority, failed) {
+    const renderer = renderers.get(id)
+    if (renderer) {
+      if (root.current.memoizedState?.element != null) {
+        roots.set(root, renderer)
+        broken.delete(root)
+      } else {
+        roots.delete(root)
+        if (failed) broken.set(root, renderer)
+      }
+    }
+    return onCommitFiberRoot?.apply(this, arguments)
   }
 }
 
@@ -136,8 +238,21 @@ function overlay(message) {
   box.textContent = message
 }
 
+/* The style sheets that scripts import. */
+const sheets = new Map()
+function sheet(path, text) {
+  let style = sheets.get(path)
+  if (!style) {
+    sheets.set(path, style = document.createElement('style'))
+    style.dataset.amybuild = decodeURIComponent(path)
+    document.head.append(style)
+  }
+  if (style.textContent !== text) style.textContent = text
+}
+
 const styles = new WeakMap()
 function restyle({ path, url, text }) {
+  if (sheets.has(path) && text !== null) sheet(path, text)
   for (const link of document.querySelectorAll('link[rel=stylesheet]')) {
     const old = new URL(link.href)
     if (old.origin !== location.origin || old.pathname !== path) continue
@@ -197,6 +312,7 @@ async function update({ updates, disposed, code }) {
     if (job) await job
     for (const { callback, list, deps } of callbacks) callback?.(list ? deps.map((dep) => dep === id ? ns(id) : undefined) : ns(id))
   }
+  refresh()
 }
 
 function handle(message) {

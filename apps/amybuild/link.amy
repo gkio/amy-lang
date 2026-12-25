@@ -11,8 +11,9 @@ import { replaceUses } from "./scope"
 import { Edit, Script, Use, problemAt } from "./script"
 import { urlOf } from "./url"
 
-/// `None` is one that never could be read. `Url` is a file that a script only wants the address of.
-export enum Form { None, Script, Json, Url, External }
+/// `None` is one that never could be read. `Common` is written for Node, `Url` a file that a script only wants the address of,
+/// `Empty` what a browser does not have, and `Style` a style sheet that a script imports.
+export enum Form { None, Script, Common, Json, Url, External, Empty, Style }
 
 export struct Unit {
   path: string
@@ -61,7 +62,7 @@ const MISSING: Binding = { found: false, live: false, module: -1, at: 0 }
 /// The empty name is the default export.
 function find(units: Unit[], id: i64, name: string, depth: i64): Binding {
   const unit = units[id]
-  if (unit.form == Form.Json || unit.form == Form.Url) return name == "" ? { found: true, live: false, module: id, at: 0 } : MISSING
+  if (unit.form == Form.Url) return name == "" ? { found: true, live: false, module: id, at: 0 } : MISSING
   if (unit.form != Form.Script) return { found: true, live: false, module: id, at: 0 }
   // Two modules that only send each other on have no such name.
   if (depth > 64) return MISSING
@@ -124,6 +125,9 @@ function give(mut out: string, name: string, value: string, live: bool) {
   else out += `${key(name)}:${value}`
 }
 
+/// `export { T } from` in TypeScript can mean a type, and then there is no such value.
+function bothTyped(units: Unit[], from: i64, to: i64): bool { return units[from].script.typed && units[to].script.typed }
+
 /// What the module offers, as the inside of an object: what others need, and the rest of it. An export costs the browser
 /// more than the function that it is, and most have nobody who wants them.
 function offers(units: Unit[], id: i64, mut rest: string): string {
@@ -142,6 +146,7 @@ function offers(units: Unit[], id: i64, mut rest: string): string {
       continue
     }
     const to = unit.targets[one.request]
+    if (bothTyped(units, id, to) && !one.whole && !find(units, to, one.local.of(unit.text), 0).found) continue
     if (one.whole) give(mut out, name, `__e.ns(${to})`, unit.cyclic)
     else give(mut out, name, read(to, one.local.of(unit.text)), unit.cyclic || find(units, to, one.local.of(unit.text), 0).live)
   }
@@ -150,7 +155,7 @@ function offers(units: Unit[], id: i64, mut rest: string): string {
   let names: string[] = []
   for (const star of unit.script.stars) {
     const to = unit.targets[star]
-    if (units[to].form == Form.External) { out += `${out == "" ? "" : ","}...__e[${to}]`; continue }
+    if (units[to].form != Form.Script) { out += `${out == "" ? "" : ","}...__e[${to}]`; continue }
     let some: string[] = []
     let seen: i64[] = []
     namesOf(units, to, mut seen, mut some)
@@ -172,13 +177,48 @@ export function link(units: Unit[], id: i64): Code {
   let code: Code = {}
   const head = `__d[${id}]=[[${unit.deps.join()}],(`
   switch (unit.form) {
-    case Form.None: code.text = `${head}function(){throw new Error(${JSON.stringify(`${unit.path} cannot be used`)})}),0];\n`
+    case Form.None: code.text = `${head}function(){throw Object.assign(new Error(${JSON.stringify(`${unit.path} cannot be used`)}),{code:"MODULE_NOT_FOUND"})}),0];\n`
     case Form.External: code.text = `${head}async function(){return await import(${JSON.stringify(unit.path)})}),2];\n`
     case Form.Url: code.text = `${head}function(){return{default:${JSON.stringify(urlOf(unit.path, 0))}}}),0];\n`
-    case Form.Json: code.text = `${head}function(){return{default:JSON.parse(${JSON.stringify(unit.text)})}}),0];\n`
+    case Form.Json: code.text = `${head}function(){const v=JSON.parse(${JSON.stringify(unit.text)});return{...v,default:v}}),32];\n`
+    case Form.Empty: code.text = `${head}function(){return{default:{}}}),32];\n`
+    case Form.Common:
+      const url = urlOf(unit.path, 0)
+      const start = "function(exports,module,require,__e,global){"
+      let edits = numbered(unit)
+      if (unit.script.loose) {
+        // A bundle is a module, and one place that is none would stop all of it.
+        let own = `(${start}`
+        write(mut own, unit.text, edits)
+        code.text = `${head}(0,eval)(${JSON.stringify(`${own}\n})\n//# sourceURL=${url}`)})),16,${JSON.stringify(url)}];\n`
+        return code
+      }
+      code.text = head + start
+      code.start = code.text.length
+      write(mut code.text, unit.text, edits)
+      code.text += `\n}),16,${JSON.stringify(url)}];\n`
+    // Whoever has the files writes it, since it may have others in it.
+    case Form.Style: {}
     case Form.Script: linkScript(units, id, head, mut code)
   }
   return code
+}
+
+/// The edits of a script, with the numbers of the modules that it asks for.
+function numbered(unit: Unit): Edit[] {
+  return unit.script.edits.map(one => {
+    return { start: one.start, end: one.end, text: one.request < 0 ? one.text.clone() : unit.targets[one.request].toString() } as Edit
+  })
+}
+
+function write(mut out: string, text: string, edits: Edit[]) {
+  let done = 0
+  for (const edit of edits) {
+    out.push(text.slice(done, edit.start))
+    out.push(edit.text)
+    done = edit.end
+  }
+  out.push(text.slice(done, text.length))
 }
 
 function linkScript(units: Unit[], id: i64, head: string, mut code: Code) {
@@ -216,6 +256,8 @@ function linkScript(units: Unit[], id: i64, head: string, mut code: Code) {
         continue
       }
       const binding = find(units, to, name, 0)
+      // Only the name of a type, which nobody can know without looking into the other file.
+      if (!binding.found && script.typed && units[to].script.typed && script.exports.some(other => other.request == request && other.local.from == one.name.from)) continue
       if (!binding.found && code.problem == "") {
         const what = name == "" ? "default export" : `export \`${name}\``
         code.problem = problemAt(unit.text, (one.name.isEmpty() ? one.local.from : one.name.from) as i64, `${units[to].path} has no ${what}`)
@@ -241,18 +283,10 @@ function linkScript(units: Unit[], id: i64, head: string, mut code: Code) {
     return
   }
 
-  let edits = script.edits.map(one => {
-    return { start: one.start, end: one.end, text: one.request < 0 ? one.text.clone() : unit.targets[one.request].toString() } as Edit
-  })
+  let edits = numbered(unit)
   if (names.length > 0) replaceUses(unit.text, names, values, mut edits)
   code.start = out.length
-  let done = 0
-  for (const edit of edits) {
-    out.push(unit.text.slice(done, edit.start))
-    out.push(edit.text)
-    done = edit.end
-  }
-  out.push(unit.text.slice(done, unit.text.length))
+  write(mut out, unit.text, edits)
   // On a line of its own, because the last line of the file may be a comment.
   out += unit.cyclic ? "\n" : `\nreturn{${given}}`
   const kind = (unit.cyclic ? 1 : 0) + (unit.waits ? 2 : 0) + (script.meta ? 4 : 0) + (script.plain ? 8 : 0)
