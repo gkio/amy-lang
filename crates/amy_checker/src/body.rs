@@ -1340,31 +1340,71 @@ impl Checker<'_> {
         }
     }
 
-    /// What `value` adds behind `place`, if it is `place + a + b`.
+    /// What `value` adds behind `place`, if it is `place + a + b` or `\`${place}${a}${b}\``.
     fn added_parts(&self, place: Id<Expr>, value: Id<Expr>) -> Option<Vec<Id<Expr>>> {
-        let ExprKind::Binary(BinOp::Add, a, b) = self.ast().exprs[value].kind else { return None };
-        let mut parts = if self.same_path(place, a) { Vec::new() } else { self.added_parts(place, a)? };
-        parts.extend(self.text_parts(b).unwrap_or(vec![b]));
+        let (first, more) = match self.ast().exprs[value].kind {
+            ExprKind::Binary(BinOp::Add, a, b) => (a, self.text_parts(b).unwrap_or(vec![b])),
+            ExprKind::Template(parts) => {
+                let mut parts = parts.ids();
+                (parts.next()?, parts.collect())
+            }
+            _ => return None,
+        };
+        let mut parts = if self.same_path(place, first) { Vec::new() } else { self.added_parts(place, first)? };
+        parts.extend(more);
         Some(parts)
     }
 
-    /// Whether both are the same variable, or the same field of one.
+    /// Whether both are the same variable, or the same field or item of one, if nothing changes in between.
     fn same_path(&self, a: Id<Expr>, b: Id<Expr>) -> bool {
         match (self.ast().exprs[a].kind, self.ast().exprs[b].kind) {
             (ExprKind::Ident(a), ExprKind::Ident(b)) => a == b,
+            (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
             (ExprKind::This, ExprKind::This) => true,
             (ExprKind::Member(a, name), ExprKind::Member(b, other)) => name == other && self.same_path(a, b),
+            (ExprKind::Index(a, i), ExprKind::Index(b, j)) => self.same_path(a, b) && self.same_path(i, j),
+            // As in `lines[lines.length - 1]`.
+            (ExprKind::Binary(op, a, b), ExprKind::Binary(other, c, d)) => op == other && self.same_path(a, c) && self.same_path(b, d),
             _ => false,
         }
     }
 
+    /// `text = text + a`. Copying all of `text` each time would take the square of the time in a loop.
+    ///
+    /// The text is borrowed until the parts have their values. If one of them changes it, the borrow has to become a copy, and
+    /// with that known, the next attempt makes a new text after all.
+    fn append_to_itself(&mut self, mut text: E, parts: Vec<Id<Expr>>, span: Span) -> Res<E> {
+        self.require_mutable(&mut text, false)?;
+        let mut code = Vec::new();
+        self.settle(&mut text, &mut code);
+        let before = self.keep(text.clone(), Binding::Const, &mut code);
+        code.push(self.append_parts(text, parts, Some(before), span)?);
+        Ok(node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span))
+    }
+
+    /// Looks up now which items `place` goes through, so that it stays the same place.
+    fn settle(&mut self, place: &mut E, code: &mut Vec<E>) {
+        match &mut place.k {
+            K::Index(array, at) => {
+                self.settle(array, code);
+                if !matches!(at.k, K::Int(_)) {
+                    let span = at.span;
+                    let number = std::mem::replace(&mut **at, node(K::Void, VOID, span));
+                    **at = self.keep(number, Binding::Const, code);
+                }
+            }
+            K::Field(whole, _) | K::Member(whole, _) | K::Deref(whole) => self.settle(whole, code),
+            _ => {}
+        }
+    }
+
     /// `text += \`...\`` or `text.push(\`...\`)`. Once all parts have their values, they can go right behind the text, and nobody
-    /// can tell that from making another text of them first. A part that is borrowed from `text` becomes a copy.
-    pub(super) fn append_parts(&mut self, text: E, parts: Vec<Id<Expr>>, span: Span) -> Res<E> {
-        let parts = self.exprs(parts)?;
-        if !is_path(&text) || !parts.iter().all(|part| self.is_plain_part(part)) {
-            let value = self.template(parts, span)?;
-            return self.call_method(value, "format", vec![text], span);
+    /// can tell that from making another text of them first. A part that is borrowed from `text` becomes a copy. `before` is a
+    /// borrow that lasts until then.
+    pub(super) fn append_parts(&mut self, text: E, parts: Vec<Id<Expr>>, before: Option<E>, span: Span) -> Res<E> {
+        let mut parts = self.exprs(parts)?;
+        if !parts.iter().all(|part| self.is_plain_part(part)) {
+            parts = vec![self.template(parts, span)?];
         }
         let mut joined: Vec<E> = Vec::new();
         for part in parts {
@@ -1373,7 +1413,14 @@ impl Checker<'_> {
                 _ => joined.push(part),
             }
         }
-        let (mut code, mut writes) = (Vec::new(), Vec::new());
+        let (mut code, mut writes) = (Vec::new(), Vec::from_iter(before));
+        let text = if is_path(&text) {
+            text
+        } else {
+            let borrow = self.borrow(text, true);
+            let K::Local(l) = self.keep(borrow, Binding::Fixed, &mut writes).k else { unreachable!() };
+            self.place_of(l, span)
+        };
         // Otherwise a new text would grow with nearly every part.
         if joined.len() > 1 && let Some(room) = room_for(0, 0, &joined) {
             writes.push(self.call_core("expectMore", vec![text.clone(), node(K::Int(room), I64, span)], span)?);
@@ -1988,12 +2035,11 @@ impl Checker<'_> {
         self.require_variable(place)?;
         self.look(place);
         let Some(op) = op else {
-            // `text = text + a` would copy all of it each time, and so take the square of the time in a loop.
-            if let Some(parts) = self.added_parts(place, value) {
-                let mut text = self.expr(place, None)?;
-                if text.ty == STR {
-                    self.require_mutable(&mut text, false)?;
-                    return self.append_parts(text, parts, span);
+            // A question can be about the place on the right.
+            if self.question.is_none() && let Some(parts) = self.added_parts(place, value) {
+                let text = self.expr(place, None)?;
+                if text.ty == STR && !self.implied.contains(&Implied::Copied(text.span)) {
+                    return self.append_to_itself(text, parts, span);
                 }
             }
             let named = self.named(place);
@@ -2017,7 +2063,7 @@ impl Checker<'_> {
         self.require_mutable(&mut target, false)?;
         if op == BinOp::Add && target.ty == STR {
             if let Some(parts) = self.text_parts(value) {
-                return self.append_parts(target, parts, span);
+                return self.append_parts(target, parts, None, span);
             }
             let value = self.expr(value, None)?;
             return self.call_method(value, "format", vec![target], span);
