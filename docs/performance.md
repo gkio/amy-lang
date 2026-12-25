@@ -309,6 +309,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - Baselines above their box were aligned wrongly, and `grid-row: 1000000` took 246 MiB (#84). A box lost the margins at its top while it was measured (#96).
 - What was written before `__error()` could change the number that the program asked for (#88).
 
+### Wide struct literals
+
+- **Why:** The checker searched the declaration and the values already given for each field.
+- **Decision:** Index names once per literal at 64 or more declared fields and track supplied fields by index. Keep the allocation-free scan for smaller structs.
+- **Measured:** Six 4,096-field literals, with release compiler builds and LLVM excluded. Apple Silicon: checking 94.0 to 10.6 ms, fresh process 115.9 to 30.9 ms (medians of 12 alternating samples). Linux x86-64: fresh-process CPU 200.8 to 64.8 ms, with 13.44 MiB peak RSS on both.
+
 ## In review
 
 On 25 December 2026, built and not on `main`. The pull request says where each stands. Whoever merges one moves it to [Decisions](#decisions).
