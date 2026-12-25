@@ -1,4 +1,5 @@
 // The clock for 40 ms, then 60 ms of work in a light task, then 60 ms here. `aside` works next to them, but nobody waits for it.
+// That one counts rounds and not time: on a busy computer it had 50 ms of the clock, but not 20 of a processor.
 import { Channel } from "channels"
 import { now } from "clock"
 import { Group, sleep } from "tasks"
@@ -11,9 +12,8 @@ function work(milliseconds: i64): i64 {
   return x
 }
 function aside(): i64 {
-  const until = now() + 50000000
   let x = 1
-  while (now() < until) for (let i = 0; i < 100000; i++) x = (x * 69069 + 1) & 0x7fffffff
+  for (let i = 0; i < 25000000; i++) x = (x * 69069 + 1) & 0x7fffffff
   return x
 }
 function first(): i64 throws { try sleep(40); return work(60) }
