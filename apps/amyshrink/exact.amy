@@ -1,0 +1,183 @@
+//! Makes a video smaller without changing a single pixel.
+import { exists, remove } from "fs"
+import { Group } from "tasks"
+import { mapped } from "./copy"
+import { Program, reason, run } from "./host"
+import { Gop, gopsOf, movable, openMovie, Part, splice } from "./mp4"
+import { apart, choose, Encoder, framesPerSecond, guess, lossless, nameOf, obstacle, ownOf, part, worth } from "./plan"
+import { Media, probe, Stream } from "./probe"
+import { bytes, Candidate, Options, Report, seconds, sizeOf, tenths } from "./report"
+import { inTurns, team, THREADS } from "./turns"
+import { Cut, decode } from "./verify"
+
+/// How many frames of a group are encoded to guess what all of them need.
+const FIRST = 12
+/// How many groups of a long video have to show first that this can help at all.
+const GLANCE = 12
+/// The longest run, in millionths of a second.
+const LONGEST = 10000000
+/// How much smaller `medium` is than `superfast`, which encodes the samples.
+const BETTER = 0.88
+function presetOf(encoder: Encoder, max: bool): string { return !max ? "medium" : encoder == Encoder.X264 ? "slower" : "slow" }
+
+/// Replaces the parts of the video that need less when they are encoded without loss, and keeps all others as they are.
+export function mix(media: Media, video: Stream, from: string, encoder: Encoder, folder: string, mut candidates: Candidate[], mut report: Report, options: Options, until: i64) throws {
+  const label = `lossless ${nameOf(encoder)} for parts`
+  const no = obstacle(video, encoder)
+  if (no != null) { report.tried.push(`${label}: ${no}`); return }
+  const movie = try openMovie(from)
+  const track = movie.tracks[movie.video()]
+  if (!movable(track)) {
+    report.tried.push(`${label}: it does not begin with a key frame, or was cut in an editor`)
+    return
+  }
+  let special: string[] = []
+  if (encoder == Encoder.X264) {
+    const words = apart(ownOf(try headers(from, until)), video)
+    if (words == null) { report.tried.push(`${label}: its colours have no name or its pixels are not square, and then FFmpeg shows noise`); return }
+    special = words.map(word => word)
+  }
+  const begin = (try probe(from, until)).start()
+  const gops = gopsOf(track)
+  const spans = gops.map((gop, i) => (i + 1 < gops.length ? movie.micros(track, gops[i + 1].from) : (media.seconds() * 1000000.0) as i64) - movie.micros(track, gop.from))
+  const moment = (gop: Gop) => movie.micros(track, gop.from) - begin
+  const workers = team()
+  const preset = options.max ? presetOf(encoder, true) : "superfast"
+
+  const scale = options.max ? 1.0 : BETTER
+  /// The command that encodes the first frames of a group, or all with `max`, and lists their sizes.
+  const looks = gops.map(gop => {
+    const frames = options.max || gop.to - gop.from < FIRST ? gop.to - gop.from : FIRST
+    const words = part(from, moment(gop), frames, THREADS, with(lossless(encoder, preset, video, THREADS), special))
+    for (const word of ["-f", "framecrc", "-"]) words.push(word)
+    return words
+  })
+  if (!options.max && gops.length > GLANCE * 2) {
+    const some = try inTurns(GLANCE, workers, k => {
+      const i = k * (gops.length - 1) / (GLANCE - 1)
+      return guess(gops[i], spans[i], track.sizes, sizesIn(try run(looks[i], until)), scale)
+    })
+    if (!some.some(one => one.rest < one.now)) {
+      let times = 0.0
+      for (const one of some) times += (one.key + one.rest) as f64 / one.now as f64 / GLANCE as f64
+      report.tried.push(`${label}: no, ${GLANCE} samples need ${tenths(times)} times as much`)
+      return
+    }
+  }
+  const guesses = try inTurns(gops.length, workers, i => guess(gops[i], spans[i], track.sizes, sizesIn(try run(looks[i], until)), scale))
+  const runs = choose(guesses, LONGEST)
+  if (runs.length == 0) { report.tried.push(`${label}: no, none of ${gops.length} parts would be smaller`); return }
+
+  if (options.dry) {
+    let total = candidates[0].size
+    for (const run of runs) for (let i = run.from; i < run.to; i++) total += (i == run.from ? guesses[i].key : 0) + guesses[i].rest - guesses[i].now
+    report.about = total
+    report.tried.push(`${label}: about ${bytes(total)}`)
+    return
+  }
+
+  const group = new Group()
+  // The original has to be decoded for the proof anyway.
+  const decoding = try group.thread(() => try decode(media, video.index, Cut.AsIs, until))
+  const files = try inTurns(runs.length, workers, i => {
+    const first = gops[runs[i].from]
+    const frames = gops[runs[i].to - 1].to - first.from
+    const path = `${folder}/part-${i}.mp4`
+    const words = part(from, moment(first), frames, THREADS, with(lossless(encoder, presetOf(encoder, options.max), video, THREADS), special))
+    for (const word of ["-f", "mp4", `file:${path}`]) words.push(word)
+    try run(words, until)
+    return path
+  })
+  const parts: Part[] = []
+  let encoded = 0
+  for (let r = 0; r < runs.length; r++) {
+    const first = gops[runs[r].from].from
+    const piece = try openMovie(files[r])
+    const sizes = piece.tracks[0].sizes
+    const last = gops[runs[r].to - 1].to
+    if (sizes.length != last - first) throw new Error(`${last - first} frames became ${sizes.length}`, "FAILED")
+    const now: i64[] = []
+    const then: i64[] = []
+    for (let i = runs[r].from; i < runs[r].to; i++) {
+      now.push(gops[i].bytes)
+      let sum = 0
+      for (let j = gops[i].from; j < gops[i].to; j++) sum += sizes[j - first] as i64
+      then.push(sum)
+    }
+    const keep = worth(now, then)
+    if (keep == 0) continue
+    encoded += keep
+    parts.push({ from: first, count: gops[runs[r].from + keep - 1].to - first, movie: piece })
+  }
+  if (parts.length == 0) { report.tried.push(`${label}: no, none was smaller in the end`); return }
+  const path = `${folder}/mixed.mp4`
+  try splice(movie, parts, path)
+  const size = sizeOf(path)
+  const name = `${encoded} of ${gops.length} parts of the video as lossless ${nameOf(encoder)}, the others copied`
+  report.tried.push(`${name}: ${bytes(size)}`)
+  candidates.push({ path, size, name, encoded: true, decoded: try decoding.join(), quality: null })
+}
+
+function with(own words: string[], more: string[]): string[] {
+  for (const word of more) words.push(word)
+  return words
+}
+
+/// What FFmpeg reads in front of the first frame.
+function headers(path: string, until: i64): string throws {
+  let program = try Program.start([
+    "ffmpeg", "-v", "info", "-nostats", "-hide_banner", "-nostdin", "-i", `file:${path}`, "-map", "0:v:0", "-c", "copy", "-frames:v", "1", "-bsf:v", "trace_headers", "-f", "null", "-",
+  ], until)
+  if (try program.finish() != 0) throw new Error(reason(program.errors), "FAILED")
+  return program.errors.clone()
+}
+
+/// The sizes in a list of packets, such as `0, 0, 0, 512, 4711, 0x1234`.
+function sizesIn(list: string): i64[] {
+  const sizes: i64[] = []
+  for (const line of list.split("\n")) {
+    if (line == "" || line[0] == "#") continue
+    const fields = line.split(",")
+    if (fields.length > 5) sizes.push(parseInt(fields[4].trim()) ?? 0)
+  }
+  return sizes
+}
+
+/// Encodes all of the video, or returns `null` if that does not lead to less than `least` bytes. 0 is no limit.
+export function whole(media: Media, video: Stream, encoder: Encoder, folder: string, least: i64, mut report: Report, options: Options, until: i64): Candidate | null throws {
+  const label = `lossless ${nameOf(encoder)} for all`
+  const no = obstacle(video, encoder)
+  if (no != null) { report.tried.push(`${label}: ${no}`); return null }
+  if (!options.max || options.dry) {
+    const places = [0.05, 0.4, 0.8]
+    const samples = try inTurns(places.length, places.length, i => {
+      const words = [
+        "ffmpeg", "-v", "error", "-nostdin", "-noautorotate", "-ss", seconds((media.seconds() * places[i] * 1000000.0) as i64), "-i", `file:${media.path}`,
+        "-map", `0:${video.index}`, "-frames:v", FIRST.toString(), "-fps_mode", "passthrough", "-enc_time_base", "demux",
+      ]
+      for (const word of lossless(encoder, "superfast", video, THREADS)) words.push(word)
+      for (const word of ["-f", "framecrc", "-"]) words.push(word)
+      return sizesIn(try run(words, until))
+    })
+    let frames = 0
+    let sum = 0
+    for (const sizes of samples) for (let i = 1; i < sizes.length; i++) { sum += sizes[i]; frames++ }
+    if (frames > 0) {
+      const about = (sum as f64 / frames as f64 * framesPerSecond(video) * media.seconds() * BETTER) as i64
+      if (options.dry && (report.about == 0 || about < report.about)) report.about = about
+      if (options.dry || (least > 0 && about > least)) { report.tried.push(`${label}: ${options.dry ? "" : "no, "}samples say about ${bytes(about)}`); return null }
+    }
+  }
+  const path = `${folder}/${nameOf(encoder)}.mp4`
+  const words = mapped(media)
+  for (const word of lossless(encoder, presetOf(encoder, options.max), video, 0)) words.push(word)
+  for (const word of ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"]) words.push(word)
+  // Once it is too large there is no need to go on.
+  if (least > 0) { words.push("-fs"); words.push(least.toString()) }
+  words.push(`file:${path}`)
+  try run(words, until)
+  const size = sizeOf(path)
+  if (least > 0 && size >= least) { report.tried.push(`${label}: no, it would be larger than ${bytes(least)}`); try remove(path); return null }
+  report.tried.push(`${label}: ${bytes(size)}`)
+  return { path, size, name: `video as lossless ${nameOf(encoder)}`, encoded: true, decoded: null, quality: null }
+}

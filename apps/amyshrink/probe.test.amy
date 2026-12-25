@@ -1,0 +1,53 @@
+import { test } from "test"
+import { compare, Fate, fateOf, fraction, micros, parse, refusal } from "./probe"
+
+const phone = `streams.stream.0.index=0
+streams.stream.0.codec_name="h264"
+streams.stream.0.codec_type="video"
+streams.stream.0.pix_fmt="yuvj420p"
+streams.stream.0.tags.language="und"
+streams.stream.0.side_data_list.side_data.0.rotation=90
+streams.stream.1.codec_name="aac"
+streams.stream.1.codec_type="audio"
+streams.stream.1.tags.language="eng"
+format.format_name="mov,mp4"
+format.duration="2.000000"
+format.tags.title="A = \\"B\\""
+format.tags.encoder="x"
+chapters.chapter.0.start_time="0.000000"
+chapters.chapter.0.end_time="1.000000"
+chapters.chapter.0.tags.title="One"
+`
+
+test("reads what ffprobe says", t => {
+  const media = parse(phone)
+  t.is(media.streams.length, 2)
+  t.is(media.streams[1].get("codec_name"), "aac")
+  t.is(media.get("tags.title"), "A = \\\"B\\\"")
+  t.is(media.chapters.join("|"), " 0.000000 1.000000 One")
+  t.is(media.video(), 0)
+  t.ok(refusal(media, false) == null)
+  t.is(micros("1.445333"), 1445333)
+  t.is(micros("-0.021333"), -21333)
+  t.is(fraction("1001/30000")[1], 30000)
+  t.is(fraction("0/0")[1], 1)
+})
+
+test("finds what got lost, and nothing else", t => {
+  const source = parse(phone)
+  t.is(compare(source, parse(phone.replaceAll("yuvj420p", "yuv420p").replaceAll("encoder=\"x\"", "encoder=\"y\""))).wrong.length, 0)
+  t.is(compare(source, parse(phone.replaceAll("rotation=90", "rotation=0"))).wrong.join(), "track 0: side_data_list.side_data.0.rotation 90 became 0")
+  t.is(compare(source, parse(phone.replaceAll("yuvj420p", "yuv420p10le"))).wrong.length, 1)
+  t.is(compare(source, parse(phone.replaceAll("\"One\"", "\"Two\""))).wrong.join(), "the chapters differ")
+  t.is(compare(source, parse(phone.replaceAll("\"eng\"", "\"deu\""))).extras.join(), "track 1 language=eng")
+})
+
+test("says why a file is refused", t => {
+  const data = `${phone}streams.stream.2.codec_type="data"\nstreams.stream.2.codec_tag_string="mebx"\n`
+  const media = parse(data)
+  t.ok(fateOf(media, media.streams[2]) == Fate.Extra)
+  t.ok((refusal(media, false) ?? "").includes("(mebx)"))
+  t.ok(refusal(media, true) == null)
+  t.ok((refusal(parse(phone.replaceAll("\"aac\"", "\"unknown\"")), true) ?? "").includes("audio track 1"))
+  t.ok((refusal(parse("format.format_name=\"mp3\"\n"), false) ?? "").includes("no video"))
+})

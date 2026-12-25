@@ -1,0 +1,227 @@
+//! What can be done with a video, and which parts of it are worth encoding anew. Nothing here starts a program or reads a file.
+import { Gop } from "./mp4"
+import { fraction, Stream } from "./probe"
+import { seconds } from "./report"
+
+export enum Encoder { X264, X265 }
+
+const plain = ["yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "yuv444p", "yuvj444p", "yuv420p10le", "yuv422p10le", "yuv444p10le", "gray", "gray10le"]
+const only265 = ["yuv420p12le", "yuv422p12le", "yuv444p12le", "gbrp", "gbrp10le", "gbrp12le", "gray12le"]
+
+export function nameOf(encoder: Encoder): string { return encoder == Encoder.X264 ? "x264" : "x265" }
+
+/// Why a video cannot be encoded without changing it, or `null`.
+export function obstacle(stream: Stream, encoder: Encoder): string | null {
+  const format = stream.get("pix_fmt")
+  if (!plain.includes(format) && !(encoder == Encoder.X265 && only265.includes(format))) return `${nameOf(encoder)} cannot store ${format}`
+  const order = stream.get("field_order")
+  if (order != "" && order != "unknown" && order != "progressive") return "it is interlaced"
+  for (let i = 0; stream.get(`side_data_list.side_data.${i}.side_data_type`) != ""; i++) {
+    const data = stream.get(`side_data_list.side_data.${i}.side_data_type`)
+    if (data.startsWith("DOVI") || data.startsWith("Stereo") || data.startsWith("Spherical")) return `its ${data} would be lost`
+  }
+  return null
+}
+
+export function framesPerSecond(stream: Stream): f64 {
+  const [over, under] = fraction(stream.get("avg_frame_rate"))
+  return over <= 0 ? 30.0 : over as f64 / under as f64
+}
+
+/// How to encode without loss. The time between two key frames is at most ten seconds, so that players can still jump.
+export function lossless(encoder: Encoder, preset: string, stream: Stream, threads: i64): string[] {
+  const apart = keysApart(stream)
+  if (encoder == Encoder.X264) return ["-c:v", "libx264", "-qp", "0", "-preset", preset, "-bf", "0", "-g", apart, "-threads", threads.toString(), "-tag:v", "avc1"]
+  const pools = threads == 0 ? "" : `:pools=${threads}`
+  return ["-c:v", "libx265", "-preset", preset, "-g", apart, "-tag:v", "hvc1", "-x265-params", `lossless=1:bframes=0:log-level=error${pools}`]
+}
+
+function keysApart(stream: Stream): string {
+  const most = framesPerSecond(stream) * 10.0
+  return ((most < 250.0 ? 250.0 : most) as i64).toString()
+}
+
+/// The beginning of a command that encodes some frames of a file, from a key frame on.
+export function part(from: string, micros: i64, frames: i64, threads: i64, encoding: string[]): string[] {
+  // A little later than the key frame, so that rounding does not lead to the one before.
+  const words = [
+    "ffmpeg", "-v", "error", "-nostdin", "-y", "-noautorotate", "-noaccurate_seek", "-ss", seconds(micros + 200), "-threads", threads.toString(),
+    "-i", `file:${from}`, "-map", "0:v:0", "-map_chapters", "-1", "-map_metadata", "-1", "-frames:v", frames.toString(), "-fps_mode", "passthrough", "-enc_time_base", "demux",
+  ]
+  for (const word of encoding) words.push(word)
+  return words
+}
+
+// ---- Top quality ----
+
+/// Which settings look like the original: `best` is tried first, and `most` is the last before somebody could see it. Each step is
+/// about 11 % smaller.
+export struct Range { best: i64, most: i64, preset: string }
+
+/// H.264 plays everywhere, but on many devices only with 8 bits and half the colours. `max` takes the encoder that needs less, and more time.
+export function encoderFor(stream: Stream, max: bool): Encoder {
+  const simple = ["yuv420p", "yuvj420p", "gray"].includes(stream.get("pix_fmt"))
+  return max || !simple || stream.get("codec_name") == "hevc" ? Encoder.X265 : Encoder.X264
+}
+
+/// Measured on recordings: `veryfast` at 12 is as small and as good as `medium` at 15, in half the time.
+export function rangeOf(encoder: Encoder, max: bool): Range {
+  if (encoder == Encoder.X264) return { best: 12, most: 17, preset: "veryfast" }
+  return max ? { best: 14, most: 18, preset: "medium" } : { best: 13, most: 18, preset: "fast" }
+}
+
+/// What so many bytes become if the encoder is told to be `steps` worse.
+export function sizeAt(size: i64, steps: i64): i64 {
+  let left = size as f64
+  for (let i = 0; i < steps; i++) left *= 0.89
+  return left as i64
+}
+
+/// The best setting that is expected to reach the goal, or the last one that still looks the same. `about` is the size with the best.
+export function rateFor(about: i64, goal: i64, range: Range): i64 {
+  let rate = range.best
+  while (rate < range.most && sizeAt(about, rate - range.best) > goal) rate++
+  return rate
+}
+
+export function lookalike(encoder: Encoder, range: Range, rate: i64, stream: Stream, threads: i64): string[] {
+  const words = ["-c:v", encoder == Encoder.X264 ? "libx264" : "libx265", "-preset", range.preset, "-crf", rate.toString(), "-g", keysApart(stream)]
+  if (encoder == Encoder.X264) for (const word of ["-threads", threads.toString(), "-tag:v", "avc1"]) words.push(word)
+  else for (const word of ["-tag:v", "hvc1", "-x265-params", `log-level=error:open-gop=0:pools=${threads}`]) words.push(word)
+  return words
+}
+
+/// The shortest and the longest piece that is wanted, in millionths of a second. Each begins with a key frame, which is large, and
+/// long ones leave some encoders without work at the end.
+const SHORT = 4000000
+const LONG = 10000000
+/// How many pieces there are at most. All of them are open while they are joined, and a Mac allows 256 open files.
+const MOST = 64
+
+/// Joins groups with these lengths to pieces that are encoded at the same time, about two for each worker.
+export function pieces(spans: i64[], workers: i64): Run[] {
+  let left = 0
+  for (const span of spans) left += span
+  const fair = left / (workers * 2)
+  const good = fair < SHORT ? SHORT : fair > LONG ? LONG : fair
+  const length = good < left / MOST ? left / MOST : good
+  const all: Run[] = []
+  let from = 0
+  let sum = 0
+  for (let i = 0; i < spans.length; i++) {
+    sum += spans[i]
+    left -= spans[i]
+    if (i + 1 < spans.length && (sum < length || left < length / 2)) continue
+    all.push({ from, to: i + 1 })
+    from = i + 1
+    sum = 0
+  }
+  return all
+}
+
+/// Up to `some` numbers below `count`, evenly spread.
+export function spread(count: i64, some: i64): i64[] {
+  const all: i64[] = []
+  const most = some < count ? some : count
+  for (let i = 0; i < most; i++) all.push((i * 2 + 1) * count / (most * 2))
+  return all
+}
+
+// ---- Mixing ----
+
+/// What the parameters of an H.264 stream say of itself: the shape of its pixels (0 if nothing, 1 for squares) and the matrix of
+/// its colours (2 if nothing).
+export struct Own { shape: i64, matrix: i64 }
+
+/// Reads them from what FFmpeg's `trace_headers` writes, as in `… matrix_coefficients   00000001 = 1`.
+export function ownOf(trace: string): Own {
+  let own: Own = { shape: 0, matrix: 2 }
+  for (const line of trace.split("\n")) {
+    const equal = line.indexOf(" = ")
+    if (equal == null) continue
+    const value = parseInt(line.slice(equal + 3, line.length).trim())
+    if (value == null) continue
+    if (line.includes(" aspect_ratio_idc ")) own.shape = value
+    if (line.includes(" matrix_coefficients ")) own.matrix = value
+  }
+  return own
+}
+
+/// What a lossless part of an H.264 stream needs so that FFmpeg decodes it.
+///
+/// Its decoder reads the coefficients of lossless blocks in another order. It decides that when it sets itself up, and does
+/// not do so again when only the profile changes in the middle of a stream (`init_scan_tables` in libavcodec/h264_slice.c,
+/// also in FFmpeg 8.1): it would show noise. It does set itself up again if the shape of the pixels changes, and in its
+/// threads if the matrix changes. So a part spells out what the stream leaves open, and leaves open what it spells out, which
+/// means the same: no shape is square, and the colours are in the container, too.
+export function apart(own: Own, stream: Stream): string[] | null {
+  if (own.shape > 1) return null
+  const space = stream.get("color_space")
+  if (own.matrix == 2 && (space == "" || space == "unknown")) return null
+  const words = ["-vf", own.shape == 0 ? "setsar=1" : "setsar=0"]
+  if (own.matrix != 2) { words.push("-x264-params"); words.push("colormatrix=undef:colorprim=undef:transfer=undef") }
+  return words
+}
+
+/// The size of a group as it is, and what it would need: its first frame alone, all others, and how many frames it has.
+export struct Guess { now: i64, key: i64, rest: i64, frames: i64, micros: i64 }
+
+/// Groups `from .. to`, encoded together.
+export struct Run { from: i64, to: i64 }
+
+/// Tells from the first frames of a group what all of it would need. `sizes` are those of the encoded sample, and
+/// `was` those of the same frames now. `scale` is how much smaller the final encoder is than the one for samples.
+export function guess(group: Gop, micros: i64, was: u32[], sizes: i64[], scale: f64): Guess {
+  let sample = 0
+  let before = 0
+  for (let i = 1; i < sizes.length; i++) { sample += sizes[i]; before += was[group.from + i] as i64 }
+  // The encoder of the source spends its bytes where something moves, and so will this one.
+  const others = group.bytes - was[group.from] as i64
+  const rest = before == 0 ? 0 : (sample as f64 / before as f64 * others as f64 * scale) as i64
+  return { now: group.bytes, key: sizes.length == 0 ? group.bytes : sizes[0], rest, frames: group.to - group.from, micros }
+}
+
+/// The runs that make the video smallest, each at most `longest` long unless it is one group. A run starts with a key frame, which
+/// is the expensive part of a picture that hardly changes: this is where a video with one each second loses most.
+export function choose(guesses: Guess[], longest: i64): Run[] {
+  const count = guesses.length
+  // The smallest size of the first i groups, and where the run begins that ends there: -1 if the last group stays.
+  const best: i64[] = [0]
+  const begin: i64[] = [-1]
+  for (let i = 1; i <= count; i++) {
+    let least = best[i - 1] + guesses[i - 1].now
+    let from = -1
+    let more = 0
+    let long = 0
+    for (let j = i - 1; j >= 0; j--) {
+      const one = guesses[j]
+      long += one.micros
+      if (long > longest && j < i - 1) break
+      const total = best[j] + one.key + one.rest + more
+      if (total < least) { least = total; from = j }
+      // Without a key frame, the first picture is one like the others.
+      more += one.frames < 2 ? one.key : one.rest + one.rest / (one.frames - 1)
+    }
+    best.push(least)
+    begin.push(from)
+  }
+  const runs: Run[] = []
+  let at = count
+  while (at > 0) {
+    if (begin[at] >= 0) { runs.push({ from: begin[at], to: at }); at = begin[at] } else at--
+  }
+  runs.sort((a, b) => a.from - b.from)
+  return runs
+}
+
+/// How many groups of a run to keep, now that its real sizes are known: the ones at its end can turn out not to be worth it.
+export function worth(now: i64[], then: i64[]): i64 {
+  let saved = 0
+  let most = 0
+  let count = 0
+  for (let i = 0; i < now.length; i++) {
+    saved += now[i] - then[i]
+    if (saved > most) { most = saved; count = i + 1 }
+  }
+  return count
+}

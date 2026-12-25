@@ -1,0 +1,86 @@
+//! Puts all tracks into an MP4 as they are. Only sound that is not compressed becomes ALAC, which keeps every sample.
+import { Group } from "tasks"
+import { Program, run } from "./host"
+import { kept, Media, Stream } from "./probe"
+
+/// The sound tracks that ALAC stores as they are, in fewer bytes.
+export function alac(media: Media): i64[] {
+  const all: i64[] = []
+  for (const stream of media.streams) {
+    const codec = stream.get("codec_name")
+    if (stream.number("channels") <= 8 && ["pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be"].includes(codec)) all.push(stream.index)
+  }
+  return all
+}
+
+/// The beginning of every command that writes a result: all tracks as they are, and what is known about them.
+export function mapped(media: Media): string[] {
+  const words = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-noautorotate", "-i", `file:${media.path}`]
+  const tracks = kept(media)
+  for (const index of tracks) { words.push("-map"); words.push(`0:${index}`) }
+  for (const word of ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy"]) words.push(word)
+  const pcm = alac(media)
+  let scale = 1
+  let sounds = 0
+  for (let i = 0; i < tracks.length; i++) {
+    const stream = media.streams[tracks[i]]
+    if (pcm.includes(stream.index)) { words.push(`-c:${i}`); words.push("alac") }
+    const rate = stream.number("sample_rate")
+    const [over, under] = stream.base()
+    if (stream.kind() == "audio") {
+      const padding = stream.number("initial_padding")
+      // Matroska rounds times to a thousandth of a second, but says how many samples come before the first that is heard.
+      if (padding > 0 && over == 1 && under == 1000 && rate > 0 && stream.get("start_time") == "0.000000") {
+        words.push(`-bsf:a:${sounds}`)
+        words.push(`setts=time_base=1/${rate}:prescale=1:ts=TS-(STARTPTS+${padding})`)
+      }
+      sounds++
+    }
+    // Ticks in which every track can begin exactly when it did. FFmpeg would round that to a thousandth of a second.
+    for (const part of [under, rate]) {
+      if (part <= 0) continue
+      const more = scale / common(scale, part) * part
+      if (more < 1 << 31) scale = more
+    }
+  }
+  if (scale >= 1000) { words.push("-movie_timescale"); words.push(scale.toString()) }
+  // Without what the container of the source says about itself.
+  for (const word of [
+    "-movflags", "use_metadata_tags", "-metadata", "major_brand=", "-metadata", "minor_version=", "-metadata", "compatible_brands=",
+    "-fflags", "+bitexact", "-f", "mp4",
+  ]) words.push(word)
+  return words
+}
+
+function common(a: i64, b: i64): i64 { return b == 0 ? a : common(b, a % b) }
+
+export function remux(media: Media, to: string, filter: string): string[] {
+  const words = mapped(media)
+  if (filter != "") { words.push("-bsf:v:0"); words.push(filter) }
+  words.push(`file:${to}`)
+  return words
+}
+
+export function copyOnly(media: Media, to: string, until: i64): i64 throws {
+  try run(remux(media, to, ""), until)
+  return 0
+}
+
+/// Copies, and meanwhile counts the bytes that an encoder put in only to reach its bit rate.
+export function copyBoth(media: Media, video: Stream, to: string, until: i64): i64 throws {
+  const group = new Group()
+  const copying = try group.thread(() => try copyOnly(media, to, until))
+  const filler = try group.thread(() => try fillerIn(media, video, until))
+  try copying.join()
+  return try filler.join()
+}
+
+function fillerIn(media: Media, video: Stream, until: i64): i64 throws {
+  const type = video.get("codec_name") == "h264" ? 12 : 38
+  let program = try Program.start([
+    "ffmpeg", "-v", "error", "-nostdin", "-i", `file:${media.path}`, "-map", `0:${video.index}`, "-c", "copy", "-bsf:v", `filter_units=pass_types=${type}`, "-f", "data", "-",
+  ], until)
+  let size = 0
+  while (try program.more()) { size += program.output.length; program.at = program.output.length }
+  return try program.finish() == 0 ? size : 0
+}

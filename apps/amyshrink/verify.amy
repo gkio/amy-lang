@@ -1,0 +1,231 @@
+//! Whether two tracks are the same for whoever watches: every frame or sample, and when it is shown.
+import { floor } from "math"
+import { Program, reason } from "./host"
+import { fraction, Media, Stream } from "./probe"
+
+/// One decoded frame, block of samples or packet: when it is shown and for how long, in ticks, and its content as a number.
+export struct Frame { at: i64, span: i64, high: u64, low: u64, flags: u8 }
+
+/// How the frames look from here on: format, size, shape, colours, and data that comes with them, such as for HDR.
+export struct Look { from: i64, text: string }
+
+export struct Frames { list: Frame[], looks: Look[], base: [i64, i64] }
+
+/// How the sound is cut before it is compared: as it is in the file, or anew, because it was packed in another way.
+export enum Cut { AsIs, Anew }
+
+/// The format in which FFmpeg hands over samples without changing them.
+function samplesOf(stream: Stream): string throws {
+  const format = stream.get("sample_fmt")
+  if (format == "fltp" || format == "flt") return "pcm_f32le"
+  if (format == "s16p" || format == "s16") return "pcm_s16le"
+  if (format == "s32p" || format == "s32") return "pcm_s32le"
+  if (format == "dblp" || format == "dbl") return "pcm_f64le"
+  if (format == "u8p" || format == "u8") return "pcm_u8"
+  throw new Error(`the sample format ${format} cannot be compared`, "UNSUPPORTED")
+}
+
+/// Decodes a track, with its times as they are in the file: FFmpeg would let some containers begin with this track, and then
+/// nobody could tell whether sound and pictures are still in step. Fails with `DAMAGED` if FFmpeg complains, since it would then make something up.
+export function decode(media: Media, index: i64, cut: Cut, until: i64): Frames throws {
+  const stream = media.streams[index]
+  const video = stream.kind() == "video"
+  const words = ["ffmpeg", "-v", video ? "level+info" : "level+error", "-nostats", "-nostdin", "-hide_banner", "-copyts", "-noautorotate", "-i", `file:${media.path}`, "-map", `0:${index}`]
+  if (video) {
+    for (const word of ["-vf", "showinfo=checksum=0", "-fps_mode", "passthrough", "-enc_time_base", "demux", "-c:v", "rawvideo"]) words.push(word)
+  } else {
+    if (cut == Cut.Anew) { words.push("-af"); words.push("asetnsamples=n=4096:p=0") }
+    words.push("-c:a")
+    words.push(try samplesOf(stream))
+  }
+  for (const word of ["-f", "framehash", "-hash", "murmur3", "-"]) words.push(word)
+  let program = try Program.start(words, until)
+  let frames: Frames = { list: [], looks: [], base: [0, 1] }
+  let look = ""
+  let seen = 0
+  while (true) {
+    const end = try program.line()
+    readLooks(mut program, mut frames, mut look, mut seen)
+    if (end < 0) break
+    const line = program.output.slice(program.at, end)
+    program.at = end + 1
+    if (line.startsWith("#tb ")) frames.base = fraction(line.slice((line.indexOf(": ") ?? 0) + 2, line.length))
+    else if (!line.startsWith("#")) frames.list.push(try frameOf(line))
+  }
+  const status = try program.finish()
+  readLooks(mut program, mut frames, mut look, mut seen)
+  if (seen > 0) keepLook(mut frames, look, seen - 1)
+  // What is left are complaints.
+  const complaint = reason(program.errors)
+  if (status != 0 || program.errors.trim() != "") throw new Error(complaint, "DAMAGED")
+  if (video && seen != frames.list.length) throw new Error("FFmpeg described another number of frames than it decoded", "DAMAGED")
+  return frames
+}
+
+/// `0,        512,        512,      512,   230400, 7dbc3824e49bc16633801d1a42917f45`: track, decoded, shown, span, bytes, hash.
+function frameOf(line: string): Frame throws {
+  let at = 0
+  let fields: i64[5]
+  for (let i = 0; i < 5; i++) {
+    while (at < line.length && line[at] == " ") at++
+    const minus = at < line.length && line[at] == "-"
+    if (minus) at++
+    const from = at
+    let value = 0
+    while (at < line.length && line[at] >= "0" && line[at] <= "9") { value = value * 10 + (line[at] - "0") as i64; at++ }
+    if (at == from || at >= line.length || line[at] != ",") throw new Error(`a line of FFmpeg that is not known here: ${line}`, "UNSUPPORTED")
+    at++
+    fields[i] = minus ? -value : value
+  }
+  while (at < line.length && line[at] == " ") at++
+  return { at: fields[2], span: fields[3], high: try hex(line, at), low: try hex(line, at + 16), flags: 0 }
+}
+
+function hex(line: string, from: i64): u64 throws {
+  if (from + 16 > line.length) throw new Error(`a line of FFmpeg that is not known here: ${line}`, "UNSUPPORTED")
+  let value: u64 = 0
+  for (let i = from; i < from + 16; i++) {
+    const byte = line[i]
+    value = value << 4 | (byte >= "a" ? byte - 87 : byte - "0") as u64
+  }
+  return value
+}
+
+/// Takes what the filter `showinfo` has written about frames out of the errors, and leaves the complaints there.
+function readLooks(mut program: Program, mut frames: Frames, mut look: string, mut seen: i64) {
+  let at = 0
+  let rest = ""
+  while (true) {
+    const end = program.errors.indexOf("\n", at)
+    if (end == null) break
+    const line = program.errors.slice(at, end)
+    at = end + 1
+    const info = line.indexOf("[info] ")
+    if (line.startsWith("[Parsed_showinfo") && info != null) {
+      const text = line.slice(info + 7, line.length)
+      if (text.startsWith("n:")) {
+        if (seen > 0) keepLook(mut frames, look, seen - 1)
+        look.clear()
+        seen++
+        // `fmt:yuv420p cl:left sar:1/1 s:320x240 i:P`, between the times and what kind of frame it was.
+        const from = text.indexOf(" fmt:") ?? 0
+        look += text.slice(from, text.indexOf(" iskey:") ?? text.length).replaceAll("yuvj", "yuv").replaceAll(" sar:0/1", " sar:1/1")
+      } else if (text.startsWith("color_") || (text.startsWith("  side data - ") && !text.includes("User Data Unregistered"))) look += ` ${text.trim()}`
+    } else if (line.includes("[error]") || line.includes("[fatal]") || line.includes("[panic]")) rest += `${line}\n`
+  }
+  if (at == 0) return
+  // A complaint that was found before stays in front.
+  program.errors = rest + program.errors.slice(at, program.errors.length)
+}
+
+function keepLook(mut frames: Frames, look: string, frame: i64) {
+  const last = frames.looks.length - 1
+  if (last < 0 || frames.looks[last].text != look) frames.looks.push({ from: frame, text: look.clone() })
+}
+
+/// The packets of a track as they are in the file. Two tracks with the same packets and parameters decode to the same.
+export function packets(media: Media, index: i64, until: i64): Frames throws {
+  let program = try Program.start([
+    "ffprobe", "-v", "error", "-select_streams", index.toString(), "-show_packets", "-show_data_hash", "murmur3",
+    "-show_entries", "packet=pts,duration,flags,data_hash", "-of", "csv=p=0", `file:${media.path}`,
+  ], until)
+  let frames: Frames = { list: [], looks: [], base: media.streams[index].base() }
+  // What a file claims is only believed up to nine hours of video.
+  const claimed = media.streams[index].number("nb_frames")
+  if (claimed > 0 && claimed < 1 << 20) frames.list.reserve(claimed)
+  while (true) {
+    const end = try program.line()
+    if (end < 0) break
+    const line = program.output.slice(program.at, end)
+    program.at = end + 1
+    // `1536,512,K__,murmur3:c249…`
+    const first = line.indexOf(",") ?? line.length
+    const second = line.indexOf(",", first + 1 < line.length ? first + 1 : line.length) ?? line.length
+    const hash = line.indexOf("murmur3:")
+    const at = parseInt(line.slice(0, first))
+    if (at == null || hash == null) throw new Error("a packet without a time", "UNSUPPORTED")
+    let flags: u8 = 0
+    for (let i = second + 1; i < hash; i++) { if (line[i] == "K") flags |= 1; if (line[i] == "D") flags |= 2; if (line[i] == "C") flags |= 4 }
+    const span = first < second ? parseInt(line.slice(first + 1, second)) ?? 0 : 0
+    frames.list.push({ at, span, high: try hex(line, hash + 8), low: try hex(line, hash + 24), flags })
+  }
+  if (try program.finish() != 0) throw new Error(reason(program.errors), "DAMAGED")
+  return frames
+}
+
+// ---- Comparing ----
+
+/// Only when the packets are shown, in this order, for a video that was encoded anew.
+export function timesOf(frames: Frames): Frames {
+  const list = frames.list.map(frame => ({ at: frame.at, span: 0, high: 0, low: 0, flags: frame.flags & 2 }) as Frame)
+  list.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0)
+  return { list, looks: [], base: frames.base }
+}
+
+function common(a: i64, b: i64): i64 {
+  let x = a
+  let y = b
+  while (y != 0) { const rest = x % y; x = y; y = rest }
+  return x
+}
+
+/// The number of ticks in a second in which the times of all of these tracks are whole numbers.
+export function scaleOf(bases: [i64, i64][]): i64 throws {
+  let scale = 1
+  for (const [over, under] of bases) {
+    if (over <= 0) throw new Error("a track without a time base", "UNSUPPORTED")
+    scale = scale / common(scale, under) * under
+    // Times 24 hours, this still has to fit.
+    if (scale > 1 << 42) throw new Error("the time bases of the tracks do not fit together", "UNSUPPORTED")
+  }
+  return scale
+}
+
+/// By how many ticks the last block of sound became longer, if all others are the same; otherwise 0. MP4 cannot say how much of
+/// the last packet is only there to fill it.
+export function longerBy(source: Frames, result: Frames): i64 {
+  const last = source.list.length - 1
+  if (last < 1 || result.list.length != last + 1 || source.base[0] != result.base[0] || source.base[1] != result.base[1]) return 0
+  for (let i = 0; i < last; i++) if (source.list[i].high != result.list[i].high || source.list[i].low != result.list[i].low) return 0
+  const more = result.list[last].span - source.list[last].span
+  return more > 0 ? more : 0
+}
+
+/// The tick of a container that only knows whole milliseconds, as Matroska does, in `scale`. Otherwise 0: anything finer has to be right.
+export function coarseTick(stream: Stream, scale: i64): i64 {
+  const [over, under] = stream.base()
+  return over * 1000 >= under ? over * scale / under : 0
+}
+
+/// Why two tracks are not the same, or `null`. `shift` is how much later the source shows everything, in `scale`; it is found with
+/// the first track, and has to be the same for the others. `rounded` is for sound from containers that round its times: then
+/// they may differ by less than one of their own ticks, and by `tick` in addition.
+export function difference(source: Frames, result: Frames, scale: i64, mut shift: i64 | null, rounded: bool, tick: i64 = 0): string | null {
+  const a = source.base[0] * (scale / source.base[1])
+  const b = result.base[0] * (scale / result.base[1])
+  if (source.list.length == 0) return "nothing could be decoded"
+  const allowed = !rounded ? 0 : tick + (a > b ? a : b) - 1
+  const count = source.list.length < result.list.length ? source.list.length : result.list.length
+  for (let i = 0; i < count; i++) {
+    const x = source.list[i]
+    const y = result.list[i]
+    if (x.high != y.high || x.low != y.low) return `the content of frame ${i} differs`
+    if (x.flags != y.flags) return `frame ${i} is shown in one and not in the other`
+    const later = x.at * a - y.at * b
+    const known = shift ?? later
+    if (shift == null) shift = later
+    const off = later - known
+    if (off > allowed || off < -allowed) return `frame ${i} is shown ${time(off, scale)} ${off > 0 ? "too early" : "too late"}`
+  }
+  if (source.list.length != result.list.length) return `${source.list.length} frames became ${result.list.length}`
+  if (source.looks.length != result.looks.length) return "the properties of the frames differ"
+  for (let i = 0; i < source.looks.length; i++) {
+    if (source.looks[i] != result.looks[i]) return `from frame ${source.looks[i].from} on, "${source.looks[i].text.trim()}" became "${result.looks[i].text.trim()}"`
+  }
+  return null
+}
+
+function time(ticks: i64, scale: i64): string {
+  const millis = (ticks < 0 ? -ticks : ticks) as f64 * 1000.0 / scale as f64
+  return `${floor(millis * 1000.0 + 0.5) / 1000.0} ms`
+}

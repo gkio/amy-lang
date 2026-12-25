@@ -23,7 +23,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: clang --version
       # For `Audio.open`. Without it, its tests do nothing.
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev ffmpeg
         if: runner.os == 'Linux'
       - run: cargo clippy --all-targets --locked -- -D warnings
       # Without TLC, the tests of `amy tla` have nothing to run. Java is there already.

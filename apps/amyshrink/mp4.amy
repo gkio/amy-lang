@@ -1,0 +1,591 @@
+//! Reads the tables of an MP4 file, and writes a new one in which parts of the video come from other files. The times of all
+//! frames stay as they are written in the first file, so nothing is rounded or guessed.
+//!
+//! This only has to understand what FFmpeg writes. Anything else is refused, never skipped.
+import { fileInfo } from "fs"
+import { Reader, Writer } from "./host"
+
+/// A box: `body` is where its content begins, `end` where it ends.
+struct Box { kind: u32, at: i64, body: i64, end: i64 }
+
+/// Samples `first .. first + count` that lie next to each other in the file. `entry` counts the sample descriptions from 1.
+export struct Chunk { offset: i64, first: i64, count: i64, bytes: i64, entry: i64 }
+
+export struct Track {
+  video: bool
+  scale: i64
+  /// The sample descriptions, which are boxes with the parameters of the codec.
+  entries: u8[][]
+  sizes: u32[]
+  chunks: Chunk[]
+  /// When each sample is decoded, and how much later it is shown. Only for video.
+  decoded: i64[]
+  shifts: i64[]
+  /// The samples that need no other one, in order.
+  keys: i64[]
+  /// What time of the media is shown first, in `scale`, and what comes before it, in `Movie.scale`.
+  begin: i64
+  wait: i64
+  /// Whether the edit list is only that.
+  plain: bool
+
+  shown(sample: i64): i64 { return this.decoded[sample] + this.shifts[sample] }
+}
+
+export struct Movie {
+  file: Reader
+  scale: i64
+  tracks: Track[]
+  _head: u8[]
+  _moov: u8[]
+
+  /// The first video track, or -1.
+  video(): i64 { return this.tracks.findIndex(track => track.video) ?? -1 }
+
+  /// When a sample is shown, in millionths of a second.
+  micros(track: Track, sample: i64): i64 {
+    return this.tracksWait(track) + (track.shown(sample) - track.begin) * 1000000 / track.scale
+  }
+
+  tracksWait(track: Track): i64 { return track.wait * 1000000 / this.scale }
+}
+
+const FTYP = kind("ftyp")
+const MOOV = kind("moov")
+const MVHD = kind("mvhd")
+const TRAK = kind("trak")
+const EDTS = kind("edts")
+const ELST = kind("elst")
+const MDIA = kind("mdia")
+const MDHD = kind("mdhd")
+const HDLR = kind("hdlr")
+const VIDE = kind("vide")
+const MINF = kind("minf")
+const STBL = kind("stbl")
+const STSD = kind("stsd")
+const STTS = kind("stts")
+const CTTS = kind("ctts")
+const STSS = kind("stss")
+const STSC = kind("stsc")
+const STSZ = kind("stsz")
+const STCO = kind("stco")
+const CO64 = kind("co64")
+const MDAT = kind("mdat")
+/// Hints on how samples depend on each other and on the largest shift. They would be wrong for other samples, and no player needs them.
+const HINTS = [kind("sdtp"), kind("cslg"), kind("sbgp"), kind("sgpd")]
+
+function kind(name: string): u32 { return name[0] as u32 << 24 | name[1] as u32 << 16 | name[2] as u32 << 8 | name[3] as u32 }
+
+function bad(what: string): Error { return new Error(`cannot read this MP4: ${what}`, "BAD_MP4") }
+
+// ---- Reading ----
+
+function u32At(data: u8[], at: i64): u32 {
+  return data[at] as u32 << 24 | data[at + 1] as u32 << 16 | data[at + 2] as u32 << 8 | data[at + 3] as u32
+}
+
+function i64At(data: u8[], at: i64): i64 { return u32At(data, at) as i64 << 32 | u32At(data, at + 4) as i64 }
+
+function boxAt(data: u8[], at: i64, limit: i64): Box throws {
+  if (at + 8 > limit) throw bad("a box is cut off")
+  let size = u32At(data, at) as i64
+  let body = at + 8
+  if (size == 1) {
+    if (at + 16 > limit) throw bad("a box is cut off")
+    size = i64At(data, at + 8)
+    body = at + 16
+  }
+  if (size == 0) size = limit - at
+  if (size < body - at || size > limit - at) throw bad("a box is larger than what it is in")
+  return { kind: u32At(data, at + 4), at, body, end: at + size }
+}
+
+function find(data: u8[], from: i64, to: i64, kind: u32): Box | null throws {
+  let at = from
+  while (at < to) {
+    const box = try boxAt(data, at, to)
+    if (box.kind == kind) return box
+    at = box.end
+  }
+  return null
+}
+
+function need(data: u8[], inside: Box, kind: u32, name: string): Box throws {
+  return try find(data, inside.body, inside.end, kind) ?? missing(name)
+}
+
+function missing(name: string): Box throws { throw bad(`there is no ${name}`) }
+
+/// The number of rows of a table, which begin 8 bytes after its body, if all of them are there.
+function rows(data: u8[], table: Box, size: i64): i64 throws {
+  if (table.body + 8 > table.end) throw bad("a table is cut off")
+  const count = u32At(data, table.body + 4) as i64
+  if (table.body + 8 + count * size > table.end) throw bad("a table is cut off")
+  return count
+}
+
+function zeros(count: i64): u8[] {
+  const all: u8[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) all.push(0)
+  return all
+}
+
+export function openMovie(path: string): Movie throws {
+  const file = try Reader.open(path)
+  const info = fileInfo(path)
+  const size = info == null ? 0 : info.size
+  let start = zeros(16)
+  let head: u8[] = []
+  let moov: u8[] = []
+  let at = 0
+  while (at + 8 <= size) {
+    try file.read(mut start, 0, at + 16 <= size ? 16 : 8, at)
+    let length = u32At(start, 0) as i64
+    if (length == 1) length = i64At(start, 8)
+    if (length == 0) length = size - at
+    if (length < 8 || length > size - at) throw bad("a box is larger than the file")
+    const kind = u32At(start, 4)
+    if (kind == FTYP) { head = zeros(length); try file.read(mut head, 0, length, at) }
+    if (kind == MOOV) { moov = zeros(length); try file.read(mut moov, 0, length, at) }
+    at += length
+  }
+  if (head.length == 0 || moov.length == 0) throw bad("there is no moov or ftyp")
+
+  const all = try boxAt(moov, 0, moov.length)
+  const header = try need(moov, all, MVHD, "mvhd")
+  const scale = u32At(moov, header.body + (moov[header.body] == 1 ? 20 : 12)) as i64
+  if (scale == 0) throw bad("the time scale is 0")
+  const tracks: Track[] = []
+  at = all.body
+  while (at < all.end) {
+    const box = try boxAt(moov, at, all.end)
+    if (box.kind == TRAK) tracks.push(try readTrack(moov, box))
+    at = box.end
+  }
+  return { file, scale, tracks, _head: head, _moov: moov }
+}
+
+function readTrack(data: u8[], trak: Box): Track throws {
+  const mdia = try need(data, trak, MDIA, "mdia")
+  const mdhd = try need(data, mdia, MDHD, "mdhd")
+  const scale = u32At(data, mdhd.body + (data[mdhd.body] == 1 ? 20 : 12)) as i64
+  if (scale == 0) throw bad("the time scale is 0")
+  const hdlr = try need(data, mdia, HDLR, "hdlr")
+  const video = u32At(data, hdlr.body + 8) == VIDE
+  const stbl = try need(data, need(data, mdia, MINF, "minf"), STBL, "stbl")
+
+  const stsd = try need(data, stbl, STSD, "stsd")
+  const entries: u8[][] = []
+  let at = stsd.body + 8
+  while (at < stsd.end) {
+    const entry = try boxAt(data, at, stsd.end)
+    entries.push(data.slice(entry.at, entry.end).map(byte => byte))
+    at = entry.end
+  }
+
+  const stsz = try need(data, stbl, STSZ, "stsz")
+  const same = u32At(data, stsz.body + 4)
+  const count = u32At(data, stsz.body + 8) as i64
+  if (same == 0 && stsz.body + 12 + count * 4 > stsz.end) throw bad("a table is cut off")
+  const sizes: u32[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) sizes.push(same != 0 ? same : u32At(data, stsz.body + 12 + i * 4))
+
+  let begin = 0
+  let wait = 0
+  let plain = true
+  const edts = try find(data, trak.body, trak.end, EDTS)
+  if (edts != null) {
+    const elst = try need(data, edts, ELST, "elst")
+    const wide = data[elst.body] == 1
+    const edits = try rows(data, elst, wide ? 20 : 12)
+    for (let i = 0; i < edits; i++) {
+      const row = elst.body + 8 + i * (wide ? 20 : 12)
+      const length = wide ? i64At(data, row) : u32At(data, row) as i64
+      const from = wide ? i64At(data, row + 8) : u32At(data, row + 4) as i32 as i64
+      if (from == -1 && i == 0) wait = length
+      else if (from >= 0 && i == edits - 1) begin = from
+      else plain = false
+    }
+  }
+
+  const chunks = try readChunks(data, stbl, sizes)
+  let track: Track = {
+    video, scale, entries, chunks, sizes, decoded: [], shifts: [], keys: [], begin, wait, plain,
+  }
+  if (video) try readTimes(data, stbl, mut track)
+  return track
+}
+
+function readChunks(data: u8[], stbl: Box, sizes: u32[]): Chunk[] throws {
+  const small = try find(data, stbl.body, stbl.end, STCO)
+  const table = try small ?? need(data, stbl, CO64, "stco")
+  const width = small == null ? 8 : 4
+  const count = try rows(data, table, width)
+  const stsc = try need(data, stbl, STSC, "stsc")
+  const groups = try rows(data, stsc, 12)
+  const chunks: Chunk[] = Array.withRoom(count)
+  let first = 0
+  let group = 0
+  for (let i = 0; i < count; i++) {
+    while (group + 1 < groups && u32At(data, stsc.body + 8 + (group + 1) * 12) as i64 <= i + 1) group++
+    const row = stsc.body + 8 + group * 12
+    if (groups == 0) throw bad("stsc is empty")
+    const samples = u32At(data, row + 4) as i64
+    if (first + samples > sizes.length) throw bad("more samples in chunks than there are")
+    let bytes = 0
+    for (let j = first; j < first + samples; j++) bytes += sizes[j] as i64
+    const place = table.body + 8 + i * width
+    const offset = width == 8 ? i64At(data, place) : u32At(data, place) as i64
+    chunks.push({ offset, first, count: samples, bytes, entry: u32At(data, row + 8) as i64 })
+    first += samples
+  }
+  if (first != sizes.length) throw bad("samples without a chunk")
+  return chunks
+}
+
+function readTimes(data: u8[], stbl: Box, mut track: Track) throws {
+  const count = track.sizes.length
+  track.decoded.reserve(count)
+  track.shifts.reserve(count)
+  const stts = try need(data, stbl, STTS, "stts")
+  let time = 0
+  const spans = try rows(data, stts, 8)
+  for (let i = 0; i < spans; i++) {
+    const times = u32At(data, stts.body + 8 + i * 8) as i64
+    const step = u32At(data, stts.body + 12 + i * 8) as i64
+    if (track.decoded.length + times > count) throw bad("more times than samples")
+    for (let j = 0; j < times; j++) { track.decoded.push(time); time += step }
+  }
+  const ctts = try find(data, stbl.body, stbl.end, CTTS)
+  if (ctts != null) {
+    const groups = try rows(data, ctts, 8)
+    for (let i = 0; i < groups; i++) {
+      const times = u32At(data, ctts.body + 8 + i * 8) as i64
+      const shift = u32At(data, ctts.body + 12 + i * 8) as i32 as i64
+      if (track.shifts.length + times > count) throw bad("more times than samples")
+      for (let j = 0; j < times; j++) track.shifts.push(shift)
+    }
+  }
+  while (ctts == null && track.shifts.length < count) track.shifts.push(0)
+  if (track.decoded.length != count || track.shifts.length != count) throw bad("samples without a time")
+
+  const stss = try find(data, stbl.body, stbl.end, STSS)
+  if (stss == null) { for (let i = 0; i < count; i++) track.keys.push(i); return }
+  const keys = try rows(data, stss, 4)
+  for (let i = 0; i < keys; i++) {
+    const key = u32At(data, stss.body + 8 + i * 4) as i64 - 1
+    if (key < 0 || key >= count || (i > 0 && key <= track.keys[i - 1])) throw bad("a wrong key frame")
+    track.keys.push(key)
+  }
+}
+
+// ---- Groups of pictures ----
+
+/// Samples `from .. to` that can be replaced without touching any other: the first needs no other one, and nothing that
+/// comes before or after in the file is shown between them.
+export struct Gop { from: i64, to: i64, bytes: i64 }
+
+/// Whether pieces of a video can be replaced: it has one sample description, begins with a key frame, and nothing is cut out.
+export function movable(track: Track): bool { return track.entries.length == 1 && track.plain && track.keys.length > 0 && track.keys[0] == 0 }
+
+/// Cuts a video into such groups. The first one begins with sample 0, even if that is no key frame: see `Track.keys`.
+export function gopsOf(track: Track): Gop[] {
+  const count = track.sizes.length
+  // The earliest time shown from each key frame on.
+  const earliest: i64[] = track.keys.map(key => 0)
+  let low = 9223372036854775807
+  let at = count
+  for (let k = track.keys.length - 1; k >= 0; k--) {
+    while (at > track.keys[k]) { at--; const shown = track.shown(at); if (shown < low) low = shown }
+    earliest[k] = low
+  }
+  const groups: Gop[] = []
+  let latest = -9223372036854775807
+  let from = 0
+  let bytes = 0
+  let k = 0
+  for (let i = 0; i < count; i++) {
+    const shown = track.shown(i)
+    if (k < track.keys.length && track.keys[k] == i) {
+      if (i > 0 && earliest[k] == shown && latest < shown) {
+        groups.push({ from, to: i, bytes })
+        from = i
+        bytes = 0
+      }
+      k++
+    }
+    bytes += track.sizes[i] as i64
+    if (shown > latest) latest = shown
+  }
+  if (count > 0) groups.push({ from, to: count, bytes })
+  return groups
+}
+
+// ---- Writing ----
+
+/// The first `count` samples of `movie` take the places `from ..` of the video. If that is not all of them, they have to be
+/// shown in the order in which they are decoded.
+export struct Part { from: i64, count: i64, movie: Movie }
+
+/// Bytes to copy: from the part with this number, or from the movie itself if it is -1.
+struct Piece { part: i64, offset: i64, size: i64 }
+
+/// What the new tables of a track are made of.
+struct Tables { entries: u8[][], sizes: u32[], shifts: i64[], keys: i64[], chunks: Chunk[] }
+
+/// Writes `movie` to `path`, with other samples in the parts, which are in order and do not overlap.
+export function splice(movie: Movie, parts: Part[], path: string) throws {
+  const video = movie.video()
+  if (video < 0) throw bad("there is no video")
+  const track = movie.tracks[video]
+  const pieces: Piece[] = []
+  const tables = try joined(track, parts)
+  const chunks: Chunk[][] = movie.tracks.map(track => { const none: Chunk[] = []; return none })
+
+  // In the order of the file, so that sound and pictures stay next to each other.
+  const order: [i64, i64][] = []
+  for (let t = 0; t < movie.tracks.length; t++) for (let c = 0; c < movie.tracks[t].chunks.length; c++) order.push([t, c])
+  order.sort((a, b) => {
+    const x = movie.tracks[a[0]].chunks[a[1]].offset
+    const y = movie.tracks[b[0]].chunks[b[1]].offset
+    return x < y ? -1 : x > y ? 1 : 0
+  })
+  let size = 0
+  let part = 0
+  for (const [t, c] of order) {
+    const chunk = movie.tracks[t].chunks[c]
+    if (t != video) {
+      chunks[t].push({ offset: size, first: chunk.first, count: chunk.count, bytes: chunk.bytes, entry: chunk.entry })
+      add(pieces, -1, chunk.offset, chunk.bytes)
+      size += chunk.bytes
+      continue
+    }
+    let offset = chunk.offset
+    for (let i = chunk.first; i < chunk.first + chunk.count; i++) {
+      while (part < parts.length && i >= endOf(parts[part])) part++
+      const inside = part < parts.length && i >= parts[part].from
+      const entry = inside ? tables.chunks[part].entry : chunk.entry
+      const bytes = tables.sizes[i] as i64
+      if (inside) {
+        const from = parts[part].movie
+        add(pieces, part, tables.chunks[part].offset, bytes)
+        tables.chunks[part].offset += bytes
+      } else add(pieces, -1, offset, bytes)
+      offset += track.sizes[i] as i64
+      const last = chunks[t].length - 1
+      if (i > chunk.first && chunks[t][last].entry == entry) { chunks[t][last].count += 1; chunks[t][last].bytes += bytes }
+      else chunks[t].push({ offset: size, first: i, count: 1, bytes, entry })
+      size += bytes
+    }
+  }
+
+  // The tables come first, so that the file can be played while it loads. Their size does not depend on what is in them.
+  const wide = size + movie._moov.length * 2 > 4000000000
+  const header = size + 8 >= 1 << 32 ? 16 : 8
+  const length = (try moovOf(movie, video, tables, chunks, wide, 0)).length
+  const moov = try moovOf(movie, video, tables, chunks, wide, movie._head.length + length + header)
+  const writer = try Writer.create(path)
+  try writer.write(movie._head, movie._head.length)
+  try writer.write(moov, moov.length)
+  let start: u8[] = []
+  if (header == 16) { put32(mut start, 1); put32(mut start, MDAT as i64); put64(mut start, size + 16) }
+  else { put32(mut start, size + 8); put32(mut start, MDAT as i64) }
+  try writer.write(start, start.length)
+  try copy(movie, parts, pieces, writer)
+  try writer.finish()
+}
+
+function endOf(part: Part): i64 { return part.from + part.count }
+
+function add(pieces: Piece[], part: i64, offset: i64, size: i64) {
+  if (pieces.length > 0) {
+    mut last = pieces[pieces.length - 1]
+    if (last.part == part && last.offset + last.size == offset) { last.size += size; return }
+  }
+  pieces.push({ part, offset, size })
+}
+
+function copy(movie: Movie, parts: Part[], pieces: Piece[], writer: Writer) throws {
+  let room = zeros(1 << 18)
+  let used = 0
+  for (const piece of pieces) {
+    let done = 0
+    while (done < piece.size) {
+      const left = piece.size - done
+      const size = left < room.length - used ? left : room.length - used
+      if (piece.part < 0) try movie.file.read(mut room, used, size, piece.offset + done)
+      else try parts[piece.part].movie.file.read(mut room, used, size, piece.offset + done)
+      used += size
+      done += size
+      if (used == room.length) { try writer.write(room, used); used = 0 }
+    }
+  }
+  try writer.write(room, used)
+}
+
+/// The new tables of the video. In `chunks` is one for each part: the number of its sample description, and where its samples begin.
+function joined(track: Track, parts: Part[]): Tables throws {
+  let replaced = 0
+  for (const part of parts) replaced += part.count
+  // Without the description of the source if no sample needs it any more.
+  let result: Tables = {
+    entries: replaced == track.sizes.length ? [] : track.entries.map(entry => entry.map(byte => byte)), sizes: track.sizes.map(size => size), shifts: track.shifts.map(shift => shift),
+    keys: [], chunks: [],
+  }
+  let k = 0
+  let end = 0
+  for (const part of parts) {
+    if (part.movie.tracks.length != 1 || part.movie.tracks[0].entries.length != 1) throw bad("a part is no single video")
+    const from = part.movie.tracks[0]
+    if (part.from < end || endOf(part) > track.sizes.length || part.count > from.sizes.length) throw bad("the parts overlap")
+    end = endOf(part)
+    for (; k < track.keys.length && track.keys[k] < part.from; k++) result.keys.push(track.keys[k])
+    for (; k < track.keys.length && track.keys[k] < end; k++) { }
+    for (const key of from.keys) if (key < part.count) result.keys.push(part.from + key)
+    // The first one that is shown takes the first time of the frames that were there, and so on.
+    const times: i64[] = []
+    for (let i = part.from; i < end; i++) times.push(track.shown(i))
+    times.sort((a, b) => a - b)
+    let offset = from.chunks[0].offset
+    const order: i64[] = []
+    for (let i = 0; i < part.count; i++) order.push(i)
+    order.sort((a, b) => from.shown(a) - from.shown(b))
+    for (let i = 0; i < part.count; i++) {
+      if (order[i] != i && part.count < from.sizes.length) throw bad("a part of a part has frames in another order")
+      result.sizes[part.from + i] = from.sizes[i]
+      result.shifts[part.from + order[i]] = times[i] - track.decoded[part.from + order[i]]
+    }
+    for (const chunk of from.chunks) {
+      if (chunk.offset != offset) throw bad("a part has gaps")
+      offset += chunk.bytes
+    }
+    const known = result.entries.findIndex(entry => entry == from.entries[0])
+    if (known == null) result.entries.push(from.entries[0].map(byte => byte))
+    result.chunks.push({ offset: from.chunks[0].offset, first: 0, count: 0, bytes: 0, entry: (known ?? result.entries.length - 1) + 1 })
+  }
+  for (; k < track.keys.length; k++) result.keys.push(track.keys[k])
+  return result
+}
+
+function put32(mut out: u8[], n: i64) { for (let shift = 24; shift >= 0; shift -= 8) out.push((n >> shift) as u8) }
+function put64(mut out: u8[], n: i64) { put32(mut out, n >> 32 & 0xffffffff); put32(mut out, n & 0xffffffff) }
+
+function moovOf(movie: Movie, video: i64, tables: Tables, chunks: Chunk[][], wide: bool, start: i64): u8[] throws {
+  let out: u8[] = Array.withRoom(movie._moov.length * 2)
+  const all = try boxAt(movie._moov, 0, movie._moov.length)
+  const begin = open(mut out, MOOV)
+  let at = all.body
+  let track = 0
+  while (at < all.end) {
+    const box = try boxAt(movie._moov, at, all.end)
+    if (box.kind == TRAK) {
+      try inside(mut out, movie._moov, box, track == video, tables, chunks[track], wide, start)
+      track++
+    } else append(mut out, movie._moov, box)
+    at = box.end
+  }
+  end(mut out, begin)
+  return out
+}
+
+/// Copies a box and what is in it, down to the tables of the samples. If they are `changed`, `tables` has the new ones.
+function inside(mut out: u8[], data: u8[], box: Box, changed: bool, tables: Tables, chunks: Chunk[], wide: bool, start: i64) throws {
+  const begin = open(mut out, box.kind)
+  let at = box.body
+  while (at < box.end) {
+    const inner = try boxAt(data, at, box.end)
+    at = inner.end
+    const kind = inner.kind
+    if (kind == MDIA || kind == MINF || kind == STBL) try inside(mut out, data, inner, changed, tables, chunks, wide, start)
+    else if (kind == STCO || kind == CO64) putChunks(mut out, chunks, wide, start)
+    else if (box.kind == STBL && changed) {
+      if (kind == STTS) append(mut out, data, inner)
+      else if (kind == STSD) {
+        const table = open(mut out, STSD)
+        put32(mut out, 0)
+        put32(mut out, tables.entries.length)
+        for (const entry of tables.entries) for (const byte of entry) out.push(byte)
+        end(mut out, table)
+        // Every other table is written here, because the one for the shifts or the keys may not have been there before.
+        putShifts(mut out, tables.shifts)
+        if (tables.keys.length < tables.sizes.length) putList(mut out, STSS, tables.keys)
+        putGroups(mut out, chunks)
+        putSizes(mut out, tables.sizes)
+      } else if (kind != CTTS && kind != STSS && kind != STSC && kind != STSZ && !HINTS.includes(kind)) throw bad("a table of the video that is not known here")
+    } else append(mut out, data, inner)
+  }
+  end(mut out, begin)
+}
+
+function open(mut out: u8[], kind: u32): i64 {
+  put32(mut out, 0)
+  put32(mut out, kind as i64)
+  return out.length - 8
+}
+
+function end(mut out: u8[], begin: i64) {
+  const size = out.length - begin
+  for (let i = 0; i < 4; i++) out[begin + i] = (size >> (24 - i * 8)) as u8
+}
+
+function append(mut out: u8[], data: u8[], box: Box) { for (let i = box.at; i < box.end; i++) out.push(data[i]) }
+
+function putList(mut out: u8[], kind: u32, items: i64[]) {
+  const table = open(mut out, kind)
+  put32(mut out, 0)
+  put32(mut out, items.length)
+  for (const item of items) put32(mut out, item + 1)
+  end(mut out, table)
+}
+
+function putSizes(mut out: u8[], sizes: u32[]) {
+  const table = open(mut out, STSZ)
+  put32(mut out, 0)
+  put32(mut out, 0)
+  put32(mut out, sizes.length)
+  for (const size of sizes) put32(mut out, size as i64)
+  end(mut out, table)
+}
+
+function putShifts(mut out: u8[], shifts: i64[]) {
+  if (shifts.every(shift => shift == 0)) return
+  const table = open(mut out, CTTS)
+  // Version 1 has numbers below 0.
+  put32(mut out, shifts.some(shift => shift < 0) ? 1 << 24 : 0)
+  put32(mut out, 0)
+  let count = 0
+  for (let i = 0; i < shifts.length; i++) {
+    let next = i + 1
+    while (next < shifts.length && shifts[next] == shifts[i]) next++
+    put32(mut out, next - i)
+    put32(mut out, shifts[i] & 0xffffffff)
+    count++
+    i = next - 1
+  }
+  for (let i = 0; i < 4; i++) out[table + 12 + i] = (count >> (24 - i * 8)) as u8
+  end(mut out, table)
+}
+
+function putGroups(mut out: u8[], chunks: Chunk[]) {
+  const table = open(mut out, STSC)
+  put32(mut out, 0)
+  put32(mut out, 0)
+  let count = 0
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0 && chunks[i].count == chunks[i - 1].count && chunks[i].entry == chunks[i - 1].entry) continue
+    put32(mut out, i + 1)
+    put32(mut out, chunks[i].count)
+    put32(mut out, chunks[i].entry)
+    count++
+  }
+  for (let i = 0; i < 4; i++) out[table + 12 + i] = (count >> (24 - i * 8)) as u8
+  end(mut out, table)
+}
+
+function putChunks(mut out: u8[], chunks: Chunk[], wide: bool, start: i64) {
+  const table = open(mut out, wide ? CO64 : STCO)
+  put32(mut out, 0)
+  put32(mut out, chunks.length)
+  for (const chunk of chunks) { if (wide) put64(mut out, start + chunk.offset); else put32(mut out, start + chunk.offset) }
+  end(mut out, table)
+}

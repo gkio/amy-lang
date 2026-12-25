@@ -1,0 +1,200 @@
+//! The command line of AmyShrink.
+import { readFolder } from "fs"
+import { args, quit } from "process"
+import { cancelled, holdSignals } from "./host"
+import { extraName, Fate, fateOf, Media, probe, refusal, Stream } from "./probe"
+import { bytes, Options, Outcome, Report, tenths } from "./report"
+import { shrink } from "./shrink"
+import { inTurns } from "./turns"
+
+const HELP = `AmyShrink makes videos smaller and measures every frame of the result.
+
+  amyshrink [options] FILE|FOLDER...    writes an MP4 beside each file, or where --output says
+  amyshrink inspect FILE...             says what is in a file
+
+  -o, --output PATH   the new file, or a folder for the results of several files
+      --exact         changes no pixel; saves much less
+      --max           takes much longer and gets smaller
+      --dry-run       says what would come out, and writes nothing
+      --allow-larger  also writes a result that is not smaller
+      --drop-extras   leaves out tracks and tags that MP4 cannot hold
+      --decode        with --exact, decodes video even if all its packets are the same
+      --jobs N        works on N files at once (1)
+      --budget MIN    gives up on a file after so many minutes
+
+It uses ffmpeg and ffprobe, and never changes or replaces a file that exists.
+Ends with 0 if every file has a result, 3 if one would not get smaller, 1 if one failed, 2 if the command is wrong.`
+
+struct Job { source: string, target: string }
+
+function usage(why: string) {
+  printError(`amyshrink: ${why}\nTry: amyshrink --help`)
+  quit(2)
+}
+
+function isFolder(path: string): bool {
+  try { readFolder(path) } catch (e) { return false }
+  return true
+}
+
+function nameIn(path: string): string {
+  for (let i = path.length - 1; i >= 0; i--) if (path[i] == "/") return path.slice(i + 1, path.length)
+  return path.clone()
+}
+
+function stemOf(name: string): string {
+  for (let i = name.length - 1; i > 0; i--) if (name[i] == ".") return name.slice(0, i)
+  return name.clone()
+}
+
+function folderOf(path: string): string {
+  const name = nameIn(path)
+  return name.length == path.length ? "" : path.slice(0, path.length - name.length)
+}
+
+/// All files in a folder and the folders in it, without hidden ones.
+function filesIn(folder: string, files: string[]) throws {
+  const entries = try readFolder(folder)
+  entries.sort((a, b) => a.name < b.name ? -1 : 1)
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue
+    const path = `${folder.endsWith("/") ? folder.slice(0, folder.length - 1) : folder}/${entry.name}`
+    if (entry.isFolder) try filesIn(path, files)
+    else files.push(path)
+  }
+}
+
+/// Where each result goes. Two files whose names only differ in the ending keep the ending in the name.
+function jobsFor(files: string[], output: string, many: bool): Job[] {
+  const stems = new Map<string, i64>()
+  const keyOf = (file: string) => (output == "" ? folderOf(file) : "") + stemOf(nameIn(file))
+  for (const file of files) stems.getOrInsert(keyOf(file), 0) += 1
+  return files.map(file => {
+    if (output != "" && !many) return { source: file.clone(), target: output.clone() } as Job
+    const folder = output == "" ? folderOf(file) : output.endsWith("/") ? output.clone() : `${output}/`
+    const name = nameIn(file)
+    const stem = (stems.get(keyOf(file)) ?? 1) > 1 ? name : stemOf(name)
+    // Beside an MP4, its own name is taken.
+    const ending = output == "" && (name.endsWith(".mp4") || name.endsWith(".MP4")) ? ".small.mp4" : ".mp4"
+    return { source: file.clone(), target: `${folder}${stem}${ending}` } as Job
+  })
+}
+
+function show(report: Report): string {
+  const lines: string[] = []
+  const time = `${tenths(report.took as f64 / 1000.0)} s`
+  const part = 100.0 - report.after as f64 * 100.0 / (report.before < 1 ? 1 : report.before) as f64
+  const change = part >= 0.0 ? `${tenths(part)} % smaller` : `${tenths(0.0 - part)} % larger`
+  switch (report.outcome) {
+    case Outcome.Written:
+      lines.push(`${report.source} -> ${report.target}`)
+      lines.push(`  ${bytes(report.before)} -> ${bytes(report.after)}, ${change}, in ${time} (${tenths(report.proving as f64 / 1000.0)} s of it checking)`)
+    case Outcome.Possible:
+      lines.push(`${report.source}: ${bytes(report.before)}, could become ${bytes(report.about > 0 && report.about < report.after ? report.about : report.after)} (${time})`)
+    case Outcome.NotSmaller: lines.push(`${report.source}: no new file, ${report.why} (${bytes(report.before)}, ${time})`)
+    case Outcome.Refused: lines.push(`${report.source}: refused, ${report.why}`)
+    case Outcome.Failed: lines.push(`${report.source}: failed, ${report.why}`)
+  }
+  for (const line of report.proof) lines.push(`  ${line}`)
+  for (const line of report.notes) lines.push(`  ${line}`)
+  if (report.outcome != Outcome.Refused) for (const line of report.tried) lines.push(`  tried ${line}`)
+  return lines.join("\n")
+}
+
+function describe(media: Media): string {
+  const lines = [`${media.path}: ${media.get("format_long_name")}, ${bytes(media.size)}, ${tenths(media.seconds())} s`]
+  for (const stream of media.streams) {
+    const words: string[] = [stream.get("codec_name")]
+    if (stream.kind() == "video") {
+      words.push(`${stream.get("width")}x${stream.get("height")}`)
+      words.push(stream.get("pix_fmt"))
+      words.push(`${stream.get("avg_frame_rate")} fps`)
+      for (const name of ["color_primaries", "color_transfer"]) if (stream.get(name) != "" && stream.get(name) != "unknown") words.push(stream.get(name))
+    }
+    if (stream.kind() == "audio") { words.push(`${stream.get("sample_rate")} Hz`); words.push(`${stream.get("channels")} channels`) }
+    if (stream.get("tags.language") != "" && stream.get("tags.language") != "und") words.push(stream.get("tags.language"))
+    lines.push(fateOf(media, stream) == Fate.Extra ? `  ${stream.index} ${extraName(stream)}` : `  ${stream.index} ${stream.kind()} ${words.join(" ")}`)
+  }
+  if (media.chapters.length > 0) lines.push(`  ${media.chapters.length} chapters`)
+  const no = refusal(media, false)
+  lines.push(no == null ? "  can be made smaller, if that saves something: try --dry-run" : `  cannot be used: ${no}`)
+  return lines.join("\n")
+}
+
+holdSignals()
+let options: Options = {}
+let output = ""
+let jobs = 1
+let inspect = false
+const inputs: string[] = []
+const words = args()
+let plain = false
+for (let i = 0; i < words.length; i++) {
+  const word = words[i]
+  if (plain || !word.startsWith("-") || word == "-") {
+    if (i == 0 && word == "inspect") inspect = true
+    else inputs.push(word.clone())
+    continue
+  }
+  if (["-o", "--output", "--jobs", "--budget"].includes(word)) {
+    i++
+    if (i >= words.length) usage(`${word} needs a value`)
+    const value = words[i]
+    if (word == "-o" || word == "--output") { output = value.clone(); continue }
+    const number = parseInt(value) ?? 0
+    if (number < 1 || number > 10000) usage(`${word} needs a number from 1 on, not ${value}`)
+    if (word == "--jobs") jobs = number
+    else options.budget = number * 60
+    continue
+  }
+  if (word == "-h" || word == "--help") { print(HELP); quit(0) }
+  switch (word) {
+    case "--": plain = true
+    case "--exact": options.exact = true
+    case "--max": options.max = true
+    case "--dry-run": options.dry = true
+    case "--allow-larger": options.larger = true
+    case "--drop-extras": options.drop = true
+    case "--decode": options.decode = true
+    default: usage(`there is no option ${word}`)
+  }
+}
+if (inputs.length == 0) usage("which file?")
+
+let status = 0
+if (inspect) {
+  for (const path of inputs) {
+    try { print(describe(probe(path, 0))) } catch (e) { printError(`${path}: ${e.message}`); status = 1 }
+  }
+  quit(status as i32)
+}
+
+const files: string[] = []
+let folders = false
+for (const input of inputs) {
+  if (isFolder(input)) {
+    folders = true
+    try { filesIn(input, files) } catch (e) { printError(`amyshrink: ${e.message}`); quit(1) }
+  } else files.push(input.clone())
+}
+const many = folders || files.length > 1
+if (many && output != "" && !isFolder(output)) usage(`--output has to be a folder that exists for several files, and ${output} is none`)
+if (!many && output != "" && isFolder(output)) output = `${output}/${stemOf(nameIn(files[0]))}.mp4`
+
+const all = jobsFor(files, output, many)
+// Each file already uses all processors, so by default there is one at a time.
+try {
+  const ends = inTurns(all.length, jobs, i => {
+    const report = try shrink(all[i].source, all[i].target, options, i)
+    print(show(report))
+    return report.outcome
+  })
+  for (const end of ends) {
+    if (end == Outcome.Refused || end == Outcome.Failed) status = 1
+    if (end == Outcome.NotSmaller && status == 0) status = 3
+  }
+} catch (e) {
+  printError(cancelled() ? "amyshrink: stopped, nothing is left behind" : `amyshrink: ${e.message}`)
+  status = cancelled() ? 130 : 1
+}
+quit(status as i32)
