@@ -7,13 +7,13 @@ import { Json, parseJson, plain } from "./json"
 import { foldersIn } from "./cellar"
 import {
   Kind, Entry, entryAt, targetAt, isFolder, linkTarget, makeLink, renamePath, removeFile, removeEmptyFolder, makeFolders, folderOf, nameOf,
-  resolved, tidy, relativePath, removeTree, lockFile, processId, isRunning,
+  resolved, tidy, relativePath, removeTree, lockFile, processId, isRunning, run,
 } from "./unix"
 
 /// The folders whose content is linked into the prefix, in the order of brew.
-const FOLDERS = ["bin", "etc", "include", "lib", "sbin", "share", "var", "Frameworks"]
+export const FOLDERS = ["bin", "etc", "include", "lib", "sbin", "share", "var", "Frameworks"]
 /// The folders that stay, also if they are empty.
-const FIXED = ["bin", "etc", "include", "lib", "sbin", "share", "Frameworks", "opt", "var/homebrew/linked"]
+export const FIXED = ["bin", "etc", "include", "lib", "sbin", "share", "Frameworks", "opt", "var/homebrew/linked"]
 
 /// A file, link or folder. `path` starts at the keg.
 export struct Part { path: string, entry: Entry }
@@ -95,6 +95,10 @@ export enum Action {
   Drop,
   /// Turn a link to the folder `from` of another keg into a real folder with links to what is in it.
   Split,
+  /// Move a file that this formula may replace to the cache.
+  Save,
+  /// Add a manual to the list of all manuals.
+  List,
 }
 
 export struct Step { action: Action, path: string, from: string = "" }
@@ -102,10 +106,13 @@ export struct Step { action: Action, path: string, from: string = "" }
 /// How a file or folder is linked. `Each` makes a real folder, so that several kegs can have something in it.
 enum Way { Link, Each, Skip }
 
-/// What has to be done to link a keg. Its files are at `root` now, and will be at `home`. Changes nothing, and leaves the
-/// command to brew if anything is in the way.
-export function planLinks(settings: Settings, root: string, home: string, parts: Part[]): Step[] throws {
+/// What has to be done to link a keg. Its files are at `root` now, and will be at `home`. `gone` is the keg of an older version
+/// whose links will not be there any more, or "", and `replaces` are the paths that the formula may take from files that belong to
+/// no keg. Changes nothing, and is an error if anything is in the way.
+export function planLinks(settings: Settings, root: string, home: string, parts: Part[], gone: string, replaces: string[]): Step[] throws {
   const steps: Step[] = []
+  const tool = infoTool(settings)
+  const lists: Step[] = []
   let skip = "/"
   for (const part of parts) {
     const slash = part.path.indexOf("/")
@@ -115,7 +122,8 @@ export function planLinks(settings: Settings, root: string, home: string, parts:
     const to = `${settings.prefix}/${part.path}`
     const from = `${home}/${part.path}`
     const inside = part.path.slice(slash + 1, part.path.length)
-    const there = entryAt(to)
+    let there = entryAt(to)
+    if (gone != "" && there.kind != Kind.None && resolved(to).startsWith(`${gone}/`)) there = { kind: Kind.None, mode: 0, size: 0, modified: 0, inode: 0, owner: 0, links: 0, changed: 0 }
     if (part.entry.kind == Kind.Folder) {
       if (there.kind == Kind.Folder) continue
       const way = folder == "bin" || folder == "sbin" ? Way.Skip : wayOf(folder, inside)
@@ -124,11 +132,11 @@ export function planLinks(settings: Settings, root: string, home: string, parts:
         if (targetAt(to).kind == Kind.None) steps.push({ action: Action.Drop, path: to })
         else {
           const other = resolved(to)
-          if (!isFolder(other) || !other.startsWith(`${settings.cellar}/`)) throw leave(`${to} is in the way`)
+          if (!isFolder(other) || !other.startsWith(`${settings.cellar}/`)) throw inTheWay(to)
           steps.push({ action: Action.Split, path: to, from: other })
           continue
         }
-      } else if (there.kind != Kind.None) throw leave(`${to} is in the way`)
+      } else if (there.kind != Kind.None) throw inTheWay(to)
       if (way == Way.Each) steps.push({ action: Action.Folder, path: to })
       else {
         steps.push({ action: Action.Link, path: to, from })
@@ -144,13 +152,22 @@ export function planLinks(settings: Settings, root: string, home: string, parts:
     }
     if (folder == "share" && isInfo(inside)) {
       if (nameOf(inside) == "dir") continue
-      if (hasInfoTool(settings)) throw leave("install-info has to add a manual")
+      if (tool != "") lists.push({ action: Action.List, path: to, from: tool })
     } else if (wayOf(folder, inside) == Way.Skip) continue
     if (there.kind == Kind.Link && targetAt(to).kind == Kind.None) steps.push({ action: Action.Drop, path: to })
-    else if (there.kind != Kind.None) throw leave(`${to} is in the way`)
+    else if (there.kind != Kind.None) {
+      if (there.kind == Kind.Folder || !replaces.some(path => path == part.path || part.path.startsWith(`${path}/`)) || resolved(to).startsWith(`${settings.cellar}/`)) throw inTheWay(to)
+      steps.push({ action: Action.Save, path: to, from: `${settings.cache}/Backup/${part.path}` })
+    }
     steps.push({ action: Action.Link, path: to, from })
   }
+  for (const list of lists) steps.push({ action: list.action, path: list.path.clone(), from: list.from.clone() })
   return steps
+}
+
+function inTheWay(path: string): Error {
+  const owner = resolved(path)
+  return new Error(`${path} is in the way${owner == path ? "" : `, and leads to ${owner}`}. Nothing was changed. If you do not need it: rm '${path}'`, "TAKEN")
 }
 
 /// Whether a path is `<prefix>/opt/<any name>/<path>`.
@@ -160,8 +177,10 @@ function leadsToOpt(settings: Settings, end: string, path: string): bool {
   return !end.slice(opt.length, end.length - path.length - 1).includes("/")
 }
 
-function hasInfoTool(settings: Settings): bool {
-  return entryAt("/usr/bin/install-info").kind != Kind.None || isFolder(`${settings.cellar}/texinfo`)
+/// The program that keeps the list of manuals, or "".
+function infoTool(settings: Settings): string {
+  for (const path of ["/usr/bin/install-info", `${settings.prefix}/opt/texinfo/bin/install-info`]) if (targetAt(path).kind == Kind.File) return path
+  return ""
 }
 
 /// `info/x.info`, `info/x.info.gz` and `info/dir`, wherever the `info` is.
@@ -243,6 +262,12 @@ export function link(settings: Settings, steps: Step[]) throws {
         try removeFile(step.path)
         try spread(step.from, step.path)
       }
+      case Action.Save: {
+        try makeFolders(folderOf(step.from))
+        if (try run(["/bin/mv", "-f", step.path, step.from]) != 0) throw new Error(`cannot move ${step.path} to ${step.from}`, "MOVE")
+      }
+      // A manual that is not in the list can still be read.
+      case Action.List: try run([step.from, "--quiet", step.path, `${folderOf(step.path)}/dir`], "/dev/null", "/dev/null")
     }
   }
 }
@@ -283,13 +308,14 @@ export function linksTo(settings: Settings, keg: string, parts: Part[], mut fold
 
 export function unlinkFiles(settings: Settings, keg: string, parts: Part[]) throws {
   let folders: string[] = []
-  for (const link of linksTo(settings, keg, parts, mut folders)) try removeFile(link)
+  const tool = infoTool(settings)
+  for (const link of linksTo(settings, keg, parts, mut folders)) {
+    if (tool != "" && link.startsWith(`${settings.prefix}/share/`) && isInfo(link.slice(settings.prefix.length + 7, link.length))) {
+      try run([tool, "--delete", "--quiet", link, `${folderOf(link)}/dir`], "/dev/null", "/dev/null")
+    }
+    try removeFile(link)
+  }
   for (let i = folders.length - 1; i >= 0; i--) removeEmptyFolder(folders[i])
-}
-
-/// Whether a tool has to be told that manuals are gone.
-export function hasListedManuals(settings: Settings, parts: Part[]): bool {
-  return parts.some(part => part.path.startsWith("share/") && isInfo(part.path)) && hasInfoTool(settings)
 }
 
 /// The names in a folder of links that lead to a keg.

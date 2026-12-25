@@ -1,0 +1,268 @@
+//! `info`: what there is to know about a package, for a person in a terminal, or in brew's words.
+import { readFolder } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type } from "./json"
+import { Answer, arrow } from "./answer"
+import { Look, Shade, padded } from "./look"
+import { formulaOf, needsOf, Use } from "./formula"
+import { Target, installedOnes } from "./relations"
+import { needsOfCask } from "./installed"
+import { There, isOutdated, thereOf, wasAsked } from "./plan"
+import { serviceOf, Service } from "./service"
+import { adviceOf } from "./advice"
+import { caskReceipt, caskVersion, foldersIn, isFromCore, racks, receipt } from "./cellar"
+import { comparePackages } from "./version"
+import { whyNot } from "./state"
+import { measure, partsOf, readableSize, weigh } from "./keg"
+import { entryAt, Kind, resolved, targetAt, today } from "./unix"
+import { isDeprecated, isDisabled } from "./state"
+
+export function info(settings: Settings, packages: Packages, targets: Target[]): string throws {
+  const parts: string[] = []
+  for (const one of targets) {
+    if (one.isCask) parts.push(try aboutCask(settings, packages, one.name))
+    else parts.push(try aboutFormula(settings, packages, one.name))
+  }
+  return parts.join("\n")
+}
+
+/// `5 kegs, 149 files, 12MB`.
+export function statistics(settings: Settings): Answer throws {
+  const parts = try partsOf(settings.cellar)
+  const count = racks(settings).length
+  return { out: `${count} keg${count == 1 ? "" : "s"}, ${measure(settings.cellar, parts)}\n` }
+}
+
+/// A line of a card in a terminal: the words stand in a column of their own. Without a value there is no line.
+function line(look: Look, word: string, value: string): string { return value == "" ? "" : `${padded(look.grey(word), 14)}${value}\n` }
+
+function aboutFormula(settings: Settings, packages: Packages, name: string): string throws {
+  const formula = try formulaOf(packages, name)
+  const entry = formula.entry
+  const about = packages.aboutFormula(name)
+  const there = isFromCore(settings, name) ? thereOf(settings, name) : { versions: [], used: "", linked: "", pinned: false } as There
+  const versions = there.versions.map(version => version)
+  versions.sort((a, b) => comparePackages(b, a))
+  const old = isOutdated(settings, name, there, formula.version, entry.numberAt("version_scheme"))
+  const now = there.used != "" ? there.used : versions.length > 0 ? versions[0] : ""
+  const cellar = entry.textAt("bottle_cellar")
+  const bottled = entry.textAt("bottle_checksum") != "" && (cellar == "" || cellar == ":any" || cellar == ":any_skip_relocation" || cellar == settings.cellar)
+    && (settings.prefix == "/opt/homebrew" || !entry.has("pour_bottle_args"))
+  const day = today()
+  const trouble = about == null ? "" : isDisabled(about, day) ? capital(whyNot(entry, true)) : isDeprecated(about, day) ? capital(whyNot(entry, false)) : ""
+  const run: string[] = []
+  const build: string[] = []
+  for (const need of try needsOf(settings, entry)) {
+    if (need.use == Use.Run) run.push(need.name)
+    if (need.use == Use.Build) build.push(need.name)
+  }
+  const homepage = entry.textAt("homepage")
+  let service: Service | null = null
+  try { service = serviceOf(settings, name, entry) } catch (e) { }
+  const advice = adviceOf(settings, formula, service, `${settings.cellar}/${name}/${now == "" ? formula.version : now}`, there.linked != "").text
+  const asked = now == "" || wasAsked(settings, name, now)
+
+  if (settings.terminal) {
+    const look = Look.of(settings)
+    let card = `${look.main(name)}  ${look.grey(formula.version)}\n${entry.textAt("desc")}\n${look.grey(homepage)}\n\n`
+    if (trouble != "") card += `${look.in(about != null && isDisabled(about, day) ? Shade.Bad : Shade.Warning, trouble)}\n\n`
+    if (now == "") card += line(look, "Installed", "no")
+    for (const version of versions) {
+      const keg = `${settings.cellar}/${name}/${version}`
+      card += line(look, "Installed", `${old ? look.in(Shade.Warning, `${version} → ${formula.version}`) : look.in(Shade.Good, version)}  ${look.grey(measure(keg, try partsOf(keg)))}`)
+    }
+    if (now != "") card += line(look, "", `${asked ? "you asked for it" : "came with something else"}${there.linked == "" ? ", not linked" : ""}${there.pinned ? ", pinned" : ""}`)
+    card += line(look, "Needs", run.join(", "))
+    const users: string[] = []
+    if (now != "") for (const other of racks(settings)) if (needs(settings, other.name, name)) users.push(other.name)
+    card += line(look, "Needed by", users.join(", "))
+    if (!bottled) card += line(look, "Built with", build.join(", "))
+    card += line(look, "Also called", entry.textsAt("aliases").join(", "))
+    card += line(look, "Conflicts", conflictsOf(entry).join(", "))
+    card += line(look, "License", licenseOf(entry))
+    return `${card}${advice == "" ? "" : `\n${advice}`}`
+  }
+
+  const kinds: string[] = []
+  if (entry.textAt("stable_version") != "") kinds.push(`stable ${old ? formula.version : entry.textAt("stable_version")}${bottled ? " (bottled)" : ""}`)
+  if (entry.has("head_url_args")) kinds.push("HEAD")
+  if (old && kinds.length > 0) kinds[0] = `${now} → ${kinds[0]}`
+  const lines = [`==> ${name}: ${kinds.join(", ")} (Formula)${entry.has("keg_only_args") ? " [keg-only]" : ""}`, entry.textAt("desc"), homepage]
+  if (trouble != "") lines.push(trouble)
+  if (entry.textsAt("aliases").length > 0) lines.push(`Aliases: ${entry.textsAt("aliases").join(", ")}`)
+  if (entry.textsAt("oldnames").length > 0) lines.push(`Old Names: ${entry.textsAt("oldnames").join(", ")}`)
+  const conflicts = conflictsOf(entry)
+  if (conflicts.length > 0) lines.push(`Conflicts with:\n  ${conflicts.join("\n  ")}`)
+  lines.push(now == "" ? "Not installed" : `Installed (${asked ? "on request" : "as dependency"})`)
+  lines.push(`From: https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb`)
+  if (licenseOf(entry) != "") lines.push(`License: ${licenseOf(entry)}`)
+  if (now != "") {
+    lines.push("==> Installed Versions")
+    for (let i = 0; i < versions.length; i++) {
+      if (i > 0 && versions[i] != there.linked) continue
+      const keg = `${settings.cellar}/${name}/${versions[i]}`
+      lines.push(`${name} ${versions[i]}${i == 0 && old ? ` → ${formula.version}` : ""} (${measure(keg, try partsOf(keg))})${versions[i] == there.linked ? " [Linked]" : ""}`)
+    }
+  }
+  const needed: string[] = []
+  if (build.length > 0 && now == "" && !bottled) needed.push(`Build (${build.length}): ${build.join(", ")}`)
+  if (run.length > 0) needed.push(`Required (${run.length}): ${run.join(", ")}`)
+  if (now != "") {
+    const paper = try receipt(settings, name, now)
+    const list = paper.place("runtime_dependencies")
+    const count = list < 0 ? 0 : paper.items[list].items.length
+    let here = 0
+    if (count > 0) for (const need of paper.items[list].items) if (foldersIn(`${settings.cellar}/${lastPart(need.textAt("full_name"))}`).length > 0) here += 1
+    if (count > 0) needed.push(`Recursive Runtime (${count}): ${here == count ? "all installed ✔" : `${here} installed ✔, ${count - here} missing ✘`}`)
+  }
+  if (needed.length > 0) lines.push(`==> Dependencies\n${needed.join("\n")}`)
+  if (entry.has("head_url_args")) lines.push("==> Options\n--HEAD\n\tInstall HEAD version")
+  if (advice != "") lines.push(`${arrow("Caveats")}${advice.endsWith("\n") ? advice.slice(0, advice.length - 1) : advice}`)
+  return `${lines.join("\n")}\n`
+}
+
+function lastPart(name: string): string {
+  const words = name.split("/")
+  return words[words.length - 1].clone()
+}
+
+function needs(settings: Settings, name: string, other: string): bool {
+  try {
+    const paper = receipt(settings, name, thereOf(settings, name).used)
+    const list = paper.place("runtime_dependencies")
+    return list >= 0 && paper.items[list].items.some(need => lastPart(need.textAt("full_name")) == other)
+  } catch (e) { return false }
+}
+
+function capital(text: string): string { return text == "" ? "" : `${text[0] >= "a" && text[0] <= "z" ? "D" : text.slice(0, 1)}${text.slice(1, text.length)}` }
+
+function conflictsOf(entry: Json): string[] {
+  const all: string[] = []
+  const at = entry.place("conflicts")
+  if (at >= 0) for (const one of entry.items[at].items) {
+    const why = one.type == Type.List && one.items.length > 1 ? one.items[1].textAt(":because") : ""
+    all.push(`${one.type == Type.Text ? one.text : one.items[0].text}${why == "" ? "" : ` (because ${why})`}`)
+  }
+  all.sort()
+  return all
+}
+
+/// Such as `MIT or (Apache-2.0 and BSD-3-Clause)`.
+function licenseOf(entry: Json): string {
+  const at = entry.place("license")
+  return at < 0 ? "" : licenseText(entry.items[at], false)
+}
+
+function licenseText(license: Json, inside: bool): string {
+  if (license.type == Type.Text) {
+    if (!license.text.startsWith(":")) return license.text.clone()
+    return license.text.slice(1, license.text.length).split("_").map(word => `${big(word.slice(0, 1))}${word.slice(1, word.length)}`).join(" ")
+  }
+  if (license.type != Type.Object || license.keys.length == 0) return ""
+  const parts: string[] = []
+  let word = " and "
+  for (let i = 0; i < license.keys.length; i++) {
+    const key = license.keys[i]
+    if (key == ":any_of" || key == ":all_of" || key == ":one_of") {
+      if (key != ":all_of") word = " or "
+      for (const item of license.items[i].items) parts.push(licenseText(item, license.items[i].items.length > 1))
+    } else parts.push(`${key} WITH ${license.items[i].textAt(":with")}`)
+  }
+  return inside && parts.length > 1 ? `(${parts.join(word)})` : parts.join(word)
+}
+
+function big(letter: string): string {
+  const at = "abcdefghijklmnopqrstuvwxyz".indexOf(letter)
+  return at == null || letter == "" ? letter.clone() : "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(at, at + 1).clone()
+}
+
+function aboutCask(settings: Settings, packages: Packages, token: string): string throws {
+  const found = try packages.cask(token)
+  const about = packages.aboutCask(token)
+  if (found == null || about == null) throw new Error(`Cask '${token}' is unavailable`, "UNKNOWN")
+  const here = caskVersion(settings, token)
+  const version = found.textAt("version")
+  const updates = found.isTrue("auto_updates")
+  const old = here != "" && !updates && version != "latest" && here != version
+  const day = today()
+  const trouble = isDisabled(about, day) ? capital(whyNot(found, true)) : isDeprecated(about, day) ? capital(whyNot(found, false)) : ""
+  const asked = here == "" || caskReceipt(settings, token).isTrue("installed_on_request")
+  const folder = `${settings.caskroom}/${token}/${here}`
+  let size = ""
+  if (here != "" && entryAt(folder).kind == Kind.Folder) {
+    let bytes = 0
+    // An app itself is somewhere else, and a link says where.
+    for (const entry of try readFolder(folder)) {
+      const path = resolved(`${folder}/${entry.name}`)
+      if (targetAt(path).kind == Kind.None) continue
+      const [_, some] = weigh(path, targetAt(path).kind == Kind.Folder ? try partsOf(path) : [{ path: "", entry: targetAt(path) }])
+      bytes += some
+    }
+    size = readableSize(bytes)
+  }
+  const needed = needsOfCask(found)
+  for (const other of needsOfCask(found, ":cask")) needed.push(`${other} (cask)`)
+  const groups = artifactsOf(found)
+  const list = found.place("conflicts_with_args")
+  const rivals = list < 0 ? [] : found.items[list].textsAt(":cask")
+  rivals.sort()
+
+  if (settings.terminal) {
+    const look = Look.of(settings)
+    let card = `${look.main(token)}  ${look.grey(version)}\n${found.textAt("desc")}\n${look.grey(found.textAt("homepage"))}\n\n`
+    if (trouble != "") card += `${look.in(isDisabled(about, day) ? Shade.Bad : Shade.Warning, trouble)}\n\n`
+    card += line(look, "Installed", here == "" ? "no" : old ? look.in(Shade.Warning, `${here} → ${version}`) : look.in(Shade.Good, here))
+    if (updates) card += line(look, "Updates", "by itself")
+    card += line(look, "App", found.textsAt("names").join(", "))
+    for (const [title, items] of groups) card += line(look, title, items.join(", "))
+    card += line(look, "Needs", needed.join(", "))
+    card += line(look, "Conflicts", rivals.join(", "))
+    return card
+  }
+  const lines = [`==> ${token} (${found.textsAt("names").join(", ")}): ${old ? `${here} → ` : ""}${version}${updates ? " (auto updates)" : ""} (Cask)`]
+  for (const text of [found.textAt("desc"), found.textAt("homepage"), trouble]) if (text != "") lines.push(text)
+  if (rivals.length > 0) lines.push(`Conflicts with:\n  ${rivals.join("\n  ")}`)
+  lines.push(here == "" ? "Not installed" : `Installed (${asked ? "on request" : "as dependency"})`)
+  lines.push(`From: https://github.com/Homebrew/homebrew-cask/blob/HEAD/${found.textAt("ruby_source_path")}`)
+  if (here != "") lines.push(`==> Installed Versions\n${token} ${here}${old ? ` → ${version}` : ""}${size == "" ? "" : ` (${size})`}`)
+  if (needed.length > 0) lines.push(`==> Dependencies\nRequired (${needed.length}): ${needed.join(", ")}`)
+  const macos = systemsOf(found)
+  if (macos != "") lines.push(`==> Requirements\nRequired: ${macos}`)
+  if (found.textsAt("languages").length > 0) lines.push(`==> Languages\n${found.textsAt("languages").join(", ")}`)
+  for (const [title, items] of groups) lines.push(`==> ${title}\n${items.join("\n")}`)
+  return `${lines.join("\n")}\n`
+}
+
+/// What a cask puts where, by kind.
+function artifactsOf(entry: Json): Map<string, string[]> {
+  const groups = new Map<string, string[]>()
+  const at = entry.place("raw_artifacts")
+  if (at < 0) return groups
+  for (const item of entry.items[at].items) {
+    if (item.items.length < 2 || item.items[1].items.length == 0 || item.items[1].items[0].type != Type.Text) continue
+    const kind = item.items[0].text
+    const title = kind == ":app" ? "Apps" : kind == ":font" ? "Fonts" : kind == ":manpage" ? "Manpages"
+      : [":binary", ":command_wrapper", ":uninstall", ":zap", ":preflight", ":postflight"].some(other => other == kind) ? "" : "Artifacts"
+    if (title == "") continue
+    const target = item.items[1].items.length > 1 ? item.items[1].items[1].textAt(":target") : ""
+    const text = `${item.items[1].items[0].text}${target == "" ? "" : ` -> ${target}`}${title == "Artifacts" ? ` (${kind.slice(1, kind.length)})` : ""}`
+    groups.getOrInsert(title, []).push(text)
+  }
+  return groups
+}
+
+function systemsOf(entry: Json): string {
+  const at = entry.place("depends_on_args")
+  const macos = at < 0 ? -1 : entry.items[at].place(":macos")
+  if (macos < 0) return ""
+  const text = entry.items[at].items[macos].type == Type.Text ? entry.items[at].items[macos].text : ""
+  return text == ":any" || text == "" ? "macOS" : `macOS >= ${text.slice(1, text.length)}`
+}
+
+/// The formulae and casks that are installed, for `info --installed`.
+export function infoOfAll(settings: Settings, packages: Packages): string throws {
+  const known: Target[] = []
+  for (const one of installedOnes(settings, true, true)) if (one.isCask ? packages.hasCask(one.name) : packages.hasFormula(one.name)) known.push({ name: one.name.clone(), isCask: one.isCask })
+  return try info(settings, packages, known)
+}

@@ -7,13 +7,20 @@ import { Answer, LEAVE, leave } from "./answer"
 import { Board, Look } from "./look"
 import { Packages, loadPackages, packagesAge } from "./packages"
 import { hasOwnTap } from "./taps"
-import { place, versions, versionsAsJson } from "./list"
+import { files, names, pinned, place, versions, versionsAsJson } from "./list"
+import { foldersIn } from "./cellar"
 import { search } from "./search"
 import { uninstall } from "./uninstall"
-import { install } from "./install"
+import { install, reinstall } from "./install"
+import { outdated, upgrade } from "./upgrade"
 import { update } from "./update"
 import { refresh } from "./refresh"
+import { Wishes } from "./order"
 import { installCask, uninstallCasks } from "./cask"
+import { Kinds, Shape, Target, deps, describe, leaves, missing, targetsOf, uses } from "./relations"
+import { info, infoOfAll, statistics } from "./info"
+import { linkAll, pin, postinstall, unlinkAll, unpin } from "./keeping"
+import { autoremove, cleanup } from "./cleanup"
 
 /// The words of a command: `flags` in the order given, and `names`.
 struct Words { command: string, flags: string[], names: string[] }
@@ -55,16 +62,30 @@ function answer(settings: Settings, words: Words): Answer throws {
       return try place(settings, words.command == "--cellar", words.names)
     }
     case "list": case "ls": {
-      const [all, json, formula, formulae, cask, casks] = try listFlags(words)
-      // In a terminal the versions are always there. The files of one package are for brew.
-      if (!all && (!settings.terminal || words.names.length > 0)) throw leave("list without --versions")
-      if (json && settings.terminal) throw leave("brew gives JSON colours in a terminal")
-      const both = !formula && !formulae && !cask && !casks
-      if (json && words.names.length == 0 && !(formula || formulae) == (cask || casks) || json && both) {
-        return versionsAsJson(settings, both || formula || formulae, both || cask || casks)
+      const given = try flagsOf(words, ["--versions", "--json", "--formula", "--formulae", "--cask", "--casks", "--pinned", "-1", "-l", "-r", "-t"])
+      const formulae = !given[4] && !given[5]
+      const casks = !given[2] && !given[3]
+      if (!formulae && !casks) throw new Error("--formula and --cask are mutually exclusive.", "USAGE")
+      if (given[6]) return pinned(settings, formulae, casks, given[0])
+      if (given[1]) {
+        if (!given[0]) throw new Error("`brew list --json` requires `--versions`.", "USAGE")
+        if (words.names.length > 0) throw new Error("`brew list --versions --json` does not support named arguments.", "USAGE")
+        return versionsAsJson(settings, formulae, casks)
       }
-      if (json || words.names.length > 0 && (cask || casks) || (formula || formulae) && (cask || casks)) throw leave("these flags together")
-      return try versions(settings, words.names, !cask && !casks, !formula && !formulae)
+      if (words.names.length > 0 && !given[0]) {
+        let answer: Answer = {}
+        const targets: Target[] = []
+        for (const name of words.names) {
+          if (formulae && foldersIn(`${settings.cellar}/${name}`).length > 0) targets.push({ name: name.clone(), isCask: false })
+          else if (casks && foldersIn(`${settings.caskroom}/${name}`).length > 0) targets.push({ name: name.clone(), isCask: true })
+          else for (const one of try targetsOf(try packagesFor(settings), [name], !casks, !formulae, mut answer.errors)) targets.push({ name: one.name.clone(), isCask: one.isCask })
+        }
+        return try files(settings, targets)
+      }
+      // In a terminal the versions are always there.
+      const how = given[8] ? "-l" : given[9] ? "-r" : given[10] ? "-t" : ""
+      if (!given[0] && (!settings.terminal || given[7] || how != "")) return try names(settings, formulae, casks, how)
+      return try versions(settings, words.names, formulae, casks)
     }
   }
   if (words.command == "update") {
@@ -83,13 +104,26 @@ function answer(settings: Settings, words: Words): Answer throws {
     }
   }
   if (words.command == "uninstall" || words.command == "remove" || words.command == "rm") {
-    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--cask", "--casks"])
-    const areCasks = words.names.length > 0 && !words.names.some(name => entryAt(`${settings.cellar}/${name}`).kind != Kind.None)
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--cask", "--casks", "--force", "-f", "--ignore-dependencies"])
+    const areCasks = words.names.length > 0 && !words.names.some(name => entryAt(`${settings.cellar}/${name}`).kind != Kind.None) && words.names.some(name => entryAt(`${settings.caskroom}/${name}`).kind != Kind.None)
     if (given[4] || given[5] || areCasks && !given[2] && !given[3]) {
-      if (given[2] || given[3] || words.names.length == 0) throw leave("these flags together")
+      if (given[2] || given[3] || given[6] || given[7] || words.names.length == 0) throw leave("these flags together")
       return try uninstallCasks(settings, try packagesFor(settings), words.names, given[0] || given[1])
     }
-    return try uninstall(settings, try packagesFor(settings), words.names, given[0] || given[1])
+    return try uninstall(settings, try packagesFor(settings), words.names, { dry: given[0] || given[1], force: given[6] || given[7], needed: given[8] })
+  }
+  if (words.command == "reinstall" || words.command == "upgrade") {
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "-y", "--yes"])
+    const wishes: Wishes = { dry: given[0] || given[1], asks: !given[4] && !given[5] && !given[6] }
+    const packages = try packagesFor(settings, settings.updateAfter)
+    return words.command == "upgrade" ? try upgrade(settings, packages, words.names, wishes) : try reinstall(settings, packages, words.names, wishes)
+  }
+  if (words.command == "outdated") {
+    const given = try flagsOf(words, ["--verbose", "-v", "--quiet", "-q", "--formula", "--formulae", "--cask", "--casks", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates"])
+    return try outdated(settings, try packagesFor(settings), words.names, {
+      formulae: !given[6] && !given[7], casks: !given[4] && !given[5], verbose: (given[0] || given[1] || settings.terminal) && !given[2] && !given[3],
+      json: given[8] || given[9], greedy: given[10] || given[11] || given[12],
+    })
   }
   if (words.command == "install") {
     const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "--cask", "--casks"])
@@ -99,14 +133,87 @@ function answer(settings: Settings, words: Words): Answer throws {
       if (given[2] || given[3] || words.names.length != 1) throw leave("only one cask at a time is done here")
       return try installCask(settings, packages, words.names[0], given[0] || given[1])
     }
-    return try install(settings, packages, words.names, { dry: given[0] || given[1], formula: given[2] || given[3], asks: !given[4] })
+    return try install(settings, packages, words.names, { dry: given[0] || given[1], asks: !given[4] })
   }
-  throw leave("AmyBrew cannot do it yet")
+  const about = try question(settings, words)
+  if (about != null) return about
+  return try change(settings, words)
 }
 
-function listFlags(words: Words): [bool, bool, bool, bool, bool, bool] throws {
-  const given = try flagsOf(words, ["--versions", "--json", "--formula", "--formulae", "--cask", "--casks"])
-  return [given[0], given[1], given[2], given[3], given[4], given[5]]
+/// The commands that only look.
+function question(settings: Settings, words: Words): Answer | null throws {
+  switch (words.command) {
+    case "deps": case "uses": {
+      const given = try flagsOf(words, ["--tree", "--direct", "--declared", "-1", "--1", "--installed", "--missing", "--union", "--topological", "-n", "--for-each",
+        "--include-build", "--include-test", "--formula", "--formulae", "--cask", "--casks", "--recursive"])
+      const shape: Shape = {
+        tree: given[0], direct: given[1] || given[2] || given[3] || given[4], installed: given[5], missing: given[6], union: given[7], topological: given[8] || given[9],
+        each: given[10], kinds: { build: given[11], test: given[12] } as Kinds, formulae: given[13] || given[14], casks: given[15] || given[16],
+      }
+      const packages = try packagesFor(settings)
+      return words.command == "deps" ? try deps(settings, packages, words.names, shape) : try uses(settings, packages, words.names, shape, given[17])
+    }
+    case "leaves": {
+      const given = try flagsOf(words, ["--installed-on-request", "-r", "--installed-as-dependency", "-p"])
+      return try leaves(settings, try packagesFor(settings), given[0] || given[1], given[2] || given[3])
+    }
+    case "missing": {
+      try flagsOf(words, [])
+      return try missing(settings, try packagesFor(settings), words.names)
+    }
+    case "desc": {
+      const given = try flagsOf(words, ["--formula", "--formulae", "--cask", "--casks"])
+      const packages = try packagesFor(settings)
+      let answer: Answer = {}
+      const targets = try targetsOf(packages, words.names, given[0] || given[1], given[2] || given[3], mut answer.errors)
+      answer.out = try describe(packages, targets)
+      return answer
+    }
+    case "info": case "abv": {
+      const given = try flagsOf(words, ["--formula", "--formulae", "--cask", "--casks", "--installed"])
+      if (words.names.length == 0 && !given[4]) return try statistics(settings)
+      const packages = try packagesFor(settings)
+      if (given[4]) return { out: try infoOfAll(settings, packages) }
+      let answer: Answer = {}
+      const targets = try targetsOf(packages, words.names, given[0] || given[1], given[2] || given[3], mut answer.errors)
+      answer.out = try info(settings, packages, targets)
+      return answer
+    }
+  }
+  return null
+}
+
+/// The commands that change something, without new packages.
+function change(settings: Settings, words: Words): Answer throws {
+  switch (words.command) {
+    case "link": case "ln": {
+      const given = try flagsOf(words, ["--dry-run", "-n", "--force", "-f", "--overwrite", "--formula", "--formulae"])
+      return try linkAll(settings, try packagesFor(settings), words.names, { dry: given[0] || given[1], force: given[2] || given[3], overwrite: given[4] })
+    }
+    case "unlink": {
+      const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae"])
+      return try unlinkAll(settings, words.names, given[0] || given[1])
+    }
+    case "pin": case "unpin": {
+      const given = try flagsOf(words, ["--formula", "--formulae", "--cask", "--casks"])
+      let warnings = ""
+      const targets = try targetsOf(try packagesFor(settings), words.names, given[0] || given[1], given[2] || given[3], mut warnings)
+      return words.command == "pin" ? try pin(settings, targets) : try unpin(settings, targets)
+    }
+    case "postinstall": {
+      try flagsOf(words, [])
+      return try postinstall(settings, try packagesFor(settings), words.names)
+    }
+    case "autoremove": {
+      const given = try flagsOf(words, ["--dry-run", "-n"])
+      return try autoremove(settings, try packagesFor(settings), given[0] || given[1])
+    }
+    case "cleanup": {
+      const given = try flagsOf(words, ["--dry-run", "-n", "-s", "--scrub", "--prune=all"])
+      return try cleanup(settings, try packagesFor(settings), words.names, { dry: given[0] || given[1], scrub: given[2] || given[3], days: given[4] ? 0 : 120 })
+    }
+  }
+  throw leave("AmyBrew cannot do it yet")
 }
 
 /// Lets brew do the command, with the same words, in place of this program.
@@ -140,6 +247,7 @@ try {
   quit(found.status as i32)
 } catch (e) {
   if (e.code != LEAVE) {
+    if (explains) printError("amybrew: done without brew")
     printError(`${Look.of(settings).red("Error:")} ${e.message}`)
     quit(1)
   }

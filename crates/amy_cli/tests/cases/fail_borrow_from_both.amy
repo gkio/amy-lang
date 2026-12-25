@@ -1,0 +1,7 @@
+// Without type parameters, the result can be a part of every argument.
+function longer(a: string[], b: string[]): ref string[] { return a.length > b.length ? a : b }
+let n = 1
+const two = ["two"]
+const l = longer([`a${n}`, "b"], two)
+print(l.length)
+//! 5: this value would be freed before it is used; store it in a variable first

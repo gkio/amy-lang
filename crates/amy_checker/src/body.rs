@@ -866,6 +866,12 @@ impl Checker<'_> {
                         return err(span, format!("{} is never null", self.show(whole.ty)));
                     }
                     ExprKind::Null => (tagged(0), self.has_tag(whole, 0, span)?, span),
+                    // In many languages this says "one of these". Here it is one number, as in JavaScript.
+                    ExprKind::Binary(BinOp::Or, a, b) if self.is_alternatives(a) && self.is_literal(b) => {
+                        let mut labels = Vec::new();
+                        self.alternatives(id, &mut labels);
+                        return err(span, format!("`|` puts the bits of these numbers together, so this is one number; for any of them, write `{}`", labels.join(" ")));
+                    }
                     _ => {
                         let value = self.expr(id, Some(place.ty))?;
                         let shape = match value.k {
@@ -1129,6 +1135,35 @@ impl Checker<'_> {
     pub(super) fn value(&mut self, id: Id<Expr>, want: Ty) -> Res<E> {
         let e = self.expr(id, Some(want))?;
         self.coerce(e, want)
+    }
+
+    /// A `case` of its own for each of the numbers with `|` between them. From what was read and not from the file,
+    /// which an editor may have changed since.
+    fn alternatives(&self, id: Id<Expr>, labels: &mut Vec<String>) {
+        match self.ast().exprs[id].kind {
+            ExprKind::Binary(BinOp::Or, a, b) => {
+                self.alternatives(a, labels);
+                self.alternatives(b, labels);
+            }
+            _ => labels.push(format!("case {}:", self.as_written(id))),
+        }
+    }
+
+    fn as_written(&self, id: Id<Expr>) -> String {
+        match self.ast().exprs[id].kind {
+            ExprKind::Int(n) => n.to_string(),
+            ExprKind::Float(n) => format!("{n:?}"),
+            ExprKind::Unary(op, a) => format!("{}{}", match op { UnOp::Neg => "-", UnOp::Not => "!", UnOp::BitNot => "~" }, self.as_written(a)),
+            _ => unreachable!("only literals are asked for"),
+        }
+    }
+
+    /// Whether this is a number, or numbers with `|` between them.
+    fn is_alternatives(&self, id: Id<Expr>) -> bool {
+        match self.ast().exprs[id].kind {
+            ExprKind::Binary(BinOp::Or, a, b) => self.is_alternatives(a) && self.is_literal(b),
+            _ => self.is_literal(id),
+        }
     }
 
     fn is_literal(&self, id: Id<Expr>) -> bool {

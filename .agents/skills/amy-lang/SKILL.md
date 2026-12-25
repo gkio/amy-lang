@@ -30,7 +30,7 @@ does not exist.**
 | `number`, `boolean`, `any`, `undefined` | `i64`, `f64`, `u8` ...; `bool`; no `any`; only `null`, and only in `T \| null` |
 | `interface P { x: number }`, `type P = { }`, `class P { constructor }` | `struct P { x: i64, name: string }` with methods inside; no inheritance. An `interface` lists methods, for `<T extends P>` |
 | `const p = { x: 1 }` | say which struct: `const p: P = { x: 1 }` or `{ x: 1 } as P` |
-| `const xs = []`, `let x = null`, `let x: i64` | `const xs: i64[] = []`, `let x: i64 \| null = null`, `let x = 0`: a type and a value |
+| `let x = null`, `let x: i64` | `let x: i64 \| null = null`, `let x = 0`: a type and a value. `const xs = []` is fine if a `push` follows that says what is in it |
 | `"a" \| "b"`, `{ kind: "circle" }` | `enum`, or `type Shape = Circle \| Square` with `switch (shape) { case Circle: ... }` |
 | `if (text)`, `a \|\| b`, `!list.length` | conditions are `bool`: `text != ""`, `a ?? b`, `list.length == 0` |
 | `a?.b`, `a.b != null && a.b.c` | `const b = a.b`, then `if (b != null) print(b.c)`; only variables are narrowed, not fields |

@@ -61,6 +61,75 @@ search chrome
 search --cask chrmoe
 search rust
 search
+deps jq
+deps
+deps --installed
+deps --tree jq
+deps --tree --installed
+deps wget
+deps -n ffmpeg
+deps --direct ffmpeg
+deps --include-build jq
+deps --union jq sqlite
+deps jq sqlite
+deps --for-each jq wget
+deps --missing wget
+deps --tree wget
+deps --cask sloth
+deps nothing-like-this
+uses oniguruma
+uses --installed oniguruma
+uses --recursive oniguruma
+uses --installed --recursive readline
+uses --include-build jq
+uses nothing-like-this
+leaves
+leaves -r
+leaves -p
+missing
+missing jq
+desc jq
+desc jq wget sloth
+desc --cask hex-fiend
+desc nothing-like-this
+info
+info jq
+info jq sqlite
+info wget
+info python@3.14
+info oniguruma
+info ffmpeg
+info hex-fiend
+info sloth
+info --cask firefox
+info openssl
+info mysql
+info postgresql@18
+info gcc
+info llvm
+info node
+info nothing-like-this
+cleanup --dry-run
+autoremove --dry-run
+unlink --dry-run jq
+link --dry-run sqlite
+link sqlite
+list
+list -1
+list jq
+list jq lua
+list hex-fiend
+list --cask
+list --formula
+list --pinned
+list nothing-like-this
+list wget
+outdated
+outdated --verbose
+outdated --json
+outdated --json=v2 jq
+outdated jq
+outdated --cask
 """.strip().splitlines()
 
 

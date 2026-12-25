@@ -1,0 +1,96 @@
+//! Last steps that Homebrew has as programs and not as data: for PHP, for old versions of Python and PyPy, and the settings of
+//! clang. Each is a script for bash. It gets the keg, the prefix, the name, the version such as 8.4, and one more word.
+
+export function scriptFor(type: string): string {
+  switch (type) {
+    case "configure_php": return PHP
+    case "bootstrap_cpython": return PYTHON
+    case "bootstrap_pypy": return PYPY
+    case "configure_clang_system": return CLANG
+    default: return ""
+  }
+}
+
+const PHP = `
+pear="$1/share/$3/pear"; pecl="$2/lib/php/pecl"; opt="$2/opt/$3"; ini="$2/etc/php/$4"
+share="$2/share/pear"; [ "$3" = php ] || share="$share@$4"
+[ ! -d "$pear/.channels" ] || find "$pear/.channels" -maxdepth 1 -type d -exec chmod 755 {} +
+find "$pear/.channels" "$pear/.depdblock" "$pear/.filemap" "$pear/.depdb" "$pear/.lock" -maxdepth 2 -type f -exec chmod 644 {} + 2>/dev/null || true
+mkdir -p "$pecl"
+[ ! -L "$1/pecl" ] || rm "$1/pecl"
+[ -e "$1/pecl" ] || ln -s "$pecl" "$1/pecl"
+kind=$(basename "$("$1/bin/php-config" --extension-dir)")
+mkdir -p "$pecl/$kind" "$share/doc" "$share/data" "$share/cfg" "$share/htdocs" "$share/test" "$ini/conf.d"
+cp -R "$pear/." "$share"
+place() { "$1/bin/pear" config-set "$2" "$3" system; }
+place "$1" php_ini "$ini/php.ini"
+place "$1" php_dir "$share"
+place "$1" doc_dir "$share/doc"
+place "$1" ext_dir "$pecl/$kind"
+place "$1" bin_dir "$opt/bin"
+place "$1" data_dir "$share/data"
+place "$1" cfg_dir "$share/cfg"
+place "$1" www_dir "$share/htdocs"
+place "$1" man_dir "$2/share/man"
+place "$1" test_dir "$share/test"
+place "$1" php_bin "$opt/bin/php"
+"$1/bin/pear" update-channels
+library="$opt/lib/php/$kind/opcache.so"
+[ -e "$library" ] || exit 0
+line="zend_extension=\\"$library\\""; file="$ini/conf.d/ext-opcache.ini"
+if [ -e "$file" ]; then sed -i "" -E "s|^[[:space:]]*zend_extension[[:space:]]*=.*|$line|" "$file"
+else printf '[opcache]\\n%s\\n' "$line" > "$file"; fi`
+
+const PYTHON = `
+unset PYTHONPATH
+site="$2/lib/python$4/site-packages"; own="$1/Frameworks/Python.framework/Versions/$4/lib/python$4"; python="$1/bin/python$4"
+mkdir -p "$site"
+rm -rf "$own/site-packages"
+ln -s "../../../../../../../../../lib/python$4/site-packages" "$own/site-packages"
+rm -rf "$site"/sitecustomize.py[co]
+for one in setuptools distribute pip wheel; do rm -rf "$site/$one"[-_.][0-9]* "$site/$one"; done
+"$python" -Im ensurepip
+"$python" -Im pip install -v --no-deps --no-index --upgrade --isolated "--target=$site" \\
+  "$own"/ensurepip/_bundled/setuptools-*-py3-none-any.whl "$own"/ensurepip/_bundled/pip-*-py3-none-any.whl "$1"/libexec/wheel-*-py3-none-any.whl
+mv -f "$site/bin"/* "$1/bin/"
+rmdir "$site/bin"
+rm -f "$1/bin/pip" "$1/bin/pip3"
+mv -f "$1/bin/wheel" "$1/bin/wheel$4"
+mkdir -p "$1/libexec/bin" "$2/bin"
+for one in pip wheel; do
+  ln -sf "../../bin/$one$4" "$1/libexec/bin/$one"
+  ln -sf "../../bin/$one$4" "$1/libexec/bin/$one""3"
+  ln -sf "../Cellar/$3/$(basename "$1")/bin/$one$4" "$2/bin/$one$4"
+done
+[ ! -d "$own/venv/scripts" ] || find "$own/venv/scripts" -type f -exec chmod u+w {} +
+[ "$4" = 3.9 ] || exit 0
+printf '[install]\\nprefix=%s\\n[build_ext]\\ninclude_dirs=%s\\nlibrary_dirs=%s\\n' "$2" \\
+  "$2/include:$2/opt/openssl@3/include:$2/opt/sqlite/include" "$2/lib:$2/opt/openssl@3/lib:$2/opt/sqlite/lib" > "$own/distutils/distutils.cfg"
+sed -i "" -E "s|^([[:space:]]+homebrew_prefix[[:space:]]+=[[:space:]]+).*|\\\\1'$2'|" "$site/setuptools/_distutils/command/_framework_compat.py"`
+
+const PYPY = `
+pypy="$1/bin/pypy$5"; site="$2/lib/pypy$5/site-packages"; own="$1/libexec/lib/pypy$5"; scripts="$2/share/pypy$5"
+for one in _sqlite3 _curses syslog gdbm _tkinter; do "$pypy" -c "import $one" >/dev/null 2>&1 || true; done
+mkdir -p "$site" "$scripts"
+touch "$site/.keepme"
+rm -rf "$own/site-packages"
+ln -s "../../../../../../lib/pypy$5/site-packages" "$own/site-packages"
+printf '[install]\\ninstall-scripts=%s\\n' "$scripts" > "$own/distutils/distutils.cfg"
+for one in setuptools pip; do
+  work=$(mktemp -d)
+  tar -xzf "$1/libexec/post-install-resources/$one.tar.gz" -C "$work"
+  (cd "$work"/* && "$pypy" -s setup.py --no-user-cfg install --force --verbose)
+  rm -rf "$work"
+done
+ln -sf "../../../../share/pypy$5/pip$5" "$1/bin/pip_pypy$5"
+ln -sf "../Cellar/$3/$(basename "$1")/bin/pip_pypy$5" "$2/bin/pip_pypy$5"`
+
+const CLANG = `
+system=$(sw_vers -productVersion | cut -d. -f1); kernel=$(uname -r | cut -d. -f1); mkdir -p "$2/etc/clang"
+for arch in arm64 x86_64 aarch64; do for kind in "darwin$kernel" "macosx$system"; do
+  [ -e "$2/etc/clang/$arch-apple-$kind.cfg" ] || missing=1
+done; done
+[ -n "$missing" ] || exit 0
+for arch in arm64 x86_64 aarch64; do for kind in "darwin$kernel" "macosx$system"; do
+  echo "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX$system.sdk" > "$2/etc/clang/$arch-apple-$kind.cfg"
+done; done`

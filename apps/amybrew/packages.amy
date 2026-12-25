@@ -52,6 +52,16 @@ export struct Packages {
   eachCask(visit: (name: string) => void) { this.each(CASKS, (name, rest) => visit(name)) }
   eachAlias(visit: (name: string, target: string) => void) { this.each(PAIRS[0], visit) }
 
+  /// Every formula or cask that has a text somewhere, by name.
+  mentioning(isCask: bool, text: string): string[] {
+    const found: string[] = []
+    this.each(isCask ? CASKS : FORMULAE, (name, rest) => {
+      const words = rest.split("\t")
+      if (this.payload.text(this.start + (parseInt(words[0]) ?? 0), this.start + (parseInt(words[1]) ?? 0)).includes(text)) found.push(name.clone())
+    })
+    return found
+  }
+
   /// Throws unless Homebrew signed the packages.
   check() throws {
     const head = try parseJson(this.payload.text(0, this.start))

@@ -11,7 +11,8 @@
 //!
 //! A borrow passed to a call lasts for that call, and one held by a local lasts until the last use
 //! of that local. A returned borrow is assumed to come from every borrowed argument, so no
-//! function has to spell out which.
+//! function has to spell out which. Only the declared types can rule one out: `get(key: K): ref V | null` returns
+//! no part of `key`, and its body is checked against that.
 //!
 //! What a task borrows, it borrows until it is joined or its group ends. Unlike a local, it goes on using that by
 //! itself. So `Flow` knows at each point which tasks may be running, and only a call that waits for them ends that.
@@ -44,7 +45,9 @@ fn still(loan: &Loan, span: Span) -> Option<(Span, &'static str)> {
 
 impl Checker<'_> {
     /// Makes the drops in a function body explicit. Returns the locals, with those it added.
-    pub(super) fn own(&mut self, params: &[L], locals: Vec<Local>, code: &mut E) -> Res<Vec<Local>> {
+    pub(super) fn own(&mut self, decl: Option<usize>, params: &[L], locals: Vec<Local>, code: &mut E) -> Res<Vec<Local>> {
+        let silent = |(i, l): (usize, &L)| decl.is_some_and(|decl| self.lends_nothing(decl, i)).then_some(*l);
+        let silent = params.iter().enumerate().filter_map(silent).collect();
         let mut pass = Pass {
             c: self,
             locals,
@@ -61,6 +64,7 @@ impl Checker<'_> {
             changed: Vec::new(),
             used: Used::default(),
             taken: Vec::new(),
+            silent,
         };
         locals_in(code, &mut |l| *pass.uses.entry(l).or_default() += 1);
         for l in params {
@@ -139,6 +143,8 @@ struct Pass<'c, 'a> {
     used: Used,
     /// Where functions that are kept use what moves into them.
     taken: Vec<Span>,
+    /// The parameters that what the function returns is no part of, as its declared types say. See `lends_nothing`.
+    silent: Vec<L>,
 }
 
 /// What is known at one point of the function.
@@ -209,6 +215,8 @@ struct Loop {
     lent: Vec<Lent>,
     /// What functions made in a round keep.
     kept: Moved,
+    /// If the loop has a step: how things are at each `continue` so far, which goes on with the step.
+    continues: Option<Vec<Flow>>,
 }
 
 /// Code whose errors are handled right after it.
@@ -239,10 +247,21 @@ struct Path {
 #[derive(Clone, PartialEq)]
 enum Step {
     Field(usize),
-    /// Something in memory of its own, which can go away before the variable does: an element, or what is in a box.
-    /// Which element it is is not tracked.
+    /// An element, which is in memory of its own that can go away before the variable does. Which element it is is not
+    /// tracked.
     Apart,
     Inside,
+    /// What a choice is if it is this member of its type.
+    Member(usize),
+    /// The same for a member that is in a box, so in memory of its own.
+    Boxed(usize),
+}
+
+impl Step {
+    /// Whether what it leads to can go away before the variable does.
+    fn is_apart(&self) -> bool {
+        matches!(self, Step::Apart | Step::Boxed(_))
+    }
 }
 
 impl Path {
@@ -256,8 +275,9 @@ impl Path {
             K::Index(base, _) if matches!(c.types.kind(base.ty), T::Ptr(_)) => return None,
             K::Index(base, _) => (base, Step::Apart),
             K::Field(base, i) => (base, Step::Field(*i)),
-            K::Member(base, i) if c.shapes.is_boxed(base.ty, *i) => (base, Step::Apart),
-            K::Member(base, _) | K::Deref(base) => (base, Step::Inside),
+            K::Member(base, i) if c.shapes.is_boxed(base.ty, *i) => (base, Step::Boxed(*i)),
+            K::Member(base, i) => (base, Step::Member(*i)),
+            K::Deref(base) => (base, Step::Inside),
             _ => return None,
         };
         let mut path = Path::of(base, c)?;
@@ -641,9 +661,12 @@ impl Pass<'_, '_> {
         // Without the name of what only the compiler has a name for.
         let mut text = if name.text().starts_with('(') { String::new() } else { name.to_string() };
         for step in &path.steps {
-            let Step::Field(i) = step else { break };
+            let (Step::Field(i) | Step::Member(i) | Step::Boxed(i)) = step else { break };
             let Some((field, inner)) = self.c.shapes.fields.get(&ty).and_then(|fields| fields.get(*i)) else { break };
-            text += &if field.text() == i.to_string() { format!("[{i}]") } else { format!(".{field}") };
+            // A check says which member a value is, and no name does.
+            if let Step::Field(_) = step {
+                text += &if field.text() == i.to_string() { format!("[{i}]") } else { format!(".{field}") };
+            }
             ty = *inner;
         }
         text.trim_start_matches('.').into()
@@ -661,6 +684,8 @@ impl Pass<'_, '_> {
         match &e.k {
             K::Local(_) => true,
             K::Field(whole, _) => !self.c.shapes.drops.contains_key(&whole.ty) && self.is_part(whole),
+            // What a value is known to be after a check.
+            K::Member(whole, _) => self.is_part(whole),
             _ => false,
         }
     }
@@ -792,7 +817,7 @@ impl Pass<'_, '_> {
     fn hold(&mut self, place: &E) {
         let Some(path) = Path::of(place, self.c) else { return self.sources(place, None) };
         self.busy.push(path.root);
-        if path.steps.contains(&Step::Apart) {
+        if path.steps.iter().any(Step::is_apart) {
             self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });
         }
     }
@@ -980,9 +1005,13 @@ impl Pass<'_, '_> {
                 self.sources(a, holder);
                 self.sources(b, holder);
             }
-            K::Call(_, args) if self.is_borrow(e.ty) => {
+            K::Call(callee, args) if self.is_borrow(e.ty) => {
+                let decl = if let Callee::Fn(function) = callee { self.c.instances[*function].decl } else { None };
                 // Nothing a function passed in borrows can be returned: it only gives back values of its own.
-                for arg in args.iter().filter(|a| self.is_borrow(a.ty) && !self.c.is_passed_function(a.ty)).collect::<Vec<_>>() {
+                let lends = |(i, a): &(usize, &E)| {
+                    self.is_borrow(a.ty) && !self.c.is_passed_function(a.ty) && !decl.is_some_and(|decl| self.c.lends_nothing(decl, *i))
+                };
+                for (_, arg) in args.iter().enumerate().filter(lends).collect::<Vec<_>>() {
                     self.sources(arg, holder);
                 }
             }
@@ -1282,8 +1311,32 @@ impl Pass<'_, '_> {
         if !gone(&Path::overlaps) {
             return vec![self.drop_(place)];
         }
+        if matches!(self.c.types.kind(place.ty), T::Option(_) | T::Union(..)) {
+            return vec![self.drop_members(place, flow)];
+        }
         let fields = self.c.shapes.fields[&place.ty].iter().enumerate().filter(|(_, (_, ty))| self.needs_drop(*ty));
         fields.flat_map(|(i, (_, ty))| self.drop_rest(node(K::Field(again(&place).into(), i), *ty, place.span), flow)).collect()
+    }
+
+    /// Drops what is left of a choice that something is gone from. That was taken out of one member after a check, on
+    /// another way than this one perhaps. So if the value is that member, the rest of it goes, and the box it is in. If it
+    /// is anything else, all of it is there.
+    fn drop_members(&self, place: E, flow: &Flow) -> E {
+        let span = place.span;
+        let members = self.c.shapes.fields[&place.ty].iter().enumerate().rev();
+        members.fold(self.drop_(again(&place)), |otherwise, (i, (_, ty))| {
+            let member = node(K::Member(again(&place).into(), i), *ty, span);
+            let path = Path::of(&member, self.c).expect("a part of a variable");
+            if !flow.parts.iter().any(|(gone, _)| path.contains(gone)) {
+                return otherwise;
+            }
+            let mut rest = self.drop_rest(again(&member), flow);
+            if self.c.shapes.is_boxed(place.ty, i) {
+                rest.push(node(K::Free(member.into()), VOID, span));
+            }
+            let is_it = node(K::IsMember(again(&place).into(), i), BOOL, span);
+            node(K::If(is_it.into(), node(K::Block(rest), VOID, span).into(), otherwise.into()), VOID, span)
+        })
     }
 
     fn drop_(&self, place: E) -> E {
@@ -1442,12 +1495,21 @@ impl Pass<'_, '_> {
                 return Err(Diag { span: at, msg, note: still(loan, at) });
             }
             let Local { ty, span, .. } = self.locals[path.root];
+            // The part was taken out of what the value is after a check. On this way, it may be something else.
+            let mut checks = Vec::new();
             let place = path.steps.iter().fold(node(K::Local(path.root), ty, span), |whole, step| {
-                let Step::Field(i) = step else { unreachable!("only fields leave the rest of a variable") };
+                let (Step::Field(i) | Step::Member(i) | Step::Boxed(i)) = step else { unreachable!("only these lead to a part of a variable") };
                 let ty = self.c.shapes.fields[&whole.ty][*i].1;
-                node(K::Field(whole.into(), *i), ty, span)
+                if let Step::Field(_) = step {
+                    return node(K::Field(whole.into(), *i), ty, span);
+                }
+                checks.push(node(K::IsMember(again(&whole).into(), *i), BOOL, span));
+                node(K::Member(whole.into(), *i), ty, span)
             });
-            drops.extend(self.drop_rest(place, flow));
+            let rest = self.drop_rest(place, flow);
+            let nothing = |span| node(K::Void, VOID, span);
+            let guarded = |rest: Vec<E>, check: E| vec![node(K::If(check.into(), node(K::Block(rest), VOID, span).into(), nothing(span).into()), VOID, span)];
+            drops.extend(if rest.is_empty() { rest } else { checks.into_iter().rev().fold(rest, guarded) });
         }
         Ok(drops)
     }
@@ -1473,6 +1535,7 @@ impl Pass<'_, '_> {
                 changed: self.changed.clone(),
                 used: Used::default(),
                 taken: self.taken.clone(),
+                silent: self.silent.clone(),
             };
             let lent = first.rounds(&mut e.clone())?;
             self.flow.lend(&lent);
@@ -1497,20 +1560,24 @@ impl Pass<'_, '_> {
         let unreachable = std::mem::take(&mut self.flow.dead);
         let endless = matches!(cond.k, K::Bool(true));
         let entry = self.flow.clone();
-        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new(), lent: Vec::new(), kept: Vec::new() });
+        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new(), lent: Vec::new(), kept: Vec::new(), continues: None });
         let changed = self.changed.len();
+        let stepped = !matches!(step.k, K::Void);
+        self.loops.last_mut().unwrap().continues = stepped.then(Vec::new);
 
         self.scope(cond, Self::value)?;
         let tested = self.flow.clone();
         self.scope(body, Self::value)?;
-        let again = self.again()?;
-        self.then(body, again);
+        if stepped {
+            self.arrive(body, entry)?;
+        } else {
+            let again = self.again()?;
+            self.then(body, again);
+        }
         // As in JavaScript, each round has variables of its own if the loop declares them, and the step changes the next.
-        let outside = if let K::Void = step.k { self.owned.len() } else { self.block };
+        let outside = if stepped { self.block } else { self.owned.len() };
         let own = self.owned[outside..].to_vec();
-        self.loops.last_mut().unwrap().kept.retain(|(l, _)| !own.contains(l));
-        let innermost = self.loops.last().unwrap();
-        self.flow = Flow { lent: innermost.lent.clone(), kept: innermost.kept.clone(), ..entry };
+        self.flow.kept.retain(|(l, _)| !own.contains(l));
         self.scope(step, Self::statement)?;
         let again = self.again()?;
         self.then(step, again);
@@ -1543,6 +1610,28 @@ impl Pass<'_, '_> {
         self.flow.keep(&kept);
         self.busy.truncate(busy);
         Ok(lent)
+    }
+
+    /// The end of `body` and each `continue` in it arrive at the step of the innermost loop, which may give a new value
+    /// to what a round moved. So the step starts with what is gone on any of these ways, and the others drop it.
+    fn arrive(&mut self, body: &mut E, entry: Flow) -> Res<()> {
+        let end = std::mem::take(&mut self.flow);
+        let continues = self.loops.last_mut().unwrap().continues.take().expect("the loop has a step");
+        let ways = || continues.iter().chain([&end]).filter(|flow| !flow.dead);
+        let Some(first) = ways().next() else {
+            self.flow = Flow { lent: Vec::new(), kept: Vec::new(), ..entry };
+            return Ok(());
+        };
+        let all = ways().skip(1).fold(first.clone(), |all, flow| all.union(flow));
+        let missing = |pass: &Self, flow: &Flow| if flow.dead { Ok(Vec::new()) } else { pass.missing(&all, flow) };
+        let drops: Vec<_> = continues.iter().map(|flow| missing(self, flow)).collect::<Res<_>>()?;
+        if drops.iter().any(|drops| !drops.is_empty()) {
+            before_continues(body, &mut drops.into_iter());
+        }
+        let drops = missing(self, &end)?;
+        self.then(body, drops);
+        self.flow = all;
+        Ok(())
     }
 
     /// Checks a jump back to the start of the innermost loop, where everything must be as it was
@@ -1585,7 +1674,11 @@ impl Pass<'_, '_> {
         let mut code = self.drops(outer);
         self.flow = Flow { dead: self.flow.dead, ..self.outside(outer) };
         if let K::Continue = e.k {
-            code.extend(self.again()?);
+            let flow = self.flow.clone();
+            match &mut self.loops.last_mut().unwrap().continues {
+                Some(continues) => continues.push(flow),
+                None => code.extend(self.again()?),
+            }
         } else {
             let flow = self.flow.clone();
             self.loops.last_mut().unwrap().breaks.push(flow);
@@ -1623,6 +1716,11 @@ impl Pass<'_, '_> {
                             let what = if name.text().starts_with('(') { "this value".into() } else { format!("`{name}`") };
                             return err(value.span, format!("{what} ends with this function, so a borrow of it cannot be returned"));
                         };
+                        if self.silent.contains(&path.root) {
+                            let name = self.locals[path.root].name;
+                            let msg = format!("this is a part of `{name}`, whose type names no type parameter of the result, so callers take it that `{name}` lends nothing; return a part of another parameter, or a value of its own");
+                            return err(value.span, msg);
+                        }
                         loans.extend_from_slice(sources);
                     }
                 }
@@ -1705,6 +1803,15 @@ fn before_breaks(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
         K::Break => before(e, drops.next().expect("one per break")),
         K::Loop { .. } => {}
         _ => e.each_mut(&mut |child| before_breaks(child, drops)),
+    }
+}
+
+/// Puts the next of `drops` before each `continue` that goes on with the step of the loop `e` is the body of.
+fn before_continues(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
+    match e.k {
+        K::Continue => before(e, drops.next().expect("one per continue")),
+        K::Loop { .. } => {}
+        _ => e.each_mut(&mut |child| before_continues(child, drops)),
     }
 }
 

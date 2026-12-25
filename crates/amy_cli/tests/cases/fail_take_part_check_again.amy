@@ -1,0 +1,10 @@
+struct N { v: i64, tags: string[] }
+function f(own n: N | null, other: bool) {
+  if (n != null && other) {
+    let t = n.tags
+    print(t.length)
+  }
+  if (n == null) print("none")
+}
+f({ v: 1, tags: ["a"] }, true)
+//! 7: `n` is no longer whole here, without `n.tags`

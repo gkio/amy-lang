@@ -1,0 +1,5 @@
+// Callers take it that the result is no part of `a`, so the function must not return one. With these types it could.
+function same<K, V>(a: K, b: V): ref V { return a }
+let n = 1
+print(same(`a${n}`, "two"))
+//! 2: this is a part of `a`, whose type names no type parameter of the result

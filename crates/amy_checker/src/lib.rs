@@ -444,6 +444,19 @@ struct Parameters {
     ret: Option<Ty>,
 }
 
+/// Whether a type as it is written names `name`.
+fn names(ast: &Ast, t: TyExpr, name: Name) -> bool {
+    let any = |types: List<TyExpr>| ast.types[types].iter().any(|t| names(ast, *t, name));
+    match t.kind {
+        TyKind::Name(this, args) => this == name || any(args),
+        TyKind::Tuple(parts) => any(parts),
+        TyKind::Array(inner) | TyKind::Fixed(inner, _) | TyKind::Null(inner) | TyKind::Ref(inner) | TyKind::Own(inner) | TyKind::Mut(inner) => {
+            names(ast, ast.types[inner], name)
+        }
+        TyKind::Fn(id) | TyKind::ForC(id, _) => any(ast.signatures[id].params) || names(ast, ast.types[ast.signatures[id].ret], name),
+    }
+}
+
 /// The function being checked.
 struct Frame {
     ret: Ty,
@@ -967,6 +980,17 @@ impl<'a> Checker<'a> {
         self.written_tparams(owner, func).map(|p| p.name).chain(functions).collect()
     }
 
+    /// Whether the declared types say that what a function returns is no part of its parameter `i`: the result names
+    /// type parameters, and the parameter none of them. In `get(key: K): ref V | null`, a `K` holds no `V`. Where the
+    /// function returns, `own` checks that this is so, because `K` and `V` can be the same type.
+    fn lends_nothing(&self, decl: usize, i: usize) -> bool {
+        let Decl { func, owner, module, .. } = self.decls[decl];
+        let (Some(ret), Some(Param { ty: Some(param), .. })) = (func.ret, func.params.get(i)) else { return false };
+        let ast = &self.modules[module].module.ast;
+        let mut named = self.written_tparams(owner, func).map(|p| p.name).filter(|p| names(ast, ret, *p)).peekable();
+        named.peek().is_some() && !named.any(|p| names(ast, *param, p))
+    }
+
     fn name(&self, decl: usize) -> String {
         let Decl { func, owner, .. } = self.decls[decl];
         match owner {
@@ -1011,7 +1035,7 @@ impl<'a> Checker<'a> {
         if let (Some(tests), VOID, true) = (tests, ty, entry.to == entry.of) {
             code.push(self.tell(tests, "complete", Vec::new(), Vec::new(), VOID));
         }
-        self.finish(Vec::new(), node(K::Block(code), ty, Span::default()))
+        self.finish(None, Vec::new(), node(K::Block(code), ty, Span::default()))
     }
 
     /// A statement of the current file that is outside of functions.
@@ -1148,7 +1172,7 @@ impl<'a> Checker<'a> {
             let ret = self.show(self.f.ret);
             self.mistake(func.span, format!("`{}` must return {ret} on every path", func.name))?;
         }
-        Ok(Function { fails, ..self.finish(params, code)? })
+        Ok(Function { fails, ..self.finish(Some(decl), params, code)? })
     }
 
     fn declared_params(&mut self, decl: usize) -> Res<Vec<Ty>> {
@@ -1301,7 +1325,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Solves the remaining type variables and validates what depended on them.
-    fn finish(&mut self, params: Vec<L>, mut code: E) -> Res<Function> {
+    fn finish(&mut self, decl: Option<usize>, params: Vec<L>, mut code: E) -> Res<Function> {
         let mut locals = std::mem::take(&mut self.f.locals);
         for local in &mut locals {
             local.ty = self.types.resolve(local.ty);
@@ -1312,7 +1336,7 @@ impl<'a> Checker<'a> {
         let checked = self.complete(ret, code.span).and_then(|()| self.resolve(&mut code));
         self.go_on(checked, ())?;
         // Who owns what does not change what anything is.
-        let locals = if self.question.is_some() { locals } else { timed("own", |_| String::new(), || self.own(&params, locals, &mut code))? };
+        let locals = if self.question.is_some() { locals } else { timed("own", |_| String::new(), || self.own(decl, &params, locals, &mut code))? };
         Ok(Function { params, ret, locals, code, fails: false })
     }
 

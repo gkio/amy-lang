@@ -1,0 +1,68 @@
+//! What has to be typed into the shell of the user, or put into its profile.
+import { Kind, entryAt, environment, loginShell, nameOf } from "./unix"
+
+/// A word as the shell needs it, as `Shellwords` of Ruby writes it.
+export function inShell(word: string): string {
+  if (word == "") return "''"
+  let text = ""
+  let from = 0
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i]
+    const plain = c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c >= 128 || "_-.,:+/@~\n".includes(word.slice(i, i + 1))
+    if (!plain) { text += `${word.slice(from, i)}\\`; from = i }
+    else if (c == "\n") { text += `${word.slice(from, i)}'\n'`; from = i + 1 }
+  }
+  return text + word.slice(from, word.length)
+}
+
+const KNOWN = ["bash", "csh", "fish", "ksh", "mksh", "pwsh", "rc", "sh", "tcsh", "zsh"]
+
+/// The shell of the user, such as `zsh`, or `sh` if it is one that nobody knows here.
+export function shellOf(): string {
+  const path = nameOf(environment("SHELL") ?? loginShell())
+  const name = path.slice(0, path.indexOf("-") ?? path.length)
+  return KNOWN.some(known => known == name) ? name : "sh"
+}
+
+/// A line that puts a folder first in the PATH, from now on.
+export function putFirst(folder: string): string {
+  const profile = profileOf(shellOf())
+  switch (shellOf()) {
+    case "fish": return `fish_add_path ${inShell(folder)}`
+    case "pwsh": return `${inQuotes(`$env:PATH = ${inQuotes(folder)} + ":$env:PATH"`)} >> ${profile}`
+    case "rc": return `echo ${inQuotes(`path=(${inQuotes(folder)} $path)`)} >> ${profile}`
+    case "csh": case "tcsh": return `printf '%s\\n' ${inShell(`setenv PATH ${inShell(folder)}:$PATH`)} >> ${inShell(profile)}`
+    default: return `printf '%s\\n' ${inShell(`export PATH=${inShell(folder)}:$PATH`)} >> ${inShell(profile)}`
+  }
+}
+
+export function setVariable(name: string, value: string): string {
+  switch (shellOf()) {
+    case "fish": return `set -gx ${name} ${inShell(value)}`
+    case "pwsh": return `$env:${name} = ${inQuotes(value)}`
+    case "rc": return `${name}=(${inQuotes(value)})`
+    case "csh": case "tcsh": return `setenv ${name} ${inShell(value)};`
+    default: return `export ${name}=${inShell(value)}`
+  }
+}
+
+/// How PowerShell and rc write a word.
+function inQuotes(text: string): string { return `'${text.replaceAll("'", "''")}'` }
+
+function profileOf(shell: string): string {
+  const home = environment("HOME") ?? ""
+  const own = (path: string, other: string) => entryAt(`${home}/${path}`).kind == Kind.None ? other : `${home}/${path}`
+  switch (shell) {
+    case "bash": return own(".bash_profile", "~/.profile")
+    case "pwsh": return "~/.config/powershell/Microsoft.PowerShell_profile.ps1"
+    case "rc": return "~/.rcrc"
+    case "csh": return "~/.cshrc"
+    case "tcsh": return "~/.tcshrc"
+    case "ksh": case "mksh": return "~/.kshrc"
+    case "zsh": {
+      const folder = environment("ZDOTDIR") ?? ""
+      return folder == "" ? "~/.zshrc" : `${folder}/.zshrc`
+    }
+    default: return "~/.profile"
+  }
+}

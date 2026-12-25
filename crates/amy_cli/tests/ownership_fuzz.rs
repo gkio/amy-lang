@@ -108,8 +108,8 @@ impl Gen {
             return Some(self.rng.below(self.boxes.len()));
         }
         let first = if moves { self.loops.last().copied().unwrap_or(0).max(self.outside) } else { 0 };
-        // An arrow function cannot know that something around it is still not null.
-        let known = |i: usize| i >= self.outside || !self.boxes[i].0.starts_with('o');
+        // An arrow function cannot know that something around it is still not null, or what it was found to be.
+        let known = |i: usize| i >= self.outside || !self.boxes[i].0.starts_with(['o', 'd']);
         let good: Vec<_> = (first..self.boxes.len()).filter(|i| self.boxes[*i].1 && known(*i)).collect();
         if good.is_empty() { None } else { Some(good[self.rng.below(good.len())]) }
     }
@@ -450,6 +450,23 @@ impl Gen {
         self.changes(&name);
         let code = [format!("{name} = null;"), format!("empty(mut {name});")][self.rng.below(2)].clone();
         writeln!(self.code, "{code}\nif ({name} != null) n += look({name});").unwrap();
+    }
+
+    /// Something with boxes in it that can be missing, or something else. Where a check says that it is there, each of them
+    /// is a box like any other, which can move out and come back alone while the rest stays.
+    fn apart(&mut self, depth: usize) {
+        let shapes: [(&str, &str, &str, &[&str]); 3] = [
+            ("Two | null", "maybeTwo", "!= null", &[".left", ".right"]),
+            ("Whole", "whole", "instanceof Two", &[".left", ".right"]),
+            ("Link | null", "link", "!= null", &[".box"]),
+        ];
+        let (shape, make, check, parts) = shapes[self.rng.below(3)];
+        let (name, a, b) = (self.name("d"), self.owned(1), self.owned(1));
+        write!(self.code, "let {name}: {shape} = {make}(n, {a}, {b});\nif ({name} {check}) ").unwrap();
+        let outer = self.boxes.len();
+        self.boxes.extend(parts.iter().map(|part| (format!("{name}{part}"), true)));
+        self.block(depth);
+        self.boxes.truncate(outer);
     }
 
     /// Something that is one of several types, and can contain itself. Where it is known what it is, a box in it can be
@@ -850,7 +867,8 @@ impl Gen {
         if self.rng.below(60) == 0 {
             return self.trap();
         }
-        match self.rng.below(24) {
+        match self.rng.below(26) {
+            24 | 25 if depth <= 4 => return self.apart(depth),
             20 => return self.lent(),
             21 if depth <= 4 => return self.guarded(),
             22 | 23 => return self.view(),
@@ -1072,6 +1090,11 @@ struct Pair { left: Any, right: Box<i64> }
 struct Two { left: Box<i64>, right: Box<i64> }
 struct Three { two: Two, last: Box<i64> }
 function two(own left: Box<i64>, own right: Box<i64>): Two { return { left, right }; }
+type Whole = Two | Cell;
+struct Link { box: Box<i64>, rest: Link | null }
+function maybeTwo(n: i64, own left: Box<i64>, own right: Box<i64>): Two | null { return n % 3 == 0 ? null : two(left, right); }
+function whole(n: i64, own left: Box<i64>, own right: Box<i64>): Whole { if (n % 3 == 0) return { value: n }; return two(left, right); }
+function link(n: i64, own a: Box<i64>, own b: Box<i64>): Link | null { return n % 3 == 0 ? null : { box: a, rest: { box: b, rest: null } }; }
 function some(n: i64, own b: Box<i64>): Any {
   switch (n % 4) {
     case 0: return b;
