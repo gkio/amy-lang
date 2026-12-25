@@ -117,9 +117,20 @@ this time; the others do not check anything.
 One run each, and AmyShrink on a busier computer than the others. PSNR of every sixth frame and VMAF of every thirtieth.
 
 **Why not much faster?** Decoding this video alone takes 11.1 s with all processors, and Amy's own code 0.09 s. So even an encoder
-that takes no time would make it three times as fast, not a hundred times. Apple's video chip decodes it in 30.8 s, and
-encoding there took as long as x264, for a file that was half as large again on another recording. Only copying takes
-milliseconds, and that saves nothing.
+that takes no time would make it three times as fast, not a hundred times. Only copying takes milliseconds, and that saves nothing.
+
+A calmer recording, 3456x2234, 31 seconds, 63.9 MB, on the same computer while it was busy. The first three ran twice in turns:
+
+| | Size | Time | Processor time | PSNR, average / worst | VMAF, average / worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **AmyShrink** | 9.1 MB | 23.8 and 21.8 s | 103 s | 53.6 / 50.3 dB | 99.9 / 99.2 |
+| x264 with the same settings | 6.7 MB | 20.3 and 22.4 s | 76 s | 54.9 / 50.3 dB | 99.9 / 99.2 |
+| Apple's video chip, HEVC, quality 80, speed first | 8.2 MB | 9.2 and 9.3 s | 21 s | 48.8 / 48.0 dB | 99.4 / 99.0 |
+| x264, as FFmpeg sets it | 5.2 MB | 25.5 s | 129 s | 49.5 / 45.4 dB | 99.5 / 97.1 |
+| x265, as FFmpeg sets it | 2.8 MB | 111.1 s | 397 s | 44.9 / 41.4 dB | 97.4 / 94.5 |
+| avconvert, HEVC, highest quality | 60.8 MB | 18.1 s | | 58.9 / 47.4 dB | 99.9 / 96.9 |
+
+Here the pieces cost more than they bring: 4.2 of the 9.1 MB are the seven frames with which they begin, where one x264 needs three.
 
 What Amy's own code needs, from `amy profile run --collect memory`: 13.0 MB of memory for an hour of video with 108,000 frames.
 Nearly all processor time is spent in FFmpeg.
