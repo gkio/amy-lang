@@ -42,7 +42,7 @@ export function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
 }
 
 /// How often things happened, for measuring.
-export struct Counts { passes: i64 = 0, layouts: i64 = 0, paints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
+export struct Counts { passes: i64 = 0, layouts: i64 = 0, boxes: i64 = 0, paints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
 
 export struct Ui {
   /// The one that is being described, and the one that the window shows.

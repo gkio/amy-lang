@@ -370,3 +370,31 @@ test("a menu goes above its button if there is no room below, and scrolls if the
   screen = new Screen(100, 200)
   t.is(y(mut screen, opened), [6.0, 296.0])
 })
+
+/// A text and a box in a box, and so on. `kinds` are the classes of the boxes, in turns.
+function nested(left: i64, kinds: string[]) {
+  css(".row { display: flex } .column { display: flex; flex-direction: column } .grid { display: grid; grid-template-columns: auto 1fr; align-items: baseline }")
+  if (left > 0) block(kinds[left % kinds.length]) { text("a b c"); nested(left - 1, kinds) }
+}
+
+test("a box costs the same however deep it is", t => {
+  for (const kinds of [["row", "column"], ["grid"]]) {
+    let screen = new Screen(400, 300)
+    screen.show(() => nested(12, kinds))
+    const before = screen.boxes()
+    screen.resize(401, 300)
+    screen.show(() => nested(12, kinds))
+    // It was over 2,500 for each level when boxes had room for fewer answers than there were questions.
+    t.ok((screen.boxes() - before) / 12 < 40)
+  }
+})
+
+test("margins at the top go out of a box, also if its height is known", t => {
+  let screen = new Screen(200, 200)
+  screen.show(() => {
+    css("window { padding: 0; gap: 0 } .plain { display: block } .fixed { display: block; height: 50px } .low { margin-top: 20px }")
+    block("plain") { block("fixed") { text("in", "low") } }
+    text("after")
+  })
+  t.is(screen.place("after").y, 70.0)
+})
