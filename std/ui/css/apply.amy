@@ -6,7 +6,7 @@ import { word } from "ui/css/scan";
 import {
   AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, LIMITS, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE, NO_OFFSET } from "ui/css/style";
 import { Theme } from "ui/theme";
-import { max } from "math";
+import { max, min } from "math";
 
 export const ITALIC = word("italic");
 const OBLIQUE = word("oblique");
@@ -73,7 +73,8 @@ function fontSizeOf(css: Css, value: Value, outer: f64): f64 {
   return outer;
 }
 
-function lineOf(value: Value): Line { return value.what == What.Word ? {} : { number: value.a as i64, name: value.n, span: value.to != 0 }; }
+/// Lines after the 10,000th are none, as in Firefox: each track before a line takes memory, also if nothing is in it.
+function lineOf(value: Value): Line { return value.what == What.Word ? {} : { number: min(max(value.a, -10000.0), 10000.0) as i64, name: value.n, span: value.to != 0 }; }
 
 /// Whether the first family that says what kind it is has letters of one width.
 function isMono(css: Css, family: Span): bool {

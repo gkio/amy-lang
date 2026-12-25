@@ -167,6 +167,23 @@ test("rows of less than 1fr are as high as in a browser", t => {
   t.is(`${screen}`, "window  0 0 400x300\n  block  0 0 90x75\n    block  0 0 90x56.3\n      block  0 0 90x100\n  block  0 75 90x50\n    block  0 75 90x12.5\n      block  0 75 90x100\n    block  0 87.5 90x12.5\n      block  0 87.5 90x60")
 })
 
+/// Where the cells of a grid are that has four columns and three rows, and one more pixel for each further one.
+function placesOf(how: string, cells: string[]): string {
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css(`
+      window { padding: 0; gap: 0; align-items: start }
+      .g { display: grid; grid: ". . . ." 1px "side . . ." 1px ". . . ." 1px / 1px 1px 1px 1px; grid-auto-rows: 1px; grid-auto-columns: 1px }
+    `)
+    block({ class: "g", css: how }) { for (const cell of cells) block({ css: cell }) }
+  })
+  return `${screen}`.split("\n    block  ").slice(1, cells.length + 1).join(", ")
+}
+
+test("no line is further away than the 10,000th", t => {
+  t.is(placesOf("", ["grid-row: 20000", "grid-row: 9999"]), "0 9999 1x1, 0 9998 1x1")
+})
+
 test("text looks as the sheet says", t => {
   let screen = new Screen(400, 300)
   screen.show(() => {
