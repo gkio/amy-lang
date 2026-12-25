@@ -90,29 +90,48 @@ export function placesOf(given: string[]): Json throws {
   for (let i = 0; i < PLACES.length; i++) usual.set(PLACES[i], Json.of(fromHome(USUAL[i])))
   const all = Json.object()
   all.set("default", usual)
-  all.set("env", try chosen(caskOptions()))
-  all.set("explicit", try chosen(given))
+  all.set("env", chosen(caskOptions()))
+  all.set("explicit", chosen(given))
   return all
 }
 
-function chosen(words: string[]): Json throws {
+function chosen(words: string[]): Json {
   const own = Json.object()
   for (const word of words) {
     const at = word.indexOf("=") ?? 0
-    const key = at > 2 ? word.slice(2, at) : ""
+    const key = placeOf(word)
     const value = word.slice(at == 0 ? word.length : at + 1, word.length)
     if (key == "language") {
       const list = Json.list()
       for (const language of value.split(",")) list.items.push(Json.of(language))
       own.set("languages", list)
     } else if (PLACES.some(place => place == key)) own.set(key, Json.of(tidy(fromHome(value))))
-    else if (word != "--require-sha" && word != "--no-binaries" && word != "--binaries") throw refusal(`HOMEBREW_CASK_OPTS has ${word}`)
   }
   return own
 }
 
-/// The words in HOMEBREW_CASK_OPTS. A path with a space is in quotes, or has a backslash before the space.
+/// The words in HOMEBREW_CASK_OPTS that count. Nothing else does, and an old `--no-quarantine` or a `--force` must not stop or change anything.
 export function caskOptions(): string[] {
+  return wordsInOptions().filter(word => ["--require-sha", "--binaries", "--no-binaries"].some(other => other == word) || isPlace(word))
+}
+
+/// Whether it says where something of a cask belongs, or in which language it should be.
+export function isPlace(word: string): bool { return word.startsWith("--language=") || PLACES.some(place => placeOf(word) == place) }
+
+/// Such as `input_methoddir` for `--input-methoddir=/x`.
+function placeOf(word: string): string {
+  const at = word.indexOf("=") ?? 0
+  return at > 2 ? word.slice(2, at).replaceAll("-", "_") : ""
+}
+
+/// Those that do not, so that the user hears of them.
+export function deadOptions(): string[] {
+  const live = caskOptions()
+  return wordsInOptions().filter(word => !live.some(other => other == word))
+}
+
+/// A path with a space is in quotes, or has a backslash before the space.
+function wordsInOptions(): string[] {
   const words: string[] = []
   let word = ""
   let quote = 0 as u8

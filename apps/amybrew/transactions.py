@@ -105,7 +105,7 @@ CASES = {
     "cask, upgrade two": (["install --cask jumpcut p4", "OLDCASK jumpcut 0.8", "OLDCASK p4 2020.1,1"], ["upgrade --cask jumpcut p4"]),
     "upgrade formulae and casks": (["install lua", "install --cask jumpcut", "OLD lua 5.3", "OLDCASK jumpcut 0.8"], ["upgrade --dry-run", "upgrade"]),
     "cask, upgrade everything": (["install --cask jumpcut sprites font-fira-code", "OLDCASK jumpcut 0.8", "OLDCASK sprites 2025-01-01", "OLDCASK font-fira-code 5.0"], ["upgrade --cask --dry-run", "upgrade --cask"]),
-    "cask, reinstall": (["install --cask hex-fiend"], ["reinstall --cask hex-fiend"]),
+    "cask, reinstall": (["install --cask hex-fiend"], ["reinstall --cask hex-fiend", "reinstall --adopt hex-fiend"]),
     "cask, zap": (["install --cask sloth"], ["uninstall --cask --zap sloth"]),
     "renamed": (["install ksh93", "pin ksh93", "RENAMED Cellar ksh93 ksh"], ["migrate --dry-run ksh", "migrate ksh", "migrate ksh", "list --versions", "unpin ksh93", "uninstall ksh93"]),
     "renamed, upgrade says otherwise": (["install ksh93", "OLD ksh93 1.0", "RENAMED Cellar ksh93 ksh"], ["upgrade"]),
@@ -115,6 +115,11 @@ CASES = {
     "bundle, something is not there": ([], ['BREWFILE brew "jq"; brew "nothing-like-this"; cask "nothing-like-this"', "bundle install --global"]),
     "bundle, cleanup": (["install jq lua", "install --cask sloth hex-fiend"], ['BREWFILE brew "jq"; cask "hex-fiend"', "bundle cleanup --global", "bundle cleanup --global --cask", "bundle cleanup --global --force", "bundle cleanup --global"]),
     "bundle, change the list": ([], ['BREWFILE # The most important; brew "jq"; brew "lua" # for scripts; cask "sloth"', "bundle add --global wget", "bundle add --global --cask hex-fiend --no-describe", "bundle remove --global lua sloth", "bundle remove --global --formula wget", "SHOW"]),
+    "upgrade, one is disabled": (["KEG icu4c@77 77.1"], ["outdated", "upgrade --dry-run", "upgrade", "upgrade icu4c@77"]),
+    "alias, led to an older one": (["KEG icu4c@78 78.3", "LINK opt/icu4c ../Cellar/icu4c@78/78.3"], ["install icu4c@79", "uninstall icu4c@79"]),
+    "alias, led somewhere else": (["LINK opt/icu4c /usr/share"], ["install icu4c@79"]),
+    "cask, its old name is a link": (["install --cask sloth", "LINK Caskroom/sloth-old sloth"], ["list", "list --cask", "list --versions", "doctor check_cask_corrupt_dirs"]),
+    "tap, whole names": (["tap charmbracelet/tap", "trust charmbracelet/tap", "KEG charmbracelet/tap/freeze 0.0.1"], ["leaves", "outdated", "outdated --verbose", "outdated --json=v2"]),
     "tap, cask": ([], ["install --cask goreleaser/tap/chglog", "list --versions", "info --cask goreleaser/tap/chglog", "reinstall --cask chglog", "uninstall --cask chglog", "untap goreleaser/tap"]),
     "tap, bundle": ([], ['BREWFILE tap "goreleaser/tap", trusted: { formulae: ["nfpm"] }; cask "goreleaser/tap/chglog"; brew "jq"', "bundle check --global --verbose", "bundle --global", "bundle dump --file=-", "bundle check --global", "bundle cleanup --global"]),
     "tap, trust": ([], ["tap", "tap goreleaser/tap", "tap goreleaser/tap", "tap nobody", "untrust", "trust goreleaser/tap", "trust goreleaser/tap", "trust", "trust --json=v1", "untrust goreleaser/tap", "untrust goreleaser/tap",
@@ -222,6 +227,24 @@ def make_old(name, version):
     json.dump(paper, open(path, "w"), indent=2)
 
 
+def make_keg(name, version):
+    """An installed formula without files: for one that brew does not install any more, or cannot build here."""
+    tap, name = name.rsplit("/", 1) if "/" in name else ("homebrew/core", name)
+    os.makedirs(f"{PREFIX}/Cellar/{name}/{version}")
+    json.dump({"installed_on_request": True, "source": {"spec": "stable", "tap": tap, "versions": {"stable": version, "version_scheme": 0}}}, open(f"{PREFIX}/Cellar/{name}/{version}/INSTALL_RECEIPT.json", "w"))
+    os.makedirs(f"{PREFIX}/opt", exist_ok=True)
+    os.symlink(f"../Cellar/{name}/{version}", f"{PREFIX}/opt/{name}")
+
+
+def make_link(path, target):
+    """A link in the prefix, in place of what is there."""
+    path = f"{PREFIX}/{path}"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.islink(path):
+        os.unlink(path)
+    os.symlink(target, path)
+
+
 def make_old_cask(token, version):
     """The same for a cask."""
     root = f"{PREFIX}/Caskroom/{token}"
@@ -258,6 +281,12 @@ def make_renamed(folder, name, old):
 def run(program, command):
     if command.startswith("RENAMED "):
         make_renamed(*command.split()[1:])
+        return 0, "", ""
+    if command.startswith("KEG "):
+        make_keg(*command.split()[1:])
+        return 0, "", ""
+    if command.startswith("LINK "):
+        make_link(*command.split()[1:])
         return 0, "", ""
     if command.startswith("OLDCASK "):
         make_old_cask(*command.split()[1:])
