@@ -1,0 +1,75 @@
+// A short array that is only read lies next to the other variables. Nobody can tell, whatever happens to it.
+import { Group } from "tasks"
+
+function sum(xs: i64[]): i64 { let all = 0; for (const x of xs) all += x; return all }
+function read(a: i64, b: i64, at: i64): i64 { const xs = [a, b, a + b]; return xs[at] * xs.length + sum(xs) }
+print([read(1, 2, 0), read(1, 2, 2)])
+//= [9, 15]
+
+// Texts, long enough to need memory, in a loop, and left in the middle.
+function join(name: string, stop: i64): string {
+  let out = ""
+  for (let i = 0; i < 3; i++) {
+    const parts = [name + " and something that is long enough", "short", `n${i}`]
+    if (i == stop) return out + parts[2]
+    for (const part of parts) out += part.slice(0, 2)
+    if (parts.includes("n1")) continue
+    out += "-"
+  }
+  return out
+}
+print([join("one", 5), join("two", 1)])
+//= [onshn0-onshn1onshn2-, twshn0-n1]
+
+// Items that change in place, and arrays in arrays.
+function change(n: i64): i64 {
+  const xs = [n, n * 2]
+  xs[0] = 100
+  xs[1] += 1
+  const rows = [[n, 1], [2, n]]
+  return xs[0] + xs[1] + rows[1][1] + sum(rows[0])
+}
+print(change(5))
+//= 122
+
+// These have to stay arrays of their own: one is returned, one grows, one is taken over in one branch only, one is kept.
+function returned(n: i64): i64[] { const xs = [n, n + 1]; return xs }
+function grows(n: i64): i64 { const xs = [n, n]; for (let i = 0; i < 20; i++) xs.push(i); return sum(xs) }
+function sorted(n: i64): i64 { const xs = [n, 3, 2]; xs.sort((a, b) => a - b); return xs[0] }
+function maybe(n: i64, mut into: i64[][]): i64 { const xs = [n, n * 3]; if (n > 5) { into.push(xs); return 1 } return xs[1] }
+function kept(n: i64): () => i64 { const xs = [n, 7]; return () => xs[0] * xs[1] }
+let all: i64[][] = []
+print([sum(returned(4)), grows(1), sorted(9), maybe(1, mut all), maybe(6, mut all), kept(6)()])
+//= [9, 192, 2, 3, 1, 42]
+print(all)
+//= [[6, 18]]
+
+// An error while it is filled, and one after that.
+function fails(n: i64): i64 throws { if (n > 2) throw new Error(`${n} is too much, and this text is long`); return n }
+function tried(a: i64, b: i64): i64 throws { const xs = [try fails(a), 2, try fails(b)]; return try fails(xs[2] + 1) + sum(xs) }
+for (const pair of [[1, 1], [3, 0], [0, 4], [0, 2]]) {
+  try { print(try tried(pair[0], pair[1])) } catch (e) { print(e.message) }
+}
+//= 6
+//= 3 is too much, and this text is long
+//= 4 is too much, and this text is long
+//= 3 is too much, and this text is long
+
+// Each call has its own, and a task can look at that of its caller.
+function deep(n: i64): i64 { const xs = [n, n + 1, n + 2]; return n == 0 ? sum(xs) : deep(n - 1) + xs[1] }
+print(deep(1000))
+//= 501503
+function together(n: i64): i64 {
+  const xs = [n, n + 1]
+  const group = new Group<i64>()
+  const first = group.run(() => sum(xs))
+  const second = group.run(() => xs[1])
+  return first.join() + second.join()
+}
+print(together(3))
+//= 11
+
+// Outside of the array.
+function outside(at: i64): i64 { const xs = [1, 2]; return xs[at] }
+print(outside(1))
+//= 2

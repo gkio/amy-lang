@@ -19,6 +19,7 @@ mod own;
 mod pattern;
 mod part;
 mod send;
+pub mod stack;
 mod iterate;
 pub mod layout;
 mod limit;

@@ -1,0 +1,192 @@
+//! Puts `const xs = [a, b, c]` next to the other variables if nobody takes the array over or changes its length, as Go and
+//! HotSpot do with what never leaves a function. It becomes an array of a fixed length, `T[3]`, so it needs no memory of its
+//! own, and LLVM can keep the items in registers.
+//!
+//! This happens after the ownership check, when the code says who takes a value over and where it is dropped. Only who generates code
+//! needs it: `amy tla` is about the arrays that are written.
+use crate::{layout, node, Program};
+use amy_ast::intern::{Map, Name};
+use amy_hir::types::{Ty, ARRAY, I64, T};
+use amy_hir::{Callee, Function, E, K, L};
+use std::sync::Arc;
+
+/// How many bytes of such arrays one function has at most, since a stack is not endless.
+const MOST: u64 = 1024;
+
+/// What a function does with one of its variables.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Uses {
+    /// Looks at it, or changes one of its items.
+    looks: usize,
+    drops: usize,
+    /// Everything else: moves it, lends it to be changed, or gives it another value.
+    others: usize,
+}
+
+pub fn place(program: &mut Program) -> usize {
+    let mut placed = 0;
+    for main in [false, true] {
+        for i in 0..if main { program.mains.len() } else { program.functions.len() } {
+            let functions = if main { &mut program.mains } else { &mut program.functions };
+            let empty = Function { params: Vec::new(), ret: I64, locals: Vec::new(), code: node(K::Void, I64, Default::default()), fails: false };
+            let mut function = std::mem::replace(&mut functions[i], empty);
+            placed += Placer { program, found: Map::default(), left: MOST }.function(&mut function);
+            if main { program.mains[i] = function } else { program.functions[i] = function }
+        }
+    }
+    placed
+}
+
+struct Placer<'p> {
+    program: &'p mut Program,
+    /// The variables that change, the type they get and the number of items.
+    found: Map<L, (Ty, usize)>,
+    left: u64,
+}
+
+impl Placer<'_> {
+    fn function(mut self, function: &mut Function) -> usize {
+        let mut uses = Map::default();
+        count(&function.code, &mut uses);
+        self.find(&function.code, &uses);
+        if !self.found.is_empty() {
+            for (l, (ty, _)) in &self.found {
+                function.locals[*l].ty = *ty;
+            }
+            self.rewrite(&mut function.code);
+        }
+        self.found.len()
+    }
+
+    fn find(&mut self, e: &E, uses: &Map<L, Uses>) {
+        match &e.k {
+            // A temporary value, as in `f([a, b])`.
+            K::Block(code) | K::Seq(code, _) => {
+                for (i, start) in code.iter().enumerate() {
+                    if let K::Let(l, Some(made)) = &start.k && let Some(length) = self.filled(*l, made, &code[i + 1..]) && uses[l].others == length {
+                        self.place(*l, made.ty, length);
+                    }
+                }
+            }
+            K::Let(l, Some(value)) if uses.get(l).is_some_and(|uses| uses.others == 0) => {
+                if let K::Seq(code, moved) = &value.k
+                    && let K::Local(from) = moved.k
+                    && let [E { k: K::Let(made, Some(start)), .. }, pushes @ ..] = &code[..]
+                    && *made == from
+                    && let Some(length) = self.filled(from, start, pushes)
+                    && uses[&from] == (Uses { looks: 0, drops: 0, others: length + 1 })
+                {
+                    self.place(*l, value.ty, length);
+                }
+            }
+            _ => {}
+        }
+        e.each(&mut |part| self.find(part, uses));
+    }
+
+    fn place(&mut self, l: L, array: Ty, length: usize) {
+        let T::Struct(ARRAY, args) = self.program.types.kind(array) else { unreachable!("made by `withRoom`") };
+        let item = args[0];
+        let size = layout::size(&self.program.types, &self.program.shapes, item) * length as u64;
+        if size <= self.left {
+            self.left -= size;
+            let ty = self.program.types.add(T::Fixed(item, length as u64));
+            self.program.shapes.fields.entry(ty).or_insert_with(|| Arc::new([(Name::new("(member)"), item)]));
+            self.program.shapes.settle(ty, &self.program.types);
+            self.found.insert(l, (ty, length));
+        }
+    }
+
+    /// The number of items if `l` starts as `[a, b]`: a new array, and then one `push` after the other. If an item could leave
+    /// the function, the array would be dropped there.
+    fn filled(&self, l: L, start: &E, code: &[E]) -> Option<usize> {
+        if self.call(start, "Array.withRoom").is_none() {
+            return None;
+        }
+        let length = code.iter().take_while(|push| self.pushed(l, push).is_some()).count();
+        let unseen = |push| {
+            let mut uses = Map::default();
+            count(self.pushed(l, push).expect("counted above"), &mut uses);
+            !uses.contains_key(&l)
+        };
+        (length > 0 && code[..length].iter().all(unseen)).then_some(length)
+    }
+
+    /// What this pushes to `l`, if it does nothing else.
+    fn pushed<'e>(&self, l: L, e: &'e E) -> Option<&'e E> {
+        let [E { k: K::Borrow(to, true), .. }, item] = self.call(e, "Array.push")? else { return None };
+        matches!(to.k, K::Local(to) if to == l).then_some(item)
+    }
+
+    fn call<'e>(&self, e: &'e E, name: &str) -> Option<&'e [E]> {
+        match &e.k {
+            K::Call(Callee::Fn(id), args) if self.program.names[*id] == name => Some(args),
+            _ => None,
+        }
+    }
+
+    fn rewrite(&mut self, e: &mut E) {
+        match &mut e.k {
+            K::Block(code) | K::Seq(code, _) => {
+                let mut i = 0;
+                while i < code.len() {
+                    i += 1;
+                    if let K::Let(l, Some(value)) = &code[i - 1].k && !matches!(value.k, K::Seq(..)) && let Some((ty, length)) = self.found.get(l) {
+                        let items = K::Items(code.drain(i..i + length).map(item).collect());
+                        let K::Let(_, Some(value)) = &mut code[i - 1].k else { unreachable!("looked at above") };
+                        (value.k, value.ty) = (items, *ty);
+                    }
+                }
+            }
+            K::Let(l, Some(value)) if let Some((ty, _)) = self.found.get(l) && matches!(value.k, K::Seq(..)) => {
+                let K::Seq(code, _) = std::mem::replace(&mut value.k, K::Void) else { unreachable!("looked at above") };
+                (value.k, value.ty) = (K::Items(code.into_iter().skip(1).map(item).collect()), *ty);
+            }
+            K::Drop(place) if let K::Local(l) = place.k && let Some((ty, _)) = self.found.get(&l) => {
+                place.ty = *ty;
+                if !self.program.shapes.needs_drop(*ty) {
+                    e.k = K::Block(Vec::new());
+                }
+                return;
+            }
+            K::Local(l) if let Some((ty, length)) = self.found.get(l) => {
+                // As everywhere else, a borrow of it stands in for one of an array.
+                let (array, span) = (e.ty, e.span);
+                let types = &mut self.program.types;
+                let borrow = node(K::Borrow(node(K::Local(*l), *ty, span).into(), false), types.add(T::Ref(*ty)), span);
+                let view = K::View(borrow.into(), node(K::Int(*length as i128), I64, span).into());
+                e.k = K::Deref(node(view, types.add(T::Ref(array)), span).into());
+                return;
+            }
+            _ => {}
+        }
+        e.each_mut(&mut |part| self.rewrite(part));
+    }
+}
+
+/// What a `push` adds.
+fn item(push: E) -> E {
+    let K::Call(_, mut args) = push.k else { unreachable!("found by `pushed`") };
+    args.pop().expect("an array and an item")
+}
+
+fn count(e: &E, uses: &mut Map<L, Uses>) {
+    if let K::Local(l) = e.k {
+        uses.entry(l).or_default().others += 1;
+    }
+    e.each(&mut |part| count(part, uses));
+    let (place, drops) = match &e.k {
+        K::Borrow(place, false) | K::Field(place, _) | K::Index(place, _) => (place, false),
+        K::Drop(place) => (place, true),
+        _ => return,
+    };
+    let mut place = place;
+    while let K::Seq(_, value) = &place.k {
+        place = value;
+    }
+    if let K::Local(l) = place.k {
+        let uses = uses.entry(l).or_default();
+        uses.others -= 1;
+        if drops { uses.drops += 1 } else { uses.looks += 1 }
+    }
+}

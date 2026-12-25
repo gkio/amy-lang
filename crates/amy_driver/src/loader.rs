@@ -46,8 +46,14 @@ pub struct Files<'a> {
 }
 
 impl Files<'_> {
-    /// Finds out what everything in them means, or makes the full error report.
+    /// Finds out what everything in them means, ready to generate code from, or makes the full error report.
     pub fn check(&self) -> Result<Program, String> {
+        let mut program = self.check_as_written()?;
+        timed("stack", |placed: &usize| format!("{placed} arrays"), || amy_checker::stack::place(&mut program));
+        Ok(program)
+    }
+
+    pub fn check_as_written(&self) -> Result<Program, String> {
         timed("check*", |_| String::new(), || amy_checker::check(&self.modules, self.sources, &self.entries, self.tests)).map_err(|errors| {
             let columns = look::columns();
             errors.iter().map(|d| self.sources.report(d, columns)).collect::<Vec<_>>().join("\n")

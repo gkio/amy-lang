@@ -113,7 +113,7 @@ fn with_model(file: &str, states: u64, f: impl FnOnce(&Context) -> Done) -> Done
         Ok(())
     })?;
     let files = loader.files(&[Entry::whole(entry)], false)?;
-    let program = files.check()?;
+    let program = files.check_as_written()?;
     let members: Members = files.modules.iter().flat_map(|loaded| loaded.module.enums.iter()).map(|e| e.members.iter().map(|(name, _)| *name).collect()).collect();
     let source = files.modules[files.entries[0].file].source;
     let report = |d: Diag| files.sources.report(&d, look::columns());
