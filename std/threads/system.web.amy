@@ -1,12 +1,15 @@
-//! What threads need from a page, which has none. `system.macos.amy` has the same functions for macOS.
+//! What threads need from a page, which has them as workers. `system.macos.amy` has the same functions for macOS.
 import { nanoseconds } from "clock/system";
 
-extern function pthread_cond_wait(signal: Ptr<u8>, lock: Ptr<u8>): i32;
+/// Like `pthread_cond_wait`, for at most so many nanoseconds. A page that may not wait looks again and again instead.
+extern function amy_waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64): void;
+/// How many threads there can be, with the one of the page. Only that one, if the server does not allow shared memory.
+extern function amy_processors(): i32;
 
-/// Nobody else could change anything meanwhile, so this ends the program.
-export function waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64) { unsafe { pthread_cond_wait(signal, lock); } }
+export function waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64) { unsafe { amy_waitAtMost(signal, lock, nanoseconds); } }
 export function now(): i64 { return nanoseconds(); }
-export function processors(): i64 { return 1; }
+export function processors(): i64 { unsafe { return amy_processors() as i64; } }
+/// There are only as many as have come before the program began, so no task gets one of its own.
 export function hasThreads(): bool { return false; }
 export function ownMemory(): i32 { return 0; }
 export function lendPages(memory: Ptr<u8>, size: i64) {}

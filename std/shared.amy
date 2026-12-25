@@ -2,7 +2,7 @@
 //! `Atomic` has a number that each task changes in one step.
 import { now } from "threads/system";
 import { amy_load, amy_peek, amy_replace, amy_store, amy_add, amy_swap, amy_pause, usePool, Worker } from "threads/pool";
-import { DONE, claim, finishWait, holdShortly, releaseShortly, resume, startWait, takeTurn, waitShortly } from "threads/light";
+import { DONE, claim, finishWait, holdShortly, noteMutex, releaseShortly, resume, startWait, takeTurn, waitShortly } from "threads/light";
 
 /// Like `amy_load`, and all threads agree on the order of everything that was changed or read this way.
 extern function amy_look(number: Ptr<i64>): i64;
@@ -90,6 +90,7 @@ function enter(door: Ptr<Door>): Ptr<Worker> {
     takeTurn(me);
     amy_pause();
     if (amy_replace(__address(door[0].owner), 0, me as i64) == 0) waitAt(door, me);
+    noteMutex(me, 1);
     return me;
   }
 }
@@ -97,6 +98,7 @@ function enter(door: Ptr<Door>): Ptr<Worker> {
 function leave(door: Ptr<Door>, me: Ptr<Worker>) {
   unsafe {
     if (!__threaded()) { door[0].owner = 0; return; }
+    noteMutex(me, -1);
     amy_pause();
     if (amy_replace(__address(door[0].owner), me as i64, 0) == 0) callNext(door);
   }

@@ -2100,8 +2100,10 @@ Those are its state, exported functions are what can happen and what has to hold
 it in Node. Programs do and print the same as elsewhere, with these differences:
 
 - There is no `"audio"`, `"bench"`, `"fs"`, `"http"`, `"net"` and `"terminal"`, and there are no functions of C. An import of one is an error of the compiler.
-- **Tasks run one after the other**, each in the thread that waits for it. `parallelMap` and groups have the same results. A task that waits for
-  another one, over a channel or a `Mutex`, runs that one meanwhile. If none can go on, the program ends with "all tasks wait for one another".
+- **Tasks and `parallelMap` use all processors if the server allows it.** A page only has threads if it came with the headers `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp`. Without them, tasks run one after the other, each when somebody waits for it, with the same results.
+- **A task that waits keeps its thread.** If all threads are busy, one that waits for a task, a channel, a `Mutex` or the time runs another task meanwhile, and goes on after that
+  one. So tasks that wait for each other in turns need a thread each, and `group.thread` does not make one more. If none can go on, the program ends with "all tasks wait for one another".
 - `sleep` lets the page go on if the browser can put a program aside (Chrome 137, Firefox 153, Safari 27 and later). In older ones it keeps the page busy.
 - Calls can be nested less deep: 6,000 to 15,000 times, as the browser decides how large the stack is.
 - Panics and errors nobody caught say what happened, but not where.
@@ -2112,11 +2114,12 @@ typed, and there is an element with a role and a name for each control. While no
 
 - A page has one window. A second one at the same time fails with `EBUSY`, `tray` fails with `ENOSYS`, and options about the frame of a window do nothing.
 - `closeWindow()` ends the program and leaves the canvas empty. What comes after `window(...) { }` only runs in browsers that can put a program aside.
-- Tasks that were started before the window opened go on when it is closed.
+- Without threads, tasks that were started before the window opened go on when it is closed.
 - Some shortcuts belong to the browser, such as those for a new tab, and never arrive.
 - It needs WebGL 2. Without it, `window` fails with `ENODEV`, as it does in Node.
 
-For a page of one's own, `app.js` exports `start(source, { canvas, args, write })`, where `source` is `fetch("app.wasm")`.
+For a page of one's own, `app.js` exports `start(source, { canvas, args, write, threads })`, where `source` is `fetch("app.wasm")`. `threads` is how many there may be, by default as many as there are
+processors. In Node, `AMY_WORKERS` says it, as for other programs.
 
 In WebAssembly, addresses have 32 bits, so a program has 4 GB at most. `i64` and the size of a `Ptr<T>` in a struct are the same as elsewhere.
 

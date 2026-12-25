@@ -106,6 +106,8 @@ const WEB: &[(&str, &str)] = &[
 pub const HOST: &str = include_str!("web/host.js");
 /// The part of it for programs with a window.
 pub const WINDOW: &str = include_str!("web/window.js");
+/// For programs with tasks, behind `HOST` as well.
+pub const THREADS: &str = include_str!("web/threads.js");
 pub const NODE: &str = include_str!("web/node.mjs");
 /// The page itself, with TITLE and BODY to fill in.
 pub const PAGE: &str = include_str!("web/index.html");

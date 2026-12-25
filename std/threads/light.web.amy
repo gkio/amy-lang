@@ -1,19 +1,26 @@
-//! Tasks on the web, where a program has one thread and nobody can put a task aside in all browsers. `light.amy` has the same
-//! functions for other systems.
+//! Tasks on the web, where nobody can put a task aside in all browsers. `light.amy` has the same functions for other systems.
 //!
-//! A task begins when somebody waits: for it, for its group, for a channel, a mutex or the clock. It then runs to its end on the
-//! stack of whoever waits. So all tasks run one after the other, and what each does stays the same, with one exception: a task
-//! that waits for one further up on the stack would wait forever. That ends the program with a message.
+//! A task runs to its end on the thread that takes it, and that thread waits with it. If all threads are busy, one that waits runs
+//! another task meanwhile, on top of its own stack. So a page that gets no threads, as `system.web.amy` says, runs all tasks one after
+//! the other, each when somebody waits: for it, for its group, for a channel, a mutex or the clock. What a task does stays the same,
+//! with one exception: one that waits for another further down on the stack would wait forever. That ends the program with a message.
 // ponytail: `WebAssembly.promising` could give each task a stack of its own, once all browsers have had it for a while.
 import {
-  CANCELLED, Child, Limit, OVERDUE, Pool, State, Waits, Worker, amy_pointer, amy_replace, cancelGroup, giveBlock, isCancelled, newWorker, offer, runTaken,
-  takeBlock, takeFrom, findTask, thisWorker, usePool,
+  CANCELLED, Child, Limit, OVERDUE, Pool, State, Waits, Worker, amy_add, amy_load, amy_peek, amy_pointer, amy_replace, amy_store, amy_swap, cancelGroup,
+  giveBlock, hold, isCancelled, newWorker, offer, release, runTaken, takeBlock, takeFrom, findTask, thisWorker, usePool,
 } from "threads/pool";
 import { nanoseconds, waitUntil } from "clock/system";
 
 extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
 extern function amy_setMine(key: i64, worker: Ptr<Worker>): void;
 extern function free(memory: Ptr<u8>): void;
+extern function amy_relax(): void;
+extern function usleep(microseconds: i32): i32;
+/// Sleeps for at most so many nanoseconds, unless the number is another one by now or somebody calls `amy_wakeAt`.
+extern function amy_waitAt(number: Ptr<i64>, seen: i64, nanoseconds: i64): void;
+extern function amy_wakeAt(number: Ptr<i64>): void;
+/// Changes how many threads wait for others without a time, and returns what it was. Those without work count too.
+extern function amy_countStuck(more: i64): i64;
 
 export const DONE = 1;
 export const CLOSED = 2;
@@ -22,23 +29,33 @@ export const LATE = 3;
 /// What this file keeps in the pool: the groups with a time limit, and workers for tasks that run while others wait.
 struct Lights {
   waits: Waits
+  /// For the two lists.
+  lock: i64
   limits: Ptr<GroupLimit>
   idle: Ptr<Worker>
 }
+
+/// How many nanoseconds a thread waits before it looks whether its group was cancelled, or whether there is a task nobody else takes.
+// ponytail: 100 looks a second for each thread that waits. `light.amy` has a list of all that wait, which could say it to them.
+const LOOK = 10000000;
+
+/// So many looks after another at which all threads wait mean that none goes on. Only the first one that sees it says so.
+const STUCK = 100;
+const FAR = 1000000;
 
 struct GroupLimit { limit: Limit, group: Ptr<State>, until: i64, next: Ptr<GroupLimit> }
 
 function useLights(me: Ptr<Worker>): Ptr<Lights> {
   unsafe {
     const pool = me[0].pool;
-    if (pool[0].lights == 0) {
+    if (amy_load(__address(pool[0].lights)) == 0) {
       const lights = malloc(__size<Lights>()) as Ptr<Lights>;
       if (lights == null) panic("out of memory");
       const nothing = __code(doNothing(null, null));
-      __write(lights[0], { waits: { park: nothing, wake: nothing, cancel: nothing, stop: __code(stopLights(null, null)) }, limits: null, idle: null });
-      pool[0].lights = lights as i64;
+      __write(lights[0], { waits: { park: nothing, wake: nothing, cancel: nothing, stop: __code(stopLights(null, null)) }, lock: 0, limits: null, idle: null });
+      if (amy_replace(__address(pool[0].lights), 0, lights as i64) == 0) free(lights as Ptr<u8>);
     }
-    return amy_pointer(pool[0].lights) as Ptr<Lights>;
+    return amy_pointer(amy_load(__address(pool[0].lights))) as Ptr<Lights>;
   }
 }
 
@@ -46,11 +63,14 @@ function useLights(me: Ptr<Worker>): Ptr<Lights> {
 function doNothing(a: Ptr<u8>, b: Ptr<u8>) {}
 function stopLights(lights: Ptr<Lights>, unused: Ptr<u8>) { unsafe { free(lights as Ptr<u8>); } }
 
-// Nobody else can have a lock.
-export function holdShortly(lock: Ptr<i64>) {}
-export function releaseShortly(lock: Ptr<i64>) {}
-export function waitShortly(tries: i64) {}
+/// Takes a lock that others only hold for a few instructions.
+export function holdShortly(lock: Ptr<i64>) { unsafe { for (let i = 0; amy_peek(lock) != 0 || amy_swap(lock, 1) != 0; i++) waitShortly(i); } }
+export function releaseShortly(lock: Ptr<i64>) { unsafe { amy_store(lock, 0); } }
+export function waitShortly(tries: i64) { unsafe { if (tries < 100) for (let i = 0; i < 8; i++) amy_relax(); else usleep(50); } }
+/// Nobody can take the place of a task.
 export function takeTurn(me: Ptr<Worker>) {}
+/// Notes that a task got or gave back a mutex. Nothing may run on top of one that has some: it could wait for the same one.
+export function noteMutex(me: Ptr<Worker>, more: i64) { unsafe { me[0].gap6.a += more; } }
 
 export function startLight(child: Ptr<Child>, unused: Ptr<u8>) { unsafe { offer(child[0].group[0].worker, child); } }
 
@@ -58,48 +78,83 @@ export function startLight(child: Ptr<Child>, unused: Ptr<u8>) { unsafe { offer(
 export function startWait(me: Ptr<Worker>): i64 {
   unsafe {
     me[0].wait += 1;
-    me[0].waiting = me[0].wait;
+    amy_store(__address(me[0].waiting), me[0].wait);
     return me[0].wait;
   }
 }
 
 /// Makes `reason` the end of a wait, unless it has one.
 export function claim(worker: Ptr<Worker>, wait: i64, reason: i64): bool {
-  unsafe {
-    if (worker[0].waiting != wait) return false;
-    worker[0].waiting = -reason;
-    return true;
-  }
+  unsafe { return amy_replace(__address(worker[0].waiting), wait, -reason) == 1; }
 }
 
-/// It goes on once what runs on top of it is over.
-export function resume(worker: Ptr<Worker>) {}
+/// Lets it go on whose wait `claim` has ended. If its thread runs something else on top of it, that comes first.
+export function resume(worker: Ptr<Worker>) { unsafe { amy_wakeAt(__address(worker[0].waiting)); } }
 
-/// Runs other tasks until somebody ends the wait, and returns the reason.
+/// Waits until somebody ends the wait, and returns the reason.
 export function finishWait(me: Ptr<Worker>, wait: i64): i64 {
   unsafe {
-    while (me[0].waiting == wait) {
-      if (hasToStop(me)) return CANCELLED;
-      if (runOther(me)) continue;
+    const waiting = __address(me[0].waiting);
+    const threads = me[0].pool[0].most > 0;
+    // Only those that wait for a mutex have no group. It could be theirs any moment, and who has it is not below them.
+    const alone = threads && me[0].group == null;
+    let looks = 0;
+    let stuck = 0;
+    while (amy_load(waiting) == wait) {
+      if (hasToStop(me) && claim(me, wait, CANCELLED)) break;
+      if (!alone && !othersRun(me, looks) && runOther(me)) { looks = 0; stuck = 0; continue; }
       const until = nextLimit(me);
-      if (until == 0) panic("all tasks wait for one another. In a page, one that waits goes on after those that began meanwhile");
       flush();
-      waitUntil(until);
+      if (threads) {
+        const all = amy_countStuck(1) + 1;
+        // Whoever was woken a moment ago still counts, so once is not enough.
+        stuck = until == 0 && all == amy_peek(__address(me[0].pool[0].started)) + 1 ? stuck + 1 : 0;
+        if (stuck > STUCK && amy_countStuck(-FAR) == all) endStuck();
+        amy_waitAt(waiting, wait, LOOK);
+        amy_countStuck(-1);
+      } else {
+        if (until == 0) endStuck();
+        waitUntil(until);
+      }
+      looks += 1;
     }
-    return -me[0].waiting;
+    return -amy_load(waiting);
   }
 }
+
+function endStuck(): never { panic("all tasks wait for one another. In a page, one that waits goes on after those that its thread began meanwhile"); }
 
 /// Waits until the time `until`. Returns false if the group was cancelled before that.
 export function sleepLightly(until: i64): bool {
-  const me = usePool();
-  while (true) {
-    if (hasToStop(me)) return false;
-    if (nanoseconds() >= until) return true;
-    if (runOther(me)) continue;
-    const limit = nextLimit(me);
-    flush();
-    waitUntil(limit != 0 && limit < until ? limit : until);
+  unsafe {
+    const me = usePool();
+    let looks = 0;
+    while (true) {
+      if (hasToStop(me)) return false;
+      const now = nanoseconds();
+      if (now >= until) return true;
+      if (me[0].gap6.a == 0 && !othersRun(me, looks) && runOther(me)) { looks = 0; continue; }
+      flush();
+      if (me[0].pool[0].most > 0) {
+        const nothing = 0;
+        amy_waitAt(__address(nothing), 0, until - now < LOOK ? until - now : LOOK);
+      } else {
+        const limit = nextLimit(me);
+        waitUntil(limit != 0 && limit < until ? limit : until);
+      }
+      looks += 1;
+    }
+  }
+}
+
+/// Whether tasks that have not begun are left to other threads. They are better there: what runs on top of a task that waits keeps it
+/// from going on. So it only takes one if all are busy, or if nobody else came. One with a mutex is more patient.
+function othersRun(me: Ptr<Worker>, looks: i64): bool {
+  unsafe {
+    const pool = me[0].pool;
+    if (pool[0].most == 0) return false;
+    const others = amy_peek(__address(pool[0].free)) + amy_peek(__address(pool[0].searching));
+    return looks == 0 && others > 0 || looks < 5 && me[0].gap6.a > 0;
   }
 }
 
@@ -112,15 +167,19 @@ function runOther(me: Ptr<Worker>): bool {
     // It waits and starts tasks under a name of its own, as if another thread had taken it.
     const lights = useLights(me);
     const pool = me[0].pool;
+    hold(pool);
     let other = lights[0].idle;
     if (other == null) other = newWorker(pool); else lights[0].idle = other[0].resting;
+    release(pool);
     if (other == null) panic("out of memory");
-    child[0].taker = other as i64;
+    amy_store(__address(child[0].taker), other as i64);
     amy_setMine(pool[0].key, other);
     runTaken(other, child);
     amy_setMine(pool[0].key, me);
+    hold(pool);
     other[0].resting = lights[0].idle;
     lights[0].idle = other;
+    release(pool);
     return true;
   }
 }
@@ -134,20 +193,25 @@ export function limitGroup(group: Ptr<State>, until: i64) {
     const lights = useLights(group[0].worker);
     if (group[0].limit != null) { (group[0].limit as Ptr<GroupLimit>)[0].until = until; return; }
     const limit = takeBlock(group[0].worker) as Ptr<GroupLimit>;
+    holdShortly(__address(lights[0].lock));
     __write(limit[0], { limit: { end: __code(endLimit(null, null)) }, group: group, until: until, next: lights[0].limits });
     lights[0].limits = limit;
+    releaseShortly(__address(lights[0].lock));
     group[0].limit = limit as Ptr<Limit>;
     // As if it had a task that is over. Otherwise it would end without looking any further.
     group[0].open += 1;
-    group[0].over += 1;
+    amy_add(__address(group[0].over), 1);
   }
 }
 
 /// Whether the group of a task was cancelled, also because its time is over.
 function hasToStop(me: Ptr<Worker>): bool {
   unsafe {
-    if (me[0].pool[0].lights != 0) {
-      for (let limit = useLights(me)[0].limits; limit != null; limit = limit[0].next) passLimit(limit);
+    if (amy_load(__address(me[0].pool[0].lights)) != 0) {
+      const lights = useLights(me);
+      holdShortly(__address(lights[0].lock));
+      for (let limit = lights[0].limits; limit != null; limit = limit[0].next) passLimit(limit);
+      releaseShortly(__address(lights[0].lock));
     }
     return isCancelled(me[0].group);
   }
@@ -161,10 +225,13 @@ function passLimit(limit: Ptr<GroupLimit>) {
 function nextLimit(me: Ptr<Worker>): i64 {
   unsafe {
     let next = 0;
-    if (me[0].pool[0].lights == 0) return 0;
-    for (let limit = useLights(me)[0].limits; limit != null; limit = limit[0].next) {
-      if (limit[0].group[0].cancelled == 0 && (next == 0 || limit[0].until < next)) next = limit[0].until;
+    if (amy_load(__address(me[0].pool[0].lights)) == 0) return 0;
+    const lights = useLights(me);
+    holdShortly(__address(lights[0].lock));
+    for (let limit = lights[0].limits; limit != null; limit = limit[0].next) {
+      if (amy_load(__address(limit[0].group[0].cancelled)) == 0 && (next == 0 || limit[0].until < next)) next = limit[0].until;
     }
+    releaseShortly(__address(lights[0].lock));
     return next;
   }
 }
@@ -173,9 +240,12 @@ function endLimit(group: Ptr<State>, unused: Ptr<u8>) {
   unsafe {
     const limit = group[0].limit as Ptr<GroupLimit>;
     passLimit(limit);
-    let at = __address(useLights(group[0].worker)[0].limits);
+    const lights = useLights(group[0].worker);
+    holdShortly(__address(lights[0].lock));
+    let at = __address(lights[0].limits);
     while (at[0] != limit) at = __address(at[0][0].next);
     at[0] = limit[0].next;
+    releaseShortly(__address(lights[0].lock));
     group[0].limit = null;
     giveBlock(group[0].worker, limit as Ptr<u8>);
   }

@@ -89,6 +89,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `*/system.*.amy` | what differs between macOS, Linux and the web; `std/lib.rs` says which file is for which, and what the web has none for |
 | `web/host.js`, `web/node.mjs`, `web/index.html` | what a page needs besides the program, and what runs it in Node instead |
 | `web/window.js` | what the frameworks of the system do elsewhere: events, the hidden text field, screen readers, letters and WebGL. Only programs with a window have it |
+| `web/threads.js` | starts workers, puts what they print in order, and gives the program memory of its own kind if a page may not share any. Only programs with tasks have it |
 
 ## Decisions
 
@@ -595,8 +596,14 @@ question as always, and a program needs no change. Its parts:
 - *32 bits, with fields as wide as elsewhere.* 64-bit WebAssembly checks each access by hand, because it cannot leave that to the memory of the processor: loops over arrays took up to
   twice as long, and Safari has none of it. So addresses have 4 bytes, but in a struct they get 8, as `layout.rs` places them. That wastes some memory, and in return all of the
   library that counts on `__size` works as it is. LLVM does not know about it: a table of `ptr` has half the size that the program uses, so tables are `i64` there.
-- *One thread.* `threads/light.web.amy` runs a task where somebody waits for it, on top of the stack. That is enough for all that ends by itself, and needs no
-  permission of the server, which shared memory would.
+- *Threads are workers with the same memory.* The pool is the one of all systems. What it needs of C, such as `pthread_mutex_lock` and `pthread_create`, is atomic
+  instructions (`web::THREADS`), so the script only starts the workers. Each then waits in the memory of the program for work, and never goes back to JavaScript. All are there before
+  `main` begins, since a page that is busy cannot start any. The thread of the page may not sleep: it is put aside, or looks again and again.
+- *The same file without threads.* A page only has shared memory if the server sends two headers. The program says in one byte that it wants it, and `web/threads.js` changes that byte
+  if there is none. Then the pool has one thread, and nothing else differs.
+- *Tasks have no stack of their own.* `threads/light.web.amy` lets a thread that waits run another task on top of the one that waits, but leaves it to other threads first. For tasks that
+  wait for each other in turns, that needs a thread each. If all threads wait, the program ends and says so instead of standing still. `WebAssembly.promising` could give each task a stack, but only
+  where JavaScript is running, so workers would have to go back to it for each wait.
 - *A bug of LLVM.* Up to version 22, it puts the 64 answers of a comparison of 64 bytes into a number in the wrong order ([#190358](https://github.com/llvm/llvm-project/issues/190358)).
   `web::masks` does it in four parts, which is right with all versions.
 
