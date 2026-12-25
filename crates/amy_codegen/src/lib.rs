@@ -1230,6 +1230,8 @@ struct Code {
     roomy: Vec<*const E>,
     /// Texts of which the function reads single bytes.
     scanned: Vec<Path>,
+    /// The addresses of each `bool` that is an item of an array, which is read and written as a byte.
+    bytes: Set<String>,
     /// The addresses of local variables that are not in a slot of their own.
     homes: Map<usize, String>,
     /// Addresses of boxes that were just taken, and of places in them.
@@ -1269,6 +1271,8 @@ const PAGE: u64 = 4096;
 const UNLIKELY: &str = ", !prof !5";
 /// It nearly always is.
 const LIKELY: &str = ", !prof !7";
+/// The byte is 0 or 1.
+const BOOLEAN: &str = ", !range !8";
 const TAGS: &str = r#"
 !0 = !{!"memory"}
 !1 = !{!"address or length of an array", !0}
@@ -1278,9 +1282,10 @@ const TAGS: &str = r#"
 !5 = !{!"branch_weights", i32 1, i32 2000}
 !6 = !{!"llvm.loop.interleave.count", i32 1}
 !7 = !{!"branch_weights", i32 2000, i32 1}
+!8 = !{i8 0, i8 2}
 "#;
 /// The number after the last one in `TAGS`.
-const FIRST_LOOP: usize = 8;
+const FIRST_LOOP: usize = 9;
 
 /// How many calls of the top level LLVM may build into it. See `stays_apart`.
 const BUILT_IN: usize = 64;
@@ -2634,7 +2639,8 @@ done:
             K::Items(items) if items.is_empty() && matches!(self.p.types.kind(e.ty), T::Fixed(..)) => gap(self.size(e.ty)).1,
             K::Items(items) if items.is_empty() => array("null", 0),
             K::Items(items) => {
-                let parts: Vec<_> = items.iter().map(|item| self.constant(item)).collect();
+                let part = |item: &E| if let K::Bool(b) = item.k { ("i8".into(), (b as u8).to_string()) } else { self.constant(item) };
+                let parts: Vec<_> = items.iter().map(part).collect();
                 let (ty, value) = if parts.iter().all(|(ty, _)| *ty == parts[0].0) {
                     let values: Vec<_> = parts.iter().map(|(ty, value)| format!("{ty} {value}")).collect();
                     (format!("[{} x {}]", parts.len(), parts[0].0), format!("[{}]", values.join(", ")))
@@ -2993,6 +2999,10 @@ done:
             }
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
                 let (ty, tag, address) = (self.ll(e.ty), self.tag(e), self.address(e));
+                if self.code.bytes.contains(&address) {
+                    let byte = self.made(&["load i8, ptr ", &address, tag, BOOLEAN]);
+                    return self.made(&["trunc i8 ", &byte, " to i1"]);
+                }
                 self.made(&["load ", ty, ", ptr ", &address, tag])
             }
             K::Table(id) => {
@@ -3444,8 +3454,7 @@ done:
         let items = self.op(format_args!("load ptr, ptr {array}{}", self.hint(HEADER)));
         let length_at = self.offset(&array, 8);
         let length = self.op(format_args!("load i64, ptr {length_at}{}", self.hint(HEADER)));
-        let size = self.size(item.ty);
-        let to = self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {items}, i64 {length}"));
+        let to = self.item(item.ty, &items, &length);
         if self.is_plain(item.ty) {
             let value = self.value(item);
             self.store(item.ty, &value, &to, NUMBER);
@@ -3454,7 +3463,7 @@ done:
         }
         let length = self.op(format_args!("add i64 {length}, 1"));
         emit!(self, "store i64 {length}, ptr {length_at}{}", self.hint(HEADER));
-        self.note_array(&array, size);
+        self.note_array(&array, self.size(item.ty));
     }
 
     /// Has an array say how much it uses, once its length or room at `address` changed.
@@ -3541,6 +3550,19 @@ done:
         emit!(self, "br label %{test}");
     }
 
+    /// The address of an item of an array. LLVM reads and writes many bytes at once, but single bits one by one, so there a `bool`
+    /// is a byte. Elsewhere it is `i1`, which writes the same: LLVM knows most about variables of one bit, and if it could see
+    /// that a field is a byte, it would read the other fields only if that one is true, with a jump for each item. The code for
+    /// tests says `i1` everywhere, since nothing optimizes it.
+    fn item(&mut self, ty: Ty, items: &str, i: &str) -> String {
+        let size = self.size(ty);
+        let address = self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {items}, i64 {i}"));
+        if ty == BOOL && self.mode != Mode::Quick {
+            self.code.bytes.insert(address.clone());
+        }
+        address
+    }
+
     /// Copies an operand, which for a struct is an address, into memory.
     fn store(&mut self, ty: Ty, value: &str, address: &str, tag: &str) -> String {
         if ty == VOID {
@@ -3550,6 +3572,9 @@ done:
             let (size, align) = (*size, *align);
             self.declare("llvm.memcpy.p0.p0.i64", "void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
             emit!(self, "call void @llvm.memcpy.p0.p0.i64(ptr align {align} {address}, ptr align {align} {value}, i64 {size}, i1 false)");
+        } else if self.code.bytes.contains(address) {
+            let byte = self.made(&["zext i1 ", value, " to i8"]);
+            self.line(&["store i8 ", &byte, ", ptr ", address, tag]);
         } else {
             self.line(&["store ", self.ll(ty), " ", value, ", ptr ", address, tag]);
         }
@@ -3835,8 +3860,7 @@ done:
                 } else {
                     (self.value(base), self.value(i))
                 };
-                let size = self.size(e.ty);
-                self.op(format_args!("getelementptr inbounds [{size} x i8], ptr {base}, i64 {i}"))
+                self.item(e.ty, &base, &i)
             }
             K::Seq(code, place) => {
                 self.run(code);
