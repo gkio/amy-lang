@@ -350,7 +350,7 @@ error Could not save scores
 keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen.
 [`examples/studio`](examples/studio/main.amy) is a video editor with keyframes, animations and a mixer:
 `examples/studio/footage.sh` gets clips from an open film and starts it. [`examples/edit`](examples/edit) is a text editor for
-files of any size. Only on macOS so far:
+files of any size, and [`examples/equalizer`](examples/equalizer) changes the sound of all other programs. Only on macOS so far:
 
 ```ts
 import { button, row, text, window } from "ui"
