@@ -20,7 +20,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/demo-dark.svg">
-    <img alt="A terminal. amybrew install cava lists five packages with their sizes and asks whether to install them. Then their names turn pink letter by letter as they are loaded, and all are installed after 0.6 seconds. Afterwards amybrew uninstall cava removes them in 28 milliseconds." src="images/demo-light.svg">
+    <img alt="A terminal. amybrew install cava lists five packages with their sizes and asks whether to install them. Then their names turn pink letter by letter as they are loaded, and all are installed after 0.7 seconds. Afterwards amybrew uninstall cava removes them in 36 milliseconds." src="images/demo-light.svg">
   </picture>
 </p>
 
@@ -64,7 +64,7 @@ amybrew update                     # is anything new?
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/search-dark.svg">
-    <img alt="amybrew search sqlite lists nine packages and six apps, each with what it says about itself. The word sqlite is pink in each name, and one package is marked as deprecated." src="images/search-light.svg">
+    <img alt="amybrew search sqlite lists nine formulae and six casks, each with what it says about itself. The word sqlite is pink in each name. Beside the names it says that sqlite is installed, and that sqlite-analyzer is deprecated." src="images/search-light.svg">
   </picture>
 </p>
 

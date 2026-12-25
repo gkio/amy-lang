@@ -26,8 +26,8 @@ SPEED = [
 
 def styled(line, colors):
     """The pieces of a line that have one colour, each at its column, so that it fits with every font."""
-    red = "#cf222e" if colors is pictures.THEMES["light"] else "#ff7b72"
-    ways = {"": (colors["ink"], 400), "1": (colors["ink"], 700), "31": (red, 400), "38;5;245": (colors["quiet"], 400),
+    red, green, yellow = ("#cf222e", "#1a7f37", "#9a6700") if colors is pictures.THEMES["light"] else ("#ff7b72", "#3fb950", "#d29922")
+    ways = {"": (colors["ink"], 400), "1": (colors["ink"], 700), "31": (red, 400), "32": (green, 400), "33": (yellow, 400), "38;5;245": (colors["quiet"], 400),
             "38;2;227;77;135": (colors["amy"], 400), "1;38;2;227;77;135": (colors["amy"], 700)}
     pieces, column = [], 0
     for code, letters in re.findall(r"(?:\x1b\[([\d;]*)m)?([^\x1b])(?:\x1b\[0m)?", line):

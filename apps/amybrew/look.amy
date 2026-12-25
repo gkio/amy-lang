@@ -34,6 +34,8 @@ export struct Look {
   main(text: string): string { return this.paint(`1;${this.pinkCode}`, text) }
   grey(text: string): string { return this.paint("38;5;245", text) }
   red(text: string): string { return this.paint("31", text) }
+  green(text: string): string { return this.paint("32", text) }
+  yellow(text: string): string { return this.paint("33", text) }
   bold(text: string): string { return this.paint("1", text) }
 
   nameOf(row: Row): string {

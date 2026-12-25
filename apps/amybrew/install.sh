@@ -6,9 +6,9 @@
 # It needs no password, and changes neither Homebrew nor the settings of your shell. Run it again for a newer version.
 set -eu
 
-VERSION=0.1.0
+VERSION=0.1.1
 # Of the file in the release. It stands here, in the repository, so that nobody can exchange only the file.
-SHA256=b64e420e03ea3c3dc0c70c437e8c37bc5dfa3179ec6cc0889e23b4141a038e81
+SHA256=e24de314d8c83d74a81da2c8054a15085c727126e5401c2bedc9049199e4792d
 
 fail() {
   echo "amybrew: $1. Nothing was installed." >&2

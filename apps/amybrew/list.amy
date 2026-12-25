@@ -56,10 +56,10 @@ export function versions(settings: Settings, names: string[], formulae: bool, ca
     const packages: Row[] = formulae ? racks(settings).map(rack => ({ name: rack.name, beside: rack.versions.join(" ") }) as Row) : []
     const apps: Row[] = []
     if (casks) for (const token of try caskTokens(settings)) apps.push({ name: token, beside: caskVersion(settings, token) })
-    const first = packages.length == 0 ? "" : `${look.table(packages)}\n`
-    const second = apps.length == 0 ? "" : `${look.table(apps)}\n`
+    const first = packages.length == 0 ? "" : `${look.bold("Formulae")}\n${look.table(packages)}\n`
+    const second = apps.length == 0 ? "" : `${look.bold("Casks")}\n${look.table(apps)}\n`
     const counts: string[] = []
-    if (formulae) counts.push(counted(packages.length, "package"))
+    if (formulae) counts.push(packages.length == 1 ? "1 formula" : `${packages.length} formulae`)
     if (casks) counts.push(counted(apps.length, "cask"))
     return { out: `${first}${second}${counts.join(", ")}\n` }
   }

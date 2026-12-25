@@ -2,7 +2,7 @@
 import { Settings } from "./settings"
 import { Packages, Package } from "./packages"
 import { Answer, leave } from "./answer"
-import { Look, Row, Tone, counted, padded, shortened } from "./look"
+import { Look, Row, Tone, counted, padded, shortened, shownLength } from "./look"
 import { compareVersions } from "./version"
 import { Spelling, small } from "./spelling"
 import { isFromCore, isCaskFromCore } from "./cellar"
@@ -45,45 +45,48 @@ function hasAdvice(packages: Packages, name: string): bool {
 
 // ---- In a terminal ----
 
-/// Each with what it says about itself, or if they are too many for the screen, only the names.
+/// One hit: its name with what there is to know before installing it, and what it says about itself.
+struct Line { name: string, beside: string, installed: bool }
+
+/// Formulae and casks below a headline each, with what they say about themselves. If they are too many for the screen, only the names.
 function shown(settings: Settings, packages: Packages, query: string, formulae: Hit[], casks: Hit[]): Answer {
   const look = Look.of(settings)
   if (formulae.length == 0 && casks.length == 0) return { out: look.table([{ name: query, beside: "nothing has this in its name", tone: Tone.Wrong }]), status: 1 }
+  const above = linesOf(settings, packages, look, query, formulae, false)
+  const below = linesOf(settings, packages, look, query, casks, true)
   let first = 0
-  for (const hit of formulae) if (hit.name.length > first) first = hit.name.length
-  for (const hit of casks) if (hit.name.length > first) first = hit.name.length
-  if (formulae.length + casks.length + 4 > settings.height || first + 13 > settings.width) first = 0
-  const have: string[] = []
-  const one = linesOf(settings, packages, look, query, formulae, false, first, have)
-  const two = linesOf(settings, packages, look, query, casks, true, first, have)
-  let fonts = 0
-  for (const hit of casks) if (hit.name.startsWith("font-")) fonts += 1
+  let installed = 0
+  for (const line of above) { if (shownLength(line.name) > first) first = shownLength(line.name); if (line.installed) installed += 1 }
+  for (const line of below) { if (shownLength(line.name) > first) first = shownLength(line.name); if (line.installed) installed += 1 }
+  const listed = above.length + below.length + 7 <= settings.height && first + 13 <= settings.width
   const counts: string[] = []
-  if (formulae.length > 0) counts.push(counted(formulae.length, "package"))
-  if (casks.length > fonts) counts.push(counted(casks.length - fonts, "app"))
-  if (fonts > 0) counts.push(counted(fonts, "font"))
-  if (have.length > 3) counts.push(`${have.length} of them installed`)
-  else if (have.length > 0) counts.push(`${have.map(name => look.bold(name)).join(" and ")} ${have.length == 1 ? "is" : "are"} installed`)
-  return { out: `${one}${one != "" && two != "" ? "\n" : ""}${two}\n${counts.join(", ")}\n` }
+  if (above.length > 0) counts.push(above.length == 1 ? "1 formula" : `${above.length} formulae`)
+  if (below.length > 0) counts.push(counted(below.length, "cask"))
+  counts.push(installed == 0 ? "none installed" : look.green(`${installed} installed`))
+  return { out: `${part(look, "Formulae", above, listed ? first : 0)}${part(look, "Casks", below, listed ? first : 0)}${counts.join(", ")}\n` }
 }
 
-/// One line for each package if the names have a column of a width, or else only the names. Adds to `have` what is installed.
-function linesOf(settings: Settings, packages: Packages, look: Look, query: string, hits: Hit[], areCasks: bool, first: i64, have: string[]): string {
-  if (hits.length == 0) return ""
+/// The lines below their headline. `first` is the width of the names, or 0 if there is only room for these.
+function part(look: Look, title: string, lines: Line[], first: i64): string {
+  if (lines.length == 0) return ""
+  const texts = lines.map(line => first == 0 ? line.name : `${padded(line.name, first + 3)}${look.grey(shortened(line.beside, look.width - first - 3))}`)
+  return `${look.bold(title)}\n${first == 0 ? look.columns(texts) : `${texts.join("\n")}\n`}\n`
+}
+
+function linesOf(settings: Settings, packages: Packages, look: Look, query: string, hits: Hit[], areCasks: bool): Line[] {
   const day = today()
-  const lines: string[] = []
+  const lines: Line[] = []
   for (const hit of hits) {
     const about = areCasks ? packages.aboutCask(hit.target) : packages.aboutFormula(hit.target)
     if (about == null) continue
     const installed = areCasks ? isCaskFromCore(settings, hit.target) : isFromCore(settings, hit.target)
-    if (installed) have.push(hit.name)
-    const state = isDisabled(about, day) ? "disabled" : about.incompatible ? "not for this Mac" : isDeprecated(about, day) ? "deprecated" : ""
-    const name = marked(look, hit.name, query, installed, state != "")
-    if (first == 0) { lines.push(name); continue }
-    const beside = shortened(packages.describe(about), settings.width - first - 3 - (state == "" ? 0 : state.length + 1))
-    lines.push(`${padded(name, first + 3)}${state == "" ? "" : `${look.red(state)} `}${look.grey(beside)}`)
+    const state = isDisabled(about, day) ? look.red("disabled") : about.incompatible ? look.red("not for this Mac") : isDeprecated(about, day) ? look.yellow("deprecated") : ""
+    const words = [marked(look, hit.name, query, installed, state != "")]
+    if (installed) words.push(look.green("installed"))
+    if (state != "") words.push(state)
+    lines.push({ name: words.join(" "), beside: packages.describe(about), installed })
   }
-  return first == 0 ? look.columns(lines) : `${lines.join("\n")}\n`
+  return lines
 }
 
 /// A name in which the text that was looked for is pink. What is installed is bold, and what is on its way out is grey.
