@@ -8,6 +8,7 @@ import { Link, Part, scanPage, scanStyle } from "./scan"
 import { Script, Use, problemAt, readScript } from "./script"
 import { decode, isExternal, joinPath, textOf, urlOf } from "./url"
 
+extern function chdir(path: Ptr<u8>): i32
 extern function getpid(): i32
 extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
 extern function readlink(path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
@@ -16,7 +17,8 @@ extern function strlen(text: Ptr<u8>): i64
 
 /// What is known of the file of a module.
 struct State {
-  /// The path on disk, or nothing for a script that stands in a page.
+  /// The path from the root, where this program is as well: each look at a file then takes the system one step instead of
+  /// one for every folder above. Nothing for a script that stands in a page.
   file: string
   loaded: bool = false
   /// What `fileInfo` said when the file was read.
@@ -31,11 +33,17 @@ struct State {
   /// A page got something in its place that only stops it.
   failed: bool = false
   gone: bool = false
-  /// A change that was seen once. An editor may be half way through writing, so it has to be seen twice.
-  pending: bool = false
-  next: string = ""
-  nextGone: bool = false
+  /// How many looks in a row found it gone or empty. That is also how a file looks that a program is about to write.
+  vanished: i64 = 0
 }
+
+/// Modules in the order of the bundle, and those that the page starts one after the other. A circle depends on where it is
+/// entered, so all that is first reached inside of one is left to the module that leads there.
+struct Order { ids: i64[] = [], starts: i64[] = [] }
+
+/// A module as a page gets it later than the others.
+export struct Text { id: i64, path: string, text: string }
+struct Answer { id: i64, code: Text[] }
 
 /// What many threads read at once.
 struct Job { file: string, type: Type, checked: bool }
@@ -43,12 +51,17 @@ struct Loaded { found: bool = false, text: string = "", script: Script = {}, siz
 
 /// A few looks after a change, so that it covers the coarsest clock of a file system. Only if it does not tell itself.
 const RECHECKS = 4
+/// So often, a millisecond apart, before a file counts as gone or empty.
+const DOUBTS = 50
 /// How many files to ask the system to watch before others get their turn.
-const WATCHES = 32
+const WATCHES = 128
+/// How many files to look at when nothing is said to have changed. It should never find any.
+const GLANCES = 256
 
 const PAGE = "/@amybuild/page"
 
-export struct Page { body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8" }
+/// `path` is that of the page, if it is one.
+export struct Page { body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8", path: string = "" }
 
 export struct Project {
   /// Without links, and without `/` at the end.
@@ -67,6 +80,8 @@ export struct Project {
   aliases: Map<string, i64>
   /// Who imports what has changed, so the circles have to be looked for again.
   rewired: bool = false
+  /// Something needs a new text.
+  dirty: bool = false
   /// Changes that wait until all names lead somewhere again, and the modules whose text no page has yet.
   held: i64[] = []
   fresh: i64[] = []
@@ -77,7 +92,9 @@ export struct Project {
   watches: Map<i64, i64>
   folders: Map<string, i64>
   unwatched: i64[] = []
-  /// Files that were seen half written.
+  /// Where the next look without a reason starts.
+  cursor: i64 = 0
+  /// Files that are gone or empty, but maybe only for a moment.
   waiting: i64[] = []
   /// The system refused to watch something, so only asking finds changes there.
   deaf: bool = false
@@ -94,24 +111,25 @@ export struct Project {
     if (request == "/@amybuild/client.js") return { body: `const __at="${this.at()}";${client}`, type: "text/javascript; charset=utf-8" }
     const isBundle = request.startsWith(`${PAGE}/`)
     const isMap = isBundle && request.endsWith(".js.map")
-    const target = isBundle ? request.slice(PAGE.length, request.length - (isMap ? 7 : 3)) : request
+    const isModule = request.startsWith("/@amybuild/module/")
+    const target = isModule ? request.slice(17, request.length) : isBundle ? request.slice(PAGE.length, request.length - (isMap ? 7 : 3)) : request
     const path = joinPath("/", target)
     // What starts with a dot is nobody's business: `.env`, `.git`.
     if (path == null || path.includes("/.")) return { body: "Not found", status: 404 }
-    let found = this.find(path)
-    if (found == null) found = this.find(path == "/" ? "/index.html" : `${path}/index.html`)
+    if (isModule) return this.module(path)
+    const found = find(this.root, path)
     if (found == null) return { body: "Not found", status: 404 }
     const type = mime(found)
     if (typeOf(found) == Type.Page) {
       const id = this.prepare(found)
       if (isMap) return { body: this.sourceMap(id), type: "application/json" }
-      return isBundle ? { body: this.bundle(id), type: "text/javascript; charset=utf-8" } : { body: this.page(id), type }
+      return { body: this.bundle(id), type: "text/javascript; charset=utf-8" }
     }
     if (typeOf(found) == Type.Style) {
       const id = this.prepare(found)
       return { body: this.style(id), type }
     }
-    const id = this.module(found)
+    const id = this.idOf(found)
     if (!this.states[id].loaded) {
       this.states[id].raw = true
       this.states[id].loaded = true
@@ -129,23 +147,50 @@ export struct Project {
 
   /// Reads a page or a style sheet with all that it needs, if that has not happened yet.
   mut prepare(path: string): i64 {
-    const id = this.module(path)
+    const id = this.idOf(path)
     this.graph.modules[id].entry = true
     if (this.states[id].loaded) return id
-    const known = this.fresh.length
+    const known = this.states.length
     this.crawl([id])
     this.connect()
-    // They are new, so no page can have older versions of them.
-    while (this.fresh.length > known) this.fresh.pop()
+    // The new ones no page can have in an older version.
+    this.fresh = this.fresh.filter(one => one < known && one != id)
     return id
+  }
+
+  /// A module that a script asks for while it runs, with all that it needs, as `client.amy` understands it.
+  mut module(path: string): Page {
+    const found = find(this.root, path)
+    if (found == null || typeOf(found) != Type.Script && !found.endsWith(".json")) return { body: "Not found", status: 404 }
+    const id = this.prepare(found)
+    this.need(id, "", true)
+    this.connect()
+    let seen: bool[] = this.units.map(_ => false)
+    let order: Order = {}
+    this.walk(id, mut seen, mut order)
+    for (let i = 0; i < order.ids.length; i++) {
+      const targets = this.units[order.ids[i]].targets.map(x => x)
+      for (const target of targets) this.walk(target, mut seen, mut order)
+    }
+    return { body: JSON.stringify({ id, code: this.texts(order.ids) } as Answer), type: "application/json" }
+  }
+
+  /// The texts of modules, and notes who gets one that only stops the page.
+  mut texts(ids: i64[]): Text[] {
+    const texts: Text[] = []
+    for (const id of ids) {
+      texts.push({ id, path: urlOf(this.units[id].path, 0), text: this.units[id].code.text.clone() })
+      if (this.units[id].form == Form.None || this.unlinked.has(id)) this.states[id].failed = true
+    }
+    return texts
   }
 
   // ---- reading ----
 
-  mut module(path: string): i64 {
+  mut idOf(path: string): i64 {
     const id = this.graph.id(path, isExternal(path) ? Type.External : typeOf(path))
     if (id == this.states.length) {
-      this.states.push({ file: isExternal(path) ? "" : `${this.root}${path}` })
+      this.states.push({ file: isExternal(path) ? "" : path.slice(1, path.length).clone() })
       this.units.push(newUnit(path))
     }
     return id
@@ -213,6 +258,7 @@ export struct Project {
       this.errors.set(id, problem)
       this.states[id].broken = text
       this.units[id].stale = this.units[id].form == Form.None
+      this.dirty = true
       return false
     }
     this.errors.delete(id)
@@ -220,6 +266,7 @@ export struct Project {
     this.states[id].gone = false
     this.units[id].missing = false
     this.units[id].stale = true
+    this.dirty = true
 
     const imports: i64[] = []
     const deps: i64[] = []
@@ -273,6 +320,7 @@ export struct Project {
     if (all) this.units[id].open = true
     else this.units[id].used.push(name.clone())
     this.units[id].stale = true
+    this.dirty = true
   }
 
   /// The module scripts of a page. One that stands in the page itself is a module without a file.
@@ -283,7 +331,7 @@ export struct Project {
         const to = this.resolve(path, ref.spec, mut next)
         if (to >= 0) ids.push(to)
       } else if (ref.part == Part.Inline) {
-        const id = this.module(`${path}#${ids.length}`)
+        const id = this.idOf(`${path}#${ids.length}`)
         // With the lines before it, so that mistakes are reported where they are.
         let lines = ""
         for (const byte of text.slice(0, ref.start).bytes()) if (byte == "\n") lines.push("\n")
@@ -291,6 +339,7 @@ export struct Project {
         const script = readScript(own)
         this.graph.modules[id].type = Type.Script
         this.states[id].loaded = true
+        this.states[id].file = ""
         this.accept(id, { found: true, text: own, script }, mut next)
         ids.push(id)
       }
@@ -301,7 +350,7 @@ export struct Project {
   /// The module that `spec` means in the file `from`, or -1 if that cannot be one.
   mut resolve(from: string, spec: string, mut next: i64[]): i64 {
     if (isExternal(spec)) {
-      const id = this.module(spec)
+      const id = this.idOf(spec)
       this.states[id].loaded = true
       this.units[id].form = Form.External
       return id
@@ -314,13 +363,13 @@ export struct Project {
     let path = joined.clone()
     const type = typeOf(joined)
     if (type == Type.Other && !joined.endsWith(".json")) {
-      const found = this.find(joined) ?? this.find(`${joined}.js`) ?? this.find(`${joined}/index.js`)
+      const found = find(this.root, joined) ?? find(this.root, `${joined}.js`) ?? find(this.root, `${joined}/index.js`)
       path = found ?? `${joined}.js`
       if (found != null && path != joined) this.aliases.set(joined.clone(), this.graph.ids.get(path) ?? this.graph.modules.length)
     }
     const old = this.graph.ids.get(path)
     if (old != null) return old
-    const id = this.module(path)
+    const id = this.idOf(path)
     if (typeOf(path) == Type.Other && !path.endsWith(".json")) {
       // Only its address matters.
       this.units[id].form = Form.Url
@@ -338,6 +387,7 @@ export struct Project {
     const importers = this.graph.modules[id].importers.map(x => x)
     for (const importer of importers) {
       this.units[importer].stale = true
+      this.dirty = true
       const script = this.units[importer].script
       if (script.stars.length > 0 || script.exports.some(one => one.request >= 0)) this.spread(importer, mut seen)
     }
@@ -345,6 +395,8 @@ export struct Project {
 
   /// Makes the text for the browser of all that need a new one.
   mut connect() {
+    if (!this.dirty) return
+    this.dirty = false
     if (this.rewired) findCircles(mut this.units)
     this.rewired = false
     const stale: i64[] = []
@@ -364,7 +416,7 @@ export struct Project {
       }
       this.units[id].code = code
       this.units[id].stale = false
-      this.fresh.push(id)
+      if (type != Type.Page && type != Type.Style) this.fresh.push(id)
       if (problem != "") {
         this.unlinked.set(id, `${this.units[id].path}:${problem}`)
         continue
@@ -385,7 +437,9 @@ export struct Project {
     let ids = this.waiting.map(x => x)
     this.waiting.clear()
     if (ids.length == 0 && changed.length == 0 && this.unwatched.length == 0) {
-      for (let id = 0; id < this.states.length; id++) if (this.states[id].loaded || this.states[id].gone) ids.push(id)
+      const count = this.states.length
+      for (let i = 0; i < count && (i < GLANCES || this.deaf); i++) ids.push((this.cursor + i) % count)
+      if (count > 0) this.cursor = (this.cursor + GLANCES) % count
     }
     let around = false
     for (const watch of changed) {
@@ -402,7 +456,8 @@ export struct Project {
     for (let i = 0; i < WATCHES && this.unwatched.length > 0; i++) {
       const id = this.unwatched.pop() ?? 0
       this.watch(id)
-      if (!ids.includes(id)) ids.push(id)
+      // It may have changed since it was read.
+      ids.push(id)
     }
 
     let next: i64[] = []
@@ -422,14 +477,14 @@ export struct Project {
 
   /// Looks at one file. True if only loading the page again can show the change.
   mut look(id: i64, mut next: i64[]): bool {
-    if (this.states[id].file == "") return false
+    if (this.states[id].file == "" || !this.states[id].loaded && !this.states[id].gone) return false
     const info = fileInfo(this.states[id].file)
     if (info == null && this.states[id].gone) {
       if (this.units[id].missing) this.enter(this.states[id].file)
       return false
     }
     const same = info != null && info.size == this.states[id].size && info.modified == this.states[id].modified
-    if (same && !this.states[id].gone && !this.states[id].pending && this.states[id].recheck == 0) return false
+    if (same && !this.states[id].gone && this.states[id].vanished == 0 && this.states[id].recheck == 0) return false
     if (info != null) {
       if (!same && this.deaf) this.states[id].recheck = RECHECKS
       this.states[id].size = info.size
@@ -452,7 +507,7 @@ export struct Project {
     }
     const isOld = !gone && (this.states[id].broken != "" ? this.buffer == this.states[id].broken : this.buffer == this.units[id].text)
     if (isOld) {
-      this.states[id].pending = false
+      this.states[id].vanished = 0
       if (!this.states[id].gone) return false
       // It was away, and came back as it was.
       this.states[id].gone = false
@@ -460,17 +515,12 @@ export struct Project {
       if (this.states[id].broken == "") this.errors.delete(id)
       return false
     }
-    // A file that is gone or empty may be one that an editor is writing, so that has to be seen twice.
-    const settled = !gone && this.buffer.length > 0
-      || this.states[id].pending && this.states[id].nextGone == gone && (gone || this.states[id].next == this.buffer)
-    if (!settled) {
-      this.states[id].pending = true
-      this.states[id].nextGone = gone
-      this.states[id].next = this.buffer.clone()
+    if ((gone || this.buffer.length == 0) && this.states[id].vanished < DOUBTS) {
+      this.states[id].vanished++
       this.waiting.push(id)
       return false
     }
-    this.states[id].pending = false
+    this.states[id].vanished = 0
     if (gone) {
       this.states[id].gone = true
       if (this.graph.modules[id].importers.length == 0 && !this.graph.modules[id].entry) return !this.graph.dropped(id)
@@ -503,20 +553,15 @@ export struct Project {
 
   /// Whether the folder of a file is really below the root. From the first time on, it is watched.
   mut enter(file: string): bool {
-    let slash = file.length - 1
-    while (file[slash] != "/") slash--
-    const folder = file.slice(0, slash)
+    const folder = folderOf(file)
     const known = this.folders.get(folder)
     if (known != null) return known >= 0
     const real = realOf(folder)
     if (real == null) {
       // There is no such folder yet. The closest one that exists hears of it.
-      let above = slash
-      while (above > this.root.length && fileInfo(file.slice(0, above)) == null) {
-        above--
-        while (file[above] != "/") above--
-      }
-      this.watcher.addFolder(file.slice(0, above))
+      let above = folderOf(folder).clone()
+      while (above != "." && fileInfo(above) == null) above = folderOf(above).clone()
+      this.watcher.addFolder(above)
       return true
     }
     if (real != this.root && !isBelow(this.root, real)) {
@@ -533,63 +578,45 @@ export struct Project {
 
   url(id: i64): string { return urlOf(this.graph.modules[id].path, this.graph.modules[id].version) }
 
-  /// A page with one script in the place of its module scripts.
-  page(id: i64): string {
-    const text = this.units[id].text
-    let out = ""
-    let done = 0
-    const bundle = `${PAGE}${urlOf(this.units[id].path, 0)}.js`
-    let placed = false
-    for (const ref of scanPage(text)) {
-      if (ref.part == Part.Style || ref.part == Part.Script && isExternal(ref.spec)) continue
-      out.push(text.slice(done, ref.start))
-      if (ref.part == Part.Script) out.push(placed ? "data:text/javascript," : bundle)
-      else if (!placed) out += `import "${bundle}"`
-      placed = true
-      done = ref.end
-    }
-    out.push(text.slice(done, text.length))
-    if (placed) return out
-    // Without a script, it still has to hear of changes.
-    const head = out.indexOf("<head>")
-    const at = head != null ? head + 6 : out.startsWith("<!") ? (out.indexOf(">") ?? -1) + 1 : 0
-    return `${out.slice(0, at)}<script type="module" src="/@amybuild/client.js"></script>${out.slice(at, out.length)}`
-  }
-
-  /// The modules of each script of a page, in the order in which they run, and behind them those for `import()`.
-  orders(id: i64): i64[][] {
+  /// The modules of each script of a page, so that each stands behind all that it needs. Then those for `import()`.
+  orders(id: i64): Order[] {
     let seen: bool[] = this.units.map(_ => false)
-    const orders: i64[][] = []
+    const orders: Order[] = []
     const all: i64[] = []
     for (const entry of this.units[id].deps) {
-      let order: i64[] = []
+      let order: Order = {}
       this.walk(entry, mut seen, mut order)
       // Also if another script has it already, since that one may have failed before.
-      if (order.length == 0) order.push(entry)
-      for (const one of order) all.push(one)
+      if (order.starts.length == 0) order.starts.push(entry)
+      for (const one of order.ids) all.push(one)
       orders.push(order)
     }
-    let later: i64[] = []
+    let later: Order = {}
     for (let i = 0; i < all.length; i++) {
-      const count = later.length
+      const count = later.ids.length
       for (const target of this.units[all[i]].targets) this.walk(target, mut seen, mut later)
-      for (let j = count; j < later.length; j++) all.push(later[j])
+      for (let j = count; j < later.ids.length; j++) all.push(later.ids[j])
     }
+    later.starts.clear()
     orders.push(later)
     return orders
   }
 
   /// `id` behind all that it needs. Without calling itself, because a chain can be as long as the project.
-  walk(id: i64, mut seen: bool[], mut order: i64[]) {
+  walk(id: i64, mut seen: bool[], mut order: Order) {
     if (seen[id]) return
     const path = [id]
     const next = [0]
     seen[id] = true
+    // Where in `path` the first module stands that is in a circle.
+    let circle = this.units[id].cyclic ? 0 : -1
     while (path.length > 0) {
       const top = path.length - 1
       const deps = this.units[path[top]].deps
       if (next[top] == deps.length) {
-        order.push(path[top])
+        order.ids.push(path[top])
+        if (circle < 0 || circle == top) order.starts.push(path[top])
+        if (circle == top) circle = -1
         path.pop()
         next.pop()
         continue
@@ -598,6 +625,7 @@ export struct Project {
       next[top]++
       if (seen[to]) continue
       seen[to] = true
+      if (circle < 0 && this.units[to].cyclic) circle = path.length
       path.push(to)
       next.push(0)
     }
@@ -608,14 +636,14 @@ export struct Project {
     const start = `const __at="${this.at()}";${client}`
     let out = start.clone()
     for (const order of orders) {
-      for (const one of order) {
+      for (const one of order.ids) {
         out.push(this.units[one].code.text)
         if (this.units[one].form == Form.None || this.unlinked.has(one)) this.states[one].failed = true
       }
     }
     if (this.unlinked.has(id)) this.states[id].failed = true
     out.push("__go([")
-    for (let i = 0; i + 1 < orders.length; i++) out += `[${orders[i].join()}],`
+    for (let i = 0; i + 1 < orders.length; i++) out += `[${orders[i].starts.join()}],`
     out += `])\n//# sourceMappingURL=${PAGE}${urlOf(this.units[id].path, 0)}.js.map\n`
     return out
   }
@@ -627,7 +655,7 @@ export struct Project {
     for (const byte of client.bytes()) if (byte == "\n") line++
     let sections = ""
     for (const order of this.orders(id)) {
-      for (const one of order) {
+      for (const one of order.ids) {
         const code = this.units[one].code
         if (this.units[one].form == Form.Script && code.start > 0) {
           let mappings = "AAAA"
@@ -702,20 +730,57 @@ export struct Project {
     out.push(text.slice(done, text.length))
     return out
   }
+}
 
-  /// `path`, if it is a file that is really below the root.
-  find(path: string): string | null {
-    const file = `${this.root}${path}`
-    const real = realOf(file)
-    if (real == null || !isBelow(this.root, real) || isFolder(file)) return null
-    return path.clone()
+/// The answer for a page. It needs only that file, so a browser gets it while all others are still being read. `null` if the
+/// request is for something else.
+export function openPage(root: string, request: string): Page | null {
+  const path = joinPath("/", request)
+  if (path == null || path.includes("/.") || request.startsWith("/@amybuild/")) return null
+  const found = find(root, path) ?? find(root, path == "/" ? "/index.html" : `${path}/index.html`)
+  if (found == null || typeOf(found) != Type.Page) return null
+  let text = ""
+  if (!readInto(found.slice(1, found.length), mut text)) return null
+  return { body: pageWith(found, text), type: mime(found), path: found }
+}
+
+/// A page with one script in the place of its module scripts.
+function pageWith(path: string, text: string): string {
+  let out = ""
+  let done = 0
+  const bundle = `${PAGE}${urlOf(path, 0)}.js`
+  let placed = false
+  for (const ref of scanPage(text)) {
+    if (ref.part == Part.Style || ref.part == Part.Script && isExternal(ref.spec)) continue
+    out.push(text.slice(done, ref.start))
+    if (ref.part == Part.Script) out.push(placed ? "data:text/javascript," : bundle)
+    else if (!placed) out += `import "${bundle}"`
+    placed = true
+    done = ref.end
   }
+  out.push(text.slice(done, text.length))
+  if (placed) return out
+  // Without a script, it still has to hear of changes.
+  const head = out.indexOf("<head>")
+  const at = head != null ? head + 6 : out.startsWith("<!") ? (out.indexOf(">") ?? -1) + 1 : 0
+  return `${out.slice(0, at)}<script type="module" src="/@amybuild/client.js"></script>${out.slice(at, out.length)}`
+}
+
+/// `path`, if it is a file that is really below the root.
+function find(root: string, path: string): string | null {
+  const file = path.slice(1, path.length)
+  const real = file == "" ? null : realOf(file)
+  if (real == null || !isBelow(root, real) || isFolder(file)) return null
+  return path.clone()
 }
 
 /// A project of the files below `folder`, which has to exist.
 export function openProject(folder: string): Project throws {
   const root = realOf(folder)
   if (root == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
+  const name = `${root}\0`
+  const bytes = name.bytes()
+  unsafe { if (chdir(__address(bytes[0])) != 0) throw new Error(`cannot enter ${root}`) }
   return {
     root, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
     watches: new Map(), folders: new Map(),
@@ -739,6 +804,13 @@ function load(root: string, job: Job): Loaded {
   loaded.modified = info.modified
   if (job.type == Type.Script) loaded.script = readScript(loaded.text)
   return loaded
+}
+
+/// The folder that a path from the root is in, or `.` for the root itself.
+function folderOf(file: string): ref string {
+  let slash = file.length - 1
+  while (slash > 0 && file[slash] != "/") slash--
+  return slash > 0 ? file.slice(0, slash) : "."
 }
 
 function isLink(path: string): bool {

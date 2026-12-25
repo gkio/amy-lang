@@ -49,6 +49,8 @@ function need(id) {
     }
     if (kind & 2) {
       const job = slowly(id, deps, make, meta, circle)
+      /* Whoever needs it hears of the error. */
+      job.catch(() => {})
       /* In a circle, waiting for each other would never end. */
       if (!circle) ran[id] = job
       return job
@@ -64,7 +66,9 @@ function need(id) {
 
 async function slowly(id, deps, make, meta, circle) {
   try {
-    for (const dep of deps) await need(dep)
+    /* All start, in their order, before any of them is waited for. */
+    const jobs = deps.map(need).filter(Boolean)
+    if (jobs.length > 0) await Promise.all(jobs)
     if (circle) await circle.next()
     else made[id] = await make(made, meta)
     ran[id] = 1
@@ -75,15 +79,28 @@ async function slowly(id, deps, make, meta, circle) {
 }
 
 /* The modules of each script of the page, in the order in which they run. */
-async function go(scripts) {
+function go(scripts) {
   for (const order of scripts) {
     try {
-      for (const id of order) {
-        const job = need(id)
-        if (job) await job
-      }
+      let job
+      for (const id of order) job = need(id)
+      job?.catch(reportError)
     } catch (error) { reportError(error) }
   }
+}
+
+/* "import()" of a name that is only known now. The server has to say which module that is, and what it needs. */
+const known = new Map()
+async function loadAt(url, options) {
+  if (url.origin !== location.origin) return import(url.href, options)
+  if (!known.has(url.pathname)) {
+    const answer = await fetch('/@amybuild/module' + url.pathname)
+    if (!answer.ok) return import(url.href, options)
+    const { id, code } = await answer.json()
+    take(code, [])
+    known.set(url.pathname, id)
+  }
+  return made.load(known.get(url.pathname))
 }
 
 function metaOf(id, path) {
@@ -93,7 +110,7 @@ function metaOf(id, path) {
   return {
     url,
     resolve: (name) => new URL(name, url).href,
-    load: (name, options) => import(new URL(name, url).href, options),
+    load: (name, options) => loadAt(new URL(name, url), options),
     hot: {
       data,
       accept(deps, callback) {
@@ -152,11 +169,15 @@ function widen(id) {
   }
 }
 
-async function update({ updates, disposed, code }) {
+function take(code, disposed) {
   for (const { id, path, text } of code) {
     (0, eval)('"use strict";(__d)=>{' + text + '}\\n//# sourceURL=' + location.origin + path)(defs)
     if (ran[id] === 1 && !disposed.includes(id)) widen(id)
   }
+}
+
+async function update({ updates, disposed, code }) {
+  take(code, disposed)
   if (!disposed.some((id) => ran[id] !== undefined)) return
   /* Without somebody who takes it, the old page is all there is. */
   const jobs = updates.map(({ boundary, id }) => {

@@ -2,17 +2,17 @@
 //! project, so that nobody sees it half changed. Threads, not light tasks: the parser needs the stack.
 
 import { Channel, Sender } from "channels"
+import { exists } from "fs"
 import { Mutex } from "shared"
 import { Socket, listen } from "net"
 import { Group } from "tasks"
 import { Change } from "./graph"
-import { Project } from "./project"
+import { Project, Text, openPage } from "./project"
 import { urlOf } from "./url"
 import { acceptKey, textFrame } from "./websocket"
 
 /// What `client.amy` understands.
 struct Update { boundary: i64, id: i64 }
-struct Text { id: i64, path: string, text: string }
 struct Message {
   type: string
   message: string = ""
@@ -26,7 +26,7 @@ struct Message {
 
 /// How long to wait, in milliseconds, for the system to say that a file changed. Looking anyway covers what it does not
 /// tell, and often if it refused to watch something.
-const PATIENCE = 5000
+const PATIENCE = 1000
 const DEAF_PATIENCE = 5
 
 /// The project, and the pages that want to hear about it.
@@ -74,8 +74,7 @@ function announce(mut project: Project, change: Change, mut clients: Sender<stri
     print(`update ${project.graph.modules[update.path].path}`)
     updates.push({ boundary: update.boundary, id: update.path })
   }
-  const code: Text[] = []
-  for (const id of project.fresh) code.push({ id, path: urlOf(project.units[id].path, 0), text: project.units[id].code.text.clone() })
+  const code = project.texts(project.fresh.map(x => x))
   project.fresh.clear()
   send(mut clients, { type: "update", updates, disposed: change.replaced.map(x => x), code })
 }
@@ -90,7 +89,7 @@ function send(mut clients: Sender<string>[], message: Message) {
   }
 }
 
-struct Connection { socket: Socket, port: i64 }
+struct Connection { socket: Socket, port: i64, root: string }
 
 /// The value of a header of a request, or an empty text.
 function header(head: string, name: string): ref string {
@@ -154,8 +153,10 @@ function talk(mut connection: Connection, hub: Mutex<Hub>) throws {
       try listenFor(mut connection, hub, key, target.slice(18, target.length))
       return
     }
-    const page = hub.use(state => state.project.get(target))
+    const page = openPage(connection.root, target) ?? hub.use(state => state.project.get(target))
     try answer(mut connection.socket, page.status == 200 ? "200 OK" : "404 Not Found", page.type, page.body, method == "HEAD")
+    // From now on, changes of it matter.
+    if (page.path != "") hub.use(state => { state.project.prepare(page.path) })
     request = request.slice(end + 4, request.length).clone()
   }
 }
@@ -180,7 +181,8 @@ function serveOne(own connection: Connection, hub: Mutex<Hub>) {
 
 export function serve(own project: Project, port: i64) throws {
   let ear = try listen(port)
-  print(`amybuild serves ${project.root} at http://localhost:${ear.port}`)
+  const root = project.root.clone()
+  print(`amybuild serves ${root} at http://localhost:${ear.port}`)
   const hub = new Mutex({ project } as Hub)
   const group = new Group()
   const signal = hub.use(state => state.project.watcher.signal())
@@ -188,7 +190,7 @@ export function serve(own project: Project, port: i64) throws {
     let wait = 0
     let changed: i64[] = []
     // Before anybody asks.
-    hub.use(state => { if (state.project.find("/index.html") != null) state.project.prepare("/index.html") })
+    hub.use(state => { if (exists("index.html")) state.project.prepare("/index.html") })
     while (true) {
       signal.wait(wait, mut changed)
       wait = hub.use(state => {
@@ -199,6 +201,6 @@ export function serve(own project: Project, port: i64) throws {
   })
   while (true) {
     const socket = try ear.accept()
-    group.thread(connection => serveOne(connection, hub), { socket, port: ear.port } as Connection)
+    group.thread(connection => serveOne(connection, hub), { socket, port: ear.port, root: root.clone() } as Connection)
   }
 }
