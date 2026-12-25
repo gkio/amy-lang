@@ -1,0 +1,616 @@
+//! An open file: its text, the cursors in it, and what can be undone. Knows nothing about the screen.
+import { LONGEST, after, atColumn, before, columnOf, isSpace, isWord } from "./letters"
+import { Buffer } from "./buffer"
+import { exists, remove } from "fs"
+import { systemError } from "system"
+
+/// What is chosen lies between `from`, where it began, and `to`, where the cursor is. `goal` is the column that going up and
+/// down tries to reach.
+export struct Cursor { from: i64, to: i64, goal: i64 = -1 }
+extend Cursor {
+  start(): i64 { return this.from < this.to ? this.from : this.to }
+  end(): i64 { return this.from < this.to ? this.to : this.from }
+}
+/// Puts `added` in the place of what is between `from` and `to`.
+export struct Change { from: i64, to: i64, added: string }
+/// What brings an older state back. Things typed in one go are several rounds of one step.
+struct Step { rounds: Change[][], cursors: Cursor[], kind: Kind, stamp: i64 }
+export enum Kind { Other, Type, Erase }
+export enum Move { Letter, Word, Line, Up, Down, All }
+
+export struct Document {
+  path: string
+  text: Buffer
+  cursors: Cursor[]
+  /// What one step of an indent is here.
+  unit: string
+  /// The first line that is different since somebody set this back.
+  changed: i64 = 0
+  /// Counts the changes, so that others know when to look again.
+  version: i64 = 0
+  _undos: Step[] = []
+  _redos: Step[] = []
+  _stamp: i64 = 0
+  _saved: i64 = 0
+  _going: bool = false
+
+  static new(path: string, text: string): Document { return whole(path, new Buffer(text)) }
+  static open(path: string): Document throws { return whole(path, try Buffer.open(path)) }
+
+  whole(): string { let out = ""; this.text.each(piece => { out += piece }); return out }
+
+  isDirty(): bool { return this._state() != this._saved }
+  /// What is in the file is not known to be the same any more.
+  mut touch() { this._saved = -1 }
+  _now(): Cursor[] { return this.cursors.map(c => c) }
+  _state(): i64 { return this._undos.length == 0 ? 0 : this._undos[this._undos.length - 1].stamp }
+
+  mut save() throws {
+    try writeWhole(this.path, this.text)
+    this._saved = this._state()
+    this._going = false
+  }
+
+  // ---- changes ----
+
+  /// Everything that changes the text goes through here. The changes are in order and do not overlap, and count from the
+  /// text as it was before all of them. Returns what takes them back.
+  mut _apply(changes: Change[]): Change[] {
+    let back: Change[] = Array.withRoom(changes.length)
+    if (changes.length == 0) return back
+    this.version += 1
+    const line = this.text.lineOf(changes[0].from)
+    if (line < this.changed) this.changed = line
+    let shift = 0
+    // Each change copies one piece of the text. With many of them it is less work to write all of it once.
+    const whole = changes.length > 400
+    let all = ""
+    let at = 0
+    for (const change of changes) {
+      const from = change.from + shift
+      back.push({ from, to: from + change.added.length, added: this.text.slice(whole ? change.from : from, whole ? change.to : change.to + shift) })
+      if (whole) { all += this.text.slice(at, change.from); all += change.added; at = change.to }
+      else this.text.replace(from, change.to + shift, change.added)
+      shift += change.added.length - (change.to - change.from)
+    }
+    if (whole) {
+      all += this.text.slice(at, this.text.length)
+      const crlf = this.text.crlf
+      this.text = new Buffer(all)
+      this.text.crlf = crlf
+    }
+    return back
+  }
+
+  /// Changes the text and remembers how to undo it. Leaves the cursors to the caller.
+  mut _change(changes: Change[], kind: Kind) {
+    if (changes.length == 0) return
+    const cursors = this._now()
+    let back = this._apply(changes)
+    this._redos.clear()
+    this._stamp += 1
+    const last = this._undos.length - 1
+    // A word that is typed is undone as a whole.
+    const goes = this._going && kind != Kind.Other && last >= 0 && this._undos[last].kind == kind && this._state() != this._saved && !(changes[0].added.length > 0 && isSpace(changes[0].added[0]))
+    this._going = true
+    if (!goes) { this._undos.push({ rounds: [back], cursors, kind, stamp: this._stamp }); return }
+    mut step = this._undos[last]
+    step.stamp = this._stamp
+    mut round = step.rounds[step.rounds.length - 1]
+    if (round.length == 1 && back.length == 1 && back[0].added == "" && back[0].from == round[0].to) round[0].to = back[0].to
+    else step.rounds.push(back)
+  }
+
+  mut undo(): bool { return this._travel(true) }
+  mut redo(): bool { return this._travel(false) }
+  mut _travel(back: bool): bool {
+    const step = back ? this._undos.pop() : this._redos.pop()
+    if (step == null) return false
+    let rounds: Change[][] = []
+    for (let i = step.rounds.length - 1; i >= 0; i--) rounds.push(this._apply(step.rounds[i]))
+    const other: Step = { rounds, cursors: this._now(), kind: Kind.Other, stamp: step.stamp }
+    if (back) this._redos.push(other)
+    else this._undos.push(other)
+    this.cursors = step.cursors.map(c => c)
+    this._going = false
+    return true
+  }
+
+  /// Puts a text in the place of every selection, and the cursors after it. `replaces` are bytes before each cursor.
+  mut write(added: string, replaces: i64 = 0) { this._each(added, "", replaces, Kind.Type) }
+
+  mut _each(added: string, behind: string, replaces: i64, kind: Kind) {
+    let changes: Change[] = []
+    let cursors: Cursor[] = []
+    let shift = 0
+    for (const c of this.cursors) {
+      const from = c.from == c.to ? c.from - replaces : c.start()
+      changes.push({ from, to: c.end(), added: added + behind })
+      const to = from + shift + added.length
+      cursors.push({ from: to, to })
+      shift += added.length + behind.length - (c.end() - from)
+    }
+    this._change(changes, kind)
+    this.cursors = cursors
+  }
+
+  /// One text for each cursor, as after copying with several of them.
+  mut paste(text: string) {
+    const parts = text.split("\n")
+    this._going = false
+    if (this.cursors.length < 2 || parts.length != this.cursors.length) { this._each(text, "", 0, Kind.Other); return }
+    let i = 0
+    let cursors: Cursor[] = []
+    let shift = 0
+    const changes = this.cursors.map(c => {
+      const added = parts[i].clone()
+      i += 1
+      const to = c.start() + shift + added.length
+      cursors.push({ from: to, to })
+      shift += added.length - (c.end() - c.start())
+      return { from: c.start(), to: c.end(), added } as Change
+    })
+    this._change(changes, Kind.Other)
+    this.cursors = cursors
+  }
+
+  /// Types a letter as a programmer means it: brackets come in pairs, and a closing one that is there already is only passed.
+  mut type(letter: string, replaces: i64 = 0) {
+    if (letter.length != 1 || replaces > 0) { this.write(letter, replaces); return }
+    const pair = "([{\"'`".indexOf(letter)
+    const plain = this.cursors.every(c => c.from == c.to)
+    if (plain && ")]}\"'`".includes(letter) && this._all(letter[0], 0)) { this.move(Move.Letter, true, false); this._going = true; return }
+    if (pair == null) { this.write(letter); return }
+    const close = ")]}\"'`".slice(pair, pair + 1)
+    if (!plain) { this._wrap(letter, close); return }
+    let fits = true
+    for (const c of this.cursors) {
+      const next = this.text.byte(c.to)
+      if (next != 0 && !isSpace(next) && !")]},;".bytes().includes(next)) fits = false
+      if (pair > 2 && c.to > 0 && (isWord(this.text.byte(c.to - 1)) || this.text.byte(c.to - 1) == letter[0])) fits = false
+    }
+    if (fits) this._each(letter, close, 0, Kind.Type)
+    else this.write(letter)
+  }
+
+  mut _all(byte: u8, by: i64): bool {
+    for (const c of this.cursors) if (this.text.byte(c.to + by) != byte) return false
+    return true
+  }
+
+  mut _wrap(open: string, close: string) {
+    let changes: Change[] = []
+    let cursors: Cursor[] = []
+    let shift = 0
+    for (const c of this.cursors) {
+      changes.push({ from: c.start(), to: c.start(), added: open.clone() })
+      changes.push({ from: c.end(), to: c.end(), added: close.clone() })
+      shift += 1
+      cursors.push({ from: c.from + shift, to: c.to + shift })
+      shift += 1
+    }
+    this._change(changes, Kind.Other)
+    this.cursors = cursors
+  }
+
+  /// A new line begins where the one before does, and one step further after an opening bracket.
+  mut breakLine() {
+    let changes: Change[] = []
+    let cursors: Cursor[] = []
+    let shift = 0
+    for (const c of this._now()) {
+      const start = this.text.lineStart(this.text.lineOf(c.start()))
+      const line = this.text.slice(start, c.start())
+      const indent = indentOf(line)
+      const last = line.length > 0 ? line[line.length - 1] : 0 as u8
+      const opens = last == "{" || last == "(" || last == "[" || last == ":"
+      const added = `\n${indent}${opens ? this.unit : ""}`
+      const next = this.text.byte(c.end())
+      const between = opens && (next == "}" || next == ")" || next == "]")
+      const all = between ? `${added}\n${indent}` : added
+      const to = c.start() + shift + added.length
+      cursors.push({ from: to, to })
+      shift += all.length - (c.end() - c.start())
+      changes.push({ from: c.start(), to: c.end(), added: all })
+    }
+    this._change(changes, Kind.Other)
+    this.cursors = cursors
+  }
+
+  /// Takes away what is chosen, or what a step in that direction goes over.
+  mut erase(how: Move, on: bool) {
+    let changes: Change[] = []
+    for (const c of this._now()) {
+      let [from, to] = [c.start(), c.end()]
+      if (from == to) {
+        const other = this._target(c.to, how, on)
+        if (on) to = other
+        else {
+          from = other
+          // Both brackets of an empty pair go, and in front of a line a whole step of its indent.
+          if (how == Move.Letter && to - from == 1 && isPair(this.text.byte(from), this.text.byte(to))) to += 1
+          else if (how == Move.Letter && this.text.byte(from) == " ") from = this._outer(to)
+        }
+      }
+      const last = changes.length - 1
+      if (last >= 0 && from < changes[last].to) from = changes[last].to
+      changes.push({ from, to, added: "" })
+    }
+    if (changes.every(c => c.from == c.to)) return
+    this._change(changes, Kind.Erase)
+    let shift = 0
+    this.cursors = changes.map(c => { const at = c.from - shift; shift += c.to - c.from; return { from: at, to: at } as Cursor })
+    this._merge()
+  }
+
+  mut _outer(at: i64): i64 {
+    const start = this.text.lineStart(this.text.lineOf(at))
+    const line = this.text.slice(start, at)
+    if (indentOf(line).length != line.length || line.includes("\t")) return at - 1
+    const unit = this.unit.length
+    return start + (line.length - 1) / unit * unit
+  }
+
+  // ---- whole lines ----
+
+  /// The lines with a cursor or something chosen in them, as ranges that do not touch: first and last line.
+  mut _ranges(): [i64, i64][] {
+    let ranges: [i64, i64][] = []
+    for (const c of this.cursors) {
+      const first = this.text.lineOf(c.start())
+      let last = this.text.lineOf(c.end())
+      if (last > first && this.text.lineStart(last) == c.end()) last -= 1
+      const [before, at] = [ranges.length > 0 ? ranges[ranges.length - 1][1] : -2, ranges.length - 1]
+      if (first <= before + 1) ranges[at][1] = last > before ? last : before
+      else ranges.push([first, last])
+    }
+    return ranges
+  }
+
+  /// Changes the front of every chosen line. `change` gets the line and says how much of it to replace by what.
+  mut _fronts(change: (line: string) => [i64, i64, string]) {
+    let changes: Change[] = []
+    for (const [first, last] of this._ranges()) {
+      for (let n = first; n <= last; n++) {
+        const start = this.text.lineStart(n)
+        const [from, to, added] = change(this.text.slice(start, this.text.lineEnd(start)))
+        if (from != to || added != "") changes.push({ from: start + from, to: start + to, added: added.clone() })
+      }
+    }
+    if (changes.length == 0) return
+    const sums = sumsOf(changes)
+    const moved = this.cursors.map(c => { return { from: shifted(changes, sums, c.from), to: shifted(changes, sums, c.to) } as Cursor })
+    this._change(changes, Kind.Other)
+    this.cursors = moved
+  }
+
+  mut indent(on: bool) {
+    const unit = this.unit
+    if (on) this._fronts(line => [0, 0, line == "" ? "" : unit])
+    else this._fronts(line => [0, line.startsWith("\t") ? 1 : least(indentOf(line).length, unit.length), ""])
+  }
+
+  mut comment(sign: string) {
+    let all = true
+    for (const [first, last] of this._ranges()) for (let n = first; n <= last; n++) {
+      const start = this.text.lineStart(n)
+      const line = this.text.slice(start, this.text.lineEnd(start)).trim()
+      if (line != "" && !line.startsWith(sign)) all = false
+    }
+    this._fronts(line => {
+      const at = indentOf(line).length
+      if (at == line.length) return [0, 0, ""]
+      if (!all) return [at, at, sign + " "]
+      const end = at + sign.length
+      return [at, end < line.length && line[end] == " " ? end + 1 : end, ""]
+    })
+  }
+
+  /// Moves the chosen lines over the one above or below, and the cursors with them.
+  mut carry(down: bool) {
+    const ranges = this._ranges()
+    if (down ? ranges[ranges.length - 1][1] + 1 >= this.text.lines : ranges[0][0] == 0) return
+    let changes: Change[] = []
+    let cursors: Cursor[] = []
+    let next = 0
+    for (const [first, last] of ranges) {
+      const [from, to] = [this.text.lineStart(first), this.text.lineEnd(this.text.lineStart(last))]
+      const other = this.text.lineStart(down ? last + 1 : first - 1)
+      const line = this.text.slice(other, this.text.lineEnd(other))
+      const part = this.text.slice(from, to)
+      changes.push(down ? { from, to: other + line.length, added: `${line}\n${part}` } : { from: other, to, added: `${part}\n${line}` })
+      const by = down ? line.length + 1 : -line.length - 1
+      while (next < this.cursors.length && this.cursors[next].start() <= to) {
+        const c = this.cursors[next]
+        cursors.push({ from: least(c.from, to) + by, to: least(c.to, to) + by })
+        next += 1
+      }
+    }
+    this._change(changes, Kind.Other)
+    this.cursors = cursors
+  }
+
+  /// Writes the chosen lines once more, below. What is chosen inside of a line is doubled there.
+  mut double() {
+    let changes: Change[] = []
+    let shift = 0
+    let cursors: Cursor[] = []
+    for (const c of this.cursors) {
+      const start = this.text.lineStart(this.text.lineOf(c.to))
+      const added = c.from != c.to ? this.text.slice(c.start(), c.end()) : `${this.text.slice(start, this.text.lineEnd(start))}\n`
+      const at = c.from != c.to ? c.end() : start
+      changes.push({ from: at, to: at, added: added.clone() })
+      shift += added.length
+      cursors.push({ from: c.from + shift, to: c.to + shift })
+    }
+    this._change(changes, Kind.Other)
+    this.cursors = cursors
+  }
+
+  mut dropLines() {
+    let changes: Change[] = []
+    for (const [first, last] of this._ranges()) {
+      let from = this.text.lineStart(first)
+      const to = this.text.lineStart(last + 1)
+      // The last line takes the break before it along.
+      if (to == this.text.length && last + 1 >= this.text.lines && from > 0) from -= 1
+      changes.push({ from, to, added: "" })
+    }
+    this._change(changes, Kind.Other)
+    let shift = 0
+    this.cursors = changes.map(c => { const at = c.from - shift; shift += c.to - c.from; return { from: at, to: at } as Cursor })
+    this._merge()
+  }
+
+  // ---- cursors ----
+
+  mut _target(at: i64, how: Move, on: bool): i64 {
+    if (how == Move.All) return on ? this.text.length : 0
+    const line = this.text.lineOf(at)
+    const start = this.text.lineStart(line)
+    const end = this.text.lineEnd(at)
+    if (how == Move.Line) {
+      if (on) return end
+      // First to the first letter, then to the very start.
+      const first = start + indentOf(this.text.slice(start, end)).length
+      return at > first || at == start ? first : start
+    }
+    if (on && at >= end) return least(end + 1, this.text.length)
+    if (!on && at <= start) return at > 0 ? at - 1 : 0
+    // A long way from its start, the part around the cursor is enough of a line.
+    const from = at - start > 400 ? this._letter(at - 400) : start
+    const text = this.text.slice(from, least(end, at + 400))
+    let to = at - from
+    if (how == Move.Letter) return from + (on ? after(text, to) : before(text, to))
+    if (on) {
+      while (to < text.length && isSpace(text[to])) to += 1
+      const word = to < text.length && isWord(text[to])
+      while (to < text.length && !isSpace(text[to]) && isWord(text[to]) == word) to += 1
+    } else {
+      while (to > 0 && isSpace(text[to - 1])) to -= 1
+      const word = to > 0 && isWord(text[to - 1])
+      while (to > 0 && !isSpace(text[to - 1]) && isWord(text[to - 1]) == word) to -= 1
+    }
+    return from + to
+  }
+  mut _letter(at: i64): i64 { let from = at; while ((this.text.byte(from) & 0xc0) == 0x80) from -= 1; return from }
+
+  mut _climb(c: Cursor, by: i64): Cursor {
+    const from = by < 0 ? c.start() : c.end()
+    const line = this.text.lineOf(from)
+    const start = this.text.lineStart(line)
+    const goal = c.goal >= 0 ? c.goal : from - start > LONGEST ? from - start : columnOf(this.text.slice(start, from), from - start)
+    if (line + by < 0) return { from: c.from, to: 0, goal }
+    if (line + by >= this.text.lines) return { from: c.from, to: this.text.length, goal }
+    const other = this.text.lineStart(line + by)
+    const end = this.text.lineEnd(other)
+    if (end - other > LONGEST) return { from: c.from, to: this._letter(least(other + goal, end)), goal }
+    return { from: c.from, to: other + atColumn(this.text.slice(other, end), goal as f64), goal }
+  }
+
+  /// `keep` goes on choosing. `by` is how many lines to go up or down.
+  mut move(how: Move, on: bool, keep: bool, by: i64 = 1) {
+    this._going = false
+    for (let i = 0; i < this.cursors.length; i++) {
+      const c = this.cursors[i]
+      if (how == Move.Up || how == Move.Down) {
+        const next = this._climb(keep ? { from: c.to, to: c.to, goal: c.goal } : c, how == Move.Up ? -by : by)
+        this.cursors[i] = { from: keep ? c.from : next.to, to: next.to, goal: next.goal }
+        continue
+      }
+      // Without shift, a step to the side only leaves what is chosen.
+      const to = how == Move.Letter && c.from != c.to && !keep ? (on ? c.end() : c.start()) : this._target(c.to, how, on)
+      this.cursors[i] = { from: keep ? c.from : to, to }
+    }
+    this._merge()
+  }
+
+  /// Sorts the cursors, and makes one of those that meet.
+  mut _merge() {
+    if (this.cursors.length < 2) return
+    this.cursors.sort((a, b) => a.start() != b.start() ? a.start() - b.start() : a.end() - b.end())
+    let merged: Cursor[] = [this.cursors[0]]
+    for (const c of this.cursors.slice(1, this.cursors.length)) {
+      const last = merged[merged.length - 1]
+      if (c.start() > last.end() || c.start() == last.end() && c.from != c.to && last.from != last.to) { merged.push(c); continue }
+      const end = c.end() > last.end() ? c.end() : last.end()
+      merged[merged.length - 1] = last.to < last.from || c.to < c.from ? { from: end, to: last.start() } : { from: last.start(), to: end }
+    }
+    this.cursors = merged
+  }
+
+  mut choose(from: i64, to: i64) { this._going = false; this.cursors = [{ from, to }] }
+  /// One more, next to those that are there.
+  mut add(from: i64, to: i64) { this._going = false; this.cursors.push({ from, to }); this._merge() }
+  /// Only the first cursor stays, and then only its place.
+  mut calm() {
+    const c = this.cursors[0]
+    this.choose(this.cursors.length > 1 ? c.from : c.to, c.to)
+  }
+
+  mut addLine(down: bool) {
+    const c = down ? this.cursors[this.cursors.length - 1] : this.cursors[0]
+    const next = this._climb({ from: c.to, to: c.to, goal: c.goal }, down ? 1 : -1)
+    this.cursors.push({ from: next.to, to: next.to, goal: next.goal })
+    this._merge()
+  }
+
+  mut word(at: i64): Cursor {
+    const start = this.text.lineStart(this.text.lineOf(at))
+    const line = this.text.slice(start, this.text.lineEnd(at))
+    const kind = (i: i64): i64 => isWord(line[i]) ? 2 : isSpace(line[i]) ? 0 : 1
+    if (line == "") return { from: at, to: at }
+    let from = at - start
+    if (from == line.length || from > 0 && kind(from) < kind(from - 1)) from -= 1
+    let to = from
+    const own = kind(from)
+    while (from > 0 && kind(from - 1) == own) from -= 1
+    while (to < line.length && kind(to) == own) to += 1
+    return { from: start + from, to: start + to }
+  }
+
+  mut lineAt(at: i64): Cursor {
+    const line = this.text.lineOf(at)
+    return { from: this.text.lineStart(line), to: this.text.lineStart(line + 1) }
+  }
+
+  mut chooseLines() {
+    this.cursors = this._now().map(c => { return { from: this.lineAt(c.start()).from, to: this.lineAt(c.end()).to } as Cursor })
+    this._merge()
+  }
+
+  /// A cursor at the end of each chosen line.
+  mut splitLines() {
+    let cursors: Cursor[] = []
+    for (const [first, last] of this._ranges()) for (let n = first; n <= last; n++) {
+      const end = this.text.lineEnd(this.text.lineStart(n))
+      cursors.push({ from: end, to: end })
+    }
+    this.cursors = cursors
+  }
+
+  /// The word under the cursor, and after that the next place with the same.
+  mut chooseNext() {
+    const last = this.cursors[this.cursors.length - 1]
+    if (last.from == last.to) { this.cursors = this._now().map(c => this.word(c.to)); this._merge(); return }
+    const words = this.text.slice(last.start(), last.end())
+    let at = this.text.search(words, last.end(), true)
+    if (at < 0) at = this.text.search(words, 0, true)
+    if (at >= 0) this.add(at, at + words.length)
+  }
+
+  mut chooseEvery(words: string, exact: bool) {
+    let cursors: Cursor[] = []
+    for (let at = this.text.search(words, 0, exact); at >= 0; at = this.text.search(words, at + words.length, exact)) cursors.push({ from: at, to: at + words.length })
+    if (cursors.length > 0) this.cursors = cursors
+  }
+
+  mut replaceEvery(words: string, other: string, exact: bool): i64 {
+    let changes: Change[] = []
+    for (let at = this.text.search(words, 0, exact); at >= 0; at = this.text.search(words, at + words.length, exact)) changes.push({ from: at, to: at + words.length, added: other.clone() })
+    const sums = sumsOf(changes)
+    const moved = this.cursors.map(c => { const at = shifted(changes, sums, c.to); return { from: at, to: at } as Cursor })
+    this._change(changes, Kind.Other)
+    this.cursors = moved
+    this._merge()
+    return changes.length
+  }
+
+  /// What the first cursor chose in one line, as something to search for.
+  mut chosen(): string {
+    const c = this.cursors[0]
+    const text = c.end() - c.start() > 200 ? "" : this.text.slice(c.start(), c.end())
+    return text.includes("\n") ? "" : text
+  }
+
+  /// What copying takes: what is chosen, or the whole line without that.
+  mut copied(): string {
+    if (this.cursors.every(c => c.from == c.to)) { const line = this.lineAt(this.cursors[0].to); return this.text.slice(line.from, line.to) }
+    let out = ""
+    for (const c of this.cursors) {
+      if (out != "") out += "\n"
+      out += this.text.slice(c.start(), c.end())
+    }
+    return out
+  }
+
+  mut cut() { if (this.cursors.every(c => c.from == c.to)) this.dropLines(); else this.erase(Move.Letter, true) }
+}
+
+/// How much longer the text is before each change.
+function sumsOf(changes: Change[]): i64[] {
+  let sum = 0
+  return changes.map(c => { const before = sum; sum += c.added.length - (c.to - c.from); return before })
+}
+
+/// Where a place is after changes in front of it.
+function shifted(changes: Change[], sums: i64[], at: i64): i64 {
+  let [low, high] = [0, changes.length]
+  while (low < high) { const middle = (low + high) / 2; if (changes[middle].from > at) high = middle; else low = middle + 1 }
+  if (low == 0) return at
+  const last = changes[low - 1]
+  return at + sums[low - 1] + last.added.length - (least(last.to, at) - last.from)
+}
+
+function least(a: i64, b: i64): i64 { return a < b ? a : b }
+function isPair(a: u8, b: u8): bool { return a == "(" && b == ")" || a == "[" && b == "]" || a == "{" && b == "}" || a == b && (a == "\"" || a == "'" || a == "`") }
+export function indentOf(line: string): string {
+  let to = 0
+  while (to < line.length && (line[to] == " " || line[to] == "\t")) to += 1
+  return line.slice(0, to).clone()
+}
+
+extern function creat(path: Ptr<u8>, mode: i32): i32
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function close(file: i32): i32
+extern function fsync(file: i32): i32
+
+/// Writes a file that is there already in its own place, so it stays what it is: its rights, links to it. Until that is
+/// done, there is a second one with everything in it.
+export function writeWhole(path: string, text: Buffer) throws {
+  if (!exists(path)) { try writeTo(path, text); return }
+  const spare = `${path}.part`
+  try writeTo(spare, text)
+  try writeTo(path, text)
+  try remove(spare)
+}
+
+function writeTo(path: string, text: Buffer) throws {
+  const name = `${path}\0`
+  const bytes = name.bytes()
+  unsafe {
+    const file = creat(__address(bytes[0]), 0x1a4)
+    if (file < 0) throw systemError("cannot write", path)
+    let failed = false
+    text.each(piece => {
+      const out = text.crlf ? piece.replaceAll("\n", "\r\n") : ""
+      const bytes = text.crlf ? out.bytes() : piece.bytes()
+      let at = 0
+      unsafe {
+        while (at < bytes.length && !failed) {
+          const count = write(file, __address(bytes[at]), bytes.length - at)
+          if (count <= 0) failed = true
+          at += count
+        }
+      }
+    })
+    if (failed || fsync(file) != 0) { const error = systemError("cannot write", path); close(file); throw error }
+    close(file)
+  }
+}
+
+/// What a text uses to indent, by its first line that is.
+function unitOf(mut text: Buffer): string {
+  const head = text.slice(0, text.length < 8000 ? text.length : 8000)
+  for (const line of head.split("\n")) {
+    if (line.startsWith("\t")) return "\t"
+    const indent = indentOf(line).length
+    if (indent > 1 && indent < line.length && line[indent] != "*") return " ".repeat(indent > 4 ? 4 : indent)
+  }
+  return "  "
+}
+
+function whole(path: string, own text: Buffer): Document {
+  const unit = unitOf(mut text)
+  return { path, text, unit, cursors: [{ from: 0, to: 0 }] }
+}

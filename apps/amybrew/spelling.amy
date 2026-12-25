@@ -1,0 +1,144 @@
+//! Which names look like a mistyped one: the same choice in the same order as Ruby's `DidYouMean::SpellChecker`.
+export struct Spelling {
+  /// What was typed, in small letters and without `@`.
+  input: string
+  typed: string
+  least: f64
+  words: string[] = []
+
+  static of(typed: string): Spelling {
+    const input = normal(typed)
+    return { input, typed, least: input.length > 3 ? 0.834 : 0.77 }
+  }
+
+  mut offer(word: string) {
+    if (word != this.typed && likeness(normal(word), this.input) >= this.least) this.words.push(word.clone())
+  }
+
+  /// The best ones first.
+  corrections(): string[] {
+    const input = this.input
+    const places: Place[] = this.words.map((word, at) => ({ score: likeness(word, input), at }) as Place)
+    sortLikeRuby(places)
+    // The best ones come last.
+    const words = places.map((place, i) => this.words[places[places.length - 1 - i].at])
+    const close = words.filter(word => distance(normal(word), input) <= (input.length + 3) / 4)
+    if (close.length > 0) return close
+    for (const word of words) {
+      const name = normal(word)
+      if (distance(name, input) < (name.length < input.length ? name.length : input.length)) return [word]
+    }
+    return []
+  }
+}
+
+struct Place { score: f64, at: i64 }
+
+/// The sort that `sort_by` of Ruby 4 uses for floats. It is not stable, and which of two equally good names comes first is seen.
+/// See `rb_uniform_intro_sort_2` in Ruby's `enum.c`.
+function sortLikeRuby(places: Place[]) {
+  let depth = 0
+  while (places.length >> (depth + 1) > 0) depth += 1
+  if (places.length > 1) quickSort(places, 0, places.length, depth * 2)
+}
+
+function quickSort(places: Place[], from: i64, to: i64, depth: i64) {
+  // ponytail: Ruby turns to heap sort if `depth` runs out; no list of names has come near that
+  if (to - from <= 16 || depth == 0) { insertionSort(places, from, to); return }
+  const a = places[from].score
+  const b = places[from + ((to - from) >> 1)].score
+  const c = places[to - 1].score
+  const middle = a < b ? (b < c ? b : c < a ? a : c) : (c < b ? b : a < c ? a : c)
+  let i = from
+  let j = to - 1
+  while (true) {
+    while (places[i].score < middle) i += 1
+    while (middle < places[j].score) j -= 1
+    if (i <= j) {
+      places.swap(i, j)
+      i += 1
+      j -= 1
+    }
+    if (i > j) break
+  }
+  j += 1
+  if (to - j > 1) quickSort(places, j, to, depth - 1)
+  if (i - from > 1) quickSort(places, from, i, depth - 1)
+}
+
+function insertionSort(places: Place[], from: i64, to: i64) {
+  for (let next = from + 1; next < to; next++) {
+    for (let at = next; at > from && places[at].score < places[at - 1].score; at--) places.swap(at, at - 1)
+  }
+}
+
+function normal(word: string): string {
+  return word.includes("@") ? small(word).replaceAll("@", "") : small(word)
+}
+
+/// In small letters, as far as they are ASCII.
+export function small(text: string): string {
+  let same = true
+  for (const c of text.bytes()) if (c >= "A" && c <= "Z") same = false
+  if (same) return text
+  const bytes: u8[] = text.bytes().map(c => c >= "A" && c <= "Z" ? c + 32 : c)
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+/// Jaro-Winkler, between 0 and 1.
+function likeness(a: string, b: string): f64 {
+  const jaro = a.length > b.length ? jaroOf(b, a) : jaroOf(a, b)
+  if (!(jaro > 0.7)) return jaro
+  let same = 0
+  while (same < 4 && same < a.length && same < b.length && a[same] == b[same]) same += 1
+  return jaro + same as f64 * 0.1 * (1.0 - jaro)
+}
+
+function jaroOf(short: string, long: string): f64 {
+  // Nobody names a package with more letters.
+  let usedShort: u8[256]
+  let usedLong: u8[256]
+  if (long.length > 256 || short.length == 0) return 0.0
+  for (let i = 0; i < short.length; i++) usedShort[i] = 0
+  for (let i = 0; i < long.length; i++) usedLong[i] = 0
+  const range = long.length > 3 ? long.length / 2 - 1 : 0
+  let matches = 0.0
+  for (let i = 0; i < short.length; i++) {
+    for (let j = i >= range ? i - range : 0; j <= i + range && j < long.length; j++) {
+      if (usedLong[j] == 0 && short[i] == long[j]) {
+        usedLong[j] = 1
+        usedShort[i] = 1
+        matches += 1.0
+        break
+      }
+    }
+  }
+  if (matches == 0.0) return 0.0
+  let moved = 0
+  let next = 0
+  for (let i = 0; i < short.length; i++) {
+    if (usedShort[i] == 0) continue
+    while (next < long.length - 1 && usedLong[next] == 0) next += 1
+    if (short[i] != long[next]) moved += 1
+    next += 1
+  }
+  return (matches / short.length as f64 + matches / long.length as f64 + (matches - (moved / 2) as f64) / matches) / 3.0
+}
+
+/// Levenshtein.
+function distance(a: string, b: string): i64 {
+  const row: i64[] = []
+  for (let j = 0; j <= b.length; j++) row.push(j)
+  for (let i = 0; i < a.length; i++) {
+    let left = i + 1
+    for (let j = 0; j < b.length; j++) {
+      const changed = row[j] + (a[i] == b[j] ? 0 : 1)
+      const least = row[j + 1] + 1 < left + 1 ? row[j + 1] + 1 : left + 1
+      row[j] = left
+      left = changed < least ? changed : least
+    }
+    row[b.length] = left
+  }
+  return row[b.length]
+}

@@ -1,0 +1,143 @@
+//! AmyBrew: the everyday commands of Homebrew without waiting for Ruby. Whatever it does not know for certain, brew does.
+import { args, quit } from "process"
+import { writeOutput } from "fs"
+import { environment, setEnvironment, become, entryAt, realPath, Kind } from "./unix"
+import { Settings, readSettings } from "./settings"
+import { Answer, LEAVE, leave } from "./answer"
+import { Look } from "./look"
+import { Packages, loadPackages, packagesAge } from "./packages"
+import { hasOwnTap } from "./taps"
+import { place, versions, versionsAsJson } from "./list"
+import { search } from "./search"
+import { uninstall } from "./uninstall"
+import { install } from "./install"
+import { update } from "./update"
+import { installCask, uninstallCasks } from "./cask"
+
+/// Seconds after which brew loads the packages again before any command: 7 days.
+const OLD = 604800
+
+/// The words of a command: `flags` in the order given, and `names`.
+struct Words { command: string, flags: string[], names: string[] }
+
+function wordsOf(words: string[]): Words {
+  const found: Words = { command: words.length == 0 ? "" : words[0], flags: [], names: [] }
+  for (let i = 1; i < words.length; i++) {
+    if (words[i].startsWith("-")) found.flags.push(words[i])
+    else found.names.push(words[i])
+  }
+  return found
+}
+
+/// Which of the flags are given. Any other flag leaves the command to brew, so that none is ever ignored.
+function flagsOf(words: Words, known: string[]): bool[] throws {
+  for (const flag of words.flags) if (!known.some(other => other == flag)) throw leave(`the flag ${flag}`)
+  return known.map(flag => words.flags.some(other => other == flag))
+}
+
+function packagesFor(settings: Settings): Packages throws {
+  const age = packagesAge(settings)
+  if (age < 0) throw leave("there are no packages in the cache yet")
+  if (age > OLD && settings.updateAfter >= 0) throw leave("the packages are older than a week")
+  try { return loadPackages(settings) } catch (e) { throw leave(e.message) }
+}
+
+function answer(settings: Settings, words: Words): Answer throws {
+  if (settings.foreign != "") throw leave(settings.foreign)
+  switch (words.command) {
+    case "--prefix": case "--cellar": {
+      try flagsOf(words, [])
+      return try place(settings, words.command == "--cellar", words.names)
+    }
+    case "list": case "ls": {
+      const [all, json, formula, formulae, cask, casks] = try listFlags(words)
+      // In a terminal the versions are always there. The files of one package are for brew.
+      if (!all && (!settings.terminal || words.names.length > 0)) throw leave("list without --versions")
+      if (json && settings.terminal) throw leave("brew gives JSON colours in a terminal")
+      const both = !formula && !formulae && !cask && !casks
+      if (json && words.names.length == 0 && !(formula || formulae) == (cask || casks) || json && both) {
+        return versionsAsJson(settings, both || formula || formulae, both || cask || casks)
+      }
+      if (json || words.names.length > 0 && (cask || casks) || (formula || formulae) && (cask || casks)) throw leave("these flags together")
+      return try versions(settings, words.names, !cask && !casks, !formula && !formulae)
+    }
+  }
+  if (words.command == "update") {
+    try flagsOf(words, [])
+    if (words.names.length > 0) throw leave("update with names")
+    return try update(settings)
+  }
+  if (hasOwnTap(settings)) throw leave("Homebrew's own formulae are tapped")
+  switch (words.command) {
+    case "search": case "-S": {
+      const given = try flagsOf(words, ["--formula", "--formulae", "--cask", "--casks"])
+      const formulae = given[0] || given[1]
+      const casks = given[2] || given[3]
+      if (words.names.length == 0 || formulae && casks) throw leave("nothing to search for")
+      return try search(settings, try packagesFor(settings), words.names.join(" "), !casks, !formulae)
+    }
+  }
+  if (words.command == "uninstall" || words.command == "remove" || words.command == "rm") {
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--cask", "--casks"])
+    const areCasks = words.names.length > 0 && !words.names.some(name => entryAt(`${settings.cellar}/${name}`).kind != Kind.None)
+    if (given[4] || given[5] || areCasks && !given[2] && !given[3]) {
+      if (given[2] || given[3] || words.names.length == 0) throw leave("these flags together")
+      return try uninstallCasks(settings, try packagesFor(settings), words.names, given[0] || given[1])
+    }
+    return try uninstall(settings, try packagesFor(settings), words.names, given[0] || given[1])
+  }
+  if (words.command == "install") {
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "--cask", "--casks"])
+    const packages = try packagesFor(settings)
+    const isCask = words.names.length == 1 && !packages.hasFormula(words.names[0]) && packages.hasCask(words.names[0])
+    if (given[5] || given[6] || isCask && !given[2] && !given[3]) {
+      if (given[2] || given[3] || words.names.length != 1) throw leave("only one cask at a time is done here")
+      return try installCask(settings, packages, words.names[0], given[0] || given[1])
+    }
+    return try install(settings, packages, words.names, { dry: given[0] || given[1], formula: given[2] || given[3], asks: !given[4] })
+  }
+  throw leave("AmyBrew has no such command")
+}
+
+function listFlags(words: Words): [bool, bool, bool, bool, bool, bool] throws {
+  const given = try flagsOf(words, ["--versions", "--json", "--formula", "--formulae", "--cask", "--casks"])
+  return [given[0], given[1], given[2], given[3], given[4], given[5]]
+}
+
+/// Lets brew do the command, with the same words, in place of this program.
+function leaveToBrew(settings: Settings, words: string[]) {
+  if (entryAt(settings.brew).kind == Kind.None) {
+    printError(`Error: this needs Homebrew, and there is no ${settings.brew}. Nothing was changed.`)
+    quit(1)
+  }
+  if (environment("AMYBREW_LEFT") != null) {
+    printError(`Error: ${settings.brew} leads back to amybrew. Nothing was changed.`)
+    quit(1)
+  }
+  setEnvironment("AMYBREW_LEFT", "1")
+  const all = [settings.brew]
+  for (const word of words) all.push(word)
+  try { become(settings.brew, all) } catch (e) {
+    printError(`Error: ${e.message}`)
+    quit(1)
+  }
+}
+
+const words = args()
+const settings = readSettings()
+const explains = environment("AMYBREW_EXPLAIN") != null
+try {
+  const found = answer(settings, wordsOf(words))
+  if (explains) printError("amybrew: done without brew")
+  if (settings.terminal) writeOutput(found.out)
+  if (found.errors != "") printError(found.errors.slice(0, found.errors.length - 1))
+  if (!settings.terminal) writeOutput(found.out)
+  quit(found.status as i32)
+} catch (e) {
+  if (e.code != LEAVE) {
+    printError(`${Look.of(settings).red("Error:")} ${e.message}`)
+    quit(1)
+  }
+  if (explains) printError(`amybrew: left to brew: ${e.message}`)
+  leaveToBrew(settings, words)
+}

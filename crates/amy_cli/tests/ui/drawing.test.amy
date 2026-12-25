@@ -150,3 +150,52 @@ test("a shortcut works where no control has a use for the key", t => {
   showBoard(mut screen, mut state)
   t.is(state.played, 2)
 })
+
+struct Page { words: string = "", heard: string = "", asks: bool = false, find: string = "" }
+
+function page(mut state: Page) {
+  if (shortcut("main+f")) state.asks = !state.asks
+  if (state.asks) input(mut state.find, "Find", { autofocus: true })
+  canvas((pen: Pen) => {
+    const writing = pen.writes("Page", state.words, state.words.length, state.words.length, 5, 5, 20)
+    for (const typed of writing.typed) {
+      if (typed.key == Key.Other && !typed.main) state.words = state.words.slice(0, state.words.length - typed.replaces) + typed.text
+      else state.heard += typed.key == Key.Tab ? "tab " : typed.key == Key.Left && typed.alt ? "word " : typed.main ? `main ${typed.text} ` : "other "
+    }
+    pen.text(state.words + writing.composing, 5, 5, { color: 0 })
+  }, { height: 40 }, "Paper")
+}
+
+test("a canvas takes what is typed, and gives the keyboard away only as long as somebody needs it", t => {
+  let state: Page = {}
+  let screen = new Screen(200, 200)
+  const show = (mut screen: Screen, mut state: Page) => screen.show(() => page(mut state))
+  show(mut screen, mut state)
+  t.is(screen.focused(), "Page")
+  screen.write("caf")
+  screen.compose("´", 2)
+  show(mut screen, mut state)
+  t.is(state.words, "caf")
+  screen.write("é")
+  screen.type(Key.Tab)
+  screen.type(Key.Left, false, false, true)
+  screen.type(Key.Other, false, true, false, "z")
+  show(mut screen, mut state)
+  t.is(state.words, "café")
+  t.is(state.heard, "tab word main z ")
+  screen.type(Key.Other, false, true, false, "f")
+  show(mut screen, mut state)
+  t.is(screen.focused(), "Find")
+  screen.write("x")
+  show(mut screen, mut state)
+  t.is([state.find, state.words], ["x", "café"])
+  screen.type(Key.Other, false, true, false, "f")
+  show(mut screen, mut state)
+  t.is(screen.focused(), "Page")
+  // The next time, what is in the field is chosen, so that typing replaces it.
+  screen.type(Key.Other, false, true, false, "f")
+  show(mut screen, mut state)
+  screen.write("y")
+  show(mut screen, mut state)
+  t.is(state.find, "y")
+})

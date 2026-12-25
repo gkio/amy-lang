@@ -1,0 +1,115 @@
+import { test } from "test"
+import { Buffer } from "./buffer"
+import { Document, Move } from "./document"
+
+/// The text with `|` at each cursor, and `[` where a selection began.
+function shown(mut d: Document): string {
+  let out = ""
+  let at = 0
+  for (const c of d.cursors) {
+    out += d.text.slice(at, c.start())
+    if (c.from != c.to) { out += c.from < c.to ? "[" : "|"; out += d.text.slice(c.start(), c.end()); out += c.from < c.to ? "|" : "[" }
+    else out += "|"
+    at = c.end()
+  }
+  return out + d.text.slice(at, d.text.length)
+}
+function at(text: string): Document {
+  let d = new Document("", "")
+  let clean = ""
+  let from = -1
+  d.cursors = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] == "[") from = clean.length
+    else if (text[i] == "|") { d.cursors.push({ from: from < 0 ? clean.length : from, to: clean.length }); from = -1 }
+    else clean += text.slice(i, i + 1)
+  }
+  d.text = new Buffer(clean)
+  return d
+}
+
+test("several cursors write, erase and move at the same time, and undo takes back whole words", t => {
+  let d = at("a|b a|b")
+  d.type("x")
+  d.type("y")
+  t.is(shown(mut d), "axy|b axy|b")
+  d.type(" ")
+  d.type("z")
+  d.undo()
+  t.is(shown(mut d), "axy|b axy|b")
+  d.undo()
+  t.is(shown(mut d), "a|b a|b")
+  t.ok(!d.isDirty())
+  d.redo()
+  d.erase(Move.Letter, false)
+  t.is(shown(mut d), "ax|b ax|b")
+  d.move(Move.Line, false, true)
+  t.is(shown(mut d), "|axb ax[b")
+  d.move(Move.Letter, true, false)
+  t.is(shown(mut d), "axb ax|b")
+})
+
+test("the next places with the same word get a cursor each", t => {
+  let d = at("let on|e = one + one")
+  for (let i = 0; i < 3; i++) d.chooseNext()
+  t.is(shown(mut d), "let [one| = [one| + [one|")
+  d.write("é")
+  d.move(Move.Letter, false, true)
+  t.is(shown(mut d), "let |é[ = |é[ + |é[")
+  t.is(d.copied(), "é\né\né")
+  d.paste("1\n22\n3")
+  t.is(shown(mut d), "let 1| = 22| + 3|")
+})
+
+test("brackets come in pairs, and a new line keeps its indent", t => {
+  let d = at("  if |")
+  d.type("(")
+  d.type(")")
+  d.write(" ")
+  d.type("{")
+  d.breakLine()
+  t.is(shown(mut d), "  if () {\n    |\n  }")
+  d.erase(Move.Letter, false)
+  t.is(shown(mut d), "  if () {\n  |\n  }")
+  d = at("a [word| b")
+  d.type("\"")
+  t.is(shown(mut d), "a \"[word|\" b")
+})
+
+test("whole lines move, double, go, get a comment and an indent", t => {
+  let d = at("one\ntw|o\nthree")
+  d.carry(true)
+  t.is(shown(mut d), "one\nthree\ntw|o")
+  d.carry(false)
+  d.carry(false)
+  d.carry(false)
+  t.is(shown(mut d), "tw|o\none\nthree")
+  d.double()
+  t.is(shown(mut d), "two\ntw|o\none\nthree")
+  d.dropLines()
+  t.is(shown(mut d), "two\n|one\nthree")
+  d.cursors = [{ from: 0, to: 6 }]
+  d.comment("//")
+  t.is(shown(mut d), "// [two\n// on|e\nthree")
+  d.comment("//")
+  d.indent(true)
+  t.is(shown(mut d), "  [two\n  on|e\nthree")
+  d.indent(false)
+  t.is(d.text.slice(0, d.text.length), "two\none\nthree")
+})
+
+test("up and down keep the column, also over a short line, a tab and wide letters", t => {
+  let d = at("\tabcd|\nx\n漢字漢字x")
+  d.move(Move.Down, true, false)
+  t.is(shown(mut d), "\tabcd\nx|\n漢字漢字x")
+  d.move(Move.Down, true, false)
+  t.is(shown(mut d), "\tabcd\nx\n漢字漢字|x")
+})
+
+test("replacing thousands of places is one step to undo", t => {
+  let d = new Document("", "one two\n".repeat(5000))
+  t.is(d.replaceEvery("ONE", "three", false), 5000)
+  t.ok(d.text.slice(0, d.text.length) == "three two\n".repeat(5000))
+  d.undo()
+  t.ok(d.text.slice(0, d.text.length) == "one two\n".repeat(5000))
+})

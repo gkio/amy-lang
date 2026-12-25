@@ -59,7 +59,8 @@ try window("Settings") {
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
 | `canvas(pen => { }, look, label)` | a place to draw on, see [below](#drawing) |
-| `shortcut("main+shift+z"): bool` | `true` once if no control had a use for the key. `main` is the command key of macOS; `space`, `left`, `delete`, `home` ... |
+| `shortcut("main+shift+z", repeats = true): bool` | `true` once if no control had a use for the key, see [Shortcuts](#shortcuts) |
+| `keyLabel(keys)`, `hints()`, `waitingKeys()`, `recordKeys()`, `areKeys(keys)` | the rest for shortcuts, see there |
 | `look(theme)`, `themed(theme) { }`, `theme()` | the look of the whole window or of a part, and the one that is valid here |
 | `light()`, `dark()`, `highContrast(isDark)` | each returns a `Theme`: change its fields. Without `look`, a window looks as the system does |
 | `mix(a, b, share)`, `fade(color, opacity)` | colors are numbers: `0x3b82f6` |
@@ -77,8 +78,8 @@ function card(title: string, body: () => void) {
 
 A `Style` has `padding`, `paddingX`, `paddingY`, `gap`, `width`, `height`, `minWidth`, `minHeight`, `grow`, `align` (`Align`: `Auto`,
 `Start`, `Center`, `End`, `Stretch`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
-`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`. The ones about text also hold
-for everything inside. Sizes are in points, which are as large on every screen.
+`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`, `autofocus`, which gives
+something the keyboard when it appears, and `keys`, which do the same as a click. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
 
 ```ts
 import { input, key, list, option, text } from "ui"
@@ -175,6 +176,10 @@ function track(clip: Clip) {
   What the pointer does there is still up to you.
 - **A slider with a look of its own**: `pen.slider(label, mut value, from, to, step, x, y, width, height)` does everything that `slider`
   does, also for the pointer, and draws nothing. Do not write the dragging yourself.
+- **To type into a canvas**, `pen.writes(label, line, from, to, x, y, height)` returns a `Writing`. Its `typed` is a `Typed[]`: letters
+  and keys in their order, also from the clipboard and from input methods. `line` is the text around the cursor, `from` and `to` what is
+  chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.
+  `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`examples/edit`](../../../../examples/edit) is an editor made so.
 - Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
 - `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
 
@@ -192,6 +197,38 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob that is taken beside its middle does not jump; Escape puts it back |
 
 `disabled` in a style takes all of it away.
+
+## Shortcuts
+
+```ts
+import { button, hints, keyLabel, shortcut, text, window } from "ui"
+
+let saved = 0
+try window("Notes") {
+  if (shortcut("main+k main+s")) saved += 1                  // one after the other
+  if (shortcut("escape")) saved = 0
+  if (button("Save", { keys: "main+s" })) saved += 1         // the same as a click
+  if (hints()) text(keyLabel("main+s"))                      // ⌘S, or Ctrl+S
+}
+```
+
+- `main` is the command key of macOS and the control key elsewhere; also `shift+`, `alt+` and `control+`, in any order. Then a letter,
+  digit or sign as the keyboard says it, `f1` to `f24`, or `enter`, `space`, `tab`, `escape`, `backspace`, `delete`, `left`, `right`, `up`,
+  `down`, `home`, `end`, `pageup`, `pagedown`. What is held has to be exactly that. Signs do not say Shift: `?`, not `shift+/`.
+- Letters are found on Greek and Russian keyboards, and digits on French ones.
+- **What has a use for a key gets it first**: letters go to an input, Space to the button with the focus. Shortcuts with `main` work while
+  somebody types.
+- **If several want the same keys**, the one in the block that has the keyboard gets them, or else the last one of the body. So a dialog that
+  comes last and asks for `escape` has it, and nothing else has to be switched off.
+- **⌘W, ⌘M and the others of the menu** close or minimize the window only if no `shortcut` wants them. So a program with tabs asks for
+  `main+w`, and does not ask when none is left.
+- For something that is switched on and off, write `shortcut("main+b", false)`: it does not repeat, so nothing flickers while the key is held.
+- While the second key of a sequence is waited for, for five seconds, `waitingKeys()` is `"main+k"`. Show that somewhere.
+- People choose their own keys: while the body calls `recordKeys()`, nothing else gets a key, and it returns what was pressed, such as
+  `"main+shift+k"`. Keep that text and give it to `shortcut`. If it comes from a file, ask `areKeys` first: wrong names stop the program.
+- In tests, `screen.keys("main+k main+s")` presses them, and `screen.hold(true)` holds the main key.
+
+200 shortcuts need 0.2 µs in a pass, and 5 µs when a key is pressed (`M1 Max`, `Screen`).
 
 ## What moves
 
@@ -225,6 +262,37 @@ With a sheet, `transition` and `@keyframes` work as in a browser; an item with o
 - After `button` returned `true`, the body runs once more at once, so text above the button is right as well.
 - A function that shows a part of the window is a plain function. It takes state as a parameter and changes its fields.
 - `text`, `button` and the others stop the program outside of a window.
+
+## Fast, and without memory that only grows
+
+The body runs for every key and every picture, so whatever it does happens 120 times a second. A picture has 8 ms, and a body that takes
+0.1 ms is a good one. An editor made these mistakes, and each of them froze it or made it grow:
+
+| Looks harmless | What happens | Instead |
+| --- | --- | --- |
+| going through all of a file, a list or the cursors in the body | with 100 MB, each picture takes seconds | read only what can be seen: `list`, or in a canvas the lines from `scroll / height` on. Find the first one by halving, not by looking at each |
+| computing something again that is still the same, such as a small picture of the whole text | three quarters of all work | keep it with a number that counts the changes, and compute it when that is another one |
+| a place or a length that was read before a key changed the text | an index behind the end, or a loop that waits for text that is not there: the window freezes | after a change, `return` from the canvas. The body runs again before anybody sees it |
+| asking for "line 5,000" or "the line of byte 70,000" for each line or cursor | grows with the square: 37 s for what takes 0.3 s | keep the last place and go on from there |
+| `while (at < end)` around something that may not get any further | the window freezes | make sure that each round goes on, and cut `end` to what there is |
+| doing slow work in the body: files, searching a folder | the window stands still meanwhile | `group.thread`, a `Mutex` for the result, then `wake()` |
+| keeping what is not saved until the window closes | a crash loses it | write it to a file every few seconds |
+
+**Before you call a program done**, look for both with a `Screen`, without a window. For memory, do the same thing 1,000 and 4,000 times:
+
+```sh
+amy profile run --collect memory steps.amy -- move 1000        # then the same with 4000
+amy profile diff steps-1 steps-2                               # `peak_live_bytes` has to stay the same
+amy profile show latest --focus F4                             # the finding `retention` says which line keeps it
+```
+
+Try each kind of step on its own: typing, moving, scrolling, opening and closing. In the editor only one of six kept memory, and it was the
+library that did. For time, take the largest input that somebody could open, such as 100 MB, and one line of 10 MB, do each thing once and print
+those that take longer than 8 ms. Then write a test for what you found: `t.within({ allocations: 0, copies: 0 }, () => step())` stays true
+forever, a measured time does not.
+
+If a window is frozen right now, do not close it: `sample PID` on macOS says in which function it hangs. If its memory stands still
+and one processor is busy, it is a loop and no leak.
 
 ## Tests need no screen
 

@@ -1,0 +1,585 @@
+//! The window: tabs, files, the bar to search, and what `main+p` opens. All of it is described anew for each picture.
+import { block, button, canvas, css, hints, input, key, keyLabel, list, option, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
+import { fileInfo } from "fs"
+import { Sender } from "channels"
+import { Mutex } from "shared"
+import { now } from "clock"
+import { max, min } from "math"
+import { Document, Move } from "./document"
+import { Syntax, lastOf } from "./syntax"
+import { DARK, LIGHT, Marks, View } from "./view"
+import { Entry, Found, fits, look } from "./project"
+import { Session, Tab, store } from "./session"
+
+export struct File { id: i64, d: Document, syntax: Syntax, view: View, modified: i64 = 0, differs: bool = false }
+
+export enum Ask { None, Go, Search, Save, Leave }
+struct Item { title: string, detail: string, points: i64, path: string = "", line: i64 = -1, command: i64 = -1 }
+const COMMANDS = ["Save", "Save as ...", "New file", "Close file", "Find", "Find and replace", "Find in all files", "Go to line", "Go to function", "Comment lines", "Double lines", "Delete lines", "Move lines up", "Move lines down", "Select all of this word", "Split into lines", "Show or hide the files", "Larger text", "Smaller text"]
+
+/// What the tasks in the background found, and what they should search for.
+export struct Shared { files: string[], found: Found[], wanted: string = "" }
+
+export struct App {
+  folder: string
+  files: File[] = []
+  shown: i64 = 0
+  _next: i64 = 1
+  side: bool = true
+  wide: f64 = 230.0
+  size: f64 = 13.0
+  _entries: Entry[] = []
+  _opened: string[] = []
+
+  ask: Ask
+  _typed: string = ""
+  _items: Item[] = []
+  _itemsFor: string = "-"
+  _picked: i64 = 0
+  _leaving: i64 = 0
+
+  find: bool = false
+  replace: bool = false
+  _words: string = ""
+  _other: string = ""
+  _count: i64 = 0
+  _countedFor: string = ""
+  message: string = ""
+  _last: i64 = 0
+  _looked: i64 = 0
+  /// Whether it writes down what is open, which tests do not want.
+  keeps: bool = false
+  _stored: i64 = 0
+  _storedAt: i64 = 0
+  seconds: f64 = 0.0
+
+  static new(folder: string): App {
+    let app: App = { folder, ask: Ask.None }
+    if (folder != "") app._entries = look(folder, 0)
+    return app
+  }
+
+  // ---- files ----
+
+  mut open(path: string) {
+    const there = this.files.findIndex(f => f.d.path == path)
+    if (there != null) { this.shown = there; return }
+    try { this._add(Document.open(path)) } catch (e) { this.message = `${e}` }
+  }
+  mut create() { this._add(new Document("", "")) }
+
+  mut _add(own d: Document) {
+    const info = fileInfo(d.path)
+    let view = new View()
+    view.size = this.size
+    const syntax = new Syntax(d.path)
+    this.files.push({ id: this._next, d, syntax, view, modified: info == null ? 0 : info.modified })
+    this._next += 1
+    // An empty file that nobody wrote in makes room.
+    const last = this.files.length - 1
+    if (last == 1 && this.files[0].d.path == "" && this.files[0].d.text.length == 0) { this.files.swap(0, 1); this.files.pop() }
+    this.shown = this.files.length - 1
+  }
+
+  mut save(path: string) {
+    mut file = this.files[this.shown]
+    if (path != "" && path != file.d.path) { file.d.path = path.clone(); file.d.touch(); file.syntax = new Syntax(path) }
+    try {
+      file.d.save()
+      const info = fileInfo(file.d.path)
+      file.modified = info == null ? 0 : info.modified
+      file.differs = false
+      this.message = "Saved"
+      if (this.folder != "") this._refresh()
+    } catch (e) { this.message = `${e}` }
+  }
+
+  /// Asks only if something would be lost.
+  mut close(at: i64) {
+    if (this.files[at].d.isDirty() && this.files[at].d.text.length > 0) { this.shown = at; this._leaving = this.files[at].id; this.ask = Ask.Leave }
+    else this._drop(at)
+  }
+  mut _drop(at: i64) {
+    for (let i = at; i < this.files.length - 1; i++) this.files.swap(i, i + 1)
+    this.files.pop()
+    if (this.shown > at || this.shown >= this.files.length) this.shown -= 1
+    if (this.files.length == 0) this.create()
+    if (this.shown < 0) this.shown = 0
+  }
+
+  /// Once a second at most: did somebody else change the file?
+  mut _watch() {
+    if (now() - this._looked < 1000000000) return
+    this._looked = now()
+    mut file = this.files[this.shown]
+    if (file.d.path == "") return
+    const info = fileInfo(file.d.path)
+    if (info == null || info.modified == file.modified) return
+    file.modified = info.modified
+    if (file.d.isDirty()) { file.differs = true; return }
+    try {
+      const at = file.d.cursors[0].to
+      file.d = Document.open(file.d.path)
+      const end = file.d.text.length
+      file.d.choose(at < end ? at : end, at < end ? at : end)
+      file.syntax.forget(0)
+    } catch { }
+  }
+
+  /// Keeps what is not saved every few seconds, so that not even a crash loses more.
+  /// ponytail: not above 10 MB, which would be felt while typing. A thread could write those.
+  mut _remember(time: i64) {
+    let [size, versions] = [0, 0]
+    for (const file of this.files) { versions += file.d.version; if (file.d.isDirty()) size += file.d.text.length }
+    if (versions == this._stored || time - this._storedAt < 2000000000 || size > 10000000) return
+    this._stored = versions
+    this._storedAt = time
+    if (size > 0 && this.keeps) store(this.session())
+  }
+
+  session(): Session {
+    let tabs: Tab[] = []
+    for (const file of this.files) {
+      const text = file.d.isDirty() ? file.d.whole() : null
+      tabs.push({ path: file.d.path.clone(), text, cursor: file.d.cursors[0].to, y: file.view.y.at })
+    }
+    return { folder: this.folder.clone(), tabs, shown: this.shown, side: this.side, size: this.size }
+  }
+
+  mut restore(session: Session) {
+    this.side = session.side
+    this.size = session.size
+    for (const tab of session.tabs) {
+      const text = tab.text
+      if (text != null) { let d = new Document(tab.path, text); d.touch(); this._add(d) }
+      else if (tab.path != "") this.open(tab.path)
+      else continue
+      const at = this.files.length - 1
+      if (at < 0) continue
+      mut file = this.files[at]
+      const place = tab.cursor < file.d.text.length ? tab.cursor : file.d.text.length
+      file.d.choose(place, place)
+      file.view.y = { at: tab.y }
+    }
+    this.shown = max(min(session.shown as f64, (this.files.length - 1) as f64), 0.0) as i64
+    this.message = ""
+  }
+
+  // ---- the window ----
+
+  mut show(shared: Mutex<Shared>, ask: Sender<bool>) {
+    const time = now()
+    this.seconds = min((time - this._last) as f64 / 1000000000.0, 0.05)
+    this._last = time
+    if (this.files.length == 0) this.create()
+    this._watch()
+    this._remember(time)
+    this._keys()
+    css(SHEET)
+    row("app") {
+      const wide = smooth(this.side && this.folder != "" ? this.wide : 0.0, 22.0)
+      if (wide > 1.0) {
+        block({ class: "side", width: wide }) { this._tree() }
+        if (this.side) splitter("Width of the files", mut this.wide, 140, 480)
+      }
+      block("main") {
+        this._tabs(wide < 70.0)
+        this._page()
+        this._search()
+        this._status()
+      }
+    }
+    this._palette(shared, ask)
+    if (this.ask == Ask.Leave) this._leave()
+  }
+
+  mut _page() {
+    const dark = theme().dark
+    mut file = this.files[this.shown]
+    const marks: Marks = { words: this.find ? this._words : "" }
+    const label = nameOf(file.d.path)
+    const seconds = this.seconds
+    key(file.id) {
+      canvas((pen: Pen) => { if (dark) file.view.show(pen, mut file.d, mut file.syntax, DARK, marks, seconds, label); else file.view.show(pen, mut file.d, mut file.syntax, LIGHT, marks, seconds, label) }, "page", "Text")
+    }
+    this.size = file.view.size
+  }
+
+  mut _tabs(bare: bool) {
+    let close = -1
+    const numbered = hints()
+    row(bare && this.folder == "" || bare ? "tabs bare" : "tabs") {
+      for (let i = 0; i < this.files.length; i++) {
+        const file = this.files[i]
+        key(file.id) {
+          if (option(nameOf(file.d.path), i == this.shown, () => {
+            text(nameOf(file.d.path), "name")
+            // Who holds the key and hesitates sees which number goes where.
+            if (numbered && i < 9) text(`${i + 1}`, "close number")
+            else if (button(file.d.isDirty() ? "●" : "×", file.d.isDirty() ? "close dirty" : "close")) close = i
+          }, "tab")) this.shown = i
+        }
+      }
+    }
+    if (close >= 0) this.close(close)
+  }
+
+  mut _tree() {
+    block("head") { text(nameOf(this.folder), "project") }
+    let pressed = -1
+    const path = this.files[this.shown].d.path
+    list(this._entries.length, 26, i => {
+      const entry = this._entries[i]
+      key(entry.path) {
+        const open = entry.isFolder && this._opened.includes(entry.path)
+        if (option(entry.name, entry.path == path, () => {
+          block({ width: entry.depth as f64 * 14.0 })
+          text(entry.isFolder ? "›" : "", open ? "arrow open" : "arrow")
+          text(entry.name, entry.isFolder ? "folder" : "file")
+        }, "entry")) pressed = i
+      }
+    }, "tree")
+    if (pressed < 0) return
+    const chosen = this._entries[pressed].path.clone()
+    if (!this._entries[pressed].isFolder) { this.open(chosen); return }
+    if (this._opened.includes(chosen)) this._opened = this._opened.filter(path => path != chosen)
+    else this._opened.push(chosen)
+    this._refresh()
+  }
+
+  mut _refresh() {
+    let all: Entry[] = []
+    list_(this.folder, 0, this._opened, all)
+    this._entries = all
+  }
+
+  mut _status() {
+    mut file = this.files[this.shown]
+    const c = file.d.cursors[file.d.cursors.length - 1]
+    const line = file.d.text.lineOf(c.to)
+    const column = c.to - file.d.text.lineStart(line) + 1
+    let chosen = 0
+    for (const one of file.d.cursors) chosen += one.end() - one.start()
+    row("status") {
+      text(file.d.cursors.length > 1 ? `${file.d.cursors.length} cursors` : `Line ${line + 1}, column ${column}`)
+      if (chosen > 0) text(`${chosen} chosen`)
+      if (file.differs) text("Changed on disk", "warning")
+      text(this.message)
+      space()
+      text(file.d.unit == "\t" ? "Tabs" : `Spaces: ${file.d.unit.length}`)
+      if (file.d.text.crlf) text("CRLF")
+      text(file.syntax.name())
+    }
+  }
+
+  // ---- searching in the file ----
+
+  mut _search() {
+    const high = smooth(this.find ? (this.replace ? 84.0 : 46.0) : 0.0, 28.0)
+    if (high < 1.0) return
+    const at = this.shown
+    const now = this.files[at].d.cursors[0]
+    const [from, to] = [now.start(), now.end()]
+    block({ class: "find", height: high }) {
+      row("line") {
+        if (input(mut this._words, "Find", { class: "field", autofocus: true })) this._next_(true, from)
+        if (shortcut("enter")) this._next_(true, to)
+        if (shortcut("shift+enter")) this._next_(false, from)
+        if (this._words != "") { this._tally(); text(this._count == 0 ? "Nothing" : `${this._count} found`, "count") }
+        if (button("‹", "small")) this._next_(false, from)
+        if (button("›", "small")) this._next_(true, to)
+        if (button("All", "small") && this._words != "") { this.files[at].d.chooseEvery(this._words, false); this.find = false }
+        if (button("×", "small")) this.find = false
+      }
+      if (this.replace) row("line") {
+        input(mut this._other, "Replace with", "field")
+        if ((shortcut("enter") || button("Replace", "small")) && this._words != "") {
+          if (to - from == this._words.length && this.files[at].d.text.search(this._words, from, false) == from) this.files[at].d.write(this._other)
+          this._next_(true, this.files[at].d.cursors[0].end())
+        }
+        if (button("Replace all", "small") && this._words != "") this.message = `${this.files[at].d.replaceEvery(this._words, this._other, false)} replaced`
+      }
+    }
+  }
+
+  /// How often it is there. Counted once for each change.
+  mut _tally() {
+    mut file = this.files[this.shown]
+    const wanted = `${file.id} ${file.d.version} ${this._words}`
+    if (wanted == this._countedFor || file.d.text.length > 20000000) return
+    this._countedFor = wanted
+    this._count = 0
+    for (let at = file.d.text.search(this._words, 0, false); at >= 0; at = file.d.text.search(this._words, at + this._words.length, false)) this._count += 1
+  }
+
+  mut _next_(on: bool, from: i64) {
+    mut file = this.files[this.shown]
+    const words = this._words
+    if (words == "") return
+    let at = on ? file.d.text.search(words, from, false) : file.d.text.searchBack(words, from, false)
+    if (at < 0) at = on ? file.d.text.search(words, 0, false) : file.d.text.searchBack(words, file.d.text.length, false)
+    if (at < 0) return
+    file.d.choose(at, at + words.length)
+    file.view.jump = true
+  }
+
+  // ---- going anywhere ----
+
+  mut begin(ask: Ask, typed: string) { this.ask = ask; this._typed = typed; this._picked = 0; this._itemsFor = "-" }
+
+  mut _palette(shared: Mutex<Shared>, ask: Sender<bool>) {
+    const asks = this.ask == Ask.Go || this.ask == Ask.Search || this.ask == Ask.Save
+    if (!asks) return
+    block("veil") {
+      block({ class: "palette" }) {
+        const hint = this.ask == Ask.Save ? "Path of the file" : this.ask == Ask.Search ? "Find in all files" : "File name, :line, @function, >command"
+        if (input(mut this._typed, hint, { class: "ask", autofocus: true })) this._picked = 0
+        this._fill(shared, ask)
+        if (shortcut("down")) this._picked = this._picked + 1 < this._items.length ? this._picked + 1 : 0
+        if (shortcut("up")) this._picked = this._picked > 0 ? this._picked - 1 : this._items.length - 1
+        let taken = shortcut("enter") ? this._picked : -1
+        const count = this._items.length
+        const from = max(this._picked as f64 - 11.0, 0.0) as i64
+        block("items") {
+          for (let i = from; i < count && i < from + 12; i++) {
+            const item = this._items[i]
+            if (option(item.title, i == this._picked, () => { text(item.title, "title"); space(); text(item.detail, "detail") }, "item")) taken = i
+          }
+        }
+        if (this.ask == Ask.Save && taken >= 0) { this.save(this._typed); this.ask = Ask.None }
+        else if (taken >= 0 && taken < count) this._take(taken)
+      }
+    }
+    if (shortcut("escape")) this.ask = Ask.None
+  }
+
+  /// What fits what was typed, best first.
+  mut _fill(shared: Mutex<Shared>, ask: Sender<bool>) {
+    const typed = this._typed
+    if (this.ask == Ask.Save) { this._items = []; return }
+    if (this.ask == Ask.Search) {
+      const [root, words] = [this.folder, typed]
+      let items: Item[] = []
+      let other = false
+      shared.use(s => {
+        other = s.wanted != words
+        if (other) s.wanted = words.clone()
+        for (const f of s.found) items.push({ title: f.text.clone(), detail: `${f.path}:${f.line + 1}`, points: 0, path: `${root}/${f.path}`, line: f.line })
+      })
+      this._items = items
+      try { if (other) ask.send(true) } catch { }
+      return
+    }
+    let items: Item[] = []
+    if (typed.startsWith(":")) {
+      const line = parseInt(typed.slice(1, typed.length)) ?? 0
+      this._items = [{ title: `Go to line ${line}`, detail: "", points: 0, line: line - 1 }]
+      return
+    }
+    let count = 0
+    shared.use(s => { count = s.files.length })
+    const wanted = `${count} ${typed}`
+    if (wanted == this._itemsFor) return
+    this._itemsFor = wanted
+    if (typed.startsWith(">")) {
+      const words = typed.slice(1, typed.length).trim()
+      for (let i = 0; i < COMMANDS.length; i++) {
+        const points = fits(COMMANDS[i], words)
+        if (points != -1) items.push({ title: COMMANDS[i], detail: keyLabel(SHORTCUTS[i]), points, command: i })
+      }
+    } else if (typed.startsWith("@")) {
+      mut d = this.files[this.shown].d
+      const words = typed.slice(1, typed.length).trim()
+      const lines = d.text.length < 8000000 ? d.whole().split("\n") : []
+      for (let i = 0; i < lines.length; i++) {
+        const title = defines(lines[i])
+        const points = title == "" ? -1 : fits(title, words)
+        if (points != -1) items.push({ title: title.clone(), detail: `${i + 1}`, points: words == "" ? -i : points, line: i })
+      }
+    } else {
+      for (const file of this.files) if (file.d.path != "" && fits(file.d.path, typed) != -1) items.push({ title: nameOf(file.d.path), detail: "open", points: fits(nameOf(file.d.path), typed) + 1500, path: file.d.path.clone() })
+      const root = this.folder
+      // Only the best are made into items: a project can have a hundred thousand files.
+      shared.use(s => {
+        let least = -1000000
+        for (const path of s.files) {
+          const points = fits(path, typed)
+          if (points == -1 || points <= least && items.length >= 60) continue
+          items.push({ title: nameOf(path), detail: path.clone(), points, path: `${root}/${path}` })
+          if (items.length < 400) continue
+          items.sort((a, b) => b.points - a.points)
+          while (items.length > 60) items.pop()
+          least = items[59].points
+        }
+      })
+    }
+    items.sort((a, b) => b.points - a.points)
+    this._items = items
+  }
+
+  mut _take(at: i64) {
+    const [path, line, command] = [this._items[at].path.clone(), this._items[at].line, this._items[at].command]
+    this.ask = Ask.None
+    if (path != "") this.open(path)
+    if (line >= 0) {
+      mut file = this.files[this.shown]
+      const start = file.d.text.lineStart(line)
+      file.d.choose(start, start)
+      file.view.jump = true
+    }
+    if (command >= 0) this.run(command)
+  }
+
+  mut run(command: i64) {
+    const at = this.shown
+    const path = this.files[at].d.path.clone()
+    const comment = this.files[at].syntax.comment().clone()
+    switch (COMMANDS[command]) {
+      case "Save": if (path == "") this.begin(Ask.Save, `${this.folder}/`); else this.save("")
+      case "Save as ...": this.begin(Ask.Save, path == "" ? `${this.folder}/` : path)
+      case "New file": this.create()
+      case "Close file": this.close(at)
+      case "Find": case "Find and replace": {
+        const chosen = this.files[at].d.chosen()
+        if (chosen != "") this._words = chosen
+        this.find = true
+        this.replace = COMMANDS[command] != "Find"
+      }
+      case "Find in all files": this.begin(Ask.Search, this.files[at].d.chosen())
+      case "Go to line": this.begin(Ask.Go, ":")
+      case "Go to function": this.begin(Ask.Go, "@")
+      case "Comment lines": if (comment != "") this.files[at].d.comment(comment)
+      case "Double lines": this.files[at].d.double()
+      case "Delete lines": this.files[at].d.dropLines()
+      case "Move lines up": this.files[at].d.carry(false)
+      case "Move lines down": this.files[at].d.carry(true)
+      case "Select all of this word": {
+        if (this.files[at].d.chosen() == "") this.files[at].d.chooseNext()
+        const word = this.files[at].d.chosen()
+        this.files[at].d.chooseEvery(word, true)
+      }
+      case "Split into lines": this.files[at].d.splitLines()
+      case "Show or hide the files": this.side = !this.side
+      case "Larger text": this._resize(1.0)
+      case "Smaller text": this._resize(-1.0)
+      default: {}
+    }
+  }
+  mut _resize(by: f64) { for (mut file of this.files) file.view.size = max(min(file.view.size + by, 40.0), 6.0) }
+
+  mut _keys() {
+    for (let i = 0; i < SHORTCUTS.length; i++) {
+      // With nothing left to close, the key is not taken, and closes the window.
+      if (COMMANDS[i] == "Close file" && this.files.length == 1 && this.files[0].d.path == "" && this.files[0].d.text.length == 0) continue
+      if (shortcut(SHORTCUTS[i], COMMANDS[i] != "Show or hide the files")) this.run(i)
+    }
+    if (shortcut("main+p")) this.begin(Ask.Go, "")
+    if (shortcut("main+shift+p")) this.begin(Ask.Go, ">")
+    if (shortcut("main+=")) this._resize(1.0)
+    const at = this.shown
+    if (shortcut("main+d")) { this.files[at].d.chooseNext(); this.files[at].view.jump = true }
+    if (shortcut("main+l")) this.files[at].d.chooseLines()
+    if (shortcut("main+]")) this.files[at].d.indent(true)
+    if (shortcut("main+[")) this.files[at].d.indent(false)
+    if (this.find && shortcut("escape")) this.find = false
+    const count = this.files.length
+    if (shortcut("main+shift+]") || shortcut("main+alt+right")) this.shown = (this.shown + 1) % count
+    if (shortcut("main+shift+[") || shortcut("main+alt+left")) this.shown = (this.shown + count - 1) % count
+    for (let i = 1; i < 10; i++) if (shortcut(`main+${i}`) && i <= count) this.shown = i - 1
+  }
+
+  mut _leave() {
+    const at = this.files.findIndex(f => f.id == this._leaving) ?? 0
+    block("veil") {
+      block("palette ask-first") {
+        text(`Save what you changed in ${nameOf(this.files[at].d.path)}?`, "question")
+        row("line") {
+          if (button("Do not save", "small")) { this.ask = Ask.None; this._drop(at) }
+          space()
+          if (button("Cancel", "small") || shortcut("escape")) this.ask = Ask.None
+          if (button("Save", { class: "small strong", autofocus: true })) {
+            this.ask = Ask.None
+            if (this.files[at].d.path == "") this.begin(Ask.Save, `${this.folder}/`)
+            else { this.save(""); if (!this.files[at].d.isDirty()) this._drop(at) }
+          }
+        }
+      }
+    }
+  }
+}
+/// In the order of `COMMANDS`.
+const SHORTCUTS = ["main+s", "main+shift+s", "main+n", "main+w", "main+f", "main+alt+f", "main+shift+f", "main+g", "main+r", "main+/", "main+shift+d", "main+shift+k", "alt+up", "alt+down", "main+shift+g", "main+shift+l", "main+b", "main++", "main+-"]
+
+function list_(folder: string, depth: i64, opened: string[], all: Entry[]) {
+  for (const entry of look(folder, depth)) {
+    all.push({ path: entry.path.clone(), name: entry.name.clone(), depth, isFolder: entry.isFolder })
+    if (entry.isFolder && opened.includes(entry.path)) list_(entry.path, depth + 1, opened, all)
+  }
+}
+
+export function nameOf(path: string): string { return path == "" ? "Untitled" : path.slice(lastOf(path, "/") + 1, path.length).clone() }
+
+/// The line without its bracket, if something gets its name there.
+function defines(line: string): string {
+  const words = line.trim()
+  let rest = words
+  for (const before of ["export ", "pub(crate) ", "pub ", "public ", "private ", "static ", "async ", "mut ", "default "]) if (rest.startsWith(before)) rest = rest.slice(before.length, rest.length).trimStart()
+  for (const sign of ["function ", "function* ", "fn ", "func ", "def ", "class ", "struct ", "enum ", "trait ", "impl ", "interface ", "type ", "extend ", "test(", "# ", "## ", "### "]) {
+    if (rest.startsWith(sign)) return (words.endsWith("{") ? words.slice(0, words.length - 1).trim() : words).clone()
+  }
+  // Methods have no word of their own: a name, brackets, and a block.
+  if (line.startsWith("  ") && words.endsWith("{") && words.includes("(") && !words.includes(";")) {
+    const name = rest.slice(0, rest.indexOf("(") ?? 0)
+    if (name != "" && !["if ", "for ", "while ", "switch ", "catch ", "else ", "match ", "unsafe ", "return ", "}"].some(no => (name + " ").startsWith(no)) && !name.includes(" ") && !name.includes(".") && !name.includes("=")) return words.slice(0, words.length - 1).trim().clone()
+  }
+  return ""
+}
+
+const SHEET = `
+window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; --raised: #24262d; --quiet: #8b8f9c; --rose: #f472b6; background: var(--back) }
+@media (prefers-color-scheme: light) { window { --back: #ffffff; --side: #f5f5f7; --raised: #ececf0; --quiet: #71757f; --rose: #db2777 } }
+.app { display: flex; flex: 1; min-height: 0; gap: 0 }
+.side { display: flex; flex-direction: column; background: var(--side); overflow: hidden; gap: 0 }
+.head { height: 38px; flex: none; padding: 11px 0 0 84px }
+.project { color: var(--quiet); font-size: 12px; font-weight: 600; white-space: nowrap }
+.tree { flex: 1; min-height: 0; padding: 4px 6px }
+.entry { display: flex; height: 26px; align-items: center; gap: 4px; padding: 0 8px; border-radius: 6px; background: transparent; white-space: nowrap; overflow: hidden }
+.entry:hover { background: var(--raised) }
+.entry:checked { background: var(--raised) }
+.entry:checked .file { color: var(--rose) }
+.arrow { width: 10px; color: var(--quiet); transition: transform 140ms ease-out }
+.arrow.open { transform: rotate(90deg) }
+.file { color: var(--quiet) }
+.main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 0 }
+.tabs { display: flex; height: 38px; flex: none; gap: 2px; padding: 6px 8px 0 8px; background: var(--side); overflow: hidden }
+.tabs.bare { padding-left: 82px }
+.tab { display: flex; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
+.tab:hover { background: var(--raised) }
+.tab:checked { background: var(--back); color: var(--text) }
+.name { white-space: nowrap }
+.close { width: 18px; height: 18px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--quiet); font-size: 13px; line-height: 18px; text-align: center }
+.close:hover { background: var(--border); color: var(--text) }
+.dirty { color: var(--rose); font-size: 9px }
+.number { background: var(--border); color: var(--text); font-size: 11px }
+.page { flex: 1; min-height: 0; background: var(--back) }
+.status { display: flex; height: 25px; flex: none; align-items: center; gap: 18px; padding: 0 12px; background: var(--side); color: var(--quiet); font-size: 11.5px }
+.warning { color: var(--rose) }
+.find { flex: none; padding: 9px 10px 0 10px; gap: 8px; background: var(--side); overflow: hidden }
+.line { display: flex; align-items: center; gap: 6px }
+.field { flex: 1; height: 28px; padding: 4px 9px; border-radius: 7px }
+.count { color: var(--quiet); font-size: 12px; padding: 0 6px }
+.small { height: 28px; padding: 0 10px; border-radius: 7px; line-height: 26px }
+.strong { background: var(--rose); border-color: transparent; color: white }
+.veil { position: fixed; inset: 0; background: rgb(0 0 0 / 0.22); animation: dim 140ms ease-out }
+.palette { position: absolute; top: 56px; left: calc(50% - 290px); width: 580px; padding: 8px; gap: 6px; border-radius: 14px; background: var(--raised); border: 1px solid var(--border); box-shadow: 0 18px 60px rgb(0 0 0 / 0.45); animation: drop 190ms cubic-bezier(0.2, 1.1, 0.3, 1) }
+.ask { width: 100%; height: 36px; padding: 8px 12px; border-radius: 9px; font-size: 14px }
+.items { gap: 1px }
+.item { display: flex; height: 30px; align-items: center; gap: 12px; padding: 0 12px; border-radius: 8px; background: transparent; overflow: hidden }
+.item:hover { background: rgb(127 127 140 / 0.12) }
+.item:checked { background: rgb(244 114 182 / 0.18) }
+.title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.detail { color: var(--quiet); font-size: 11.5px; white-space: nowrap }
+.ask-first { width: 420px; left: calc(50% - 210px); padding: 18px; gap: 16px }
+@keyframes dim { from { opacity: 0 } }
+@keyframes drop { from { opacity: 0; transform: translateY(-14px) scale(0.97) } }
+`

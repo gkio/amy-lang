@@ -1,0 +1,20 @@
+//! What a command says. Nothing is written before it is certain that brew does not have to do the command.
+export struct Answer { out: string = "", errors: string = "", status: i64 = 0 }
+
+/// The code of an error that means: brew has to do this.
+export const LEAVE = "LEAVE"
+
+/// Leaves the whole command to brew. The reason is shown with `AMYBREW_EXPLAIN=1`.
+export function leave(reason: string): Error { return new Error(reason, LEAVE) }
+
+/// Whether a name can be looked up as it is. Paths, addresses, taps and capital letters are for brew.
+export function isPlainName(name: string): bool {
+  if (name == "" || name[0] == "-" || name[0] == ".") return false
+  for (const c of name.bytes()) {
+    if (!(c >= "a" && c <= "z" || c >= "0" && c <= "9" || c == "@" || c == "+" || c == "." || c == "_" || c == "-")) return false
+  }
+  return true
+}
+
+/// How brew starts a new part of what it says, without a terminal.
+export function arrow(text: string): string { return `==> ${text}\n` }

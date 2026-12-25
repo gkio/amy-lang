@@ -48,7 +48,7 @@ def panel(colors, x, y, title, rows, show, names, pitch=20, wide=PANEL):
     longest = max(value for _, value in rows)
     for i, (name, value) in enumerate(rows):
         top = y + 24 + i * pitch
-        amy = name == "Amy"
+        amy = name.startswith("Amy")
         length = max(value / longest * (wide - names - 8 - 62), 3)
         weight = 600 if amy else 400
         yield text(start - 8, top + thick - 3, name, colors["ink" if amy else "quiet"], 12, weight, "end")

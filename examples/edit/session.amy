@@ -1,0 +1,33 @@
+//! What was open the last time, with everything that was not saved yet. So closing never asks and never loses anything.
+import { exists, readFile } from "fs"
+import { Buffer } from "./buffer"
+import { writeWhole } from "./document"
+
+export struct Tab { path: string, text: string | null, cursor: i64, y: f64 }
+export struct Session { folder: string, tabs: Tab[], shown: i64, side: bool, size: f64 }
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+
+export function environment(name: string): string {
+  const key = `${name}\0`
+  const bytes = key.bytes()
+  unsafe { const value = getenv(__address(bytes[0])); return value == null ? "" : __text(value, strlen(value)).clone() }
+}
+
+function place(): string {
+  const own = environment("AMY_EDIT_DATA")
+  return own != "" ? own : `${environment("HOME")}/Library/Application Support/Amy Edit`
+}
+
+export function load(): Session | null {
+  try { const session: Session = JSON.parse(readFile(`${place()}/session.json`)); return session } catch { return null }
+}
+
+export function store(session: Session) {
+  const folder = `${place()}\0`
+  const bytes = folder.bytes()
+  unsafe { mkdir(__address(bytes[0]), 0x1c0) }
+  try { writeWhole(`${place()}/session.json`, new Buffer(JSON.stringify(session))) } catch (e) { printError(e) }
+}

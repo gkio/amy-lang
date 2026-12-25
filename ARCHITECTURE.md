@@ -523,6 +523,20 @@ place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu
 between systems. On macOS they call Core Text, Metal and AppKit through `objc_msgSend`, so there is no C or Objective-C
 to build, and a program without `window` links none of it.
 
+**Nobody signs up for a key.** Other libraries keep a list of shortcuts, and have to notice when one is gone. Here the body asks
+`shortcut("main+w")` in each pass, which only looks at a `bool` while no key is pressed. When one is, all that fit are noted in
+one pass, and the best of them hears of it in a second: the one next to what has the keyboard, or the last, since what is drawn
+last lies on top. Dear ImGui decides it like this too. So a dialog needs no scope, and `system` knows after these passes whether
+anybody wanted the key. Only then the menu gets it, which is why ⌘W can close a tab. The menu "Edit" still comes first, because
+macOS asks people before a program reads the clipboard in any other way. `ui/keys` does not know that there are windows.
+
+**Styles are kept by what they are made of, and only by that.** With a sheet, `css/engine.amy` computes a style once for nodes that
+have the same rules, the same style around them and the same fields. A field that changes with every step makes a new one
+every time. So the place of what is on a canvas is not part of the key: the program says where that is, and its style does
+not depend on it. Before, each step of the cursor in `examples/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
+Sizes that a program animates do belong to a style. For those there is a limit, 256 styles and two for each node, after which all
+are computed anew; it used to be 4,096, which is 10 MB. A test in `css.test.amy` moves something and allows no allocation.
+
 **JSON goes straight into values.** `JSON.parse` is written in Amy, in `std/json.amy`, once for each kind of type.
 `for...in` repeats its body for every field, so every struct gets a reader of its own. It expects the fields in the order
 in which they are declared, and only looks further where that is wrong. A value starts as zeros, which already are an

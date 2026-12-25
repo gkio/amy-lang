@@ -1,0 +1,212 @@
+//! `search`: the names that contain a text, and those that look like it.
+import { Settings } from "./settings"
+import { Packages, Package } from "./packages"
+import { Answer, leave } from "./answer"
+import { Look, Row, Tone, counted, padded, shortened, shownLength } from "./look"
+import { compareVersions } from "./version"
+import { Spelling, small } from "./spelling"
+import { isFromCore, isCaskFromCore } from "./cellar"
+import { taps, formulaNames, caskNames, aliasNames, changesNames } from "./taps"
+import { today } from "./unix"
+
+/// Whether a package is deprecated or disabled on a day: a day in the future to disable it makes it deprecated already.
+export function isDisabled(about: Package, day: string): bool { return about.disabled != "" && about.disabled <= day }
+
+export function isDeprecated(about: Package, day: string): bool {
+  return about.deprecated != "" ? about.deprecated <= day : about.disabled > day
+}
+
+export function search(settings: Settings, packages: Packages, query: string, withFormulae: bool, withCasks: bool): Answer throws {
+  for (const c of query.bytes()) if (c < 32 || c > 126 || c == "\"" || c == "\\" || c == "#") throw leave("the text has unusual characters")
+  if (query.startsWith("/") && query.endsWith("/") && query.length > 1) throw leave("a regular expression")
+  if (query.split("/").length == 3) throw leave("a name in a tap")
+  if (settings.terminal && hasAdvice(packages, small(query))) throw leave("advice about a missing formula")
+  const formulae = withFormulae ? try findFormulae(settings, packages, query) : []
+  const casks = withCasks ? try findCasks(settings, packages, query) : []
+  if (settings.terminal) return shown(settings, packages, small(query), formulae, casks)
+
+  let answer: Answer = {}
+  if (formulae.length > 0) answer.out += `${formulae.map(hit => hit.name).join("\n")}\n`
+  if (formulae.length > 0 && casks.length > 0) answer.out += "\n"
+  if (casks.length > 0) answer.out += `${casks.map(hit => hit.name).join("\n")}\n`
+  if (formulae.length == 0 && casks.length == 0) {
+    answer.errors = `Error: No formulae or casks found for "${query}".\n`
+    answer.status = 1
+  }
+  return answer
+}
+
+/// Names that brew has something to say about, because people look for them and they do not exist.
+function hasAdvice(packages: Packages, name: string): bool {
+  const known = ["gem", "rubygem", "rubygems", "pip", "pil", "macruby", "gsutil", "gfortran", "play", "haskell-platform", "mysqldump-secure",
+    "ngrok", "cargo", "cargo-completion", "uconv", "postgresql", "postgres", "xcode"]
+  return !packages.hasFormula(name) && !packages.hasCask(name) && known.some(word => word == name)
+}
+
+// ---- In a terminal ----
+
+/// One hit: its name with what there is to know before installing it, and what it says about itself.
+struct Line { name: string, beside: string, installed: bool }
+
+/// Formulae and casks below a headline each, with what they say about themselves. If they are too many for the screen, only the names.
+function shown(settings: Settings, packages: Packages, query: string, formulae: Hit[], casks: Hit[]): Answer {
+  const look = Look.of(settings)
+  if (formulae.length == 0 && casks.length == 0) return { out: look.table([{ name: query, beside: "nothing has this in its name", tone: Tone.Wrong }]), status: 1 }
+  const above = linesOf(settings, packages, look, query, formulae, false)
+  const below = linesOf(settings, packages, look, query, casks, true)
+  let first = 0
+  let installed = 0
+  for (const line of above) { if (shownLength(line.name) > first) first = shownLength(line.name); if (line.installed) installed += 1 }
+  for (const line of below) { if (shownLength(line.name) > first) first = shownLength(line.name); if (line.installed) installed += 1 }
+  const listed = above.length + below.length + 7 <= settings.height && first + 13 <= settings.width
+  const counts: string[] = []
+  if (above.length > 0) counts.push(above.length == 1 ? "1 formula" : `${above.length} formulae`)
+  if (below.length > 0) counts.push(counted(below.length, "cask"))
+  counts.push(installed == 0 ? "none installed" : look.green(`${installed} installed`))
+  return { out: `${part(look, "Formulae", above, listed ? first : 0)}${part(look, "Casks", below, listed ? first : 0)}${counts.join(", ")}\n` }
+}
+
+/// The lines below their headline. `first` is the width of the names, or 0 if there is only room for these.
+function part(look: Look, title: string, lines: Line[], first: i64): string {
+  if (lines.length == 0) return ""
+  const texts = lines.map(line => first == 0 ? line.name : `${padded(line.name, first + 3)}${look.grey(shortened(line.beside, look.width - first - 3))}`)
+  return `${look.bold(title)}\n${first == 0 ? look.columns(texts) : `${texts.join("\n")}\n`}\n`
+}
+
+function linesOf(settings: Settings, packages: Packages, look: Look, query: string, hits: Hit[], areCasks: bool): Line[] {
+  const day = today()
+  const lines: Line[] = []
+  for (const hit of hits) {
+    const about = areCasks ? packages.aboutCask(hit.target) : packages.aboutFormula(hit.target)
+    if (about == null) continue
+    const installed = areCasks ? isCaskFromCore(settings, hit.target) : isFromCore(settings, hit.target)
+    const state = isDisabled(about, day) ? look.red("disabled") : about.incompatible ? look.red("not for this Mac") : isDeprecated(about, day) ? look.yellow("deprecated") : ""
+    const words = [marked(look, hit.name, query, installed, state != "")]
+    if (installed) words.push(look.green("installed"))
+    if (state != "") words.push(state)
+    lines.push({ name: words.join(" "), beside: packages.describe(about), installed })
+  }
+  return lines
+}
+
+/// A name in which the text that was looked for is pink. What is installed is bold, and what is on its way out is grey.
+function marked(look: Look, name: string, query: string, installed: bool, old: bool): string {
+  const at = name.indexOf(query) ?? name.length
+  const end = at == name.length ? at : at + query.length
+  const rest = (text: string) => installed ? look.bold(text) : old ? look.grey(text) : text
+  return `${rest(name.slice(0, at))}${installed ? look.main(name.slice(at, end)) : look.pink(name.slice(at, end))}${rest(name.slice(end, name.length))}`
+}
+
+/// Whether nothing at all has this name, so that brew would only say so.
+export function isUnknown(settings: Settings, packages: Packages, name: string): bool {
+  if (packages.hasFormula(name) || packages.hasCask(name) || hasAdvice(packages, name)) return false
+  for (const part of ["formula_aliases", "formula_renames", "cask_renames", "formula_tap_migrations", "cask_tap_migrations"]) {
+    if (packages.target(part, name) != "") return false
+  }
+  // What a tap has under this name, or calls it now, is only known to brew.
+  return !taps(settings).some(tap => formulaNames(tap).some(other => other == name) || caskNames(tap).some(other => other == name)
+    || aliasNames(tap).some(other => other == name) || changesNames(tap))
+}
+
+/// Says that there is no such name, and which one may be meant.
+export function unknown(settings: Settings, packages: Packages, name: string, command: string): Answer {
+  const look = Look.of(settings)
+  let spelling = Spelling.of(name)
+  packages.eachFormula(other => spelling.offer(other))
+  packages.eachCask(other => spelling.offer(other))
+  const rows: Row[] = [{ name, beside: "no package has this name", tone: Tone.Wrong }]
+  for (const other of spelling.corrections()) {
+    const about = packages.aboutFormula(other) ?? packages.aboutCask(other)
+    if (about != null && rows.length < 4) rows.push({ name: other, beside: packages.describe(about), tone: Tone.Main })
+  }
+  const next = rows.length > 1 ? `${command} ${rows[1].name}` : `search ${name}`
+  return { out: `${look.table(rows)}\nTry ${look.bold(`amybrew ${next}`)}\n`, status: 1 }
+}
+
+// ---- Finding ----
+
+/// Letters, digits, `@` and `+` in small letters: all that counts.
+function simple(text: string): string { return kept(small(text)) }
+
+function kept(text: string): string {
+  let same = true
+  for (const c of text.bytes()) if (!counts(c)) same = false
+  if (same) return text
+  const bytes = text.bytes().filter(c => counts(c))
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+function counts(c: u8): bool { return c >= "a" && c <= "z" || c >= "0" && c <= "9" || c == "@" || c == "+" }
+
+function findFormulae(settings: Settings, packages: Packages, query: string): Hit[] throws {
+  const text = simple(query)
+  let spelling = Spelling.of(query)
+  const names: string[] = []
+  packages.eachFormula(name => {
+    if (kept(name).includes(text)) names.push(name.clone())
+    spelling.offer(name)
+  })
+  try refuseTaps(settings, query, text, true)
+  const targets: string[] = []
+  packages.eachAlias((name, target) => {
+    if (!simple(name).includes(text)) return
+    names.push(name.clone())
+    targets.push(target.clone())
+  })
+  const first = names.length - targets.length
+  const all = names.map((name, i) => i < first ? { name, target: name } as Hit : { name, target: targets[i - first] } as Hit)
+  all.sort((a, b) => compareHits(a.name, b.name))
+  for (const name of spelling.corrections()) if (!all.some(hit => hit.name == name)) all.push({ name, target: name })
+  const found: Hit[] = []
+  for (const hit of all) {
+    // The formula itself is in the list too.
+    if (hit.name != hit.target && all.some(other => other.name == hit.target)) continue
+    const about = packages.aboutFormula(hit.target)
+    if (about == null || about.needsLinux && !isFromCore(settings, hit.target)) continue
+    found.push({ name: hit.name, target: hit.target })
+  }
+  return found
+}
+
+/// What fits, and the formula that it stands for.
+struct Hit { name: string, target: string }
+
+/// By the name before `@`, and then by the version after it.
+function compareHits(a: string, b: string): i64 {
+  const x = a.indexOf("@") ?? a.length
+  const y = b.indexOf("@") ?? b.length
+  const left = a.slice(0, x)
+  const right = b.slice(0, y)
+  if (left != right) return left < right ? -1 : 1
+  return compareVersions(x == a.length ? "0" : a.slice(x + 1, a.length), y == b.length ? "0" : b.slice(y + 1, b.length))
+}
+
+/// Whether something of a tap would be in the answer: whether it is deprecated is only known to brew.
+function refuseTaps(settings: Settings, query: string, text: string, formulae: bool) throws {
+  for (const tap of taps(settings)) {
+    let similar = Spelling.of(query)
+    for (const name of formulae ? formulaNames(tap) : caskNames(tap)) {
+      const whole = `${tap.name}/${name}`
+      if (simple(whole).includes(text)) throw leave(`${whole} fits`)
+      if (formulae) similar.offer(name)
+      similar.offer(whole)
+      if (similar.words.length > 0) throw leave(`${whole} looks similar`)
+    }
+    if (formulae) for (const name of aliasNames(tap)) if (simple(`${tap.name}/${name}`).includes(text)) throw leave(`${tap.name}/${name} fits`)
+  }
+}
+
+function findCasks(settings: Settings, packages: Packages, query: string): Hit[] throws {
+  const text = simple(query)
+  let spelling = Spelling.of(query)
+  const names: string[] = []
+  packages.eachCask(name => {
+    if (simple(name).includes(text)) names.push(name.clone())
+    spelling.offer(name)
+  })
+  try refuseTaps(settings, query, text, false)
+  for (const name of spelling.corrections()) if (!names.some(other => other == name)) names.push(name)
+  names.sort()
+  return names.map(name => ({ name, target: name }) as Hit)
+}
