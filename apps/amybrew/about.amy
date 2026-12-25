@@ -13,7 +13,7 @@ import { propertiesOf } from "./mac"
 import { FOLDERS } from "./keg"
 import { Kind, ask, entryAt, environment, environmentLines, folderOf, isFolder, isWritable, nameOf, parentName, run, systemValue, targetAt, today } from "./unix"
 
-export const VERSION = "0.1.2"
+export const VERSION = "0.1.3"
 
 /// Lines that a shell reads at its start, so that it finds what is installed.
 export function shellenv(settings: Settings, given: string): Answer {
