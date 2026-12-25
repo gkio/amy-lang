@@ -117,7 +117,9 @@ function downloads(settings: Settings, packages: Packages, names: string[], broo
       const path = `${folder}/${file}`
       const at = file.indexOf("--")
       if (at == null) {
-        if (names.length == 0 && file != ".cleaned" && entryAt(path).kind == Kind.File && (broom.days == 0 || isOld(path))) take(settings, path, broom.dry, mut dirt)
+        // Brew loads a Ruby for itself, which nothing here needs.
+        const isRuby = broom.scrub && file.startsWith("portable-ruby-")
+        if (names.length == 0 && file != ".cleaned" && entryAt(path).kind == Kind.File && (isRuby || broom.days == 0 || isOld(path))) take(settings, path, broom.dry, mut dirt)
         continue
       }
       if (file.startsWith(".")) continue

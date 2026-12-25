@@ -53,6 +53,8 @@ export function sizesOf(settings: Settings, targets: Target[]): string throws {
       if (one.isCask != isCask) continue
       // An app is somewhere else, and only a link to it is with the cask.
       const home = `${settings.caskroom}/${one.name}/${caskVersion(settings, one.name)}`
+      // A cask that is not installed is left out, as with brew.
+      if (isCask && (home.endsWith("/") || !exists(home))) continue
       const folders = one.isCask ? (try readFolder(home)).map(entry => resolved(`${home}/${entry.name}`)) : foldersIn(`${settings.cellar}/${one.name}`).map(version => `${settings.cellar}/${one.name}/${version}`)
       let size = 0
       for (const folder of folders) {

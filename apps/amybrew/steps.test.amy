@@ -3,7 +3,7 @@ import { readFile, writeFile } from "fs"
 import { parseJson } from "./json"
 import { readSettings } from "./settings"
 import { doCaskSteps, finish, placeSettings } from "./steps"
-import { entryAt, environment, Kind, linkTarget, makeFolders, removeTree, setEnvironment } from "./unix"
+import { entryAt, environment, Hush, Kind, linkTarget, makeFolders, removeTree, setEnvironment, setMode } from "./unix"
 
 // Every kind of step that changes files itself. Those that run programs of formulae are compared with brew in `transactions.py`.
 const STEPS = `{"post_install_steps": [
@@ -64,4 +64,32 @@ test("programs of steps have a home of their own, and write where a cask says", 
   t.ok(own != "/Users/Shared" && entryAt(own).kind == Kind.None)
   t.is(try readFile(`${shared}/file`), "new\n")
   for (const folder of [root, shared]) try removeTree(folder)
+})
+
+// `fc-cache` says pages that brew keeps to itself, and what `pear` says about PHP it shows.
+const TALKING = `{"post_install_steps": [
+  {"type": "run", "command": {"path": "/bin/echo"}, "args": ["kept to itself"]},
+  {"type": "run", "command": {"path": "/bin/echo"}, "args": ["wanted"], "print_stdout": true},
+  {"type": "configure_php"}]}`
+
+test("only what a step wants to show is shown, and what PHP says", t => {
+  const root = "/private/tmp/amybrew-talking-test"
+  try removeTree(root)
+  setEnvironment("AMYBREW_PREFIX", root)
+  const keg = `${root}/Cellar/php/8.5.1`
+  for (const folder of [`${keg}/bin`, `${keg}/share/php/pear`]) try makeFolders(folder)
+  for (const pair of [["php-config", "echo /x/20250925"], ["pear", "echo \"$1 $2\""]]) {
+    try writeFile(`${keg}/bin/${pair[0]}`, `#!/bin/sh\n${pair[1]}\n`)
+    try setMode(`${keg}/bin/${pair[0]}`, 0o755)
+  }
+  let settings = readSettings()
+  settings.terminal = false
+  const hush = try Hush.start()
+  let wrong = ""
+  try { finish(settings, { name: "php", version: "8.5.1", entry: parseJson(TALKING) }, keg) } catch (e) { wrong = e.message }
+  const lines = hush.heard().trim().split("\n")
+  try removeTree(root)
+  t.is(wrong, "")
+  t.is([lines[0], lines[1], lines[lines.length - 1]], ["wanted", "config-set php_ini", "update-channels"])
+  t.is(lines.length, 13)
 })

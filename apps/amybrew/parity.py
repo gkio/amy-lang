@@ -343,7 +343,7 @@ def piped(program, words):
 
 def reference(line):
     """What brew says. For the same command and the same state it is only asked once, unless FRESH=1."""
-    path = f"{lab}/reference/{hashlib.sha256(repr((line, "piped", STATE)).encode()).hexdigest()}.json"
+    path = f"{lab}/reference/{hashlib.sha256(repr((line, 'piped', STATE)).encode()).hexdigest()}.json"
     if os.path.exists(path) and "FRESH" not in os.environ:
         return tuple(json.load(open(path)))
     found = piped(f"{prefix}/bin/brew", line.split())
