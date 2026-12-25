@@ -206,7 +206,7 @@ export struct App {
     const dark = theme().dark
     mut file = this.files[this.shown]
     const marks: Marks = { words: this.find ? this._words : "" }
-    const label = nameOf(file.d.path)
+    const label = titleOf(mut file.d)
     const seconds = this.seconds
     key(file.id) {
       canvas((pen: Pen) => { if (dark) file.view.show(pen, mut file.d, mut file.syntax, DARK, marks, seconds, label); else file.view.show(pen, mut file.d, mut file.syntax, LIGHT, marks, seconds, label) }, "page", "Text")
@@ -228,9 +228,10 @@ export struct App {
     row(bare ? "tabs bare" : "tabs") {
       for (let i = this._first; i < this._first + most; i++) {
         const file = this.files[i]
+        const title = titleOf(mut file.d)
         key(file.id) {
-          if (option(nameOf(file.d.path), i == this.shown, () => {
-            text(nameOf(file.d.path), "name")
+          if (option(title, i == this.shown, () => {
+            text(title, "name")
             // Who holds the key and hesitates sees which number goes where.
             if (numbered && i < 9) text(`${i + 1}`, "close number")
             else if (button(file.d.isDirty() ? "●" : "×", file.d.isDirty() ? "close dirty" : "close")) close = i
@@ -543,7 +544,7 @@ export struct App {
     const at = this.files.findIndex(f => f.id == this._leaving) ?? 0
     block("veil") {
       if (popup("palette ask-first", () => {
-        text(`Save what you changed in ${nameOf(this.files[at].d.path)}?`, "question")
+        text(`Save what you changed in ${titleOf(mut this.files[at].d)}?`, "question")
         row("line") {
           if (button("Do not save", "small")) { this.ask = Ask.None; this._drop(at) }
           space()
@@ -569,6 +570,16 @@ function list_(folder: string, depth: i64, opened: string[], all: Entry[]) {
 }
 
 export function nameOf(path: string): string { return path == "" ? "Untitled" : path.slice(lastOf(path, "/") + 1, path.length).clone() }
+
+/// A file without a name is called like its first line that is not empty.
+export function titleOf(mut d: Document): string {
+  if (d.path != "") return nameOf(d.path)
+  let end = min(d.text.length as f64, 200.0) as i64
+  // Not in the middle of a letter.
+  while (end < d.text.length && end > 0 && (d.text.byte(end) & 0xc0) == 0x80) end -= 1
+  for (const line of d.text.slice(0, end).split("\n")) if (line.trim() != "") return line.trim().clone()
+  return nameOf("")
+}
 
 /// The line without its bracket, if something gets its name there.
 function defines(line: string): string {
@@ -604,7 +615,7 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 0 }
 .tabs { display: flex; height: 38px; flex: none; gap: 2px; padding: 6px 8px 0 8px; background: var(--side); overflow: hidden }
 .tabs.bare { padding-left: 82px }
-.tab { display: flex; flex: 0 1 auto; min-width: 72px; max-width: 220px; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
+.tab { display: flex; flex: 0 1 180px; min-width: 72px; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
 .tab:hover { background: var(--raised) }
 .tab:checked { background: var(--back); color: var(--text) }
 .name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }

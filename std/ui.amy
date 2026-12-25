@@ -1243,7 +1243,7 @@ export function waitingKeys(): string {
   }
 }
 
-/// Whether somebody holds the main key and hesitates: the moment to show which keys there are.
+/// Whether somebody holds the main key alone and hesitates: the moment to show which keys there are.
 export function hints(): bool { unsafe { const ui = current("hints")[0]; return ui.chord.hints(ui.time); } }
 
 // ---- without a window ----
