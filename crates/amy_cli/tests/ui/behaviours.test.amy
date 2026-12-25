@@ -1,11 +1,11 @@
 //! Who gets a press, and who keeps the keyboard, as in ui-sdk and on macOS.
 import { test } from "test"
-import { Key, Screen, block, button, css, fold, input, key, option, radio, row, scroll, slider, space, splitter, text } from "ui"
+import { Key, Screen, block, button, css, fold, input, key, option, popup, radio, row, scroll, shortcut, slider, space, splitter, text } from "ui"
 
 /// One page for each question. `Screen.show` gets a function that changes this, so all of it is one struct.
-enum Page { Row, Covered, Words, Off, Busy, List, Part, Long }
+enum Page { Row, Covered, Words, Off, Busy, List, Part, Long, Menu }
 struct Shown {
-  page: Page, pressed: i64 = 0, off: bool = false, open: bool = true, name: string = "", rows: string[] = [], chosen: string = "b"
+  page: Page, pressed: i64 = 0, off: bool = false, open: bool = true, name: string = "", rows: string[] = [], chosen: string = "b", inner: bool = false
 
   mut body() {
     switch (this.page) {
@@ -26,6 +26,17 @@ struct Shown {
         if (button("Details")) this.open = !this.open
         fold(this.open) { input(mut this.name, "Name") }
         button("After")
+      case Page.Menu:
+        block({ css: "position: relative" }) {
+          if (button("Sort")) this.off = true
+          if (this.off && popup(null, () => {
+            for (const each of ["Name", "Size", "Date"]) if (button(each, { chosen: each == this.chosen })) { this.chosen = each.clone(); this.off = false }
+            if (button("More")) this.inner = true
+            if (this.inner && popup(null, () => { button("Last") })) this.inner = false
+          })) this.off = false
+        }
+        space()
+        if (button("Delete") || shortcut("d")) this.pressed += 1
       case Page.Long:
         input(mut this.name, "Name")
         scroll({ height: 200 }) { for (let i = 0; i < 40; i++) button(`Row ${i}`, { height: 20 }) }
@@ -242,4 +253,41 @@ test("keys that nobody wants scroll what is around the keyboard, or under the po
   t.is(shown.press(mut screen, Key.Up), all)
   t.is(shown.press(mut screen, Key.Home), all)
   t.is(shown.press(mut screen, Key.PageUp), all + 175.0)
+})
+
+test("a popup has the keyboard for itself, and gives it back to the button that opened it", t => {
+  let screen = new Screen(300, 300)
+  let shown: Shown = { page: Page.Menu, chosen: "Size" }
+  // Returns what has the keyboard after the key.
+  const press = (mut screen: Screen, mut shown: Shown, pressed: Key): string => { screen.type(pressed); shown.show(mut screen); return screen.focused().clone() }
+  shown.show(mut screen)
+  t.is(press(mut screen, mut shown, Key.Tab), "Sort")
+  t.is(press(mut screen, mut shown, Key.Enter), "Size")
+  t.is([press(mut screen, mut shown, Key.Down), press(mut screen, mut shown, Key.Down), press(mut screen, mut shown, Key.Tab)], ["Date", "More", "Name"])
+  t.is([press(mut screen, mut shown, Key.Up), press(mut screen, mut shown, Key.Home), press(mut screen, mut shown, Key.End)], ["More", "Name", "More"])
+  // One in it closes on its own.
+  t.is([press(mut screen, mut shown, Key.Enter), press(mut screen, mut shown, Key.Escape)], ["Last", "More"])
+  screen.keys("d")
+  t.is([press(mut screen, mut shown, Key.Home), press(mut screen, mut shown, Key.Enter)], ["Name", "Sort"])
+  t.ok(shown.chosen == "Name" && !shown.off && shown.pressed == 0)
+  screen.keys("d")
+  shown.show(mut screen)
+  t.is(shown.pressed, 1)
+})
+
+test("a press beside a popup closes it and does nothing else, also on the button that opened it", t => {
+  let screen = new Screen(300, 300)
+  let shown: Shown = { page: Page.Menu }
+  shown.show(mut screen)
+  screen.click("Sort")
+  shown.show(mut screen)
+  t.ok(shown.off && screen.focused() == "")
+  screen.click("Delete")
+  shown.show(mut screen)
+  t.ok(!shown.off && shown.pressed == 0 && !screen.has("Name"))
+  for (const label of ["Sort", "Sort", "Sort", "More"]) { screen.click(label); shown.show(mut screen) }
+  t.ok(shown.off && shown.inner)
+  screen.click("Date")                            // in the outer one, so only the inner one closes, and it counts
+  shown.show(mut screen)
+  t.is([shown.chosen, `${shown.off} ${shown.inner}`], ["Date", "false false"])
 })

@@ -1,6 +1,6 @@
 //! The window. It shows and changes what `Sound` knows, and has only itself to remember: which row and which menu is open.
 import { log, max, min, pow, round } from "math"
-import { Image, Pen, block, button, canvas, closeWindow, css, fade, fold, image, input, key, shortcut, text } from "ui"
+import { Image, Pen, block, button, canvas, closeWindow, css, fade, fold, image, input, key, popup, shortcut, text } from "ui"
 import { BRASS, CHOICES, EDGE, FAINT, INK, Icon, QUIET, SHAPE_ICONS, SLOT, centered, choices, decibels, fixed, hertz, knob, lever, lineAt, marks, meter, percent, press, rail, slot, symbol, tick, tool, value } from "./controls"
 import { Graph, HIGH, frequencyIn, gainIn } from "./curve"
 import { Output } from "./devices"
@@ -86,8 +86,7 @@ export struct App {
         if (!some) text("An application appears here as soon as it plays something.", "none")
       }
     }
-    if (this._menu != Menu.None) { if (shortcut("escape")) this._menu = Menu.None }
-    else if (this.open == OUTPUT && sound.settings.mode == Mode.Expert) {
+    if (this.open == OUTPUT && sound.settings.mode == Mode.Expert) {
       if (this._chosen >= 0 && shortcut("escape")) this._chosen = -1
       if (this._chosen >= 0 && (shortcut("backspace") || shortcut("delete"))) this._remove(mut sound, this._chosen)
     }
@@ -171,9 +170,9 @@ export struct App {
         text("Preset", "about")
         const preset = sound.settings.presetOf(id)
         block("pick") {
-          if (this._choose(id, Menu.Presets, preset, sound.settings.isChanged(id), made)) block("menu") {
+          if (this._choose(id, Menu.Presets, preset, sound.settings.isChanged(id), made) && popup("menu", () => {
             for (const each of sound.settings.programPresets()) if (button(each.setup.preset, { chosen: each.setup.preset == preset })) { sound.settings.choosePreset(id, name, each.setup.preset); this._menu = Menu.None; this._changed(mut sound) }
-          }
+          })) this._menu = Menu.None
         }
       }
       const off = !sound.settings.isEqualizing(id)
@@ -206,11 +205,10 @@ export struct App {
     let picked: string | null = null
     block("pick") {
       const open = this._choose(id, Menu.Device, at < 0 ? "No device" : devices[at].name, false, made, id == INPUT ? Sign.Microphone : at < 0 ? Sign.Box : devices[at].headphones ? Sign.Headphones : devices[at].name.includes("MacBook") ? Sign.Laptop : Sign.Box)
-      if (open) block("menu") {
+      if (open && popup("menu", () => {
         if (like != "") { if (button("As the system", { chosen: chosen == "" })) picked = ""; block("rule") }
         for (const each of devices) if (button(each.name, { chosen: each.uid == chosen })) picked = each.uid.clone()
-        if (picked != null) this._menu = Menu.None
-      }
+      }) || picked != null) this._menu = Menu.None
     }
     return picked
   }
@@ -222,9 +220,7 @@ export struct App {
       if (sign != null) symbol(pen, made, sign, 17, pen.height / 2.0, 0.85)
       symbol(pen, made, Sign.Chevron, pen.width - 14.0, pen.height / 2.0, 0.85)
     }, "over")
-    const open = this._menu == menu && this._of == id
-    if (open) this._veil()
-    return open
+    return this._menu == menu && this._of == id
   }
 
   /// Opens the equalizer of a row, and closes that of another one.
@@ -240,18 +236,13 @@ export struct App {
     block({ css: "position: relative" }) {
       if (button("More", "solid few")) { this._menu = Menu.More; this._of = "" }
       canvas((pen: Pen) => symbol(pen, made, Sign.Dots, pen.width / 2.0, pen.height / 2.0), "over")
-      if (this._menu != Menu.More) return
-      this._veil()
-      block("menu wide") {
+      if (this._menu == Menu.More && popup("menu wide", () => {
         if (button("Set everything back")) { sound.reset(); this._chosen = -1; this._menu = Menu.None }
         block("rule")
         if (button("Quit Amy Equalizer")) closeWindow()
-      }
+      })) this._menu = Menu.None
     }
   }
-
-  /// Closes a menu with a press beside it.
-  mut _veil() { canvas((pen: Pen) => { if (pen.pressed) this._menu = Menu.None }, "veil", "Close the menu") }
 
   /// Where the icon of a program is. Each is asked for only once.
   mut _icon(sound: Sound, index: i64): i64 {
@@ -313,7 +304,7 @@ export struct App {
   mut _presets(mut sound: Sound, made: Materials) {
     const name = sound.settings.setup().preset.clone()
     block("pick") {
-      if (this._choose(OUTPUT, Menu.Presets, name, sound.settings.changed(), made)) block("menu") {
+      if (this._choose(OUTPUT, Menu.Presets, name, sound.settings.changed(), made) && popup("menu", () => {
         let mine = false
         for (const each of sound.settings.presets()) {
           if (!mine && sound.settings.isOwn(each.setup.preset)) { block("rule"); mine = true }
@@ -322,14 +313,11 @@ export struct App {
         block("rule")
         if (button("Keep as a preset")) { this._menu = Menu.Keep; this._words[0] = "" }
         if (sound.settings.isOwn(name) && button(`Remove ${name}`)) { sound.settings.forget(name); this._menu = Menu.None; this._changed(mut sound) }
-      }
-      if (this._menu == Menu.Keep) {
-        this._veil()
-        block("menu form") {
-          input(mut this._words[0], "Name of the preset", { class: "all", autofocus: true })
-          if (button("Keep") || shortcut("enter")) if (sound.settings.keep(this._words[0].trim())) { this._menu = Menu.None; sound.changed() }
-        }
-      }
+      })) this._menu = Menu.None
+      if (this._menu == Menu.Keep && popup("menu form", () => {
+        input(mut this._words[0], "Name of the preset", { class: "all", autofocus: true })
+        if (button("Keep") || shortcut("enter")) if (sound.settings.keep(this._words[0].trim())) { this._menu = Menu.None; sound.changed() }
+      })) this._menu = Menu.None
     }
   }
 
@@ -445,12 +433,11 @@ export struct App {
   mut _menuOfBand(mut sound: Sound) {
     if (this._menu != Menu.Shapes && this._menu != Menu.Edit) return
     if (this._chosen < 0 || this._chosen >= sound.settings.setup().bands.length) { this._menu = Menu.None; return }
-    this._veil()
     let band = sound.settings.setup().bands[this._chosen]
     let changed = false
-    if (this._menu == Menu.Shapes) block({ class: "anchor", css: this._beside(140) }) { block("menu") {
+    if (this._menu == Menu.Shapes) block({ class: "anchor", css: this._beside(140) }) { if (popup("menu", () => {
       for (let i = 0; i < SHAPES.length; i++) if (button(SHAPES[i], { chosen: band.shape as i64 == i })) { band.shape = ALL_SHAPES[i]; this._menu = Menu.None; changed = true }
-    } } else block({ class: "anchor", css: this._beside(200) }) { block("menu form") {
+    })) this._menu = Menu.None } else block({ class: "anchor", css: this._beside(200) }) { if (popup("menu form", () => {
       const names = ["Frequency", "Gain", "Q"]
       for (let i = 0; i < 3; i++) block("field") {
         text(names[i])
@@ -467,7 +454,7 @@ export struct App {
       }
       block("colors") { for (let i = 0; i < 9; i++) if (button(`Color ${i + 1}`, { class: "color", background: COLORS[i], chosen: band.color == COLORS[i] })) { band.color = COLORS[i]; changed = true } }
       if (shortcut("enter")) this._menu = Menu.None
-    } }
+    })) this._menu = Menu.None }
     sound.settings.setups[Mode.Expert as i64].bands[this._chosen] = band
     if (changed) this._changed(mut sound)
   }

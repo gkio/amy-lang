@@ -9,7 +9,7 @@ import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
 import { Painter, newPainter, paint } from "ui/paint";
-import { Ui, find, newUi, pointerOf, rowHeight, settle, update, wantedHeight, writes } from "ui/state";
+import { Ui, find, newUi, pointerOf, reaches, rowHeight, settle, update, wantedHeight, writes } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
 import { Pointer, Role, Shape } from "ui/tree";
 import { ceil, max, min } from "math";
@@ -594,7 +594,7 @@ function onPointer(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
       if (made.button == 0 && made.control) made.button = 1;
       if (made.what == What.Down) send(send(window[0].view, "inputContext\0"), "discardMarkedText\0");
     }
-    if (!window[0].bar && made.what == What.Down && made.button == 0 && made.y < 38.0 && find(window[0].ui, made.x, made.y) == 0) {
+    if (!window[0].bar && made.what == What.Down && made.button == 0 && made.y < 38.0 && window[0].ui.popups.length == 0 && find(window[0].ui, made.x, made.y) == 0) {
       if (made.clicks == 2) send1(window[0].window, "performZoom:\0", null);
       else send1(window[0].window, "performWindowDragWithEvent:\0", event);
       return;
@@ -996,7 +996,7 @@ function partsOf(me: Ptr<u8>, what: Ptr<u8>): Ptr<u8> {
     mut own = window[0];
     own.spoken = true;
     for (let i = 0; i < own.ui.trees[1].nodes.length; i++) {
-      if (own.ui.trees[1].nodes[i].role == Role.None || !own.ui.trees[1].nodes[i].seen) continue;
+      if (own.ui.trees[1].nodes[i].role == Role.None || !own.ui.trees[1].nodes[i].seen || !reaches(own.ui, i)) continue;
       const clip = own.ui.trees[1].clips[own.ui.trees[1].nodes[i].clip];
       const node = own.ui.trees[1].nodes[i];
       if (node.y + node.height <= clip.top - 2000.0 || node.y >= clip.bottom + 2000.0) continue;

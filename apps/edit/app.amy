@@ -1,5 +1,5 @@
 //! The window: tabs, files, the bar to search, and what `main+p` opens. All of it is described anew for each picture.
-import { animate, block, button, canvas, css, hints, input, key, keyLabel, list, Moving, option, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
+import { animate, block, button, canvas, css, hints, input, key, keyLabel, list, Moving, option, popup, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
 import { fileInfo } from "fs"
 import { Sender } from "channels"
 import { Mutex } from "shared"
@@ -372,13 +372,19 @@ export struct App {
 
   // ---- going anywhere ----
 
+  mut _starts() {
+    if (shortcut("main+p")) this.begin(Ask.Go, "")
+    if (shortcut("main+shift+p")) this.begin(Ask.Go, ">")
+  }
   mut begin(ask: Ask, typed: string) { this.ask = ask; this._typed = typed; this._picked = 0; this._itemsFor = "-" }
 
   mut _palette(shared: Mutex<Shared>, ask: Sender<bool>) {
     const asks = this.ask == Ask.Go || this.ask == Ask.Search || this.ask == Ask.Save
     if (!asks) return
     block("veil") {
-      block({ class: "palette" }) {
+      if (popup("palette", () => {
+        // The page hears nothing while this is open.
+        this._starts()
         const hint = this.ask == Ask.Save ? "Path of the file" : this.ask == Ask.Search ? "Find in all files" : "File name, :line, @function, >command"
         if (input(mut this._typed, hint, { class: "ask", autofocus: true })) this._picked = 0
         this._fill(shared, ask)
@@ -395,9 +401,8 @@ export struct App {
         }
         if (this.ask == Ask.Save && taken >= 0) { this.save(this._typed); this.ask = Ask.None }
         else if (taken >= 0 && taken < count) this._take(taken)
-      }
+      })) this.ask = Ask.None
     }
-    if (shortcut("escape")) this.ask = Ask.None
   }
 
   /// What fits what was typed, best first.
@@ -520,8 +525,7 @@ export struct App {
       if (COMMANDS[i] == "Close file" && this.files.length == 1 && this.files[0].d.path == "" && this.files[0].d.text.length == 0) continue
       if (shortcut(SHORTCUTS[i], COMMANDS[i] != "Show or hide the files")) this.run(i)
     }
-    if (shortcut("main+p")) this.begin(Ask.Go, "")
-    if (shortcut("main+shift+p")) this.begin(Ask.Go, ">")
+    this._starts()
     if (shortcut("main+=")) this._resize(1.0)
     const at = this.shown
     if (shortcut("main+d")) { this.files[at].d.chooseNext(); this.files[at].view.jump = true }
@@ -538,19 +542,19 @@ export struct App {
   mut _leave() {
     const at = this.files.findIndex(f => f.id == this._leaving) ?? 0
     block("veil") {
-      block("palette ask-first") {
+      if (popup("palette ask-first", () => {
         text(`Save what you changed in ${nameOf(this.files[at].d.path)}?`, "question")
         row("line") {
           if (button("Do not save", "small")) { this.ask = Ask.None; this._drop(at) }
           space()
-          if (button("Cancel", "small") || shortcut("escape")) this.ask = Ask.None
+          if (button("Cancel", "small")) this.ask = Ask.None
           if (button("Save", { class: "small strong", autofocus: true })) {
             this.ask = Ask.None
             if (this.files[at].d.path == "") this.begin(Ask.Save, `${this.folder}/`)
             else { this.save(""); if (!this.files[at].d.isDirty()) this._drop(at) }
           }
         }
-      }
+      })) this.ask = Ask.None
     }
   }
 }

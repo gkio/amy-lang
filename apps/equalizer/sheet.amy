@@ -60,7 +60,6 @@ window { --accent: #d3ab62; --focus: #f0d696; --soft: #a29c91; --button: linear-
 .add:hover { background: linear-gradient(#403c36, #302d29) }
 .add:disabled { color: #6d6558 }
 
-.veil { position: fixed; inset: 0; z-index: 5; height: auto }
 .menu { position: absolute; z-index: 6; top: calc(100% + 4px); left: 0; right: 0; position-try-fallbacks: flip-block; overflow: hidden auto; display: flex; flex-direction: column; gap: 1px; padding: 5px; border-radius: 8px;
   background: #2a2723; box-shadow: 0 0 0 1px #000, inset 0 1px 0 #ffffff1c, 0 12px 30px #000000d0; animation: appear 120ms ease-out }
 .wide { left: auto; width: 210px }

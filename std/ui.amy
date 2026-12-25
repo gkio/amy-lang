@@ -18,7 +18,7 @@
 import { Event, What } from "ui/events";
 import { hold } from "ui/image";
 import { eventOf, labelOf, namesOf } from "ui/keys";
-import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
+import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, popUp, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
@@ -187,6 +187,41 @@ export function fold<E>(open: bool, look: Look | null = null, body: () => void t
   end();
   end();
 }
+
+/// What lies over the window for a while, such as a menu, for as long as it is described:
+///
+///     block {
+///       if (button("More")) open = true
+///       if (open && popup(null, () => { if (button("Quit")) closeWindow() })) open = false
+///     }
+///
+/// Returns true if it wants to close: after Escape, or a press beside it, which does nothing else. Meanwhile, the pointer, Tab,
+/// the arrows and all shortcuts only know what is in it. Afterwards the keyboard is back where it was. Without a look, it is a
+/// menu below the block around it, or above it if there is no room.
+export function popup<E>(look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): bool throws E {
+  unsafe {
+    if (look != null) begin(Shape.Column, look, place);
+    else {
+      css(MENU);
+      mut ui = current("popup")[0];
+      nameFor(ui, top(ui).node, "ui-around", "", "");
+      begin(Shape.Column, "ui-menu", place);
+    }
+    mut ui = current("popup")[0];
+    const leaves = popUp(ui, ui.trees[0].nodes[top(ui).node].id);
+    try body();
+    end();
+    return leaves;
+  }
+}
+const MENU = `
+.ui-around { position: relative }
+.ui-menu { position: absolute; z-index: 6; top: calc(100% + 4px); left: 0; min-width: 100%; position-try-fallbacks: flip-block; overflow: hidden auto; display: flex; flex-direction: column; gap: 1px; padding: 5px; border: 1px solid ButtonBorder; border-radius: 10px; background: ButtonFace; box-shadow: 0 10px 30px rgb(0 0 0 / 0.25); animation: ui-appear 120ms ease-out }
+.ui-menu > button { height: 26px; min-height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; text-align: left; white-space: nowrap }
+.ui-menu > button:checked { font-weight: 600 }
+.ui-menu > button:hover, .ui-menu > button:focus-visible { background: Highlight; color: HighlightText; outline: none }
+@keyframes ui-appear { from { opacity: 0 } }
+`;
 
 /// Things beside each other. If there is no room for more, it goes on below.
 export function row<E>(look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): void throws E {

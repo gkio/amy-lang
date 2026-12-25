@@ -68,7 +68,7 @@ test("each row opens its own equalizer, one at a time, and every menu picks for 
   // The first one is that of the output, the next that of the programs.
   desk.click("AirPods Max")
   desk.click("MacBook Pro Speakers")
-  t.ok(desk.sound.settings.outputOf("demo.Music") == "" && !desk.screen.has("Close the menu"))
+  t.ok(desk.sound.settings.outputOf("demo.Music") == "" && !desk.screen.has("As the system"))
   // A press beside a menu only closes it.
   desk.click("Loudness")
   desk.screen.moveTo(400, 60)

@@ -135,6 +135,10 @@ export struct Ui {
   focusList: i64 = 0
   focusHomes: i64[] = []
   reveal: bool = false
+  /// What is open over the window, with what is on top at the end.
+  popups: Popup[] = []
+  /// Whether nobody had a use for the last key, so that it may scroll.
+  loose: bool = false
   /// Whether something scrolled after it was described, so that a list may show other rows.
   rolled: bool = false
   /// What an input wants to have in the clipboard, or from there.
@@ -265,7 +269,7 @@ function describe(ui: Ptr<Ui>) {
     own.touched = 0;
     if (own.pressed) {
       own.pressed = own.chord.granted == 0 && own.chord.decide(own.time);
-      if (own.chord.unused) { leaveLine(own); if (scrollBy(own)) { own.chord.unused = false; own.again = true; } }
+      own.loose = own.chord.unused;
       own.again = own.again || !own.chord.unused;
       if (!own.pressed) own.chord.granted = 0;
     }
@@ -286,6 +290,11 @@ export function settle(ui: Ptr<Ui>) {
       own.texts.prune();
       arrange(own);
       if (own.leap != 0) { endLeap(own); continue; }
+      if (own.loose) {
+        own.loose = false;
+        leaveLine(own);
+        if (walk(own) || scrollBy(own)) { own.chord.unused = false; continue; }
+      }
       const rolled = own.rolled;
       own.rolled = false;
       if (!resized(own) && !rolled && !restate(ui)) break;
@@ -307,6 +316,7 @@ function glide(mut ui: Ui) {
 export function arrange(mut ui: Ui) {
   ui.counts.layouts += 1;
   place(ui);
+  if (ui.popups.length > 0) movePopups(ui);
   keepFocus(ui);
   if (ui.reveal) {
     ui.reveal = false;
@@ -463,7 +473,10 @@ function accept(mut ui: Ui, own event: Event): bool {
       ui.y = -1.0;
       return hoverTo(ui, 0, event);
     case What.Move: return movePointer(ui, event);
-    case What.Down: return pressPointer(ui, event);
+    case What.Down:
+      const left = leavePopups(ui, event);
+      if (!reaches(ui, topAt(ui, event.x, event.y))) return true;
+      return pressPointer(ui, event) || left;
     case What.Up: return releasePointer(ui, event);
     case What.Wheel: case What.Zoom: return turnWheel(ui, event);
     case What.Key: return pressKey(ui, event);
@@ -519,6 +532,7 @@ function topAt(ui: Ui, x: f64, y: f64): i64 {
 export function find(ui: Ui, x: f64, y: f64): i64 {
   const nodes = ui.trees[1].nodes;
   const top = topAt(ui, x, y);
+  if (!reaches(ui, top)) return 0;
   for (let at = top; at > 0; at = nodes[at].parent) if (takes(nodes[at].role)) return nodes[at].disabled ? 0 : nodes[at].id;
   // The line of a splitter, which has nothing in it, can also be caught a little beside it, on the part that comes after it.
   for (let at = top; at > 0; at = nodes[at].parent) if (nodes[at - 1].handle && acts(nodes[at - 1]) && contains(ui, at - 1, x, y)) return nodes[at - 1].id;
@@ -700,7 +714,8 @@ function scrollTo(mut ui: Ui, node: i64, to: f64): bool {
 function turnWheel(mut ui: Ui, own event: Event): bool {
   ui.x = event.x;
   ui.y = event.y;
-  return wheelFrom(ui, topAt(ui, event.x, event.y), event);
+  const top = topAt(ui, event.x, event.y);
+  return reaches(ui, top) && wheelFrom(ui, top, event);
 }
 
 /// Gives the wheel to a canvas, or scrolls what is around: whichever comes first on the way out from a node. One movement stays with
@@ -726,7 +741,7 @@ function scrollBy(mut ui: Ui): bool {
   const event = ui.press;
   const focus = ui.nodeOf(ui.focus);
   const line = event.key == Key.Up || event.key == Key.Down;
-  if (event.control || event.alt || event.command || line && focus >= 0 && ui.trees[1].nodes[focus].role == Role.Input) return false;
+  if (!isPlain(event) || line && focus >= 0 && ui.trees[1].nodes[focus].role == Role.Input) return false;
   let [lines, pages] = [0.0, 0.0];
   switch (event.key) {
     case Key.Up: lines = -40.0;
@@ -843,7 +858,7 @@ function keepFocus(mut ui: Ui) {
 function refocus(mut ui: Ui) {
   const nodes = ui.trees[1].nodes;
   let next = 0;
-  for (const node of nodes) if (node.role == Role.Writer) next = node.id;
+  if (ui.popups.length == 0) for (const node of nodes) if (node.role == Role.Writer) next = node.id;
   const list = next != 0 || ui.focusList == 0 ? nodes.length : nodeWith(nodes, ui.focusList);
   let place = 0;
   for (let i = 0; list < nodes.length && i < nodes[list].end && place <= ui.focusPlace; i++) {
@@ -866,10 +881,13 @@ function nextFocus(mut ui: Ui, back: bool): bool {
   // How many come before what had the keyboard and is gone, and among how many `keepFocus` counted it.
   let [before, place] = [0, 0];
   let [group, stop, of] = [-1, -1, -1];
+  // While something is open over the window, it goes round in there.
+  const over = ui.popups.length == 0 ? -1 : ui.nodeOf(ui.popups[ui.popups.length - 1].id);
   for (let i = 0; i < ui.trees[1].nodes.length; i++) {
     const node = ui.trees[1].nodes[i];
     if (!canFocus(node)) continue;
     place += 1;
+    if (over >= 0 && (i < over || i >= ui.trees[1].nodes[over].end)) continue;
     // Several choices are one stop. The arrow keys go from one to the other.
     if (node.role == Role.Radio || node.role == Role.Option) {
       if (group < 0 || i >= ui.trees[1].nodes[group].end || !belong(ui.trees[1].nodes[of], node)) {
@@ -903,7 +921,7 @@ function pressKey(mut ui: Ui, own event: Event): bool {
   if (ui.chord.takesAll(ui.time)) return offer(ui, event);
   const node = ui.nodeOf(ui.focus);
   const role = node < 0 || ui.trees[1].nodes[node].disabled ? Role.None : ui.trees[1].nodes[node].role;
-  const plain = !event.control && !event.alt && !event.command;
+  const plain = isPlain(event);
   if (role == Role.Writer) {
     const main = ui.apple ? event.command : event.control;
     ui.touchedAt = ui.time;
@@ -952,6 +970,7 @@ function pressKey(mut ui: Ui, own event: Event): bool {
     if (ui.nodeOf(id) >= 0 && ui.trees[1].nodes[ui.nodeOf(id)].role == Role.Slider) tell(ui, id, event);
     return true;
   }
+  if (event.key == Key.Escape && plain && ui.popups.length > 0) { ui.popups[ui.popups.length - 1].leaves = true; return true; }
   return offer(ui, event);
 }
 
@@ -967,7 +986,7 @@ function offer(mut ui: Ui, own event: Event): bool {
 
 /// Whether the key that was pressed is for this one. `who` tells it from all others of a pass.
 export function asks(mut ui: Ui, who: i64, keys: string, repeats: bool): bool {
-  if (!ui.pressed) return false;
+  if (!ui.pressed || !isOnTop(ui)) return false;
   if (ui.chord.granted == 0) { ui.chord.ask(who, keys, repeats, depthOf(ui), ui.apple); return false; }
   if (ui.chord.granted != who) return false;
   ui.chord.granted = 0;
@@ -1106,6 +1125,106 @@ function stopOf(ui: Ui, group: i64, of: i64): i64 {
   }
   return chosen < 0 ? first : chosen;
 }
+
+// ---- what is open over the window ----
+
+/// A menu, a question or whatever else lies over the window for a while. It has the pointer and the keyboard for itself.
+struct Popup {
+  id: i64
+  /// What had the keyboard before, and gets it back.
+  from: i64
+  /// When it was described last: it is gone as soon as nobody describes it.
+  pass: i64
+  fresh: bool = true
+  /// Whether it wants to close.
+  leaves: bool = false
+}
+
+/// Notes that this one is described. Returns whether it wants to close.
+export function popUp(mut ui: Ui, id: i64): bool {
+  const at = ui.popups.findIndex(each => each.id == id);
+  if (at == null) { ui.popups.push({ id, from: ui.focus, pass: ui.pass }); return false; }
+  mut own = ui.popups[at];
+  const leaves = own.leaves;
+  own.pass = ui.pass;
+  own.leaves = false;
+  ui.again = ui.again || leaves;
+  return leaves;
+}
+
+/// Whether the pointer and the screen reader can get to a node: while something is open, only to what is in it.
+export function reaches(ui: Ui, node: i64): bool {
+  for (const each of ui.popups) if (isPart(ui, node, each.id)) return true;
+  return ui.popups.length == 0;
+}
+function isPart(ui: Ui, node: i64, of: i64): bool {
+  const at = ui.nodeOf(of);
+  return at >= 0 && node >= at && node < ui.trees[1].nodes[at].end;
+}
+
+/// Whether the body is just now in what is on top. The shortcuts of the page wait while something is open.
+function isOnTop(ui: Ui): bool {
+  if (ui.popups.length == 0) return true;
+  const id = ui.popups[ui.popups.length - 1].id;
+  for (const each of ui.opens) if (ui.trees[0].nodes[each.node].id == id) return true;
+  return false;
+}
+
+/// A press closes all that it is not in. Returns whether there were any.
+function leavePopups(mut ui: Ui, event: Event): bool {
+  if (ui.popups.length == 0 || event.x < 0.0 || event.y < 0.0) return false;
+  ui.x = event.x;
+  ui.y = event.y;
+  ui.showFocus = false;
+  const top = topAt(ui, event.x, event.y);
+  let left = false;
+  for (let i = ui.popups.length - 1; i >= 0; i--) {
+    if (isPart(ui, top, ui.popups[i].id)) break;
+    ui.popups[i].leaves = true;
+    left = true;
+  }
+  return left;
+}
+
+/// Gives the keyboard to what opened, and back to where it was if that closed.
+function movePopups(mut ui: Ui) {
+  let left = 0;
+  for (let i = ui.popups.length - 1; i >= 0; i--) {
+    if (ui.popups[i].pass == ui.pass) continue;
+    const from = ui.popups[i].from;
+    if (ui.nodeOf(ui.focus) < 0 && ui.nodeOf(from) >= 0) { ui.focus = from; ui.stale = true; }
+    // One that was opened from it, and stays, came from there too.
+    for (let k = 0; k < ui.popups.length; k++) if (ui.nodeOf(ui.popups[k].from) < 0) ui.popups[k].from = from;
+  }
+  for (let i = 0; i < ui.popups.length; i++) if (ui.popups[i].pass == ui.pass) { ui.popups.swap(left, i); left += 1; }
+  while (ui.popups.length > left) ui.popups.pop();
+  if (left == 0 || !ui.popups[left - 1].fresh) return;
+  ui.popups[left - 1].fresh = false;
+  const over = ui.nodeOf(ui.popups[left - 1].id);
+  if (over < 0 || isPart(ui, ui.nodeOf(ui.focus), ui.popups[left - 1].id)) return;
+  // Opened with a key, the first one gets it, or the one that is chosen. With the pointer, nothing does until an arrow or Tab.
+  let first = 0;
+  let chosen = 0;
+  for (let i = over + 1; i < ui.trees[1].nodes[over].end; i++) {
+    if (!canFocus(ui.trees[1].nodes[i])) continue;
+    if (first == 0) first = ui.trees[1].nodes[i].id;
+    if (chosen == 0 && ui.trees[1].nodes[i].checked && ui.trees[1].nodes[i].role != Role.Checkbox && !writes(ui.trees[1].nodes[i].role)) chosen = ui.trees[1].nodes[i].id;
+  }
+  const seen = ui.showFocus;
+  focusOn(ui, !seen ? 0 : chosen != 0 ? chosen : first, seen);
+  if (ui.focus == 0) ui.focusPlace = 0;
+}
+
+/// In what is open, the arrows go from one control to the next, and Home and End to the first and last. Returns whether they did.
+function walk(mut ui: Ui): bool {
+  const key = ui.press.key;
+  const node = ui.nodeOf(ui.focus);
+  if (ui.popups.length == 0 || !isPlain(ui.press) || node >= 0 && ui.trees[1].nodes[node].role == Role.Input) return false;
+  if (key == Key.Home || key == Key.End) { ui.focus = 0; ui.focusPlace = 0; }
+  else if (key != Key.Up && key != Key.Down) return false;
+  return nextFocus(ui, key == Key.Up || key == Key.End);
+}
+function isPlain(event: Event): bool { return !event.control && !event.alt && !event.command; }
 
 function canFocus(node: Node): bool { return node.focusable && !node.disabled && node.seen; }
 

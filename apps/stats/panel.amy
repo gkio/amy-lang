@@ -1,5 +1,5 @@
 //! The panel. It only shows what is on the board, and says in `goes` which address somebody wants to see.
-import { Image, Pen, Sign, block, button, canvas, css, image, key, shortcut, smooth, text, theme, closeWindow } from "ui"
+import { Image, Pen, Sign, block, button, canvas, css, image, key, popup, smooth, text, theme, closeWindow } from "ui"
 import { max, min } from "math"
 import { Board, MOST_ICONS, SHOWS, Shows } from "./board"
 import { Picture, Volume, symbol } from "./apple"
@@ -46,7 +46,11 @@ export struct Panel {
         this._disks(board, grown)
       }
       if (button("Show System Settings", "foot")) this.goes = "x-apple.systempreferences:"
-      if (this._menu) this._more()
+      if (this._menu && popup("menu", () => {
+        if (button("Activity Monitor", "item")) this._go(ACTIVITY)
+        if (button("About This Mac", "item")) this._go("x-apple.systempreferences:com.apple.SystemProfiler.AboutExtension")
+        if (button("Quit System Status", "item")) closeWindow()
+      })) this._menu = false
     }
   }
 
@@ -63,14 +67,6 @@ export struct Panel {
     }
   }
 
-  mut _more() {
-    if (button("Close the menu", "veil") || shortcut("escape")) this._menu = false
-    block("menu") {
-      if (button("Activity Monitor", "item")) this._go(ACTIVITY)
-      if (button("About This Mac", "item")) this._go("x-apple.systempreferences:com.apple.SystemProfiler.AboutExtension")
-      if (button("Quit System Status", "item")) closeWindow()
-    }
-  }
   mut _go(address: string) { this.goes = address.clone(); this._menu = false }
 
   mut _volume(board: Board, grown: f64) {
