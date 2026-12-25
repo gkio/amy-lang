@@ -27,7 +27,7 @@ import { NO_LIMIT, shapePlain } from "ui/text";
 import { Mark, MarkKind, Turn, join } from "ui/tree";
 import { PI, abs, cos, floor, max, min, round, sin, tan } from "math";
 export { css } from "ui/css/engine";
-export { Key } from "ui/events";
+export { Key, WindowOptions } from "ui/events";
 export { Image } from "ui/image";
 export { areKeys } from "ui/keys";
 export { Spring, chase } from "ui/motion";
@@ -96,13 +96,11 @@ export type Look = Style | string;
 /// `height` is as large as everything in the window needs if it is left out. Without `bar`, the content goes up to the upper
 /// edge: the first 38 points are what people pull the window by, wherever no control is, and its buttons are on their first
 /// 78 points.
-export struct WindowOptions { width: f64 = 480.0, height: f64 = 0.0, bar: bool = true }
-
 /// Shows a window until it is closed. The body describes what is in it, and runs again whenever something happened.
 export function window<E>(title: string, body: () => void throws E, options: WindowOptions | null = null): void throws {
   unsafe {
     const wanted: WindowOptions = {};
-    const error = try runWindow(__code(run(null, body)), __address(body) as Ptr<u8>, title, options == null ? wanted.width : options.width, options == null ? 0.0 : options.height, options == null || options.bar);
+    const error = try runWindow(__code(run(null, body)), __address(body) as Ptr<u8>, title, options == null ? wanted : options);
     if (error != null) throw unboxError(error);
   }
 }
@@ -116,7 +114,8 @@ export function animate() { unsafe { current("animate")[0].lively = true; } }
 /// A number on its way to `goal`: `width: smooth(open ? 240 : 0)`. It starts at the first goal, changes a little with each
 /// picture, and turns around without a jump if the goal changes meanwhile. `pace` is how quick it is: 20 takes about a
 /// third of a second. Whoever wants less motion gets the goal at once.
-export function smooth(goal: f64, pace: f64 = 20.0, place: string = __caller): f64 {
+export function smooth(goal: f64, pace: f64 = 20.0, place: string = __caller): f64 { return onItsWay(goal, pace, place); }
+function onItsWay(goal: f64, pace: f64, place: string): f64 {
   unsafe {
     mut ui = current("smooth")[0];
     const calm = ui.still || themeOf(ui).fades <= 0.0;
@@ -158,6 +157,19 @@ export function graphics(): string { unsafe { return current("graphics")[0].gpu.
 export function block<E>(look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): void throws E {
   begin(Shape.Column, look, place);
   try body();
+  end();
+}
+
+/// What can be opened and closed: `fold(open) { ... }`. It grows to the height of what is in it, whatever that is, and what
+/// is below moves along. If `open` changes on the way, it turns around there. The body does not run while it is closed.
+export function fold<E>(open: bool, look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): void throws E {
+  const share = onItsWay(open ? 1.0 : 0.0, 18.0, place);
+  if (share <= 0.0) return;
+  begin(Shape.Column, { css: "display: block; flex: none; overflow: hidden" }, place);
+  unsafe { mut ui = current("fold")[0]; ui.trees[0].nodes[top(ui).node].opened = min(share, 1.0); }
+  begin(Shape.Column, look, place);
+  try body();
+  end();
   end();
 }
 
@@ -1143,6 +1155,9 @@ export struct Screen {
   /// Holds the main key, or lets it go: see `hints`.
   mut hold(held: bool) { this._ui.events.push({ what: What.Held, command: held }); }
 
+  /// Makes it as high as what is in it from now on, up to `most`, as a window with `fits`.
+  mut fits(most: i64) { this._ui.most = most as f64; }
+  height(): f64 { return this._ui.height; }
   mut resize(width: i64, height: i64) { this._ui.events.push({ what: What.Resize, x: width as f64, y: height as f64 }); }
 
   /// Whether something has this label, name or text.

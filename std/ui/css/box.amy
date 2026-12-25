@@ -83,6 +83,8 @@ export struct Work {
 }
 
 export struct Flow {
+  /// Whether the window is as high as all that is in it.
+  whole: bool = false
   nodes: Ptr<Node>
   /// Which of the styles each node has.
   looks: Ptr<i64>

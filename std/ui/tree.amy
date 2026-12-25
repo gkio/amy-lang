@@ -103,6 +103,8 @@ export struct Node {
   fresh: bool = false
   /// How much of it can be seen while it comes in.
   seenShare: f64 = 1.0
+  /// How far it is open, from 0 to 1: it is as high as this part of what is in it. See `fold`.
+  opened: f64 = 1.0
   /// Of what is in it, for one that scrolls.
   content: f64 = 0.0
   paragraph: i64 = -1

@@ -35,6 +35,8 @@ export function boxOf(mut flow: Flow, node: i64, ask: Ask): Got {
   let got = display == NONE ? sized(0.0, 0.0) : shape == Shape.Text || shape == Shape.Canvas ? leaf(flow, node, ask)
     : display == FLEX ? flexBox(flow, node, ask) : display == GRID ? gridBox(flow, node, ask) : blockBox(flow, node, ask);
   if (ask.low && !ask.place && styleOf(flow.styles, flow.looks, node).usual != 0 && isScroller(styleOf(flow.styles, flow.looks, node))) got.size[1] = min(got.size[1], max(48.0, orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, node).least[1], NO))));
+  const opened = nodeOf(flow, node).opened;
+  if (opened < 1.0 && !has(ask.known[1])) got.size[1] = got.size[1] * opened;
   const at = ask.place ? from : from + 1 + flow.work[node].memo % (MEMOS - 1);
   if (!ask.place) flow.work[node].memo += 1;
   flow.memos[at] = { ask, got, node };
@@ -180,8 +182,11 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
     const self = (own2.self[1] & 31) == AT_AUTO ? styleOf(flow.styles, flow.looks, node).items[1] : own2.self[1];
     let at = selfOf(self, own2, styleOf(flow.styles, flow.looks, node), down);
     if ((at & 31) == AT_NORMAL) at = own2.usual != 0 ? own2.usual : AT_STRETCH;
+    let margin = sidesOf(flow, own2.margin, innerSize[0]);
+    // The gap to what opens comes with it, instead of all at once.
+    if (down && nodeOf(flow, child).opened < 1.0) margin[flow.items.length > first ? 1 : 3] -= gap[1] * (1.0 - nodeOf(flow, child).opened);
     flow.items.push({
-      node: child, size, least: both(flow, own2.least, base, more), most: both(flow, own2.most, base, more), margin: sidesOf(flow, own2.margin, innerSize[0]),
+      node: child, size, least: both(flow, own2.least, base, more), most: both(flow, own2.most, base, more), margin,
       auto: [own2.margin[0].by == NO_SIZE, own2.margin[1].by == NO_SIZE, own2.margin[2].by == NO_SIZE, own2.margin[3].by == NO_SIZE], inset: g.inset, sum: g.sum, more,
       aspect: own2.aspect, self: at, scrolls: isScroller(own2), grow: own2.grow, shrink: own2.shrink, inner: [0.0, 0.0], outer: [0.0, 0.0], target: [0.0, 0.0],
       whole: [0.0, 0.0], offset: [0.0, 0.0], shift: shiftOf(flow, child, innerSize, back),
@@ -446,8 +451,8 @@ function contribution(mut flow: Flow, at: i64, main: i64, innerSize: f64[2], roo
   const least = max(or(raise(low, item.shrink == 0.0 ? start : NO), item.shrink == 0.0 ? start : item.leastMain), item.leastMain);
   const most = or(lower(high, item.grow == 0.0 ? start : NO), item.grow == 0.0 ? start : WIDE);
   let size = 0.0;
-  // Without CSS, what takes the height that is left asks for as little as it can.
-  if (main == 1 && item.grow > 0.0 && styleOf(flow.styles, flow.looks, item.node).usual != 0) return [least + margin, least + margin];
+  // Without CSS, what takes the height that is left asks for as little as it can, unless the window follows what is in it.
+  if (main == 1 && item.grow > 0.0 && !flow.whole && styleOf(flow.styles, flow.looks, item.node).usual != 0) return [least + margin, least + margin];
   if (has(wish) && (most <= least || most <= wish)) size = max(min(wish, most), least) + margin;
   else if (most <= least) size = least + margin;
   else if (item.scrolls) size = item.basis + margin;
@@ -978,6 +983,7 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
       const like = styleOf(flow.styles, flow.looks, i).like;
       let key = join(join(era, like < 0 ? flow.looks[i] : like), node.shape as i64 << 8 | node.role as i64 << 2 | (node.focusable ? 2 : 0) | (node.wrap ? 1 : 0));
       if (node.shape == Shape.Text) key = join(key, flow.letters[0].slice(node.from, node.to)._hash() as i64);
+      if (node.opened < 1.0) key = join(key, (node.opened * 1000000.0) as i64);
       flow.keys.push(key);
     }
     // Whatever is in a node comes after it.

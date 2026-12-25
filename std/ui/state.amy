@@ -9,7 +9,7 @@ import { heightFor, layOut } from "ui/layout";
 import { Texts } from "ui/text";
 import { Theme, light } from "ui/theme";
 import { Node, Open, Pointer, Role, Shape, Slot, Slots, Tree, Turn, join } from "ui/tree";
-import { max, min } from "math";
+import { ceil, max, min } from "math";
 
 /// Where the window is that is being described, or null.
 export extern function amy_ui(): Ptr<Ptr<Ui>>;
@@ -137,6 +137,8 @@ export struct Ui {
   killed: string = ""
   /// Whether the menu for a text is to be opened at the pointer.
   wantsMenu: bool = false
+  /// How high the window can become that is always as high as what is in it, or 0 if it has a height of its own.
+  most: f64 = 0.0
   /// Whether the cursor moved, so that it has to be scrolled to.
   follow: bool = false
   /// When the cursor of an input was last moved, so that it only blinks if it rests.
@@ -304,6 +306,11 @@ export function arrange(mut ui: Ui) {
 }
 
 function place(mut ui: Ui) {
+  if (ui.most > 0.0) unsafe {
+    // ponytail: a second layout for each pass, which only windows need that follow what is in them.
+    const own = __address(ui);
+    ui.height = min(ceil(ui.engine.state == null ? heightFor(ui.trees[1].nodes, ui.trees[1].letters, ui.texts, ui.width, true) : serve(ui.engine, own, { job: Job.Height, width: ui.width }).height), ui.most);
+  }
   if (ui.engine.state == null) layOut(ui.trees[1].nodes, ui.trees[1].letters, ui.trees[1].clips, ui.texts, ui.slots.items, ui.width, ui.height);
   else unsafe { serve(ui.engine, __address(ui), { job: Job.Place }); }
   // Text of several lines that is higher than its input scrolls in it.
@@ -357,7 +364,7 @@ export function wantedHeight(ui: Ptr<Ui>, width: f64): f64 {
     own.width = width;
     describe(ui);
     if (own.engine.state != null) return serve(own.engine, ui, { job: Job.Height, width }).height;
-    return heightFor(own.trees[1].nodes, own.trees[1].letters, own.texts, width);
+    return heightFor(own.trees[1].nodes, own.trees[1].letters, own.texts, width, own.most > 0.0);
   }
 }
 
@@ -418,7 +425,7 @@ function accept(mut ui: Ui, own event: Event): bool {
   switch (event.what) {
     case What.Resize:
       ui.width = event.x;
-      ui.height = event.y;
+      if (ui.most <= 0.0) ui.height = event.y;
       return true;
     case What.Close:
       ui.closed = true;

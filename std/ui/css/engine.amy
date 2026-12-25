@@ -106,6 +106,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
     if (task[0].job == Job.States) { task[0].changed = restate(own, ui[0]); return; }
     if (task[0].job == Job.Paint) { drawTree(own.flow, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (own.dressed != ui[0].pass) { own.dressed = ui[0].pass; dress(own, ui[0]); }
+    own.flow.whole = ui[0].most > 0.0;
     if (task[0].job == Job.Height) { task[0].height = arrange(own, ui[0], task[0].width, NO); return; }
     arrange(own, ui[0], ui[0].width, ui[0].height);
     findPlaces(own, ui[0]);
