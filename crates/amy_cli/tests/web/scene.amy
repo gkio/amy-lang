@@ -1,0 +1,77 @@
+//! Everything that a window can draw, as points: once as this computer draws it, and once as a browser does. Prints a line with the width,
+//! the height and all bytes for each picture. The first two have no letters, which are never the same in both.
+import { Image, Pen, Screen, block, button, canvas, checkbox, css, input, slider, text } from "ui"
+
+const SHEET = `
+  window { background: #f4f1ea; padding: 0 }
+  block { position: absolute; width: 60px; height: 40px }
+  .fall { left: 10px; top: 10px; background: linear-gradient(120deg, #123 10%, #f00 40%, rgba(0, 80, 255, 0.4)) }
+  .rays { left: 80px; top: 10px; background: conic-gradient(from 30deg, #f80, #08f, #f80); border-radius: 20px 5px }
+  .glow { left: 150px; top: 10px; background: radial-gradient(#fff, #084 60%, #000); border-radius: 50% }
+  .rows { left: 220px; top: 10px; background: repeating-linear-gradient(45deg, #ddd 0 6px, #333 6px 10px) }
+  .dots { left: 10px; top: 60px; border: 4px dotted #c03; background: #fff }
+  .dash { left: 80px; top: 60px; border: 3px dashed #06c; border-radius: 10px }
+  .twice { left: 150px; top: 60px; border: 6px double #093; border-radius: 4px 14px }
+  .sides { left: 220px; top: 60px; border-style: solid; border-width: 1px 5px 9px 3px; border-color: #e00 #0a0 #00e #aa0; border-radius: 12px }
+  .deep { left: 10px; top: 110px; border: 6px ridge #888; background: #ccc }
+  .carved { left: 80px; top: 110px; border: 6px inset #b84 }
+  .cast { left: 150px; top: 110px; background: #fff; border-radius: 8px; box-shadow: 2px 5px 12px rgba(0, 0, 0, 0.5), 0 0 0 2px #0af }
+  .inner { left: 220px; top: 110px; background: #fe9; box-shadow: inset 3px 3px 8px #630 }
+  .turn { left: 20px; top: 170px; background: #60c; border-radius: 9px; transform: rotate(20deg) scale(0.9) }
+  .skew { left: 90px; top: 170px; background: linear-gradient(#0cf, #006); border: 2px solid #000; transform: skewX(-15deg) }
+  .half { left: 155px; top: 170px; background: #000; opacity: 0.35; border-radius: 6px }
+  .cut { left: 220px; top: 170px; overflow: hidden; border-radius: 50% }
+  .cut > block { left: 5px; top: -10px; background: #d06; transform: rotate(-10deg) }
+  canvas { position: absolute; left: 0; top: 220px; width: 290px; height: 100px }
+`
+
+function shapes(pen: Pen) {
+  let picture = new Image(4, 4)
+  let points: u8[] = []
+  for (let i = 0; i < 16; i++) for (const each of [i * 16, 255 - i * 10, i % 4 * 80, 255]) points.push(each as u8)
+  picture.set(points)
+  pen.box(10, 10, 40, 30, { color: 0x2266cc, radius: 7, border: 0xffcc00, thick: 3 })
+  pen.box(20.5, 30.25, 40, 30, { color: 0x80aa2200, radius: 3 })
+  pen.line(70, 15, 120, 60, { color: 0x004400, thick: 5 })
+  pen.line(120, 20, 72, 50, { color: 0xcc0055, thick: 1 })
+  pen.image(picture, 130, 10, 50, 50)
+  pen.turned({ x: 215.0, y: 35.0, angle: 33.0, scaleX: 1.3 }, inside => {
+    inside.image(picture, -20, -15, 40, 30)
+    inside.box(-10, -8, 30, 12, { color: 0xffffff, radius: 6 })
+    inside.line(-25, 20, 25, -20, { color: 0x111111, thick: 2 })
+  })
+  pen.curve([30.0, 5.0, 25.0, 40.0, 10.0, 22.0, 30.0], 10, 20, { color: 0x3300aa, thick: 3, fill: 0x88ccff, below: 0xffaa88, base: 25 })
+  pen.between([70.0, 80.0, 72.0, 90.0], [90.0, 95.0, 85.0, 95.0], 150, 40, { fill: 0x00aa55, left: 0.2 })
+}
+
+function print1(mut screen: Screen, scale: f64) throws {
+  const photo = try screen.photo(scale)
+  let line = `${photo.width} ${photo.height} `
+  const digits = "0123456789abcdef"
+  for (const byte of photo.points) { line.push(digits.slice((byte >> 4) as i64, (byte >> 4) as i64 + 1)); line.push(digits.slice((byte & 15) as i64, (byte & 15) as i64 + 1)) }
+  print(line)
+}
+
+let screen = new Screen(290, 330)
+// The first time says where the canvas is.
+for (let i = 0; i < 2; i++) screen.show(() => {
+  css(SHEET)
+  for (const name of "fall rays glow rows dots dash twice sides deep carved cast inner turn skew half".split(" ")) block({ class: name }) {}
+  block({ class: "cut" }) { block {} }
+  canvas(shapes)
+})
+try print1(screen, 1.0)
+try print1(screen, 2.0)
+
+let [name, on, share] = ["Ada", true, 0.4]
+let letters = new Screen(290, 330)
+letters.show(() => {
+  text("Handgloves & ffi, 0123456789 AVATAR To. Fox jumps over the lazy dog, again and again and again.")
+  text("Größe naïve Ελλάδα Привет 日本語 한국어 ça va?", { size: 17 })
+  text("bold and monospaced", { bold: true, mono: true })
+  button("Press me")
+  checkbox("Choose this", mut on)
+  slider("How much", mut share)
+  input(mut name, "Name")
+})
+try print1(letters, 2.0)

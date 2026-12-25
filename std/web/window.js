@@ -673,8 +673,8 @@ vec4 frame(vec2 place, vec4 fill, int n, float unit) {
   float w = wide[side], depth = deep[side], along = side % 2 == 0 ? p.y : p.x, total = side % 2 == 0 ? s.size.y : s.size.x;
   int style = int(N(n + 16 + side));
   bool first = side < 2;
-  if (style == 1) { float period = (total - 2.0 * w) / max(1.0, round((total + w) / (w * 3.0)) - 1.0); line *= saturate(0.5 + w - abs(fract((along - w) / period + 0.5) - 0.5) * period); }
-  else if (style == 2) { float period = (total - w) / max(1.0, round((total - w) / (w * 2.0))); line *= saturate(0.5 + w / 2.0 - length(vec2((fract((along - w / 2.0) / period + 0.5) - 0.5) * period, (depth - 0.5) * w))); }
+  if (style == 1) { float period = (total - 2.0 * w) / max(1.0, floor((total + w) / (w * 3.0) + 0.5) - 1.0); line *= saturate(0.5 + w - abs(fract((along - w) / period + 0.5) - 0.5) * period); }
+  else if (style == 2) { float period = (total - w) / max(1.0, floor((total - w) / (w * 2.0) + 0.5)); line *= saturate(0.5 + w / 2.0 - length(vec2((fract((along - w / 2.0) / period + 0.5) - 0.5) * period, (depth - 0.5) * w))); }
   else if (style == 3) line *= saturate(0.5 + (abs(depth - 0.5) - 0.16667) * w);
   else if (style == 4 && first == (depth < 0.5) || style == 5 && first != (depth < 0.5) || style == 6 && first || style == 7 && !first) line.rgb *= 0.5;
   float inner = outsideOf(place, inside);

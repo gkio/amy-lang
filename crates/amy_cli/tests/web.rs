@@ -93,3 +93,29 @@ fn says_what_a_page_cannot_do() {
     let output = amy(&["build", "--sanitize", "--wasm"], &file);
     assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("without `--sanitize` and `--cpu`"));
 }
+
+/// The browser says itself if there is none. Only macOS can draw the scene without a page too.
+#[test]
+fn windows_in_a_browser() {
+    let node = Command::new("node").arg("-e").arg("process.exit(typeof WebSocket === 'function' ? 0 : 1)").status();
+    if !can_run() || !node.is_ok_and(|status| status.success()) {
+        return;
+    }
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/web");
+    let made = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut browser = Command::new("node");
+    browser.arg(tests.join("browser.mjs"));
+    for (name, file) in [("todo", tests.join("../../../../examples/ui/todo.amy")), ("scene", tests.join("scene.amy"))] {
+        let folder = made.join(format!("web-{name}"));
+        let output = Command::new(env!("CARGO_BIN_EXE_amy")).args(["build", "--wasm"]).arg(file).arg("-o").arg(&folder).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        browser.arg(folder);
+    }
+    let here = amy(&["run"], &tests.join("scene.amy"));
+    if here.status.success() {
+        std::fs::write(made.join("scene.txt"), here.stdout).unwrap();
+        browser.arg(made.join("scene.txt"));
+    }
+    let output = browser.output().unwrap();
+    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}

@@ -20,9 +20,9 @@ pub fn build(file: &Path, compiled: &Generated, folder: &Path) -> Result<(), Str
     let name = file.file_stem().unwrap_or_default().to_string_lossy();
     std::fs::create_dir_all(folder).map_err(|e| cannot_write(folder, &e))?;
     program(compiled, &folder.join(format!("{name}.wasm")))?;
-    // Only a program that opens a window has this in it.
+    // Only a program that opens a window has this in it, or one that draws into pictures.
     let window = compiled.ir.contains("@ui_open(");
-    let script = if window { format!("{}\n{}", amy_std::HOST, amy_std::WINDOW) } else { amy_std::HOST.into() };
+    let script = if compiled.ir.contains("@ui_open") { format!("{}\n{}", amy_std::HOST, amy_std::WINDOW) } else { amy_std::HOST.into() };
     let body = if window {
         format!("<style>html, body {{ height: 100%; margin: 0; overflow: hidden }} canvas {{ display: block; width: 100%; height: 100% }}</style>\n<canvas></canvas>\n<script type=\"module\">\n  import {{ start }} from \"./{name}.js\";\n  start(\"{name}.wasm\", {{ canvas: document.querySelector(\"canvas\"), title: text => {{ document.title = text; }} }});\n</script>")
     } else {
