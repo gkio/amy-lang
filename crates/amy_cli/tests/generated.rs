@@ -130,6 +130,27 @@ fn long_texts_are_expected_where_bytes_are_read() {
     assert!(asks.contains("!prof !5") && !asks.contains("!prof !7"), "{asks}");
 }
 
+/// LLVM takes far longer for one long function than for many short ones, and the top level runs only once. So it calls most
+/// of its functions, but not those in a loop, nor those that get an arrow function.
+#[test]
+fn a_long_top_level_calls_its_functions() {
+    let mut code = String::from("function add(xs: i64[], k: i64): i64 {\n  let sum = k\n  for (const x of xs) sum += x\n  return sum\n}\nconst xs = [1, 2, 3]\nlet t = 0\n");
+    for _ in 0..70 {
+        code += "t += add(xs, t)\n";
+    }
+    code += "for (let i = add(xs, 1); i < add(xs, 2); i += add(xs, 3)) t += add(xs, 4)\nxs.forEach(x => { t += x })\nprint(t)\n";
+    let output = amy().arg("ir").arg(source("long_top_level", &code)).output().unwrap();
+    let ir = String::from_utf8(output.stdout).unwrap();
+    let main = ir.split("\n}\n").find(|f| f.contains("@amy.main()")).expect("the top level is there");
+    let calls = |name: &str| main.lines().filter(|line| line.contains(&format!(" @\"{name}"))).map(|line| line.contains(") noinline")).collect::<Vec<_>>();
+    // `xs` and `t` came first, or are no calls. The start of the `for` is outside of it.
+    let adds = calls("add:");
+    assert_eq!(adds.iter().position(|apart| *apart), Some(64), "{main}");
+    assert!(adds[64..71].iter().all(|apart| *apart) && adds[71..].iter().all(|apart| !apart) && adds.len() > 73, "{adds:?}");
+    let arrows = calls("forEach:");
+    assert!(!arrows.is_empty() && !arrows.contains(&true), "{main}");
+}
+
 /// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the
 /// readers of JSON, that took up to a quarter longer.
 #[cfg(target_os = "macos")]
