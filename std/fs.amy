@@ -29,6 +29,7 @@ export function readFile(path: string): string throws {
     text._outside(1);
     if (!readAll(file._number, 0, mut text._bytes)) throw systemError("cannot read", path);
   }
+  if (text.length == 0) return "";
   return text;
 }
 
@@ -90,6 +91,7 @@ export function readInput(): string throws {
     // Of a file, the one that started this program can have read the beginning. 1 is SEEK_CUR.
     if (!readAll(0, lseek(0, 0, 1), mut text._bytes)) throw systemError("cannot read", "standard input");
   }
+  if (text.length == 0) return "";
   return text;
 }
 
@@ -282,10 +284,18 @@ function readAll(file: i32, start: i64, mut out: u8[]): bool {
   unsafe {
     // 2 is SEEK_END and 0 is SEEK_SET. What has no size, such as a pipe, reports -1, also for `start`, and a
     // directory anything at all.
-    const size = lseek(file, 0, 2) - start;
+    const end = lseek(file, 0, 2);
+    const size = end - start;
     lseek(file, start, 0);
     const known = size > 0 && size < 1 << 40;
     if (!known) flush();
+    if (end == start && start >= 0) {
+      // A seekable file at its apparent end need not keep a buffer. Still read: it may have grown.
+      let first: u8 = 0;
+      const count = read(file, __address(first), 1);
+      if (count <= 0) return count == 0;
+      out.push(first);
+    }
     // One byte more than there should be, so that the end shows without another call.
     out.reserve(known ? size + 1 : 65536);
     while (true) {

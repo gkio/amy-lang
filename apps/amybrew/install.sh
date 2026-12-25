@@ -7,9 +7,9 @@
 # your password, once, for the folder /opt/homebrew.
 set -eu
 
-VERSION=0.1.3
+VERSION=0.1.4
 # Of the file in the release. It stands here, in the repository, so that nobody can exchange only the file.
-SHA256=695a20ab51f51cb0a6bc82b6b280adcbe8d42f7bf040bd1eb2dbcf1ffa851d7c
+SHA256=35df6f2a72c4ff9b75f30f5f7173ba317b6e3f6cfe212b5c890bcf07db2ccaa6
 
 fail() {
   echo "amybrew: $1. Nothing was installed." >&2

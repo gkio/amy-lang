@@ -1,0 +1,65 @@
+// Long parts at the start that are in order already, or fall, are merged and not sorted again. Then `sort` calls `compare` less often.
+struct Item { key: i64, place: i64, text: string }
+
+let seed: i64 = 7
+function next(mut seed: i64, end: i64): i64 {
+  seed = seed * 48271 % 2147483647
+  return seed % end
+}
+
+function sorted(keys: i64[]): bool {
+  const items = keys.map((key, i) => { const item: Item = { key: key, place: i, text: `the text of ${key}, on the heap` }; return item })
+  items.sort((a, b) => a.key - b.key)
+  // A simple insertion sort of their places.
+  const places = keys.map((key, i) => i)
+  for (let i = 1; i < places.length; i++) {
+    for (let at = i; at > 0 && keys[places[at]] < keys[places[at - 1]]; at--) places.swap(at, at - 1)
+  }
+  for (let i = 0; i < places.length; i++) {
+    if (items[i].place != places[i] || items[i].text != `the text of ${keys[places[i]]}, on the heap`) return false
+  }
+  return items.length == keys.length
+}
+
+let wrong = 0
+for (let round = 0; round < 400; round++) {
+  const keys: i64[] = []
+  for (let parts = next(mut seed, 6); parts >= 0; parts--) {
+    const kind = next(mut seed, 7)
+    let key = next(mut seed, 200)
+    for (let rest = next(mut seed, 90); rest > 0; rest--) {
+      // It rises, falls, both also with equal ones, stays the same, or has no order.
+      if (kind == 0) key += 1
+      if (kind == 1) key -= 1
+      if (kind == 2) key += next(mut seed, 2)
+      if (kind == 3) key -= next(mut seed, 2)
+      if (kind > 4) key = next(mut seed, kind == 5 ? 3 : 200)
+      keys.push(key)
+    }
+  }
+  if (!sorted(keys)) wrong += 1
+}
+print(wrong)
+//= 0
+
+/// How often `compare` is called for each of 10000 items, rounded.
+function calls(name: string, key: (i: i64) => i64) {
+  const xs: i64[] = []
+  for (let i = 0; i < 10000; i++) xs.push(key(i))
+  let count = 0
+  xs.sort((a, b) => { count += 1; return a - b })
+  for (let i = 1; i < xs.length; i++) if (xs[i - 1] > xs[i]) print("not sorted")
+  print(`${name}: ${(count + 5000) / 10000}`)
+}
+calls("sorted", i => i)
+calls("falls", i => -i)
+calls("falls, with equal ones", i => -i / 3)
+calls("sorted, and 100 more at the end", i => i < 9900 ? i : i * 7919 % 10000)
+calls("two sorted parts", i => i % 5000)
+calls("five sorted parts", i => i % 2000)
+//= sorted: 1
+//= falls: 1
+//= falls, with equal ones: 2
+//= sorted, and 100 more at the end: 2
+//= two sorted parts: 2
+//= five sorted parts: 4
