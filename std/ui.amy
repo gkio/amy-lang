@@ -18,7 +18,7 @@
 import { Event, What } from "ui/events";
 import { hold } from "ui/image";
 import { eventOf, labelOf, namesOf } from "ui/keys";
-import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, pointerOf, popUp, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
+import { Ui, add, amy_ui, arrange, asks, begins, close, current, edit, focusOn, keepError, name, newUi, open, pointerOf, popUp, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
@@ -665,8 +665,9 @@ export function option<E>(label: string, chosen: bool, body: () => void throws E
 export struct Moving { from: i64, to: i64, share: f64 }
 
 /// As many rows as you like, each `height` high, of which only those that can be seen are described. It scrolls. What is
-/// in a row belongs to its number, or to the `key` in it.
-export function list<E>(count: i64, height: f64, item: (index: i64) => void throws E, look: Look | null = null, moving: Moving | null = null, place: string = __caller): void throws E {
+/// in a row belongs to its number, or to the `key` in it. `name` says what a row is called: with it, letters go to the next row
+/// that begins with them, also to one that cannot be seen.
+export function list<E>(count: i64, height: f64, item: (index: i64) => void throws E, look: Look | null = null, moving: Moving | null = null, name: (index: i64) => string = index => "", place: string = __caller): void throws E {
   const rows: Rows = { count, height, from: moving == null ? 0 : moving.from, to: moving == null ? 0 : moving.to, share: moving == null ? 1.0 : max(0.0, min(moving.share, 1.0)) };
   begin(Shape.Column, look, place);
   let [from, to, kept] = [0, 0, -1];
@@ -684,6 +685,13 @@ export function list<E>(count: i64, height: f64, item: (index: i64) => void thro
     to = min(rows.at(slot.scroll + max(slot.height, height)) + 2.0, count as f64) as i64;
     kept = ui.focus != 0 && slot.row < count ? slot.row : -1;
     slot.row = -1;
+    if (ui.seeks == own.id) {
+      ui.seeks = 0;
+      ui.leapRow = -1;
+      for (let i = ui.sought.length == 1 ? 1 : 0; i < count && ui.leapRow < 0; i++) if (begins(name((max(kept as f64, 0.0) as i64 + i) % count), ui.sought)) ui.leapRow = (max(kept as f64, 0.0) as i64 + i) % count;
+      ui.leapIn = own.id;
+      if (ui.leapRow >= 0) kept = ui.leapRow;
+    }
   }
   // The row with the keyboard and those next to it come before or after what can be seen, or are a part of it.
   const first = kept > 0 ? kept - 1 : 0;
@@ -742,6 +750,9 @@ function listRow<E>(index: i64, rows: Rows, item: (index: i64) => void throws E)
     ui.opens.push({ node: node, seed: join(outer.seed, index), keys: outer.seed, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
     try item(index);
     end();
+    if (index == ui.leapRow && ui.trees[0].nodes[outer.node].id == ui.leapIn) {
+      for (let i = node + 1; i < ui.trees[0].nodes.length && ui.leapTo == 0; i++) if (ui.trees[0].nodes[i].role == Role.Option) ui.leapTo = ui.trees[0].nodes[i].id;
+    }
     if (ui.focus == 0) return;
     for (let i = node + 1; i < ui.trees[0].nodes.length; i++) {
       if (ui.trees[0].nodes[i].id == ui.focus) ui.slots.items[ui.trees[0].nodes[outer.node].slot].row = index;

@@ -257,7 +257,7 @@ export struct App {
           text(entry.name, entry.isFolder ? "folder" : "file")
         }, { class: "entry", waits: true, keys: !entry.isFolder ? "" : open ? "left" : "right" })) pressed = i
       }
-    }, "tree", moving)
+    }, "tree", moving, i => this._entries[i].name)
     if (pressed < 0) return
     const chosen = this._entries[pressed].path.clone()
     if (this._entries[pressed].isFolder) this._turn(chosen); else this.open(chosen)
