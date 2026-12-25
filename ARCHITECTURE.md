@@ -353,7 +353,11 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
 **`parallelMap` splits when someone asks.** It is a loop. After each block of items it looks whether its queue is empty, and only
 then gives away half of what is left, first from the outermost of the arrays it is in the middle of. Splitting everything
 beforehand would need a guess at how long an item takes. The first thread works alone for 5 µs before it calls the
-others, because waking one takes about as long.
+others, because waking one takes about as long. But if the first item takes long, all others would wait for it: ten items of
+200 ms took 650 ms on ten processors. So all others are offered before the first one, which costs a short array more than its
+items. If the first item was over within 5 µs, it was in vain, and does not happen again for 20 ms, a hundred times as long as
+those that were called look for work. Whoever takes something calls the next thread if there is more, as in Go, so that a
+thread that is busy with a long item does not have to.
 
 **A light task is a stack.** A function that waits needs its variables afterwards, and other tasks may have borrowed them, so they
 must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
