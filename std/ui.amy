@@ -682,8 +682,9 @@ export struct Moving { from: i64, to: i64, share: f64 }
 
 /// As many rows as you like, each `height` high, of which only those that can be seen are described. It scrolls. What is
 /// in a row belongs to its number, or to the `key` in it. `name` says what a row is called: with it, letters go to the next row
-/// that begins with them, also to one that cannot be seen.
-export function list<E>(count: i64, height: f64, item: (index: i64) => void throws E, look: Look | null = null, moving: Moving | null = null, name: (index: i64) => string = index => "", place: string = __caller): void throws E {
+/// that begins with them, also to one that cannot be seen. When `seen` changes, it scrolls until that row can be seen, such as the
+/// one that the arrow keys chose while the keyboard is in an input.
+export function list<E>(count: i64, height: f64, item: (index: i64) => void throws E, look: Look | null = null, moving: Moving | null = null, name: (index: i64) => string = index => "", seen: i64 = -1, place: string = __caller): void throws E {
   const rows: Rows = { count, height, from: moving == null ? 0 : moving.from, to: moving == null ? 0 : moving.to, share: moving == null ? 1.0 : max(0.0, min(moving.share, 1.0)) };
   begin(Shape.Column, look, place);
   let [from, to, kept] = [0, 0, -1];
@@ -696,6 +697,11 @@ export function list<E>(count: i64, height: f64, item: (index: i64) => void thro
     own.folds = moving != null;
     if (own.grow < 0.0 && own.givenHeight < 0.0) own.grow = 1.0;
     mut slot = ui.slots.items[own.slot];
+    // How high it is, it only knows the second time.
+    if (seen >= 0 && seen < count && seen != slot.seen && slot.height > 0.0) {
+      slot.seen = seen;
+      slot.scroll = min(rows.top(seen), max(slot.scroll, rows.top(seen + 1) - slot.height));
+    }
     // One more on each side, so that the arrow keys find the next one.
     from = max(rows.at(min(slot.scroll, rows.top(count) - slot.height)) - 1.0, 0.0) as i64;
     to = min(rows.at(slot.scroll + max(slot.height, height)) + 2.0, count as f64) as i64;

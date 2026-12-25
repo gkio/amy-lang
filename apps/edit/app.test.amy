@@ -5,7 +5,7 @@ import { Key, Screen } from "ui"
 import { writeFile } from "fs"
 import { App, Shared, titleOf } from "./app"
 import { Document } from "./document"
-import { LIGHT } from "./view"
+import { colorsOf } from "./themes"
 import { Session } from "./session"
 import { languages } from "./syntax"
 import { abs, max } from "math"
@@ -119,6 +119,70 @@ test("a language is chosen in the status bar, also for a text without a name, an
   t.is(later.files[0].syntax.name(), "Python")
 })
 
+/// The color of the page.
+function backOf(mut screen: Screen): i64 throws {
+  const photo = try screen.photo(1.0)
+  const at = (photo.width * 300 + 400) * 4
+  return photo.points[at] as i64 + photo.points[at + 1] as i64 * 256 + photo.points[at + 2] as i64 * 65536
+}
+/// How many points of the small picture have a color, and not only a gray.
+function colored(mut screen: Screen): i64 throws {
+  const photo = try screen.photo(1.0)
+  let count = 0
+  for (let y = 40; y < 100; y++) for (let x = photo.width - 88; x < photo.width; x++) {
+    const at = (y * photo.width + x) * 4
+    if (abs(photo.points[at] as f64 - photo.points[at + 1] as f64) > 15.0) count += 1
+  }
+  return count
+}
+
+test("a theme is there while somebody looks at it, stays when it is chosen, and is there the next time", t => {
+  let app = new App("")
+  app.create()
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  const show = (mut screen: Screen, mut app: App) => { for (let i = 0; i < 3; i++) screen.show(() => app.show(shared, ask)) }
+  show(mut screen, mut app)
+  const usual = try backOf(mut screen)
+  t.is(usual, colorsOf("", false).back)
+  screen.click("Choose theme")
+  screen.write("nord")
+  show(mut screen, mut app)
+  screen.type(Key.Escape)
+  show(mut screen, mut app)
+  t.is([app.theme, `${try backOf(mut screen)}`], ["", `${usual}`])
+  let sessions = new Channel<Session>(1)
+  app.keeps = sessions.sender()
+  screen.click("Choose theme")
+  screen.write("nord")
+  screen.type(Key.Enter)
+  show(mut screen, mut app)
+  t.is([app.theme, `${try backOf(mut screen)}`], ["Nord", `${colorsOf("Nord", false).back}`])
+  let later = new App("")
+  const kept = try sessions.receive()
+  if (kept != null) later.restore(kept)
+  t.is(later.theme, "Nord")
+})
+
+test("the small picture has the colors of the language as soon as it is chosen", t => {
+  let app = new App("")
+  app.create()
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  const show = (mut screen: Screen, mut app: App) => { for (let i = 0; i < 3; i++) screen.show(() => app.show(shared, ask)) }
+  show(mut screen, mut app)
+  screen.write("\"a long text\"\n".repeat(20))
+  show(mut screen, mut app)
+  t.is(try colored(mut screen), 0)
+  app.files[0].speak("Rust")
+  show(mut screen, mut app)
+  t.ok(try colored(mut screen) > 100)
+})
+
 test("a session from before there was a choice still opens", t => {
   const session: Session = try JSON.parse("{\"folder\":\"\",\"tabs\":[{\"path\":\"\",\"text\":\"kept\",\"cursor\":0,\"y\":0}],\"shown\":0,\"side\":true,\"size\":13}")
   let app = new App("")
@@ -158,7 +222,8 @@ test("the cursor is there at once, the letters are in the middle of what is chos
       }
       return [left, right, top, bottom]
     }
-    const [chosen, cursor, letters] = [reach(LIGHT.chosen), reach(LIGHT.accent), reach(LIGHT.text)]
+    const light = colorsOf("", false)
+    const [chosen, cursor, letters] = [reach(light.chosen), reach(light.accent), reach(light.text)]
     t.ok(abs((cursor[0] - 1 - chosen[1]) as f64) <= 1.0)
     t.ok(abs((letters[2] + letters[3] - chosen[2] - chosen[3]) as f64) <= 3.0)
   }
@@ -228,9 +293,9 @@ test("tabs get narrower, and the one that is shown is always there", t => {
     app.shown = at
     for (let i = 0; i < 3; i++) screen.show(() => app.show(shared, ask))
     const tab = screen.place(`a long name of a file ${at}.amy`)
-    t.ok(tab.width >= 72.0 && tab.x >= 0.0 && tab.x + tab.width <= 860.0)
+    t.ok(tab.width >= 96.0 && tab.x >= 0.0 && tab.x + tab.width <= 860.0)
   }
-  t.ok(screen.has("+20"))
+  t.ok(screen.has("+23"))
 })
 
 extern function mkdir(path: Ptr<u8>, mode: i32): i32

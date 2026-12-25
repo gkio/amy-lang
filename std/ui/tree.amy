@@ -230,6 +230,8 @@ export struct Slot {
   editor: i64 = -1
   /// Of a list, the number of the row that has the keyboard, or -1. It is described even if it cannot be seen.
   row: i64 = -1
+  /// The row of a list that it scrolled to last, because the program said so.
+  seen: i64 = -1
   /// When it last had a place, as `Glides` counts, and which that was in what is around it. For `smooth`: when it was last
   /// asked, the value, and its speed.
   shown: i64 = -1

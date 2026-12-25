@@ -1,0 +1,160 @@
+//! A small picture for each kind of file and folder, and signs for the window. All of them are in one image, so that the graphics
+//! processor draws them together with the text. They come from Material Icon Theme and Lucide, see `NOTICE.md`.
+import { Image, Pen, canvas } from "ui"
+import { embedBytes, embedText } from "fs"
+import { min } from "math"
+import { small } from "./letters"
+import { lastOf } from "./syntax"
+import { Colors } from "./themes"
+
+/// For each cell the sizes of its picture and of the one for light themes, then both: how many colors there are, the colors, and
+/// one byte for each point, or 191 and how often the next one comes.
+const PICTURES = embedBytes("./icons/icons.bin")
+/// For each cell a line: its name, the endings and the names of its files. A folder begins with `/`, and its open one is the next
+/// cell. A sign begins with `*`.
+const CELLS = embedText("./icons/icons.txt")
+/// Points of a picture, which is drawn half as large, and how many are next to each other.
+const POINTS = 32
+const ACROSS = 16
+const LINE = ACROSS * POINTS * 4
+/// Of a file that nothing is known about.
+const FILE = 0
+
+export struct Icons {
+  /// Only what was drawn already is in the image: a window shows about 30 of 500. It grows when it is full.
+  _image: Image
+  _points: u8[] = []
+  _rows: i64 = 2
+  _count: i64 = 0
+  /// Where the picture of each cell is in the image, or -1, and where it begins in the file.
+  _spots: i64[] = []
+  _starts: i64[] = []
+  _look: Colors
+  _endings: Map<string, i64>
+  _names: Map<string, i64>
+  _folders: Map<string, i64>
+  _signs: Map<string, i64>
+  /// From this cell on, all are signs, which have the color of the text.
+  _firstSign: i64 = 0
+
+  static new(own look: Colors): Icons {
+    let icons: Icons = { _image: new Image(1, 1), _look: look, _endings: new Map<string, i64>(), _names: new Map<string, i64>(), _folders: new Map<string, i64>(), _signs: new Map<string, i64>() }
+    let start = 2
+    for (const line of CELLS.trim().split("\n")) {
+      const cell = icons._starts.length
+      icons._starts.push(start)
+      start += 4 + word(start) + word(start + 2)
+      const parts = line.split("|")
+      if (parts[0].startsWith("*")) { if (icons._firstSign == 0) icons._firstSign = cell; icons._signs.set(parts[0].slice(1, parts[0].length).clone(), cell) }
+      for (const ending of parts[1].split(" ")) icons._endings.set(ending.clone(), cell)
+      const isFolder = parts[0].startsWith("/")
+      // The first folder with a name has it: the open one behind it has none.
+      for (const name of parts[2].split(" ")) if (!isFolder) icons._names.set(name.clone(), cell); else if (icons._folders.get(name) == null) icons._folders.set(name.clone(), cell)
+    }
+    icons._empty()
+    return icons
+  }
+
+  /// All of them get the colors of a theme, when they are drawn the next time.
+  mut paint(own look: Colors) { this._look = look; this._empty() }
+
+  mut _empty() {
+    this._count = 0
+    this._rows = 2
+    this._points = []
+    this._spots = this._starts.map(start => -1)
+    this._grow()
+  }
+  mut _grow() {
+    this._points.reserve(this._rows * POINTS * LINE - this._points.length)
+    while (this._points.length < this._rows * POINTS * LINE) this._points.push(0)
+    this._image = new Image(ACROSS * POINTS, this._rows * POINTS)
+  }
+
+  /// Where the picture of a cell is. It is unpacked the first time.
+  mut _spot(cell: i64): i64 {
+    if (this._spots[cell] >= 0) return this._spots[cell]
+    if (this._count == ACROSS * this._rows) { this._rows *= 2; this._grow() }
+    const spot = this._count
+    this._count += 1
+    this._spots[cell] = spot
+    const start = this._starts[cell]
+    let from = start + 4 + (word(start + 2) > 0 && !this._look.dark ? word(start) : 0)
+    const [text, dark] = [this._look.text, this._look.dark]
+    const count = PICTURES[from] as i64
+    // Blue, green, red and opacity, as an `Image` wants them.
+    const colors: u8[] = []
+    for (let i = from + 1; i < from + 1 + count * 4; i += 4) {
+      let [blue, green, red] = [PICTURES[i] as i64, PICTURES[i + 1] as i64, PICTURES[i + 2] as i64]
+      if (cell >= this._firstSign) { blue = text & 255; green = text >> 8 & 255; red = text >> 16 & 255 }
+      else if (this._look.gray) {
+        const gray = (red * 299 + green * 587 + blue * 114) * 165 / 255000 + (dark ? 90 : 0)
+        blue = gray
+        green = gray
+        red = gray
+      }
+      const seen = PICTURES[i + 3] as i64
+      for (const part of [blue, green, red, 255]) colors.push((part * seen / 255) as u8)
+    }
+    from += 1 + count * 4
+    const corner = spot / ACROSS * POINTS * LINE + spot % ACROSS * POINTS * 4
+    let point = 0
+    while (point < POINTS * POINTS) {
+      let [color, times] = [PICTURES[from] as i64, 1]
+      from += 1
+      if (color > 191) { times = color - 191; color = PICTURES[from] as i64; from += 1 }
+      for (let i = 0; i < times; i++) {
+        const place = corner + point / POINTS * LINE + point % POINTS * 4
+        for (let part = 0; part < 4; part++) this._points[place + part] = colors[color * 4 + part]
+        point += 1
+      }
+    }
+    this._image.set(this._points)
+    return spot
+  }
+
+  /// The cell for a file: by its name, or by its longest ending that is known, so `a.d.ts` is not a `.ts`.
+  file(name: string): i64 {
+    const plain = lower(name.slice(lastOf(name, "/") + 1, name.length))
+    const known = this._names.get(plain)
+    if (known != null) return known
+    for (let at = 0; at < plain.length; at++) {
+      if (plain[at] != ".") continue
+      const cell = this._endings.get(plain.slice(at + 1, plain.length))
+      if (cell != null) return cell
+    }
+    return FILE
+  }
+  folder(name: string, open: bool): i64 { return (this._folders.get(lower(name)) ?? this._folders.get("") ?? 0) + (open ? 1 : 0) }
+  sign(name: string): i64 { return this._signs.get(name) ?? panic(`there is no sign ${name}`) }
+
+  mut draw(pen: Pen, cell: i64, x: f64, y: f64, opacity: f64 = 1.0) {
+    const spot = this._spot(cell)
+    const rows = this._rows as f64
+    pen.image(this._image, x, y, 16, 16, 0, opacity, { x: (spot % ACROSS) as f64 / ACROSS as f64, y: (spot / ACROSS) as f64 / rows, width: 1.0 / ACROSS as f64, height: 1.0 / rows })
+  }
+
+  /// One in a row of other things.
+  mut show(cell: i64, opacity: f64 = 1.0) { canvas(pen => { this.draw(pen, cell, 0, 0, opacity); pen.passWheel() }, "icon") }
+
+  /// A sign that can be pressed.
+  mut button(label: string, sign: string, look: Colors): bool {
+    let pressed = false
+    canvas(pen => {
+      if (pen.over) { const high = min(pen.height, 24.0); pen.box(0, (pen.height - high) / 2.0, pen.width, high, { color: look.raised, radius: 5 }) }
+      this.draw(pen, this.sign(sign), (pen.width - 16.0) / 2.0, (pen.height - 16.0) / 2.0, pen.over ? 1.0 : 0.65)
+      if (pen.part(label, 0, 0, pen.width, pen.height) || pen.released && pen.over) pressed = true
+      pen.passWheel()
+    }, "sign")
+    return pressed
+  }
+}
+
+/// Two bytes of the file with the pictures.
+function word(at: i64): i64 { return PICTURES[at] as i64 + PICTURES[at + 1] as i64 * 256 }
+
+function lower(name: string): string {
+  if (name.bytes().every(byte => small(byte) == byte)) return name.clone()
+  const bytes = name.bytes().map(byte => small(byte))
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}

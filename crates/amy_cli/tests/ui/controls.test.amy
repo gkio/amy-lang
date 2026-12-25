@@ -321,6 +321,27 @@ struct Trip { name: string = "", seat: i64 = 2, meal: bool = false, sent: i64 = 
   mut press(key: Key): string { this.screen.type(key); this.show(); return this.screen.focused() }
 }
 
+test("a list scrolls to the row that should be seen, and only when it is another one", t => {
+  let screen = new Screen(300, 200)
+  let seen = 50
+  const show = (mut screen: Screen, seen: i64) => { for (let i = 0; i < 2; i++) screen.show(() => { block({ height: 100 }) { list(1000, 20.0, i => text(`Row ${i}`), null, null, index => "", seen) } }) }
+  show(mut screen, seen)
+  const box = screen.place("Row 50").y
+  t.ok(box >= 0.0 && box <= 116.0)
+  // It does not move for one that is there already.
+  seen = 49
+  show(mut screen, seen)
+  t.is(screen.place("Row 50").y, box)
+  // Whoever scrolls away stays there.
+  screen.moveTo(100.0, 50.0)
+  screen.turnWheel(-400.0)
+  show(mut screen, seen)
+  t.ok(!screen.has("Row 50") && screen.has("Row 30"))
+  seen = 999
+  show(mut screen, seen)
+  t.ok(screen.has("Row 999"))
+})
+
 test("Tab goes to several choices once, the arrows from one to the other, and Enter sends", t => {
   let trip: Trip = { screen: new Screen(400, 400) }
   trip.show()
