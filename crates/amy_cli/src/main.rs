@@ -5,6 +5,7 @@ use amy_bundle::Order;
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
+use amy_common::target::Target;
 use amy_driver::{Input, cache, clang, recorded};
 use amy_driver::loader::Loads;
 use amy_system::heap;
@@ -45,6 +46,8 @@ const USAGE: &str = "usage:
   --sanitize=thread makes it report memory that several threads use at once while one changes it.
   --cpu=native, right after `build`, uses all that this processor can do, and --cpu=x86-64-v3 what processors of
   that kind can. The program does not run on older ones. Without it, it runs on every one.
+  --target=linux-x64, also right after `build`, makes the program for another computer: linux-arm64, linux-x64,
+  macos-arm64 or macos-x64. On a Mac, those for Linux need `zig` as their linker. Linux cannot build for macOS.
   --sign=<certificate>, for `--app` and `--dmg`, says who made the app, and --notarize=<profile> has Apple look at it, so
   that other Macs open it without a warning. `xcrun notarytool store-credentials <profile>` keeps your access to Apple.
 ";
@@ -181,6 +184,7 @@ struct Build<'a> {
     mode: Mode,
     /// Not for `run`: a folder with kept programs can be shared with a machine that has another processor.
     cpu: Option<&'a str>,
+    target: Target,
     recorded: bool,
     kind: Kind,
     identity: Option<&'a str>,
@@ -198,7 +202,7 @@ enum Kind {
 impl<'a> Build<'a> {
     /// Options come first, in any order.
     fn read(mut args: &[&'a str], mode: Mode) -> Result<Build<'a>, String> {
-        let mut build = Build { file: "", output: None, mode, cpu: None, recorded: false, kind: Kind::Program, identity: None, profile: None };
+        let mut build = Build { file: "", output: None, mode, cpu: None, target: Target::HERE, recorded: false, kind: Kind::Program, identity: None, profile: None };
         while let [option, rest @ ..] = args
             && option.starts_with("--")
         {
@@ -206,6 +210,7 @@ impl<'a> Build<'a> {
             let kind = match option.split_once('=') {
                 Some((name, "")) => return Err(format!("`{name}=` needs a value")),
                 Some(("--cpu", name)) => { build.cpu = Some(name); continue }
+                Some(("--target", name)) => { build.target = Target::named(name)?; continue }
                 Some(("--sign", name)) => { build.identity = Some(name); continue }
                 Some(("--notarize", name)) => { build.profile = Some(name); continue }
                 None if *option == "--recorded" => { build.recorded = true; continue }
@@ -226,6 +231,12 @@ impl<'a> Build<'a> {
             [_, unknown, ..] if unknown != "-o" => return Err(format!("`amy build` has no option `{unknown}`; options come before the file, and `-o <out>` after it")),
             _ => return Err("`-o` needs the name of what to build, and nothing comes after it".into()),
         };
+        if build.target != Target::HERE && (build.kind != Kind::Program || build.recorded) {
+            return Err("`--target` is for programs, without `--library`, `--app`, `--dmg` and `--recorded`".into());
+        }
+        if build.target.mac() && Target::HERE.linux {
+            return Err("programs for macOS need the libraries of Apple, which only a Mac has".into());
+        }
         let app = matches!(build.kind, Kind::App | Kind::Disk);
         // An app runs on its own, without what the sanitizers of this compiler need.
         let fits = if app { mode == Mode::Fast } else { build.identity.is_none() && build.profile.is_none() };
@@ -257,14 +268,22 @@ impl<'a> Build<'a> {
         let (compiled, mut clang) = if self.kind == Kind::Library {
             (on_big_stack(|| amy_driver::compile_library(self.file, self.mode))?, clang::library(self.mode, output))
         } else {
-            (compile(self.file, self.mode, &mut Vec::new())?, clang::command(self.mode))
+            let compiled = on_big_stack(|| amy_driver::compile_for(self.target, Input::File(self.file), self.mode, &mut Vec::new()))?;
+            (compiled, clang::command_for(self.mode, self.target))
         };
         if self.recorded {
             clang.arg(recorded::flag(self.file, &compiled)?);
         }
         let Generated { ir, libraries, .. } = compiled;
         // On ARM, `-march` takes the version of the architecture.
-        clang.args(self.cpu.map(|name| format!("{}={name}", if cfg!(target_arch = "aarch64") { "-mcpu" } else { "-march" })));
+        clang.args(self.cpu.map(|name| format!("{}={name}", if self.target.arm { "-mcpu" } else { "-march" })));
+        if self.target.linux && !Target::HERE.linux {
+            let object = output.with_extension(format!("{}.o", std::process::id()));
+            let made = clang::finish(clang::start(clang.arg("-c"), &object, &[])?, &ir);
+            let linked = made.and_then(|()| clang::link_with_zig(self.target, &object, output, &libraries));
+            let _ = std::fs::remove_file(&object);
+            return linked;
+        }
         clang::finish(clang::start(clang.args(more), output, &libraries)?, &ir)
     }
 }

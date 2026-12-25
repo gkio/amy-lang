@@ -31,6 +31,7 @@ use amy_ast::intern::{Map, Name, Set};
 use amy_common::pool::{Id, List};
 use amy_common::phases::{recording, timed};
 use amy_common::source::{err, Diag, Res, Source, Sources, Span};
+use amy_common::target::Target;
 use body::add_statement;
 use amy_hir::types::{Ty, Types, ARRAY, I64, MAP, NEVER, NULL, STR, STRING, T, TUPLE, U8, VOID};
 pub use ask::{meanings, offers, Kind, Meaning, Offer};
@@ -130,6 +131,8 @@ pub struct Program {
     /// Whether the program can have more than one thread: anything takes the address of a function for another thread,
     /// which is how the standard library starts them, or C can call its functions.
     pub starts_threads: bool,
+    /// Only the library and the code that is generated differ, so whoever loads the files says it.
+    pub target: Target,
 }
 
 /// What the types in use are made of.
@@ -258,7 +261,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads };
+    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads, target: Target::HERE };
     program.joined = timed("join", |joined: &Vec<_>| format!("{} calls", joined.len()), || join::join(&mut program, sources, makers));
     Ok(program)
 }

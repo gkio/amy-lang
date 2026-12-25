@@ -11,6 +11,7 @@ use amy_ast::intern::{Map, Set};
 use amy_checker::{Extern, Program, Why};
 use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
+use amy_common::target::Target;
 use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, MAP, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
@@ -68,8 +69,7 @@ define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
 ";
 
 /// One bit for each of 64 answers, for which LLVM needs 27 instructions on arm64 and this 8, and questions with four answers.
-#[cfg(target_arch = "aarch64")]
-const MASK: &str = "
+const MASK_ON_ARM: &str = "
 define internal i64 @amy.mask(<64 x i1> %answers) alwaysinline nounwind {
   %bytes = sext <64 x i1> %answers to <64 x i8>
   %bits = and <64 x i8> %bytes, bitcast (<8 x i64> <i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871, i64 -9205322385119247871> to <64 x i8>)
@@ -157,8 +157,7 @@ define internal i64 @amy_words(ptr %text) alwaysinline nounwind {
   ret i64 %mask
 }
 ";
-#[cfg(not(target_arch = "aarch64"))]
-const MASK: &str = "
+const MASK_ON_X86: &str = "
 define internal i64 @amy.mask(<64 x i1> %answers) alwaysinline nounwind {
   %mask = bitcast <64 x i1> %answers to i64
   ret i64 %mask
@@ -490,9 +489,10 @@ const PLACES_LATER: &str = "declare ptr @amy_unpack(ptr)\ndefine internal ptr @a
 /// Goes on where another stack was left, and leaves this one the same way, until somebody comes back to it. Both are
 /// described by a `Stack` of `threads/light`, whose first field says how far the stack is in use. What the calling
 /// convention lets a function keep in registers goes on the stack, in the order that `newFrame` there knows.
-#[cfg(target_arch = "aarch64")]
+///
+/// Macros, since `amy_native` wants them where only a literal can be.
 #[macro_export]
-macro_rules! change {
+macro_rules! change_on_arm {
     () => {
         concat!(
             "sub sp, sp, #160\nstp x19, x20, [sp]\nstp x21, x22, [sp, #16]\nstp x23, x24, [sp, #32]\n",
@@ -504,9 +504,8 @@ macro_rules! change {
         )
     };
 }
-#[cfg(target_arch = "x86_64")]
 #[macro_export]
-macro_rules! change {
+macro_rules! change_on_x86 {
     () => {
         concat!(
             "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\nsubq $8, %rsp\nstmxcsr (%rsp)\n",
@@ -516,9 +515,10 @@ macro_rules! change {
     };
 }
 
-/// `change` as a function with this name.
-fn change_stacks(name: &str) -> String {
-    let code = change!().trim_end().replace('\n', "\\0A").replace('$', "$$");
+/// The same as a function with this name.
+fn change_stacks(name: &str, arm: bool) -> String {
+    let code = if arm { change_on_arm!() } else { change_on_x86!() };
+    let code = code.trim_end().replace('\n', "\\0A").replace('$', "$$");
     format!("define internal void @{name}(ptr %from, ptr %to) naked noinline nounwind {{\n  call void asm sideeffect \"{code}\", \"\"()\n  unreachable\n}}\n")
 }
 
@@ -582,11 +582,8 @@ define internal void @amy_forget(ptr %known) nounwind {
 }
 ";
 
-const RELAX: &str = if cfg!(target_arch = "aarch64") {
-    "declare void @llvm.aarch64.isb(i32)\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.aarch64.isb(i32 15)\n  ret void\n}\n"
-} else {
-    "declare void @llvm.x86.sse2.pause()\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.x86.sse2.pause()\n  ret void\n}\n"
-};
+const RELAX_ON_ARM: &str = "declare void @llvm.aarch64.isb(i32)\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.aarch64.isb(i32 15)\n  ret void\n}\n";
+const RELAX: &str = "declare void @llvm.x86.sse2.pause()\ndefine internal void @amy_relax() alwaysinline ATTRIBUTES {\n  call void @llvm.x86.sse2.pause()\n  ret void\n}\n";
 
 /// The pointer that each thread has for itself.
 const MINE: &str = "declare ptr @pthread_getspecific(i64)\ndefine internal ptr @amy_mine(i64 %key) alwaysinline ATTRIBUTES {\n  %p = call ptr @pthread_getspecific(i64 %key)\n  ret ptr %p\n}\n";
@@ -661,11 +658,8 @@ define internal void @amy_setShelves(ptr %shelves, ptr %leave) noinline nounwind
   ret void
 }
 "#;
-const OWN_SHELVES: &str = if cfg!(target_arch = "aarch64") {
-    r"mrs $0, tpidr_el0\0Aadd $0, $0, :tprel_hi12:amy.ownShelves\0Aldr $0, [$0, :tprel_lo12_nc:amy.ownShelves]"
-} else {
-    "movq %fs:amy.ownShelves@tpoff, $0"
-};
+const OWN_SHELVES_ON_ARM: &str = r"mrs $0, tpidr_el0\0Aadd $0, $0, :tprel_hi12:amy.ownShelves\0Aldr $0, [$0, :tprel_lo12_nc:amy.ownShelves]";
+const OWN_SHELVES_ON_X86: &str = "movq %fs:amy.ownShelves@tpoff, $0";
 
 /// Like `amy_store`. An ARM processor has to finish a releasing store before it can take the number back, which costs
 /// three times as much as this fence. The race detector does not know fences.
@@ -897,7 +891,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     };
     if !in_memory {
         g.module.push_str(SPECIAL);
-        g.module.push_str(MASK);
+        g.module.push_str(if program.target.arm { MASK_ON_ARM } else { MASK_ON_X86 });
     }
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
@@ -976,7 +970,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         g.module.push_str(if g.called.contains("amy_cleanups") { CLEAN_UP } else { NO_CLEAN_UP });
     }
     // What a terminal is asked for its size with.
-    let request = if cfg!(target_os = "linux") { "21523" } else { "1074295912" };
+    let request = if program.target.linux { "21523" } else { "1074295912" };
     for (name, definition) in optional {
         if g.called.contains(name) {
             match *name {
@@ -986,10 +980,11 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             }
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
             // A library that is loaded later has no such place.
-            let own = cfg!(target_os = "linux") && kind == Kind::Program;
+            let own = program.target.linux && kind == Kind::Program;
             // `amy test` translates programs without `clang`, and knows no assembly.
-            let direct = cfg!(all(target_os = "macos", target_arch = "aarch64")) && mode != Mode::Quick && !mode.checks();
+            let direct = program.target.mac() && program.target.arm && mode != Mode::Quick && !mode.checks();
             let definition = match *name {
+                "amy_relax" if program.target.arm => RELAX_ON_ARM,
                 "amy_mine" if own => OWN_MINE,
                 "amy_mine" if direct => DIRECT_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
@@ -999,8 +994,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let moves = !direct && g.called.contains("amy_change") && ["amy_mine", "amy_setMine"].contains(name);
             let definition = if moves { definition.replace("alwaysinline", "noinline") } else { definition.to_string() };
             let checks = if mode.checks() { "1" } else { "0" };
-            let mac = if cfg!(target_os = "macos") { "true" } else { "false" };
-            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks).replace("MAC", mac));
+            let mac = program.target.mac().to_string();
+            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks).replace("MAC", &mac));
         }
     }
     let main = match kind {
@@ -1015,7 +1010,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let mut main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
     let watch = if watches { format!("  call void {}()\n", g.symbol(program.watch)) } else { String::new() };
     let prepare = prepare.map(|id| format!("  call ptr {}()\n", g.symbol(id))).unwrap_or_default();
-    if cfg!(target_os = "macos") && mode == Mode::Sanitized && g.called.contains("qsort") {
+    if program.target.mac() && mode == Mode::Sanitized && g.called.contains("qsort") {
         // The one of AddressSanitizer keeps 16 bytes from its first call on, which would look like a leak.
         g.declare("qsort", "void @qsort(ptr, i64, i64, ptr)");
         main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
@@ -1774,14 +1769,15 @@ impl Gen<'_> {
     /// What differs between systems. `fcntl` takes any number of arguments, which functions
     /// declared in Amy cannot.
     fn system(&mut self) {
-        let x86 = cfg!(target_arch = "x86_64");
+        let Target { linux, arm } = self.p.target;
+        let x86 = !arm;
         // Sets the flags of a file to `O_NONBLOCK`.
-        let flag = if cfg!(target_os = "linux") { 0x800 } else { 4 };
+        let flag = if linux { 0x800 } else { 4 };
         self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
         // Tells the system that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE` on macOS, and
         // `MADV_DONTNEED` on Linux. There, `free` gives large blocks back itself, which leaves those from `PAGE`.
-        let (page, advice, most) = if cfg!(target_os = "macos") { (16384, 7, i64::MAX) } else { (4096, 4, 65536) };
+        let (page, advice, most) = if linux { (4096, 4, 65536) } else { (16384, 7, i64::MAX) };
         let give_back = if self.mode.checks() {
             String::new()
         } else {
@@ -1812,14 +1808,15 @@ done:
     fn pages(&mut self, kind: Kind) -> bool {
         // `amy test` translates programs without `clang`, and knows neither assembly nor variables of a thread. A library
         // that is loaded later has no such variables either.
-        let can_share = kind == Kind::Program && self.mode != Mode::Quick && cfg!(any(target_os = "linux", target_arch = "aarch64"));
+        let Target { linux, arm } = self.p.target;
+        let can_share = kind == Kind::Program && self.mode != Mode::Quick && (linux || arm);
         let pages = !self.mode.checks() && !self.mode.shows_memory() && self.p.spend.is_none() && (!self.has_threads() || can_share);
         let shares = pages && self.has_threads();
         for (name, value) in [("amy_hasPages", pages), ("amy_shares", shares)] {
             writeln!(self.module, "define internal i1 @{name}() alwaysinline nounwind {{\n  ret i1 {value}\n}}").unwrap();
         }
-        let on_linux = SHELVES_ON_LINUX.replace("OWN", OWN_SHELVES);
-        self.module.push_str(if !shares { ONE_THREAD_HAS_SHELVES } else if cfg!(target_os = "macos") { SHELVES_ON_MAC } else { &on_linux });
+        let on_linux = SHELVES_ON_LINUX.replace("OWN", if arm { OWN_SHELVES_ON_ARM } else { OWN_SHELVES_ON_X86 });
+        self.module.push_str(if !shares { ONE_THREAD_HAS_SHELVES } else if linux { &on_linux } else { SHELVES_ON_MAC });
         if shares {
             self.module.push_str(THREADS_HAVE_SHELVES);
             self.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)");
@@ -1842,7 +1839,7 @@ done:
                 self.declare(name, prototype);
             }
         }
-        if cfg!(target_os = "linux") && !in_memory && (self.called.contains("amy_mine") || self.called.contains("amy_setMine")) {
+        if self.p.target.linux && !in_memory && (self.called.contains("amy_mine") || self.called.contains("amy_setMine")) {
             self.module.push_str(OWN);
         }
         if self.called.contains("amy_pause") {
@@ -1850,7 +1847,7 @@ done:
         }
         if self.called.contains("amy_change") {
             if !in_memory {
-                self.module.push_str(&change_stacks(if checks { "amy.change" } else { "amy_change" }));
+                self.module.push_str(&change_stacks(if checks { "amy.change" } else { "amy_change" }, self.p.target.arm));
             }
             self.module.push_str(match self.mode {
                 Mode::Sanitized => WATCHED_MEMORY,
@@ -1953,7 +1950,7 @@ done:
         let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
         let all: Vec<Library> = asked.flat_map(|(_, libraries)| libraries).copied().collect();
         let once: Vec<Library> = all.iter().enumerate().filter(|(i, library)| !all[i + 1..].contains(library)).map(|(_, library)| *library).collect();
-        if cfg!(target_os = "macos") && !once.is_empty() {
+        if self.p.target.mac() && !once.is_empty() {
             let first = FIRST_LOOP + self.loops;
             let numbers: Vec<_> = (0..once.len()).map(|i| format!("!{}", first + i)).collect();
             writeln!(self.module, "!llvm.linker.options = !{{{}}}", numbers.join(", ")).unwrap();
@@ -2035,11 +2032,11 @@ done:
     /// How C passes these to a function that returns a `ret`: only structs have a way of their own.
     fn ways(&self, params: &[Ty], ret: Ty) -> (Vec<Option<Way>>, Option<Way>) {
         let is_struct = |t: &Ty| self.p.shapes.for_c.contains(t);
-        let result = is_struct(&ret).then(|| abi::result(Rules::HERE, &self.leaves(ret), self.size(ret)));
+        let result = is_struct(&ret).then(|| abi::result(Rules::of(self.p.target), &self.leaves(ret), self.size(ret)));
         let mut left = Left::new(matches!(result, Some(Way::Address)));
         let ways = params.iter().map(|t| {
             if is_struct(t) {
-                return Some(abi::argument(Rules::HERE, &self.leaves(*t), self.size(*t), &mut left));
+                return Some(abi::argument(Rules::of(self.p.target), &self.leaves(*t), self.size(*t), &mut left));
             }
             left.take(self.p.types.is_float(*t));
             None
@@ -2071,7 +2068,7 @@ done:
     /// The types of the parameters for a struct that goes this way.
     fn passed_as(&self, t: Ty, way: &Way) -> Vec<String> {
         let Layout { size, align, .. } = self.layout(t).expect("only structs have a way");
-        way.parameters(Rules::HERE, *size, *align)
+        way.parameters(Rules::of(self.p.target), *size, *align)
     }
 
     /// The parameter for the address of a result.

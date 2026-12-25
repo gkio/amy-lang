@@ -247,9 +247,9 @@ fn system(name: &str) -> Option<u64> {
 #[unsafe(naked)]
 unsafe extern "C" fn change(_from: *mut u8, _to: *mut u8) {
     #[cfg(target_arch = "aarch64")]
-    std::arch::naked_asm!(amy_codegen::change!());
+    std::arch::naked_asm!(amy_codegen::change_on_arm!());
     #[cfg(target_arch = "x86_64")]
-    std::arch::naked_asm!(amy_codegen::change!(), options(att_syntax));
+    std::arch::naked_asm!(amy_codegen::change_on_x86!(), options(att_syntax));
 }
 
 /// Bytes that the program has at an address.

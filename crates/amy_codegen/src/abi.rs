@@ -5,6 +5,8 @@
 //! [for ARM](https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst), which Apple has changed only for what
 //! goes on the stack.
 
+use amy_common::target::Target;
+
 /// Whose rules count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rules {
@@ -14,11 +16,13 @@ pub enum Rules {
 }
 
 impl Rules {
-    pub const HERE: Rules = match (cfg!(target_arch = "aarch64"), cfg!(target_os = "macos")) {
-        (false, _) => Rules::X86,
-        (true, false) => Rules::Arm,
-        (true, true) => Rules::Apple,
-    };
+    pub fn of(target: Target) -> Rules {
+        match (target.arm, target.linux) {
+            (false, _) => Rules::X86,
+            (true, true) => Rules::Arm,
+            (true, false) => Rules::Apple,
+        }
+    }
 }
 
 /// A number in a struct: where it is, how large, and whether it is a float.

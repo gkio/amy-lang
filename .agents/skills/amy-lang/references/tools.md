@@ -12,6 +12,7 @@
 | `amy watch file.amy [args]` | runs again after each change; does not end by itself, so start it in the background |
 | `amy test [file or folder]` | runs `*.test.amy` |
 | `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |
+| `amy build --target=linux-x64 file.amy` | the program for another computer: `linux-arm64`, `linux-x64`, `macos-arm64`, `macos-x64`. A Mac makes all four; for Linux it needs `zig` as linker, and the program then runs from glibc 2.30 on. Linux makes both for Linux, the other processor needs the package `gcc-aarch64-linux-gnu`. `--cpu` goes with it. Libraries, apps and `--recorded` are only for this computer |
 | `amy build --cpu=native file.amy` | the same, with all that this processor can do. It does not run on older ones; `--cpu=x86-64-v3` is for those since about 2013 |
 | `amy build --library file.amy` | a library for C, see [unsafe.md](unsafe.md#libraries-for-c) |
 | `amy build --app file.amy` | a Mac app, and with `--dmg` a disk image with it, see [below](#mac-apps) |

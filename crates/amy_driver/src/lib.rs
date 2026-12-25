@@ -9,6 +9,7 @@ pub mod object;
 use amy_checker::Entry;
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
+use amy_common::target::Target;
 use crate::loader::{Loader, Loads};
 use std::path::Path;
 
@@ -19,7 +20,13 @@ pub enum Input<'a> {
 
 /// Compiles the program to LLVM IR, or returns the full error report.
 pub fn compile(input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
+    compile_for(Target::HERE, input, mode, loads)
+}
+
+/// The same for another computer.
+pub fn compile_for(target: Target, input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     let mut loader = Loader::default();
+    loader.target = target;
     let entry = match input {
         Input::File(path) => loader.load(Path::new(path)),
         Input::Eval(text) => loader.eval(text).map_err(|d| loader.report(&d)),

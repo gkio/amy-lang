@@ -1,6 +1,7 @@
 //! `clang`, which turns LLVM IR into programs.
 use amy_codegen::Mode;
 use amy_common::look;
+use amy_common::target::Target;
 use std::io::Write;
 use std::path::Path;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -9,6 +10,11 @@ use std::process::{Child, Command, Stdio};
 
 /// The command that makes an executable from LLVM IR, without the files.
 pub fn command(mode: Mode) -> Command {
+    command_for(mode, Target::HERE)
+}
+
+/// The same for another computer. Between macOS and Linux, clang can only make an object file, see `link_with_zig`.
+pub fn command_for(mode: Mode, target: Target) -> Command {
     let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
     clang.args(match mode {
         Mode::Fast | Mode::Profiled | Mode::Traced | Mode::Sized | Mode::Counted => &["-O3"][..],
@@ -17,14 +23,16 @@ pub fn command(mode: Mode) -> Command {
         Mode::Sanitized => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=address"],
         Mode::Races => &["-O0", "-mllvm", "-global-isel=0", "-fsanitize=thread"],
     });
-    if cfg!(target_os = "macos") {
+    if target != Target::HERE {
+        clang.arg(format!("--target={}", target.triple()));
+    }
+    if target.mac() {
         // Of its own, the table of calls would take at least 16 KB.
         clang.arg("-Wl,-rename_section,__LLVM_STACKMAPS,__llvm_stackmaps,__DATA_CONST,__stackmaps");
         // Apple's version of LLVM moves what a program has several times into functions of their own, also out of the
         // busiest loops. Reading JSON took up to a quarter longer.
         clang.args(["-mllvm", "-enable-machine-outliner=never"]);
-    }
-    if cfg!(target_os = "linux") {
+    } else {
         // LLVM's table of calls has addresses in it. Each start would have to adjust them in a program that can be
         // anywhere, for which the system makes its code writable. Linkers other than GNU's refuse that.
         clang.arg("-no-pie");
@@ -70,6 +78,19 @@ pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
     if !output.status.success() || written.is_err() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(look::error(&format!("clang could not compile the generated code\n{said}")));
+    }
+    Ok(())
+}
+
+/// Makes a program for Linux of an object file on a Mac, which has neither a linker nor a C library for that. Zig has both
+/// in one download.
+pub fn link_with_zig(target: Target, object: &Path, output: &Path, libraries: &[String]) -> Result<(), String> {
+    let mut zig = Command::new("zig");
+    zig.args(["cc", "-no-pie", "-s", "-target", target.triple()]).arg(object).arg("-o").arg(output);
+    zig.args(libraries.iter().map(|library| format!("-l{library}")));
+    let output = zig.output().map_err(|e| look::error(&format!("cannot run `zig`, which links programs for Linux on a Mac: {e}. `brew install zig` has it")))?;
+    if !output.status.success() {
+        return Err(look::error(&format!("zig could not link the program\n{}", String::from_utf8_lossy(&output.stderr))));
     }
     Ok(())
 }

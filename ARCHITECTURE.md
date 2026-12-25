@@ -68,6 +68,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `keep.rs` | keeps imports checked while someone edits the file that uses them |
 | **`amy_common`** `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
+| `target.rs` | the system and the processor that a program is made for. `Loader` and `Program` have one; nothing after them asks what the compiler itself was built for |
 | `phases.rs` | how long each step of the compiler takes, for `amy profile build` |
 | **`amy_codegen`** `lib.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `abi.rs` | how C passes structs on each processor |

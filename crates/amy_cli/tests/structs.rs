@@ -1,6 +1,9 @@
 //! Structs of C: that Amy puts them in memory as `clang` does, and that both sides find them where the other one passes them.
 //! `clang` compiles the other side here. For the systems that are not this one, it only says what it would do.
+mod other;
+
 use amy_codegen::abi::{argument, result, Leaf, Left, Rules, Way};
+use other::Other;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -288,6 +291,20 @@ fn go_to_c_and_come_back() {
             });
         }
     });
+}
+
+/// The same on the processor that this computer does not have, whose rules differ.
+#[test]
+fn go_to_c_on_the_other_processor() {
+    let Some(other) = Other::new() else { return };
+    let folder = folder("structs-other");
+    let structs = structs();
+    fs::write(folder.join("structs.c"), c_side(&structs)).unwrap();
+    fs::write(folder.join("program.amy"), amy_side(&structs)).unwrap();
+    run(Command::new("clang").current_dir(&folder).args([&format!("--target={}", other.triple), "-O1", "-w", "-c", "structs.c"]));
+    run(Command::new("ar").current_dir(&folder).args(["rcs", "libstructs.a", "structs.o"]));
+    run(Command::new(env!("CARGO_BIN_EXE_amy")).current_dir(&folder).env("LIBRARY_PATH", &folder).args(["build", &format!("--target={}", other.name), "program.amy", "-o", "program"]));
+    assert_eq!(run(&mut other.command(&folder.join("program"))), "done\n");
 }
 
 #[test]

@@ -90,6 +90,13 @@ amy run hello.amy
 
 `--sanitize` after the command makes the program report invalid memory accesses and leaks, and `--sanitize=thread` data races.
 `amy build --cpu=native` makes a program for this processor, which can be faster but does not run on older ones.
+`amy build --target=linux-x64` makes one for another computer:
+
+| | macOS, ARM | macOS, Intel | Linux, ARM | Linux, x86-64 |
+| --- | --- | --- | --- | --- |
+| **`--target=`** | `macos-arm64` | `macos-x64` | `linux-arm64` | `linux-x64` |
+| **on a Mac** | yes | yes | with `zig` | with `zig` |
+| **on Linux, x86-64** | no | no | with `gcc-aarch64-linux-gnu` | yes |
 
 ### In VS Code
 

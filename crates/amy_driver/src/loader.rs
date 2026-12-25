@@ -6,6 +6,7 @@ use amy_codegen::Mode;
 use amy_common::look;
 use amy_common::phases::timed;
 use amy_common::source::{Diag, Source, Sources, Span};
+use amy_common::target::Target;
 use amy_parser::{lex, parse};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::Metadata;
@@ -44,12 +45,14 @@ pub struct Files<'a> {
     pub entries: Vec<Entry>,
     /// The standard module for tests, if this is a program of `amy test`.
     tests: Option<usize>,
+    target: Target,
 }
 
 impl Files<'_> {
     /// Finds out what everything in them means, ready to generate code from, or makes the full error report.
     pub fn check(&self) -> Result<Program, String> {
         let mut program = self.check_as_written()?;
+        program.target = self.target;
         timed("stack", |placed: &usize| format!("{placed} arrays"), || amy_checker::stack::place(&mut program));
         Ok(program)
     }
@@ -81,6 +84,7 @@ type Key = (PathBuf, u64, u64);
 #[derive(Clone, Default)]
 pub struct Loader {
     pub sources: Sources,
+    pub target: Target,
     /// What every program can use first, and every file after those it imports.
     modules: Vec<Loaded>,
     /// `None` while a file's own imports are still loading.
@@ -216,7 +220,7 @@ impl Loader {
         let place = |id: &usize| used.binary_search(id).expect("it was reached");
         let modules = used.iter().map(|id| Loaded { imports: self.modules[*id].imports.iter().map(place).collect(), ..self.modules[*id].clone() }).collect();
         let entries = entries.iter().map(|entry| Entry { file: place(&entry.file), ..entry.clone() }).collect();
-        Ok(Files { sources: &self.sources, modules, entries, tests: tests.as_ref().map(place) })
+        Ok(Files { sources: &self.sources, modules, entries, tests: tests.as_ref().map(place), target: self.target })
     }
 
     /// Reads what every program can use.
@@ -333,7 +337,7 @@ impl Loader {
     }
 
     fn standard(&mut self, name: &str, from: Span) -> Result<usize, Diag> {
-        let Some((_, text)) = amy_std::MODULES.iter().find(|(n, _)| *n == name) else {
+        let Some(text) = amy_std::module(name, self.target.linux) else {
             return Err(Diag::new(from, format!("there is no standard module \"{name}\"")));
         };
         let key = standard_key(name);
