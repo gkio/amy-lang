@@ -184,7 +184,7 @@ impl Joiner<'_> {
                     args.splice(..1, [this.clone(), function.clone()]);
                 }
             });
-            return Ok((Function { params: all, ret, locals, code, fails: false }, stops));
+            return Ok((Function { params: all, ret, locals, code, fails: false, repeats: false }, stops));
         }
 
         let Some(Round { counter, body, .. }) = round(&code) else { return Err(unlike(self)) };
@@ -311,7 +311,7 @@ impl Joiner<'_> {
         if !whole {
             return Err(unlike(self));
         }
-        Ok((Function { params: all, ret, locals, code, fails: false }, stops))
+        Ok((Function { params: all, ret, locals, code, fails: false, repeats: false }, stops))
     }
 
     /// Whether nobody notices when values of this type go away.
@@ -349,7 +349,7 @@ impl Joiner<'_> {
         ];
         let locals = vec![local("this", this, Binding::Const), local("i", I64, Binding::Let)];
         let id = self.program.functions.len();
-        self.program.functions.push(Function { params: vec![THIS], ret: I64, locals, code: node(K::Block(code), NEVER, span), fails: false });
+        self.program.functions.push(Function { params: vec![THIS], ret: I64, locals, code: node(K::Block(code), NEVER, span), fails: false, repeats: false });
         self.program.names.push("length".into());
         self.works.know(id, 0);
         self.counts.insert(array, id);

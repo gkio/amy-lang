@@ -8,7 +8,8 @@ Any bug counts, also one that is not part of your task or that `main` has too.
 2. Look whether it is known: `gh issue list -R gkio/amy-lang --state all --search "<words>"`.
 3. Find references: how do the projects that do this best solve it? Read their source, do not guess.
 4. Then do one of these:
-   - **Fix it yourself**, if you can. Fix the cause, not the symptom, and add a test that fails without the fix.
+   - **Fix it yourself**, if you can. Fix the cause, not the symptom. If no test covers it yet, add one that fails
+     without the fix.
    - **Otherwise write an issue**, one per bug. Use the skill `opus-prompt` (inline, no file) for its text, with the
      program from step 1, what you found out and links to the references. If the issue exists, add what is new as a
      comment instead.
@@ -17,7 +18,8 @@ Any bug counts, also one that is not part of your task or that `main` has too.
 
 **Always read `docs/performance.md` first**: the causes that come up again and again, what is still open, and what was tried without a gain.
 
-Profile it with `amy profile` and get its memory as low as you can. Works for Amy programs, `std/` and the compiler.
+If the change can materially affect performance, profile it with `amy profile` and get its memory as low as you can. Works for Amy
+programs, `std/` and the compiler. Other changes, such as a fixed message, need no profile.
 
 1. Before the change: `amy profile run --collect memory case.amy`. For the compiler, also `amy profile build case.amy`.
 2. `amy profile show latest --focus F1` says which line the largest cost comes from. Change one thing.
@@ -114,16 +116,16 @@ what is swapped room of a fixed size and one middle, and let a test compare the 
 **React, do not ask in a loop.** Listen with `changed` or to an event of the system, and `wake()` the window. A timer is only for what the
 system counts and never announces, such as the load or traffic. Try each event for real: some never come, and some come too early.
 
-## Testing
+## Testing discipline (mandatory)
 
-Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.
+- Write the minimum number of tests necessary to catch meaningful regressions.
+- Prefer existing tests over creating new ones.
+- Never add redundant, trivial, or implementation-mirroring tests.
+- Bug fixes need a focused regression test only when existing coverage is insufficient.
+- Refactoring does not require new tests when behavior remains unchanged.
+- Run only affected tests during development. Leave full-suite verification to CI.
+- Never rerun passing tests unless relevant code changes.
+- Benchmark only changes that can materially affect performance.
+- Once sufficient evidence of correctness exists, stop. Do not over-verify.
 
-- Prefer small, meaningful tests over exhaustive coverage.
-- Do not add redundant, trivial, or speculative tests.
-- Run relevant tests once after the change and the full suite once before finishing.
-- Do not rerun passing tests unless relevant code has changed.
-- For complex bugs or risky changes, test as thoroughly as necessary.
-- If the real thing exists, compare with it, such as the same modules in AmyBuild and directly in Chrome.
-- Run a test that depends on timing four times at once. It shows quickly whether a failure is chance or a bug.
-
-Stop when correctness is established. More tests do not necessarily mean better code. Required profiling and performance checks still apply.
+Optimize for confidence per test, not test count. Spend tokens solving problems, not repeatedly proving that they are solved.

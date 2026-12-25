@@ -1,0 +1,29 @@
+// Tasks that go on while a window is open, wake it, and can end the program. For browser.mjs.
+import { Atomic } from "shared"
+import { Group, sleep } from "tasks"
+import { button, closeWindow, wake, window } from "ui"
+
+function calculate(n: i64): i64 {
+  let x = n
+  for (let i = 0; i < 1000000; i++) x = x * 1103515245 + 12345
+  return x
+}
+
+const done = new Atomic<i64>(0)
+const end = new Atomic<i64>(0)
+{
+  const group = new Group()
+  for (let i = 0; i < 6; i++) group.task(() => { if (calculate(i) != 1) done.add(1); wake() })
+  try group.task(() => {
+    while (end.load() == 0) try sleep(5)
+    if (end.load() == 2) panic("a task fails")
+  })
+  try window("Threads") {
+    // The body waits for others too, while events arrive.
+    const sums = [1, 2, 3, 4].parallelMap(n => calculate(n))
+    button(`${done.load()} done, ${sums.length} sums`)
+    if (button("Close")) { end.store(1); closeWindow() }
+    if (button("Fail")) end.store(2)
+  }
+}
+print(`${done.load()} done at the end`)

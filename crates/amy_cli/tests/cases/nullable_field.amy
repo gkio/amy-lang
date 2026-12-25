@@ -1,0 +1,138 @@
+// A check says what a field is, until something may change the field or what it is in.
+struct Mayor { name: string }
+struct City { name: string, mayor: Mayor | null = null }
+struct User { city: City | null = null, age: i64 = 1 }
+function athens(): User { return { city: { name: "Athens", mayor: { name: "Ann" } } } }
+function edit(user: User) { user.city = null }
+function look(user: User): i64 { return user.age }
+
+function name(user: User): string {
+  if (user.city == null) return "none"
+  return user.city.name
+}
+print(`${name(athens())} ${name({})}`)
+//= Athens none
+
+const user = athens()
+print(`${user.city != null && user.city.name.length > 3} ${user.city == null ? "none" : user.city.name}`)
+//= true Athens
+if (user.city != null && user.city.mayor != null) print(user.city.mayor.name)
+//= Ann
+
+// Neither a look, a neighbour nor something in the city makes it null.
+if (user.city != null) {
+  look(user)
+  user.age += 1
+  user.city.name = "Sparta"
+  const city = user.city
+  city.name += "!"
+  print(`${user.city.name} ${user.age}`)
+}
+//= Sparta! 2
+
+// So does a new value. A loop ends knowing what its condition says.
+const other: User = {}
+if (other.city == null) other.city = { name: "made" }
+print(other.city.name)
+//= made
+other.city = null
+while (other.city == null) {
+  other.age += 1
+  if (other.age > 3) other.city = { name: "found" }
+}
+print(other.city.name)
+//= found
+
+// In loops and functions, as long as nothing in them changes it.
+if (user.city != null) {
+  for (let i = 0; i < 2; i++) { user.age += 1; print(`${i} ${user.city.name}`) }
+  let total = 0
+  ;[1, 2].forEach(x => { total += user.city.name.length; user.age += x })
+  print(`${total} ${user.city.name}`)
+}
+//= 0 Sparta!
+//= 1 Sparta!
+//= 14 Sparta!
+
+// Somebody else's city can change meanwhile.
+function two(a: User, b: User) {
+  if (a.city == null) return
+  edit(b)
+  print(`${a.city.name} ${b.city == null}`)
+}
+two(user, other)
+//= Sparta! true
+
+// After a change, the program can ask again, also in a variable of its own.
+function again(user: User) {
+  if (user.city != null) {
+    for (let i = 0; i < 2; i++) {
+      const city = user.city
+      if (city != null) print(city.name)
+      if (user.city != null) print("still")
+      edit(user)
+    }
+    if (user.city == null) print("gone")
+  }
+}
+again(athens())
+//= Athens
+//= still
+//= gone
+
+// It can be taken out, and replaced.
+let mine = athens()
+if (mine.city != null) {
+  let city = mine.city
+  mine.city = { name: "new" }
+  print(`${city.name} ${mine.city.name}`)
+}
+//= Athens new
+function out(own user: User): City { return user.city != null ? user.city : { name: "none" } }
+print(`${out(athens()).name} ${out({}).name}`)
+//= Athens none
+
+// The same for `this`, a function, numbers and texts, parts of a tuple, and constants.
+struct Button {
+  onClick: (() => void) | null = null
+  least: i64 | null = null
+  label: string | null = null
+  mut click(n: i64) {
+    if (this.onClick != null) this.onClick()
+    if (this.least == null || n < this.least) this.least = n
+    if (this.label == null) this.label = "a"
+    this.label += "b"
+  }
+}
+const button: Button = { onClick: () => print("clicked") }
+for (const n of [5, 3, 9]) button.click(n)
+print(`${button.least} ${button.label}`)
+//= clicked
+//= clicked
+//= clicked
+//= 3 abbb
+const pair: [City | null, i64] = [{ name: "in a tuple" }, 1]
+if (pair[0] != null) print(pair[0].name)
+//= in a tuple
+const place: User = { city: { name: "constant" } }
+function constant() {
+  if (place.city != null) [1].forEach(x => print(place.city.name))
+}
+constant()
+//= constant
+
+// And for `instanceof`.
+type Pet = Cat | Dog
+struct Cat { meow: string }
+struct Dog { bark: string }
+struct Owner { pet: Pet, old: Pet | null = null }
+function say(owner: Owner) {
+  if (owner.pet instanceof Cat) print(owner.pet.meow)
+  else print(owner.pet.bark)
+  if (owner.old instanceof Dog) print(owner.old.bark)
+}
+say({ pet: { meow: "meow" } as Cat })
+//= meow
+say({ pet: { bark: "woof" } as Dog, old: { bark: "wuff" } as Dog })
+//= woof
+//= wuff

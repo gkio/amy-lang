@@ -5,7 +5,7 @@ function circle(): Shape { return { radius: 1.0 } }
 struct Box { shape: Shape }
 function f1(s: Shape) { print(s.radius) }
 function f2() { print(circle().radius) }
-function f3(box: Box) { if (box.shape instanceof Circle) print(box.shape.radius) }
+function f3(boxes: Box[]) { if (boxes[0].shape instanceof Circle) print(boxes[0].shape.radius) }
 function f4(s: Shape) { if (s instanceof Circle) print(s.side) }
 function f5(s: Shape) { if (!(s instanceof Circle)) print(s.radius) }
 function f6(s: Shape) { const c: Circle = s }

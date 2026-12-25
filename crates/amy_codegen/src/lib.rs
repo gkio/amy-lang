@@ -4,6 +4,7 @@ pub mod debug;
 mod mode;
 pub mod places;
 mod powers;
+pub mod units;
 mod web;
 
 pub use mode::Mode;
@@ -388,6 +389,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_settings", "@amy.settings = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_settings() alwaysinline ATTRIBUTES { ret ptr @amy.settings }\n"),
     ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
     ("amy_calls", CALLS),
+    ("amy_units", "define internal i64 @amy_units() alwaysinline ATTRIBUTES { ret i64 1 }\n"),
     ("amy_window", WINDOW),
     // The assembly is empty, but LLVM does not look into it.
     ("amy_hide", "define internal i64 @amy_hide(i64 %n) alwaysinline ATTRIBUTES {\n  %hidden = call i64 asm sideeffect \"\", \"=r,0\"(i64 %n)\n  ret i64 %hidden\n}\n"),
@@ -412,6 +414,12 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
     ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
     ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
+    // Whether a thread may sleep because it waits for the output.
+    ("amy_sleeping", "@amy.sleeping = internal global i64 0\ndefine internal ptr @amy_sleeping() alwaysinline ATTRIBUTES { ret ptr @amy.sleeping }\n"),
+    ("amy_canSleep", "define internal i1 @amy_canSleep() alwaysinline ATTRIBUTES {\n  ret i1 true\n}\n"),
+    ("amy_howToSleep", "define internal ptr @amy_howToSleep() alwaysinline ATTRIBUTES { ret ptr @amy.howToSleep }\n"),
+    ("amy_sleepWhile", SLEEP_WHILE_ON_LINUX),
+    ("amy_wake", WAKE_ON_LINUX),
     // The rest is for threads and light tasks.
     ("amy_runtime", "@amy.runtime = internal global ptr null\ndefine internal ptr @amy_runtime() alwaysinline ATTRIBUTES { ret ptr @amy.runtime }\n"),
     ("amy_add", "define internal i64 @amy_add(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw add ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
@@ -709,11 +717,12 @@ const NO_PAUSE: &str = "define internal void @amy_pause() alwaysinline nounwind 
 
 /// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
 /// Where a function becomes part of its caller, the list of that call is put in front of those in the function. So each
-/// names all functions that the source has there. The intrinsic makes sure that there is a table.
+/// names all functions that the source has there. The intrinsic makes sure that there is a table. There is one of them
+/// for each unit, see `units.rs`, and `amy_units` says how many.
 const CALLS: &str = "
 @\"\\01__LLVM_StackMaps\" = external hidden global i8
 declare void @llvm.experimental.stackmap(i64, i32, ...)
-define internal ptr @amy_calls() noinline ATTRIBUTES {
+define internal ptr @amy_calls(i64 %unit) noinline ATTRIBUTES {
   call void (i64, i32, ...) @llvm.experimental.stackmap(i64 0, i32 0)
   ret ptr @\"\\01__LLVM_StackMaps\"
 }
@@ -724,6 +733,58 @@ const WINDOW: &str = "
 define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
   %result = call i32 (i32, i64, ...) @ioctl(i32 %file, i64 REQUEST, ptr %size)
   ret i32 %result
+}
+";
+
+/// Sleeps until another thread calls `amy_wake` for this number, for a tenth of a second at most, and not at all if it is
+/// another one already. Both are calls of the system and nothing else, so they are fine in a handler of a signal.
+///
+/// On macOS, `findSleep` in `threads/system` has put `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any`
+/// into `amy.howToSleep`, if there are any. 32 is OS_CLOCK_MACH_ABSOLUTE_TIME.
+const SLEEP_WHILE_ON_MAC: &str = "
+define internal void @amy_sleepWhile(ptr %p, i64 %n) ATTRIBUTES {
+  %sleep = load ptr, ptr @amy.howToSleep
+  %result = call i32 %sleep(ptr %p, i64 %n, i64 8, i32 0, i32 32, i64 100000000)
+  ret void
+}
+";
+const CAN_SLEEP_ON_MAC: &str = "
+define internal i1 @amy_canSleep() alwaysinline ATTRIBUTES {
+  %sleep = load ptr, ptr @amy.howToSleep
+  %can = icmp ne ptr %sleep, null
+  ret i1 %can
+}
+";
+/// 128 is FUTEX_WAIT_PRIVATE, which looks at 32 bits: the lower ones.
+const SLEEP_WHILE_ON_LINUX: &str = "
+@amy.nap = private unnamed_addr constant [2 x i64] [i64 0, i64 100000000]
+define internal void @amy_sleepWhile(ptr %p, i64 %n) ATTRIBUTES {
+  %low = trunc i64 %n to i32
+  %result = call i64 (i64, ...) @syscall(i64 FUTEX, ptr %p, i32 128, i32 %low, ptr @amy.nap)
+  ret void
+}
+";
+
+/// Wakes one thread that sleeps because of this number, and says whether there was one. On macOS it is an error if not, but
+/// whoever calls this may still want to know what the last error was.
+const WAKE_ON_MAC: &str = "
+define internal i1 @amy_wake(ptr %p) ATTRIBUTES {
+  %error = call ptr @__error()
+  %last = load i32, ptr %error
+  %place = getelementptr i8, ptr @amy.howToSleep, i64 8
+  %wake = load ptr, ptr %place
+  %result = call i32 %wake(ptr %p, i64 8, i32 0)
+  store i32 %last, ptr %error
+  %woken = icmp eq i32 %result, 0
+  ret i1 %woken
+}
+";
+/// 129 is FUTEX_WAKE_PRIVATE.
+const WAKE_ON_LINUX: &str = "
+define internal i1 @amy_wake(ptr %p) ATTRIBUTES {
+  %result = call i64 (i64, ...) @syscall(i64 FUTEX, ptr %p, i32 129, i32 1)
+  %woken = icmp sgt i64 %result, 0
+  ret i1 %woken
 }
 ";
 
@@ -903,7 +964,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     g.declare("_exit", "void @_exit(i32) noreturn");
     if web {
         let instead: Vec<_> = program.instead.iter().map(|(name, id)| (*name, g.symbol(*id))).collect();
-        g.module.push_str(&web::library(&instead));
+        g.module.push_str(&web::library(&instead, has_threads(program)));
         program.instead.iter().for_each(|(_, id)| g.want(Wanted::Function(*id)));
     }
     g.system();
@@ -982,11 +1043,17 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     }
     // What a terminal is asked for its size with.
     let request = if program.target.linux() { "21523" } else { "1074295912" };
+    let futex = if program.target.arm { "98" } else { "202" };
+    if program.target.mac() && (g.called.contains("amy_canSleep") || g.called.contains("amy_howToSleep")) {
+        g.module.push_str("@amy.howToSleep = internal global [2 x ptr] zeroinitializer\n");
+    }
     for (name, definition) in optional.filter(|(name, _)| !(web && web::names().any(|own| own == *name))) {
         if g.called.contains(name) {
             match *name {
                 "amy_window" => g.declare("ioctl", "i32 @ioctl(i32, i64, ...)"),
                 "amy_setMine" => g.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)"),
+                "amy_sleepWhile" | "amy_wake" if program.target.linux() => g.declare("syscall", "i64 @syscall(i64, ...)"),
+                "amy_wake" => g.declare("__error", "ptr @__error()"),
                 _ => {}
             }
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
@@ -996,6 +1063,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let direct = program.target.mac() && program.target.arm && mode != Mode::Quick && !mode.checks();
             let definition = match *name {
                 "amy_relax" if program.target.arm => RELAX_ON_ARM,
+                "amy_canSleep" if program.target.mac() => CAN_SLEEP_ON_MAC,
+                "amy_sleepWhile" if program.target.mac() => SLEEP_WHILE_ON_MAC,
+                "amy_wake" if program.target.mac() => WAKE_ON_MAC,
                 "amy_mine" if own => OWN_MINE,
                 "amy_mine" if direct => DIRECT_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
@@ -1006,7 +1076,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let definition = if moves { definition.replace("alwaysinline", "noinline") } else { definition.to_string() };
             let checks = if mode.checks() { "1" } else { "0" };
             let mac = program.target.mac().to_string();
-            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks).replace("MAC", &mac));
+            let definition = definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks).replace("MAC", &mac);
+            g.module.push_str(&definition.replace("FUTEX", futex));
         }
     }
     let main = match kind {
@@ -1027,7 +1098,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
     }
     let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
-    let key = if shares { KEY_FOR_SHELVES } else { "" };
+    let key = if shares && !web { KEY_FOR_SHELVES } else { "" };
     let mut main = main.replacen(before, &format!("{key}{watch}{prepare}{before}"), 1);
     if mode.is_observed() {
         // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
@@ -1144,6 +1215,8 @@ struct Code {
     block: String,
     /// Targets of `break` and `continue` for each enclosing loop.
     loops: Vec<(String, String)>,
+    /// How many calls were outside of loops so far, if this is the top level.
+    single: usize,
     /// Where an error goes, for each enclosing `catch`.
     handlers: Vec<String>,
     /// While the bounds of a whole loop are checked: where to go instead of ending the program.
@@ -1208,6 +1281,9 @@ const TAGS: &str = r#"
 "#;
 /// The number after the last one in `TAGS`.
 const FIRST_LOOP: usize = 8;
+
+/// How many calls of the top level LLVM may build into it. See `stays_apart`.
+const BUILT_IN: usize = 64;
 
 /// Before what a kept function took with it, there are the addresses of what to call and of what drops it.
 const TAKEN: u64 = 16;
@@ -1377,6 +1453,12 @@ fn circles(program: &Program, sources: &Sources, ordinary: &Set<Wanted>, calls: 
 /// The functions that C can call by their names, at any time.
 fn called_by_c(program: &Program) -> impl Iterator<Item = &usize> {
     program.for_c.iter().map(|(_, id)| id)
+}
+
+/// Whether code of the program can run on several threads. Elsewhere, C could call a function that it was given on one of its own. A page
+/// calls all of them on the same, so there it is only the library that starts any.
+fn has_threads(program: &Program) -> bool {
+    if program.target.web() { program.externs.iter().any(|function| function.name.text() == "pthread_create") } else { program.starts_threads }
 }
 
 /// The functions that lead to one whose address is taken, which is how the standard library starts work on other
@@ -1828,7 +1910,7 @@ done:
         // `amy test` translates programs without `clang`, and knows neither assembly nor variables of a thread. A library
         // that is loaded later has no such variables either.
         let (linux, arm) = (self.p.target.linux(), self.p.target.arm);
-        let can_share = kind == Kind::Program && self.mode != Mode::Quick && (linux || arm);
+        let can_share = kind == Kind::Program && self.mode != Mode::Quick && (linux || arm || self.p.target.web());
         let pages = !self.mode.checks() && !self.mode.shows_memory() && self.p.spend.is_none() && (!self.has_threads() || can_share);
         let shares = pages && self.has_threads();
         for (name, value) in [("amy_hasPages", pages), ("amy_shares", shares)] {
@@ -1837,8 +1919,12 @@ done:
         let on_linux = SHELVES_ON_LINUX.replace("OWN", if arm { OWN_SHELVES_ON_ARM } else { OWN_SHELVES_ON_X86 });
         // An address has 8 bytes in Amy also on the web, where LLVM has 4 for it.
         let one = if self.p.target.web() { ONE_THREAD_HAS_SHELVES.replace("x ptr]", "x i64]") } else { ONE_THREAD_HAS_SHELVES.into() };
-        self.module.push_str(if !shares { &one } else if linux { &on_linux } else { SHELVES_ON_MAC });
+        self.module.push_str(if !shares { &one } else if self.p.target.web() { web::SHELVES } else if linux { &on_linux } else { SHELVES_ON_MAC });
         if shares {
+            // Workers stay until the program is over, so nothing of theirs has to be handed on.
+            if self.p.target.web() {
+                return true;
+            }
             self.module.push_str(THREADS_HAVE_SHELVES);
             self.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)");
             self.declare("pthread_key_create", "i32 @pthread_key_create(ptr, ptr)");
@@ -2239,8 +2325,6 @@ done:
         // The statements of the program itself are not written as a function.
         let place = if id.is_none() { f.code.first_span() } else { Some(f.code.span) };
         let described = self.describe(|g| id.map_or_else(|| "(top level)".into(), |id| g.shown(id)), symbol, place);
-        let counter = self.counter("calls", place);
-        self.count(counter);
         for (l, local) in f.locals.iter().enumerate() {
             self.slot(&numbered("%s", l), local.ty);
         }
@@ -2275,6 +2359,15 @@ done:
                 self.store(ty, &format!("%p{l}"), &slot, "");
             }
         }
+        if f.repeats {
+            emit!(self, "br label %again");
+            self.label("again".into());
+            if id.is_some_and(|id| self.stops.contains(&Wanted::Function(id))) {
+                self.places.repeats(id.map_or("", |id| &self.p.names[id]));
+            }
+        }
+        let counter = self.counter("calls", place);
+        self.count(counter);
         self.value(&f.code);
         if f.code.ty == NEVER {
             emit!(self, "unreachable");
@@ -2379,7 +2472,7 @@ done:
 
     /// Whether code of the program can run on several threads.
     fn has_threads(&self) -> bool {
-        self.p.starts_threads && !self.p.target.web()
+        has_threads(self.p)
     }
 
     /// The attribute of functions that can be on the way to a failure.
@@ -3079,6 +3172,10 @@ done:
                 self.unreachable()
             }
             K::Catch(body, handler) => self.catch(body, handler, e.ty, None),
+            K::Again => {
+                self.terminate(format_args!("br label %again"));
+                String::new()
+            }
             K::Break | K::Continue => {
                 let (end, next) = self.code.loops.last().unwrap().clone();
                 let target = if matches!(e.k, K::Break) { end } else { next };
@@ -3253,6 +3350,7 @@ done:
     /// One round of a loop, after which it goes on with what is generated next, or `again` from the start.
     fn round(&mut self, [cond, body, step]: [&E; 3], counter: Option<usize>, end: &str, again: bool) {
         let [test, run, next] = ["test", "run", "next"].map(|l| self.name(l));
+        self.code.loops.push((end.to_string(), next.clone()));
         emit!(self, "br label %{test}");
         self.label(test.clone());
         let more = match (&self.code.stop, &cond.k) {
@@ -3266,12 +3364,11 @@ done:
         emit!(self, "br i1 {more}, label %{run}, label %{end}");
         self.label(run);
         self.count(counter);
-        self.code.loops.push((end.to_string(), next.clone()));
         self.value(body);
-        self.code.loops.pop();
         emit!(self, "br label %{next}");
         self.label(next);
         self.value(step);
+        self.code.loops.pop();
         if again {
             let hint = if has_uneven_steps([cond, body, step]) { self.one_at_a_time() } else { String::new() };
             emit!(self, "br label %{test}{hint}");
@@ -3870,13 +3967,14 @@ done:
         let K::Call(callee, args) = &call.k else { unreachable!("only for calls") };
         let ret = call.ty;
         let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
-        let (mut tail, mut place, mut convention) = ("", String::new(), "");
+        let (mut tail, mut place, mut convention, mut apart) = ("", String::new(), "", "");
         let (mut ways, mut result) = (Vec::new(), None);
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
                 convention = self.convention(*id);
                 self.want(Wanted::Function(*id));
                 (tail, place) = self.traced(call, *id, args, into);
+                apart = if self.stays_apart(*id, args) { " noinline" } else { "" };
                 (self.symbol(*id), false, self.p.functions[*id].fails)
             }
             Callee::Extern(id) => {
@@ -3943,13 +4041,29 @@ done:
         }
         let returned = self.returned(ret, fails);
         if returned == "void" {
-            self.line(&[tail, "call", convention, " void ", &symbol, "(", &list, ")", &place]);
+            self.line(&[tail, "call", convention, " void ", &symbol, "(", &list, ")", apart, &place]);
             if ret == NEVER {
                 self.terminate(format_args!("unreachable"));
             }
             return String::new();
         }
-        self.made(&[tail, "call", convention, extension, " ", &returned, " ", &symbol, "(", &list, ")", &place])
+        self.made(&[tail, "call", convention, extension, " ", &returned, " ", &symbol, "(", &list, ")", apart, &place])
+    }
+
+    /// Whether a call stays one although LLVM would build the function in, as it does with whatever is called once. The top
+    /// level runs once, so outside of its loops that saves nothing, and LLVM takes over ten times as long for a function that is
+    /// four times as long (#64). An arrow function has to be built in, or the variables that it uses stay in memory.
+    fn stays_apart(&mut self, id: usize, args: &[E]) -> bool {
+        let once = self.mode.is_fast() && self.code.id.is_none() && self.code.loops.is_empty();
+        let is_arrow = |arg: &E| match self.p.types.kind(arg.ty) {
+            T::Ref(of) | T::Mut(of) => self.is_around(*of),
+            _ => self.is_around(arg.ty),
+        };
+        if !once || self.wish(id) == Some(Intrinsic::Inline) || args.iter().any(is_arrow) {
+            return false;
+        }
+        self.code.single += 1;
+        self.code.single > BUILT_IN
     }
 
     fn value_or_write(&mut self, e: &E, into: Option<&str>) -> String {

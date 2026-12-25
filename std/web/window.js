@@ -64,10 +64,13 @@ function connectWindow(page) {
     layer.remove();
     parts.clear();
     layer.replaceChildren(area);
-    if (error) page.fail(error); else page.go?.(failed);
+    if (error) page.fail?.(error); else page.go?.(failed);
     page.fail = page.go = null;
     return canPark ? 1 : 0;
   };
+
+  page.shut = error => shut(1, error);
+  page.isOpen = () => own !== null;
 
   // ---- when to draw ----
 

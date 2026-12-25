@@ -8,12 +8,12 @@
 | | |
 | --- | --- |
 | `amy -e 'print(2 + 3)' [args]` | runs a line of code; the best way to try something. Imports of files start in the current folder |
-| `amy run file.amy [args]` | compiles if anything changed, and runs. All that comes after the file goes to `args()` |
+| `amy run file.amy [args]` | compiles if anything changed, and runs. All that comes after the file goes to `args()`. It compiles a large program in parts, which can cost it a few percent of its speed, so compare speed with `amy build` |
 | `amy watch file.amy [args]` | runs again after each change; does not end by itself, so start it in the background |
 | `amy test [file or folder]` | runs `*.test.amy` |
 | `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |
 | `amy build --target=linux-x64 file.amy` | the program for another computer: `linux-arm64`, `linux-x64`, `macos-arm64`, `macos-x64`. A Mac makes all four; for Linux it needs `zig` as linker, and the program then runs from glibc 2.30 on. Linux makes both for Linux, the other processor needs the package `gcc-aarch64-linux-gnu`. C libraries for it are taken from the folders in `LIBRARY_PATH`. `--cpu` goes with it. Libraries, apps and `--recorded` are only for this computer |
-| `amy build --wasm app.amy -o site` | a folder for any web server: `app.wasm`, `app.js`, `index.html`. `amy run --wasm app.amy` runs it in Node. Needs `wasm-ld` (`brew install lld`; Zig and Rust have it too). Windows of `"ui"` fill the page, with WebGL 2. No `"fs"`, `"net"`, `"http"`, `"terminal"`, `"audio"`, `"bench"` and no functions of C; tasks run one after the other; 6,000 nested calls at least; no places in panics. See "Programs for the web" in SPEC.md |
+| `amy build --wasm app.amy -o site` | a folder for any web server: `app.wasm`, `app.js`, `index.html`. `amy run --wasm app.amy` runs it in Node. Needs `wasm-ld` (`brew install lld`; Zig and Rust have it too). Windows of `"ui"` fill the page, with WebGL 2. No `"fs"`, `"net"`, `"http"`, `"terminal"`, `"audio"`, `"bench"` and no functions of C; tasks use all processors only if the server sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, and run one after the other if not; one that waits keeps its thread, so tasks that wait for each other in turns can end with "all tasks wait for one another"; 6,000 nested calls at least; no places in panics. See "Programs for the web" in SPEC.md |
 | `amy build --cpu=native file.amy` | the same, with all that this processor can do. It does not run on older ones; `--cpu=x86-64-v3` is for those since about 2013 |
 | `amy build --library file.amy` | a library for C, see [unsafe.md](unsafe.md#libraries-for-c) |
 | `amy build --app file.amy` | a Mac app, and with `--dmg` a disk image with it, see [below](#mac-apps) |
@@ -190,6 +190,8 @@ end by itself: `--timeout 10`.
 | a method that returns a text it has, as in `source(): string { return this.text }`: a copy at each call, 0.18 s for 64,000 calls with 64 KB | `source(): ref string`: 0.002 s |
 | `(Ping \| User)[]`: each item is as large as the largest member, 191 MB for a million `Ping` of 8 bytes | an array for each type |
 | a list of more than 1 KB of constants inside of a function: made at each call | a `const` outside of functions, which is data in the program |
+| `const text = this.text`, then a call that changes `this.text`: a copy (`implicit-copy`). A call that only does `this.at += 1` needs none | read what you need before that call |
+| `rest = rest.slice(at, rest.length)` in a loop: a copy each time if `rest` is a field, or is also extended, passed as `mut` or used in an arrow function | a `let` that is only read otherwise copies nothing; or an index |
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
 | a text or array that grew by `push` and is kept for long: up to half of its room is empty | keep `text.clone()`, which takes only what it needs. In AmyBuild, 6,000 such texts held 8.6 MB for nothing. Not worth it for what is soon gone |
