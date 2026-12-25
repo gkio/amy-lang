@@ -1,23 +1,129 @@
-//! The script that every page gets. It is JavaScript in an Amy text, so it uses no `${` and no backticks.
+//! The script that every page gets: it runs the modules and puts new versions in their place. It is JavaScript in an Amy
+//! text, so it uses no `${` and no backticks. In front of it stands `const __at="..."`, the version of the project.
 
 export const client = `
-const registry = new Map()
-let queue = Promise.resolve()
-let stale = false
+const [__d, __e, __go] = (() => {
+/* By number: [what runs before, the function, 1 circle + 2 waits + 4 uses import.meta + 8 can run twice, its URL]. */
+const defs = []
+/* What each one exports, 1 once it has started, a promise while it waits, and { error } if it failed. */
+const made = []
+const ran = []
+const hots = []
+const spaces = new WeakMap()
 
-export function createHot(path) {
-  const data = registry.get(path)?.data ?? {}
-  const entry = { self: [], deps: [], dispose: [], data }
-  registry.set(path, entry)
-  return {
-    data,
-    accept(deps, callback) {
-      if (typeof deps === 'function' || deps === undefined) entry.self.push(deps)
-      else entry.deps.push({ deps: [].concat(deps).map((dep) => new URL(dep, location.origin + path).pathname), callback, list: Array.isArray(deps) })
-    },
-    dispose(callback) { entry.dispose.push(callback) },
+/* What "import * as" gives. */
+function ns(id) {
+  const given = made[id]
+  if (!given || given[Symbol.toStringTag] === 'Module') return given
+  let space = spaces.get(given)
+  if (!space) {
+    const fields = { [Symbol.toStringTag]: { value: 'Module' } }
+    for (const name of Object.keys(given).sort()) fields[name] = { enumerable: true, get: () => given[name] }
+    space = Object.preventExtensions(Object.create(null, fields))
+    spaces.set(given, space)
+  }
+  return space
+}
+made.ns = ns
+made.load = (id) => Promise.resolve().then(() => need(id)).then(() => ns(id))
+
+/* Runs a module, after all that it imports. Returns a promise only if it has to wait. */
+function need(id) {
+  const state = ran[id]
+  if (state !== undefined) {
+    if (state.error) throw state.error[0]
+    return state === 1 ? undefined : state
+  }
+  if (!defs[id]) {
+    location.reload()
+    throw new Error('this page is out of date')
+  }
+  const [deps, make, kind, path] = defs[id]
+  ran[id] = 1
+  try {
+    const meta = kind & 4 ? metaOf(id, path) : undefined
+    let circle
+    if (kind & 1) {
+      circle = make(made, meta, (given) => { made[id] = given })
+      circle.next()
+    }
+    if (kind & 2) {
+      const job = slowly(id, deps, make, meta, circle)
+      /* Whoever needs it hears of the error. */
+      job.catch(() => {})
+      /* In a circle, waiting for each other would never end. */
+      if (!circle) ran[id] = job
+      return job
+    }
+    for (const dep of deps) need(dep)
+    if (circle) circle.next()
+    else made[id] = make(made, meta)
+  } catch (error) {
+    ran[id] = { error: [error] }
+    throw error
   }
 }
+
+async function slowly(id, deps, make, meta, circle) {
+  try {
+    /* All start, in their order, before any of them is waited for. */
+    const jobs = deps.map(need).filter(Boolean)
+    if (jobs.length > 0) await Promise.all(jobs)
+    if (circle) await circle.next()
+    else made[id] = await make(made, meta)
+    ran[id] = 1
+  } catch (error) {
+    ran[id] = { error: [error] }
+    throw error
+  }
+}
+
+/* The modules of each script of the page, in the order in which they run. */
+function go(scripts) {
+  for (const order of scripts) {
+    try {
+      let job
+      for (const id of order) job = need(id)
+      job?.catch(reportError)
+    } catch (error) { reportError(error) }
+  }
+}
+
+/* "import()" of a name that is only known now. The server has to say which module that is, and what it needs. */
+const known = new Map()
+async function loadAt(url, options) {
+  if (url.origin !== location.origin) return import(url.href, options)
+  if (!known.has(url.pathname)) {
+    const answer = await fetch('/@amybuild/module' + url.pathname)
+    if (!answer.ok) return import(url.href, options)
+    const { id, code } = await answer.json()
+    take(code, [])
+    known.set(url.pathname, id)
+  }
+  return made.load(known.get(url.pathname))
+}
+
+function metaOf(id, path) {
+  const url = location.origin + path
+  const data = hots[id]?.data ?? {}
+  const entry = hots[id] = { self: [], deps: [], dispose: [], data }
+  return {
+    url,
+    resolve: (name) => new URL(name, url).href,
+    load: (name, options) => loadAt(new URL(name, url), options),
+    hot: {
+      data,
+      accept(deps, callback) {
+        if (typeof deps === 'function' || deps === undefined) entry.self.push(deps)
+        else entry.deps.push({ deps: [].concat(deps), callback, list: Array.isArray(deps) })
+      },
+      dispose(callback) { entry.dispose.push(callback) },
+    },
+  }
+}
+
+let queue = Promise.resolve()
+let stale = false
 
 function overlay(message) {
   let box = document.querySelector('amybuild-overlay')
@@ -30,60 +136,88 @@ function overlay(message) {
   box.textContent = message
 }
 
-function restyle(path) {
+const styles = new WeakMap()
+function restyle({ path, url, text }) {
   for (const link of document.querySelectorAll('link[rel=stylesheet]')) {
-    const url = new URL(link.href)
-    if (url.origin !== location.origin || url.pathname !== path.split('?')[0]) continue
-    const next = link.cloneNode()
-    next.href = path
-    next.onload = () => link.remove()
-    link.after(next)
+    const old = new URL(link.href)
+    if (old.origin !== location.origin || old.pathname !== path) continue
+    let style = styles.get(link)
+    if (text === null) {
+      const next = link.cloneNode()
+      next.href = url
+      next.onload = () => { link.remove(); style?.remove() }
+      link.after(next)
+      continue
+    }
+    if (!style) {
+      style = document.createElement('style')
+      style.media = link.media
+      styles.set(link, style)
+      link.after(style)
+    }
+    style.textContent = text
+    link.disabled = true
   }
 }
 
-async function update(message) {
-  // Without somebody who takes it, the old page is all there is.
-  const jobs = message.updates.map((one) => {
-    const entry = registry.get(one.boundary)
-    const self = one.boundary === one.path
-    const callbacks = !entry ? [] : self
-      ? entry.self.map((callback) => ({ callback, list: false }))
-      : entry.deps.filter((dep) => dep.deps.includes(one.path))
-    return { ...one, callbacks }
+/* An export that nobody wanted before, from a module that keeps running. */
+function widen(id) {
+  const given = made[id]
+  const more = given[' '] ? given[' ']() : defs[id][2] & 8 ? defs[id][1](made) : {}
+  for (const [name, field] of Object.entries(Object.getOwnPropertyDescriptors(more))) {
+    if (!(name in given)) Object.defineProperty(given, name, field)
+  }
+}
+
+function take(code, disposed) {
+  for (const { id, path, text } of code) {
+    (0, eval)('"use strict";(__d)=>{' + text + '}\\n//# sourceURL=' + location.origin + path)(defs)
+    if (ran[id] === 1 && !disposed.includes(id)) widen(id)
+  }
+}
+
+async function update({ updates, disposed, code }) {
+  take(code, disposed)
+  if (!disposed.some((id) => ran[id] !== undefined)) return
+  /* Without somebody who takes it, the old page is all there is. */
+  const jobs = updates.map(({ boundary, id }) => {
+    const entry = hots[boundary]
+    const callbacks = !entry ? [] : boundary === id
+      ? entry.self.map((callback) => ({ callback }))
+      : entry.deps.filter((one) => one.deps.includes(id))
+    return { id, callbacks }
   })
   if (stale || jobs.some((job) => job.callbacks.length === 0)) return location.reload()
-  for (const path of message.disposed) {
-    const entry = registry.get(path)
-    if (!entry) continue
-    for (const dispose of entry.dispose.splice(0)) dispose(entry.data)
+  for (const id of disposed) {
+    ran[id] = undefined
+    for (const dispose of hots[id]?.dispose.splice(0) ?? []) dispose(hots[id].data)
   }
-  for (const job of jobs) {
-    const module = await import(job.url)
-    for (const { callback, list, deps } of job.callbacks) {
-      callback?.(list ? deps.map((dep) => dep === job.path ? module : undefined) : module)
-    }
+  for (const { id, callbacks } of jobs) {
+    const job = need(id)
+    if (job) await job
+    for (const { callback, list, deps } of callbacks) callback?.(list ? deps.map((dep) => dep === id ? ns(id) : undefined) : ns(id))
   }
 }
 
 function handle(message) {
   if (message.type === 'reload') return location.reload()
   if (message.type === 'errors') return overlay(message.message)
-  if (message.type === 'css') return restyle(message.path)
+  if (message.type === 'css') return restyle(message)
   return update(message)
 }
 
 let connected = false
 function connect() {
-  const socket = new WebSocket('ws://' + location.host + '/@amybuild/socket')
+  const socket = new WebSocket('ws://' + location.host + '/@amybuild/socket/' + __at)
   socket.onopen = () => {
-    // Whatever changed while the connection was gone is unknown.
+    /* Whatever changed while the connection was gone is unknown. */
     if (connected) location.reload()
     connected = true
   }
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data)
     queue = queue.then(() => handle(message)).catch((error) => {
-      // A module that failed half way leaves a page that only a reload repairs.
+      /* A module that failed half way leaves a page that only a reload repairs. */
       stale = true
       overlay(String(error?.stack ?? error))
     })
@@ -94,4 +228,6 @@ function reconnect() {
   fetch('/@amybuild/client.js').then(() => location.reload(), () => setTimeout(reconnect, 200))
 }
 connect()
+return [defs, made, go]
+})()
 `

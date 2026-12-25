@@ -1,0 +1,109 @@
+//! Where a module uses a name that it has imported, and not another one that is called the same. Only needed for imports
+//! that can change while the importer runs; all others are constants in it.
+
+import { Goal, Language } from "../jsparse/scan"
+import { parse } from "../jsparse/parse"
+import { COMPUTED, HAS_NAME, HAS_PARAMETER, Kind, SHORTHAND, Tree, VAR } from "../jsparse/tree"
+import { Edit } from "./script"
+
+/// Puts `values[i]` in the place of every use of the import `names[i]`.
+export function replaceUses(text: string, names: string[], values: string[], mut edits: Edit[]) {
+  const tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  const parents: i64[] = []
+  for (let node = 0; node < tree.nodes.length; node++) parents.push(0)
+  for (let node = 1; node < tree.nodes.length; node++) {
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) parents[part] = node
+  }
+  // For each name, the nodes in which it means something else.
+  const hidden: i64[][] = names.map(_ => [])
+  const uses: i64[] = []
+  for (let node = 1; node < tree.nodes.length; node++) {
+    if (tree.kind(node) != Kind.Name) continue
+    const which = names.indexOf(tree.source(node))
+    if (which == null) continue
+    const scope = declares(tree, parents, node)
+    if (scope > 0) hidden[which].push(scope)
+    else if (scope == 0) uses.push(node)
+  }
+  for (const node of uses) {
+    const which = names.indexOf(tree.source(node)) ?? 0
+    let above = parents[node]
+    while (above != 0 && !hidden[which].includes(above)) above = parents[above]
+    if (above != 0) continue
+    edits.push({ start: tree.start(node), end: tree.end(node), text: replacement(tree, parents, node, values[which]) })
+  }
+  edits.sort((a, b) => a.start - b.start)
+}
+
+function replacement(tree: Tree, parents: i64[], node: i64, value: string): string {
+  const parent = parents[node]
+  if (tree.kind(parent) == Kind.Property && tree.has(parent, SHORTHAND)) return `${tree.source(node)}:${value}`
+  const called = (tree.kind(parent) == Kind.Call || tree.kind(parent) == Kind.Tagged) && tree.firstPart(parent) == node
+  if (!called) return value.clone()
+  // Without the comma, the function would get the exports as `this`. A line that starts with a parenthesis goes on
+  // with the one before, unless there is a semicolon.
+  let top = parent
+  while (tree.start(parents[top]) == tree.start(node) && tree.kind(parents[top]) != Kind.ExpressionStatement && parents[top] != 0) top = parents[top]
+  const statement = parents[top]
+  const list = tree.kind(parents[statement])
+  const first = tree.kind(statement) == Kind.ExpressionStatement && tree.start(statement) == tree.start(node)
+    && (list == Kind.Program || list == Kind.Block || list == Kind.Case || list == Kind.StaticBlock)
+  return `${first ? ";" : ""}(0,${value})`
+}
+
+/// The node in which the name `node` is known, if this is where it is declared. 0 if it is a use, and -1 if it is neither,
+/// such as the name of a property.
+function declares(tree: Tree, parents: i64[], node: i64): i64 {
+  let at = node
+  while (true) {
+    const parent = parents[at]
+    const first = tree.firstPart(parent) == at
+    const last = tree.last(parent) == at
+    switch (tree.kind(parent)) {
+      case Kind.Property:
+        if (!last) return at == node && !tree.has(parent, COMPUTED) ? -1 : 0
+        if (tree.kind(parents[parent]) != Kind.ObjectPattern) return 0
+      case Kind.Default: case Kind.Typed: if (!first) return 0
+      case Kind.ObjectPattern: case Kind.ArrayPattern: case Kind.Rest: case Kind.Parameter: {}
+      case Kind.Declarator: return first ? holder(tree, parents, parents[parent]) : 0
+      case Kind.Function: case Kind.Class:
+        if (first && tree.has(parent, HAS_NAME)) return block(tree, parents, parent)
+        return tree.kind(parent) == Kind.Function && !last ? parent : 0
+      case Kind.FunctionExpression: return last ? 0 : parent
+      case Kind.ClassExpression: return first && tree.has(parent, HAS_NAME) ? parent : 0
+      case Kind.Arrow: return last ? 0 : parent
+      case Kind.Catch: return first && tree.has(parent, HAS_PARAMETER) ? parent : 0
+      case Kind.Member: return at == node && !first ? -1 : 0
+      case Kind.Method: case Kind.Field: case Kind.Accessor: return at == node && first && !tree.has(parent, COMPUTED) ? -1 : 0
+      case Kind.Labeled: return first && at == node ? -1 : 0
+      case Kind.Break: case Kind.Continue: case Kind.ImportDefault: case Kind.ImportNamespace: case Kind.ImportSpecifier:
+      case Kind.ExportSpecifier: case Kind.ImportAttribute: case Kind.ExportAll: return -1
+      default: return 0
+    }
+    at = parent
+  }
+}
+
+/// Where the names of a `var`, `let` or `const` are known.
+function holder(tree: Tree, parents: i64[], variables: i64): i64 {
+  if ((tree.flags(variables) & 7) != VAR) return block(tree, parents, variables)
+  let at = parents[variables]
+  while (at != 0) {
+    const kind = tree.kind(at)
+    if (kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow || kind == Kind.StaticBlock || kind == Kind.Program) break
+    at = parents[at]
+  }
+  return at
+}
+
+/// The closest thing around `node` that has names of its own.
+function block(tree: Tree, parents: i64[], node: i64): i64 {
+  let at = parents[node]
+  while (at != 0) {
+    const kind = tree.kind(at)
+    if (kind == Kind.Block || kind == Kind.Program || kind == Kind.Switch || kind == Kind.StaticBlock || kind == Kind.For
+      || kind == Kind.ForIn || kind == Kind.ForOf || kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow) break
+    at = parents[at]
+  }
+  return at
+}

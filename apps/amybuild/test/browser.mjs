@@ -34,6 +34,7 @@ function start(command, args, expected) {
   running.push(child)
   return new Promise((resolve, reject) => {
     let text = ''
+    child.log = () => text
     const read = (data) => {
       text += data
       const found = text.match(expected)
@@ -45,16 +46,20 @@ function start(command, args, expected) {
   })
 }
 
+process.on('uncaughtException', (error) => {
+  console.error(error, `\nThe server said:\n${server?.child.log().slice(-1500)}`)
+  process.exit(1)
+})
 const serve = (port) => start(program, ['dev', root, '--port', String(port)], /localhost:(\d+)/)
-let server = await serve(0)
+let server
+server = await serve(0)
 const port = Number(server.found[1])
-const site = `http://localhost:${port}`
 
 const browser = await start(chrome, ['--headless=new', '--remote-debugging-port=0', '--no-first-run', '--no-sandbox',
   `--user-data-dir=${path.join(temporary, 'profile')}`, 'about:blank'], /DevTools listening on (ws:\S+)/)
 const debugPort = new URL(browser.found[1]).port
 
-async function openPage() {
+async function openPage(site = `http://localhost:${port}`) {
   const target = await (await fetch(`http://127.0.0.1:${debugPort}/json/new?${encodeURIComponent(site)}`, { method: 'PUT' })).json()
   const socket = new WebSocket(target.webSocketDebuggerUrl)
   await new Promise((resolve) => { socket.onopen = resolve })
@@ -96,7 +101,7 @@ const page = await openPage()
 /** Types into the input and leaves a mark that only survives without a reload. */
 const mark = async () => {
   await until(page, `document.readyState`, 'complete')
-  await until(page, `performance.getEntriesByType('resource').some((r) => r.name.endsWith('client.js'))`, true)
+  await until(page, `performance.getEntriesByType('resource').some((r) => r.name.includes('/@amybuild/'))`, true)
   await sleep(200)
   await page(`document.querySelector('#name').value = 'typed'; window.marker = 1`)
 }
@@ -177,6 +182,34 @@ const fresh = await openPage()
 // The fresh page ran `main.js`, which adds the mark to the first greeting only.
 await until(fresh, text('out'), 'last!')
 assert.equal((await fresh(snapshot)).replace('last!', 'last'), await page(snapshot))
+
+// An export that nobody wanted before, from a module that has a state and one that has none. Neither runs again.
+await mark()
+await until(page, `window.runs`, 1)
+write('self.js', 'import { bump, runs } from "./state.js"\nimport { twice } from "./plain.js"\n'
+  + 'document.querySelector("#self").textContent = "self " + twice(bump()) + runs\nif (import.meta.hot) import.meta.hot.accept()\n')
+await until(page, text('self'), 'self 41')
+assert.equal(await page(`window.runs`), 1)
+await kept()
+
+// A file in a folder that did not exist when it was imported, which only then comes.
+write('greet.js', 'import { deep } from "./new/deep/file.js"\nexport const greet = () => deep\n')
+await until(page, `(${overlay}).includes('cannot resolve "./new/deep/file.js"')`, true)
+fs.mkdirSync(file('new/deep'), { recursive: true })
+await sleep(20)
+write('new/deep/file.js', 'export const deep = "deep"\n')
+await until(page, text('out'), 'deep')
+await until(page, overlay, '')
+await kept()
+
+// Every form of import and export does what it does in the browser itself, which reads the same files one by one.
+const forms = await openPage(`http://localhost:${port}/forms/`)
+await until(forms, `window.finished ?? 0`, 1)
+const bundled = JSON.parse(await forms(`JSON.stringify(window.log)`))
+assert.ok(bundled.length > 20)
+await forms(`window.log = []; import('/forms/main.js').then(() => 0)`)
+await until(forms, `window.finished`, 2)
+assert.deepEqual(bundled, JSON.parse(await forms(`JSON.stringify(window.log)`)))
 
 // The server goes and comes back with other files.
 server.child.kill()
