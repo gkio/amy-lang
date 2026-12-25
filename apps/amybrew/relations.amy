@@ -3,12 +3,12 @@ import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Answer } from "./answer"
 import { Look } from "./look"
-import { Use, closureOf, formulaOf, nameOfFormula, needsOf } from "./formula"
+import { formulaOf, nameOfFormula } from "./formula"
+import { Kinds, Target, Tie, Walk, copied, direct, has, isMet, isSame, marks, requirements, walkOf } from "./needs"
 import { racks, foldersIn, caskVersion } from "./cellar"
+import { exists } from "fs"
+import { isFolder } from "./unix"
 import { Installed, needsOfCask, survey } from "./installed"
-
-/// A formula or a cask that the user has named, or that is installed.
-export struct Target { name: string, isCask: bool }
 
 /// What the words of a command stand for. A formula wins over a cask with the same name, and `warnings` says so.
 export function targetsOf(packages: Packages, names: string[], onlyFormulae: bool, onlyCasks: bool, mut warnings: string): Target[] throws {
@@ -41,95 +41,121 @@ export function tokenOf(packages: Packages, given: string): string {
   return packages.hasCask(other) ? other : ""
 }
 
-/// Which needs count.
-export struct Kinds { build: bool = false, test: bool = false }
-
-/// What something asks for itself, in brew's order.
-function direct(settings: Settings, packages: Packages, one: Target, kinds: Kinds): string[] throws {
-  if (one.isCask) {
-    const entry = try packages.cask(one.name)
-    return entry == null ? [] : needsOfCask(entry)
-  }
-  const names: string[] = []
-  for (const need of try needsOf(settings, (try formulaOf(packages, one.name)).entry)) {
-    if (need.use == Use.Run || need.use == Use.Build && kinds.build || need.use == Use.Test && kinds.test) names.push(need.name)
-  }
-  return names
+/// How `brew deps` shows what it finds. `system` names a flag that asks for another system, and `marked` shows what kind each need is.
+export struct Shape {
+  tree: bool = false, prune: bool = false, graph: bool = false, direct: bool = false, installed: bool = false, missing: bool = false, union: bool = false
+  topological: bool = false, each: bool = false, full: bool = false, marked: bool = false, requirements: bool = false, system: string = ""
+  kinds: Kinds = {}, formulae: bool = false, casks: bool = false
 }
 
-/// The same with all that these need, each before what needs it. What a need asks for to be tested does not count.
-/// `known` keeps what a formula asks for, as long as the kinds stay the same.
-function all(settings: Settings, packages: Packages, one: Target, kinds: Kinds, known: Map<string, string>, found: string[]) throws {
-  const key = `${one.isCask ? "cask " : kinds.test ? "test " : ""}${one.name}`
-  let list = (known.get(key) ?? "?").clone()
-  if (list == "?") {
-    list = (try direct(settings, packages, one, kinds)).join(" ")
-    known.set(key, list)
-  }
-  if (list == "") return
-  for (const given of list.split(" ")) {
-    if (found.some(other => other == given)) continue
-    // What it is called today. The name of a formula can be an old one.
-    const name = packages.hasFormula(given) ? given : try nameOfFormula(packages, given)
-    try all(settings, packages, { name, isCask: false }, { build: kinds.build }, known, found)
-    if (!found.some(other => other == given)) found.push(given)
-  }
+/// The reason why what is written in the receipts of installed formulae is not enough, or "". The last one counts.
+function reasonOf(settings: Settings, targets: Target[], shape: Shape): string {
+  const flags: [bool, string][] = [[!shape.installed && !targets.every(one => isHere(settings, one)), ""], [shape.direct, "direct"], [shape.tree, "tree"], [shape.graph, "graph"], [shape.kinds.head, "HEAD"],
+    [shape.kinds.spare, "skip-recommended"], [shape.missing, "missing"], [shape.kinds.implicit, "include-implicit"], [shape.kinds.build, "include-build"], [shape.kinds.test, "include-test"],
+    [shape.kinds.optional, "include-optional"], [shape.system != "", shape.system]]
+  let reason = ""
+  for (const [on, flag] of flags) if (on) reason = flag == "" ? "`--installed` was not passed" : `--${flag} was passed`
+  return reason
 }
-
-export struct Shape { tree: bool = false, direct: bool = false, installed: bool = false, missing: bool = false, union: bool = false, topological: bool = false, each: bool = false, kinds: Kinds = {}, formulae: bool = false, casks: bool = false }
 
 export function deps(settings: Settings, packages: Packages, names: string[], shape: Shape): Answer throws {
   let answer: Answer = {}
   let targets = try targetsOf(packages, names, shape.formulae, shape.casks, mut answer.errors)
-  if (targets.length == 0) {
-    if (!shape.installed && shape.tree) throw new Error("This command requires a formula argument.", "USAGE")
+  const named = targets.length > 0
+  if (!named) {
+    if (!shape.installed && (shape.tree || shape.graph)) throw new Error("This command requires a formula argument.", "USAGE")
     if (shape.installed) targets = installedOnes(settings, !shape.casks, !shape.formulae)
-    else for (const isCask of [false, true]) if (isCask ? !shape.formulae : !shape.casks) for (const name of packages.mentioning(isCask, "")) targets.push({ name, isCask })
-    targets.sort((a, b) => a.name != b.name ? a.name < b.name ? -1 : 1 : a.isCask ? 1 : -1)
+    // Here brew does not look which kind is asked for.
+    else for (const isCask of [false, true]) for (const name of packages.mentioning(isCask, "")) targets.push({ name, isCask })
   }
-  // What is installed says itself what it needs, unless the user asks for something else.
-  const reason = shape.kinds.test ? "--include-test was passed" : shape.kinds.build ? "--include-build was passed" : shape.missing ? "--missing was passed"
-    : shape.tree ? "--tree was passed" : shape.direct ? "--direct was passed" : !shape.installed && !targets.every(one => isHere(settings, one)) ? "`--installed` was not passed" : ""
-  if (reason != "" && settings.hints && names.length + (shape.installed ? 1 : 0) > 0) answer.errors += `Warning: \`brew deps\` is not the actual runtime dependencies because ${reason}.\nThis means dependencies may differ from a formula's declared dependencies.\nHide these hints with \`HOMEBREW_NO_ENV_HINTS=1\` (see \`man brew\`).\n`
-  const cache = new Map<string, string>()
+  if (!named || shape.tree || shape.graph || shape.each) targets.sort((a, b) => a.name != b.name ? a.name < b.name ? -1 : 1 : a.isCask ? 1 : -1)
+  const reason = reasonOf(settings, targets, shape)
+  if (reason != "" && settings.hints && (named || shape.installed)) answer.errors += `Warning: \`brew deps\` is not the actual runtime dependencies because ${reason}.\nThis means dependencies may differ from a formula's declared dependencies.\nHide these hints with \`HOMEBREW_NO_ENV_HINTS=1\` (see \`man brew\`).\n`
+  if (shape.graph) {
+    const seen: string[] = []
+    const edges: string[] = []
+    for (const one of targets) try addEdges(settings, packages, one, shape, true, seen, edges)
+    answer.out = `digraph {\n${edges.join("\n")}\n}\n`
+    return answer
+  }
+  if (shape.kinds.head) {
+    const without: string[] = []
+    // Without names, brew says it of all and takes the stable one.
+    for (const one of targets) if (!one.isCask && (!named || !(try formulaOf(packages, one.name)).entry.has("head_url_args"))) without.push(one.name.clone())
+    const last = without.length == 0 ? "" : without.pop() ?? ""
+    if (last != "") answer.errors += `Warning: No head spec for ${without.length == 0 ? "" : `${without.join(", ")} or `}${last}, using stable spec instead\n`
+  }
   if (shape.tree) {
     for (const one of targets) {
-      answer.out += `${one.name}\n`
+      answer.out += `${try fullName(packages, one)}\n`
       const above = [one.name.clone()]
-      if (!(try branch(settings, packages, one, shape, "", above, mut answer.out))) answer.status = 1
+      if (!(try branch(settings, packages, one, shape, true, "", above, [one.name.clone()], mut answer.out))) answer.status = 1
       answer.out += "\n"
     }
     return answer
   }
-  const own = reason == ""
-  const known = own ? try survey(settings, packages) : []
-  const lists: string[][] = []
+  const known = reason == "" ? try survey(settings, packages) : []
+  let none: string[] = []
+  let kinds: Kinds = { build: shape.kinds.build, test: shape.kinds.test, implicit: shape.kinds.implicit, optional: shape.kinds.optional, spare: shape.kinds.spare, head: shape.kinds.head && named }
+  let walk = walkOf(kinds)
+  let builders = walkOf({ build: true, test: true }, true)
+  const lists: Tie[][] = []
   for (const one of targets) {
-    let found: string[] = []
-    if (shape.direct) found = try direct(settings, packages, one, shape.kinds)
-    else if (!own) try all(settings, packages, one, shape.kinds, cache, found)
-    else if (one.isCask) {
-      for (const need of try direct(settings, packages, one, {})) {
-        found.push(need)
-        for (const other of needsAsInstalled(known, need)) if (!found.some(name => name == other)) found.push(other)
+    let found: Tie[] = []
+    const mine = shape.requirements ? try requirements(packages, one, kinds) : []
+    if (shape.direct) for (const tie of try direct(settings, packages, one, kinds)) found.push(copied(tie))
+    else {
+      if (reason != "") try walk.add(settings, packages, one, true, mut none, mut found)
+      else for (const need of one.isCask ? (try direct(settings, packages, one, {})).map(tie => tie.name) : [one.name.clone()]) {
+        if (one.isCask && !has(found, need)) found.push({ name: need.clone(), tags: [] })
+        for (const other of needsAsInstalled(known, need)) if (!has(found, other)) found.push({ name: other.clone(), tags: [] })
       }
-    } else found = needsAsInstalled(known, one.name)
-    lists.push(found.filter(name => (!shape.installed || isRack(settings, name)) && (!shape.missing || !isRack(settings, name))))
+      if (shape.requirements) {
+        // Those of all that is needed to build it and what this needs in turn count too.
+        let others: Tie[] = []
+        try builders.add(settings, packages, one, true, mut none, mut others)
+        for (const other of others) for (const tie of try requirements(packages, { name: nameOfFormula(packages, other.name), isCask: false }, { build: shape.kinds.build, implicit: shape.kinds.implicit, optional: shape.kinds.optional, spare: shape.kinds.spare })) {
+          if (!mine.some(own => isSame(own, tie))) mine.push(copied(tie))
+        }
+      }
+    }
+    const kept: Tie[] = []
+    for (const tie of found) if ((!shape.installed || isDone(settings, packages, tie.name)) && (!shape.missing || !isDone(settings, packages, tie.name))) kept.push(copied(tie))
+    for (const tie of mine) if (!shape.missing || !isMet(settings, name => caskVersion(settings, name) != "", tie)) kept.push(copied(tie))
+    lists.push(kept)
   }
-  if (names.length == 0 || shape.each) {
+  if (!named || shape.each) {
     for (let i = 0; i < targets.length; i++) {
-      lists[i].sort()
-      answer.out += `${targets[i].name}: ${lists[i].join(" ")}\n`
+      lists[i].sort((a, b) => a.name == b.name ? 0 : a.name < b.name ? -1 : 1)
+      const shown: string[] = []
+      for (const tie of lists[i]) shown.push(try label(packages, tie, shape))
+      answer.out += `${try fullName(packages, targets[i])}: ${shown.join(" ")}\n`
     }
     return answer
   }
   const result: string[] = []
-  for (const list of lists) for (const name of list) {
-    if (!result.some(other => other == name) && (shape.union || lists.every(other => other.some(one => one == name)))) result.push(name.clone())
+  const taken: Tie[] = []
+  for (const list of lists) for (const tie of list) {
+    if (taken.some(other => isSame(other, tie)) || !shape.union && !lists.every(other => other.some(one => isSame(one, tie)))) continue
+    taken.push(copied(tie))
+    const text = try label(packages, tie, shape)
+    if (!result.some(other => other == text)) result.push(text)
   }
   if (!shape.topological) result.sort()
-  for (const name of result) answer.out += `${name}\n`
+  for (const line of result) answer.out += `${line}\n`
   return answer
+}
+
+/// The name with that of the tap, unless it is one of Homebrew's own.
+function fullName(packages: Packages, one: Target): string throws {
+  const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
+  const tap = entry == null ? "" : entry.textAt("tap")
+  return tap == "" || tap == "homebrew/core" || tap == "homebrew/cask" ? one.name.clone() : `${tap}/${one.name}`
+}
+
+function label(packages: Packages, tie: Tie, shape: Shape): string throws {
+  const name = tie.says != "" ? `:${tie.says}` : shape.full ? try fullName(packages, { name: nameOfFormula(packages, tie.name), isCask: false }) : tie.name
+  return shape.marked ? `${name}${shape.tree ? " " : ""}${marks(tie)}` : name.clone()
 }
 
 function needsAsInstalled(all: Installed[], name: string): string[] {
@@ -138,6 +164,12 @@ function needsAsInstalled(all: Installed[], name: string): string[] {
 }
 
 function isRack(settings: Settings, name: string): bool { return foldersIn(`${settings.cellar}/${name}`).length > 0 }
+
+/// Whether the newest version is there and in use.
+function isDone(settings: Settings, packages: Packages, name: string): bool {
+  if (!isRack(settings, name) || !exists(`${settings.prefix}/opt/${name}`)) return false
+  try { return isFolder(`${settings.cellar}/${name}/${formulaOf(packages, name).version}`) } catch (e) { return true }
+}
 
 function isHere(settings: Settings, one: Target): bool { return one.isCask ? caskVersion(settings, one.name) != "" : isRack(settings, one.name) }
 
@@ -149,21 +181,52 @@ export function installedOnes(settings: Settings, formulae: bool, casks: bool): 
   return found
 }
 
+/// What stands below something in a tree or a graph: first what is no formula, if that is wanted.
+function below(settings: Settings, packages: Packages, one: Target, shape: Shape, isRoot: bool): Tie[] throws {
+  const own: Kinds = { build: shape.kinds.build, test: shape.kinds.test, implicit: shape.kinds.implicit, optional: shape.kinds.optional, spare: shape.kinds.spare, head: isRoot && shape.kinds.head }
+  const ties = shape.requirements ? try requirements(packages, one, own) : []
+  for (const tie of try direct(settings, packages, one, own)) ties.push(copied(tie))
+  return ties
+}
+
 /// The lines below a formula in a tree. Returns false if something needs itself.
-function branch(settings: Settings, packages: Packages, one: Target, shape: Shape, start: string, above: string[], mut out: string): bool throws {
-  const needs = try direct(settings, packages, one, shape.kinds)
+function branch(settings: Settings, packages: Packages, one: Target, shape: Shape, isRoot: bool, start: string, above: string[], seen: string[], mut out: string): bool throws {
+  const needs = try below(settings, packages, one, shape, isRoot)
   let fine = true
   for (let i = 0; i < needs.length; i++) {
     const last = i + 1 == needs.length
-    const isCircle = above.some(name => name == needs[i])
-    out += `${start}${last ? "└──" : "├──"} ${needs[i]}${isCircle ? " (CIRCULAR DEPENDENCY)" : ""}\n`
-    if (isCircle) { fine = false; continue }
-    if (shape.direct) continue
-    above.push(needs[i].clone())
-    if (!(try branch(settings, packages, { name: needs[i].clone(), isCask: false }, shape, `${start}${last ? "    " : "│   "}`, above, mut out))) fine = false
+    const name = needs[i].name.clone()
+    const isCircle = above.some(other => other == name)
+    const isPruned = shape.prune && seen.some(other => other == name)
+    out += `${start}${last ? "└──" : "├──"} ${try label(packages, needs[i], shape)}${isCircle ? " (CIRCULAR DEPENDENCY)" : isPruned ? " (PRUNED)" : ""}\n`
+    if (isCircle) fine = false
+    if (isCircle || isPruned || shape.direct || needs[i].says != "") continue
+    above.push(name.clone())
+    seen.push(name.clone())
+    if (!(try branch(settings, packages, { name: nameOfFormula(packages, name), isCask: false }, shape, false, `${start}${last ? "    " : "│   "}`, above, seen, mut out))) fine = false
     above.pop()
   }
   return fine
+}
+
+/// The lines of a graph in the language of Graphviz.
+function addEdges(settings: Settings, packages: Packages, one: Target, shape: Shape, isRoot: bool, seen: string[], edges: string[]): void throws {
+  if (seen.some(name => name == one.name)) return
+  seen.push(one.name.clone())
+  const needs = try below(settings, packages, one, shape, isRoot)
+  for (const tie of needs) {
+    const is = (word: string) => tie.tags.some(tag => tag == word)
+    const looks = [is("build") ? "style = dotted" : "", is("test") ? "arrowhead = empty" : "", is("optional") ? "color = red" : is("recommended") ? "color = green" : ""].filter(look => look != "")
+    edges.push(`  "${one.name}" -> "${tie.says != "" ? tie.says : tie.name}"${looks.length == 0 ? "" : ` [${looks.join(", ")}]`}${tie.tags.length == 0 ? "" : ` # ${tie.tags.map(tag => `:${tag}`).join(", ")}`}`)
+  }
+  if (!shape.direct) for (const tie of needs) if (tie.says == "") try addEdges(settings, packages, { name: nameOfFormula(packages, tie.name), isCask: false }, shape, false, seen, edges)
+}
+
+function reaches(settings: Settings, packages: Packages, one: Target, wanted: string[], walk: Walk, recursive: bool): bool throws {
+  let none: string[] = []
+  let ties: Tie[] = recursive ? [] : try direct(settings, packages, one, walk.kinds)
+  if (recursive) try walk.add(settings, packages, one, true, mut none, mut ties)
+  return wanted.every(name => has(ties, name))
 }
 
 /// Everything that asks for all of the named formulae.
@@ -175,33 +238,26 @@ export function uses(settings: Settings, packages: Packages, names: string[], sh
     try { wanted.push(nameOfFormula(packages, given)) } catch (e) { warnings += `Warning: ${e.message}\n`; wanted.push(given.clone()) }
   }
   const found: string[] = []
-  const cache = new Map<string, string>()
-  const fits = (list: string[]) => wanted.every(name => list.some(other => other == name))
-  if (shape.installed && !shape.kinds.build && !shape.kinds.test) {
-    if (!shape.casks) for (const one of try survey(settings, packages)) if (fits(one.needs)) found.push(one.name.clone())
-    if (!shape.formulae) for (const one of installedOnes(settings, false, true)) if (fits(try reach(settings, packages, one, shape.kinds, recursive, cache))) found.push(one.name.clone())
+  const kinds = shape.kinds
+  let walk = walkOf(shape.kinds)
+  if (shape.installed && !kinds.build && !kinds.test && !kinds.implicit && !kinds.optional && !kinds.spare) {
+    if (!shape.casks) for (const one of try survey(settings, packages)) if (wanted.every(name => one.needs.some(need => need == name))) found.push(try fullName(packages, { name: one.name.clone(), isCask: false }))
+    if (!shape.formulae) for (const one of installedOnes(settings, false, true)) if (try reaches(settings, packages, one, wanted, walk, recursive)) found.push(try fullName(packages, one))
   } else {
-    // Without going deeper, only what has the name somewhere can ask for it.
-    const text = recursive ? "" : `${wanted[0]}"`
+    // Without going deeper, only what has the name somewhere can ask for it, or what comes in a file that has to be unpacked with it.
+    const text = recursive || kinds.implicit || kinds.build || kinds.test ? "" : `${wanted[0]}"`
     for (const isCask of [false, true]) {
       if (isCask ? shape.formulae : shape.casks) continue
       for (const name of packages.mentioning(isCask, text)) {
         const one: Target = { name, isCask }
         if (shape.installed != isHere(settings, one) && (shape.installed || shape.missing)) continue
-        if (fits(try reach(settings, packages, one, shape.kinds, recursive, cache))) found.push(one.name.clone())
+        if (try reaches(settings, packages, one, wanted, walk, recursive)) found.push(try fullName(packages, one))
       }
     }
   }
   found.sort()
   if (found.length == 0) return { errors: warnings }
   return { out: settings.terminal ? Look.of(settings).columns(found) : `${found.join("\n")}\n`, errors: warnings }
-}
-
-function reach(settings: Settings, packages: Packages, one: Target, kinds: Kinds, recursive: bool, cache: Map<string, string>): string[] throws {
-  if (!recursive) return try direct(settings, packages, one, kinds)
-  const found: string[] = []
-  try all(settings, packages, one, kinds, cache, found)
-  return found
 }
 
 /// What is installed and needed by nothing else that is.
@@ -225,7 +281,7 @@ export function missing(settings: Settings, packages: Packages, names: string[])
   const installed = try survey(settings, packages)
   const wanted: string[] = []
   for (const one of targets) {
-    const needs = one.isCask ? try direct(settings, packages, one, {}) : needsAsInstalled(installed, one.name)
+    const needs = one.isCask ? (try direct(settings, packages, one, {})).map(tie => tie.name) : needsAsInstalled(installed, one.name)
     const gone = needs.filter(name => !isRack(settings, name))
     if (gone.length == 0) continue
     answer.status = 1

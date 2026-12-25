@@ -1,6 +1,6 @@
 //! What a cask consists of, and where each part of it belongs on this Mac.
 import { Settings } from "./settings"
-import { Json, Type, copyOf, plain } from "./json"
+import { Json, Type, copyOf, plain, withoutColon } from "./json"
 import { refusal } from "./answer"
 import { languages } from "./mac"
 import { environment, nameOf, tidy } from "./unix"
@@ -182,7 +182,6 @@ export function told(json: Json, settings: Settings, apps: string): Json {
   return now
 }
 
-export function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
 export function realText(text: string, settings: Settings, apps: string): string {
   return text.replaceAll("$APPDIR", apps).replaceAll("$HOMEBREW_PREFIX", settings.prefix).replaceAll("/$HOME", environment("HOME") ?? "")
 }

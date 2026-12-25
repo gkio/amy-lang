@@ -102,6 +102,22 @@ export function readSettings(): Settings {
   }
 }
 
+/// The same for another kind of computer, as `--os` and `--arch` name it. Both can be "".
+export function settingsFor(os: string, arch: string): Settings throws {
+  let settings = readSettings()
+  if (os != "" && os != "macos" && os != "linux" && systemNumber(os) == 0) {
+    const all: string[] = []
+    for (let major = 27; major > 10; major--) if (systemName(major) != "") all.push(systemName(major))
+    throw new Error(`\`--os\` does not accept "${os}".\nUse macos, linux or one of the following macOS versions.\n  ${all.join(", ")}`, "USAGE")
+  }
+  if (arch != "" && arch != "arm" && arch != "intel") throw new Error(`\`--arch\` does not accept "${arch}".\nUse arm or intel.`, "USAGE")
+  if (os == "" && arch == "") return settings
+  const name = os == "" || os == "macos" ? systemName(settings.system) : os
+  settings.tag = os == "linux" ? `${arch == "intel" ? "x86_64" : "arm64"}_linux` : arch == "intel" ? name : `arm64_${name}`
+  settings.system = systemNumber(name)
+  return settings
+}
+
 /// As brew does: only its own variables and those for proxies, one in each line, and the ones that say where it is not at all.
 function loadFile(path: string) {
   try {

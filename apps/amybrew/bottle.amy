@@ -2,7 +2,7 @@
 import { readFile, writeFile } from "fs"
 import { Settings } from "./settings"
 import { Packages, packagesPath } from "./packages"
-import { Json, Type, parseJson, pretty, copyOf } from "./json"
+import { Json, Type, parseJson, pretty, copyOf, withoutColon } from "./json"
 import { refusal } from "./answer"
 import { Formula, formulaOf, needsOf, Use } from "./formula"
 import { Download, copyOfDownload } from "./fetch"
@@ -82,8 +82,6 @@ function sourceOf(own formula: Formula, own needs: string[], asked: bool): Bottl
   const kegOnly = formula.entry.has("keg_only_args")
   return { asked, needs, file, manifest: { url: "", sum: "", name: "", link: "" }, kegOnly, made: true, others, formula }
 }
-
-function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
 
 /// What Homebrew wrote about a bottle when it built it.
 struct Notes { tab: Json, supplement: Json }

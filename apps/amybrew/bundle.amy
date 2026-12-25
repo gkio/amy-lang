@@ -20,7 +20,8 @@ import { cleanup } from "./cleanup"
 import { linkAll, markAsked, pin, unlinkAll } from "./keeping"
 import { placesOfInstalled } from "./papers"
 import { services } from "./services"
-import { Target, tokenOf } from "./relations"
+import { Target } from "./needs"
+import { tokenOf } from "./relations"
 import { small } from "./spelling"
 import { counted } from "./look"
 import { remoteOf, taps, wordIn } from "./taps"
@@ -177,10 +178,15 @@ function pathOf(settings: Settings, file: string, everywhere: bool, writes: bool
 
 function isThere(path: string): bool { return entryAt(path).kind != Kind.None }
 
-function entriesOf(want: Want): Entry[] throws {
-  if (want.path != "/dev/stdin" && !isThere(want.path)) throw new Error(`No Brewfile found at ${want.path}`, "MISSING")
-  return try readBrewfile(try readFile(want.path))
+function entriesOf(want: Want): Entry[] throws { return try entriesAt(want.path) }
+
+export function entriesAt(path: string): Entry[] throws {
+  if (path != "/dev/stdin" && !isThere(path)) throw new Error(`No Brewfile found at ${path}`, "MISSING")
+  return try readBrewfile(try readFile(path))
 }
+
+/// Where the Brewfile is that is meant if nothing else is said.
+export function brewfileFor(settings: Settings, file: string): string throws { return try pathOf(settings, file, false, false) }
 
 // ---- What is there ----
 

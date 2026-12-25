@@ -2,7 +2,7 @@
 import { args, quit } from "process"
 import { writeOutput } from "fs"
 import { openMore, entryAt, folderOf, isTerminal, nameOf, Kind } from "./unix"
-import { Settings, readSettings } from "./settings"
+import { Settings, readSettings, settingsFor } from "./settings"
 import { Answer, REFUSED, refusal } from "./answer"
 import { Packages } from "./packages"
 import { hasOwnTap, taps } from "./taps"
@@ -12,7 +12,7 @@ import { files, filtered, names, pinned, place, versions, versionsAsJson } from 
 import { foldersIn } from "./cellar"
 import { Field, namesOf, search, searchDescriptions } from "./search"
 import { cachePaths, load } from "./loading"
-import { VERSION, browse, config, doctor, shellenv } from "./about"
+import { VERSION, browse, config, doctor, encoded, shellenv } from "./about"
 import { help, isChange, isCommand, listCommands, whyNot } from "./help"
 import { uninstall } from "./uninstall"
 import { install, reinstall } from "./install"
@@ -21,9 +21,10 @@ import { update } from "./update"
 import { packagesFor } from "./refresh"
 import { Wishes } from "./order"
 import { How, installCasks, reinstallCasks, uninstallCasks, upgradeCasks } from "./cask"
-import { bundleFor } from "./bundle"
-import { Words, flagsOf, kindsOf, placesFrom, unknownFlag, withKinds, wordsOf } from "./words"
-import { Kinds, Shape, Target, deps, describe, homepage, leaves, missing, targetsOf, tokenOf, uses } from "./relations"
+import { brewfileFor, bundleFor, entriesAt } from "./bundle"
+import { Words, exclusive, flagsOf, kindsOf, placesFrom, takeValue, unknownFlag, withKinds, wordsOf } from "./words"
+import { Kinds, Target } from "./needs"
+import { Shape, deps, describe, homepage, leaves, missing, targetsOf, tokenOf, uses } from "./relations"
 import { info, infoOfAll, statistics } from "./info"
 import { tellAsJson } from "./asjson"
 import { renameInstalled } from "./rename"
@@ -119,15 +120,37 @@ function question(settings: Settings, words: Words): Answer | null throws {
       })
     }
     case "deps": case "uses": {
+      const isDeps = words.command == "deps"
+      try exclusive(words, "--tree", "--graph")
+      try exclusive(words, "--installed", "--missing")
       const kinds = try kindsOf(words)
-      const given = try withKinds(words, ["--tree", "--direct", "--declared", "-1", "--1", "--installed", "--missing", "--union", "--topological", "-n", "--for-each",
-        "--include-build", "--include-test", "--recursive"])
+      const os = isDeps ? takeValue(mut words.flags, "--os") : ""
+      const arch = isDeps ? takeValue(mut words.flags, "--arch") : ""
+      const file = isDeps ? takeValue(mut words.flags, "--brewfile") : ""
+      const common = ["--installed", "--missing", "--include-build", "--include-test", "--include-implicit", "--include-optional", "--skip-recommended"]
+      const more = isDeps ? ["--tree", "--direct", "--declared", "-1", "--1", "--union", "--topological", "-n", "--for-each", "--prune", "--graph", "--dot", "--full-name", "--annotate", "--include-requirements", "--HEAD", "--brewfile"] : ["--recursive"]
+      for (const flag of more) common.push(flag)
+      const given = try withKinds(words, common)
+      const on = (flag: string) => words.flags.some(other => other == flag)
+      if (on("--prune") && !on("--tree")) throw new Error("`--prune` cannot be passed without `--tree`.", "USAGE")
+      if (on("--dot") && !on("--graph")) throw new Error("`--dot` cannot be passed without `--graph`.", "USAGE")
       const shape: Shape = {
-        tree: given[0], direct: given[1] || given[2] || given[3] || given[4], installed: given[5], missing: given[6], union: given[7], topological: given[8] || given[9],
-        each: given[10], kinds: { build: given[11], test: given[12] } as Kinds, formulae: kinds.formulae, casks: kinds.casks,
+        installed: given[0], missing: given[1], kinds: { build: given[2], test: given[3], implicit: given[4], optional: given[5], spare: given[6], head: on("--HEAD") } as Kinds,
+        tree: on("--tree"), direct: ["--direct", "--declared", "-1", "--1"].some(flag => on(flag)), union: on("--union"), topological: on("--topological") || on("-n"), each: on("--for-each"),
+        prune: on("--prune"), graph: on("--graph"), full: on("--full-name"), marked: on("--annotate"), requirements: on("--include-requirements"),
+        system: arch != "" ? "arch" : os != "" ? "os" : "", formulae: kinds.formulae, casks: kinds.casks,
       }
-      const list = words.names.length > 0 ? try packagesWith(settings, mut words.names, Meant.Offered) : try packagesWith(settings, mut words.names, Meant.There)
-      return words.command == "deps" ? try deps(settings, list, words.names, shape) : try uses(settings, list, words.names, shape, given[13])
+      if (file != "" || on("--brewfile")) for (const entry of try entriesAt(try brewfileFor(settings, file))) {
+        if ((entry.kind == "brew" && !kinds.casks || entry.kind == "cask" && !kinds.formulae) && !words.names.some(name => name == entry.full)) words.names.push(entry.full.clone())
+      }
+      const place = try settingsFor(os, arch)
+      const list = try packagesWith(place, mut words.names, words.names.length > 0 ? Meant.Offered : Meant.There)
+      if (!isDeps) return try uses(settings, list, words.names, shape, on("--recursive"))
+      const answer = try deps(place, list, words.names, shape)
+      if (!shape.graph || on("--dot")) return answer
+      if (answer.errors != "") printError(answer.errors.trim())
+      try browse([`https://dreampuf.github.io/GraphvizOnline/#${encoded(answer.out.trim())}`])
+      return {}
     }
     case "leaves": {
       const given = try flagsOf(words, ["--installed-on-request", "-r", "--installed-as-dependency", "-p"])

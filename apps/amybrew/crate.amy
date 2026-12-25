@@ -4,10 +4,10 @@
 //! the folder for them.
 import { readFile, readFolder } from "fs"
 import { Settings } from "./settings"
-import { Json, copyOf } from "./json"
+import { Json, copyOf, withoutColon } from "./json"
 import { refusal } from "./answer"
 import { Download, shorten } from "./fetch"
-import { Thing, Way, withoutColon } from "./parts"
+import { Thing, Way } from "./parts"
 import { foldersIn } from "./cellar"
 import { isSystemFolder } from "./guarded"
 import { matching } from "./glob"

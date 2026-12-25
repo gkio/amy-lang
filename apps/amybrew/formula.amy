@@ -2,7 +2,7 @@
 import { Spelling, insteadOf } from "./spelling"
 import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
-import { Json, Type, copyOf } from "./json"
+import { Json, Type, copyOf, withoutColon } from "./json"
 import { refusal, isPlainName } from "./answer"
 
 /// A formula in the version that Homebrew offers. `version` has the revision, such as `1.25.0_2`.
@@ -52,26 +52,36 @@ export function needsOf(settings: Settings, entry: Json): Need[] throws {
   if (at >= 0) for (const item of entry.items[at].items) {
     const name = item.type == Type.Text ? item.text : item.keys[0]
     if (name.startsWith(":")) continue
-    needs.push({ name, use: item.type == Type.Text ? Use.Run : try useOf(item.items[0]) })
+    try add(needs, name, spelledTags(item))
   }
   const from = entry.place("stable_uses_from_macos")
   if (from >= 0) for (const item of entry.items[from].items) {
+    if (systemHas(settings, item)) continue
     const what = item.items[0]
-    const since = item.items.length > 1 ? item.items[1].textAt(":since") : ""
-    // The system has it, unless it is older than the one that brought it.
-    if (since == "" || settings.system >= systemNumber(since.slice(1, since.length))) continue
-    needs.push({ name: what.type == Type.Text ? what.text : what.keys[0], use: what.type == Type.Text ? Use.Run : try useOf(what.items[0]) })
+    try add(needs, what.type == Type.Text ? what.text : what.keys[0], spelledTags(what))
   }
   return needs
 }
 
-/// What `":build"` or `[":build", ":test"]` means.
-function useOf(tags: Json): Use throws {
-  const words = tags.type == Type.List ? tags.items.map(item => item.text) : [tags.text]
-  if (words.some(word => word == ":build")) return Use.Build
-  if (words.some(word => word == ":test")) return Use.Test
-  if (words.some(word => word != ":no_linkage" && word != ":recommended")) throw refusal(`a dependency is ${words.join(" ")}`)
-  return Use.Run
+/// Whether macOS has what a formula takes from it. It does, unless it is older than the one that brought it. Linux has none.
+export function systemHas(settings: Settings, item: Json): bool {
+  const since = item.items.length > 1 ? item.items[1].textAt(":since") : ""
+  return settings.system > 0 && (since == "" || settings.system >= systemNumber(withoutColon(since)))
+}
+
+/// What is said about a need, such as `build` and `test`.
+export function spelledTags(need: Json): string[] {
+  if (need.type == Type.Text) return []
+  const tags = need.items[0]
+  return tags.type == Type.List ? tags.items.map(item => withoutColon(item.text)) : [withoutColon(tags.text)]
+}
+
+function add(needs: Need[], name: string, tags: string[]) throws {
+  const is = (word: string) => tags.some(tag => tag == word)
+  // Brew leaves these out, unless the user asks for them.
+  if (is("optional")) return
+  if (!is("build") && !is("test") && tags.some(word => word != "no_linkage" && word != "recommended")) throw refusal(`a dependency is ${tags.join(" ")}`)
+  needs.push({ name, use: is("build") ? Use.Build : is("test") ? Use.Test : Use.Run })
 }
 
 /// Everything a formula needs to run, each before what needs it, as `Dependency.expand` of brew has it.

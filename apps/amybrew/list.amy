@@ -12,7 +12,7 @@ import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from ".
 import { Meant, adoptNames } from "./adopt"
 import { Rack, racks, foldersIn, isCaskKnown, isKnown, linkedVersion, caskVersion, receipt, OPT, LINKED, PINNED } from "./cellar"
 import { formulaNames, taps } from "./taps"
-import { Target } from "./relations"
+import { Target } from "./needs"
 import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf, run, today } from "./unix"
 
 /// Where formulae are or would be, or the folder of all. With `must`, they have to be there.

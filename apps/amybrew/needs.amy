@@ -1,0 +1,198 @@
+//! What a formula or a cask asks for, as `brew deps` and `brew uses` see it: other formulae, and what is no formula, such as a system.
+import { nameOf } from "./unix"
+import { Settings, systemNumber } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type, withoutColon } from "./json"
+import { formulaOf, nameOfFormula, spelledTags, systemHas } from "./formula"
+import { needsOfCask } from "./installed"
+import { propertiesOf } from "./mac"
+
+/// A formula or a cask that the user has named, or that is installed.
+export struct Target { name: string, isCask: bool }
+
+/// Which needs count, besides what is needed to run. `spare` leaves out what is only recommended.
+export struct Kinds { build: bool = false, test: bool = false, implicit: bool = false, optional: bool = false, spare: bool = false, head: bool = false }
+
+/// One need, with what is said about it, such as `build`. `says` is there for what is no formula, such as `macOS >= 14`.
+export struct Tie { name: string, tags: string[], says: string = "" }
+
+function counts(tags: string[], kinds: Kinds): bool {
+  const is = (word: string) => tags.some(tag => tag == word)
+  if (kinds.spare && is("recommended")) return false
+  if (!is("build") && !is("test") && !is("optional")) return true
+  return kinds.build && is("build") || kinds.test && is("test") || kinds.optional && is("optional") || kinds.implicit && is("implicit")
+}
+
+export function has(ties: Tie[], name: string): bool { return ties.some(tie => tie.name == name) }
+
+/// `build` and `test` come first, whatever the order was.
+export function marks(tie: Tie): string { return ["build", "test", "optional", "recommended", "implicit"].filter(word => tie.tags.some(tag => tag == word)).map(word => ` [${word}]`).join("") }
+
+function specOf(entry: Json, kinds: Kinds): string { return kinds.head && entry.has("head_url_args") ? "head" : "stable" }
+
+/// The formulae that something asks for itself, in brew's order.
+export function direct(settings: Settings, packages: Packages, one: Target, kinds: Kinds): Tie[] throws {
+  const ties: Tie[] = []
+  if (one.isCask) {
+    const entry = try packages.cask(one.name)
+    if (entry != null) for (const name of needsOfCask(entry)) ties.push({ name, tags: [] })
+    return ties
+  }
+  const formula = try formulaOf(packages, one.name)
+  const spec = specOf(formula.entry, kinds)
+  if (kinds.implicit || kinds.build || kinds.test) {
+    for (const name of unpackers(formula.entry, spec)) ties.push({ name, tags: ["build", "test", "implicit"] })
+  }
+  const at = formula.entry.place(`${spec}_dependencies`)
+  if (at >= 0) for (const item of formula.entry.items[at].items) {
+    const name = item.type == Type.Text ? item.text : item.keys[0]
+    const tags = spelledTags(item)
+    if (!name.startsWith(":") && counts(tags, kinds)) ties.push({ name, tags })
+  }
+  const from = formula.entry.place(`${spec}_uses_from_macos`)
+  if (from >= 0) for (const item of formula.entry.items[from].items) {
+    const tags = spelledTags(item.items[0])
+    if (!systemHas(settings, item) && counts(tags, kinds)) ties.push({ name: item.items[0].type == Type.Text ? item.items[0].text : item.items[0].keys[0], tags })
+  }
+  return ties
+}
+
+/// The formulae that are needed to get and open the source, and that macOS does not have.
+function unpackers(entry: Json, spec: string): string[] {
+  const at = entry.place(`${spec}_url_args`)
+  if (at < 0 || entry.items[at].items.length == 0) return []
+  const url = entry.items[at].items[0].text
+  const using = entry.items[at].items.length > 1 ? withoutColon(entry.items[at].items[1].textAt(":using")) : ""
+  if (using == "svn" || using == "" && (url.startsWith("svn:") || url.startsWith("svn+") || url.startsWith("http://svn.") || url.includes("svn.apache.org/repos"))) return ["subversion"]
+  if (using == "hg" || using == "" && url.startsWith("hg:")) return ["mercurial"]
+  if (using == "fossil" || using == "" && url.startsWith("fossil:")) return ["fossil"]
+  if (using == "bzr" || using == "" && url.startsWith("bzr:")) return ["breezy"]
+  if (using == "cvs" || using == "" && url.startsWith("cvs:")) return ["cvs"]
+  if (using == "git" || url.endsWith(".git") || using == "nounzip") return []
+  const found = using == "homebrew_curl" ? ["curl"] : []
+  const ends = [[".zst", "zstd"], [".lha", "lha"], [".lzh", "lha"], [".lz", "lzip"], [".rar", "libarchive"], [".7z", "p7zip"]]
+  for (const pair of ends) if (nameOf(url).endsWith(pair[0])) found.push(pair[1].clone())
+  return found
+}
+
+/// What something asks for that is no formula: a system, a processor, Xcode or a cask.
+export function requirements(packages: Packages, one: Target, kinds: Kinds): Tie[] throws {
+  const ties: Tie[] = []
+  if (!one.isCask) {
+    const formula = try formulaOf(packages, one.name)
+    const entry = formula.entry
+    const at = entry.place(`${specOf(entry, kinds)}_dependencies`)
+    if (at >= 0) for (const item of entry.items[at].items) {
+      const name = item.type == Type.Text ? item.text : item.keys[0]
+      const tags = spelledTags(item)
+      if (!name.startsWith(":") || !counts(tags, kinds)) continue
+      const words = tags.filter(tag => !["build", "test", "optional", "recommended"].some(word => word == tag))
+      ties.push(worded(withoutColon(name), words, tags.filter(tag => !words.some(word => word == tag))))
+    }
+    return ties
+  }
+  const entry = try packages.cask(one.name)
+  const at = entry == null ? -1 : entry.place("depends_on_args")
+  if (entry == null || at < 0) return ties
+  for (const kind of [":arch", ":cask", ":linux", ":macos", ":maximum_macos"]) {
+    const place = entry.items[at].place(kind)
+    if (place < 0) continue
+    const value = entry.items[at].items[place]
+    const words = (value.type == Type.List ? value.items.map(item => item.text) : [value.text]).map(word => withoutColon(word)).filter(word => word != "any")
+    if (kind != ":cask") ties.push(worded(withoutColon(kind), words.map(word => kind == ":arch" && word == "intel" ? "x86_64" : word), []))
+    else for (const word of words) ties.push({ name: nameOf(word), tags: [], says: capital(nameOf(word)) })
+  }
+  return ties
+}
+
+function capital(word: string): string {
+  if (word == "" || word[0] < 97 || word[0] > 122) return word.clone()
+  const first = ["ABCDEFGHIJKLMNOPQRSTUVWXYZ"][0]
+  const at = word[0] as i64 - 97
+  return `${first.slice(at, at + 1)}${word.slice(1, word.length)}`
+}
+
+function worded(kind: string, words: string[], own tags: string[]): Tie {
+  const numbers = words.map(word => systemNumber(word) > 0 ? `${systemNumber(word)}` : word)
+  if (kind == "arch") return { name: "arch", tags, says: `${words.join(" ")} architecture` }
+  if (kind == "linux") return { name: "linux", tags, says: "Linux" }
+  if (kind == "xcode") return { name: "xcode", tags, says: `Xcode${words.length == 0 ? "" : ` >= ${words[0]}`} (on macOS)` }
+  return { name: "macos", tags, says: `macOS${words.length == 0 ? "" : ` ${kind == "maximum_macos" ? "<=" : words.length > 1 ? "==" : ">="} ${numbers.join(" / ")}`}` }
+}
+
+/// Whether this Mac has what is no formula.
+export function isMet(settings: Settings, caskroomHas: (name: string) => bool, tie: Tie): bool {
+  if (tie.name == "arch") return tie.says.startsWith("arm64")
+  if (tie.name == "linux") return false
+  const words = tie.says.split(" ")
+  if (tie.name == "macos") return words.length == 1 || (words[1] == ">=" ? settings.system >= (parseInt(words[2]) ?? 0) : words[1] == "<=" ? settings.system <= (parseInt(words[2]) ?? 0) : words.some(word => word == `${settings.system}`))
+  if (tie.name != "xcode") return caskroomHas(tie.name)
+  const here = propertiesOf("/Applications/Xcode.app/Contents/version.plist", ["CFBundleShortVersionString"])[0]
+  return here != "" && (words[1] != ">=" || (parseInt(here.split(".")[0]) ?? 0) >= (parseInt(words[2].split(".")[0]) ?? 0))
+}
+
+/// Finds all that something needs, and what these need in turn. What a formula asks for itself is read only once.
+export struct Walk {
+  kinds: Kinds
+  places: Map<string, i64>
+  /// What each name is called today, as the name of a formula can be an old one.
+  names: Map<string, string>
+  /// Whether what a need asks for to be tested counts too.
+  deep: bool
+  lists: Tie[][] = []
+
+  mut listOf(settings: Settings, packages: Packages, one: Target, kinds: Kinds, key: string): i64 throws {
+    const known = this.places.get(key)
+    if (known != null) return known
+    const ties = try direct(settings, packages, one, kinds)
+    for (let i = 0; i < ties.length; i++) {
+      const given = ties[i].name.clone()
+      if (!this.names.has(given)) this.names.set(given, packages.hasFormula(given) ? given.clone() : try nameOfFormula(packages, given))
+      ties[i].name = (this.names.get(given) ?? "").clone()
+    }
+    this.lists.push(ties)
+    this.places.set(key, this.lists.length - 1)
+    return this.lists.length - 1
+  }
+
+  /// Each comes before what needs it. What a need asks for to be tested does not count, and it is always the stable version.
+  mut add(settings: Settings, packages: Packages, one: Target, isRoot: bool, mut above: string[], mut found: Tie[]): void throws {
+    const mine = isRoot && (this.kinds.test || this.kinds.head)
+    const kinds: Kinds = mine ? { build: this.kinds.build, test: this.kinds.test, implicit: this.kinds.implicit, optional: this.kinds.optional, spare: this.kinds.spare, head: this.kinds.head }
+      : { build: this.kinds.build, implicit: this.kinds.implicit, optional: this.kinds.optional, spare: this.kinds.spare, test: this.deep }
+    const at = try this.listOf(settings, packages, one, kinds, `${one.isCask ? "cask " : mine ? "root " : ""}${one.name}`)
+    if (this.lists[at].length == 0) return
+    above.push(one.name.clone())
+    for (let i = 0; i < this.lists[at].length; i++) {
+      const name = this.lists[at][i].name.clone()
+      if (above.some(other => other == name)) continue
+      if (!has(found, name)) try this.add(settings, packages, { name: name.clone(), isCask: false }, false, mut above, mut found)
+      merge(found, this.lists[at][i])
+    }
+    above.pop()
+  }
+}
+
+export function walkOf(own kinds: Kinds, deep: bool = false): Walk { return { kinds, deep, places: new Map<string, i64>(), names: new Map<string, string>() } }
+
+/// Something needed to build and also to run is needed to run.
+function merge(found: Tie[], tie: Tie) {
+  const at = found.findIndex(other => other.name == tie.name)
+  if (at == null) { found.push(copied(tie)); return }
+  if (found[at].tags.length == 0 && tie.tags.length == 0) return
+  const both = (word: string) => found[at].tags.some(tag => tag == word) && tie.tags.some(tag => tag == word)
+  const either = (word: string) => found[at].tags.some(tag => tag == word) || tie.tags.some(tag => tag == word)
+  const isLoose = (tags: string[]) => tags.some(tag => tag == "optional" || tag == "recommended")
+  const tags: string[] = []
+  if (isLoose(found[at].tags) && isLoose(tie.tags)) tags.push(either("recommended") ? "recommended" : "optional")
+  for (const word of ["build", "implicit"]) if (both(word)) tags.push(word)
+  if (either("test")) tags.push("test")
+  found[at].tags = tags
+}
+
+export function copied(tie: Tie): Tie { return { name: tie.name.clone(), tags: tie.tags.map(tag => tag), says: tie.says.clone() } }
+
+/// Whether brew takes two for the same. It does not look at the version of Xcode.
+export function isSame(a: Tie, b: Tie): bool {
+  return a.name == b.name && (a.says == "") == (b.says == "") && a.tags.join(" ") == b.tags.join(" ") && (a.name != "macos" || a.says == b.says)
+}

@@ -58,6 +58,9 @@ export struct Json {
   }
 }
 
+/// A word of Ruby such as `:build`.
+export function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
+
 export function copyOf(json: Json): Json {
   return { type: json.type, text: json.text, keys: json.keys.map(key => key), items: json.items.map(item => copyOf(item)) }
 }
