@@ -189,7 +189,8 @@ print(largest(2.5, 1.5))
 Parameters need types. The return type may be left out unless the function calls itself. A generic
 function is compiled again for every type it is used with, and checked then.
 
-A parameter can have a default, which has to be a literal or an arrow function. Those after it need one too.
+A parameter can have a default, which has to be a literal, a constant by its name, an empty `{}` or `[]`, or an arrow
+function. With `{}`, a struct of options takes its own defaults: `function get(url: string, options: Options = {})`. Those after it need one too.
 
 ```ts
 function price(amount: i64, currency: string = "EUR"): string { return `${amount} ${currency}` }

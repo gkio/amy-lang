@@ -1,0 +1,24 @@
+// A default can be a constant, or an empty `{}` or `[]`: options with names, without anything new to learn.
+const LIMIT = 10
+struct Options { retries: i64 = 3, name: string = "x" }
+
+function get(url: string, options: Options = {}): string { return `${url} ${options.retries} ${options.name}` }
+function take(n: i64 = LIMIT): i64 { return n }
+function count(parts: string[] = []): i64 { return parts.length }
+
+print(get("a"))
+//= a 3 x
+print(get("b", { retries: 5 }))
+//= b 5 x
+print(take() + take(2))
+//= 12
+print(count() + count(["p"]))
+//= 1
+
+// The constant is the one where the function is written, whatever a caller has under that name.
+function caller(): i64 {
+  const LIMIT = 99
+  return take() + LIMIT
+}
+print(caller())
+//= 109

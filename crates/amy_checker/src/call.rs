@@ -578,7 +578,7 @@ impl Checker<'_> {
         }
         self.place_block(func, checked.len(), &mut args)?;
         // The places of calls come last, and the compiler fills them in.
-        let is_place = |p: &Param| p.default.is_some_and(|value| matches!(ast.exprs[value].kind, ExprKind::Ident(_)));
+        let is_place = |p: &Param| p.default.is_some_and(|value| matches!(ast.exprs[value].kind, ExprKind::Ident(name) if name.text() == amy_ast::symbol::CALLER));
         let (most, given) = (params.clone().filter(|(p, _)| !is_place(p)).count(), args.len());
         let defaults = func.params.iter().filter_map(|p| p.default);
         let least = params.len() - defaults.clone().count();
@@ -611,8 +611,11 @@ impl Checker<'_> {
                 }
                 Arg::Body(_) => unreachable!("taken before"),
                 Arg::Default(value) => {
-                    let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty))?;
-                    self.pass_to(param, value)?
+                    // It is written where the function is, so a constant in it is one of that file, and no variable here.
+                    let here = std::mem::take(&mut self.f.visible);
+                    let value = self.within(self.decls[id].module, Vec::new(), |c| c.value(value, ty));
+                    self.f.visible = here;
+                    self.pass_to(param, value?)?
                 }
             });
         }

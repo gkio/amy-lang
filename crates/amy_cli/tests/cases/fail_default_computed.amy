@@ -1,0 +1,2 @@
+function f(a: i64 = 1 + 2) {}
+//! 1: a default has to be a number, a string, `true`, `false`, `null`, a constant, `{}`, `[]` or an arrow function
