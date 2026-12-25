@@ -1,12 +1,12 @@
 //! The sound without a window, without threads and without a device: nothing on this Mac is touched.
 import { test } from "test"
-import { sin } from "math"
+import { max, min, sin } from "math"
 import { newEngine, render } from "./engine"
 import { Program } from "./devices"
 import { demoReport } from "./demo"
 import { Status, split } from "./keeper"
 import { Hand } from "./loudness"
-import { demo, newKnob, withSound } from "./sound"
+import { demo, newKnob, newLamps, withSound } from "./sound"
 
 test("a volume follows the Mac and turns it, and does not jump back meanwhile", t => {
   let [knob, hand] = [newKnob(), {} as Hand]
@@ -74,6 +74,19 @@ test("the lamps of a program show it, also if its row was open before it had any
     for (let i = 0; i < 4; i++) { render(engine, 2, __address(out[0]), __address(out[0]), 1, 4096); sound.listen(0.1) }
   }
   t.ok(sound.level("demo.Music") > 0.5 && sound.band(1000) > 0.5 && sound.band(16000) < 0.2)
+})
+
+test("the lamps go up and down with the beat of a loud record, and stay up with a tone", t => {
+  const reach = (beat: f64) => {
+    let [lamps, low, high] = [newLamps(), 1.0, 0.0]
+    for (let i = 0; i < 240; i++) {
+      lamps.follow(i % 30 < 8 ? -3.0 : -3.0 - beat, 1.0 / 60.0)
+      if (i >= 120) { low = min(low, lamps.level); high = max(high, lamps.level) }
+    }
+    lamps.follow(-120, 0.3)
+    return [low < 0.3, high > 0.99, lamps.level == 0.0]
+  }
+  t.is([reach(6), reach(0)], [[true, true, true], [false, true, true]])
 })
 
 test("a failure switches it off, but not one of an older try", t => {

@@ -7,7 +7,7 @@ import { Atomic, Mutex } from "shared"
 import { Group } from "tasks"
 import { demoReport, demoSound } from "./demo"
 import { Output, Program } from "./devices"
-import { Engine, SOURCES, heard, loudest, newEngine, set, watch } from "./engine"
+import { Engine, SOURCES, energy, heard, loudest, newEngine, set, watch } from "./engine"
 import { Report, Route, Shared, Status, Wish, keep, newShared, numberOf, pointer, ring } from "./keeper"
 import { ThisMac } from "./mac"
 import { decibelsOf } from "./filters"
@@ -72,6 +72,27 @@ export struct Knob {
   }
 }
 
+/// In dB: what is quieter than `LOUD` never gets to the last lamp, and from the first one to the last it is between `NARROW` and `WIDE`.
+const LOUD = -30.0
+const NARROW = 6.0
+const WIDE = 24.0
+
+/// How far the lamps of something are up, from 0 to 1. A scale that always stays the same would show nothing: a loud record is within a few
+/// dB of its loudest all the time, and all lamps would be on. So the scale goes from the quietest to the loudest of the last seconds.
+export struct Lamps {
+  level: f64 = 0.0
+  _top: f64 = LOUD
+  _bottom: f64 = LOUD - WIDE
+
+  /// `loud` is in dB. They go up at once, and down within a third of a second.
+  mut follow(loud: f64, seconds: f64) {
+    this._top = max(max(loud, LOUD), this._top - seconds * 3.0)
+    this._bottom = max(this._top - WIDE, min(min(loud, this._bottom + seconds * 6.0), this._top - NARROW))
+    this.level = max(max(share(loud, this._bottom, this._top), this.level - seconds * 3.5), 0.0)
+  }
+}
+
+export function newLamps(): Lamps { return {} }
 export function newKnob(): Knob { return { _heard: {} } }
 
 export struct Sound {
@@ -90,7 +111,8 @@ export struct Sound {
   _routes: Route[]
   /// Which source of the engine each program has. The first one is all that have nothing of their own.
   _slots: string[]
-  _levels: f64[]
+  /// Those of each source, and behind them those of everything.
+  _lamps: Lamps[]
   /// The program that is watched, "" for everything, and "-" for nothing.
   _watched: string = "-"
   /// Whether the panel is open.
@@ -104,6 +126,8 @@ export struct Sound {
   _known: i64 = 0
   _placed: string = ""
   _heard: i64 = 0
+  /// For how many seconds nothing was heard.
+  _still: f64 = 1.0
   /// Only while `withSound` runs, which has them. In a test there is nothing outside.
   _links: Ptr<Links> = null
   _before: i64 = 0
@@ -111,9 +135,9 @@ export struct Sound {
   static new(own settings: Settings, engine: Ptr<Engine>, own report: Report): Sound {
     let slots = [""]
     for (const each of settings.faders) if (!each.isUntouched() && slots.length < SOURCES) slots.push(each.id.clone())
-    const levels: f64[] = []
-    for (let i = 0; i <= SOURCES; i++) levels.push(0)
-    let sound: Sound = { settings, report, output: newKnob(), input: newKnob(), spectrum: new Spectrum(POINTS), _engine: engine, _routes: [], _slots: slots, _levels: levels }
+    const lamps: Lamps[] = []
+    for (let i = 0; i <= SOURCES; i++) lamps.push(newLamps())
+    let sound: Sound = { settings, report, output: newKnob(), input: newKnob(), spectrum: new Spectrum(POINTS), _engine: engine, _routes: [], _slots: slots, _lamps: lamps }
     sound._route()
     return sound
   }
@@ -204,11 +228,11 @@ export struct Sound {
   /// From 0 to 1, for a slider: also for a device that has none of its own.
   volume(): f64 { return this.output.volume >= 0.0 ? this.output.volume : this.settings.volume }
 
-  /// How loud a program is just now, or everything with "", from 0 to 1 as the ear hears it. Those without anything of their own are not
-  /// known one by one.
+  /// How far the lamps of a program are up, or those of everything with "", from 0 to 1. Those without anything of their own are not known
+  /// one by one.
   level(id: string): f64 {
     const at = id == "" ? SOURCES : this._slots.indexOf(id) ?? 0
-    return at == 0 ? 0.0 : this._levels[at]
+    return at == 0 ? 0.0 : this._lamps[at].level
   }
 
   /// How loud it is near a frequency in what is watched, from 0 to 1.
@@ -264,20 +288,23 @@ export struct Sound {
     for (let i = 0; i <= this._routes.length; i++) loud += heard(this._engineAt(i))
     const fresh = loud != this._heard
     this._heard = loud
-    const fall = 1.0 / (1.0 + seconds * 9.0)
+    // Some devices ask for so much at once that not every picture has something new.
+    this._still = fresh ? 0.0 : this._still + seconds
     let moves = false
     for (let i = 0; i <= SOURCES; i++) {
-      let peak = 0.0
-      if (fresh) for (let k = 0; k <= this._routes.length; k++) peak = max(peak, loudest(this._engineAt(k), i == SOURCES ? -1 : i))
-      if (i == SOURCES) this.limiting = max(this.limiting * fall, peak > 1.0 ? 1.0 - 1.0 / peak : 0.0)
-      this._levels[i] = max(this._levels[i] * fall, share(decibels(peak), -54.0, 0.0))
-      if (this._levels[i] < 0.01) this._levels[i] = 0
-      if (this._levels[i] > 0.0) moves = true
+      let most = 0.0
+      if (this._still < 0.1) for (let k = 0; k <= this._routes.length; k++) most = max(most, energy(this._engineAt(k), i == SOURCES ? -1 : i))
+      this._lamps[i].follow(decibels(most), seconds)
+      if (this._lamps[i].level > 0.0) moves = true
     }
+    let peak = 0.0
+    for (let k = 0; k <= this._routes.length; k++) peak = max(peak, loudest(this._engineAt(k)))
+    this.limiting = max(this.limiting / (1.0 + seconds * 9.0), peak > 1.0 ? 1.0 - 1.0 / peak : 0.0)
+    if (this.limiting < 0.01) this.limiting = 0; else moves = true
     if (fresh && this.on && !this.settings.heard) { this.settings.heard = true; this._unsaved = true }
     const single = this._watched != ""
     this.live = this._watched != "-" && (!single || this._slots.includes(this._watched)) && (fresh || this.live) && this.spectrum.look(engine, seconds, single)
-    // Nothing says when a sound begins, so there are pictures as long as something plays. And it is not over before everything is kept.
+    // A program that plays can be silent for a while, and nothing says when that is over, so there are pictures meanwhile. And it is not over before everything is kept.
     const plays = (this.on || this.listens()) && this.report.programs.some(each => each.playing)
     return moves || plays || this.live || this._unsaved
   }

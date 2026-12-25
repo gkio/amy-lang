@@ -1,5 +1,5 @@
 //! This Mac, for the keeper: what plays, where it can go, and the taps that are open. It rings the bell of the keeper when any of that changes.
-import { ALL, INPUT, OUTPUT, Output, Program, SYSTEM, What, code, inputs, numbers, outputs, programs, usual, words } from "./devices"
+import { INPUT, OUTPUT, Output, Program, SYSTEM, What, code, inputs, numbers, outputs, programs, usual, words } from "./devices"
 import { Engine } from "./engine"
 import { Part, pointer } from "./keeper"
 import { Tap } from "./tap"
@@ -24,7 +24,8 @@ export struct ThisMac {
   }
 
   mut programs(): Program[] {
-    for (const each of numbers(SYSTEM, "prs#")) this._follow(each, "piro")
+    // The devices that it plays on. "piro", whether it plays, can be asked, but the system does not say when it changes (macOS 27).
+    for (const each of numbers(SYSTEM, "prs#")) this._follow(each, "pdv#", OUTPUT)
     return programs()
   }
 
@@ -49,11 +50,11 @@ export struct ThisMac {
   }
 
   /// Hears of it from now on when this changes.
-  mut _follow(object: u32, name: string) {
+  mut _follow(object: u32, name: string, scope: u32 = 0x676c6f62) {
     const key = `${object} ${name}`
     if (this._asked.includes(key)) return
     this._asked.push(key)
-    const what: What = { name: code(name), scope: ALL, element: 0 }
+    const what: What = { name: code(name), scope, element: 0 }
     unsafe { AudioObjectAddPropertyListener(object, __address(what), told, this._bell) }
   }
 }

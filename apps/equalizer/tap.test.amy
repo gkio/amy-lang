@@ -40,9 +40,9 @@ test("the callback finds the taps behind the device's own inputs, whatever the b
     // Whoever only listens sees how loud it is, and the device gets nothing.
     in3[0].b.size = 2048
     all[0].listens = true
-    loudest(engine, -1)
+    loudest(engine)
     run()
-    t.ok(more[511] as f64 == 0.0 && loudest(engine, -1) > 0.3)
+    t.ok(more[511] as f64 == 0.0 && loudest(engine) > 0.3)
   }
   freeEngine(engine)
 })

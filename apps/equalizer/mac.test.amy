@@ -1,0 +1,30 @@
+//! What macOS tells by itself. Starts the usual device without any sound, which nobody hears and which needs no permission.
+import { test } from "test"
+import { OUTPUT, usual } from "./devices"
+import { ThisMac } from "./mac"
+
+extern function AudioDeviceStart(device: u32, id: Ptr<u8>): i32
+extern function AudioDeviceStop(device: u32, id: Ptr<u8>): i32
+extern function dispatch_semaphore_create(count: i64): Ptr<u8>
+extern function dispatch_semaphore_wait(bell: Ptr<u8>, until: u64): i64
+extern function dispatch_time(from: u64, nanoseconds: i64): u64
+
+/// Whether it rings within this time.
+function rings(bell: Ptr<u8>, milliseconds: i64): bool { unsafe { return dispatch_semaphore_wait(bell, dispatch_time(0, milliseconds * 1000000)) == 0 } }
+
+test("the bell rings when a program begins to play, and when it ends", t => {
+  const device = usual(OUTPUT)
+  unsafe {
+    const bell = dispatch_semaphore_create(0)
+    let mac = new ThisMac(bell)
+    mac.programs()
+    // This process may be new to the system, which rings too.
+    while (rings(bell, 300)) mac.programs()
+    // A computer without a device to play on.
+    if (device == 0 || AudioDeviceStart(device, null) != 0) return
+    const began = rings(bell, 2000)
+    while (rings(bell, 300)) {}
+    AudioDeviceStop(device, null)
+    t.is([began, rings(bell, 2000)], [true, true])
+  }
+})
