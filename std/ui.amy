@@ -25,7 +25,7 @@ import { Painter, newPainter, paint } from "ui/paint";
 import { runWindow, wakeAll } from "ui/system";
 import { runTray } from "ui/tray";
 import { NO_LIMIT, shapePlain } from "ui/text";
-import { Mark, MarkKind, Turn, join } from "ui/tree";
+import { Mark, MarkKind, Node, Turn, join } from "ui/tree";
 import { PI, abs, cos, floor, max, min, round, sin, tan } from "math";
 export { css } from "ui/css/engine";
 export { Key, Sign, WindowOptions } from "ui/events";
@@ -179,7 +179,7 @@ export function fold<E>(open: bool, look: Look | null = null, body: () => void t
   if (share <= 0.0) return;
   // Once it is open, a menu in it can be larger than it.
   begin(Shape.Column, { css: share < 1.0 ? "display: flex; flex-direction: column; flex: none; overflow: hidden" : "display: flex; flex-direction: column; flex: none" }, place);
-  unsafe { mut ui = current("fold")[0]; ui.trees[0].nodes[top(ui).node].opened = min(share, 1.0); }
+  unsafe { mut ui = current("fold")[0]; mut own = ui.trees[0].nodes[top(ui).node]; own.opened = min(share, 1.0); own.folds = true; }
   begin(Shape.Column, look, place);
   try body();
   end();
@@ -308,7 +308,7 @@ function applyStyle(mut ui: Ui, node: i64, style: Style) {
   own.pointer = style.pointer;
   if (style.autofocus) appear(ui, ui.trees[0].nodes[node].id, ui.trees[0].nodes[node].slot);
   if (style.disabled) disable(ui, node);
-  else if (ui.pressed && wants(ui, ui.trees[0].nodes[node].id, style.keys, true)) {
+  else if (ui.pressed && !ui.trees[0].nodes[node].disabled && wants(ui, ui.trees[0].nodes[node].id, style.keys, true)) {
     const id = ui.trees[0].nodes[node].id;
     if (ui.trees[0].nodes[node].role == Role.Input) focusOn(ui, id, true); else ui.hit = id;
   }
@@ -342,8 +342,12 @@ function givenBy(style: Style): i64 {
 /// It is still there, but paler, and nobody can use it.
 function disable(mut ui: Ui, node: i64) {
   mut own = ui.trees[0].nodes[node];
+  // The color of what it is in is pale already.
+  if (!own.disabled) own.color = fade(own.color, 0.45);
   own.disabled = true;
-  own.color = fade(own.color, 0.45);
+  pale(own);
+}
+function pale(mut own: Node) {
   if (own.background >= 0) own.background = fade(own.background, 0.6);
   if (own.border >= 0) own.border = fade(own.border, 0.6);
 }
@@ -401,6 +405,7 @@ function control(mut ui: Ui, node: i64) {
   own.borderWidth = theme.borderWidth;
   own.radius = theme.radius;
   own.focusable = true;
+  if (own.disabled) pale(own);
 }
 
 /// Something that can be on or off. Changes `value`, and returns whether it did just now.
@@ -420,6 +425,7 @@ export function radio<T>(label: string, mut value: T, choice: T, look: Look | nu
   unsafe {
     mut ui = current("radio")[0];
     const node = tick(ui, Role.Radio, label, value == choice, look, place);
+    ui.trees[0].nodes[node].value = __address(value) as i64 as f64;
     if (!takeHit(ui, node) || value == choice) return false;
     value = choice;
     return true;
@@ -485,14 +491,20 @@ function slide(mut ui: Ui, node: i64, mut value: f64, from: f64, to: f64, step: 
     if (value != before && value != ui.gripFrom && step > 0.0) {
       // Dividing by 10 is exact where adding up tenths is not.
       const parts = round(1.0 / step);
-      const steps = round((value - from) / step);
+      const steps = min(round((value - from) / step), floor((to - from) / step + 0.000000001));
       value = abs(parts * step - 1.0) < 0.000000001 ? (from * parts + steps) / parts : from + steps * step;
     }
     value = max(from, min(to, value));
     if (value != before) ui.again = true;
   }
-  ui.trees[0].nodes[node].value = to <= from ? 0.0 : (value - from) / (to - from);
+  reached(ui, node, value, from, to);
   return value != before;
+}
+
+function reached(mut ui: Ui, node: i64, value: f64, from: f64, to: f64) {
+  mut own = ui.trees[0].nodes[node];
+  own.value = to <= from ? 0.0 : (value - from) / (to - from);
+  ui.trees[0].limits.push({ id: own.id, from, to });
 }
 
 /// The value of a slider after what a key or a screen reader did.
@@ -702,16 +714,18 @@ export function splitter(label: string, mut size: f64, from: f64, to: f64, back:
       const what = ui.touch.what;
       const last = ui.nodeOf(id);
       const sign = back ? -1.0 : 1.0;
-      if (what == What.Down) ui.gripFrom = size;
-      else if (what != What.Move) size = turned(ui, size, from, to, 16.0);
-      else if (ui.held == id && last >= 0) {
-        const old = ui.trees[1].nodes[last];
-        size += sign * (sideways ? ui.x - old.x : ui.y - old.y);
-      }
+      const line = last < 0 ? 0.0 : sideways ? ui.x - ui.trees[1].nodes[last].x : ui.y - ui.trees[1].nodes[last].y;
+      const across = sideways ? ui.touch.key == Key.Up || ui.touch.key == Key.Down : ui.touch.key == Key.Left || ui.touch.key == Key.Right;
+      if (what == What.Down) { ui.gripFrom = size; ui.grip = line; }
+      else if (what == What.Move) { if (ui.held == id && last >= 0) size += sign * (line - ui.grip); }
+      // An arrow moves the line to where it points.
+      else if (ui.touch.key == Key.Up || ui.touch.key == Key.Down || ui.touch.key == Key.Left || ui.touch.key == Key.Right) {
+        if (!across) size += sign * (ui.touch.key == Key.Right || ui.touch.key == Key.Down ? 16.0 : -16.0) * max(ui.touch.dy, 1.0);
+      } else size = turned(ui, size, from, to, 16.0);
       size = max(from, min(to, size));
       if (size != before) ui.again = true;
     }
-    ui.trees[0].nodes[node].value = to == from ? 0.0 : (size - from) / (to - from);
+    reached(ui, node, size, from, to);
     return size != before;
   }
 }
@@ -911,7 +925,7 @@ export struct Pen {
         ui.touch.dy = 0.0;
       }
       value = max(from, min(to, value));
-      ui.trees[0].nodes[node].value = to <= from ? 0.0 : (value - from) / (to - from);
+      reached(ui, node, value, from, to);
       if (value != before) ui.again = true;
       return value != before;
     }

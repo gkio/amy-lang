@@ -11,7 +11,7 @@ import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, 
 import { Painter, newPainter, paint } from "ui/paint";
 import { Ui, find, newUi, pointerOf, rowHeight, settle, update, wantedHeight, writes } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
-import { Pointer, Role } from "ui/tree";
+import { Pointer, Role, Shape } from "ui/tree";
 import { ceil, max, min } from "math";
 
 extern framework "AppKit";
@@ -968,7 +968,9 @@ function onVisible(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
 
 // ---- screen readers ----
 
-function partName(role: Role): string {
+function partName(role: Role, line: bool, wraps: bool): string {
+  if (line) return "AXSplitter";
+  if (role == Role.Input && wraps) return "AXTextArea";
   switch (role) {
     case Role.Heading: return "AXHeading";
     case Role.Button: return "AXButton";
@@ -1009,12 +1011,14 @@ function partFor(window: Ptr<Window>, at: i64): Ptr<u8> {
   unsafe {
     mut own = window[0];
     const node = own.ui.trees[1].nodes[at];
+    // The line of a `splitter`. The knobs of a canvas can be pulled too.
+    const line = node.handle && own.ui.trees[1].nodes[node.parent].shape != Shape.Canvas;
     let part = own.parts.get(node.id) ?? null as Ptr<u8>;
     if (part == null) {
       part = make("AmyPart\0");
       object_setInstanceVariable(part, "amy\0"._bytes._items, window as Ptr<u8>);
       send1(part, "setAccessibilityParent:\0", own.view);
-      send1(part, "setAccessibilityRole:\0", textFor(partName(node.role)));
+      send1(part, "setAccessibilityRole:\0", textFor(partName(node.role, line, node.wrap)));
       own.parts.set(node.id, part);
     }
     const letters = own.ui.trees[1].letters;
@@ -1027,9 +1031,13 @@ function partFor(window: Ptr<Window>, at: i64): Ptr<u8> {
     if (node.role == Role.Option || node.role == Role.Button) sendNumber(part, "setAccessibilitySelected:\0", node.checked ? 1 : 0);
     if (node.role == Role.Checkbox || node.role == Role.Radio) send1(part, "setAccessibilityValue:\0", sendNumber(numbers, "numberWithInteger:\0", node.checked ? 1 : 0));
     else if (node.role == Role.Slider) {
-      send1(part, "setAccessibilityValue:\0", sendFloat(numbers, "numberWithDouble:\0", node.value));
-      send1(part, "setAccessibilityMinValue:\0", sendFloat(numbers, "numberWithDouble:\0", 0.0));
-      send1(part, "setAccessibilityMaxValue:\0", sendFloat(numbers, "numberWithDouble:\0", 1.0));
+      let [from, to] = [0.0, 1.0];
+      for (const one of own.ui.trees[1].limits) if (one.id == node.id) { from = one.from; to = one.to; }
+      send1(part, "setAccessibilityValue:\0", sendFloat(numbers, "numberWithDouble:\0", from + node.value * (to - from)));
+      send1(part, "setAccessibilityMinValue:\0", sendFloat(numbers, "numberWithDouble:\0", from));
+      send1(part, "setAccessibilityMaxValue:\0", sendFloat(numbers, "numberWithDouble:\0", to));
+      // A line that stands is 1, and one that lies is 2.
+      if (line) sendNumber(part, "setAccessibilityOrientation:\0", node.pointer == Pointer.Sideways ? 1 : 2);
     } else if (writes(node.role)) send1(part, "setAccessibilityValue:\0", node.checked ? textFor("") : text);
     else if (node.role == Role.Text || node.role == Role.Heading) send1(part, "setAccessibilityValue:\0", text);
     const frame = getRect(own.window, "frame\0");
@@ -1083,10 +1091,10 @@ function canPart(part: Ptr<u8>, what: Ptr<u8>, action: Ptr<u8>): bool {
     const window = windowOf(part);
     if (window == null) return false;
     const node = window[0].ui.nodeOf(parseInt(textOf(send(part, "accessibilityIdentifier\0"))) ?? 0);
-    const role = node < 0 ? Role.None : window[0].ui.trees[1].nodes[node].role;
+    const role = node < 0 || window[0].ui.trees[1].nodes[node].disabled ? Role.None : window[0].ui.trees[1].nodes[node].role;
     if (action == selector("accessibilityPerformPress\0")) return role == Role.Button || role == Role.Checkbox || role == Role.Radio || role == Role.Option;
     if (action == selector("accessibilityPerformIncrement\0") || action == selector("accessibilityPerformDecrement\0")) return role == Role.Slider;
-    if (action == selector("setAccessibilityFocused:\0")) return node >= 0 && window[0].ui.trees[1].nodes[node].focusable;
+    if (action == selector("setAccessibilityFocused:\0")) return node >= 0 && window[0].ui.trees[1].nodes[node].focusable && !window[0].ui.trees[1].nodes[node].disabled;
     return true;
   }
 }

@@ -202,12 +202,19 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | --- | --- |
 | `button` | Space when it is let go, Enter at once. Leaving it before letting go is no press |
 | `checkbox` | Space. Enter is left to `shortcut("enter")`, as in a form |
-| `radio` | Tab goes to the chosen one, or the first. The arrow keys choose the next one, and after the last comes the first |
-| `option` | the same, but it stops at the ends; Home and End go to those, also in a `list` of a million |
+| `radio` | those that change the same variable are one group. Tab goes to the chosen one, or the first. The arrow keys choose the next one, and after the last comes the first |
+| `option` | the same for those in one block, but it stops at the ends. Options below each other know Up and Down, those beside each other Left and Right; the other two keys are left to `shortcut`. Home and End go to the ends, also in a `list` of a million |
 | `input` | all keys that text has elsewhere on the computer, as macOS says them (also Control with A, E, K, Y), the menu "Edit" and the one of the right button. Two clicks choose a word, three a line, and pulling goes on so. With several lines, up and down go by the lines that can be seen, it scrolls if a style gives it a `height` and grows if not, and Enter with `main` is left to `shortcut("main+enter")`. With one line, up and down go to its ends unless a `shortcut` took them |
-| `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob that is taken beside its middle does not jump; Escape puts it back |
+| `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob or line that is taken beside its middle does not jump; Escape puts it back. An arrow moves the line of a `splitter` to where it points. The last value of a slider is the highest one on its `step` |
+| what scrolls | a press beside the thumb of the bar goes one page there, with Option right to that place, and Escape while pulling puts it back. One movement of the wheel stays with the block where it began |
 
-`disabled` in a style takes all of it away.
+`disabled` in a style takes all of it away, and for a block that of all controls in it. Only the keyboard stays with a button that is disabled
+after it was pressed, so that a "Save" that is busy has it again when it is done.
+
+- **What is on top takes the press**, also if it does nothing with it: a panel over a button, or a disabled button in a row. What only decorates
+  needs `pointer-events: none`.
+- **The keyboard is not lost with what had it**: a list gives it to the row that takes the place, and a `fold` that closes to the control before it,
+  which is mostly the button that closed it.
 
 ## Shortcuts
 

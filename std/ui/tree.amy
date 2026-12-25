@@ -68,7 +68,9 @@ export struct Node {
   // What can be done with it.
   focusable: bool = false
   disabled: bool = false
-  /// For what can be on or off, and for sliders, from 0 to 1.
+  /// Whether it is a `fold`, so that the keyboard goes back to what is before it when it closes.
+  folds: bool = false
+  /// For what can be on or off, and for sliders, from 0 to 1. Of a radio button, `value` says where the value is that it changes.
   checked: bool = false
   value: f64 = 0.0
   theme: i64 = 0
@@ -168,6 +170,9 @@ export struct Named {
   after: i64 = 0
 }
 
+/// What 0 and 1 stand for in the `value` of a slider.
+export struct Limits { id: i64, from: f64, to: f64 }
+
 export struct Tree {
   nodes: Node[] = []
   letters: string = ""
@@ -180,6 +185,7 @@ export struct Tree {
   /// The pictures that its marks show. The tree holds them, since the program may drop them right after.
   pictures: Ptr<Pixels>[] = []
   named: Named[] = []
+  limits: Limits[] = []
 
   mut clear() {
     this.nodes.clear();
@@ -188,6 +194,7 @@ export struct Tree {
     this.points.clear();
     this.turns.clear();
     this.named.clear();
+    this.limits.clear();
     for (const picture of this.pictures) letGo(picture);
     this.pictures.clear();
   }

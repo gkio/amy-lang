@@ -173,7 +173,7 @@ function know(mut own: Dresser, ui: Ui) {
     let one: Known = {
       type: i == 0 ? WINDOW : part || isFiller(nodes, i) ? 0 : typeOf(node), container: NORMAL, classFrom: own.names.length, end: node.end, color: node.color, size: node.size, bold: node.bold, mono: node.mono,
       lastWidth: ui.slots.items[node.slot].width, lastHeight: ui.slots.items[node.slot].height,
-      state: ui.slots.items[node.slot].state | (node.disabled ? DISABLED : 0) | (node.checked ? (node.role == Role.Input ? PLACEHOLDER : CHECKED) : 0) | (node.end == i + 1 ? EMPTY : 0),
+      state: ui.slots.items[node.slot].state | (node.disabled && (node.focusable || !nodes[node.parent].disabled) ? DISABLED : 0) | (node.checked ? (node.role == Role.Input ? PLACEHOLDER : CHECKED) : 0) | (node.end == i + 1 ? EMPTY : 0),
     };
     let span = -1;
     while (next < ui.trees[1].named.length && ui.trees[1].named[next].node <= i) {
