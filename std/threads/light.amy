@@ -11,8 +11,8 @@
 //! One thread at a time waits for all sockets, the first that has nothing else to do. The others sleep until one wakes
 //! them. If that one is busy, those that have finished something look in between, and otherwise the watcher sees to it.
 import {
-  CANCELLED, Child, Limit, OVERDUE, Pool, Space, State, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap,
-  freeStack, freeStacks, freeWorker, giveBlock, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, startOn, takeBlock, thisWorker,
+  CANCELLED, Child, LATER, Limit, NEVER, OVERDUE, Pool, Space, State, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap,
+  freeStack, freeStacks, freeWorker, giveBlock, hide, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, startOn, takeBlock, thisWorker,
   usePool, wake, workers,
 } from "threads/pool";
 import { closePoller, doze, ended, newEvents, newPoller, poll, readable, sourceOf, wakePoller, watch, writable } from "threads/poller";
@@ -487,6 +487,8 @@ function newFiber(light: Ptr<Light>): Ptr<Fiber> {
       fiber[0].worker.waits = __address(light[0].lights[0].waits);
       // Until it starts a task, it has no places, and no other thread has to know it.
       fiber[0].worker.places = __address(fiber[0].worker.none);
+      // As the first thread, it only calls others for what takes long.
+      if (fiber[0].worker.gives != NEVER) fiber[0].worker.gives = LATER;
       amy_store(__address(light[0].made), fiber as i64);
     }
     fiber[0].stack.last = 0;
@@ -574,6 +576,7 @@ function arrive(me: Ptr<Fiber>) {
 function leave(me: Ptr<Fiber>, other: Ptr<Fiber>) {
   unsafe {
     if (other == me) return;
+    hide(__address(me[0].worker));
     const light = me[0].light;
     // This stack must not wait for another one to be left, since the thread there could wait for this one.
     if (other != null && amy_load(__address(other[0].away)) == 0) light[0].wanted = other;

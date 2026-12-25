@@ -238,6 +238,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
 - **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
+### Light tasks share their work, and leave no trace while they wait
+
+- **Why:** the first `parallelMap` of a light task ran on one thread, since a task had no place where others could take something. Later ones were as fast as elsewhere: the end of the first one made the task offer
+  work early. This file said before that all of them were slow. And once a task had such a place, it stayed in the list that threads without work go through, also if it only waited from then on.
+- **Decision:** the list has stands now, each with a worker or empty. A task takes one with its first work for others, and gives it back when it leaves its thread with nothing left to take. The worker itself stays until
+  the program ends, so whoever comes too late finds nothing or a new task, and no memory is lent to somebody else.
+- **Not taken:** lending the places themselves, which others read without a lock. And `none: 0` with `top: -1`, which was tried before: a thread that has just taken a task can set `top` back, and then the next task is
+  written where nobody looks. A place that says `NOWHERE` counts as taken for a new task and as empty for whoever looks, without another question on the fast way.
+- **Cost:** a lock when a task takes a stand and when it gives it back. `group.run` in light tasks: 0.6 to 1.1 % more instructions. A list never gets shorter: if 16,000 tasks have work to take at the same time, that many
+  stands stay, but empty ones cost only one read.
+- **Numbers** on a busy M1 Max: the first `parallelMap` of a task, 3,200 items of 40 µs: 123 to 158 → 27 to 34 ms. 16,000 waiting tasks that each used `group.run` once, then 3 s of nothing: 0.33 to 0.52 → 0.08 to 0.11 s of
+  processor time, and 325 → 287 MB, because a task begins with 32 places instead of 256.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
@@ -326,11 +339,9 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
-| 1 | [`parallelMap` in a light task uses one thread](#1-parallelmap-in-a-light-task-uses-one-thread) | 4.6 to 6.6 times | low, together with 9 | run |
 | 6 | [`sort` of what is nearly in order](#6-sort-does-not-use-parts-that-are-in-order) | 6 to 34 times | medium | run |
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
 | 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
-| 9 | [Workers of tasks that are over](#9-light-tasks-that-used-grouprun-stay-in-a-list) | 300 times the processor time after a burst | medium to high | code |
 | 10 | [JSON texts with many escapes](#10-jsonstringify-of-texts-with-many-escapes) | 7 to 17 times slower than Bun | low to medium | run |
 | 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
@@ -339,22 +350,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [Tools with one thread](#16-tools-with-one-thread) | `amy test` 8 times, `amy tla` 4.5 | medium | code |
 | 17 | [Long lists of constants in a function](#17-long-lists-of-constants-in-a-function) | 75 times for 200 numbers | low to medium | run |
-
-### 1. `parallelMap` in a light task uses one thread
-
-```js
-import { Group } from "tasks"
-function work(n: i64): i64 { let s = n; for (let i = 0; i < 20000; i++) s = s * 31 + (s >> 7) + i; return s }
-const xs: i64[] = []
-for (let i = 0; i < 3200; i++) xs.push(i)
-const group = new Group()
-group.task(() => { print(xs.parallelMap(x => work(x)).length) })   // as slow as a plain loop; not in a task it is not
-```
-
-- **Who meets it:** every handler of `server.answer` that calls `parallelMap`, and every `group.task`.
-- **Checked:** 0.24 s in a task and 0.06 s outside of one, with the same processor time (Linux, 16 processors, one run).
-- **Cause:** a light task has only one place for work, which is marked as "none" (`none: 1` in `std/threads/pool.amy`). So nobody asks it for work. After one `group.run`, the same task is as fast as the main thread.
-- **Fix that was tried:** `none: 0` and `top: -1`, so that the first offer makes real places. Skynet and Fibonacci stayed the same, the test suite was not run. Fix 9 first, since each such task would join that list.
 
 ### 6. `sort` does not use parts that are in order
 
@@ -382,12 +377,6 @@ struct Lexer { text: string
 - **Cause:** `findKeys` in `std/ui/css/flow.amy` takes the number of the whole style as part of the key for a layout. A new colour is a new style, so the box and all around it are laid out again. `Styled.like`, a key without colours, exists, but only animations have it.
 - **Size:** 2.0 instead of 9.5 ms for one hover over 4,000 cards, after the fix of the grid.
 - **Fix:** work out `like` for each style from the fields that matter for a layout. If one is left out, a window shows an old layout. So let the compiler or a test list the fields.
-
-### 9. Light tasks that used `group.run` stay in a list
-
-- **Case:** 16,000 waiting tasks that each used `group.run` once, then 3 seconds of nothing: 1.8 to 2.1 s of processor time, 6 ms without them.
-- **Cause:** `addWorker` puts the task into the list that idle threads search for work, and nobody takes it out.
-- **Fix:** lend places from a list of free ones when the first group of a task starts something, and take them back when its last group ends. Other threads read these places without a lock, so write a model with `amy tla` first.
 
 ### 10. `JSON.stringify` of texts with many escapes
 

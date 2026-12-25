@@ -7,12 +7,21 @@ function slow(n: i64): i64 {
   for (let i = 0; i < 50000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; }
   return x == 1 ? 1 : 0;
 }
-const xs: i64[] = [];
-for (let i = 0; i < 2000; i++) xs.push(i);
-const ids = xs.parallelMap(x => { unsafe { return pthread_self() + slow(x); } });
-const seen = new Map<i64, bool>();
-for (const id of ids) seen.set(id, true);
-print(seen.size);
+function used(): i64 {
+  const xs: i64[] = [];
+  for (let i = 0; i < 2000; i++) xs.push(i);
+  const seen = new Map<i64, bool>();
+  for (const id of xs.parallelMap(x => { unsafe { return pthread_self() + slow(x); } })) seen.set(id, true);
+  return seen.size;
+}
+// A light task gets as many for its first array as the first thread.
+const first = used();
+let light = 0;
+{
+  const group = new Group();
+  light = group.task(() => used()).join();
+}
+print(first < light ? first : light);
 
 // The same for tasks that want a thread for themselves. They take long enough to be there at the same time.
 const apart = new Map<i64, bool>();
