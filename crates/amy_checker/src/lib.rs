@@ -336,6 +336,10 @@ struct Checker<'a> {
     /// Of functions without type parameters.
     signatures: Map<usize, Rc<Parameters>>,
     constants: Vec<Constant>,
+    /// What stands for a constant in the value of another one, and its type unless that depends on the use.
+    uses: Map<usize, (K, Option<Ty>)>,
+    /// The values of constants that are made of others, for each type that they are used as.
+    values: Map<(usize, Ty), K>,
     /// Those being worked out by running functions, innermost last.
     making: Vec<usize>,
     /// How deep the code is that does that.
@@ -593,6 +597,8 @@ struct Frame {
     failing: usize,
     /// Whether this is not a function but the value of a table.
     constant: bool,
+    /// Whether this is the value of a constant, in which those it is made of are only named: see `K::Constant`.
+    named: bool,
     /// Only in an arrow function.
     outer: Option<Box<Outer>>,
     /// Only in the body of a loop over a generator, which is a function as well.
@@ -611,7 +617,7 @@ type Known = Vec<(L, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, named: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
     }
 }
 
@@ -664,6 +670,8 @@ impl<'a> Checker<'a> {
             unions: Vec::new(),
             signatures: Map::default(),
             constants: Vec::new(),
+            uses: Map::default(),
+            values: Map::default(),
             making: Vec::new(),
             depth: 0,
             tables: Vec::new(),
@@ -1484,6 +1492,10 @@ impl<'a> Checker<'a> {
         stop_early(e);
         e.ty = self.types.resolve(e.ty);
         self.complete(e.ty, e.span)?;
+        if let K::Constant(id) = e.k {
+            e.k = self.constant_as(id, e.ty)?;
+            return Ok(());
+        }
         if let K::Int(n) = e.k {
             let (min, max) = self.types.int_range(e.ty);
             if n < min || n > max {

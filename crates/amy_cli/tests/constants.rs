@@ -118,3 +118,21 @@ print(square(3))
     assert!(ir.contains("constant [4 x i64] [i64 0, i64 1, i64 4, i64 9]"), "no table");
     assert!(!ir.lines().any(|line| line.starts_with("define") && line.contains("squares")), "the function is still there");
 }
+
+/// Each of these is the sum of the two before, so written out, the last one has 17,711 parts. What it is depends on the type
+/// that it is used as.
+#[test]
+fn constants_made_of_constants_stay_small() {
+    let mut source = String::from("const c0 = 1\nconst c1 = 1\n");
+    for i in 2..22 {
+        writeln!(source, "const c{i} = c{} + c{}", i - 1, i - 2).unwrap();
+    }
+    source += "function whole(): i64 { return c21 / 2 }\nfunction small(): i8 { return c21 / 2 }\nprint(whole())\nprint(small())\n";
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sums.amy");
+    std::fs::write(&file, source).unwrap();
+    let file = file.to_str().unwrap();
+    // As `i8`, 17,711 is 47.
+    assert_eq!(run(&[env!("CARGO_BIN_EXE_amy"), "run", file]), "8855\n23\n");
+    let additions = run(&[env!("CARGO_BIN_EXE_amy"), "ir", file]).lines().filter(|line| line.contains(" = add i8 ")).count();
+    assert!(additions < 10, "{additions} additions");
+}
