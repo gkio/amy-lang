@@ -41,7 +41,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | File | Job |
 | --- | --- |
 | **`amy_driver`** `loader.rs`, `clang.rs` | loads files and their imports; calls `clang` |
-| `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
+| `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days, and notes what each was made of |
+| `build.rs` | a hash of the compiler's own source, so that no compiler takes what another one noted |
 | `web.rs` | makes WebAssembly with `clang` and `wasm-ld`, writes the page around it, or runs it in Node |
 | `recorded.rs` | keeps what programs did with `amy record`, for `amy build --recorded` |
 | `object.rs` | runs object files from memory on Macs with Apple's processors |
@@ -99,13 +100,31 @@ What was decided for speed and memory after the search of December 2026, with wh
 Writing text means no bindings, no matching LLVM version to install and output that can be read.
 The price is build time: of the 61 ms it takes to build a program that prints one word, 58 are spent in
 `clang`, and of the 109 ms for `examples/wc.amy`, 105. So `amy run` builds a program only once: the name of
-the executable is a hash of the LLVM IR and of the `clang` command. Everything before `clang` runs every
-time, which takes a few milliseconds and leaves no question about which files a program depends on.
+the executable is a hash of the LLVM IR, of the `clang` command and of the libraries that are not part of the system.
+
+**Without a change, `amy run` parses nothing.** Making the IR only to get that hash took most of the time of a start. Now a
+note says which files the program was read from, with a hash of each text, and the hash of the IR that came out. If all
+texts are still the same, so is the program. That leaves no question about which files it depends on:
+
+- An import names one path. If no file is there, that is an error, and nothing is looked for elsewhere. So no new file can
+  take the place of another, and the same texts at the same paths import the same files.
+- Texts are compared, not times: every file is read and hashed again. The hashes in the note are of the texts that were compiled, not of
+  what is on the disk a moment later.
+- Two paths to one file are one module, and two files with the same text are two. The note has that as well.
+- What else the IR depends on is in the name of the note: the path as it was given or the text after `-e`, the current folder and the
+  home folder, since reports show paths from there, and the compiler. That is a hash of its source and of the standard library, which `build.rs` makes,
+  and what the system says of the executable: its number, its size and its times.
+- `clang`, its options and the libraries are looked at on each start, as they are after compiling.
+
+A damaged note does not fit its own hash, and whatever is wrong with one, the answer is to compile. Pipes and `/dev/stdin` are never
+read for this, since nothing would be left for the compiler. With `--sanitize`, everything is built again each time.
+A program with files from `embedText` or `embedBytes` gets no note, since it also matters where its project begins. Any other way of finding
+files, or of reading them while compiling, has to be in the note or prevent it.
 
 **`run` and `watch` need no executable on a Mac.** macOS examines every new executable before its first start, which
 takes about 0.2 s, more than compiling most programs. It does not examine what a process writes into its own memory. So
 there, `clang` only makes an object file, and a new `amy` process puts it into memory, fills in the addresses and calls
-its `main`, as `tcc -run` and LLVM's JITLink do. It knows the few kinds of sections and relocations that Amy programs
+its `main`, as `tcc -run` and LLVM's JITLink do. If nothing was compiled, that is the same process. It knows the few kinds of sections and relocations that Amy programs
 have. If there is anything else, it links an executable after all. Small programs are as fast as from an executable, since the
 machine code is the same.
 
