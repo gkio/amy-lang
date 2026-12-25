@@ -1,0 +1,83 @@
+import { Board, change, emptyBoard, listing } from "./board"
+import { readFields } from "./form"
+import { test, Test } from "test"
+
+function send(mut board: Board, action: string, text: string): string throws {
+  let fields = new Map<string, string>()
+  try readFields(text, mut fields)
+  return try change(mut board, action, fields, 7)
+}
+
+/// The numbers of the cards of a column, in their order.
+function order(board: Board, column: string): string {
+  const ids: i64[] = []
+  for (const card of board.cards) if (card.column == column) ids.push(card.id)
+  return ids.join("")
+}
+
+function three(): Board throws {
+  let board = emptyBoard()
+  for (const title of ["a", "b", "c"]) try send(mut board, "add", `title=${title}`)
+  return board
+}
+
+function refuses(t: Test, mut board: Board, action: string, text: string) {
+  const before = JSON.stringify(board)
+  try { send(mut board, action, text); t.is(`${action} ${text}`, "refused") } catch (e) { t.is(e.code, "WRONG") }
+  t.is(JSON.stringify(board), before)
+}
+
+test("adds a card that is new", t => {
+  let board = emptyBoard()
+  t.is(try send(mut board, "add", "title=Fix%0Acaf%C3%A9&by=bot&column=doing"),
+    `{"id":1,"title":"Fix café","text":"","column":"doing","by":"bot","new":true,"changed":7}`)
+  t.ok(listing(board).includes("#1 NEW Fix café (bot)"))
+})
+
+test("moves to the end, and before another card", t => {
+  let board = try three()
+  try send(mut board, "move", "id=1&column=todo")
+  t.is(order(board, "todo"), "231")
+  try send(mut board, "move", "id=1&before=2")
+  t.is(order(board, "todo"), "123")
+  try send(mut board, "move", "id=1&before=3")
+  t.is(order(board, "todo"), "213")
+  try send(mut board, "move", "id=1&before=1")
+  t.is(order(board, "todo"), "213")
+  try send(mut board, "move", "id=2&column=done")
+  t.is(`${order(board, "todo")} ${order(board, "done")}`, "13 2")
+})
+
+test("copies a card as a new one, and leaves the first alone", t => {
+  let board = try three()
+  try send(mut board, "seen", "")
+  try send(mut board, "copy", "id=2&column=review")
+  t.is(`${order(board, "todo")} ${order(board, "review")}`, "123 4")
+  t.is(board.cards.map(card => card.new ? 1 : 0).join(""), "0001")
+})
+
+test("takes the mark away when seen, and puts it back when asked", t => {
+  let board = try three()
+  try send(mut board, "seen", "id=2")
+  t.is(board.cards.map(card => card.new ? 1 : 0).join(""), "101")
+  try send(mut board, "edit", "id=2&new=1&title=other")
+  t.is(board.cards.map(card => card.new ? 1 : 0).join(""), "111")
+  t.is(order(board, "todo"), "123")
+})
+
+test("deletes only what was asked for", t => {
+  let board = try three()
+  try send(mut board, "delete", "id=2")
+  t.is(order(board, "todo"), "13")
+  try send(mut board, "add", "title=d")
+  t.is(order(board, "todo"), "134")
+})
+
+test("refuses what makes no sense, and changes nothing", t => {
+  let board = try three()
+  for (const [action, text] of [
+    ["add", ""], ["add", "title=+"], ["add", "title=x&column=later"], ["add", "title=x&before=9"], ["add", "title=%FF"],
+    ["add", "title=%ED%A0%80"], ["add", "{\"title\":\"x\"}"], ["add", `title=${"x".repeat(301)}`], ["move", "id=1"], ["move", "id=9&column=done"],
+    ["move", "id=x&column=done"], ["edit", "id=1&new=maybe"], ["edit", "id=1&column=done&before=9"], ["delete", ""], ["burn", "id=1"],
+  ] as [string, string][]) refuses(t, mut board, action, text)
+})
