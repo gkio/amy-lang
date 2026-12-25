@@ -1,0 +1,15 @@
+// An error that is caught at once costs the same at any depth. When each looked at all calls on the stack, this took minutes.
+function fails(n: i64): i64 throws {
+  if (n >= 0) throw new Error("no", "NO");
+  return n;
+}
+function caught(times: i64): i64 {
+  let n = 0;
+  for (let i = 0; i < times; i++) n += try fails(i) catch 1;
+  return n;
+}
+function below(depth: i64, times: i64): i64 {
+  return depth == 0 ? caught(times) : below(depth - 1, times) * 3 % 1000 + depth;
+}
+print(below(20000, 200000));
+//= 20000

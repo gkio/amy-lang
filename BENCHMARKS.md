@@ -679,8 +679,8 @@ Rust has no levels, so its disabled message is a check of a variable. Its progra
 with `RUST_BACKTRACE=1`. Errors in Rust and Go are values without a list of calls, which is what makes them cheap.
 
 **Amy loses once.** Go needs 9 % less time to make the same text from a list, and Bun as much as Amy. An error that is caught
-costs as much as in Rust, although each `throw` notes which calls led there. All of this was measured with amy 1cf946c, on a
-computer in use.
+costs as much as in Rust, although each `throw` notes which calls led there. It looks at up to 128 calls, so in a deep
+recursion a `throw` takes several times as long. All of this was measured with amy 1cf946c, on a computer in use.
 
 ### What it costs programs that never fail
 

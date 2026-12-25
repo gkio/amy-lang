@@ -2177,7 +2177,7 @@ function boxError(own error: Error): Ptr<Error> {
   __noInline();
   unsafe {
     // One that is thrown again and again does not get larger without end.
-    if (error._trace.length < MOST_THROWS) addCalls(mut error._trace, amy_frame());
+    if (error._trace.length < MOST_THROWS) addCalls(mut error._trace, amy_frame(), MOST_FRAMES);
     else error._again += 1;
     const box = takeBox(__size<Error>()) as Ptr<Error>;
     __write(box[0], error);
@@ -2501,8 +2501,9 @@ struct Frame { caller: Ptr<Frame>, address: i64 }
 struct Run { address: i64, count: i64 }
 
 /// Notes which calls led to the function that `frame` belongs to, the latest first: pairs of the address that a call
-/// returns to and how often it is there in a row, and at the end 0 and how many calls were left out.
-function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
+/// returns to and how often it is there in a row, and at the end 0 and how many calls were left out. With `most`, it
+/// follows only so many, and what is above them counts as one.
+function addCalls(mut trace: i64[], frame: Ptr<Frame>, most: i64 = -1) {
   unsafe {
     if (amy_program()[0] == 0) findProgram();
     trace.reserve(MOST_CALLS * 2 + 2);
@@ -2511,9 +2512,12 @@ function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
     let last = 0;
     let runs = 0;
     let leftOut = 0;
+    let left = most;
     let at = frame;
     // Others than those of the program need not have such frames. They called `main`, or a function that was for C.
     while (isOurs(at[0].address)) {
+      if (left == 0) { leftOut++; break; }
+      left--;
       if (at[0].address == last) {
         pairs[runs - 1].count += 1;
       } else if (runs < MOST_CALLS) {
@@ -2536,6 +2540,9 @@ function addCalls(mut trace: i64[], frame: Ptr<Frame>) {
 
 /// How many calls a trace keeps, counting a function that calls itself once.
 const MOST_CALLS = 16;
+/// How many calls an error looks at. Most errors are caught at once, and to follow the whole stack for each made
+/// `try ... catch` in a deep recursion quadratic. A panic only happens once, and follows them all.
+const MOST_FRAMES = 128;
 /// An error with so many numbers in its trace gets no more of them.
 const MOST_THROWS = 64;
 
@@ -2803,7 +2810,7 @@ function pushCalls(mut out: string, all: i64[], leftOut: i64, mut repeating: i64
     out.push("\n");
     unsafe { if (hasLine(amy_places()[0].repeating, name)) repeating = calls[i]; }
   }
-  if (more > 0) { out.push(INDENT); out.push(MUTED); out.push("and at least "); more.format(mut out); out.push(" more calls"); out.push(RESET); out.push("\n"); }
+  if (more > 0) { out.push(INDENT); out.push(MUTED); out.push("and at least "); more.format(mut out); out.push(more == 1 ? " more call" : " more calls"); out.push(RESET); out.push("\n"); }
 }
 
 /// Whether one of the lines is this. There is a line break before and after each.

@@ -1,0 +1,11 @@
+// An error that nothing handles, thrown below as many calls of one function as its argument says. If `dig` could not return
+// as well, LLVM would make a loop of it.
+import { args } from "process";
+
+function dig(n: i64): i64 throws {
+  if (n == 0) throw new Error("too deep");
+  return n < 0 ? 1 : try dig(n - 1) * 3 + n;
+}
+
+print("before dig");
+print(try dig(parseInt(args()[1]) ?? 0));
