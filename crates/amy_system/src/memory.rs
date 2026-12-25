@@ -80,8 +80,7 @@ pub struct Memory {
 // SAFETY: nothing else has the address, so it is like a `Vec<u8>`.
 unsafe impl Send for Memory {}
 
-/// For programs that are in a file. Those that were just compiled go into a `Room`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// For programs that come from another process. Those that were just compiled go into a `Room`.
 impl Memory {
     pub fn new(size: usize) -> Option<Memory> {
         map(size, PRIVATE).map(|start| Memory { start: start.cast(), size })
@@ -274,11 +273,44 @@ pub fn open_mathematics() -> bool {
     true
 }
 
+/// Libraries of the system. Only a linker knows where to look for others.
+pub struct Libraries(#[cfg(target_os = "macos")] Vec<Library>);
+
+impl Libraries {
+    /// Opens those with these names, or returns `None` if one is not of the system.
+    pub fn open(names: &[String]) -> Option<Libraries> {
+        // Here, clang would look for them in other folders first.
+        let elsewhere = !names.is_empty() && std::env::var_os("LIBRARY_PATH").is_some();
+        if elsewhere { None } else { Self::of_the_system(names) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn of_the_system(names: &[String]) -> Option<Libraries> {
+        let system = |path: String| open(&CString::new(path).ok()?);
+        let named = |name: &String| system(format!("/usr/lib/lib{name}.dylib")).or_else(|| system(format!("/System/Library/Frameworks/{name}.framework/{name}")));
+        // Every process has the first one already.
+        [open(c"/usr/lib/libSystem.B.dylib")].into_iter().chain(names.iter().map(named)).collect::<Option<_>>().map(Libraries)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn of_the_system(names: &[String]) -> Option<Libraries> {
+        names.iter().all(|name| name == "m" && open_mathematics()).then_some(Libraries())
+    }
+
+    /// The address of a C function in one of them.
+    pub fn function(&self, name: &CStr) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        return self.0.iter().find_map(|library| function_of(library, name));
+        #[cfg(not(target_os = "macos"))]
+        function(name)
+    }
+}
+
 /// A library that is open for as long as the process lasts.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub struct Library(*mut c_void);
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub fn open(path: &CStr) -> Option<Library> {
     unsafe extern "C" {
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
@@ -290,7 +322,7 @@ pub fn open(path: &CStr) -> Option<Library> {
 }
 
 /// The address of a C function in a library.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub fn function_of(library: &Library, name: &CStr) -> Option<u64> {
     // SAFETY: the text ends with a zero, and nothing closes a library.
     let address = unsafe { dlsym(library.0, name.as_ptr()) };

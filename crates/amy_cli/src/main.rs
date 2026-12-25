@@ -12,7 +12,8 @@ use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use amy_driver::object;
 use std::convert::Infallible;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
+use std::fmt::Display;
 use std::io::{ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -72,6 +73,7 @@ fn main() -> ExitCode {
         // Not for people: how `run` and `watch` start what they compiled.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["load", ref program @ ..] if !program.is_empty() => object::run(program).map(|never| match never {}),
+        ["run-packed", ref program @ ..] if !program.is_empty() => run_packed(program).map(|never| match never {}),
         ["version" | "--version" | "-V"] => {
             println!("{}", version());
             return ExitCode::SUCCESS;
@@ -305,6 +307,14 @@ impl<'a> Build<'a> {
 fn record(file: &str, args: &[&str], more: bool) -> Result<ExitCode, String> {
     let ended = recorded::record(&compile(file, Mode::Fast, &mut Vec::new())?, args, more)?;
     Ok(ExitCode::from(ended.code().map_or(1, |code| code as u8)))
+}
+
+/// Runs what `amy_native` packed. `args` are the file with that and then the arguments of the program.
+fn run_packed(args: &[&str]) -> Result<Infallible, String> {
+    let failed = |e: &dyn Display| look::error(&format!("cannot run {}: {e}", args[0]));
+    let program = std::fs::read(args[0]).map_err(|e| failed(&e))?;
+    let args: Vec<CString> = args.iter().map(|a| CString::new(*a).expect("arguments contain no zero")).collect();
+    amy_native::run(program, &args).map_err(|e| failed(&e))
 }
 
 fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
