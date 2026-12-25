@@ -40,7 +40,7 @@ export struct Packages {
   /// The tap that a package comes from.
   tapOf(name: string, isCask: bool): string {
     const at = this.adoptedAt(name, isCask)
-    return at >= 0 ? this.adopted[at].entry.textAt("tap") : isCask ? "homebrew/cask" : "homebrew/core"
+    return at >= 0 && this.adopted[at].entry.has("tap") ? this.adopted[at].entry.textAt("tap") : isCask ? "homebrew/cask" : "homebrew/core"
   }
   aboutFormula(name: string): Package | null { return this.about(FORMULAE, name) }
   aboutCask(name: string): Package | null { return this.about(CASKS, name) }

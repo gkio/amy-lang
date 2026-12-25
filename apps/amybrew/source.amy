@@ -18,7 +18,7 @@ export function sourcesOf(formula: Formula): Download[] throws {
   if (others >= 0) for (let i = 0; i < entry.items[others].keys.length; i++) {
     const one = entry.items[others].items[i]
     // A patch can be written in the file itself.
-    if (one.has("data")) { all.push({ url: "", sum: "", name: "", link: "" }); continue }
+    if (one.has("data") || one.textAt("url").endsWith(".git")) { all.push({ url: "", sum: "", name: "", link: "" }); continue }
     all.push(try downloadOf(one.textAt("url"), one.has("more") ? copyOf(one.items[one.place("more")]) : Json.object(), one.textAt("sha256"), `${formula.name}--${entry.items[others].keys[i].replaceAll("/", "-")}--${one.textAt("version")}`))
   }
   return all

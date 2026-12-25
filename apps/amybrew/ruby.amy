@@ -105,6 +105,8 @@ struct Lexer {
         const close = open == "(" ? ")" : open == "[" ? "]" : open == "{" ? "}" : open == "<" ? ">" : open
         this.at += at + 1
         const pieces = try this.quoted(open, close, kind != "q" && kind != "w" && kind != "i")
+        // In `%W[ ]` there can be Ruby in between, so it stays in pieces.
+        if (kind == "W" && pieces.length > 1) return this.add(Sort.Words, "W", from, pieces)
         if (kind == "w" || kind == "W" || kind == "i" || kind == "I") {
           return this.add(Sort.Words, kind == "i" || kind == "I" ? ":" : "", from, pieces.join("").replaceAll("\n", " ").split(" ").filter(word => word != ""))
         }
@@ -459,13 +461,15 @@ struct Parser {
   isList(): bool {
     let at = this.at
     while (this.tokens[at].sort == Sort.Sign && this.tokens[at].text == "," && this.tokens[at + 1].sort == Sort.Word) at += 2
+    // `a, = …` takes the first one.
+    if (at + 1 < this.tokens.length && this.tokens[at].text == "," && this.tokens[at + 1].text == "=") at += 1
     return this.tokens[at].sort == Sort.Sign && this.tokens[at].text == "="
   }
 
   mut assign(left: i64, sign: string, line: i64): i64 throws {
     const names: string[] = []
     if (this.nodes[left].is == Is.Call && this.nodes[left].on < 0 || this.nodes[left].is == Is.Field) names.push(this.nodes[left].text.clone())
-    while (sign == "," && this.takes(",")) { names.push(this.now().text.clone()); this.at += 1 }
+    while (sign == "," && this.takes(",")) if (this.isSign("=")) names.push("_"); else { names.push(this.now().text.clone()); this.at += 1 }
     this.at += 1
     for (const name of names) this.known.push(name.clone())
     this.skipLines()
@@ -504,6 +508,9 @@ struct Parser {
   mut unary(): i64 throws {
     const line = this.line()
     if (this.takes("!")) return this.make({ is: Is.Not, line, parts: [try this.unary()] })
+    if (this.takes("+")) return try this.unary()
+    if (this.takes("~")) return this.make({ is: Is.Call, line, text: "~", on: try this.unary() })
+    if (this.takes("..") || this.takes("...")) return this.make({ is: Is.Range, line, text: "..", parts: [this.make({ is: Is.Nil, line }), try this.unary()] })
     if (this.takes("-")) return this.make({ is: Is.Call, line, text: "-@", on: try this.unary() })
     if (this.takes("*") || this.takes("**")) return this.make({ is: Is.Splat, line, parts: [try this.unary()] })
     return try this.postfix(try this.primary())
@@ -519,6 +526,7 @@ struct Parser {
         const safe = this.isSign("&.")
         this.at += 1
         if (this.isSign("(")) { found = try this.call("call", found, line); continue }
+        if (this.takes("[")) { try this.need("]"); found = try this.call("[]", found, line); continue }
         const sort = this.now().sort
         const text = this.now().text.clone()
         if (sort != Sort.Word && sort != Sort.Const) throw wrong(line, `there should be a name after the ., and not ${text}`)
@@ -589,9 +597,12 @@ struct Parser {
         const text = this.now().text.clone()
         this.at += 1
         pairs.push(this.make({ is: Is.Symbol, line, text }))
+        const at = this.at
         this.skipLines()
         // `{ a:, b: }` takes the values of variables with these names.
-        if (this.isSign(",") || end != "" && this.isSign(end)) pairs.push(this.make({ is: Is.Call, line, text }))
+        const isLast = end == "" && (this.isWord("end") || this.isSign("}") || this.now().sort == Sort.End)
+        if (isLast) this.at = at
+        if (isLast || this.isSign(",") || end != "" && this.isSign(end)) pairs.push(this.make({ is: Is.Call, line, text }))
         else pairs.push(try this.value())
       } else {
         const one = try this.value()
@@ -616,6 +627,14 @@ struct Parser {
   }
 
   mut inBlock(end: string): i64 throws {
+    // What a block calls something means nothing behind it.
+    const before = this.known.length
+    const found = try this.wholeBlock(end)
+    while (this.known.length > before) this.known.pop()
+    return found
+  }
+
+  mut wholeBlock(end: string): i64 throws {
     const line = this.line()
     const names: string[] = []
     if (this.takes("|")) {
@@ -648,6 +667,19 @@ struct Parser {
       case Sort.Field: return this.make({ is: Is.Field, line, text })
       case Sort.Words: {
         const parts: i64[] = []
+        if (text == "W") {
+          let word: i64[] = []
+          for (let i = 0; i < pieces.length; i++) {
+            if (i % 2 == 1) { for (const part of try this.inText(["", pieces[i]], line)) word.push(part); continue }
+            const texts = pieces[i].replaceAll("\n", " ").replaceAll("\t", " ").split(" ")
+            for (let j = 0; j < texts.length; j++) {
+              if (j > 0 && word.length > 0) { parts.push(this.make({ is: Is.Text, line, parts: word })); word = [] }
+              if (texts[j] != "") word.push(this.make({ is: Is.Text, line, text: texts[j] }))
+            }
+          }
+          if (word.length > 0) parts.push(this.make({ is: Is.Text, line, parts: word }))
+          return this.make({ is: Is.List, line, parts })
+        }
         for (const piece of pieces) parts.push(this.make({ is: text == ":" ? Is.Symbol : Is.Text, line, parts: text == ":" ? [] : [this.make({ is: Is.Text, line, text: piece })], text: text == ":" ? piece : "" }))
         return this.make({ is: Is.List, line, parts })
       }
@@ -759,7 +791,9 @@ struct Parser {
       }
       default: {
         if (WORDS.some(word => word == text)) throw wrong(line, `${text} is not expected here`)
-        if (this.known.some(name => name == text)) return this.make({ is: Is.Call, line, text })
+        // With something behind it that can only be an argument, it is a method, even if a variable has the same name.
+        const isCall = this.isSign("(") && !this.now().spaced || [Sort.Text, Sort.Symbol, Sort.Label, Sort.Words, Sort.Number].some(sort => sort == this.now().sort)
+        if (this.known.some(name => name == text) && !isCall) return this.make({ is: Is.Call, line, text })
         if (this.isSign("=") || this.isSign("||=") || this.isSign("+=") || this.isSign("/=") || this.isSign("<<=")) return this.make({ is: Is.Call, line, text })
         return try this.call(text, -1, line)
       }
@@ -814,21 +848,27 @@ struct Parser {
     const name = this.now().text.clone()
     this.at += 1
     const names: string[] = []
+    // What a parameter is if it is not given. `block` is 0 if it has a label.
+    const usual: i64[] = []
     const inBrackets = this.takes("(")
     while (inBrackets ? !this.takes(")") : this.now().sort != Sort.Line && !this.isSign("=")) {
-      if (this.now().sort == Sort.Word || this.now().sort == Sort.Label) {
-        const one = this.now().text.clone()
-        this.known.push(one.clone())
-        names.push(one)
-      }
       if (this.now().sort == Sort.End) throw wrong(line, "there should be a ) after the names")
+      const isLabel = this.now().sort == Sort.Label
+      const isName = this.now().sort == Sort.Word || isLabel
+      const one = this.now().text.clone()
       this.at += 1
-      // What a parameter is if it is not given.
-      if (inBrackets && this.isSign("=")) throw wrong(line, "a method has parameters that need not be given")
+      if (!isName) continue
+      this.known.push(one.clone())
+      names.push(one.clone())
+      if (!inBrackets || !(isLabel ? this.now().sort != Sort.Line && !this.isSign(",") && !this.isSign(")") : this.takes("="))) continue
+      const left = this.make({ is: Is.Call, line, text: one })
+      const value = try this.value()
+      usual.push(this.make({ is: Is.Set, line, text: "=", on: left, parts: [value], names: [one], block: isLabel ? 0 : -1 }))
     }
     // `def name = value` has no end.
-    if (this.takes("=")) return this.make({ is: Is.Def, line, text: name, names, parts: [try this.statement()] })
-    return this.make({ is: Is.Def, line, text: name, names, parts: [try this.closed()] })
+    const parts = [this.takes("=") ? try this.statement() : try this.closed()]
+    for (const one of usual) parts.push(one)
+    return this.make({ is: Is.Def, line, text: name, names, parts })
   }
 }
 

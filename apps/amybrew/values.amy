@@ -4,7 +4,7 @@ import { Json, Type, copyOf } from "./json"
 import { compareVersions } from "./version"
 import { small, capitals } from "./spelling"
 import { Expression } from "./pattern"
-import { folderOf, nameOf, tidy } from "./unix"
+import { folderOf, nameOf, relativePath, tidy } from "./unix"
 
 export function symbol(name: string): Json { return { type: Type.Text, text: `:${name}`, keys: [":"] } }
 
@@ -103,6 +103,23 @@ export function replaced(text: string, pattern: string, to: string, all: bool): 
   return `${out}${rest}`
 }
 
+/// Every place that fits an expression, with its groups if it has some, as `scan` in Ruby.
+export function found(text: string, pattern: string): Json throws {
+  const expression = try Expression.of(pattern)
+  const all = Json.list()
+  let from = 0
+  while (from <= text.length) {
+    const rest = text.slice(from, text.length)
+    const places = expression.places(rest)
+    if (places.length == 0) break
+    const groups = Json.list()
+    for (let i = 1; 2 * i < places.length; i++) groups.items.push(places[2 * i] < 0 ? Json.nothing() : Json.of(rest.slice(places[2 * i], places[2 * i + 1])))
+    all.items.push(groups.items.length > 0 ? groups : Json.of(rest.slice(places[0], places[1])))
+    from += places[1] > places[0] ? places[1] : places[1] + 1
+  }
+  return all
+}
+
 function ofText(text: string, name: string, args: Json[], first: Json): Json | null throws {
   const other = said(first)
   const pattern = first.type == Type.Object && first.has(PATTERN) ? first.textAt(PATTERN) : ""
@@ -115,7 +132,7 @@ function ofText(text: string, name: string, args: Json[], first: Json): Json | n
       return at < groups.length ? Json.of(groups[at]) : Json.nothing()
     }
     case "start_with?": { const places = (try Expression.of(pattern)).places(text); return Json.bool(places.length > 0 && places[0] == 0) }
-    case "delete_prefix": return null
+    case "scan": return try found(text, pattern)
     default: return null
   }
   switch (name) {
@@ -162,6 +179,11 @@ function ofText(text: string, name: string, args: Json[], first: Json): Json | n
     case "delete": return other.length == 1 ? Json.of(text.replaceAll(other, "")) : null
     case "basename": return Json.of(args.length == 0 ? nameOf(text) : other == ".*" ? cut(nameOf(text), endingOf(text)) : cut(nameOf(text), other))
     case "dirname": case "parent": return Json.of(folderOf(text) == "" ? "." : folderOf(text))
+    case "stem": return Json.of(cut(nameOf(text), endingOf(text)))
+    case "sub_ext": return Json.of(`${cut(text, endingOf(text))}${other}`)
+    case "relative_path_from": return Json.of(relativePath(other, text))
+    case "between?": return args.length < 2 ? null : Json.bool(compareVersions(text, other) >= 0 && compareVersions(text, said(args[1])) <= 0)
+    case "exclude?": return Json.bool(!text.includes(other))
     case "extname": return Json.of(endingOf(text))
     // Of versions.
     case "major": return Json.of(partsUpTo(text, 1, "."))
@@ -224,6 +246,10 @@ function ofList(on: Json, name: string, first: Json): Json | null {
     }
     case "+": case "concat": { for (const item of on.items) some.items.push(copyOf(item)); for (const item of first.items) some.items.push(copyOf(item)); return some }
     case "<<": case "push": case "append": { for (const item of on.items) some.items.push(copyOf(item)); some.items.push(copyOf(first)); return some }
+    case "unshift": case "prepend": { some.items.push(copyOf(first)); for (const item of on.items) some.items.push(copyOf(item)); return some }
+    case "drop": { for (let i = parseInt(first.text) ?? 0; i < on.items.length; i++) some.items.push(copyOf(on.items[i])); return some }
+    case "exclude?": return Json.bool(!on.items.some(item => same(item, first)))
+    case "to_set": return copyOf(on)
     case "-": { for (const item of on.items) if (!first.items.some(other => same(other, item))) some.items.push(copyOf(item)); return some }
     case "include?": return Json.bool(on.items.some(item => same(item, first)))
     case "join": return Json.of(on.items.map(item => said(item)).join(first.type == Type.Null ? "" : said(first)))
@@ -246,10 +272,19 @@ function ofHash(on: Json, name: string, args: Json[], first: Json): Json | null 
     case "key?": case "has_key?": case "include?": return Json.bool(on.has(first.text))
     case "keys": return textList(on.keys.map(key => key))
     case "values": { const list = Json.list(); for (const item of on.items) list.items.push(copyOf(item)); return list }
+    case "dig": {
+      let one = copyOf(on)
+      for (const arg of args) {
+        const at = one.type == Type.List ? parseInt(arg.text) ?? 0 : one.place(arg.text)
+        if (at < 0 || at >= one.items.length) return Json.nothing()
+        one = copyOf(one.items[at])
+      }
+      return one
+    }
     case "empty?": return Json.bool(on.keys.length == 0)
     case "any?": return Json.bool(on.keys.length > 0)
     case "length": case "size": return Json.number(on.keys.length)
-    case "merge": { const all = copyOf(on); for (let i = 0; i < first.keys.length; i++) all.set(first.keys[i], copyOf(first.items[i])); return all }
+    case "merge": case "merge!": { const all = copyOf(on); for (let i = 0; i < first.keys.length; i++) all.set(first.keys[i], copyOf(first.items[i])); return all }
     default: return null
   }
 }

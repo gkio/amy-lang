@@ -1,0 +1,340 @@
+//! AmyBrew as the tools of a build. The formulae of Homebrew are written for compilers that brew stands in front of: it adds what a
+//! formula may use, and takes away what breaks builds elsewhere, such as `-Werror` and `-march=native`. Here this program itself stands
+//! there, under the names of the compilers. It starts in milliseconds, where brew starts Ruby for every file that is compiled.
+import { writeFile } from "fs"
+import { args } from "process"
+import { Settings } from "./settings"
+import { Json } from "./json"
+import {
+  ask, become, environment, environmentLines, folderOf, isExecutable, isFolder, makeFolders, makeLink, nameOf, ownPath, realPath, setEnvironment, startedAs, systemCount,
+} from "./unix"
+
+const COMPILERS = ["cc", "c++", "c89", "c99", "clang", "clang++", "cpp", "gcc", "g++", "ld", "llvm_clang", "llvm_clang++"]
+const OTHERS = ["make", "gmake", "gnumake", "bsdmake", "ninja", "swift", "swiftc", "mig", "pkg-config", "pkgconf", "rustc_wrapper"]
+const CLT = "/Library/Developer/CommandLineTools"
+const XCODE = "/Applications/Xcode.app/Contents/Developer"
+
+/// Libraries that macOS has, for `pkg-config`: file, name, version, folder of the headers, what else it needs, and how it is linked.
+const LIBRARIES = [
+  "bzip2|bzip2|1.0.8|||-lbz2", "expat|expat|2.7.4|||-lexpat", "libcurl|libcurl|8.7.1|||-lcurl", "libedit|libedit|3.0|/editline||-ledit", "libexslt|libexslt|0.8.20||libxml-2.0, libxslt|-lexslt",
+  "libffi|libffi|3.4-rc1|/ffi||-lffi", "libxml-2.0|libXML|2.9.13|||-lxml2", "libxslt|libxslt|1.1.35||libxml-2.0|-lxslt", "ncurses|ncurses|6.0.20150808|||-lncurses", "ncursesw|ncursesw|6.0.20150808|||-lncurses",
+  "sqlite3|SQLite|3.43.2|||-lsqlite3", "uuid|uuid|1.0|/uuid||", "zlib|zlib|1.2.12|||-lz",
+]
+
+/// The headers and libraries of macOS: those of the Command Line Tools, as with brew, if the formula does not need Xcode.
+export function sdkFor(major: i64, needsXcode: bool): string {
+  const own = `${XCODE}/Platforms/MacOSX.platform/Developer/SDKs`
+  const places = [`${CLT}/SDKs/MacOSX${major}.sdk`, `${CLT}/SDKs/MacOSX.sdk`, `${own}/MacOSX${major}.sdk`, `${own}/MacOSX.sdk`]
+  return places.find((place, i) => (i > 1 || !needsXcode) && isFolder(place)) ?? places[3]
+}
+
+/// Whether a formula says that the Command Line Tools are not enough.
+export function needsXcode(entry: Json): bool {
+  const at = entry.place("stable_dependencies")
+  return at >= 0 && entry.items[at].items.some(one => one.has(":xcode"))
+}
+
+/// Puts this program into a folder under the names of the tools.
+export function placeTools(settings: Settings, folder: string, compiler: string) throws {
+  try makeFolders(folder)
+  const me = ownPath()
+  for (const name of COMPILERS) try makeLink(me, `${folder}/${name}`)
+  for (const name of OTHERS) try makeLink(me, `${folder}/${name}`)
+  if (compiler.startsWith("gcc-")) for (const name of [compiler, compiler.replaceAll("gcc", "g++")]) try makeLink(me, `${folder}/${name}`)
+  if (isFolder(systemConfigs(settings))) return
+  try makeFolders(`${folder}/pkgconfig`)
+  for (const line of LIBRARIES) {
+    const parts = line.split("|")
+    const text = `homebrew_sdkroot=${sdkFor(settings.system, false)}\nprefix=\${homebrew_sdkroot}/usr\nlibdir=/usr/lib\nincludedir=\${prefix}/include${parts[3]}\n\nName: ${parts[1]}\nDescription: ${parts[1]} of macOS\n`
+    try writeFile(`${folder}/pkgconfig/${parts[0]}.pc`, `${text}Version: ${parts[2]}\nRequires: ${parts[4]}\nLibs: ${parts[5] == "" ? "" : `-L\${libdir} ${parts[5]}`}\nCflags: ${parts[3] == "" ? "" : "-I\${includedir}"}\n`)
+  }
+}
+
+/// What Homebrew says about the libraries of this macOS, if it is there.
+function systemConfigs(settings: Settings): string { return `${settings.repository}/Library/Homebrew/os/mac/pkgconfig/${settings.system}` }
+
+/// The variables with which these tools and the programs of a formula start. `needs` are the formulae that it is made with, and `apart`
+/// those of them that are not linked into the prefix.
+export function toolVariables(settings: Settings, tools: string, needs: string[], apart: string[], build: string, keg: string, compiler: string, symbols: bool, needsXcode: bool): string[] throws {
+  const opt = `${settings.prefix}/opt`
+  const there = (folders: string[]): string => folders.filter(folder => isFolder(folder)).join(":")
+  const all = (names: string[], end: string): string[] => names.map(name => `${opt}/${name}/${end}`)
+  const isGnu = compiler.startsWith("gcc-")
+  const path = [tools]
+  for (const name of needs) path.push(`${opt}/${name}/bin`)
+  for (const name of needs) if (name.startsWith("python@")) path.push(`${opt}/${name}/libexec/bin`)
+  for (const folder of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) path.push(folder)
+  if (isGnu) for (const name of [`gcc@${compiler.slice(4, compiler.length)}`, "gcc"]) path.push(`${opt}/${name}/bin`)
+  const libraries: string[] = []
+  if (isGnu) for (const name of [`gcc@${compiler.slice(4, compiler.length)}`, "gcc"]) libraries.push(`${opt}/${name}/lib/gcc/${compiler.slice(4, compiler.length)}`)
+  for (const name of apart) if (name != "llvm" && !name.startsWith("llvm@")) libraries.push(`${opt}/${name}/lib`)
+  const sdk = sdkFor(settings.system, needsXcode)
+  const gl = `${sdk}/System/Library/Frameworks/OpenGL.framework/Versions/Current`
+  libraries.push(`${settings.prefix}/lib`)
+  if (compiler == "llvm_clang") { libraries.push(`${sdk}/usr/lib`); libraries.push(`${opt}/llvm/lib`) }
+  libraries.push(`${gl}/Libraries`)
+  const configs = all(needs, "lib/pkgconfig")
+  for (const folder of all(needs, "share/pkgconfig")) configs.push(folder)
+  const parts = all(apart, "")
+  let clang = ""
+  if (try ask(["/usr/bin/xcrun", "--find", "clang"], mut clang) != 0) clang = "/usr/bin/clang"
+  const jobs = systemCount("hw.ncpu")
+  const cc = compiler == "" || compiler == "llvm_clang" ? "clang" : compiler
+  const cxx = cc.replaceAll("gcc", "g++").replaceAll("clang", "clang++")
+  return [
+    `AMYBREW_TOOLS=${tools}`, `AMYBREW_CLANG=${folderOf(clang.trim())}`, `PATH=${there(path)}`, `CC=${cc}`, `CXX=${cxx}`, `OBJC=${cc}`, `OBJCXX=${cxx}`, `HOMEBREW_CC=${compiler == "" ? "clang" : compiler}`,
+    `HOMEBREW_CXX=${compiler == "llvm_clang" ? "llvm_clang++" : cxx}`, `HOMEBREW_CCCFG=f${symbols ? "D" : ""}`, `HOMEBREW_OPTIMIZATION_LEVEL=${isGnu ? "O2" : "Os"}`, `MAKEFLAGS=-j${jobs}`, `HOMEBREW_MAKE_JOBS=${jobs}`,
+    `HOMEBREW_SDKROOT=${sdk}`, `HOMEBREW_MACOSX_DEPLOYMENT_TARGET=${settings.system}`, `HOMEBREW_DEVELOPER_DIR=${sdk.startsWith(CLT) ? CLT : XCODE}`, `HOMEBREW_PREFIX=${settings.prefix}`, `HOMEBREW_CELLAR=${settings.cellar}`,
+    `HOMEBREW_OPT=${opt}`, `HOMEBREW_CACHE=${settings.cache}`, `HOMEBREW_TEMP=${settings.temporary}`, `HOMEBREW_FORMULA_PREFIX=${keg}`, `HOMEBREW_FORMULA_BUILDPATH=${build}`, `HOMEBREW_DEPENDENCIES=${needs.join(",")}`,
+    `HOMEBREW_ISYSTEM_PATHS=${there([`${settings.prefix}/include`, `${gl}/Headers`])}`, `HOMEBREW_INCLUDE_PATHS=${there(all(apart, "include"))}`, `HOMEBREW_LIBRARY_PATHS=${there(libraries)}`,
+    `PKG_CONFIG_PATH=${there(configs)}`, `PKG_CONFIG_LIBDIR=${there(["/usr/lib/pkgconfig", isFolder(systemConfigs(settings)) ? systemConfigs(settings) : `${tools}/pkgconfig`])}`,
+    `CMAKE_PREFIX_PATH=${there(parts)}${there(parts) == "" ? "" : ":"}${settings.prefix}`, `CMAKE_FRAMEWORK_PATH=${there(all(needs, "Frameworks"))}`, `CMAKE_INCLUDE_PATH=${gl}/Headers`, `CMAKE_LIBRARY_PATH=${gl}/Libraries`,
+    `ACLOCAL_PATH=${there([all(apart, "share/aclocal").join(":"), `${settings.prefix}/share/aclocal`])}`, needs.some(name => name == "libtool") ? `M4=${opt}/m4/bin/m4` : "M4=",
+    `RUSTC_WRAPPER=${tools}/rustc_wrapper`, "HOMEBREW_RUSTFLAGS=-C target-cpu=apple-m1", "am_cv_func_iconv_works=yes", "ZERO_AR_DATE=1", "OPENSSL_NO_VENDOR=1", "GOTOOLCHAIN=local", "MATURIN_NO_INSTALL_RUST=1",
+    "HIDAPI_SYSTEM_HIDAPI=1", "PYZMQ_NO_BUNDLE=1", "SODIUM_INSTALL=system", "BUNDLE_FORCE_RUBY_PLATFORM=true", "BUNDLE_VERSION=system", "BUNDLE_WITHOUT=development:test", "OPAMNODEPEXTS=1", "OPAMYES=1",
+  ]
+}
+
+// ---- In place of a tool ----
+
+/// If this program was started as one of the tools, it does what that is there for, and does not return.
+export function actAsTool() throws {
+  const tools = environment("AMYBREW_TOOLS")
+  if (tools == null) return
+  const name = nameOf(startedAs())
+  const words = args()
+  const rest = (first: string[]): string[] => { const all = first.map(word => word); for (const word of words) all.push(word); return all }
+  switch (name) {
+    case "make": case "gmake": case "gnumake": case "bsdmake": case "ninja": {
+      // What these start may have its flags changed.
+      setEnvironment("HOMEBREW_CCCFG", `O${environment("HOMEBREW_CCCFG") ?? ""}`)
+      if (name != "ninja") try become(rest([elsewhere(name, tools) ?? "/usr/bin/make"]))
+      const ninja = elsewhere(name, tools)
+      if (ninja == null) throw new Error("ninja is not there. The formula has to need it.", "MAKE")
+      const jobs = environment("HOMEBREW_MAKE_JOBS")
+      try become(rest(jobs == null || (environment("MAKEFLAGS") ?? "").includes("--jobserver-auth=fifo:") ? [ninja] : [ninja, "-j", jobs]))
+    }
+    case "swift": case "swiftc": { useSdk(); try become(rest([elsewhere(name, tools) ?? `/usr/bin/${name}`])) }
+    case "mig": try become(rest(["/usr/bin/xcrun", "mig", "-cc", `${tools}/cc`]))
+    case "pkg-config": case "pkgconf": try become(rest([`${environment("HOMEBREW_OPT") ?? ""}/pkgconf/bin/pkg-config`, `--define-variable=homebrew_sdkroot=${environment("HOMEBREW_SDKROOT") ?? ""}`]))
+    case "rustc_wrapper": {
+      const all = words.map(word => word)
+      for (const word of (environment("HOMEBREW_RUSTFLAGS") ?? "").split(" ")) if (word != "") all.push(word)
+      try become(all)
+    }
+  }
+  if (!COMPILERS.some(one => one == name) && !name.startsWith("gcc-") && !name.startsWith("g++-")) return
+  const how = readCompile(name)
+  const program = [programFor(how, tools)]
+  for (const word of compilerWords(how, words)) program.push(word)
+  // Without it, Clang can build for the exact version of macOS that runs. It is set here, so that nothing else sees it.
+  if (!environmentLines().some(line => (line.split("=")[0]).endsWith("_DEPLOYMENT_TARGET") && !line.startsWith("HOMEBREW_") && !line.endsWith("="))) setEnvironment("MACOSX_DEPLOYMENT_TARGET", environment("HOMEBREW_MACOSX_DEPLOYMENT_TARGET") ?? "")
+  useSdk()
+  try become(program)
+}
+
+function useSdk() { if ((environment("SDKROOT") ?? "") == "") setEnvironment("SDKROOT", environment("HOMEBREW_SDKROOT") ?? "") }
+
+/// A program of a formula, and not this one or that of macOS.
+function elsewhere(name: string, tools: string): string | null {
+  const folders = (environment("PATH") ?? "").split(":")
+  const folder = folders.find(folder => folder != tools && !["/usr/bin", "/bin", "/usr/sbin", "/sbin"].some(one => one == folder) && isExecutable(`${folder}/${name}`))
+  return folder == null ? null : `${folder}/${name}`
+}
+
+function programFor(how: Compile, tools: string): string {
+  if (how.tool == "llvm_clang" || how.tool == "llvm_clang++") return `${environment("HOMEBREW_OPT") ?? ""}/llvm/bin/${how.tool.slice(5, how.tool.length)}`
+  if (how.tool.startsWith("g")) return elsewhere(how.tool, tools) ?? `/usr/bin/${how.tool}`
+  // Apple's programs in /usr/bin only look for these, for longer than this program runs.
+  const own = `${environment("AMYBREW_CLANG") ?? "/usr/bin"}/${how.tool}`
+  return isExecutable(own) ? own : `/usr/bin/${how.tool}`
+}
+
+// ---- The words for a compiler ----
+
+export enum Mode { Preprocessor, Linker, C, Cxx, OnlyPreprocess, LinkC, LinkCxx }
+
+/// How a compiler was started, and in which build.
+export struct Compile {
+  name: string
+  tool: string
+  /// A letter for each thing that the formula wants, such as `O` for "my flags may be changed".
+  wants: string = "O"
+  level: string = "Os"
+  sdk: string = ""
+  prefix: string = ""
+  keg: string = ""
+  build: string = ""
+  needs: string[]
+  system: string[]
+  headers: string[]
+  libraries: string[]
+  configures: bool = false
+
+  has(letter: string): bool { return this.wants.includes(letter) }
+}
+
+function readCompile(name: string): Compile {
+  const list = (key: string, sign: string): string[] => (environment(key) ?? "").split(sign).filter(one => one != "")
+  const isCxx = name.includes("++")
+  return {
+    name, tool: name == "ld" || name == "cpp" ? name.clone() : environment(isCxx ? "HOMEBREW_CXX" : "HOMEBREW_CC") ?? (isCxx ? "clang++" : "clang"),
+    wants: environment("HOMEBREW_CCCFG") ?? "", level: environment("HOMEBREW_OPTIMIZATION_LEVEL") ?? "Os", sdk: environment("HOMEBREW_SDKROOT") ?? "", prefix: environment("HOMEBREW_PREFIX") ?? "",
+    keg: environment("HOMEBREW_FORMULA_PREFIX") ?? "", build: environment("HOMEBREW_FORMULA_BUILDPATH") ?? "", needs: list("HOMEBREW_DEPENDENCIES", ","), system: list("HOMEBREW_ISYSTEM_PATHS", ":"),
+    // Scripts that Autoconf has made export it.
+    headers: list("HOMEBREW_INCLUDE_PATHS", ":"), libraries: list("HOMEBREW_LIBRARY_PATHS", ":"), configures: environment("as_nl") != null,
+  }
+}
+
+function follows(words: string[], first: string, second: string): bool {
+  for (let i = 0; i + 1 < words.length; i++) if (words[i] == first && words[i + 1] == second) return true
+  return false
+}
+
+function modeOf(name: string, words: string[]): Mode {
+  const has = (word: string): bool => words.some(one => one == word)
+  if (name == "cpp") return Mode.Preprocessor
+  if (name == "ld") return Mode.Linker
+  if (has("-c")) return name.includes("++") ? Mode.Cxx : Mode.C
+  if (has("-xc++-header") || follows(words, "-x", "c++-header")) return Mode.Cxx
+  if (has("-E")) return Mode.OnlyPreprocess
+  return name.includes("++") ? Mode.LinkCxx : Mode.LinkC
+}
+
+/// The words that the compiler itself gets, for those that it was started with.
+export function compilerWords(how: Compile, given: string[]): string[] {
+  // Some programs ask for the version this way, and more words would let it link.
+  if (given.length == 1 && given[0] == "-v") return ["-v"]
+  const end = given.indexOf("--") ?? given.length
+  const words = given.filter((word, i) => i < end)
+  const mode = modeOf(how.name, words)
+  const changes = how.has("O")
+  const all: string[] = []
+  const isLinking = mode == Mode.LinkC || mode == Mode.LinkCxx
+  if (mode == Mode.Linker) extend(all, linkerWords(how, words, false))
+  if ((isLinking || mode == Mode.C || mode == Mode.Cxx) && (changes || how.configures)) {
+    if (!how.configures) all.push("-w")
+    all.push(`-${how.level}`)
+    if (how.name == "c89" || how.name == "c99") all.push(`-std=${how.name}`)
+    if (how.has("D")) all.push("-g")
+  }
+  if (mode == Mode.Cxx || mode == Mode.LinkCxx) { if (how.has("x")) all.push("-std=c++11"); if (how.has("g")) all.push("-stdlib=libc++") }
+  if (!changes || mode == Mode.Linker || how.configures) extend(all, words)
+  else extend(all, cleaned(how, words))
+  if (how.sdk != "") extend(all, how.tool == "ld" ? ["-syslibroot", how.sdk] : [`-isysroot${how.sdk}`, `--sysroot=${how.sdk}`])
+  if (mode != Mode.Linker) {
+    for (const path of how.system) all.push(`-isystem${path}`)
+    for (const path of how.headers) all.push(`-I${path}`)
+    if (how.build != "" && !how.has("D")) all.push(`-ffile-prefix-map=${how.build}=.`)
+    if (how.has("b")) all.push("-mbranch-protection=standard")
+  }
+  if (isLinking) extend(all, linkerWords(how, words, true))
+  for (let i = end; i < given.length; i++) all.push(given[i].clone())
+  return all
+}
+
+function extend(all: string[], more: string[]) { for (const word of more) all.push(word) }
+
+/// What is for the linker, through the compiler or not.
+function linkerWords(how: Compile, words: string[], through: bool): string[] {
+  const all = how.libraries.map(path => `-L${path}`)
+  all.push(through ? "-Wl,-headerpad_max_install_names" : "-headerpad_max_install_names")
+  const forLinker: string[] = []
+  for (const word of words) if (word.startsWith("-Wl,")) for (const part of word.slice(4, word.length).split(",")) forLinker.push(part)
+  const usesOwn = !through || words.filter(word => word.startsWith("-fuse-ld=")).every(word => word.endsWith("=ld") || word.endsWith("/usr/bin/ld"))
+  // Without it, programs that look up functions only when they run can crash.
+  if (how.has("f") && usesOwn && (follows(words, "-undefined", "dynamic_lookup") || follows(forLinker, "-undefined", "dynamic_lookup") || words.some(word => word == "-undefineddynamic_lookup"))) all.push(through ? "-Wl,-no_fixup_chains" : "-no_fixup_chains")
+  if (!how.configures && !how.has("D") && how.build != "") { if (through) all.push(`-Wl,-oso_prefix,${how.build}`); else { all.push("-oso_prefix"); all.push(how.build.clone()) } }
+  return all
+}
+
+// Only GCC knows them.
+const FOR_GCC = [
+  "-fopenmp", "-lgomp", "-mno-fused-madd", "-fforce-addr", "-fno-defer-pop", "-mno-dynamic-no-pic", "-fearly-inlining", "-fno-delete-null-pointer-checks", "-fcaller-saves", "-fthread-jumps",
+  "-fno-reorder-blocks", "-fcse-skip-blocks", "-frerun-cse-after-loop", "-frerun-loop-opt", "-fcse-follow-jumps", "-fno-regmove", "-fno-for-scope", "-fno-tree-pre", "-fno-tree-dominator-opts", "-fuse-linker-plugin", "-frounding-math",
+  "-finline-functions-called-once", "-fno-inline-functions-called-once", "-fcheck-new", "-fno-check-new",
+]
+const UNWANTED = ["-g", "-O", "-fast", "-no-cpp-precomp", "-pedantic", "-pedantic-errors", "-Wno-long-double", "-Wno-unused-but-set-variable", "-m32", "-m64"]
+
+/// Without what a formula of Homebrew must not say: how fast the code is, for which processor, and where things are that it does not need.
+function cleaned(how: Compile, words: string[]): string[] {
+  const all: string[] = []
+  const isClang = how.tool.includes("clang")
+  const own = ownFolders(how)
+  const libraries: string[] = []
+  for (const path of how.libraries) { const real = canonical(path); if (!isNeeded(how, real, own)) libraries.push(real) }
+  libraries.push(canonical(`${how.sdk}/usr/lib`))
+  const headers = how.system.map(path => canonical(path))
+  for (const path of how.headers) headers.push(canonical(path))
+  const next = (i: i64): string => i + 1 < words.length ? words[i + 1].clone() : ""
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]
+    const isShort = word.length == 3
+    if (word == "-arch") { if (how.has("K")) { all.push("-arch"); all.push(next(i)) } i += 1; continue }
+    if ((word == "-m32" || word == "-m64") && how.has("K")) { all.push(word); continue }
+    if (UNWANTED.some(one => one == word) || isShort && (word.startsWith("-O") && "0123456789sz".includes(word.slice(2, 3)) || word.startsWith("-g") && "0123456789".includes(word.slice(2, 3)))) continue
+    if (["-gstabs", "-ggdb", "-mtune=", "-mcpu=", "-Wl,-z,defs"].some(start => word.startsWith(start))) continue
+    if (word.startsWith("-march=")) { if (how.has("d")) all.push(word); continue }
+    if (FOR_GCC.some(one => one == word) || word.startsWith("-finline-limit")) { if (!isClang) all.push(word); continue }
+    if (word == "-Xpreprocessor" || word == "-Xclang" || word.startsWith("-Xarch_")) { all.push(word); if (i + 1 < words.length) all.push(next(i)); i += 1; continue }
+    if (word == "--fast-math") { all.push(isClang ? "-ffast-math" : word); continue }
+    if (["-Wa,", "-Wl,", "-Wp,", "-Wno-"].some(start => word.startsWith(start)) || word == "-Werror=implicit-function-declaration") { all.push(word); continue }
+    if (word.startsWith("-W")) continue
+    if (word == "-macosx_version_min" || word == "-dylib_install_name") { all.push(`-Wl,${word},${next(i)}`); i += 1; continue }
+    if (word == "-multiply_definedsuppress") { all.push("-Wl,-multiply_defined,suppress"); continue }
+    if (word == "-undefineddynamic_lookup") { all.push("-Wl,-undefined,dynamic_lookup"); continue }
+    if (word == "-dylib") { all.push("-Wl,-dylib"); continue }
+    if (word.startsWith("-isysroot") || word.startsWith("--sysroot")) {
+      // Which macOS it is for is decided here. Something for another system stays.
+      let sdk = word.slice(9, word.length)
+      if (sdk.startsWith("=")) sdk = sdk.slice(1, sdk.length)
+      if (sdk == "") { sdk = next(i); i += 1 }
+      if (sdk != "" && !sdk.includes("OSX") && !sdk.includes("osx")) all.push(`-isysroot${sdk}`)
+      continue
+    }
+    if (word.startsWith("-I") || word.startsWith("-L")) {
+      const isHeader = word.startsWith("-I")
+      let path = word.slice(2, word.length)
+      if (path == "") { path = next(i); i += 1 }
+      const real = canonical(path)
+      if (path == "" || !isAllowed(how, real, own) || (isHeader ? headers.some(one => one == real) : libraries.some(one => one == real))) continue
+      if (isHeader) headers.push(real); else libraries.push(real)
+      all.push(`${isHeader ? "-I" : "-L"}${path}`)
+      continue
+    }
+    all.push(word)
+  }
+  return all
+}
+
+/// `opt` and the Cellar, where they really are.
+function ownFolders(how: Compile): string[] { return ["opt", "Cellar"].map(name => `${canonical(`${how.prefix}/${name}`)}/`) }
+
+/// Whether a folder belongs to a formula that this one is made with.
+function isNeeded(how: Compile, path: string, own: string[]): bool {
+  for (const folder of own) if (path.startsWith(folder)) { const name = path.slice(folder.length, path.length).split("/")[0]; return how.needs.some(need => need == name) }
+  return false
+}
+
+function isAllowed(how: Compile, path: string, own: string[]): bool {
+  const inside = (folder: string): bool => folder != "" && (path == folder || path.startsWith(`${folder}/`))
+  if (how.keg != "" && inside(canonical(how.keg))) return true
+  if (own.some(folder => path.startsWith(folder))) return isNeeded(how, path, own)
+  if (how.build != "" && inside(canonical(how.build)) || inside(canonical(how.prefix))) return true
+  // Other package managers.
+  return !["/opt/local", "/opt/X11", "/sw", "/usr/X11", "/opt/boxen/homebrew"].some(folder => path.startsWith(folder)) && (how.prefix == "/usr/local" || !path.startsWith("/usr/local"))
+}
+
+/// Where a path really is, also if its last parts are not there yet.
+function canonical(path: string): string {
+  let folder = path.clone()
+  let rest = ""
+  while (folder != "" && folder != "/") {
+    const real = realPath(folder)
+    if (real != null) return `${real}${rest}`
+    if (!folder.includes("/")) return path.clone()
+    rest = `/${nameOf(folder)}${rest}`
+    folder = folderOf(folder)
+  }
+  return path.clone()
+}

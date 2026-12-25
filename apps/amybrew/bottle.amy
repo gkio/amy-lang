@@ -38,7 +38,7 @@ export function fitsHere(settings: Settings, entry: Json): bool { return ["", ":
 
 /// Whether a formula has to be made here, as its tap has no bottle for this Mac.
 export function isMade(settings: Settings, entry: Json): bool {
-  return entry.has("tap") && !(entry.has("bottle_checksum") && entry.has("bottle_root_url") && fitsHere(settings, entry))
+  return entry.isTrue("made") || entry.has("tap") && !(entry.has("bottle_checksum") && entry.has("bottle_root_url") && fitsHere(settings, entry))
 }
 
 export function bottleOf(settings: Settings, own formula: Formula, own needs: string[], asked: bool): Bottle throws {

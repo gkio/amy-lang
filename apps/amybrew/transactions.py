@@ -125,6 +125,16 @@ CASES = {
 if PREFIX.startswith("/private/tmp/") is False:
     CASES |= {
         "tap, make a formula": ([], ["install charmbracelet/tap/gum", "list --versions", "tap", "trust", "info charmbracelet/tap/gum", "untap charmbracelet/tap", "uninstall gum", "untap charmbracelet/tap", "trust"]),
+        "source, plain": ([], ["install -s tree", "install -s tree", "reinstall -s tree", "list --versions", "info tree", "uninstall tree"]),
+        "source, patched": ([], ["install --build-from-source lua"]),
+        "source, newest": ([], ["install --HEAD sl", "list --versions", "outdated --fetch-HEAD", "upgrade --fetch-HEAD sl", "info sl", "uninstall sl", "install --HEAD lua"]),
+        "source, by cmake": ([], ["install -s argtable3"]),
+        "source, by go": ([], ["install -s ahoy"]),
+        "source, by autoconf": ([], ["install -s cmatrix"]),
+        "source, by swift": ([], ["install -s macos-trash"]),
+        "source, scripts": ([], ["install -s httpstat"]),
+        "source, for a bottle": ([], ["install --build-bottle tree", "postinstall tree", "uninstall tree"]),
+        "source, for a debugger": ([], ["install -s --debug-symbols tree"]),
         "tap, several formulae": (["tap charmbracelet/tap", "trust charmbracelet/tap"], ["install skate charmbracelet/tap/sequin melt", "outdated", "reinstall skate", "uninstall melt sequin skate"]),
         }
 if PREFIX == "/opt/homebrew":
@@ -145,6 +155,13 @@ if PREFIX == "/opt/homebrew":
         "system, kernel extensions": ([], ["install --cask prolific-pl2303 radio-silence", "uninstall --cask prolific-pl2303 radio-silence"]),
         "system, packages by name": ([], ["install --cask jgrasp trezor-bridge-app", "uninstall --cask jgrasp trezor-bridge-app"]),
         "tap, dependencies": (["tap charmbracelet/tap", "trust charmbracelet/tap"], ["install --dry-run charmbracelet/tap/vhs", "deps charmbracelet/tap/vhs"]),
+        # What these are made with only works there.
+        "source, by cargo": ([], ["install -s pfetch-rs"]),
+        "source, by pip": ([], ["install -s ydiff"]),
+        "source, by npm": ([], ["install -s semver"]),
+        "source, by meson": ([], ["install -s tllist"]),
+        "source, by zig": ([], ["install -s minizign"]),
+        "source, java": ([], ["install -s ditaa"]),
         "many, install": ([], ["install neovim"]),
         "many, uninstall": (["install neovim"], ["uninstall neovim"]),
         "many, upgrade": (["install neovim", "OLD neovim 0.9", "OLD libuv 1.1", "OLD gettext 0.20"], ["upgrade --dry-run", "upgrade"]),
@@ -158,7 +175,10 @@ if PREFIX == "/opt/homebrew":
 
 
 # What brew leaves differently for no reason that anybody could miss: an empty folder, and a second name that it forgets.
-ALLOWED = {("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3")}
+ALLOWED = {("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3"),
+    # These say when they were made, or are different every time.
+    ("source, by swift", "/prefix/Cellar/macos-trash/3.1.0/bin/trash"),
+    ("source, for a debugger", "/prefix/Cellar/tree/2.3.2/bin/tree"), ("source, for a debugger", "/prefix/Cellar/tree/2.3.2/bin/tree.dSYM/Contents/Resources/DWARF/tree")}
 
 # Formulae and casks are told apart here, each with its own headings.
 TOLD_APART = {"upgrade formulae and casks", "bundle, something is not there"}
@@ -407,7 +427,12 @@ def told(text):
     # Git packs a repository a little differently each time.
     text = re.sub(r"(apped [^\n]*files, )[\d.]+KB", r"\1", text)
     text = re.sub(r" +\d+\.\d+ s\n", " some time\n", text)
+    text = re.sub(r"[\d.]+KB, built in [^\n]*", "built in a moment", text)
     text = re.sub(r"built in [^\n]*", "built in a moment", text)
+    text = re.sub(r"(Uninstalling [^\n]*files, )[\d.]+KB", r"\1", text)
+    # Brew says that it does not support what it then does, and which patches it takes. It keeps a second folder without the source.
+    text = re.sub(r"Warning: building from source is not supported\.\n(You're on your own[^\n]*\n)?|✔︎ API Source [^\n]*\n|==> Patching\n|==> Applying [^\n]*\n", "", text)
+    text = re.sub(r"==> Temporary files retained at:\n[^\n]*/s-\w+\n", "", text)
     # What nobody needs any more in the cache is there only for the first of the two.
     text = re.sub(rf"(Would remove: |Removing: ){CACHE}/[^\n]*\n", "", text).replace("Would `brew cleanup`:\nRun", "Run")
     # Only said by the first of the two, as the second one finds them in the cache.

@@ -1,0 +1,165 @@
+//! What brew's formulae know about programs in Python, Java, Perl and Node: a place of their own for Python packages, the Java that fits, and
+//! the first line of a script.
+import { exists, readFile, readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Json, parseJson } from "./json"
+import { said } from "./values"
+import { Site, files, linkInto, program, setVariable, variable, whole } from "./hands"
+import { compareVersions } from "./version"
+import { Kind, entryAt, isFolder, linkTarget, makeFolders, makeLink, nameOf, realPath, removeFile, targetAt } from "./unix"
+
+function trouble(text: string): Error { return new Error(text, "MAKE") }
+
+/// Runs a program and throws if it fails.
+function must(settings: Settings, mut site: Site, words: string[]) throws {
+  let text = ""
+  const status = try program(settings, mut site, words, [], false, mut text)
+  if (status != 0) throw trouble(`${words.join(" ")} ended with ${status}:\n${text}`)
+}
+
+/// `3.13` of a Python.
+export function pythonVersion(settings: Settings, mut site: Site, python: string): string throws {
+  // Its name often says it.
+  const name = nameOf(python)
+  if (name.startsWith("python3.")) return name.slice(6, name.length)
+  let text = ""
+  if (try program(settings, mut site, [python, "--version"], [], true, mut text) != 0) throw trouble(`${python} does not say its version`)
+  const parts = text.trim().replaceAll("Python ", "").split(".")
+  if (parts.length < 2) throw trouble(`${python} does not say its version`)
+  return `${parts[0]}.${parts[1]}`
+}
+
+export function sitePackages(settings: Settings, mut site: Site, python: string): string throws {
+  return python == "pypy" || python == "pypy3" ? "site-packages" : `lib/python${try pythonVersion(settings, mut site, python)}/site-packages`
+}
+
+export function pipWords(prefix: string, isolated: bool): string[] {
+  const all = ["--verbose", "--no-deps", "--no-binary=:all:", "--ignore-installed", "--no-compile", "--uploaded-prior-to=P1D"]
+  if (prefix != "") all.push(`--prefix=${prefix}`)
+  if (!isolated) all.push("--no-build-isolation")
+  return all
+}
+
+/// Makes a place for Python packages in `root`. It can use what the formulae in `needs` and theirs bring for this Python.
+export function makePlace(settings: Settings, mut site: Site, root: string, python: string, needs: string[], usesOthers: bool) throws {
+  if (exists(`${root}/bin/python`)) return
+  const words = [python, "-m", "venv"]
+  if (usesOthers) words.push("--system-site-packages")
+  words.push("--without-pip")
+  words.push(root)
+  try must(settings, mut site, words)
+  // Links into the keg of Python would break with its next version.
+  const steady = (path: string): string => {
+    if (!path.startsWith(`${settings.cellar}/python`)) return path
+    const parts = path.slice(settings.cellar.length + 1, path.length).split("/")
+    return parts.length < 2 ? path : `${settings.prefix}/opt/${parts[0]}/${parts.filter((part, i) => i > 1).join("/")}`
+  }
+  for (const file of files(site, `${root}/bin/*`)) {
+    const target = linkTarget(file)
+    if (target == null || !target.startsWith(settings.cellar)) continue
+    try removeFile(file)
+    try makeLink(steady(realPath(target) ?? target), file)
+  }
+  const lib = try sitePackages(settings, mut site, python)
+  const settled = `${root}/pyvenv.cfg`
+  if (targetAt(settled).kind == Kind.File) {
+    const lines = (try readFile(settled)).split("\n").map(line => { const at = line.indexOf(" = "); return at == null ? line : `${line.slice(0, at + 3)}${steady(line.slice(at + 3, line.length))}` })
+    try writeFile(settled, lines.join("\n"))
+  }
+  if (entryAt(`${root}/lib64`).kind == Kind.None) try makeLink("lib", `${root}/lib64`)
+  for (const file of files(site, `${root}/bin/[Aa]ctivate*`)) try removeFile(file)
+  const all: string[] = []
+  for (const need of needs) {
+    if (!all.some(one => one == need)) all.push(need.clone())
+    const paper = `${settings.prefix}/opt/${need}/INSTALL_RECEIPT.json`
+    if (!exists(paper)) continue
+    const receipt = try parseJson(try readFile(paper))
+    const at = receipt.place("runtime_dependencies")
+    if (at >= 0) for (const one of receipt.items[at].items) { const name = nameOf(one.textAt("full_name")); if (!all.some(other => other == name)) all.push(name) }
+  }
+  let lines = ""
+  for (const name of all) if (!name.startsWith("python") && isFolder(`${settings.prefix}/opt/${name}/${lib}`)) lines += `import site; site.addsitedir('${settings.prefix}/opt/${name}/${lib}')\n`
+  if (lines != "") { try makeFolders(`${root}/${lib}`); try writeFile(`${root}/${lib}/homebrew_deps.pth`, lines) }
+}
+
+/// Installs packages from folders or files into such a place.
+export function pipInstall(settings: Settings, mut site: Site, root: string, python: string, targets: string[], isolated: bool) throws {
+  for (const target of targets) {
+    const before = site.folder.clone()
+    // A package that is ready lies in its folder as it was loaded.
+    const wheel = isFolder(target) ? files(site, `${target}/*.whl`) : []
+    const words = [python, "-m", "pip", `--python=${root}/bin/python`, "install"]
+    for (const word of pipWords("", isolated)) words.push(word)
+    words.push(wheel.length > 0 ? wheel[0].clone() : target.clone())
+    if (isFolder(target)) site.folder = target.clone()
+    let failed: Error | null = null
+    try { must(settings, mut site, words) } catch (e) { failed = e }
+    site.folder = before
+    if (failed != null) throw failed
+  }
+}
+
+/// The programs and pages in such a place, so that it can be told which are new.
+export function programsIn(site: Site, root: string): string[] {
+  const all = files(site, `${root}/bin/*`)
+  for (const page of files(site, `${root}/share/man/man*/*`)) all.push(page)
+  return all
+}
+
+/// Links the programs that came since `before` into `bin`, and with `pages` also their manual.
+export function linkNew(settings: Settings, site: Site, root: string, before: string[], pages: bool) throws {
+  for (const path of programsIn(site, root)) {
+    if (before.some(one => one == path)) continue
+    const parts = path.split("/")
+    const folder = parts[parts.length - 2]
+    if (folder == "bin") try linkInto(settings, site, path, `${site.place.keg}/bin`, "")
+    else if (pages) try linkInto(settings, site, path, `${site.place.keg}/share/man/${folder}`, "")
+  }
+}
+
+/// The home of the Java that fits `21` or `11+`, or the newest one for "". "" if there is none.
+export function javaHome(settings: Settings, wanted: string): string {
+  const names = ["openjdk"]
+  try { for (const one of readFolder(`${settings.prefix}/opt`)) if (one.name.startsWith("openjdk@")) names.push(one.name.clone()) } catch (e) { }
+  const least = parseInt(wanted.replaceAll("+", "")) ?? 0
+  for (const name of names) {
+    const keg = realPath(`${settings.prefix}/opt/${name}`)
+    if (keg == null) continue
+    const major = parseInt(nameOf(keg).split(".")[0]) ?? 0
+    if (least == 0 || major == least || major > least && wanted.endsWith("+")) return `${settings.prefix}/opt/${name}/libexec/openjdk.jdk/Contents/Home`
+  }
+  return ""
+}
+
+/// The text with another program in its first line if that is one for `word`, such as `python` or `perl`. `null` if it is not.
+export function withProgram(text: string, word: string, path: string): string | null {
+  if (!text.startsWith("#!")) return null
+  const end = text.indexOf("\n") ?? text.length
+  let line = text.slice(2, end)
+  if (line.startsWith(" ")) line = line.slice(1, line.length)
+  if (line.startsWith("/usr/bin/")) line = line.slice(9, line.length)
+  if (line.startsWith("env ")) line = line.slice(4, line.length)
+  const name = line.split(" ")[0]
+  if (!name.startsWith(word) || !name.slice(word.length, name.length).split(".").every(part => part == "" || parseInt(part) != null)) return null
+  return `#!${path}${line.slice(name.length, line.length)}${text.slice(end, text.length)}`
+}
+
+/// What a variable of a Makefile is, and the text with another value for it, or without it.
+export function makeVariable(text: string, name: string, value: string | null): [string | null, string] {
+  const lines = text.split("\n")
+  const out: string[] = []
+  let old: string | null = null
+  for (let i = 0; i < lines.length; i++) {
+    let rest = lines[i].startsWith(name) ? lines[i].slice(name.length, lines[i].length).trim() : ""
+    if (rest.length > 1 && ["\\", "?", "+", ":", "!"].some(sign => rest.startsWith(sign))) rest = rest.slice(1, rest.length)
+    if (!rest.startsWith("=")) { out.push(lines[i].clone()); continue }
+    let whole = rest.slice(1, rest.length).trim()
+    while (lines[i].endsWith("\\") && i + 1 < lines.length) { i += 1; whole += `\n${lines[i]}` }
+    if (old == null) old = whole.clone()
+    if (value != null) out.push(`${name}=${value}`)
+  }
+  return [old, out.join("\n")]
+}
+
+/// The newest of some versions last.
+export function sortedByVersion(own list: string[]): string[] { list.sort((a, b) => compareVersions(a, b)); return list }

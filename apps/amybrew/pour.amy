@@ -9,7 +9,7 @@ import { Job, Wishes, thereOf } from "./plan"
 import { View, timesText } from "./view"
 import { timed } from "./look"
 import { unpack, prepare } from "./bottle"
-import { make, openSources } from "./make"
+import { buildFolder, make, openSources } from "./make"
 import { copyOfDownload, fetch } from "./fetch"
 import { Advice, adviceOf, adviceText } from "./advice"
 import { placeSettings, finish } from "./steps"
@@ -17,14 +17,14 @@ import { oldDownloads, drop } from "./cached"
 import { brewVersion } from "./taps"
 import { Order } from "./order"
 import { receipt, LINKED } from "./cellar"
-import { comparePackages, isHead } from "./version"
+import { comparePackages, isHead, versionOf } from "./version"
 import {
   Action, FOLDERS, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, Part, putBack, BUSY,
 } from "./keg"
 import { cleanWork, forget, remember, workFolder } from "./work"
 import {
   Kind, entryAt, targetAt, environment, isLink, makeFolders, folderOf, removeEmptyFolder, removeFile, renamePath, setInterruptible, setMode,
-  unixTime, wait, readFirstLine, isTerminal,
+  unixTime, wait, readFirstLine, isTerminal, removeAll, moveTo, newFolder, run,
 } from "./unix"
 
 /// Does what was planned. `first` is said before the plan.
@@ -64,18 +64,20 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
   let answer: Answer = {}
   // How long each of them takes. All are unpacked at the same time, and only what is waited for counts.
   const times = jobs.map(job => 0)
+  // When the source of what is made here was written.
+  const sources = jobs.map(job => 0)
   const ready = [now(), 0]
   try {
-    makeReady(settings, packages, order, work, times)
+    makeReady(settings, packages, order, work, times, sources, wishes)
     ready[1] = now()
     if (!settings.terminal) {
       if (!wishes.forCask) printError(`==> Fetching downloads for: ${sentence(view.wanted(order))}`)
-      for (const job of jobs) printError(`✔︎ ${job.bottle.made ? "Formula" : "Bottle"} ${job.bottle.formula.name} (${job.bottle.formula.version})`)
+      for (const job of jobs) printError(`✔︎ ${job.bottle.made ? "Formula" : "Bottle"} ${job.bottle.formula.name} (${job.bottle.made ? versionOf(job.bottle.formula.version) : job.bottle.formula.version})`)
       if (first != "") writeOutput(first)
       if (!wishes.forCask && (more || order.verb == "upgrade" && order.names.length == 0)) writeOutput(view.asText(order))
     }
     setInterruptible(false)
-    answer = putAll(settings, packages, order, work, wishes.forCask, times)
+    answer = putAll(settings, packages, order, work, wishes, times, sources)
   } catch (e) {
     cleanWork(work)
     throw e
@@ -105,10 +107,10 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
 }
 
 /// Unpacks everything at the same time, and makes sure that all of it can go to its place.
-function makeReady(settings: Settings, packages: Packages, order: Order, work: string, times: i64[]) throws {
+function makeReady(settings: Settings, packages: Packages, order: Order, work: string, times: i64[], sources: i64[], wishes: Wishes) throws {
   const running: i64[] = []
   for (const job of order.jobs) running.push(job.bottle.made ? -1 : try unpack(settings, job.bottle, work))
-  for (const job of order.jobs) if (job.bottle.made) try openSources(settings, job.bottle, work)
+  for (let i = 0; i < order.jobs.length; i++) if (order.jobs[i].bottle.made) sources[i] = try openSources(settings, order.jobs[i].bottle, work, wishes.tracks && isOwn(order.jobs[i]))
   const broken: string[] = []
   for (let i = 0; i < running.length; i++) {
     const began = now()
@@ -163,7 +165,10 @@ function inUse(settings: Settings, job: Job): string {
   return linked == "" ? "" : `${settings.cellar}/${name}/${linked}`
 }
 
-function putAll(settings: Settings, packages: Packages, order: Order, work: string, forCask: bool, times: i64[]): Answer throws {
+/// Whether the user has asked for this formula, and not for one that needs it.
+function isOwn(job: Job): bool { return job.owner == job.bottle.formula.name }
+
+function putAll(settings: Settings, packages: Packages, order: Order, work: string, wishes: Wishes, times: i64[], sources: i64[]): Answer throws {
   let answer: Answer = {}
   const quiet = settings.terminal
   try makeFixedFolders(settings)
@@ -180,15 +185,16 @@ function putAll(settings: Settings, packages: Packages, order: Order, work: stri
       }
       if (name != job.owner) try writeOutput(arrow(`${job.old == "" ? "Installing" : "Upgrading"} ${job.owner} dependency: ${name} (${job.old == "" ? "" : `${job.old} -> `}${version})`))
       else if (order.verb == "reinstall") try writeOutput(arrow(`Reinstalling ${name} `))
-      else if (others.length > 0 || forCask || job.bottle.formula.entry.has("tap")) try writeOutput(arrow(`Installing ${name}${job.bottle.formula.entry.has("tap") ? ` from ${job.bottle.formula.entry.textAt("tap")}` : ""}`))
+      else if (others.length > 0 || wishes.forCask || job.bottle.formula.entry.has("tap")) try writeOutput(arrow(`Installing ${name}${job.bottle.formula.entry.has("tap") ? ` from ${job.bottle.formula.entry.textAt("tap")}` : ""}`))
       if (!job.bottle.made) try writeOutput(arrow(`Pouring ${job.bottle.file.name}`))
     }
     const began = now()
-    if (job.bottle.made) answer.errors += try makeInPlace(settings, packages, job, work)
+    if (job.bottle.made) answer.errors += try makeInPlace(settings, packages, job, work, sources[i], wishes)
     else try putInPlace(settings, job, work)
     const took = job.bottle.made ? `, built in ${inWords((now() - began) / 1000000000)}` : ""
     if (job.apart && !quiet) try writeOutput(skipped("link", "link", name))
-    if (job.unfinished) { if (!quiet) try writeOutput(skipped("post_install", "postinstall", name)) }
+    if (wishes.forBottle && isOwn(job)) { if (!quiet) try writeOutput(skipped("post_install", "postinstall", name).replaceAll("Skipping 'post_install' on request", "Not running 'post_install' as we're building a bottle")) }
+    else if (job.unfinished) { if (!quiet) try writeOutput(skipped("post_install", "postinstall", name)) }
     else try {
       const said = lastSteps(settings, job.bottle.formula.name, job)
       if (said != "") answer.errors += said
@@ -257,7 +263,7 @@ function inWords(seconds: i64): string {
 }
 
 /// Makes a formula that has no bottle. That has to be done where it stays, so that an old keg of the same version goes aside first.
-function makeInPlace(settings: Settings, packages: Packages, job: Job, work: string): string throws {
+function makeInPlace(settings: Settings, packages: Packages, job: Job, work: string, newest: i64, wishes: Wishes): string throws {
   const name = job.bottle.formula.name
   const keg = `${settings.cellar}/${name}/${job.bottle.formula.version}`
   const before = inUse(settings, job)
@@ -270,12 +276,25 @@ function makeInPlace(settings: Settings, packages: Packages, job: Job, work: str
     if (before != "") try unlinkFiles(settings, before, try partsOf(before))
     try renamePath(keg, `${own}/before`)
   }
+  const stays = isOwn(job) && (wishes.keeps || wishes.symbols || wishes.shell)
+  // It is not made in the prefix, as that can be a Git repository, whose commit some programs would then take for their own.
+  let base = try newFolder(`${settings.temporary}/${name}`)
+  let build = `${base}/${name}-${job.bottle.formula.version}`
+  if (isOwn(job) && wishes.symbols) {
+    // A debugger looks for the source where it was.
+    removeEmptyFolder(base)
+    base = `${settings.cache}/Sources/${name}`
+    build = base.clone()
+    if (entryAt(build).kind != Kind.None) try removeAll(build)
+    try makeFolders(folderOf(build))
+  }
+  if (try run(["/bin/mv", buildFolder(work, name), build]) != 0) throw new Error(`${build} could not be made`, "MAKE")
   let said = ""
   let step = "made"
   try {
     // This can take long, and the next AmyBrew puts everything back if somebody stops it.
     setInterruptible(true)
-    said = make(settings, packages, job.bottle, work, unixTime())
+    said = make(settings, packages, job.bottle, build, `${own}/tools`, newest, unixTime(), isOwn(job) ? { shell: wishes.shell, symbols: wishes.symbols, compiler: wishes.compiler, forBottle: wishes.forBottle, tracks: wishes.tracks } : {})
     setInterruptible(false)
     writeServices(job, keg)
     step = "linked"
@@ -285,12 +304,18 @@ function makeInPlace(settings: Settings, packages: Packages, job: Job, work: str
     setInterruptible(false)
     try putBack(settings, was, own)
     try forget(own)
+    if (stays) printError(`Its source is still in ${build}`); else cleanUp(base)
     throw new Error(`${name} could not be ${step}, and everything is as before: ${e.message}`, "MAKE")
   }
   forgetLibraries(settings, keg)
   try forget(own)
+  if (stays) try writeOutput(`${arrow(wishes.symbols ? "Source files for debugging available at:" : "Temporary files retained at:")}${base}\n`)
+  else cleanUp(base)
   return said
 }
+
+/// What was only needed to make something. macOS deletes it later if it cannot be deleted now.
+function cleanUp(folder: string) { try { removeAll(folder) } catch (e) { } }
 
 /// Gives a keg that is in its place the names in `opt`, and links its files.
 function linkUp(settings: Settings, job: Job, was: Before, keg: string, parts: Part[]) throws {
@@ -320,8 +345,12 @@ function removeOld(settings: Settings, order: Order, work: string, mut text: str
     const name = job.bottle.formula.name
     if (job.owner != name || isLink(`${settings.prefix}/var/homebrew/pinned/${name}`)) continue
     const there = thereOf(settings, name)
+    const own = job.bottle.formula.version
+    const releases = there.versions.filter(version => !isHead(version))
+    releases.sort((a, b) => comparePackages(a, b))
     for (const version of there.versions) {
-      if (isHead(version) || comparePackages(version, job.bottle.formula.version) >= 0) continue
+      // Beside the newest state of the source, the newest release stays too.
+      if (isHead(own) ? version == own || releases.length > 0 && version == releases[releases.length - 1] : isHead(version) || comparePackages(version, own) >= 0) continue
       const keg = `${settings.cellar}/${name}/${version}`
       const parts = try partsOf(keg)
       const [_, size] = weigh(keg, parts)

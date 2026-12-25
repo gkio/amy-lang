@@ -252,4 +252,4 @@ function startOf(text: string, count: i64): i64 {
   return text.length
 }
 
-function larger(a: i64, b: i64): i64 { return a > b ? a : b }
+export function larger(a: i64, b: i64): i64 { return a > b ? a : b }

@@ -14,6 +14,8 @@ import { Meant, packagesWith } from "./adopt"
 import { addedCommand, edit } from "./running"
 import { isCommand } from "./help"
 import { browse } from "./about"
+import { pageAt } from "./web"
+import { placeInCore, signedFile } from "./core"
 import { curl } from "./mirrors"
 import { sha256OfText } from "./verify"
 import { measure, partsOf } from "./keg"
@@ -216,7 +218,7 @@ function fileHere(settings: Settings, packages: Packages, one: Target): string t
 function fileThere(packages: Packages, one: Target): [string, string] throws {
   const entry = one.isCask ? try packages.cask(one.name) : null
   if (entry != null) return ["homebrew-cask", entry.textAt("ruby_source_path")]
-  return ["homebrew-core", `Formula/${one.name.startsWith("lib") ? "lib" : one.name.slice(0, 1)}/${one.name}.rb`]
+  return ["homebrew-core", placeInCore(one.name)]
 }
 
 /// `cat`: what is written about a package, as Homebrew or the tap has it.
@@ -225,15 +227,11 @@ export function show(settings: Settings, packages: Packages, targets: Target[]):
   for (const one of targets) {
     const path = try fileHere(settings, packages, one)
     if (path != "") { answer.out += try readFile(path); continue }
-    const [repository, file] = try fileThere(packages, one)
-    const words = curl()
-    for (const word of ["--silent", "--fail", "--location", "--max-time", "30", "--proto", "=https", "--proto-redir", "=https", `https://raw.githubusercontent.com/Homebrew/${repository}/${packages.tapHead(one.isCask)}/${file}`]) words.push(word)
-    let text = ""
-    if (try ask(words, mut text) != 0) throw new Error(`${file} could not be loaded from GitHub.`, "NET")
+    const [_, file] = try fileThere(packages, one)
     const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
-    const sum = entry == null ? "" : one.isCask && entry.place("ruby_source_checksum") >= 0 ? entry.items[entry.place("ruby_source_checksum")].textAt(":sha256") : entry.textAt("ruby_source_checksum")
-    if (sum != "" && sha256OfText(text) != sum) throw new Error(`${file} from GitHub is not what Homebrew has signed.`, "SUM")
-    answer.out += text
+    const at = entry == null || !one.isCask ? -1 : entry.place("ruby_source_checksum")
+    const sum = entry == null ? "" : at >= 0 ? entry.items[at].textAt(":sha256") : entry.textAt("ruby_source_checksum")
+    answer.out += try readFile(try signedFile(settings, packages, one.isCask, file, sum))
   }
   return answer
 }
@@ -271,10 +269,8 @@ export function history(settings: Settings, packages: Packages, targets: Target[
   const [repository, file] = try fileThere(packages, targets[0])
   const page = `https://github.com/Homebrew/${repository}/commits/HEAD/${file}`
   if (plain.some(flag => flag == "--patch" || flag == "-p" || flag == "-u" || flag == "--stat")) throw refusal(`the changes themselves are only at ${page}`)
-  const asks = curl()
-  for (const word of ["--silent", "--fail", "--max-time", "30", "--proto", "=https", `https://api.github.com/repos/Homebrew/${repository}/commits?path=${file.replaceAll("+", "%2B")}&per_page=${most > 0 && most < 100 ? most : 30}`]) asks.push(word)
-  let text = ""
-  if (try ask(asks, mut text) != 0) throw new Error(`GitHub did not answer. The history is also at ${page}`, "NET")
+  const text = try pageAt(`https://api.github.com/repos/Homebrew/${repository}/commits?path=${file.replaceAll("+", "%2B")}&per_page=${most > 0 && most < 100 ? most : 30}`)
+  if (text == "") throw new Error(`GitHub did not answer. The history is also at ${page}`, "NET")
   let answer: Answer = {}
   const all = try parseJson(text)
   for (const one of all.items) {

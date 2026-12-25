@@ -1,66 +1,125 @@
 //! `fetch` and `--cache`: downloads without installing anything.
 import { Settings } from "./settings"
 import { Packages } from "./packages"
+import { Json, copyOf } from "./json"
 import { Answer, arrow } from "./answer"
 import { Board, Look, counted } from "./look"
 import { Target } from "./needs"
-import { bottleOf } from "./bottle"
+import { targetsOf } from "./relations"
+import { bottleOf, fitsHere } from "./bottle"
 import { closureOf, formulaOf } from "./formula"
 import { parcelOf } from "./cask"
+import { isRepository, sourcesOf } from "./source"
+import { takeSource } from "./core"
+import { clone } from "./make"
 import { Download, copyOfDownload, fetchAll } from "./fetch"
 import { Kind, entryAt, removeFile } from "./unix"
+
+/// A kind of computer, with the packages that Homebrew has for it and what the user wants of them.
+export struct Platform { settings: Settings, packages: Packages, names: string[], isHere: bool }
+
+/// `again` is whether it is loaded although it is there, `needs` whether what a formula needs is loaded too, and `tests` what its test needs.
+/// With `source` it is what a formula is made of instead of its bottle, and with `head` the newest state of that.
+export struct Loading { again: bool = false, needs: bool = false, details: bool = false, source: bool = false, head: bool = false, tests: bool = false }
 
 /// Something to load, and what is said when it is here.
 struct Piece { file: Download, said: string }
 
-function piecesOf(settings: Settings, packages: Packages, one: Target): Piece[] throws {
+function piecesOf(place: Platform, one: Target, isMade: bool): Piece[] throws {
   const pieces: Piece[] = []
   if (one.isCask) {
-    const parcel = try parcelOf(settings, packages, one.name)
+    const parcel = try parcelOf(place.settings, place.packages, one.name)
     for (const file of parcel.files) pieces.push({ file: copyOfDownload(file), said: `Cask ${one.name} (${parcel.version})` })
     return pieces
   }
-  const bottle = try bottleOf(settings, try formulaOf(packages, one.name), [], true)
-  pieces.push({ file: copyOfDownload(bottle.manifest), said: `Bottle Manifest ${one.name} (${bottle.formula.version})` })
+  const formula = try formulaOf(place.packages, one.name)
+  if (isMade) {
+    const others = formula.entry.place("resources")
+    const files = try sourcesOf(formula)
+    const first = isRepository(formula.entry) ? 1 : 0
+    for (let i = 0; i < files.length; i++) {
+      if (files[i].url != "") pieces.push({ file: copyOfDownload(files[i]), said: i + first == 0 || others < 0 ? `Formula ${one.name} (${formula.version})` : `Resource ${one.name}--${formula.entry.items[others].keys[i + first - 1].replaceAll("/", "-")}` })
+    }
+    return pieces
+  }
+  const bottle = try bottleOf(place.settings, formula, [], true)
+  if (bottle.manifest.url != "") pieces.push({ file: copyOfDownload(bottle.manifest), said: `Bottle Manifest ${one.name} (${bottle.formula.version})` })
   pieces.push({ file: copyOfDownload(bottle.file), said: `Bottle ${one.name} (${bottle.formula.version})` })
   return pieces
 }
 
-/// Where the download of each is, or will be.
-export function cachePaths(settings: Settings, packages: Packages, targets: Target[]): Answer throws {
-  let out = ""
-  for (const one of targets) {
-    const pieces = try piecesOf(settings, packages, one)
-    out += `${pieces[pieces.length - 1].file.path(settings)}\n`
+/// The packages that the user means and that there are for this kind of computer. Says for the others that there is nothing.
+function meantBy(place: Platform, formulae: bool, casks: bool, mut errors: string): Target[] throws {
+  const found: Target[] = []
+  for (const one of try targetsOf(place.packages, place.names, formulae, casks, mut errors)) {
+    const entry = one.isCask ? null : try place.packages.formula(one.name)
+    if (entry != null && !entry.has("bottle_checksum") && !entry.has("tap") && !place.isHere) errors += `Warning: Bottle for tag :${place.settings.tag} is unavailable.\n`
+    else found.push({ name: one.name.clone(), isCask: one.isCask })
   }
-  return { out }
+  return found
 }
 
-export struct Loading { again: bool = false, needs: bool = false, details: bool = false }
-
-export function load(settings: Settings, packages: Packages, targets: Target[], how: Loading): Answer throws {
-  try packages.check()
-  const all: Target[] = []
-  const add = (name: string, isCask: bool) => { if (!all.some(other => other.name == name && other.isCask == isCask)) all.push({ name: name.clone(), isCask }) }
-  for (const one of targets) {
-    add(one.name, one.isCask)
-    if (how.needs && !one.isCask) for (const name of try closureOf(settings, packages, one.name)) add(name, false)
-  }
+/// Where the download of each is, or will be.
+export function cachePaths(mut places: Platform[], how: Loading, formulae: bool, casks: bool): Answer throws {
   let answer: Answer = {}
-  if (all.length > 1) answer.out += `Fetching: ${all.map(one => one.name).join(", ")}\n`
+  for (let i = 0; i < places.length; i++) for (const one of try meantBy(places[i], formulae, casks, mut answer.errors)) {
+    const settings = places[i].settings
+    const entry = one.isCask ? null : try places[i].packages.formula(one.name)
+    if (entry != null && (how.source || how.head)) {
+      const at = entry.place(how.head ? "head_url_args" : "stable_url_args")
+      if (at < 0) { answer.errors += `Warning: No head is defined for ${one.name}.\n`; continue }
+      if (isCloned(entry.items[at])) { answer.out += `${settings.cache}/${one.name}--git\n`; continue }
+    }
+    const pieces = try piecesOf(places[i], one, how.source)
+    answer.out += `${pieces[how.source ? 0 : pieces.length - 1].file.path(settings)}\n`
+  }
+  return answer
+}
+
+function isCloned(args: Json): bool {
+  const entry = Json.object()
+  entry.set("stable_url_args", copyOf(args))
+  return isRepository(entry)
+}
+
+export function load(mut places: Platform[], how: Loading, formulae: bool, casks: bool): Answer throws {
+  let answer: Answer = {}
   const downloads: Download[] = []
   const said: string[] = []
-  for (const one of all) {
-    answer.out += arrow(`Fetching ${one.name} from homebrew/${one.isCask ? "cask" : "core"}`)
-    for (const piece of try piecesOf(settings, packages, one)) {
-      if (how.again && entryAt(piece.file.path(settings)).kind != Kind.None) try removeFile(piece.file.path(settings))
-      downloads.push(copyOfDownload(piece.file))
-      said.push(piece.said.clone())
+  const settings = places[0].settings
+  let count = 0
+  for (let i = 0; i < places.length; i++) {
+    try places[i].packages.check()
+    const all: Target[] = []
+    const add = (name: string, isCask: bool) => { if (!all.some(other => other.name == name && other.isCask == isCask)) all.push({ name: name.clone(), isCask }) }
+    for (const one of try meantBy(places[i], formulae, casks, mut answer.errors)) {
+      add(one.name, one.isCask)
+      if (how.needs && !one.isCask) for (const name of try closureOf(places[i].settings, places[i].packages, one.name)) add(name, false)
+    }
+    if (all.length > 1 && i == 0) answer.out += `Fetching: ${all.map(one => one.name).join(", ")}\n`
+    count += all.length
+    for (const one of all) {
+      if (i == 0 && !how.source && !how.head) answer.out += arrow(`Fetching ${one.name} from homebrew/${one.isCask ? "cask" : "core"}`)
+      const isMade = !one.isCask && (how.source || how.head || places[i].isHere && !(try fitsBottle(places[i], one.name)))
+      let pieces: Piece[] = []
+      if (!isMade) pieces = try piecesOf(places[i], one, false)
+      if (isMade || how.tests && !one.isCask) {
+        try takeSource(places[i].settings, mut places[i].packages, one.name, how.head, how.tests)
+        for (const piece of try piecesOf(places[i], one, true)) if (isMade || piece.said.startsWith("Resource ")) pieces.push({ file: copyOfDownload(piece.file), said: piece.said.clone() })
+      }
+      if (isMade) try cloneFor(places[i].settings, places[i].packages, one.name, mut answer.errors)
+      for (const piece of pieces) {
+        const path = piece.file.path(settings)
+        if (downloads.some(other => other.path(settings) == path)) continue
+        if (how.again && entryAt(path).kind != Kind.None) try removeFile(path)
+        downloads.push(copyOfDownload(piece.file))
+        said.push(piece.said.clone())
+      }
     }
   }
   const look = Look.of(settings)
   let board: Board = { look: Look.of(settings) }
-  if (look.live) board.show(look.grey(`loading ${counted(all.length, "package")}\n`))
+  if (look.live) board.show(look.grey(`loading ${counted(count, "package")}\n`))
   const wrong = try fetchAll(settings, downloads)
   if (look.live) board.show("")
   for (let i = 0; i < downloads.length; i++) {
@@ -69,4 +128,16 @@ export function load(settings: Settings, packages: Packages, targets: Target[], 
     if (how.details) answer.out += `${downloads[i].path(settings)}\n`
   }
   return answer
+}
+
+/// Whether the bottle of a formula can be used here.
+function fitsBottle(place: Platform, name: string): bool throws { return fitsHere(place.settings, (try formulaOf(place.packages, name)).entry) }
+
+/// Loads the source of a formula into the cache if that is a repository.
+function cloneFor(settings: Settings, packages: Packages, name: string, mut errors: string) throws {
+  const formula = try formulaOf(packages, name)
+  if (!isRepository(formula.entry)) return
+  const args = formula.entry.items[formula.entry.place("stable_url_args")]
+  try clone(settings, name, args.items[0].text, args.items.length > 1 ? copyOf(args.items[1]) : Json.object(), "")
+  errors += `✔︎ Formula ${name} (${formula.version})\n`
 }

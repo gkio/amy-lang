@@ -10,7 +10,8 @@ import { copyOfDownload, fetch } from "./fetch"
 import { Order } from "./order"
 import { inColumns } from "./view"
 import { carryOut } from "./pour"
-import { comparePackages, compareVersions } from "./version"
+import { comparePackages, compareVersions, isHead } from "./version"
+import { takeSource } from "./core"
 import { caskVersion, foldersIn, isKnown, receipt } from "./cellar"
 import { Old, isPinned, outdatedCasks } from "./aging"
 import { How, noteRenewed, renewCasks } from "./cask"
@@ -31,6 +32,17 @@ export function outdatedFormulae(settings: Settings, packages: Packages, mut for
     if (old != null) found.push({ name: old.name.clone(), versions: old.versions.map(version => version), newest: old.newest.clone(), pinned: old.pinned })
   }
   return found
+}
+
+/// What was made from the newest state of its source gets that of today, if there was a release since then or if the user `asks` for it.
+/// Without names it is about everything that is installed.
+export function takeHeads(settings: Settings, mut packages: Packages, names: string[], asks: bool) throws {
+  for (const name of foldersIn(settings.cellar)) {
+    const there = thereOf(settings, name)
+    if (!isHead(there.used) || names.length > 0 && !names.some(given => given == name) || !packages.hasFormula(name) || !isKnown(settings, packages, name)) continue
+    const formula = try formulaOf(packages, name)
+    if (asks || isOutdated(settings, name, there, formula.version, formula.entry.numberAt("version_scheme"))) try takeSource(settings, mut packages, name, true)
+  }
 }
 
 /// How many formulae and casks have a newer version.

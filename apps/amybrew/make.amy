@@ -1,6 +1,6 @@
 //! Makes a formula of another tap from what its author offers: opens the download, does what `install` in its file says, and then does
 //! what brew does with everything it has made. Programs in it run in a sandbox.
-import { readFile, readFolder, writeFile } from "fs"
+import { readFile, readFolder, writeFile, writeOutput } from "fs"
 import { Settings, logsFolder } from "./settings"
 import { Json, copyOf, pretty } from "./json"
 import { Packages } from "./packages"
@@ -10,7 +10,9 @@ import { isRepository } from "./source"
 import { unpack } from "./crate"
 import { readRecipe } from "./recipe"
 import { Tree } from "./ruby"
+import { needsXcode, placeTools, toolVariables } from "./compiler"
 import { usualVariables } from "./hands"
+import { arrow } from "./answer"
 import { isExecutable, isLinked } from "./macho"
 import { listOfParts } from "./sbom"
 import { brewVersion } from "./taps"
@@ -19,7 +21,7 @@ import { partsOf } from "./keg"
 import { versionOf } from "./version"
 import { small } from "./spelling"
 import {
-  Kind, entryAt, folderOf, isFolder, makeFolders, moveTo, nameOf, removeEmptyFolder, removeFile, run, setMode, targetAt,
+  Kind, ask, entryAt, environment, folderOf, isFolder, makeFolders, moveTo, nameOf, removeAll, removeEmptyFolder, removeFile, run, setMode, targetAt,
 } from "./unix"
 
 function trouble(text: string): Error { return new Error(text, "MAKE") }
@@ -27,25 +29,37 @@ function trouble(text: string): Error { return new Error(text, "MAKE") }
 /// Where the source of a formula is opened, in the work folder.
 export function buildFolder(work: string, name: string): string { return `${work}/${name}/build` }
 
-/// Opens everything that was loaded, so that a damaged download is noticed before anything is changed.
-export function openSources(settings: Settings, bottle: Bottle, work: string) throws {
+/// Opens everything that was loaded, so that a damaged download is noticed before anything is changed. With `tracks`, the source as it was
+/// loaded is in a Git repository, so that the user sees later what was changed. Returns when the source was made, in seconds since 1970.
+export function openSources(settings: Settings, bottle: Bottle, work: string, tracks: bool): i64 throws {
   const entry = bottle.formula.entry
   const own = `${work}/${bottle.formula.name}`
   const build = buildFolder(work, bottle.formula.name)
   const urls = entry.items[entry.place("stable_url_args")]
   const cloned = isRepository(entry)
-  if (cloned) try clone(urls.items[0].text, urls.items.length > 1 ? copyOf(urls.items[1]) : Json.object(), build)
+  if (cloned) try clone(settings, bottle.formula.name, urls.items[0].text, urls.items.length > 1 ? copyOf(urls.items[1]) : Json.object(), build)
   else {
     const isPlain = urls.items.length > 1 && urls.items[1].textAt(":using") == ":nounzip"
     try openOne(settings, bottle.file, own, build, isPlain)
   }
+  let when = ""
+  const newest = cloned && (try ask(["/usr/bin/git", "-C", build, "log", "-1", "--format=%ct"], mut when)) == 0 ? parseInt(when.trim()) ?? 0 : try newestIn(build)
   const others = entry.place("resources")
+  let isTracked = false
   if (others >= 0) for (let i = 0; i < entry.items[others].keys.length; i++) {
     const to = `${build}/.resources/${entry.items[others].keys[i]}`
     const one = entry.items[others].items[i]
-    if (one.has("patch")) { try patch(settings, one, bottle.others[i], `${own}/resource-${i}`, build); continue }
+    if (one.has("patch")) {
+      // Patches that stand in the formula itself are what the user works on.
+      if (tracks && one.has("data") && !one.has("file")) { try track(build); isTracked = true }
+      try patch(settings, one, bottle.others[i], `${own}/resource-${i}`, one.has("of") ? `${build}/.resources/${one.textAt("of")}` : build)
+      continue
+    }
+    if (one.textAt("url").endsWith(".git")) { try clone(settings, `${bottle.formula.name}--${entry.items[others].keys[i].replaceAll("/", "-")}`, one.textAt("url"), one.has("more") ? copyOf(one.items[one.place("more")]) : Json.object(), to); continue }
     try openOne(settings, bottle.others[i], `${own}/resource-${i}`, to, one.has("more") && one.items[one.place("more")].textAt(":using") == ":nounzip")
   }
+  if (tracks && !isTracked) try track(build)
+  return newest
 }
 
 /// Changes the source as the author of the formula says.
@@ -81,62 +95,116 @@ function openOne(settings: Settings, file: Download, work: string, to: string, i
   try moveTo(count == 1 && inside != "" ? `${ready}/${inside}` : ready, to)
 }
 
-function clone(url: string, more: Json, to: string) throws {
+const GIT = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false"]
+
+function git(words: string[]): bool throws {
+  const all = GIT.map(word => word)
+  for (const word of words) all.push(word.clone())
+  return try run(all, "/dev/null", "/dev/null") == 0
+}
+
+/// Puts everything that is in a folder into a new Git repository.
+function track(folder: string) throws {
+  if (isFolder(`${folder}/.git`)) return
+  if (!(try git(["-C", folder, "init", "--quiet"])) || !(try git(["-C", folder, "add", "-A"]))) throw trouble("Git could not make a repository of the source")
+}
+
+/// Loads a repository into the cache, where brew has it too, and gives the formula a copy of it.
+export function clone(settings: Settings, name: string, url: string, more: Json, to: string) throws {
   const tag = more.has(":tag") ? more.textAt(":tag") : more.textAt(":branch")
   const revision = more.textAt(":revision")
   if (tag == "" && revision == "") throw trouble(`nothing says which version of ${url} it is`)
   if (!url.startsWith("https://")) throw trouble(`${url} is not encrypted`)
-  const git = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false"]
-  const words = git.map(word => word)
-  for (const word of ["clone", "--quiet", "--recurse-submodules"]) words.push(word)
-  if (tag != "") for (const word of ["--depth", "1", "--shallow-submodules", "--branch", tag]) words.push(word)
-  for (const word of ["--", url, to]) words.push(word)
-  if (try run(words) != 0) throw new Error(`${url} could not be loaded.\nNothing was changed.`, "DOWNLOAD")
-  if (revision == "") return
-  const check = git.map(word => word)
-  for (const word of ["-C", to, "merge-base", "--is-ancestor", revision, "HEAD"]) check.push(word)
-  if (try tag != "" && run(check, "/dev/null", "/dev/null") != 0) throw trouble(`${tag} of ${url} is not the version that the formula means`)
-  const out = git.map(word => word)
-  for (const word of ["-C", to, "checkout", "--quiet", revision]) out.push(word)
-  if (try run(out) != 0) throw trouble(`${url} has no version ${revision}`)
+  const here = `${settings.cache}/${name}--git`
+  const has = isFolder(`${here}/.git`) && revision != "" && (try git(["-C", here, "cat-file", "-e", `${revision}^{commit}`]))
+  if (!has) {
+    if (entryAt(here).kind != Kind.None) try removeAll(here)
+    const words = GIT.map(word => word)
+    for (const word of ["clone", "--quiet", "--recurse-submodules"]) words.push(word)
+    if (tag != "") for (const word of ["--depth", "1", "--shallow-submodules", "--branch", tag]) words.push(word)
+    for (const word of ["--", url, here]) words.push(word)
+    if (try run(words) != 0) throw new Error(`${url} could not be loaded.\nNothing was changed.`, "DOWNLOAD")
+  }
+  if (revision != "") {
+    if (tag != "" && !has && !(try git(["-C", here, "merge-base", "--is-ancestor", revision, "HEAD"]))) throw trouble(`${tag} of ${url} is not the version that the formula means`)
+    if (!(try git(["-C", here, "checkout", "--quiet", "--force", revision]))) throw trouble(`${url} has no version ${revision}`)
+  }
+  if (to == "") return
+  try makeFolders(folderOf(to))
+  if (try run(["/bin/cp", "-R", "-c", here, to]) != 0) throw trouble(`${here} could not be copied`)
 }
 
-/// Makes the formula in its place. Returns what it has to say. If it throws, the place has to be cleared.
-export function make(settings: Settings, packages: Packages, bottle: Bottle, work: string, time: i64): string throws {
+/// How something is made: by the user in a shell, with what a debugger wants to know, by another compiler, to become a bottle, or in a Git
+/// repository.
+export struct Crafting { shell: bool = false, symbols: bool = false, compiler: string = "", forBottle: bool = false, tracks: bool = false }
+
+/// Makes the formula in its place, from what is in the folder `build` and was made at `newest`. Returns what it has to say. If it throws, the place has to be cleared.
+export function make(settings: Settings, packages: Packages, bottle: Bottle, build: string, tools: string, newest: i64, time: i64, how: Crafting): string throws {
   const formula = bottle.formula
   const entry = formula.entry
   const keg = `${settings.cellar}/${formula.name}/${formula.version}`
-  const build = buildFolder(work, formula.name)
   const path = entry.textAt("file")
-  const newest = try newestIn(build)
   const tree = try Tree.of(try readFile(path))
-  let recipe = try readRecipe(settings, entry.textAt("tap"), path, false)
-  if (!recipe.methods.has("install")) throw trouble(`${nameOf(path)} does not say how it is installed on this Mac`)
+  let recipe = try readRecipe(settings, tapOf(entry), path, false, entry.textAt("head"))
+  if (!how.shell && !recipe.methods.has("install")) throw trouble(`${nameOf(path)} does not say how it is installed on this Mac`)
   const needs = bottle.needs.map(need => need)
   for (const tool of bottle.tools) if (!needs.some(need => need == tool)) needs.push(tool.clone())
   recipe.site.build = build.clone()
+  recipe.downloads.set("", Json.of(bottle.file.path(settings)))
+  const others = entry.place("resources")
+  if (others >= 0) for (let i = 0; i < entry.items[others].keys.length && i < bottle.others.length; i++) recipe.downloads.set(entry.items[others].keys[i], Json.of(bottle.others[i].path(settings)))
   recipe.site.folder = build.clone()
-  recipe.site.variables = usualVariables(settings, needs, build)
+  try placeTools(settings, tools, how.compiler)
+  recipe.site.variables = usualVariables(settings, build)
+  const apart = needs.filter(need => !isFolder(`${settings.prefix}/var/homebrew/linked/${need}`))
+  for (const line of try toolVariables(settings, tools, needs, apart, build, keg, how.compiler, how.symbols, needsXcode(entry))) if (!line.endsWith("=")) recipe.site.variables.push(line.clone())
   recipe.site.variables.push(`SOURCE_DATE_EPOCH=${newest}`)
-  recipe.site.variables.push(`HOMEBREW_FORMULA_PREFIX=${keg}`)
-  recipe.site.variables.push(`HOMEBREW_FORMULA_BUILDPATH=${build}`)
+  if (how.compiler != "") try checkCompiler(settings, how.compiler)
   recipe.site.logs = `${logsFolder()}/${formula.name}`
-  recipe.site.offline = entry.isTrue("offline")
   recipe.making = true
   try makeFolders(`${build}/.brew_home`)
+  const mayLoad = environment("HOMEBREW_FORMULA_BUILD_NETWORK") ?? (entry.isTrue("offline") ? "deny" : "allow")
+  if (recipe.methods.has("fetch")) {
+    // It loads everything first, and is then made without a network. Nothing else stays from it.
+    const before = recipe.site.variables.map(line => line)
+    try recipe.own(settings, tree, "fetch", [])
+    recipe.site.variables = before
+    recipe.site.folder = build.clone()
+    recipe.site.offline = true
+  } else recipe.site.offline = mayLoad != "allow"
   try makeFolders(keg)
-  try recipe.own(settings, tree, "install", [])
+  if (how.shell) {
+    try writeOutput(`${arrow("Entering interactive mode...")}Type \`exit\` to return and finalize the installation.\nInstall to this prefix: ${keg}\n`)
+    if (how.tracks) try writeOutput("This directory is now a Git repository. Make your changes and then use:\n  git diff | pbcopy\nto copy the diff to the clipboard.\n")
+    const words = ["/usr/bin/env", "-i"]
+    for (const line of recipe.site.variables) if (!line.startsWith("HOME=") && !line.startsWith("SHELL=")) words.push(line.clone())
+    for (const name of ["HOME", "SHELL", "TERM", "USER", "SSH_AUTH_SOCK"]) if (environment(name) != null) words.push(`${name}=${environment(name) ?? ""}`)
+    for (const word of ["/bin/sh", "-c", "cd \"$1\" && exec \"$2\"", "sh", build, environment("SHELL") ?? "/bin/zsh"]) words.push(word)
+    if (try run(words) != 0) throw trouble("the shell ended with an error")
+  } else try recipe.own(settings, tree, "install", [])
   if ((try readFolder(keg)).length == 0) throw trouble(`${formula.name} has installed nothing`)
   try copyPapers(build, keg)
   if (isFolder(`${keg}/libexec`) && !(try readFolder(keg)).some(one => !one.isFolder && isPaper(one.name))) try copyPapers(`${keg}/libexec`, keg)
   try makeFolders(`${keg}/.brew`)
-  try writeFile(`${keg}/.brew/${formula.name}.rb`, try readFile(path))
+  try writeFile(`${keg}/.brew/${formula.name}.rb`, withoutBottles(try readFile(path)))
   try clean(settings, keg, formula.name, entry.textsAt("skip_clean"))
   for (const part of try partsOf(keg)) {
     if (part.entry.kind == Kind.File && part.entry.size >= 32 && isLinked(`${keg}/${part.path}`)) try connect(settings, bottle, keg, keg, part.path)
   }
-  try writeReceipt(settings, packages, bottle, keg, time, newest)
+  if (how.symbols) for (const part of try partsOf(keg)) if (part.entry.kind == Kind.File && part.entry.size >= 32 && !part.path.includes(".dSYM/") && isLinked(`${keg}/${part.path}`)) {
+    if (try run(["/usr/bin/dsymutil", `${keg}/${part.path}`], "/dev/null", "/dev/null") != 0) printError(`Warning: ${part.path} has nothing for a debugger`)
+  }
+  try writeReceipt(settings, packages, bottle, keg, time, newest, how)
   return recipe.notes
+}
+
+/// The file of a formula without its bottles, which say nothing about what was made here.
+function withoutBottles(text: string): string {
+  const start = text.indexOf("  bottle do\n")
+  const end = start == null ? null : text.indexOf("  end\n", start)
+  if (start == null || end == null) return text.clone()
+  const rest = text.slice(end + 6, text.length)
+  return `${text.slice(0, start)}${rest.startsWith("\n") ? rest.slice(1, rest.length) : rest}`
 }
 
 /// When the newest file of the source is from, in seconds since 1970.
@@ -192,29 +260,44 @@ function clean(settings: Settings, keg: string, name: string, skipped: string[])
 
 function isScript(path: string): bool { try { return readFile(path).startsWith("#!") } catch (e) { return false } }
 
-function writeReceipt(settings: Settings, packages: Packages, bottle: Bottle, keg: string, time: i64, newest: i64) throws {
+/// Whether a compiler is there, as brew calls it: `clang`, `llvm_clang`, or one of GCC such as `gcc-15`.
+function checkCompiler(settings: Settings, name: string) throws {
+  if (name == "clang") return
+  const version = name.startsWith("gcc-") ? name.slice(4, name.length) : ""
+  if (name != "llvm_clang" && (version == "" || parseInt(version) == null)) throw new Error(`Invalid value for \`--cc\`: ${name}`, "USAGE")
+  const folders = [`${settings.prefix}/opt/llvm/bin`, `${settings.prefix}/opt/gcc@${version}/bin`, `${settings.prefix}/opt/gcc/bin`]
+  const folder = folders.find(folder => targetAt(`${folder}/${name == "llvm_clang" ? "clang" : name}`).kind == Kind.File)
+  if (folder == null) throw trouble(`${name} is not installed: amybrew install ${name == "llvm_clang" ? "llvm" : `gcc@${version}`}`)
+}
+
+/// The tap that a formula is from.
+function tapOf(entry: Json): string { return entry.has("tap") ? entry.textAt("tap") : "homebrew/core" }
+
+function writeReceipt(settings: Settings, packages: Packages, bottle: Bottle, keg: string, time: i64, newest: i64, how: Crafting) throws {
   const entry = bottle.formula.entry
   const paper = Json.object()
   paper.set("homebrew_version", Json.of(brewVersion(settings)))
   paper.set("used_options", Json.list())
   paper.set("unused_options", optionsOf(entry))
-  for (const key of ["built_as_bottle", "poured_from_bottle", "loaded_from_api", "loaded_from_internal_api"]) paper.set(key, Json.bool(false))
+  paper.set("built_as_bottle", Json.bool(how.forBottle))
+  for (const key of ["poured_from_bottle", "loaded_from_api", "loaded_from_internal_api"]) paper.set(key, Json.bool(false))
   paper.set("installed_on_request", Json.bool(bottle.asked))
   paper.set("changed_files", Json.nothing())
   paper.set("time", Json.number(time))
   paper.set("source_modified_time", Json.number(newest))
-  paper.set("compiler", Json.of("clang"))
-  paper.set("aliases", Json.list())
+  paper.set("compiler", Json.of(how.compiler == "" ? "clang" : how.compiler))
+  paper.set("aliases", entry.has("aliases") ? copyOf(entry.items[entry.place("aliases")]) : Json.list())
   paper.set("runtime_dependencies", try needsAsJson(settings, packages, bottle))
   const versions = Json.object()
-  versions.set("stable", Json.of(versionOf(bottle.formula.version)))
-  versions.set("head", Json.nothing())
+  const isHead = entry.has("head")
+  versions.set("stable", !isHead ? Json.of(versionOf(bottle.formula.version)) : entry.textAt("released") == "" || entry.textAt("released").startsWith("HEAD") ? Json.nothing() : Json.of(entry.textAt("released")))
+  versions.set("head", isHead ? Json.of(entry.textAt("head")) : entry.has("head_url_args") ? Json.of("HEAD") : Json.nothing())
   versions.set("version_scheme", Json.number(entry.numberAt("version_scheme")))
-  versions.set("compatibility_version", Json.nothing())
+  versions.set("compatibility_version", entry.has("compatibility_version") ? Json.number(entry.numberAt("compatibility_version")) : Json.nothing())
   const source = Json.object()
-  source.set("tap", Json.of(entry.textAt("tap")))
+  source.set("tap", Json.of(tapOf(entry)))
   source.set("tap_git_head", entry.textAt("tap_git_head") == "" ? Json.nothing() : Json.of(entry.textAt("tap_git_head")))
-  source.set("spec", Json.of("stable"))
+  source.set("spec", Json.of(isHead ? "head" : "stable"))
   source.set("path", Json.of(entry.textAt("file")))
   source.set("versions", versions)
   paper.set("source", source)
@@ -222,7 +305,7 @@ function writeReceipt(settings: Settings, packages: Packages, bottle: Bottle, ke
   const mac = try thisMac(settings)
   // Clang has the version of what it came with.
   const numbers = (mac.textAt("xcode") != "" ? mac.textAt("xcode") : mac.textAt("clt")).split(".")
-  try writeFile(`${keg}/sbom.spdx.json`, try listOfParts(settings, packages, bottle, newest, numbers.length > 1 ? `${numbers[0]}.${numbers[1]}` : numbers[0]))
+  if (!how.forBottle) try writeFile(`${keg}/sbom.spdx.json`, try listOfParts(settings, packages, bottle, newest, numbers.length > 1 ? `${numbers[0]}.${numbers[1]}` : numbers[0]))
   paper.set("built_on", mac)
   try writeFile(`${keg}/INSTALL_RECEIPT.json`, pretty(paper))
 }

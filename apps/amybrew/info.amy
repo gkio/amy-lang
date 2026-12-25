@@ -4,10 +4,12 @@ import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
 import { Answer, arrow } from "./answer"
-import { Look, Shade, padded } from "./look"
+import { Look, Shade, larger, padded } from "./look"
 import { formulaOf, licenseOf, needsOf, Use } from "./formula"
 import { Target } from "./needs"
 import { installedOnes } from "./relations"
+import { fullNames } from "./list"
+import { placeInCore } from "./core"
 import { needsOfCask } from "./installed"
 import { There, isOutdated, thereOf, wasAsked } from "./plan"
 import { serviceOf, Service } from "./service"
@@ -28,6 +30,49 @@ export function info(settings: Settings, packages: Packages, targets: Target[]):
     else parts.push(try aboutFormula(settings, packages, one.name))
   }
   return parts.join("\n")
+}
+
+/// Where the files of packages can be read in the web.
+export function pagesOf(settings: Settings, packages: Packages, targets: Target[]): string[] throws {
+  const pages: string[] = []
+  for (const one of targets) {
+    const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
+    if (entry == null) continue
+    const from = fromOf(settings, entry, one.isCask ? `Homebrew/homebrew-cask/blob/HEAD/${entry.textAt("ruby_source_path")}` : `Homebrew/homebrew-core/blob/HEAD/${placeInCore(one.name)}`)
+    pages.push(from.slice((from.indexOf("From: ") ?? 0) + 6, from.length))
+  }
+  return pages
+}
+
+/// How much of the disk each package takes, the largest ones first.
+export function sizesOf(settings: Settings, targets: Target[]): string throws {
+  let out = ""
+  for (const isCask of [false, true]) {
+    const rows: [string, i64][] = []
+    for (const one of targets) {
+      if (one.isCask != isCask) continue
+      // An app is somewhere else, and only a link to it is with the cask.
+      const home = `${settings.caskroom}/${one.name}/${caskVersion(settings, one.name)}`
+      const folders = one.isCask ? (try readFolder(home)).map(entry => resolved(`${home}/${entry.name}`)) : foldersIn(`${settings.cellar}/${one.name}`).map(version => `${settings.cellar}/${one.name}/${version}`)
+      let size = 0
+      for (const folder of folders) {
+        if (targetAt(folder).kind != Kind.Folder) { size += targetAt(folder).size; continue }
+        const [_, bytes] = weigh(folder, try partsOf(folder))
+        size += bytes
+      }
+      rows.push([fullNames(settings, [{ name: one.name.clone(), isCask }]).trim(), size])
+    }
+    if (rows.length == 0) continue
+    rows.sort((a, b) => b[1] - a[1])
+    let total = 0
+    for (const row of rows) total += row[1]
+    rows.push(["Total", total])
+    let [names, sizes] = [0, 0]
+    for (const row of rows) { names = larger(names, row[0].length); sizes = larger(sizes, readableSize(row[1]).length) }
+    out += arrow(isCask ? "Casks sizes:" : "Formulae sizes:")
+    for (const row of rows) out += `${padded(row[0], names)} ${" ".repeat(sizes - readableSize(row[1]).length)}${readableSize(row[1])}\n`
+  }
+  return out
 }
 
 /// `5 kegs, 149 files, 12MB`.
@@ -105,7 +150,7 @@ function aboutFormula(settings: Settings, packages: Packages, name: string): str
     if (sizes.file > 0) lines.push(`Bottle Size: ${readableSize(sizes.file)}`)
     if (sizes.disk > 0) lines.push(`Installed Size: ${readableSize(sizes.disk)}`)
   } catch (e) { }
-  lines.push(fromOf(settings, entry, `Homebrew/homebrew-core/blob/HEAD/Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb`))
+  lines.push(fromOf(settings, entry, `Homebrew/homebrew-core/blob/HEAD/${placeInCore(name)}`))
   if (licenseOf(entry) != "") lines.push(`License: ${licenseOf(entry)}`)
   if (now != "") {
     lines.push("==> Installed Versions")

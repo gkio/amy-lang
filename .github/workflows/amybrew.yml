@@ -37,6 +37,7 @@ jobs:
           - { os: macos-15, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last two damaged half bundle tap, renamed alias" }
           - { os: macos-26, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last two damaged half bundle tap, renamed alias" }
           - { os: macos-26, what: casks, cases: "cask system" }
+          - { os: macos-26, what: sources, cases: "source," }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:

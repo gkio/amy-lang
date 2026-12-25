@@ -1,0 +1,140 @@
+//! What is only known in the web: how often packages are installed, pull requests at GitHub, and what other package managers have.
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, parseJson } from "./json"
+import { Answer, arrow } from "./answer"
+import { Words } from "./words"
+import { Target } from "./needs"
+import { encoded } from "./about"
+import { padded } from "./look"
+import { withCommas } from "./keg"
+import { curl } from "./mirrors"
+import { ask, environment } from "./unix"
+
+/// What a page says, or "" if there is no answer.
+export function pageAt(url: string): string throws {
+  const words = curl()
+  for (const word of ["--silent", "--fail", "--location", "--max-time", "30", "--proto", "=https", "--proto-redir", "=https"]) words.push(word)
+  // curl takes it from the environment, as everybody can see the words of a program.
+  if (url.startsWith("https://api.github.com/") && (environment("HOMEBREW_GITHUB_API_TOKEN") ?? "") != "") {
+    for (const word of ["--variable", "%HOMEBREW_GITHUB_API_TOKEN", "--expand-header", "Authorization: Bearer {{HOMEBREW_GITHUB_API_TOKEN}}"]) words.push(word)
+  }
+  words.push(url)
+  let text = ""
+  return try ask(words, mut text) == 0 ? text : ""
+}
+
+// ---- Statistics ----
+
+const STATISTICS = "https://formulae.brew.sh/api"
+const DAYS = ["30", "90", "365"]
+const CATEGORIES = ["install", "install-on-request", "build-error", "cask-install", "os-version"]
+
+/// Stops if there are no such statistics.
+export function checkStatistics(days: string, category: string, isNamed: bool) throws {
+  if (days != "" && !DAYS.some(one => one == days)) throw new Error(`\`--days\` must be one of ${DAYS.join(", ")}.`, "USAGE")
+  const own = CATEGORIES.slice(0, 3)
+  if (category == "" || own.some(one => one == category)) return
+  if (isNamed) throw new Error(`\`--category\` must be one of ${own.join(", ")} when querying formulae.`, "USAGE")
+  if (!CATEGORIES.some(one => one == category)) throw new Error(`\`--category\` must be one of ${CATEGORIES.join(", ")}.`, "USAGE")
+}
+
+/// What is installed most, or the numbers of something that is no package, such as `jq --HEAD`.
+export function favourites(settings: Settings, days: string, category: string, name: string): Answer throws {
+  const kind = category == "" ? "install" : category
+  const time = days == "" ? "30" : days
+  const page = try pageAt(`${STATISTICS}/analytics/${kind}/${time}d.json`)
+  if (page == "") throw new Error("formulae.brew.sh did not answer.", "NET")
+  const all = try parseJson(page)
+  const at = all.place("items")
+  const rows: [string, i64][] = []
+  if (at >= 0) for (const item of all.items[at].items) {
+    const key = item.textAt(kind == "os-version" ? "os_version" : kind == "cask-install" ? "cask" : "formula")
+    if (name == "" || key == name || key.startsWith(`${name} `)) rows.push([key.clone(), parseInt(item.textAt("count").replaceAll(",", "")) ?? 0])
+  }
+  if (rows.length == 0) return name == "" ? {} : { errors: `Error: No results matching \`${name}\` found\n` }
+  return { out: table(`${kind} (${time} days)`, kind == "os-version" ? "macOS Version" : kind == "cask-install" ? "Token" : "Name (with options)", rows, settings.terminal ? settings.width : 80) }
+}
+
+/// How often one package was installed. The user can have said that nobody should be asked about packages.
+export function popularity(settings: Settings, one: Target, days: string, category: string): Answer throws {
+  for (const name of ["HOMEBREW_NO_ANALYTICS", "HOMEBREW_NO_GITHUB_API"]) if ((environment(name) ?? "") != "") return { errors: `Warning: ${name} is set, so nobody was asked how often ${one.name} is installed\n` }
+  const page = try pageAt(`${STATISTICS}/${one.isCask ? "cask" : "formula"}/${encoded(one.name)}.json`)
+  if (page == "") return { errors: `Warning: formulae.brew.sh does not say how often ${one.name} is installed\n` }
+  const all = try parseJson(page)
+  const at = all.place("analytics")
+  if (at < 0) return {}
+  let out = arrow("Analytics")
+  for (let i = 0; i < all.items[at].keys.length; i++) {
+    const kind = all.items[at].keys[i].replaceAll("_", "-")
+    if (category != "" && category != kind) continue
+    const times = all.items[at].items[i]
+    for (let k = 0; k < times.keys.length; k++) {
+      const time = times.keys[k].replaceAll("d", "")
+      if (days != "" && days != time || times.items[k].keys.length == 0) continue
+      const rows: [string, i64][] = []
+      for (const name of times.items[k].keys) rows.push([name.clone(), times.items[k].numberAt(name)])
+      out += table(`${kind} (${time} days)`, "Name (with options)", rows, settings.terminal ? settings.width : 80)
+    }
+  }
+  return { out }
+}
+
+function table(title: string, head: string, rows: [string, i64][], width: i64): string {
+  let total = 0
+  for (const row of rows) total += row[1]
+  const all = withCommas(total)
+  const wide = all.length > 5 ? all.length : 5
+  const digits = rows.length.toString().length
+  const names = width - wide - 22
+  const end = (count: string, percent: string): string => `${" ".repeat(wide - count.length)}${count} | ${" ".repeat(7 - percent.length)}${percent}`
+  let text = `${arrow(title)}Index | ${padded(head, names)} | ${end("Count", " Percent")}\n${"-".repeat(5)}:|-${"-".repeat(names)}-|-${"-".repeat(wide)}:|-${"-".repeat(7)}:\n`
+  for (let i = 0; i < rows.length; i++) {
+    const place = (i + 1).toString()
+    const name = rows[i][0].length > names ? rows[i][0].slice(0, names) : rows[i][0]
+    text += `${padded(`${"0".repeat(digits - place.length)}${place}`, 5)} | ${padded(name, names)} | ${end(withCommas(rows[i][1]), percentOf(rows[i][1], total))}%\n`
+  }
+  return rows.length < 2 ? text : `${text}Total | ${" ".repeat(names)} | ${end(all, "100.00")}%\n`
+}
+
+function percentOf(count: i64, total: i64): string {
+  const hundredths = total == 0 ? 0 : (count * 20000 + total) / (total * 2)
+  return `${hundredths / 100}.${hundredths % 100 < 10 ? "0" : ""}${hundredths % 100}`
+}
+
+// ---- Search ----
+
+const OTHERS = [
+  ["--alpine", "https://pkgs.alpinelinux.org/packages?name=", ""], ["--repology", "https://repology.org/projects/?search=", ""], ["--macports", "https://ports.macports.org/search/?q=", ""],
+  ["--fink", "https://pdb.finkproject.org/pdb/browse.php?summary=", ""], ["--opensuse", "https://software.opensuse.org/search?q=", ""], ["--fedora", "https://packages.fedoraproject.org/search?query=", ""],
+  ["--archlinux", "https://archlinux.org/packages/?q=", ""], ["--debian", "https://packages.debian.org/search?keywords=", "&searchon=names&suite=all&section=all"],
+  ["--ubuntu", "https://packages.ubuntu.com/search?keywords=", "&searchon=names&suite=all&section=all"],
+]
+
+/// The page of another package manager with what it has for the text, or "" if no flag asks for one.
+export function pageElsewhere(words: Words): string throws {
+  let page = ""
+  let chosen = ""
+  for (const one of OTHERS) if (words.flags.some(flag => flag == one[0])) {
+    if (page != "") throw new Error(`Options ${chosen} and ${one[0]} are mutually exclusive.`, "USAGE")
+    chosen = one[0].clone()
+    page = `${one[1]}${encoded(words.names.join(" ")).replaceAll("%20", "+")}${one[2]}`
+  }
+  if (page != "") for (const flag of words.flags) if (flag != chosen && flag != "--formula" && flag != "--cask") throw new Error(`${flag} says nothing about another package manager.`, "USAGE")
+  return page
+}
+
+/// Pull requests of Homebrew with a text in them. `state` is "open", "closed" or "".
+export function pullRequests(query: string, state: string): Answer throws {
+  const asked = encoded(`${query}${state == "" ? "" : ` is:${state}`} type:pr user:Homebrew`)
+  const page = try pageAt(`https://api.github.com/search/issues?q=${asked}&per_page=100`)
+  if (page == "") throw new Error(`GitHub did not answer. The same is at https://github.com/search?type=pullrequests&q=${asked}`, "NET")
+  const all = try parseJson(page)
+  const at = all.place("items")
+  const lists: string[][] = [[], []]
+  if (at >= 0) for (const one of all.items[at].items) lists[one.textAt("state") == "open" ? 0 : 1].push(`${one.textAt("title")} (${one.textAt("html_url")})\n`)
+  if (lists[0].length + lists[1].length == 0) return { out: `No pull requests found for "${query}"\n` }
+  let out = lists[0].length > 0 ? `${arrow("Open pull requests")}${lists[0].join("")}` : ""
+  if (lists[1].length > 0) out += `${out == "" ? "" : "\n"}${arrow("Closed pull requests")}${lists[1].filter((line, i) => i < 20).join("")}${lists[1].length > 20 ? "...\n" : ""}`
+  return { out }
+}

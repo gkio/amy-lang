@@ -38,6 +38,8 @@ extern function ioctl(file: i32, what: u64, ...): i32
 extern function open(path: Ptr<u8>, flags: i32, ...): i32
 extern function close(file: i32): i32
 extern function mkstemp(path: Ptr<u8>): i32
+extern function mkdtemp(path: Ptr<u8>): Ptr<u8>
+extern function confstr(what: i32, to: Ptr<u8>, size: u64): u64
 extern function dup(file: i32): i32
 extern function dup2(from: i32, to: i32): i32
 extern function lseek(file: i32, at: i64, from: i32): i64
@@ -339,6 +341,27 @@ export function makeFolders(path: string) throws {
   unsafe { if (mkdir(__address(name.bytes()[0]), 0o777) != 0 && !isFolder(path)) throw systemError("cannot create", path) }
 }
 
+/// A new folder that only this user can open, with a name that starts like this.
+export function newFolder(start: string): string throws {
+  const text = `${start}-XXXXXX\0`
+  const name = text.bytes().map(byte => byte)
+  unsafe {
+    if (mkdtemp(__address(name[0])) == null) throw systemError("cannot create", start)
+    return __text(__address(name[0]), name.length - 1).clone()
+  }
+}
+
+/// The folders of macOS for temporary files and caches of this user, which many programs use whatever `TMPDIR` says.
+export function ownTemporaries(): string[] {
+  const all: string[] = []
+  // _CS_DARWIN_USER_TEMP_DIR and _CS_DARWIN_USER_CACHE_DIR
+  for (const what of [65537, 65538] as i32[]) {
+    let path: u8[1024]
+    unsafe { const size = confstr(what, __address(path[0]), 1024) as i64; if (size > 1 && size <= 1024) all.push(tidy(__text(__address(path[0]), size - 1))) }
+  }
+  return all
+}
+
 /// The first line of a small file, or "" if there is none.
 export function readFirstLine(path: string): string {
   try {
@@ -589,7 +612,7 @@ export function sandboxed(words: string[], writes: string[], reads: string[], cl
   const isOpen = closed.length > 0
   const services = isOpen ? OPEN_SERVICES : ""
   const home = environment("HOME") ?? "/Users"
-  const rules = `(version 1)(allow default)${isOpen ? "" : "(deny network*)"}(deny lsopen)(deny appleevent-send)(deny mach-lookup)
+  const rules = `(version 1)(allow default)${isOpen ? "" : "(deny network*)"}(deny lsopen)(deny appleevent-send)(allow process-exec (literal "/bin/ps") (with no-sandbox))(deny mach-lookup)
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership") ${services})
 (deny file-read-data (subpath ${quoted(home)}))(allow file-read-data ${list(writes)} ${list(reads)})
 (deny file-write*)(allow file-write* (literal "/dev/null") ${list(writes)})(deny file-write-setugid)${isOpen ? `(deny file-write* ${list(closed)})` : ""}`
@@ -620,6 +643,13 @@ export function become(words: string[]) throws {
   setInterruptible(true)
   unsafe { execve(starts[0], __address(starts[0]), _NSGetEnviron()[0]) }
   throw new Error(`cannot run ${words[0]}`, "ENOEXEC")
+}
+
+/// The path that this program was started with, which can be a link to it.
+export function startedAs(): string {
+  let path: u8[4096]
+  let size: u32 = 4096
+  unsafe { return _NSGetExecutablePath(__address(path[0]), __address(size)) != 0 ? "amybrew" : __text(__address(path[0]), strlen(__address(path[0]))).clone() }
 }
 
 /// Where this program is.

@@ -154,6 +154,9 @@ export struct View {
         if (rows.length > 0) text += `${arrow(`Would ${fresh ? "install" : "upgrade"} ${rows.length} ${rows.length == 1 ? "dependency" : "dependencies"} for ${owner}:`)}${inColumns(rows)}`
       }
     }
+    const made: string[] = []
+    for (const job of order.jobs) if (job.bottle.made && !job.bottle.formula.entry.has("tap")) made.push(job.bottle.formula.name.clone())
+    if (made.length > 0) text += `${arrow(`${made.length} homebrew/core ${made.length == 1 ? "formula" : "formulae"} that would build from source`)}${made.join("\n")}\n`
     return text
   }
 

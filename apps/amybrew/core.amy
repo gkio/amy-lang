@@ -1,0 +1,79 @@
+//! Homebrew's own formulae as they are written, for when somebody wants one made here instead of its bottle.
+import { exists, readFile, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, copyOf } from "./json"
+import { readRecipe } from "./recipe"
+import { sha256OfText } from "./verify"
+import { pageAt } from "./web"
+import { ask, folderOf, makeFolders, renamePath } from "./unix"
+
+/// Where the file of a formula is in homebrew/core.
+export function placeInCore(name: string): string { return `Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb` }
+
+/// The path of a file of homebrew/core or homebrew/cask, which is loaded unless it is in the cache. Brew has it there too. `sum` is what
+/// Homebrew has signed.
+export function signedFile(settings: Settings, packages: Packages, isCask: bool, file: string, sum: string): string throws {
+  const place = `${isCask ? "homebrew-cask" : "homebrew-core"}/${packages.tapHead(isCask)}/${file}`
+  const path = `${settings.cache}/api-source/Homebrew/${place}`
+  if (sum.length != 64) throw new Error(`Homebrew has signed nothing about ${file}`, "SUM")
+  if (exists(path) && sha256OfText(try readFile(path)) == sum) return path
+  const text = try pageAt(`https://raw.githubusercontent.com/Homebrew/${place}`)
+  if (text == "") throw new Error(`${file} could not be loaded from GitHub.`, "NET")
+  if (sha256OfText(text) != sum) throw new Error(`${file} from GitHub is not what Homebrew has signed.`, "SUM")
+  try makeFolders(folderOf(path))
+  try writeFile(`${path}.amybrew`, text)
+  try renamePath(`${path}.amybrew`, path)
+  return path
+}
+
+/// What `head` means just now, such as `HEAD-1a2b3c4`, and the whole name of the commit.
+export function newestHead(name: string, args: Json): [string, string] throws {
+  const more = args.items.length > 1 ? copyOf(args.items[1]) : Json.object()
+  const url = args.items[0].text
+  if (!url.startsWith("https://") || more.has(":using") && more.textAt(":using") != ":git") throw new Error(`the newest version of ${name} is at ${url}, which AmyBrew cannot load`, "MAKE")
+  let text = ""
+  const branch = more.textAt(":branch")
+  if (try ask(["/usr/bin/git", "ls-remote", "--", url, branch == "" ? "HEAD" : `refs/heads/${branch}`], mut text, "/dev/null") != 0 || text.length < 40) throw new Error(`${url} did not say what its newest version is`, "NET")
+  return [`HEAD-${text.slice(0, 7)}`, text.slice(0, 40)]
+}
+
+/// Lets packages have a formula as its author wrote it, so that it is made here. With `head` it is what is just being worked on, and with
+/// `tests` also what only its test needs.
+export function takeSource(settings: Settings, mut packages: Packages, name: string, head: bool, tests: bool = false) throws {
+  const at = packages.adoptedAt(name, false)
+  const signed = try packages.formula(name)
+  if (signed == null) return
+  const tap = at >= 0 && signed.has("tap") ? signed.textAt("tap") : "homebrew/core"
+  const path = signed.has("file") ? signed.textAt("file") : try signedFile(settings, packages, false, placeInCore(name), signed.textAt("ruby_source_checksum"))
+  let recipe = try readRecipe(settings, tap, path, false, head ? "HEAD" : "", tests)
+  if (head) {
+    if (recipe.entry.place("stable_url_args") < 0) throw new Error(`No head is defined for ${name}`, "UNKNOWN")
+    const [version, commit] = try newestHead(name, recipe.entry.items[recipe.entry.place("stable_url_args")])
+    recipe = try readRecipe(settings, tap, path, false, version)
+    const args = recipe.entry.items[recipe.entry.place("stable_url_args")]
+    if (args.items.length < 2) args.items.push(Json.object())
+    args.items[1].set(":revision", Json.of(commit))
+    recipe.entry.set("head", Json.of(version))
+    recipe.entry.set("released", Json.of(signed.has("released") ? signed.textAt("released") : signed.textAt("stable_version")))
+  }
+  const entry = Json.object()
+  for (let i = 0; i < recipe.entry.keys.length; i++) if (recipe.entry.keys[i] != "tap" || tap != "homebrew/core") entry.set(recipe.entry.keys[i], copyOf(recipe.entry.items[i]))
+  // What only the list knows, such as its other names.
+  for (let i = 0; i < signed.keys.length; i++) {
+    const key = signed.keys[i]
+    if (!entry.has(key) && !key.startsWith("bottle_") && !key.startsWith("stable_") && (!key.startsWith("head_") || !head && key == "head_url_args")) entry.set(key, copyOf(signed.items[i]))
+  }
+  entry.set("made", Json.bool(true))
+  if (!head && signed.has("bottle_checksum")) entry.set("offered", Json.of(signed.textAt("bottle_checksum")))
+  // The author of a formula keeps some patches beside it.
+  const others = entry.place("resources")
+  if (others >= 0) for (const one of entry.items[others].items) if (one.has("file")) {
+    const file = one.textAt("file")
+    const sums = signed.place("local_patch_checksums")
+    if (!signed.has("tap")) one.set("data", Json.of(try readFile(try signedFile(settings, packages, false, file, sums < 0 ? "" : signed.items[sums].textAt(file)))))
+    else if (!one.has("data")) throw new Error(`${tap} has no ${file}, which ${name} needs`, "MAKE")
+  }
+  if (at >= 0) packages.adopted[at].entry = entry
+  else packages.adopted.push({ name: name.clone(), isCask: false, entry })
+}

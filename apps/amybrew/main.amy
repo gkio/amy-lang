@@ -2,7 +2,7 @@
 import { args, quit } from "process"
 import { writeOutput } from "fs"
 import { openMore, entryAt, folderOf, isTerminal, nameOf, Kind } from "./unix"
-import { Settings, readSettings, settingsFor } from "./settings"
+import { Settings, everySystem, readSettings, settingsFor, settingsOf } from "./settings"
 import { Answer, REFUSED, refusal } from "./answer"
 import { Packages } from "./packages"
 import { hasOwnTap, taps } from "./taps"
@@ -11,24 +11,27 @@ import { Meant, packagesWith } from "./adopt"
 import { files, filtered, fullNames, names, pinned, place, unbrewed, versions, versionsAsJson } from "./list"
 import { foldersIn } from "./cellar"
 import { Field, namesOf, search, searchDescriptions } from "./search"
-import { cachePaths, load } from "./loading"
+import { Loading, Platform, cachePaths, load } from "./loading"
 import { VERSION, browse, config, doctor, encoded, shellenv } from "./about"
 import { help, isChange, isCommand, listCommands, whyNot } from "./help"
 import { uninstall } from "./uninstall"
 import { install, reinstall } from "./install"
-import { isBelow, outdated, outdatedFormulae, upgrade, upgradeAll } from "./upgrade"
-import { Wishes } from "./plan"
+import { isBelow, outdated, outdatedFormulae, takeHeads, upgrade, upgradeAll } from "./upgrade"
+import { Wishes, thereOf } from "./plan"
+import { takeSource } from "./core"
+import { isHead } from "./version"
 import { nameOfFormula } from "./formula"
 import { update } from "./update"
 import { packagesFor } from "./refresh"
 import { How, installCasks, reinstallCasks, uninstallCasks, upgradeCasks } from "./cask"
 import { brewfileFor, bundleFor, entriesAt } from "./bundle"
-import { Words, checkGone, exclusive, flagsOf, idleFlags, isTelling, kindsOf, placesFrom, takeValue, unknownFlag, wishesFrom, withKinds, wordsOf } from "./words"
+import { Words, checkGone, exclusive, flagsOf, idleFlags, inWhole, isTelling, kindsOf, placesFrom, takeValue, unknownFlag, wishesFrom, withKinds, wordsOf } from "./words"
 import { timed } from "./look"
 import { now } from "clock"
 import { Kinds, Target } from "./needs"
 import { Shape, deps, describe, homepage, installedOnes, leaves, missing, targetsOf, tokenOf, uses } from "./relations"
-import { info, infoOfAll, statistics } from "./info"
+import { info, infoOfAll, pagesOf, sizesOf, statistics } from "./info"
+import { checkStatistics, favourites, pageElsewhere, popularity, pullRequests } from "./web"
 import { tellAsJson } from "./asjson"
 import { renameInstalled } from "./rename"
 import { extra } from "./extras"
@@ -38,6 +41,7 @@ import { linkAll, markAsked, pin, postinstall, unlinkAll, unpin } from "./keepin
 import { autoremove, cleanup, prunePrefix } from "./cleanup"
 import { Wish, services } from "./services"
 import { recover } from "./work"
+import { actAsTool } from "./compiler"
 
 /// Takes `--quiet` out of the words, and `-q` where it means nothing else.
 function isQuiet(words: Words): bool { return words.command != "outdated" && words.flags.some(flag => flag == "--quiet" || flag == "-q") }
@@ -99,13 +103,9 @@ function question(settings: Settings, words: Words): Answer | null throws {
     }
     case "--cache": {
       const kinds = try kindsOf(words)
-      try withKinds(words, [])
-      if (words.names.length == 0) return { out: `${settings.cache}\n` }
-      const list = try packagesWith(settings, mut words.names, Meant.Offered)
-      let answer: Answer = {}
-      const found = try cachePaths(settings, list, try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut answer.errors))
-      answer.out = found.out
-      return answer
+      if (words.names.length == 0) { try withKinds(words, []); return { out: `${settings.cache}\n` } }
+      let how: Loading = {}
+      return try cachePaths(try platformsFor(settings, words, mut how, ["--force-bottle"]), how, kinds.formulae, kinds.casks)
     }
     case "formulae": case "casks": {
       try flagsOf(words, [])
@@ -113,9 +113,15 @@ function question(settings: Settings, words: Words): Answer | null throws {
     }
     case "list": case "ls": return try listFor(settings, words)
     case "search": case "-S": {
-      const given = try withKinds(words, ["--desc"])
-      const [formulae, casks] = [given[1] || given[2], given[3] || given[4]]
       if (words.names.length == 0) throw new Error("This command requires at least 1 text or regex argument.", "USAGE")
+      const page = try pageElsewhere(words)
+      if (page != "") { try browse([page]); return {} }
+      const given = try withKinds(words, ["--desc", "--pull-request", "--open", "--closed"])
+      const [formulae, casks] = [given[4] || given[5], given[6] || given[7]]
+      for (let i = 2; i < 4; i++) if (given[i] && !given[1]) throw new Error(`\`${i == 2 ? "--open" : "--closed"}\` cannot be passed without \`--pull-request\`.`, "USAGE")
+      try exclusive(words, "--desc", "--pull-request")
+      try exclusive(words, "--open", "--closed")
+      if (given[1]) return try pullRequests(words.names.join(" "), given[2] ? "open" : given[3] ? "closed" : "")
       const text = words.names.join(" ")
       if (given[0]) return try searchDescriptions(settings, try packagesFor(settings), text, Field.Description, formulae || !casks, !formulae, true)
       return try search(settings, try packagesFor(settings), text, formulae || !casks, !formulae)
@@ -124,8 +130,10 @@ function question(settings: Settings, words: Words): Answer | null throws {
       const kinds = try kindsOf(words)
       const least = try leastOf(mut words.flags, words.names)
       if (words.flags.some(flag => flag == "--json=v1")) throw new Error("`brew outdated --json=v1` is no longer supported. Use brew outdated --json=v2 instead.", "USAGE")
-      const given = try withKinds(words, ["--verbose", "-v", "--quiet", "-q", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates", "--greedy-latest"])
-      const list = try packagesWith(settings, mut words.names, Meant.Installed)
+      const given = try withKinds(words, ["--verbose", "-v", "--quiet", "-q", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates", "--greedy-latest", "--fetch-HEAD", "--vulnerable"])
+      if (given[11]) throw refusal("it does not know which versions have known holes. That is at https://osv.dev")
+      let list = try packagesWith(settings, mut words.names, Meant.Installed)
+      if (given[10]) try takeHeads(settings, mut list, words.names, true)
       return try outdated(settings, list, words.names, {
         formulae: !kinds.casks, casks: !kinds.formulae, verbose: (given[0] || given[1] || settings.terminal) && !given[2] && !given[3],
         json: given[4] || given[5], updating: given[6] || given[7] || given[8], latest: given[6] || given[7] || given[9], least,
@@ -190,7 +198,33 @@ function question(settings: Settings, words: Words): Answer | null throws {
     case "info": case "abv": {
       const kinds = try kindsOf(words)
       const form = words.flags.find(flag => flag == "--json" || flag.startsWith("--json=")) ?? ""
-      const given = try withKinds(words, ["--installed", form, "--variations"])
+      const asks = words.flags.some(flag => flag == "--analytics")
+      const days = takeValue(mut words.flags, "--days")
+      const category = takeValue(mut words.flags, "--category")
+      for (const pair of [["--days", days], ["--category", category]]) if (pair[1] != "" && !asks) throw new Error(`\`${pair[0]}\` cannot be passed without \`--analytics\`.`, "USAGE")
+      const given = try withKinds(words, ["--installed", form, "--variations", "--analytics", "--github", "--sizes", "--verbose", "-v"])
+      if (given[5]) {
+        if (words.names.length == 0) return { out: try sizesOf(settings, installedOnes(settings, !kinds.casks, !kinds.formulae)) }
+        let answer: Answer = {}
+        const list = try packagesWith(settings, mut words.names, Meant.There)
+        answer.out = try sizesOf(settings, try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut answer.errors))
+        return answer
+      }
+      if (asks) {
+        try checkStatistics(days, category, words.names.length > 0)
+        if (words.names.length == 0) return try favourites(settings, days, category, "")
+        const list = try packagesWith(settings, mut words.names, Meant.Offered)
+        let answer: Answer = {}
+        for (const name of words.names) {
+          let none = ""
+          let targets: Target[] = []
+          try { targets = targetsOf(list, [name.clone()], kinds.formulae, kinds.casks, mut none) } catch (e) { }
+          const one = targets.length == 0 ? try favourites(settings, days, category, name) : try popularity(settings, targets[0], days, category)
+          answer.out += `${answer.out == "" ? "" : "\n"}${one.out}`
+          answer.errors += one.errors
+        }
+        return answer
+      }
       if (words.names.length == 0 && !given[0] && form == "") return try statistics(settings)
       const list = given[0] ? try packagesWith(settings, mut words.names, Meant.There) : try packagesWith(settings, mut words.names, Meant.Offered)
       if (form != "") return try tellAsJson(settings, list, words, form, given[0], given[2])
@@ -198,7 +232,13 @@ function question(settings: Settings, words: Words): Answer | null throws {
       if (given[0]) return { out: try infoOfAll(settings, list) }
       let answer: Answer = {}
       const targets = try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut answer.errors)
+      if (given[4]) { try browse(try pagesOf(settings, list, targets)); return answer }
       answer.out = try info(settings, list, targets)
+      if (given[6] || given[7]) for (const one of targets) {
+        const more = try popularity(settings, one, "", "")
+        answer.out += more.out
+        answer.errors += more.errors
+      }
       return answer
     }
     case "home": case "homepage": {
@@ -340,13 +380,10 @@ function change(settings: Settings, words: Words): Answer throws {
       return try update(settings)
     }
     case "fetch": {
-      const given = try withKinds(words, ["--force", "-f", "--deps", "--verbose", "-v", "--retry"])
       if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
-      const list = try packagesWith(settings, mut words.names, Meant.Offered)
-      let warnings = ""
-      const targets = try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut warnings)
-      const done = try load(settings, list, targets, { again: given[0] || given[1], needs: given[2], details: given[3] || given[4] })
-      return { out: done.out, errors: `${warnings}${done.errors}`, status: done.status }
+      const has = (one: string, other: string): bool => words.flags.some(flag => flag == one || flag == other)
+      let how: Loading = { again: has("--force", "-f"), needs: has("--deps", ""), details: has("--verbose", "-v"), tests: has("--test", "") }
+      return try load(try platformsFor(settings, words, mut how, ["--force", "-f", "--deps", "--verbose", "-v", "--retry", "--test", "--force-bottle", "--build-bottle", "--all-platforms"]), how, kinds.formulae, kinds.casks)
     }
     case "link": case "ln": {
       const given = try withKinds(words, ["--dry-run", "-n", "--force", "-f", "--overwrite"])
@@ -426,13 +463,21 @@ function installFor(settings: Settings, own words: Words): Answer throws {
   const least = words.command == "upgrade" ? try leastOf(mut words.flags, words.names) : ""
   if (words.command == "reinstall" && words.flags.some(flag => flag == "--zap")) own.zaps = true
   if (own.zaps) words.flags = words.flags.filter(flag => flag != "--zap")
+  words.flags = inWhole(words)
+  if (words.command != "upgrade") {
+    const arch = takeValue(mut words.flags, "--bottle-arch")
+    if (arch != "" && !words.flags.some(flag => flag == "--build-bottle")) throw new Error("`--bottle-arch` cannot be passed without `--build-bottle`.", "USAGE")
+    if (arch != "" && arch != "arm_vortex_tempest") throw new Error(`Invalid value for \`--bottle-arch\`: ${arch}. AmyBrew only makes what every Apple silicon can run, arm_vortex_tempest.`, "USAGE")
+    wishes.compiler = takeValue(mut words.flags, "--cc")
+  }
   try wishesFrom(words, mut wishes, mut own)
   own.whole = words.names.length == 0
   if (!own.dry || isInstall) try invite(settings, words.names)
-  const packages = try packagesWith(settings, mut words.names, isInstall ? Meant.Offered : Meant.Installed, settings.updateAfter)
+  let packages = try packagesWith(settings, mut words.names, isInstall ? Meant.Offered : Meant.Installed, settings.updateAfter)
   const renamed = try renameInstalled(settings, packages, [], own.dry)
   if (renamed.errors != "") printError(renamed.errors.trim())
   try writeOutput(renamed.out)
+  if (words.command == "upgrade") try takeHeads(settings, mut packages, words.names, wishes.asksHeads)
   if (words.command == "upgrade" && words.names.length == 0) return try upgradeAll(settings, packages, wishes, own, !kinds.casks, !kinds.formulae)
   if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
   const parted = partedOf(words, kinds.formulae, kinds.casks, name => {
@@ -440,6 +485,12 @@ function installFor(settings: Settings, own words: Words): Answer throws {
     return !packages.hasFormula(name) && packages.target("formula_aliases", name) == "" && packages.target("formula_renames", name) == "" && tokenOf(packages, name) != ""
   })
   for (const flag of idleFlags(words, parted.formulae.length > 0, parted.casks.length > 0)) printError(`Warning: ${flag} says nothing about ${parted.casks.length > 0 ? "casks" : "formulae"}`)
+  const made = wishes.source || wishes.head || wishes.forBottle || wishes.shell || wishes.compiler != ""
+  for (const given of parted.formulae) {
+    const name = try nameOfFormula(packages, given)
+    const head = wishes.head || words.command == "reinstall" && isHead(thereOf(settings, name).used)
+    if (made || head) try takeSource(settings, mut packages, name, head)
+  }
   let first: Answer = {}
   if (isInstall && parted.casks.length > 0 && !own.dry) { if (wishes.warning != "") printError(wishes.warning); wishes.warning = "" }
   if (wishes.alone) printError("Warning: `--ignore-dependencies` is an unsupported Homebrew developer option.\nAdjust your PATH to put any preferred versions of applications earlier in the\nPATH rather than using this unsupported option.\n")
@@ -453,6 +504,43 @@ function installFor(settings: Settings, own words: Words): Answer throws {
     : words.command == "upgrade" ? try upgrade(settings, packages, parted.formulae, wishes) : try reinstall(settings, packages, parted.formulae, wishes)
   if (parted.casks.length == 0) return first
   return joined(first, isInstall ? try installCasks(settings, packages, parted.casks, own) : words.command == "upgrade" ? try upgradeCasks(settings, packages, parted.casks, own) : try reinstallCasks(settings, packages, parted.casks, own))
+}
+
+/// The kinds of computers that `fetch` and `--cache` are about, each with its own packages: this one if no flag says something else.
+function platformsFor(settings: Settings, mut words: Words, mut how: Loading, known: string[]): Platform[] throws {
+  words.flags = inWhole(words)
+  const everywhere = words.flags.some(flag => flag == "--all-platforms")
+  let os = takeValue(mut words.flags, "--os")
+  let arch = takeValue(mut words.flags, "--arch")
+  const tag = takeValue(mut words.flags, "--bottle-tag")
+  for (const pair of [["--os", os], ["--arch", arch]]) {
+    if (tag != "" && pair[1] != "") throw new Error(`Options ${pair[0]} and --bottle-tag are mutually exclusive.`, "USAGE")
+    if (everywhere && pair[1] != "") throw new Error(`Options --all-platforms and ${pair[0]} are mutually exclusive.`, "USAGE")
+  }
+  if (everywhere && tag != "") throw new Error("Options --all-platforms and --bottle-tag are mutually exclusive.", "USAGE")
+  const all = known.map(flag => flag)
+  for (const flag of ["--build-from-source", "--HEAD"]) all.push(flag)
+  try withKinds(words, all)
+  const sources = ["--build-from-source", "--build-bottle", "--force-bottle", "--HEAD"]
+  for (let i = 0; i < sources.length; i++) {
+    for (let k = i + 1; k < sources.length; k++) if (words.command == "--cache" || k < 3) try exclusive(words, sources[i], sources[k])
+    if (tag != "" && (words.command == "--cache" || i < 3) && words.flags.some(flag => flag == sources[i])) throw new Error(`Options ${sources[i]} and --bottle-tag are mutually exclusive.`, "USAGE")
+    if (words.flags.some(flag => flag == "--cask" || flag == "--casks") && words.flags.some(flag => flag == sources[i])) throw new Error(`Options --cask and ${sources[i]} are mutually exclusive.`, "USAGE")
+  }
+  how.source = words.flags.some(flag => flag == "--build-from-source" || flag == "--build-bottle")
+  how.head = words.flags.some(flag => flag == "--HEAD")
+  if (everywhere) { os = "all"; arch = "all" }
+  const places: Platform[] = []
+  const tags = tag != "" ? [tag] : try everySystem(os, arch)
+  for (const one of tags) {
+    const place = one == settings.tag ? readSettings() : try settingsOf(one)
+    let names = words.names.map(name => name)
+    const isHere = place.tag == settings.tag
+    let packages = try packagesWith(place, mut names, Meant.Offered)
+    if (!isHere && packages.adopted.length > 0) throw refusal(`${packages.adopted[0].name} is from another tap, and what it has for other systems is not known here`)
+    places.push({ settings: place, packages, names, isHere })
+  }
+  return places
 }
 
 /// The value of `--minimum-version`, which is about one package.
@@ -481,6 +569,8 @@ function joined(a: Answer, b: Answer): Answer { return { out: `${a.out}${b.out}`
 
 const words = args()
 try {
+  // During a build, this program is also the compiler.
+  actAsTool()
   let settings = readSettings()
   let given = wordsOf(words)
   // Then it says the same as in a pipe, and nothing at all if something was only changed.
@@ -490,6 +580,7 @@ try {
     settings.color = false
     given.flags = given.flags.filter(flag => flag != "--quiet" && flag != "-q")
   }
+  settings.verbose = given.flags.some(flag => flag == "--verbose" || flag == "-v" || flag == "--debug")
   const tells = isTelling(mut given)
   const began = now()
   const found = answer(settings, mut given)

@@ -1,0 +1,18 @@
+import { test } from "test"
+import { Compile, compilerWords } from "./compiler"
+
+function started(name: string, wants: string, given: string): string {
+  const how: Compile = { name, tool: name == "ld" ? "ld" : "clang", wants, prefix: "/lab", sdk: "/sdk", build: "/build", needs: ["zlib"], system: ["/lab/include"], headers: ["/lab/opt/zlib/include"], libraries: ["/lab/lib"] }
+  return compilerWords(how, given.split(" ")).join(" ")
+}
+
+test("a compiler gets what a formula needs, and nothing that breaks a build", t => {
+  const end = "-isysroot/sdk --sysroot=/sdk -isystem/lab/include -I/lab/opt/zlib/include -ffile-prefix-map=/build=."
+  t.is(started("cc", "O", "-c -O3 -g -Wall -Werror -Wno-foo -march=native -arch x86_64 -I/lab/opt/zlib/include -I /lab/opt/other/include -I/build/include -I/usr/local/include -isysroot /x/MacOSX.sdk a.c -- b.c"),
+    `-w -Os -c -Wno-foo -I/build/include a.c ${end} -- b.c`)
+  // A build that tests its compiler sees no difference.
+  t.is(started("cc", "", "-c -O3 -Werror a.c"), `-c -O3 -Werror a.c ${end}`)
+  t.is(started("c++", "Oxgf", "-undefined dynamic_lookup -L/lab/lib a.o"), `-w -Os -std=c++11 -stdlib=libc++ -undefined dynamic_lookup a.o ${end} -L/lab/lib -Wl,-headerpad_max_install_names -Wl,-no_fixup_chains -Wl,-oso_prefix,/build`)
+  t.is(started("ld", "O", "-O3 a.o"), "-L/lab/lib -headerpad_max_install_names -oso_prefix /build -O3 a.o -syslibroot /sdk")
+  t.is(started("cc", "O", "-v"), "-v")
+})

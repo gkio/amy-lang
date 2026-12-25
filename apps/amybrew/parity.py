@@ -21,7 +21,28 @@ subprocess.run([amybrew, "which-formula", "rg"], env=ENVIRONMENT, capture_output
 # Without this folder, `brew list --versions --cask` ends with an error of Ruby.
 os.makedirs(f"{PREFIX}/Caskroom", exist_ok=True)
 
+# What package managers and an older state of Homebrew leave in the cache.
+for name in ("cargo_cache/registry/a.crate", "npm_cache/b.tgz", "api-source/Homebrew/homebrew-core/0/Formula/j/jq.rb", "api-source/Homebrew/homebrew-core/0/Patches/a.patch"):
+    os.makedirs(os.path.dirname(f"{lab}/cache/{name}"), exist_ok=True)
+    open(f"{lab}/cache/{name}", "w").write("a" * 5000)
+
 QUERIES = """
+info --analytics --category=os-version
+info --analytics --days 90 --category build-error
+info --analytics --category=cask-install --days=365
+info --analytics nothinglikethis
+info --analytics --days=31
+info --analytics --category=cask-install jq
+info --analytics --category=nothing
+info --sizes
+info --sizes jq hex-fiend
+info --sizes --cask
+info --github jq hex-fiend
+info --days=30 jq
+search --open jq
+search --debian jq
+search --fedora a b
+search --desc --pull-request jq
 options --command=install
 options --eval-all
 tap --eval-all
@@ -198,6 +219,10 @@ info llvm
 info node
 info nothing-like-this
 cleanup --dry-run
+cleanup --dry-run -s
+cleanup --dry-run --prune=0
+cleanup --dry-run --prune=all jq
+cleanup --dry-run jq
 autoremove --dry-run
 unlink --dry-run jq
 link --dry-run sqlite
@@ -230,6 +255,14 @@ outdated --cask
 --cache --cask sloth firefox zoom
 --cache noti
 --cache nothing
+--cache -s jq lua
+--cache --HEAD jq sl
+--cache --HEAD wget --formula
+--cache --os=linux --arch=arm jq
+--cache --os=all --arch=all jq
+--cache --os=nothing jq
+--cache -s --force-bottle jq
+--cache --bottle-tag=arm64_golden_gate --os=linux jq
 --taps
 tap
 formulae
@@ -259,6 +292,11 @@ info lua5
 fetch jq
 fetch jq lua
 fetch --cask sloth
+fetch -s tree
+fetch -s --HEAD sl
+fetch -s --force-bottle jq
+fetch --cask --HEAD sloth
+fetch --all-platforms --os=linux jq
 home jq
 home --cask sloth
 home
@@ -300,9 +338,14 @@ def check(line):
         theirs = (theirs[0], "", "Error: " + theirs[2].split("Error: Invalid usage: ")[1])
     # Said once in each Homebrew.
     theirs = (theirs[0], theirs[1], re.sub(r"Warning: [a-z-]+ is a developer command.*?brew developer off\n\n", "", theirs[2], flags=re.S))
+    # brew says this only for files that it does not have yet.
+    theirs = (theirs[0], re.sub(r"==> Downloading https://raw\.githubusercontent\.com/Homebrew/.*\n", "", theirs[1]), theirs[2])
     theirs = (theirs[0], theirs[1], re.sub(r"Please do not file Homebrew issues.*?discussions\n", "", theirs[2], flags=re.S))
     # Brew notes this time in UTC, and then reads it as if it were local.
     out, said = [re.sub(r'"installed_time": \d+', "", text) for text in (out, theirs[1])]
+    # In the order in which the disk has them.
+    if line.startswith("cleanup"):
+        out, said = ["\n".join(sorted(text.split("\n"))) for text in (out, said)]
     theirs = (theirs[0], said, theirs[2])
     # An old name, which brew only shows if it asks for all.
     theirs = (theirs[0], theirs[1].replace(" openssl openssl@4 ", " openssl@4 "), theirs[2])

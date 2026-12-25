@@ -1,0 +1,123 @@
+//! The words in a `post_install_steps` block of a formula or a `postflight_steps` block of a cask, as the steps that `steps.amy` does.
+//! Homebrew's own packages come with these steps as data; those of taps say them in Ruby.
+import { Json, Type, copyOf } from "./json"
+import { PATTERN, isTruthy, said, textList } from "./values"
+
+/// The type of a step, and what its values are, one after the other. "" if there is no such word.
+function shapeOf(word: string): string {
+  switch (word) {
+    case "mkdir": case "mkdir_p": case "touch": case "init_data_dir": return `${word} path`
+    case "move": case "mv": return "move source target"
+    case "move_children": case "move_contents": case "copy": case "install_gzipped_executable": return `${word} source target`
+    case "remove": case "set_ownership": return `${word} paths`
+    case "inreplace": return "inreplace path before after"
+    case "symlink": case "ln_s": case "ln_sf": return "symlink source target"
+    case "link_dir": case "symlink_tree": return "link_dir source target"
+    case "link_children": case "symlink_children": return "link_children source target"
+    case "write": case "write_file": return "write path content"
+    case "set_permissions": return "set_permissions paths permissions"
+    case "change_dylib_id": return "change_dylib_id source id"
+    case "run": return "run command"
+    case "terminate_process": return "terminate_process name"
+    case "delete_keychain_certificate": case "delete_keychain_certificates": return "delete_keychain_certificate name"
+    case "warn": return "warn message"
+    case "gio_querymodules": case "update_gio_modules_cache": return "gio_querymodules"
+    case "gdk_pixbuf_query_loaders": case "update_gdk_pixbuf_loaders_cache": return "gdk_pixbuf_query_loaders"
+    case "gtk_update_icon_cache": case "update_gtk_icon_cache": return "gtk_update_icon_cache"
+    case "compile_gsettings_schemas": case "update_mime_database": case "update_desktop_database": case "configure_gcc_runtime": case "configure_glibc_runtime":
+    case "configure_clang_system": case "configure_php": case "bootstrap_cpython": case "bootstrap_pypy": return word
+    default: return ""
+  }
+}
+
+/// What a step rebuilds in Homebrew's folder, or "".
+function rebuilt(type: string): string {
+  switch (type) {
+    case "compile_gsettings_schemas": return "share/glib-2.0/schemas"
+    case "gio_querymodules": return "lib/gio/modules"
+    case "gtk_update_icon_cache": return "share/icons/hicolor"
+    case "update_mime_database": return "share/mime"
+    case "update_desktop_database": return "share/applications"
+    default: return ""
+  }
+}
+
+/// A path and the folder in which it is, unless it begins with one itself.
+function placed(path: Json, base: string, usual: string, formula: string = ""): Json {
+  const text = said(path)
+  const isWhole = text.startsWith("/") || text.startsWith("~") || text.startsWith("{{") && !["version", "formula_name", "name", "token", "arch"].some(word => text.startsWith(`{{${word}`))
+  const spec = Json.object()
+  const from = base != "" ? base : isWhole ? "" : usual
+  if (from != "") spec.set("base", Json.of(from))
+  if (formula != "") spec.set("formula", Json.of(formula))
+  if (text != "") spec.set("path", Json.of(text))
+  return spec
+}
+
+function placedAll(paths: Json, base: string, usual: string): Json {
+  const all = Json.list()
+  if (paths.type == Type.List) for (const path of paths.items) all.items.push(placed(path, base, usual))
+  else all.items.push(placed(paths, base, usual))
+  return all
+}
+
+/// The step that a word with its values stands for, or `null` if there is no such word.
+export function stepFrom(word: string, args: Json[], isCask: bool): Json | null throws {
+  const shape = shapeOf(word)
+  if (shape == "") return null
+  const fields = shape.split(" ")
+  const type = fields[0]
+  const more = args.length > 0 && args[args.length - 1].type == Type.Object && !args[args.length - 1].has(PATTERN) ? copyOf(args[args.length - 1]) : Json.object()
+  const count = more.keys.length > 0 ? args.length - 1 : args.length
+  const option = (name: string): string => { const at = more.place(`:${name}`); return at < 0 ? "" : said(more.items[at]) }
+  const isOn = (name: string, usual: bool): bool => { const at = more.place(`:${name}`); return at < 0 ? usual : isTruthy(more.items[at]) }
+  const usual = isCask ? "staged_path" : ""
+  const inKeg = isCask ? "staged_path" : "prefix"
+  const step = Json.object()
+  if (count > fields.length - 1) throw new Error(`${word} has too many values`, "RUBY")
+  for (let i = 1; i < fields.length; i++) {
+    const field = fields[i]
+    // Without a target, it is the same place in Homebrew's folder.
+    if (i > count && !(field == "target" && type == "link_children")) throw new Error(`${word} needs a ${field}`, "RUBY")
+    const value = copyOf(args[i > count ? 0 : i - 1])
+    switch (field) {
+      case "path": step.set(field, placed(value, option("base"), usual))
+      case "command": step.set(field, placed(value, option("base"), ""))
+      case "paths": step.set(field, placedAll(value, option("base"), usual))
+      case "source": step.set(field, placed(value, option(type == "change_dylib_id" ? "base" : "source_base"), inKeg, option("source_formula")))
+      case "target": step.set(field, placed(value, option("target_base"), type == "link_dir" || type == "link_children" ? "homebrew_prefix" : inKeg, option("target_formula")))
+      default: if (value.type == Type.Object && value.has(PATTERN)) { step.set(field, Json.of(value.textAt(PATTERN))); step.set("regexp", Json.bool(true)) } else step.set(field, Json.of(said(value)))
+    }
+  }
+  if (rebuilt(type) != "") step.set("path", placed(Json.of(rebuilt(type)), "homebrew_prefix", ""))
+  for (let i = 0; i < more.keys.length; i++) {
+    const name = more.keys[i].slice(1, more.keys[i].length)
+    const value = copyOf(more.items[i])
+    switch (name) {
+      case "base": case "source_base": case "target_base": case "source_formula": case "target_formula": case "writable_base": case "append_newline": { }
+      case "stdin_path": case "stdout_path": case "chdir": if (value.type != Type.Null) step.set(name, placed(value, "", usual))
+      case "matching_certificate": case "fingerprint_of": step.set("matching_certificate", placed(value, option("base"), ""))
+      case "writable_paths": step.set(name, placedAll(value, option("writable_base"), usual))
+      case "recursive": if (type.startsWith("set_")) step.set("non_recursive", Json.bool(!isTruthy(value))); else step.set(name, value)
+      case "must_succeed": if (type == "run") step.set("allow_failure", Json.bool(!isTruthy(value))); else step.set(name, value)
+      case "print_stderr": step.set("suppress_stderr", Json.bool(!isTruthy(value)))
+      case "audit_result": step.set("skip_audit", Json.bool(!isTruthy(value)))
+      case "global": step.set("first_only", Json.bool(!isTruthy(value)))
+      case "remove_on_uninstall": step.set("uninstall", value)
+      case "overwrite": step.set(type == "symlink" ? "force" : name, value)
+      case "using": step.set(name, Json.of(option(name) == "postgresql" ? "postgresql_initdb" : option(name) == "mysql" ? "mysql_initialize" : option(name) == "mariadb" ? "mariadb_install_db" : option(name)))
+      case "env": {
+        const all = Json.object()
+        for (let j = 0; j < value.keys.length; j++) all.set(value.keys[j].startsWith(":") ? value.keys[j].slice(1, value.keys[j].length) : value.keys[j], Json.of(said(value.items[j])))
+        step.set(name, all)
+      }
+      default: step.set(name, value.type == Type.List ? textList(value.items.map(item => said(item))) : value.type == Type.Bool || value.type == Type.Number ? value : Json.of(said(value)))
+    }
+  }
+  // What is meant if nothing is said.
+  if (type == "move" || word == "write_file") step.set("overwrite", Json.bool(isOn("overwrite", true)))
+  if (word == "ln_sf") step.set("force", Json.bool(true))
+  if (type == "write" && !step.textAt("content").endsWith("\n") && (word == "write" || isOn("append_newline", false))) step.set("content", Json.of(`${step.textAt("content")}\n`))
+  step.set("type", Json.of(type))
+  return step
+}

@@ -15,6 +15,8 @@ export struct Settings {
   /// The program of Homebrew, if it is there.
   brew: string
   cache: string
+  /// Where formulae are made.
+  temporary: string
   /// Where trusted taps are listed.
   config: string
   /// Which bottles fit, such as `arm64_golden_gate`, or "" if this is no Mac with Apple silicon.
@@ -42,6 +44,8 @@ export struct Settings {
   autoremove: bool
   /// Why nothing at all can be done here, or "".
   foreign: string
+  /// Whether the user wants to see everything that programs say.
+  verbose: bool = false
 }
 
 /// Whether a switch of Homebrew is on.
@@ -93,7 +97,7 @@ export function readSettings(): Settings {
   const system = parseInt(systemValue("kern.osproductversion").split(".")[0]) ?? 0
   const name = systemValue("hw.optional.arm64") == "" ? "" : systemName(system)
   return {
-    prefix, repository, cellar, caskroom: `${prefix}/Caskroom`, brew, cache: cache == "" ? `${home}/Library/Caches/Homebrew` : cache, config,
+    prefix, repository, cellar, caskroom: `${prefix}/Caskroom`, brew, temporary: realPath(environment("HOMEBREW_TEMP") ?? "/private/tmp") ?? "/private/tmp", cache: cache == "" ? `${home}/Library/Caches/Homebrew` : cache, config,
     tag: name == "" ? "" : `arm64_${name}`, system, updateAfter: isOn("NO_AUTO_UPDATE") ? -1 : parseInt(seconds) ?? 86400,
     hints: !isOn("NO_ENV_HINTS"), emoji: !isOn("NO_EMOJI"),
     color: terminal && kind != "dumb" && !isOn("NO_COLOR") && ["", "0"].some(value => value == (environment("NO_COLOR") ?? "")),
@@ -102,15 +106,33 @@ export function readSettings(): Settings {
   }
 }
 
+/// The tags of the bottles for each kind of computer that `--os` and `--arch` mean, where `all` is every one that Homebrew knows.
+export function everySystem(os: string, arch: string): string[] throws {
+  const systems: string[] = []
+  if (os == "all") { for (let major = 27; major > 10; major--) if (systemName(major) != "") systems.push(systemName(major)); systems.push("linux") }
+  else systems.push(os)
+  const found: string[] = []
+  for (const one of systems) for (const kind of arch == "all" ? ["intel", "arm"] : [arch]) found.push((try settingsFor(one, kind, true)).tag.clone())
+  return found
+}
+
+/// The same for a computer for which bottles have a tag, such as `arm64_tahoe` or `x86_64_linux`.
+export function settingsOf(tag: string): Settings throws {
+  const isArm = tag.startsWith("arm64_")
+  const os = isArm ? tag.slice(6, tag.length) : tag == "x86_64_linux" ? "linux" : tag
+  if (os == "macos" || os != "linux" && systemNumber(os) == 0) throw new Error(`There are no bottles for \`${tag}\`.`, "USAGE")
+  return try settingsFor(os, isArm ? "arm" : "intel")
+}
+
 /// The same for another kind of computer, as `--os` and `--arch` name it. Both can be "".
-export function settingsFor(os: string, arch: string): Settings throws {
+export function settingsFor(os: string, arch: string, all: bool = false): Settings throws {
   let settings = readSettings()
   if (os != "" && os != "macos" && os != "linux" && systemNumber(os) == 0) {
-    const all: string[] = []
-    for (let major = 27; major > 10; major--) if (systemName(major) != "") all.push(systemName(major))
-    throw new Error(`\`--os\` does not accept "${os}".\nUse macos, linux or one of the following macOS versions.\n  ${all.join(", ")}`, "USAGE")
+    const names: string[] = []
+    for (let major = 27; major > 10; major--) if (systemName(major) != "") names.push(systemName(major))
+    throw new Error(`\`--os\` does not accept "${os}".\nUse macos, linux${all ? ", all" : ""} or one of the following macOS versions.\n  ${names.join(", ")}`, "USAGE")
   }
-  if (arch != "" && arch != "arm" && arch != "intel") throw new Error(`\`--arch\` does not accept "${arch}".\nUse arm or intel.`, "USAGE")
+  if (arch != "" && arch != "arm" && arch != "intel") throw new Error(`\`--arch\` does not accept "${arch}".\nUse ${all ? "arm, intel, or all" : "arm or intel"}.`, "USAGE")
   if (os == "" && arch == "") return settings
   const name = os == "" || os == "macos" ? systemName(settings.system) : os
   settings.tag = os == "linux" ? `${arch == "intel" ? "x86_64" : "arm64"}_linux` : arch == "intel" ? name : `arm64_${name}`

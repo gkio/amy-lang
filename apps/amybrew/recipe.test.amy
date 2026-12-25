@@ -61,6 +61,42 @@ tap "user/tap"
 `)
 })
 
+test("the Ruby of a formula, and its last steps", t => {
+  t.is(try read("more", `
+class More < Formula
+  url "https://example.com/more-1.2.tar.gz"
+  %w[a one b two].each_slice(2) do |name, url|
+    resource name do
+      url "https://example.com/#{url}-1.tar.gz"
+      patch :p5 do
+        url "https://example.com/#{name}.patch"
+        type :backport
+      end
+    end
+  end
+  depends_on "node@22"
+  depends_on "python@3.13"
+
+  post_install_steps do
+    if_path_exists "old", base: :var do
+      move "old", "new", source_base: :var, target_base: :var
+    end
+    symlink "share/a", "a", target_base: :pkgetc, overwrite: true
+  end
+
+  def line(name, end_with = ".", upper: false) = upper ? "#{name.upcase}#{end_with}" : "#{name}#{end_with}"
+  def caveats
+    first, = "x y".split
+    words = %W[CC=#{version} #{first}#{BASE}/z plain]
+    [line("a"), line("b", "!"), line("c", upper: true), words.length, words, dep("node").opt_bin, python3, %w[1.10 1.9].sort_by(&:to_s)].join("|")
+  end
+  BASE = "base"
+end
+`, false).split("\n").filter(line => ["caveats", "resources", "post"].some(word => line.startsWith(word))).join("\n"), `post_install_steps [{"source":{"base":"var","path":"old"},"target":{"base":"var","path":"new"},"overwrite":true,"type":"move","guards":[{"base":"var","path":"old","condition":"if_exists","id":"1"}]},{"source":{"base":"prefix","path":"share/a"},"target":{"base":"pkgetc","path":"a"},"force":true,"type":"symlink"}]
+resources {"a":{"version":"1","url":"https://example.com/one-1.tar.gz","more":{}},"patch 1":{"patch":"p5","of":"a","version":"","url":"https://example.com/a.patch","more":{}},"b":{"version":"1","url":"https://example.com/two-1.tar.gz","more":{}},"patch 3":{"patch":"p5","of":"b","version":"","url":"https://example.com/b.patch","more":{}}}
+caveats "a.|b!|C.|3|CC=1.2 xbase/z plain|/opt/homebrew/opt/node@22/bin|/opt/homebrew/opt/python@3.13/bin/python3.13|1.9 1.10"`)
+})
+
 test("what nobody understands is an error", t => {
   try {
     read("evil", `class Evil < Formula\n  url "https://example.com/evil-1.0.tar.gz"\n  eval(File.read("x"))\nend\n`, false)

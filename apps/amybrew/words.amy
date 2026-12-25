@@ -1,4 +1,5 @@
 //! What the user has written behind the name of a command.
+import { refusal } from "./answer"
 import { How } from "./cask"
 import { Wishes } from "./plan"
 import { environment } from "./unix"
@@ -6,7 +7,7 @@ import { caskOptions } from "./parts"
 
 /// The flags that have a value, which can also be the next word.
 const VALUES = ["--os", "--arch", "--bottle-tag", "--file", "--language", "--branch", "--max-count", "--max-wait", "--sudo-service-user", "--days", "--category", "--minimum-version", "--min-version",
-  "--severity", "--hide", "--command", "--destdir", "--appdir", "--keyboard-layoutdir", "--colorpickerdir", "--prefpanedir", "--qlplugindir", "--mdimporterdir", "--dictionarydir", "--fontdir", "--servicedir",
+  "--severity", "--cc", "--bottle-arch", "--hide", "--command", "--destdir", "--appdir", "--keyboard-layoutdir", "--colorpickerdir", "--prefpanedir", "--qlplugindir", "--mdimporterdir", "--dictionarydir", "--fontdir", "--servicedir",
   "--input-methoddir", "--internet-plugindir", "--audio-unit-plugindir", "--vst-plugindir", "--vst3-plugindir", "--screen-saverdir"]
 
 /// The words of a command: `flags` in the order given, and `names`.
@@ -120,10 +121,23 @@ export function placesFrom(words: Words, mut own: How): Words throws {
 }
 
 // What `install`, `reinstall` and `upgrade` can only do with one kind of package, and what only one or two of them can do.
-const FOR_FORMULAE = ["--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--force-bottle", "--overwrite"]
-const FOR_CASKS = ["--adopt", "--skip-cask-deps", "--require-sha", "--binaries", "--no-binaries", "--no-quit", "--greedy", "-g", "--greedy-latest", "--greedy-auto-updates"]
-const FOR_INSTALL = ["--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--as-dependency", "--adopt"]
-const FOR_UPGRADE = ["--no-quit", "--greedy", "-g", "--greedy-latest", "--greedy-auto-updates"]
+const FOR_FORMULAE = ["--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--force-bottle", "--overwrite", "--build-from-source", "--HEAD",
+  "--fetch-HEAD", "--build-bottle", "--keep-tmp", "--debug-symbols", "--interactive", "--git"]
+const FOR_CASKS = ["--adopt", "--skip-cask-deps", "--require-sha", "--binaries", "--no-binaries", "--no-quit", "--greedy", "--greedy-latest", "--greedy-auto-updates"]
+const FOR_INSTALL = ["--HEAD", "--build-bottle", "--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--as-dependency", "--adopt"]
+const FOR_UPGRADE = ["--no-quit", "--greedy", "--greedy-latest", "--greedy-auto-updates"]
+
+/// The same flags by their whole names. One letter can mean something else for each command.
+export function inWhole(words: Words): string[] {
+  return words.flags.map(flag => {
+    switch (flag) {
+      case "-g": return words.command == "upgrade" ? "--greedy" : "--git"
+      case "-s": return "--build-from-source"
+      case "-i": return "--interactive"
+      default: return flag
+    }
+  })
+}
 
 /// Everything that the flags of `install`, `reinstall` and `upgrade` say, about formulae in `wishes` and about casks in `own`.
 export function wishesFrom(words: Words, mut wishes: Wishes, mut own: How) throws {
@@ -131,12 +145,15 @@ export function wishesFrom(words: Words, mut wishes: Wishes, mut own: How) throw
   const command = words.command
   const kinds = try kindsOf(words)
   for (const flag of words.flags) {
-    if (FOR_INSTALL.some(other => other == flag) && command != "install" || FOR_UPGRADE.some(other => other == flag) && command != "upgrade" || flag == "--overwrite" && command == "reinstall") throw unknownFlag(command, flag)
+    if (FOR_INSTALL.some(other => other == flag) && command != "install" || FOR_UPGRADE.some(other => other == flag) && command != "upgrade" || (flag == "--overwrite" || flag == "--fetch-HEAD") && command == "reinstall") throw unknownFlag(command, flag)
     if (kinds.casks && FOR_FORMULAE.some(other => other == flag)) throw new Error(`Options --cask and ${flag} are mutually exclusive.`, "USAGE")
     if (kinds.formulae && FOR_CASKS.some(other => other == flag)) throw new Error(`Options --formula and ${flag} are mutually exclusive.`, "USAGE")
   }
   try exclusive(words, "--ignore-dependencies", "--only-dependencies")
   try exclusive(words, "--adopt", "--force")
+  for (const pair of [["--build-from-source", "--build-bottle"], ["--build-from-source", "--force-bottle"], ["--build-bottle", "--force-bottle"]]) try exclusive(words, pair[0], pair[1])
+  const isGiven = (name: string) => words.flags.some(flag => flag == name)
+  if (isGiven("--debug-symbols") && !isGiven("--build-from-source")) throw new Error("`--debug-symbols` cannot be passed without `--build-from-source`.", "USAGE")
   const rest = try placesFrom(words, mut own)
   for (const flag of rest.flags) {
     switch (flag) {
@@ -146,7 +163,15 @@ export function wishesFrom(words: Words, mut wishes: Wishes, mut own: How) throw
       case "--verbose": case "-v": case "--debug": case "-d": wishes.tells = true
       case "--as-dependency": own.asNeed = true
       case "--no-quit": own.keepsOpen = true
-      case "--greedy": case "-g": { own.updating = true; own.latest = true }
+      case "--greedy": { own.updating = true; own.latest = true }
+      case "--git": wishes.tracks = true
+      case "--build-from-source": wishes.source = true
+      case "--HEAD": wishes.head = true
+      case "--fetch-HEAD": wishes.asksHeads = true
+      case "--build-bottle": wishes.forBottle = true
+      case "--keep-tmp": wishes.keeps = true
+      case "--debug-symbols": wishes.symbols = true
+      case "--interactive": wishes.shell = true
       case "--greedy-latest": own.latest = true
       case "--greedy-auto-updates": own.updating = true
       case "--skip-link": wishes.apart = true
@@ -156,6 +181,7 @@ export function wishesFrom(words: Words, mut wishes: Wishes, mut own: How) throw
       case "--include-test": wishes.tests = true
       case "--force-bottle": wishes.bottle = true
       case "--overwrite": wishes.replaces = true
+      case "--vulnerable": throw refusal("it does not know which versions have known holes. That is at https://osv.dev")
       default: if (!KINDS.some(other => other == flag)) throw unknownFlag(command, flag)
     }
   }

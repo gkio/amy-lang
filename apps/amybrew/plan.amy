@@ -11,7 +11,7 @@ import { copyOfDownload, fetch } from "./fetch"
 import { Service, serviceOf } from "./service"
 import { checkSteps } from "./steps"
 import { isDisabled, isDeprecated, whyNot } from "./state"
-import { comparePackages, isHead } from "./version"
+import { comparePackages, isHead, versionOf } from "./version"
 import { foldersIn, isKnown, linkedVersion, receipt, LINKED, OPT, PINNED } from "./cellar"
 import { Kind, entryAt, isFolder, isLink, isWritable, linkTarget, nameOf, resolved, targetAt, today } from "./unix"
 
@@ -50,6 +50,19 @@ export struct Wishes {
   apart: bool = false
   unfinished: bool = false
   replaces: bool = false
+  /// They are made here, and not taken as bottles: from their release, or from the newest state of their source.
+  source: bool = false
+  head: bool = false
+  /// Whether an upgrade asks if there is a newer state of what was made like that.
+  asksHeads: bool = false
+  /// How they are made: to become a bottle; in a folder that stays; with what a debugger wants to know; by the user in a shell; in a
+  /// Git repository; and with which compiler.
+  forBottle: bool = false
+  keeps: bool = false
+  symbols: bool = false
+  shell: bool = false
+  tracks: bool = false
+  compiler: string = ""
 }
 
 /// One formula as it is installed.
@@ -215,11 +228,27 @@ export function schemeOf(settings: Settings, name: string, version: string): i64
   } catch (e) { return 0 }
 }
 
+/// The release that a formula had when its newest state was installed, or "".
+function releasedAt(settings: Settings, name: string, version: string): string {
+  try {
+    const paper = receipt(settings, name, version)
+    const source = paper.items[paper.place("source")]
+    return source.items[source.place("versions")].textAt("stable")
+  } catch (e) { return "" }
+}
+
 /// Whether what is installed is not the newest version, as `outdated_kegs` of brew decides it.
 export function isOutdated(settings: Settings, name: string, there: There, version: string, scheme: i64): bool {
   if (there.versions.length == 0) return false
   for (const one of there.versions) {
-    if (isHead(one)) return false
+    if (isHead(one)) {
+      if (isHead(version)) { if (version == one) return false; continue }
+      // What is made from the newest state of the source is only old if there was a release since then.
+      if (schemeOf(settings, name, one) < scheme) continue
+      const released = releasedAt(settings, name, one)
+      if (released != "" && comparePackages(versionOf(version), released) > 0) continue
+      return false
+    }
     const own = schemeOf(settings, name, one)
     if (scheme > own && version != one || scheme == own && comparePackages(version, one) > 0) continue
     // The newest one only counts if it is in use.

@@ -15,6 +15,8 @@ import { cleanWork, workFolder } from "./work"
 import { removeKeg } from "./uninstall"
 import { Kind, entryAt, environment, isLink, linkTarget, removeEmptyFolder, removeFile, removeTree, renamePath, resolved, targetAt, touch, unixTime } from "./unix"
 
+const CACHES = ["bundler_cache", "cabal_cache", "cargo_cache", "composer_cache", "gclient_cache", "gem_cache", "glide_home", "go_cache", "go_mod_cache", "hex_cache", "java_cache", "nuget_cache", "pip_cache", "uv_cache", "yarn_cache", "zig_cache"]
+
 /// `days` is how old a download may be, `scrub` takes away also the newest ones of what is not installed.
 export struct Broom { dry: bool = false, scrub: bool = false, days: i64 = 120 }
 
@@ -78,10 +80,16 @@ function oldKegs(settings: Settings, packages: Packages, name: string, broom: Br
 function take(settings: Settings, path: string, dry: bool, mut dirt: Dirt) {
   const target = isLink(path) ? resolved(path) : ""
   const entry = target == "" ? entryAt(path) : targetAt(path)
-  // For brew a link has no size. A person wants to know what is free then.
-  const size = entry.kind != Kind.File || target != "" && !settings.terminal ? 0 : entry.size
+  let size = entry.kind == Kind.File ? entry.size : 0
+  let measured = readableSize(size)
+  if (target == "" && entry.kind == Kind.Folder) try {
+    const parts = partsOf(path)
+    const [_, all] = weigh(path, parts)
+    size = all
+    measured = measure(path, parts)
+  } catch (e) { }
   dirt.bytes += size
-  dirt.text += dry ? `Would remove: ${path} (${readableSize(size)})\n` : `Removing: ${path}... (${readableSize(size)})\n`
+  dirt.text += dry ? `Would remove: ${path} (${measured})\n` : `Removing: ${path}... (${measured})\n`
   if (dry) return
   try {
     if (target.startsWith(`${settings.cache}/downloads/`) && targetAt(target).kind == Kind.File) removeFile(target)
@@ -108,12 +116,17 @@ function downloads(settings: Settings, packages: Packages, names: string[], broo
     for (const file of namesIn(folder)) {
       const path = `${folder}/${file}`
       const at = file.indexOf("--")
-      if (at == null || file.startsWith(".")) continue
+      if (at == null) {
+        if (names.length == 0 && file != ".cleaned" && entryAt(path).kind == Kind.File && (broom.days == 0 || isOld(path))) take(settings, path, broom.dry, mut dirt)
+        continue
+      }
+      if (file.startsWith(".")) continue
       const start = file.slice(0, at)
       const name = !isCask && start.endsWith("_bottle_manifest") ? start.slice(0, start.length - 16) : start
       if (names.length > 0 && !names.some(other => other == name)) continue
       const version = file.slice(at + 2, file.length)
       let gone = broom.days == 0 || targetAt(path).kind == Kind.None || isOld(path)
+      if (!gone && entryAt(path).kind == Kind.Folder) continue
       if (!gone && !isCask && packages.hasFormula(name)) {
         const formula = try formulaOf(packages, name)
         const rebuild = formula.entry.numberAt("bottle_rebuild")
@@ -128,13 +141,62 @@ function downloads(settings: Settings, packages: Packages, names: string[], broo
       if (gone) take(settings, path, broom.dry, mut dirt)
     }
   }
-  if (names.length > 0 || broom.dry) return
+  if (names.length > 0) return
+  try caches(settings, packages, broom, mut dirt)
+  if (broom.dry) return
   // What no link leads to: brew never finds it again. What was interrupted today can still go on.
   const used = new Map<string, bool>()
   for (const folder of [settings.cache, `${settings.cache}/Cask`]) for (const file of namesIn(folder)) if (isLink(`${folder}/${file}`)) used.set(resolved(`${folder}/${file}`), true)
+  const sources = `${settings.cache}/api-source`
+  if (entryAt(sources).kind == Kind.Folder) for (const part of try partsOf(sources)) if (part.entry.kind == Kind.Link) used.set(resolved(`${sources}/${part.path}`), true)
   for (const file of namesIn(`${settings.cache}/downloads`)) {
     const path = `${settings.cache}/downloads/${file}`
     if (!used.has(path) && (!file.endsWith(".incomplete") || now - targetAt(path).modified / 1000000000 > 86400)) take(settings, path, false, mut dirt)
+  }
+}
+
+/// What package managers have loaded while something was made, and the files of formulae from an older state of Homebrew.
+function caches(settings: Settings, packages: Packages, broom: Broom, mut dirt: Dirt) throws {
+  for (const name of CACHES) if (entryAt(`${settings.cache}/${name}`).kind == Kind.Folder) take(settings, `${settings.cache}/${name}`, broom.dry, mut dirt)
+  // These check what they read, so that only what is old goes.
+  for (const name of ["npm_cache", "pnpm_cache"]) {
+    const root = `${settings.cache}/${name}`
+    if (entryAt(root).kind != Kind.Folder) continue
+    const border = unixTime() - broom.days * 86400
+    const old: string[] = []
+    for (const part of try partsOf(root)) {
+      if (part.entry.kind != Kind.File || !broom.scrub && broom.days > 0 && (part.entry.modified / 1000000000 >= border || part.entry.changed / 1000000000 >= border)) continue
+      old.push(part.path.clone())
+      dirt.bytes += part.entry.size
+    }
+    if (old.length == 0) continue
+    dirt.text += `${broom.dry ? "Would prune" : "Pruning"} ${old.length} ${old.length == 1 ? "file" : "files"} from: ${root}${broom.dry ? "" : "..."}\n`
+    if (!broom.dry) for (const path of old) try removeFile(`${root}/${path}`)
+  }
+  for (const name of ["formula", "cask"]) for (const file of namesIn(`${settings.cache}/api/${name}`)) {
+    const path = `${settings.cache}/api/${name}/${file}`
+    if (broom.scrub || broom.days == 0 || unixTime() - entryAt(path).modified / 1000000000 > broom.days * 86400) take(settings, path, broom.dry, mut dirt)
+  }
+  // The lists for other systems.
+  if (broom.scrub) for (const file of namesIn(`${settings.cache}/api/internal`)) {
+    const own = `packages.${settings.tag}.jws.json`
+    if (file.startsWith("packages.") && file.indexOf(".jws.json") != null && !["", ".payload", ".payload.index", ".etag", ".etag.url"].some(end => file == `${own}${end}`)) take(settings, `${settings.cache}/api/internal/${file}`, broom.dry, mut dirt)
+  }
+  const sources = `${settings.cache}/api-source`
+  if (entryAt(sources).kind != Kind.Folder) return
+  for (const part of try partsOf(sources)) {
+    const pieces = part.path.split("/")
+    if (part.entry.kind == Kind.Folder || pieces.length < 4) continue
+    const isOwn = pieces[0] == "Homebrew" && pieces[1] == "homebrew-core" && pieces[2] == packages.tapHead(false)
+    if (broom.scrub || broom.days == 0 || part.path.endsWith(".rb") && (pieces[3] == "Cask" || pieces[3] == "Formula" && !isOwn)) take(settings, `${sources}/${part.path}`, broom.dry, mut dirt)
+  }
+  if (!broom.dry) emptyFolders(sources)
+}
+
+function emptyFolders(root: string): void {
+  for (const name of foldersIn(root)) {
+    emptyFolders(`${root}/${name}`)
+    removeEmptyFolder(`${root}/${name}`)
   }
 }
 

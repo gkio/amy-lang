@@ -13,7 +13,7 @@ function part(id: string, name: string, version: string, from: string, license: 
   const said = (text: string): string => plain(Json.of(text == "" ? "NOASSERTION" : text))
   const sums = sum == "" ? "" : `{"algorithm":"SHA256","checksumValue":${plain(Json.of(sum))}}`
   const place = full == "" ? "" : `{"referenceCategory":"PACKAGE-MANAGER","referenceLocator":${plain(Json.of(`pkg:brew/${full.replaceAll("@", "%40").replaceAll("+", "%2B")}@${version}`))},"referenceType":"purl"}`
-  return `{"SPDXID":${plain(Json.of(id))},"name":${plain(Json.of(name))},"versionInfo":${plain(Json.of(version))},"filesAnalyzed":false,"licenseDeclared":"NOASSERTION",${built == "" ? "" : `"builtDate":"${built}",`}"licenseConcluded":${said(license)},"downloadLocation":${said(from)},"copyrightText":"NOASSERTION","externalRefs":[${place}],"checksums":[${sums}]}`
+  return `{"SPDXID":${plain(Json.of(id))},"name":${plain(Json.of(name))},${version == "" ? "" : `"versionInfo":${plain(Json.of(version))},`}"filesAnalyzed":false,"licenseDeclared":"NOASSERTION",${built == "" ? "" : `"builtDate":"${built}",`}"licenseConcluded":${said(license)},"downloadLocation":${said(from)},"copyrightText":"NOASSERTION","externalRefs":[${place}],"checksums":[${sums}]}`
 }
 
 function relation(from: string, kind: string, to: string): string { return `{"spdxElementId":${plain(Json.of(from))},"relationshipType":"${kind}","relatedSpdxElement":${plain(Json.of(to))}}` }
@@ -40,20 +40,37 @@ export function listOfParts(settings: Settings, packages: Packages, bottle: Bott
   const source = idOf("Archive", `${name}-src`)
   const url = formula.entry.items[formula.entry.place("stable_url_args")].items[0].text
   const sum = formula.entry.textAt("stable_checksum")
-  const parts = [part(source, name, version, url, licenseOf(formula.entry), time, sum, fullName(formula.entry, name))]
+  const full = formula.entry.has("tap") ? fullName(formula.entry, name) : `homebrew/core/${name}`
+  const parts = [part(source, name, version, url, licenseOf(formula.entry), time, sum, full)]
   const ids = [source.clone()]
   const relations: string[] = []
+  const patched: string[] = []
+  const others = formula.entry.place("resources")
+  if (others >= 0) for (const one of formula.entry.items[others].items) {
+    if (!one.has("patch") || one.has("of") || one.textAt("url") == "") continue
+    const id = idOf("Patch", `${name}-${patched.length}`)
+    parts.push(part(id, `${name} patch ${patched.length}`, "", one.textAt("url"), "", "", one.textAt("sha256"), ""))
+    patched.push(relation(id, "PATCH_APPLIED", source))
+    ids.push(id)
+  }
+  const offered = formula.entry.textAt("offered")
   for (const need of bottle.needs) {
     const other = try formulaOf(packages, need)
     if (other.entry.textAt("bottle_checksum") == "") continue
     const id = idOf("Package", `SPDXRef-${need}-${other.version}`)
     const at = `https://ghcr.io/v2/homebrew/core/${need.replaceAll("@", "/").replaceAll("+", "x")}/blobs/sha256:${other.entry.textAt("bottle_checksum")}`
     parts.push(part(id, need, other.version, at, licenseOf(other.entry), "", other.entry.textAt("bottle_checksum"), fullName(other.entry, need)))
-    relations.push(relation(id, "RUNTIME_DEPENDENCY_OF", source))
+    relations.push(relation(id, "RUNTIME_DEPENDENCY_OF", offered == "" ? source : idOf("Bottle", name)))
     ids.push(id)
   }
-  parts.push(part("SPDXRef-Compiler", "clang", compiler, "", "", "", "", ""))
+  parts.push(`{"SPDXID":"SPDXRef-Compiler","name":"clang","versionInfo":${plain(Json.of(compiler))},"filesAnalyzed":false,"licenseDeclared":"NOASSERTION","licenseConcluded":"NOASSERTION","copyrightText":"NOASSERTION","downloadLocation":"NOASSERTION","checksums":[],"externalRefs":[]}`)
   ids.push("SPDXRef-Compiler")
+  // The bottle that there would have been.
+  if (offered != "") {
+    parts.push(part(idOf("Bottle", name), name, version, `https://ghcr.io/v2/homebrew/core/${name.replaceAll("@", "/").replaceAll("+", "x")}/blobs/sha256:${offered}`, licenseOf(formula.entry), time, offered, full))
+    ids.push(idOf("Bottle", name))
+  }
+  for (const line of patched) relations.push(line.clone())
   let files = ""
   if (sum != "") {
     files = `{"SPDXID":${plain(Json.of(idOf("File", name)))},"fileName":${plain(Json.of(nameOf(url)))},"checksums":[{"algorithm":"SHA256","checksumValue":${plain(Json.of(sum))}}]}`

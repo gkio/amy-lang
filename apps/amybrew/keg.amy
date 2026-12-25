@@ -74,7 +74,7 @@ export function readableSize(bytes: i64): string {
   return tenths % 10 == 0 ? `${tenths / 10}${unit}` : `${tenths / 10}.${tenths % 10}${unit}`
 }
 
-function withCommas(number: i64): string {
+export function withCommas(number: i64): string {
   const digits = number.toString()
   let text = ""
   for (let i = 0; i < digits.length; i++) {

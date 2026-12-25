@@ -2,16 +2,21 @@
 //! everything else treats it as one of these. While it makes one, `install` moves files and starts programs through `hands`. What it
 //! does not know is an error with the line, and never left out.
 import { Settings, systemNumber } from "./settings"
-import { Json, Type, copyOf } from "./json"
+import { Json, Type, copyOf, parseJson } from "./json"
 import { Tree, Node, Is } from "./ruby"
-import { PATTERN, isTruthy, joined, methodOf, replaced, said, same, symbol, textList, thing } from "./values"
+import { PATTERN, flat, isTruthy, joined, methodOf, replaced, said, same, symbol, textList, thing } from "./values"
 import { Site, children, copy, files, installInto, isLinkAt, linkInto, makeFolder, mode, move, placeFor, program, remove, setVariable, variable, whole, write } from "./hands"
 import { Place } from "./steps"
 import { rankOf } from "./parts"
+import { needsXcode, sdkFor } from "./compiler"
+import { javaHome, linkNew, makePlace, makeVariable, pipInstall, pipWords, programsIn, pythonVersion, sitePackages, withProgram } from "./python"
+import { stepFrom } from "./stepwords"
 import { versionIn } from "./urlversion"
+import { compareVersions } from "./version"
 import { small, capitals } from "./spelling"
-import { readFile } from "fs"
-import { Kind, entryAt, folderOf, isFolder, nameOf, realPath, systemCount, targetAt, tidy } from "./unix"
+import { readFile, writeOutput } from "fs"
+import { arrow } from "./answer"
+import { Kind, ask, entryAt, environment, folderOf, isFolder, nameOf, realPath, relativePath, systemCount, systemValue, targetAt, tidy, unixTime } from "./unix"
 
 enum Leave { No, Return, Next, Break }
 
@@ -26,12 +31,20 @@ export struct Recipe {
   /// Where it is made. Before that, only its paths count.
   site: Site
   making: bool = false
+  /// What is made if it is the newest state of the source, such as `HEAD-1a2b3c4`, or "".
+  head: string = ""
+  /// Whether what only its test needs counts too.
+  tests: bool = false
   /// What is loaded besides the source, by name: an address and a sum.
   resources: Json
+  /// Where they and the source are in the cache, the source as "".
+  downloads: Json
   options: string[] = []
   methods: Map<string, i64>
   frames: Map<string, Json>[]
   context: string = ""
+  /// How many conditions the steps in it have had.
+  guards: i64 = 0
   leaving: Leave = Leave.No
   result: Json
   /// What it wants to say.
@@ -241,6 +254,15 @@ export struct Recipe {
       const last = from.length == 0 ? Json.nothing() : copyOf(from[from.length - 1])
       this.keep(node.names[i], i < from.length && !(last.type == Type.Object && last.has(`:${node.names[i]}`)) ? copyOf(from[i]) : last.type == Type.Object && last.has(`:${node.names[i]}`) ? copyOf(last.items[last.place(`:${node.names[i]}`)]) : Json.nothing())
     }
+    if (node.names.length == 0 && values.length > 0) this.keep("it", copyOf(values[0]))
+    // What a parameter is if it is not given.
+    const isNamed = values.length > 0 && values[values.length - 1].keys.some(key => key.startsWith(":"))
+    const hasLabels = node.parts.some(part => tree.nodes[part].is == Is.Set && tree.nodes[part].block == 0)
+    for (let i = 1; i < node.parts.length; i++) {
+      const name = tree.nodes[node.parts[i]].names[0]
+      const isGiven = tree.nodes[node.parts[i]].block == 0 ? isNamed && values[values.length - 1].has(`:${name}`) : (node.names.indexOf(name) ?? 0) < values.length - (isNamed && hasLabels ? 1 : 0)
+      if (!isGiven) try this.value(settings, tree, node.parts[i])
+    }
     const result = try this.value(settings, tree, node.parts[0])
     if (this.leaving == Leave.Next) { this.leaving = Leave.No; return copyOf(this.result) }
     return result
@@ -266,12 +288,30 @@ export struct Recipe {
     const args = try this.given(settings, tree, node)
     const module = moduleOf(tree, node.on)
     if (module != "" && this.frames[0].get(module) == null) {
+      // With a block, such as `ENV.O0 { }`, it is only for what stands in there.
+      const lasts = module != "ENV" || node.block < 0
+      const before = lasts ? [] : this.site.variables.map(line => line)
       const found = try this.ofModule(settings, tree, node, module, args)
       if (found == null) throw this.unknown(node, `${module}.${node.text}`)
+      if (!lasts) {
+        const answer = try this.does(settings, tree, node.block, [])
+        this.site.variables = before
+        return answer
+      }
       return found
     }
     const on = try this.value(settings, tree, node.on)
     if (on.type == Type.Null && node.names.some(name => name == "&.")) return on
+    if (on.type == Type.Object && on.has(":self") && (this.methods.has(node.text) || node.text == "dep" || node.text == "deps")) {
+      const before = this.context.clone()
+      this.context = ""
+      let answer = Json.nothing()
+      let failed: Error | null = null
+      try { answer = this.bare(settings, tree, at) } catch (e) { failed = e }
+      this.context = before
+      if (failed != null) throw failed
+      return answer
+    }
     if (node.block >= 0) {
       const found = try this.withBlock(settings, tree, node, on, args)
       if (found != null) return found
@@ -280,7 +320,7 @@ export struct Recipe {
     if (result == null) throw this.unknown(node, `.${node.text}`)
     // These change the list itself.
     const receiver = tree.nodes[node.on]
-    if (on.type == Type.List && receiver.on < 0 && (receiver.is == Is.Call || receiver.is == Is.Field) && ["<<", "push", "append", "concat"].some(name => name == node.text)) {
+    if (on.type == Type.List && receiver.on < 0 && (receiver.is == Is.Call || receiver.is == Is.Field) && ["<<", "push", "append", "concat", "unshift", "prepend"].some(name => name == node.text)) {
       this.keep(receiver.is == Is.Field ? `@${receiver.text}` : receiver.text, copyOf(result))
     }
     return result
@@ -296,19 +336,41 @@ export struct Recipe {
       return Json.nothing()
     }
     if (on.type != Type.List && on.type != Type.Object) return null
+    if (node.text == "each_slice" && args.length == 1) {
+      const step = parseInt(args[0].text) ?? 0
+      if (step < 1) return null
+      for (let i = 0; i < on.items.length; i += step) {
+        const part = Json.list()
+        for (let j = i; j < i + step && j < on.items.length; j++) part.items.push(copyOf(on.items[j]))
+        try this.does(settings, tree, node.block, [part])
+      }
+      return Json.nothing()
+    }
+    if (node.text == "sort_by" || node.text == "max_by") {
+      const keys: string[] = []
+      for (const item of on.items) {
+        const key = said(try this.does(settings, tree, node.block, [copyOf(item)]))
+        let to = keys.length
+        while (to > 0 && compareVersions(keys[to - 1], key) > 0) to -= 1
+        keys.push(key)
+        some.items.push(copyOf(item))
+        for (let i = keys.length - 1; i > to; i--) { keys.swap(i, i - 1); some.items.swap(i, i - 1) }
+      }
+      return node.text == "sort_by" ? some : some.items.length == 0 ? Json.nothing() : copyOf(some.items[some.items.length - 1])
+    }
     let count = 0
     const size = on.items.length
     for (let i = 0; i < size; i++) {
       const pair = Json.list()
       if (on.type == Type.Object) { pair.items.push(on.keys[i].startsWith(":") ? symbol(on.keys[i].slice(1, on.keys[i].length)) : Json.of(on.keys[i])); pair.items.push(copyOf(on.items[i])) }
       const one = on.type == Type.Object ? pair : copyOf(on.items[i])
-      const values = [copyOf(one)]
+      const values = [copyOf(node.text == "each_value" ? on.items[i] : one)]
       if (node.text == "each_with_index") values.push(Json.number(i))
       const result = try this.does(settings, tree, node.block, values)
       if (this.leaving == Leave.Return) return result
       if (this.leaving == Leave.Break) { this.leaving = Leave.No; return result }
       switch (node.text) {
-        case "each": case "each_with_index": case "each_pair": { }
+        case "each": case "each_with_index": case "each_pair": case "each_value": { }
         case "map": case "collect": some.items.push(result)
         case "flat_map": if (result.type == Type.List) { for (const item of result.items) some.items.push(copyOf(item)) } else some.items.push(result)
         case "filter_map": if (isTruthy(result)) some.items.push(result)
@@ -323,7 +385,7 @@ export struct Recipe {
       }
     }
     switch (node.text) {
-      case "each": case "each_with_index": case "each_pair": return copyOf(on)
+      case "each": case "each_with_index": case "each_pair": case "each_value": return copyOf(on)
       case "any?": return Json.bool(false)
       case "all?": case "none?": return Json.bool(true)
       case "find": case "detect": return Json.nothing()
@@ -338,7 +400,29 @@ export struct Recipe {
     const first = args.length > 0 ? said(args[0]) : ""
     switch (module) {
       case "Version": case "PkgVersion": return name == "new" || name == "create" || name == "parse" ? Json.of(first) : null
-      case "OS": return name == "mac?" ? Json.bool(true) : name == "linux?" ? Json.bool(false) : name == "kernel_name" ? Json.of("Darwin") : null
+      case "OS": return name == "mac?" ? Json.bool(true) : name == "linux?" ? Json.bool(false) : name == "kernel_name" ? Json.of("Darwin") : name == "kernel_version" ? Json.of(systemValue("kern.osrelease")) : null
+      case "Hardware": return name == "oldest_cpu" ? symbol("arm_vortex_tempest") : null
+      case "Superenv": return name == "shims_path" ? Json.of(variable(this.site, "AMYBREW_TOOLS") ?? "") : null
+      case "JSON": return name == "parse" ? try parseJson(first) : null
+      case "Utils::Gzip": {
+        if (name != "compress") return null
+        for (const arg of args) try this.asked(settings, node, ["/usr/bin/gzip", "-9", "-n", "-f", said(arg)], [])
+        return textList(args.map(arg => `${said(arg)}.gz`))
+      }
+      case "Utils::Git": return name == "get_tar_commit_id" ? Json.of(said(try this.asked(settings, node, ["/bin/sh", "-c", "gunzip -c \"$1\" | git get-tar-commit-id", "sh", first], [])).trim()) : null
+      case "Language::Java": {
+        const home = name.endsWith("java_home") || name.endsWith("java_home_env") ? javaHome(settings, first) : ""
+        if (name == "java_home") return home == "" ? Json.nothing() : Json.of(home)
+        if (name != "java_home_env" && name != "overridable_java_home_env") return null
+        const all = Json.object()
+        all.set(":JAVA_HOME", Json.of(name == "java_home_env" ? home : `\${JAVA_HOME:-${home}}`))
+        return all
+      }
+      case "Language::Python": switch (name) {
+        case "major_minor_version": { if (!this.making) return Json.of(nameOf(first).replaceAll("python", "")); return Json.of(try pythonVersion(settings, mut this.site, first)) }
+        case "site_packages": { if (!this.making) return Json.of(`lib/${nameOf(first)}/site-packages`); return Json.of(try sitePackages(settings, mut this.site, first)) }
+        default: return null
+      }
       case "Hardware::CPU": switch (name) {
         case "arm?": case "is_64_bit?": case "physical_cpu_arm64?": case "arm64?": return Json.bool(true)
         case "intel?": case "is_32_bit?": case "in_rosetta2?": case "ppc?": return Json.bool(false)
@@ -349,7 +433,7 @@ export struct Recipe {
       }
       case "MacOS": switch (name) {
         case "version": return thing(":macos", settings.system.toString())
-        case "sdk_path": case "sdk_path_if_needed": return Json.of(isFolder("/Applications/Xcode.app/Contents/Developer") ? "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" : "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+        case "sdk_path": case "sdk_path_if_needed": case "sdk_for_formula": return Json.of(sdkFor(settings.system, needsXcode(this.entry)))
         default: return null
       }
       case "MacOS::CLT": return name == "installed?" ? Json.bool(isFolder("/Library/Developer/CommandLineTools/usr/bin")) : null
@@ -373,6 +457,34 @@ export struct Recipe {
         case "pwd": return Json.of(this.site.folder)
         case "exist?": return try this.method(settings, node, copyOf(args[0]), "directory?", [])
         case "chdir": return node.block < 0 ? null : try this.within(settings, tree, first, node.block)
+        case "home": return Json.of(environment("HOME") ?? "")
+        case "mktmpdir": {
+          if (!this.making) return null
+          this.guards += 1
+          const folder = `${this.site.build}/.temporary-${this.guards}`
+          try makeFolder(settings, this.site, folder)
+          return node.block < 0 ? Json.of(folder) : try this.does(settings, tree, node.block, [Json.of(folder)])
+        }
+        default: return null
+      }
+      case "DevelopmentTools": switch (name) {
+        case "clang_build_version": case "clang_version": {
+          // `Apple clang version 21.0.0 (clang-2100.3.34.2)`
+          let text = ""
+          try ask(["/usr/bin/clang", "--version"], mut text)
+          const mark = name == "clang_version" ? "version " : "(clang-"
+          const at = text.indexOf(mark)
+          return Json.of(at == null ? "0" : text.slice(at + mark.length, text.length).split(" ")[0].split(")")[0])
+        }
+        case "default_compiler": return symbol("clang")
+        case "ld64_version": {
+          // `@(#)PROGRAM:ld PROJECT:ld-1230.1`
+          let text = ""
+          try ask(["/bin/sh", "-c", "/usr/bin/ld -v 2>&1"], mut text)
+          const at = text.indexOf("PROJECT:")
+          return Json.of(at == null ? "0" : text.slice((text.slice(at, text.length).indexOf("-") ?? 0) + at + 1, text.length).split("\n")[0].split(" ")[0])
+        }
+        case "locate": return targetAt(`/usr/bin/${first}`).kind == Kind.File ? Json.of(`/usr/bin/${first}`) : Json.nothing()
         default: return null
       }
       case "File": switch (name) {
@@ -384,8 +496,11 @@ export struct Recipe {
         default: return null
       }
       case "FileUtils": return try this.command(settings, tree, node, args)
-      case "Utils": return name == "safe_popen_read" || name == "popen_read" ? try this.asked(settings, node, args.map(arg => said(arg)), []) : null
-      case "Time": return name == "now" ? thing(":time", "") : null
+      case "Utils::Shell": return name == "export_value" && args.length == 2 ? Json.of(`export ${first}="${said(args[1])}"`) : null
+      case "Utils": if (name == "git_head" || name == "git_short_head") {
+        return Json.of(said(try this.asked(settings, node, name == "git_head" ? ["/usr/bin/git", "rev-parse", "HEAD"] : ["/usr/bin/git", "rev-parse", "--short", "HEAD"], [])).trim())
+      } else return name == "safe_popen_read" || name == "popen_read" ? try this.asked(settings, node, args.map(arg => said(arg)), []) : null
+      case "Time": return name == "now" ? thing(":time", unixTime().toString()) : name == "at" ? thing(":time", first) : null
       case "ENV": return try this.environment(settings, node, name, args)
       case "Language::Node": return name == "std_npm_install_args" ? try this.npmWords(settings, first) : name == "local_npm_install_args" ? try this.npmWords(settings, "") : null
       default: return null
@@ -406,15 +521,27 @@ export struct Recipe {
       case "prepend_path": setVariable(mut this.site, key, old == null || old == "" ? value : `${value}:${old}`)
       case "append": setVariable(mut this.site, key, old == null || old == "" ? value : `${old} ${value}`)
       case "prepend": setVariable(mut this.site, key, old == null || old == "" ? value : `${value} ${old}`)
+      case "prepend_create_path": { try makeFolder(settings, this.site, value); setVariable(mut this.site, key, old == null || old == "" ? value : `${value}:${old}`) }
+      case "append_to_rustflags": setVariable(mut this.site, "HOMEBREW_RUSTFLAGS", `${variable(this.site, "HOMEBREW_RUSTFLAGS") ?? ""} ${key}`.trim())
+      case "remove_from_cflags": for (const flags of ["CFLAGS", "CXXFLAGS"]) setVariable(mut this.site, flags, (variable(this.site, flags) ?? "").replaceAll(key, "").trim())
+      // What the compiler is told by us, and no build has to pass on.
+      case "cxx11": case "libcxx": case "permit_arch_flags": case "runtime_cpu_detection": case "refurbish_args": {
+        const letters = name == "cxx11" ? "xg" : name == "libcxx" ? "g" : name == "permit_arch_flags" ? "K" : name == "refurbish_args" ? "O" : "d"
+        setVariable(mut this.site, "HOMEBREW_CCCFG", `${variable(this.site, "HOMEBREW_CCCFG") ?? ""}${letters}`)
+      }
+      case "compiler": return symbol(variable(this.site, "HOMEBREW_CC") ?? "clang")
+      case "clang": case "llvm_clang": { setVariable(mut this.site, "HOMEBREW_CC", name); setVariable(mut this.site, "HOMEBREW_CXX", `${name}++`) }
+      case "effective_arch": return symbol("arm_vortex_tempest")
+      case "cxxflags": return Json.of(variable(this.site, "CXXFLAGS") ?? "")
+      case "cppflags": return Json.of(variable(this.site, "CPPFLAGS") ?? "")
       case "append_to_cflags": for (const flags of ["CFLAGS", "CXXFLAGS"]) { const now = variable(this.site, flags) ?? ""; setVariable(mut this.site, flags, now == "" ? key : `${now} ${key}`) }
-      case "deparallelize": case "j1": setVariable(mut this.site, "MAKEFLAGS", "-j1")
-      case "O0": case "O1": case "O3": for (const flags of ["CFLAGS", "CXXFLAGS"]) setVariable(mut this.site, flags, `${variable(this.site, flags) ?? ""} -${name}`)
-      case "make_jobs": return Json.number(systemCount("hw.ncpu"))
-      case "cc": return Json.of("clang")
-      case "cxx": return Json.of("clang++")
+      case "deparallelize": case "j1": { setVariable(mut this.site, "MAKEFLAGS", null); setVariable(mut this.site, "HOMEBREW_MAKE_JOBS", "1") }
+      case "O0": case "O1": case "O3": setVariable(mut this.site, "HOMEBREW_OPTIMIZATION_LEVEL", name)
+      case "make_jobs": return Json.number(parseInt(variable(this.site, "HOMEBREW_MAKE_JOBS") ?? "1") ?? 1)
+      case "cc": return Json.of(variable(this.site, "CC") ?? "clang")
+      case "cxx": return Json.of(variable(this.site, "CXX") ?? "clang++")
       case "cflags": return Json.of(variable(this.site, "CFLAGS") ?? "")
       case "ldflags": return Json.of(variable(this.site, "LDFLAGS") ?? "")
-      case "permit_arch_flags": case "runtime_cpu_detection": case "libcxx": case "refurbish_args": { }
       case "debug_symbols?": return Json.bool(false)
       default: return null
     }
@@ -432,12 +559,19 @@ export struct Recipe {
         const place: Place = { prefix: settings.prefix, name: other, version: nameOf(keg), keg }
         if (name == "version") return Json.of(nameOf(keg))
         if (name == "name" || name == "full_name") return Json.of(other)
+        if (name == "to_formula") return copyOf(on)
+        if (name == "any_installed_version") return Json.of(nameOf(keg))
+        if (name == "versioned_formula?") return Json.bool(other.includes("@"))
+        if (name == "build?" || name == "test?") return Json.bool(this.isFor(other, name == "build?" ? ":build" : ":test"))
         if (name == "any_version_installed?" || name == "installed?" || name == "latest_version_installed?") return Json.bool(isFolder(keg))
         const path = placeFor(settings, { place, build: "", folder: "", variables: [], logs: "" }, name == "opt_prefix" ? "opt_prefix" : name)
         return path == "" ? null : Json.of(path)
       }
       case ":resource": {
         if (name == "stage") { try this.installStaged(settings, on.textAt(":resource"), said(first)); return Json.nothing() }
+        if (name == "cached_download" || name == "downloader") return this.downloads.has(on.textAt(":resource")) ? Json.of(this.downloads.textAt(on.textAt(":resource"))) : null
+        if (name == "name") return Json.of(on.textAt(":resource"))
+        if (name == "test?") return Json.bool(false)
         const at = this.resources.place(on.textAt(":resource"))
         return at >= 0 && name == "version" ? Json.of(this.resources.items[at].textAt("version")) : at >= 0 && name == "url" ? Json.of(this.resources.items[at].textAt("url")) : null
       }
@@ -460,19 +594,34 @@ export struct Recipe {
         switch (name) {
           case "with?": return Json.bool(has)
           case "without?": return Json.bool(!has)
-          case "head?": case "bottle?": case "include?": case "universal?": return Json.bool(false)
-          case "stable?": return Json.bool(true)
+          case "head?": return Json.bool(this.head != "")
+          case "bottle?": case "include?": case "universal?": return Json.bool(false)
+          case "stable?": return Json.bool(this.head == "")
           default: return null
         }
       }
+      case ":stable": return name == "url" ? copyOf(on.items[0]) : name == "version" ? Json.of(this.version()) : null
       case ":tap": return name == "user" ? Json.of(this.tap.split("/")[0]) : name == "name" || name == "to_s" ? Json.of(this.tap) : null
       case ":replace": {
         const path = on.items[0].text
+        if (name.endsWith("_make_var!") || name == "get_make_var") {
+          const old = try readFile(whole(this.site, path))
+          if (name == "get_make_var") return Json.of(makeVariable(old, said(first), null)[0] ?? "")
+          let text = old
+          for (const flag of first.type == Type.List ? first.items.map(item => said(item)) : [said(first)]) {
+            const [was, now] = makeVariable(text, flag, name == "change_make_var!" ? said(args[1]) : null)
+            if (was == null) throw new Error(`${path} has no variable ${flag} in line ${node.line}`, "MAKE")
+            text = now
+          }
+          try write(settings, this.site, path, text, false)
+          return Json.nothing()
+        }
         if (name != "gsub!" && name != "sub!" || args.length < 2) return null
         const old = try readFile(whole(this.site, path))
         const isPattern = first.type == Type.Object && first.has(PATTERN)
         const text = isPattern ? try replaced(old, first.textAt(PATTERN), said(args[1]), name == "gsub!") : old.replaceAll(said(first), said(args[1]))
-        if (text == old) throw new Error(`${path} has nothing to replace in line ${node.line}`, "MAKE")
+        const mayStay = args.length > 2 && args[2].has(":audit_result") && !isTruthy(args[2].items[args[2].place(":audit_result")])
+        if (text == old && !mayStay) throw new Error(`${path} has nothing to replace in line ${node.line}`, "MAKE")
         try write(settings, this.site, path, text, false)
         return Json.nothing()
       }
@@ -481,14 +630,67 @@ export struct Recipe {
         if (name != "exit_status" && name != "success?" && name != "stdout") return null
         throw this.unknown(node, `system_command.${name}`)
       }
-      case ":const": case PATTERN: case ":time": return null
+      case ":time": {
+        if (name == "to_i") return Json.number(parseInt(on.items[0].text) ?? 0)
+        if (name == "utc") return copyOf(on)
+        if (name != "iso8601" && name != "strftime" && name != "year") return null
+        let text = ""
+        try ask(["/bin/date", "-u", "-r", on.items[0].text, `+${name == "iso8601" ? "%Y-%m-%dT%H:%M:%SZ" : name == "year" ? "%Y" : said(first)}`], mut text)
+        return Json.of(text.trim())
+      }
+      case ":venv": {
+        const [python, root] = halves(on.items[0].text)
+        if (name == "root") return Json.of(root)
+        if (name == "site_packages") return Json.of(`${root}/${try sitePackages(settings, mut this.site, python)}`)
+        if (name != "pip_install" && name != "pip_install_and_link") return null
+        const last = args[args.length - 1]
+        const before = programsIn(this.site, root)
+        const isolated = !last.has(":build_isolation") || last.isTrue(":build_isolation")
+        const targets = first.type == Type.List ? copyOf(first) : textListOf(first)
+        for (const target of flat(targets)) {
+          if (target.type == Type.Object && target.has(":resource")) try pipInstall(settings, mut this.site, root, python, [try this.stagedAt(target.textAt(":resource"))], isolated)
+          else try pipInstall(settings, mut this.site, root, python, said(target).split("\n").map(line => line.trim()).filter(line => line != ""), isolated)
+        }
+        if (name == "pip_install_and_link") try linkNew(settings, this.site, root, before, !last.has(":link_manpages") || last.isTrue(":link_manpages"))
+        return copyOf(on)
+      }
+      case ":const": case PATTERN: return null
     }
     if (on.type == Type.Text && on.keys.length == 0) {
       const found = try this.file(settings, node, on.text, name, args)
       if (found != null) return found
     }
+    if (on.type == Type.List && (name == "build" || name == "grep")) {
+      const some = Json.list()
+      for (const item of on.items) if (name == "build" ? this.isFor(item.textAt(":formula"), ":build") : isTruthy((try methodOf(item, "match?", [copyOf(first)])) ?? Json.nothing())) some.items.push(copyOf(item))
+      return some
+    }
+    if (on.type == Type.Text && on.text.endsWith(".sdk") && name == "path") return copyOf(on)
     return try methodOf(on, name, args)
   }
+
+  /// Whether a formula is only needed for something, such as `:build`.
+  isFor(name: string, what: string): bool {
+    const at = this.entry.place("stable_dependencies")
+    if (at >= 0) for (const one of this.entry.items[at].items) if (one.has(name)) { const tags = one.items[one.place(name)]; if (tags.text == what || tags.items.some(tag => tag.text == what)) return true }
+    return false
+  }
+
+  /// The formulae that this one needs, or those that are called `wanted`, also with a version behind the name.
+  needsLike(wanted: Json): Json throws {
+    const all = Json.list()
+    const at = this.entry.place("stable_dependencies")
+    if (at >= 0) for (const one of this.entry.items[at].items) {
+      const name = one.type == Type.Object && one.keys.length == 1 && one.text == "" ? one.keys[0].clone() : one.keys.length == 0 ? one.text.clone() : ""
+      if (name == "" || name.startsWith(":")) continue
+      const fits = wanted.type == Type.Null || (wanted.has(PATTERN) ? isTruthy((try methodOf(Json.of(nameOf(name)), "match?", [copyOf(wanted)])) ?? Json.nothing()) : nameOf(name) == said(wanted) || name == said(wanted) || nameOf(name).split("@")[0] == said(wanted))
+      if (fits && !all.items.some(other => other.textAt(":formula") == name)) all.items.push(thing(":formula", name))
+    }
+    return all
+  }
+
+  /// The names of the Pythons that it needs, such as `python@3.13`.
+  pythons(): string[] throws { const all = try this.needsLike(Json.nothing()); return all.items.map(one => nameOf(one.textAt(":formula"))).filter(name => name.startsWith("python@3.")) }
 
   /// What a path can do, or `null`.
   mut file(settings: Settings, node: Node, path: string, name: string, args: Json[]): Json | null throws {
@@ -536,6 +738,22 @@ export struct Recipe {
         let line = ""
         for (let i = 0; i < values.keys.length; i++) line += `${values.keys[i].startsWith(":") ? values.keys[i].slice(1, values.keys[i].length) : values.keys[i]}="${said(values.items[i])}" `
         try this.script(settings, path, `${line}exec "${said(args[0])}" ${args.length > 2 ? `${said(args[1])} ` : ""}"$@"`)
+      }
+      case "env_script_all_files": {
+        const folder = said(args[0])
+        const values = args[args.length - 1]
+        try makeFolder(settings, this.site, folder)
+        for (const file of files(this.site, `${path}/*`)) {
+          if (isFolder(file)) continue
+          try installInto(settings, this.site, file, folder, "")
+          try this.file(settings, node, file, "write_env_script", [Json.of(`${whole(this.site, folder)}/${nameOf(file)}`), copyOf(values)])
+        }
+      }
+      case "write_jar_script": {
+        const last = args[args.length - 1]
+        const home = javaHome(settings, last.type == Type.Object && last.has(":java_version") ? said(last.items[last.place(":java_version")]) : "")
+        const options = args.length > 2 && args[2].type != Type.Object ? said(args[2]) : ""
+        try write(settings, this.site, joined(path, said(args[1])), `#!/bin/bash\nexport JAVA_HOME="\${JAVA_HOME:-${home}}"\nexec "\${JAVA_HOME}/bin/java" ${options} -jar "${said(args[0])}" "$@"\n`, false)
       }
       case "make_symlink": try linkInto(settings, this.site, said(args[0]), folderOf(path), nameOf(path))
       default: return null
@@ -592,6 +810,29 @@ export struct Recipe {
       if (own != null) return own
     }
     if (this.context == "service") return try this.service(settings, tree, node)
+    if (this.context == "steps" && node.on < 0) {
+      if (node.block >= 0 && (name == "if_path_exists" || name == "unless_path_exists")) {
+        const args = try this.given(settings, tree, node)
+        const guard = Json.object()
+        if (args.length > 1 && args[1].has(":base")) guard.set("base", Json.of(said(args[1].items[args[1].place(":base")])))
+        else if (this.isCask && !said(args[0]).startsWith("/") && !said(args[0]).startsWith("~") && !said(args[0]).startsWith("{{")) guard.set("base", Json.of("staged_path"))
+        guard.set("path", Json.of(said(args[0])))
+        guard.set("condition", Json.of(name == "if_path_exists" ? "if_exists" : "unless_exists"))
+        this.guards += 1
+        guard.set("id", Json.of(this.guards.toString()))
+        const steps = try this.steps(settings, tree, node.block)
+        for (const step of steps.items) {
+          const guards = Json.list()
+          guards.items.push(copyOf(guard))
+          if (step.has("guards")) for (const more of step.items[step.place("guards")].items) guards.items.push(copyOf(more))
+          step.set("guards", guards)
+          this.push("steps", copyOf(step))
+        }
+        return Json.nothing()
+      }
+      const step = try stepFrom(name, this.given(settings, tree, node), this.isCask)
+      if (step != null) { this.push("steps", step); return Json.nothing() }
+    }
     if (this.methods.has(name)) return try this.own(settings, tree, name, try this.given(settings, tree, node))
     if (name.startsWith("on_") && node.block >= 0) {
       if (try this.fitsHere(settings, tree, node)) return try this.value(settings, tree, tree.nodes[node.block].parts[0])
@@ -642,12 +883,46 @@ export struct Recipe {
       if (name == "language") return Json.of("en")
       if (name == "buildpath" || name == "testpath") return Json.of(this.site.build)
       if (name == "std_service_path_env") return Json.of(`${settings.prefix}/bin:${settings.prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin`)
+      if (name == "pkg_version") return Json.of(nameOf(this.site.place.keg))
+      if (name == "stable" && this.entry.has("stable_url_args")) return thing(":stable", said(this.entry.items[this.entry.place("stable_url_args")].items[0]))
+      if (name == "formula_name") return Json.of(this.name)
+      if (name == "f" && this.context == "service") return thing(":self", this.name)
+      if (name == "versioned_formula?") return Json.bool(this.name.includes("@"))
+      if (name == "head?") return Json.bool(this.head != "")
+      if (name == "loader_path") return Json.of("@loader_path")
+      if (name == "rpath") return Json.of("@loader_path/../lib")
+      if (name == "logs") return Json.of(this.site.logs)
+      if (name == "zsh_function") return Json.of(`${this.site.place.keg}/share/zsh/site-functions`)
+      if (name == "fish_function") return Json.of(`${this.site.place.keg}/share/fish/vendor_functions.d`)
+      if (name == "python3" || name == "python3_interpreters") {
+        const all = try this.pythons()
+        if (name == "python3_interpreters") return textList(all.map(one => `${settings.prefix}/opt/${one}/libexec/bin/python`))
+        if (all.length != 1) throw new Error(`${this.name} must need exactly one Python`, "MAKE")
+        return Json.of(`${settings.prefix}/opt/${all[0]}/bin/${all[0].replaceAll("@", "")}`)
+      }
+      if (name == "plist_name") return Json.of(`homebrew.mxcl.${this.name}`)
+      if (name == "service_name") return Json.of(`homebrew.${this.name}`)
+      if (name == "launchd_service_path") return Json.of(`${this.site.place.keg}/homebrew.mxcl.${this.name}.plist`)
+      if (name == "kext_prefix") return Json.of(`${this.site.place.keg}/Library/Extensions`)
       if (name == "super" || name == "private" || name == "yield") return Json.nothing()
       const path = placeFor(settings, this.site, name)
       if (path != "") return Json.of(path)
     }
     const word = name.startsWith("formula_opt_") ? name.slice(8, name.length) : name == "formula_etc" || name == "formula_var" ? name.slice(8, name.length) : ""
     const isCommon = word != "" || ["shared_library", "raise", "define_method", "on_arch_conditional", "on_system_conditional", "format", "Pathname", "String", "Integer", "Array"].some(one => one == name)
+    if (name == "deps" || name == "dep") {
+      const args = try this.given(settings, tree, node)
+      const all = try this.needsLike(args.length > 0 ? copyOf(args[0]) : Json.nothing())
+      if (name == "deps") return all
+      if (all.items.length != 1) throw new Error(`${this.name} needs ${all.items.length == 0 ? "nothing" : "more than one formula"} called ${args.length > 0 ? said(args[0]) : ""}`, "MAKE")
+      return copyOf(all.items[0])
+    }
+    if (name == "rpath") {
+      const args = try this.given(settings, tree, node)
+      const more = args.length > 0 ? copyOf(args[0]) : Json.object()
+      const place = (key: string, folder: string): string => more.has(`:${key}`) ? said(more.items[more.place(`:${key}`)]) : `${this.site.place.keg}/${folder}`
+      return Json.of(`@loader_path/${relativePath(place("source", "bin"), place("target", "lib"))}`)
+    }
     if (!isCommon) return null
     if (name == "define_method") {
       this.methods.set(said(try this.value(settings, tree, node.parts[0])), node.block)
@@ -657,7 +932,11 @@ export struct Recipe {
     const first = args.length > 0 ? copyOf(args[0]) : Json.nothing()
     if (word != "") return try this.method(settings, node, thing(":formula", said(first)), word, [])
     switch (name) {
-      case "shared_library": return Json.of(`${said(first)}${args.length > 1 && args[1].type != Type.Null ? `.${said(args[1])}` : ""}.dylib`)
+      case "shared_library": {
+        const version = args.length > 1 ? said(args[1]) : ""
+        if (said(first) == "*" && (version == "" || version == "*")) return Json.of("*.dylib")
+        return Json.of(`${said(first)}${version == "" ? "" : version == "*" ? "{,.*}" : `.${version}`}.dylib`)
+      }
       case "raise": throw new Error(said(args[args.length - 1]), "MAKE")
       case "on_arch_conditional": return first.has(":arm") ? copyOf(first.items[first.place(":arm")]) : Json.nothing()
       case "on_system_conditional": return first.has(":macos") ? copyOf(first.items[first.place(":macos")]) : Json.nothing()
@@ -681,6 +960,38 @@ export struct Recipe {
     try { this.value(settings, tree, tree.nodes[block].parts[0]) } catch (e) { failed = e }
     this.context = before
     if (failed != null) throw failed
+  }
+
+  /// Notes a patch like the other things that are loaded. `of` is the resource that it changes, or "" for the source.
+  mut addPatch(settings: Settings, tree: Tree, node: Node, args: Json[], of: string): bool throws {
+    const own = Json.object()
+    own.set("patch", Json.of("p1"))
+    if (of != "") own.set("of", Json.of(of))
+    for (const arg of args) {
+      const text = said(arg)
+      if (arg.keys.length > 0 && text.length == 2 && text.startsWith("p") && parseInt(text.slice(1, 2)) != null) own.set("patch", Json.of(text))
+      else if (arg.keys.length > 0 && text == "DATA") {
+        const file = try readFile(this.path)
+        const end = file.indexOf("\n__END__\n")
+        if (end == null) return false
+        own.set("data", Json.of(file.slice(end + 9, file.length)))
+      } else if (arg.type == Type.Text && arg.keys.length == 0) own.set("data", Json.of(text))
+      else return false
+    }
+    const key = `patch ${this.resources.keys.length}`
+    this.resources.set(key, own)
+    if (node.block >= 0) try this.inside(settings, tree, `resource ${key}`, node.block)
+    return node.block >= 0 || this.resources.items[this.resources.place(key)].has("data")
+  }
+
+  /// Notes the steps in a block. What a condition is about counts for all in its own block.
+  mut steps(settings: Settings, tree: Tree, block: i64): Json throws {
+    const before = this.entry.has("steps") ? copyOf(this.entry.items[this.entry.place("steps")]) : Json.list()
+    this.entry.set("steps", Json.list())
+    try this.inside(settings, tree, "steps", block)
+    const steps = copyOf(this.entry.items[this.entry.place("steps")])
+    this.entry.set("steps", before)
+    return steps
   }
 
   mut formulaSays(settings: Settings, tree: Tree, node: Node, args: Json[]): Json | null throws {
@@ -708,7 +1019,7 @@ export struct Recipe {
             this.entry.set("bottle_cellar", cellar.keys.length > 0 ? Json.of(cellar.text) : copyOf(cellar))
           }
         }
-        case "cellar": case "prefix": { }
+        case "cellar": case "prefix": case "manifest_sha256": { }
         default: return null
       }
       return Json.nothing()
@@ -719,22 +1030,39 @@ export struct Recipe {
         case "url": { if (!own.has("version")) own.set("version", Json.of(try versionIn(said(first)))); own.set("url", first); own.set("more", more) }
         case "sha256": case "version": own.set(name, first)
         case "apply": case "directory": own.set(name, textList(args.map(arg => said(arg))))
-        case "mirror": case "livecheck": { }
+        case "file": {
+          // It is beside the formula, somewhere in the same tap.
+          own.set("file", Json.of(said(first)))
+          let folder = folderOf(this.path)
+          while (folder.length > 1 && targetAt(`${folder}/${said(first)}`).kind != Kind.File) folder = folderOf(folder)
+          if (folder.length > 1) own.set("data", Json.of(try readFile(`${folder}/${said(first)}`)))
+        }
+        case "patch": if (try !this.addPatch(settings, tree, node, args, this.context.slice(9, this.context.length))) return null
+        case "mirror": case "livecheck": case "type": case "resolves": { }
         default: return null
       }
       return Json.nothing()
+    }
+    // The newest state of the source has no version and no sum, and what is only for a release does not matter then.
+    if (this.head != "" && this.context != "head" && ["url", "sha256", "version", "stable"].some(word => word == name)) return Json.nothing()
+    if (name == "head") {
+      if (this.head == "") {
+        // Only its address matters then, to know whether something from there is old.
+        if (node.block < 0) { this.entry.set("head_url_args", addressOf(first, more)); return Json.nothing() }
+        for (const part of tree.nodes[tree.nodes[node.block].parts[0]].parts) if (tree.nodes[part].is == Is.Call && tree.nodes[part].text == "url") {
+          const own = try this.given(settings, tree, tree.nodes[part])
+          if (own.length > 0) this.entry.set("head_url_args", addressOf(own[0], own[own.length - 1].type == Type.Object ? copyOf(own[own.length - 1]) : Json.object()))
+        }
+        return Json.nothing()
+      }
+      if (node.block >= 0) { try this.inside(settings, tree, "head", node.block); return Json.nothing() }
     }
     switch (name) {
       case "desc": case "homepage": case "revision": case "version_scheme": case "compatibility_version": this.entry.set(name, first)
       case "license": this.entry.set(name, first.type == Type.Text ? Json.of(said(first)) : first)
       case "version": this.entry.set("stable_version", Json.of(said(first)))
       case "sha256": this.entry.set("stable_checksum", first)
-      case "url": {
-        const list = Json.list()
-        list.items.push(Json.of(said(first)))
-        if (more.keys.length > 0) list.items.push(more)
-        this.entry.set("stable_url_args", list)
-      }
+      case "url": case "head": this.entry.set("stable_url_args", addressOf(first, more))
       case "depends_on": {
         if (first.type != Type.Object) { this.push("stable_dependencies", first); return Json.nothing() }
         for (let i = 0; i < first.keys.length; i++) {
@@ -768,34 +1096,28 @@ export struct Recipe {
       case "bottle": { if (node.block < 0) return null; try this.inside(settings, tree, "bottle", node.block) }
       case "stable": { if (node.block < 0) return null; try this.inside(settings, tree, this.context, node.block) }
       case "service": { if (node.block < 0) return null; try this.inside(settings, tree, "service", node.block) }
+      case "post_install_steps": {
+        if (node.block < 0) return null
+        const steps = try this.steps(settings, tree, node.block)
+        for (const step of steps.items) this.push(name, copyOf(step))
+      }
       case "resource": {
         if (node.block < 0) return null
         this.resources.set(said(first), Json.object())
         try this.inside(settings, tree, `resource ${said(first)}`, node.block)
       }
-      case "patch": {
-        // Loaded and noted like the other things that it needs.
-        const own = Json.object()
-        own.set("patch", Json.of("p1"))
-        for (const arg of args) {
-          const text = said(arg)
-          if (arg.keys.length > 0 && (text == "p0" || text == "p1" || text == "p2")) own.set("patch", Json.of(text))
-          else if (arg.keys.length > 0 && text == "DATA") {
-            const file = try readFile(this.path)
-            const end = file.indexOf("\n__END__\n")
-            if (end == null) return null
-            own.set("data", Json.of(file.slice(end + 9, file.length)))
-          } else if (arg.type == Type.Text && arg.keys.length == 0) own.set("data", Json.of(text))
-          else return null
-        }
-        const key = `patch ${this.resources.keys.length}`
-        this.resources.set(key, own)
-        if (node.block >= 0) try this.inside(settings, tree, `resource ${key}`, node.block)
-        else if (!this.resources.items[this.resources.place(key)].has("data")) return null
+      case "patch": if (try !this.addPatch(settings, tree, node, args, "")) return null
+      case "deny_network_access!": case "allow_network_access!": {
+        const phases = first.type == Type.List ? first.items.map(item => said(item)) : first.type == Type.Null ? ["build"] : [said(first)]
+        if (phases.some(phase => phase == "build")) this.entry.set("offline", Json.bool(name == "deny_network_access!"))
       }
-      case "deny_network_access!": this.entry.set("offline", Json.bool(true))
       // These say nothing that matters for what is installed from here.
-      case "livecheck": case "test": case "head": case "mirror": case "no_autobump!": case "fails_with": case "cxxstdlib_check": case "allow_network_access!":
+      case "test": {
+        if (!this.tests || node.block < 0) return Json.nothing()
+        const body = tree.nodes[tree.nodes[node.block].parts[0]]
+        for (const part of body.parts) if (tree.nodes[part].is == Is.Call && tree.nodes[part].text == "resource" && tree.nodes[part].block >= 0) try this.value(settings, tree, part)
+      }
+      case "livecheck": case "mirror": case "no_autobump!": case "fails_with": case "cxxstdlib_check":
       case "preserve_rpath": case "include": case "extend": case "attr_reader": case "require": case "require_relative": case "plist_options": case "env":
       case "deprecated_option": case "bottle_disabled": case "pypi_packages": case "cask": case "sig": case "opoo": case "ohai": { }
       default: return null
@@ -912,6 +1234,14 @@ export struct Recipe {
         part.items.push(steps)
         this.push("raw_artifacts", part)
       }
+      case "preflight_steps": case "postflight_steps": case "uninstall_preflight_steps": case "uninstall_postflight_steps": {
+        if (node.block < 0) return null
+        const steps = Json.object()
+        steps.set(":steps", try this.steps(settings, tree, node.block))
+        const part = textList([`:${name}`])
+        part.items.push(steps)
+        this.push("raw_artifacts", part)
+      }
       case "livecheck": case "no_autobump!": case "require": case "require_relative": { }
       default: {
         if (name != "stage_only" && rankOf(name) < 0) return null
@@ -974,12 +1304,101 @@ export struct Recipe {
     const paths: string[] = []
     for (const arg of args) if (arg.type == Type.List) { for (const item of arg.items) paths.push(said(item)) } else if (arg.type != Type.Object) paths.push(said(arg))
     const last = paths.length > 0 ? paths[paths.length - 1] : ""
+    const option = (key: string): Json => more.has(`:${key}`) ? copyOf(more.items[more.place(`:${key}`)]) : Json.nothing()
     switch (name) {
+      case "with_env": {
+        if (node.block < 0) return null
+        const before = this.site.variables.map(line => line)
+        for (let i = 0; i < more.keys.length; i++) setVariable(mut this.site, more.keys[i].startsWith(":") ? more.keys[i].slice(1, more.keys[i].length) : more.keys[i], more.items[i].type == Type.Null ? null : said(more.items[i]))
+        let result = Json.nothing()
+        let failed: Error | null = null
+        try { result = this.does(settings, tree, node.block, []) } catch (e) { failed = e }
+        this.site.variables = before
+        if (failed != null) throw failed
+        return result
+      }
+      case "xcodebuild": {
+        const before = this.site.variables.map(line => line)
+        for (const key of ["CC", "CXX", "OBJC", "OBJCXX", "LD", "CPP", "CFLAGS", "CXXFLAGS", "OBJCFLAGS", "OBJCXXFLAGS", "LDFLAGS", "CPPFLAGS"]) setVariable(mut this.site, key, null)
+        const words = ["xcodebuild"]
+        for (const path of paths) words.push(path)
+        let text = ""
+        const status = try program(settings, mut this.site, words, [], false, mut text)
+        this.site.variables = before
+        if (status != 0) throw new Error(`${words.join(" ")} ended with ${status}:\n${text}`, "MAKE")
+      }
+      case "resources": {
+        const all = Json.list()
+        for (let i = 0; i < this.resources.keys.length; i++) if (!this.resources.items[i].has("patch")) all.items.push(thing(":resource", this.resources.keys[i]))
+        return all
+      }
+      case "cached_download": return this.downloads.has("") ? Json.of(this.downloads.textAt("")) : null
+      case "virtualenv_create": case "virtualenv_install_with_resources": {
+        const isWhole = name == "virtualenv_install_with_resources"
+        const all = try this.pythons()
+        const using = said(option("using"))
+        if (isWhole && using == "" && all.length != 1) throw new Error(`${this.name} must need exactly one Python`, "MAKE")
+        const python = isWhole ? (using == "" ? all[0] : using).replaceAll("@", "") : paths.length > 1 ? paths[1].clone() : "python3"
+        const root = isWhole ? `${this.site.place.keg}/libexec` : paths[0].clone()
+        const direct: string[] = []
+        const needs = try this.needsLike(Json.nothing())
+        for (const one of needs.items) if (!this.isFor(one.textAt(":formula"), ":build") && !this.isFor(one.textAt(":formula"), ":test")) direct.push(nameOf(one.textAt(":formula")))
+        try makePlace(settings, mut this.site, root, python, direct, option("system_site_packages").type == Type.Null || isTruthy(option("system_site_packages")))
+        const place = thing(":venv", `${python}\n${root}`)
+        if (!isWhole) return place
+        const listed = (key: string): string[] => { const one = option(key); return one.type == Type.List ? one.items.map(item => said(item)) : one.type == Type.Null ? [] : [said(one)] }
+        const [first, last, without] = [listed("start_with"), listed("end_with"), listed("without")]
+        const names = first.map(one => one)
+        for (let i = 0; i < this.resources.keys.length; i++) {
+          const one = this.resources.keys[i]
+          if (!this.resources.items[i].has("patch") && !first.some(other => other == one) && !last.some(other => other == one) && !without.some(other => other == one)) names.push(one.clone())
+        }
+        for (const one of last) names.push(one.clone())
+        for (const one of names) try pipInstall(settings, mut this.site, root, python, [try this.stagedAt(one)], true)
+        const before = programsIn(this.site, root)
+        try pipInstall(settings, mut this.site, root, python, [this.site.build], true)
+        try linkNew(settings, this.site, root, before, option("link_manpages").type == Type.Null || isTruthy(option("link_manpages")))
+        return place
+      }
+      case "python_shebang_rewrite_info": return thing(":shebang", `python\n${said(first)}`)
+      case "detected_python_shebang": case "detected_perl_shebang": case "detected_node_shebang": {
+        const word = name.split("_")[1]
+        if (word == "python" && isTruthy(option("use_python_from_path"))) return thing(":shebang", "python\n/usr/bin/env python3")
+        const all = word == "python" ? try this.pythons() : (try this.needsLike(Json.of(word))).items.map(one => one.textAt(":formula"))
+        if (all.length == 0 && word == "perl") return thing(":shebang", `perl\n/usr/bin/perl${targetAt("/usr/bin/perl5.34").kind == Kind.File ? "5.34" : ""}`)
+        if (all.length != 1) throw new Error(`${this.name} must need exactly one formula for ${word}`, "MAKE")
+        return thing(":shebang", `${word}\n${settings.prefix}/opt/${all[0]}/bin/${word == "python" ? all[0].replaceAll("@", "") : word}`)
+      }
+      case "rewrite_shebang": {
+        const [word, path] = halves(first.textAt(":shebang"))
+        for (const file of paths) {
+          if (targetAt(whole(this.site, file)).kind != Kind.File) continue
+          const now = withProgram(try readFile(whole(this.site, file)), word, path)
+          if (now != null) try write(settings, this.site, file, now, false)
+        }
+      }
+      case "deuniversalize_machos": {
+        const all = paths.length > 0 ? paths.map(path => path) : files(this.site, `${this.site.place.keg}/{bin,sbin,lib,libexec}/**/*`)
+        for (const file of all) {
+          if (targetAt(whole(this.site, file)).kind != Kind.File) continue
+          let text = ""
+          if (try program(settings, mut this.site, ["/usr/bin/lipo", "-archs", file], [], true, mut text) != 0 || !text.trim().includes(" ") || !text.includes("arm64")) continue
+          try this.asked(settings, node, ["/usr/bin/lipo", file, "-thin", text.includes("arm64 ") || text.trim().endsWith("arm64") ? "arm64" : "arm64e", "-output", file], [])
+        }
+      }
       case "system": case "safe_system": case "quiet_system": {
         const words: string[] = []
         const variables: string[] = []
         for (const arg of args) if (arg.type == Type.Object) { for (let i = 0; i < arg.keys.length; i++) if (!arg.keys[i].startsWith(":")) variables.push(`${arg.keys[i]}=${said(arg.items[i])}`) } else if (arg.type == Type.List) { for (const item of arg.items) words.push(said(item)) } else words.push(said(arg))
         let text = ""
+        if (name == "system") {
+          const kinds = ["./configure configure", "cabal cabal_v2", "cargo cargo", "cmake cmake", "go go", "meson meson", "zig zig"]
+          const kind = kinds.find(kind => kind.split(" ")[0] == words[0])
+          // What every formula says here is not worth a place.
+          const usual = kind == null || settings.verbose ? [] : (try this.usual(settings, `std_${kind.split(" ")[1]}_args`, Json.object())).items.map(item => said(item))
+          const line = words.filter(word => !usual.some(one => one == word)).join(" ")
+          try writeOutput(arrow(settings.verbose || line.length <= 76 ? line : `${line.slice(0, 76)}`))
+        }
         const status = try program(settings, mut this.site, words, variables, name == "quiet_system", mut text)
         if (name == "quiet_system") return Json.bool(status == 0)
         if (status != 0) throw new Error(`${words.join(" ")} ended with ${status}:\n${text}`, "MAKE")
@@ -990,7 +1409,7 @@ export struct Recipe {
         for (const path of files) {
           if (node.block >= 0) { try this.does(settings, tree, node.block, [thing(":replace", path)]); continue }
           if (args.length < 3) return null
-          try this.method(settings, node, thing(":replace", path), "gsub!", [copyOf(args[1]), copyOf(args[2])])
+          try this.method(settings, node, thing(":replace", path), "gsub!", [copyOf(args[1]), copyOf(args[2]), copyOf(more)])
         }
       }
       case "cd": case "chdir": case "mkdir": {
@@ -1014,10 +1433,11 @@ export struct Recipe {
         for (const folder of (variable(this.site, "PATH") ?? "").split(":")) if (targetAt(`${folder}/${said(first)}`).kind == Kind.File) return Json.of(`${folder}/${said(first)}`)
         return Json.nothing()
       }
-      case "time": return thing(":time", "")
+      case "time": return thing(":time", variable(this.site, "SOURCE_DATE_EPOCH") ?? unixTime().toString())
       case "libexec": case "require": case "deparallelize": { }
       case "generate_completions_from_executable": try this.completions(settings, node, paths, more)
-      case "std_go_args": case "std_cargo_args": case "std_configure_args": case "std_cmake_args": case "std_meson_args": case "std_npm_args": case "std_zig_args": return try this.usual(settings, name, more)
+      case "std_go_args": case "std_cargo_args": case "std_configure_args": case "std_cmake_args": case "std_meson_args": case "std_npm_args": case "std_zig_args":
+      case "std_cargo_fetch_args": case "std_pip_args": case "std_swift_args": case "std_cabal_v2_args": case "std_shards_args": return try this.usual(settings, name, more)
       case "install_metafiles": case "prefix": { }
       default: return null
     }
@@ -1074,19 +1494,28 @@ export struct Recipe {
         return textList(all)
       }
       case "std_configure_args": return textList(["--disable-debug", "--disable-dependency-tracking", `--prefix=${at("prefix", keg)}`, `--libdir=${joined(at("prefix", keg), at("libdir", "lib"))}`])
-      case "std_cmake_args": return textList([
-        `-DCMAKE_INSTALL_PREFIX=${at("install_prefix", keg)}`, `-DCMAKE_INSTALL_LIBDIR=${at("install_libdir", "lib")}`, "-DCMAKE_BUILD_TYPE=Release",
-        `-DCMAKE_FIND_FRAMEWORK=${at("find_framework", "LAST")}`, "-DCMAKE_VERBOSE_MAKEFILE=ON", "-Wno-author", "-DBUILD_TESTING=OFF", "-DCCACHE_FOUND=OFF",
-      ])
+      case "std_cmake_args": {
+        const all = [`-DCMAKE_INSTALL_PREFIX=${at("install_prefix", keg)}`, `-DCMAKE_INSTALL_LIBDIR=${at("install_libdir", "lib")}`, "-DCMAKE_BUILD_TYPE=Release", `-DCMAKE_FIND_FRAMEWORK=${at("find_framework", "LAST")}`, "-DCMAKE_VERBOSE_MAKEFILE=ON"]
+        // With it, a source that wants to load more by itself is an error, and nothing that is only noticed without a network.
+        const trap = `${settings.repository}/Library/Homebrew/cmake/trap_fetchcontent_provider.cmake`
+        if (targetAt(trap).kind == Kind.File) all.push(`-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=${trap}`)
+        for (const word of ["-Wno-author", "-DBUILD_TESTING=OFF", "-DCCACHE_FOUND=OFF", `-DCMAKE_OSX_SYSROOT=${sdkFor(settings.system, needsXcode(this.entry))}`]) all.push(word)
+        return textList(all)
+      }
       case "std_meson_args": return textList([`--prefix=${at("prefix", keg)}`, `--libdir=${at("libdir", "lib")}`, "--buildtype=release", "--wrap-mode=nofallback"])
+      case "std_cargo_fetch_args": return textList(["--locked", "--target", "host-tuple"])
+      case "std_pip_args": return textList(pipWords(more.has(":prefix") && !isTruthy(more.items[more.place(":prefix")]) ? "" : at("prefix", keg), more.isTrue(":build_isolation")))
+      case "std_swift_args": return textList(["--disable-sandbox", "--configuration", "release", "--jobs", jobs])
+      case "std_cabal_v2_args": return textList(more.has(":installdir") && !isTruthy(more.items[more.place(":installdir")]) ? [`--jobs=${jobs}`, "--max-backjumps=100000"] : [`--jobs=${jobs}`, "--max-backjumps=100000", "--install-method=copy", `--installdir=${at("installdir", `${keg}/bin`)}`])
+      case "std_shards_args": return textList(["--production", "--release", "--no-debug"])
       case "std_npm_args": return try this.npmWords(settings, more.has(":prefix") && !isTruthy(more.items[more.place(":prefix")]) ? "" : at("prefix", `${keg}/libexec`))
-      default: return textList(["--prefix", keg, `--release=${at("release_mode", "fast")}`, `-Doptimize=Release${capitals(at("release_mode", "fast").slice(0, 1))}${at("release_mode", "fast").slice(1, at("release_mode", "fast").length)}`, "--summary", "all"])
+      default: return textList(["--prefix", keg, `--release=${at("release_mode", "fast")}`, `-Doptimize=Release${capitals(at("release_mode", "fast").slice(0, 1))}${at("release_mode", "fast").slice(1, at("release_mode", "fast").length)}`, "--summary", "all", `-Dcpu=${at("cpu", "apple_m1")}`, "-fno-rosetta"])
     }
   }
 
   /// npm only copies a package if it gets it as one file.
   mut npmWords(settings: Settings, prefix: string): Json throws {
-    const all = ["--loglevel=silly", "--build-from-source", `--cache=${settings.cache}/npm_cache`, "--ignore-scripts"]
+    const all = ["--loglevel=silly", "--build-from-source", "--min-release-age=1", `--cache=${settings.cache}/npm_cache`, "--ignore-scripts"]
     if (prefix == "") return textList(all)
     let text = ""
     if (try program(settings, mut this.site, ["npm", "pack", "--ignore-scripts"], [], true, mut text) != 0 || text.trim() == "") throw new Error("npm could not pack it", "MAKE")
@@ -1097,6 +1526,7 @@ export struct Recipe {
   }
 
   version(): string {
+    if (this.head != "") return this.head
     const said = this.entry.textAt(this.isCask ? "version" : "stable_version")
     if (said != "" || this.isCask) return said
     const at = this.entry.place("stable_url_args")
@@ -1104,6 +1534,19 @@ export struct Recipe {
     const args = this.entry.items[at]
     try { return versionIn(args.items.length > 1 && args.items[1].has(":tag") ? args.items[1].textAt(":tag") : args.items[0].text) } catch (e) { return "" }
   }
+}
+
+/// Two texts that are kept as one, with a line for each.
+function halves(text: string): [string, string] { const at = text.indexOf("\n") ?? text.length; return [text.slice(0, at), at < text.length ? text.slice(at + 1, text.length) : ""] }
+
+function textListOf(one: Json): Json { const list = Json.list(); list.items.push(copyOf(one)); return list }
+
+/// An address with what is said about it, such as its branch.
+function addressOf(url: Json, own more: Json): Json {
+  const list = Json.list()
+  list.items.push(Json.of(said(url)))
+  if (more.keys.length > 0) list.items.push(more)
+  return list
 }
 
 /// Such as `Hardware::CPU`, or "" if this is no name of a module.
@@ -1125,25 +1568,26 @@ function behindFirst(args: Json[]): Json[] {
 function octal(value: Json): string { return value.text.replaceAll("o", "") }
 
 /// A file of which nothing is read yet.
-export function recipeOf(settings: Settings, tap: string, path: string, isCask: bool): Recipe {
+export function recipeOf(settings: Settings, tap: string, path: string, isCask: bool, head: string = "", tests: bool = false): Recipe {
   const name = nameOf(path).slice(0, nameOf(path).length - 3)
   const place: Place = { prefix: settings.prefix, name, version: "", keg: `${isCask ? settings.caskroom : settings.cellar}/${name}` }
   return {
     tap, path, name, isCask, entry: Json.object(), site: { place, build: "", folder: "", variables: [], logs: "" }, resources: Json.object(),
-    methods: new Map<string, i64>(), frames: [new Map<string, Json>()], result: Json.nothing(),
+    downloads: Json.object(), methods: new Map<string, i64>(), frames: [new Map<string, Json>()], result: Json.nothing(), head, tests,
   }
 }
 
 /// Reads a file twice: only then it is known where its version belongs, and what it says about its own place.
-export function readRecipe(settings: Settings, tap: string, path: string, isCask: bool): Recipe throws {
+export function readRecipe(settings: Settings, tap: string, path: string, isCask: bool, head: string = "", tests: bool = false): Recipe throws {
   const tree = try Tree.of(try readFile(path))
-  let first = recipeOf(settings, tap, path, isCask)
+  let first = recipeOf(settings, tap, path, isCask, head, tests)
   try first.value(settings, tree, tree.root())
   const version = first.version()
+  if (version == "" && first.entry.has("head_url_args")) throw new Error(`${first.name} has no version yet, only what is just being worked on. To install that: amybrew install --HEAD ${tap}/${first.name}`, "MAKE")
   if (version == "") throw new Error(`${nameOf(path)} has no version`, "RUBY")
   const revision = first.entry.numberAt("revision")
   const whole = revision > 0 && !isCask ? `${version}_${revision}` : version
-  let recipe = recipeOf(settings, tap, path, isCask)
+  let recipe = recipeOf(settings, tap, path, isCask, head, tests)
   recipe.site.place.version = version
   recipe.site.place.keg = `${isCask ? settings.caskroom : settings.cellar}/${recipe.name}/${whole}`
   try recipe.value(settings, tree, tree.root())

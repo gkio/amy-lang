@@ -18,15 +18,21 @@ const LEAST = "--minimum-version=, --min-version=|only if what is there is older
 const BUILDING = "--include-build, --include-test|also for building or testing"
 const OPTIONAL = "--include-optional|also what it works without"
 const IMPLICIT = "--include-implicit|also what unpacks its source"
+const SOURCE = "-s, --build-from-source|formulae: make them here instead of taking the bottle"
+const KEEPS = "--keep-tmp|formulae: keep the folder in which they are made"
+const DEBUGS = "--debug-symbols|formulae: with -s, also what a debugger needs"
+const SHELL = "-i, --interactive|formulae: open a shell in the source, and install what you do there"
+const PLATFORMS = "--os=, --arch=, --bottle-tag=, --all-platforms|for another macOS or processor"
 const LESS = "--skip-recommended|without what is only recommended"
 
 function commands(): Command[] {
   return [
     { names: ["install"], after: "NAME ...", does: "install formulae and casks", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", "--adopt|casks: take over an app that is there already", "--skip-cask-deps|casks: without what they need", "--require-sha|casks: only with a known checksum", "--no-binaries|casks: no commands for the shell", PLACES, "--language=|casks: in this language",
-      "--only-dependencies|formulae: only what they need", "--ignore-dependencies|formulae: without what they need", "--include-test|formulae: also what their tests need", "--as-dependency|they go when nothing needs them any more", "--skip-link|formulae: only in their own folder", "--skip-post-install|formulae: without the last steps", "--overwrite|formulae: replace files that are in the way", BOTTLE, TIMES, TELLS] },
+      "--only-dependencies|formulae: only what they need", "--ignore-dependencies|formulae: without what they need", "--include-test|formulae: also what their tests need", "--as-dependency|they go when nothing needs them any more", "--skip-link|formulae: only in their own folder", "--skip-post-install|formulae: without the last steps", "--overwrite|formulae: replace files that are in the way",
+      SOURCE, "--HEAD|formulae: made from the newest source", "--fetch-HEAD|formulae: if that is there already, ask whether there is something newer", SHELL, "-g, --git|formulae: with -i, the source in a Git repository", KEEPS, DEBUGS, "--build-bottle|formulae: make them so that they could become a bottle", "--cc=|formulae: with this compiler, such as gcc-15 or llvm_clang", BOTTLE, TIMES, TELLS] },
     { names: ["uninstall", "remove", "rm", "zap"], after: "NAME ...", does: "remove them, and what only they needed", flags: [KINDS, DRY, "-f, --force|all versions, and casks although something is missing", "--ignore-dependencies|although something else needs it", "--zap|casks: their settings and caches too"] },
-    { names: ["reinstall"], after: "NAME ...", does: "install them again", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", "--zap|casks: remove everything that they have made before", BOTTLE, TIMES, TELLS] },
-    { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, ASK, GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, "--no-quit|casks: leave apps open", "--overwrite|formulae: replace files that are in the way", BOTTLE, TIMES, TELLS] },
+    { names: ["reinstall"], after: "NAME ...", does: "install them again", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", "--zap|casks: remove everything that they have made before", SOURCE, SHELL, "-g, --git|formulae: with -i, the source in a Git repository", KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
+    { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, ASK, GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, "--no-quit|casks: leave apps open", "--overwrite|formulae: replace files that are in the way", "--fetch-HEAD|formulae: ask whether there is something newer than what was made from the newest source", SOURCE, SHELL, KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
     { names: ["update"], after: "", does: "load the newest list of packages", flags: ["-f, --force, --auto-update|the same: it always looks whether there is something new"] },
     { names: ["tap"], after: "[USER/REPO [URL]]", does: "take packages from another place, or say from which ones", flags: ["--custom-remote|let a tap come from another URL", "--repair|link the pages and completions of all taps again"] },
     { names: ["tap-info"], after: "[USER/REPO ...]", does: "what is in a tap", flags: ["--installed|about all of them", "--json|for programs"] },
@@ -34,9 +40,9 @@ function commands(): Command[] {
     { names: ["untap"], after: "USER/REPO ...", does: "the opposite", flags: ["-f, --force|although something from there is installed"] },
     { names: ["trust"], after: "[USER/REPO or USER/REPO/NAME ...]", does: "let packages of a tap do something on this Mac", flags: ["--tap, --formula, --cask, --command|what the names are", "--json=v1|for programs"] },
     { names: ["untrust"], after: "[USER/REPO or USER/REPO/NAME ...]", does: "the opposite", flags: ["--tap, --formula, --cask, --command|what the names are"] },
-    { names: ["outdated"], after: "[NAME ...]", does: "what has a newer version", flags: [KINDS, "-v, --verbose|with versions", "-q, --quiet|only names", "--json|for programs", GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST] },
-    { names: ["search", "-S"], after: "TEXT or /EXPRESSION/", does: "find packages", flags: [KINDS, "--desc|look into descriptions"] },
-    { names: ["info", "abv"], after: "[NAME ...]", does: "what is known about a package", flags: [KINDS, "--installed|about everything that is installed", "--json=v2|as JSON, with everything that is known"] },
+    { names: ["outdated"], after: "[NAME ...]", does: "what has a newer version", flags: [KINDS, "-v, --verbose|with versions", "-q, --quiet|only names", "--json|for programs", GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, "--fetch-HEAD|formulae: ask whether there is a newer source"] },
+    { names: ["search", "-S"], after: "TEXT or /EXPRESSION/", does: "find packages", flags: [KINDS, "--desc|look into descriptions", "--pull-request, --open, --closed|pull requests of Homebrew", "--debian, --fedora, --arch, --repology ...|open the search page of another system"] },
+    { names: ["info", "abv"], after: "[NAME ...]", does: "what is known about a package", flags: [KINDS, "--installed|about everything that is installed", "--json=v2|as JSON, with everything that is known", "--analytics, --days=, --category=|how often it is installed", "--sizes|how much space it takes", "--github|open its file on GitHub"] },
     { names: ["desc"], after: "NAME ...", does: "one line about each", flags: [KINDS, "-s, --search|find a text in names and descriptions", "-n, --name|only in names", "-d, --description|only in descriptions"] },
     { names: ["home", "homepage"], after: "[NAME ...]", does: "open the page of a package in the browser", flags: [KINDS] },
     { names: ["list", "ls"], after: "[NAME ...]", does: "what is installed, or the files of a package", flags: [KINDS, "--versions|with versions", "--versions --json|for programs", "--multiple|only what is there in several versions", "--pinned|only what is pinned", "--full-name|with the tap", "--installed-on-request, --no-installed-on-request|only what you wanted, or only what came for something else", "--poured-from-bottle, --built-from-source|only bottles, or only what was built here", "-1, -l, -r, -t|as in `ls`"] },
@@ -55,7 +61,7 @@ function commands(): Command[] {
     { names: ["postinstall"], after: "NAME ...", does: "do the last steps of an installation again" },
     { names: ["autoremove"], after: "", does: "remove what came for something that is gone", flags: [DRY] },
     { names: ["cleanup"], after: "[NAME ...]", does: "remove old versions and downloads", flags: [DRY, "-s, --scrub|also downloads of what is installed", "--prune=DAYS|all downloads that are older, or `all`", "--prune-prefix|only links that lead nowhere, and empty folders"] },
-    { names: ["fetch"], after: "NAME ...", does: "load packages without installing them", flags: [KINDS, "--deps|also what they need", "-f, --force|again", "-v, --verbose|say where they are"] },
+    { names: ["fetch"], after: "NAME ...", does: "load packages without installing them", flags: [KINDS, SOURCE, "--HEAD|formulae: the newest source", PLATFORMS, "--deps|also what they need", "--test|also what their tests need", "-f, --force|again", "-v, --verbose|say where they are"] },
     { names: ["which-formula"], after: "PROGRAM ...", does: "which formula has a program", flags: ["--explain|say how to install it"] },
     { names: ["exec"], after: "[--] PROGRAM [ARGUMENT ...]", does: "run a program of a formula, and install that first if it is missing", flags: ["--formulae=NAME,NAME|let it find what these have", "--sandbox=FOLDER|let it only write there", "--deny-network|with --sandbox: no network"] },
     { names: ["sandbox-exec"], after: "FOLDER [--] COMMAND ...", does: "run a command that can only write into a folder", flags: ["--deny-network|no network"] },
@@ -81,7 +87,7 @@ function commands(): Command[] {
     { names: ["shellenv"], after: "[SHELL]", does: "lines for the profile of your shell" },
     { names: ["doctor", "dr"], after: "", does: "look for what often goes wrong" },
     { names: ["config"], after: "", does: "what somebody needs to know to help you" },
-    { names: ["--prefix", "--cellar", "--caskroom", "--cache", "--repository"], after: "[NAME ...]", does: "where something is", flags: ["--installed|--prefix: only if it is there", "--unbrewed|--prefix: files that no package has brought"] },
+    { names: ["--prefix", "--cellar", "--caskroom", "--cache", "--repository"], after: "[NAME ...]", does: "where something is", flags: ["--installed|--prefix: only if it is there", "--unbrewed|--prefix: files that no package has brought", "-s, --HEAD|--cache: of the source, or of the newest one", "--os=, --arch=, --bottle-tag=|--cache: for another macOS or processor"] },
     { names: ["--version", "-v"], after: "", does: "the version of AmyBrew" },
     { names: ["commands"], after: "", does: "the names of all commands" },
     { names: ["help", "-h", "--help"], after: "[COMMAND]", does: "this, or all about one command" },

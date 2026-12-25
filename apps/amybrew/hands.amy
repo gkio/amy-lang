@@ -6,7 +6,7 @@ import { Place, folderFor } from "./steps"
 import { matching } from "./glob"
 import {
   Kind, ask, entryAt, environment, folderOf, isFolder, linkTarget, makeFolders, makeLink, moveTo, nameOf, realPath, relativePath, removeAll, removeFile,
-  run, sandboxed, setMode, targetAt, tidy,
+  ownPath, ownTemporaries, run, sandboxed, setMode, targetAt, tidy,
 } from "./unix"
 
 /// Where a formula is made. `folder` is where it is just now, and `variables` are what its programs get to know, as NAME=value.
@@ -136,16 +136,22 @@ export function program(settings: Settings, mut site: Site, words: string[], mor
   const isLine = words.length == 1 && [" ", "|", ">", "<", "&", ";", "*", "$", "\""].some(sign => words[0].includes(sign))
   for (const word of ["/bin/sh", "-c", isLine ? "cd \"$1\" && eval \"$2\"" : "cd \"$1\" && shift && exec \"$@\"", "sh", site.folder]) all.push(word)
   for (const word of words) all.push(word.clone())
-  const writes = [site.build, folderOf(site.place.keg), `${settings.prefix}/etc`, `${settings.prefix}/var`, settings.cache, site.logs, "/private/tmp", "/private/var/tmp", environment("TMPDIR") ?? "/private/tmp"]
+  const writes = [site.build, folderOf(site.place.keg), `${settings.prefix}/etc`, `${settings.prefix}/var`, settings.cache, site.logs, settings.temporary, "/private/tmp", "/private/var/tmp", "/dev/tty", "/dev/ptmx", "/dev/zero", "/dev/random", "/dev/fd"]
+  for (const folder of ownTemporaries()) writes.push(folder)
+  // Apple's compilers keep things there, whatever they are told.
+  const home = environment("HOME") ?? ""
+  if (home != "") for (const folder of ["Library/Developer", "Library/Caches/org.swift.swiftpm"]) writes.push(`${home}/${folder}`)
   const closed = [`${settings.prefix}/var/homebrew/locks`]
   if (settings.repository != settings.prefix) closed.push(settings.repository.clone())
-  const command = sandboxed(all, writes, [settings.prefix, settings.repository], closed)
+  const command = sandboxed(all, writes, [settings.prefix, settings.repository, ownPath()], closed)
   if (site.offline) command[2] = command[2].replaceAll("(allow default)", "(allow default)(deny network*)")
   if (asks) return try ask(command, mut said, "/dev/null")
   site.started += 1
   try makeFolders(site.logs)
   const log = `${site.logs}/${site.started < 10 ? "0" : ""}${site.started}.${nameOf(words[0].split(" ")[0])}.log`
-  const status = try run(command, log, log)
+  const watched = ["/bin/bash", "-c", "set -o pipefail; log=$1; shift; \"$@\" 2>&1 | /usr/bin/tee \"$log\"", "bash", log]
+  for (const word of command) watched.push(word.clone())
+  const status = settings.verbose ? try run(watched) : try run(command, log, log)
   if (status != 0) {
     const lines = (try readFile(log)).trim().split("\n")
     said = `${lines.filter((line, i) => i + 15 >= lines.length).join("\n")}\nAll that it said is in ${log}`
@@ -153,25 +159,25 @@ export function program(settings: Settings, mut site: Site, words: string[], mor
   return status
 }
 
-/// The variables with which brew starts the programs of a formula. `needs` are the formulae that it is made with.
-export function usualVariables(settings: Settings, needs: string[], build: string): string[] {
-  const at = needs.map(name => `${settings.prefix}/opt/${name}`)
-  const list = (end: string): string => at.map(folder => `${folder}/${end}`).filter(folder => isFolder(folder)).join(":")
-  const flags = (start: string, end: string): string => at.map(folder => `${folder}/${end}`).filter(folder => isFolder(folder)).map(folder => `${start}${folder}`).join(" ")
-  const programs = list("bin")
-  const tools = isFolder("/Applications/Xcode.app/Contents/Developer") ? ":/Applications/Xcode.app/Contents/Developer/usr/bin" : ""
-  const configs = ["lib/pkgconfig", "share/pkgconfig"].map(end => list(end)).filter(one => one != "").join(":")
+function pairOf(text: string): [string, string] { const at = text.indexOf(" ") ?? 0; return [text.slice(0, at), text.slice(at + 1, text.length)] }
+
+/// The variables with which brew starts the programs of a formula, besides those for its tools.
+export function usualVariables(settings: Settings, build: string): string[] {
   const all = [
-    `HOME=${build}/.brew_home`, `PATH=${programs}${programs == "" ? "" : ":"}/usr/bin:/bin:/usr/sbin:/sbin${tools}`, "CC=clang", "CXX=clang++", "OBJC=clang", "OBJCXX=clang++",
-    "SHELL=/bin/bash", "TMPDIR=/private/tmp", "TEMP=/private/tmp", "TMP=/private/tmp", "TZ=UTC0", "LC_ALL=en_US.UTF-8", `HOMEBREW_PREFIX=${settings.prefix}`,
-    `HOMEBREW_CELLAR=${settings.cellar}`, `CARGO_HOME=${settings.cache}/cargo_cache`, `GOCACHE=${settings.cache}/go_cache`, `GOPATH=${settings.cache}/go_mod_cache`,
-    `NPM_CONFIG_CACHE=${settings.cache}/npm_cache`, `PIP_CACHE_DIR=${settings.cache}/pip_cache`, "GOTOOLCHAIN=local", "GOTELEMETRY=off", "CARGO_NET_GIT_FETCH_WITH_CLI=true",
-    `PKG_CONFIG_PATH=${configs}`, `CMAKE_PREFIX_PATH=${at.join(":")}:${settings.prefix}`, `ACLOCAL_PATH=${list("share/aclocal")}`,
-    `CPPFLAGS=${flags("-I", "include")}`, `LDFLAGS=-Wl,-headerpad_max_install_names ${flags("-L", "lib")}`.trim(),
+    `HOME=${build}/.brew_home`, `CURL_HOME=${build}/.brew_home`, `XDG_CONFIG_HOME=${build}/.brew_home/.config`, "SHELL=/bin/bash", `TMPDIR=${settings.temporary}`, `TEMP=${settings.temporary}`, `TMP=${settings.temporary}`, "TZ=UTC0", "LC_ALL=en_US.UTF-8", "PYTHONDONTWRITEBYTECODE=1",
+    // The settings of the user have no say here, and what was published today may be something that nobody has looked at yet.
+    "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GOENV=off", "GOTELEMETRY=off", "PIP_CONFIG_FILE=/dev/null", "NPM_CONFIG_USERCONFIG=/dev/null", "CARGO_NET_GIT_FETCH_WITH_CLI=true",
+    "CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE=1 day", "BUNDLE_COOLDOWN=1", "BUNDLE_GLOBAL_GEM_CACHE=true",
+    `_JAVA_OPTIONS=-Duser.home=${settings.cache}/java_cache -Djava.io.tmpdir=${settings.temporary} -Djava.awt.headless=true`,
   ]
+  // Where package managers keep what they have loaded, as with brew.
+  for (const pair of [
+    "BUNDLE_USER_CACHE bundler_cache", "CABAL_DIR cabal_cache", "CARGO_HOME cargo_cache", "COMPOSER_CACHE_DIR composer_cache", "GEM_SPEC_CACHE gem_cache", "GOCACHE go_cache", "GOPATH go_mod_cache", "HEX_HOME hex_cache",
+    "NPM_CONFIG_CACHE npm_cache", "NPM_CONFIG_STORE_DIR pnpm_cache", "NUGET_PACKAGES nuget_cache", "PIP_CACHE_DIR pip_cache", "UV_CACHE_DIR uv_cache", "YARN_CACHE_FOLDER yarn_cache", "ZIG_GLOBAL_CACHE_DIR zig_cache",
+  ]) { const [name, folder] = pairOf(pair); all.push(`${name}=${settings.cache}/${folder}`) }
   const me = environment("USER")
   if (me != null) all.push(`USER=${me}`)
-  return all.filter(line => !line.endsWith("="))
+  return all
 }
 
 /// The place of something in the keg of a formula, or "" if the word means none.
