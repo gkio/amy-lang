@@ -1,6 +1,7 @@
 //! The development server. One thread looks at the files, one serves each connection, and they take turns with the
 //! project, so that nobody sees it half changed. Threads, not light tasks: the parser needs the stack.
 
+import { Route, forward, isName } from "./proxy"
 import { Channel, Sender } from "channels"
 import { exists } from "fs"
 import { Mutex } from "shared"
@@ -95,16 +96,10 @@ function header(head: string, name: string): ref string {
   while (at + 2 < head.length) {
     const end = head.indexOf("\r\n", at + 2) ?? head.length
     const colon = head.indexOf(":", at + 2) ?? end
-    if (colon < end && sameName(head.slice(at + 2, colon), name)) return head.slice(colon + 1, end).trim()
+    if (colon < end && isName(head.slice(at + 2, colon), name)) return head.slice(colon + 1, end).trim()
     at = end
   }
   return head.slice(0, 0)
-}
-
-function sameName(a: string, b: string): bool {
-  if (a.length != b.length) return false
-  for (let i = 0; i < a.length; i++) if ((a[i] | 32) != (b[i] | 32)) return false
-  return true
 }
 
 /// Only this computer, by the names that it has for itself: a page on the web must not read the files through a name of
@@ -113,8 +108,9 @@ function isLocal(host: string, port: i64): bool {
   return host == `localhost:${port}` || host == `127.0.0.1:${port}`
 }
 
+/// After anything but 200 and 404, the connection ends, and whoever wants more needs a new one.
 function answer(mut socket: Socket, status: string, type: string, body: string, headOnly: bool) throws {
-  let out = `HTTP/1.1 ${status}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length}\r\nCache-Control: no-store\r\n\r\n`
+  let out = `HTTP/1.1 ${status}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length}\r\nCache-Control: no-store\r\n${status.startsWith("200") || status.startsWith("404") ? "" : "Connection: close\r\n"}\r\n`
   // A large one is not worth a copy.
   const apart = body.length > 65536
   if (!headOnly && !apart) out.push(body)
@@ -122,7 +118,7 @@ function answer(mut socket: Socket, status: string, type: string, body: string, 
   if (!headOnly && apart) try socket.write(body)
 }
 
-function talk(mut connection: Connection, hub: Mutex<Hub>) throws {
+function talk(mut connection: Connection, hub: Mutex<Hub>, routes: Route[]) throws {
   let request = ""
   while (true) {
     let end = request.indexOf("\r\n\r\n")
@@ -139,6 +135,19 @@ function talk(mut connection: Connection, hub: Mutex<Hub>) throws {
       return
     }
     const method = line[0].clone()
+    const at = routes.findIndex(route => line[1].startsWith(route.from))
+    if (at != null) {
+      // With what is added here, another page could do more than its own server lets it.
+      const origin = header(head, "origin")
+      const length = parseInt(header(head, "content-length")) ?? 0
+      if (origin != "" && !(origin.startsWith("http://") && isLocal(origin.slice(7, origin.length), connection.port))) try answer(mut connection.socket, "403 Forbidden", "text/plain", "Only from this page", false)
+      else if (header(head, "transfer-encoding") != "" || length < 0) try answer(mut connection.socket, "411 Length Required", "text/plain", "How long is it?", false)
+      else try { try forward(mut connection.socket, routes[at], head, request.slice(end + 4, request.length), length) } catch (e) {
+        printError(`${line[1]}: ${e}`)
+        try answer(mut connection.socket, "502 Bad Gateway", "text/plain", `${e}`, false)
+      }
+      return
+    }
     if (method != "GET" && method != "HEAD") {
       try answer(mut connection.socket, "405 Method Not Allowed", "text/plain", "Only GET", false)
       return
@@ -173,12 +182,13 @@ function listenFor(mut connection: Connection, hub: Mutex<Hub>, key: string, at:
 }
 
 /// A connection that breaks is nobody's problem.
-function serveOne(own connection: Connection, hub: Mutex<Hub>) {
-  try { try talk(mut connection, hub) } catch (gone) {}
+function serveOne(own connection: Connection, hub: Mutex<Hub>, routes: Route[]) {
+  try { try talk(mut connection, hub, routes) } catch (gone) {}
 }
 
-export function serve(own project: Project, port: i64) throws {
-  let ear = try listen(port)
+/// `host` is the address of this computer that others reach. They still have to call it `localhost`, as from outside of a container.
+export function serve(own project: Project, port: i64, host: string, own routes: Route[]) throws {
+  let ear = try listen(port, host == "localhost" ? "127.0.0.1" : host)
   const root = project.root.clone()
   print(`amybuild serves ${root} at http://localhost:${ear.port}`)
   const hub = new Mutex({ project } as Hub)
@@ -199,6 +209,6 @@ export function serve(own project: Project, port: i64) throws {
   })
   while (true) {
     const socket = try ear.accept()
-    group.thread(connection => serveOne(connection, hub), { socket, port: ear.port, root: root.clone() } as Connection)
+    group.thread(connection => serveOne(connection, hub, routes), { socket, port: ear.port, root: root.clone() } as Connection)
   }
 }

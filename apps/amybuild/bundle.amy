@@ -12,6 +12,7 @@ import { Printed, Words, print } from "./print"
 import { Use, problemAt } from "./script"
 import { DEFAULT, INTEROP, SPACE, WRAPPER, Source } from "./source"
 import { markOf } from "./stamp"
+import { isScoped } from "./style"
 
 export struct Chunk {
   name: string
@@ -147,7 +148,8 @@ struct Linker {
         for (let i = 0; i < unit.script.requests.length; i++) {
           const to = unit.targets[i]
           const use = unit.script.requests[i].use
-          if (use != Use.Static || units[to].calm) continue
+          // The rules of a CSS module mean nothing without its names, so it comes with the first one that is used.
+          if (use != Use.Static || units[to].calm || units[to].form == Form.Style && isScoped(units[to].path) && unit.script.imports.some(one => one.request == i)) continue
           if (units[to].missing) this.lost(unit, i)
           this.link(id, to)
           this.run(units, to)
@@ -177,15 +179,17 @@ struct Linker {
       const from = this.imports[id].get(symbol)
       if (from == null) { this.need(units, id, symbol); continue }
       const one = unit.script.imports[from]
-      if (name.role == Role.Member || name.role == Role.MemberCalled) {
+      const { module, symbol: meant, member: inside } = this.bound[id][from]
+      // Also one that another module sends on: `import * as z from "./z"; export { z }`.
+      const space = one.whole ? unit.targets[one.request] : module >= 0 && inside == "" && units[module].form == Form.Script && meant == ownOf(units[module]) + SPACE ? module : -1
+      if (name.role == Role.Member && space >= 0) {
         const text = unit.text.slice(name.from as i64, name.to as i64)
         const member = text.slice((text.indexOf(".") ?? 0) + 1, text.length).trim()
-        const want = lookup(units, this.tables, unit.targets[one.request], member == "default" ? "" : member, 0)
+        const want = lookup(units, this.tables, space, member == "default" ? "" : member, 0)
         if (want.module >= 0) this.use(units, id, want)
         this.members[id].set(use, want)
         continue
       }
-      const { module, symbol: meant } = this.bound[id][from]
       if (module >= 0) this.use(units, id, { module, symbol: meant, member: "" })
       else if (units[unit.targets[one.request]].missing) this.lost(unit, one.request)
       else if (!unit.script.typed) {

@@ -20,7 +20,7 @@ import { Known, open } from "./source"
 import { hashOf } from "./stamp"
 import { asksOf, sheetOf } from "./style"
 import { Options } from "./types"
-import { decode, isExternal, joinPath, plain, urlOf } from "./url"
+import { decode, isElsewhere, isExternal, joinPath, plain, urlOf } from "./url"
 
 extern function getpid(): i32
 extern function mkdir(path: Ptr<u8>, mode: i32): i32
@@ -595,7 +595,7 @@ export struct Project {
 
   /// The module that `spec` means in the file `from`, or -1 if there is no such package.
   mut resolve(from: string, spec: string, way: Way, mut next: i64[]): i64 {
-    if (isExternal(spec) && !spec.startsWith("#") && !spec.startsWith("node:")) {
+    if (way == Way.Style ? isExternal(spec) && !spec.startsWith("#") : isElsewhere(spec)) {
       const id = this.idOf(spec)
       this.states[id].loaded = true
       this.units[id].form = Form.External

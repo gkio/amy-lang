@@ -151,6 +151,7 @@ writing, and 7 or 4 builds. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10. `node benchma
 | Files in `public/` | ✓ | ✓ |
 | React Refresh and `import.meta.hot` | ✓ | gone |
 | `import("./page")` | at once | a file of its own |
+| Only what is used: functions, single variables, members of `import * as`, also when another module sends it on, and CSS modules | all | ✓ |
 | Several pages | ✓ | ✓, and what they share once |
 | Code that nobody uses | stays | gone, statement by statement |
 | Source maps | lines | lines, columns and names |
@@ -164,10 +165,20 @@ Types are only removed, never checked: that is what `tsc --noEmit` is for. What 
 - **Scripts:** `?inline`, workers (`?worker`), `new URL("./a.png", import.meta.url)`, `emitDecoratorMetadata`, `namespace A.B`.
 - **Frameworks:** Vue and Svelte files. There are no plugins.
 - **Pages:** `%VITE_NAME%` in the HTML.
+- **Older browsers:** a build adds `-webkit-` where Safari 16.4 or Chrome 111 need it, but new syntax stays as you wrote it.
 - **Commands:** `preview` and `analyze`.
 - While you write, a changed `tsconfig.json` or `package.json` needs a new start, and `import()` is loaded with the rest of the page.
 
 What comes next is in [#45](https://github.com/gkio/amy-lang/issues/45).
+
+**A server behind it.** `dev` can send some paths on to another program on this computer. Settings from the `.env` files can stand in both, and what
+is added there never reaches the page. If the address is an empty setting, nothing is sent on:
+
+```sh
+amybuild dev --proxy '/api/=$API_TARGET/v1/' --proxy-header '/api/=Authorization: Bearer $API_KEY'
+```
+
+Only `http://` to `localhost` or an address such as `127.0.0.1:4300` is supported, and no WebSockets. In a container, add `--host 0.0.0.0`.
 
 The server answers only requests for `localhost` or `127.0.0.1`, with files below the folder: none that start with a dot, and none through a
 link that leads outside. A file elsewhere, as in a workspace, is served only if a script imports it.
@@ -211,7 +222,7 @@ which statements nobody needs, and the most used names get the shortest letters.
 | **`dev`** | |
 | `page.amy`, `link.amy`, `scope.amy` | the one script of a page: makes a function of each module, and finds circles |
 | `graph.amy` | who imports whom, and what a change means |
-| `server.amy`, `websocket.amy` | HTTP and WebSocket |
+| `server.amy`, `websocket.amy`, `proxy.amy` | HTTP, WebSocket, and requests for other servers |
 | `client.amy` | runs in the page, and puts new modules in the place of old ones |
 | **`build`** | |
 | `source.amy`, `names.amy` | what each statement of a module does, and which variable each name means |

@@ -1,15 +1,19 @@
 import { args, quit } from "process"
 import { now } from "clock"
 import { build, store } from "./build"
-import { EnvPlan } from "./env"
+import { EnvPlan, filledIn } from "./env"
 import { openProject } from "./project"
+import { routesOf } from "./proxy"
 import { serve } from "./server"
 
-const USAGE = "usage: amybuild dev [folder] [--port N] [env]\n       amybuild build [folder] [--out dist] [--base /] [--page index.html]... [--no-minify] [--sourcemap] [env]\n  env: [--mode name] [--env-dir folder] [--env-prefix VITE_]..."
+const USAGE = "usage: amybuild dev [folder] [--port N] [--host 0.0.0.0] [--proxy /api/=http://127.0.0.1:4300/]... [--proxy-header '/api/=Name: $VALUE']... [env]\n       amybuild build [folder] [--out dist] [--base /] [--page index.html]... [--no-minify] [--sourcemap] [env]\n  env: [--mode name] [--env-dir folder] [--env-prefix VITE_]..."
 
 const words = args()
 let folder = "."
 let port = 5173
+let host = "localhost"
+const proxies: string[] = []
+const headers: string[] = []
 let out = "dist"
 let base = "/"
 const pages: string[] = []
@@ -22,6 +26,9 @@ for (let i = 1; i < words.length; i++) {
   const word = words[i]
   const hasMore = i + 1 < words.length
   if (word == "--port" && hasMore) { i++; port = parseInt(words[i]) ?? -1 }
+  else if (word == "--host" && hasMore) { i++; host = words[i].clone() }
+  else if (word == "--proxy" && hasMore) { i++; proxies.push(words[i].clone()) }
+  else if (word == "--proxy-header" && hasMore) { i++; headers.push(words[i].clone()) }
   else if (word == "--out" && hasMore) { i++; out = words[i].clone() }
   else if (word == "--base" && hasMore) { i++; base = words[i].clone() }
   else if (word == "--page" && hasMore) { i++; pages.push(words[i].clone()) }
@@ -39,7 +46,12 @@ if (wrong || port < 0 || port > 65535) {
   quit(2)
 }
 try {
-  if (words[0] == "dev") serve(openProject(folder, env), port)
+  if (words[0] == "dev") {
+    const { folder: from, prefixes, mode } = env
+    const project = openProject(folder, { folder: from.clone(), prefixes: prefixes.map(x => x), mode: mode.clone() })
+    const routes = routesOf(proxies, headers, text => filledIn(env, project.root, text))
+    serve(project, port, host, routes)
+  }
   else {
     const start = now()
     if (pages.length == 0) pages.push("index.html")

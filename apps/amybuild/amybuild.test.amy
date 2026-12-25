@@ -1,7 +1,7 @@
 import { settings } from "./env"
 import { FileInfo, remove, writeFile } from "fs"
 import { test } from "test"
-import { scopeStyle } from "./css"
+import { scopeStyle, shrinkStyle } from "./css"
 import { alternatives, fits } from "./glob"
 import { Change, Graph, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit } from "./link"
@@ -11,6 +11,7 @@ import { replaceUses } from "./scope"
 import { bundle } from "./bundle"
 import { mapOf } from "./maps"
 import { newPacker, openPack } from "./pack"
+import { asked, routesOf } from "./proxy"
 import { read } from "./read"
 import { Known } from "./source"
 import { filled, hashesOf, markOf, printOf } from "./stamp"
@@ -192,6 +193,13 @@ test("a CSS module renames its own names, and nothing that only looks like one",
 @keyframes spin_1 { 12.5% { width: .5em } }
 @media (min-width: 10.5px) { .m_1 { &:hover .n_1 { content: ".no" } } } /* .no */ [data-x=".no"] .p\\:q_1 { }`)
   t.is(made.locals[0].parts.map(part => `${part.name}<${part.from}`).join(" "), "a_1< base<./b.css d_1<")
+  t.is(scopeStyle("@keyframes a { } .b { animation: global(a) 1s, local(a) 2s }", "_1").text, "@keyframes a_1 { } .b_1 { animation: a 1s, a_1 2s }")
+})
+
+test("a small style sheet means the same, also for browsers that need a prefix", t => {
+  t.is(shrinkStyle("/* a */ .a > .b , c { x : 1px  2px ; } /*! b */ d{--e: ;f:url( g h )}"), ".a > .b,c{x :1px 2px}/*! b */ d{--e: ;f:url( g h )}")
+  t.is(shrinkStyle(".a { user-select: none; mask: url(a;b) } mask:hover { text-decoration: none }"), ".a{-webkit-user-select:none;user-select:none;-webkit-mask:url(a;b);mask:url(a;b)}mask:hover{text-decoration:none}")
+  t.is(shrinkStyle(".a { -webkit-hyphens: none; hyphens: auto; text-decoration: underline red }"), ".a{-webkit-hyphens:none;hyphens:auto;-webkit-text-decoration:underline red;text-decoration:underline red}")
 })
 
 test("a glob means the files of its pattern", t => {
@@ -245,6 +253,21 @@ test("a chunk has only what is needed, with a name of its own for each", t => {
   t.is(wrong.problems.split("\n")[0], "/a.js:1:10: /b.js has no export `b`")
 })
 
+test("what nobody uses goes, also single variables and members of modules", t => {
+  const files = [["/index.html", "./main.js"],
+    ["/main.js", `import { z } from "./z.js"\nimport { box } from "./box.js"\nconsole.log(z.one(), z . two, box.size, box?.size, b)\nexport const a = side(), b = 2, c = 3`],
+    ["/z.js", `import * as z from "./all.js"\nexport { z }`],
+    ["/all.js", `export const one = () => two, two = "2", three = "3", four = "4"\nexport * as more from "./more.js"`], ["/more.js", `export const five = "5"`],
+    ["/box.js", `export const box = { size: "size" }`]]
+  const made = bundle(unitsOf(files, true), [0], true, false)
+  t.is(made.problems, "")
+  const { text } = made.chunks[0]
+  t.is(["\"3\"", "\"4\"", "\"5\"", "=3"].filter(part => text.includes(part)).join(), "")
+  t.is(["=>", "\"2\"", "side()", "=2", ".size", "?.size"].filter(part => !text.includes(part)).join(), "")
+  // A `(` may follow what is gone.
+  t.ok(bundle(unitsOf([["/index.html", "./a.js"], ["/a.js", "const a = b(), c = 1\n;(d)()"]], false), [0], false, false).chunks[0].text.includes("b();"))
+})
+
 test("a style sheet has those in it that it imports, and a CSS module the names of others", t => {
   const units = unitsOf([
     ["/a.module.css", `@import "https://x.y/z.css";\n@import "./b.css" layer(base) supports(display: grid) print;\n.a { composes: c from "./c.module.css"; background: url(./i.png?x) }`],
@@ -273,6 +296,19 @@ test("settings are read as Vite reads them", t => {
     "MY_C=${MY_A}/$MY_HOST/${NOBODY:-other}\r\nMY_A='later'",
   ]
   t.is(JSON.stringify(settings(files, outside, ["MY_"])), `{"MY_A":"later","MY_B":"a#b\\nc\\nd","MY_HOST":"outside","MY_ESCAPED":"$MY_A","MY_C":"later/outside/other"}`)
+})
+
+test("a proxy adds what the page must not know", t => {
+  const fill = (text: string): string => text.replaceAll("$AT", "http://localhost:43/v1").replaceAll("$KEY", "a\r\nb")
+  const routes = try routesOf(["/api/=$AT/", "/none/=$GONE"], ["/api/=X-Key: $KEY"], fill) catch []
+  t.is(routes.length, 1)
+  t.is(asked(routes[0], "POST /api/a?b=/api/ HTTP/1.1\r\nHost: localhost:1\r\nx-key: mine\r\nCookie: c\r\n"),
+    "POST /v1/a?b=/api/ HTTP/1.1\r\nHost: 127.0.0.1:43\r\nConnection: close\r\nX-Key: ab\r\nCookie: c\r\n\r\n")
+  for (const wrong of ["/a/=https://x.y/", "/a/=http://x.y/", "a=http://1.2.3.4/"]) {
+    let failed = false
+    try { try routesOf([wrong], [], fill) } catch (e) { failed = true }
+    t.ok(failed)
+  }
 })
 
 test("a file with nothing in it is a module", t => {
