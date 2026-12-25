@@ -1,0 +1,75 @@
+import { test } from "test"
+import { writeFile } from "fs"
+import { plain } from "./json"
+import { readRecipe } from "./recipe"
+import { readSettings } from "./settings"
+import { versionIn } from "./urlversion"
+import { makeFolders, removeAll } from "./unix"
+
+/// What a file of a tap says, as the fields that a package of Homebrew has.
+function read(name: string, text: string, isCask: bool): string throws {
+  const folder = "/private/tmp/amybrew-recipe-test"
+  try makeFolders(folder)
+  try writeFile(`${folder}/${name}.rb`, text)
+  const recipe = try readRecipe(readSettings(), "user/tap", `${folder}/${name}.rb`, isCask)
+  try removeAll(folder)
+  let out = ""
+  for (let i = 0; i < recipe.entry.keys.length; i++) if (!["file", "options"].some(key => key == recipe.entry.keys[i])) out += `${recipe.entry.keys[i]} ${plain(recipe.entry.items[i])}\n`
+  return out
+}
+
+test("a formula says what a package says", t => {
+  t.is(try read("some-tool", `
+class SomeTool < Formula
+  desc "Does something"
+  BASE = "https://example.com".freeze
+  license any_of: ["MIT", "Apache-2.0"]
+  depends_on "cmake" => :build
+  depends_on macos: :ventura
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "#{BASE}/some-tool-1.2.3.tar.gz"
+      sha256 "aa"
+    else
+      url "#{BASE}/intel.tar.gz"
+    end
+  end
+  on_linux { depends_on "zlib" }
+
+  resource "data" do
+    url "https://example.com/data-4.tar.gz"
+    sha256 "bb"
+  end
+
+  def install
+    system "make", "PREFIX=#{prefix}"
+  end
+
+  def caveats = "Version #{version} is in #{opt_bin}"
+  test { system bin/"some-tool" }
+end
+`, false), `desc "Does something"
+license {":any_of":["MIT","Apache-2.0"]}
+stable_dependencies [{"cmake":":build"},{":macos":":ventura"}]
+stable_url_args ["https://example.com/some-tool-1.2.3.tar.gz"]
+stable_checksum "aa"
+stable_version "1.2.3"
+resources {"data":{"version":"4","url":"https://example.com/data-4.tar.gz","more":{},"sha256":"bb"}}
+caveats "Version 1.2.3 is in /opt/homebrew/opt/some-tool/bin"
+tap "user/tap"
+`)
+})
+
+test("what nobody understands is an error", t => {
+  try {
+    read("evil", `class Evil < Formula\n  url "https://example.com/evil-1.0.tar.gz"\n  eval(File.read("x"))\nend\n`, false)
+    t.is("", "an error")
+  } catch (e) { t.is(e.code, "RUBY") }
+})
+
+test("versions come from addresses", t => {
+  t.is(try versionIn("https://github.com/a/b/archive/refs/tags/v1.2.3.tar.gz"), "1.2.3")
+  t.is(try versionIn("https://example.com/libfoo-2024-03-01.tar.xz"), "2024-03-01")
+  t.is(try versionIn("https://example.com/boost_1_85_0.tar.bz2"), "1.85.0")
+})

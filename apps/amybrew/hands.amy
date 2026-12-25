@@ -1,0 +1,179 @@
+//! What a formula does while it is made: it moves, links and writes files, and starts programs. All of it stays in the folder where
+//! it is made, in its own keg, and in the folders for settings and data of the prefix, as in the sandbox of brew.
+import { readFile, writeFile, readFolder } from "fs"
+import { Settings } from "./settings"
+import { Place, folderFor } from "./steps"
+import { matching } from "./glob"
+import {
+  Kind, ask, entryAt, environment, folderOf, isFolder, linkTarget, makeFolders, makeLink, moveTo, nameOf, realPath, relativePath, removeAll, removeFile,
+  run, sandboxed, setMode, targetAt, tidy,
+} from "./unix"
+
+/// Where a formula is made. `folder` is where it is just now, and `variables` are what its programs get to know, as NAME=value.
+/// `offline` is whether they may not use the network.
+export struct Site { place: Place, build: string, folder: string, variables: string[], logs: string, started: i64 = 0, offline: bool = false }
+
+function trouble(text: string): Error { return new Error(text, "MAKE") }
+
+export function whole(site: Site, path: string): string { return path.startsWith("/") ? tidy(path) : tidy(`${site.folder}/${path}`) }
+
+/// Throws if a formula may not change this place. Links are followed, so that none of them leads out.
+export function mayChange(settings: Settings, site: Site, path: string) throws {
+  let there = folderOf(path)
+  while (there != "" && there != "/" && targetAt(there).kind == Kind.None) there = folderOf(there)
+  const real = realPath(there) ?? there
+  const allowed = [site.build, folderOf(site.place.keg), `${settings.prefix}/etc`, `${settings.prefix}/var`]
+  const closed = [`${settings.prefix}/var/homebrew`]
+  const inside = (folders: string[]): bool => folders.some(folder => `${real}/${nameOf(path)}/`.startsWith(`${realPath(folder) ?? folder}/`))
+  if (!inside(allowed) || inside(closed) && !inside([site.build])) throw trouble(`it wants to change ${path}, which is not its own`)
+}
+
+/// Moves something into a folder, under a new name if there is one.
+export function installInto(settings: Settings, site: Site, from: string, folder: string, name: string) throws {
+  const source = whole(site, from)
+  const target = tidy(`${folder}/${name == "" ? nameOf(source) : name}`)
+  if (entryAt(source).kind == Kind.None) throw trouble(`there is no ${from} in the download`)
+  try mayChange(settings, site, source)
+  try mayChange(settings, site, target)
+  try makeFolders(folderOf(target))
+  // As `mv` does it: into a folder, and in place of a file.
+  const end = isFolder(target) ? `${target}/${nameOf(source)}` : target
+  if (entryAt(end).kind == Kind.File || entryAt(end).kind == Kind.Link) try removeFile(end)
+  try moveTo(source, end)
+}
+
+/// Links something into a folder, with a path that starts there.
+export function linkInto(settings: Settings, site: Site, from: string, folder: string, name: string) throws {
+  const target = tidy(`${folder}/${name == "" ? nameOf(from) : name}`)
+  try mayChange(settings, site, target)
+  try makeFolders(folderOf(target))
+  const source = from.startsWith("/") ? tidy(from) : tidy(`${folder}/${from}`)
+  const real = realPath(folderOf(source))
+  if (entryAt(target).kind == Kind.File || entryAt(target).kind == Kind.Link) try removeFile(target)
+  const start = realPath(folderOf(target)) ?? folderOf(target)
+  try makeLink(relativePath(start, real == null ? source : `${real}/${nameOf(source)}`), target)
+}
+
+export function write(settings: Settings, site: Site, path: string, text: string, more: bool) throws {
+  const target = whole(site, path)
+  try mayChange(settings, site, target)
+  const there = targetAt(target)
+  if (more && there.kind == Kind.None) throw trouble(`there is no ${path}`)
+  if (entryAt(target).kind == Kind.Link) try mayChange(settings, site, realPath(target) ?? target)
+  try makeFolders(folderOf(target))
+  if (there.kind == Kind.File && (there.mode & 0o200) == 0) try setMode(target, there.mode | 0o200)
+  try writeFile(target, more ? `${try readFile(target)}${text}` : text)
+}
+
+/// Takes files or folders away. If one has to be there, it is an error if it is not.
+export function remove(settings: Settings, site: Site, path: string, must: bool) throws {
+  const target = whole(site, path)
+  try mayChange(settings, site, target)
+  if (entryAt(target).kind == Kind.None) { if (must) throw trouble(`there is no ${path}`); return }
+  try removeAll(target)
+}
+
+export function copy(settings: Settings, site: Site, from: string, to: string) throws {
+  const target = whole(site, to)
+  try mayChange(settings, site, isFolder(target) ? `${target}/${nameOf(from)}` : target)
+  if (try run(["/bin/cp", "-R", "-p", whole(site, from), target]) != 0) throw trouble(`${from} could not be copied`)
+}
+
+export function move(settings: Settings, site: Site, from: string, to: string) throws {
+  const target = whole(site, to)
+  if (isFolder(target)) return try installInto(settings, site, from, target, "")
+  try installInto(settings, site, from, folderOf(target), nameOf(target))
+}
+
+export function mode(settings: Settings, site: Site, path: string, value: string) throws {
+  const target = whole(site, path)
+  try mayChange(settings, site, realPath(target) ?? target)
+  if (try run(["/bin/chmod", value, target]) != 0) throw trouble(`the rights of ${path} could not be changed`)
+}
+
+export function makeFolder(settings: Settings, site: Site, path: string) throws {
+  const target = whole(site, path)
+  try mayChange(settings, site, target)
+  try makeFolders(target)
+}
+
+export function replaceIn(settings: Settings, site: Site, path: string, from: string, to: string) throws {
+  const text = try readFile(whole(site, path))
+  if (!text.includes(from)) throw trouble(`${path} has no ${from}`)
+  try write(settings, site, path, text.replaceAll(from, to), false)
+}
+
+/// The files that fit a pattern. As in Ruby they start as the pattern does.
+export function files(site: Site, pattern: string): string[] {
+  if (pattern.startsWith("/")) return matching(pattern)
+  return matching(`${site.folder}/${pattern}`).filter(path => entryAt(path).kind != Kind.None).map(path => path.slice(site.folder.length + 1, path.length))
+}
+
+export function children(site: Site, path: string): string[] throws {
+  const names = (try readFolder(whole(site, path))).map(entry => `${path}/${entry.name}`)
+  names.sort()
+  return names
+}
+
+export function setVariable(mut site: Site, name: string, value: string | null) {
+  const rest = site.variables.filter(line => !line.startsWith(`${name}=`))
+  if (value != null) rest.push(`${name}=${value}`)
+  site.variables = rest
+}
+
+export function variable(site: Site, name: string): string | null {
+  for (const line of site.variables) if (line.startsWith(`${name}=`)) return line.slice(name.length + 1, line.length)
+  return null
+}
+
+/// Starts a program. What it says goes to a file of its own, as with brew, or into `said` if somebody wants to know it.
+export function program(settings: Settings, mut site: Site, words: string[], more: string[], asks: bool, mut said: string): i64 throws {
+  if (words.length == 0) throw trouble("it starts no program")
+  const all = ["/usr/bin/env", "-i"]
+  for (const line of site.variables) all.push(line.clone())
+  for (const line of more) all.push(line.clone())
+  // One text with spaces is for the shell, as in Ruby.
+  const isLine = words.length == 1 && [" ", "|", ">", "<", "&", ";", "*", "$", "\""].some(sign => words[0].includes(sign))
+  for (const word of ["/bin/sh", "-c", isLine ? "cd \"$1\" && eval \"$2\"" : "cd \"$1\" && shift && exec \"$@\"", "sh", site.folder]) all.push(word)
+  for (const word of words) all.push(word.clone())
+  const writes = [site.build, folderOf(site.place.keg), `${settings.prefix}/etc`, `${settings.prefix}/var`, settings.cache, site.logs, "/private/tmp", "/private/var/tmp", environment("TMPDIR") ?? "/private/tmp"]
+  const closed = [`${settings.prefix}/var/homebrew/locks`]
+  if (settings.repository != settings.prefix) closed.push(settings.repository.clone())
+  const command = sandboxed(all, writes, [settings.prefix, settings.repository], closed)
+  if (site.offline) command[2] = command[2].replaceAll("(allow default)", "(allow default)(deny network*)")
+  if (asks) return try ask(command, mut said, "/dev/null")
+  site.started += 1
+  try makeFolders(site.logs)
+  const log = `${site.logs}/${site.started < 10 ? "0" : ""}${site.started}.${nameOf(words[0].split(" ")[0])}.log`
+  const status = try run(command, log, log)
+  if (status != 0) {
+    const lines = (try readFile(log)).trim().split("\n")
+    said = `${lines.filter((line, i) => i + 15 >= lines.length).join("\n")}\nAll that it said is in ${log}`
+  }
+  return status
+}
+
+/// The variables with which brew starts the programs of a formula. `needs` are the formulae that it is made with.
+export function usualVariables(settings: Settings, needs: string[], build: string): string[] {
+  const at = needs.map(name => `${settings.prefix}/opt/${name}`)
+  const list = (end: string): string => at.map(folder => `${folder}/${end}`).filter(folder => isFolder(folder)).join(":")
+  const flags = (start: string, end: string): string => at.map(folder => `${folder}/${end}`).filter(folder => isFolder(folder)).map(folder => `${start}${folder}`).join(" ")
+  const programs = list("bin")
+  const tools = isFolder("/Applications/Xcode.app/Contents/Developer") ? ":/Applications/Xcode.app/Contents/Developer/usr/bin" : ""
+  const configs = ["lib/pkgconfig", "share/pkgconfig"].map(end => list(end)).filter(one => one != "").join(":")
+  const all = [
+    `HOME=${build}/.brew_home`, `PATH=${programs}${programs == "" ? "" : ":"}/usr/bin:/bin:/usr/sbin:/sbin${tools}`, "CC=clang", "CXX=clang++", "OBJC=clang", "OBJCXX=clang++",
+    "SHELL=/bin/bash", "TMPDIR=/private/tmp", "TEMP=/private/tmp", "TMP=/private/tmp", "TZ=UTC0", "LC_ALL=en_US.UTF-8", `HOMEBREW_PREFIX=${settings.prefix}`,
+    `HOMEBREW_CELLAR=${settings.cellar}`, `CARGO_HOME=${settings.cache}/cargo_cache`, `GOCACHE=${settings.cache}/go_cache`, `GOPATH=${settings.cache}/go_mod_cache`,
+    `NPM_CONFIG_CACHE=${settings.cache}/npm_cache`, `PIP_CACHE_DIR=${settings.cache}/pip_cache`, "GOTOOLCHAIN=local", "GOTELEMETRY=off", "CARGO_NET_GIT_FETCH_WITH_CLI=true",
+    `PKG_CONFIG_PATH=${configs}`, `CMAKE_PREFIX_PATH=${at.join(":")}:${settings.prefix}`, `ACLOCAL_PATH=${list("share/aclocal")}`,
+    `CPPFLAGS=${flags("-I", "include")}`, `LDFLAGS=-Wl,-headerpad_max_install_names ${flags("-L", "lib")}`.trim(),
+  ]
+  const me = environment("USER")
+  if (me != null) all.push(`USER=${me}`)
+  return all.filter(line => !line.endsWith("="))
+}
+
+/// The place of something in the keg of a formula, or "" if the word means none.
+export function placeFor(settings: Settings, site: Site, word: string): string { return folderFor(settings, site.place, word) }
+export function isLinkAt(site: Site, path: string): bool { return linkTarget(whole(site, path)) != null }

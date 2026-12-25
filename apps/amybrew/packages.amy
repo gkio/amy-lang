@@ -5,7 +5,7 @@
 //! installed has to be right in any case: `check` looks at the signature again.
 import { readFile, writeFile } from "fs"
 import { Settings } from "./settings"
-import { Json, parseJson, plain, plainEnd, unescaped } from "./json"
+import { Json, copyOf, parseJson, plain, plainEnd, unescaped } from "./json"
 import { isSigned, KEY_NAME } from "./verify"
 import { targetAt, Kind, Entry, Mapped, renamePath, makeFolders, folderOf, unixTime } from "./unix"
 
@@ -17,6 +17,9 @@ const PAIRS = ["formula_aliases", "formula_renames", "cask_renames", "formula_ta
 /// What the small file says about a package. `deprecated` and `disabled` are the dates from which it is, or "".
 export struct Package { name: string, from: i64, to: i64, incompatible: bool, needsLinux: bool, deprecated: string, disabled: string }
 
+/// A package of another tap, read from its Ruby file. Its entry has a `tap`.
+export struct Adopted { name: string, isCask: bool, entry: Json }
+
 export struct Packages {
   /// Below a line `#<part>` for each part there is one line for each package: name, first byte, last byte, and flags with two
   /// dates if there is something to say. For aliases and other names there are only the two names. Tabs stand in between.
@@ -25,9 +28,20 @@ export struct Packages {
   payload: Mapped
   /// The first byte of the packages.
   start: i64
+  /// These come before the ones of Homebrew with the same name.
+  adopted: Adopted[] = []
 
-  hasFormula(name: string): bool { return this.lineOf(FORMULAE, name) != null }
-  hasCask(name: string): bool { return this.lineOf(CASKS, name) != null }
+  hasFormula(name: string): bool { return this.adoptedAt(name, false) >= 0 || this.lineOf(FORMULAE, name) != null }
+  hasCask(name: string): bool { return this.adoptedAt(name, true) >= 0 || this.lineOf(CASKS, name) != null }
+  adoptedAt(name: string, isCask: bool): i64 {
+    for (let i = 0; i < this.adopted.length; i++) if (this.adopted[i].isCask == isCask && this.adopted[i].name == name) return i
+    return -1
+  }
+  /// The tap that a package comes from.
+  tapOf(name: string, isCask: bool): string {
+    const at = this.adoptedAt(name, isCask)
+    return at >= 0 ? this.adopted[at].entry.textAt("tap") : isCask ? "homebrew/cask" : "homebrew/core"
+  }
   aboutFormula(name: string): Package | null { return this.about(FORMULAE, name) }
   aboutCask(name: string): Package | null { return this.about(CASKS, name) }
   formula(name: string): Json | null throws { return try this.entry(FORMULAE, name) }
@@ -41,6 +55,7 @@ export struct Packages {
 
   /// What a package says about itself, or "".
   describe(about: Package): string {
+    if (about.from < 0) return this.adopted[-1 - about.from].entry.textAt("desc")
     const text = this.payload.text(about.from, about.to)
     const key = "\"desc\":\""
     const from = (text.indexOf(key) ?? text.length) + key.length
@@ -50,6 +65,7 @@ export struct Packages {
 
   /// The names that people read of a cask, with commas in between.
   titles(about: Package): string {
+    if (about.from < 0) return this.adopted[-1 - about.from].entry.textsAt("names").join(", ")
     const text = this.payload.text(about.from, about.to)
     const from = text.indexOf("\"names\":[")
     if (from == null) return ""
@@ -111,6 +127,12 @@ export struct Packages {
   }
 
   about(part: string, name: string): Package | null {
+    const own = this.adoptedAt(name, part == CASKS)
+    if (own >= 0) {
+      const entry = this.adopted[own].entry
+      const dateOf = (key: string): string => { const at = entry.place(key); return at < 0 ? "" : entry.items[at].textAt(":date") }
+      return { name: name.clone(), from: -1 - own, to: 0, incompatible: false, needsLinux: false, deprecated: dateOf("deprecate_args"), disabled: dateOf("disable_args") }
+    }
     const at = this.lineOf(part, name)
     if (at == null) return null
     const words = this.names.slice(at, this.names.indexOf("\n", at) ?? this.names.length).split("\t")
@@ -123,6 +145,8 @@ export struct Packages {
   }
 
   entry(part: string, name: string): Json | null throws {
+    const own = this.adoptedAt(name, part == CASKS)
+    if (own >= 0) return copyOf(this.adopted[own].entry)
     const found = this.about(part, name)
     if (found == null) return null
     const key = `"${name}":`

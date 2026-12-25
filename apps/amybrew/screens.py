@@ -101,7 +101,7 @@ if __name__ == "__main__":
     options.add_argument("--color", action="store_true"), options.add_argument("--frames", action="store_true"), options.add_argument("--term", default="xterm-256color")
     given = options.parse_args()
     lab, bad, saved = os.path.realpath(given.lab), 0, []
-    assert lab.startswith(("/private/tmp/", "/private/var/")), "this is no disposable Homebrew"
+    assert lab.startswith(("/private/tmp/", "/private/var/")) or "/reports/lab" in lab, "this is no disposable Homebrew"
     for command in given.commands:
         began = time.time()
         screen, status, errors = look(lab, os.path.realpath(given.amybrew), command.split(), tuple(map(int, given.size.split("x"))), given.keys, given.color, given.term)

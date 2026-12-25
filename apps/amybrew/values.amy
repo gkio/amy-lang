@@ -1,0 +1,279 @@
+//! What the values of a formula or cask can do: texts, numbers, lists and hashes. They are kept as in the list of packages: a symbol is
+//! a text that starts with `:`, here with a mark so that it is no text, and a path is a text too.
+import { Json, Type, copyOf } from "./json"
+import { compareVersions } from "./version"
+import { small, capitals } from "./spelling"
+import { Expression } from "./pattern"
+import { folderOf, nameOf, tidy } from "./unix"
+
+export function symbol(name: string): Json { return { type: Type.Text, text: `:${name}`, keys: [":"] } }
+
+/// Something that is no JSON, such as a formula: an object with one key.
+export function thing(kind: string, name: string): Json {
+  const one = Json.object()
+  one.set(kind, Json.of(name))
+  return one
+}
+
+export function isTruthy(value: Json): bool { return value.type != Type.Null && !(value.type == Type.Bool && value.text == "false") }
+
+export const PATTERN = ":pattern"
+
+/// A value as a part of a text.
+export function said(value: Json): string {
+  switch (value.type) {
+    case Type.Text: return value.keys.length > 0 ? value.text.slice(1, value.text.length) : value.text
+    case Type.List: return value.items.map(item => said(item)).join(" ")
+    case Type.Null: case Type.Object: return ""
+    default: return value.text
+  }
+}
+
+export function same(a: Json, b: Json): bool {
+  if (a.type != b.type || a.text != b.text || a.items.length != b.items.length) return false
+  for (let i = 0; i < a.keys.length; i++) if (a.keys[i] != b.keys[i]) return false
+  for (let i = 0; i < a.items.length; i++) if (!same(a.items[i], b.items[i])) return false
+  return true
+}
+
+export function textList(texts: string[]): Json {
+  const list = Json.list()
+  for (const text of texts) list.items.push(Json.of(text))
+  return list
+}
+
+/// What a list has inside, also if that is in lists.
+export function flat(value: Json): Json[] {
+  const all: Json[] = []
+  for (const item of value.items) if (item.type == Type.List) { for (const inner of flat(item)) all.push(copyOf(inner)) } else all.push(copyOf(item))
+  return all
+}
+
+/// The result of a method, or `null` if it is not known here.
+export function methodOf(on: Json, name: string, args: Json[]): Json | null throws {
+  const first = args.length > 0 ? copyOf(args[0]) : Json.nothing()
+  switch (name) {
+    case "==": case "===": case "eql?": return Json.bool(same(on, first))
+    case "nil?": return Json.bool(on.type == Type.Null)
+    case "freeze": case "dup": case "itself": case "to_ary": return copyOf(on)
+    case "blank?": return Json.bool(isBlank(on))
+    case "present?": return Json.bool(!isBlank(on))
+    case "presence": return isBlank(on) ? Json.nothing() : copyOf(on)
+    case "to_s": case "to_str": case "to_path": case "inspect": return Json.of(said(on))
+  }
+  switch (on.type) {
+    case Type.Text: return try ofText(on.text, name, args, first)
+    case Type.Number: return ofNumber(parseInt(on.text) ?? 0, name, first)
+    case Type.List: return ofList(on, name, first)
+    case Type.Object: return ofHash(on, name, args, first)
+    case Type.Null: return name == "to_a" ? Json.list() : null
+    case Type.Bool: return name == "!" ? Json.bool(on.text != "true") : null
+  }
+}
+
+function isBlank(value: Json): bool {
+  switch (value.type) {
+    case Type.Null: return true
+    case Type.Text: return value.text.trim() == ""
+    case Type.List: case Type.Object: return value.items.length == 0
+    default: return !isTruthy(value)
+  }
+}
+
+/// A path behind another. A whole one takes its place.
+export function joined(folder: string, name: string): string { return name.startsWith("/") ? name : folder == "" ? name : tidy(`${folder}/${name}`) }
+
+/// A text in which what fits an expression is replaced, all of it or only the first. `\\1` stands for the first group.
+export function replaced(text: string, pattern: string, to: string, all: bool): string throws {
+  const expression = try Expression.of(pattern)
+  let out = ""
+  let rest = text.clone()
+  while (true) {
+    const places = expression.places(rest)
+    if (places.length == 0) break
+    let put = to.replaceAll("\\0", rest.slice(places[0], places[1]))
+    for (let i = 1; i < 10; i++) if (put.includes(`\\${i}`)) put = put.replaceAll(`\\${i}`, places[2 * i] < 0 ? "" : rest.slice(places[2 * i], places[2 * i + 1]))
+    out += `${rest.slice(0, places[0])}${put}`
+    // Something empty fits everywhere: one step on.
+    const end = places[1] > places[0] ? places[1] : places[1] + 1
+    if (places[1] == places[0] && places[1] < rest.length) out += rest.slice(places[1], end)
+    rest = end >= rest.length ? "" : rest.slice(end, rest.length)
+    if (!all || rest == "" || pattern.startsWith("^") || pattern.startsWith("\\A")) break
+  }
+  return `${out}${rest}`
+}
+
+function ofText(text: string, name: string, args: Json[], first: Json): Json | null throws {
+  const other = said(first)
+  const pattern = first.type == Type.Object && first.has(PATTERN) ? first.textAt(PATTERN) : ""
+  if (pattern != "") switch (name) {
+    case "gsub": case "sub": return args.length < 2 ? null : Json.of(try replaced(text, pattern, said(args[1]), name == "gsub"))
+    case "=~": case "match?": case "match": case "include?": return (try Expression.of(pattern)).places(text).length > 0 ? name == "match" ? textList((try Expression.of(pattern)).groups(text)) : Json.bool(true) : name == "match" ? Json.nothing() : Json.bool(false)
+    case "[]": case "slice": {
+      const groups = (try Expression.of(pattern)).groups(text)
+      const at = args.length < 2 ? 0 : parseInt(args[1].text) ?? 0
+      return at < groups.length ? Json.of(groups[at]) : Json.nothing()
+    }
+    case "start_with?": { const places = (try Expression.of(pattern)).places(text); return Json.bool(places.length > 0 && places[0] == 0) }
+    case "delete_prefix": return null
+    default: return null
+  }
+  switch (name) {
+    case "+": return Json.of(`${text}${other}`)
+    case "/": case "join": {
+      let path = text.clone()
+      for (const arg of args) path = joined(path, said(arg))
+      return Json.of(path)
+    }
+    case "*": return Json.of(repeated(text, parseInt(first.text) ?? 0))
+    case "%": {
+      const at = text.indexOf("%s")
+      return at == null ? null : Json.of(`${text.slice(0, at)}${other}${text.slice(at + 2, text.length)}`)
+    }
+    case "<=>": return Json.number(compareVersions(text, other))
+    case "<": return Json.bool(compareVersions(text, other) < 0)
+    case ">": return Json.bool(compareVersions(text, other) > 0)
+    case "<=": return Json.bool(compareVersions(text, other) <= 0)
+    case ">=": return Json.bool(compareVersions(text, other) >= 0)
+    case "to_sym": return symbol(text)
+    case "to_i": return Json.number(parseInt(digitsOf(text)) ?? 0)
+    case "strip": return Json.of(text.trim())
+    case "lstrip": { let at = 0; while (at < text.length && (text[at] == " " || text[at] == "\n" || text[at] == "\t")) at += 1; return Json.of(text.slice(at, text.length)) }
+    case "rstrip": return Json.of(withoutEnd(text))
+    case "chomp": return Json.of(args.length > 0 ? cut(text, other) : cut(text, "\n"))
+    case "delete_suffix": return Json.of(cut(text, other))
+    case "delete_prefix": return Json.of(text.startsWith(other) ? text.slice(other.length, text.length) : text)
+    case "downcase": return Json.of(small(text))
+    case "upcase": return Json.of(capitals(text))
+    case "capitalize": return Json.of(text == "" ? "" : `${capitals(text.slice(0, 1))}${small(text.slice(1, text.length))}`)
+    case "length": case "size": return Json.number(text.length)
+    case "empty?": return Json.bool(text == "")
+    case "start_with?": return Json.bool(args.some(arg => text.startsWith(said(arg))))
+    case "end_with?": return Json.bool(args.some(arg => text.endsWith(said(arg))))
+    case "include?": return Json.bool(text.includes(other))
+    case "split": return textList(args.length == 0 || other == " " ? text.replaceAll("\n", " ").split(" ").filter(word => word != "") : text.split(other))
+    case "lines": return textList(text.split("\n"))
+    case "gsub": case "tr": return first.type != Type.Text || args.length < 2 || name == "tr" && (other.length != 1 || said(args[1]).length > 1) ? null : Json.of(text.replaceAll(other, said(args[1])))
+    case "sub": {
+      if (first.type != Type.Text || args.length < 2) return null
+      const at = text.indexOf(other)
+      return Json.of(at == null ? text : `${text.slice(0, at)}${said(args[1])}${text.slice(at + other.length, text.length)}`)
+    }
+    case "delete": return other.length == 1 ? Json.of(text.replaceAll(other, "")) : null
+    case "basename": return Json.of(args.length == 0 ? nameOf(text) : other == ".*" ? cut(nameOf(text), endingOf(text)) : cut(nameOf(text), other))
+    case "dirname": case "parent": return Json.of(folderOf(text) == "" ? "." : folderOf(text))
+    case "extname": return Json.of(endingOf(text))
+    // Of versions.
+    case "major": return Json.of(partsUpTo(text, 1, "."))
+    case "minor": return Json.of(onePart(text, 1))
+    case "patch": return Json.of(onePart(text, 2))
+    case "major_minor": return Json.of(partsUpTo(text, 2, "."))
+    case "major_minor_patch": return Json.of(partsUpTo(text, 3, "."))
+    case "dots_to_underscores": return Json.of(text.replaceAll(".", "_"))
+    case "dots_to_hyphens": return Json.of(text.replaceAll(".", "-"))
+    case "hyphens_to_dots": return Json.of(text.replaceAll("-", "."))
+    case "no_dots": return Json.of(text.replaceAll(".", ""))
+    case "no_hyphens": return Json.of(text.replaceAll("-", ""))
+    case "before_comma": return Json.of(text.slice(0, text.indexOf(",") ?? text.length))
+    case "after_comma": return Json.of(text.slice((text.indexOf(",") ?? text.length - 1) + 1, text.length))
+    case "csv": return textList(text.split(","))
+    case "head?": return Json.bool(text.startsWith("HEAD"))
+    case "[]": {
+      if (first.type != Type.Number || args.length > 1) return null
+      const place = parseInt(first.text) ?? 0
+      const at = place < 0 ? text.length + place : place
+      return at < 0 || at >= text.length ? Json.nothing() : Json.of(text.slice(at, at + 1))
+    }
+    default: return null
+  }
+}
+
+function ofNumber(value: i64, name: string, first: Json): Json | null {
+  const other = parseInt(first.text) ?? 0
+  switch (name) {
+    case "+": return Json.number(value + other)
+    case "-": return Json.number(value - other)
+    case "*": return Json.number(value * other)
+    case "/": return other == 0 ? null : Json.number(value / other)
+    case "%": return other == 0 ? null : Json.number(value % other)
+    case "<": return Json.bool(value < other)
+    case ">": return Json.bool(value > other)
+    case "<=": return Json.bool(value <= other)
+    case ">=": return Json.bool(value >= other)
+    case "to_i": return Json.number(value)
+    case "zero?": return Json.bool(value == 0)
+    case "positive?": return Json.bool(value > 0)
+    default: return null
+  }
+}
+
+function ofList(on: Json, name: string, first: Json): Json | null {
+  const some = Json.list()
+  switch (name) {
+    case "length": case "size": case "count": return Json.number(on.items.length)
+    case "empty?": case "none?": return Json.bool(on.items.length == 0)
+    case "any?": return Json.bool(on.items.length > 0)
+    case "first": return on.items.length == 0 ? Json.nothing() : copyOf(on.items[0])
+    case "last": return on.items.length == 0 ? Json.nothing() : copyOf(on.items[on.items.length - 1])
+    case "second": return on.items.length < 2 ? Json.nothing() : copyOf(on.items[1])
+    case "to_a": case "compact": { for (const item of on.items) if (name == "to_a" || item.type != Type.Null) some.items.push(copyOf(item)); return some }
+    case "[]": {
+      const place = parseInt(first.text) ?? 0
+      const at = place < 0 ? on.items.length + place : place
+      return first.type != Type.Number ? null : at < 0 || at >= on.items.length ? Json.nothing() : copyOf(on.items[at])
+    }
+    case "+": case "concat": { for (const item of on.items) some.items.push(copyOf(item)); for (const item of first.items) some.items.push(copyOf(item)); return some }
+    case "<<": case "push": case "append": { for (const item of on.items) some.items.push(copyOf(item)); some.items.push(copyOf(first)); return some }
+    case "-": { for (const item of on.items) if (!first.items.some(other => same(other, item))) some.items.push(copyOf(item)); return some }
+    case "include?": return Json.bool(on.items.some(item => same(item, first)))
+    case "join": return Json.of(on.items.map(item => said(item)).join(first.type == Type.Null ? "" : said(first)))
+    case "flatten": { for (const item of flat(on)) some.items.push(copyOf(item)); return some }
+    case "uniq": { for (const item of on.items) if (!some.items.some(other => same(other, item))) some.items.push(copyOf(item)); return some }
+    case "reverse": { for (let i = on.items.length - 1; i >= 0; i--) some.items.push(copyOf(on.items[i])); return some }
+    case "sort": {
+      const texts = on.items.map(item => said(item))
+      texts.sort()
+      return textList(texts)
+    }
+    default: return null
+  }
+}
+
+function ofHash(on: Json, name: string, args: Json[], first: Json): Json | null {
+  switch (name) {
+    case "[]": return on.has(first.text) ? copyOf(on.items[on.place(first.text)]) : Json.nothing()
+    case "fetch": return on.has(first.text) ? copyOf(on.items[on.place(first.text)]) : args.length > 1 ? copyOf(args[1]) : null
+    case "key?": case "has_key?": case "include?": return Json.bool(on.has(first.text))
+    case "keys": return textList(on.keys.map(key => key))
+    case "values": { const list = Json.list(); for (const item of on.items) list.items.push(copyOf(item)); return list }
+    case "empty?": return Json.bool(on.keys.length == 0)
+    case "any?": return Json.bool(on.keys.length > 0)
+    case "length": case "size": return Json.number(on.keys.length)
+    case "merge": { const all = copyOf(on); for (let i = 0; i < first.keys.length; i++) all.set(first.keys[i], copyOf(first.items[i])); return all }
+    default: return null
+  }
+}
+
+function repeated(text: string, times: i64): string { let all = ""; for (let i = 0; i < times; i++) all += text; return all }
+function cut(text: string, end: string): string { return end != "" && text.endsWith(end) ? text.slice(0, text.length - end.length) : text }
+function withoutEnd(text: string): string { let end = text.length; while (end > 0 && (text[end - 1] == " " || text[end - 1] == "\n" || text[end - 1] == "\t")) end -= 1; return text.slice(0, end) }
+function digitsOf(text: string): string { let end = 0; while (end < text.length && text[end] >= "0" && text[end] <= "9") end += 1; return text.slice(0, end) }
+
+/// `.gz`, and `.tar.gz` for archives, as brew sees it.
+function endingOf(path: string): string {
+  const name = nameOf(path)
+  let at = name.length - 1
+  while (at > 0 && name[at] != ".") at -= 1
+  if (at <= 0) return ""
+  return name.slice(0, at).endsWith(".tar") ? name.slice(at - 4, name.length) : name.slice(at, name.length)
+}
+
+function partsUpTo(version: string, count: i64, between: string): string {
+  const parts = version.split(".")
+  return parts.filter((part, i) => i < count).join(between)
+}
+
+function onePart(version: string, at: i64): string {
+  const parts = version.split(".")
+  return at < parts.length ? parts[at].clone() : ""
+}

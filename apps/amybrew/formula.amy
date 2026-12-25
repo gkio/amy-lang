@@ -1,5 +1,5 @@
 //! What a formula needs, as brew reads it from the packages.
-import { Spelling } from "./spelling"
+import { Spelling, insteadOf } from "./spelling"
 import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
@@ -30,8 +30,9 @@ export function nameOfFormula(packages: Packages, given: string): string throws 
   const similar = spelling.corrections()
   const last = similar.length == 0 ? "" : similar[similar.length - 1]
   const before = similar.filter((name, i) => i + 1 < similar.length)
-  const either = before.length == 0 ? last : before.length == 1 ? `${before[0]} or ${last}` : `${before.join(", ")}, or ${last}`
-  throw new Error(`No available formula with the name "${given}".${last == "" ? "" : ` Did you mean ${either}?`}`, "UNKNOWN")
+  const either = before.length == 0 ? last : before.length == 1 ? `${before[0]} or ${last}` : `${before.join(", ")} or ${last}`
+  const advice = insteadOf(given, "amybrew")
+  throw new Error(`No available formula with the name "${given}".${last == "" ? "" : ` Did you mean ${either}?`}${advice == "" ? "" : `\n${advice}`}`, "UNKNOWN")
 }
 
 /// The formulae that cannot be linked together with this one.
@@ -88,4 +89,33 @@ function collect(settings: Settings, packages: Packages, name: string, above: st
     try collect(settings, packages, need.name, inside, found)
     if (!found.some(other => other == need.name)) found.push(need.name.clone())
   }
+}
+
+/// Such as `MIT or (Apache-2.0 and BSD-3-Clause)`.
+export function licenseOf(entry: Json): string {
+  const at = entry.place("license")
+  return at < 0 ? "" : licenseText(entry.items[at], false)
+}
+
+function licenseText(license: Json, inside: bool): string {
+  if (license.type == Type.Text) {
+    if (!license.text.startsWith(":")) return license.text.clone()
+    return license.text.slice(1, license.text.length).split("_").map(word => `${big(word.slice(0, 1))}${word.slice(1, word.length)}`).join(" ")
+  }
+  if (license.type != Type.Object || license.keys.length == 0) return ""
+  const parts: string[] = []
+  let word = " and "
+  for (let i = 0; i < license.keys.length; i++) {
+    const key = license.keys[i]
+    if (key == ":any_of" || key == ":all_of" || key == ":one_of") {
+      if (key != ":all_of") word = " or "
+      for (const item of license.items[i].items) parts.push(licenseText(item, license.items[i].items.length > 1))
+    } else parts.push(`${key} WITH ${license.items[i].textAt(":with")}`)
+  }
+  return inside && parts.length > 1 ? `(${parts.join(word)})` : parts.join(word)
+}
+
+function big(letter: string): string {
+  const at = "abcdefghijklmnopqrstuvwxyz".indexOf(letter)
+  return at == null || letter == "" ? letter.clone() : "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(at, at + 1).clone()
 }

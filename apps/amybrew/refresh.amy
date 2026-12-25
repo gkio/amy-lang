@@ -5,48 +5,58 @@ import { Settings } from "./settings"
 import { Packages, loadPackages, packagesAge, packagesPath, takeOut } from "./packages"
 import { Board, Look } from "./look"
 import { refusal } from "./answer"
-import { folderOf, lockFile, makeFolders, readFirstLine, removeFile, renamePath, run, touch } from "./unix"
-
-export function addressOf(settings: Settings): string { return `https://formulae.brew.sh/api/internal/packages.${settings.tag}.jws.json` }
+import { curl, listPlaces } from "./mirrors"
+import { taps } from "./taps"
+import { finishPull, startPull } from "./tapping"
+import { folderOf, lockFile, makeFolders, readFirstLine, removeAll, removeFile, renamePath, run, touch } from "./unix"
 
 /// Returns "" if the list is the newest one now, or else why not. Then the old list is still there.
 export function refresh(settings: Settings): string throws {
   if (settings.tag == "") throw refusal("this Mac has no Apple silicon")
   const path = packagesPath(settings)
-  const address = addressOf(settings)
   const locks = `${settings.prefix}/var/homebrew/locks`
   try makeFolders(locks)
   try makeFolders(folderOf(path))
   if (!(try lockFile(`${locks}/packages.${settings.tag}.jws.json.download.lock`))) throw refusal("another update is running")
+  // Brew changes the taps only with this lock.
+  const isAlone = taps(settings).length > 0 && (try lockFile(`${locks}/update`))
+  const asked = `${folderOf(path)}/taps.amybrew`
+  const pulling = isAlone ? try startPull(settings, asked) : null
+  let trouble = ""
+  for (const place of listPlaces(settings.tag)) {
+    try { trouble = ask(path, place) } catch (e) { trouble = e.message }
+    for (const end of ["", ".etag", ".code", ".payload"]) if (exists(`${path}.new${end}`)) try removeFile(`${path}.new${end}`)
+    if (trouble == "") break
+  }
+  if (pulling != null) { const warnings = try finishPull(settings, pulling); if (warnings != "") printError(warnings.trim()); try removeAll(asked) }
+  return trouble
+}
+
+/// Asks one place for a newer list.
+function ask(path: string, place: string): string throws {
   const next = `${path}.new`
   const code = `${next}.code`
-  const words = [
-    "/usr/bin/curl", "--disable", "--silent", "--fail", "--compressed", "--proto", "=https", "--connect-timeout", "10", "--speed-limit", "1000",
-    "--speed-time", "15", "--retry", "2", "--user-agent", "AmyBrew", "--write-out", "%{http_code}\n", "--etag-save", `${next}.etag`, "--output", next,
-  ]
-  if (exists(path) && readFirstLine(`${path}.etag`) != "" && readFirstLine(`${path}.etag.url`) == address) {
+  const words = curl()
+  for (const word of ["--silent", "--fail", "--compressed", "--proto", place.startsWith("http:") ? "=http,https" : "=https", "--connect-timeout", "10",
+    "--speed-limit", "1000", "--speed-time", "15", "--retry", "2", "--user-agent", "AmyBrew", "--write-out", "%{http_code}\n", "--etag-save", `${next}.etag`, "--output", next]) words.push(word)
+  if (exists(path) && readFirstLine(`${path}.etag`) != "" && readFirstLine(`${path}.etag.url`) == place) {
     words.push("--etag-compare")
     words.push(`${path}.etag`)
   }
-  words.push(address)
-  let trouble = ""
-  try {
-    const status = run(words, code, "/dev/null")
-    const answer = readFirstLine(code)
-    if (status != 0) trouble = "Homebrew cannot be reached"
-    else if (answer == "304") touch(path)
-    else if (answer == "200") {
-      takeOut(next)
-      // From here on, and until the last line, brew would load the whole list again.
-      if (exists(`${path}.etag`)) removeFile(`${path}.etag`)
-      renamePath(next, path)
-      renamePath(`${next}.payload`, `${path}.payload`)
-      writeFile(`${path}.etag.url`, address)
-      renamePath(`${next}.etag`, `${path}.etag`)
-    } else trouble = `Homebrew answered ${answer}`
-  } catch (e) { trouble = e.message }
-  for (const end of ["", ".etag", ".code", ".payload"]) if (exists(`${next}${end}`)) try removeFile(`${next}${end}`)
-  return trouble
+  words.push(place)
+  const status = try run(words, code, "/dev/null")
+  const answer = readFirstLine(code)
+  if (status != 0) return `${place.split("/")[2]} cannot be reached`
+  if (answer == "304") { try touch(path); return "" }
+  if (answer != "200") return `${place.split("/")[2]} answered ${answer}`
+  try takeOut(next)
+  // From here on, and until the last line, brew would load the whole list again.
+  if (exists(`${path}.etag`)) try removeFile(`${path}.etag`)
+  try renamePath(next, path)
+  try renamePath(`${next}.payload`, `${path}.payload`)
+  try writeFile(`${path}.etag.url`, place)
+  try renamePath(`${next}.etag`, `${path}.etag`)
+  return ""
 }
 
 /// The packages, not older than `limit` seconds unless there is no way to Homebrew. Before any command, brew asks after 7 days.

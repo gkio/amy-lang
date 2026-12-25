@@ -1,0 +1,58 @@
+//! Other places for what Homebrew offers, as companies and some countries have them, and how curl is called.
+import { small } from "./spelling"
+import { environment } from "./unix"
+
+const LIST = "https://formulae.brew.sh/api"
+const REGISTRY = "https://ghcr.io/"
+const BOTTLES = "https://ghcr.io/v2/homebrew/core/"
+
+function domain(name: string): string {
+  const value = environment(name) ?? ""
+  return value.endsWith("/") ? value.slice(0, value.length - 1) : value.clone()
+}
+
+/// The first words of each call of curl. It does not read what the user has set for it, unless Homebrew should do so.
+export function curl(): string[] {
+  const own = environment("HOMEBREW_CURLRC") ?? ""
+  if (own.startsWith("/")) return ["/usr/bin/curl", "--disable", "--config", own]
+  return own == "" ? ["/usr/bin/curl", "--disable"] : ["/usr/bin/curl"]
+}
+
+/// Where the list of packages is: the place of the user first, and then that of Homebrew.
+export function listPlaces(tag: string): string[] {
+  const file = `/internal/packages.${tag}.jws.json`
+  const own = domain("HOMEBREW_API_DOMAIN")
+  return own == "" || own == LIST ? [`${LIST}${file}`] : [`${own}${file}`, `${LIST}${file}`]
+}
+
+/// Where a file comes from first, if not from `url`. `name` is that of the file in the cache.
+export function mirrored(url: string, name: string): string {
+  const bottles = domain("HOMEBREW_BOTTLE_DOMAIN")
+  if (url.startsWith(BOTTLES) && bottles != "" && !bottles.startsWith(REGISTRY)) {
+    // Only names without `--` are in a mirror of files.
+    return url.includes("/blobs/") ? `${bottles}/${addressed(name.replaceAll("--", "-"))}` : `${bottles}/${url.slice(BOTTLES.length, url.length)}`
+  }
+  const own = domain("HOMEBREW_ARTIFACT_DOMAIN")
+  if (own == "" || !url.startsWith(REGISTRY)) return url.clone()
+  const parts = own.split("/")
+  const hasVersion = parts.length > 3 && parts[3] == "v2" && url.startsWith(`${REGISTRY}v2/`)
+  return `${own}/${url.slice(REGISTRY.length + (hasVersion ? 3 : 0), url.length)}`
+}
+
+/// Whether a file may come from Homebrew if the other place does not have it.
+export function mayFallBack(): bool { return domain("HOMEBREW_ARTIFACT_DOMAIN") == "" || (environment("HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK") ?? "") == "" }
+
+/// What a registry wants to hear before it gives a bottle, as words for curl.
+export function greeting(url: string, asked: string): string[] {
+  const other = domain("HOMEBREW_ARTIFACT_DOMAIN")
+  if (!url.startsWith(REGISTRY) || !asked.startsWith(REGISTRY) && (other == "" || !asked.startsWith(`${other}/`))) return []
+  const token = environment("HOMEBREW_DOCKER_REGISTRY_TOKEN") ?? ""
+  const basic = environment("HOMEBREW_DOCKER_REGISTRY_BASIC_AUTH_TOKEN") ?? ""
+  const words = ["--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*"]
+  // What GitHub gives to everybody. A registry of somebody else only hears what the user has for it.
+  const own = token != "" ? `Bearer ${token}` : basic != "" ? (small(basic) == "none" ? "" : `Basic ${basic}`) : asked.startsWith(REGISTRY) ? "Bearer QQ==" : ""
+  if (own != "") { words.push("--header"); words.push(`Authorization: ${own}`) }
+  return words
+}
+
+function addressed(name: string): string { return name.replaceAll("+", "%2B").replaceAll("@", "%40") }

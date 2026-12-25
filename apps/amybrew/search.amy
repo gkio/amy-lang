@@ -5,14 +5,17 @@ import { Answer, arrow, refusal } from "./answer"
 import { Group, Look, Row, Shade, Tone, counted } from "./look"
 import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from "./state"
 import { compareVersions } from "./version"
-import { Spelling, capitals, small } from "./spelling"
+import { Spelling, insteadOf, capitals, small } from "./spelling"
 import { caskVersion, isFromCore, isCaskFromCore } from "./cellar"
-import { Trust, taps, formulaNames, caskNames, aliasNames, aliasTarget, changesNames } from "./taps"
+import { Trust, taps, formulaNames, caskNames, aliasNames, aliasTarget, fileOf, isTrusted, notTrusted, wordIn } from "./taps"
 import { Pattern } from "./pattern"
 import { nameOf, today } from "./unix"
 
 export function search(settings: Settings, packages: Packages, query: string, withFormulae: bool, withCasks: bool): Answer throws {
-  if (settings.terminal && hasAdvice(packages, small(query))) throw refusal("advice about a missing formula")
+  const parts = query.split("/")
+  if (parts.length == 3) for (const tap of taps(settings)) if (tap.name == `${parts[0]}/${parts[1]}`) for (const isCask of [false, true]) {
+    if (fileOf(tap, parts[2], isCask) != "" && !isTrusted(Trust.of(settings), tap.name, parts[2], isCask)) throw notTrusted(tap.name, parts[2], isCask)
+  }
   const formulae = withFormulae ? try findFormulae(settings, packages, query) : []
   const casks = withCasks ? try findCasks(settings, packages, query) : []
   if (settings.terminal) return shown(settings, packages, small(query), formulae, casks)
@@ -28,13 +31,6 @@ export function search(settings: Settings, packages: Packages, query: string, wi
   return answer
 }
 
-/// Names that brew has something to say about, because people look for them and they do not exist.
-function hasAdvice(packages: Packages, name: string): bool {
-  const known = ["gem", "rubygem", "rubygems", "pip", "pil", "macruby", "gsutil", "gfortran", "play", "haskell-platform", "mysqldump-secure",
-    "ngrok", "cargo", "cargo-completion", "uconv", "postgresql", "postgres", "xcode"]
-  return !packages.hasFormula(name) && !packages.hasCask(name) && known.some(word => word == name)
-}
-
 // ---- In a terminal ----
 
 /// What is installed, then what can be installed, and last what is on its way out. If they are too many for the screen, only names.
@@ -42,6 +38,8 @@ function shown(settings: Settings, packages: Packages, query: string, formulae: 
   const look = Look.of(settings)
   if (formulae.length == 0 && casks.length == 0) return { out: look.table([{ name: query, beside: "nothing has this in its name", tone: Tone.Wrong }]), status: 1 }
   const day = today()
+  const others = taps(settings)
+  const trust = Trust.of(settings)
   const groups: Group[] = [
     { title: "Installed", shade: Shade.Good }, { title: "Formulae", shade: Shade.Main }, { title: "Casks", shade: Shade.Main },
     { title: "Deprecated", shade: Shade.Warning }, { title: "Disabled", shade: Shade.Bad }, { title: "Not for this Mac", shade: Shade.Bad },
@@ -53,9 +51,12 @@ function shown(settings: Settings, packages: Packages, query: string, formulae: 
     if (about == null) {
       // What a tap says about it is Ruby. Only its name is known.
       const last = nameOf(hit.target)
+      const home = hit.target.includes("/") ? hit.target.slice(0, hit.target.length - last.length - 1) : ""
+      const tap = others.find(one => one.name == home)
+      const says = tap != null && isTrusted(trust, home, last, isCask) ? wordIn(fileOf(tap, last, isCask), "desc") : ""
       const here = isCask ? caskVersion(settings, last) : versionHere(settings, last)
-      if (here != "") groups[0].items.push({ name: hit.name, state: `${isCask ? "cask" : "formula"} ${here}`, about: "" })
-      else groups[isCask ? 2 : 1].items.push({ name: hit.name, about: "" })
+      if (here != "") groups[0].items.push({ name: hit.name, state: `${isCask ? "cask" : "formula"} ${here}`, about: says })
+      else groups[isCask ? 2 : 1].items.push({ name: hit.name, about: says })
       continue
     }
     const kind = isCask ? "cask" : "formula"
@@ -83,20 +84,15 @@ function shown(settings: Settings, packages: Packages, query: string, formulae: 
 export function endOf(look: Look, groups: Group[]): string {
   let text = ""
   for (const group of groups) {
-    if (group.shade != Shade.Main && group.items.length > 0) text += `, ${look.in(group.shade, `${group.items.length} ${small(group.title)}`)}`
+    if (group.shade != Shade.Main && group.items.length > 0) text += `, ${look.in(group.shade, `${group.items.length} ${small(group.title.slice(0, 1))}${group.title.slice(1, group.title.length)}`)}`
   }
   return text
 }
 
-/// Whether nothing at all has this name, so that brew would only say so.
-export function isUnknown(settings: Settings, packages: Packages, name: string): bool {
-  if (packages.hasFormula(name) || packages.hasCask(name) || hasAdvice(packages, name)) return false
-  for (const part of ["formula_aliases", "formula_renames", "cask_renames", "formula_tap_migrations", "cask_tap_migrations"]) {
-    if (packages.target(part, name) != "") return false
-  }
-  // What a tap has under this name, or calls it now, is only known to brew.
-  return !taps(settings).some(tap => formulaNames(tap).some(other => other == name) || caskNames(tap).some(other => other == name)
-    || aliasNames(tap).some(other => other == name) || changesNames(tap))
+/// Whether nothing at all has this name.
+export function isUnknown(packages: Packages, name: string): bool {
+  if (packages.hasFormula(name) || packages.hasCask(name)) return false
+  return !["formula_aliases", "formula_renames", "cask_renames", "formula_tap_migrations", "cask_tap_migrations"].some(part => packages.target(part, name) != "")
 }
 
 /// Says that there is no such name, and which one may be meant.
@@ -110,6 +106,8 @@ export function unknown(settings: Settings, packages: Packages, name: string, co
     const about = packages.aboutFormula(other) ?? packages.aboutCask(other)
     if (about != null && rows.length < 4) rows.push({ name: other, beside: packages.describe(about), tone: Tone.Main })
   }
+  const advice = insteadOf(name, "amybrew")
+  if (advice != "") return { out: `${look.table([{ name, beside: "no package has this name", tone: Tone.Wrong }])}\n${advice}\n`, status: 1 }
   const next = rows.length > 1 ? `${command} ${rows[1].name}` : `search ${name}`
   return { out: `${look.table(rows)}\nTry ${look.bold(`amybrew ${next}`)}\n`, status: 1 }
 }
@@ -163,13 +161,14 @@ function findFormulae(settings: Settings, packages: Packages, query: string): Hi
   return found
 }
 
-/// The names of all formulae or casks, also those of taps.
+/// The names of all formulae or casks, also those of taps that are trusted.
 export function namesOf(settings: Settings, packages: Packages, casks: bool): string[] throws {
   const names: string[] = []
   const add = (name: string) => { names.push(name.clone()) }
   if (casks) packages.eachCask(add)
   else packages.eachFormula(add)
-  for (const tap of taps(settings)) for (const name of casks ? caskNames(tap) : formulaNames(tap)) names.push(`${tap.name}/${name}`)
+  const trust = Trust.of(settings)
+  for (const tap of taps(settings)) for (const name of casks ? caskNames(tap) : formulaNames(tap)) if (isTrusted(trust, tap.name, name, casks)) names.push(`${tap.name}/${name}`)
   // As `sort -f` does it.
   const keys = names.map(name => `${capitals(name)}\n${name}`)
   keys.sort()
@@ -218,7 +217,19 @@ export function searchDescriptions(settings: Settings, packages: Packages, query
     const text = about == null ? "" : packages.describe(about)
     if (text != "" && fits(name, text)) found.push(`${name}\n${text}`)
   })
+  const trust = Trust.of(settings)
+  if (formulae) for (const tap of taps(settings)) for (const name of formulaNames(tap)) {
+    // Only those that are trusted, as brew has it. A formula is not run for that.
+    const text = trust.covers(tap.name, name, false) ? wordIn(fileOf(tap, name, false), "desc") : ""
+    if (text != "" && fits(`${tap.name}/${name}`, text)) found.push(`${tap.name}/${name}\n${text}`)
+  }
   const first = found.length
+  if (casks) for (const tap of taps(settings)) for (const token of caskNames(tap)) {
+    if (!trust.covers(tap.name, token, true)) continue
+    const path = fileOf(tap, token, true)
+    const [text, title] = [wordIn(path, "desc"), wordIn(path, "name")]
+    if (fits(`${tap.name}/${token}`, text) || field != Field.Name && wanted.fits(title)) found.push(`${tap.name}/${token}\n${title == "" ? "" : `(${title}) `}${text == "" ? "[no description]" : text}`)
+  }
   if (casks) packages.eachCask(token => {
     const about = packages.aboutCask(token)
     const text = about == null ? "" : packages.describe(about)

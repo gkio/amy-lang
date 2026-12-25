@@ -1,0 +1,234 @@
+//! Makes a formula of another tap from what its author offers: opens the download, does what `install` in its file says, and then does
+//! what brew does with everything it has made. Programs in it run in a sandbox.
+import { readFile, readFolder, writeFile } from "fs"
+import { Settings, logsFolder } from "./settings"
+import { Json, copyOf, pretty } from "./json"
+import { Packages } from "./packages"
+import { Bottle, connect, needsAsJson } from "./bottle"
+import { Download } from "./fetch"
+import { isRepository } from "./source"
+import { unpack } from "./crate"
+import { readRecipe } from "./recipe"
+import { Tree } from "./ruby"
+import { usualVariables } from "./hands"
+import { isExecutable, isLinked } from "./macho"
+import { listOfParts } from "./sbom"
+import { brewVersion } from "./taps"
+import { thisMac } from "./mac"
+import { partsOf } from "./keg"
+import { versionOf } from "./version"
+import { small } from "./spelling"
+import {
+  Kind, entryAt, folderOf, isFolder, makeFolders, moveTo, nameOf, removeEmptyFolder, removeFile, run, setMode, targetAt,
+} from "./unix"
+
+function trouble(text: string): Error { return new Error(text, "MAKE") }
+
+/// Where the source of a formula is opened, in the work folder.
+export function buildFolder(work: string, name: string): string { return `${work}/${name}/build` }
+
+/// Opens everything that was loaded, so that a damaged download is noticed before anything is changed.
+export function openSources(settings: Settings, bottle: Bottle, work: string) throws {
+  const entry = bottle.formula.entry
+  const own = `${work}/${bottle.formula.name}`
+  const build = buildFolder(work, bottle.formula.name)
+  const urls = entry.items[entry.place("stable_url_args")]
+  const cloned = isRepository(entry)
+  if (cloned) try clone(urls.items[0].text, urls.items.length > 1 ? copyOf(urls.items[1]) : Json.object(), build)
+  else {
+    const isPlain = urls.items.length > 1 && urls.items[1].textAt(":using") == ":nounzip"
+    try openOne(settings, bottle.file, own, build, isPlain)
+  }
+  const others = entry.place("resources")
+  if (others >= 0) for (let i = 0; i < entry.items[others].keys.length; i++) {
+    const to = `${build}/.resources/${entry.items[others].keys[i]}`
+    const one = entry.items[others].items[i]
+    if (one.has("patch")) { try patch(settings, one, bottle.others[i], `${own}/resource-${i}`, build); continue }
+    try openOne(settings, bottle.others[i], `${own}/resource-${i}`, to, one.has("more") && one.items[one.place("more")].textAt(":using") == ":nounzip")
+  }
+}
+
+/// Changes the source as the author of the formula says.
+function patch(settings: Settings, one: Json, file: Download, work: string, build: string) throws {
+  const files: string[] = []
+  if (one.has("data")) {
+    try makeFolders(work)
+    try writeFile(`${work}/data`, one.textAt("data"))
+    files.push(`${work}/data`)
+  } else {
+    const to = `${work}/patch`
+    try openOne(settings, file, work, to, false)
+    if (one.has("apply")) for (const name of one.textsAt("apply")) files.push(`${to}/${name}`)
+    else for (const entry of try readFolder(to)) files.push(`${to}/${entry.name}`)
+  }
+  const folder = one.has("directory") ? `${build}/${one.textsAt("directory").join("/")}` : build
+  for (const path of files) {
+    if (try run(["/usr/bin/patch", "-s", "-g", "0", "-f", `-${one.textAt("patch")}`, "-d", folder, "-i", path], "/dev/null") != 0) throw trouble(`the patch ${nameOf(path)} does not fit`)
+  }
+}
+
+/// If there is only one folder in it, that is the source.
+function openOne(settings: Settings, file: Download, work: string, to: string, isPlain: bool) throws {
+  const ready = `${work}/open`
+  try makeFolders(ready)
+  let closing: i64[] = []
+  if (isPlain) { if (try run(["/bin/cp", "-p", file.path(settings), `${ready}/${file.name}`]) != 0) throw trouble(`${file.name} could not be copied`) }
+  else try unpack(file.path(settings), file.name, work, ready, mut closing, 0)
+  let inside = ""
+  let count = 0
+  for (const one of try readFolder(ready)) if (!one.name.startsWith(".")) { count += 1; if (one.isFolder) inside = one.name.clone() }
+  try makeFolders(folderOf(to))
+  try moveTo(count == 1 && inside != "" ? `${ready}/${inside}` : ready, to)
+}
+
+function clone(url: string, more: Json, to: string) throws {
+  const tag = more.has(":tag") ? more.textAt(":tag") : more.textAt(":branch")
+  const revision = more.textAt(":revision")
+  if (tag == "" && revision == "") throw trouble(`nothing says which version of ${url} it is`)
+  if (!url.startsWith("https://")) throw trouble(`${url} is not encrypted`)
+  const git = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false"]
+  const words = git.map(word => word)
+  for (const word of ["clone", "--quiet", "--recurse-submodules"]) words.push(word)
+  if (tag != "") for (const word of ["--depth", "1", "--shallow-submodules", "--branch", tag]) words.push(word)
+  for (const word of ["--", url, to]) words.push(word)
+  if (try run(words) != 0) throw new Error(`${url} could not be loaded.\nNothing was changed.`, "DOWNLOAD")
+  if (revision == "") return
+  const check = git.map(word => word)
+  for (const word of ["-C", to, "merge-base", "--is-ancestor", revision, "HEAD"]) check.push(word)
+  if (try tag != "" && run(check, "/dev/null", "/dev/null") != 0) throw trouble(`${tag} of ${url} is not the version that the formula means`)
+  const out = git.map(word => word)
+  for (const word of ["-C", to, "checkout", "--quiet", revision]) out.push(word)
+  if (try run(out) != 0) throw trouble(`${url} has no version ${revision}`)
+}
+
+/// Makes the formula in its place. Returns what it has to say. If it throws, the place has to be cleared.
+export function make(settings: Settings, packages: Packages, bottle: Bottle, work: string, time: i64): string throws {
+  const formula = bottle.formula
+  const entry = formula.entry
+  const keg = `${settings.cellar}/${formula.name}/${formula.version}`
+  const build = buildFolder(work, formula.name)
+  const path = entry.textAt("file")
+  const newest = try newestIn(build)
+  const tree = try Tree.of(try readFile(path))
+  let recipe = try readRecipe(settings, entry.textAt("tap"), path, false)
+  if (!recipe.methods.has("install")) throw trouble(`${nameOf(path)} does not say how it is installed on this Mac`)
+  const needs = bottle.needs.map(need => need)
+  for (const tool of bottle.tools) if (!needs.some(need => need == tool)) needs.push(tool.clone())
+  recipe.site.build = build.clone()
+  recipe.site.folder = build.clone()
+  recipe.site.variables = usualVariables(settings, needs, build)
+  recipe.site.variables.push(`SOURCE_DATE_EPOCH=${newest}`)
+  recipe.site.variables.push(`HOMEBREW_FORMULA_PREFIX=${keg}`)
+  recipe.site.variables.push(`HOMEBREW_FORMULA_BUILDPATH=${build}`)
+  recipe.site.logs = `${logsFolder()}/${formula.name}`
+  recipe.site.offline = entry.isTrue("offline")
+  recipe.making = true
+  try makeFolders(`${build}/.brew_home`)
+  try makeFolders(keg)
+  try recipe.own(settings, tree, "install", [])
+  if ((try readFolder(keg)).length == 0) throw trouble(`${formula.name} has installed nothing`)
+  try copyPapers(build, keg)
+  if (isFolder(`${keg}/libexec`) && !(try readFolder(keg)).some(one => !one.isFolder && isPaper(one.name))) try copyPapers(`${keg}/libexec`, keg)
+  try makeFolders(`${keg}/.brew`)
+  try writeFile(`${keg}/.brew/${formula.name}.rb`, try readFile(path))
+  try clean(settings, keg, formula.name, entry.textsAt("skip_clean"))
+  for (const part of try partsOf(keg)) {
+    if (part.entry.kind == Kind.File && part.entry.size >= 32 && isLinked(`${keg}/${part.path}`)) try connect(settings, bottle, keg, keg, part.path)
+  }
+  try writeReceipt(settings, packages, bottle, keg, time, newest)
+  return recipe.notes
+}
+
+/// When the newest file of the source is from, in seconds since 1970.
+function newestIn(folder: string): i64 throws {
+  let newest = 0
+  for (const part of try partsOf(folder)) if (part.entry.kind == Kind.File && part.entry.modified > newest) newest = part.entry.modified
+  return newest / 1000000000
+}
+
+const PAPERS = ["about", "authors", "changelog", "changes", "history", "news", "notes", "notice", "readme", "todo"]
+const TEXTS = ["adoc", "asc", "asciidoc", "creole", "html", "markdown", "md", "mdown", "mediawiki", "mkdn", "org", "pod", "rdoc", "rst", "rtf", "textile", "txt", "wiki"]
+
+/// Whether a file such as `README.md` is about the whole package.
+function isPaper(name: string): bool {
+  const file = small(name)
+  const first = file.split(".")[0].split("-")[0]
+  if (["copying", "copyright", "license", "licence"].some(word => word == first)) return true
+  const parts = file.split(".")
+  const last = parts[parts.length - 1]
+  const plain = parts.length > 1 && TEXTS.some(end => end == last) ? file.slice(0, file.length - last.length - 1) : file
+  return PAPERS.some(word => word == plain)
+}
+
+function copyPapers(from: string, keg: string) throws {
+  for (const one of try readFolder(from)) {
+    const path = `${from}/${one.name}`
+    const file = targetAt(path)
+    if (file.kind != Kind.File || file.size == 0 || !isPaper(one.name)) continue
+    try setMode(path, 0o644)
+    if (entryAt(`${keg}/${one.name}`).kind != Kind.None) try removeFile(`${keg}/${one.name}`)
+    try moveTo(path, `${keg}/${one.name}`)
+  }
+}
+
+/// What nobody needs goes, and programs and libraries get the rights that brew gives them.
+function clean(settings: Settings, keg: string, name: string, skipped: string[]) throws {
+  const isSkipped = (path: string): bool => skipped.some(one => path == one || path.startsWith(`${one}/`)) || path.endsWith(".la") && skipped.some(one => one == ":la")
+  if (entryAt(`${keg}/lib/charset.alias`).kind != Kind.None) try removeFile(`${keg}/lib/charset.alias`)
+  const parts = try partsOf(keg)
+  for (const part of parts) {
+    const path = `${keg}/${part.path}`
+    const file = nameOf(path)
+    if (isSkipped(part.path)) continue
+    if (part.entry.kind == Kind.File && part.path.startsWith("share/info/") && file == "dir" && part.path != `share/info/${name}/dir`) { try removeFile(path); continue }
+    if (part.entry.kind == Kind.Folder || !["bin/", "sbin/", "lib/"].some(folder => part.path.startsWith(folder))) continue
+    if (file.endsWith(".la") || file.endsWith(".tbd") || file == "perllocal.pod" || file == ".packlist") { try removeFile(path); continue }
+    if (part.entry.kind == Kind.File) try setMode(path, isScript(path) || isExecutable(path) ? 0o555 : 0o444)
+  }
+  const isKept = (path: string): bool => path == "libexec" || path.startsWith("libexec/") || isSkipped(path)
+  for (let i = parts.length - 1; i >= 0; i--) if (parts[i].entry.kind == Kind.Folder && !isKept(parts[i].path)) removeEmptyFolder(`${keg}/${parts[i].path}`)
+  for (const part of parts) if (part.entry.kind == Kind.Link && !isKept(part.path) && targetAt(`${keg}/${part.path}`).kind == Kind.None && entryAt(`${keg}/${part.path}`).kind == Kind.Link) try removeFile(`${keg}/${part.path}`)
+}
+
+function isScript(path: string): bool { try { return readFile(path).startsWith("#!") } catch (e) { return false } }
+
+function writeReceipt(settings: Settings, packages: Packages, bottle: Bottle, keg: string, time: i64, newest: i64) throws {
+  const entry = bottle.formula.entry
+  const paper = Json.object()
+  paper.set("homebrew_version", Json.of(brewVersion(settings)))
+  paper.set("used_options", Json.list())
+  paper.set("unused_options", optionsOf(entry))
+  for (const key of ["built_as_bottle", "poured_from_bottle", "loaded_from_api", "loaded_from_internal_api"]) paper.set(key, Json.bool(false))
+  paper.set("installed_on_request", Json.bool(bottle.asked))
+  paper.set("changed_files", Json.nothing())
+  paper.set("time", Json.number(time))
+  paper.set("source_modified_time", Json.number(newest))
+  paper.set("compiler", Json.of("clang"))
+  paper.set("aliases", Json.list())
+  paper.set("runtime_dependencies", try needsAsJson(settings, packages, bottle))
+  const versions = Json.object()
+  versions.set("stable", Json.of(versionOf(bottle.formula.version)))
+  versions.set("head", Json.nothing())
+  versions.set("version_scheme", Json.number(entry.numberAt("version_scheme")))
+  versions.set("compatibility_version", Json.nothing())
+  const source = Json.object()
+  source.set("tap", Json.of(entry.textAt("tap")))
+  source.set("tap_git_head", entry.textAt("tap_git_head") == "" ? Json.nothing() : Json.of(entry.textAt("tap_git_head")))
+  source.set("spec", Json.of("stable"))
+  source.set("path", Json.of(entry.textAt("file")))
+  source.set("versions", versions)
+  paper.set("source", source)
+  paper.set("arch", Json.of("arm64"))
+  const mac = try thisMac(settings)
+  // Clang has the version of what it came with.
+  const numbers = (mac.textAt("xcode") != "" ? mac.textAt("xcode") : mac.textAt("clt")).split(".")
+  try writeFile(`${keg}/sbom.spdx.json`, try listOfParts(settings, packages, bottle, newest, numbers.length > 1 ? `${numbers[0]}.${numbers[1]}` : numbers[0]))
+  paper.set("built_on", mac)
+  try writeFile(`${keg}/INSTALL_RECEIPT.json`, pretty(paper))
+}
+
+function optionsOf(entry: Json): Json {
+  const list = Json.list()
+  for (const option of entry.textsAt("options")) list.items.push(Json.of(`--${option}`))
+  return list
+}

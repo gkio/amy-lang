@@ -62,7 +62,7 @@ function nameOfWord(word: string): string {
 }
 
 /// The order in which brew installs and notes the parts, or -1 for something that is not known here.
-function rankOf(word: string): i64 {
+export function rankOf(word: string): i64 {
   switch (word) {
     case "preflight_steps": return 0
     case "uninstall_preflight_steps": return 1

@@ -8,7 +8,7 @@ import { Answer, refusal } from "./answer"
 import { Words, placesFrom, unknownFlag } from "./words"
 import { Entry, KINDS, readBrewfile } from "./brewfile"
 import { Installed, needsOfCask, survey } from "./installed"
-import { caskVersion, foldersIn, receipt, tapOf } from "./cellar"
+import { caskReceipt, caskVersion, foldersIn, isKnown, receipt, tapOf } from "./cellar"
 import { conflictNames, formulaOf, nameOfFormula } from "./formula"
 import { thereOf } from "./plan"
 import { install } from "./install"
@@ -21,10 +21,13 @@ import { linkAll, markAsked, pin, unlinkAll } from "./keeping"
 import { placesOfInstalled } from "./papers"
 import { services } from "./services"
 import { Target, tokenOf } from "./relations"
+import { small } from "./spelling"
 import { counted } from "./look"
-import { taps } from "./taps"
+import { remoteOf, taps, wordIn } from "./taps"
+import { believe, invite, tap, trusted } from "./tapping"
+import { Meant, adoptNames, packagesWith } from "./adopt"
 import { confirm } from "./view"
-import { Hush, currentFolder, environment, isFolder, isLink, entryAt, Kind, run } from "./unix"
+import { Hush, currentFolder, environment, folderOf, isFolder, isLink, entryAt, Kind, nameOf, run } from "./unix"
 
 /// What the user wants. `kinds` are those that were named, and `not` those that were ruled out.
 struct Want {
@@ -57,21 +60,55 @@ export function bundleFor(settings: Settings, words: Words): Answer throws {
   } else if (names.length > 0) throw new Error(`\`bundle ${want.command}\` does not take named arguments.`, "USAGE")
   let first: Answer = {}
   if (want.first && want.command != "install") {
-    first = try fill(settings, try packagesFor(settings, settings.updateAfter), try entriesOf(want), want)
+    first = try fill(settings, try entriesOf(want), want)
     if (first.status != 0) return first
   }
   let answer: Answer = {}
   switch (want.command) {
-    case "install": answer = try fill(settings, try packagesFor(settings, settings.updateAfter), try entriesOf(want), want)
-    case "check": answer = try check(settings, try packagesFor(settings), try entriesOf(want), want)
+    case "install": answer = try fill(settings, try entriesOf(want), want)
+    case "check": {
+      const entries = try entriesOf(want)
+      let packages = try packagesFor(settings)
+      adoptFor(settings, mut packages, entries)
+      answer = try check(settings, packages, entries, want)
+    }
     case "list": answer.out = (try entriesOf(want)).map(entry => want.has(entry.kind, "brew") ? `${entry.name}\n` : "").join("")
-    case "dump": answer = try dump(settings, try packagesFor(settings), want)
-    case "cleanup": answer = try tidy(settings, try packagesFor(settings), try entriesOf(want), want)
+    case "dump": answer = try dump(settings, try withInstalled(settings), want)
+    case "cleanup": answer = try tidy(settings, try withInstalled(settings), try entriesOf(want), want)
     case "add": answer = try addTo(settings, names, want)
     case "remove": answer = try removeFrom(settings, names, want)
     default: throw refusal(`AmyBrew has no \`bundle ${want.command}\`. All about this command: amybrew help bundle`)
   }
   return { out: `${first.out}${answer.out}`, errors: `${first.errors}${answer.errors}`, status: answer.status }
+}
+
+/// The packages, with all that is installed from other taps.
+function withInstalled(settings: Settings): Packages throws { let none: string[] = []; return try packagesWith(settings, mut none, Meant.There) }
+
+/// Makes those of other taps known that a Brewfile names. What cannot be read is one that nobody can install, and is told then.
+function adoptFor(settings: Settings, mut packages: Packages, entries: Entry[]) {
+  if (taps(settings).length == 0) return
+  for (const entry of entries) if ((entry.kind == "brew" || entry.kind == "cask") && !isSkipped(entry)) {
+    let names = [entry.full.clone()]
+    try { adoptNames(settings, mut packages, mut names, isForeign(entry) ? Meant.Offered : Meant.Installed) } catch (e) { if (isForeign(entry)) printError(`Error: ${e.message}`) }
+  }
+}
+
+/// Taps what the lines name, and trusts what they say. Returns the names of the taps that are new.
+function tapFor(settings: Settings, entries: Entry[], want: Want, mut answer: Answer): string[] throws {
+  const tapped: string[] = []
+  for (const entry of entries) {
+    if (isSkipped(entry)) continue
+    if (entry.kind == "tap") {
+      if (isTrue(entry.at("trusted"))) try believe(settings, "tap", entry.name)
+      for (const [key, kind] of [["formula", "formula"], ["formulae", "formula"], ["cask", "cask"], ["casks", "cask"]].map(pair => [pair[0], pair[1]] as [string, string])) {
+        for (const name of entry.listAt(`trusted.${key}`)) try believe(settings, kind, `${entry.name}/${nameOf(name)}`)
+      }
+      if (hasTap(settings, entry.name)) continue
+      try { tap(settings, entry.name, entry.at("clone_target"), want.details || settings.terminal); tapped.push(entry.name.clone()) } catch (e) { answer.errors += `${e.message}\n` }
+    } else if (isForeign(entry)) try { invite(settings, [entry.full], want.details || settings.terminal) } catch (e) { answer.errors += `${e.message}\n` }
+  }
+  return tapped
 }
 
 // ---- What the user has written ----
@@ -262,8 +299,11 @@ function keep(settings: Settings, want: Want, part: Answer, mut answer: Answer):
 
 struct Line { name: string, at: i64, state: State, verb: string }
 
-function fill(settings: Settings, packages: Packages, entries: Entry[], want: Want): Answer throws {
+function fill(settings: Settings, entries: Entry[], want: Want): Answer throws {
   let answer: Answer = {}
+  const tapped = try tapFor(settings, entries, want, mut answer)
+  let packages = try packagesFor(settings, settings.updateAfter)
+  adoptFor(settings, mut packages, entries)
   let failed = 0
   let done = 0
   const simple: Line[] = []
@@ -274,8 +314,9 @@ function fill(settings: Settings, packages: Packages, entries: Entry[], want: Wa
     const entry = entries[i]
     if (isSkipped(entry)) { answer.errors += `Warning: Skipping ${entry.name}\n`; continue }
     if (entry.kind == "tap") {
-      if (hasTap(settings, entry.name)) { tell(settings, `Using ${entry.name}\n`, mut answer); done += 1; continue }
-      answer.errors += `Tapping ${entry.name} failed. AmyBrew only knows the packages of Homebrew itself.\n`
+      const isNew = has(tapped, entry.name)
+      if (isNew || hasTap(settings, entry.name)) { tell(settings, `${isNew ? "Tapping" : "Using"} ${entry.name}\n`, mut answer); done += 1; continue }
+      answer.errors += `Tapping ${entry.name} failed.\n`
       failed += 1
       continue
     }
@@ -288,7 +329,7 @@ function fill(settings: Settings, packages: Packages, entries: Entry[], want: Wa
     const state = stateOf(here, entry, name, want.upgrades)
     const pins = entry.at("pin") == "true" && !isLink(`${settings.prefix}/var/homebrew/${entry.kind == "cask" ? "pinned_casks" : "pinned"}/${name}`)
     const verb = state == State.Missing ? "Installing" : state == State.Old ? "Upgrading" : pins ? "Pinning" : "Using"
-    const isSimple = !entry.options.some(option => option.key != "trusted") && !isForeign(entry) && !(entry.kind == "brew" && clashes(packages, name, here.formulae, names))
+    const isSimple = !entry.options.some(option => option.key != "trusted") && !(isForeign(entry) && has(tapped, folderOf(entry.kind == "brew" ? entry.name : small(entry.full)))) && !(entry.kind == "brew" && clashes(packages, name, here.formulae, names))
     if (isSimple) simple.push({ name, at: i, state, verb })
     else special.push({ name, at: i, state, verb })
   }
@@ -308,8 +349,7 @@ function fill(settings: Settings, packages: Packages, entries: Entry[], want: Wa
     tell(settings, `${line.verb} ${entry.name}\n`, mut answer)
     if (line.state != State.Ready) {
       if (entry.kind == "brew") makeRoom(settings, packages, entry, line.name, want, mut answer)
-      if (isForeign(entry)) answer.errors += `${entry.name} is from another tap, which AmyBrew cannot install.\n`
-      else if (entry.kind == "brew" && entry.listAt("args").length > 0) answer.errors += `${entry.name}: AmyBrew installs what Homebrew has built, and cannot build it with ${entry.listAt("args").join(", ")}.\n`
+      if (entry.kind == "brew" && entry.listAt("args").length > 0) answer.errors += `${entry.name}: AmyBrew installs what Homebrew has built, and cannot build it with ${entry.listAt("args").join(", ")}.\n`
       else installAll(settings, packages, [line.name], entry.kind == "cask", want, flagsFor(entry), mut answer)
     }
     if (stateOf(try lookAround(settings, packages), entry, line.name, want.upgrades) == State.Ready && settle(settings, packages, entry, line, want, mut answer)) done += 1
@@ -414,25 +454,37 @@ function settle(settings: Settings, packages: Packages, entry: Entry, line: Line
 
 function dump(settings: Settings, packages: Packages, want: Want): Answer throws {
   if (want.path != "-" && isThere(want.path) && !want.force) throw new Error(`${want.path} already exists`, "EXISTS")
-  const parts: string[] = []
-  if (want.has("tap")) for (const line of tapLines(settings)) parts.push(line)
-  if (want.has("brew")) for (const line of try formulaLines(settings, packages, want)) parts.push(line)
-  if (want.has("cask")) for (const line of try caskLines(settings, packages, want)) parts.push(line)
+  const formulae = want.has("brew") ? try formulaLines(settings, packages, want) : []
+  const casks = want.has("cask") ? try caskLines(settings, packages, want) : []
+  const others = formulae.map(line => line)
+  for (const line of casks) others.push(line)
+  const parts = want.has("tap") ? tapLines(settings, others) : []
+  for (const line of others) parts.push(line)
   const text = `${parts.join("\n")}\n`
   if (want.path == "-") return { out: text }
   try writeFile(want.path, text)
   return { out: settings.terminal ? `Wrote ${counted(parts.length, "line")} to ${want.path}\n` : "" }
 }
 
-function tapLines(settings: Settings): string[] {
+/// What a line for a tap says about trust, except for what has a line of its own in `shown`.
+function trustOf(settings: Settings, name: string, shown: string[]): string {
+  if (has(trusted(settings, "taps"), name)) return ", trusted: true"
+  const parts: string[] = []
+  for (const kind of ["formulae", "casks", "commands"]) {
+    const items: string[] = []
+    for (const one of trusted(settings, kind)) if (one.startsWith(`${name}/`) && !shown.some(line => line.includes(` "${one}"`))) items.push(`"${nameOf(one)}"`)
+    items.sort()
+    if (items.length > 0) parts.push(`${kind}: [${items.join(", ")}]`)
+  }
+  return parts.length == 0 ? "" : `, trusted: { ${parts.join(", ")} }`
+}
+
+function tapLines(settings: Settings, shown: string[]): string[] {
   const lines: string[] = []
   for (const tap of taps(settings)) {
-    let remote = ""
-    try {
-      for (const line of readFile(`${tap.path}/.git/config`).split("\n")) if (line.trim().startsWith("url = ")) { remote = line.trim().slice(6, line.trim().length); break }
-    } catch (e) { }
+    const remote = remoteOf(tap)
     const words = tap.name.split("/")
-    lines.push(`tap "${tap.name}"${remote == "" || remote == `https://github.com/${words[0]}/homebrew-${words[1]}` ? "" : `, "${remote}"`}`)
+    lines.push(`tap "${tap.name}"${remote == "" || remote == `https://github.com/${words[0]}/homebrew-${words[1]}` ? "" : `, "${remote}"`}${trustOf(settings, tap.name, shown)}`)
   }
   lines.sort()
   return lines
@@ -454,9 +506,9 @@ function formulaLines(settings: Settings, packages: Packages, want: Want): strin
     const there = thereOf(settings, name)
     const paper = try receipt(settings, name, one.version)
     const tap = tapOf(paper)
-    const formula = one.core ? try formulaOf(packages, name) : null
+    const formula = isKnown(settings, packages, name) ? try formulaOf(packages, name) : null
     const kegOnly = formula != null && formula.entry.has("keg_only_args")
-    let line = want.describes ? commented(formula == null ? describedIn(`${settings.cellar}/${name}/${one.version}/.brew/${name}.rb`) : formula.entry.textAt("desc")) : ""
+    let line = want.describes ? commented(formula == null ? wordIn(`${settings.cellar}/${name}/${one.version}/.brew/${name}.rb`, "desc") : formula.entry.textAt("desc")) : ""
     line += `brew "${one.core || tap == "" ? "" : `${tap}/`}${name}"`
     const args = paper.textsAt("used_options").map(option => `"${option.startsWith("--") ? option.slice(2, option.length) : option}"`)
     if (one.version.startsWith("HEAD")) args.push("\"HEAD\"")
@@ -466,6 +518,7 @@ function formulaLines(settings: Settings, packages: Packages, want: Want): strin
     if (kegOnly && there.linked != "") line += ", link: true"
     if (!kegOnly && there.linked == "") line += ", link: false"
     if (there.pinned) line += ", pin: true"
+    if (!one.core && has(trusted(settings, "formulae"), `${tap}/${name}`)) line += ", trusted: true"
     lines.push(line)
   }
   return lines
@@ -480,12 +533,6 @@ function inOrder(all: Installed[], name: string, order: string[]): i64 {
   }
   if (!has(order, name)) order.push(name.clone())
   return order.length
-}
-
-/// What a formula of another tap says about itself.
-function describedIn(path: string): string {
-  try { for (const line of readFile(path).split("\n")) if (line.trim().startsWith("desc \"")) return line.trim().slice(6, line.trim().length - 1) } catch (e) { }
-  return ""
 }
 
 function caskLines(settings: Settings, packages: Packages, want: Want): string[] throws {
@@ -504,7 +551,9 @@ function caskLines(settings: Settings, packages: Packages, want: Want): string[]
       args.push(`${key == "languages" ? "language" : key}: "${text.startsWith(home) ? `~${text.slice(home.length, text.length)}` : text}"`)
     }
     const pinned = isLink(`${settings.prefix}/var/homebrew/pinned_casks/${token}`)
-    lines.push(`${want.describes && entry != null ? commented(entry.textAt("desc")) : ""}cask "${token}"${args.length == 0 ? "" : `, args: { ${args.join(", ")} }`}${pinned ? ", pin: true" : ""}`)
+    const tap = tapOf(caskReceipt(settings, token))
+    const full = tap == "" || tap == "homebrew/cask" ? token : `${tap}/${token}`
+    lines.push(`${want.describes && entry != null ? commented(entry.textAt("desc")) : ""}cask "${full}"${args.length == 0 ? "" : `, args: { ${args.join(", ")} }`}${pinned ? ", pin: true" : ""}${has(trusted(settings, "casks"), full) ? ", trusted: true" : ""}`)
   }
   return lines
 }

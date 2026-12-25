@@ -55,7 +55,7 @@ export function crateOf(settings: Settings, token: string, version: string, entr
 }
 
 /// The name of the file behind an address: the last part that has an ending, also if it is no more than a word of the question.
-function nameIn(url: string): string {
+export function nameIn(url: string): string {
   const start = url.indexOf("://") ?? -3
   const end = url.indexOf("#") ?? url.length
   const question = url.indexOf("?") ?? end
@@ -69,7 +69,7 @@ function nameIn(url: string): string {
 }
 
 /// Such as `.zip` or `.tar.gz`. The end of a version is none.
-function endingOf(name: string): string {
+export function endingOf(name: string): string {
   const parts = name.split(".")
   const last = parts[parts.length - 1]
   if (parts.length < 2 || parts.length == 2 && parts[0] == "" || last == "") return ""
@@ -108,7 +108,7 @@ export function nameAgain(settings: Settings, mut crate: Crate, things: Thing[])
 }
 
 /// What the server wants to hear, as words for curl.
-function wordsFor(more: Json, isPost: bool): string[] throws {
+export function wordsFor(more: Json, isPost: bool): string[] throws {
   const words: string[] = []
   const agent = more.textAt(":user_agent")
   if (agent == ":fake" || agent == ":browser") { words.push("--user-agent"); words.push(BROWSER) }
@@ -199,7 +199,7 @@ export function open(settings: Settings, crate: Crate, entry: Json, things: Thin
 function copyTo(from: string, to: string) throws { if (try run(["/bin/cp", "-p", from, to]) != 0) throw refusal(`${nameOf(to)} could not be copied`) }
 
 /// Unpacks an archive, and the archive in it if there is nothing else. `depth` says how many are around it.
-function unpack(path: string, name: string, work: string, ready: string, mut closing: i64[], depth: i64): void throws {
+export function unpack(path: string, name: string, work: string, ready: string, mut closing: i64[], depth: i64): void throws {
   const kind = try kindOf(path)
   if (kind == "" || depth > 4) return try copyTo(path, `${ready}/${name}`)
   if (kind == "dmg") try unpackImage(path, work, ready, mut closing)

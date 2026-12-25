@@ -9,7 +9,8 @@ import { Packages, loadPackages } from "./packages"
 import { endOf } from "./search"
 import { packagesFor } from "./refresh"
 import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from "./state"
-import { Rack, racks, foldersIn, isCaskFromCore, isFromCore, linkedVersion, caskVersion, receipt, OPT, LINKED, PINNED } from "./cellar"
+import { Meant, adoptNames } from "./adopt"
+import { Rack, racks, foldersIn, isCaskKnown, isKnown, linkedVersion, caskVersion, receipt, OPT, LINKED, PINNED } from "./cellar"
 import { formulaNames, taps } from "./taps"
 import { Target } from "./relations"
 import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf, run, today } from "./unix"
@@ -75,7 +76,12 @@ function shown(settings: Settings, formulae: bool, casks: bool): Answer throws {
   ]
   // Without them only the versions are known.
   let packages: Packages | null = null
-  try { packages = loadPackages(settings) } catch (e) { }
+  try {
+    let all = loadPackages(settings)
+    let none: string[] = []
+    adoptNames(settings, mut all, mut none, Meant.There)
+    packages = all
+  } catch (e) { }
   const add = (name: string, here: string, isCask: bool) => {
     let versions = here
     let trouble = ""
@@ -87,7 +93,7 @@ function shown(settings: Settings, formulae: bool, casks: bool): Answer throws {
         trouble = troubleOf(about, day)
         time = timeOf(about, trouble)
         // A tap can have something else under the same name.
-        if ((versions != here || trouble != "") && !(isCask ? isCaskFromCore(settings, name) : isFromCore(settings, name))) { versions = here; trouble = "" }
+        if ((versions != here || trouble != "") && !(isCask ? isCaskKnown(settings, packages, name) : isKnown(settings, packages, name))) { versions = here; trouble = "" }
       }
     }
     const at = trouble == "Deprecated" ? 3 : trouble == "Disabled" ? 4 : versions != here ? 0 : isCask ? 2 : 1

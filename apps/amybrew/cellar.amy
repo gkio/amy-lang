@@ -1,6 +1,7 @@
 //! What is installed. Nothing in here changes it.
 import { readFile, readFolder, exists } from "fs"
 import { Settings } from "./settings"
+import { Packages } from "./packages"
 import { Json, parseJson } from "./json"
 import { Kind, entryAt, isFolder, isLink, linkTarget, nameOf, folderOf, resolved } from "./unix"
 
@@ -28,6 +29,19 @@ export function racks(settings: Settings): Rack[] {
   }
   found.sort((a, b) => a.name < b.name ? -1 : 1)
   return found
+}
+
+/// Whether the formula that is installed is from the same tap as the one that the packages have under its name.
+export function isKnown(settings: Settings, packages: Packages, name: string): bool {
+  const own = packages.tapOf(name, false)
+  if (own == "homebrew/core") return isFromCore(settings, name)
+  return foldersIn(`${settings.cellar}/${name}`).some(version => { try { return tapOf(receipt(settings, name, version)) == own } catch (e) { return false } })
+}
+
+/// The same for a cask.
+export function isCaskKnown(settings: Settings, packages: Packages, token: string): bool {
+  const own = packages.tapOf(token, true)
+  return own == "homebrew/cask" ? isCaskFromCore(settings, token) : caskVersion(settings, token) != "" && tapOf(caskReceipt(settings, token)) == own
 }
 
 /// Whether a formula of Homebrew itself is installed, and not one with the same name from another tap.

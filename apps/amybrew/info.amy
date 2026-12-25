@@ -5,15 +5,16 @@ import { Packages } from "./packages"
 import { Json, Type } from "./json"
 import { Answer, arrow } from "./answer"
 import { Look, Shade, padded } from "./look"
-import { formulaOf, needsOf, Use } from "./formula"
+import { formulaOf, licenseOf, needsOf, Use } from "./formula"
 import { Target, installedOnes } from "./relations"
 import { needsOfCask } from "./installed"
 import { There, isOutdated, thereOf, wasAsked } from "./plan"
 import { serviceOf, Service } from "./service"
 import { Sizes, bottleOf, fitsHere, sizesIn } from "./bottle"
 import { adviceOf } from "./advice"
-import { caskReceipt, caskVersion, foldersIn, isFromCore, racks, receipt } from "./cellar"
+import { caskReceipt, caskVersion, foldersIn, isKnown, racks, receipt } from "./cellar"
 import { comparePackages } from "./version"
+import { fullName, remoteOf, taps } from "./taps"
 import { whyNot } from "./state"
 import { measure, partsOf, readableSize, weigh } from "./keg"
 import { entryAt, Kind, resolved, targetAt, today } from "./unix"
@@ -42,7 +43,7 @@ function aboutFormula(settings: Settings, packages: Packages, name: string): str
   const formula = try formulaOf(packages, name)
   const entry = formula.entry
   const about = packages.aboutFormula(name)
-  const there = isFromCore(settings, name) ? thereOf(settings, name) : { versions: [], used: "", linked: "", pinned: false } as There
+  const there = isKnown(settings, packages, name) ? thereOf(settings, name) : { versions: [], used: "", linked: "", pinned: false } as There
   const versions = there.versions.map(version => version)
   versions.sort((a, b) => comparePackages(b, a))
   const old = isOutdated(settings, name, there, formula.version, entry.numberAt("version_scheme"))
@@ -89,7 +90,7 @@ function aboutFormula(settings: Settings, packages: Packages, name: string): str
   if (entry.textAt("stable_version") != "") kinds.push(`stable ${old ? formula.version : entry.textAt("stable_version")}${bottled ? " (bottled)" : ""}`)
   if (entry.has("head_url_args")) kinds.push("HEAD")
   if (old && kinds.length > 0) kinds[0] = `${now} → ${kinds[0]}`
-  const lines = [`==> ${name}: ${kinds.join(", ")} (Formula)${entry.has("keg_only_args") ? " [keg-only]" : ""}`, entry.textAt("desc"), homepage]
+  const lines = [`==> ${fullName(entry, name)}: ${kinds.join(", ")} (Formula)${entry.has("keg_only_args") ? " [keg-only]" : ""}`, entry.textAt("desc"), homepage]
   if (trouble != "") lines.push(trouble)
   if (entry.textsAt("aliases").length > 0) lines.push(`Aliases: ${entry.textsAt("aliases").join(", ")}`)
   if (entry.textsAt("oldnames").length > 0) lines.push(`Old Names: ${entry.textsAt("oldnames").join(", ")}`)
@@ -103,14 +104,14 @@ function aboutFormula(settings: Settings, packages: Packages, name: string): str
     if (sizes.file > 0) lines.push(`Bottle Size: ${readableSize(sizes.file)}`)
     if (sizes.disk > 0) lines.push(`Installed Size: ${readableSize(sizes.disk)}`)
   } catch (e) { }
-  lines.push(`From: https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb`)
+  lines.push(fromOf(settings, entry, `Homebrew/homebrew-core/blob/HEAD/Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb`))
   if (licenseOf(entry) != "") lines.push(`License: ${licenseOf(entry)}`)
   if (now != "") {
     lines.push("==> Installed Versions")
     for (let i = 0; i < versions.length; i++) {
       if (i > 0 && versions[i] != there.linked) continue
       const keg = `${settings.cellar}/${name}/${versions[i]}`
-      lines.push(`${name} ${versions[i]}${i == 0 && old ? ` → ${formula.version}` : ""} (${measure(keg, try partsOf(keg))})${versions[i] == there.linked ? " [Linked]" : ""}`)
+      lines.push(`${fullName(entry, name)} ${versions[i]}${i == 0 && old ? ` → ${formula.version}` : ""} (${measure(keg, try partsOf(keg))})${versions[i] == there.linked ? " [Linked]" : ""}`)
     }
   }
   const needed: string[] = []
@@ -156,33 +157,16 @@ function conflictsOf(entry: Json): string[] {
   return all
 }
 
-/// Such as `MIT or (Apache-2.0 and BSD-3-Clause)`.
-function licenseOf(entry: Json): string {
-  const at = entry.place("license")
-  return at < 0 ? "" : licenseText(entry.items[at], false)
-}
-
-function licenseText(license: Json, inside: bool): string {
-  if (license.type == Type.Text) {
-    if (!license.text.startsWith(":")) return license.text.clone()
-    return license.text.slice(1, license.text.length).split("_").map(word => `${big(word.slice(0, 1))}${word.slice(1, word.length)}`).join(" ")
+/// Where the file of a package can be read, and its tap if that is not Homebrew's own.
+function fromOf(settings: Settings, entry: Json, own: string): string {
+  if (!entry.has("tap")) return `From: https://github.com/${own}`
+  for (const tap of taps(settings)) if (tap.name == entry.textAt("tap")) {
+    const remote = remoteOf(tap)
+    const file = entry.textAt("file").slice(tap.path.length + 1, entry.textAt("file").length)
+    const page = remote.endsWith(".git") ? remote.slice(0, remote.length - 4) : remote
+    return `Tap: ${tap.name}\nFrom: ${page}/${page.startsWith("https://github.com/") ? "blob/HEAD/" : ""}${file}`
   }
-  if (license.type != Type.Object || license.keys.length == 0) return ""
-  const parts: string[] = []
-  let word = " and "
-  for (let i = 0; i < license.keys.length; i++) {
-    const key = license.keys[i]
-    if (key == ":any_of" || key == ":all_of" || key == ":one_of") {
-      if (key != ":all_of") word = " or "
-      for (const item of license.items[i].items) parts.push(licenseText(item, license.items[i].items.length > 1))
-    } else parts.push(`${key} WITH ${license.items[i].textAt(":with")}`)
-  }
-  return inside && parts.length > 1 ? `(${parts.join(word)})` : parts.join(word)
-}
-
-function big(letter: string): string {
-  const at = "abcdefghijklmnopqrstuvwxyz".indexOf(letter)
-  return at == null || letter == "" ? letter.clone() : "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(at, at + 1).clone()
+  return `From: ${entry.textAt("file")}`
 }
 
 function aboutCask(settings: Settings, packages: Packages, token: string): string throws {
@@ -204,7 +188,7 @@ function aboutCask(settings: Settings, packages: Packages, token: string): strin
     for (const entry of try readFolder(folder)) {
       const path = resolved(`${folder}/${entry.name}`)
       if (targetAt(path).kind == Kind.None) continue
-      const [_, some] = weigh(path, targetAt(path).kind == Kind.Folder ? try partsOf(path) : [{ path: "", entry: targetAt(path) }])
+      const [_, some] = weigh(path, targetAt(path).kind == Kind.Folder ? try partsOf(path) : [])
       bytes += some
     }
     size = readableSize(bytes)
@@ -228,12 +212,12 @@ function aboutCask(settings: Settings, packages: Packages, token: string): strin
     card += line(look, "Conflicts", rivals.join(", "))
     return card
   }
-  const lines = [`==> ${token} (${found.textsAt("names").join(", ")}): ${old ? `${here} → ` : ""}${version}${updates ? " (auto updates)" : ""} (Cask)`]
+  const lines = [`==> ${fullName(found, token)} (${found.textsAt("names").join(", ")}): ${old ? `${here} → ` : ""}${version}${updates ? " (auto updates)" : ""} (Cask)`]
   for (const text of [found.textAt("desc"), found.textAt("homepage"), trouble]) if (text != "") lines.push(text)
   if (rivals.length > 0) lines.push(`Conflicts with:\n  ${rivals.join("\n  ")}`)
   lines.push(here == "" ? "Not installed" : `Installed (${asked ? "on request" : "as dependency"})`)
-  lines.push(`From: https://github.com/Homebrew/homebrew-cask/blob/HEAD/${found.textAt("ruby_source_path")}`)
-  if (here != "") lines.push(`==> Installed Versions\n${token} ${here}${old ? ` → ${version}` : ""}${size == "" ? "" : ` (${size})`}`)
+  lines.push(fromOf(settings, found, `Homebrew/homebrew-cask/blob/HEAD/${found.textAt("ruby_source_path")}`))
+  if (here != "") lines.push(`==> Installed Versions\n${fullName(found, token)} ${here}${old ? ` → ${version}` : ""}${size == "" ? "" : ` (${size})`}`)
   if (needed.length > 0) lines.push(`==> Dependencies\nRequired (${needed.length}): ${needed.join(", ")}`)
   const macos = systemsOf(found)
   if (macos != "") lines.push(`==> Requirements\nRequired: ${macos}`)

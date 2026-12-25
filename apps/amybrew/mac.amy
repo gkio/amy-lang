@@ -1,5 +1,8 @@
 //! What only macOS itself knows: its property lists, the languages of the user, and that a file comes from the internet.
 import { readFile } from "fs"
+import { Settings } from "./settings"
+import { Json } from "./json"
+import { Kind, entryAt, folderOf, isFolder, linkTarget, systemCount, systemValue } from "./unix"
 import { address, constant } from "./verify"
 
 extern function CFStringCreateWithCString(allocator: Ptr<u8>, text: Ptr<u8>, encoding: u32): Ptr<u8>
@@ -133,4 +136,35 @@ export function giveToAdmins(path: string): bool {
     const file = __address(name.bytes()[0])
     return lchown(file, 0xffffffff, ADMIN) == 0 || lchown(file, 0xffffffff, getegid()) == 0
   }
+}
+
+const TOOLS = "/Library/Developer/CommandLineTools"
+
+/// What brew notes about the Mac.
+export function thisMac(settings: Settings): Json throws {
+  const families = [0x1b588bb3, 0x573b5eec, 0xda33d83d, 0xfa33415e, 0x5f4dea93, 0x72015832, 0x6f5129ac, 0x17d5b93a, 0x1d5a87e8, 0xf76c5b1a]
+  const names = [
+    "firestorm_icestorm", "firestorm_icestorm", "blizzard_avalanche", "ibiza", "lobos", "palma", "donan", "brava", "hidra", "sotra",
+  ]
+  const family = families.indexOf(systemCount("hw.cpufamily"))
+  const mac = Json.object()
+  mac.set("os", Json.of("Macintosh"))
+  // Without the last number: 27 for 27.0, and 15.8 for 15.8.1.
+  const numbers = systemValue("kern.osproductversion").split(".")
+  if (numbers.length > 1) numbers.pop()
+  mac.set("os_version", Json.of(`macOS ${numbers.join(".")}`))
+  mac.set("cpu_family", Json.of(family == null ? "dunno" : `arm_${names[family]}`))
+  let developer = linkTarget("/var/db/xcode_select_link") ?? ""
+  if (developer == "" || developer == TOOLS || !isFolder(developer)) developer = "/Applications/Xcode.app/Contents/Developer"
+  const xcode = propertiesOf(`${folderOf(developer)}/version.plist`, ["CFBundleShortVersionString"])[0]
+  mac.set("xcode", xcode == "" ? Json.nothing() : Json.of(xcode))
+  let tools = ""
+  if (entryAt(`${TOOLS}/usr/bin/clang`).kind != Kind.None) {
+    for (const folder of ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]) {
+      if (tools == "") tools = propertiesOf(`${folder}/com.apple.pkg.CLTools_Executables.plist`, ["PackageVersion"])[0]
+    }
+  }
+  mac.set("clt", tools == "" ? Json.nothing() : Json.of(tools))
+  mac.set("preferred_perl", Json.of(settings.system >= 14 ? "5.34" : "5.30"))
+  return mac
 }

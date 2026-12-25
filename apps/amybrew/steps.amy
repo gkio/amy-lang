@@ -57,7 +57,7 @@ function copyFile(from: string, to: string) throws {
 
 /// The formula or the cask that the steps are about. `keg` has its files. Only a cask has `apps`, the folder for apps, and other
 /// folders where its programs may write.
-struct Place { prefix: string, name: string, version: string, keg: string, apps: string = "", more: string[] = [] }
+export struct Place { prefix: string, name: string, version: string, keg: string, apps: string = "", more: string[] = [] }
 
 /// The kinds of steps that `finish` can do. Steps for Linux do nothing here.
 const STEPS = [
@@ -371,7 +371,11 @@ function runStep(settings: Settings, place: Place, step: Json, command: string[]
     words = confined(settings, place, words)
     if (place.apps != "" && !step.isTrue("network_access")) words[2] = words[2].replaceAll("(allow default)", "(allow default)(deny network*)")
   }
-  const status = try run(words, output == "" ? "/dev/null" : `${output}.new`, step.isTrue("suppress_stderr") ? "/dev/null" : "")
+  let said = ""
+  // What a formula says is only in the way of somebody who watches, unless it goes wrong.
+  const status = output == "" && place.apps == "" && !step.isTrue("suppress_stderr") ? try ask(words, mut said, "")
+    : try run(words, output == "" ? "/dev/null" : `${output}.new`, step.isTrue("suppress_stderr") ? "/dev/null" : "")
+  if (!settings.terminal || status != 0) try writeOutput(said)
   if (output != "" && status == 0) try renamePath(`${output}.new`, output)
   if (status != 0 && !step.isTrue("allow_failure")) throw new Error(`${nameOf(command[0])} ended with ${status}`, "STEP")
 }
@@ -430,9 +434,16 @@ function pathOf(settings: Settings, place: Place, spec: Json): string {
 }
 
 /// What a word such as `pkgetc` stands for, or "".
-function folderFor(settings: Settings, place: Place, word: string): string {
+export function folderFor(settings: Settings, place: Place, word: string): string {
+  if (word.startsWith("man") && word.length == 4 && word[3] >= "1" && word[3] <= "8") return `${place.keg}/share/man/${word}`
   switch (word) {
     case "prefix": return place.keg
+    case "man": case "info": return `${place.keg}/share/${word}`
+    case "doc": return `${place.keg}/share/doc/${place.name}`
+    case "elisp": return `${place.keg}/share/emacs/site-lisp/${place.name}`
+    case "opt_bin": case "opt_sbin": case "opt_lib": case "opt_libexec": case "opt_include": case "opt_share": return `${settings.prefix}/opt/${place.name}/${word.slice(4, word.length)}`
+    case "opt_pkgshare": return `${settings.prefix}/opt/${place.name}/share/${place.name}`
+    case "opt_frameworks": return `${settings.prefix}/opt/${place.name}/Frameworks`
     case "opt_prefix": return `${settings.prefix}/opt/${place.name}`
     case "bin": case "sbin": case "lib": case "libexec": case "share": case "include": return `${place.keg}/${word}`
     case "frameworks": return `${place.keg}/Frameworks`

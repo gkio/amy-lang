@@ -1,0 +1,328 @@
+//! `tap`, `untap`, `trust` and `untrust`: which other places packages come from, and which of them may do something on this Mac.
+import { checkTap } from "./forbidden"
+import { exists, readFile } from "fs"
+import { Settings } from "./settings"
+import { curl } from "./mirrors"
+import { Answer, arrow } from "./answer"
+import { Json, parseJson, pretty } from "./json"
+import { Tap, Trust, aliasNames, caskNames, fileOf, formulaNames, headOf, remoteOf, taps } from "./taps"
+import { caskReceipt, foldersIn, receipt, tapOf } from "./cellar"
+import { measure, partsOf } from "./keg"
+import { replaceFile } from "./packages"
+import { small } from "./spelling"
+import { counted } from "./look"
+import {
+  Kind, entryAt, folderOf, lockFile, makeFolders, nameOf, realPath, removeAll, removeEmptyFolder, run, setMode, start, targetAt, userId, wait,
+} from "./unix"
+
+const GIT = ["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
+
+function git(words: string[]): string[] {
+  const all = GIT.map(word => word)
+  for (const word of words) all.push(word.clone())
+  return all
+}
+
+/// `user/repo` for `User/homebrew-repo`. The name becomes a folder, so that nothing else may be in it.
+export function tapName(given: string): string throws {
+  const parts = given.split("/")
+  const isGood = (part: string): bool => part != "" && !part.startsWith(".") && !part.startsWith("-") && !part.bytes().some(c => !(c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-" || c == "_" || c == "."))
+  if (parts.length != 2 || !isGood(parts[0]) || !isGood(parts[1])) throw new Error(`Invalid tap name: '${given}'`, "USAGE")
+  const repo = small(parts[1])
+  return `${small(parts[0])}/${repo.startsWith("homebrew-") ? repo.slice(9, repo.length) : repo}`
+}
+
+function find(settings: Settings, name: string): Tap | null {
+  for (const one of taps(settings)) if (one.name == name) return { name: one.name, path: one.path }
+  return null
+}
+
+/// Such as `7 casks and 3 formulae (24 files, 782.4KB)`.
+function contents(tap: Tap): string throws {
+  const casks = caskNames(tap).length
+  const formulae = formulaNames(tap).length
+  const said = [casks == 0 ? "" : counted(casks, "cask"), formulae == 0 ? "" : formulae == 1 ? "1 formula" : `${formulae} formulae`].filter(one => one != "")
+  return `${said.length == 0 ? "" : ` ${said.join(" and ")}`} (${measure(tap.path, try partsOf(tap.path))})`
+}
+
+export function listTaps(settings: Settings): Answer {
+  const names = taps(settings).map(tap => tap.name)
+  names.sort()
+  return { out: names.map(name => `${name}\n`).join("") }
+}
+
+/// Clones a tap. `url` is "" for the one at GitHub that its name means.
+export function tap(settings: Settings, given: string, url: string, speaks: bool = true): Answer throws {
+  const name = try tapName(given)
+  if (name == "homebrew/core" || name == "homebrew/cask") throw new Error(`${name} does not need to be tapped: AmyBrew has its packages from the list of Homebrew.`, "TAP")
+  const [user, repo] = [name.split("/")[0], name.split("/")[1]]
+  const from = url == "" ? `https://github.com/${user}/homebrew-${repo}` : url
+  const there = find(settings, name)
+  if (there != null) {
+    if (url != "" && remoteOf(there) != url) throw new Error(`Tap ${name} remote mismatch.\n${remoteOf(there)} != ${url}`, "TAP")
+    return {}
+  }
+  try checkTap(settings, name, from)
+  const path = `${settings.repository}/Library/Taps/${user}/homebrew-${repo}`
+  try makeFolders(folderOf(path))
+  if (speaks) printError(`==> Tapping ${name}`)
+  // Nobody sees half of it: it gets its place when it is whole.
+  const half = `${folderOf(path)}/.${repo}.amybrew`
+  try removeAll(half)
+  if (try run(git(["clone", "--quiet", "--origin=origin", "--template=", "--config", "core.fsmonitor=false", "--", from, half])) != 0) {
+    try removeAll(half)
+    removeEmptyFolder(folderOf(path))
+    throw new Error(`${from} could not be loaded, so ${name} was not tapped.`, "TAP")
+  }
+  if (try run(["/bin/mv", half, path]) != 0) throw new Error(`${path} could not be made`, "TAP")
+  return { errors: `Tapped${try contents({ name, path })}.\n` }
+}
+
+/// What is installed from a tap, formulae first.
+export struct Inside { formulae: string[], casks: string[] }
+
+export function installedFrom(settings: Settings, name: string): Inside {
+  const formulae = foldersIn(settings.cellar).filter(one => foldersIn(`${settings.cellar}/${one}`).some(version => { try { return tapOf(receipt(settings, one, version)) == name } catch (e) { return false } }))
+  return { formulae, casks: foldersIn(settings.caskroom).filter(token => tapOf(caskReceipt(settings, token)) == name) }
+}
+
+export function untapAll(settings: Settings, names: string[], force: bool): Answer throws {
+  let answer: Answer = {}
+  for (const given of names) {
+    const name = try tapName(given)
+    const inside = installedFrom(settings, name)
+    const what = inside.casks.length == 0 ? "formulae" : inside.formulae.length == 0 ? "casks" : "formulae and casks"
+    const names: string[] = []
+    for (const list of [inside.formulae, inside.casks]) for (const one of list) names.push(`${name}/${one}`)
+    if (!force && names.length > 0) {
+      answer.out += `${arrow(`Would untap ${name} after uninstalling the following ${what}:`)}${names.join("\n")}\n`
+      answer.errors += `Error: Refusing to untap ${name} because it contains the following installed ${what}:\n${names.join("\n")}\n`
+      answer.status = 1
+      continue
+    }
+    answer.errors += (try untap(settings, name)).errors
+  }
+  return answer
+}
+
+export function untap(settings: Settings, name: string): Answer throws {
+  const there = find(settings, name)
+  if (there == null) throw new Error(`No available tap ${name}.`, "TAP")
+  const said = try contents(there)
+  try removeAll(there.path)
+  removeEmptyFolder(folderOf(there.path))
+  return { errors: `Untapping ${name}...\nUntapped${said}.\n` }
+}
+
+// ---- Updates ----
+
+/// The taps that ask their repositories just now.
+export struct Pulling { asks: i64, folder: string, taps: Tap[] }
+
+/// Asks where the taps are now, all over one connection. That takes no longer than asking for one.
+export function startPull(settings: Settings, folder: string): Pulling throws {
+  try makeFolders(folder)
+  const all = taps(settings)
+  const pulling: Pulling = { asks: -1, folder, taps: [] }
+  const words = curl()
+  for (const word of ["--parallel", "--parallel-max", "50", "--silent", "--connect-timeout", "10", "--max-time", "30"]) words.push(word)
+  for (const one of all) {
+    const remote = remoteOf(one)
+    if (remote.startsWith("https://github.com/")) {
+      if (pulling.asks == -2) words.push("--next")
+      pulling.asks = -2
+      const place = remote.endsWith(".git") ? remote : `${remote}.git`
+      for (const word of ["--fail", "--location", "--proto", "=https", "--silent", "--output", `${folder}/tap-${pulling.taps.length}`, `${place}/info/refs?service=git-upload-pack`]) words.push(word)
+    }
+    pulling.taps.push({ name: one.name, path: one.path })
+  }
+  if (pulling.asks == -2) pulling.asks = try start(words, "/dev/null", "/dev/null")
+  return pulling
+}
+
+/// Loads what is new. Returns warnings about the taps that did not come.
+export function finishPull(settings: Settings, pulling: Pulling): string throws {
+  if (pulling.asks >= 0) wait(pulling.asks)
+  const running: i64[] = []
+  const names: string[] = []
+  for (let i = 0; i < pulling.taps.length; i++) {
+    const one = pulling.taps[i]
+    let newest = ""
+    // `001e# service=git-upload-pack\n0000`, four digits, and then the commit of HEAD.
+    try { const text = readFile(`${pulling.folder}/tap-${i}`); const at = text.indexOf(" HEAD\0"); if (at != null && at >= 40) newest = text.slice(at - 40, at) } catch (e) { }
+    if (newest != "" && newest == headOf(one)) continue
+    running.push(try start(git(["-C", one.path, "pull", "--quiet", "--ff-only", "--no-rebase"]), "/dev/null", "/dev/null"))
+    names.push(one.name.clone())
+  }
+  let warnings = ""
+  for (let i = 0; i < running.length; i++) if (wait(running[i]) != 0) warnings += `Warning: the tap ${names[i]} could not be updated\n`
+  return warnings
+}
+
+// ---- Trust ----
+
+const KINDS = ["tap", "formula", "cask", "command"]
+const KEYS = ["trustedtaps", "trustedformulae", "trustedcasks", "trustedcommands"]
+const PLURALS = ["taps", "formulae", "casks", "commands"]
+
+/// Everything that is trusted, by the keys of brew.
+function store(settings: Settings): Json { try { const all = parseJson(readFile(`${settings.config}/trust.json`)); return all } catch (e) { return Json.object() } }
+
+function save(settings: Settings, own all: Json) throws {
+  const path = `${settings.config}/trust.json`
+  const real = realPath(path) ?? path
+  // Who can write this file decides what runs here.
+  for (const one of [folderOf(real), real]) {
+    const entry = targetAt(one)
+    if (entry.kind != Kind.None && (entry.owner != userId() || (entry.mode & 0o022) != 0)) throw new Error(`Refusing to write insecure trust store: others can change ${one}`, "TRUST")
+  }
+  const kept = Json.object()
+  for (let i = 0; i < all.keys.length; i++) if (all.items[i].items.length > 0) { const list = Json.list(); for (const item of all.items[i].items) list.items.push(Json.of(item.text)); kept.set(all.keys[i], list) }
+  if (kept.keys.length == 0) { if (exists(real)) try removeAll(real); return }
+  try replaceFile(real, `${pretty(kept)}\n`)
+  try setMode(real, 0o600)
+}
+
+/// Adds or removes a name, and says whether that changed anything.
+function change(settings: Settings, kind: i64, name: string, adds: bool): bool throws {
+  try makeFolders(settings.config)
+  if (!(try lockFile(`${settings.config}/trust.json.lock`))) throw new Error("Another process is changing what is trusted.", "BUSY")
+  const all = store(settings)
+  const names = all.textsAt(KEYS[kind])
+  const isThere = names.some(one => small(one) == small(name))
+  if (isThere == adds) return false
+  const now = names.filter(one => small(one) != small(name))
+  if (adds) now.push(small(name))
+  now.sort()
+  const list = Json.list()
+  for (const one of now) list.items.push(Json.of(one))
+  all.set(KEYS[kind], list)
+  try save(settings, all)
+  return true
+}
+
+/// What a name means: a tap, or a formula, cask or command in one. `kind` is what the user says, or -1.
+function kindOf(settings: Settings, given: string, kind: i64): i64 throws {
+  if (kind >= 0) return kind
+  const parts = given.split("/")
+  if (parts.length == 2) return 0
+  if (parts.length != 3) throw new Error("Trust targets must be fully-qualified tap, formula, cask or command names.", "USAGE")
+  const tap = find(settings, try tapName(`${parts[0]}/${parts[1]}`))
+  const all = store(settings)
+  const found: i64[] = []
+  if (tap != null && (fileOf(tap, parts[2], false) != "" || aliasNames(tap).some(alias => alias == parts[2])) || all.textsAt(KEYS[1]).some(one => one == small(given))) found.push(1)
+  if (tap != null && fileOf(tap, parts[2], true) != "" || all.textsAt(KEYS[2]).some(one => one == small(given))) found.push(2)
+  if (tap != null && ["", ".rb", ".sh"].some(end => exists(`${tap.path}/cmd/brew-${parts[2]}${end}`) || exists(`${tap.path}/cmd/${parts[2]}${end}`)) || all.textsAt(KEYS[3]).some(one => one == small(given))) found.push(3)
+  if (found.length == 0) throw new Error(`No formula, cask or command found for ${given}.`, "USAGE")
+  if (found.length > 1) throw new Error(`Ambiguous trust target ${given}. Use \`--formula\`, \`--cask\` or \`--command\`.`, "USAGE")
+  return found[0]
+}
+
+function wholeName(given: string, kind: i64): string throws {
+  if (kind == 0) return try tapName(given)
+  const parts = given.split("/")
+  if (parts.length != 3) throw new Error(`${KINDS[kind]} must be fully-qualified as <user>/<tap>/<name>.`, "USAGE")
+  return `${try tapName(`${parts[0]}/${parts[1]}`)}/${parts[2]}`
+}
+
+export function trust(settings: Settings, names: string[], kind: i64, asJson: bool): Answer throws {
+  const all = store(settings)
+  const kinds = kind >= 0 ? [kind] : [0, 1, 2, 3]
+  if (asJson) {
+    if (names.length > 0) throw new Error("`--json=v1` requires no named arguments.", "USAGE")
+    const out = Json.object()
+    for (const one of kinds) { const list = Json.list(); for (const name of all.textsAt(KEYS[one])) list.items.push(Json.of(name)); if (kind >= 0) return { out: `${pretty(list)}\n` }; out.set(PLURALS[one], list) }
+    return { out: `${pretty(out)}\n` }
+  }
+  if (names.length == 0) {
+    let out = "All official taps and commands are trusted.\n"
+    let has = false
+    for (const one of kinds) {
+      const there = all.textsAt(KEYS[one])
+      if (there.length == 0) continue
+      has = true
+      out += `Trusted ${PLURALS[one]}:\n${there.map(name => `  ${name}\n`).join("")}`
+    }
+    return { out: has ? out : `${out}No trusted taps, formulae, casks or commands.\n` }
+  }
+  let out = ""
+  for (const given of names) {
+    const own = try kindOf(settings, given, kind)
+    const name = try wholeName(given, own)
+    if (own == 0 && name.startsWith("homebrew/")) { out += `Official tap ${name} is always trusted.\n`; continue }
+    out += `${try change(settings, own, name, true) ? "Trusted" : "Already trusted"} ${KINDS[own]}: ${name}\n`
+  }
+  return { out }
+}
+
+export function untrust(settings: Settings, names: string[], kind: i64): Answer throws {
+  if (names.length == 0) {
+    const known = Trust.of(settings)
+    const lists: string[][] = [[], [], [], []]
+    for (const tap of taps(settings)) {
+      if (tap.name.startsWith("homebrew/") || known.taps.some(name => name == small(tap.name))) continue
+      lists[0].push(tap.name.clone())
+      for (const name of formulaNames(tap)) if (!known.covers(tap.name, name, false)) lists[1].push(`${tap.name}/${name}`)
+      for (const name of caskNames(tap)) if (!known.covers(tap.name, name, true)) lists[2].push(`${tap.name}/${name}`)
+    }
+    let out = ""
+    for (const one of kind >= 0 ? [kind] : [0, 1, 2, 3]) {
+      if (lists[one].length == 0) continue
+      lists[one].sort()
+      out += `Untrusted ${PLURALS[one]}:\n${lists[one].map(name => `  ${name}\n`).join("")}`
+    }
+    return { out: out == "" ? "No untrusted taps, formulae, casks or commands.\n" : out }
+  }
+  let out = ""
+  for (const given of names) {
+    const own = try kindOf(settings, given, kind)
+    const name = try wholeName(given, own)
+    if (own == 0 && name.startsWith("homebrew/")) { out += `Official tap ${name} is always trusted.\n`; continue }
+    let gone = try change(settings, own, name, false)
+    if (own == 0) for (const other of [1, 2, 3]) for (const entry of store(settings).textsAt(KEYS[other])) if (entry.startsWith(`${small(name)}/`) && (try change(settings, other, entry, false))) gone = true
+    out += `${gone ? "Untrusted" : "Not trusted"} ${KINDS[own]}: ${name}\n`
+  }
+  return { out }
+}
+
+/// Those of the names that are installed from a tap, with the tap. They are trusted because somebody has installed them.
+export function fromTaps(settings: Settings, names: string[], isCask: bool): string[] {
+  const found: string[] = []
+  for (const name of names) {
+    let tap = ""
+    if (isCask) tap = tapOf(caskReceipt(settings, name))
+    else for (const version of foldersIn(`${settings.cellar}/${name}`)) try { tap = tapOf(receipt(settings, name, version)) } catch (e) { }
+    if (tap != "" && !tap.startsWith("homebrew/")) found.push(`${tap}/${name}`)
+  }
+  return found
+}
+
+/// Trusts something for as long as nobody says otherwise. `kind` is `tap`, `formula` or `cask`.
+export function believe(settings: Settings, kind: string, name: string): bool throws { return try change(settings, KINDS.indexOf(kind) ?? 0, name, true) }
+
+/// What is trusted of a kind such as `taps` or `formulae`, in small letters.
+export function trusted(settings: Settings, kind: string): string[] { return store(settings).textsAt(KEYS[PLURALS.indexOf(kind) ?? 0]) }
+
+/// Ends the trust in what is no longer there. A tap that is trusted as a whole stays so.
+export function endTrust(settings: Settings, names: string[], isCask: bool) throws {
+  for (const name of names) {
+    const tap = folderOf(name)
+    if (exists(`${isCask ? settings.caskroom : settings.cellar}/${nameOf(name)}`) || Trust.of(settings).taps.some(one => one == small(tap))) continue
+    try change(settings, isCask ? 2 : 1, name, false)
+  }
+}
+
+/// What a command names in full is tapped and trusted by that, as with brew: nobody types it by mistake.
+export function invite(settings: Settings, names: string[], speaks: bool = true) throws {
+  for (const given of names) {
+    const parts = given.split("/")
+    if (parts.length != 3 || parts[0] == "homebrew") continue
+    const name = try tapName(`${parts[0]}/${parts[1]}`)
+    if (find(settings, name) == null) { const said = (try tap(settings, name, "", speaks)).errors; if (speaks) printError(said.trim()) }
+    const home = find(settings, name)
+    if (home == null) continue
+    const kind = fileOf(home, parts[2], false) != "" ? 1 : fileOf(home, parts[2], true) != "" ? 2 : -1
+    if (kind < 0) continue
+    if (try change(settings, kind, `${name}/${parts[2]}`, true) && speaks) printError(`==> Trusted ${KINDS[kind]} ${name}/${parts[2]}`)
+  }
+}

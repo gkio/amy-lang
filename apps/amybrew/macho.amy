@@ -3,7 +3,7 @@
 //! Brew rewrites the whole file and has `codesign` sign it again. The paths are all at the start of the file, and an ad-hoc
 //! signature is only a list with the SHA-256 of each page. So it is enough to write the start, and the sums of the pages that
 //! this changes. The size of the file does not matter then, and no other program has to run.
-import { Mapped, overwrite, run } from "./unix"
+import { Mapped, overwrite, run, shortenFile } from "./unix"
 import { putSha256 } from "./verify"
 import { refusal } from "./answer"
 
@@ -94,6 +94,8 @@ function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (
   let room = whole
   let gone = 0
   let signature = 0
+  // Where the commands about the signature and the last segment are in `next`.
+  let [noted, last] = [-1, -1]
   let at = 0
   for (let i = 0; i < count; i++) {
     if (at + 8 > size) throw refusal(`${path} is damaged`)
@@ -128,8 +130,13 @@ function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (
         at += length
         continue
       }
-    } else if (command == LC_SEGMENT) room = lowest(bytes, at, length, room)
-    else if (command == LC_SIGNATURE) signature = numberAt(bytes, at + 8)
+    } else if (command == LC_SEGMENT) {
+      room = lowest(bytes, at, length, room)
+      last = next.length
+    } else if (command == LC_SIGNATURE) {
+      signature = numberAt(bytes, at + 8)
+      noted = next.length
+    }
     for (let k = at; k < at + length; k++) next.push(bytes[k])
     at += length
   }
@@ -142,6 +149,14 @@ function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (
   while (next.length < size) next.push(0)
 
   const sums = signature == 0 ? null : signed(file, base, whole, signature)
+  // Some signatures have 18 KB of nothing behind them, room for one by a real person. Brew's new ones have not.
+  const spare = sums == null || base != 0 || whole != file.size || signature + numberAt(next, noted + 12) != whole ? 0 : whole - signature - sums.length
+  const holds = last < 0 ? 0 : numberAt(next, last + 48)
+  const cut = spare > 0 && holds > spare && numberAt(next, last + 40) + holds == whole
+  if (cut) {
+    putNumber(next, noted + 12, whole - signature - spare)
+    putNumber(next, last + 48, holds - spare)
+  }
   // Every page that the change touches, as a whole.
   const page = sums == null ? 4096 : sums.page
   const limit = sums == null ? whole : sums.limit
@@ -159,11 +174,12 @@ function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (
     try overwrite(path, sums.at, slots)
   }
   try overwrite(path, base, now)
+  if (cut) try shortenFile(path, whole - spare)
   return found
 }
 
-/// Where the sums of the pages are, how large a page is, and where the last one ends.
-struct Sums { at: i64, page: i64, limit: i64 }
+/// Where the sums of the pages are, how large a page is, where the last one ends, and how long the whole signature is.
+struct Sums { at: i64, page: i64, limit: i64, length: i64 }
 
 /// The sums in a signature that is nothing but them. `null` for any other kind, which only `codesign` can renew.
 function signed(file: Mapped, base: i64, whole: i64, place: i64): Sums | null {
@@ -184,7 +200,7 @@ function signed(file: Mapped, base: i64, whole: i64, place: i64): Sums | null {
     const adHoc = (bigAt(bytes, at + 12) & 2) != 0
     if (bigAt(bytes, at) != 0xfade0c02 || !adHoc || bytes[at + 36] != 32 || bytes[at + 37] != 2 || bytes[at + 39] < 12 || bytes[at + 39] > 16) return null
     if (bigAt(bytes, at + 44) != 0) return null
-    sums = { at: from + at + bigAt(bytes, at + 16), page: 1 << (bytes[at + 39] as i64), limit: bigAt(bytes, at + 32) }
+    sums = { at: from + at + bigAt(bytes, at + 16), page: 1 << (bytes[at + 39] as i64), limit: bigAt(bytes, at + 32), length: (bigAt(bytes, 4) + 15) / 16 * 16 }
   }
   if (sums != null && (sums.limit <= 0 || sums.limit > whole || sums.at < from || sums.at > base + whole)) return null
   return sums

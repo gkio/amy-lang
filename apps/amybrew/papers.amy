@@ -8,8 +8,8 @@ import { closureOf, formulaOf } from "./formula"
 import { needAsJson } from "./bottle"
 import { needsOfCask } from "./installed"
 import { caskReceipt, foldersIn } from "./cellar"
-import { brewVersion } from "./pour"
-import { propertiesOf } from "./mac"
+import { brewVersion } from "./taps"
+import { propertiesOf, thisMac } from "./mac"
 import { Kind, entryAt, folderOf, isFolder, linkTarget, systemCount, systemValue } from "./unix"
 
 /// What was asked for, and when it was done. `adopted` says that an app was there before.
@@ -19,17 +19,18 @@ export struct Coming { asked: bool, time: i64, adopted: bool = false }
 export function receiptOf(settings: Settings, packages: Packages, version: string, entry: Json, list: Json, things: Thing[], coming: Coming): Json throws {
   const paper = Json.object()
   paper.set("homebrew_version", Json.of(brewVersion(settings)))
-  paper.set("loaded_from_api", Json.bool(true))
-  paper.set("loaded_from_internal_api", Json.bool(true))
+  const isOwn = !entry.has("tap")
+  paper.set("loaded_from_api", Json.bool(isOwn))
+  paper.set("loaded_from_internal_api", Json.bool(isOwn))
   paper.set("uninstall_flight_blocks", Json.bool(false))
   paper.set("installed_on_request", Json.bool(coming.asked))
   paper.set("time", Json.number(coming.time))
   paper.set("runtime_dependencies", try needsOf(settings, packages, entry))
   const source = Json.object()
-  source.set("tap", Json.of("homebrew/cask"))
-  source.set("tap_git_head", Json.of(packages.caskHead()))
+  source.set("tap", Json.of(isOwn ? "homebrew/cask" : entry.textAt("tap")))
+  source.set("tap_git_head", Json.of(isOwn ? packages.caskHead() : entry.textAt("tap_git_head")))
   source.set("version", Json.of(version))
-  source.set("path", Json.of(packagesPath(settings)))
+  source.set("path", Json.of(isOwn ? packagesPath(settings) : entry.textAt("file")))
   const apps: string[] = []
   for (const thing of things) if (thing.word == "app") apps.push(thing.target.clone())
   if (entry.isTrue("auto_updates") && apps.length == 1 && version != "latest" && !coming.adopted) {
@@ -116,35 +117,3 @@ export function sourceOf(settings: Settings, token: string, version: string): st
 export function placesOfInstalled(settings: Settings, token: string): Json | null {
   try { return parseJson(readFile(`${settings.caskroom}/${token}/.metadata/config.json`)) } catch (e) { return null }
 }
-
-const TOOLS = "/Library/Developer/CommandLineTools"
-
-/// What brew notes about the Mac.
-function thisMac(settings: Settings): Json throws {
-  const families = [0x1b588bb3, 0x573b5eec, 0xda33d83d, 0xfa33415e, 0x5f4dea93, 0x72015832, 0x6f5129ac, 0x17d5b93a, 0x1d5a87e8, 0xf76c5b1a]
-  const names = [
-    "firestorm_icestorm", "firestorm_icestorm", "blizzard_avalanche", "ibiza", "lobos", "palma", "donan", "brava", "hidra", "sotra",
-  ]
-  const family = families.indexOf(systemCount("hw.cpufamily"))
-  const mac = Json.object()
-  mac.set("os", Json.of("Macintosh"))
-  // Without the last number: 27 for 27.0, and 15.8 for 15.8.1.
-  const numbers = systemValue("kern.osproductversion").split(".")
-  if (numbers.length > 1) numbers.pop()
-  mac.set("os_version", Json.of(`macOS ${numbers.join(".")}`))
-  mac.set("cpu_family", Json.of(family == null ? "dunno" : `arm_${names[family]}`))
-  let developer = linkTarget("/var/db/xcode_select_link") ?? ""
-  if (developer == "" || developer == TOOLS || !isFolder(developer)) developer = "/Applications/Xcode.app/Contents/Developer"
-  const xcode = propertiesOf(`${folderOf(developer)}/version.plist`, ["CFBundleShortVersionString"])[0]
-  mac.set("xcode", xcode == "" ? Json.nothing() : Json.of(xcode))
-  let tools = ""
-  if (entryAt(`${TOOLS}/usr/bin/clang`).kind != Kind.None) {
-    for (const folder of ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]) {
-      if (tools == "") tools = propertiesOf(`${folder}/com.apple.pkg.CLTools_Executables.plist`, ["PackageVersion"])[0]
-    }
-  }
-  mac.set("clt", tools == "" ? Json.nothing() : Json.of(tools))
-  mac.set("preferred_perl", Json.of(settings.system >= 14 ? "5.34" : "5.30"))
-  return mac
-}
-

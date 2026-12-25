@@ -4,6 +4,38 @@ import { small } from "./spelling"
 extern function regcomp(to: Ptr<u8>, pattern: Ptr<u8>, flags: i32): i32
 extern function regexec(pattern: Ptr<u8>, text: Ptr<u8>, count: u64, found: Ptr<u8>, flags: i32): i32
 
+/// A regular expression that also says what its groups found.
+export struct Expression {
+  made: u64[4]
+
+  static of(source: string): Expression throws {
+    // Ruby has names of its own for the start and the end.
+    const text = `${source.replaceAll("\\A", "^").replaceAll("\\Z", "$").replaceAll("\\z", "$").replaceAll("{,", "{0,").replaceAll("\\/", "/")}\0`
+    let made: u64[4]
+    unsafe { if (regcomp(__address(made[0]) as Ptr<u8>, __address(text.bytes()[0]), 0o401) != 0) throw new Error(`/${source}/ is not understood here`, "RUBY") }
+    return { made }
+  }
+
+  /// The place where it fits first and that of each group, as pairs of where they start and end, or an empty list.
+  places(text: string): i64[] {
+    const whole = `${text}\0`
+    let found: i64[20]
+    for (let i = 0; i < 20; i++) found[i] = -1
+    unsafe { if (regexec(__address(this.made[0]) as Ptr<u8>, __address(whole.bytes()[0]), 10, __address(found[0]) as Ptr<u8>, 0) != 0) return [] }
+    const all: i64[] = []
+    for (let i = 0; i < 20; i++) all.push(found[i])
+    return all
+  }
+
+  /// All that fits and each group, or an empty list.
+  groups(text: string): string[] {
+    const places = this.places(text)
+    const all: string[] = []
+    for (let i = 0; i + 1 < places.length; i += 2) all.push(places[i] < 0 ? "" : text.slice(places[i], places[i + 1]))
+    return all
+  }
+}
+
 /// What somebody looks for. Of a text only what `simple` keeps counts. Between two slashes, it is an expression.
 export struct Pattern {
   text: string

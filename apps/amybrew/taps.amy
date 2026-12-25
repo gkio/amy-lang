@@ -4,7 +4,7 @@ import { readFile, readFolder, exists } from "fs"
 import { foldersIn } from "./cellar"
 import { Json, parseJson } from "./json"
 import { small } from "./spelling"
-import { linkTarget, nameOf } from "./unix"
+import { environment, linkTarget, nameOf, readFirstLine } from "./unix"
 
 export struct Tap { name: string, path: string }
 
@@ -39,6 +39,57 @@ export function aliasNames(tap: Tap): string[] {
   return names
 }
 
+/// The file of a formula or cask, or "".
+export function fileOf(tap: Tap, name: string, isCask: bool): string {
+  if (isCask) return searched(`${tap.path}/Casks`, `${name}.rb`, true)
+  for (const folder of ["Formula", "HomebrewFormula"]) if (exists(`${tap.path}/${folder}`)) return searched(`${tap.path}/${folder}`, `${name}.rb`, true)
+  return searched(tap.path, `${name}.rb`, false)
+}
+
+function searched(folder: string, file: string, deep: bool): string {
+  if (exists(`${folder}/${file}`)) return `${folder}/${file}`
+  if (deep) try {
+    for (const entry of readFolder(folder)) if (entry.isFolder) {
+      const found = searched(`${folder}/${entry.name}`, file, true)
+      if (found != "") return found
+    }
+  } catch (e) { }
+  return ""
+}
+
+/// What a file says in a line such as `desc "Does something"`, or "". Nothing in it is run.
+export function wordIn(path: string, word: string): string {
+  try { for (const line of readFile(path).split("\n")) if (line.trim().startsWith(`${word} "`)) return line.trim().slice(word.length + 2, line.trim().length - 1) } catch (e) { }
+  return ""
+}
+
+/// The name with the tap, if it is not Homebrew's own.
+export function fullName(entry: Json, name: string): string { return entry.has("tap") ? `${entry.textAt("tap")}/${name}` : name.clone() }
+
+/// Where a tap was cloned from, or "".
+export function remoteOf(tap: Tap): string {
+  try {
+    let inOrigin = false
+    for (const raw of readFile(`${tap.path}/.git/config`).split("\n")) {
+      const line = raw.trim()
+      if (line.startsWith("[")) inOrigin = line == "[remote \"origin\"]"
+      else if (inOrigin && line.startsWith("url = ")) return line.slice(6, line.length)
+    }
+  } catch (e) { }
+  return ""
+}
+
+/// The commit that a tap is at, or "".
+export function headOf(tap: Tap): string {
+  const head = readFirstLine(`${tap.path}/.git/HEAD`)
+  if (!head.startsWith("ref: ")) return head
+  const name = head.slice(5, head.length)
+  const loose = readFirstLine(`${tap.path}/.git/${name}`)
+  if (loose != "") return loose
+  try { for (const line of readFile(`${tap.path}/.git/packed-refs`).split("\n")) if (line.endsWith(` ${name}`)) return line.slice(0, line.indexOf(" ") ?? 0) } catch (e) { }
+  return ""
+}
+
 /// What the user trusts, as `brew trust` notes it: whole taps, or single things in them.
 export struct Trust {
   taps: string[] = []
@@ -53,6 +104,7 @@ export struct Trust {
   }
 
   covers(tap: string, name: string, isCask: bool): bool {
+    if (tap.startsWith("homebrew/")) return true
     const whole = small(`${tap}/${name}`)
     return this.taps.some(other => other == small(tap)) || (isCask ? this.casks : this.formulae).some(other => other == whole)
   }
@@ -62,11 +114,6 @@ export struct Trust {
 export function aliasTarget(tap: Tap, alias: string): string {
   const file = nameOf(linkTarget(`${tap.path}/Aliases/${alias}`) ?? "")
   return file.endsWith(".rb") ? file.slice(0, file.length - 3) : alias
-}
-
-/// Whether a tap says that some names have become others.
-export function changesNames(tap: Tap): bool {
-  return ["formula_renames", "cask_renames", "tap_migrations"].some(name => exists(`${tap.path}/${name}.json`))
 }
 
 function rubyFiles(folder: string, deep: bool): string[] {
@@ -79,4 +126,22 @@ function rubyFiles(folder: string, deep: bool): string[] {
     }
   } catch (e) { }
   return names
+}
+
+/// Such as 7.0.22-30-g56fb96c, from where brew keeps it. Without brew it is the one whose rules AmyBrew follows.
+export function brewVersion(settings: Settings): string {
+  const commit = headOf({ name: "", path: settings.repository })
+  const version = commit == "" ? "" : readFirstLine(`${settings.repository}/.git/describe-cache/${commit}`)
+  return version == "" ? "7.0.22" : version
+}
+
+/// Whether a file of a tap may be read, which can mean to run it.
+export function isTrusted(trust: Trust, tap: string, name: string, isCask: bool): bool {
+  const free = environment("HOMEBREW_NO_REQUIRE_TAP_TRUST") ?? ""
+  return free != "" && free != "0" && free != "false" || trust.covers(tap, name, isCask)
+}
+
+export function notTrusted(tap: string, name: string, isCask: bool): Error {
+  const kind = isCask ? "cask" : "formula"
+  return new Error(`Refusing to load ${kind} ${tap}/${name} from untrusted tap ${tap}.\nRun \`amybrew trust --${kind} ${tap}/${name}\` or \`amybrew trust ${tap}\` to trust it.`, "TRUST")
 }

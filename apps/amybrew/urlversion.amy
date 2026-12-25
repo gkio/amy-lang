@@ -1,0 +1,69 @@
+//! The version that a download has in its address, for formulae that do not say it. These are the patterns of brew, in its order.
+import { Expression } from "./pattern"
+import { nameOf, folderOf } from "./unix"
+
+const DOTS = "[0-9]+(?:\\.[0-9]+)+"
+const MAYBE = "[0-9]+(?:\\.[0-9]+)*"
+const PATCH = "[0-9]+(?:\\.[0-9]+){1,2}"
+const CONTENT = "[._-](?:[Bb]in|[Dd]ist|[Ss]table|[Ss]rc|[Ss]ources?|[Ff]inal|[Ff]ull|FULL)"
+const EARLY = "[._-]?(?:[aA]lpha|[bB]eta|[pP]re|[rR][cC])\\.?[0-9]{0,2}"
+
+/// `url` patterns look at the whole address, and the others at the name of the file without its ending.
+struct Rule { url: bool, pattern: string }
+
+function rules(): Rule[] {
+  return [
+    { url: false, pattern: "(?:^|[._-]?)v?([0-9]{4}-[0-9]{2}-[0-9]{2})" },
+    { url: true, pattern: "github\\.com/.+/(?:zip|tar)ball/(?:v|[A-Za-z0-9_]+-)?((?:[0-9]+[._-])+[0-9]*)$" },
+    { url: true, pattern: `github\\.com/.+/releases/download/(?:[rvV]_?)?(${DOTS})/` },
+    { url: true, pattern: "[_-]([Rr][0-9]+[AaBb][0-9]*(?:-[0-9]+)?)" },
+    { url: false, pattern: "((?:[0-9]+_)+[0-9]+)$" },
+    { url: false, pattern: `[_-](${DOTS}-(?:p|P|rc|RC)?[0-9]+)(?:${CONTENT})?$` },
+    { url: false, pattern: `^v?(${DOTS}(?:-${MAYBE})+)` },
+    { url: true, pattern: `[-v](${MAYBE})$` },
+    { url: false, pattern: "-([0-9]+-[0-9]+)" },
+    { url: false, pattern: `-(${MAYBE})$` },
+    { url: false, pattern: `-(${MAYBE}(?:.post[0-9]+)?)$` },
+    { url: false, pattern: `-(${MAYBE}(?:[abc]|rc|RC)[0-9]*)$` },
+    { url: false, pattern: `-(${MAYBE}-(?:alpha|beta|rc)[0-9]*)$` },
+    { url: false, pattern: `-(${PATCH})-w(?:in)?(?:32|64)$` },
+    { url: false, pattern: `\\.(${PATCH})\\+opam$` },
+    { url: false, pattern: `[_-](${PATCH}(?:-[0-9]+)?)[._-](?:i[36]86|x86|x64(?:[_-](?:32|64))?)$` },
+    { url: false, pattern: `[-.vV]?(${DOTS}${EARLY})` },
+    { url: false, pattern: `(${MAYBE})$` },
+    { url: false, pattern: `[-vV](${DOTS}[abc]?)${CONTENT}$` },
+    { url: false, pattern: `-(${DOTS})-` },
+    { url: false, pattern: `_(${MAYBE}[abc]?)\\.orig$` },
+    { url: false, pattern: "-v?([0-9][^-]+)" },
+    { url: false, pattern: "_v?([0-9][^_]+)" },
+    { url: true, pattern: "/(?:[rvV]_?)?([0-9]+\\.[0-9]+(?:\\.[0-9]+){0,2})" },
+    { url: false, pattern: "\\.v([0-9]+[a-z]?)" },
+    { url: true, pattern: `[-.vV]?(${DOTS}(?:${EARLY})?)` },
+  ]
+}
+
+/// The version in an address or a tag, or "" if there is none.
+export function versionIn(address: string): string throws {
+  const stem = try stemOf(address)
+  const all = rules()
+  for (let i = 0; i < all.length; i++) {
+    const found = (try Expression.of(all[i].pattern)).groups(all[i].url ? address : stem)
+    if (found.length > 1 && found[1] != "") return i == 4 ? found[1].replaceAll("_", ".") : found[1].clone()
+  }
+  return ""
+}
+
+function stemOf(address: string): string throws {
+  if ((address.includes("sourceforge.net/") || address.includes("sf.net/")) && address.endsWith("/download")) return without(nameOf(folderOf(address)))
+  const name = nameOf(address)
+  // Something like foo-1.2.3 has no ending.
+  return (try Expression.of("\\.[^a-zA-Z]+$")).groups(address).length > 0 ? name.clone() : without(name)
+}
+
+function without(name: string): string {
+  let at = name.length - 1
+  while (at > 0 && name[at] != ".") at -= 1
+  if (at <= 0) return name
+  const rest = name.slice(0, at)
+  return ["tar", "cpio", "pax"].some(kind => rest.endsWith(`.${kind}`)) ? rest.slice(0, rest.length - (rest.endsWith(".cpio") ? 5 : 4)) : rest.clone()
+}

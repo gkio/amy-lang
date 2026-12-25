@@ -4,7 +4,7 @@ import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Json } from "./json"
 import { compareVersions } from "./version"
-import { caskReceipt, caskVersion, foldersIn, isCaskFromCore } from "./cellar"
+import { caskReceipt, caskVersion, foldersIn, isCaskKnown } from "./cellar"
 import { isDisabled } from "./state"
 import { thingsOf } from "./parts"
 import { partsOfInstalled, placesOfInstalled, sourceOf } from "./papers"
@@ -21,7 +21,7 @@ export function outdatedCasks(settings: Settings, packages: Packages, greedy: bo
   for (const token of foldersIn(settings.caskroom)) {
     const here = caskVersion(settings, token)
     const about = packages.aboutCask(token)
-    if (here == "" || about == null || isDisabled(about, day) || !isCaskFromCore(settings, token)) continue
+    if (here == "" || about == null || isDisabled(about, day) || !isCaskKnown(settings, packages, token)) continue
     const entry = try packages.cask(token)
     if (entry == null || !isOld(settings, token, here, entry, greedy)) continue
     found.push({ name: token.clone(), versions: [here], newest: entry.textAt("version"), pinned: isPinned(settings, token), isCask: true })

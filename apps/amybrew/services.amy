@@ -10,7 +10,7 @@ import { Json, Type, copyOf, pretty } from "./json"
 import { Answer, arrow } from "./answer"
 import { Look, Row, Tone, counted } from "./look"
 import { Service, serviceOf } from "./service"
-import { foldersIn, isFromCore } from "./cellar"
+import { foldersIn, isKnown } from "./cellar"
 import { formulaOf, nameOfFormula } from "./formula"
 import { thereOf } from "./plan"
 import { propertiesOf } from "./mac"
@@ -38,7 +38,7 @@ function unitOf(settings: Settings, packages: Packages, name: string): Unit | nu
   const opt = `${settings.prefix}/opt/${name}`
   const keg = used == "" ? "" : isFolder(opt) ? opt : `${settings.cellar}/${name}/${used}`
   let about: Service | null = null
-  if (packages.hasFormula(name) && (used == "" || isFromCore(settings, name))) {
+  if (packages.hasFormula(name) && (used == "" || isKnown(settings, packages, name))) {
     const formula = try formulaOf(packages, name)
     about = try serviceOf(settings, name, formula.entry)
     if (about == null) return null

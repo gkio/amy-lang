@@ -11,7 +11,7 @@ import { Order, Wishes } from "./order"
 import { inColumns } from "./view"
 import { carryOut } from "./pour"
 import { comparePackages, compareVersions } from "./version"
-import { caskVersion, foldersIn, isCaskFromCore, isFromCore, receipt } from "./cellar"
+import { caskVersion, foldersIn, isKnown, receipt } from "./cellar"
 import { Old, outdatedCasks } from "./aging"
 import { How, noteRenewed, renewCasks } from "./cask"
 import { propertiesOf } from "./mac"
@@ -25,7 +25,7 @@ export function outdatedFormulae(settings: Settings, packages: Packages, mut for
   const found: Old[] = []
   for (const name of foldersIn(settings.cellar)) {
     if (name.startsWith(".") || isLink(`${settings.cellar}/${name}`)) continue
-    if (!packages.hasFormula(name) || !isFromCore(settings, name)) { foreign.push(name.clone()); continue }
+    if (!packages.hasFormula(name) || !isKnown(settings, packages, name)) { foreign.push(name.clone()); continue }
     const old = try oldOf(settings, packages, name)
     if (old != null) found.push({ name: old.name.clone(), versions: old.versions.map(version => version), newest: old.newest.clone(), pinned: old.pinned })
   }
@@ -66,7 +66,7 @@ export function upgrade(settings: Settings, packages: Packages, names: string[],
       first.status = 1
       continue
     }
-    if (!isFromCore(settings, name)) throw refusal(`${name} is from another tap`)
+    if (!isKnown(settings, packages, name)) throw refusal(`${name} is from another tap`)
     if ((try oldOf(settings, packages, name)) == null) first.errors += `Warning: ${name} ${there.used != "" ? there.used : there.versions[0]} already installed\n`
     else if (there.pinned) pinned.push(name)
     else wanted.push(name)
@@ -134,7 +134,7 @@ export function addDependents(settings: Settings, packages: Packages, mut order:
   for (const job of order.jobs) if (job.owner == job.bottle.formula.name && job.old != "" && !job.owner.includes("@")) changed.push(job.owner.clone())
   if (changed.length == 0) return
   for (const name of foldersIn(settings.cellar)) {
-    if (name.startsWith(".") || order.jobs.some(job => job.bottle.formula.name == name) || !packages.hasFormula(name) || !isFromCore(settings, name)) continue
+    if (name.startsWith(".") || order.jobs.some(job => job.bottle.formula.name == name) || !packages.hasFormula(name) || !isKnown(settings, packages, name)) continue
     const there = thereOf(settings, name)
     if (there.pinned || !needsOne(settings, name, there.used, changed)) continue
     if ((try oldOf(settings, packages, name)) == null) continue
