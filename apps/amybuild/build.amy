@@ -7,7 +7,8 @@ import { shrinkStyle } from "./css"
 import { Type } from "./graph"
 import { Form } from "./link"
 import { Spot, mapOf } from "./maps"
-import { Project, environment, find, isFolder, makeFolder, openProject } from "./project"
+import { EnvPlan, environment } from "./env"
+import { Project, find, isFolder, makeFolder, openProject } from "./project"
 import { readJs } from "./read"
 import { realOf } from "./resolve"
 import { Part, scanPage } from "./scan"
@@ -17,7 +18,7 @@ import { addressOf, sheetOf } from "./style"
 import { isExternal, joinPath } from "./url"
 
 /// `pages` are files below `folder`, and `base` is where the result will stand on its server.
-export struct Plan { folder: string = ".", pages: string[], base: string = "/", minify: bool = true, maps: bool = false }
+export struct Plan { folder: string = ".", pages: string[], base: string = "/", minify: bool = true, maps: bool = false, env: EnvPlan = {} }
 
 /// A file of the result, below its folder.
 /// `named` says that the name has a hash of the whole content in it.
@@ -145,9 +146,9 @@ export function build(plan: Plan): Built throws {
   const root = realOf(plan.folder)
   if (root == null) throw new Error(`${plan.folder} is not a folder`)
   const base = plan.base.endsWith("/") ? plan.base.clone() : `${plan.base}/`
-  const known: Known | null = { env: environment(root, "production", base), minify: plan.minify, maps: plan.maps }
+  const known: Known | null = { env: environment(plan.env, root, false, base), minify: plan.minify, maps: plan.maps }
   let builder: Builder = {
-    project: try openProject(plan.folder, { env: environment(root, "production", base), minify: plan.minify, maps: plan.maps }), base, minify: plan.minify, assets: new Map(),
+    project: try openProject(plan.folder, {}, { env: environment(plan.env, root, false, base), minify: plan.minify, maps: plan.maps }), base, minify: plan.minify, assets: new Map(),
   }
   let pages: i64[] = []
   for (const page of plan.pages) {

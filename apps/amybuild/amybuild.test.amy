@@ -1,3 +1,4 @@
+import { settings } from "./env"
 import { FileInfo, remove, writeFile } from "fs"
 import { test } from "test"
 import { scopeStyle } from "./css"
@@ -262,6 +263,16 @@ test("the name of a chunk changes with all that it leads to", t => {
   t.is(name("1").length, markOf(0, false).length)
   t.ok(name("1") != name("2"))
   t.is(name("1"), name("1"))
+})
+
+test("settings are read as Vite reads them", t => {
+  const outside = new Map<string, string>()
+  outside.set("MY_HOST", "outside")
+  const files = [
+    "# no\nexport MY_A = one two # no\nMY_B=\"a#b\\nc\nd\"\nSECRET=x\nMY_HOST=file\nMY_ESCAPED=\\$MY_A",
+    "MY_C=${MY_A}/$MY_HOST/${NOBODY:-other}\r\nMY_A='later'",
+  ]
+  t.is(JSON.stringify(settings(files, outside, ["MY_"])), `{"MY_A":"later","MY_B":"a#b\\nc\\nd","MY_HOST":"outside","MY_ESCAPED":"$MY_A","MY_C":"later/outside/other"}`)
 })
 
 test("a file with nothing in it is a module", t => {

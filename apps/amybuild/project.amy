@@ -4,6 +4,7 @@ import { Channel, Sender } from "channels"
 import { FileInfo, FileWatcher, fileInfo, openFile, readFile, readFolder, remove, watchFiles } from "fs"
 import { Group } from "tasks"
 import { client } from "./client"
+import { EnvPlan, environment } from "./env"
 import { Graph, Change, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
 import { allFrom, bundleOf, mapOf } from "./page"
@@ -75,6 +76,7 @@ export struct Project {
   graph: Graph
   /// For a production build: what is the same in each run of the program.
   known: Known | null = null
+  env: EnvPlan = {}
   units: Unit[] = []
   states: State[] = []
   /// Mistakes in files, and names that lead nowhere.
@@ -745,7 +747,7 @@ export struct Project {
   // ---- what a browser gets ----
 
   /// The start of every script for a page, in one line more than `client` has.
-  head(): string { return `const __at="${this.at()}",__env=${objectOf(environment(this.root, "development", "/"))};${client}` }
+  head(): string { return `const __at="${this.at()}",__env=${objectOf(environment(this.env, this.root, true, "/"))};${client}` }
 
   mut bundle(id: i64): string {
     const { text, ids } = bundleOf(this.units, id, this.head(), `${PAGE}${urlOf(this.units[id].path, 0)}.js.map`)
@@ -778,31 +780,6 @@ function objectOf(values: Map<string, string>): string {
   let out = ""
   for (const [name, value] of values) out += `${out == "" ? "" : ","}${JSON.stringify(name)}:${value}`
   return `{${out}}`
-}
-
-/// `import.meta.env`, with JavaScript as values: the mode, and what the `.env` files say about names that start with `VITE_`.
-/// All others are secrets.
-export function environment(root: string, mode: string, base: string): Map<string, string> {
-  const values = new Map<string, string>()
-  const isDevelopment = mode == "development"
-  values.set("BASE_URL", JSON.stringify(base))
-  values.set("MODE", JSON.stringify(mode))
-  values.set("DEV", isDevelopment ? "true" : "false")
-  values.set("PROD", isDevelopment ? "false" : "true")
-  values.set("SSR", "false")
-  for (const name of [".env", ".env.local", `.env.${mode}`, `.env.${mode}.local`]) {
-    let text = ""
-    if (!readInto(`${root}/${name}`, mut text)) continue
-    for (const whole of text.split("\n")) {
-      const line = whole.trim()
-      const at = line.indexOf("=")
-      if (at == null || !line.startsWith("VITE_")) continue
-      const value = line.slice(at + 1, line.length).trim()
-      const quote = value.length > 1 && (value[0] == "\"" || value[0] == "'") ? value.indexOf(value.slice(0, 1), 1) : null
-      values.set(line.slice(0, at).trim().clone(), JSON.stringify(quote != null ? value.slice(1, quote) : value.slice(0, value.indexOf(" #") ?? value.length).trim()))
-    }
-  }
-  return values
 }
 
 /// The answer for a page. It needs only that file, so a browser gets it while all others are still being read. `null` if the
@@ -848,12 +825,12 @@ export function find(root: string, path: string): string | null {
 }
 
 /// A project of the files below `folder`, which has to exist.
-export function openProject(folder: string, own known: Known | null = null): Project throws {
+export function openProject(folder: string, own env: EnvPlan, own known: Known | null = null): Project throws {
   const root = realOf(folder)
   if (root == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
   const mode = known == null ? "development" : "production"
   return {
-    root, known, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
+    root, known, env, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
     watches: new Map(), folders: new Map(), resolver: newResolver(mode),
   }
 }
