@@ -1,6 +1,7 @@
 //! Which file an import means: by its ending, `paths` of `tsconfig.json`, and packages of npm with their `exports`. Works with
 //! whole paths. Asks for each folder once and remembers what is in it, until somebody calls `forget`.
 
+import { namesOf } from "../sass/names"
 import { fileInfo, readFile, readFolder } from "fs"
 import { unescaped } from "../jsparse/characters"
 import { parse } from "../jsparse/parse"
@@ -107,6 +108,22 @@ export struct Resolver {
     if (NODE.includes(plain.slice(0, plain.indexOf("/") ?? plain.length))) return EMPTY
     // In style sheets, `a.css` is a neighbour if there is no such package.
     return way == Way.Style ? this.file(joined(folder, spec), way) : null
+  }
+
+  /// The style sheet that `@use` and the like mean in `file`: a neighbour, one that `paths` names, or one of a package.
+  mut sheet(file: string, spec: string): string | null {
+    const folder = folderOf(file)
+    const names = namesOf(spec.startsWith("~") ? spec.slice(1, spec.length) : spec)
+    for (const name of names) {
+      const path = joined(folder, name)
+      if (this.isFile(path)) return path
+    }
+    if (spec.startsWith(".") || spec.startsWith("/")) return null
+    for (const name of names) {
+      const found = this.aliased(folder, name, Way.Style) ?? this.packaged(folder, name, Way.Style)
+      if (found != null) return found
+    }
+    return null
   }
 
   // ---- files ----

@@ -143,6 +143,7 @@ writing, and 7 or 4 builds. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10. `node benchma
 | `paths`, `baseUrl`, `target`, `jsxImportSource`, `useDefineForClassFields`, `extends` of the closest `tsconfig.json` | ✓ | ✓ |
 | Packages: `exports`, `imports`, `browser`, `module`, `main`, links of a workspace, and `require` | ✓ | ✓ |
 | `import "./a.css"`, `@import`, and `url()` in style sheets | ✓ | ✓ |
+| Sass, `a.scss` and `a.module.scss`, with [what is used most](../sass#what-it-knows) of it | ✓ | ✓ |
 | CSS modules, `a.module.css`, with `composes`, `:global` and `:local` | ✓ | ✓ |
 | `import logo from "./logo.svg"`, `import data from "./a.json"`, `?url`, `?raw` | ✓ | ✓ |
 | `import.meta.glob("./pages/**/*.{ts,tsx}", { eager, import, query })` | ✓ | ✓ |
@@ -158,7 +159,8 @@ Types are only removed, never checked: that is what `tsc --noEmit` is for. What 
 
 ## What is missing
 
-- **Style sheets:** Sass and Less, PostCSS and Tailwind, `@value` in CSS modules.
+- **Style sheets:** `@extend` and functions for colors in Sass, Less, PostCSS and Tailwind, `@value` in CSS modules. A `url()` in a file that others
+  `@use` is looked for beside the sheet that uses it.
 - **Scripts:** `?inline`, workers (`?worker`), `new URL("./a.png", import.meta.url)`, `emitDecoratorMetadata`, `namespace A.B`.
 - **Frameworks:** Vue and Svelte files. There are no plugins.
 - **Pages:** `%VITE_NAME%` in the HTML.
@@ -204,6 +206,7 @@ which statements nobody needs, and the most used names get the shortest letters.
 | `pack.amy` | the texts of the last run in one file |
 | `resolve.amy`, `glob.amy` | which file an import means, and which files a pattern |
 | `env.amy` | the settings for `import.meta.env`: which files, which one wins, and what a page may see |
+| [`apps/sass`](../sass) | Sass. What `@use` names is a module like any other: read once, watched, and all sheets are compiled at the same time |
 | `project.amy`, `read.amy` | the files: reads them all at once, and knows what has changed |
 | **`dev`** | |
 | `page.amy`, `link.amy`, `scope.amy` | the one script of a page: makes a function of each module, and finds circles |

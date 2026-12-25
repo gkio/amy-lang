@@ -75,6 +75,16 @@ Ten causes explain nearly all findings. Look for them first.
 
 Each says why, what was decided, what was not taken, and what it costs. The pull request has all measurements.
 
+### Sass is compiled without a tree of the result ([#45](https://github.com/gkio/amy-lang/issues/45))
+
+- **Why:** compilers for Sass run a sheet into a tree of CSS and print that, since `@media` and nested rules move out of the rule around them. That is one object for each rule and property.
+- **Decision:** the result only needs to know which blocks are open. Each property asks for its place, and the difference to what is open is closed and opened. Values without Sass in them, nearly all,
+  are found while parsing and copied as text. A file that many sheets share is parsed once and only read afterwards.
+- **Not taken:** `@extend`, which changes rules that were written before and would need the tree. It is an error.
+- **Cost:** nested queries are not joined into one, which browsers read just as well.
+- **Numbers:** 550 sheets on one thread, with reading them: 14 ms, grass (Rust) 60, native Dart Sass 262. Without reading 3.2 ms, so that is where any further gain would be.
+- **No gain in time:** exact room for the list of nodes. It saved 5 % of the allocated bytes.
+
 ### Equal parts of a key do not cancel each other out ([#81](https://github.com/gkio/amy-lang/pull/81))
 
 - **Why:** the hash of a key `[i, i]` was `mix(hash ^ next, ...)`, a product with 0 for equal parts. All such keys had one place in the map. Who can choose the keys of a server could use

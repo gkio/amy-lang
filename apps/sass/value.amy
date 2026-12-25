@@ -1,0 +1,444 @@
+//! Values of Sass: what they are, what operators and functions make of them, and how they look in CSS. Pure.
+//!
+//! A function that can fail puts the reason into `problem`, and what it returns then means nothing.
+import { floor, round, ceil, abs } from "math"
+import { BRACKETS, COMMA, SLASH } from "./sheet"
+import { isDigit, numberEnd } from "./parse"
+
+export enum Type { Null, True, False, Number, Text, Quoted, List, Map }
+
+export struct Value {
+  type: Type
+  number: f64 = 0
+  /// The text, or the unit of a number.
+  text: string = ""
+  /// Of a map, each key is followed by its value.
+  items: Value[] = []
+  /// COMMA SLASH BRACKETS
+  flags: u8 = 0
+}
+
+export function nothing(): Value { return { type: Type.Null } }
+export function truth(is: bool): Value { return { type: is ? Type.True : Type.False } }
+export function numeric(number: f64, unit: string = ""): Value { return { type: Type.Number, number, text: unit.clone() } }
+export function word(own text: string): Value { return { type: Type.Text, text } }
+
+export function copy(value: Value): Value {
+  return { type: value.type, number: value.number, text: value.text.clone(), items: value.items.map(x => copy(x)), flags: value.flags }
+}
+
+export function isTrue(value: Value): bool { return value.type != Type.Null && value.type != Type.False }
+
+/// Nothing of it would be seen.
+export function isBlank(value: Value): bool {
+  return value.type == Type.Null || value.type == Type.Text && value.text == "" || value.type == Type.List && (value.flags & BRACKETS) == 0 && value.items.every(x => isBlank(x))
+}
+
+/// A number as it is written in a style sheet.
+export function numberOf(text: string): Value {
+  const end = numberEnd(text, 0)
+  let digits = text.slice(text[0] == "+" ? 1 : 0, end)
+  const number = parseFloat(digits) ?? parseFloat(digits.replaceAll(".", "0.")) ?? 0.0
+  return numeric(number, text.slice(end, text.length))
+}
+
+/// A text without Sass in it as a value: a word, a number, or a list if there are spaces or commas outside of parentheses.
+export function valueIn(text: string): Value {
+  if (text == "null" || text == "") return nothing()
+  if (text == "true" || text == "false") return truth(text == "true")
+  let depth = 0
+  let hasComma = false
+  let hasSpace = false
+  let hasSlash = false
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i]
+    if (byte == "(") depth++
+    if (byte == ")") depth--
+    if (byte == "\"" || byte == "'") i = quoteEnd(text, i)
+    else if (depth == 0 && byte == ",") hasComma = true
+    else if (depth == 0 && byte <= " ") hasSpace = true
+    else if (depth == 0 && byte == "/") hasSlash = true
+  }
+  if (hasComma || hasSpace && !hasSlash) {
+    const items: Value[] = []
+    let from = 0
+    depth = 0
+    for (let i = 0; i <= text.length; i++) {
+      const byte = i < text.length ? text[i] : 0
+      if (byte == "(") depth++
+      if (byte == ")") depth--
+      if (byte == "\"" || byte == "'") { i = quoteEnd(text, i); continue }
+      if (i < text.length && (depth > 0 || (hasComma ? byte != "," : byte > " "))) continue
+      const part = text.slice(from < i ? from : i, i).trim()
+      if (part != "") items.push(valueIn(part))
+      from = i + 1
+    }
+    return { type: Type.List, items, flags: hasComma ? COMMA : 0 }
+  }
+  if ((text[0] == "\"" || text[0] == "'") && quoteEnd(text, 0) == text.length - 1) return { type: Type.Quoted, text: text.slice(1, text.length - 1).clone() }
+  const sign = text[0] == "-" || text[0] == "+" ? 1 : 0
+  if (sign < text.length && (isDigit(text[sign]) || text[sign] == "." && sign + 1 < text.length && isDigit(text[sign + 1]))) {
+    const slash = text.indexOf("/")
+    if (slash == null) return numberOf(text)
+    // `12px/16px`
+    return { type: Type.List, items: [valueIn(text.slice(0, slash).trim()), valueIn(text.slice(slash + 1, text.length).trim())], flags: SLASH }
+  }
+  return word(text.clone())
+}
+function quoteEnd(text: string, at: i64): i64 {
+  let i = at + 1
+  while (i < text.length && text[i] != text[at]) i += text[i] == "\\" ? 2 : 1
+  return i < text.length ? i : text.length - 1
+}
+
+// ---- as CSS ----
+
+/// Adds the value to `out`. `isBare` leaves out quotes, as `#{}` does.
+export function write(value: Value, mut out: string, isBare: bool) {
+  switch (value.type) {
+    case Type.Null: {}
+    case Type.True: out += "true"
+    case Type.False: out += "false"
+    case Type.Number: {
+      writeNumber(value.number, mut out)
+      out.push(value.text)
+    }
+    case Type.Text: out.push(value.text)
+    case Type.Quoted: {
+      const quote = isBare ? "" : value.text.includes("\"") && !value.text.includes("\\\"") ? "'" : "\""
+      out.push(quote)
+      out.push(value.text)
+      out.push(quote)
+    }
+    case Type.List: {
+      const hasBrackets = (value.flags & BRACKETS) != 0
+      if (hasBrackets) out.push("[")
+      let isNext = false
+      for (const item of value.items) {
+        if (isBlank(item)) continue
+        if (isNext) out.push((value.flags & COMMA) != 0 ? ", " : (value.flags & SLASH) != 0 ? "/" : " ")
+        write(item, mut out, isBare)
+        isNext = true
+      }
+      if (hasBrackets) out.push("]")
+    }
+    case Type.Map: {
+      out.push("(")
+      for (let i = 0; i < value.items.length; i++) {
+        if (i > 0) out.push(i % 2 == 0 ? ", " : ": ")
+        write(value.items[i], mut out, isBare)
+      }
+      out.push(")")
+    }
+  }
+}
+
+/// With at most 10 digits behind the point, as the original does.
+function writeNumber(number: f64, mut out: string) {
+  const size = abs(number)
+  if (!(size < 100000000.0)) {
+    out += number.toString()
+    return
+  }
+  const all = round(size * 10000000000.0) as i64
+  if (all == 0) { out.push("0"); return }
+  if (number < 0.0) out.push("-")
+  out += (all / 10000000000).toString()
+  let rest = all % 10000000000
+  if (rest == 0) return
+  let digits = 10
+  while (rest % 10 == 0) { rest /= 10; digits-- }
+  const text = rest.toString()
+  out.push(".")
+  for (let i = text.length; i < digits; i++) out.push("0")
+  out += text
+}
+
+export function textOf(value: Value): string {
+  let out = ""
+  write(value, mut out, true)
+  return out
+}
+/// For messages.
+export function shown(value: Value): string {
+  let out = ""
+  write(value, mut out, false)
+  return out == "" ? "null" : out
+}
+
+// ---- operators ----
+
+/// How many of the first unit of its kind one of these is: `px`, `s`, `deg`, `Hz` or `dppx`. 0 if it is no such unit.
+function scale(unit: string): [i64, f64] {
+  switch (unit) {
+    case "px": return [1, 1.0]
+    case "in": return [1, 96.0]
+    case "cm": return [1, 96.0 / 2.54]
+    case "mm": return [1, 96.0 / 25.4]
+    case "q": return [1, 96.0 / 101.6]
+    case "pt": return [1, 96.0 / 72.0]
+    case "pc": return [1, 16.0]
+    case "s": return [2, 1.0]
+    case "ms": return [2, 0.001]
+    case "deg": return [3, 1.0]
+    case "grad": return [3, 0.9]
+    case "rad": return [3, 57.29577951308232]
+    case "turn": return [3, 360.0]
+    default: return [0, 1.0]
+  }
+}
+
+/// `right` in the unit of `left`, or `null` if that is not possible.
+export function converted(left: Value, right: Value): f64 | null {
+  if (left.text == right.text || left.text == "" || right.text == "") return right.number
+  const [kind, one] = scale(left.text)
+  const [other, two] = scale(right.text)
+  return kind == 0 || kind != other ? null : right.number * two / one
+}
+
+export function same(a: Value, b: Value): bool {
+  const isWord = a.type == Type.Text || a.type == Type.Quoted
+  if (isWord) return (b.type == Type.Text || b.type == Type.Quoted) && a.text == b.text
+  if (a.type != b.type) return false
+  if (a.type == Type.Number) {
+    const other = converted(a, b)
+    return other != null && (a.text == "") == (b.text == "") && isClose(a.number, other)
+  }
+  if (a.items.length != b.items.length || a.items.length > 1 && a.flags != b.flags) return false
+  if (a.type == Type.Map) {
+    for (let i = 0; i < a.items.length; i += 2) {
+      const at = keyAt(b, a.items[i])
+      if (at < 0 || !same(a.items[i + 1], b.items[at + 1])) return false
+    }
+    return true
+  }
+  for (let i = 0; i < a.items.length; i++) if (!same(a.items[i], b.items[i])) return false
+  return true
+}
+function isClose(a: f64, b: f64): bool { return abs(a - b) < 0.00000000001 }
+
+/// Where a key is in a map, or -1.
+export function keyAt(map: Value, key: Value): i64 {
+  if (map.type == Type.Map) for (let i = 0; i < map.items.length; i += 2) if (same(map.items[i], key)) return i
+  return -1
+}
+
+/// Sass 1 divides where Sass 2 does not, so whoever writes this has to say what they mean.
+export const DIVISION = "`/` may or may not divide here; write math.div(a, b) for a division, and \"#{a}/#{b}\" for the text"
+
+export function operate(sign: string, left: Value, right: Value, mut problem: string): Value {
+  if (sign == "==") return truth(same(left, right))
+  if (sign == "!=") return truth(!same(left, right))
+  if (left.type == Type.Number && right.type == Type.Number) return calculate(sign, left, right, mut problem)
+  if (sign == "+" || sign == "-" || sign == "/") {
+    if (left.type != Type.Map && right.type != Type.Map && !(isColor(left) && (isColor(right) || right.type == Type.Number))) {
+      // Texts are put together.
+      let text = ""
+      write(left, mut text, left.type == Type.Quoted && sign == "+")
+      if (sign != "+") text.push(sign)
+      write(right, mut text, right.type == Type.Quoted && sign == "+")
+      const isQuoted = sign == "+" && (left.type == Type.Quoted || left.type != Type.Text && right.type == Type.Quoted)
+      return { type: isQuoted ? Type.Quoted : Type.Text, text }
+    }
+  }
+  problem = `cannot calculate ${shown(left)} ${sign} ${shown(right)}`
+  return nothing()
+}
+function isColor(value: Value): bool { return value.type == Type.Text && value.text.startsWith("#") }
+
+function calculate(sign: string, left: Value, right: Value, mut problem: string): Value {
+  const a = left.number
+  if (sign == "*") {
+    if (left.text == "" || right.text == "") return numeric(a * right.number, left.text == "" ? right.text : left.text)
+  } else if (sign == "/") {
+    if (right.text == "") return numeric(a / right.number, left.text)
+    const b = converted(left, right)
+    if (left.text != "" && b != null) return numeric(a / b)
+  } else {
+    const other = converted(left, right)
+    if (other != null) {
+      const b = other
+      const unit = left.text == "" ? right.text : left.text
+      switch (sign) {
+        case "+": return numeric(a + b, unit)
+        case "-": return numeric(a - b, unit)
+        // With the sign of the right side.
+        case "%": return numeric(b == 0.0 ? b / b : a - b * floor(a / b), unit)
+        case "<": return truth(a < b && !isClose(a, b))
+        case ">": return truth(a > b && !isClose(a, b))
+        case "<=": return truth(a < b || isClose(a, b))
+        case ">=": return truth(a > b || isClose(a, b))
+        default: {}
+      }
+    }
+  }
+  problem = `the units of ${shown(left)} ${sign} ${shown(right)} do not fit together`
+  return nothing()
+}
+
+// ---- functions ----
+
+/// What the functions of the modules are called here. Without a module, only those with the same name exist.
+const NAMES: [string, string, string][] = [
+  ["math", "div", "math.div"], ["math", "round", "round"], ["math", "ceil", "ceil"], ["math", "floor", "floor"], ["math", "abs", "abs"],
+  ["math", "percentage", "percentage"], ["math", "unit", "unit"], ["math", "is-unitless", "unitless"], ["math", "min", "math.min"], ["math", "max", "math.max"],
+  ["map", "get", "map-get"], ["map", "has-key", "map-has-key"], ["map", "keys", "map-keys"], ["map", "values", "map-values"], ["map", "merge", "map-merge"],
+  ["list", "nth", "nth"], ["list", "length", "length"], ["list", "index", "index"], ["list", "append", "append"],
+  ["string", "quote", "quote"], ["string", "unquote", "unquote"],
+]
+
+/// What the function `name` of a module is called for `builtIn`, or nothing.
+export function named(module: string, name: string): string {
+  for (const [home, its, own] of NAMES) if (home == module && its == name) return own.clone()
+  return ""
+}
+
+/// Functions that CSS does not have, so that calling them does not end up in a style sheet.
+const UNKNOWN = [
+  "adjust-color", "adjust-hue", "change-color", "complement", "darken", "desaturate", "fade-in", "fade-out", "ie-hex-str", "lighten", "mix", "opacify", "scale-color",
+  "transparentize", "red", "green", "blue", "hue", "saturation", "lightness", "alpha", "is-bracketed", "list-separator", "join", "set-nth", "zip", "map-remove", "comparable",
+  "random", "unique-id", "str-index", "str-insert", "str-length", "str-slice", "to-lower-case", "to-upper-case", "selector-append", "selector-nest", "selector-replace",
+  "selector-unify", "selector-extend", "selector-parse", "simple-selectors", "is-superselector", "call", "content-exists", "feature-exists", "function-exists",
+  "get-function", "global-variable-exists", "inspect", "keywords", "mixin-exists", "variable-exists", "type-of",
+]
+
+/// Calls a function of Sass itself. `null` if it is one of CSS.
+export function builtIn(name: string, args: Value[], mut problem: string): Value | null {
+  switch (name) {
+    case "math.div": {
+      if (!has(args, 2, name, mut problem)) return nothing()
+      return operate("/", args[0], args[1], mut problem)
+    }
+    case "round": case "ceil": case "floor": case "abs": {
+      // CSS has some of them too.
+      if (args.length != 1 || args[0].type != Type.Number) return null
+      const x = args[0].number
+      return numeric(name == "round" ? floor(x + 0.5) : name == "ceil" ? ceil(x) : name == "floor" ? floor(x) : abs(x), args[0].text)
+    }
+    case "percentage": {
+      if (!has(args, 1, name, mut problem) || !isNumber(args[0], mut problem)) return nothing()
+      return numeric(args[0].number * 100.0, "%")
+    }
+    case "unit": case "unitless": {
+      if (!has(args, 1, name, mut problem) || !isNumber(args[0], mut problem)) return nothing()
+      return name == "unitless" ? truth(args[0].text == "") : { type: Type.Quoted, text: args[0].text.clone() }
+    }
+    case "math.min": case "math.max": {
+      if (args.length == 0) { problem = `${name}() needs a number`; return nothing() }
+      let best = 0
+      for (let i = 0; i < args.length; i++) {
+        const isBetter = operate(name == "math.min" ? "<" : ">", args[i], args[best], mut problem)
+        if (problem != "") return nothing()
+        if (isBetter.type == Type.True) best = i
+      }
+      return copy(args[best])
+    }
+    case "map-get": case "map-has-key": {
+      if (!has(args, 2, name, mut problem) || !isMap(args[0], mut problem)) return nothing()
+      const at = keyAt(args[0], args[1])
+      if (name == "map-has-key") return truth(at >= 0)
+      return at < 0 ? nothing() : copy(args[0].items[at + 1])
+    }
+    case "map-keys": case "map-values": {
+      if (!has(args, 1, name, mut problem) || !isMap(args[0], mut problem)) return nothing()
+      const items: Value[] = []
+      for (let i = name == "map-keys" ? 0 : 1; i < args[0].items.length; i += 2) items.push(copy(args[0].items[i]))
+      return { type: Type.List, items, flags: COMMA }
+    }
+    case "map-merge": {
+      if (!has(args, 2, name, mut problem) || !isMap(args[0], mut problem) || !isMap(args[1], mut problem)) return nothing()
+      let merged = copy(args[0])
+      merged.type = Type.Map
+      for (let i = 0; i < args[1].items.length; i += 2) {
+        const at = keyAt(merged, args[1].items[i])
+        if (at >= 0) { merged.items[at + 1] = copy(args[1].items[i + 1]); continue }
+        merged.items.push(copy(args[1].items[i]))
+        merged.items.push(copy(args[1].items[i + 1]))
+      }
+      return merged
+    }
+    case "nth": {
+      if (!has(args, 2, name, mut problem) || !isNumber(args[1], mut problem)) return nothing()
+      const count = countOf(args[0])
+      const at = args[1].number as i64
+      if (at == 0 || at > count || at < -count) { problem = `there is no item ${at} in a list of ${count}`; return nothing() }
+      return itemOf(args[0], at < 0 ? count + at : at - 1)
+    }
+    case "length": {
+      if (!has(args, 1, name, mut problem)) return nothing()
+      return numeric(countOf(args[0]) as f64)
+    }
+    case "index": {
+      if (!has(args, 2, name, mut problem)) return nothing()
+      for (let i = 0; i < countOf(args[0]); i++) if (same(itemOf(args[0], i), args[1])) return numeric((i + 1) as f64)
+      return nothing()
+    }
+    case "append": {
+      if (args.length != 2 && args.length != 3) { problem = "append() needs a list and a value"; return nothing() }
+      const items: Value[] = []
+      for (let i = 0; i < countOf(args[0]); i++) items.push(itemOf(args[0], i))
+      items.push(copy(args[1]))
+      const how = args.length == 3 ? args[2].text : "auto"
+      const flags = how == "comma" ? COMMA as u8 : how == "space" ? 0 : how == "slash" ? SLASH as u8 : args[0].type == Type.List ? args[0].flags : 0
+      return { type: Type.List, items, flags }
+    }
+    case "quote": case "unquote": {
+      if (!has(args, 1, name, mut problem)) return nothing()
+      return { type: name == "quote" ? Type.Quoted : Type.Text, text: textOf(args[0]) }
+    }
+    case "rgb": case "rgba": {
+      if (args.length != 2 || args[0].type != Type.Text || args[0].text.includes("(")) return null
+      return faded(args[0].text, args[1], mut problem)
+    }
+    default: {
+      if (UNKNOWN.includes(name)) problem = `the function ${name}() is not supported yet`
+      return null
+    }
+  }
+}
+
+function has(args: Value[], count: i64, name: string, mut problem: string): bool {
+  if (args.length != count) problem = `${name}() needs ${count} values and got ${args.length}`
+  return args.length == count
+}
+function isNumber(value: Value, mut problem: string): bool {
+  if (value.type != Type.Number) problem = `${shown(value)} is not a number`
+  return value.type == Type.Number
+}
+function isMap(value: Value, mut problem: string): bool {
+  const is = value.type == Type.Map || value.type == Type.List && value.items.length == 0
+  if (!is) problem = `${shown(value)} is not a map`
+  return is
+}
+
+/// A map is a list of pairs, and anything else a list of itself.
+export function countOf(value: Value): i64 { return value.type == Type.List ? value.items.length : value.type == Type.Map ? value.items.length / 2 : 1 }
+export function itemOf(value: Value, at: i64): Value {
+  if (value.type == Type.List) return copy(value.items[at])
+  if (value.type != Type.Map) return copy(value)
+  return { type: Type.List, items: [copy(value.items[at * 2]), copy(value.items[at * 2 + 1])] }
+}
+
+/// `rgba(#123456, 0.5)`, which CSS does not know.
+function faded(color: string, alpha: Value, mut problem: string): Value {
+  let digits = color == "black" ? "000" : color == "white" ? "fff" : color.startsWith("#") ? color.slice(1, color.length) : ""
+  if (digits.length != 3 && digits.length != 6) {
+    problem = `the color ${color} cannot get another opacity; write it as #123456`
+    return nothing()
+  }
+  let out = "rgba("
+  for (let i = 0; i < 3; i++) {
+    const high = hexOf(digits[digits.length == 3 ? i : i * 2])
+    const low = hexOf(digits[digits.length == 3 ? i : i * 2 + 1])
+    if (high < 0 || low < 0) { problem = `${color} is not a color`; return nothing() }
+    out += `${high * 16 + low}, `
+  }
+  write(alpha, mut out, false)
+  out.push(")")
+  return word(out)
+}
+function hexOf(byte: u8): i64 {
+  if (isDigit(byte)) return byte as i64 - 48
+  const letter = (byte | 32) as i64 - 87
+  return letter >= 10 && letter < 16 ? letter : -1
+}
