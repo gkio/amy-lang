@@ -1153,6 +1153,8 @@ error Index 3 is outside an array of length 3
   missing or has changed since. Whoever has the program can read such lines.
 - The list has at most 16 different calls. A call that repeats directly is shown once with a count, and what is left out
   is counted too, in optimised builds sometimes too low.
+- An error only looks at the latest 128 calls that led to a `throw`, because most errors are caught at once, and says that there
+  were more. A panic looks at all of them.
 - Functions that call themselves or each other can run as a loop. The report then ends with `calls may be missing,
   since f can run as a loop`. This only happens in optimised builds.
 - An error that is caught and thrown again lists the calls of both times. After many times, only their number is given.

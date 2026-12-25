@@ -139,6 +139,17 @@ fn from_the_cache() {
     check(&|| run("main.amy"));
 }
 
+/// Most errors are caught at once, so one only looks at the latest 128 calls. A panic looks at all of them.
+#[test]
+fn an_error_looks_at_the_latest_calls() {
+    let program = build("dig.amy", "failures-dig", &[]);
+    let report = |depth: usize| failure(Command::new(&program), &format!("dig {depth}"), 1);
+    let start = "error too deep\n  dig.amy:6:15\n  6 │ if (n == 0) throw new Error(\"too deep\");\n    │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\n";
+    let end = "  calls may be missing, since dig can run as a loop\n";
+    assert_eq!(report(126), format!("{start}  at dig   dig.amy:6:15\n  at dig   dig.amy:7:26  126 times\n  at main  dig.amy:11:11\n{end}"));
+    assert_eq!(report(5000), format!("{start}  at dig  dig.amy:6:15\n  at dig  dig.amy:7:26  127 times\n  and at least 1 more call\n{end}"));
+}
+
 /// A full stack is a failure like others, whatever was going on, and other accesses that are not allowed are not one.
 #[test]
 fn says_that_the_stack_is_full() {
