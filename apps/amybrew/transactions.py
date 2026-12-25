@@ -55,6 +55,17 @@ CASES = {
     "install, with last steps": ([], ["install ca-certificates"]),
     "install, there in an older version": (["install jq", "OLD jq 1.6"], ["install jq"]),
     "reinstall": (["install jq"], ["reinstall jq"]),
+    "flags, parts of an installation": ([], ["install --skip-link --skip-post-install --display-times jq", "link jq", "install --as-dependency sqlite", "install sqlite"]),
+    "flags, only what it needs": ([], ["install --only-dependencies jq", "install --only-dependencies jq", "install --only-dependencies oniguruma", "autoremove"]),
+    "flags, without what it needs": ([], ["install --ignore-dependencies jq", "missing", "install --force-bottle lua"]),
+    # With --overwrite, brew puts the new keg into the old one here.
+    "flags, there but not linked": (["install jq", "unlink jq"], ["install --force jq", "install --as-dependency jq", "reinstall --force-bottle --display-times jq"]),
+    "flags, in the way": (["FILE bin/jq"], ["install --overwrite jq"]),
+    "flags, versions": (["install jq lua", "OLD jq 1.6"], ["outdated --minimum-version=1.5 jq", "outdated --verbose --minimum-version=1.7 jq", "outdated --json --minimum-version 1.7 jq", "upgrade --minimum-version=1.5 jq",
+        "upgrade --min-version=9 lua", "upgrade --minimum-version=1.7 jq", "upgrade --minimum-version=1.7"]),
+    "flags, casks": ([], ["install --cask --as-dependency --display-times sloth", "install --cask --as-dependency sloth", "outdated --cask --minimum-version=9 sloth", "outdated --cask -v --minimum-version=9 sloth", "upgrade --cask --minimum-version=1 sloth", "reinstall --zap --cask sloth"]),
+    "flags, casks without a version": (["install --cask font-abel"], ["outdated --greedy-latest", "outdated --greedy-auto-updates", "outdated -g --verbose", "upgrade --greedy-latest", "upgrade --cask font-abel"]),
+    "flags, against each other": ([], ["install --cask --skip-link sloth", "install --adopt --force sloth", "install --ignore-dependencies --only-dependencies jq", "install --formula --adopt jq", "install --ask jq", "upgrade --ask"]),
     "upgrade": (["install jq", "OLD jq 1.6"], ["upgrade jq"]),
     "upgrade, dry": (["install jq", "OLD jq 1.6"], ["upgrade --dry-run jq"]),
     "upgrade, everything": (["install jq lua", "OLD jq 1.6", "OLD lua 5.3"], ["outdated", "upgrade"]),
@@ -230,6 +241,9 @@ def run(program, command):
         os.makedirs(f"{LAB}/apps/{command[4:]}.app/Contents")
         open(f"{LAB}/apps/{command[4:]}.app/Contents/mine", "w").write("Something of the user\n")
         return 0, "", ""
+    if command.startswith("FILE "):
+        open(f"{PREFIX}/{command[5:]}", "w").write("Something of the user\n")
+        return 0, "", ""
     if command.startswith("OLD "):
         make_old(*command.split()[1:])
         return 0, "", ""
@@ -386,11 +400,13 @@ def told(text):
     """Without what brew says about the place of this Homebrew, and without its progress."""
     text = re.sub(r"Warning: Your Homebrew's prefix is not /opt/homebrew\..*?default prefix\.\n\n?", "", text, flags=re.S)
     text = re.sub(r"\nThis is a Tier 3 configuration:.*?discussions\n", "", text, flags=re.S)
+    text = re.sub(r"\nPlease do not file Homebrew issues.*?discussions\n", "\n", text, flags=re.S)
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
     text = text.replace("`amybrew trust", "`brew trust")
     text = re.sub(r"Run brew tap-new [^\n]*\n|Cloning into '[^\n]*\n", "", text)
     # Git packs a repository a little differently each time.
     text = re.sub(r"(apped [^\n]*files, )[\d.]+KB", r"\1", text)
+    text = re.sub(r" +\d+\.\d+ s\n", " some time\n", text)
     text = re.sub(r"built in [^\n]*", "built in a moment", text)
     # What nobody needs any more in the cache is there only for the first of the two.
     text = re.sub(rf"(Would remove: |Removing: ){CACHE}/[^\n]*\n", "", text).replace("Would `brew cleanup`:\nRun", "Run")

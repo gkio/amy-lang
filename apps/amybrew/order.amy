@@ -3,6 +3,3 @@ import { Job } from "./plan"
 
 /// `verb` is `install`, `reinstall` or `upgrade`. `names` is empty if all that is outdated is upgraded, and `notes` are lines for the end.
 export struct Order { verb: string, names: string[], jobs: Job[], notes: string[] }
-
-/// `forCask`: a cask needs them, and tells what has to be told.
-export struct Wishes { dry: bool = false, asks: bool = true, forCask: bool = false, warning: string = "" }

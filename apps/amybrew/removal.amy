@@ -17,7 +17,7 @@ import {
 
 /// About which cask it is. `folder` is the one in the Caskroom, `apps` are the places of its apps. With an `upgrade` or a
 /// `reinstall` it comes back at once.
-export struct Means { token: string, folder: string, apps: string[], force: bool = false, comesBack: bool = false, upgrade: bool = false }
+export struct Means { token: string, folder: string, apps: string[], force: bool = false, comesBack: bool = false, upgrade: bool = false, keepsOpen: bool = false }
 
 const ORDER = ["early_script", "launchctl", "quit", "signal", "login_item", "kext", "script", "pkgutil", "delete", "trash", "rmdir"]
 
@@ -25,6 +25,7 @@ const ORDER = ["early_script", "launchctl", "quit", "signal", "login_item", "kex
 /// gone. `ended` gets the apps that were open.
 export function follow(settings: Settings, rules: Json[], zaps: Json[], late: bool, means: Means, mut answer: Answer, mut ended: string[]) throws {
   for (const word of ORDER) {
+    if (word == "quit" && means.keepsOpen) continue
     if (word == "rmdir" == late) for (const rule of rules) try obey(settings, rule, word, means, mut answer, mut ended)
     if (["pkgutil", "delete", "trash", "rmdir"].some(other => other == word) == late) for (const rule of zaps) try obey(settings, rule, word, means, mut answer, mut ended)
   }

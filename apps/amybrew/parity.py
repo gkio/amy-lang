@@ -22,6 +22,36 @@ subprocess.run([amybrew, "which-formula", "rg"], env=ENVIRONMENT, capture_output
 os.makedirs(f"{PREFIX}/Caskroom", exist_ok=True)
 
 QUERIES = """
+options --command=install
+options --eval-all
+tap --eval-all
+info --fetch-manifest jq
+list --installed-as-dependency
+search --eval-all jq
+uses --eval-all jq
+deps --eval-all
+list --full-name
+list --full-name --formula
+list --full-name jq
+list --full-name --versions
+list --multiple
+list --multiple jq
+list --multiple --cask
+list --cask --installed-on-request
+list --pinned jq
+list --pinned nothinglikethis
+list --installed-on-request jq
+list --full-name --installed-on-request
+list --poured-from-bottle -r
+list --poured-from-bottle -t
+--prefix --unbrewed
+--prefix --unbrewed jq
+--prefix --unbrewed --installed
+--prefix --installed
+missing --hide=oniguruma
+missing --hide oniguruma,lua jq
+cleanup --prune-prefix --dry-run
+upgrade --ask
 which-formula rg convert
 which-formula nothinglikethisatall
 exec jq --version
@@ -259,7 +289,7 @@ def differing(a, b):
 
 
 def words(errors):
-    return sorted(errors.split("\n")) if "✔︎" in errors else errors
+    return sorted(set(errors.split("\n"))) if "✔︎" in errors else errors
 
 
 def check(line):
@@ -270,6 +300,7 @@ def check(line):
         theirs = (theirs[0], "", "Error: " + theirs[2].split("Error: Invalid usage: ")[1])
     # Said once in each Homebrew.
     theirs = (theirs[0], theirs[1], re.sub(r"Warning: [a-z-]+ is a developer command.*?brew developer off\n\n", "", theirs[2], flags=re.S))
+    theirs = (theirs[0], theirs[1], re.sub(r"Please do not file Homebrew issues.*?discussions\n", "", theirs[2], flags=re.S))
     # Brew notes this time in UTC, and then reads it as if it were local.
     out, said = [re.sub(r'"installed_time": \d+', "", text) for text in (out, theirs[1])]
     theirs = (theirs[0], said, theirs[2])

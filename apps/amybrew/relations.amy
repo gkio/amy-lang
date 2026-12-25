@@ -275,20 +275,20 @@ export function leaves(settings: Settings, packages: Packages, asked: bool, came
 }
 
 /// What is needed by something installed, and is not there.
-export function missing(settings: Settings, packages: Packages, names: string[]): Answer throws {
+export function missing(settings: Settings, packages: Packages, names: string[], hidden: string[], advises: bool): Answer throws {
   let answer: Answer = {}
   const targets = names.length == 0 ? installedOnes(settings, true, true) : try targetsOf(packages, names, false, false, mut answer.errors)
   const installed = try survey(settings, packages)
   const wanted: string[] = []
   for (const one of targets) {
     const needs = one.isCask ? (try direct(settings, packages, one, {})).map(tie => tie.name) : needsAsInstalled(installed, one.name)
-    const gone = needs.filter(name => !isRack(settings, name))
+    const gone = needs.filter(name => !isRack(settings, name) || hidden.some(other => other == name))
     if (gone.length == 0) continue
     answer.status = 1
     answer.out += targets.length > 1 ? `${one.name}: ${gone.join(" ")}\n` : `${gone.join(" ")}\n`
     for (const name of gone) if (!wanted.some(other => other == name)) wanted.push(name.clone())
   }
-  if (wanted.length > 0) answer.errors += `Warning: You should \`brew install\` the missing dependencies:\n  brew install --as-dependency ${wanted.join(" ")}\n`
+  if (wanted.length > 0 && advises) answer.errors += `Warning: You should \`brew install\` the missing dependencies:\n  brew install --as-dependency ${wanted.join(" ")}\n`
   return answer
 }
 

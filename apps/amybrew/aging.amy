@@ -7,6 +7,9 @@ import { compareVersions } from "./version"
 import { caskReceipt, caskVersion, foldersIn, isCaskKnown } from "./cellar"
 import { isDisabled } from "./state"
 import { thingsOf } from "./parts"
+import { crateOf } from "./crate"
+import { copyOfDownload, fetchAll } from "./fetch"
+import { sha256 } from "./verify"
 import { partsOfInstalled, placesOfInstalled, sourceOf } from "./papers"
 import { propertiesOf } from "./mac"
 import { environment, isLink, today } from "./unix"
@@ -14,8 +17,9 @@ import { environment, isLink, today } from "./unix"
 /// A formula or a cask that is there in older versions only.
 export struct Old { name: string, versions: string[], newest: string, pinned: bool, isCask: bool = false }
 
-/// All casks of Homebrew itself that are old. The user can be `greedy`: then also what updates itself in another way than brew knows.
-export function outdatedCasks(settings: Settings, packages: Packages, greedy: bool): Old[] throws {
+/// All casks of Homebrew itself that are old. With `updating` also what updates itself in another way than brew knows, and with `latest`
+/// what has no version: that has to be loaded to see whether it is another one.
+export function outdatedCasks(settings: Settings, packages: Packages, updating: bool, latest: bool): Old[] throws {
   const found: Old[] = []
   const day = today()
   for (const token of foldersIn(settings.caskroom)) {
@@ -23,7 +27,9 @@ export function outdatedCasks(settings: Settings, packages: Packages, greedy: bo
     const about = packages.aboutCask(token)
     if (here == "" || about == null || isDisabled(about, day) || !isCaskKnown(settings, packages, token)) continue
     const entry = try packages.cask(token)
-    if (entry == null || !isOld(settings, token, here, entry, greedy)) continue
+    if (entry == null) continue
+    const isOther = entry.textAt("version") == "latest" && (latest || isGreedy(token)) && !(try isSameDownload(settings, token, entry))
+    if (!isOther && !isOld(settings, token, here, entry, updating)) continue
     found.push({ name: token.clone(), versions: [here], newest: entry.textAt("version"), pinned: isPinned(settings, token), isCask: true })
   }
   found.sort((a, b) => a.name < b.name ? -1 : 1)
@@ -151,8 +157,18 @@ export function appOf(settings: Settings, token: string, version: string): strin
   return app
 }
 
+/// Loads a cask that has no versions, to see whether it is another one than the one that is there.
+export function isSameDownload(settings: Settings, token: string, entry: Json): bool throws {
+  const last = lastSum(settings, token)
+  if (last == "") return false
+  const crate = try crateOf(settings, token, "latest", entry, [])
+  const wrong = try fetchAll(settings, [copyOfDownload(crate.files[0])])
+  if (wrong[0] != "") return false
+  return try sha256(crate.files[0].path(settings)) == last
+}
+
 /// The SHA-256 of what was loaded for a cask without versions, or "".
-export function lastSum(settings: Settings, token: string): string {
+function lastSum(settings: Settings, token: string): string {
   const path = `${settings.caskroom}/${token}/.metadata/LATEST_DOWNLOAD_SHA256`
   try { return exists(path) ? readFile(path).trim() : "" } catch (e) { return "" }
 }

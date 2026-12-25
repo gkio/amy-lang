@@ -28,6 +28,8 @@ export struct Site {
   adopted: bool = false
   updatesItself: bool = false
   comesBack: bool = false
+  /// Apps that are open stay so.
+  keepsOpen: bool = false
   kept: string[] = []
   gone: i64 = 0
 

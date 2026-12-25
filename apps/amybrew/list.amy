@@ -1,6 +1,6 @@
 //! `--prefix`, `--cellar` and `list`.
 import { readFolder } from "fs"
-import { Settings } from "./settings"
+import { Settings, logsFolder } from "./settings"
 import { Json, plain } from "./json"
 import { Answer, isPlainName } from "./answer"
 import { nameOfFormula } from "./formula"
@@ -10,10 +10,10 @@ import { endOf } from "./search"
 import { packagesFor } from "./refresh"
 import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from "./state"
 import { Meant, adoptNames } from "./adopt"
-import { Rack, racks, foldersIn, isCaskKnown, isKnown, linkedVersion, caskVersion, receipt, OPT, LINKED, PINNED } from "./cellar"
+import { Rack, racks, foldersIn, isCaskKnown, isKnown, linkedVersion, caskReceipt, caskVersion, receipt, OPT, LINKED, PINNED } from "./cellar"
 import { formulaNames, taps } from "./taps"
 import { Target } from "./needs"
-import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf, run, today } from "./unix"
+import { entryAt, isFolder, isLink, linkTarget, nameOf, realPath, folderOf, run, today } from "./unix"
 
 /// Where formulae are or would be, or the folder of all. With `must`, they have to be there.
 export function place(settings: Settings, cellar: bool, names: string[], must: bool): Answer throws {
@@ -40,7 +40,8 @@ function rackOf(settings: Settings, given: string): string throws {
 }
 
 /// `name version version` for each formula and cask, or for the ones that are named.
-export function versions(settings: Settings, names: string[], formulae: bool, casks: bool): Answer throws {
+/// With `several` only those of which there is more than one.
+export function versions(settings: Settings, names: string[], formulae: bool, casks: bool, several: bool = false): Answer throws {
   let out = ""
   if (names.length > 0) {
     const sorted = names.map(name => name)
@@ -53,13 +54,14 @@ export function versions(settings: Settings, names: string[], formulae: bool, ca
       if (formulae) try { name = rackOf(settings, given); found = foldersIn(`${settings.cellar}/${name}`).join(" ") } catch (e) { }
       if (found == "" && casks) found = caskVersion(settings, name)
       if (found == "") { status = 1; continue }
+      if (several && !found.includes(" ")) continue
       out += `${name} ${found}\n`
       rows.push({ name, beside: found })
     }
     return { out: settings.terminal && rows.length > 0 ? `${Look.of(settings).table(rows)}\n` : out, status }
   }
-  if (settings.terminal) return try shown(settings, formulae, casks)
-  if (formulae) for (const rack of racks(settings)) out += `${rack.name} ${rack.versions.join(" ")}\n`
+  if (settings.terminal && !several) return try shown(settings, formulae, casks)
+  if (formulae) for (const rack of racks(settings)) if (!several || rack.versions.length > 1) out += `${rack.name} ${rack.versions.join(" ")}\n`
   if (casks) {
     for (const token of try caskTokens(settings)) out += `${token} ${caskVersion(settings, token)}\n`
   }
@@ -196,25 +198,73 @@ export function files(settings: Settings, targets: Target[]): Answer throws {
   return {}
 }
 
-/// What stays in its version, with the version if it is asked for.
-export function pinned(settings: Settings, formulae: bool, casks: bool, versions: bool): Answer {
+/// The names with that of the tap if it is not one of Homebrew. Those of Homebrew come first.
+export function fullNames(settings: Settings, targets: Target[]): string {
+  const names = targets.map(one => fullNameHere(settings, one))
+  names.sort((a, b) => a.includes("/") != b.includes("/") ? (a.includes("/") ? 1 : -1) : a < b ? -1 : 1)
+  return names.map(name => `${name}\n`).join("")
+}
+
+function fullNameHere(settings: Settings, one: Target): string {
+  let tap = ""
+  try {
+    const paper = one.isCask ? caskReceipt(settings, one.name) : receipt(settings, one.name, versionHere(settings, one.name))
+    const at = paper.place("source")
+    if (at >= 0) tap = paper.items[at].textAt("tap").clone()
+  } catch (e) { }
+  return tap == "" || tap == "homebrew/core" || tap == "homebrew/cask" ? one.name.clone() : `${tap}/${one.name}`
+}
+
+/// Files in the prefix that no package has brought, as far as brew looks for them.
+export function unbrewed(settings: Settings): Answer throws {
+  const inside = (path: string): string => path.startsWith(`${settings.prefix}/`) ? path.slice(settings.prefix.length + 1, path.length) : ""
+  const others = ["Library", "Cellar", "Caskroom", ".git", "etc", "var", inside(settings.cache), inside(logsFolder()), inside(settings.repository)]
+  const words = ["/bin/sh", "-c", "cd \"$0\" && exec /usr/bin/find \"$@\"", settings.prefix]
+  const folders = foldersIn(settings.prefix).filter(name => !others.some(other => other == name))
+  folders.sort()
+  if (folders.length == 0) return {}
+  for (const name of folders) words.push(name)
+  for (const word of ["-type", "f", "(", "!", "-name", ".DS_Store"]) words.push(word)
+  for (const path of BESIDE) for (const word of ["!", "-path", path]) words.push(word)
+  words.push(")")
+  return { status: try run(words) }
+}
+
+// What programs make in the prefix while they run, and what belongs to brew.
+const BESIDE = [
+  "*/.keepme", ".github/*", "bin/brew", "completions/zsh/_brew", "docs/*", "lib/gdk-pixbuf-2.0/*", "lib/gio/*", "lib/node_modules/*", "lib/python[23].[0-9]/*", "lib/python3.[0-9][0-9]/*", "lib/pypy/*",
+  "lib/pypy3/*", "lib/ruby/gems/[12].*", "lib/ruby/site_ruby/[12].*", "lib/ruby/vendor_ruby/[12].*", "manpages/brew.1", "share/pypy/*", "share/pypy3/*", "share/info/dir", "share/man/whatis",
+  "share/mime/*", "texlive/*",
+]
+
+/// What stays in its version, with the version if it is asked for. With names only those of them.
+export function pinned(settings: Settings, names: string[], formulae: bool, casks: bool, versions: bool): Answer {
   const lines: string[] = []
+  let errors = ""
+  let status = 0
   for (const folder of [formulae ? PINNED : "", casks ? "var/homebrew/pinned_casks" : ""]) {
     if (folder == "") continue
     try {
-      for (const entry of readFolder(`${settings.prefix}/${folder}`)) lines.push(`${entry.name}${versions ? ` ${nameOf(linkTarget(`${settings.prefix}/${folder}/${entry.name}`) ?? "")}` : ""}\n`)
+      for (const entry of readFolder(`${settings.prefix}/${folder}`)) if (names.length == 0 || names.some(name => nameOf(name) == entry.name)) lines.push(`${entry.name}${versions ? ` ${nameOf(linkTarget(`${settings.prefix}/${folder}/${entry.name}`) ?? "")}` : ""}\n`)
     } catch (e) { }
   }
+  for (const given of names) {
+    const name = nameOf(given)
+    const isThere = formulae && isFolder(`${settings.cellar}/${name}`) || casks && isFolder(`${settings.caskroom}/${name}`)
+    if (!isThere) status = 1
+    else if (!lines.some(line => line.trim() == name || line.startsWith(`${name} `))) errors += `Warning: ${name} not pinned\n`
+  }
   lines.sort()
-  return { out: lines.join("") }
+  return { out: lines.join(""), errors, status }
 }
 
-/// Which formulae have to have what: whether the user wanted them, and whether they are bottles.
-export struct Filter { asked: bool, came: bool, poured: bool, built: bool }
+/// Which formulae have to have what: whether the user wanted them, and whether they are bottles. And how they are shown: with their taps,
+/// the newest ones first, or the other way round.
+export struct Filter { asked: bool, came: bool, poured: bool, built: bool, full: bool = false, newest: bool = false, reverse: bool = false }
 
 /// The formulae for which something of the filter is true. If it has several parts, it is said which.
 export function filtered(settings: Settings, filter: Filter): Answer throws {
-  let out = ""
+  const rows: [string, i64, string][] = []
   const several = [filter.asked, filter.came, filter.poured, filter.built].filter(on => on).length > 1
   for (const rack of racks(settings)) {
     const paper = try receipt(settings, rack.name, versionHere(settings, rack.name))
@@ -224,7 +274,12 @@ export function filtered(settings: Settings, filter: Filter): Answer throws {
     if (filter.came && !asked) states.push("installed as dependency")
     if (filter.poured && poured) states.push("poured from bottle")
     if (filter.built && !poured) states.push("built from source")
-    if (states.length > 0) out += `${rack.name}${several ? `: ${states.join(", ")}` : ""}\n`
+    if (states.length == 0) continue
+    const name = filter.full ? fullNameHere(settings, { name: rack.name.clone(), isCask: false }) : rack.name.clone()
+    rows.push([name, entryAt(`${settings.cellar}/${rack.name}`).modified, several ? `: ${states.join(", ")}` : ""])
   }
+  rows.sort((a, b) => filter.newest ? b[1] - a[1] : a[0].includes("/") != b[0].includes("/") ? (a[0].includes("/") ? 1 : -1) : a[0] < b[0] ? -1 : 1)
+  let out = ""
+  for (let i = 0; i < rows.length; i++) { const row = rows[filter.reverse ? rows.length - 1 - i : i]; out += `${row[0]}${row[2]}\n` }
   return { out }
 }

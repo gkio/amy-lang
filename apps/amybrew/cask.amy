@@ -21,10 +21,10 @@ import { tokenOf } from "./relations"
 import { lockCasks, makeFixedFolders } from "./keg"
 import { cleanWork, workFolder } from "./work"
 import { timeText } from "./bottle"
-import { Order, Wishes } from "./order"
-import { add, thereOf } from "./plan"
+import { Order } from "./order"
+import { Wishes, add, thereOf } from "./plan"
 import { carryOut } from "./pour"
-import { inColumns } from "./view"
+import { inColumns, timesText } from "./view"
 import { autoremove } from "./cleanup"
 import { sha256 } from "./verify"
 import { Journal, empty } from "./journal"
@@ -33,7 +33,7 @@ import { Crate, crateOf, markAll, nameAgain, open } from "./crate"
 import { Means, follow, openAgain } from "./removal"
 import { Site, checkThing, putIn, takeOut } from "./placing"
 import { Known, agree, knownOf } from "./approval"
-import { appOf, hasRenewed, isOld, isPinned, lastSum } from "./aging"
+import { appOf, hasRenewed, isOld, isPinned, isSameDownload } from "./aging"
 import { Coming, partsOfInstalled, placesOfInstalled, receiptOf, sourceOf } from "./papers"
 import { QUARANTINE, attribute, giveToAdmins, quarantine } from "./mac"
 import {
@@ -50,7 +50,14 @@ export struct How {
   binaries: bool = true
   needsSum: bool = false
   alone: bool = false
-  greedy: bool = false
+  /// Also what updates itself, and what has no version.
+  updating: bool = false
+  latest: bool = false
+  times: bool = false
+  /// They are there for something else, and go with it.
+  asNeed: bool = false
+  /// Apps that are open stay so during an upgrade.
+  keepsOpen: bool = false
   /// Casks go although others need them.
   needed: bool = false
   /// Everything that is old, and no names.
@@ -230,7 +237,7 @@ export function installCasks(settings: Settings, packages: Packages, tokens: str
       continue
     }
     if (how.force) { try { plan(settings, packages, token, here, true, how, jobs, formulae) } catch (e) { fail(settings, token, e, mut answer) } continue }
-    if (!how.dry && caskReceipt(settings, token).keys.length > 0) try mark(settings, token, true)
+    if (!how.dry && !how.asNeed && caskReceipt(settings, token).keys.length > 0) try mark(settings, token, true)
     if (!settings.upgradesOnInstall) answer.errors += `Warning: Cask '${token}' is already installed.\n`
     else olds.push(token)
   }
@@ -382,16 +389,6 @@ export function noteRenewed(settings: Settings, packages: Packages, token: strin
   cleanWork(work)
 }
 
-/// Loads a cask that has no versions, to see whether it is another one than the one that is there.
-function isSameDownload(settings: Settings, token: string, entry: Json): bool throws {
-  const last = lastSum(settings, token)
-  if (last == "") return false
-  const crate = try crateOf(settings, token, "latest", entry, [])
-  const wrong = try fetchAll(settings, [copyOfDownload(crate.files[0])])
-  if (wrong[0] != "") return false
-  return try sha256(crate.files[0].path(settings)) == last
-}
-
 // ---- Doing it ----
 
 /// Loads, opens and places all casks of a command. What fails is said, and the others go on.
@@ -456,7 +453,7 @@ function carry(settings: Settings, packages: Packages, jobs: Job[], formulae: st
   if (formulae.length > 0) {
     if (settings.terminal) board.show("")
     const order: Order = { verb: "install", names: [], jobs: [], notes: [] }
-    for (const name of formulae) try add(settings, packages, name, false, order.jobs)
+    for (const name of formulae) try add(settings, packages, {} as Wishes, name, false, order.jobs)
     const more = try carryOut(settings, packages, order, { asks: false, forCask: true } as Wishes, "")
     answer.out += more.out
     answer.errors += more.errors
@@ -478,15 +475,20 @@ function carry(settings: Settings, packages: Packages, jobs: Job[], formulae: st
   if (failed.some(one => !one)) try makeFixedFolders(settings)
   if (verb == "upgrade" && how.whole) answer.out += changes(jobs, "Would upgrade")
   const come: Thing[] = []
+  const names: string[] = []
+  const times: i64[] = []
   let caveats = ""
   let count = 0
   for (let i = 0; i < jobs.length; i++) {
     if (failed[i]) continue
     const job = jobs[i]
     const said = answer.out.length
+    const began = now()
     try {
       bring(settings, packages, job, work, verb, how, mut answer)
       count += 1
+      names.push(job.token.clone())
+      times.push(now() - began)
       for (const thing of job.things) come.push(copyOfThing(thing))
       if (job.caveats != "") caveats += `${jobs.length == 1 && settings.terminal ? "" : arrow(job.token)}${job.caveats}${job.caveats.endsWith("\n") ? "" : "\n"}`
     } catch (e) { fail(settings, job.token, e, mut answer); failed[i] = true }
@@ -495,13 +497,14 @@ function carry(settings: Settings, packages: Packages, jobs: Job[], formulae: st
   }
   cleanWork(work)
   if (verb == "upgrade" && count > 1 && !settings.terminal) answer.out += changes(jobs, "Upgraded", how.whole ? "" : "requested ")
-  if (!settings.terminal) { if (caveats != "" && count > 1) answer.out += `${arrow("Caveats")}${caveats}`; return }
+  const took = how.times && names.length > 0 ? timesText(names, times) : ""
+  if (!settings.terminal) { answer.out += `${caveats != "" && count > 1 ? `${arrow("Caveats")}${caveats}` : ""}${took}`; return }
   for (let i = 0; i < rows.length; i++) rows[i].tone = failed[i] ? Tone.Wrong : Tone.Filling
   const time = now() - settings.began
   let text = `${look.table(look.fitting(rows, "they need"))}\n`
   if (count > 0) text += `${count == 1 && verb == "install" ? arrival(look, come, time) : `${contents(come)} ${verb == "reinstall" ? "reinstalled" : verb == "upgrade" ? "upgraded" : "installed"} in ${timed(time)}`}\n`
   if (caveats != "") text += `\n${look.grey(caveats.slice(0, caveats.length - 1))}\n`
-  board.last(text)
+  board.last(text + took)
 }
 
 /// `==> Upgraded 2 outdated packages`, with the versions.
@@ -541,18 +544,20 @@ function bring(settings: Settings, packages: Packages, job: Job, work: string, v
   const own = `${work}/${token}`
   const root = `${settings.caskroom}/${token}`
   let journal = Journal.start(own)
-  let site: Site = { token, version: job.old, folder: `${root}/${job.old}`, apps: placeIn(job.places, "appdir"), away: `${own}/away`, force: how.force, updatesItself: job.entry.isTrue("auto_updates"), comesBack: job.old != "" }
+  let site: Site = { token, version: job.old, folder: `${root}/${job.old}`, apps: placeIn(job.places, "appdir"), away: `${own}/away`, force: how.force, updatesItself: job.entry.isTrue("auto_updates"), comesBack: job.old != "", keepsOpen: how.keepsOpen && verb == "upgrade" }
   let ended: string[] = []
   const before: Known[] = []
-  const wasAsked = job.old == "" ? job.asked : verb == "install" || caskReceipt(settings, token).isTrue("installed_on_request")
+  const wasAsked = job.old == "" ? job.asked && !how.asNeed : verb == "install" || how.zaps || caskReceipt(settings, token).isTrue("installed_on_request")
   if (verb == "upgrade") {
     answer.out += `${arrow(`Upgrading ${token}`)}  ${job.old} -> ${job.version}\n`
     for (const thing of job.things) if (thing.word == "app") before.push(try knownOf(thing.target))
   }
   try {
     if (job.old != "") {
-      if (verb != "upgrade") answer.out += arrow(`Uninstalling Cask ${token}`)
-      takeAway(settings, packages, mut site, job.things, false, verb == "upgrade", mut journal, mut answer, mut ended)
+      const zaps = how.zaps && verb == "reinstall"
+      if (verb != "upgrade") answer.out += arrow(`${zaps ? "Zapping" : "Uninstalling"} Cask ${token}`)
+      takeAway(settings, packages, mut site, job.things, zaps, verb == "upgrade", mut journal, mut answer, mut ended)
+      if (zaps) answer.out += arrow(`Removing all staged versions of Cask '${token}'`)
     }
     if (verb != "upgrade") answer.out += arrow(`Installing Cask ${token}`)
     if (!isFolder(settings.caskroom)) {
@@ -645,7 +650,7 @@ function takeAway(settings: Settings, packages: Packages, mut site: Site, succes
     if (one.keys[0] == "zap" && zaps) all.push(copyOf(rule))
   }
   if (zaps && all.length == 0) answer.errors += `Warning: No zap stanza present for Cask '${token}'\n`
-  const means: Means = { token, folder: site.folder, apps: site.comesBack ? [] : appsIn(things), force: site.force, comesBack: site.comesBack, upgrade: upgrades }
+  const means: Means = { token, folder: site.folder, apps: site.comesBack ? [] : appsIn(things), force: site.force, comesBack: site.comesBack, upgrade: upgrades, keepsOpen: site.keepsOpen }
   const isEarly = (thing: Thing): bool => thing.word == "preflight_steps" || thing.word == "uninstall_preflight_steps"
   for (const thing of things) if (isEarly(thing)) try takeOut(settings, thing, mut site, successors, mut journal, mut answer)
   try follow(settings, rules, all, false, means, mut answer, mut ended)
