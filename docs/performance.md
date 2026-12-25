@@ -164,6 +164,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** if such a function crashes because of a wrong pointer, up to 64 KiB of collected output are lost.
 - **Numbers:** 400,000 lines with `labs` 400,000 → 71 calls of `write`.
 
+### Programs for the web are small where it does not cost time ([#54](https://github.com/gkio/amy-lang/issues/54))
+
+- **Why:** a page has to be loaded before it shows anything. The todo app was 220 KB with brotli, and 145 of them were `std/ui`.
+- **Decision:** there, functions of `std/ui` get `minsize optsize`, and the program's own code stays as fast as elsewhere. The table of the powers of ten, 10 KB that nothing makes smaller, is
+  worked out when the first fraction is printed.
+- **Not taken:** `-Oz` for all of it, which is no smaller than this but makes loops of the program slow; `String(x)` of the browser for fractions, since every engine would need a check that it writes them as Amy does.
+- **Numbers:** 220 to 170 KB. Scrolling through 10,000 tasks takes 2.3 to 2.6 ms of work for each picture before and after, in turns, at 60 pictures a second.
+
 ### Other work of the same days
 
 | Change | Commit | Result |

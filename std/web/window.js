@@ -245,20 +245,24 @@ function connectWindow(page) {
     return tell("key", what, Math.max(KEYS.indexOf(event.key), 0), at, size, heldBy(event), text ? 1 : 0, event.timeStamp);
   };
   const isMain = event => apple ? event.metaKey : event.ctrlKey;
+  /// Whether it is a key that only changes what others do. Only the main key alone says which keys there are: a picture of the screen takes ⇧⌘4.
+  const changesOthers = event => {
+    if (event.key === "Meta" || event.key === "Control" || event.key === "Shift" || event.key === "Alt") tell("told", HELD, (heldBy(event) & 15) === (apple ? 8 : 2) ? 1 : 0);
+    else return event.key === "CapsLock" || event.key === "AltGraph";
+    return true;
+  };
 
   const pressKey = event => {
     // An input method has it.
     if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === "Meta" || event.key === "Control") { tell("told", HELD, isMain(event) ? 1 : 0); return; }
-    if (event.key === "Shift" || event.key === "Alt" || event.key === "CapsLock" || event.key === "AltGraph") return;
+    if (changesOthers(event)) return;
     const letters = lettersOf(event);
     // The browser makes `copy`, `cut` and `paste` of these, and only then lets a page use the clipboard.
     if (isMain(event) && !event.altKey && !event.shiftKey && ["c", "x", "v"].includes(letters[0])) return;
     if (sendKey(KEY, event, letters, isText(event))) event.preventDefault();
   };
   const releaseKey = event => {
-    if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === "Meta" || event.key === "Control") { tell("told", HELD, isMain(event) ? 1 : 0); return; }
+    if (event.isComposing || event.keyCode === 229 || changesOthers(event)) return;
     sendKey(KEY_UP, event, lettersOf(event), false);
   };
 

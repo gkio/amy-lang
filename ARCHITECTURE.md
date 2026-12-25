@@ -83,6 +83,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels, `net` and `shared.amy` with its mutex are built on them |
 | `*/system.*.amy` | what differs between macOS, Linux and the web; `std/lib.rs` says which file is for which, and what the web has none for |
 | `web/host.js`, `web/node.mjs`, `web/index.html` | what a page needs besides the program, and what runs it in Node instead |
+| `web/window.js` | what the frameworks of the system do elsewhere: events, the hidden text field, screen readers, letters and WebGL. Only programs with a window have it |
 
 ## Decisions
 
@@ -570,6 +571,21 @@ question as always, and a program needs no change. Its parts:
   permission of the server, which shared memory would.
 - *A bug of LLVM.* Up to version 22, it puts the 64 answers of a comparison of 64 bytes into a number in the wrong order ([#190358](https://github.com/llvm/llvm-project/issues/190358)).
   `web::masks` does it in four parts, which is right with all versions.
+
+**A window in a page is drawn, and not translated into HTML.** Translated controls would look and behave differently in each browser, and `std/ui` would exist twice. So a page is a
+system like macOS, with the same four files, and `std/web/window.js` is what the frameworks of the system are there:
+
+- *Drawing.* The shader is a port of the one in `gpu.macos.amy`, and both have to be changed together: a test compares their pictures point by point. WebGL 2 has no buffers that a
+  shader can read, so the quads are in a texture of whole numbers. The browser draws each letter once into another texture. WebGPU would have no use here: one call draws everything.
+- *Waiting.* A page cannot wait, as nothing would arrive meanwhile. `WebAssembly.Suspending` puts the program aside in the middle of `window`. Browsers without it leave `main` by an
+  error that nobody in the program sees: its stack stays where it is, so the body keeps its variables. Events then call into the program.
+- *When to draw.* Presses and keys are handled at once, because only then a page may use the clipboard or keep the browser from doing something of its own. Movements and the
+  wheel wait for the next picture. `requestAnimationFrame` is only asked for if something changed or moves.
+- *Typing.* Phones and input methods only work with a real text field, so there is one that nobody sees, with the text around the cursor. What was typed is found by comparing it with
+  what the program knows, and not from the keys: corrections, dictation and Android have none.
+- *Screen readers.* An element that nobody sees lies over each control, with its role, name and value. They are brought up to date a tenth of a second after the last change.
+- *Size.* People wait for each byte, so functions of `std/ui` are compiled to be small there, which saves a fifth of the todo app, and the program's own to be fast. The table of the
+  powers of ten that printing fractions needs is worked out when it is first used.
 
 **Windows are described anew after each event.** `std/ui` is written in Amy, down to the calls of the system. `state.amy`
 runs the body of the window, which fills a flat list of nodes, and compares nothing: a pass over the settings panel takes
