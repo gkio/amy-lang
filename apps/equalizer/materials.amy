@@ -51,7 +51,9 @@ function painted(width: f64, height: f64, tone: (x: f64, y: f64) => Tone): Image
 }
 
 function put(points: u8[], tone: Tone) {
-  for (const each of [tone.blue, tone.green, tone.red]) points.push(byte(each * tone.opacity))
+  points.push(byte(tone.blue * tone.opacity))
+  points.push(byte(tone.green * tone.opacity))
+  points.push(byte(tone.red * tone.opacity))
   points.push(byte(tone.opacity * 255.0))
 }
 function byte(x: f64): u8 { return max(0.0, min(x + 0.5, 255.0)) as i64 as u8 }
