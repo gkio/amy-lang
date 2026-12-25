@@ -396,7 +396,9 @@ Declared with `mut` instead of `const`, it can also give that place another valu
 Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither.
 
 A function that returns a borrow says so with `ref`. The result counts as borrowed from every argument
-the function borrowed.
+the function borrowed. Only the declared types can rule an argument out: if the result is declared with type
+parameters, as in `get(key: K): ref V | null`, a parameter whose type names none of them lends nothing. So a key can be
+a text that was just made, as in ``scores.get(`a${n}`)``, and the function cannot return a part of such a parameter.
 
 ```ts
 function longer(a: string, b: string): ref string { return a.length > b.length ? a : b }

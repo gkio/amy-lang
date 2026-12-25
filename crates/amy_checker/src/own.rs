@@ -11,7 +11,8 @@
 //!
 //! A borrow passed to a call lasts for that call, and one held by a local lasts until the last use
 //! of that local. A returned borrow is assumed to come from every borrowed argument, so no
-//! function has to spell out which.
+//! function has to spell out which. Only the declared types can rule one out: `get(key: K): ref V | null` returns
+//! no part of `key`, and its body is checked against that.
 //!
 //! What a task borrows, it borrows until it is joined or its group ends. Unlike a local, it goes on using that by
 //! itself. So `Flow` knows at each point which tasks may be running, and only a call that waits for them ends that.
@@ -44,7 +45,9 @@ fn still(loan: &Loan, span: Span) -> Option<(Span, &'static str)> {
 
 impl Checker<'_> {
     /// Makes the drops in a function body explicit. Returns the locals, with those it added.
-    pub(super) fn own(&mut self, params: &[L], locals: Vec<Local>, code: &mut E) -> Res<Vec<Local>> {
+    pub(super) fn own(&mut self, decl: Option<usize>, params: &[L], locals: Vec<Local>, code: &mut E) -> Res<Vec<Local>> {
+        let silent = |(i, l): (usize, &L)| decl.is_some_and(|decl| self.lends_nothing(decl, i)).then_some(*l);
+        let silent = params.iter().enumerate().filter_map(silent).collect();
         let mut pass = Pass {
             c: self,
             locals,
@@ -61,6 +64,7 @@ impl Checker<'_> {
             changed: Vec::new(),
             used: Used::default(),
             taken: Vec::new(),
+            silent,
         };
         locals_in(code, &mut |l| *pass.uses.entry(l).or_default() += 1);
         for l in params {
@@ -139,6 +143,8 @@ struct Pass<'c, 'a> {
     used: Used,
     /// Where functions that are kept use what moves into them.
     taken: Vec<Span>,
+    /// The parameters that what the function returns is no part of, as its declared types say. See `lends_nothing`.
+    silent: Vec<L>,
 }
 
 /// What is known at one point of the function.
@@ -982,9 +988,13 @@ impl Pass<'_, '_> {
                 self.sources(a, holder);
                 self.sources(b, holder);
             }
-            K::Call(_, args) if self.is_borrow(e.ty) => {
+            K::Call(callee, args) if self.is_borrow(e.ty) => {
+                let decl = if let Callee::Fn(function) = callee { self.c.instances[*function].decl } else { None };
                 // Nothing a function passed in borrows can be returned: it only gives back values of its own.
-                for arg in args.iter().filter(|a| self.is_borrow(a.ty) && !self.c.is_passed_function(a.ty)).collect::<Vec<_>>() {
+                let lends = |(i, a): &(usize, &E)| {
+                    self.is_borrow(a.ty) && !self.c.is_passed_function(a.ty) && !decl.is_some_and(|decl| self.c.lends_nothing(decl, *i))
+                };
+                for (_, arg) in args.iter().enumerate().filter(lends).collect::<Vec<_>>() {
                     self.sources(arg, holder);
                 }
             }
@@ -1475,6 +1485,7 @@ impl Pass<'_, '_> {
                 changed: self.changed.clone(),
                 used: Used::default(),
                 taken: self.taken.clone(),
+                silent: self.silent.clone(),
             };
             let lent = first.rounds(&mut e.clone())?;
             self.flow.lend(&lent);
@@ -1655,6 +1666,11 @@ impl Pass<'_, '_> {
                             let what = if name.text().starts_with('(') { "this value".into() } else { format!("`{name}`") };
                             return err(value.span, format!("{what} ends with this function, so a borrow of it cannot be returned"));
                         };
+                        if self.silent.contains(&path.root) {
+                            let name = self.locals[path.root].name;
+                            let msg = format!("this is a part of `{name}`, whose type names no type parameter of the result, so callers take it that `{name}` lends nothing; return a part of another parameter, or a value of its own");
+                            return err(value.span, msg);
+                        }
                         loans.extend_from_slice(sources);
                     }
                 }
