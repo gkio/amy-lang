@@ -60,7 +60,7 @@ amybuild build my-app --out site   # another folder, another place
 
 | `amybuild build` | |
 | --- | --- |
-| `--out dist` | where the result goes, below the project or anywhere with a `/` in front |
+| `--out dist` | where the result goes, below the project or anywhere with a `/` in front. Files of the last build that are none any more go, all others stay; without `node_modules`, or after they were deleted, nobody knows them: empty the folder yourself |
 | `--base /shop/` | where it will stand on its server |
 | `--page index.html` | once for each page, if there is more than one |
 | `--sourcemap` | a map beside each script, so that errors show your own lines and names |
