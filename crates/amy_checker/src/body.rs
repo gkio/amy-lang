@@ -1686,10 +1686,11 @@ impl Checker<'_> {
 
     /// The place a local names. A borrowed parameter names what it borrows.
     pub(super) fn place_of(&self, l: L, span: Span) -> E {
-        let ty = self.f.locals[l].ty;
+        // As in `expr`, so that types can simply be compared elsewhere.
+        let ty = self.types.head(self.f.locals[l].ty);
         let local = node(K::Local(l), ty, span);
         match *self.types.kind(ty) {
-            T::Ref(inner) | T::Mut(inner) => node(K::Deref(local.into()), inner, span),
+            T::Ref(inner) | T::Mut(inner) => node(K::Deref(local.into()), self.types.head(inner), span),
             _ => local,
         }
     }

@@ -63,3 +63,13 @@ function maybe(word: string | null): i64 {
 }
 print([maybe(null), maybe("4"), maybe("5"), maybe("55")])
 //= [-1, 4, 0, 5]
+
+// In a function whose parameter gets its type from where it is used.
+print(["-n", "-g", "-s"].map(flag => {
+  switch (flag) {
+    case "-g": return "--git"
+    case "-s": return "--source"
+    default: return "other"
+  }
+}))
+//= [other, --git, --source]
