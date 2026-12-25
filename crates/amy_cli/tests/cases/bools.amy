@@ -1,0 +1,97 @@
+// A `bool` in memory is a byte that is 0 or 1, whatever writes it and however many are written at once.
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>
+struct Flags { a: bool, n: i64, b: bool, c: bool | null, more: bool[] }
+struct Cell { on: bool, seen: bool, near: i64 }
+type Answer = bool | string
+const primes = [false, false, true, true, false, true, false, true]
+const table: Flags[] = [{ a: true, n: 1, b: false, c: true, more: [true, false, true] }, { a: false, n: 2, b: true, c: null, more: [false, true, false] }]
+/// The sum of the bytes, and 1000 for each that is neither 0 nor 1.
+function bytes(xs: bool[]): i64 {
+  let sum = 0
+  if (xs.length > 0) unsafe { const at = __address(xs[0]) as Ptr<u8>; for (let i = 0; i < xs.length; i++) sum += at[i] < 2 ? at[i] as i64 : 1000 }
+  return sum
+}
+function count(xs: bool[]): i64 { let n = 0; for (const x of xs) if (x) n += 1; return n }
+function invert(xs: bool[]) { for (let i = 0; i < xs.length; i++) xs[i] = !xs[i] }
+function differ(a: bool[], b: bool[]): i64 { let n = 0; for (let i = 0; i < a.length; i++) if (a[i] != b[i]) n += 1; return n }
+function flip(mut flag: bool) { flag = !flag }
+function show(answer: Answer): string { return answer instanceof bool ? answer ? "yes" : "no" : answer }
+print(primes)
+print(bytes(primes))
+//= [false, false, true, true, false, true, false, true]
+//= 4
+print(JSON.stringify(table))
+//= [{"a":true,"n":1,"b":false,"c":true,"more":[true,false,true]},{"a":false,"n":2,"b":true,"c":null,"more":[false,true,false]}]
+
+// Every length up to where several registers are filled, and every place in them.
+for (let length = 0; length < 100; length++) {
+  const third: bool[] = []
+  const large: i64[] = []
+  for (let i = 0; i < length; i++) { third.push(i % 3 == 0); large.push(i * 7 % 10) }
+  const wanted = (length + 2) / 3
+  if (count(third) != wanted || bytes(third) != wanted) print(`count of ${length}`)
+  for (const start of [1, 3, 5]) if (start < length && count(third.slice(start, length)) != wanted - (start + 2) / 3) print(`slice from ${start} of ${length}`)
+  const other = third.map(x => !x)
+  if (differ(third, other) != length || length > 0 && third === other) print(`map of ${length}`)
+  invert(third)
+  if (count(third) != length - wanted || bytes(third) != length - wanted || third !== other) print(`invert ${length}`)
+  const over = large.map(x => x > 4)
+  if (count(over) != large.filter(x => x > 4).length || bytes(over) != count(over)) print(`compare ${length}`)
+  third.fill(true)
+  if (bytes(third) != length || third.includes(false)) print(`fill ${length}`)
+}
+
+// Variables that others change or keep.
+let flag = false
+flip(mut flag)
+print(flag)
+const turn = () => { flag = !flag; return flag }
+print(turn())
+print(flag)
+//= true
+//= false
+//= false
+flag = !flag
+flag = flag != primes[3]
+print(flag)
+//= false
+
+let flags: Flags = { a: false, n: 5, b: true, c: false, more: [false, false, false] }
+flip(mut flags.a)
+flip(mut flags.more[1])
+flags.b = flags.a && flags.more[2]
+print(JSON.stringify(flags))
+flags.c = !(flags.c ?? true)
+print(flags.c)
+//= {"a":true,"n":5,"b":false,"c":false,"more":[false,true,false]}
+//= true
+
+// Written by C.
+const many: bool[] = Array.withRoom(40)
+for (let i = 0; i < 40; i++) many.push(false)
+unsafe { memset(__address(many[3]) as Ptr<u8>, 1, 30) }
+print(count(many))
+//= 30
+
+const cells: Cell[] = []
+for (let i = 0; i < 50; i++) cells.push({ on: i % 2 == 0, seen: i % 3 == 0, near: i })
+let near = 0
+for (const cell of cells) if (cell.on && !cell.seen) near += cell.near
+print(near)
+//= 384
+const names: Map<bool, string> = new Map()
+names.set(true, "on")
+names.set(primes[0], "off")
+print(`${names.get(false) ?? "?"} ${names.get(count(primes) == 4) ?? "?"}`)
+//= off on
+const answers: Answer[] = [true, "maybe", false]
+print(answers.map(x => show(x)))
+//= [yes, maybe, no]
+let few: bool[3] = [true, true, true]
+flip(mut few[1])
+few[2] = few[0] && few[1]
+print(`${few[0]} ${few[1]} ${few[2]}`)
+//= true false false
+const read = try JSON.parse<Flags>(JSON.stringify(flags))
+print(read === flags)
+//= true

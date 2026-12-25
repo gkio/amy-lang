@@ -18,6 +18,31 @@ pub struct Excerpt {
 pub fn excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
     let spaces = (line.len() - line.trim_start().len()).min(marked.start);
     let (line, marked) = (&line[spaces..], marked.start - spaces..marked.end - spaces);
+    // On printable ASCII, byte offsets are terminal columns.
+    if line.as_bytes().iter().all(|&b| (b' '..=b'~').contains(&b)) {
+        return plain_excerpt(line, marked, columns);
+    }
+    wide_excerpt(line, marked, columns)
+}
+
+fn plain_excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
+    let start = marked.start.min(line.len());
+    let count = marked.end.min(line.len()).saturating_sub(start).max(1);
+    let total = line.len().max(start + 1);
+    if total <= columns {
+        return Excerpt { text: line.into(), start, count };
+    }
+    let left = start.saturating_sub(columns / 3).min(total - columns);
+    let right = left + columns;
+    let inner = left + usize::from(left > 0)..right - usize::from(right < total);
+    let mut text = String::new();
+    if left > 0 { text.push('…'); }
+    text += &line[inner.start.min(line.len())..inner.end.min(line.len())];
+    if right < total { text.push('…'); }
+    Excerpt { text, start: start - left, count: count.min(inner.end.max(start + 1) - start) }
+}
+
+fn wide_excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
     // What is shown for each character, and in which cells.
     let mut pieces: Vec<(Range<usize>, String)> = Vec::new();
     let mut end = 0;
@@ -145,6 +170,19 @@ mod tests {
         assert_eq!(shown(&format!("{}[needle]", "a".repeat(100)), 32), (format!("…{}needle", "a".repeat(25)), format!("{}^^^^^^", " ".repeat(26))));
         // Marks do not go on where the line does not.
         assert_eq!(shown(&format!("[{}]", "a".repeat(100)), 32).1, "^".repeat(31));
+    }
+
+    #[test]
+    fn printable_ascii_matches_cell_renderer() {
+        let line = "amy[0] += 42; ".repeat(6);
+        for columns in [16, 32, 74, 120] {
+            for start in 0..=line.len() {
+                for end in start..=line.len() {
+                    let marked = start..end;
+                    assert_eq!(plain_excerpt(&line, marked.clone(), columns), wide_excerpt(&line, marked, columns));
+                }
+            }
+        }
     }
 
     /// Whatever is in a line, it fits, and the marks are within it or right behind.

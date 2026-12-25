@@ -10,16 +10,15 @@ Any bug counts, also one that is not part of your task or that `main` has too.
 4. Then do one of these:
    - **Fix it yourself**, if you can. Fix the cause, not the symptom. If no test covers it yet, add one that fails
      without the fix.
-   - **Otherwise write an issue**, one per bug. Use the skill `opus-prompt` (inline, no file) for its text, with the
+   - **Otherwise write an issue**, one per bug. Write its text as `.agents/skills/opus-prompt/SKILL.md` says (inline, no file), with the
      program from step 1, what you found out and links to the references. If the issue exists, add what is new as a
      comment instead.
 
 ## Whenever you write code
 
-**Always read `docs/performance.md` first**: the causes that come up again and again, what is still open, and what was tried without a gain.
-
-If the change can materially affect performance, profile it with `amy profile` and get its memory as low as you can. Works for Amy
-programs, `std/` and the compiler. Other changes, such as a fixed message, need no profile.
+If the change can materially affect performance, read `docs/performance.md` first: the causes that come up again and again, what is
+still open, and what was tried without a gain. Then profile it with `amy profile` and get its memory as low as you can. Works for Amy
+programs, `std/` and the compiler. Other changes, such as a fixed message, need neither.
 
 1. Before the change: `amy profile run --collect memory case.amy`. For the compiler, also `amy profile build case.amy`.
 2. `amy profile show latest --focus F1` says which line the largest cost comes from. Change one thing.
@@ -44,7 +43,7 @@ rejected and what it costs. What did not help gets a line there too.
 Measure, never guess. Each step says in `next` what to run after it.
 
 1. `amy profile run case.amy` says which line takes the time.
-2. Ask why, as `next` suggests. The skill `amy-lang` has the table of what to collect when, in `references/tools.md`.
+2. Ask why, as `next` suggests. `.agents/skills/amy-lang/references/tools.md` has the table of what to collect when.
 3. Change one thing. `amy profile check old.amy new.amy` says whether the output is the same, and whether it is faster
    and does less. Undo what did not help.
 4. After a change of the compiler or `std/`: `benchmarks/compare.py BEFORE` runs nine programs with both versions in

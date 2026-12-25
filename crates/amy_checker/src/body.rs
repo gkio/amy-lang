@@ -1775,21 +1775,43 @@ impl Checker<'_> {
             _ => return err(span, "cannot tell which struct this is; add a type annotation"),
         };
         let expected = self.fields(ty)?;
+        // Keep short literals on the allocation-free lookup path. Wide literals otherwise scan
+        // both the declaration and the values once per field.
+        let mut wide = (expected.len() >= 64).then(|| {
+            let mut indices = amy_ast::intern::Map::default();
+            indices.reserve(expected.len());
+            for (i, (name, _)) in expected.iter().enumerate() {
+                indices.entry(*name).or_insert(i);
+            }
+            (indices, vec![false; expected.len()])
+        });
         let mut values: Vec<(usize, E)> = Vec::new();
         for (name, value) in &self.ast().fields[fields] {
             let at = self.ast().exprs[*value].span;
-            let Some(i) = expected.iter().position(|(n, _)| n == name) else {
+            let index = match &wide {
+                Some((indices, _)) => indices.get(name).copied(),
+                None => expected.iter().position(|(n, _)| n == name),
+            };
+            let Some(i) = index else {
                 return err(at, format!("{} has no field `{name}`", self.show(ty)));
             };
             self.require_visible(*name, self.home(ty).expect("an object is a struct"), at)?;
-            if values.iter().any(|(j, _)| *j == i) {
+            let duplicate = match &mut wide {
+                Some((_, seen)) => std::mem::replace(&mut seen[i], true),
+                None => values.iter().any(|(j, _)| *j == i),
+            };
+            if duplicate {
                 return err(at, format!("`{name}` is given twice"));
             }
             values.push((i, self.lent_value(*value, expected[i].1, false)?));
         }
         let error = ty == self.error_ty();
         for (i, (name, field)) in expected.iter().enumerate() {
-            if values.iter().any(|(j, _)| *j == i) {
+            let given = match &wide {
+                Some((_, seen)) => seen[i],
+                None => values.iter().any(|(j, _)| *j == i),
+            };
+            if given {
                 continue;
             }
             // Those of an error are about its past, which nobody else has to know of.

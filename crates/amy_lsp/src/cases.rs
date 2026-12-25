@@ -13,11 +13,11 @@ fn for_all_cases(f: impl Fn(&str, &str) + Sync) {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)) {
-            s.spawn(|| {
+            std::thread::Builder::new().stack_size(amy_common::stack::STACK).spawn_scoped(s, || {
                 while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
                     f(path.to_str().unwrap(), &std::fs::read_to_string(path).unwrap());
                 }
-            });
+            }).expect("cannot start compiler thread");
         }
     });
 }
@@ -28,7 +28,7 @@ fn job(path: &str, text: &str, task: Task) -> Job {
 }
 
 fn run_case(path: &str, text: &str, task: Task) -> Value {
-    amy_common::stack::on_big_stack(|| job(path, text, task).run())
+    job(path, text, task).run()
 }
 
 /// Numbers below others that are different for each program and the same every time.
@@ -132,40 +132,38 @@ fn a_desk_answers_as_if_it_had_no_memory() {
         if path.ends_with("/fail_generic_fan.amy") {
             return;
         }
-        amy_common::stack::on_big_stack(|| {
-            let mut desk = Desk::new();
-            let mut below = random(text.len());
-            for i in 0..4 * questions {
-                let (text, at) = unfinished(text, 3 - i % 4, &mut below);
-                for task in [Task::Check, Task::Hover(at), Task::Definition(at), Task::Completion(at)] {
-                    let job = job(path, &text, task);
-                    let found = desk.try_answer(&job);
-                    tried.fetch_add(1, Ordering::Relaxed);
-                    let Some(mut found) = found else { continue };
-                    quick.fetch_add(1, Ordering::Relaxed);
-                    let mut expected = job.run();
-                    if let Task::Check = task {
-                        // It can know of more files that the program reads, which is on the safe side. That it reads its own
-                        // file needs no saying.
-                        let read = [&mut found, &mut expected].map(|answer| {
-                            answer["problems"].as_array_mut().unwrap().sort_by_key(|of| of[0].to_string());
-                            answer["read"].take()
-                        });
-                        let [more, read] = read.each_ref().map(|read| read.as_array().unwrap());
-                        assert!(read.iter().all(|file| *file == job.root || more.contains(file)), "{path}: {more:?}");
-                    }
-                    assert_eq!(found, expected, "{task:?} in {path}:\n{text}");
+        let mut desk = Desk::new();
+        let mut below = random(text.len());
+        for i in 0..4 * questions {
+            let (text, at) = unfinished(text, 3 - i % 4, &mut below);
+            for task in [Task::Check, Task::Hover(at), Task::Definition(at), Task::Completion(at)] {
+                let job = job(path, &text, task);
+                let found = desk.try_answer(&job);
+                tried.fetch_add(1, Ordering::Relaxed);
+                let Some(mut found) = found else { continue };
+                quick.fetch_add(1, Ordering::Relaxed);
+                let mut expected = job.run();
+                if let Task::Check = task {
+                    // It can know of more files that the program reads, which is on the safe side. That it reads its own
+                    // file needs no saying.
+                    let read = [&mut found, &mut expected].map(|answer| {
+                        answer["problems"].as_array_mut().unwrap().sort_by_key(|of| of[0].to_string());
+                        answer["read"].take()
+                    });
+                    let [more, read] = read.each_ref().map(|read| read.as_array().unwrap());
+                    assert!(read.iter().all(|file| *file == job.root || more.contains(file)), "{path}: {more:?}");
                 }
-                // The list of names has the same answers, wherever the question is about.
-                let Some(names) = desk.names(&job(path, &text, Task::Check)) else { continue };
-                for _ in 0..3 {
-                    let at = text.floor_char_boundary(below(text.len() + 1));
-                    for task in [Task::Hover(at), Task::Definition(at)] {
-                        assert_eq!(names.answer(task, &Text::new(text.as_str())), Some(job(path, &text, task).run()), "{task:?} in {path}:\n{text}");
-                    }
+                assert_eq!(found, expected, "{task:?} in {path}:\n{text}");
+            }
+            // The list of names has the same answers, wherever the question is about.
+            let Some(names) = desk.names(&job(path, &text, Task::Check)) else { continue };
+            for _ in 0..3 {
+                let at = text.floor_char_boundary(below(text.len() + 1));
+                for task in [Task::Hover(at), Task::Definition(at)] {
+                    assert_eq!(names.answer(task, &Text::new(text.as_str())), Some(job(path, &text, task).run()), "{task:?} in {path}:\n{text}");
                 }
             }
-        });
+        }
     });
     // Otherwise this would prove nothing.
     let (tried, quick) = (tried.into_inner(), quick.into_inner());

@@ -4,6 +4,7 @@ import { nanoseconds } from "clock/system";
 extern function sysconf(name: i32): i64;
 extern function pthread_main_np(): i32;
 extern function pthread_cond_timedwait_relative_np(signal: Ptr<u8>, lock: Ptr<u8>, time: Ptr<Time>): i32;
+extern function madvise(memory: Ptr<u8>, size: i64, what: i32): i32;
 extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, offset: i64): Ptr<u8>;
 
 extern function dlsym(library: Ptr<u8>, name: Ptr<u8>): Ptr<u8>;
@@ -42,9 +43,13 @@ export function hasThreads(): bool { return true; }
 /// How to ask for memory that is not a file and belongs to this program alone.
 export function ownMemory(): i32 { return 0x1002; }
 
-/// Gives the memory of these pages back, but not their addresses. They are empty when they are used again. `madvise` would
-/// take three quarters of the time, but the system goes on counting the memory as that of this program until it is short of it.
-export function lendPages(memory: Ptr<u8>, size: i64) { unsafe { mmap(memory, size, 3, ownMemory() | 16, -1, 0); } }
+/// Gives the memory of these pages back, but not their addresses. What was there can still be there when they are used again.
+/// MADV_FREE_REUSABLE lets other threads use their memory meanwhile, and the system stops to count these pages, unlike with
+/// MADV_FREE. New memory in the same place keeps all others waiting: with eight threads it takes six times as long.
+export function lendPages(memory: Ptr<u8>, size: i64) { unsafe { if (madvise(memory, size, 7) != 0) mmap(memory, size, 3, ownMemory() | 16, -1, 0); } }
+
+/// Has to be called before pages are used that `lendPages` gave back. Otherwise the system never counts them again.
+export function takePages(memory: Ptr<u8>, size: i64) { unsafe { madvise(memory, size, 8); } }
 
 /// Whether this is the thread that the program started with.
 export function isFirstThread(): bool { unsafe { return pthread_main_np() != 0; } }
