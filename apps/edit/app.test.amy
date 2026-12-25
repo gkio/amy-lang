@@ -73,12 +73,12 @@ test("a file without a name is called like its first line, and its tab stays as 
   // The end of what is read is in the middle of a letter.
   screen.write(`\n  Größe ${"ü".repeat(200)}`)
   screen.show(() => app.show(shared, ask))
-  const title = titleOf(mut app.files[0].d)
+  const title = titleOf(mut app.files[0])
   t.ok(title.startsWith("Größe üü") && title.length < 200)
   const now = screen.place(title)
   t.is([now.x, now.width], [before.x, before.width])
   app.files[0].d.path = "/tmp/notes.md"
-  t.is(titleOf(mut app.files[0].d), "notes.md")
+  t.is(titleOf(mut app.files[0]), "notes.md")
 })
 
 test("the cursor is there at once, the letters are in the middle of what is chosen, and the last line stays at the lower edge", t => {
