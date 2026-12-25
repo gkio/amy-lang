@@ -139,6 +139,19 @@ amybrew install ripgrep
   <img alt="Bar charts. Searching for wget: AmyBrew 11 ms, Homebrew 501 ms. Installing jq: AmyBrew 80 ms, Homebrew 4.8 s. Installing an app, Sloth: AmyBrew 81 ms, Homebrew 2.1 s." src="apps/amybrew/images/speed-light.svg">
 </picture>
 
+### Amy Equalizer
+
+<img align="right" alt="Amy plays an electric guitar" src="assets/mascot/rocker.webp" width="135" height="150">
+
+[Amy Equalizer](apps/equalizer/README.md) gives every app on a Mac its own volume, ten bands and an output, from the menu bar. The
+window, its leather and brass, and the filters that work on the sound are all written in Amy:
+
+```sh
+amy build --dmg apps/equalizer/main.amy -o AmyEqualizer.dmg
+```
+
+<img alt="The equalizer: rows for Output, Boost and Input, and one for each app with a brass slider, red lamps and an output. The ten bands of Music are open." src="apps/equalizer/images/music.webp" width="520">
+
 ## A tour
 
 **A value can be one of several types**, and `switch` has to handle all of them. Add a `Triangle` to `Shape`, and the

@@ -28,7 +28,7 @@
 
 ## Install
 
-You need macOS 14.2 or later, [Rust and LLVM](../../README.md#try-it). There is no finished download yet, so build it from here:
+You need macOS 14.2 or later, and [Rust and `clang`](../../README.md#try-it). There is no finished download yet, so build it from here:
 
 ```sh
 git clone https://github.com/gkio/amy-lang && cd amy-lang
