@@ -112,6 +112,7 @@ const NOT_ON_WEB: &[(&str, &str)] = &[
     ("http", "a page cannot wait for connections"),
     ("net", "a page cannot open connections of its own"),
     ("terminal", "a page has no terminal"),
+    ("ui", "windows in a page are not there yet, see https://github.com/gkio/amy-lang/issues/54"),
 ];
 
 /// The text of a module for a system, or why there is none.

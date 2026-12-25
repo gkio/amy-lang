@@ -5,14 +5,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Modules that need something a page does not have.
-const NOT_ON_WEB: [&str; 6] = ["audio", "bench", "fs", "http", "net", "terminal"];
+const NOT_ON_WEB: [&str; 7] = ["audio", "bench", "fs", "http", "net", "terminal", "ui"];
 /// Cases about something else that is not there.
-const OTHERS: [(&str, &str); 11] = [
+const OTHERS: [(&str, &str); 12] = [
     ("call_wishes", "calls C"),
     ("clock", "calls C"),
     ("extern_structs", "calls C"),
     ("foreign", "calls C"),
     ("channel_events", "needs tasks that take turns"),
+    ("error_deep", "needs more stack than browsers give"),
     ("group_left_first", "needs tasks at the same time"),
     ("group_limit", "needs tasks that take turns"),
     ("mutex", "needs tasks that take turns"),

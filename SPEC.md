@@ -2059,6 +2059,20 @@ Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and
 A model for `amy tla` is a program with one difference: its functions can use and change the `let` variables at the top level.
 Those are its state, exported functions are what can happen and what has to hold. [docs/tla.md](docs/tla.md) has the rules.
 
+## Programs for the web
+
+`amy build --wasm app.amy` makes a folder for a web server: `app.wasm`, `app.js`, which connects it with the page, and `index.html`. `amy run --wasm app.amy` runs
+it in Node. Programs do and print the same as elsewhere, with these differences:
+
+- There is no `"audio"`, `"bench"`, `"fs"`, `"http"`, `"net"`, `"terminal"` and `"ui"`, and there are no functions of C. An import of one is an error of the compiler.
+- **Tasks run one after the other**, each in the thread that waits for it. `parallelMap` and groups have the same results. A task that waits for
+  another one, over a channel or a `Mutex`, runs that one meanwhile. If none can go on, the program ends with "all tasks wait for one another".
+- `sleep` lets the page go on if the browser can put a program aside (Chrome 137, Firefox 153, Safari 27 and later). In older ones it keeps the page busy.
+- Calls can be nested less deep: 6,000 to 15,000 times, as the browser decides how large the stack is.
+- Panics and errors nobody caught say what happened, but not where.
+
+In WebAssembly, addresses have 32 bits, so a program has 4 GB at most. `i64` and the size of a `Ptr<T>` in a struct are the same as elsewhere.
+
 ## Not implemented
 
 These do not exist yet: sets, `finally`, tasks without a group, HTTP requests to others, regular expressions, a formatter and a package manager.
