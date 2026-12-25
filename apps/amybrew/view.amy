@@ -3,7 +3,7 @@ import { now } from "clock"
 import { writeOutput } from "fs"
 import { Settings } from "./settings"
 import { arrow } from "./answer"
-import { Board, Look, Row, Shade, Tone, loading, sized, timed } from "./look"
+import { Board, Look, Row, Shade, Tone, loading, padded, sized, timed } from "./look"
 import { Order } from "./order"
 import { Job } from "./plan"
 import { sizesIn } from "./bottle"
@@ -44,7 +44,8 @@ export struct View {
   /// The formulae that the user named, or all that are upgraded for themselves.
   wanted(order: Order): string[] {
     const names: string[] = []
-    for (const job of order.jobs) if (job.owner == job.bottle.formula.name) names.push(job.owner)
+    // One of which only the needs are wanted has no job of its own.
+    for (const job of order.jobs) if (!names.some(name => name == job.owner)) names.push(job.owner)
     return names
   }
 
@@ -142,12 +143,14 @@ export struct View {
       const some = main.filter(i => (order.jobs[i].old == "") == fresh)
       if (some.length > 0) text += `${arrow(`Would ${fresh ? "install" : "upgrade"} ${some.length} ${some.length == 1 ? "formula" : "formulae"}:`)}${inColumns(some.map(i => wordsOf(order.jobs[i], this.rows[i].size)))}`
     }
-    for (const i of main) {
-      const owner = order.jobs[i].bottle.formula.name
+    for (const owner of this.wanted(order)) {
+      const needs: string[] = []
+      // Also what another of the named formulae brings first.
+      for (const job of order.jobs) if (job.bottle.formula.name == owner) for (const need of job.bottle.needs) needs.push(need.clone())
+      for (const job of order.jobs) if (job.owner == owner && job.bottle.formula.name != owner && !needs.some(need => need == job.bottle.formula.name)) needs.push(job.bottle.formula.name.clone())
       for (const fresh of [true, false]) {
         const rows: string[][] = []
-        // Also what another of the named formulae brings first.
-        for (const need of order.jobs[i].bottle.needs) for (const job of order.jobs) if (job.bottle.formula.name == need && (job.old == "") == fresh) rows.push(wordsOf(job, 0))
+        for (const need of needs) for (const job of order.jobs) if (job.bottle.formula.name == need && (job.old == "") == fresh) rows.push(wordsOf(job, 0))
         if (rows.length > 0) text += `${arrow(`Would ${fresh ? "install" : "upgrade"} ${rows.length} ${rows.length == 1 ? "dependency" : "dependencies"} for ${owner}:`)}${inColumns(rows)}`
       }
     }
@@ -159,6 +162,17 @@ export struct View {
     for (const job of order.jobs) if (job.owner == job.bottle.formula.name) rows.push(wordsOf(job, 0))
     return `${arrow(`Upgraded ${rows.length} ${order.names.length == 0 ? "" : "requested "}outdated ${rows.length == 1 ? "package" : "packages"}`)}${inColumns(rows)}`
   }
+}
+
+/// How long each package has taken, for `--display-times`.
+export function timesText(names: string[], times: i64[]): string {
+  let text = arrow("Installation times")
+  for (let i = 0; i < names.length; i++) {
+    const thousandths = times[i] / 1000000
+    const part = `${1000 + thousandths % 1000}`
+    text += `${padded(names[i], 20)} ${" ".repeat(6 - `${thousandths / 1000}`.length)}${thousandths / 1000}.${part.slice(1, 4)} s\n`
+  }
+  return text
 }
 
 /// How many are new, and how many are there in an older version.

@@ -4,8 +4,8 @@ import { Packages } from "./packages"
 import { Answer, refusal } from "./answer"
 import { Look } from "./look"
 import { formulaOf, nameOfFormula } from "./formula"
-import { add, thereOf, wasAsked } from "./plan"
-import { Order, Wishes } from "./order"
+import { Wishes, add, thereOf, wasAsked } from "./plan"
+import { Order } from "./order"
 import { carryOut } from "./pour"
 import { isKnown, receipt } from "./cellar"
 import { replaceFile } from "./packages"
@@ -25,9 +25,11 @@ export function install(settings: Settings, packages: Packages, names: string[],
     const formula = try formulaOf(packages, name)
     const isNewest = now.versions.some(version => version == formula.version)
     if (now.versions.length > 0 && now.used != "") {
-      if (isNewest && now.used == formula.version) {
+      const kegOnly = formula.entry.has("keg_only_args")
+      const again = wishes.needsOnly || wishes.replaces && now.linked == ""
+      if (isNewest && now.used == formula.version && !again) {
         there += 1
-        try tellThere(settings, name, formula.version, now.linked != "", formula.entry.has("keg_only_args"), wishes.dry, mut first)
+        try tellThere(settings, name, formula.version, now.linked != "", kegOnly, wishes, mut first)
         continue
       }
       if (now.pinned || !settings.upgradesOnInstall) {
@@ -35,11 +37,13 @@ export function install(settings: Settings, packages: Packages, names: string[],
         first.status = 1
         continue
       }
-      if (!settings.terminal) first.out += `${name} ${now.used} is already installed but outdated (so it will be upgraded).\n`
+      if (!settings.terminal && !isNewest) first.out += `${name} ${now.used} is already installed but outdated (so it will be upgraded).\n`
     }
     order.names.push(name.clone())
     if (order.jobs.some(job => job.bottle.formula.name == name)) continue
-    try add(settings, packages, name, true, order.jobs)
+    const before = order.jobs.length
+    try add(settings, packages, wishes, name, !wishes.asNeed || now.versions.length > 0 && wasAsked(settings, name, now.used), order.jobs)
+    if (wishes.needsOnly && order.jobs.length == before) first.out += `All dependencies for ${name} are satisfied.\n`
   }
   if (order.jobs.length == 0) return first
   try addDependents(settings, packages, order)
@@ -48,9 +52,9 @@ export function install(settings: Settings, packages: Packages, names: string[],
 }
 
 /// What is said about a formula that is there in the newest version. From now on it stays, also if nothing needs it any more.
-function tellThere(settings: Settings, name: string, version: string, linked: bool, kegOnly: bool, dry: bool, mut answer: Answer) throws {
+function tellThere(settings: Settings, name: string, version: string, linked: bool, kegOnly: bool, wishes: Wishes, mut answer: Answer) throws {
   const paper = try receipt(settings, name, version)
-  if (!dry && !paper.isTrue("installed_on_request")) {
+  if (!wishes.dry && !wishes.asNeed && !paper.isTrue("installed_on_request")) {
     try lockFormulae(settings, [name], `amybrew install ${name}`)
     paper.set("installed_on_request", Json.bool(true))
     try replaceFile(`${settings.cellar}/${name}/${version}/INSTALL_RECEIPT.json`, pretty(paper))
@@ -59,6 +63,7 @@ function tellThere(settings: Settings, name: string, version: string, linked: bo
     answer.out += `${Look.of(settings).table([{ name, beside: version }])}\nAlready installed, and nothing newer is there${linked || kegOnly ? "" : `. It is not linked: amybrew link ${name}`}\n`
     return
   }
+  if (wishes.force && kegOnly && !linked) { answer.errors += `Warning: ${name} ${version} is already installed and is keg-only.\nTo see how to use it, run:\n  brew info ${name}\n`; return }
   answer.errors += linked || kegOnly ? `Warning: ${name} ${version} is already installed and up-to-date.\nTo reinstall ${version}, run:\n  brew reinstall ${name}\n`
     : `Warning: ${name} ${version} is already installed but is not linked.\nTo link this version, run:\n  brew link ${name}\n`
 }
@@ -71,7 +76,7 @@ export function reinstall(settings: Settings, packages: Packages, names: string[
     if (!isKnown(settings, packages, name)) throw refusal(`${name} is from another tap`)
     if (order.names.some(other => other == name)) continue
     order.names.push(name.clone())
-    if (!order.jobs.some(job => job.bottle.formula.name == name)) try add(settings, packages, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)
+    if (!order.jobs.some(job => job.bottle.formula.name == name)) try add(settings, packages, wishes, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)
   }
   if (order.jobs.length == 0) throw refusal("no formula is named")
   return try carryOut(settings, packages, order, wishes, "")

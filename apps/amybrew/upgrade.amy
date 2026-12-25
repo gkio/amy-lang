@@ -4,19 +4,20 @@ import { Packages } from "./packages"
 import { Json, Type, pretty } from "./json"
 import { Answer, arrow, refusal } from "./answer"
 import { formulaOf, closureOf, nameOfFormula } from "./formula"
-import { add, choose, isOutdated, thereOf, wasAsked } from "./plan"
+import { Wishes, add, choose, isOutdated, schemeOf, thereOf, wasAsked } from "./plan"
 import { minimumsOf } from "./bottle"
 import { copyOfDownload, fetch } from "./fetch"
-import { Order, Wishes } from "./order"
+import { Order } from "./order"
 import { inColumns } from "./view"
 import { carryOut } from "./pour"
 import { comparePackages, compareVersions } from "./version"
 import { caskVersion, foldersIn, isKnown, receipt } from "./cellar"
-import { Old, outdatedCasks } from "./aging"
+import { Old, isPinned, outdatedCasks } from "./aging"
 import { How, noteRenewed, renewCasks } from "./cask"
 import { propertiesOf } from "./mac"
 import { isDisabled } from "./state"
 import { targetsOf } from "./relations"
+import { Target } from "./needs"
 import { Look, Row } from "./look"
 import { isLink, nameOf, today } from "./unix"
 
@@ -35,7 +36,7 @@ export function outdatedFormulae(settings: Settings, packages: Packages, mut for
 /// How many formulae and casks have a newer version.
 export function countOld(settings: Settings, packages: Packages): i64 throws {
   let foreign: string[] = []
-  return (try outdatedFormulae(settings, packages, mut foreign)).length + (try outdatedCasks(settings, packages, false)).length
+  return (try outdatedFormulae(settings, packages, mut foreign)).length + (try outdatedCasks(settings, packages, false, false)).length
 }
 
 function oldOf(settings: Settings, packages: Packages, name: string): Old | null throws {
@@ -80,7 +81,7 @@ export function upgrade(settings: Settings, packages: Packages, names: string[],
   // What others need goes first. It is there for itself, and not only for them.
   const seen: string[] = []
   for (const name of wanted) try inOrder(settings, packages, name, wanted, seen)
-  for (const name of seen) try add(settings, packages, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)
+  for (const name of seen) try add(settings, packages, wishes, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)
   if (order.jobs.length == 0) {
     if (names.length == 0 && settings.terminal) first.out += UP_TO_DATE
     first.out += kept
@@ -96,7 +97,7 @@ export function upgradeAll(settings: Settings, packages: Packages, wishes: Wishe
   const olds: string[] = []
   const pinned: string[] = []
   if (casks && !how.dry) for (const token of foldersIn(settings.caskroom)) try noteRenewed(settings, packages, token)
-  if (casks) for (const old of try outdatedCasks(settings, packages, how.greedy)) {
+  if (casks) for (const old of try outdatedCasks(settings, packages, how.updating, how.latest)) {
     if (old.pinned) pinned.push(`${old.name} ${old.versions[0]} -> ${old.newest}`)
     else olds.push(old.name.clone())
   }
@@ -149,7 +150,7 @@ export function addDependents(settings: Settings, packages: Packages, mut order:
       if (after == "" || comparePackages(after, least.items[i].text) < 0) fits = false
     }
     if (fits) order.notes.push(settings.terminal ? `${name} ${there.used} works with this, and can be upgraded too` : `Not upgrading ${name}: installed runtime dependencies satisfy bottle metadata`)
-    else try add(settings, packages, name, wasAsked(settings, name, there.used), order.jobs)
+    else try add(settings, packages, {} as Wishes, name, wasAsked(settings, name, there.used), order.jobs)
   }
 }
 
@@ -161,15 +162,31 @@ function needsOne(settings: Settings, name: string, version: string, others: str
   } catch (e) { return false }
 }
 
-/// `outdated`, as brew prints it.
-/// What `outdated` shows: formulae, casks, or both; with their versions; as JSON.
-export struct Show { formulae: bool = true, casks: bool = true, verbose: bool = false, json: bool = false, greedy: bool = false }
+/// Whether something is installed in a version that is older than `least`.
+export function isBelow(settings: Settings, packages: Packages, one: Target, least: string): bool throws {
+  if (one.isCask) {
+    const here = caskVersion(settings, one.name)
+    const about = packages.aboutCask(one.name)
+    return here != "" && here != "latest" && about != null && !isDisabled(about, today()) && compareVersions(here, least) < 0
+  }
+  const scheme = (try formulaOf(packages, one.name)).entry.numberAt("version_scheme")
+  return foldersIn(`${settings.cellar}/${one.name}`).some(version => comparePackages(version, least) < 0 || schemeOf(settings, one.name, version) < scheme)
+}
+
+/// What `outdated` shows: formulae, casks, or both; with their versions; as JSON. With `least` only what is older than that.
+export struct Show { formulae: bool = true, casks: bool = true, verbose: bool = false, json: bool = false, updating: bool = false, latest: bool = false, least: string = "" }
 
 export function outdated(settings: Settings, packages: Packages, names: string[], show: Show): Answer throws {
   let answer: Answer = {}
   const wanted = try targetsOf(packages, names, !show.casks, !show.formulae, mut answer.errors)
   let foreign: string[] = []
-  const lists = [show.formulae ? try outdatedFormulae(settings, packages, mut foreign) : [], show.casks ? try outdatedCasks(settings, packages, show.greedy) : []]
+  const lists = [
+    show.formulae && show.least == "" ? try outdatedFormulae(settings, packages, mut foreign) : [], show.casks && show.least == "" ? try outdatedCasks(settings, packages, show.updating, show.latest) : [],
+  ]
+  if (show.least != "") for (const one of wanted) if (try isBelow(settings, packages, one, show.least)) {
+    const versions = one.isCask ? [caskVersion(settings, one.name)] : foldersIn(`${settings.cellar}/${one.name}`).filter(version => comparePackages(version, show.least) < 0)
+    lists[one.isCask ? 1 : 0].push({ name: one.name.clone(), versions, newest: show.least.clone(), pinned: one.isCask ? isPinned(settings, one.name) : thereOf(settings, one.name).pinned, isCask: one.isCask })
+  }
   lists[0].sort((a, b) => a.name < b.name ? -1 : 1)
   const all = Json.object()
   const rows: Row[] = []
@@ -190,7 +207,7 @@ export function outdated(settings: Settings, packages: Packages, names: string[]
         one.set("pinned_version", old.pinned ? Json.of(at) : Json.nothing())
         list.items.push(one)
       } else if (settings.terminal && show.verbose) rows.push({ name: old.name.clone(), beside: `${old.versions.join(", ")} → ${old.newest}${old.pinned ? ", pinned" : ""}` })
-      else answer.out += show.verbose ? `${old.name} (${old.versions.join(", ")}) ${old.isCask ? "!=" : "<"} ${old.newest}${old.pinned ? ` [pinned at ${at}]` : ""}\n` : `${old.name}\n`
+      else answer.out += show.verbose ? `${old.name} (${old.versions.join(", ")}) ${old.isCask && show.least == "" ? "!=" : "<"} ${old.newest}${old.pinned ? ` [pinned at ${at}]` : ""}\n` : `${old.name}\n`
     }
     all.set(i == 0 ? "formulae" : "casks", list)
   }

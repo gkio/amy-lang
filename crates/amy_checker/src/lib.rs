@@ -1230,6 +1230,13 @@ impl<'a> Checker<'a> {
             // One for any type at all, as `own input: I = 0`, says what the type is if nothing else does.
             let open = matches!(p.ty, Some(TyExpr { kind: TyKind::Name(name, _), .. }) if func.tparams.iter().any(|p| p.name == name));
             if let Some(default) = p.default.filter(|value| !open && !matches!(self.ast().exprs[*value].kind, ExprKind::Arrow(_))) {
+                // A name in it is that of a constant: a call cannot see the other parameters or anything else here.
+                if let Expr { kind: ExprKind::Ident(name), span } = self.ast().exprs[default]
+                    && name.text() != amy_ast::symbol::CALLER
+                    && (self.local(name).is_some() || !matches!(self.lookup(name), Some(Item::Const(_))))
+                {
+                    return err(span, format!("a default can be a constant, and `{name}` is none"));
+                }
                 // Each call checks it again, but a mistake should show without one.
                 self.value(default, wanted)?;
             }

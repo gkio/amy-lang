@@ -113,7 +113,7 @@ export function doctor(settings: Settings, packages: Packages): Answer throws {
     else if (isDisabled(about, day)) offCasks.push(token.clone())
     else if (isDeprecated(about, day)) oldCasks.push(token.clone())
   }
-  say(found, "Some installed formulae need others that are not there. `amybrew missing` says which.", (try missing(settings, packages, [])).out.split("\n").filter(line => line != ""))
+  say(found, "Some installed formulae need others that are not there. `amybrew missing` says which.", (try missing(settings, packages, [], [], false)).out.split("\n").filter(line => line != ""))
   say(found, "These formulae are not linked, so nothing finds them. `amybrew link NAME` changes that:", loose)
   say(found, "These formulae are deprecated. Look for others that do the same:", old)
   say(found, "These formulae are disabled and get no updates any more:", off)

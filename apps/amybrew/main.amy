@@ -8,7 +8,7 @@ import { Packages } from "./packages"
 import { hasOwnTap, taps } from "./taps"
 import { endTrust, fromTaps, invite, listTaps, moveTap, tap, trust, untapAll, untrust, warningOfTaps } from "./tapping"
 import { Meant, packagesWith } from "./adopt"
-import { files, filtered, names, pinned, place, versions, versionsAsJson } from "./list"
+import { files, filtered, fullNames, names, pinned, place, unbrewed, versions, versionsAsJson } from "./list"
 import { foldersIn } from "./cellar"
 import { Field, namesOf, search, searchDescriptions } from "./search"
 import { cachePaths, load } from "./loading"
@@ -16,15 +16,18 @@ import { VERSION, browse, config, doctor, encoded, shellenv } from "./about"
 import { help, isChange, isCommand, listCommands, whyNot } from "./help"
 import { uninstall } from "./uninstall"
 import { install, reinstall } from "./install"
-import { outdated, upgrade, upgradeAll } from "./upgrade"
+import { isBelow, outdated, outdatedFormulae, upgrade, upgradeAll } from "./upgrade"
+import { Wishes } from "./plan"
+import { nameOfFormula } from "./formula"
 import { update } from "./update"
 import { packagesFor } from "./refresh"
-import { Wishes } from "./order"
 import { How, installCasks, reinstallCasks, uninstallCasks, upgradeCasks } from "./cask"
 import { brewfileFor, bundleFor, entriesAt } from "./bundle"
-import { Words, exclusive, flagsOf, kindsOf, placesFrom, takeValue, unknownFlag, withKinds, wordsOf } from "./words"
+import { Words, checkGone, exclusive, flagsOf, idleFlags, isTelling, kindsOf, placesFrom, takeValue, unknownFlag, wishesFrom, withKinds, wordsOf } from "./words"
+import { timed } from "./look"
+import { now } from "clock"
 import { Kinds, Target } from "./needs"
-import { Shape, deps, describe, homepage, leaves, missing, targetsOf, tokenOf, uses } from "./relations"
+import { Shape, deps, describe, homepage, installedOnes, leaves, missing, targetsOf, tokenOf, uses } from "./relations"
 import { info, infoOfAll, statistics } from "./info"
 import { tellAsJson } from "./asjson"
 import { renameInstalled } from "./rename"
@@ -32,7 +35,7 @@ import { extra } from "./extras"
 import { addedCommand, addedCommands, runAdded } from "./running"
 import { linkTap } from "./switches"
 import { linkAll, markAsked, pin, postinstall, unlinkAll, unpin } from "./keeping"
-import { autoremove, cleanup } from "./cleanup"
+import { autoremove, cleanup, prunePrefix } from "./cleanup"
 import { Wish, services } from "./services"
 import { recover } from "./work"
 
@@ -41,6 +44,7 @@ function isQuiet(words: Words): bool { return words.command != "outdated" && wor
 
 function answer(settings: Settings, mut words: Words): Answer throws {
   if (words.flags.some(flag => flag == "--help" || flag == "-h")) return try help(settings, words.command)
+  try checkGone(words)
   switch (words.command) {
     case "help": case "--help": case "-h": return try help(settings, words.names.length == 0 ? "" : words.names[0])
     case "--version": case "-v": return { out: `AmyBrew ${VERSION}\n` }
@@ -72,7 +76,13 @@ function answer(settings: Settings, mut words: Words): Answer throws {
 function question(settings: Settings, words: Words): Answer | null throws {
   switch (words.command) {
     case "--prefix": case "--cellar": {
-      const given = try flagsOf(words, words.command == "--prefix" ? ["--installed"] : [])
+      const given = try flagsOf(words, words.command == "--prefix" ? ["--installed", "--unbrewed"] : [])
+      if (given.length > 1 && given[1]) {
+        try exclusive(words, "--unbrewed", "--installed")
+        if (words.names.length > 0) throw new Error("`--unbrewed` does not take a formula argument.", "USAGE")
+        return try unbrewed(settings)
+      }
+      if (given.length > 0 && given[0] && words.names.length == 0) throw new Error("`--installed` requires a formula argument.", "USAGE")
       return try place(settings, words.command == "--cellar", words.names, given.length > 0 && given[0])
     }
     case "--repository": {
@@ -112,11 +122,13 @@ function question(settings: Settings, words: Words): Answer | null throws {
     }
     case "outdated": {
       const kinds = try kindsOf(words)
-      const given = try withKinds(words, ["--verbose", "-v", "--quiet", "-q", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates"])
+      const least = try leastOf(mut words.flags, words.names)
+      if (words.flags.some(flag => flag == "--json=v1")) throw new Error("`brew outdated --json=v1` is no longer supported. Use brew outdated --json=v2 instead.", "USAGE")
+      const given = try withKinds(words, ["--verbose", "-v", "--quiet", "-q", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates", "--greedy-latest"])
       const list = try packagesWith(settings, mut words.names, Meant.Installed)
       return try outdated(settings, list, words.names, {
         formulae: !kinds.casks, casks: !kinds.formulae, verbose: (given[0] || given[1] || settings.terminal) && !given[2] && !given[3],
-        json: given[4] || given[5], greedy: given[6] || given[7] || given[8],
+        json: given[4] || given[5], updating: given[6] || given[7] || given[8], latest: given[6] || given[7] || given[9], least,
       })
     }
     case "deps": case "uses": {
@@ -157,9 +169,11 @@ function question(settings: Settings, words: Words): Answer | null throws {
       return try leaves(settings, try packagesWith(settings, mut words.names, Meant.There), given[0] || given[1], given[2] || given[3])
     }
     case "missing": {
+      const hides = words.flags.some(flag => flag.startsWith("--hide="))
+      const hidden = takeValue(mut words.flags, "--hide").split(",").filter(name => name != "")
       try flagsOf(words, [])
       const list = try packagesWith(settings, mut words.names, Meant.There)
-      return try missing(settings, list, words.names)
+      return try missing(settings, list, words.names, hidden, !hides)
     }
     case "desc": {
       const kinds = try kindsOf(words)
@@ -214,17 +228,31 @@ function question(settings: Settings, words: Words): Answer | null throws {
   return null
 }
 
+// What `list` cannot do at the same time.
+const LISTED = [
+  ["--multiple", "--cask"], ["--pinned", "--multiple"], ["--cask", "--installed-on-request"], ["--cask", "--no-installed-on-request"], ["--cask", "--poured-from-bottle"], ["--cask", "--built-from-source"],
+  ["--versions", "--installed-on-request"], ["--versions", "--no-installed-on-request"], ["--pinned", "--installed-on-request"], ["--pinned", "--no-installed-on-request"],
+  ["--versions", "-1"], ["--versions", "-l"], ["--versions", "-r"], ["--versions", "-t"], ["--multiple", "-1"], ["--multiple", "-l"], ["--multiple", "-r"], ["--multiple", "-t"],
+  ["--pinned", "-1"], ["--pinned", "-l"], ["--pinned", "-r"], ["--pinned", "-t"], ["--full-name", "--versions"], ["--full-name", "--multiple"], ["--full-name", "--pinned"], ["--full-name", "-l"],
+  ["--full-name", "-r"], ["--full-name", "-t"],
+]
+
 function listFor(settings: Settings, words: Words): Answer throws {
   const kinds = try kindsOf(words)
-  const given = try withKinds(words, ["--versions", "--json", "--pinned", "-1", "-l", "-r", "-t", "--installed-on-request", "--no-installed-on-request", "--poured-from-bottle", "--built-from-source"])
+  const given = try withKinds(words, ["--versions", "--json", "--pinned", "-1", "-l", "-r", "-t", "--installed-on-request", "--no-installed-on-request", "--poured-from-bottle", "--built-from-source", "--full-name", "--multiple", "--verbose", "-v"])
+  for (const pair of LISTED) try exclusive(words, pair[0], pair[1])
   const [formulae, casks] = [!kinds.casks, !kinds.formulae]
-  if (given[2]) return pinned(settings, formulae, casks, given[0])
+  if (given[2]) return pinned(settings, words.names, formulae, casks, given[0])
   if (given[1]) {
     if (!given[0]) throw new Error("`brew list --json` requires `--versions`.", "USAGE")
     if (words.names.length > 0) throw new Error("`brew list --versions --json` does not support named arguments.", "USAGE")
     return versionsAsJson(settings, formulae, casks)
   }
-  if (given[7] || given[8] || given[9] || given[10]) return try filtered(settings, { asked: given[7], came: given[8], poured: given[9], built: given[10] })
+  if (given[7] || given[8] || given[9] || given[10]) {
+    if (words.names.length > 0) throw new Error(`Cannot use ${words.flags.filter(flag => flag.includes("-from-") || flag.endsWith("-on-request")).map(flag => `\`${flag}\``).join(", ")} with formula arguments.`, "USAGE")
+    return try filtered(settings, { asked: given[7], came: given[8], poured: given[9], built: given[10], full: given[11], newest: given[6], reverse: given[5] })
+  }
+  if (given[12]) return try versions(settings, words.names, formulae, false, true)
   if (words.names.length > 0 && !given[0]) {
     let answer: Answer = {}
     const targets: Target[] = []
@@ -237,8 +265,9 @@ function listFor(settings: Settings, words: Words): Answer throws {
         for (const one of try targetsOf(list, wanted, !casks, !formulae, mut answer.errors)) targets.push({ name: one.name.clone(), isCask: one.isCask })
       }
     }
-    return try files(settings, targets)
+    return given[11] ? { out: fullNames(settings, targets) } : try files(settings, targets)
   }
+  if (given[11]) return { out: `${formulae ? fullNames(settings, installedOnes(settings, true, false)) : ""}${casks ? fullNames(settings, installedOnes(settings, false, true)) : ""}` }
   // In a terminal the versions are always there.
   const how = given[4] ? "-l" : given[5] ? "-r" : given[6] ? "-t" : ""
   if (!given[0] && (!settings.terminal || given[3] || how != "")) return try names(settings, formulae, casks, how)
@@ -299,11 +328,15 @@ function change(settings: Settings, words: Words): Answer throws {
   if (done != null) return done
   const kinds = try kindsOf(words)
   switch (words.command) {
-    case "install": case "reinstall": case "upgrade": return try installFor(settings, words)
+    case "install": case "reinstall": case "upgrade": return try installFor(settings, { command: words.command.clone(), flags: words.flags.map(flag => flag), names: words.names.map(name => name) } as Words)
     case "uninstall": case "remove": case "rm": case "zap": return try uninstallFor(settings, words)
     case "update": {
-      try flagsOf(words, [])
-      if (words.names.length > 0) throw new Error("This command does not take named arguments.", "USAGE")
+      // It always looks whether there is something new, and has nothing to skip.
+      try flagsOf(words, ["--force", "-f", "--auto-update"])
+      if (words.names.length > 0) {
+        printError(`Warning: Use \`amybrew upgrade ${words.names.join(" ")}\` for this: \`update\` loads the list of packages`)
+        return try installFor(settings, { command: "upgrade", flags: [], names: words.names.map(name => name) } as Words)
+      }
       return try update(settings)
     }
     case "fetch": {
@@ -356,7 +389,8 @@ function change(settings: Settings, words: Words): Answer throws {
     }
     case "cleanup": {
       const prune = words.flags.find(flag => flag.startsWith("--prune=")) ?? ""
-      const given = try flagsOf(words, ["--dry-run", "-n", "-s", "--scrub", prune])
+      const given = try flagsOf(words, ["--dry-run", "-n", "-s", "--scrub", prune, "--prune-prefix"])
+      if (given[5]) return prunePrefix(settings, given[0] || given[1])
       const days = prune == "" ? 120 : prune == "--prune=all" ? 0 : parseInt(prune.slice(8, prune.length)) ?? -1
       if (days < 0) throw new Error("`--prune=` expects a number of days, or `all`.", "USAGE")
       const list = try packagesWith(settings, mut words.names, Meant.There)
@@ -384,17 +418,16 @@ function uninstallFor(settings: Settings, words: Words): Answer throws {
   return done
 }
 
-function installFor(settings: Settings, words: Words): Answer throws {
+function installFor(settings: Settings, own words: Words): Answer throws {
   const isInstall = words.command == "install"
   const kinds = try kindsOf(words)
   let own: How = {}
-  const rest = try placesFrom(words, mut own)
-  const given = try withKinds(rest, ["--dry-run", "-n", "--no-ask", "-y", "--yes", "--greedy", "-g", "--greedy-auto-updates"])
-  own.dry = given[0] || given[1]
+  let wishes: Wishes = { asks: settings.asks, warning: warningOfTaps(settings) }
+  const least = words.command == "upgrade" ? try leastOf(mut words.flags, words.names) : ""
+  if (words.command == "reinstall" && words.flags.some(flag => flag == "--zap")) own.zaps = true
+  if (own.zaps) words.flags = words.flags.filter(flag => flag != "--zap")
+  try wishesFrom(words, mut wishes, mut own)
   own.whole = words.names.length == 0
-  own.greedy = given[5] || given[6] || given[7]
-  if (own.greedy && words.command != "upgrade") throw unknownFlag(words.command, "--greedy")
-  const wishes: Wishes = { dry: own.dry, asks: settings.asks && !given[2] && !given[3] && !given[4], warning: warningOfTaps(settings) }
   if (!own.dry || isInstall) try invite(settings, words.names)
   const packages = try packagesWith(settings, mut words.names, isInstall ? Meant.Offered : Meant.Installed, settings.updateAfter)
   const renamed = try renameInstalled(settings, packages, [], own.dry)
@@ -406,16 +439,29 @@ function installFor(settings: Settings, words: Words): Answer throws {
     if (!isInstall && entryAt(`${settings.cellar}/${name}`).kind == Kind.None && entryAt(`${settings.caskroom}/${name}`).kind != Kind.None) return true
     return !packages.hasFormula(name) && packages.target("formula_aliases", name) == "" && packages.target("formula_renames", name) == "" && tokenOf(packages, name) != ""
   })
-  // What only casks can want says that all names are casks.
-  if (parted.formulae.length > 0 && (own.force || own.adopts || own.needsSum || own.alone || own.places.length > 0)) {
-    throw refusal(`${rest.flags.length < words.flags.length ? "One of the flags is" : "HOMEBREW_CASK_OPTS has a flag"} only for casks, and ${parted.formulae[0]} is a formula`)
-  }
+  for (const flag of idleFlags(words, parted.formulae.length > 0, parted.casks.length > 0)) printError(`Warning: ${flag} says nothing about ${parted.casks.length > 0 ? "casks" : "formulae"}`)
   let first: Answer = {}
   if (isInstall && parted.casks.length > 0 && !own.dry) { if (wishes.warning != "") printError(wishes.warning); wishes.warning = "" }
+  if (wishes.alone) printError("Warning: `--ignore-dependencies` is an unsupported Homebrew developer option.\nAdjust your PATH to put any preferred versions of applications earlier in the\nPATH rather than using this unsupported option.\n")
+  if (least != "") {
+    const one: Target = { name: parted.casks.length > 0 ? tokenOf(packages, parted.casks[0]) : try nameOfFormula(packages, parted.formulae[0]), isCask: parted.casks.length > 0 }
+    let isOld = one.isCask
+    if (!isOld) { let foreign: string[] = []; isOld = (try outdatedFormulae(settings, packages, mut foreign)).some(old => old.name == one.name) }
+    if (isOld && !(try isBelow(settings, packages, one, least))) return { errors: `Warning: Not upgrading ${one.name}, the installed version is not below the minimum version ${least}\n` }
+  }
   if (parted.formulae.length > 0) first = isInstall ? try install(settings, packages, parted.formulae, wishes)
     : words.command == "upgrade" ? try upgrade(settings, packages, parted.formulae, wishes) : try reinstall(settings, packages, parted.formulae, wishes)
   if (parted.casks.length == 0) return first
   return joined(first, isInstall ? try installCasks(settings, packages, parted.casks, own) : words.command == "upgrade" ? try upgradeCasks(settings, packages, parted.casks, own) : try reinstallCasks(settings, packages, parted.casks, own))
+}
+
+/// The value of `--minimum-version`, which is about one package.
+function leastOf(mut flags: string[], names: string[]): string throws {
+  const one = takeValue(mut flags, "--minimum-version")
+  const other = takeValue(mut flags, "--min-version")
+  const least = one == "" ? other : one
+  if (least != "" && names.length != 1) throw new Error("`--minimum-version` requires exactly one formula or cask argument.", "USAGE")
+  return least
 }
 
 /// The names of a command, those of formulae and those of casks apart.
@@ -444,7 +490,10 @@ try {
     settings.color = false
     given.flags = given.flags.filter(flag => flag != "--quiet" && flag != "-q")
   }
+  const tells = isTelling(mut given)
+  const began = now()
   const found = answer(settings, mut given)
+  if (tells) printError(`AmyBrew ${VERSION}, ${timed(now() - began)}`)
   if (settings.terminal) writeOutput(found.out)
   if (found.errors != "") printError(found.errors.slice(0, found.errors.length - 1))
   if (!settings.terminal && !(quiet && isChange(given.command) && !given.flags.some(flag => flag == "--dry-run" || flag == "-n"))) writeOutput(found.out)

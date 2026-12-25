@@ -147,6 +147,13 @@ function oldLogs(settings: Settings, broom: Broom, mut dirt: Dirt) {
   }
 }
 
+/// Only the links that lead nowhere, and the folders that are empty.
+export function prunePrefix(settings: Settings, dry: bool): Answer {
+  let dirt: Dirt = {}
+  brokenLinks(settings, dry, mut dirt)
+  return { out: settings.terminal && dirt.text == "" ? "Nothing to clean up\n" : dirt.text }
+}
+
 /// Links in the prefix that lead nowhere, and folders that are empty.
 function brokenLinks(settings: Settings, dry: bool, mut dirt: Dirt) {
   const folders = FOLDERS.map(folder => folder)

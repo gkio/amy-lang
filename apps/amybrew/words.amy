@@ -1,5 +1,7 @@
 //! What the user has written behind the name of a command.
 import { How } from "./cask"
+import { Wishes } from "./plan"
+import { environment } from "./unix"
 import { caskOptions } from "./parts"
 
 /// The flags that have a value, which can also be the next word.
@@ -47,6 +49,37 @@ export function exclusive(words: Words, one: string, other: string) throws {
   if (words.flags.some(flag => flag == one) && words.flags.some(flag => flag == other)) throw new Error(`Options ${one} and ${other} are mutually exclusive.`, "USAGE")
 }
 
+/// Flags that brew had once: the commands, the flag, and what brew says to use instead.
+const GONE = [
+  ["info abv search -S desc options uses deps", "--eval-all", "the default trusted-tap behaviour"], ["tap", "--eval-all", "the default tap verification behaviour"],
+  ["install reinstall upgrade", "--ask", "the default behaviour"], ["list ls", "--installed-as-dependency", "--no-installed-on-request"], ["update", "--merge", ""],
+  ["info abv", "--fetch-manifest", ""], ["options", "--command", ""],
+]
+
+/// Stops at a flag that brew had once.
+export function checkGone(words: Words) throws {
+  for (const one of GONE) for (const flag of words.flags) {
+    if ((flag == one[1] || flag.startsWith(`${one[1]}=`)) && one[0].split(" ").some(name => name == words.command)) {
+      throw new Error(`Calling the \`${one[1]}\` ${flag.includes("=") ? "flag" : "switch"} is disabled. ${one[2] == "" ? "There is no replacement." : `Use ${one[2]} instead.`}`, "USAGE")
+    }
+  }
+}
+
+// Commands that say more themselves with `--verbose`, or mean something else with `-d`.
+const TELLING = ["outdated", "fetch", "services", "bundle", "install", "reinstall", "upgrade", "info", "abv", "list", "ls"]
+
+/// Takes `--verbose` and `--debug`, which brew has for every command, out of the words of those that have no more to say. Returns
+/// whether it is said then how long it took.
+export function isTelling(mut words: Words): bool {
+  const own = TELLING.some(name => name == words.command)
+  const isOne = (flag: string): bool => flag == "--debug" || flag == "-d" && words.command != "desc" || !own && (flag == "--verbose" || flag == "-v")
+  if (["install", "reinstall", "upgrade", "exec", "sandbox-exec"].some(name => name == words.command) || !words.flags.some(flag => isOne(flag))) return false
+  const rest: string[] = []
+  for (const flag of words.flags) if (!isOne(flag)) rest.push(flag.clone())
+  words.flags = rest
+  return true
+}
+
 /// Whether only formulae or only casks are meant.
 export struct Only { formulae: bool, casks: bool }
 
@@ -84,4 +117,58 @@ export function placesFrom(words: Words, mut own: How): Words throws {
     }
   }
   return rest
+}
+
+// What `install`, `reinstall` and `upgrade` can only do with one kind of package, and what only one or two of them can do.
+const FOR_FORMULAE = ["--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--force-bottle", "--overwrite"]
+const FOR_CASKS = ["--adopt", "--skip-cask-deps", "--require-sha", "--binaries", "--no-binaries", "--no-quit", "--greedy", "-g", "--greedy-latest", "--greedy-auto-updates"]
+const FOR_INSTALL = ["--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--as-dependency", "--adopt"]
+const FOR_UPGRADE = ["--no-quit", "--greedy", "-g", "--greedy-latest", "--greedy-auto-updates"]
+
+/// Everything that the flags of `install`, `reinstall` and `upgrade` say, about formulae in `wishes` and about casks in `own`.
+export function wishesFrom(words: Words, mut wishes: Wishes, mut own: How) throws {
+  const isSet = (name: string) => (environment(name) ?? "") != ""
+  const command = words.command
+  const kinds = try kindsOf(words)
+  for (const flag of words.flags) {
+    if (FOR_INSTALL.some(other => other == flag) && command != "install" || FOR_UPGRADE.some(other => other == flag) && command != "upgrade" || flag == "--overwrite" && command == "reinstall") throw unknownFlag(command, flag)
+    if (kinds.casks && FOR_FORMULAE.some(other => other == flag)) throw new Error(`Options --cask and ${flag} are mutually exclusive.`, "USAGE")
+    if (kinds.formulae && FOR_CASKS.some(other => other == flag)) throw new Error(`Options --formula and ${flag} are mutually exclusive.`, "USAGE")
+  }
+  try exclusive(words, "--ignore-dependencies", "--only-dependencies")
+  try exclusive(words, "--adopt", "--force")
+  const rest = try placesFrom(words, mut own)
+  for (const flag of rest.flags) {
+    switch (flag) {
+      case "--dry-run": case "-n": own.dry = true
+      case "--no-ask": case "--yes": case "-y": wishes.asks = false
+      case "--display-times": own.times = true
+      case "--verbose": case "-v": case "--debug": case "-d": wishes.tells = true
+      case "--as-dependency": own.asNeed = true
+      case "--no-quit": own.keepsOpen = true
+      case "--greedy": case "-g": { own.updating = true; own.latest = true }
+      case "--greedy-latest": own.latest = true
+      case "--greedy-auto-updates": own.updating = true
+      case "--skip-link": wishes.apart = true
+      case "--skip-post-install": wishes.unfinished = true
+      case "--only-dependencies": wishes.needsOnly = true
+      case "--ignore-dependencies": wishes.alone = true
+      case "--include-test": wishes.tests = true
+      case "--force-bottle": wishes.bottle = true
+      case "--overwrite": wishes.replaces = true
+      default: if (!KINDS.some(other => other == flag)) throw unknownFlag(command, flag)
+    }
+  }
+  if (isSet("HOMEBREW_DISPLAY_INSTALL_TIMES")) own.times = true
+  if (isSet("HOMEBREW_NO_UPGRADE_QUIT_CASKS")) own.keepsOpen = true
+  wishes.dry = own.dry
+  wishes.times = own.times
+  wishes.asNeed = own.asNeed
+  wishes.force = own.force
+}
+
+/// The flags that say nothing about any of the packages, as those are all of the other kind.
+export function idleFlags(words: Words, formulae: bool, casks: bool): string[] {
+  if (formulae && casks) return []
+  return words.flags.filter(flag => formulae && FOR_CASKS.some(other => other == flag) || casks && FOR_FORMULAE.some(other => other == flag) || !casks && (flag.includes("dir=") || flag.startsWith("--language=")))
 }

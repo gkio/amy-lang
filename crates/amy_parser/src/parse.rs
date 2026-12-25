@@ -750,15 +750,22 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// Only literals: a call that leaves an argument out should not run hidden code. Functions run where they are called.
-    /// The standard library can also ask for the place of the call.
+    /// Only what costs nothing that a call does not show: a call that leaves an argument out should not run hidden code.
+    /// So a literal, a constant by its name, or an empty `{}` or `[]`, which takes what the type says for each field.
+    /// Functions run where they are called. The standard library can also ask for the place of the call.
     fn default(&mut self, mode: Mode) -> Res<Id<Expr>> {
         let id = self.expr_id()?;
         let value = &self.ast.exprs[id];
         let inner = if let ExprKind::Unary(UnOp::Neg, a) = value.kind { &self.ast.exprs[a] } else { value };
         let place = matches!(inner.kind, ExprKind::Ident(name) if name.text() == CALLER);
-        if !place && !matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Arrow(_)) {
-            self.mistake(value.span, "a default has to be a number, a string, `true`, `false`, `null` or an arrow function")?;
+        let empty = match value.kind {
+            ExprKind::Object(fields) => self.ast.fields[fields].is_empty(),
+            ExprKind::Array(items) => items.ids().next().is_none(),
+            _ => false,
+        };
+        let plain = matches!(inner.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Arrow(_));
+        if !place && !plain && !empty && !matches!(value.kind, ExprKind::Ident(_)) {
+            self.mistake(value.span, "a default has to be a number, a string, `true`, `false`, `null`, a constant, `{}`, `[]` or an arrow function")?;
         }
         if mode == Mode::Mut {
             self.mistake(self.ast.exprs[id].span, "a `mut` parameter cannot have a default")?;

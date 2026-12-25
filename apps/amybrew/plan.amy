@@ -5,6 +5,7 @@ import { Packages } from "./packages"
 import { Json, Type } from "./json"
 import { refusal, sentence } from "./answer"
 import { Use, closureOf, formulaOf, needsOf } from "./formula"
+import { Kinds, Target, direct } from "./needs"
 import { Bottle, bottleOf, fitsHere, minimumsOf, isMade } from "./bottle"
 import { copyOfDownload, fetch } from "./fetch"
 import { Service, serviceOf } from "./service"
@@ -27,6 +28,28 @@ export struct Job {
   warning: string
   /// Why a version of a formula such as `node@24` is not linked although it was asked for, or "".
   unlinked: string = ""
+  /// Whether the user wants that it is not linked, that its last steps are left out, or that it replaces files that are in the way.
+  apart: bool = false
+  unfinished: bool = false
+  replaces: bool = false
+}
+
+/// How the user wants it. All but the first line and `tests` only counts for the formulae that are named.
+export struct Wishes {
+  dry: bool = false, asks: bool = true, force: bool = false, times: bool = false, tells: bool = false, warning: string = ""
+  /// A cask needs them, and tells what has to be told.
+  forCask: bool = false
+  /// Without what they need, or only that, or also what their tests need.
+  alone: bool = false
+  needsOnly: bool = false
+  tests: bool = false
+  /// They are there for something else, and go with it.
+  asNeed: bool = false
+  /// A bottle also if the formula says that it does not fit here.
+  bottle: bool = false
+  apart: bool = false
+  unfinished: bool = false
+  replaces: bool = false
 }
 
 /// One formula as it is installed.
@@ -39,10 +62,15 @@ export function thereOf(settings: Settings, name: string): There {
 
 /// Adds a formula to the jobs, after everything that it needs and that is not there in a version that is new enough. `asked` is
 /// whether the user wants it for itself; an upgrade does not change that.
-export function add(settings: Settings, packages: Packages, name: string, asked: bool, mut jobs: Job[]) throws {
-  const bottle = try choose(settings, packages, name, asked)
+export function add(settings: Settings, packages: Packages, wishes: Wishes, name: string, asked: bool, mut jobs: Job[]) throws {
+  const bottle = try choose(settings, packages, name, asked, wishes.bottle)
   let minimums: Json | null = null
-  const needs = bottle.made ? bottle.tools.map(tool => tool) : bottle.needs.map(need => need)
+  const needs = wishes.alone ? [] : bottle.made ? bottle.tools.map(tool => tool) : bottle.needs.map(need => need)
+  if (wishes.tests) for (const tie of try direct(settings, packages, { name: name.clone(), isCask: false } as Target, { test: true } as Kinds)) {
+    if (!tie.tags.some(tag => tag == "test")) continue
+    for (const other of try closureOf(settings, packages, tie.name)) if (!needs.some(need => need == other)) needs.push(other.clone())
+    if (!needs.some(need => need == tie.name)) needs.push(tie.name.clone())
+  }
   for (const need of needs) {
     if (jobs.some(job => job.bottle.formula.name == need)) continue
     const there = thereOf(settings, need)
@@ -64,7 +92,15 @@ export function add(settings: Settings, packages: Packages, name: string, asked:
     const inner = try choose(settings, packages, need, there.versions.length > 0 && wasAsked(settings, need, there.used))
     jobs.push(try jobFor(settings, packages, inner, name, there))
   }
-  jobs.push(try jobFor(settings, packages, bottle, name, thereOf(settings, name)))
+  if (wishes.needsOnly) return
+  let own = try jobFor(settings, packages, bottle, name, thereOf(settings, name))
+  if (wishes.apart) { own.links = false; own.unlinked = "" }
+  own.apart = wishes.apart
+  own.unfinished = wishes.unfinished
+  own.replaces = wishes.replaces
+  // Then it is linked again, although the user has unlinked it.
+  if (wishes.replaces && !wishes.apart && !own.bottle.kegOnly && own.old == own.bottle.formula.version) own.links = true
+  jobs.push(own)
 }
 
 export function wasAsked(settings: Settings, name: string, version: string): bool {
@@ -105,7 +141,7 @@ function siblings(settings: Settings, entry: Json, name: string): string {
 }
 
 /// The bottle of a formula, if it can be installed here.
-export function choose(settings: Settings, packages: Packages, name: string, asked: bool): Bottle throws {
+export function choose(settings: Settings, packages: Packages, name: string, asked: bool, isForced: bool = false): Bottle throws {
   const formula = try formulaOf(packages, name)
   const entry = formula.entry
   const about = packages.aboutFormula(name)
@@ -116,7 +152,7 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
   try checkSteps(entry, name)
   const made = isMade(settings, entry)
   const only = made ? -1 : entry.place("pour_bottle_args")
-  const condition = only < 0 ? "" : entry.items[only].textAt(":only_if")
+  const condition = only < 0 || isForced ? "" : entry.items[only].textAt(":only_if")
   if (condition == ":clt_installed" && !isFolder("/Library/Developer/CommandLineTools/usr/bin")) throw refusal(`${name} needs the Command Line Tools: xcode-select --install`)
   if (condition == ":default_prefix" && settings.prefix != "/opt/homebrew") throw refusal(`the bottle of ${name} only works in /opt/homebrew`)
   if (!made && !fitsHere(settings, entry)) throw refusal(`the bottle of ${name} only works in ${entry.textAt("bottle_cellar")}`)
@@ -169,18 +205,22 @@ function checkRequirements(settings: Settings, name: string, entry: Json, made: 
   }
 }
 
+/// Which way of counting versions a formula had when it was installed.
+export function schemeOf(settings: Settings, name: string, version: string): i64 {
+  try {
+    const paper = receipt(settings, name, version)
+    const source = paper.place("source")
+    const versions = source < 0 ? -1 : paper.items[source].place("versions")
+    return versions < 0 ? 0 : paper.items[source].items[versions].numberAt("version_scheme")
+  } catch (e) { return 0 }
+}
+
 /// Whether what is installed is not the newest version, as `outdated_kegs` of brew decides it.
 export function isOutdated(settings: Settings, name: string, there: There, version: string, scheme: i64): bool {
   if (there.versions.length == 0) return false
   for (const one of there.versions) {
     if (isHead(one)) return false
-    let own = 0
-    try {
-      const paper = receipt(settings, name, one)
-      const source = paper.place("source")
-      const versions = source < 0 ? -1 : paper.items[source].place("versions")
-      if (versions >= 0) own = paper.items[source].items[versions].numberAt("version_scheme")
-    } catch (e) { }
+    const own = schemeOf(settings, name, one)
     if (scheme > own && version != one || scheme == own && comparePackages(version, one) > 0) continue
     // The newest one only counts if it is in use.
     if (there.used != one && there.linked != one && !there.pinned) continue
