@@ -571,6 +571,7 @@ impl Checker<'_> {
             K::Check(value, _, _) | K::Catch(value, _) => self.run_code(m, value)?,
             K::Throw(_) => unreachable!("only follows an error"),
             K::Code(..) | K::ForC(..) | K::Keep(..) => return later(e.span, KEPT),
+            K::Constant(_) => unreachable!("the checker replaces it"),
         })
     }
 
