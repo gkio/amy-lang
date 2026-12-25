@@ -48,6 +48,7 @@ try window("Settings") {
 | `fold(open, look) { }` | a part that opens and closes, as high as what is in it, see [below](#what-moves) |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
 | `wake()` | runs it again too, and is the only one that any thread can call: when a task has something new to show |
+| `changed(Change.Power): bool` | whether the system said that the battery or its plug changed, and `true` at first: `if (changed(Change.Power)) battery = read()`. Also `Change.Network` and `Change.Disks`. The body runs again by itself then, also while a panel is away. In tests, `screen.change(Change.Power)` |
 | `block(look) { }`, `row(look) { }` | things below each other, or beside each other; a row that is full goes on below |
 | `scroll(look) { }` | a block that takes the height that is left and scrolls. The window itself does so as well |
 | `popup(look, () => { })` | a menu, a question or whatever else lies over the window for a while. It is there while the body describes it, and returns true when it wants to close: `if (open && popup(null, () => { if (button("Quit")) closeWindow() })) open = false`. With `null`, it is a menu below the `block` around it and its button |
@@ -332,6 +333,9 @@ The body runs for every key and every picture, so whatever it does happens 120 t
 | asking for "line 5,000" or "the line of byte 70,000" for each line or cursor | grows with the square: 37 s for what takes 0.3 s | keep the last place and go on from there |
 | `while (at < end)` around something that may not get any further | the window freezes | make sure that each round goes on, and cut `end` to what there is |
 | doing slow work in the body: files, searching a folder | the window stands still meanwhile | `group.thread`, a `Mutex` for the result, then `wake()` |
+| asking every few seconds whether something changed | it is seen late, and costs something all day | `changed` for what the system says by itself, and `wake()` from the thread that knows it. A timer is only right for what is counted and never announced, such as the load, traffic or free memory: ask once per second while somebody looks, and rarely otherwise |
+| asking again and again until something is over | the same | sleep until it is: a `Mutex` with a semaphore or a pipe, and one end of the patience, as `rest` in `apps/equalizer/keeper.amy` |
+| a picture that is swapped for another one of its kind | the symbols of macOS have different heights, so a battery that is plugged in jumps by 2 points | room of a fixed size around it, with `align-items: center`. A test compares the places before and after |
 | keeping what is not saved until the window closes | a crash loses it | write it to a file every few seconds |
 
 **Before you call a program done**, look for both with a `Screen`, without a window. For memory, do the same thing 1,000 and 4,000 times:

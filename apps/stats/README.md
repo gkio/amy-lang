@@ -93,7 +93,7 @@ Compared once with the tools of macOS: the load with `top` (78.0 and 22.0 % agai
 | `history.amy` | the last five minutes in 29 bars. It never grows, and a night of sleep leaves a gap |
 | `board.amy` | what is known, and how often it is worth asking. A thread writes, the panel reads |
 | `panel.amy`, `sheet.amy` | shows the board. A button only says where to go, so tests need no window |
-| `apple.amy`, `bell.amy` | symbols, icons and settings of macOS; what wakes the thread: the panel when it opens, and macOS when a battery, a connection or a disk changed |
+| `apple.amy`, `bell.amy` | symbols, icons and settings of macOS; a pipe that wakes the thread when the panel opens, or when `changed` of `"ui"` says that a battery, a connection or a disk did |
 | `main.amy` | puts them together |
 
 Only `main.amy` knows that there is a menu bar.

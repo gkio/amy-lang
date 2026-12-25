@@ -1,10 +1,12 @@
 //! Windows of Linux. `system.macos.amy` has the same functions for macOS.
 // ponytail: only says that they are missing; everything that needs no window works.
 
-import { WindowOptions } from "ui/events";
+import { Change, WindowOptions } from "ui/events";
 
 export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, options: WindowOptions): Ptr<Error> throws {
   throw new Error("Amy cannot open windows on Linux yet", "ENOSYS");
 }
 
 export function wakeAll() {}
+
+export function listen(what: Change) {}

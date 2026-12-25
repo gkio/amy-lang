@@ -12,6 +12,9 @@ export const SHOWS = [Shows.Load, Shows.Memory, Shows.Traffic, Shows.Storage, Sh
 export struct App { name: string, path: string, share: f64 }
 export struct Icon { path: string, picture: Picture }
 
+/// What the system said that it changed.
+export struct News { power: bool = false, network: bool = false, disks: bool = false }
+
 export struct Board {
   load: Load = {}
   history: History
@@ -28,6 +31,8 @@ export struct Board {
   opened: i64 = 0
   full: bool = false
   shows: Shows
+  /// What the thread has not looked at yet.
+  news: News = {}
 
   static new(shows: Shows): Board { return { history: new History(), shows } }
 
@@ -50,6 +55,12 @@ export struct Board {
     this.open = open
     return begins
   }
+
+  /// Notes what changed. Returns whether anything did.
+  mut hear(news: News): bool {
+    this.news = { power: this.news.power || news.power, network: this.news.network || news.network, disks: this.news.disks || news.disks }
+    return news.power || news.network || news.disks
+  }
 }
 
 const SECOND = 1000000000
@@ -65,11 +76,13 @@ export struct Sampler {
 
   static new(): Sampler { return { _reader: new Reader() } }
 
-  /// Finds out what is needed now, and returns after how many milliseconds to come again. `changed` says that the system told of another
-  /// disk, connection or battery. These are only asked for then, and when the panel opens.
-  mut take(board: Mutex<Board>, changed: bool): i64 {
+  /// Finds out what is needed now, and returns after how many milliseconds to come again. The battery, the connection and the disks are only
+  /// looked at when the system said that they changed, and when the panel opens.
+  mut take(board: Mutex<Board>): i64 {
     const now = moment()
-    if (changed) { this._volumeAt = 0; this._reader.reconnect() }
+    const news = board.use(b => { const news = b.news; b.news = {}; return news })
+    if (news.disks) this._volumeAt = 0
+    if (news.network) this._reader.reconnect()
     const [open, shows] = [board.use(b => b.open), board.use(b => b.shows)]
     const load = this._reader.load()
     board.use(b => { b.load = load; b.history.add(load.user + load.system, now) })
@@ -103,7 +116,7 @@ export struct Sampler {
       b.apps = tops.map(top => { return { name: nameIn(top.path), path: top.path.clone(), share: top.share } as App })
       b.keep(icons)
     })
-    if (changed) { const power = battery(); board.use(b => { b.battery = power }) }
+    if (news.power) { const power = battery(); board.use(b => { b.battery = power }) }
     this._disks(board, now)
     return 1000
   }

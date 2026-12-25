@@ -83,6 +83,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 
 ## Decisions
 
+What was decided for speed and memory after the search of December 2026, with what was rejected and what is still open, is in [docs/performance.md](docs/performance.md).
+
 **LLVM through `clang`.** The goal is code as fast as Rust's, and LLVM is how Rust gets there.
 Writing text means no bindings, no matching LLVM version to install and output that can be read.
 The price is build time: of the 61 ms it takes to build a program that prints one word, 58 are spent in

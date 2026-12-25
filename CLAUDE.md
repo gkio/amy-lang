@@ -15,6 +15,8 @@ Any bug counts, also one that is not part of your task or that `main` has too.
 
 ## Whenever you write code
 
+**Always read `docs/performance.md` first**: the causes that come up again and again, what is still open, and what was tried without a gain.
+
 Profile it with `amy profile` and get its memory as low as you can. Works for Amy programs, `std/` and the compiler.
 
 1. Before the change: `amy profile run --collect memory case.amy`. For the compiler, also `amy profile build case.amy`.
@@ -31,6 +33,9 @@ or with `amy profile export RUN base.json` and later `amy profile diff base.json
 cannot be compared).
 
 Report the numbers before and after, also when nothing could be gained. `amy profile help` explains every name.
+
+**Found an improvement? Update `docs/performance.md` in the same commit.** Describe it at the level of the software: the cause, what replaced it, what you
+rejected and what it costs. What did not help gets a line there too.
 
 ## When something should get faster
 
@@ -91,8 +96,8 @@ cost, instead of reporting small gains.
   buffer that is used again.
 - **Doubt the tool too.** If a number cannot be true, make the smallest program that shows it.
 
-Results of measurements do not belong in this file, since they get old: put them in the README of the app, `BENCHMARKS.md` or
-the issue.
+Results of measurements do not belong in this file, since they get old: put them in `docs/performance.md`, the README of the app,
+`BENCHMARKS.md` or the issue.
 
 ## When you design something people see
 
@@ -102,6 +107,12 @@ the issue.
   between a row and what opens below it. The margins left and right are the same.
 - Marks belong to what they measure: a knob at its largest value is exactly on the last mark, at zero on the middle one.
 - Measure it, do not judge by eye: print the edges (`print(screen)`, or `getBoundingClientRect` in a page) and compare the numbers.
+
+**Nothing jumps.** When something changes, such as a plug, a number or an icon, only what it shows changes, never where it is. Give
+what is swapped room of a fixed size and one middle, and let a test compare the places before and after.
+
+**React, do not ask in a loop.** Listen with `changed` or to an event of the system, and `wake()` the window. A timer is only for what the
+system counts and never announces, such as the load or traffic. Try each event for real: some never come, and some come too early.
 
 ## Testing
 

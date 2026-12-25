@@ -10,6 +10,9 @@ export enum What {
   Least, Most, Back
 }
 
+/// What the system says by itself, see `changed`: the battery or its plug, another connection, and a disk that came or went.
+export enum Change { Power, Network, Disks }
+
 export enum Key {
   Other, Enter, Space, Tab, Escape, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown
 }
