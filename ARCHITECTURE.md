@@ -431,6 +431,9 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
 - *When memory can be used again.* A task is freed by `join` or the end of its group, when its state says that it is over,
   so never while someone runs it. A thief can still look at a place, or at a list of places that has been replaced by a
   larger one. So the old lists stay until the threads stop.
+- *Where a thread looks.* In a list of stands, each with a worker or empty. A thread keeps its stand. A light task takes one with its first
+  task for others, and gives it back when it stops running with nothing left to take. So thousands of them can wait and nobody goes past
+  them. Workers stay until the program ends, so whoever still looks at one that left finds nothing there, or a new task that it may take.
 - *Waiting.* A thread that waits for a task runs others meanwhile, but only from the thread that took it. Those belong to what it
   waits for, so the wait cannot get longer through something unrelated. It works with one thread as well, since a
   task that nobody took is run by whoever joins it.
