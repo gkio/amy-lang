@@ -1,0 +1,267 @@
+//! What a cask consists of, and where each part of it belongs on this Mac.
+import { Settings } from "./settings"
+import { Json, Type, copyOf, plain } from "./json"
+import { leave } from "./answer"
+import { languages } from "./mac"
+import { environment, nameOf, tidy } from "./unix"
+
+/// How a part gets to its place: it is moved there, linked there, or it does something itself, as an installer does.
+export enum Way { Move, Link, Act }
+
+/// `word` is what casks call it and `name` what brew calls it. `source` is where the Caskroom has it, or a link to it. `args` is all
+/// that the cask says about it.
+export struct Thing { word: string, name: string, way: Way, source: string, target: string, args: Json }
+
+export function copyOfThing(thing: Thing): Thing {
+  return { word: thing.word, name: thing.name, way: thing.way, source: thing.source, target: thing.target, args: copyOf(thing.args) }
+}
+
+/// Where each kind of thing goes, in the order in which brew notes it.
+const PLACES = [
+  "appdir", "appimagedir", "keyboard_layoutdir", "colorpickerdir", "prefpanedir", "qlplugindir", "mdimporterdir", "dictionarydir",
+  "fontdir", "servicedir", "input_methoddir", "internet_plugindir", "audio_unit_plugindir", "vst_plugindir", "vst3_plugindir",
+  "screen_saverdir",
+]
+const USUAL = [
+  "/Applications", "~/Applications", "/Library/Keyboard Layouts", "~/Library/ColorPickers", "~/Library/PreferencePanes",
+  "~/Library/QuickLook", "~/Library/Spotlight", "~/Library/Dictionaries", "~/Library/Fonts", "~/Library/Services",
+  "~/Library/Input Methods", "~/Library/Internet Plug-Ins", "~/Library/Audio/Plug-Ins/Components", "~/Library/Audio/Plug-Ins/VST",
+  "~/Library/Audio/Plug-Ins/VST3", "~/Library/Screen Savers",
+]
+
+/// What brew says for a part that is moved or linked, or "" for one that acts.
+function nameOfWord(word: string): string {
+  switch (word) {
+    case "app": return "App"
+    case "app_image": return "App Image"
+    case "suite": return "App Suite"
+    case "artifact": return "Generic Artifact"
+    case "colorpicker": return "Colorpicker"
+    case "prefpane": return "Preference Pane"
+    case "qlplugin": return "Quick Look Plugin"
+    case "mdimporter": return "Spotlight metadata importer"
+    case "dictionary": return "Dictionary"
+    case "font": return "Font"
+    case "service": return "Service"
+    case "input_method": return "Input Method"
+    case "internet_plugin": return "Internet Plugin"
+    case "keyboard_layout": return "Keyboard Layout"
+    case "audio_unit_plugin": return "Audio Unit Plugin"
+    case "vst_plugin": return "VST Plugin"
+    case "vst3_plugin": return "VST3 Plugin"
+    case "screen_saver": return "Screen Saver"
+    case "binary": return "Binary"
+    case "command_wrapper": return "Command Wrapper"
+    case "manpage": return "Manpage"
+    case "bash_completion": return "Bash Completion"
+    case "zsh_completion": return "Zsh Completion"
+    case "fish_completion": return "Fish Completion"
+    case "pwsh_completion": return "Pwsh Completion"
+    default: return ""
+  }
+}
+
+/// The order in which brew installs and notes the parts, or -1 for something that is not known here.
+function rankOf(word: string): i64 {
+  switch (word) {
+    case "preflight_steps": return 0
+    case "uninstall_preflight_steps": return 1
+    case "uninstall": return 2
+    case "generated_script": return 3
+    case "installer": return 4
+    case "pkg": return 5
+    case "binary": case "command_wrapper": return 7
+    case "manpage": return 8
+    case "bash_completion": case "zsh_completion": case "fish_completion": case "pwsh_completion": return 9
+    case "generate_completions_from_executable": return 10
+    case "postflight_steps": return 11
+    case "uninstall_postflight_steps": return 12
+    case "zap": return 13
+    default: return nameOfWord(word) == "" ? -1 : 6
+  }
+}
+
+/// The folders of the user: what brew writes into `config.json`. `given` are words such as `--appdir=/Apps`.
+export function placesOf(given: string[]): Json throws {
+  const usual = Json.object()
+  const list = Json.list()
+  for (const language of languages()) list.items.push(Json.of(language))
+  usual.set("languages", list)
+  for (let i = 0; i < PLACES.length; i++) usual.set(PLACES[i], Json.of(fromHome(USUAL[i])))
+  const all = Json.object()
+  all.set("default", usual)
+  all.set("env", try chosen(caskOptions()))
+  all.set("explicit", try chosen(given))
+  return all
+}
+
+function chosen(words: string[]): Json throws {
+  const own = Json.object()
+  for (const word of words) {
+    const at = word.indexOf("=") ?? 0
+    const key = at > 2 ? word.slice(2, at) : ""
+    const value = word.slice(at == 0 ? word.length : at + 1, word.length)
+    if (key == "language") {
+      const list = Json.list()
+      for (const language of value.split(",")) list.items.push(Json.of(language))
+      own.set("languages", list)
+    } else if (PLACES.some(place => place == key)) own.set(key, Json.of(tidy(fromHome(value))))
+    else if (word != "--require-sha" && word != "--no-binaries" && word != "--binaries") throw leave(`HOMEBREW_CASK_OPTS has ${word}`)
+  }
+  return own
+}
+
+/// The words in HOMEBREW_CASK_OPTS. A path with a space is in quotes, or has a backslash before the space.
+export function caskOptions(): string[] {
+  const words: string[] = []
+  let word = ""
+  let quote = 0 as u8
+  let isEscaped = false
+  const text = environment("HOMEBREW_CASK_OPTS") ?? ""
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (isEscaped) { isEscaped = false; word += text.slice(i, i + 1); continue }
+    if (c == "\\") { isEscaped = true; continue }
+    if (quote != 0 && c == quote) { quote = 0; continue }
+    if (quote == 0 && (c == "\"" || c == "'")) { quote = c; continue }
+    if (quote == 0 && c == " ") { if (word != "") words.push(word); word = ""; continue }
+    word += text.slice(i, i + 1)
+  }
+  if (word != "") words.push(word)
+  return words
+}
+
+export function fromHome(path: string): string { return path == "~" || path.startsWith("~/") ? `${environment("HOME") ?? ""}${path.slice(1, path.length)}` : path }
+
+export function placeIn(places: Json, key: string): string {
+  for (const part of ["explicit", "env", "default"]) {
+    const at = places.place(part)
+    if (at >= 0 && places.items[at].textAt(key) != "") return places.items[at].textAt(key)
+  }
+  return ""
+}
+
+/// The languages that the user wants, the first one first.
+export function languagesIn(places: Json): string[] {
+  for (const part of ["explicit", "env", "default"]) {
+    const at = places.place(part)
+    if (at >= 0 && places.items[at].has("languages")) return places.items[at].textsAt("languages")
+  }
+  return []
+}
+
+/// Words and keys as they are in receipts: without the colon that they have in the packages, and with real places.
+export function told(json: Json, settings: Settings, apps: string): Json {
+  let now: Json = { type: json.type, text: json.type == Type.Text ? realText(withoutColon(json.text), settings, apps) : json.text }
+  for (const key of json.keys) now.keys.push(withoutColon(key))
+  for (const item of json.items) now.items.push(told(item, settings, apps))
+  return now
+}
+
+export function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
+export function realText(text: string, settings: Settings, apps: string): string {
+  return text.replaceAll("$APPDIR", apps).replaceAll("$HOMEBREW_PREFIX", settings.prefix)
+}
+
+/// The parts of a cask in the order in which brew notes them: `[{"app": ["Some.app"]}, …]`.
+export function noted(settings: Settings, entry: Json, apps: string): Json throws {
+  const at = entry.place("raw_artifacts")
+  if (at < 0) throw leave("the cask has no parts")
+  const list = Json.list()
+  for (const raw of entry.items[at].items) if (rankOf(withoutColon(raw.items[0].text)) < 0) throw leave(`the cask has a part that AmyBrew does not know: ${raw.items[0].text}`)
+  for (let rank = 0; rank <= 13; rank++) for (const raw of entry.items[at].items) {
+    const word = withoutColon(raw.items[0].text)
+    if (rankOf(word) != rank) continue
+    const words = Json.list()
+    for (let i = 1; i < raw.items.length; i++) {
+      const part = told(raw.items[i], settings, apps)
+      // Names come as a list, and what belongs to them as an object.
+      if (part.type == Type.List) for (const item of part.items) words.items.push(copyOf(item))
+      else if (part.type != Type.Object || part.keys.length > 0) words.items.push(copyOf(part))
+    }
+    // Here brew also notes what nobody has said.
+    if (word == "generate_completions_from_executable") {
+      const last = words.items.length - 1
+      const said = last >= 0 && words.items[last].type == Type.Object ? copyOf(words.items[last]) : Json.object()
+      if (last >= 0 && words.items[last].type == Type.Object) words.items.pop()
+      const rules = Json.object()
+      for (const key of ["base_name", "shell_parameter_format"]) rules.set(key, said.has(key) ? Json.of(said.textAt(key)) : Json.nothing())
+      const shells = Json.list()
+      for (const shell of shellsOf(said)) shells.items.push(Json.of(shell))
+      rules.set("shells", shells)
+      words.items.push(rules)
+    }
+    const one = Json.object()
+    one.set(word, words)
+    list.items.push(one)
+  }
+  return list
+}
+
+/// The shells that a program makes completions for.
+export function shellsOf(rules: Json): string[] {
+  if (rules.has("shells")) return rules.textsAt("shells").map(shell => withoutColon(shell).clone())
+  const way = withoutColon(rules.textAt("shell_parameter_format"))
+  return way == "cobra" || way == "typer" ? ["bash", "zsh", "fish", "pwsh"] : ["bash", "zsh", "fish"]
+}
+
+/// Those that matter when the cask goes away again.
+export function toRemove(list: Json): Json {
+  const some = Json.list()
+  for (const one of list.items) if (!["pkg", "installer", "generated_script"].some(word => word == one.keys[0])) some.items.push(copyOf(one))
+  return some
+}
+
+/// The folder in a Git repository that a cask takes its files from, or "". In the Caskroom they are in the same folder.
+export function onlyPath(entry: Json): string {
+  const at = entry.place("url_kwargs")
+  return at < 0 ? "" : entry.items[at].textAt(":only_path")
+}
+
+/// The things in a noted list, with where they belong. `folder` is the one in the Caskroom that has the files.
+export function thingsOf(settings: Settings, list: Json, places: Json, folder: string): Thing[] throws {
+  const things: Thing[] = []
+  for (const one of list.items) {
+    const word = one.keys[0]
+    if (word == "zap" || word == "uninstall") continue
+    const name = nameOfWord(word)
+    const args = one.items[0].items
+    if (rankOf(word) < 0 || args.length == 0) throw leave(`a part of the cask is unusual: ${plain(one)}`)
+    const first = args[0].type == Type.Text ? args[0].text : ""
+    if (name == "") { things.push({ word, name, way: Way.Act, source: first, target: "", args: copyOf(one.items[0]) }); continue }
+    if (first == "" || first.split("/").some(part => part == "." || part == "..")) throw leave(`${first} is an unusual place`)
+    const wish = args.length > 1 ? args[1].textAt("target") : ""
+    const source = word == "command_wrapper" ? `${folder}/.homebrew-command-wrappers/${first}` : first.startsWith("/") ? tidy(first) : tidy(`${folder}/${first}`)
+    things.push({ word, name, way: rankOf(word) == 6 ? Way.Move : Way.Link, source, target: try targetOf(settings, places, word, source, wish), args: copyOf(one.items[0]) })
+  }
+  return things
+}
+
+function targetOf(settings: Settings, places: Json, word: string, source: string, wish: string): string throws {
+  const name = wish == "" ? nameOf(source) : wish
+  if (word.endsWith("_completion")) return `${settings.prefix}/${completionPlace(word, nameOf(name))}`
+  if (word == "manpage") {
+    const plain = name.endsWith(".gz") ? name.slice(0, name.length - 3) : name
+    return `${settings.prefix}/share/man/man${plain.slice(plain.length - 1, plain.length)}/${nameOf(name)}`
+  }
+  const path = fromHome(name)
+  if (path.startsWith("/")) return tidy(path)
+  if (word == "binary" || word == "command_wrapper") return `${settings.prefix}/bin/${path}`
+  const key = word == "suite" ? "appdir" : word == "app_image" ? "appimagedir" : `${word}dir`
+  const place = placeIn(places, key)
+  if (place == "") throw leave(`${name} does not say where it belongs`)
+  return tidy(`${place}/${path}`)
+}
+
+/// Where a shell looks for the completions of a program: `name` can be `rg.bash`, `_rg` or only `rg`.
+export function completionPlace(word: string, name: string): string {
+  let end = name.length
+  while (end > 0 && name[end - 1] != ".") end -= 1
+  const base = end <= 1 ? name : name.slice(0, end - 1)
+  switch (word) {
+    case "bash_completion": return `etc/bash_completion.d/${base}`
+    case "zsh_completion": return `share/zsh/site-functions/${name.startsWith("_") ? name : `_${base}`}`
+    case "fish_completion": return `share/fish/vendor_completions.d/${base}.fish`
+    default: return `share/pwsh/completions/${name.startsWith("_") && name.endsWith(".ps1") ? name : `_${base}.ps1`}`
+  }
+}

@@ -1,0 +1,57 @@
+//! Folders that belong to macOS or to the user, which nothing here ever takes away, whatever a cask says.
+import { environment, tidy } from "./unix"
+
+/// Everything directly in the Library of the Mac, of macOS or of the user that macOS itself has there.
+const LIBRARY = [
+  ".localized", "Accessibility", "Accounts", "Address Book Plug-Ins", "Application Scripts", "Application Support", "Assistant", "Assistants",
+  "Audio", "Automator", "Autosave Information", "BridgeSupport", "Caches", "Calendars", "ColorPickers", "ColorSync", "Colors", "Components",
+  "Compositions", "Containers", "Contextual Menu Items", "Cookies", "CoreMediaIO", "DTDs", "Desktop Pictures", "Developer", "Dictionaries",
+  "DirectoryServices", "Displays", "Documentation", "Extensions", "Favorites", "FileSync", "Filesystems", "Filters", "FontCollections", "Fonts",
+  "Frameworks", "GameKit", "Graphics", "Group Containers", "Icons", "IdentityServices", "Image Capture", "Images", "Input Methods",
+  "Internet Plug-Ins", "InternetAccounts", "Java", "KeyBindings", "Keyboard Layouts", "Keychains", "LaunchAgents", "LaunchDaemons",
+  "LocationBundles", "LoginPlugins", "Logs", "Mail", "Mail Downloads", "Messages", "Metadata", "Mobile Documents", "Modem Scripts",
+  "MonitorPanels", "OpenDirectory", "PDF Services", "Perl", "PhonePlugins", "Phones", "PreferencePanes", "Preferences", "Printers",
+  "PrivateFrameworks", "PrivilegedHelperTools", "PubSub", "Python", "QuickLook", "QuickTime", "Receipts", "Recent Servers", "Recents", "Ruby",
+  "Safari", "Sandbox", "Saved Application State", "Screen Savers", "ScreenReader", "ScriptingAdditions", "ScriptingDefinitions", "Scripts",
+  "Security", "Services", "Sounds", "Speech", "Spelling", "Spotlight", "StartupItems", "StickiesDatabase", "Sync Services", "SyncServices",
+  "SyncedPreferences", "SystemProfiler", "TextEncodings", "Updates", "User Pictures", "Video", "Voices", "WebKit", "WebServer",
+  "WidgetResources", "Widgets", "Workflows", "iTunes",
+]
+const MORE = [
+  "/Applications/Utilities", "/Library/Java/Extensions", "/Library/Java/JavaVirtualMachines", "/etc/X11", "/etc/opt", "/private/etc",
+  "/private/tftpboot", "/private/tmp", "/private/var", "/private/var/db", "/private/var/folders", "/private/var/log", "/private/var/root", "/opt/homebrew",
+  "/usr/libexec/cups", "/usr/share/man",
+]
+/// Everything in these is guarded too.
+const SYSTEM = ["/System", "/bin", "/sbin", "/dev", "/cores", "/usr/bin", "/usr/sbin"]
+const OWN = [
+  "Applications/.localized", "Music/iTunes", "Music/iTunes/iTunes Music", "Music/iTunes/Album Artwork", "Pictures/Desktops", "Pictures/Photo Booth",
+  "Pictures/iChat Icons", "Pictures/iPhoto Library", "Library/Application Support/Apple", "Library/Application Support/com.apple.AssistiveControl",
+  "Library/Application Support/com.apple.QuickLook", "Library/Application Support/com.apple.TCC",
+]
+const CLOSED = ["Library/Application Support/com.apple.TCC", "Library/Keychains", "Library/Messages"]
+
+/// Whether a folder belongs to macOS.
+export function isSystemFolder(given: string): bool {
+  const path = tidy(given)
+  const parts = path.split("/")
+  if (path == "/" || path == "" || parts.length == 2) return true
+  if (SYSTEM.some(folder => path.startsWith(`${folder}/`)) || MORE.some(folder => folder == path)) return true
+  if (parts.length == 3 && ["usr", "var", "Library", "home", "Users", "Volumes"].some(folder => folder == parts[1])) return parts[1] != "Library" || LIBRARY.some(name => name == parts[2])
+  // What Homebrew had there on older Macs, and what everybody uses.
+  return path.startsWith("/usr/local/") && (parts.length == 4 && ["Cellar", "Frameworks", "Library", "bin", "etc", "include", "lib", "libexec", "opt", "share", "var"].some(name => name == parts[3]) || path == "/usr/local/share/man")
+}
+
+/// Whether nothing may take this away: folders of macOS, the usual ones of the user, and what only programs of Apple may see.
+export function isGuarded(given: string): bool {
+  const path = tidy(given)
+  if (isSystemFolder(path)) return true
+  const home = tidy(environment("HOME") ?? "/")
+  if (path == home || home.startsWith(`${path}/`)) return true
+  if (!path.startsWith(`${home}/`)) return false
+  const inside = path.slice(home.length + 1, path.length)
+  const parts = inside.split("/")
+  if (parts.length == 1) return ["Applications", "Desktop", "Documents", "Downloads", "Library", "Mail", "Movies", "Music", "News", "Pictures", "Public", "Sites"].some(name => name == inside)
+  if (parts.length == 2 && (parts[0] == "Library" && LIBRARY.some(name => name == parts[1]) || parts[1] == ".localized")) return true
+  return OWN.some(name => name == inside) || CLOSED.some(name => inside.startsWith(`${name}/`))
+}

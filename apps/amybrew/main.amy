@@ -12,15 +12,17 @@ import { foldersIn } from "./cellar"
 import { search } from "./search"
 import { uninstall } from "./uninstall"
 import { install, reinstall } from "./install"
-import { outdated, upgrade } from "./upgrade"
+import { outdated, upgrade, upgradeAll } from "./upgrade"
 import { update } from "./update"
 import { refresh } from "./refresh"
 import { Wishes } from "./order"
-import { installCask, uninstallCasks } from "./cask"
-import { Kinds, Shape, Target, deps, describe, leaves, missing, targetsOf, uses } from "./relations"
+import { How, installCasks, reinstallCasks, uninstallCasks, upgradeCasks } from "./cask"
+import { caskOptions } from "./parts"
+import { Kinds, Shape, Target, deps, describe, leaves, missing, targetsOf, tokenOf, uses } from "./relations"
 import { info, infoOfAll, statistics } from "./info"
 import { linkAll, pin, postinstall, unlinkAll, unpin } from "./keeping"
 import { autoremove, cleanup } from "./cleanup"
+import { Wish, services } from "./services"
 
 /// The words of a command: `flags` in the order given, and `names`.
 struct Words { command: string, flags: string[], names: string[] }
@@ -103,20 +105,42 @@ function answer(settings: Settings, words: Words): Answer throws {
       return try search(settings, try packagesFor(settings), words.names.join(" "), !casks, !formulae)
     }
   }
-  if (words.command == "uninstall" || words.command == "remove" || words.command == "rm") {
-    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--cask", "--casks", "--force", "-f", "--ignore-dependencies"])
-    const areCasks = words.names.length > 0 && !words.names.some(name => entryAt(`${settings.cellar}/${name}`).kind != Kind.None) && words.names.some(name => entryAt(`${settings.caskroom}/${name}`).kind != Kind.None)
-    if (given[4] || given[5] || areCasks && !given[2] && !given[3]) {
-      if (given[2] || given[3] || given[6] || given[7] || words.names.length == 0) throw leave("these flags together")
-      return try uninstallCasks(settings, try packagesFor(settings), words.names, given[0] || given[1])
-    }
-    return try uninstall(settings, try packagesFor(settings), words.names, { dry: given[0] || given[1], force: given[6] || given[7], needed: given[8] })
+  if (words.command == "uninstall" || words.command == "remove" || words.command == "rm" || words.command == "zap") {
+    const isZap = words.command == "zap"
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--cask", "--casks", "--force", "-f", "--ignore-dependencies", "--zap"])
+    const packages = try packagesFor(settings)
+    const isHere = (folder: string, name: string): bool => entryAt(`${folder}/${name}`).kind != Kind.None
+    const parted = try partedOf(words, given[2] || given[3], isZap || given[4] || given[5] || given[9], name => !isHere(settings.cellar, name) && (isHere(settings.caskroom, name) || !packages.hasFormula(name) && tokenOf(packages, name) != ""))
+    // Casks go first, as they can be the only ones that need a formula.
+    const first = parted.casks.length == 0 ? {} as Answer
+      : try uninstallCasks(settings, packages, parted.casks, { dry: given[0] || given[1], force: given[6] || given[7], needed: given[8], zaps: isZap || given[9] } as How)
+    if (parted.formulae.length == 0 && parted.casks.length > 0) return first
+    return joined(first, try uninstall(settings, packages, parted.formulae, { dry: given[0] || given[1], force: given[6] || given[7], needed: given[8] }))
   }
-  if (words.command == "reinstall" || words.command == "upgrade") {
-    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "-y", "--yes"])
-    const wishes: Wishes = { dry: given[0] || given[1], asks: !given[4] && !given[5] && !given[6] }
+  if (words.command == "reinstall" || words.command == "upgrade" || words.command == "install") {
+    const isInstall = words.command == "install"
+    let own: How = {}
+    const rest = try placesFrom(words, mut own)
+    const given = try flagsOf(rest, ["--dry-run", "-n", "--formula", "--formulae", "--cask", "--casks", "--no-ask", "-y", "--yes", "--greedy", "-g", "--greedy-auto-updates"])
+    own.dry = given[0] || given[1]
+    own.whole = words.names.length == 0
+    own.greedy = given[9] || given[10] || given[11]
+    if (own.greedy && words.command != "upgrade") throw new Error("invalid option: --greedy", "USAGE")
+    const wishes: Wishes = { dry: own.dry, asks: !given[6] && !given[7] && !given[8] }
     const packages = try packagesFor(settings, settings.updateAfter)
-    return words.command == "upgrade" ? try upgrade(settings, packages, words.names, wishes) : try reinstall(settings, packages, words.names, wishes)
+    if (words.command == "upgrade" && words.names.length == 0) return try upgradeAll(settings, packages, wishes, own, !given[4] && !given[5], !given[2] && !given[3])
+    if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
+    const parted = try partedOf(words, given[2] || given[3], given[4] || given[5], name => {
+      if (!isInstall && entryAt(`${settings.cellar}/${name}`).kind == Kind.None && entryAt(`${settings.caskroom}/${name}`).kind != Kind.None) return true
+      return !packages.hasFormula(name) && packages.target("formula_aliases", name) == "" && packages.target("formula_renames", name) == "" && tokenOf(packages, name) != ""
+    })
+    // What only casks can want says that all names are casks.
+    if (parted.formulae.length > 0 && (own.force || own.adopts || own.needsSum || own.alone || own.places.length > 0)) throw leave("a flag for casks, and a formula")
+    let first: Answer = {}
+    if (parted.formulae.length > 0) first = isInstall ? try install(settings, packages, parted.formulae, wishes)
+      : words.command == "upgrade" ? try upgrade(settings, packages, parted.formulae, wishes) : try reinstall(settings, packages, parted.formulae, wishes)
+    if (parted.casks.length == 0) return first
+    return joined(first, isInstall ? try installCasks(settings, packages, parted.casks, own) : words.command == "upgrade" ? try upgradeCasks(settings, packages, parted.casks, own) : try reinstallCasks(settings, packages, parted.casks, own))
   }
   if (words.command == "outdated") {
     const given = try flagsOf(words, ["--verbose", "-v", "--quiet", "-q", "--formula", "--formulae", "--cask", "--casks", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates"])
@@ -125,24 +149,68 @@ function answer(settings: Settings, words: Words): Answer throws {
       json: given[8] || given[9], greedy: given[10] || given[11] || given[12],
     })
   }
-  if (words.command == "install") {
-    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "--cask", "--casks"])
-    const packages = try packagesFor(settings, settings.updateAfter)
-    const isCask = words.names.length == 1 && !packages.hasFormula(words.names[0]) && packages.hasCask(words.names[0])
-    if (given[5] || given[6] || isCask && !given[2] && !given[3]) {
-      if (given[2] || given[3] || words.names.length != 1) throw leave("only one cask at a time is done here")
-      return try installCask(settings, packages, words.names[0], given[0] || given[1])
-    }
-    return try install(settings, packages, words.names, { dry: given[0] || given[1], asks: !given[4] })
-  }
   const about = try question(settings, words)
   if (about != null) return about
   return try change(settings, words)
 }
 
+function servicesFor(settings: Settings, words: Words): Answer throws {
+  let wish: Wish = {}
+  for (const flag of words.flags) {
+    const value = flag.slice((flag.indexOf("=") ?? flag.length - 1) + 1, flag.length)
+    if (flag == "--all") wish.all = true
+    else if (flag == "--json") wish.json = true
+    else if (flag == "--verbose" || flag == "-v") wish.details = true
+    else if (flag == "--keep") wish.keep = true
+    else if (flag == "--no-wait") wish.waits = false
+    else if (flag.startsWith("--max-wait=") && parseInt(value) != null) wish.longest = parseInt(value) ?? 60
+    else if (flag.startsWith("--file=")) wish.file = value
+    else if (flag.startsWith("--sudo-service-user=")) wish.user = value
+    else throw leave(`the flag ${flag}`)
+  }
+  return try services(settings, try packagesFor(settings), words.names.length == 0 ? "" : words.names[0], words.names.filter((name, i) => i > 0), wish)
+}
+
+/// The names of a command, those of formulae and those of casks apart.
+struct Parted { formulae: string[], casks: string[] }
+
+function partedOf(words: Words, onlyFormulae: bool, onlyCasks: bool, isCask: (name: string) => bool): Parted throws {
+  if (onlyFormulae && onlyCasks) throw new Error("--formula and --cask are mutually exclusive.", "USAGE")
+  const parted: Parted = { formulae: [], casks: [] }
+  for (const name of words.names) {
+    if (onlyCasks || !onlyFormulae && (name.startsWith("homebrew/cask/") || isCask(name))) parted.casks.push(name.clone())
+    else parted.formulae.push(name.clone())
+  }
+  return parted
+}
+
+/// What is said about formulae, and then about casks.
+function joined(a: Answer, b: Answer): Answer { return { out: `${a.out}${b.out}`, errors: `${a.errors}${b.errors}`, status: a.status > b.status ? a.status : b.status } }
+
+/// Takes the wishes that only casks have out of the words, those in HOMEBREW_CASK_OPTS first.
+function placesFrom(words: Words, mut own: How): Words throws {
+  const rest: Words = { command: words.command, flags: [], names: words.names.map(name => name) }
+  const given = caskOptions()
+  for (const flag of words.flags) given.push(flag)
+  for (const flag of given) {
+    switch (flag) {
+      case "--force": case "-f": own.force = true
+      case "--adopt": own.adopts = true
+      case "--skip-cask-deps": own.alone = true
+      case "--require-sha": own.needsSum = true
+      case "--binaries": own.binaries = true
+      case "--no-binaries": own.binaries = false
+      default: if (flag.includes("dir=") || flag.startsWith("--language=")) { if (words.flags.some(other => other == flag)) own.places.push(flag.clone()) }
+        else rest.flags.push(flag.clone())
+    }
+  }
+  return rest
+}
+
 /// The commands that only look.
 function question(settings: Settings, words: Words): Answer | null throws {
   switch (words.command) {
+    case "services": return try servicesFor(settings, words)
     case "deps": case "uses": {
       const given = try flagsOf(words, ["--tree", "--direct", "--declared", "-1", "--1", "--installed", "--missing", "--union", "--topological", "-n", "--for-each",
         "--include-build", "--include-test", "--formula", "--formulae", "--cask", "--casks", "--recursive"])

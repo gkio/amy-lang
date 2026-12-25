@@ -1,0 +1,371 @@
+//! Downloads of casks: what has to be loaded, how it is opened, and what every file in it gets.
+//!
+//! Which kind of archive it is says the file itself, as many addresses do not. Archives are opened in a sandbox that can only write into
+//! the folder for them.
+import { readFile, readFolder } from "fs"
+import { Settings } from "./settings"
+import { Json, copyOf } from "./json"
+import { leave } from "./answer"
+import { Download, shorten } from "./fetch"
+import { Thing, Way, withoutColon } from "./parts"
+import { foldersIn } from "./cellar"
+import { isSystemFolder } from "./guarded"
+import { matching } from "./glob"
+import { partsOf } from "./keg"
+import { QUARANTINE, giveToAdmins, setAttribute } from "./mac"
+import {
+  Kind, Mapped, entryAt, folderOf, isFolder, linkTarget, makeFolders, moveTo, nameOf, removeEmptyFolder, removeFile, removeTree, renamePath, resolved, run, sandboxed,
+  setMode, start, wait,
+} from "./unix"
+
+/// What is loaded for a cask. `only` is the folder of a Git repository that it takes its files from, or "". `inner` is an archive in
+/// the archive, and `plain` says that the file is what the cask installs, whatever it looks like.
+export struct Crate { files: Download[], url: string, only: string = "", inner: string = "", plain: bool = false }
+
+const BROWSER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15"
+
+export function crateOf(settings: Settings, token: string, version: string, entry: Json, things: Thing[]): Crate throws {
+  const urls = entry.textsAt("url_args")
+  if (urls.length != 1 || !urls[0].startsWith("https://") && !urls[0].startsWith("http://")) throw leave(`${token} has an unusual address`)
+  const url = urls[0]
+  const says = entry.textAt("sha256")
+  if (says != ":no_check" && says.length != 64) throw leave(`${token} does not say which SHA-256 it has on this Mac`)
+  const sum = says.length == 64 ? says : ""
+  const at = entry.place("url_kwargs")
+  const more = at < 0 ? Json.object() : copyOf(entry.items[at])
+  for (const key of more.keys) if (![":verified", ":branch", ":only_path", ":user_agent", ":referer", ":cookies", ":using", ":data", ":header"].some(known => known == key)) throw leave(`the address of ${token} has ${key}`)
+  const box = entry.place("container_args")
+  const inner = box < 0 ? "" : entry.items[box].textAt(":nested")
+  const plain = box >= 0 && entry.items[box].textAt(":type") == ":naked"
+  if (url.endsWith(".git") || more.has(":branch")) return try fromRepository(token, url, more, things)
+  if (sum == "" && !url.startsWith("https://")) throw leave(`${token} comes without encryption and without a SHA-256, so nobody can know what it is`)
+  const using = more.textAt(":using")
+  if (using != "" && using != ":post") throw leave(`${token} is loaded with ${using}`)
+  const words = try wordsFor(more, using == ":post")
+  const name = nameIn(url)
+  const file: Download = { url, sum, name: name == "" ? token : name, link: `Cask/${token}--${version}${endingOf(name)}`, words }
+  // Brew may know the file by the name that the server gave it.
+  const known = nameOf(file.path(settings)).slice(0, 66)
+  try {
+    for (const one of readFolder(`${settings.cache}/downloads`)) if (one.name.startsWith(known) && !one.name.endsWith(".incomplete")) file.name = one.name.slice(66, one.name.length)
+  } catch (e) { }
+  const crate: Crate = { files: [], url, inner, plain }
+  crate.files.push(file)
+  return crate
+}
+
+/// The name of the file behind an address: the last part that has an ending, also if it is no more than a word of the question.
+function nameIn(url: string): string {
+  const start = url.indexOf("://") ?? -3
+  const end = url.indexOf("#") ?? url.length
+  const question = url.indexOf("?") ?? end
+  const parts: string[] = []
+  const at = url.indexOf("/", start + 3) ?? question
+  for (const part of url.slice(at, question).split("/")) if (part != "") parts.push(unescaped(part))
+  const last = parts.length == 0 ? "" : parts[parts.length - 1]
+  if (question < end) for (const pair of url.slice(question + 1, end).split("&")) parts.push(nameOf(unescaped(pair.slice((pair.indexOf("=") ?? pair.length - 1) + 1, pair.length).replaceAll("+", " "))))
+  for (let i = parts.length - 1; i >= 0; i--) if (endingOf(parts[i]) != "") return parts[i].replaceAll("/", "")
+  return last.replaceAll("/", "")
+}
+
+/// Such as `.zip` or `.tar.gz`. The end of a version is none.
+function endingOf(name: string): string {
+  const parts = name.split(".")
+  const last = parts[parts.length - 1]
+  if (parts.length < 2 || parts.length == 2 && parts[0] == "" || last == "") return ""
+  const before = parts[parts.length - 2]
+  if (parts.length > 2 && ["tar", "cpio", "pax"].some(kind => kind == before) && ["gz", "bz2", "lz", "xz", "zst", "Z"].some(kind => kind == last)) return `.${before}.${last}`
+  const bytes = before.bytes()
+  let first = bytes.length
+  while (first > 0 && isDigit(bytes[first - 1])) first--
+  const isWord = first > 0 && (bytes[first - 1] == "_" || (bytes[first - 1] | 32) >= "a" && (bytes[first - 1] | 32) <= "z")
+  return first < bytes.length && !isWord && isDigit(last[0]) && last != "7z" ? "" : `.${last}`
+}
+
+function isDigit(c: u8): bool { return c >= "0" && c <= "9" }
+
+/// `%20` as a space.
+function unescaped(text: string): string {
+  const bytes: u8[] = []
+  for (let i = 0; i < text.length; i++) {
+    const code = text[i] == "%" && i + 3 <= text.length ? hexValue(text.slice(i + 1, i + 3)) : 0
+    if (code > 0 && code < 256) { bytes.push(code as u8); i += 2 } else bytes.push(text[i])
+  }
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+/// A file that is no archive gets the name that the cask knows it by. Without it, brew would find the file and not take it.
+export function nameAgain(settings: Settings, mut crate: Crate, things: Thing[]) throws {
+  if (crate.only != "" || crate.plain || crate.inner != "") return
+  const first = things.find(thing => !thing.source.startsWith("/") || thing.way != Way.Act)
+  const path = crate.files[0].path(settings)
+  const name = first == null ? "" : nameOf(first.source)
+  if (try name == "" || name == crate.files[0].name || kindOf(path) != "") return
+  crate.files[0].name = name
+  try renamePath(path, crate.files[0].path(settings))
+  try shorten(settings, crate.files[0])
+}
+
+/// What the server wants to hear, as words for curl.
+function wordsFor(more: Json, isPost: bool): string[] throws {
+  const words: string[] = []
+  const agent = more.textAt(":user_agent")
+  if (agent == ":fake" || agent == ":browser") { words.push("--user-agent"); words.push(BROWSER) }
+  else if (agent != "" && agent != ":curl") { words.push("--user-agent"); words.push(agent) }
+  if (more.has(":referer")) { words.push("--referer"); words.push(more.textAt(":referer")) }
+  for (const header of more.textsAt(":header")) { words.push("--header"); words.push(header) }
+  const cookies = more.place(":cookies")
+  if (cookies >= 0) { words.push("--cookie"); words.push(pairs(more.items[cookies]).join(";")) }
+  const data = more.place(":data")
+  if (data >= 0) for (const pair of pairs(more.items[data])) { words.push("--data-urlencode"); words.push(pair) }
+  else if (isPost) { words.push("--data"); words.push("") }
+  return words
+}
+
+function pairs(json: Json): string[] {
+  const list: string[] = []
+  for (let i = 0; i < json.keys.length; i++) list.push(`${withoutColon(json.keys[i])}=${json.items[i].text}`)
+  return list
+}
+
+/// Fonts lie in a folder of a repository with thousands of others. Brew clones it, and here only the files are loaded.
+function fromRepository(token: string, url: string, more: Json, things: Thing[]): Crate throws {
+  const only = more.textAt(":only_path")
+  const start = "https://github.com/"
+  if (!url.startsWith(start) || only == "" || things.some(thing => thing.way != Way.Move)) throw leave(`${token} is built from a repository`)
+  const place = `https://raw.githubusercontent.com/${url.slice(start.length, url.length - 4)}/${more.textAt(":branch")}/${only}`
+  const crate: Crate = { files: [], url, only }
+  for (const thing of things) {
+    const at = thing.source.indexOf(`/${only}/`)
+    if (at == null) throw leave(`${token} is built from a repository`)
+    const name = thing.source.slice(at + only.length + 2, thing.source.length)
+    crate.files.push({ url: `${place}/${escaped(name)}`, sum: "", name: nameOf(name), link: "" })
+  }
+  return crate
+}
+
+const DIGITS = "0123456789abcdef"
+function escaped(text: string): string {
+  let out = ""
+  const bytes = text.bytes()
+  for (let i = 0; i < bytes.length; i++) {
+    const c = bytes[i]
+    const isPlain = c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-" || c == "_" || c == "." || c == "/"
+    const high = c as i64 >> 4
+    const low = c as i64 & 15
+    out += isPlain ? text.slice(i, i + 1) : `%${DIGITS.slice(high, high + 1)}${DIGITS.slice(low, low + 1)}`
+  }
+  return out
+}
+
+/// Opens what was loaded into the folder `ready`. Returns programs that still put disk images away.
+export function open(settings: Settings, crate: Crate, entry: Json, things: Thing[], work: string, ready: string, mut closing: i64[]) throws {
+  try makeFolders(ready)
+  if (crate.only != "") {
+    // One file for each thing.
+    for (let i = 0; i < things.length; i++) {
+      const source = things[i].source
+      const to = `${ready}${source.slice(source.indexOf(`/${crate.only}/`) ?? 0, source.length)}`
+      try makeFolders(folderOf(to))
+      try copyTo(crate.files[i].path(settings), to)
+    }
+  } else {
+    const path = crate.files[0].path(settings)
+    // A file that is no archive has the name that the cask knows it by, whatever the server calls it.
+    const first = things.find(thing => !thing.source.startsWith("/") || thing.way != Way.Act)
+    const name = first == null || nameOf(first.source) == "" ? crate.files[0].name : nameOf(first.source)
+    if (crate.plain) try copyTo(path, `${ready}/${name}`)
+    else if (crate.inner == "") try unpack(path, name, work, ready, mut closing, 0)
+    else {
+      const outer = `${work}/outer`
+      try makeFolders(outer)
+      try unpack(path, name, work, outer, mut closing, 0)
+      const inner = matching(`${outer}/${crate.inner}`)
+      if (inner.length == 0) throw leave(`${crate.inner} is not in the download`)
+      try unpack(inner[0], name, work, ready, mut closing, 0)
+    }
+  }
+  const names = entry.place("renames")
+  if (names >= 0) for (const pair of entry.items[names].items) {
+    const from = matching(`${ready}/${pair.items[0].text}`)
+    const to = `${ready}/${pair.items[1].text}`
+    if (from.length == 0 || from[0] == to) continue
+    try makeFolders(folderOf(to))
+    try moveTo(from[0], to)
+  }
+}
+
+function copyTo(from: string, to: string) throws { if (try run(["/bin/cp", "-p", from, to]) != 0) throw leave(`${nameOf(to)} could not be copied`) }
+
+/// Unpacks an archive, and the archive in it if there is nothing else. `depth` says how many are around it.
+function unpack(path: string, name: string, work: string, ready: string, mut closing: i64[], depth: i64): void throws {
+  const kind = try kindOf(path)
+  if (kind == "" || depth > 4) return try copyTo(path, `${ready}/${name}`)
+  if (kind == "dmg") try unpackImage(path, work, ready, mut closing)
+  else {
+    const all = ["/usr/bin/env", "TZ=UTC"]
+    if (kind == "zip") {
+      const names = try listOf(path)
+      // Only `ditto` puts what macOS notes about files back to them.
+      const hasNotes = names.includes("__MACOSX") || names.includes("._")
+      for (const word of hasNotes ? ["/usr/bin/ditto", "-x", "-k", path, ready] : ["/usr/bin/unzip", "-qq", "-o", path, "-d", ready]) all.push(word)
+    } else for (const word of ["/usr/bin/tar", "--extract", "--no-same-owner", "--file", path, "--directory", ready]) all.push(word)
+    if (try run(sandboxed(all, [ready], [path], []), "", "/dev/null") != 0) {
+      // Only one file that is made smaller, and no archive.
+      const program = kind == "gz" ? "/usr/bin/gunzip" : kind == "bz2" ? "/usr/bin/bunzip2" : ""
+      if (try program == "" || run([program, "-c", path], `${ready}/${name}`) != 0) throw leave(`${nameOf(path)} could not be unpacked`)
+    }
+    if (isFolder(`${ready}/__MACOSX`)) try removeTree(`${ready}/__MACOSX`)
+  }
+  const inside = try readFolder(ready)
+  if (try inside.length != 1 || entryAt(`${ready}/${inside[0].name}`).kind != Kind.File || kindOf(`${ready}/${inside[0].name}`) == "") return
+  const next = `${work}/inner-${depth}`
+  try moveTo(`${ready}/${inside[0].name}`, next)
+  try unpack(next, inside[0].name, work, ready, mut closing, depth + 1)
+}
+
+/// What a file is, or "" if it is nothing that has to be opened, such as a font, a program or a package for the installer of macOS.
+function kindOf(path: string): string throws {
+  const file = try Mapped.open(path)
+  if (file.size < 4) return ""
+  const start = file.text(0, file.size < 300 ? file.size : 300)
+  const bytes = start.bytes()
+  if (path.endsWith(".jar") || start.startsWith("xar!")) return ""
+  if (start.startsWith("PK")) return "zip"
+  // Old fonts of Microsoft come as programs for Windows that open themselves.
+  if (start.startsWith("MZ")) return "other"
+  if (file.size > 512 && file.text(file.size - 512, file.size - 508) == "koly") return "dmg"
+  if (bytes[0] == 0x1f && bytes[1] == 0x8b) return "gz"
+  if (start.startsWith("BZh")) return "bz2"
+  if (bytes[0] == 0xfd && bytes[1] == 0x37 || bytes[0] == 0x28 && bytes[1] == 0xb5 && bytes[2] == 0x2f || start.startsWith("7z") && bytes[2] == 0xbc || start.startsWith("Rar!") || start.startsWith("MSCF")) return "other"
+  if (bytes.length > 262 && bytes[257] == "u" && bytes[258] == "s" && bytes[259] == "t") return "other"
+  return path.endsWith(".dmg") || path.endsWith(".iso") || path.endsWith(".sparseimage") ? "dmg" : ""
+}
+
+/// The part of a zip file that has the names of all files in it.
+function listOf(path: string): string throws {
+  const file = try Mapped.open(path)
+  const from = file.size > 65557 ? file.size - 65557 : 0
+  const end = file.text(from, file.size)
+  const bytes = end.bytes()
+  for (let i = bytes.length - 22; i >= 0; i--) {
+    if (bytes[i] != 0x50 || bytes[i + 1] != 0x4b || bytes[i + 2] != 5 || bytes[i + 3] != 6) continue
+    const size = numberAt(bytes, i + 12)
+    const at = numberAt(bytes, i + 16)
+    if (at + size > file.size) break
+    return file.text(at, at + size)
+  }
+  throw leave("the zip file has an unusual end")
+}
+
+function numberAt(bytes: u8[], at: i64): i64 {
+  return bytes[at] as i64 | (bytes[at + 1] as i64) << 8 | (bytes[at + 2] as i64) << 16 | (bytes[at + 3] as i64) << 24
+}
+
+/// What disk images have only for the window in which they are shown.
+const DECORATION = [
+  ".background", ".com.apple.timemachine.donotpresent", ".com.apple.timemachine.supported", ".DocumentRevisions-V100", ".DS_Store",
+  ".fseventsd", ".MobileBackups", ".Spotlight-V100", ".TemporaryItems", ".Trashes", ".VolumeIcon.icns",
+  ".HFS+ Private Directory Data\r", ".HFS+ Private Data\r", "Desktop DB", "Desktop DF",
+]
+
+function unpackImage(path: string, work: string, ready: string, mut closing: i64[]) throws {
+  const file = try Mapped.open(path)
+  const end = file.size > 512 ? file.text(file.size - 512, file.size) : ""
+  let image = path
+  if (end.startsWith("koly")) {
+    const at = bigAt(end.bytes(), 216)
+    if (file.text(at, at + bigAt(end.bytes(), 224)).includes("<key>LPic</key>")) {
+      // It wants an agreement to be read before it opens. In another format it has none, and brew does the same.
+      image = `${work}/${nameOf(path)}.cdr`
+      if (try run(["/usr/bin/hdiutil", "convert", "-quiet", "-format", "UDTO", "-o", image, path], "/dev/null", "/dev/null") != 0) throw leave("the disk image could not be opened")
+    }
+  }
+  const mounts = `${work}/mounts-${closing.length}`
+  try makeFolders(mounts)
+  // Its own sums say nothing new: the SHA-256 of the whole file was right, or there is none.
+  const attach = ["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-readonly", "-noverify", "-mountrandom", mounts, image]
+  if (try run(attach, "/dev/null", "/dev/null") != 0) throw leave("the disk image could not be opened")
+  const volumes = foldersIn(mounts)
+  let count = 0
+  let wrong = volumes.length == 0
+  for (const volume of volumes) {
+    try {
+      const root = `${mounts}/${volume}`
+      const words = ["/bin/cp", "-pR"]
+      for (const entry of readFolder(root)) {
+        if (DECORATION.some(name => name == entry.name)) continue
+        const target = linkTarget(`${root}/${entry.name}`)
+        // Such as the link to `/Applications`, which the user would drop the app on.
+        if (target != null && target.startsWith("/") && isSystemFolder(target)) continue
+        words.push(`${root}/${entry.name}`)
+      }
+      if (words.length > 2) {
+        words.push(`${ready}/`)
+        count += 1
+        if (run(sandboxed(words, [ready], [root], []), "", "/dev/null") != 0) wrong = true
+      }
+    } catch (e) { wrong = true }
+    closing.push(try start(["/bin/sh", "-c", DETACH, "sh", `${mounts}/${volume}`], "/dev/null", "/dev/null"))
+  }
+  if (wrong || count == 0) throw leave("the disk image could not be read")
+}
+
+/// Something may still look at the volume, such as Spotlight, so that it can take more than one try.
+const DETACH = "hdiutil detach -quiet \"$1\" || { sleep 1; hdiutil detach -quiet \"$1\"; } || { sleep 1; hdiutil detach -quiet -force \"$1\"; }"
+
+function bigAt(bytes: u8[], at: i64): i64 {
+  let value = 0
+  for (let i = 0; i < 8; i++) value = value << 8 | bytes[at + i] as i64
+  return value
+}
+
+/// Goes through everything once: it can be changed by the user, and is marked as from the internet. Apps also cannot be changed by
+/// others, and belong to those who may install programs.
+export function markAll(ready: string, mark: string, things: Thing[], folder: string) throws {
+  const at = mark.indexOf(";")
+  if (at == null) throw leave("the download has an unusual mark")
+  // 0x100: it is where it belongs, so macOS need not run it from a copy elsewhere.
+  const flags = hexValue(mark.slice(0, at)) | 0x100
+  const now = `${hex4(flags)}${mark.slice(at, mark.length)}`
+  if (!setAttribute(ready, QUARANTINE, now)) throw leave("nothing can be marked here")
+  const apps: string[] = []
+  let shared = false
+  for (const thing of things) {
+    if (thing.word != "app" || !thing.source.startsWith(`${folder}/`)) continue
+    apps.push(thing.source.slice(folder.length + 1, thing.source.length))
+    // Everybody who uses this Mac can start what is in the common folder.
+    if (["/Applications/", "/Library/", "/private/", "/tmp/"].some(start => thing.target.startsWith(start))) shared = true
+  }
+  for (const part of try partsOf(ready)) {
+    const path = `${ready}/${part.path}`
+    const inApp = apps.some(app => part.path == app || part.path.startsWith(`${app}/`))
+    if (part.entry.kind != Kind.Link) {
+      let mode = part.entry.mode | 0o200
+      if (mode != part.entry.mode) try setMode(path, mode)
+      if (!setAttribute(path, QUARANTINE, now)) throw leave(`${part.path} cannot be marked`)
+      if (inApp) {
+        if (shared) mode |= part.entry.kind == Kind.Folder || (mode & 0o111) != 0 ? 0o555 : 0o444
+        if ((mode & ~0o022) != (part.entry.mode | 0o200)) try setMode(path, mode & ~0o022)
+      }
+    }
+    if (inApp) giveToAdmins(path)
+  }
+}
+
+function hexValue(text: string): i64 {
+  let value = 0
+  for (const c of text.bytes()) value = value * 16 + (c <= "9" ? c - "0" : (c | 32) - "a" + 10) as i64
+  return value
+}
+
+function hex4(value: i64): string {
+  let text = ""
+  for (let shift = 12; shift >= 0; shift -= 4) { const digit = value >> shift & 15; text += DIGITS.slice(digit, digit + 1) }
+  return text
+}
+
+/// The flags of a mark, such as 0x40: the user has said that the app may be started.
+export function flagsOf(mark: string): i64 { return hexValue(mark.slice(0, mark.indexOf(";") ?? 0)) }
+export function withFlags(mark: string, flags: i64): string { return `${hex4(flags)}${mark.slice(mark.indexOf(";") ?? 0, mark.length)}` }

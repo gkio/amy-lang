@@ -5,7 +5,7 @@ import { Json, Type } from "./json"
 import { leave, sentence } from "./answer"
 import { formulaOf, closureOf } from "./formula"
 import { Bottle, bottleOf, minimumsOf } from "./bottle"
-import { copyOf, fetch } from "./fetch"
+import { copyOfDownload, fetch } from "./fetch"
 import { Service, serviceOf } from "./service"
 import { checkSteps } from "./steps"
 import { isDisabled, isDeprecated, whyNot } from "./state"
@@ -51,7 +51,7 @@ export function add(settings: Settings, packages: Packages, name: string, asked:
       if (there.used != "") {
         // An older one is good enough if it is not older than what the bottle was built with.
         if (minimums == null) {
-          try fetch(settings, [copyOf(bottle.manifest)])
+          try fetch(settings, [copyOfDownload(bottle.manifest)])
           minimums = try minimumsOf(settings, bottle)
         }
         const least = minimums.textAt(need)

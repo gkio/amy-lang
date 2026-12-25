@@ -498,11 +498,20 @@ export function ended(id: i64): i64 | null {
   return outcome(status)
 }
 
+/// Removes a file, a link or a folder with everything in it, if it is there.
+export function removeAll(path: string) throws {
+  const kind = entryAt(path).kind
+  if (kind == Kind.Folder) try removeTree(path)
+  else if (kind != Kind.None) try removeFile(path)
+}
+
+export function userId(): i64 { unsafe { return getuid() as i64 } }
+
 /// Runs a program to its end, and gets what it writes to standard output.
-export function ask(words: string[], mut said: string): i64 throws {
+export function ask(words: string[], mut said: string, errors: string = "/dev/null"): i64 throws {
   // ponytail: a file and not a pipe, as nothing here says so much that it matters.
   const path = `${environment("TMPDIR") ?? "/tmp"}/amybrew.${processId()}`
-  const status = try run(words, path)
+  const status = try run(words, path, errors)
   said = try readFile(path)
   try removeFile(path)
   return status

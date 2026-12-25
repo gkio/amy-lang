@@ -1,8 +1,9 @@
 //! The files in a keg that let macOS, or systemd, run a formula in the background. Brew writes them after each installation.
 import { Settings } from "./settings"
-import { Json, Type } from "./json"
+import { readFile } from "fs"
+import { Json, Type, copyOf } from "./json"
 import { leave } from "./answer"
-import { Kind, entryAt, environment, tidy } from "./unix"
+import { Kind, environment, folderOf, targetAt, tidy, userId } from "./unix"
 import { inShell } from "./shell"
 
 export struct Service {
@@ -18,6 +19,18 @@ export struct Service {
   timer: string = ""
   /// How to start it by hand.
   manual: string = ""
+  /// The names that macOS may know it by: older versions of brew had another one.
+  labels: string[] = []
+  /// Whether it runs at certain times, and whether macOS starts it again when it ends.
+  timed: bool = false
+  stays: bool = false
+  folder: string = ""
+  log: string = ""
+  errorLog: string = ""
+  interval: i64 = 0
+  cron: Json
+  /// Folders that have to be there before it starts.
+  folders: string[] = []
 }
 
 /// What stands for a place in the packages, replaced by the place.
@@ -29,13 +42,13 @@ export function serviceOf(settings: Settings, name: string, entry: Json): Servic
   if (!["service_args", "service_run_args", "service_run_kwargs", "service_name_args"].some(key => entry.has(key))) return null
   const own = entry.place("service_name_args")
   const words = try commandOf(settings, entry)
+  const hasLabel = own >= 0 && entry.items[own].has(":macos")
   const service: Service = {
+    labels: hasLabel ? [entry.items[own].textAt(":macos")] : [`sh.brew.${name}`, `homebrew.mxcl.${name}`],
     label: own < 0 || !entry.items[own].has(":macos") ? `sh.brew.${name}` : entry.items[own].textAt(":macos"),
     unitName: own < 0 || !entry.items[own].has(":linux") ? `sh.brew.${name}` : entry.items[own].textAt(":linux"),
-    root: false, runs: words.length > 0,
+    root: false, runs: words.length > 0, cron: Json.object(),
   }
-  if (entryAt(`${settings.config}/services/${name}.env`).kind != Kind.None) throw leave(`the user has settings for the service ${name}`)
-
   const plist = Json.object()
   const list = (texts: string[]): Json => { const all = Json.list(); for (const text of texts) all.items.push(Json.of(text)); return all }
   plist.set("Label", Json.of(service.label))
@@ -44,6 +57,7 @@ export function serviceOf(settings: Settings, name: string, entry: Json): Servic
   plist.set("RunAtLoad", Json.bool(true))
   let [type, restart, rest, interval, manual] = ["simple", "", "", 0, ""]
   let every = false
+  const variables = Json.object()
   const options = ["", "", "", "", "", "", "", ""]
   const at = entry.place("service_args")
   if (at >= 0) for (const pair of entry.items[at].items) {
@@ -51,12 +65,30 @@ export function serviceOf(settings: Settings, name: string, entry: Json): Servic
     const text = placed(settings, value.text)
     switch (pair.items[0].text) {
       case ":run_type": {
-        if (text != ":immediate" && text != ":interval") throw leave(`the service ${name} runs at fixed times`)
+        if (text != ":immediate" && text != ":interval" && text != ":cron") throw leave(`the service ${name} runs ${text}`)
         every = text == ":interval"
+        service.timed = text != ":immediate"
       }
       case ":interval": interval = parseInt(text) ?? 0
+      case ":cron": service.cron = try timesOf(text)
+      case ":sockets": {
+        const all = Json.object()
+        for (let i = 0; i < (value.type == Type.Text ? 1 : value.items.length); i++) {
+          const said = value.type == Type.Text ? value.text : value.items[i].text
+          const kind = said.indexOf("://") ?? 0
+          const port = said.split(":")[said.split(":").length - 1]
+          if (kind == 0 || parseInt(port) == null || kind + 4 + port.length > said.length) throw leave(`the service ${name} listens at ${said}`)
+          const one = Json.object()
+          one.set("SockNodeName", Json.of(said.slice(kind + 3, said.length - port.length - 1).replaceAll("[", "").replaceAll("]", "")))
+          one.set("SockServiceName", Json.of(port))
+          one.set("SockProtocol", Json.of(said.startsWith("tcp") ? "TCP" : "UDP"))
+          all.set(value.type == Type.Text ? "listeners" : value.keys[i].slice(1, value.keys[i].length), one)
+        }
+        plist.set("Sockets", all)
+      }
       case ":require_root": service.root = text == "true"
       case ":keep_alive": {
+        service.stays = !value.has(":always") || value.isTrue(":always")
         if (value.isTrue(":always")) { plist.set("KeepAlive", Json.bool(true)); restart = "Restart=on-failure\n" }
         else if (value.has(":successful_exit")) {
           plist.set("KeepAlive", only("SuccessfulExit", value.isTrue(":successful_exit")))
@@ -66,17 +98,7 @@ export function serviceOf(settings: Settings, name: string, entry: Json): Servic
           if (value.isTrue(":crashed")) restart = "Restart=on-failure\n"
         } else if (!value.has(":always")) throw leave(`the service ${name} is kept alive in a way that is not known here`)
       }
-      case ":environment_variables": {
-        const all = Json.object()
-        for (let i = 0; i < value.keys.length; i++) {
-          const key = value.keys[i].slice(1, value.keys[i].length)
-          const content = placed(settings, value.items[i].text)
-          all.set(key, Json.of(content))
-          rest += `Environment="${key}=${content}"\n`
-          if (key != "PATH") manual += `${key}="${content}" `
-        }
-        plist.set("EnvironmentVariables", all)
-      }
+      case ":environment_variables": for (let i = 0; i < value.keys.length; i++) variables.set(value.keys[i].slice(1, value.keys[i].length), Json.of(placed(settings, value.items[i].text)))
       case ":restart_delay": { plist.set("TimeOut", Json.number(parseInt(text) ?? 0)); options[0] = `RestartSec=${text}` }
       case ":stop_timeout": { plist.set("ExitTimeOut", Json.number(parseInt(text) ?? 0)); options[1] = `TimeoutStopSec=${text}` }
       case ":nice": { plist.set("Nice", Json.number(parseInt(text) ?? 0)); options[2] = `Nice=${text}` }
@@ -90,9 +112,31 @@ export function serviceOf(settings: Settings, name: string, entry: Json): Servic
     }
   }
   if (!service.runs) return service
+  try addOwn(settings, name, variables)
+  for (let i = 0; i < variables.keys.length; i++) {
+    const content = variables.items[i].text
+    rest += `Environment="${variables.keys[i]}=${content}"\n`
+    if (variables.keys[i] != "PATH") manual += `${variables.keys[i]}="${content}" `
+  }
+  if (variables.keys.length > 0) plist.set("EnvironmentVariables", variables)
+  const start = `[Unit]\nDescription=Homebrew generated timer for ${name}\n\n[Install]\nWantedBy=timers.target\n\n[Timer]\nUnit=${service.unitName}.service\n`
   if (every) {
     plist.set("StartInterval", Json.number(interval))
-    service.timer = `[Unit]\nDescription=Homebrew generated timer for ${name}\n\n[Install]\nWantedBy=timers.target\n\n[Timer]\nUnit=${service.unitName}.service\nOnUnitActiveSec=${interval}\n`
+    service.timer = `${start}OnUnitActiveSec=${interval}\n`
+    service.interval = interval
+  } else if (service.timed) {
+    const times = Json.object()
+    for (let i = 0; i < service.cron.keys.length; i++) if (service.cron.items[i].text != "*") times.set(service.cron.keys[i], copyOf(service.cron.items[i]))
+    plist.set("StartCalendarInterval", times)
+    const at = (key: string): string => { const text = service.cron.items[service.cron.place(key)].text; return text.length == 1 && text != "*" && (key == "Hour" || key == "Minute") ? `0${text}` : text }
+    const day = parseInt(at("Weekday"))
+    service.timer = `${start}Persistent=true\nOnCalendar=${day == null ? "" : `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][day % 7]} `}*-${at("Month")}-${at("Day")} ${at("Hour")}:${at("Minute")}:00\n`
+  }
+  service.folder = plist.textAt("WorkingDirectory")
+  service.log = plist.textAt("StandardOutPath")
+  service.errorLog = plist.textAt("StandardErrorPath")
+  for (const folder of [service.folder, folderOf(plist.textAt("StandardInPath")), folderOf(service.log), folderOf(service.errorLog)]) {
+    if (folder.startsWith(`${settings.prefix}/`) && !service.folders.some(other => other == folder)) service.folders.push(folder.clone())
   }
   service.plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -104,6 +148,37 @@ ${asPlist(plist, "")}</plist>
   service.unit = `[Unit]\nDescription=Homebrew generated unit for ${name}\n\n[Install]\nWantedBy=default.target\n\n[Service]\nType=${type}\nExecStart=${run}\n${restart}${middle}${rest}`
   service.manual = `${manual}${words.map(word => inShell(word)).join(" ")}`
   return service
+}
+
+/// `0 4 * * *` or `@daily` with a name for each of its parts.
+function timesOf(text: string): Json throws {
+  const known = [["@hourly", "0 * * * *"], ["@daily", "0 0 * * *"], ["@weekly", "0 0 * * 0"], ["@monthly", "0 0 1 * *"], ["@yearly", "0 0 1 1 *"], ["@annually", "0 0 1 1 *"]]
+  const short = known.find(pair => pair[0] == text)
+  const parts = (short == null ? text : short[1]).split(" ")
+  if (parts.length != 5 || parts.some(part => part != "*" && parseInt(part) == null)) throw leave(`a service runs at ${text}`)
+  const times = Json.object()
+  // Months first, as brew has it.
+  for (const i of [3, 2, 4, 1, 0]) {
+    const number = parseInt(parts[i])
+    times.set(["Minute", "Hour", "Day", "Month", "Weekday"][i], number == null ? Json.of("*") : Json.number(number))
+  }
+  return times
+}
+
+/// Adds what the user has written into `~/.homebrew/services/NAME.env`: `KEY=value` in each line.
+function addOwn(settings: Settings, name: string, variables: Json) throws {
+  const path = `${settings.config}/services/${name}.env`
+  const file = targetAt(path)
+  if (file.kind != Kind.File) return
+  const wrong = userId() == 0 ? "user env overrides are not supported for root services" : (file.mode & 0o002) != 0 ? "file is world-writable" : (file.mode & 0o020) != 0 ? "file is group-writable" : ""
+  if (wrong != "") { printError(`Warning: Skipping ${path}: ${wrong}.`); return }
+  for (const raw of try readFile(path).split("\n")) {
+    const line = raw.trim()
+    if (line == "" || line.startsWith("#")) continue
+    const at = line.indexOf("=") ?? 0
+    if (at == 0) printError(`Warning: Skipping invalid line in ${path}: ${line}`)
+    else variables.set(line.slice(0, at).trim(), Json.of(line.slice(at + 1, line.length).trim()))
+  }
 }
 
 function only(key: string, value: bool): Json {

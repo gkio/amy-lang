@@ -1,0 +1,547 @@
+//! `services`: formulae that macOS runs in the background. macOS knows a service by a file with its name in `~/Library/LaunchAgents`, or
+//! in `/Library/LaunchDaemons` for the whole computer, and `launchctl` loads it.
+//!
+//! Brew asks `launchctl` up to three times for each formula. Here it is asked once for all, and once more for each service that is there.
+import { readFile, readFolder, writeFile } from "fs"
+import { sleep } from "clock"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type, copyOf, pretty } from "./json"
+import { Answer, arrow } from "./answer"
+import { Look, Row, Tone, counted } from "./look"
+import { Service, serviceOf } from "./service"
+import { foldersIn, isFromCore } from "./cellar"
+import { formulaOf, nameOfFormula } from "./formula"
+import { thereOf } from "./plan"
+import { propertiesOf } from "./mac"
+import {
+  Kind, ask, entryAt, environment, folderOf, isFolder, makeFolders, nameOf, realPath, removeFile, run, setMode, targetAt, userId,
+} from "./unix"
+
+const LAUNCHCTL = "/bin/launchctl"
+const BOOT = "/Library/LaunchDaemons"
+
+/// What the user has said besides the names.
+export struct Wish { all: bool = false, json: bool = false, details: bool = false, keep: bool = false, waits: bool = true, longest: i64 = 60, file: string = "", user: string = "" }
+
+/// A formula with a service. `labels` are the names that macOS may know it by, the one of today first, and `keg` is the folder with its
+/// files, or "" if the formula is not there.
+struct Unit { name: string, labels: string[], keg: string, plist: string, about: Service | null }
+
+/// What macOS says about it. `code` is how it ended the last time, or -1.
+struct State { label: string, loaded: bool = false, pid: i64 = 0, code: i64 = -1, file: string = "", said: bool = false }
+
+// ---- What is there ----
+
+function unitOf(settings: Settings, packages: Packages, name: string): Unit | null throws {
+  const used = thereOf(settings, name).used
+  const opt = `${settings.prefix}/opt/${name}`
+  const keg = used == "" ? "" : isFolder(opt) ? opt : `${settings.cellar}/${name}/${used}`
+  let about: Service | null = null
+  if (packages.hasFormula(name) && (used == "" || isFromCore(settings, name))) {
+    const formula = try formulaOf(packages, name)
+    about = try serviceOf(settings, name, formula.entry)
+    if (about == null) return null
+  }
+  const labels = about == null ? [`sh.brew.${name}`, `homebrew.mxcl.${name}`] : about.labels.map(label => label)
+  // Other formulae say it only in their Ruby file, but what they have installed says it too.
+  if (about == null && !labels.some(label => entryAt(`${keg}/${label}.plist`).kind != Kind.None)) return null
+  const plist = about == null ? "" : about.plist.clone()
+  return { name, labels, keg, plist, about }
+}
+
+/// All that are installed, by name.
+function unitsOf(settings: Settings, packages: Packages): Unit[] throws {
+  const units: Unit[] = []
+  for (const name of foldersIn(settings.cellar)) {
+    const unit = try unitOf(settings, packages, name)
+    if (unit != null && unit.keg != "") units.push(unit)
+  }
+  units.sort((a, b) => a.name < b.name ? -1 : 1)
+  return units
+}
+
+/// The file of the formula itself.
+function sourceOf(unit: Unit): string {
+  for (const label of unit.labels) if (entryAt(`${unit.keg}/${label}.plist`).kind != Kind.None) return `${unit.keg}/${label}.plist`
+  return `${unit.keg}/${unit.labels[0]}.plist`
+}
+
+function isRoot(): bool { return userId() == 0 }
+function userFolder(): string { return `${environment("HOME") ?? ""}/Library/LaunchAgents` }
+function ownFolder(): string { return isRoot() ? BOOT : userFolder() }
+function userName(): string {
+  const name = environment("USER") ?? ""
+  let said = ""
+  if (name == "") try { ask(["/usr/bin/whoami"], mut said) } catch (e) { }
+  return name == "" ? said.trim() : name
+}
+
+/// Where macOS keeps the services of this user: with a screen, or without one, such as over SSH.
+function domain(): string {
+  if (isRoot()) return "system"
+  const isRemote = (environment("SSH_TTY") ?? "") != "" && targetAt("/dev/console").owner != userId()
+  return `${isRemote || (environment("SUDO_USER") ?? "") != "" ? "user" : "gui"}/${userId()}`
+}
+
+function domains(): string[] {
+  const all = [domain()]
+  if (!isRoot()) for (const other of [`user/${userId()}`, `gui/${userId()}`]) if (other != all[0]) all.push(other)
+  return all
+}
+
+/// The names of everything that macOS has loaded for this user.
+function loadedLabels(): string[] throws {
+  let said = ""
+  try ask([LAUNCHCTL, "list"], mut said)
+  const labels: string[] = []
+  for (const line of said.split("\n")) {
+    const words = line.split("\t")
+    if (words.length == 3) labels.push(words[2].clone())
+  }
+  return labels
+}
+
+/// The names in the files too, as a formula can bring one with another name.
+function allLabels(unit: Unit): string[] {
+  const labels = unit.labels.map(label => label)
+  const files = unit.labels.map(label => `${unit.keg}/${label}.plist`)
+  for (const label of unit.labels) files.push(`${ownFolder()}/${label}.plist`)
+  for (const file of files) {
+    const label = labelIn(file)
+    if (label != "" && !labels.some(other => other == label)) labels.push(label)
+  }
+  return labels
+}
+
+function labelIn(file: string): string { return entryAt(file).kind == Kind.None ? "" : propertiesOf(file, ["Label"])[0] }
+
+/// Asks macOS about one name. `loaded` is what `loadedLabels` has said.
+function look(label: string, loaded: string[], hasFile: bool): State throws {
+  const state: State = { label }
+  // Another domain is only worth a question if there is a sign that it could be there.
+  if (!loaded.some(other => other == label) && !hasFile) return state
+  for (const place of domains()) {
+    let said = ""
+    if (try ask([LAUNCHCTL, "print", `${place}/${label}`], mut said) != 0 || said.trim() == "") continue
+    state.loaded = true
+    state.said = true
+    state.pid = numberAfter(said, "pid = ") ?? 0
+    state.code = numberAfter(said, "last exit code = ") ?? -1
+    const at = said.indexOf("path = ")
+    if (at != null) state.file = said.slice(at + 7, said.indexOf("\n", at) ?? said.length)
+    return state
+  }
+  let said = ""
+  if (try ask([LAUNCHCTL, "list", label], mut said) != 0 || said.trim() == "") return state
+  state.loaded = true
+  state.said = true
+  state.pid = numberAfter(said, "\"PID\" = ") ?? 0
+  state.code = numberAfter(said, "\"LastExitStatus\" = ") ?? -1
+  return state
+}
+
+function numberAfter(text: string, word: string): i64 | null {
+  const at = text.indexOf(word)
+  if (at == null) return null
+  const start = at + word.length
+  let end = start
+  while (end < text.length && text[end] >= "0" && text[end] <= "9") end += 1
+  return end == start ? null : parseInt(text.slice(start, end))
+}
+
+/// The state of a service under the name that it runs with.
+function stateOf(unit: Unit, loaded: string[]): State throws {
+  const none: State = { label: unit.labels[0] }
+  let best: State | null = null
+  for (const label of allLabels(unit)) {
+    const state = try look(label, loaded, entryAt(`${ownFolder()}/${label}.plist`).kind != Kind.None)
+    if (!state.loaded) continue
+    if (state.pid > 0) return state
+    if (best == null) best = state
+  }
+  return best ?? none
+}
+
+/// The names under which it is loaded.
+function loadedOf(unit: Unit): string[] throws {
+  const loaded = try loadedLabels()
+  const some: string[] = []
+  for (const label of allLabels(unit)) if ((try look(label, loaded, true)).loaded) some.push(label)
+  return some
+}
+
+/// The file with which it starts at the next login, or "".
+function registered(unit: Unit, state: State): string {
+  for (const label of [state.label.clone(), ""]) if (label != "" && entryAt(`${ownFolder()}/${label}.plist`).kind != Kind.None) return `${ownFolder()}/${label}.plist`
+  for (const label of unit.labels) if (entryAt(`${ownFolder()}/${label}.plist`).kind != Kind.None) return `${ownFolder()}/${label}.plist`
+  return ""
+}
+
+function isRegistered(unit: Unit): bool { return unit.labels.some(label => entryAt(`${BOOT}/${label}.plist`).kind != Kind.None || entryAt(`${userFolder()}/${label}.plist`).kind != Kind.None) }
+
+/// Who it runs as, or "".
+function ownerOf(unit: Unit, state: State): string {
+  const file = registered(unit, state)
+  if (file != "") {
+    const user = propertiesOf(file, ["UserName"])[0]
+    return user != "" ? user : isRoot() ? "root" : userName()
+  }
+  return unit.labels.some(label => entryAt(`${BOOT}/${label}.plist`).kind != Kind.None) ? "root" : isRegistered(unit) ? userName() : ""
+}
+
+function wordFor(unit: Unit, state: State): string {
+  if (state.pid > 0) return "started"
+  if (!state.loaded) return "none"
+  if (state.code == 0) return isTimed(unit) ? "scheduled" : "stopped"
+  return state.code > 0 ? "error" : "other"
+}
+
+function isTimed(unit: Unit): bool { const about = unit.about; return about != null && about.timed }
+
+function fileOf(unit: Unit, state: State): string {
+  if (!isRegistered(unit)) return sourceOf(unit)
+  const file = registered(unit, state)
+  return file == "" ? `${ownFolder()}/${unit.labels[0]}.plist` : file
+}
+
+// ---- Looking ----
+
+export function services(settings: Settings, packages: Packages, command: string, names: string[], wish: Wish): Answer throws {
+  if (wish.user != "" && !isRoot()) throw new Error("`--sudo-service-user` requires root privileges.", "USAGE")
+  switch (command) {
+    case "": case "list": case "ls": return try list(settings, packages, wish)
+    case "cleanup": case "clean": case "cl": case "rm": return try cleanUp(settings, packages)
+    case "info": case "i": case "start": case "launch": case "load": case "s": case "l": case "run": case "kill": case "k":
+    case "stop": case "unload": case "terminate": case "term": case "t": case "u": case "restart": case "relaunch": case "reload": case "r": { }
+    default: throw new Error(`Unknown \`brew services\` subcommand: ${command}`, "USAGE")
+  }
+  const starts = ["start", "launch", "load", "s", "l"].some(word => word == command)
+  const stops = ["stop", "unload", "terminate", "term", "t", "u"].some(word => word == command)
+  let units: Unit[] = []
+  if (wish.all) {
+    const loaded = try loadedLabels()
+    for (const unit of try unitsOf(settings, packages)) {
+      const state = try stateOf(unit, loaded)
+      if ((starts || stops) && (state.loaded != stops || !isRoot() && ownerOf(unit, state) == "root")) continue
+      units.push(copyOfUnit(unit))
+    }
+    if (units.length == 0) return {}
+  } else for (const given of names) {
+    const name = entryAt(`${settings.cellar}/${given}`).kind != Kind.None ? given : try nameOfFormula(packages, given)
+    const unit = try unitOf(settings, packages, name)
+    if (unit != null) { units.push(unit); continue }
+    const used = thereOf(settings, name).used
+    units.push({ name, labels: [`sh.brew.${name}`, `homebrew.mxcl.${name}`], keg: used == "" ? "" : `${settings.cellar}/${name}/${used}`, plist: "", about: null })
+  }
+  if (units.length == 0) throw new Error("Specify a formula name or use `--all`.", "USAGE")
+  if (command == "info" || command == "i") return try details(settings, units, wish)
+  let answer: Answer = {}
+  for (const unit of units) {
+    try {
+      if (starts || command == "run") startIfNot(settings, unit, wish, starts, mut answer)
+      else if (stops) stop(settings, unit, wish, mut answer)
+      else if (command == "kill" || command == "k") kill(unit, mut answer)
+      else {
+        // What was only run once is run again, and does not start with the next login.
+        const isHere = loadedOf(unit).length > 0
+        const wasRun = isHere && !isRegistered(unit)
+        if (isHere) stop(settings, unit, wish, mut answer)
+        startIfNot(settings, unit, wish, !wasRun, mut answer)
+      }
+    } catch (e) {
+      if (answer.out == "") throw e
+      // What was done with the others is still told.
+      answer.errors += `Error: ${e.message}\n`
+      answer.status = 1
+      return answer
+    }
+  }
+  return answer
+}
+
+function copyOfUnit(unit: Unit): Unit {
+  const about = unit.about
+  return { name: unit.name, labels: unit.labels.map(label => label), keg: unit.keg, plist: unit.plist, about: about == null ? null : copyOfService(about) }
+}
+
+function copyOfService(one: Service): Service {
+  return {
+    label: one.label, unitName: one.unitName, root: one.root, runs: one.runs, plist: one.plist, manual: one.manual, labels: one.labels.map(label => label),
+    timed: one.timed, stays: one.stays, folder: one.folder, log: one.log, errorLog: one.errorLog, interval: one.interval, cron: copyOf(one.cron),
+    folders: one.folders.map(folder => folder),
+  }
+}
+
+function list(settings: Settings, packages: Packages, wish: Wish): Answer throws {
+  const units = try unitsOf(settings, packages)
+  if (units.length == 0) return { out: wish.json ? "[]\n" : settings.terminal ? "No formula here can run in the background.\n" : "" }
+  const loaded = try loadedLabels()
+  const home = environment("HOME") ?? "/"
+  const all = Json.list()
+  const table: string[][] = []
+  const rows: Row[] = []
+  for (const unit of units) {
+    const state = try stateOf(unit, loaded)
+    const word = wordFor(unit, state)
+    const owner = ownerOf(unit, state)
+    if (wish.json) {
+      const one = Json.object()
+      one.set("name", Json.of(unit.name))
+      one.set("status", Json.of(word))
+      one.set("user", owner == "" ? Json.nothing() : Json.of(owner))
+      one.set("file", Json.of(fileOf(unit, state)))
+      one.set("exit_code", state.code < 0 ? Json.nothing() : Json.number(state.code))
+      all.items.push(one)
+      continue
+    }
+    const file = state.loaded ? fileOf(unit, state) : ""
+    table.push([unit.name.clone(), word == "error" ? `error  ${state.code}` : word, owner, file.replaceAll(home, "~")])
+    const means = word == "started" ? "runs" : word == "scheduled" ? "waits for its time" : word == "error" ? `ended with ${state.code}` : word == "none" ? "off" : word
+    rows.push({ name: unit.name.clone(), beside: `${means}${owner == "root" ? ", for the whole Mac" : ""}`, tone: word == "none" ? Tone.Quiet : word == "error" ? Tone.Wrong : Tone.Plain })
+  }
+  if (wish.json) return { out: `${pretty(all)}\n` }
+  if (settings.terminal) return { out: `${Look.of(settings).table(rows)}\n` }
+  const [first, last] = [longest(table, 0, 4), longest(table, 2, 4)]
+  let out = `${padded("Name", first)} ${padded("Status", 6)} ${padded("User", last)} File\n`
+  for (const row of table) out += `${padded(row[0], first)} ${padded(row[1], 15)} ${padded(row[2], last)} ${row[3]}\n`
+  return { out }
+}
+
+function padded(text: string, width: i64): string { return text.length >= width ? text.slice(0, width) : `${text}${" ".repeat(width - text.length)}` }
+
+function longest(rows: string[][], column: i64, least: i64): i64 {
+  let size = least
+  for (const row of rows) if (row[column].length > size) size = row[column].length
+  return size
+}
+
+function details(settings: Settings, units: Unit[], wish: Wish): Answer throws {
+  const loaded = try loadedLabels()
+  const all = Json.list()
+  let out = ""
+  for (const unit of units) {
+    const state = try stateOf(unit, loaded)
+    const owner = ownerOf(unit, state)
+    const about = unit.about
+    const runs = about != null && about.runs
+    const one = Json.object()
+    one.set("name", Json.of(unit.name))
+    one.set("service_name", Json.of(state.label))
+    one.set("running", Json.bool(state.pid > 0))
+    one.set("loaded", Json.bool(state.loaded))
+    one.set("schedulable", Json.bool(isTimed(unit)))
+    one.set("pid", state.pid > 0 ? Json.number(state.pid) : Json.nothing())
+    one.set("exit_code", state.code < 0 ? Json.nothing() : Json.number(state.code))
+    one.set("user", owner == "" ? Json.nothing() : Json.of(owner))
+    one.set("status", Json.of(wordFor(unit, state)))
+    one.set("file", Json.of(fileOf(unit, state)))
+    one.set("registered", Json.bool(isRegistered(unit)))
+    one.set("loaded_file", state.file == "" ? Json.nothing() : Json.of(state.file))
+    out += `${unit.name} (${state.label})\nRunning: ${state.pid > 0}\nLoaded: ${state.loaded}\nSchedulable: ${isTimed(unit)}\n`
+    if (state.pid > 0) out += `User: ${owner}\nPID: ${state.pid}\n`
+    if (wish.details) out += `File: ${fileOf(unit, state)} true\nRegistered at login: ${isRegistered(unit)}\n`
+    if (about != null && runs) {
+      const text = (key: string, value: string) => { one.set(key, value == "" ? Json.nothing() : Json.of(value)) }
+      text("command", about.manual)
+      text("working_dir", about.folder)
+      text("root_dir", "")
+      text("log_path", about.log)
+      text("error_log_path", about.errorLog)
+      one.set("interval", about.interval == 0 ? Json.nothing() : Json.number(about.interval))
+      one.set("cron", about.cron.keys.length == 0 ? Json.nothing() : copyOf(about.cron))
+      if (wish.details) for (const pair of [["Command", about.manual], ["Working directory", about.folder], ["Log", about.log], ["Error log", about.errorLog]]) if (pair[1] != "") out += `${pair[0]}: ${pair[1]}\n`
+      if (wish.details && about.interval > 0) out += `Interval: ${about.interval}s\n`
+    }
+    all.items.push(one)
+  }
+  return { out: wish.json ? `${pretty(all)}\n` : out }
+}
+
+// ---- Starting ----
+
+/// `stays`: it starts with every login from now on, and not only this time.
+function startIfNot(settings: Settings, unit: Unit, wish: Wish, stays: bool, mut answer: Answer) throws {
+  if (wish.file != "" && entryAt(wish.file).kind == Kind.None) throw new Error(`Service file ${wish.file} does not exist.`, "USAGE")
+  const state = try stateOf(unit, try loadedLabels())
+  const word = stays ? "started" : "running"
+  const about = unit.about
+  if (state.loaded && state.label != unit.labels[0]) {
+    if (about != null && about.runs && unit.labels.some(label => label == state.label)) {
+      answer.out += `Service \`${unit.name}\` is already loaded as \`${state.label}\`; a service label migration is pending. Use \`brew services restart ${unit.name}\` to migrate to \`${unit.labels[0]}\`.\n`
+    } else answer.out += `Service \`${unit.name}\` already ${state.pid > 0 ? word : "loaded"} (label: ${state.label}), use \`brew services restart ${unit.name}\` to restart.\n`
+    return
+  }
+  if (state.pid > 0) { answer.out += `Service \`${unit.name}\` already ${word}, use \`brew services restart ${unit.name}\` to restart.\n`; return }
+  if (!stays && isRoot()) { answer.out += `Service \`${unit.name}\` cannot be run as root.\nRun it as your own user or use \`brew services start ${unit.name}\`.\n`; return }
+  if (unit.keg == "") throw new Error(`Formula \`${unit.name}\` is not installed.`, "SERVICE")
+  if (entryAt(sourceOf(unit)).kind == Kind.None) throw new Error(`Formula \`${unit.name}\` has not implemented #plist, #service or provided a locatable service file.`, "USAGE")
+  try startOne(settings, unit, wish, stays, mut answer)
+}
+
+function startOne(settings: Settings, unit: Unit, wish: Wish, stays: bool, mut answer: Answer) throws {
+  const about = unit.about
+  let text = wish.file != "" ? try readFile(wish.file) : unit.plist != "" ? unit.plist : try readFile(sourceOf(unit))
+  let file = wish.file != "" ? wish.file : sourceOf(unit)
+  const own = `${ownFolder()}/${unit.labels[0]}.plist`
+  if (stays) {
+    if (wish.user != "") {
+      answer.out += arrow(`Setting username in ${unit.labels[0]} to: ${wish.user}`)
+      let said = ""
+      if (try ask(["/usr/bin/id", "-u", "--", wish.user], mut said) != 0) throw new Error(`Cannot start \`${unit.name}\` as \`${wish.user}\` is not a user.`, "SERVICE")
+      const at = text.indexOf("<dict>")
+      if (at == null) throw new Error(`the service file of ${unit.name} is unusual`, "SERVICE")
+      text = `${text.slice(0, at + 6)}\n\t<key>UserName</key>\n\t<string>${wish.user}</string>${text.slice(at + 6, text.length)}`
+    }
+    try makeFolders(ownFolder())
+    try forget(unit)
+    try writeFile(own, text)
+    try setMode(own, 0o644)
+    file = own
+    if (isRoot() && wish.user == "") try giveToRoot(settings, unit, own, mut answer)
+  } else if (wish.file == "" && unit.plist != "" && unit.plist != (try readFile(file))) {
+    // The settings of the user have changed since it was installed.
+    file = `${settings.prefix}/var/homebrew/tmp/${unit.labels[0]}.plist`
+    try makeFolders(folderOf(file))
+    try writeFile(file, text)
+  }
+  if (about != null && isRoot() && !about.root && wish.user == "") answer.errors += `Warning: \`${unit.name}\` must be run as non-root to start at user login.\nThe service will run as root unless configured otherwise.\n`
+  if (about != null && !isRoot() && about.root) answer.errors += `Warning: \`${unit.name}\` must be run as root to start at system startup.\n`
+  if (about != null) for (const folder of about.folders) try makeFolders(folder)
+  const label = labelIn(file) == "" ? unit.labels[0] : labelIn(file)
+  const place = domain()
+  if (stays) try mustRun([LAUNCHCTL, "enable", `${place}/${label}`])
+  try mustRun([LAUNCHCTL, "bootstrap", place, file])
+  if (file.startsWith(`${settings.prefix}/var/homebrew/tmp/`)) try removeFile(file)
+  answer.out += arrow(`Successfully ${stays ? "started" : "ran"} \`${unit.name}\` (label: ${label})`)
+}
+
+function mustRun(words: string[]) throws {
+  const status = try run(words)
+  if (status != 0) throw new Error(`Failure while executing; \`${words.join(" ")}\` exited with ${status}.`, "SERVICE")
+}
+
+/// What runs as root must not be changed by anybody else.
+function giveToRoot(settings: Settings, unit: Unit, file: string, mut answer: Answer) throws {
+  try mustRun(["/usr/sbin/chown", "root:admin", file])
+  const program = programIn(try readFile(file))
+  const paths: string[] = []
+  const add = (path: string) => { if (path != "" && targetAt(path).kind != Kind.None && !paths.some(other => other == path)) paths.push(path) }
+  if (program != "") {
+    const real = realPath(program)
+    if (real == null) answer.errors += `Warning: ${unit.name}: the first ProgramArguments value does not exist:\n  ${program}\n`
+    else { add(real); add(folderOf(real)) }
+  }
+  add(`${settings.prefix}/opt/${unit.name}`)
+  add(`${settings.prefix}/var/homebrew/linked/${unit.name}`)
+  for (const folder of ["bin", "sbin"]) add(`${unit.keg}/${folder}`)
+  paths.sort()
+  answer.errors += `Warning: Taking root:admin ownership of some ${unit.name} paths:\n  ${paths.join("\n  ")}\nThis will require manual removal of these paths using \`sudo rm\` on\nbrew upgrade/reinstall/uninstall.\nRoot services will run Homebrew-installed software as root by default. Only use\nroot services if you trust all users who can write to your Homebrew installation.\n`
+  const [owns, sticks] = [["/usr/sbin/chown", "root:admin"], ["/bin/chmod", "+t"]]
+  for (const path of paths) { owns.push(path); sticks.push(path) }
+  try mustRun(owns)
+  try mustRun(sticks)
+}
+
+/// The first word of what a service runs.
+function programIn(plist: string): string {
+  const at = plist.indexOf("<key>ProgramArguments</key>") ?? plist.indexOf("<key>Program</key>") ?? 0
+  const start = plist.indexOf("<string>", at)
+  if (at == 0 || start == null) return ""
+  const text = plist.slice(start + 8, plist.indexOf("</string>", start) ?? start + 8)
+  return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+}
+
+/// It does not start with the next login any more.
+function forget(unit: Unit) throws {
+  for (const label of unit.labels) if (entryAt(`${ownFolder()}/${label}.plist`).kind != Kind.None) try removeFile(`${ownFolder()}/${label}.plist`)
+}
+
+// ---- Stopping ----
+
+function stop(settings: Settings, unit: Unit, wish: Wish, mut answer: Answer) throws {
+  const labels = try loadedOf(unit)
+  if (labels.length == 0) {
+    if (!wish.keep) try forget(unit)
+    if (isRegistered(unit)) {
+      const state: State = { label: unit.labels[0] }
+      throw new Error(`Service \`${unit.name}\` is started as \`${ownerOf(unit, state)}\`. Try:\n  ${isRoot() ? "" : "sudo "}brew services stop ${unit.name}`, "SERVICE")
+    }
+    answer.errors += `Warning: Service \`${unit.name}\` is not started.\n`
+    return
+  }
+  answer.out += `Stopping \`${unit.name}\`...${wish.waits ? " (might take a while)" : ""}\n`
+  let goesOn = false
+  for (const label of labels) {
+    for (const place of domains()) {
+      if (!isLoaded(label)) break
+      let waited = 0
+      while (true) {
+        const status = try run([LAUNCHCTL, "bootout", `${place}/${label}`], "/dev/null", "/dev/null")
+        // It is not there, or macOS cannot do it in this place.
+        if (!wish.waits || status == 3 || status == 125 || status != 36 && !isLoaded(label)) break
+        if (wish.longest > 0 && waited >= wish.longest * 1000) break
+        sleep(50)
+        waited += 50
+      }
+    }
+    if (isLoaded(label)) try run([LAUNCHCTL, "stop", label], "/dev/null", "/dev/null")
+    if (isLoaded(label)) goesOn = true
+  }
+  if (goesOn) { answer.errors += `Warning: Unable to stop \`${unit.name}\` (label: ${labels.join(", ")})\n`; return }
+  if (!wish.keep) try forget(unit)
+  answer.out += arrow(`Successfully stopped \`${unit.name}\` (label: ${labels.join(", ")})`)
+}
+
+function isLoaded(label: string): bool {
+  try { return look(label, [], true).loaded } catch (e) { return false }
+}
+
+/// Ends it, but it stays loaded.
+function kill(unit: Unit, mut answer: Answer) throws {
+  const state = try stateOf(unit, try loadedLabels())
+  const about = unit.about
+  if (state.pid == 0) answer.out += `Service \`${unit.name}\` is not started.\n`
+  else if (about != null && about.stays) answer.out += `Service \`${unit.name}\` is set to automatically restart and can't be killed.\n`
+  else {
+    answer.out += `Killing \`${unit.name}\`... (might take a while)\n`
+    const labels = try loadedOf(unit)
+    for (const label of labels) try run([LAUNCHCTL, "stop", label], "/dev/null", "/dev/null")
+    const after = try stateOf(unit, try loadedLabels())
+    if (after.pid > 0) answer.errors += `Warning: Unable to kill \`${unit.name}\` (label: ${labels.join(", ")})\n`
+    else answer.out += arrow(`Successfully killed \`${unit.name}\` (label: ${labels.join(", ")})`)
+  }
+}
+
+/// Ends services that nobody has registered, and removes files of services that do not run.
+function cleanUp(settings: Settings, packages: Packages): Answer throws {
+  let answer: Answer = {}
+  let count = 0
+  const loaded = try loadedLabels()
+  for (const label of loaded) {
+    const name = nameIn(label)
+    if (name == "") continue
+    const unit = try unitOf(settings, packages, name)
+    if (unit == null) { answer.errors += `Warning: Service ${label} not managed by \`brew services\` => skipping\n`; continue }
+    if (entryAt(`${ownFolder()}/${label}.plist`).kind != Kind.None) continue
+    count += 1
+    try kill(unit, mut answer)
+  }
+  if (isFolder(ownFolder())) for (const file of try readFolder(ownFolder())) {
+    if (!file.name.endsWith(".plist") || !file.name.startsWith("homebrew.") && !file.name.startsWith("sh.brew.")) continue
+    const path = `${ownFolder()}/${file.name}`
+    const label = labelIn(path) == "" ? file.name.slice(0, file.name.length - 6) : labelIn(path)
+    if (loaded.some(other => other == label) || isLoaded(label)) continue
+    answer.out += `Removing unused service file: ${path}\n`
+    try removeFile(path)
+    count += 1
+  }
+  if (count == 0) answer.out += `No unused ${isRoot() ? "system" : "user"} services or service files found.\n`
+  return answer
+}
+
+/// The formula behind a name such as `sh.brew.redis`, or "".
+function nameIn(label: string): string {
+  for (const start of ["homebrew.mxcl.", "homebrew.", "sh.brew."]) if (label.startsWith(start)) return label.slice(start.length, label.length)
+  return ""
+}

@@ -1,0 +1,158 @@
+//! Which installed casks are old. Some have no version at all, and others update themselves, so that only the app knows.
+import { exists, readFile } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json } from "./json"
+import { compareVersions } from "./version"
+import { caskReceipt, caskVersion, foldersIn, isCaskFromCore } from "./cellar"
+import { isDisabled } from "./state"
+import { thingsOf } from "./parts"
+import { partsOfInstalled, placesOfInstalled, sourceOf } from "./papers"
+import { propertiesOf } from "./mac"
+import { environment, isLink, today } from "./unix"
+
+/// A formula or a cask that is there in older versions only.
+export struct Old { name: string, versions: string[], newest: string, pinned: bool, isCask: bool = false }
+
+/// All casks of Homebrew itself that are old. The user can be `greedy`: then also what updates itself in another way than brew knows.
+export function outdatedCasks(settings: Settings, packages: Packages, greedy: bool): Old[] throws {
+  const found: Old[] = []
+  const day = today()
+  for (const token of foldersIn(settings.caskroom)) {
+    const here = caskVersion(settings, token)
+    const about = packages.aboutCask(token)
+    if (here == "" || about == null || isDisabled(about, day) || !isCaskFromCore(settings, token)) continue
+    const entry = try packages.cask(token)
+    if (entry == null || !isOld(settings, token, here, entry, greedy)) continue
+    found.push({ name: token.clone(), versions: [here], newest: entry.textAt("version"), pinned: isPinned(settings, token), isCask: true })
+  }
+  found.sort((a, b) => a.name < b.name ? -1 : 1)
+  return found
+}
+
+export function isPinned(settings: Settings, token: string): bool { return isLink(`${settings.prefix}/var/homebrew/pinned_casks/${token}`) }
+
+/// Whether there is something newer. What is only called `latest` has to be loaded to know it, so here it never counts as old.
+export function isOld(settings: Settings, token: string, here: string, entry: Json, given: bool): bool {
+  const newest = entry.textAt("version")
+  const greedy = given || isGreedy(token)
+  if (newest == here || newest == "latest" || newest == "") return false
+  if (!entry.isTrue("auto_updates")) return true
+  const app = appOf(settings, token, here)
+  if (app == "") return greedy
+  return (greedy || environment("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS") == null) && ageOf(settings, token, app, here, newest) == Age.Old
+}
+
+/// Whether the user always wants everything of this cask.
+function isGreedy(token: string): bool {
+  return (environment("HOMEBREW_UPGRADE_GREEDY") ?? "") != "" || (environment("HOMEBREW_UPGRADE_GREEDY_CASKS") ?? "").split(" ").some(other => other == token)
+}
+
+/// `Renewed`: the app has updated itself, and only what is noted about it is old.
+enum Age { New, Old, Renewed }
+
+/// How an app that updates itself stands to the newest cask, by the rules of brew. `newest` can be `4.2,1234`, and the makers put these
+/// numbers into two places of the app, in ways of their own.
+function ageOf(settings: Settings, token: string, app: string, here: string, newest: string): Age {
+  const own = propertiesOf(`${app}/Contents/Info.plist`, ["CFBundleShortVersionString", "CFBundleVersion"])
+  const short = own[0] == "0" || own[0] == "0.0" ? "" : own[0]
+  const long = own[1] == "0" || own[1] == "0.0" ? "" : own[1]
+  if (short == "" && long == "") return Age.New
+  const parts = newest.split(",")
+  const builds = parts.slice(1, parts.length)
+  // JetBrains puts letters before the number.
+  let build = long
+  if (builds.length > 0 && builds.every(part => isNumbers(part))) {
+    const at = long.indexOf("-") ?? 0
+    if (at > 0 && isNumbers(long.slice(at + 1, long.length)) && long.slice(0, at).bytes().every(c => c >= "A" && c <= "Z")) build = long.slice(at + 1, long.length)
+  }
+  const wasOld = isNotedOld(here, newest)
+  const wasRenewed = wasOld && !isPinned(settings, token)
+  if ([short, long, `${short},${long}`, `${short}-${long}`, builds.length == 1 ? `${short},${build}` : ""].some(one => one == newest)) return wasRenewed ? Age.Renewed : Age.New
+
+  const order = ordered(short, parts[0])
+  if (builds.length > 0 && order == 0) {
+    const orders = builds.map(other => ordered(build, other))
+    if (orders.some(one => one == 0 || one == 1)) return Age.New
+    if (orders.every(one => one == -1)) return Age.Old
+  }
+  const paper = caskReceipt(settings, token)
+  const at = paper.place("source")
+  const recorded = here.split(",")
+  const isUnchanged = at >= 0 && paper.items[at].textAt("bundle_short_version") == own[0] && paper.items[at].textAt("bundle_version") == own[1]
+  if (isUnchanged || recorded.length > 1 && recorded[0] == short && (recorded[1] == long || recorded[1] == build)) return wasOld ? Age.Old : Age.New
+  const plains = [here, short, newest]
+  if (wasRenewed && order == 1 && plains.every(one => isNumbers(one) && one.split(".").length == here.split(".").length)) return Age.Renewed
+  if (short != "" && build != "") {
+    const orders = parts.map(other => ordered(`${short}-${build}`, other)).filter(one => one != UNLIKE)
+    if (orders.some(one => one == 0) || orders.length > 0 && !orders.some(one => one == -1)) return Age.New
+    if (orders.length == 0 && parts[0].includes("-") && parts[0].split("-").slice(0, parts[0].split("-").length - 1).join("-") == short) return Age.New
+  }
+  if (ordered(build, parts[0]) == 0) return Age.New
+  if (order != UNLIKE) return order < 0 ? Age.Old : Age.New
+  if (parts.length == 1 && short == here) return compareVersions(here, parts[0]) < 0 ? Age.Old : Age.New
+  const orders = parts.map(other => ordered(build, other)).filter(one => one != UNLIKE)
+  if (orders.some(one => one == 0)) return Age.New
+  const a = short.split(".")
+  const b = parts[0].split(".")
+  // One number alone can be that of the build.
+  if (orders.length == 0 || a.length > 1 && b.length > 1) for (let i = 0; i < a.length && i < b.length; i++) {
+    const x = parseInt(a[i])
+    const y = parseInt(b[i])
+    if (x == null || y == null) break
+    if (x > y) return Age.New
+    if (x < y) return orders.every(one => one < 0) ? Age.Old : Age.New
+  }
+  return orders.some(one => one == -1) ? Age.Old : Age.New
+}
+
+const UNLIKE = 9
+
+/// -1, 0 or 1, or UNLIKE if they do not have the same number of parts.
+function ordered(a: string, b: string): i64 {
+  if (a == "" || b == "" || a.split(".").length != b.split(".").length) return UNLIKE
+  const order = compareVersions(a, b)
+  return order < 0 ? -1 : order > 0 ? 1 : 0
+}
+
+/// Whether something is only numbers and points.
+function isNumbers(text: string): bool { return text.split(".").every(part => part != "" && part.bytes().every(c => c >= "0" && c <= "9")) }
+
+/// Whether the version that is noted is older, whatever the app says.
+function isNotedOld(here: string, newest: string): bool {
+  const a = here.split(",")
+  const b = newest.split(",")
+  if (a.length < 2 || b.length < 2 || a[0] == "" || a[1] == "" || b[0] == "") return compareVersions(here, newest) < 0
+  if (compareVersions(a[0], b[0]) != 0) return compareVersions(a[0], b[0]) < 0
+  return b.slice(1, b.length).every(build => compareVersions(a[1], build) < 0)
+}
+
+/// Whether the app of a cask has updated itself, so that only the notes about it are old.
+export function hasRenewed(settings: Settings, token: string, here: string, entry: Json): bool {
+  const newest = entry.textAt("version")
+  if (here == "" || newest == here || newest == "latest" || newest == "" || !entry.isTrue("auto_updates")) return false
+  const app = appOf(settings, token, here)
+  return app != "" && ageOf(settings, token, app, here, newest) == Age.Renewed
+}
+
+/// Where the app of an installed cask is, or "" if it has none or several.
+export function appOf(settings: Settings, token: string, version: string): string {
+  const list = partsOfInstalled(settings, token)
+  const places = placesOfInstalled(settings, token)
+  if (list == null || places == null) return ""
+  let app = ""
+  try {
+    for (const thing of thingsOf(settings, list, places, sourceOf(settings, token, version))) {
+      if (thing.word != "app") continue
+      if (app != "") return ""
+      app = thing.target.clone()
+    }
+  } catch (e) { return "" }
+  return app
+}
+
+/// The SHA-256 of what was loaded for a cask without versions, or "".
+export function lastSum(settings: Settings, token: string): string {
+  const path = `${settings.caskroom}/${token}/.metadata/LATEST_DOWNLOAD_SHA256`
+  try { return exists(path) ? readFile(path).trim() : "" } catch (e) { return "" }
+}
