@@ -92,6 +92,7 @@ export struct Sound {
   /// The program that is watched, "" for everything, and "-" for nothing.
   _watched: string = "-"
   _asks: bool = false
+  _tries: i64 = 0
   _touched: bool = true
   _unsaved: bool = false
   _savedAt: i64 = 0
@@ -111,7 +112,7 @@ export struct Sound {
 
   // ---- what somebody does ----
 
-  mut power(on: bool) { if (on != this.on) { this.on = on; this._asks = true } }
+  mut power(on: bool) { if (on != this.on) { this.on = on; this._tries += 1; this._asks = true } }
 
   /// Say it after `settings` were changed.
   mut changed() {
@@ -183,7 +184,8 @@ export struct Sound {
   }
 
   mut learn(own report: Report) {
-    if (report.status == Status.Failed) this.on = false
+    // An older try says nothing about this one.
+    if (report.status == Status.Failed && report.answered == this._tries) this.on = false
     this.report = report
     this._touched = true
   }
@@ -214,13 +216,14 @@ export struct Sound {
     }
     const single = this._watched != ""
     this.live = this._watched != "-" && (!single || this._slots.includes(this._watched)) && (fresh || this.live) && this.spectrum.look(engine, seconds, single)
-    return moves || this.live
+    // Not over before everything is kept.
+    return moves || this.live || this._unsaved
   }
 
   /// Passes on what was changed. Settings are kept every two seconds.
   mut send(links: Links) {
     if (this._touched) this.publish()
-    if (links.demo) return
+    if (links.demo) { this._unsaved = false; return }
     const hands = links.loudness.use(s => {
       const [output, input] = [this.output.give(mut s.output), this.input.give(mut s.input)]
       return output || input
@@ -249,7 +252,7 @@ export struct Sound {
   }
 
   wish(): Wish {
-    return { on: this.on, slots: this._slots.map(x => x.clone()), places: this._slots.map(id => this.settings.outputOf(id)), routes: this._routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }) }
+    return { on: this.on, slots: this._slots.map(x => x.clone()), places: this._slots.map(id => this.settings.outputOf(id)), routes: this._routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }), tries: this._tries }
   }
 
   /// Tells the engines how it should sound.

@@ -3,7 +3,7 @@ import { test } from "test"
 import { newEngine } from "./engine"
 import { Program } from "./devices"
 import { demoReport } from "./demo"
-import { split } from "./keeper"
+import { Status, split } from "./keeper"
 import { Hand } from "./loudness"
 import { demo, newKnob } from "./sound"
 
@@ -56,6 +56,20 @@ test("a program gets a tap once it has something of its own, and only one on eac
   t.is(gone.map(each => each.groups.length), [3])
   t.is(split(wish, report.programs, report.outputs, "demo.speakers", 1).map(each => each.groups.length), [3])
   t.is(split(wish, report.programs, report.outputs, "nothing", 1).length, 0)
+})
+
+test("a failure switches it off, but not one of an older try", t => {
+  let sound = demo(newEngine(48000))
+  sound.power(true)
+  let old = demoReport()
+  old.status = Status.Failed
+  sound.learn(old)
+  t.ok(sound.on)
+  let later = demoReport()
+  later.status = Status.Failed
+  later.answered = sound.wish().tries
+  sound.learn(later)
+  t.ok(!sound.on)
 })
 
 test("setting everything back leaves the volume of the Mac alone", t => {

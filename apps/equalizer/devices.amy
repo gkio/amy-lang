@@ -62,11 +62,14 @@ export struct Output { object: u32, uid: string, name: string, headphones: bool,
 export function outputs(): Output[] { return devices(OUTPUT) }
 export function inputs(): Output[] { return devices(INPUT) }
 
+/// Some programs bring devices that are only for themselves. The Mac does not offer them either.
+function mayBeUsual(device: u32, scope: u32): bool { const all = numbers(device, "dflt", scope); return all.length > 0 && all[0] != 0 }
+
 function devices(scope: u32): Output[] {
   return pool(() => {
     const found: Output[] = []
     for (const device of numbers(SYSTEM, "dev#")) {
-      if (sizeOf(device, "stm#", scope) == 0 || number(device, "hidn") != 0) continue
+      if (sizeOf(device, "stm#", scope) == 0 || !mayBeUsual(device, scope) || number(device, "hidn") != 0) continue
       const [kind, name] = [number(device, "tran"), words(device, "lnam")]
       // One that somebody put together privately, such as the one of this program, or one that only shares a screen.
       if (kind == code("grup") as i64 && name.startsWith("Amy Equalizer")) continue

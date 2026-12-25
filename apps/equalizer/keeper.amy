@@ -17,21 +17,22 @@ extern function dispatch_time(from: u64, nanoseconds: i64): u64
 /// A device that some programs have for themselves, with an engine of its own.
 export struct Route { output: string, engine: i64 }
 /// What is wanted. `slots` says which source of the engine each program has; the first one, without a name, is all others. `places` has
-/// the device of each of them, and "" for the one that the Mac uses.
+/// the device of each of them, and "" for the one that the Mac uses. `tries` is how often somebody switched it so far.
 export struct Wish {
-  on: bool, slots: string[], places: string[], routes: Route[], quit: bool = false
+  on: bool, slots: string[], places: string[], routes: Route[], tries: i64 = 0, quit: bool = false
 
-  copy(): Wish { return { on: this.on, slots: this.slots.map(x => x.clone()), places: this.places.map(x => x.clone()), routes: this.routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }), quit: this.quit } }
+  copy(): Wish { return { on: this.on, slots: this.slots.map(x => x.clone()), places: this.places.map(x => x.clone()), routes: this.routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }), tries: this.tries, quit: this.quit } }
 }
 export enum Status { Off, On, Failed }
 /// What is so. `usual` and `usualInput` are what the Mac uses itself, and `rate` is that of the device that plays, or would.
+/// `answered` is the number of the last try that this already knows of.
 export struct Report {
-  status: Status, message: string, programs: Program[], outputs: Output[], inputs: Output[], usual: string, usualInput: string, rate: f64
+  status: Status, message: string, programs: Program[], outputs: Output[], inputs: Output[], usual: string, usualInput: string, rate: f64, answered: i64 = 0
 
   copy(): Report {
     const programs = this.programs.map(p => { return { id: p.id.clone(), name: p.name.clone(), path: p.path.clone(), pid: p.pid, objects: p.objects.map(x => x), playing: p.playing } as Program })
     const copies = (all: Output[]) => all.map(o => { return { object: o.object, uid: o.uid.clone(), name: o.name.clone(), headphones: o.headphones, rate: o.rate } as Output })
-    return { status: this.status, message: this.message.clone(), programs, outputs: copies(this.outputs), inputs: copies(this.inputs), usual: this.usual.clone(), usualInput: this.usualInput.clone(), rate: this.rate }
+    return { status: this.status, message: this.message.clone(), programs, outputs: copies(this.outputs), inputs: copies(this.inputs), usual: this.usual.clone(), usualInput: this.usualInput.clone(), rate: this.rate, answered: this.answered }
   }
 }
 export struct Shared { wish: Wish, report: Report, version: i64, bell: i64 }
@@ -57,7 +58,8 @@ export struct Part { output: string, engine: i64, rate: f64, groups: Group[], ot
     return `${this.output} ${this.rate} ${this.groups.map(each => `${each.slot}:${each.objects}`)} ${others}`
   }
 }
-struct Running { key: string, tap: Tap, engine: i64 }
+/// `tap` is `null` if the device did not want to. Then its programs are heard as without this, until something changes.
+struct Running { key: string, tap: Tap | null, engine: i64 }
 
 /// Which programs play on which device. The first part is that of the Mac, and gets everything that has no place of its own. A device that is
 /// gone, and one that is the same as that of the Mac, need none.
@@ -96,6 +98,7 @@ struct Watch {
   running: Running[] = []
   /// Why it does not play, until the next try.
   message: string = ""
+  tries: i64 = 0
   heardAt: i64 = 0
   startedAt: i64 = 0
   /// Whether any sound ever came, so that the permission is there.
@@ -118,8 +121,9 @@ struct Watch {
     const [own, ownInput] = [nameOf(places, usual()), nameOf(recorders, usual(INPUT))]
     for (const each of numbers(SYSTEM, "prs#")) this.follow(each, "piro")
     for (const each of places) this.follow(each.object, "nsrt")
+    if (wish.tries != this.tries) { this.tries = wish.tries; this.message = "" }
     if (wish.on) this._fit(split(wish, found, places, own, numberOf(this.engine as Ptr<u8>)))
-    else { this.running.clear(); this.message = "" }
+    else this.running.clear()
     if (this.running.length > 0) {
       if (this._heard() != this.heardAt) this.proven = true
       if (!this.proven && found.some(each => each.playing) && now() - this.startedAt > PATIENCE * 1000000000) {
@@ -131,7 +135,7 @@ struct Watch {
     const status = this.running.length > 0 ? Status.On : this.message != "" ? Status.Failed : Status.Off
     const at = places.findIndex(each => each.uid == own) ?? -1
     const rate = at < 0 ? 48000.0 : places[at].rate
-    return { status, message: this.message.clone(), programs: found, outputs: places, inputs: recorders, usual: own, usualInput: ownInput, rate }
+    return { status, message: this.message.clone(), programs: found, outputs: places, inputs: recorders, usual: own, usualInput: ownInput, rate, answered: wish.tries }
   }
 
   /// Closes what is not wanted any more before it opens anything: a program can only be in one tap.
@@ -145,11 +149,16 @@ struct Watch {
       if (last != null && i < this.running.length) this.running[i] = last
     }
     if (this.running.length == keys.length) return
-    if (before == 0) { this.startedAt = now(); this.message = "" }
+    if (before == 0) this.startedAt = now()
+    this.message = ""
     for (let i = 0; i < parts.length; i++) {
       if (this.running.some(each => each.key == keys[i])) continue
       try { this.running.push({ key: keys[i].clone(), tap: Tap.open(pointer(parts[i].engine) as Ptr<Engine>, parts[i].output, parts[i].groups, parts[i].others), engine: parts[i].engine }) }
-      catch (error) { this.message = error.message.clone(); this.running.clear(); return }
+      catch (error) {
+        this.message = error.message.clone()
+        if (i == 0) { this.running.clear(); return }
+        this.running.push({ key: keys[i].clone(), tap: null, engine: parts[i].engine })
+      }
     }
     this.heardAt = this._heard()
   }
@@ -169,7 +178,7 @@ export function keep(shared: Mutex<Shared>, engine: i64) {
       pool(() => {
         const report = watch.round(wish)
         shared.use(s => {
-          if (report.status == Status.Failed) s.wish.on = false
+          if (report.status == Status.Failed && s.wish.tries == wish.tries) s.wish.on = false
           s.report = report.copy()
           s.version += 1
         })
