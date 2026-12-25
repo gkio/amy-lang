@@ -75,6 +75,14 @@ Ten causes explain nearly all findings. Look for them first.
 
 Each says why, what was decided, what was not taken, and what it costs. The pull request has all measurements.
 
+### AmyBuild plans its chunks with one bit for each module ([#45](https://github.com/gkio/amy-lang/issues/45))
+
+- **Why:** for each `import()`, two tables say which modules it needs and which are there already. With a byte for each module they were the largest memory of a build with thousands of `import()`s, and
+  comparing them the largest part of its time.
+- **Decision:** rows of `u64`. `there & (reach | there)` handles 64 modules at once, as LLVM's `BitVector` does.
+- **Numbers:** 8,000 `import()`s 1,856 → 977 ms and 195 → 84 MiB, 4,000: 485 → 219 ms and 66 → 47 MiB, medians in turns. Below 1,000, and for a real app with 60 chunks, nothing changes. Same files.
+- **Still open:** each `import()` is compared with all others, so the time still grows with the square.
+
 ### Sass is compiled without a tree of the result ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** compilers for Sass run a sheet into a tree of CSS and print that, since `@media` and nested rules move out of the rule around them. That is one object for each rule and property.

@@ -377,19 +377,21 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
   for (let i = 0; i < order.length; i++) rank[order[i]] = i
 
   // For each entry, what it needs, and what is there already when it is loaded, whoever does it.
-  const reach: bool[][] = []
+  // A bit for each module: with thousands of `import()`s, these are the largest tables of a build.
+  const words = (count + 63) / 64
+  const reach: u64[][] = []
   for (const entry of entries) {
-    const own = units.map(_ => false)
+    const own = bits(words, 0)
     const todo = [entry]
-    own[entry] = true
-    while (todo.length > 0) for (const to of linker.edges[todo.pop() ?? 0]) if (!own[to]) {
-      own[to] = true
+    own[entry >> 6] |= bitOf(entry)
+    while (todo.length > 0) for (const to of linker.edges[todo.pop() ?? 0]) if (!hasBit(own, to)) {
+      own[to >> 6] |= bitOf(to)
       todo.push(to)
     }
     reach.push(own)
   }
-  const there: bool[][] = []
-  for (let e = 0; e < entries.length; e++) there.push(units.map(_ => e >= pages.length))
+  const there: u64[][] = []
+  for (let e = 0; e < entries.length; e++) there.push(bits(words, e >= pages.length ? ~(0 as u64) : 0))
   // Whatever one of those who load it may lack goes, until nothing goes any more.
   let changed = true
   while (changed) {
@@ -397,10 +399,14 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
     for (let e = pages.length; e < entries.length; e++) {
       const loaders = linker.loaders.get(entries[e])
       if (loaders != null) for (const loader of loaders) for (let f = 0; f < entries.length; f++) {
-        if (!reach[f][loader]) continue
-        for (let id = 0; id < count; id++) if (there[e][id] && !reach[f][id] && !there[f][id]) {
-          there[e][id] = false
-          changed = true
+        if (!hasBit(reach[f], loader)) continue
+        for (let w = 0; w < words; w++) {
+          const before = there[e][w]
+          const after = before & (reach[f][w] | there[f][w])
+          if (before != after) {
+            there[e][w] = after
+            changed = true
+          }
         }
       }
     }
@@ -415,7 +421,7 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
     let key = ""
     let first = -1
     let sets = 0
-    for (let e = 0; e < entries.length; e++) if (reach[e][id] && !there[e][id]) {
+    for (let e = 0; e < entries.length; e++) if (hasBit(reach[e], id) && !hasBit(there[e], id)) {
       key += `${e},`
       if (first < 0) first = e
       sets++
@@ -441,6 +447,15 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
   write(units, linker, mut chunks, chunkOf, minify, mapped)
   return chunks
 }
+
+function bits(words: i64, value: u64): u64[] {
+  const row: u64[] = []
+  row.reserve(words)
+  for (let w = 0; w < words; w++) row.push(value)
+  return row
+}
+function bitOf(id: i64): u64 { return (1 as u64) << ((id & 63) as u64) }
+function hasBit(row: u64[], id: i64): bool { return (row[id >> 6] & bitOf(id)) != 0 }
 
 /// `id` behind all that it names. Without calling itself, because a chain can be as long as the project.
 function ordered(units: Unit[], id: i64, mut seen: bool[], mut order: i64[]) {
