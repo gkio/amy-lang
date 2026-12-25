@@ -182,7 +182,7 @@ function onGone(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
 }
 
 /// The body has run. What stands in the menu bar can be new.
-function onLook(me: Ptr<u8>, what: Ptr<u8>) { unsafe { const tray = trayOf(me); if (tray != null) look(tray[0]); }
+function onLook(me: Ptr<u8>, what: Ptr<u8>) { unsafe { const tray = trayOf(me); if (tray != null) look(tray[0]); } }
 
 // ---- the panel ----
 
