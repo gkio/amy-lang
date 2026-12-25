@@ -226,6 +226,8 @@ fn closes_connections_when_asked(server: Server) {
     assert!(server.send(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").contains("Connection: keep-alive"));
     let text = server.send(b"HEAD /abc HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(text.contains("Content-Length: 14") && text.ends_with("\r\n\r\n"), "{text}");
+    let text = server.send(b"HEAD /large HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(text.contains("Content-Length: 30000000") && text.ends_with("\r\n\r\n"), "{} bytes", text.len());
     server.stop();
 }
 
@@ -537,6 +539,52 @@ fn closes_connections_of_silent_clients() {
         // An error if the system threw away what was on its way.
         let _ = stream.read_to_end(&mut got);
         assert!(got.len() < 30_000_000, "{} bytes", got.len());
+    }
+    server.stop();
+}
+
+/// Most connections are idle, and there can be thousands of them.
+#[test]
+fn idle_connections_keep_no_large_buffers() {
+    let server = Server::start_with("idle", AT_ONCE, &[], &[("AMY_WORKERS", "1")]);
+    let body = "abcdefgh".repeat(250_000);
+    let before = server.memory();
+    let ask = |_| {
+        let mut stream = BufReader::new(server.connect());
+        write!(stream.get_mut(), "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        assert!(read_answer(&mut stream).1 == body);
+        stream
+    };
+    let idle: Vec<_> = (0..40).map(ask).collect();
+    let grown = server.memory().saturating_sub(before);
+    assert!(grown < 40_000, "{grown} KB for {} connections that did something once", idle.len());
+    server.stop();
+}
+
+/// With `next`, all connections share a buffer, and a few bytes can ask for a lot.
+#[test]
+fn keeps_only_what_clients_are_too_slow_for() {
+    let server = Server::start_with("slow", ONE_BY_ONE, &[], &[]);
+    let ask = "GET /large HTTP/1.1\r\nHost: x\r\n\r\n";
+    let start = server.memory();
+    let mut many = BufReader::new(server.connect());
+    many.get_mut().write_all(ask.repeat(10).as_bytes()).unwrap();
+    for _ in 0..10 {
+        assert_eq!(read_answer(&mut many).1.len(), 30_000_000);
+        let grown = server.memory().saturating_sub(start);
+        assert!(grown < 150_000, "{grown} KB while a client takes 10 answers of 30 MB");
+    }
+
+    // Ten slow clients at a time need 30 MB each. Afterwards the system may keep that or not, but the next ten have to get it, while
+    // the ones before are still there.
+    let mut all = Vec::new();
+    for round in 1..=4 {
+        let mut slow: Vec<_> = (0..10).map(|_| BufReader::new(server.connect())).collect();
+        slow.iter_mut().for_each(|stream| stream.get_mut().write_all(ask.as_bytes()).unwrap());
+        slow.iter_mut().for_each(|stream| assert_eq!(read_answer(stream).1.len(), 30_000_000));
+        all.extend(slow);
+        let grown = server.memory().saturating_sub(start);
+        assert!(grown < 600_000, "{grown} KB after {round} times 10 slow clients");
     }
     server.stop();
 }
