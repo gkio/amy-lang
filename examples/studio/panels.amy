@@ -10,24 +10,24 @@ import { Icon, icon, tool } from "./icons"
 // ---- above ----
 
 export function bar(mut state: Studio) {
-  row(() => {
-    text("Tears of Steel – Trailer", { class: "file" })
-    block(() => {}, { class: "gap" })
+  row("bar") {
+    text("Tears of Steel – Trailer", "file")
+    block("gap")
     if (tool("Undo", Icon.Undo, false, !state.scene.canUndo())) state.undo()
     if (tool("Redo", Icon.Redo, false, !state.scene.canRedo())) state.redo()
     if (tool("Focus", Icon.Focus, state.focus, false, "soft")) state.focus = !state.focus
-  }, { class: "bar" })
+  }
 }
 
 export function tools(mut state: Studio) {
-  row(() => {
+  row("tools") {
     if (tool("Add title", Icon.Title, false, false, "big")) state.title("Your title")
     if (tool("Add keyframes", Icon.Key, false, state.index() < 0, "big")) allKeys(mut state)
     if (tool("Animations", Icon.Motion, state.tab == 1 && !state.focus, false, "big")) { state.tab = state.tab == 1 && !state.focus ? 0 : 1; state.focus = false }
-    block(() => {}, { class: "rule" })
+    block("rule")
     if (tool("Loop", Icon.Repeat, state.repeats, false, "big soft")) state.repeats = !state.repeats
     if (tool(state.playing ? "Stop" : "Play all", state.playing ? Icon.Pause : Icon.Play, false, false, "big")) state.play()
-  }, { class: "tools" })
+  }
 }
 
 /// A keyframe here for everything that a clip often changes.
@@ -41,18 +41,18 @@ export function allKeys(mut state: Studio) {
 // ---- left ----
 
 export function library<M extends Media>(mut state: Studio, mut media: M) {
-  row(() => {
-    if (button("Assets", { class: state.tab == 0 ? "tab on" : "tab" })) state.tab = 0
-    if (button("Motion", { class: state.tab == 1 ? "tab on" : "tab" })) state.tab = 1
-    block(() => {}, { class: "under", css: state.tab == 0 ? "left: 17px; width: 40px" : "left: 76px; width: 42px" })
-  }, { class: "tabs" })
+  row("tabs") {
+    if (button("Assets", { class: "tab", chosen: state.tab == 0 })) state.tab = 0
+    if (button("Motion", { class: "tab", chosen: state.tab == 1 })) state.tab = 1
+    block({ class: "under", css: state.tab == 0 ? "left: 17px; width: 40px" : "left: 76px; width: 42px" })
+  }
   if (state.tab == 1) { animations(mut state, mut media); return }
-  block(() => {
+  block("find") {
     input(mut state.search, `Search in ${state.scene.sources.length} items`)
-    canvas((pen: Pen) => icon(pen, Icon.Search, 0.0, 0.0, 0x8c8c92), { class: "icon" })
-  }, { class: "find" })
+    canvas((pen: Pen) => icon(pen, Icon.Search, 0.0, 0.0, 0x8c8c92), "icon")
+  }
   if (state.folder >= 0 && state.search == "") {
-    row(() => { if (tool("Back to folders", Icon.Back)) state.folder = -1; text(state.folder == 0 ? "Video" : "Sound") }, { class: "crumb" })
+    row("crumb") { if (tool("Back to folders", Icon.Back)) state.folder = -1; text(state.folder == 0 ? "Video" : "Sound") }
   }
   if (state.folder < 0 && state.search == "") { folders(mut state); return }
   const found: i64[] = []
@@ -62,35 +62,35 @@ export function library<M extends Media>(mut state: Studio, mut media: M) {
   }
   let wanted = -1
   key(`${state.folder} ${state.search}`) {
-    block(() => { for (const i of found) key(i) { if (file(mut state, mut media, i)) wanted = i } }, { class: "shelf" })
+    block("shelf") { for (const i of found) key(i) { if (file(mut state, mut media, i)) wanted = i } }
   }
-  if (found.length == 0) text("Nothing has that name.", { class: "hint" })
+  if (found.length == 0) text("Nothing has that name.", "hint")
   if (wanted >= 0) state.insert(wanted)
 }
 
 function folders(mut state: Studio) {
-  block(() => {
+  block("shelf") {
     for (let i = 0; i < 2; i++) {
       const count = state.scene.sources.reduce((sum, source) => sum + ((source.kind == Kind.Video) == (i == 0) ? 1 : 0), 0)
-      block(() => {
+      block("tile") {
         canvas((pen: Pen) => {
           if (pen.over) pen.box(0.0, 0.0, pen.width, pen.height, { color: 0xf0ffffff })
           pen.turned({ x: pen.width / 2.0 - 9.0, y: pen.height / 2.0 - 9.0, scaleX: 1.75, scaleY: 1.75, aboutX: 9.0, aboutY: 9.0 }, large => icon(large, Icon.Folder, 0.0, 0.0, 0x808085))
           if (pen.over) pen.look(Pointer.Hand)
           if (pen.pressed || pen.part(i == 0 ? "Video" : "Sound", 0.0, 0.0, pen.width, pen.height)) state.folder = i
         }, {}, i == 0 ? "Folder with videos" : "Folder with sounds")
-        text(`${count}`, { class: "number" })
-        text(i == 0 ? "Video" : "Sound", { class: "name" })
-      }, { class: "tile" })
+        text(`${count}`, "number")
+        text(i == 0 ? "Video" : "Sound", "name")
+      }
     }
-  }, { class: "shelf" })
+  }
 }
 
 /// Shows what is in a file wherever the pointer is over it, and returns whether somebody wants it.
 function file<M extends Media>(mut state: Studio, mut media: M, index: i64): bool {
   let pressed = false
   const source = state.scene.sources[index]
-  block(() => {
+  block("tile") {
     canvas((pen: Pen) => {
       const share = pen.over ? max(0.0, min(pen.x / pen.width, 1.0)) : 0.35
       const frame = ((source.frames - 1) as f64 * share) as i64
@@ -108,19 +108,19 @@ function file<M extends Media>(mut state: Studio, mut media: M, index: i64): boo
       }
       if (pen.pressed || pen.part(`Add ${source.name}`, 0.0, 0.0, pen.width, pen.height)) pressed = true
     }, {}, source.name)
-    text(source.name, { class: "name" })
-  }, { class: "tile" })
+    text(source.name, "name")
+  }
   return pressed
 }
 
 /// Tiles that show what an animation does while the pointer is over them. A press gives it to the chosen clip.
 function animations<M extends Media>(mut state: Studio, mut media: M) {
-  row(() => {
-    block(() => {}, { class: "thumb", css: state.part == 0 ? "left: 2px" : state.part == 1 ? "left: calc(2px + (100% - 4px) / 3)" : "left: calc(2px + (100% - 4px) / 3 * 2)" })
-    for (let i = 0; i < 3; i++) if (button(i == 0 ? "In" : i == 1 ? "Out" : "Loop", { class: state.part == i ? "part on" : "part" })) state.part = i
-  }, { class: "parts" })
+  row("parts") {
+    block({ class: "thumb", css: state.part == 0 ? "left: 2px" : state.part == 1 ? "left: calc(2px + (100% - 4px) / 3)" : "left: calc(2px + (100% - 4px) / 3 * 2)" })
+    for (let i = 0; i < 3; i++) if (button(i == 0 ? "In" : i == 1 ? "Out" : "Loop", { class: "part", chosen: state.part == i })) state.part = i
+  }
   const index = state.index()
-  if (index < 0) { text("Choose a clip or a title, then an animation for it.", { class: "hint" }) }
+  if (index < 0) { text("Choose a clip or a title, then an animation for it.", "hint") }
   // The tiles show the chosen clip.
   const source = index < 0 ? -1 : state.scene.clips[index].source
   const frame = index < 0 ? 0 : state.scene.clips[index].from
@@ -131,10 +131,10 @@ function animations<M extends Media>(mut state: Studio, mut media: M) {
   let wanted = -1
   let over = -1
   key(state.part) {
-    block(() => {
+    block("shelf three") {
       for (let i = 0; i < count; i++) {
         const name = state.part == 2 ? LOOPS[i] : ENTRIES[i]
-        block(() => {
+        block("tile") {
           canvas((pen: Pen) => {
             if (pen.over) { over = i; pen.look(Pointer.Hand); state.go(true) }
             // It plays, rests for a moment, and starts again.
@@ -152,10 +152,10 @@ function animations<M extends Media>(mut state: Studio, mut media: M) {
             else if (pen.over) pen.box(0.0, 0.0, pen.width, pen.height, { border: 0xa0ffffff, thick: 1.0, radius: 6.0 })
             if (pen.pressed || pen.part(name, 0.0, 0.0, pen.width, pen.height, now == i)) wanted = i
           }, {}, `Animation ${name}`)
-          text(name, { class: "name" })
-        }, { class: "tile" })
+          text(name, "name")
+        }
       }
-    }, { class: "shelf three" })
+    }
   }
   if (over != state.hovered) { state.hovered = over; state.hoveredFor = 0.0 }
   if (wanted >= 0) state.give(state.part, wanted)
@@ -165,40 +165,40 @@ function animations<M extends Media>(mut state: Studio, mut media: M) {
 
 export function details(mut state: Studio) {
   const index = state.index()
-  row(() => {
+  row("title") {
     text(index < 0 ? "Details" : state.scene.name(state.scene.clips[index]))
     text(index < 0 ? "" : timecode(max(state.moment - state.scene.clips[index].at as f64, 0.0) as i64, state.scene.rate), { class: "quiet", mono: true })
-  }, { class: "title" })
-  if (index < 0) { text("Choose a clip on the timeline or on the stage. Space plays, S cuts, K sets keyframes, T adds a title, F hides everything else.", { class: "hint" }); return }
+  }
+  if (index < 0) { text("Choose a clip on the timeline or on the stage. Space plays, S cuts, K sets keyframes, T adds a title, F hides everything else.", "hint"); return }
   const isSound = state.scene.lanes[state.scene.clips[index].lane].kind == Kind.Sound
-  block(() => {
+  block("scrolls") {
     if (!isSound) aligns(mut state)
-    block(() => {
-      text("Time", { class: "head" })
+    block("group") {
+      text("Time", "head")
       if (state.scene.clips[index].text >= 0) line("Text", () => { const number = state.scene.clips[index].text; if (input(mut state.scene.texts[number], "Title")) state.scene.version++ })
       line("Starts") { text(timecode(state.scene.clips[index].at, state.scene.rate), { class: "value", mono: true }) }
       line("Lasts", () => {
         text(timecode(state.scene.clips[index].length, state.scene.rate), { class: "value", mono: true })
-        row(() => {
+        row("pair") {
           if (tool("Shorter", Icon.Minus, false, false, "half")) state.stretch(-1)
           if (tool("Longer", Icon.Plus, false, false, "half")) state.stretch(1)
-        }, { class: "pair" })
+        }
       })
-    }, { class: "group" })
+    }
     if (!isSound) {
-      block(() => {
-        text("Transform", { class: "head" })
+      block("group") {
+        text("Transform", "head")
         line("Position") { field(mut state, "X", Prop.X, 1.0, 1.0, ""); field(mut state, "Y", Prop.Y, 1.0, 1.0, "") }
         line("Scale") { field(mut state, "Scale", Prop.Scale, 100.0, 0.005, " %"); field(mut state, "Rotate", Prop.Angle, 1.0, 0.5, "°") }
         line("Skew") { field(mut state, "Skew X", Prop.SkewX, 1.0, 0.3, "°"); field(mut state, "Skew Y", Prop.SkewY, 1.0, 0.3, "°") }
         line("Opacity") { field(mut state, "Opacity", Prop.Opacity, 100.0, 0.005, " %") }
-      }, { class: "group" })
+      }
       curves(mut state)
     }
-  }, { class: "scrolls" })
+  }
 }
 
-function line(name: string, body: () => void) { row(() => { text(name, { class: "label" }); body() }, { class: "line" }) }
+function line(name: string, body: () => void) { row("line") { text(name, "label"); body() } }
 
 function aligns(mut state: Studio) {
   const [wide, high] = [state.scene.width, state.scene.height]
@@ -207,14 +207,14 @@ function aligns(mut state: Studio) {
   const size = state.scene.value(state.chosen, Prop.Scale, state.frameOf(state.chosen) as f64)
   const isTitle = state.scene.clips[index].text >= 0
   const [x, y] = [isTitle ? wide * 0.27 : wide * abs(1.0 - size) / 2.0, isTitle ? high * 0.36 : high * abs(1.0 - size) / 2.0]
-  row(() => {
+  row("aligns") {
     if (tool("Align left", Icon.Left)) state.glide(Prop.X, -x)
     if (tool("Align center", Icon.Center)) state.glide(Prop.X, 0.0)
     if (tool("Align right", Icon.Right)) state.glide(Prop.X, x)
     if (tool("Align top", Icon.Top)) state.glide(Prop.Y, -y)
     if (tool("Align middle", Icon.Middle)) state.glide(Prop.Y, 0.0)
     if (tool("Align bottom", Icon.Bottom)) state.glide(Prop.Y, y)
-  }, { class: "aligns" })
+  }
 }
 
 /// A number to pull, with a diamond that sets a keyframe. Pressed twice, it goes back to what is usual.
@@ -260,8 +260,8 @@ function curves(mut state: Studio) {
   }
   if (between.length == 0) return
   const now = state.scene.keys[between[0]].curve
-  block(() => {
-    text("Curve", { class: "head" })
+  block("group") {
+    text("Curve", "head")
     canvas((pen: Pen) => {
       const goal = [now.x1, now.y1, now.x2, now.y2]
       for (let i = 0; i < 4; i++) state.go(chase(mut state.curve[i], goal[i], state.seconds, state.hold == Hold.Key ? 200.0 : 20.0, 1.0, 0.001))
@@ -293,8 +293,8 @@ function curves(mut state: Studio) {
       }
       if (pen.released) state.hold = Hold.None
     }, { class: "curve" }, "Curve")
-    row(() => { for (let i = 0; i < CURVES.length; i++) if (button(CURVE_NAMES[i], { class: CURVES[i] == now ? "chip on" : "chip" })) { state.scene.settle(); bendKeys(mut state, between, CURVES[i]) } }, { class: "chips" })
-  }, { class: "group" })
+    row("chips") { for (let i = 0; i < CURVES.length; i++) if (button(CURVE_NAMES[i], { class: "chip", chosen: CURVES[i] == now })) { state.scene.settle(); bendKeys(mut state, between, CURVES[i]) } }
+  }
 }
 function bendKeys(mut state: Studio, keys: i64[], curve: Curve) { state.scene.remember("curve"); for (const i of keys) state.scene.keys[i].curve = curve }
 const PROPS = [Prop.X, Prop.Y, Prop.Scale, Prop.Angle, Prop.SkewX, Prop.SkewY, Prop.Opacity]
@@ -302,13 +302,13 @@ const PROPS = [Prop.X, Prop.Y, Prop.Scale, Prop.Angle, Prop.SkewX, Prop.SkewY, P
 // ---- below ----
 
 export function heads(mut state: Studio) {
-  row(() => {
+  row("play") {
     if (tool(state.playing ? "Pause" : "Play", state.playing ? Icon.Pause : Icon.Play)) state.play()
     if (tool("Snapping", Icon.Magnet, state.magnet, false, "soft")) state.magnet = !state.magnet
     if (tool("Split", Icon.Split)) state.split()
     if (tool("Delete", Icon.Trash, false, state.index() < 0)) state.remove()
-    text(timecode(state.now(), state.scene.rate), { class: "time" })
-  }, { class: "play" })
+    text(timecode(state.now(), state.scene.rate), "time")
+  }
   canvas((pen: Pen) => {
     for (let i = 0; i < state.scene.lanes.length; i++) {
       const lane = state.scene.lanes[i]

@@ -11,10 +11,10 @@ function everything(mut state: State) {
   heading("Title")
   text("A long text that has to wrap somewhere, because no window is as wide as this one would like it to be")
   row { text("Name"); input(mut state.name, "Name"); space(); if (button("Add")) state.count++ }
-  row(() => {
-    block(() => { text("left"); canvas((pen: Pen) => { pen.part("part", 5.0, 6.0, 20.0, 20.0) }, { height: 40.0 }) }, { width: 100.0 })
-    block(() => { text("top"); scroll { for (let i = 0; i < 30; i++) text(`Row ${i}`) }; list(50, 20.0, i => text(`${i}`)) })
-  }, { grow: 1.0 })
+  row({ grow: 1.0 }) {
+    block({ width: 100.0 }) { text("left"); canvas((pen: Pen) => { pen.part("part", 5.0, 6.0, 20.0, 20.0) }, { height: 40.0 }) }
+    block { text("top"); scroll { for (let i = 0; i < 30; i++) text(`Row ${i}`) }; list(50, 20.0, i => text(`${i}`)) }
+  }
 }
 
 test("an empty sheet changes nothing", t => {
@@ -40,9 +40,9 @@ test("rules place things as in a browser", t => {
       .pin { position: absolute; right: 3px; bottom: 7px; width: 20px; height: 10px }
       @media (max-width: 300px) { .card { display: none } }
     `)
-    block(() => { text("a"); text("b"); text("last") }, { class: "card wide" })
+    block("card wide") { text("a"); text("b"); text("last") }
     row { button("Go", { id: "go" }) }
-    text("x", { class: "pin" })
+    text("x", "pin")
   })
   const place = (name: string): string => { const at = screen.place(name); return `${tenth(at.x)} ${tenth(at.y)} ${tenth(at.width)}` }
   // 380 wide, less 2 * 18 for the edges and 10 between the columns, of which it has two thirds.
@@ -56,12 +56,12 @@ test("what counts more wins, and a field of `Style` wins over rules", t => {
   let screen = new Screen(400, 300)
   screen.show(() => {
     css(".a { width: 10px } text.a { width: 20px } #one { width: 30px } text { width: 40px } .last { width: 50px !important } .var { --w: 60px } .var text { width: var(--w, 1px) }")
-    text("class", { class: "a" })
+    text("class", "a")
     text("id", { class: "a", id: "one" })
     text("inline", { class: "a", id: "one", css: "width: 45px" })
     text("field", { class: "a", width: 70.0 })
     text("important", { class: "last", width: 70.0 })
-    block(() => text("var"), { class: "var" })
+    block("var") { text("var") }
   })
   const width = (name: string): f64 => screen.place(name).width
   t.is([width("class"), width("id"), width("inline"), width("field"), width("important"), width("var")].map(w => `${w}`).join(" "), "20 30 45 70 50 60")
@@ -72,7 +72,7 @@ test("rules for the pointer and the keyboard count while they hold", t => {
   let screen = new Screen(400, 300)
   const body = (): void => {
     css("button { width: 50px } button:hover { width: 60px } button:active { width: 70px } button:focus-visible { width: 80px } .box:hover text { width: 90px }")
-    block(() => text("near"), { class: "box" })
+    block("box") { text("near") }
     button("b")
   }
   screen.show(body)
@@ -117,13 +117,13 @@ function overlay(mut state: State, more: string) {
 /// What a window with a memory for places has to forget: other texts, rules, parents, sizes and orders.
 function changing(step: i64) {
   css(step % 5 < 3 ? ".g { display: grid; grid-template-columns: 1fr 1fr } .pin { position: absolute; right: 2px; top: 3px }" : ".pin { position: absolute; left: 5% }")
-  block(() => {
+  block({ class: "g", width: 100.0 + (step % 4) as f64 * 30.0, css: step % 7 == 0 ? "position: relative" : "" }) {
     text(step % 2 == 0 ? "short" : "a longer text that needs a second line in here")
     row { button("one"); if (step % 3 == 0) button("two"); text("three") }
-    text("pin", { class: "pin" })
+    text("pin", "pin")
     canvas((pen: Pen) => { pen.part("part", 5.0, 6.0, 20.0, 20.0) }, { height: 40.0 })
-  }, { class: "g", width: 100.0 + (step % 4) as f64 * 30.0, css: step % 7 == 0 ? "position: relative" : "" })
-  block(() => text("last"), { css: step % 6 == 0 ? "order: -1; display: none" : "margin: 4px" })
+  }
+  block({ css: step % 6 == 0 ? "order: -1; display: none" : "margin: 4px" }) { text("last") }
 }
 
 test("a window that changed looks like a new one", t => {
@@ -161,8 +161,8 @@ test("rows of less than 1fr are as high as in a browser", t => {
   let screen = new Screen(400, 300)
   screen.show(() => {
     css("window { padding: 0; gap: 0 } .f { display: grid; width: 90px; align-self: start } .f > block { overflow: hidden; min-height: 0 }")
-    block(() => { block(() => block(() => {}, { height: 100.0 })) }, { class: "f", css: "grid-template-rows: 0.75fr" })
-    block(() => { for (const high of [100.0, 60.0]) block(() => block(() => {}, { height: high })) }, { class: "f", gap: 0.0, css: "grid-template-rows: 0.25fr 0.25fr" })
+    block({ class: "f", css: "grid-template-rows: 0.75fr" }) { block { block({ height: 100.0 }) } }
+    block({ class: "f", gap: 0.0, css: "grid-template-rows: 0.25fr 0.25fr" }) { for (const high of [100.0, 60.0]) block { block({ height: high }) } }
   })
   t.is(`${screen}`, "window  0 0 400x300\n  block  0 0 90x75\n    block  0 0 90x56.3\n      block  0 0 90x100\n  block  0 75 90x50\n    block  0 75 90x12.5\n      block  0 75 90x100\n    block  0 87.5 90x12.5\n      block  0 87.5 90x60")
 })
@@ -174,7 +174,7 @@ test("text looks as the sheet says", t => {
     text("straße ΣΑΣ", { css: "text-transform: uppercase" })
     text("ÉCOLE ΣΑΣ", { css: "text-transform: lowercase" })
     text("one two", { css: "text-transform: capitalize" })
-    text("aaaa bbbb cccc dddd eeee", { class: "two" })
+    text("aaaa bbbb cccc dddd eeee", "two")
   })
   const seen = `${screen}`
   for (const each of ["\"STRASSE ΣΑΣ\"", "\"école σας\"", "\"One Two\"", "50x20"]) t.is(seen.includes(each) ? each : seen, each)
@@ -196,9 +196,9 @@ function moving(state: Moving) {
     .slide { width: 10px; height: 10px; animation: slide 2s linear 1s 2 alternate both }
   `)
   const open = state.open ? " open" : ""
-  block(() => {}, { class: `a${open}${state.far ? " far" : ""}` })
-  block(() => { text("abcd") }, { class: `list${open}` })
-  block(() => {}, { class: "slide" })
+  block(`a${open}${state.far ? " far" : ""}`)
+  block(`list${open}`) { text("abcd") }
+  block("slide")
 }
 
 test("transitions begin, turn back, go elsewhere and end", t => {
@@ -239,7 +239,7 @@ test("an input of one line stays one line high, whatever is in it", t => {
   let long = "a text that is much longer than the input is wide"
   for (const sheet of [false, true]) {
     let screen = new Screen(200, 100)
-    screen.show(() => { if (sheet) css(""); input(mut long, "", 1, { width: 100.0 }) })
+    screen.show(() => { if (sheet) css(""); input(mut long, "", { width: 100.0 }) })
     t.ok(`${screen}`.endsWith("16 16 100x33"))
   }
 })
@@ -248,8 +248,22 @@ test("a row that says `display: flex` is one of a browser", t => {
   let screen = new Screen(100, 100)
   screen.show(() => {
     css("window { padding: 0 } .flex { display: flex } .flex > block { width: 60px; height: 10px }")
-    row(() => { block(() => {}); block(() => {}) }, { class: "flex" })
+    row("flex") { block(); block() }
   })
   // Both are made smaller. A row of Amy would go on below, and have a gap.
   t.ok(`${screen}`.endsWith("50 0 50x10"))
+})
+
+test("a text is a class, and rules see which button is chosen", t => {
+  const show = (mut screen: Screen, plain: bool) => screen.show(() => {
+    if (!plain) css(".wide { width: 90px } .tab:checked { width: 70px }")
+    block("wide") { text("a", "wide") }
+    block("wide")
+    for (let i = 0; i < 2; i++) button("Tab", { class: "tab", chosen: i == 1, height: 20 })
+  })
+  let screen = new Screen(200, 300)
+  show(mut screen, false)
+  const lines = `${screen}`
+  t.is(lines.split("90x").length, 4)
+  t.is(lines.split("\"Tab\" on  16 81 70x20").length, 2)
 })

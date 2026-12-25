@@ -69,11 +69,21 @@ export struct Style {
   disabled: bool = false
   /// What the pointer looks like over it, if it can be used.
   pointer: Pointer = Pointer.Auto
+  /// Whether it is the one that was picked, as in a row of tabs. Rules see it as `:checked`.
+  chosen: bool = false
+  /// How many lines an `input` shows, and which numbers a `slider` can take.
+  lines: i64 = 1
+  from: f64 = 0.0
+  to: f64 = 1.0
+  step: f64 = 0.0
   /// For the rules of `css`: names with spaces between them, one name, and declarations of its own.
   class: string = ""
   id: string = ""
   css: string = ""
 }
+
+/// What something looks like. A text is its class.
+export type Look = Style | string;
 
 // ---- windows ----
 
@@ -130,22 +140,22 @@ export function graphics(): string { unsafe { return current("graphics")[0].gpu.
 // ---- blocks ----
 
 /// Things below each other. It is as wide as it can be, and as high as what is in it.
-export function block<E>(body: () => void throws E, style: Style | null = null, place: string = __caller): void throws E {
-  begin(Shape.Column, style, place);
+export function block<E>(look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): void throws E {
+  begin(Shape.Column, look, place);
   try body();
   end();
 }
 
 /// Things beside each other. If there is no room for more, it goes on below.
-export function row<E>(body: () => void throws E, style: Style | null = null, place: string = __caller): void throws E {
-  begin(Shape.Row, style, place);
+export function row<E>(look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): void throws E {
+  begin(Shape.Row, look, place);
   try body();
   end();
 }
 
 /// A block that takes the height that is left, and scrolls if that is not enough.
-export function scroll<E>(body: () => void throws E, style: Style | null = null, place: string = __caller): void throws E {
-  begin(Shape.Column, style, place);
+export function scroll<E>(look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): void throws E {
+  begin(Shape.Column, look, place);
   unsafe {
     mut ui = current("scroll")[0];
     const node = top(ui).node;
@@ -202,19 +212,25 @@ export function look(theme: Theme) {
 /// The colors and sizes that things have here.
 export function theme(): Theme { unsafe { return themeOf(current("theme")[0]); } }
 
-function begin(shape: Shape, style: Style | null, place: string) {
+function begin(shape: Shape, look: Look | null, place: string) {
   unsafe {
     mut ui = current(shape == Shape.Row ? "row" : "block")[0];
     const node = add(ui, shape, Role.None, place);
     ui.trees[0].nodes[node].gap = themeOf(ui).gap;
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     open(ui, node);
   }
 }
 
 function end() { unsafe { close(current("block")[0]); } }
 
-function apply(mut ui: Ui, node: i64, style: Style) {
+function apply(mut ui: Ui, node: i64, look: Look) {
+  switch (look) {
+    case string: nameFor(ui, node, look, "", "");
+    case Style: applyStyle(ui, node, look);
+  }
+}
+function applyStyle(mut ui: Ui, node: i64, style: Style) {
   const theme = ui.themes[ui.trees[0].nodes[node].theme];
   mut own = ui.trees[0].nodes[node];
   const beside = style.paddingX ?? style.padding;
@@ -231,6 +247,11 @@ function apply(mut ui: Ui, node: i64, style: Style) {
   own.justify = style.justify;
   own.wrap = own.wrap && style.wrap;
   if (style.scroll) own.scroll = true;
+  if (style.chosen && own.role != Role.Input) {
+    own.checked = true;
+    own.background = fade(theme.accent, theme.dark ? 0.35 : 0.18);
+    own.hover = own.background;
+  }
   const background = style.background;
   if (background != null) { own.background = background; own.hover = -1; own.pressed = -1; }
   own.hover = style.hover ?? own.hover;
@@ -246,20 +267,20 @@ function apply(mut ui: Ui, node: i64, style: Style) {
   own.mono = style.mono ?? own.mono;
   own.pointer = style.pointer;
   if (style.disabled) disable(ui, node);
-  if (style.class != "" || style.id != "" || style.css != "") nameFor(ui, node, style);
+  if (style.class != "" || style.id != "" || style.css != "") nameFor(ui, node, style.class, style.id, style.css);
   ui.trees[0].nodes[node].given = givenBy(style);
 }
 
 /// Keeps the names that the rules of a sheet ask for.
-function nameFor(mut ui: Ui, node: i64, style: Style) {
+function nameFor(mut ui: Ui, node: i64, classes: string, id: string, css: string) {
   mut tree = ui.trees[0];
   const from = tree.letters.length;
-  tree.letters.push(style.class);
-  const id = tree.letters.length;
-  tree.letters.push(style.id);
-  const css = tree.letters.length;
-  tree.letters.push(style.css);
-  tree.named.push({ node, classFrom: from, classTo: id, idFrom: id, idTo: css, cssFrom: css, cssTo: tree.letters.length });
+  tree.letters.push(classes);
+  const idFrom = tree.letters.length;
+  tree.letters.push(id);
+  const cssFrom = tree.letters.length;
+  tree.letters.push(css);
+  tree.named.push({ node, classFrom: from, classTo: idFrom, idFrom, idTo: cssFrom, cssFrom, cssTo: tree.letters.length });
 }
 
 /// Which fields say something, as "ui/css/engine" wants to know it.
@@ -284,36 +305,36 @@ function disable(mut ui: Ui, node: i64) {
 // ---- text and controls ----
 
 /// Text, which wraps where the room ends.
-export function text(content: string, style: Style | null = null, place: string = __caller) {
+export function text(content: string, look: Look | null = null, place: string = __caller) {
   unsafe {
     mut ui = current("text")[0];
     const node = add(ui, Shape.Text, Role.Text, place);
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     say(ui, node, content);
   }
 }
 
 /// Larger text above a part of the window. Screen readers can jump from one to the next.
-export function heading(content: string, style: Style | null = null, place: string = __caller) {
+export function heading(content: string, look: Look | null = null, place: string = __caller) {
   unsafe {
     mut ui = current("heading")[0];
     const node = add(ui, Shape.Text, Role.Heading, place);
     mut own = ui.trees[0].nodes[node];
     own.size = own.size * 1.35;
     own.bold = true;
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     say(ui, node, content);
   }
 }
 
 /// Returns true once each time that it was pressed: with the pointer, or with Space or Enter if it has the keyboard.
-export function button(label: string, style: Style | null = null, place: string = __caller): bool {
+export function button(label: string, look: Look | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("button")[0];
     const node = add(ui, Shape.Text, Role.Button, place);
     control(ui, node);
     ui.trees[0].nodes[node].lean = 0.5;
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     say(ui, node, label);
     return takeHit(ui, node);
   }
@@ -337,10 +358,10 @@ function control(mut ui: Ui, node: i64) {
 }
 
 /// Something that can be on or off. Changes `value`, and returns whether it did just now.
-export function checkbox(label: string, mut value: bool, style: Style | null = null, place: string = __caller): bool {
+export function checkbox(label: string, mut value: bool, look: Look | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("checkbox")[0];
-    const node = tick(ui, Role.Checkbox, label, value, style, place);
+    const node = tick(ui, Role.Checkbox, label, value, look, place);
     if (!takeHit(ui, node)) return false;
     value = !value;
     ui.trees[0].nodes[node].checked = value;
@@ -349,17 +370,17 @@ export function checkbox(label: string, mut value: bool, style: Style | null = n
 }
 
 /// One of several choices, of which `value` says which it is.
-export function radio<T>(label: string, mut value: T, choice: T, style: Style | null = null, place: string = __caller): bool {
+export function radio<T>(label: string, mut value: T, choice: T, look: Look | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("radio")[0];
-    const node = tick(ui, Role.Radio, label, value == choice, style, place);
+    const node = tick(ui, Role.Radio, label, value == choice, look, place);
     if (!takeHit(ui, node) || value == choice) return false;
     value = choice;
     return true;
   }
 }
 
-function tick(mut ui: Ui, role: Role, label: string, checked: bool, style: Style | null, place: string): i64 {
+function tick(mut ui: Ui, role: Role, label: string, checked: bool, look: Look | null, place: string): i64 {
   const theme = themeOf(ui);
   const node = add(ui, Shape.Text, role, place);
   mut own = ui.trees[0].nodes[node];
@@ -371,14 +392,14 @@ function tick(mut ui: Ui, role: Role, label: string, checked: bool, style: Style
   own.radius = theme.radius;
   own.focusable = true;
   own.checked = checked;
-  if (style != null) apply(ui, node, style);
+  if (look != null) apply(ui, node, look);
   say(ui, node, label);
   return node;
 }
 
 /// A number between two others. Changes `value`, and returns whether it did just now. With `step`, only every such number
 /// can be reached. If it is higher than it is wide, it goes from the bottom to the top.
-export function slider(label: string, mut value: f64, from: f64 = 0.0, to: f64 = 1.0, step: f64 = 0.0, style: Style | null = null, place: string = __caller): bool {
+export function slider(label: string, mut value: f64, look: Look | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("slider")[0];
     const node = add(ui, Shape.Canvas, Role.Slider, place);
@@ -386,9 +407,11 @@ export function slider(label: string, mut value: f64, from: f64 = 0.0, to: f64 =
     own.givenHeight = 24.0;
     own.minWidth = 80.0;
     own.focusable = true;
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     if (ui.trees[0].nodes[node].givenWidth >= 0.0) ui.trees[0].nodes[node].minWidth = 0.0;
     name(ui, node, label);
+    let [from, to, step] = [0.0, 1.0, 0.0];
+    if (look != null) switch (look) { case Style: { from = look.from; to = look.to; step = look.step; } case string: {} }
     return slide(ui, node, mut value, from, to, step, 8.0);
   }
 }
@@ -440,7 +463,7 @@ function turned(ui: Ui, value: f64, from: f64, to: f64, step: f64): f64 {
 
 /// A line of text that people can change, or several with `lines`. Returns whether they did just now. While it is empty,
 /// it shows `hint`, which is also its name for screen readers.
-export function input(mut value: string, hint: string = "", lines: i64 = 1, style: Style | null = null, place: string = __caller): bool {
+export function input(mut value: string, hint: string = "", look: Look | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("input")[0];
     const node = add(ui, Shape.Text, Role.Input, place);
@@ -453,9 +476,11 @@ export function input(mut value: string, hint: string = "", lines: i64 = 1, styl
     own.minWidth = 160.0;
     own.left = 8.0;
     own.right = 8.0;
+    let lines = 1;
+    if (look != null) switch (look) { case Style: lines = look.lines; case string: {} }
     own.wrap = lines > 1;
     if (lines > 1) own.minHeight = own.size * 1.4 * lines as f64 + own.top + own.bottom;
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     const slot = ui.trees[0].nodes[node].slot;
     if (ui.slots.items[slot].editor < 0) {
       ui.slots.items[slot].editor = ui.editors.length;
@@ -507,7 +532,7 @@ export function space(place: string = __caller) {
 
 /// Something that can be chosen, with whatever is in it. Returns true once each time that it was. The arrow keys go from
 /// one to the next in the same block. `label` is its name for screen readers.
-export function option<E>(label: string, chosen: bool, body: () => void throws E, style: Style | null = null, place: string = __caller): bool throws E {
+export function option<E>(label: string, chosen: bool, body: () => void throws E, look: Look | null = null, place: string = __caller): bool throws E {
   unsafe {
     mut ui = current("option")[0];
     const node = add(ui, Shape.Row, Role.Option, place);
@@ -524,7 +549,7 @@ export function option<E>(label: string, chosen: bool, body: () => void throws E
     own.checked = chosen;
     own.background = chosen ? fade(theme.accent, theme.dark ? 0.35 : 0.18) : -1;
     own.hover = chosen ? own.background : fade(theme.text, 0.06);
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     name(ui, node, label);
     const hit = takeHit(ui, node);
     open(ui, node);
@@ -536,8 +561,8 @@ export function option<E>(label: string, chosen: bool, body: () => void throws E
 
 /// As many rows as you like, each `height` high, of which only those that can be seen are described. It scrolls. What is
 /// in a row belongs to its number, or to the `key` in it.
-export function list<E>(count: i64, height: f64, item: (index: i64) => void throws E, style: Style | null = null, place: string = __caller): void throws E {
-  begin(Shape.Column, style, place);
+export function list<E>(count: i64, height: f64, item: (index: i64) => void throws E, look: Look | null = null, place: string = __caller): void throws E {
+  begin(Shape.Column, look, place);
   let [from, to, kept] = [0, 0, -1];
   unsafe {
     mut ui = current("list")[0];
@@ -819,16 +844,16 @@ function onCanvas(mut ui: Ui, role: Role, label: string, x: f64, y: f64, width: 
 
 /// A place to draw on, where the program itself decides what a press or a drag means. It is as wide as there is room, and
 /// 150 high unless `style` says something else. `label` is its name for screen readers.
-export function canvas<E>(draw: (pen: Pen) => void throws E, style: Style | null = null, label: string = "", place: string = __caller): void throws E {
+export function canvas<E>(draw: (pen: Pen) => void throws E, look: Look | null = null, label: string = "", place: string = __caller): void throws E {
   let pen: Pen = { width: 0.0, height: 0.0, x: 0.0, y: 0.0, over: false, held: false, _right: 0.0, _bottom: 0.0 };
   let node = 0;
   unsafe {
     mut ui = current("canvas")[0];
     node = add(ui, Shape.Canvas, Role.Area, place);
     ui.trees[0].nodes[node].givenHeight = 150.0;
-    if (style != null) {
-      if (style.grow != null) ui.trees[0].nodes[node].givenHeight = -1.0;
-      apply(ui, node, style);
+    if (look != null) {
+      switch (look) { case Style: if (look.grow != null) ui.trees[0].nodes[node].givenHeight = -1.0; case string: {} }
+      apply(ui, node, look);
     }
     if (label != "") name(ui, node, label);
     const id = ui.trees[0].nodes[node].id;
@@ -869,13 +894,13 @@ export function canvas<E>(draw: (pen: Pen) => void throws E, style: Style | null
 }
 
 /// A picture, as large as it is, or as `style` says. `label` says what it shows.
-export function image(picture: Image, label: string, style: Style | null = null, place: string = __caller) {
+export function image(picture: Image, label: string, look: Look | null = null, place: string = __caller) {
   unsafe {
     mut ui = current("image")[0];
     const node = add(ui, Shape.Canvas, Role.Image, place);
     ui.trees[0].nodes[node].givenWidth = picture.width as f64;
     ui.trees[0].nodes[node].givenHeight = picture.height as f64;
-    if (style != null) apply(ui, node, style);
+    if (look != null) apply(ui, node, look);
     name(ui, node, label);
     const own = ui.trees[0].nodes[node];
     hold(picture._pixels);

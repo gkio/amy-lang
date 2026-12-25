@@ -36,6 +36,17 @@ print(count)
 counter { return 21 }
 //= 42
 
+// What is left out before it has its default.
+function card(name: string, gap: i64 = 8, body: () => void = () => {}) { print(`${name} ${gap}`); body() }
+card("a") { print("in it") }
+//= a 8
+//= in it
+card("b", 2) { print("in it") }
+//= b 2
+//= in it
+card("c", 3)
+//= c 3
+
 // It can use a method, and an error can leave it.
 const page: Page = { lines: [] }
 page.part("ul") { print(count) }
