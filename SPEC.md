@@ -615,7 +615,8 @@ code 101.
 
 ## Arrays
 
-`[a, b]` makes an array; an empty one needs a type. `xs[i]` stops the program with a panic if there is
+`[a, b]` makes an array. An empty one needs a type, or a first `push` that says what is in it: `const xs = []`, then
+`xs.push(1)`. `xs[i]` stops the program with a panic if there is
 no such item.
 
 | | |
