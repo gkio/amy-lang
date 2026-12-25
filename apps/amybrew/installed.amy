@@ -14,6 +14,8 @@ export struct Installed {
   version: string
   /// Whether it is one of Homebrew's own, and not from another tap.
   core: bool
+  /// Its name, with the tap in front if it is from another one.
+  full: string
   /// `false` if it only came because something else needed it.
   asked: bool
   poured: bool
@@ -50,7 +52,7 @@ export function survey(settings: Settings, packages: Packages): Installed[] thro
     }
     else for (const name of declared(settings, rack.name, version)) builds.push(name)
     found.push({
-      name: rack.name, versions: rack.versions.map(other => other), version, core, asked: !saysNo(paper, "installed_on_request"), poured,
+      name: rack.name, versions: rack.versions.map(other => other), version, core, full: tap == "" || tap == "homebrew/core" ? rack.name : `${tap}/${rack.name}`, asked: !saysNo(paper, "installed_on_request"), poured,
       needs, direct, builds, certain: core,
     })
   }

@@ -4,7 +4,7 @@ import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
 import { refusal, sentence } from "./answer"
-import { Use, closureOf, formulaOf, needsOf } from "./formula"
+import { Formula, Use, closureOf, formulaOf, needsOf } from "./formula"
 import { Kinds, Target, direct } from "./needs"
 import { Bottle, bottleOf, fitsHere, minimumsOf, isMade } from "./bottle"
 import { copyOfDownload, fetch } from "./fetch"
@@ -166,7 +166,7 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
   const made = isMade(settings, entry)
   const only = made ? -1 : entry.place("pour_bottle_args")
   const condition = only < 0 || isForced ? "" : entry.items[only].textAt(":only_if")
-  if (condition == ":clt_installed" && !isFolder("/Library/Developer/CommandLineTools/usr/bin")) throw refusal(`${name} needs the Command Line Tools: xcode-select --install`)
+  if (condition == ":clt_installed" && !isFolder("/Library/Developer/CommandLineTools/usr/bin")) throw refusal(`${name} needs the Command Line Tools: xcode-select --install. Without them it can only be made from source, with --build-from-source`)
   if (condition == ":default_prefix" && settings.prefix != "/opt/homebrew") throw refusal(`the bottle of ${name} only works in /opt/homebrew`)
   if (!made && !fitsHere(settings, entry)) throw refusal(`the bottle of ${name} only works in ${entry.textAt("bottle_cellar")}`)
   try checkRequirements(settings, name, entry, made)
@@ -179,8 +179,9 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
     if (entryAt(`${settings.cellar}/${other}`).kind == Kind.Folder) throw refusal(`${name} is installed under its old name. First: amybrew migrate ${other}`)
   }
   for (const other of entry.textsAt("aliases")) {
+    // A link is taken over: the alias may have led to an older version until now. Anything else is not from any brew.
     const path = `${settings.prefix}/opt/${other}`
-    if (targetAt(path).kind != Kind.None && !resolved(path).startsWith(`${settings.cellar}/${name}/`)) throw refusal(`opt/${other} is taken`)
+    if (entryAt(path).kind != Kind.None && !isLink(path)) throw new Error(`${path} is in the way: it has to be a link. Nothing was changed. If you do not need it, move it away.`, "TAKEN")
   }
   if (!isWritable(settings.cellar) && entryAt(settings.cellar).kind != Kind.None || !isWritable(settings.prefix)) throw refusal(`${settings.prefix} belongs to somebody else`)
   const warning = isDeprecated(about, today()) ? `${name} has been ${whyNot(entry, false)}` : ""
@@ -235,6 +236,12 @@ function releasedAt(settings: Settings, name: string, version: string): string {
     const source = paper.items[paper.place("source")]
     return source.items[source.place("versions")].textAt("stable")
   } catch (e) { return "" }
+}
+
+/// Whether it can be upgraded. What is disabled cannot be, even if there was a newer version before that.
+export function canBeNewer(settings: Settings, packages: Packages, there: There, formula: Formula): bool {
+  const about = packages.aboutFormula(formula.name)
+  return !(about != null && isDisabled(about, today())) && isOutdated(settings, formula.name, there, formula.version, formula.entry.numberAt("version_scheme"))
 }
 
 /// Whether what is installed is not the newest version, as `outdated_kegs` of brew decides it.

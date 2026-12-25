@@ -11,7 +11,7 @@ import { installedOnes } from "./relations"
 import { fullNames } from "./list"
 import { placeInCore } from "./core"
 import { needsOfCask } from "./installed"
-import { There, isOutdated, thereOf, wasAsked } from "./plan"
+import { There, canBeNewer, thereOf, wasAsked } from "./plan"
 import { serviceOf, Service } from "./service"
 import { Sizes, bottleOf, fitsHere, sizesIn } from "./bottle"
 import { adviceOf } from "./advice"
@@ -92,7 +92,7 @@ function aboutFormula(settings: Settings, packages: Packages, name: string): str
   const there = isKnown(settings, packages, name) ? thereOf(settings, name) : { versions: [], used: "", linked: "", pinned: false } as There
   const versions = there.versions.map(version => version)
   versions.sort((a, b) => comparePackages(b, a))
-  const old = isOutdated(settings, name, there, formula.version, entry.numberAt("version_scheme"))
+  const old = canBeNewer(settings, packages, there, formula)
   const now = there.used != "" ? there.used : versions.length > 0 ? versions[0] : ""
   const cellar = entry.textAt("bottle_cellar")
   const bottled = entry.textAt("bottle_checksum") != "" && (cellar == "" || cellar == ":any" || cellar == ":any_skip_relocation" || cellar == settings.cellar)

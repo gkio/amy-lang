@@ -6,16 +6,22 @@ import { Mutex } from "shared"
 import { now } from "clock"
 import { floor, max, min } from "math"
 import { Document, Move } from "./document"
-import { Syntax, lastOf } from "./syntax"
+import { Syntax, languages, lastOf } from "./syntax"
 import { DARK, LIGHT, Marks, View } from "./view"
 import { Entry, Found, fits, look } from "./project"
 import { Session, Tab, store } from "./session"
 
-export struct File { id: i64, d: Document, syntax: Syntax, view: View, modified: i64 = 0, differs: bool = false }
+/// `language` is what somebody chose, or empty if the ending of the name says it.
+export struct File { id: i64, d: Document, syntax: Syntax, view: View, language: string = "", modified: i64 = 0, differs: bool = false, _title: string = "", _titled: i64 = -1 }
 
-export enum Ask { None, Go, Search, Save, Leave }
-struct Item { title: string, detail: string, points: i64, path: string = "", line: i64 = -1, command: i64 = -1 }
-const COMMANDS = ["Save", "Save as ...", "New file", "Close file", "Find", "Find and replace", "Find in all files", "Go to line", "Go to function", "Comment lines", "Double lines", "Delete lines", "Move lines up", "Move lines down", "Select all of this word", "Split into lines", "Show or hide the files", "Larger text", "Smaller text"]
+extend File {
+  /// Takes other colors for the text, from its start.
+  mut speak(language: string) { this.language = language.clone(); this.syntax = new Syntax(this.d.path, language) }
+}
+
+export enum Ask { None, Go, Search, Save, Leave, Language }
+struct Item { title: string, detail: string, points: i64, path: string = "", line: i64 = -1, command: i64 = -1, language: string = "" }
+const COMMANDS = ["Save", "Save as ...", "New file", "Close file", "Find", "Find and replace", "Find in all files", "Go to line", "Go to function", "Comment lines", "Double lines", "Delete lines", "Move lines up", "Move lines down", "Select all of this word", "Split into lines", "Show or hide the files", "Larger text", "Smaller text", "Choose language"]
 
 /// What the tasks in the background found, and what they should search for.
 export struct Shared { files: string[], found: Found[], wanted: string = "" }
@@ -92,7 +98,7 @@ export struct App {
 
   mut save(path: string) {
     mut file = this.files[this.shown]
-    if (path != "" && path != file.d.path) { file.d.path = path.clone(); file.d.touch(); file.syntax = new Syntax(path) }
+    if (path != "" && path != file.d.path) { file.d.path = path.clone(); file.d.touch(); file.speak(new Syntax(path).name() == "Plain text" ? file.language : "") }
     try {
       file.d.save()
       const info = fileInfo(file.d.path)
@@ -150,7 +156,7 @@ export struct App {
     let tabs: Tab[] = []
     for (const file of this.files) {
       const text = file.d.isDirty() ? file.d.whole() : null
-      tabs.push({ path: file.d.path.clone(), text, cursor: file.d.cursors[0].to, y: file.view.y.at })
+      tabs.push({ path: file.d.path.clone(), text, cursor: file.d.cursors[0].to, y: file.view.y.at, language: file.language.clone() })
     }
     return { folder: this.folder.clone(), tabs, shown: this.shown, side: this.side, size: this.size }
   }
@@ -169,6 +175,7 @@ export struct App {
       const place = tab.cursor < file.d.text.length ? tab.cursor : file.d.text.length
       file.d.choose(place, place)
       file.view.y = { at: tab.y }
+      file.speak(tab.language ?? "")
     }
     this.shown = max(min(session.shown as f64, (this.files.length - 1) as f64), 0.0) as i64
     this.message = ""
@@ -206,7 +213,7 @@ export struct App {
     const dark = theme().dark
     mut file = this.files[this.shown]
     const marks: Marks = { words: this.find ? this._words : "" }
-    const label = nameOf(file.d.path)
+    const label = titleOf(mut file)
     const seconds = this.seconds
     key(file.id) {
       canvas((pen: Pen) => { if (dark) file.view.show(pen, mut file.d, mut file.syntax, DARK, marks, seconds, label); else file.view.show(pen, mut file.d, mut file.syntax, LIGHT, marks, seconds, label) }, "page", "Text")
@@ -227,10 +234,11 @@ export struct App {
     if (this._first + most > count) this._first = count - most
     row(bare ? "tabs bare" : "tabs") {
       for (let i = this._first; i < this._first + most; i++) {
-        const file = this.files[i]
+        mut file = this.files[i]
+        const title = titleOf(mut file)
         key(file.id) {
-          if (option(nameOf(file.d.path), i == this.shown, () => {
-            text(nameOf(file.d.path), "name")
+          if (option(title, i == this.shown, () => {
+            text(title, "name")
             // Who holds the key and hesitates sees which number goes where.
             if (numbered && i < 9) text(`${i + 1}`, "close number")
             else if (button(file.d.isDirty() ? "●" : "×", file.d.isDirty() ? "close dirty" : "close")) close = i
@@ -305,7 +313,7 @@ export struct App {
     const c = file.d.cursors[file.d.cursors.length - 1]
     const line = file.d.text.lineOf(c.to)
     const column = c.to - file.d.text.lineStart(line) + 1
-    let chosen = 0
+    let [chosen, asks] = [0, false]
     for (const one of file.d.cursors) chosen += one.end() - one.start()
     row("status") {
       text(file.d.cursors.length > 1 ? `${file.d.cursors.length} cursors` : `Line ${line + 1}, column ${column}`)
@@ -315,8 +323,9 @@ export struct App {
       space()
       text(file.d.unit == "\t" ? "Tabs" : `Spaces: ${file.d.unit.length}`)
       if (file.d.text.crlf) text("CRLF")
-      text(file.syntax.name())
+      if (button(file.syntax.name(), "language")) asks = true
     }
+    if (asks) this.begin(Ask.Language, "")
   }
 
   // ---- searching in the file ----
@@ -379,22 +388,24 @@ export struct App {
   mut begin(ask: Ask, typed: string) { this.ask = ask; this._typed = typed; this._picked = 0; this._itemsFor = "-" }
 
   mut _palette(shared: Mutex<Shared>, ask: Sender<bool>) {
-    const asks = this.ask == Ask.Go || this.ask == Ask.Search || this.ask == Ask.Save
+    const asks = this.ask == Ask.Go || this.ask == Ask.Search || this.ask == Ask.Save || this.ask == Ask.Language
     if (!asks) return
     block("veil") {
       if (popup("palette", () => {
         // The page hears nothing while this is open.
         this._starts()
-        const hint = this.ask == Ask.Save ? "Path of the file" : this.ask == Ask.Search ? "Find in all files" : "File name, :line, @function, >command"
+        const hint = this.ask == Ask.Save ? "Path of the file" : this.ask == Ask.Search ? "Find in all files" : this.ask == Ask.Language ? "Language" : "File name, :line, @function, >command"
         if (input(mut this._typed, hint, { class: "ask", autofocus: true })) this._picked = 0
         this._fill(shared, ask)
         if (shortcut("down")) this._picked = this._picked + 1 < this._items.length ? this._picked + 1 : 0
         if (shortcut("up")) this._picked = this._picked > 0 ? this._picked - 1 : this._items.length - 1
         let taken = shortcut("enter") ? this._picked : -1
         const count = this._items.length
-        const from = max(this._picked as f64 - 11.0, 0.0) as i64
-        block("items") {
-          for (let i = from; i < count && i < from + 12; i++) {
+        // All languages can be seen at once, in two columns.
+        const all = this.ask == Ask.Language
+        const from = all ? 0 : max(this._picked as f64 - 11.0, 0.0) as i64
+        block(all ? "items two" : "items") {
+          for (let i = from; i < count && (all || i < from + 12); i++) {
             const item = this._items[i]
             if (option(item.title, i == this._picked, () => { text(item.title, "title"); space(); text(item.detail, "detail") }, "item")) taken = i
           }
@@ -426,6 +437,16 @@ export struct App {
     if (typed.startsWith(":")) {
       const line = parseInt(typed.slice(1, typed.length)) ?? 0
       this._items = [{ title: `Go to line ${line}`, detail: "", points: 0, line: line - 1 }]
+      return
+    }
+    if (this.ask == Ask.Language) {
+      if (typed == this._itemsFor) return
+      this._itemsFor = typed.clone()
+      const now = this.files[this.shown].syntax.name()
+      for (const name of languages()) { const points = fits(name, typed); if (points != -1) items.push({ title: name.clone(), detail: name == now ? "✓" : "", points, language: name.clone() }) }
+      items.sort((a, b) => b.points - a.points)
+      this._items = items
+      if (typed == "") this._picked = this._items.findIndex(item => item.title == now) ?? 0
       return
     }
     let count = 0
@@ -471,7 +492,9 @@ export struct App {
 
   mut _take(at: i64) {
     const [path, line, command] = [this._items[at].path.clone(), this._items[at].line, this._items[at].command]
+    const language = this._items[at].language.clone()
     this.ask = Ask.None
+    if (language != "") this.files[this.shown].speak(language)
     if (path != "") this.open(path)
     if (line >= 0) {
       mut file = this.files[this.shown]
@@ -514,6 +537,7 @@ export struct App {
       case "Show or hide the files": this.side = !this.side
       case "Larger text": this._resize(1.0)
       case "Smaller text": this._resize(-1.0)
+      case "Choose language": this.begin(Ask.Language, "")
       default: {}
     }
   }
@@ -543,7 +567,7 @@ export struct App {
     const at = this.files.findIndex(f => f.id == this._leaving) ?? 0
     block("veil") {
       if (popup("palette ask-first", () => {
-        text(`Save what you changed in ${nameOf(this.files[at].d.path)}?`, "question")
+        text(`Save what you changed in ${titleOf(mut this.files[at])}?`, "question")
         row("line") {
           if (button("Do not save", "small")) { this.ask = Ask.None; this._drop(at) }
           space()
@@ -559,7 +583,7 @@ export struct App {
   }
 }
 /// In the order of `COMMANDS`.
-const SHORTCUTS = ["main+s", "main+shift+s", "main+n", "main+w", "main+f", "main+alt+f", "main+shift+f", "main+g", "main+r", "main+/", "main+shift+d", "main+shift+k", "alt+up", "alt+down", "main+shift+g", "main+shift+l", "main+b", "main++", "main+-"]
+const SHORTCUTS = ["main+s", "main+shift+s", "main+n", "main+w", "main+f", "main+alt+f", "main+shift+f", "main+g", "main+r", "main+/", "main+shift+d", "main+shift+k", "alt+up", "alt+down", "main+shift+g", "main+shift+l", "main+b", "main++", "main+-", "main+k m"]
 
 function list_(folder: string, depth: i64, opened: string[], all: Entry[]) {
   for (const entry of look(folder, depth)) {
@@ -569,6 +593,20 @@ function list_(folder: string, depth: i64, opened: string[], all: Entry[]) {
 }
 
 export function nameOf(path: string): string { return path == "" ? "Untitled" : path.slice(lastOf(path, "/") + 1, path.length).clone() }
+
+/// A file without a name is called like its first line that is not empty. That is only looked for again after a change.
+export function titleOf(mut file: File): string {
+  if (file.d.path != "") return nameOf(file.d.path)
+  if (file._titled != file.d.version) { file._titled = file.d.version; file._title = firstLine(mut file.d) }
+  return file._title.clone()
+}
+function firstLine(mut d: Document): string {
+  let end = min(d.text.length as f64, 200.0) as i64
+  // Not in the middle of a letter.
+  while (end < d.text.length && end > 0 && (d.text.byte(end) & 0xc0) == 0x80) end -= 1
+  const start = d.text.slice(0, end).trimStart()
+  return start == "" ? nameOf("") : start.slice(0, start.indexOf("\n") ?? start.length).trimEnd().clone()
+}
 
 /// The line without its bracket, if something gets its name there.
 function defines(line: string): string {
@@ -604,7 +642,7 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 0 }
 .tabs { display: flex; height: 38px; flex: none; gap: 2px; padding: 6px 8px 0 8px; background: var(--side); overflow: hidden }
 .tabs.bare { padding-left: 82px }
-.tab { display: flex; flex: 0 1 auto; min-width: 72px; max-width: 220px; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
+.tab { display: flex; flex: 0 1 180px; min-width: 72px; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
 .tab:hover { background: var(--raised) }
 .tab:checked { background: var(--back); color: var(--text) }
 .name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
@@ -615,6 +653,8 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .number { background: var(--border); color: var(--text); font-size: 11px }
 .page { flex: 1; min-height: 0; background: var(--back) }
 .status { display: flex; height: 25px; flex: none; align-items: center; gap: 18px; padding: 0 12px; background: var(--side); color: var(--quiet); font-size: 11.5px }
+.language { height: 19px; padding: 0 6px; margin-right: -6px; border: none; border-radius: 5px; line-height: 19px; font-size: 11.5px; color: var(--quiet); background: transparent }
+.language:hover { background: var(--raised); color: var(--text) }
 .warning { color: var(--rose) }
 .find { flex: none; padding: 9px 10px 0 10px; gap: 8px; background: var(--side); overflow: hidden }
 .line { display: flex; align-items: center; gap: 6px }
@@ -626,6 +666,7 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .palette { position: absolute; top: 56px; left: calc(50% - 290px); width: 580px; padding: 8px; gap: 6px; border-radius: 14px; background: var(--raised); border: 1px solid var(--border); box-shadow: 0 18px 60px rgb(0 0 0 / 0.45); animation: drop 190ms cubic-bezier(0.2, 1.1, 0.3, 1) }
 .ask { width: 100%; height: 36px; padding: 8px 12px; border-radius: 9px; font-size: 14px }
 .items { gap: 1px }
+.two { display: grid; grid-auto-flow: column; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(10, 30px); gap: 1px 6px }
 .item { display: flex; height: 30px; align-items: center; gap: 12px; padding: 0 12px; border-radius: 8px; background: transparent; overflow: hidden }
 .item:hover { background: rgb(127 127 140 / 0.12) }
 .item:checked { background: rgb(244 114 182 / 0.18) }

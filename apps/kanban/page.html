@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The address has the key in it, so it goes to nobody else. -->
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'">
+<title>Kanban</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --text: light-dark(#1f2328, #f0f6fc); --quiet: light-dark(#59636e, #9198a1);
+    --page: light-dark(#fff, #0d1117); --card: light-dark(#f6f8fa, #151b23); --line: light-dark(#d1d9e0, #3d444d);
+    --pink: light-dark(#d6336c, #f0679e); --on-pink: light-dark(#fff, #0d1117);
+    --inset: 13px;
+  }
+  * { box-sizing: border-box; margin: 0 }
+  body { font: 14px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; color: var(--text); background: var(--page); padding: 24px }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 24px }
+  h1 { font-size: 20px; line-height: 32px; padding-left: var(--inset) }
+  #status { flex: 1; min-width: 0; padding-left: 4px; color: var(--quiet) }
+  button, input, textarea, select { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 6px; background: var(--page) }
+  button, select, input { height: 32px; padding: 0 12px }
+  /* The system moves the text of a menu by 4 px. */
+  select { padding: 0 8px }
+  button { font-weight: 600; cursor: pointer }
+  button:hover { background: var(--card) }
+  button.main { color: var(--on-pink); background: var(--pink); border-color: var(--pink) }
+  button.main:hover { filter: brightness(1.08) }
+  :focus-visible { outline: 2px solid var(--pink); outline-offset: 1px }
+  main { display: grid; grid: auto / auto-flow minmax(0, 1fr); gap: 16px }
+  section { display: flex; flex-direction: column; min-height: calc(100vh - 104px) }
+  h2 { display: flex; justify-content: space-between; font-size: 14px; padding: 0 var(--inset) 8px }
+  h2 span, .empty, .meta, .text { color: var(--quiet); font-weight: 400 }
+  .cards { flex: 1; display: flex; flex-direction: column; gap: 8px; border-radius: 8px }
+  .empty { padding: 0 var(--inset) }
+  .card { position: relative; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); cursor: pointer; overflow-wrap: anywhere }
+  .card:hover { border-color: var(--quiet) }
+  .card.dragged { opacity: .4 }
+  .card.before::before, .cards.end::after { content: ""; height: 2px; border-radius: 1px; background: var(--pink) }
+  .card.before::before { position: absolute; left: 0; right: 0; top: -6px }
+  .title { font-weight: 600 }
+  .text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: pre-line }
+  .meta { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin-top: 4px }
+  .new { float: right; margin-left: 8px; padding: 0 6px; border-radius: 10px; font-size: 11px; font-weight: 700; color: var(--on-pink); background: var(--pink) }
+  dialog { width: min(480px, calc(100vw - 32px)); margin: auto; padding: 24px; color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: 12px }
+  dialog::backdrop { background: rgb(0 0 0 / .4) }
+  form { display: grid; gap: 16px }
+  label { display: grid; gap: 4px; font-weight: 600 }
+  label > * { font-weight: 400; width: 100% }
+  textarea { padding: 6px 12px; min-height: 140px; resize: vertical }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: end }
+  .check { display: flex; align-items: center; gap: 8px; height: 32px }
+  .check input { width: 16px; height: 16px; accent-color: var(--pink) }
+  .buttons { display: flex; gap: 8px }
+  .buttons span { flex: 1 }
+  #problem { color: var(--pink) }
+  #problem:empty { display: none }
+  @media (max-width: 760px) {
+    body { padding: 16px }
+    main { grid: auto-flow / minmax(0, 1fr); gap: 24px }
+    section { min-height: 0 }
+    .cards { min-height: 28px }
+    #status { flex-basis: 50%; order: 1; padding-left: var(--inset) }
+    #seen { order: 2 }
+    #status:empty { display: none }
+    h1 { flex: 1 }
+  }
+</style>
+
+<header>
+  <h1>Kanban</h1>
+  <p id="status" role="status"></p>
+  <button id="seen" hidden>Mark all as seen</button>
+  <button id="link">Copy link</button>
+  <button id="add" class="main">Add card</button>
+</header>
+<main></main>
+<noscript>This page needs JavaScript. Programs and agents: add /help to this address for how to read and change the board without it.</noscript>
+
+<dialog aria-label="Card">
+  <form>
+    <label>Title <input name="title" required maxlength="300" autocomplete="off"></label>
+    <label>Text <textarea name="text" maxlength="20000"></textarea></label>
+    <div class="pair">
+      <label>Column <select name="column"></select></label>
+      <label class="check"><input type="checkbox" name="new"> New</label>
+    </div>
+    <p id="problem" role="alert"></p>
+    <div class="buttons">
+      <button type="button" id="delete">Delete</button>
+      <button type="button" id="copy">Duplicate</button>
+      <span></span>
+      <button type="button" id="cancel">Cancel</button>
+      <button class="main">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+  const names = { todo: 'To do', doing: 'Doing', review: 'Review', github: 'Moved to GitHub', done: 'Done' }
+  const base = location.pathname.replace(/\/+$/, '')
+  const $ = id => document.getElementById(id)
+  const main = document.querySelector('main'), dialog = document.querySelector('dialog'), form = document.querySelector('form')
+  let board = { version: 0, cards: [] }, opened = null, dragged = null, notice = '', offline = false
+
+  function make(tag, name, text) {
+    const element = document.createElement(tag)
+    if (name) element.className = name
+    if (text !== undefined) element.textContent = text
+    return element
+  }
+
+  function ago(seconds) {
+    const minutes = Math.floor((Date.now() / 1000 - seconds) / 60)
+    if (minutes < 1) return 'just now'
+    if (minutes < 60) return minutes + ' min ago'
+    if (minutes < 1440) return Math.floor(minutes / 60) + ' h ago'
+    return Math.floor(minutes / 1440) + ' d ago'
+  }
+
+  const lists = {}
+  for (const column in names) {
+    const section = make('section'), heading = make('h2', '', names[column]), list = make('div', 'cards')
+    const count = heading.appendChild(make('span'))
+    section.append(heading, list)
+    main.append(section)
+    lists[column] = { list, count }
+    form.column.append(new Option(names[column], column))
+    section.ondragover = event => { if (dragged) { event.preventDefault(); mark(list, below(list, event.clientY)) } }
+    section.ondragleave = event => { if (!section.contains(event.relatedTarget)) mark() }
+    section.ondrop = event => {
+      event.preventDefault()
+      const next = below(list, event.clientY)
+      const fields = { id: dragged, column }
+      if (next) fields.before = next.dataset.id
+      act('move', fields)
+    }
+  }
+
+  /** The card that a dropped one goes above, or nothing for the end. */
+  function below(list, y) {
+    return [...list.querySelectorAll('.card:not(.dragged)')].find(card => {
+      const box = card.getBoundingClientRect()
+      return y < box.top + box.height / 2
+    })
+  }
+
+  function mark(list, card) {
+    document.querySelectorAll('.before, .end').forEach(each => each.classList.remove('before', 'end'))
+    if (card) card.classList.add('before')
+    else if (list) list.classList.add('end')
+  }
+
+  function tile(card) {
+    const element = make('article', 'card')
+    element.tabIndex = 0
+    element.draggable = true
+    element.dataset.id = card.id
+    element.setAttribute('role', 'button')
+    if (card.new) element.append(make('span', 'new', 'NEW'))
+    element.append(make('div', 'title', card.title))
+    if (card.text) element.append(make('div', 'text', card.text))
+    const meta = element.appendChild(make('div', 'meta'))
+    meta.append(make('span', '', '#' + card.id + (card.by ? ' · ' + card.by : '')), make('span', '', ago(card.changed)))
+    element.onclick = () => open(card)
+    element.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(card) } }
+    element.ondragstart = event => {
+      dragged = card.id
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', '#' + card.id + ' ' + card.title)
+      requestAnimationFrame(() => element.classList.add('dragged'))
+    }
+    element.ondragend = () => { dragged = null; mark(); draw() }
+    return element
+  }
+
+  function draw() {
+    if (dragged) return
+    const focused = document.activeElement?.dataset?.id
+    for (const column in lists) {
+      const cards = board.cards.filter(card => card.column === column)
+      lists[column].count.textContent = cards.length
+      lists[column].list.replaceChildren(...cards.length ? cards.map(tile) : [make('p', 'empty', 'No cards')])
+    }
+    if (focused) main.querySelector('[data-id="' + focused + '"]')?.focus()
+    const fresh = board.cards.filter(card => card.new).length
+    $('seen').hidden = !fresh
+    $('status').textContent = offline ? 'No connection, trying again' : notice || (fresh ? fresh + ' new' : '')
+    document.title = (fresh ? '(' + fresh + ') ' : '') + 'Kanban'
+  }
+
+  function say(text) {
+    notice = text
+    draw()
+    setTimeout(() => { if (notice === text) { notice = ''; draw() } }, 4000)
+  }
+
+  async function refresh() {
+    const before = offline
+    let changed = false
+    try {
+      const answer = await fetch(base + '/cards?version=' + board.version)
+      if (!answer.ok) throw new Error()
+      if (answer.status === 200) { board = await answer.json(); changed = true }
+      offline = false
+    } catch { offline = true }
+    if (changed || offline !== before) draw()
+  }
+
+  /** Returns what went wrong, or an empty text. */
+  async function send(action, fields) {
+    let problem = ''
+    try {
+      const answer = await fetch(base + '/' + action, { method: 'POST', body: new URLSearchParams(fields) })
+      if (!answer.ok) problem = await answer.text() || 'Error ' + answer.status
+    } catch { problem = 'No connection' }
+    await refresh()
+    return problem
+  }
+
+  async function act(action, fields = {}) {
+    const problem = await send(action, fields)
+    if (problem) say(problem)
+  }
+
+  function open(card) {
+    opened = card
+    form.title.value = card ? card.title : ''
+    form.text.value = card ? card.text : ''
+    form.column.value = card ? card.column : 'todo'
+    form.new.checked = !card
+    $('delete').hidden = $('copy').hidden = !card
+    $('problem').textContent = ''
+    dialog.showModal()
+    if (card?.new) act('seen', { id: card.id })
+  }
+
+  async function finish(action, fields) {
+    const problem = await send(action, fields)
+    $('problem').textContent = problem
+    if (!problem) dialog.close()
+  }
+
+  form.onsubmit = event => {
+    event.preventDefault()
+    // Only what was changed here, so that nothing is undone that an agent changed meanwhile.
+    const fields = {}
+    for (const name of ['title', 'text', 'column']) {
+      const value = form[name].value
+      if (!opened || value !== opened[name]) fields[name] = value
+    }
+    if (!opened || form.new.checked) fields.new = form.new.checked ? 1 : 0
+    if (!Object.keys(fields).length) return dialog.close()
+    if (opened) fields.id = opened.id
+    finish(opened ? 'edit' : 'add', fields)
+  }
+  $('add').onclick = () => open(null)
+  $('cancel').onclick = () => dialog.close()
+  $('seen').onclick = () => act('seen')
+  $('copy').onclick = () => finish('copy', { id: opened.id })
+  $('delete').onclick = () => { if (confirm('Delete "' + opened.title + '"?')) finish('delete', { id: opened.id }) }
+  $('link').onclick = () => {
+    // Browsers have `navigator.clipboard` only with HTTPS.
+    const field = document.body.appendChild(make('textarea'))
+    field.value = location.origin + base
+    field.select()
+    const copied = document.execCommand('copy')
+    field.remove()
+    $('link').focus()
+    say(copied ? 'Copied. It works for people and for agents.' : 'Copy the address of this page instead.')
+  }
+
+  setInterval(() => { if (!document.hidden) refresh() }, 2000)
+  setInterval(draw, 60000)
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh() })
+  draw()
+  refresh()
+</script>
+</html>

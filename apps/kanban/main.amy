@@ -1,0 +1,125 @@
+//! A kanban board for people and agents. Whoever has the address with the key in it can use the board.
+//!
+//!     kanban <folder> [port] [address]
+//!
+//! The folder has the key in `key`, and the board is kept there in `board.json`.
+
+import { Board, change, columns, emptyBoard, listing } from "./board"
+import { readFields } from "./form"
+import { embedText, exists, readFile, writeFile } from "fs"
+import { Request, serve } from "http"
+import { args, quit } from "process"
+import { Mutex } from "shared"
+import { systemError } from "system"
+
+const HTML = "text/html; charset=utf-8"
+const JSON_TYPE = "application/json"
+const page = embedText("./page.html")
+const login = embedText("./login.html")
+
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function time(at: Ptr<i64>): i64
+
+function unixTime(): i64 { unsafe { return time(null) } }
+
+function renameFile(from: string, to: string) throws {
+  const a = `${from}\0`
+  const b = `${to}\0`
+  const old = a.bytes()
+  const next = b.bytes()
+  unsafe { if (rename(__address(old[0]), __address(next[0])) != 0) throw systemError("cannot rename", from) }
+}
+
+/// A crash while writing leaves the file from before.
+/// The whole board is written each time, which is a few milliseconds for 2,000 cards.
+function save(board: Board, path: string) throws {
+  try writeFile(`${path}.new`, JSON.stringify(board))
+  try renameFile(`${path}.new`, path)
+}
+
+/// Takes the same time for every wrong key, so that nobody can guess it letter by letter.
+function sameKey(a: string, b: string): bool {
+  if (a.length != b.length) return false
+  let other = 0
+  for (let i = 0; i < a.length; i++) other |= (a[i] ^ b[i]) as i64
+  return other == 0
+}
+
+/// The key is a part of the address, so it can only have letters and digits.
+function readKey(path: string): string throws {
+  const key = try readFile(path).trim()
+  const plain = key.bytes().every(b => b >= "0" && b <= "9" || (b | 32) >= "a" && (b | 32) <= "z")
+  if (key.length < 20 || !plain) throw new Error(`${path} needs a key of at least 20 letters and digits`)
+  return key
+}
+
+function help(url: string): string {
+  return `Kanban board. The address is the key: whoever has it can read and change everything.
+
+Read
+  curl '${url}'          this text and all cards
+  curl '${url}/cards'    all cards as JSON, with their text
+
+Change, each answers with the card as JSON
+  curl '${url}/add'    -d by=YOUR-NAME -d column=todo --data-urlencode 'title=Fix the login' --data-urlencode 'text=Details'
+  curl '${url}/move'   -d id=3 -d column=doing -d by=YOUR-NAME
+  curl '${url}/copy'   -d id=3 -d column=todo
+  curl '${url}/edit'   -d id=3 --data-urlencode 'title=Another title'
+  curl '${url}/seen'   -d id=3
+  curl '${url}/delete' -d id=3
+A plain address does the same: ${url}/move?id=3&column=doing
+
+Columns  ${columns.join(", ")}
+Fields   title, text, column, by, new=1 or new=0, before=ID to put it above that card
+NEW      is on each card that was added or copied, until somebody opens it or calls seen. Without an id, seen is for all.
+`
+}
+
+const words = args()
+if (words.length < 1 || words.length > 3) {
+  printError("usage: kanban <folder> [port] [address]")
+  quit(2)
+}
+const key = try readKey(`${words[0]}/key`)
+const file = `${words[0]}/board.json`
+const port = parseInt(words.at(1) ?? "8080")
+if (port == null) {
+  printError("the port has to be a number")
+  quit(2)
+}
+const start: Board = exists(file) ? try JSON.parse(try readFile(file)) : emptyBoard()
+const shared = new Mutex(start)
+
+const server = try serve(port, words.at(2) ?? "127.0.0.1")
+printError(`The board is on port ${server.port}`)
+try server.answer(request => {
+  const path = request.path()
+  const slash = path.indexOf("/", 1) ?? path.length
+  if (!sameKey(path.slice(1, slash), key)) return { body: login, status: path == "/" ? 200 : 404, type: HTML }
+  const action = path.slice(slash < path.length ? slash + 1 : slash, path.length)
+
+  if (action == "" || action == "help") {
+    if (action == "" && (request.header("accept") ?? "").includes("text/html")) return { body: page, type: HTML }
+    return { body: help(`http://${request.header("host") ?? "localhost"}/${key}`) + shared.use(board => listing(board)) }
+  }
+  let fields = new Map<string, string>()
+  try {
+    readFields(request.query(), mut fields)
+    if (action == "cards") {
+      const known = parseInt(fields.get("version") ?? "")
+      const all = shared.use(board => board.version == known ? "" : JSON.stringify(board))
+      return { body: all, status: all == "" ? 204 : 200, type: JSON_TYPE }
+    }
+    if (request.method() != "GET" && request.method() != "POST") return { body: "only GET and POST\n", status: 405 }
+    readFields(request.body(), mut fields)
+    return { body: shared.use(board => {
+      const card = try change(mut board, action, fields, unixTime())
+      try save(board, file)
+      return card
+    }), type: JSON_TYPE }
+  } catch (e) {
+    if (e.code == "WRONG") return { body: `${e.message}\n`, status: 400 }
+    printError(e)
+    return { body: `this is changed, but could not be saved: ${e.message}\n`, status: 500 }
+  }
+})

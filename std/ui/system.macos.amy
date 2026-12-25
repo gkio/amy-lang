@@ -773,8 +773,9 @@ function onShortcut(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>): bool {
   }
 }
 
+/// Only the command key alone counts: ⇧⌘4 takes a picture of the screen, and nobody hears that it was let go.
 function onFlags(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
-  note(me, { what: What.Held, command: (getNumber(event, "modifierFlags\0") >> 20 & 1) == 1, time: timeOf(event) });
+  note(me, { what: What.Held, command: (getNumber(event, "modifierFlags\0") >> 17 & 15) == 8, time: timeOf(event) });
 }
 
 /// A key that an input method has no use for, such as an arrow. The system says what it means, so that everything works that

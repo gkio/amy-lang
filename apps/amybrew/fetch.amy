@@ -1,11 +1,11 @@
 //! Downloads into the cache of brew, under the names that brew gives them, so that each of the two finds what the other has.
-import { exists, readFile } from "fs"
+import { exists, readFile, readFolder } from "fs"
 import { sleep } from "clock"
 import { Settings } from "./settings"
 import { sha256, sha256OfText } from "./verify"
 import { curl, greeting, mayFallBack, mirrored } from "./mirrors"
 import { small } from "./spelling"
-import { ended, start, wait, makeFolders, makeLink, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
+import { ended, start, wait, isRunning, makeFolders, makeLink, nameOf, processId, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
 
 /// `sum` is the SHA-256 that it has to have, or "" if nobody knows it: then it is loaded each time. `name` is how brew calls the
 /// file, and `link` the short name for it, or "". `words` are for curl, if the server wants to hear more than the address.
@@ -31,6 +31,7 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
   if (downloads.some(one => one.link.startsWith("Cask/"))) try makeFolders(`${settings.cache}/Cask`)
   const wrong = downloads.map(one => "")
   const missing: i64[] = []
+  const left = unfinished(settings)
   for (let i = 0; i < downloads.length; i++) {
     const one = downloads[i]
     if (one.url == "") continue
@@ -41,6 +42,7 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
       // Somebody was interrupted, or the disk has lost something. It is loaded again.
       try removeFile(path)
     }
+    if (one.sum != "") takeOver(settings, left, path)
     // An earlier download may have come to its end without getting its name.
     if (isRight(settings, one)) { try renamePath(partOf(path), path); continue }
     missing.push(i)
@@ -74,8 +76,26 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
   return wrong
 }
 
-/// Brew takes files that end like this for unfinished ones, and deletes old ones.
-function partOf(path: string): string { return `${path}.amybrew.incomplete` }
+/// Brew takes files that end like this for unfinished ones, and deletes old ones. Each program has its own, so that two that load the
+/// same do not write into one file.
+export function partOf(path: string): string { return `${path}.${processId()}${UNFINISHED}` }
+
+const UNFINISHED = ".amybrew.incomplete"
+
+function unfinished(settings: Settings): string[] {
+  try { return readFolder(`${settings.cache}/downloads`).map(entry => entry.name).filter(name => name.endsWith(UNFINISHED)) } catch (e) { return [] }
+}
+
+/// Goes on with what a program has left that is gone. Only one can get it, as it gets another name.
+export function takeOver(settings: Settings, left: string[], path: string) {
+  const start = `${nameOf(path)}.`
+  for (const name of left) {
+    if (!name.startsWith(start) || name.length < start.length + UNFINISHED.length) continue
+    const owner = parseInt(name.slice(start.length, name.length - UNFINISHED.length))
+    if (owner == null || isRunning(owner)) continue
+    try { renamePath(`${settings.cache}/downloads/${name}`, partOf(path)); return } catch (e) { }
+  }
+}
 
 function isRight(settings: Settings, one: Download): bool {
   try { return sha256(partOf(one.path(settings))) == one.sum } catch (e) { return false }
@@ -108,7 +128,7 @@ export function announced(settings: Settings, one: Download): i64 {
   return size
 }
 
-function headOf(path: string): string { return `${path}.amybrew.head.incomplete` }
+function headOf(path: string): string { return `${path}.${processId()}.amybrew.head.incomplete` }
 
 /// With `mirrors`, the places that the user has set are asked instead of Homebrew.
 function load(settings: Settings, downloads: Download[], mirrors: bool, live: bool, watch: () => void): i64 throws {
@@ -146,8 +166,9 @@ export function shorten(settings: Settings, one: Download) throws {
   const link = `${settings.cache}/${one.link}`
   const target = `${one.link.startsWith("Cask/") ? "../" : ""}downloads/${sha256OfText(one.url)}--${one.name}`
   if (linkTarget(link) == target) return
-  if (entryAt(link).kind != Kind.None) try removeFile(link)
-  try makeLink(target, link)
+  const next = `${link}.${processId()}`
+  try makeLink(target, next)
+  try renamePath(next, link)
 }
 
 export function copyOfDownload(one: Download): Download { return { url: one.url, sum: one.sum, name: one.name, link: one.link, words: one.words.map(word => word) } }
