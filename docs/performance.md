@@ -182,6 +182,13 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** `100 Continue` once, if nothing of the body has arrived. Not for HTTP/1.0 and not for a body that is too large, which gets 413 at once.
 - **Numbers:** 1.1 MB 1,006 → 2.3 ms.
 
+### A server reads a head once, not for each piece of the body ([#177](https://github.com/gkio/amy-lang/pull/177))
+
+- **Why:** a body arrives in pieces, over a slow connection in many small ones. Both kinds of server read the head again for each, to know whether the request is complete. A head with cookies or tokens is often longer than a piece.
+- **Decision:** a connection remembers how long its request is, and forgets it with the end of the request. Until all of that is there, nobody looks at it. `next` reads the head once more at the end, since it only keeps the length.
+- **What is left:** a head that arrives in pieces itself is still searched from its start for each. It has 64 KiB at most.
+- **Numbers:** instructions of the process for each piece of 1 KB, system included, with a head of 1, 4 and 16 KB: `next` 39,000, 108,000 and 375,000 → 17,000, 18,000 and 20,000. `answer` 44,000, 98,000 and 317,000 → 21,000, 22,000 and 23,000.
+
 ### Threads sleep while another one writes the output ([#86](https://github.com/gkio/amy-lang/pull/86))
 
 - **Why:** whoever has the lock of the output can be in the middle of `write`, which lasts until somebody reads. All threads that print, or that write what was printed before they wait, called `sched_yield` in a loop until then.

@@ -37,6 +37,7 @@ struct Head {
   targetEnd: i64
   fields: i64
   body: i64
+  /// 0 as long as the head is not complete.
   end: i64
   /// Whether the connection stays open afterwards.
   keep: bool
@@ -205,13 +206,15 @@ struct Connection {
   closing: bool
   /// Whether the client knows that it can send the body of the request that is not complete.
   told: bool
+  /// How long that request is, or 0 as long as its head is not complete.
+  whole: i64
   /// Whether everything is sent and the client knows. Closing at once would make the system throw
   /// away answers that are still on their way if the client goes on sending.
   finished: bool
 }
 
 function unused(): Connection {
-  return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, told: false, finished: false };
+  return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, told: false, whole: 0, finished: false };
 }
 
 export struct Server {
@@ -248,6 +251,7 @@ export struct Server {
       const head = readHead(this._received.slice(this._done, this._received.length));
       // The same head comes here again if the client was too slow for the answers before it.
       if (head.asks && !this._connections[this._socket()].told) this._answers.push(goOn());
+      this._connections[this._socket()].whole = head.status == 0 ? head.end : 0;
       this._connections[this._socket()].told = head.asks;
       if (head.status == 0) { this._leave(); continue; }
       this._connections[this._socket()].closing = !head.keep;
@@ -350,8 +354,10 @@ export struct Server {
       if (broken) this._close(); else this._leave();
       return;
     }
-    const count = this._receive();
-    if (count == 0 || count < 0 && broken) { this._close(); return; }
+    const arrived = this._receive();
+    if (arrived == 0 || arrived < 0 && broken) { this._close(); return; }
+    // With only a piece of a body, there is nothing to do yet, and the head before it would be read again for each.
+    const count = this._received.length < this._connections[at].whole ? -1 : arrived;
     if (this._connections[at].finished) this._done = this._received.length;
     if (count < 0 || this._connections[at].finished) this._leave();
   }
@@ -469,7 +475,12 @@ function receiveRest(mut socket: Socket, mut request: Request, patience: i64): b
   while (request._head.status == 0) {
     if (request._head.asks) try socket.write(goOn());
     if (try socket.read(mut request._text) == 0) return false;
-    request._head = readHead(request._text);
+    // The head does not change with the pieces of a body, and it can be much longer than they are.
+    if (request._head.end == 0) request._head = readHead(request._text);
+    else {
+      request._head.asks = false;
+      if (request._text.length >= request._head.end) request._head.status = 200;
+    }
     if (request._text.length < next) continue;
     next = request._text.length + leastPart();
     try group.limit(patience);
