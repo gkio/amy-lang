@@ -405,6 +405,9 @@ No need to look again, unless something there has changed.
 
 ## When you add to this
 
+Every improvement belongs here, in the same commit as the change.
+
+- Describe the software first: which work was repeated, copied or kept, and which data structure or algorithm replaced it. Numbers of one computer come after that, with how they were measured.
 - Fixed something from [Open](#open)? Move it to [Decisions](#decisions), with why, what you decided, what you did not take, the cost and the numbers.
 - Tried something without a gain? One line in [Tried and dropped](#tried-and-dropped) saves the next person the time.
 - Name functions, not line numbers, since lines move.

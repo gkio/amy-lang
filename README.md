@@ -817,6 +817,14 @@ server. Checking takes a few milliseconds, and almost all the rest is `clang`.
 - [Language server](docs/language-server.md): editors, how it works, and [how fast it is](benchmarks/lsp/README.md)
 - [RESEARCH.md](RESEARCH.md): what was learned from other compilers and libraries
 - [BENCHMARKS.md](BENCHMARKS.md): measurements
+- [docs/performance.md](docs/performance.md): what costs time and memory, what was decided, what is still open
+
+### Before you change anything
+
+**Always read [docs/performance.md](docs/performance.md) first**, and [ARCHITECTURE.md](ARCHITECTURE.md) for the part you change. They say what is slow and why, and what was tried without a gain.
+
+**Found something that makes Amy faster or smaller? Update [docs/performance.md](docs/performance.md) in the same commit**, also if it did not work. Describe the software, not
+only the computer: which work was repeated, copied or kept, which data structure or algorithm replaced it, what you rejected, and what it costs others. That stays true when the numbers are old.
 
 `cargo test` compiles and runs the programs in `crates/amy_cli/tests/cases`, most of them a second time with memory checks. It sends a web
 server split, malformed, oversized and randomly damaged requests, runs programs on
