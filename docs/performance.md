@@ -418,6 +418,7 @@ No need to look again, unless something there has changed.
 | Windows without CSS | 75 ns for each node. A `list` of 100,000 rows costs as much as one of 100 |
 | Many CSS rules | 3,000 cost as much for an event as one |
 | The language server | 21 to 55 ms after a key in files of 3,000 to 12,000 lines |
+| Same-line LSP edits | Reuse or shift the line-start index; the large Linux edit trace fell from 51 to 25 ms for ASCII and 62 to 18 ms for Unicode. |
 | Start of a program | 6.6 to 7.5 M cycles, an empty C program 6.1 |
 | Ten realistic programs at up to 1.28 million rows | level with Go and Bun or ahead, and with less memory. Only an interpreter that makes a map for each call is 1.3 times behind Go |
 
