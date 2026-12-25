@@ -4,6 +4,7 @@
 import { Editor, Move } from "ui/edit";
 import { Glides } from "ui/glide";
 import { Event, Key, What } from "ui/events";
+import { Chord } from "ui/keys";
 import { heightFor, layOut } from "ui/layout";
 import { Texts } from "ui/text";
 import { Theme, light } from "ui/theme";
@@ -111,9 +112,10 @@ export struct Ui {
   /// What happened to the canvas or slider under the pointer in this pass.
   touched: i64 = 0
   touch: Event
-  /// A key that nobody has used yet, for this pass.
+  /// A key that no control had a use for, and what becomes of it. `pressed` while the body is asked.
   press: Event
   pressed: bool = false
+  chord: Chord
   /// What was typed, for the input with this identity.
   typed: Event[] = []
 
@@ -146,7 +148,7 @@ export struct Ui {
 export function newUi(shape: Ptr<u8>): Ui {
   return {
     trees: [{}, {}], slots: { places: new Map() }, texts: { places: new Map(), shape: shape }, themes: [light()], given: light(),
-    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, counts: {}, glides: {}, engine: {},
+    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, chord: {}, counts: {}, glides: {}, engine: {},
   };
 }
 
@@ -223,6 +225,8 @@ function describe(ui: Ptr<Ui>) {
     own.themes.clear();
     own.themes.push(own.given);
     own.lively = false;
+    own.chord.records = false;
+    if (!own.pressed && !own.chord.waits(own.time)) own.chord.steps.clear();
     const theme = own.given;
     own.trees[0].nodes.push({
       id: 1, slot: own.slots.take(0, 1, own.pass), shape: Shape.Column, scroll: true, left: theme.margin, right: theme.margin,
@@ -242,8 +246,12 @@ function describe(ui: Ptr<Ui>) {
     own.hit = 0;
     own.typed.clear();
     own.touched = 0;
-    if (own.pressed) leaveLine(own);
-    own.pressed = false;
+    if (own.pressed) {
+      own.pressed = own.chord.granted == 0 && own.chord.decide(own.time);
+      if (own.chord.unused) leaveLine(own);
+      own.again = own.again || !own.chord.unused;
+      if (!own.pressed) own.chord.granted = 0;
+    }
     own.trees.swap(0, 1);
   }
 }
@@ -396,22 +404,13 @@ export function update(ui: Ptr<Ui>) {
       // Of several moves or sizes in a row, only the last one matters. Nothing else is left out.
       const what = own.events[at].what;
       if ((what == What.Move || what == What.Wake || what == What.Resize) && at + 1 < own.events.length && own.events[at + 1].what == what) { at += 1; continue; }
-      const event = take(own, at);
+      const event = copyOf(own.events[at]);
       at += 1;
       own.counts.events += 1;
       if (accept(own, event) || restate(ui)) settle(ui);
     }
     own.events.clear();
   }
-}
-
-function take(mut ui: Ui, at: i64): Event {
-  const event = ui.events[at];
-  return {
-    what: event.what, x: event.x, y: event.y, dx: event.dx, dy: event.dy, button: event.button, clicks: event.clicks, key: event.key,
-    shift: event.shift, control: event.control, alt: event.alt, command: event.command, repeated: event.repeated, text: event.text,
-    at: event.at, id: event.id, time: event.time,
-  };
 }
 
 /// Returns whether the window has to be described again.
@@ -428,9 +427,14 @@ function accept(mut ui: Ui, own event: Event): bool {
     case What.Deactivate:
       ui.active = event.what == What.Activate;
       ui.stale = true;
+      if (ui.chord.heldAt >= 0) { ui.chord.heldAt = -1; ui.again = true; }
       if (!ui.active) release(ui);
       return false;
     case What.Appearance: case What.Wake: return true;
+    case What.Held:
+      const shows = ui.chord.hints(ui.time);
+      ui.chord.heldAt = event.command ? ui.time : -1;
+      return shows;
     case What.Leave:
       if (ui.held != 0) return false;
       ui.x = -1.0;
@@ -780,6 +784,9 @@ function nextFocus(mut ui: Ui, back: bool): bool {
 }
 
 function pressKey(mut ui: Ui, own event: Event): bool {
+  // What repeats is no second key.
+  if (ui.chord.waits(ui.time) && event.repeated) return false;
+  if (ui.chord.takesAll(ui.time)) return offer(ui, event);
   const node = ui.nodeOf(ui.focus);
   const role = node < 0 ? Role.None : ui.trees[1].nodes[node].role;
   const plain = !event.control && !event.alt && !event.command;
@@ -829,9 +836,37 @@ function pressKey(mut ui: Ui, own event: Event): bool {
     if (ui.nodeOf(id) >= 0 && ui.trees[1].nodes[ui.nodeOf(id)].role == Role.Slider) tell(ui, id, event);
     return true;
   }
-  ui.press = event;
+  return offer(ui, event);
+}
+
+/// Asks the body whether it has a use for a key: see `ui/keys`.
+function offer(mut ui: Ui, own event: Event): bool {
+  ui.press = copyOf(event);
+  ui.chord.press(event, ui.time);
   ui.pressed = true;
+  ui.chord.path.clear();
+  for (let node = ui.nodeOf(ui.focus); node >= 0; node = node == 0 ? -1 : ui.trees[1].nodes[node].parent) ui.chord.path.push(ui.trees[1].nodes[node].id);
   return true;
+}
+
+/// Whether the key that was pressed is for this one. `who` tells it from all others of a pass.
+export function asks(mut ui: Ui, who: i64, keys: string, repeats: bool): bool {
+  if (!ui.pressed) return false;
+  if (ui.chord.granted == 0) { ui.chord.ask(who, keys, repeats, depthOf(ui), ui.apple); return false; }
+  if (ui.chord.granted != who) return false;
+  ui.chord.granted = 0;
+  ui.pressed = false;
+  ui.again = true;
+  return true;
+}
+
+/// How many of the blocks around this place are also around what has the keyboard.
+function depthOf(ui: Ui): i64 {
+  for (let i = ui.opens.length - 1; i >= 0; i--) {
+    const at = ui.chord.path.indexOf(ui.trees[0].nodes[ui.opens[i].node].id);
+    if (at != null) return ui.chord.path.length - at;
+  }
+  return 0;
 }
 
 /// Whether an input has a use for a key, as `command` has.
@@ -922,10 +957,12 @@ function leaveLine(mut ui: Ui) {
   ui.editors[editor].place(event.key == Key.Up ? 0 : own.to - own.from, event.shift);
 }
 
+/// All of it. A field that is missing here gets lost on its way to the body.
 function copyOf(event: Event): Event {
   return {
-    what: event.what, key: event.key, shift: event.shift, control: event.control, alt: event.alt, command: event.command,
-    repeated: event.repeated, text: event.text, at: event.at, time: event.time,
+    what: event.what, x: event.x, y: event.y, dx: event.dx, dy: event.dy, button: event.button, clicks: event.clicks, key: event.key,
+    shift: event.shift, control: event.control, alt: event.alt, command: event.command, repeated: event.repeated, pasted: event.pasted,
+    text: event.text, typed: event.typed, digit: event.digit, at: event.at, id: event.id, time: event.time,
   };
 }
 

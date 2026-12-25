@@ -248,12 +248,16 @@ function wait(window: Ptr<Window>, app: Ptr<u8>) {
     mut own = window[0];
     const pool = openPool();
     const dates = classOf("NSDate\0");
-    const blinks = own.runs ? -1 : own.ui.blinksIn(nanoseconds());
-    const until = blinks < 0 ? send(dates, "distantFuture\0") : sendFloat(dates, "dateWithTimeIntervalSinceNow:\0", blinks as f64 / 1000000000.0);
+    const now = nanoseconds();
+    const blinks = own.runs ? -1 : own.ui.blinksIn(now);
+    const changes = own.ui.chord.changesIn(now);
+    const sleeps = blinks < 0 || changes >= 0 && changes < blinks ? changes : blinks;
+    const until = sleeps < 0 ? send(dates, "distantFuture\0") : sendFloat(dates, "dateWithTimeIntervalSinceNow:\0", sleeps as f64 / 1000000000.0);
     if (!pull(app, until)) {
       own.ui.stale = true;
+      const node = own.ui.nodeOf(own.ui.focus);
       // What an app draws itself, it also has to draw again itself.
-      own.ui.again = own.ui.trees[1].nodes[own.ui.nodeOf(own.ui.focus)].role == Role.Writer;
+      own.ui.again = sleeps == changes || node >= 0 && own.ui.trees[1].nodes[node].role == Role.Writer;
     }
     // Everything that has happened by now belongs to the same picture.
     while (own.ui.events.length > 0 && pull(app, send(dates, "distantPast\0"))) {}
@@ -422,6 +426,7 @@ function makeClasses() {
     for (const name of ["undo:\0", "redo:\0", "cut:\0", "copy:\0", "paste:\0", "selectAll:\0"]) method(view, name, "v@:@\0", __codeHere(onEdit(null, null, null)));
     method(view, "amyMenu:\0", "v@:@\0", __codeHere(onMenu(null, null, null)));
     method(view, "keyUp:\0", "v@:@\0", __codeHere(onKeyUp(null, null, null)));
+    method(view, "flagsChanged:\0", "v@:@\0", __codeHere(onFlags(null, null, null)));
     method(view, "performKeyEquivalent:\0", "c@:@\0", __codeHere(onShortcut(null, null, null)));
     method(view, "setFrameSize:\0", "v@:{CGSize=dd}\0", __codeHere(onSize(null, null, 0.0, 0.0)));
     method(view, "viewWillStartLiveResize\0", "v@:\0", __codeHere(onResizeStart(null, null)));
@@ -580,13 +585,21 @@ function keyOf(event: Ptr<u8>, what: What): Event {
     case 116: made.key = Key.PageUp;
     case 121: made.key = Key.PageDown;
     default: {
-      made.text = small(textOf(send(event, "charactersIgnoringModifiers\0")));
+      made.typed = textOf(send(event, "charactersIgnoringModifiers\0"));
+      made.text = textOf(sendNumber(event, "charactersByApplyingModifiers:\0", 0));
+      // F1 is U+F704, which is 0xef 0x9c 0x84 in UTF-8.
+      if (made.text.length == 3 && made.text[0] == 0xef && made.text[1] == 0x9c && made.text[2] >= 0x84 && made.text[2] <= 0x9b) made.text = `f${made.text[2] - 0x83}`;
       // A Greek or Russian keyboard gives its own letter here, and the one that shortcuts are named after with the command key.
-      if (made.command || made.text != "" && made.text[0] >= 0x80) made.text = small(textOf(sendNumber(event, "charactersByApplyingModifiers:\0", 1 << 20)));
+      else if (made.command || made.text != "" && made.text[0] >= 0x80) made.text = small(textOf(sendNumber(event, "charactersByApplyingModifiers:\0", 1 << 20)));
+      const digit = DIGITS.indexOf(code as u8);
+      if (digit != null) made.digit = `${digit}`;
     }
   }
   return made;
 }
+
+/// The keys above the letters, from 0 to 9: French keyboards have other signs on them.
+const DIGITS: u8[] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
 
 /// The letter without the shift key.
 function small(text: string): string {
@@ -610,7 +623,7 @@ function onKey(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
     if (window == null) return;
     // What came before may decide who gets this key.
     if (window[0].ui.events.length > 0) step(window);
-    if (!isWriting(window[0].ui)) { note(me, keyOf(event, What.Key)); return; }
+    if (!isWriting(window[0].ui) || window[0].ui.chord.takesAll(nanoseconds())) { note(me, keyOf(event, What.Key)); return; }
     window[0].key = event;
     send1(me, "interpretKeyEvents:\0", send1(classOf("NSArray\0"), "arrayWithObject:\0", event));
     window[0].key = null;
@@ -619,14 +632,29 @@ function onKey(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
 
 function onKeyUp(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) { note(me, keyOf(event, What.KeyUp)); }
 
-/// Keys with the command key. The menu comes first.
+/// Keys with the command key. Only the menu "Edit" comes first, as the system asks before somebody reads the clipboard in any
+/// other way. Then it is the turn of the body, so that ⌘W can close a tab, and the menu gets what nobody has a use for.
 function onShortcut(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>): bool {
-  const app = send(classOf("NSApplication\0"), "sharedApplication\0");
-  if (isTrue1(send(app, "mainMenu\0"), "performKeyEquivalent:\0", event)) return true;
-  // 20 is the command key. Others that come here are for `keyDown:`.
-  if ((getNumber(event, "modifierFlags\0") >> 20 & 1) == 0) return false;
-  note(me, keyOf(event, What.Key));
-  return true;
+  unsafe {
+    const window = windowOf(me);
+    // 20 is the command key. Others that come here are for `keyDown:`.
+    if (window == null || (getNumber(event, "modifierFlags\0") >> 20 & 1) == 0) return false;
+    if (window[0].ui.events.length > 0) step(window);
+    const menu = send(send(classOf("NSApplication\0"), "sharedApplication\0"), "mainMenu\0");
+    if (!window[0].ui.chord.takesAll(nanoseconds()) && isTrue1(send(sendNumber(menu, "itemAtIndex:\0", 1), "submenu\0"), "performKeyEquivalent:\0", event)) return true;
+    const asked = !window[0].ui.busy;
+    if (asked) {
+      window[0].ui.chord.unused = false;
+      note(me, keyOf(event, What.Key));
+      step(window);
+    }
+    if (!asked || window[0].ui.chord.unused) isTrue1(menu, "performKeyEquivalent:\0", event);
+    return true;
+  }
+}
+
+function onFlags(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
+  note(me, { what: What.Held, command: (getNumber(event, "modifierFlags\0") >> 20 & 1) == 1, time: timeOf(event) });
 }
 
 /// A key that an input method has no use for, such as an arrow. The system says what it means, so that everything works that

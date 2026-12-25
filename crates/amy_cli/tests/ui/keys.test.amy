@@ -1,0 +1,115 @@
+// Which shortcut gets a key, and what a sequence does.
+import { test } from "test"
+import { Key, Screen, areKeys, block, button, hints, input, keyLabel, recordKeys, shortcut, text, waitingKeys } from "ui"
+
+struct Page { heard: string[] = [], name: string = "", dialog: bool = false, records: bool = false, waits: string = "", hinted: bool = false, screen: Screen
+  mut show() {
+    this.screen.show(() => {
+      for (const keys of ["main+w", "escape", "g", "g g", "main+k main+s", "main+k s", "?", "main+shift+]", "main++", "main+1", "f5"]) if (shortcut(keys)) this.heard.push(keys)
+      if (shortcut("main+b", false)) this.heard.push("once")
+      block({ gap: 1 }) {
+        input(mut this.name, "Name")
+        if (shortcut("escape")) this.heard.push("escape in the block")
+      }
+      if (button("Save", { keys: "main+s" })) this.heard.push("Save")
+      if (this.dialog) { text("Sure?"); if (shortcut("main+w")) this.heard.push("dialog") }
+      if (this.records) { const keys = recordKeys(); if (keys != "") { this.heard.push(`recorded ${keys}`); this.records = false } }
+      this.waits = waitingKeys()
+      this.hinted = hints()
+    })
+  }
+  /// What was heard after these keys.
+  mut press(keys: string): string {
+    this.heard.clear()
+    this.screen.keys(keys)
+    this.show()
+    return this.heard.join(", ")
+  }
+}
+function open(): Page { let page: Page = { screen: new Screen(400, 300) }; page.show(); return page }
+
+test("of several, the shortcut next to the keyboard gets the key, or the last one", t => {
+  let page = open()
+  t.is(page.press("main+w"), "main+w")
+  page.dialog = true
+  page.show()
+  t.is(page.press("main+w"), "dialog")
+  t.is(page.press("escape"), "escape in the block")
+  t.is(page.press("main+s"), "Save")
+  // What is held as well makes it another key.
+  t.is(page.press("main+alt+w"), "")
+  t.is(page.press("control+main+w"), "")
+})
+
+test("a sequence waits for its next key, which then is for nothing else", t => {
+  let page = open()
+  t.is(page.press("main+k"), "")
+  t.is(page.waits, "main+k")
+  t.is(page.press("main+s"), "main+k main+s")
+  t.is(page.waits, "")
+  t.is(page.press("main+k"), "")
+  t.is(page.press("main+w"), "main+w")
+  t.is(page.waits, "")
+  // The first key means something alone as well, and does that at once.
+  t.is(page.press("g g"), "g, g g")
+  // Neither does the next key get into a text.
+  page.screen.click("Name")
+  t.is(page.press("main+k s"), "main+k s")
+  t.is(page.name, "")
+  // After five seconds it is over.
+  page.screen.wait(0)
+  page.press("main+k")
+  page.screen.wait(6)
+  page.show()
+  t.is(page.waits, "")
+  t.is(page.press("main+s"), "Save")
+})
+
+test("hints are for somebody who holds the key and hesitates", t => {
+  let page = open()
+  page.screen.wait(0)
+  page.screen.hold(true)
+  page.show()
+  t.ok(!page.hinted)
+  page.screen.wait(0.3)
+  page.show()
+  t.ok(page.hinted)
+  // Whoever goes on to press a key has found it.
+  page.press("main+w")
+  t.ok(!page.hinted)
+  page.screen.hold(false)
+  page.screen.hold(true)
+  page.screen.wait(0.3)
+  page.show()
+  page.screen.hold(false)
+  page.show()
+  t.ok(!page.hinted)
+})
+
+test("signs and digits are found on every keyboard, and a key that repeats is one if somebody wants that", t => {
+  let page = open()
+  const press = (what: string) => page.press(what)
+  t.is(press("shift+?"), "?")
+  t.is(press("main+shift+]"), "main+shift+]")
+  t.is(press("f5"), "f5")
+  page.heard.clear()
+  // A French keyboard has the 1 on the key of the `&`.
+  page.screen.type(Key.Other, false, true, false, "&", "&", "1")
+  // And an American one says `=` or `+`, with Shift.
+  page.screen.type(Key.Other, true, true, false, "=", "+")
+  for (const repeated of [false, true]) page.screen.keys("main+b", repeated)
+  page.show()
+  t.is(page.heard, ["main+1", "main++", "once"])
+})
+
+test("keys can be recorded, checked and shown", t => {
+  let page = open()
+  page.records = true
+  page.show()
+  t.is(page.press("control+main+shift+f5"), "recorded main+control+shift+f5")
+  t.is(page.press("main+w"), "main+w")
+  t.is(["main+k main+s", "shift+left", "ö", "f12", "main+", "cmd+s", "main+S", "f99", ""].map(keys => areKeys(keys)), [true, true, true, true, false, false, false, false, false])
+  let labels: string[] = []
+  page.screen.show(() => { labels = ["main+shift+z", "main+k alt+up", "enter", "f5"].map(keys => keyLabel(keys)) })
+  t.is(labels, ["⇧⌘Z", "⌘K ⌥↑", "↩", "F5"])
+})

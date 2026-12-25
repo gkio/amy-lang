@@ -10,7 +10,7 @@ amy build examples/edit/main.amy -o edit
 ```
 
 `⌘P` goes to a file, and `:120`, `@name` and `>command` in it to a line, a function or a command. That list also shows the
-keys of all commands. `⌘D` adds a cursor at the next place with the same word, `⌘` with a click anywhere, and `⌥` with a drag
+keys of all commands. Whoever holds `⌘` for a moment sees the numbers of the tabs. `⌘D` adds a cursor at the next place with the same word, `⌘` with a click anywhere, and `⌥` with a drag
 chooses columns.
 
 ## How it is made

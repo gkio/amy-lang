@@ -59,7 +59,8 @@ try window("Settings") {
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
 | `canvas(pen => { }, look, label)` | a place to draw on, see [below](#drawing) |
-| `shortcut("main+shift+z"): bool` | `true` once if no control had a use for the key. `main` is the command key of macOS; `space`, `left`, `delete`, `home` ... |
+| `shortcut("main+shift+z", repeats = true): bool` | `true` once if no control had a use for the key, see [Shortcuts](#shortcuts) |
+| `keyLabel(keys)`, `hints()`, `waitingKeys()`, `recordKeys()`, `areKeys(keys)` | the rest for shortcuts, see there |
 | `look(theme)`, `themed(theme) { }`, `theme()` | the look of the whole window or of a part, and the one that is valid here |
 | `light()`, `dark()`, `highContrast(isDark)` | each returns a `Theme`: change its fields. Without `look`, a window looks as the system does |
 | `mix(a, b, share)`, `fade(color, opacity)` | colors are numbers: `0x3b82f6` |
@@ -77,8 +78,8 @@ function card(title: string, body: () => void) {
 
 A `Style` has `padding`, `paddingX`, `paddingY`, `gap`, `width`, `height`, `minWidth`, `minHeight`, `grow`, `align` (`Align`: `Auto`,
 `Start`, `Center`, `End`, `Stretch`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
-`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`, and `autofocus`, which gives
-something the keyboard when it appears. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
+`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`, `autofocus`, which gives
+something the keyboard when it appears, and `keys`, which do the same as a click. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
 
 ```ts
 import { input, key, list, option, text } from "ui"
@@ -196,6 +197,38 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob that is taken beside its middle does not jump; Escape puts it back |
 
 `disabled` in a style takes all of it away.
+
+## Shortcuts
+
+```ts
+import { button, hints, keyLabel, shortcut, text, window } from "ui"
+
+let saved = 0
+try window("Notes") {
+  if (shortcut("main+k main+s")) saved += 1                  // one after the other
+  if (shortcut("escape")) saved = 0
+  if (button("Save", { keys: "main+s" })) saved += 1         // the same as a click
+  if (hints()) text(keyLabel("main+s"))                      // ⌘S, or Ctrl+S
+}
+```
+
+- `main` is the command key of macOS and the control key elsewhere; also `shift+`, `alt+` and `control+`, in any order. Then a letter,
+  digit or sign as the keyboard says it, `f1` to `f24`, or `enter`, `space`, `tab`, `escape`, `backspace`, `delete`, `left`, `right`, `up`,
+  `down`, `home`, `end`, `pageup`, `pagedown`. What is held has to be exactly that. Signs do not say Shift: `?`, not `shift+/`.
+- Letters are found on Greek and Russian keyboards, and digits on French ones.
+- **What has a use for a key gets it first**: letters go to an input, Space to the button with the focus. Shortcuts with `main` work while
+  somebody types.
+- **If several want the same keys**, the one in the block that has the keyboard gets them, or else the last one of the body. So a dialog that
+  comes last and asks for `escape` has it, and nothing else has to be switched off.
+- **⌘W, ⌘M and the others of the menu** close or minimize the window only if no `shortcut` wants them. So a program with tabs asks for
+  `main+w`, and does not ask when none is left.
+- For something that is switched on and off, write `shortcut("main+b", false)`: it does not repeat, so nothing flickers while the key is held.
+- While the second key of a sequence is waited for, for five seconds, `waitingKeys()` is `"main+k"`. Show that somewhere.
+- People choose their own keys: while the body calls `recordKeys()`, nothing else gets a key, and it returns what was pressed, such as
+  `"main+shift+k"`. Keep that text and give it to `shortcut`. If it comes from a file, ask `areKeys` first: wrong names stop the program.
+- In tests, `screen.keys("main+k main+s")` presses them, and `screen.hold(true)` holds the main key.
+
+200 shortcuts need 0.2 µs in a pass, and 5 µs when a key is pressed (`M1 Max`, `Screen`).
 
 ## What moves
 

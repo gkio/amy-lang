@@ -58,6 +58,26 @@ test("typing, going to a file, searching, and closing without losing anything", 
   t.is(app.files[0].d.whole(), "")
 })
 
+test("main+w closes the file that is shown, and main with a digit goes to one", t => {
+  let app = new App("")
+  for (let i = 0; i < 3; i++) { app.create(); app.files[i].d.write(`${i}`) }
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  const second = app.files[1].id
+  screen.show(() => app.show(shared, ask))
+  screen.keys("main+2")
+  screen.show(() => app.show(shared, ask))
+  t.is(app.shown, 1)
+  screen.keys("main+w")
+  screen.show(() => app.show(shared, ask))
+  // It asks, because this one is not saved.
+  screen.click("Do not save")
+  screen.show(() => app.show(shared, ask))
+  t.is([app.files.length, app.files.findIndex(f => f.id == second) ?? -1], [2, -1])
+})
+
 test("typing over everything that is chosen, and erasing it, leaves a file that works", t => {
   let app = new App("")
   app.create()

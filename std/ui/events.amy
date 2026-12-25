@@ -4,6 +4,8 @@ export enum What {
   Move, Down, Up, Leave, Wheel, Zoom, Key, KeyUp, Text, Compose, Resize, Activate, Deactivate, Appearance, Close, Wake,
   /// A screen reader presses, chooses the focus, or changes a slider by one step. Keys change it by `dy` steps.
   Press, Focus, More, Less,
+  /// The main key is held from now on, or not any more.
+  Held,
   /// A slider goes to one of its ends, or back to where it was before it was dragged.
   Least, Most, Back
 }
@@ -30,8 +32,11 @@ export struct Event {
   repeated: bool = false
   /// Whether a text comes from the clipboard.
   pasted: bool = false
-  /// What was typed, or the letter of a key.
+  /// What was typed, or what a key says without any other: a letter in Latin, also on a Greek keyboard, a sign, or `f5`.
   text: string = ""
+  /// Of a key: what it says with Shift, if that is held, and the digit on it if it says something else.
+  typed: string = ""
+  digit: string = ""
   /// Where the cursor is in what an input method shows.
   at: i64 = 0
   /// Of what a screen reader means.

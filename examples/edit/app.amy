@@ -1,5 +1,5 @@
 //! The window: tabs, files, the bar to search, and what `main+p` opens. All of it is described anew for each picture.
-import { block, button, canvas, css, input, key, list, option, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
+import { block, button, canvas, css, hints, input, key, keyLabel, list, option, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
 import { fileInfo } from "fs"
 import { Sender } from "channels"
 import { Mutex } from "shared"
@@ -16,7 +16,6 @@ export struct File { id: i64, d: Document, syntax: Syntax, view: View, modified:
 export enum Ask { None, Go, Search, Save, Leave }
 struct Item { title: string, detail: string, points: i64, path: string = "", line: i64 = -1, command: i64 = -1 }
 const COMMANDS = ["Save", "Save as ...", "New file", "Close file", "Find", "Find and replace", "Find in all files", "Go to line", "Go to function", "Comment lines", "Double lines", "Delete lines", "Move lines up", "Move lines down", "Select all of this word", "Split into lines", "Show or hide the files", "Larger text", "Smaller text"]
-const KEYS = ["⌘S", "⇧⌘S", "⌘N", "⌘W", "⌘F", "⌥⌘F", "⇧⌘F", "⌘G", "⌘R", "⌘/", "⇧⌘D", "⇧⌘K", "⌥↑", "⌥↓", "⇧⌘G", "⇧⌘L", "⌘B", "⌘+", "⌘-"]
 
 /// What the tasks in the background found, and what they should search for.
 export struct Shared { files: string[], found: Found[], wanted: string = "" }
@@ -208,13 +207,16 @@ export struct App {
 
   mut _tabs(bare: bool) {
     let close = -1
+    const numbered = hints()
     row(bare && this.folder == "" || bare ? "tabs bare" : "tabs") {
       for (let i = 0; i < this.files.length; i++) {
         const file = this.files[i]
         key(file.id) {
           if (option(nameOf(file.d.path), i == this.shown, () => {
             text(nameOf(file.d.path), "name")
-            if (button(file.d.isDirty() ? "●" : "×", file.d.isDirty() ? "close dirty" : "close")) close = i
+            // Who holds the key and hesitates sees which number goes where.
+            if (numbered && i < 9) text(`${i + 1}`, "close number")
+            else if (button(file.d.isDirty() ? "●" : "×", file.d.isDirty() ? "close dirty" : "close")) close = i
           }, "tab")) this.shown = i
         }
       }
@@ -383,7 +385,7 @@ export struct App {
       const words = typed.slice(1, typed.length).trim()
       for (let i = 0; i < COMMANDS.length; i++) {
         const points = fits(COMMANDS[i], words)
-        if (points != -1) items.push({ title: COMMANDS[i], detail: KEYS[i], points, command: i })
+        if (points != -1) items.push({ title: COMMANDS[i], detail: keyLabel(SHORTCUTS[i]), points, command: i })
       }
     } else if (typed.startsWith("@")) {
       mut d = this.files[this.shown].d
@@ -466,7 +468,11 @@ export struct App {
   mut _resize(by: f64) { for (mut file of this.files) file.view.size = max(min(file.view.size + by, 40.0), 6.0) }
 
   mut _keys() {
-    for (let i = 0; i < SHORTCUTS.length; i++) if (shortcut(SHORTCUTS[i])) this.run(i)
+    for (let i = 0; i < SHORTCUTS.length; i++) {
+      // With nothing left to close, the key is not taken, and closes the window.
+      if (COMMANDS[i] == "Close file" && this.files.length == 1 && this.files[0].d.path == "" && this.files[0].d.text.length == 0) continue
+      if (shortcut(SHORTCUTS[i], COMMANDS[i] != "Show or hide the files")) this.run(i)
+    }
     if (shortcut("main+p")) this.begin(Ask.Go, "")
     if (shortcut("main+shift+p")) this.begin(Ask.Go, ">")
     if (shortcut("main+=")) this._resize(1.0)
@@ -554,6 +560,7 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .close { width: 18px; height: 18px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--quiet); font-size: 13px; line-height: 18px; text-align: center }
 .close:hover { background: var(--border); color: var(--text) }
 .dirty { color: var(--rose); font-size: 9px }
+.number { background: var(--border); color: var(--text); font-size: 11px }
 .page { flex: 1; min-height: 0; background: var(--back) }
 .status { display: flex; height: 25px; flex: none; align-items: center; gap: 18px; padding: 0 12px; background: var(--side); color: var(--quiet); font-size: 11.5px }
 .warning { color: var(--rose) }
