@@ -409,6 +409,26 @@ export function start(words: string[], output: string = "", errors: string = "")
   return id as i64
 }
 
+/// The same program, but it can only write to one folder, has no network, and cannot read the files of the user apart from `reads`.
+/// Brew does this too with everything that touches a download.
+export function sandboxed(words: string[], writes: string, reads: string[]): string[] {
+  const allowed = reads.map(path => `(subpath ${quoted(path)})`).join(" ")
+  const home = environment("HOME") ?? "/Users"
+  const rules = `(version 1)(allow default)(deny network*)(deny lsopen)(deny appleevent-send)(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership"))
+(deny file-read-data (subpath ${quoted(home)}))(allow file-read-data (subpath ${quoted(writes)}) ${allowed})
+(deny file-write*)(allow file-write* (literal "/dev/null") (subpath ${quoted(writes)}))(deny file-write-setugid)`
+  const all = ["/usr/bin/sandbox-exec", "-p", rules]
+  for (const word of words) all.push(word)
+  return all
+}
+
+/// The rules see where a path really is, and not the links to it.
+function quoted(path: string): string {
+  const real = realPath(path) ?? path
+  return `"${real.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`
+}
+
 /// Waits for a program that was started, and returns its status: 128 and more if a signal ended it.
 export function wait(id: i64): i64 {
   let status: i32 = 0

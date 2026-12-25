@@ -9,7 +9,7 @@ import { Download } from "./fetch"
 import { relink, Linkage } from "./macho"
 import { Part, partsOf } from "./keg"
 import { versionOf } from "./version"
-import { Kind, entryAt, linkTarget, makeLink, removeFile, setMode, relativePath, folderOf, nameOf, start, isLink } from "./unix"
+import { Kind, entryAt, linkTarget, makeLink, removeFile, setMode, relativePath, folderOf, nameOf, start, sandboxed } from "./unix"
 
 /// Where Homebrew builds its bottles.
 const BUILT_IN = "/opt/homebrew"
@@ -69,7 +69,8 @@ export function sizeOf(settings: Settings, bottle: Bottle): i64 throws { return 
 
 /// Starts to unpack a bottle into a folder.
 export function unpack(settings: Settings, bottle: Bottle, folder: string): i64 throws {
-  return try start(["/usr/bin/tar", "--extract", "--no-same-owner", "--file", bottle.file.path(settings), "--directory", folder])
+  const file = bottle.file.path(settings)
+  return try start(sandboxed(["/usr/bin/tar", "--extract", "--no-same-owner", "--file", file, "--directory", folder], folder, [file]))
 }
 
 /// Gives an unpacked keg the paths of this Homebrew and the papers that brew wants to see. Leaves the command to brew if there is

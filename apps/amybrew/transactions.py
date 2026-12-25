@@ -132,7 +132,9 @@ def told(text):
     """Without what brew says about the place of this Homebrew, and without its progress."""
     text = re.sub(r"Warning: Your Homebrew's prefix is not /opt/homebrew\..*?default prefix\.\n\n?", "", text, flags=re.S)
     text = re.sub(r"\nThis is a Tier 3 configuration:.*?discussions\n", "", text, flags=re.S)
-    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    # In the order in which the downloads end, so it is by chance.
+    return re.sub(r"(✔︎ [^\n]*\n)+", lambda lines: "".join(sorted(lines[0].splitlines(True))), text)
 
 
 if "ALONE" not in os.environ:

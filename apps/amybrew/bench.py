@@ -26,6 +26,7 @@ def environment(kind):
         "HOME": f"{lab}/home", "USER": os.environ["USER"], "PATH": f"{prefix}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "dumb",
         "LANG": "en_US.UTF-8", "HOMEBREW_CACHE": f"{lab}/cache{kind}", "HOMEBREW_LOGS": f"{lab}/logs", "HOMEBREW_TEMP": f"{lab}/tmp",
         "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1",
+        "HOMEBREW_CASK_OPTS": f"--appdir={lab}/apps",
         "AMYBREW_PREFIX": prefix, "AMYBREW_EXPLAIN": "1",
     }
 
@@ -65,6 +66,9 @@ for turn in range(options.rounds + 1):
         if "install" in only:
             found.append(run(tool, ["install", "jq"]))
             found.append(run(tool, ["uninstall", "jq"]))
+        if "cask" in only:
+            found.append(run(tool, ["install", "--cask", "sloth"]))
+            found.append(run(tool, ["uninstall", "--cask", "sloth"]))
         # The first turn only fills caches.
         if turn > 0:
             samples += found
@@ -77,12 +81,12 @@ def at(values, share):
     return values[min(len(values) - 1, round(share * (len(values) - 1)))]
 
 
-print(f"{'command':16}{'tool':9}{'median s':>9}{'p95 s':>8}{'min s':>8}{'CPU s':>8}{'peak MB':>9}  n")
+print(f"{'command':26}{'tool':9}{'median s':>9}{'p95 s':>8}{'min s':>8}{'CPU s':>8}{'peak MB':>9}  n")
 for command in dict.fromkeys(sample["command"] for sample in samples):
     for tool in tools:
         mine = [s for s in samples if s["command"] == command and s["tool"] == tool]
         wall = [s["seconds"] for s in mine]
-        print(f"{command:16}{tool:9}{at(wall, .5):9.3f}{at(wall, .95):8.3f}{min(wall):8.3f}{at([s['cpu'] for s in mine], .5):8.3f}"
+        print(f"{command:26}{tool:9}{at(wall, .5):9.3f}{at(wall, .95):8.3f}{min(wall):8.3f}{at([s['cpu'] for s in mine], .5):8.3f}"
               f"{max(s['peak_mb'] for s in mine):9.0f}  {len(mine)}{'  left to brew' if any(s['delegated'] for s in mine) else ''}")
 version = subprocess.run([f"{lab}/prefix/bin/brew", "--version"], env=environment(""), capture_output=True, text=True).stdout.strip()
 json.dump({"homebrew": version, "macos": platform.mac_ver()[0], "cpu": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip(),
