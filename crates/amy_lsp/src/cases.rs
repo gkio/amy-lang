@@ -192,3 +192,33 @@ fn a_desk_knows_files_with_tests() {
         }
     });
 }
+
+/// The files that an open file imports change as well. The desk checks each version without starting from nothing, and
+/// nothing that it found out about an older one counts for the next.
+#[test]
+fn a_desk_keeps_nothing_of_older_imports() {
+    let main = "import { add, limit } from \"./lib\"\nlet xs = [1]\nadd(xs, limit)\nprint(xs.length)\n";
+    // `more` changes its first parameter without saying so, which only turns out on the way.
+    let lib = "function more(xs: i64[], n: i64) { xs.push(n) }\nexport function add(mut xs: i64[], n: i64) { more(xs, n) }\nexport const limit = 3\n";
+    let harmless = "function more(xs: i64[], n: i64) { print(n + 1) }\nexport function add(xs: i64[], n: i64) { more(xs, n) }\nexport const limit = 3\n";
+    let steps = [
+        (main.to_string(), lib.to_string(), 0),
+        (main.replace("limit)", "\"3\")"), lib.to_string(), 1),
+        (main.to_string(), harmless.to_string(), 0),
+        (main.to_string(), lib.replace("limit = 3", "limit = \"3\""), 1),
+        (main.to_string(), lib.replace("add(mut xs: i64[], n: i64) {", "add(mut xs: i64[]) { const n = 1;"), 1),
+        (main.to_string(), lib.to_string(), 0),
+    ];
+    let address = |name: &str| uri::uri(&std::env::temp_dir().canonicalize().unwrap().join(name));
+    amy_common::stack::on_big_stack(|| {
+        let mut desk = Desk::new();
+        for (i, (main, lib, mistakes)) in steps.into_iter().enumerate() {
+            let open = vec![(address("main.amy"), main.as_str().into()), (address("lib.amy"), lib.as_str().into())];
+            let job = Job { root: address("main.amy"), open, disk: Some(0), task: Task::Check };
+            let found = desk.try_answer(&job).unwrap_or_else(|| panic!("step {i} was done from nothing"));
+            assert_eq!(found["problems"], job.run()["problems"], "step {i}");
+            let count: usize = found["problems"].as_array().unwrap().iter().map(|of| of[1].as_array().unwrap().len()).sum();
+            assert_eq!(count, mistakes, "step {i}: {found:#}");
+        }
+    });
+}
