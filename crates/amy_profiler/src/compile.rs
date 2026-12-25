@@ -2,8 +2,10 @@
 use super::collect::{Effort, compiled};
 use super::help::{EXACT, PHASES, SCHEMA};
 use super::object::Image;
+use amy_checker::Program;
 use amy_codegen::Mode;
 use amy_common::phases::{Phase, recorded, timed};
+use amy_common::source::{Position, Sources};
 use amy_driver::{cache, clang};
 use amy_driver::loader::Loader;
 use super::recording::{Recording, ms, whole};
@@ -32,13 +34,17 @@ pub fn build(program: &str) -> Result<Recording, Failure> {
             let files = timed("load*", |_| String::new(), || loader.whole(Path::new(program)))?;
             let mut effort = Effort::of(&files);
             let source = cache::hash(&files.texts().collect::<Vec<_>>());
-            let generated = files.compile(Mode::Fast, amy_codegen::generate)?;
+            let mut between = Vec::new();
+            let generated = files.compile(Mode::Fast, |program, sources, mode| {
+                between = arrays_between(program, sources);
+                amy_codegen::generate(program, sources, mode)
+            })?;
             effort.ir_bytes = generated.ir.len();
             let there = timed("look up", |_| String::new(), || cache::Programs::new(Mode::Fast).map(|programs| programs.has(&generated)))?;
-            Ok((generated, effort, source, there))
+            Ok((generated, effort, source, there, between))
         })
     });
-    let (generated, mut effort, source, there) = made.map_err(|report| {
+    let (generated, mut effort, source, there, between) = made.map_err(|report| {
         // Nothing was measured that anybody could ask for.
         let _ = std::fs::remove_dir(&folder);
         Failure::new(Kind::Build, report)
@@ -99,12 +105,24 @@ pub fn build(program: &str) -> Result<Recording, Failure> {
     let _ = std::fs::write(object.with_extension("ll"), &generated.ir);
     let info = json!({
         "schema": SCHEMA, "kind": "build", "run": name, "status": "ok", "program": program, "metrics": metrics, "run_cache": if there { "hit" } else { "miss" },
-        "blind_spots": spots, "object": object, "phases": rows, "compiled": compiled, "sizes": sizes,
+        "blind_spots": spots, "object": object, "phases": rows, "compiled": compiled, "sizes": sizes, "between": between,
         "identity": { "source": format!("{source:016x}"), "compiler": report::compiler(), "clang": report::clang(), "system": std::env::consts::OS, "processor": std::env::consts::ARCH },
     });
     let recording = Recording { info, frames: Vec::new(), stacks: Vec::new() };
     store::save(&folder, &recording)?;
     Ok(recording)
+}
+
+/// What `join.rs` of the checker did with each array that only the next call reads. Those that are still made come first.
+fn arrays_between(program: &Program, sources: &Sources) -> Vec<Value> {
+    let mut rows: Vec<_> = program.joined.iter().filter(|(span, _)| !sources.is_standard(*span)).map(|(span, why)| {
+        let Position { path, row, column } = sources.position(*span);
+        (why.is_none(), format!("{path}:{row}:{column}"), why)
+    }).collect();
+    rows.sort();
+    // A generic function has the same ones for each type it is used with.
+    rows.dedup();
+    rows.into_iter().take(KEPT).enumerate().map(|(i, (gone, at, why))| json!({ "id": format!("be{}", i + 1), "at": at, "array": if gone { "gone" } else { "made" }, "why": why })).collect()
 }
 
 /// The steps in their order, those inside of others right after them.

@@ -25,13 +25,16 @@ pub struct Offer {
 }
 
 /// What can follow a generator, which `iterate.rs` knows.
-const CHAIN: [&str; 6] = [
+const CHAIN: [&str; 9] = [
     "map(change: (item: T, index: i64) => U): Generator<U>",
     "filter(test: (item: T, index: i64) => bool): Generator<T>",
     "take(count: i64): Generator<T>",
     "reduce(combine: (result: U, item: T, index: i64) => U, start: U): U",
     "toArray(): T[]",
     "forEach(visit: (item: T, index: i64) => void): void",
+    "find(test: (item: T, index: i64) => bool): T | null",
+    "some(test: (item: T, index: i64) => bool): bool",
+    "every(test: (item: T, index: i64) => bool): bool",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]

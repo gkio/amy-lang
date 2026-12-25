@@ -5,8 +5,8 @@
 //! them once the generator is back, which only sees that nobody wants more.
 //!
 //! A chain is no value. It adds its steps to the body of the loop that asks for its items, or to one that `reduce`,
-//! `toArray` or `forEach` makes. So nothing is stored between two steps, and the functions run in the same order as in
-//! JavaScript: all steps for one item, then all for the next.
+//! `find` or another of the `ENDS` makes. So nothing is stored between two steps, and the functions run in the same order
+//! as in JavaScript: all steps for one item, then all for the next.
 
 use super::closure::{FnType, Use};
 use super::*;
@@ -16,7 +16,7 @@ use call::{written, Arg, Target};
 
 /// The methods that add a step, and those that go through all items at once.
 const STEPS: [&str; 3] = ["map", "filter", "take"];
-const ENDS: [&str; 3] = ["reduce", "toArray", "forEach"];
+const ENDS: [&str; 6] = ["reduce", "toArray", "forEach", "find", "some", "every"];
 
 /// In the function that is the body of a loop over a generator: what `break`, `continue` and `return` do.
 #[derive(Clone)]
@@ -60,6 +60,11 @@ enum Each {
     Reduce(Function, Name),
     Push(Name),
     Call(Function),
+    /// Ends the loop at the first item for which the function returns this, and gives the variable the same value.
+    Until(Function, bool, Name),
+    /// Ends the loop at the first item that passes, and keeps that item, or its place in the array that is looped over.
+    Find(Function, Name),
+    Place(Function, Name),
 }
 
 #[derive(Clone)]
@@ -150,11 +155,18 @@ impl<'a> Checker<'a> {
             return err(span, UNUSED);
         }
         let args: Vec<_> = args.ids().collect();
-        let wanted = match name.text() { "reduce" => 2, "forEach" => 1, _ => 0 };
+        let wanted = match name.text() { "reduce" => 2, "toArray" => 0, _ => 1 };
         if args.len() != wanted {
             return err(span, format!("`{name}` takes {wanted} arguments, but {} were given", args.len()));
         }
         let (each, result) = match name.text() {
+            "find" => return self.find_in_chain(root, steps, takes, args[0], code, span).map(Some),
+            "some" | "every" => {
+                let function = self.function_of_step(args[0], 2, &mut code)?;
+                let ends = name.text() == "some";
+                let result = self.name_it("result", node(K::Bool(!ends), BOOL, span), &mut code);
+                (Each::Until(function, ends, result), Some((result, BOOL)))
+            }
             "reduce" => {
                 let function = self.function_of_step(args[0], 3, &mut code)?;
                 let start = self.expr(args[1], None)?;
@@ -171,7 +183,7 @@ impl<'a> Checker<'a> {
             }
             _ => (Each::Call(self.function_of_step(args[0], 2, &mut code)?), None),
         };
-        code.push(self.go_through(root, Plan { steps, each, takes, marked: false, tried: None, span })?);
+        let code = self.go_through(root, Plan { steps, each, takes, marked: false, tried: None, span }, code)?;
         Ok(Some(match result {
             Some((name, ty)) => {
                 let result = self.variable(name, span);
@@ -179,6 +191,35 @@ impl<'a> Checker<'a> {
             }
             None => node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span),
         }))
+    }
+
+    /// `find` at the end of a chain. If the items are those of an array, it lends one of them, as `find` of the array does.
+    fn find_in_chain(&mut self, root: Root, steps: Vec<Step>, takes: Vec<Name>, test: Id<Expr>, mut code: Vec<E>, span: Span) -> Res<E> {
+        let function = self.function_of_step(test, 2, &mut code)?;
+        let plan = |each| Plan { steps: steps.clone(), each, takes, marked: false, tried: None, span };
+        let array = match root {
+            Root::Array(array) if !steps.iter().any(|step| matches!(step, Step::Map(..))) => array,
+            root => {
+                let item = self.types.var(false);
+                let ty = self.types.option(item);
+                let none = node(K::Intrinsic(Intrinsic::Zero, ty, Vec::new()), ty, span);
+                let result = self.name_it("result", none, &mut code);
+                let code = self.go_through(root, plan(Each::Find(function, result)), code)?;
+                let result = self.variable(result, span);
+                return Ok(node(K::Seq(code, result.into()), ty, span));
+            }
+        };
+        let place = self.name_it("place", node(K::Int(-1), I64, span), &mut code);
+        let view = self.through_array(array, &plan(Each::Place(function, place)), &mut code)?;
+        let place = self.variable(place, span);
+        let view = self.place_of(view, span);
+        let T::Struct(ARRAY, args) = self.types.kind(view.ty).clone() else { unreachable!("only arrays are such a root") };
+        let item = node(K::Index(view.into(), place.clone().into()), args[0], span);
+        let item = self.pass(item, Mode::Borrow)?;
+        let ty = self.types.option(item.ty);
+        let missing = node(K::Bin(BinOp::Lt, place.into(), node(K::Int(0), I64, span).into()), BOOL, span);
+        let found = node(K::If(missing.into(), node(K::Null, ty, span).into(), node(K::Choice(0, item.into()), ty, span).into()), ty, span);
+        Ok(node(K::Seq(code, found.into()), ty, span))
     }
 
     /// Where the items of a chain come from, and its steps. What a step needs before the loop goes into `code`.
@@ -291,16 +332,47 @@ impl<'a> Checker<'a> {
             return err(span, "a generator and a chain only lend their values; loop over the array itself to change what is in it");
         }
         let each = if yields { Each::Yield } else { Each::Body(bind, name, body) };
-        code.push(self.go_through(root, Plan { steps, each, takes, marked, tried: tried.then_some(failing), span })?);
+        let code = self.go_through(root, Plan { steps, each, takes, marked, tried: tried.then_some(failing), span }, code)?;
         Ok(Some(node(K::Block(code), VOID, span)))
     }
 
-    /// The loop itself.
-    fn go_through(&mut self, root: Root, plan: Plan) -> Res<E> {
+    /// The loop itself, after `code`, which is what its steps need.
+    fn go_through(&mut self, root: Root, plan: Plan, mut code: Vec<E>) -> Res<Vec<E>> {
         match root {
-            Root::Array(array) => self.through_array(array, &plan),
-            Root::Generator(target, explicit, args, at) => self.through_generator(target, explicit, args, at, plan),
+            Root::Array(array) => {
+                self.through_array(array, &plan, &mut code)?;
+            }
+            Root::Generator(target, explicit, args, at) => {
+                let run = self.through_generator(target, explicit, args, at, plan, &mut code)?;
+                code.push(run);
+            }
         }
+        Ok(code)
+    }
+
+    /// Has the arguments of a call evaluated before `code`, if that does anything that could be noticed.
+    fn put_first(&mut self, args: &mut [E], code: &mut Vec<E>) {
+        fn quiet(e: &E) -> bool {
+            match &e.k {
+                K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Local(_) | K::Closure(..) | K::Intrinsic(Intrinsic::Zero, ..) => true,
+                K::Field(e, _) | K::Borrow(e, _) | K::Let(_, Some(e)) => quiet(e),
+                _ => false,
+            }
+        }
+        if code.iter().all(quiet) {
+            return;
+        }
+        let mut first = Vec::new();
+        for arg in args.iter_mut().filter(|arg| !quiet(arg)) {
+            let value = match &mut arg.k {
+                K::Borrow(value, _) if !value.is_place() => value,
+                _ => arg,
+            };
+            let made = std::mem::replace(value, node(K::Void, VOID, value.span));
+            let binding = if self.types.is_borrow(made.ty) { Binding::Fixed } else { Binding::Let };
+            *value = self.keep(made, binding, &mut first);
+        }
+        code.splice(0..0, first);
     }
 
     fn require_failure(&mut self, plan: &Plan) -> Res<()> {
@@ -310,18 +382,22 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn through_array(&mut self, mut array: E, plan: &Plan) -> Res<E> {
-        let (span, mut code) = (plan.span, Vec::new());
+    /// Adds the loop to `code`, and returns the variable that borrows the array.
+    fn through_array(&mut self, mut array: E, plan: &Plan, code: &mut Vec<E>) -> Res<L> {
+        let span = plan.span;
         self.require_failure(plan)?;
         self.forget_changed(span);
         let before = self.f.known.clone();
         let T::Struct(ARRAY, args) = self.types.kind(array.ty).clone() else { unreachable!("only arrays are such a root") };
         if !array.is_place() {
-            array = self.keep(array, Binding::Let, &mut code);
+            self.put_first(std::slice::from_mut(&mut array), code);
+        }
+        if !array.is_place() {
+            array = self.keep(array, Binding::Let, code);
         }
         let view = self.borrow(array, false);
-        let K::Local(view) = self.keep(view, Binding::Fixed, &mut code).k else { unreachable!() };
-        let K::Local(at) = self.keep(node(K::Int(0), I64, span), Binding::Let, &mut code).k else { unreachable!() };
+        let K::Local(view) = self.keep(view, Binding::Fixed, code).k else { unreachable!() };
+        let K::Local(at) = self.keep(node(K::Int(0), I64, span), Binding::Let, code).k else { unreachable!() };
         let counter = || Box::new(node(K::Local(at), I64, span));
         let length = node(K::Field(self.place_of(view, span).into(), 1), I64, span);
         let test = node(K::Bin(BinOp::Lt, counter(), length.into()), BOOL, span);
@@ -337,10 +413,10 @@ impl<'a> Checker<'a> {
         self.f.loops.pop();
         self.f.known = before;
         code.push(node(K::Loop { cond: test.into(), step: step.into(), body: round.into() }, VOID, span));
-        Ok(node(K::Block(code), VOID, span))
+        Ok(view)
     }
 
-    fn through_generator(&mut self, target: Target, explicit: List<TyExpr>, args: List<Expr>, at: Span, plan: Plan) -> Res<E> {
+    fn through_generator(&mut self, target: Target, explicit: List<TyExpr>, args: List<Expr>, at: Span, plan: Plan, first: &mut Vec<E>) -> Res<E> {
         let (span, takes) = (plan.span, plan.takes.clone());
         let plan = Rc::new(plan);
         let mut args = written(args);
@@ -351,7 +427,10 @@ impl<'a> Checker<'a> {
         self.jumped = None;
         let call = self.apply(target, explicit, args, None, at);
         self.f.marked = marked;
-        let call = call?;
+        let mut call = call?;
+        if let K::Call(_, args) = &mut call.k {
+            self.put_first(args, first);
+        }
         self.require_failure(&plan)?;
         if passes_on {
             let stop = node(K::Un(UnOp::Not, call.into()), BOOL, span);
@@ -438,6 +517,15 @@ impl<'a> Checker<'a> {
             return Ok(node(K::Continue, NEVER, span));
         }
         self.jump(true, span)
+    }
+
+    /// Needs no other item.
+    fn last_round(&mut self, span: Span) -> Res<E> {
+        match self.f.loops.last_mut() {
+            Some(left) => *left = true,
+            None => return self.jump(false, span),
+        }
+        Ok(node(K::Break, NEVER, span))
     }
 
     /// `break` or `continue` of a loop whose body is a function.
@@ -573,9 +661,29 @@ impl<'a> Checker<'a> {
                 let call = self.call_step(function, Vec::new(), item, ret, span, &mut code)?;
                 code.push(call);
             }
+            Each::Until(function, ends, result) => {
+                let test = self.call_step(function, Vec::new(), item, BOOL, span, &mut code)?;
+                let test = if *ends { test } else { node(K::Un(UnOp::Not, test.into()), BOOL, span) };
+                code.push(self.end_with(test, *result, node(K::Bool(*ends), BOOL, span), span)?);
+            }
+            Each::Find(function, result) | Each::Place(function, result) => {
+                item = self.lasting(item, &mut code);
+                let test = self.call_step(function, Vec::new(), item.clone(), BOOL, span, &mut code)?;
+                let found = match (&plan.each, item.k) {
+                    (Each::Place(..), K::Index(_, at)) => *at,
+                    (_, k) => E { k, ..item },
+                };
+                code.push(self.end_with(test, *result, found, span)?);
+            }
         }
         let ty = if code.last().is_some_and(|last| last.ty == NEVER) { NEVER } else { VOID };
         Ok(node(K::Block(code), ty, span))
+    }
+
+    /// If `test` holds, gives the variable `result` a value and ends the loop.
+    fn end_with(&mut self, test: E, result: Name, value: E, span: Span) -> Res<E> {
+        let ends = vec![self.set(result, value, span)?, self.last_round(span)?];
+        Ok(node(K::If(test.into(), node(K::Block(ends), NEVER, span).into(), node(K::Void, VOID, span).into()), VOID, span))
     }
 
     /// The item as something that can be used more than once.
@@ -614,4 +722,4 @@ impl<'a> Checker<'a> {
     }
 }
 
-pub(super) const UNUSED: &str = "a generator and a chain only run when something asks for their values; use a `for (const x of ...)`, or end it with `toArray()`, `reduce(...)` or `forEach(...)`";
+pub(super) const UNUSED: &str = "a generator and a chain only run when something asks for their values; use a `for (const x of ...)`, or end it with `toArray()`, `reduce(...)`, `find(...)` or `forEach(...)`";

@@ -163,6 +163,7 @@ real computer: containers and virtual machines often have no such counters.
 | `amy profile grow app.amy -- small.txt -- large.txt` | loops that grow faster than the input |
 | `amy profile run --repeat 20 app.amy` | why only some runs are slow |
 | `amy profile build app.amy` | why compiling takes long, or the executable is large |
+| `amy profile show latest --focus between`, after `build` | where `xs.map(f).filter(g)` still makes an array in between, and why |
 | `amy profile show latest --focus lines`, `functions`, `waits`, `threads` | tables of the last run |
 | `amy profile help`, `amy profile help copied_bytes` | what a word, a number or a status means |
 

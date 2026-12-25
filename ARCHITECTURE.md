@@ -58,6 +58,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
 | `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
+| `facts.rs` | what a function can do besides returning a value |
+| `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
 | `whole.rs` | equality, hashes and copies of whole values |
 | `limit.rs` | interfaces, and the check of functions where they are written |
 | `layout.rs` | where fields are in memory |
@@ -216,6 +218,13 @@ after which the generator returns if nobody wants more. The body of the loop is 
 [Go](https://github.com/golang/go/blob/e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0/src/cmd/compile/internal/rangefunc/rewrite.go). `return`
 and errors in it are stored in variables around the loop, which goes on with them once the generator is back. Borrows, drops and
 captured variables need no rules of their own. A chain is not a value: its steps are written into the body of the loop.
+
+**Array calls that follow each other become one loop** (`join.rs`). This works on the finished tree, after the ownership check, so it
+cannot make a program wrong that was right, and an editor never waits for it. The methods of arrays are ordinary functions of `core.amy`
+with one loop through `this`. For `xs.filter(f).reduce(g, 0)`, a new function is made from `reduce`, whose loop does what `filter` does
+with an item before its own work; then the call before that one is taken into it as well. It is not done if `facts.rs` says that more than
+one of the functions does more than compute. That works out from the code of each function, and of all it calls, whether it changes
+something of its caller, prints or waits, can end the program, may not end, or cannot be known. Flix has the same in its types.
 
 **Interfaces only exist while checking.** An interface is a struct whose methods have no bodies. A function that only has type
 parameters with `extends` is checked like for any other type, with that struct in the place of each, once everything else is done

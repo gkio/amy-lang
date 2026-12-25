@@ -976,16 +976,28 @@ body of a loop over a generator can use and change the variables around it, but 
 | --- | --- |
 | `map(f)`, `filter(test)`, `take(n)` | a step: another chain, which can go on or be looped over |
 | `toArray()`, `reduce(f, start)`, `forEach(f)` | goes through all values at once |
+| `find(test)`, `some(test)`, `every(test)` | stops at the first value that decides; without one, `null`, `false` and `true` |
 
 ```ts
 const names = ["ann", "bo", "christopher"]
 print(names.values().map(name => name.length).filter(n => n > 2).toArray())   // [3, 11]
+print(names.values().map(name => name + "!").find(name => name.length < 4))   // bo!
 for (const name of names.values().filter(name => name.length == 2)) print(name)
 ```
 
 Every value goes through all steps before the next one starts, and `take` ends the whole chain, as in JavaScript. So nothing is stored in
-between. `xs.map(f).filter(g)` on the array itself does all of the first step, and then all of the second, and makes an array for
-each. That is what it means in JavaScript too, so the compiler leaves it as it is.
+between. What `find` returns is borrowed from the array, as with `xs.find(test)`, unless a `map` made it.
+
+`xs.map(f).filter(g)` on the array itself means something else, in JavaScript too: all of the first step, and then all of the second. If
+nobody can tell the difference, the compiler still makes one loop of it, without the array in between. The same goes for whatever ends it:
+`reduce`, `forEach`, `join`, `some`, `every`, `findIndex`, and `length`, so `xs.filter(test).length` only counts. Somebody could tell if
+
+- more than one of the functions does more than compute: it prints, changes a variable, may end the program with an index or a division,
+  may run forever, or is one that cannot be looked into, since it is kept somewhere or written in C;
+- one of them does, and what follows stops early, so that it would run less often;
+- one of them changes what another one uses.
+
+Then the arrays are made, and everything happens in the order in which it is written. `amy profile build` says where, and why.
 
 ## Errors
 

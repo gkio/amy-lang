@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+amy_checker.workspace = true
 amy_codegen.workspace = true
 amy_common.workspace = true
 amy_driver.workspace = true
