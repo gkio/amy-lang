@@ -131,6 +131,23 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** no memory, since `_used` gave half of its 8 bytes. `delete` takes 1.5 to 4 % more instructions.
 - **Numbers:** a cache of 256,000 entries 15.9 → 0.54 s. Taking all of 320,000 out, one after the other, 20.0 → 0.08 s. Bun has the same trap.
 
+### `sort` merges what is in order already
+
+- **Why:** `sortBy` counted how many items at the start are in order, and used that only if it was all of them. So "newest first" for data in the order of time, and sorting again after a `push`, cost as much as random order.
+- **Decision:** as long as the next part rises or falls for long enough, it is kept, or turned round, and merged with those before it. Once one is too short, all the rest is sorted as before and merged. "Long enough" depends on the number of items, so
+  there are never more merges than a sort has rounds.
+- **Not taken:** finding such parts anywhere, as driftsort of Rust does. It takes three times as much code, and each `compare` has a copy of its own. So a few items in the wrong place in the middle still cost a whole sort.
+- **Cost:** about 700 bytes of machine code for each `sort`, 0.5 % of AmyBuild. Random order takes the same calls of `compare`, and the same time within 3 %.
+- **Numbers:** 100,000 items, M1 Max in use, the least of 30 rounds in turns. The calls are exact.
+
+| | Calls of `compare` for an item | ns for an `i64` | ns for a struct |
+| --- | ---: | ---: | ---: |
+| falls | 18.7 → 1.0 | 14.5 → 0.8 | 29.0 → 1.7 |
+| two sorted halves | 26.7 → 2.0 | 22.3 → 0.8 | 43.7 → 1.9 |
+| in order, 1 % more behind | 16.6 → 2.1 | 13.8 → 0.8 | 25.8 → 1.6 |
+| random | 17.7 → 17.7 | 17.8 → 18.0 | 33.6 → 33.7 |
+| in order, 1 % anywhere else | 15.6 → 15.6 | 13.5 → 13.5 | 25.5 → 25.6 |
+
 ### Maps do not wait for the output (5ad7c9e, tests in [#91](https://github.com/gkio/amy-lang/pull/91))
 
 - **Why:** each map that grew took the lock of the output, only to see whether the random numbers of the hashes were there. 8 threads that made maps were as slow as one.
@@ -365,7 +382,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
 | 1 | [`parallelMap` in a light task uses one thread](#1-parallelmap-in-a-light-task-uses-one-thread) | 4.6 to 6.6 times | low, together with 9 | run |
-| 6 | [`sort` of what is nearly in order](#6-sort-does-not-use-parts-that-are-in-order) | 6 to 34 times | medium | run |
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
 | 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 9 | [Workers of tasks that are over](#9-light-tasks-that-used-grouprun-stay-in-a-list) | 300 times the processor time after a burst | medium to high | code |
@@ -392,15 +408,6 @@ group.task(() => { print(xs.parallelMap(x => work(x)).length) })   // as slow as
 - **Checked:** 0.24 s in a task and 0.06 s outside of one, with the same processor time (Linux, 16 processors, one run).
 - **Cause:** a light task has only one place for work, which is marked as "none" (`none: 1` in `std/threads/pool.amy`). So nobody asks it for work. After one `group.run`, the same task is as fast as the main thread.
 - **Fix that was tried:** `none: 0` and `top: -1`, so that the first offer makes real places. Skynet and Fibonacci stayed the same, the test suite was not run. Fix 9 first, since each such task would join that list.
-
-### 6. `sort` does not use parts that are in order
-
-- **Who meets it:** "newest first" for data in the order of time, sorting again after a `push`, joining two sorted lists.
-- **Case:** ten times 100,000 numbers, with making them: 0.135 s if they are reversed, 0.099 in random order, 0.009 if sorted. Rust needs 0.5 ns for an item of a reversed array, Amy 13 to 21.
-- **Cause:** `sortBy` counts how many items at the start are in order, and uses that only if it is all of them.
-- **Fix that was tried:** find a rising or falling part at the start, turn a falling one round, and merge if it is an eighth of the rest or more. With a million rows, reversed 47 → 2.4 ns for each, two sorted halves 84 → 7.5, random the
-  same within the noise. About 90 lines, and it passed 60,000 random mixes for order, stability and lost items. It only sees parts at the start. Rust's driftsort sees them anywhere, so rather port that.
-- **Check before merging:** random structs (3 to 6 % slower in single runs) and code size (88 → 105 KB with three sorts).
 
 ### 7. A method that returns a text copies it
 

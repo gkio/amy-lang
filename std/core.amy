@@ -1353,6 +1353,9 @@ extend<T> T[] {
 // This follows the stable sort of Rust. Where an item belongs is close to random, so a processor guesses half of the
 // jumps wrong if the code jumps to one place or another. Here every item is written to a place that is computed instead.
 // Nothing gets lost if `compare` contradicts itself; the items are then in some order.
+//
+// If the items begin with long parts that are in order or fall, only the rest is sorted, and all are merged. Rust finds such parts
+// anywhere, but that adds three times as much code, and each `compare` has its own copy.
 
 extend<T> T[] {
   /// Sorts in place. `compare` returns less than 0 if `a` has to come first, and more if `b` has to. Items for which it
@@ -1365,16 +1368,58 @@ extend<T> T[] {
 
 function sortBy<T, N>(mut xs: T[], compare: (a: T, b: T) => N) {
   const length = xs.length;
+  const items = xs._items;
+  if (length <= 20) { insertFrom(items, 1, length, compare); return; }
   unsafe {
-    let sorted = 1;
-    while (sorted < length && !(compare(xs._items[sorted], xs._items[sorted - 1]) < 0)) sorted++;
-    if (sorted >= length) return;
-    if (length <= 20) { insertFrom(xs._items, sorted, length, compare); return; }
-    const spare = grow<T>(null, 0, 0, length + 16).items;
     let rounds = 0;
     for (let rest = length; rest > 1; rest /= 2) rounds += 2;
-    quicksort(xs._items, length, spare, rounds, compare);
+    // To sort a shorter part again takes less time than to merge it.
+    const least = length * 3 / rounds;
+    let spare: Ptr<T> = null;
+    for (let sorted = 0; sorted < length;) {
+      let end = orderedUntil(items, sorted, length, least, compare);
+      if (sorted == 0) {
+        if (end == length) return;
+        spare = grow<T>(null, 0, 0, length + 16).items;
+      }
+      if (end - sorted < least) {
+        end = length;
+        quicksort(__address(items[sorted]), end - sorted, spare, rounds, compare);
+      }
+      if (sorted > 0) merge(items, sorted, end, spare, compare);
+      sorted = end;
+    }
     freeBox(spare as Ptr<u8>, (length + 16) * __size<T>());
+  }
+}
+
+/// Where the items end that are in order from `start` on. If these are fewer than `least`, it turns those round that fall.
+function orderedUntil<T, N>(items: Ptr<T>, start: i64, length: i64, least: i64, compare: (a: T, b: T) => N): i64 {
+  unsafe {
+    let end = start + 1;
+    while (end < length && !(compare(items[end], items[end - 1]) < 0)) end++;
+    if (end == length || end - start >= least) return end;
+    // Equal ones are turned round twice, so that they keep their order.
+    let equal = start;
+    for (end = start + 1;; end++) {
+      const isLess = end < length && compare(items[end], items[end - 1]) < 0;
+      if (!isLess && end < length && !(compare(items[end - 1], items[end]) < 0)) continue;
+      turnRound(items, equal, end);
+      if (!isLess) break;
+      equal = end;
+    }
+    turnRound(items, start, end);
+    return end;
+  }
+}
+
+function turnRound<T>(items: Ptr<T>, start: i64, end: i64) {
+  unsafe {
+    for (let i = 0; i < (end - start) / 2; i++) {
+      const item = __read(items[start + i]);
+      __write(items[start + i], __read(items[end - 1 - i]));
+      __write(items[end - 1 - i], item);
+    }
   }
 }
 
@@ -1386,7 +1431,13 @@ function quicksort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, rounds: i64,
     for (let round = rounds; end - start > 32; round--) {
       const part = __address(items[start]);
       const count = end - start;
-      if (round == 0) { mergesort(part, count, spare, compare); return; }
+      if (round == 0) {
+        const half = count / 2;
+        quicksort(part, half, spare, 0, compare);
+        quicksort(__address(part[half]), count - half, spare, 0, compare);
+        merge(part, half, count, spare, compare);
+        return;
+      }
       const eighth = count / 8;
       const middle = median(part, 0, eighth * 4, eighth * 7, eighth, compare);
       let left = 0;
@@ -1525,24 +1576,20 @@ function mergeHalves<T, N>(from: Ptr<T>, length: i64, to: Ptr<T>, compare: (a: T
   }
 }
 
-/// Merges longer and longer parts. Its time does not depend on the items.
-function mergesort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, compare: (a: T, b: T) => N) {
+/// Merges the first `middle` items with those behind them. Both parts are in order.
+function merge<T, N>(items: Ptr<T>, middle: i64, length: i64, spare: Ptr<T>, compare: (a: T, b: T) => N) {
   unsafe {
-    for (let start = 0; start < length; start += 32) {
-      sortShort(__address(items[start]), start + 32 < length ? 32 : length - start, spare, compare);
-    }
-    for (let width = 32; width < length; width *= 2) {
-      for (let start = 0; start + width < length; start += 2 * width) {
-        const end = start + 2 * width < length ? start + 2 * width : length;
-        memcpy(spare as Ptr<u8>, __address(items[start]) as Ptr<u8>, width * __size<T>());
-        let left = 0;
-        let right = start + width;
-        for (let to = start; left < width && to < end; to++) {
-          const isRight = right < end && compare(items[right], spare[left]) < 0;
-          if (isRight) { __write(items[to], __read(items[right])); right++; }
-          else { __write(items[to], __read(spare[left])); left++; }
-        }
+    memcpy(spare as Ptr<u8>, __address(items[middle]) as Ptr<u8>, (length - middle) * __size<T>());
+    // The last ones first, so that no item is written over that is still needed. Here a processor guesses most jumps right if
+    // few items go between many.
+    let left = middle;
+    for (let right = length - middle - 1; right >= 0; right--) {
+      const item = __address(spare[right]);
+      while (left > 0 && compare(item[0], items[left - 1]) < 0) {
+        left--;
+        __write(items[left + right + 1], __read(items[left]));
       }
+      __write(items[left + right], __read(item[0]));
     }
   }
 }
