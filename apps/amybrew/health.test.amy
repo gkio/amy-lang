@@ -1,0 +1,30 @@
+import { test } from "test"
+import { writeFile } from "fs"
+import { readSettings } from "./settings"
+import { Packages } from "./packages"
+import { doctor } from "./health"
+import { Mapped, makeFolders, removeAll, setEnvironment } from "./unix"
+
+// Two taps have a cask with the name of one of Homebrew's own. The installed one comes from the first tap, so that tap is
+// in use, and only the other one can be untapped. Homebrew's doctor says the same (`check_for_duplicate_casks`).
+test("does not advise to untap what an installed cask comes from", t => {
+  const prefix = "/private/tmp/amybrew-health-test"
+  try { removeAll(prefix) } catch (e) { }
+  for (const tap of ["acme/homebrew-tools", "other/homebrew-extra"]) {
+    try makeFolders(`${prefix}/Library/Taps/${tap}/Casks`)
+    try writeFile(`${prefix}/Library/Taps/${tap}/Casks/firefox.rb`, "cask \"firefox\" do\nend\n")
+  }
+  const about = `${prefix}/Caskroom/firefox/.metadata`
+  try makeFolders(`${about}/1.0/20260101000000.000/Casks`)
+  try writeFile(`${about}/1.0/20260101000000.000/Casks/firefox.json`, "{}")
+  try writeFile(`${about}/INSTALL_RECEIPT.json`, "{\"source\":{\"tap\":\"acme/tools\"}}")
+  setEnvironment("AMYBREW_PREFIX", prefix)
+  const settings = readSettings()
+  // Homebrew has a cask `firefox`. Nothing here reads more of it than that.
+  const packages: Packages = { names: "#casks\nfirefox\t0\t0\n", payload: try Mapped.open(`${about}/INSTALL_RECEIPT.json`), start: 0 }
+  const said = (try doctor(settings, packages, ["check_for_duplicate_casks"], {})).errors
+  try removeAll(prefix)
+  t.ok(said.includes("acme/tools/firefox"))
+  t.ok(said.includes("other/extra/firefox"))
+  t.is(said.split("\n").filter(line => line.includes("brew untap")), ["  brew untap other/extra"])
+})

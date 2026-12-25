@@ -5,7 +5,7 @@ import { Json, pretty } from "./json"
 import { Settings, logsFolder } from "./settings"
 import { Packages } from "./packages"
 import { Answer, arrow } from "./answer"
-import { caskVersion, foldersIn, isFromCore, receipt, tapOf } from "./cellar"
+import { caskReceipt, caskVersion, foldersIn, isFromCore, receipt, tapOf } from "./cellar"
 import { isDeprecated, isDisabled } from "./state"
 import { missing } from "./relations"
 import { formulaOf } from "./formula"
@@ -151,15 +151,17 @@ function around(settings: Settings, names: string[]): string[] {
 /// Packages of other taps that have the name of one of Homebrew's own.
 function doubled(settings: Settings, packages: Packages, isCask: bool, found: Trouble[]) throws {
   const names: string[] = []
-  const idle: string[] = []
-  const used = foldersIn(isCask ? settings.caskroom : settings.cellar).filter(name => isCask ? caskVersion(settings, name) != "" : true).map(name => isCask ? "" : tapOf(receiptOf(settings, name)))
+  const shadowing: string[] = []
   for (const tap of taps(settings)) {
     if (tap.name.startsWith("homebrew/")) continue
     const same = (isCask ? caskNames(tap) : formulaNames(tap)).filter(name => isCask ? packages.aboutCask(name) != null : packages.aboutFormula(name) != null)
     for (const name of same) names.push(`${tap.name}/${name}`)
-    if (same.length > 0 && !used.some(other => other == tap.name)) idle.push(tap.name.clone())
+    if (same.length > 0) shadowing.push(tap.name.clone())
   }
   if (names.length == 0) return
+  // A tap that something installed comes from is in use. The receipts are only read once a tap has such a name at all.
+  const used = foldersIn(isCask ? settings.caskroom : settings.cellar).filter(name => isCask ? caskVersion(settings, name) != "" : true).map(name => tapOf(isCask ? caskReceipt(settings, name) : receiptOf(settings, name)))
+  const idle = shadowing.filter(tap => !used.some(other => other == tap))
   names.sort()
   idle.sort()
   const what = isCask ? "casks" : "formulae"
