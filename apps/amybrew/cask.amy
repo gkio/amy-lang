@@ -21,7 +21,7 @@ import { systemNumber } from "./settings"
 import { QUARANTINE, attribute, giveToAdmins, languages, propertiesOf, quarantine, setAttribute } from "./mac"
 import {
   Kind, Mapped, entryAt, targetAt, environment, folderOf, isFolder, isLink, isWritable, lockFile, linkTarget, makeFolders, makeLink, moveTo, nameOf,
-  removeFile, removeTree, renamePath, run, sandboxed, setInterruptible, setMode, start, systemCount, tidy, today, unixTime, wait,
+  removeFile, removeTree, renamePath, run, sandboxed, setInterruptible, setMode, start, systemCount, systemValue, tidy, today, unixTime, wait,
 } from "./unix"
 
 /// What the makers call it, such as `Hex Fiend` for `hex-fiend`.
@@ -528,14 +528,21 @@ function thisMac(settings: Settings): Json throws {
   const family = families.indexOf(systemCount("hw.cpufamily"))
   const mac = Json.object()
   mac.set("os", Json.of("Macintosh"))
-  mac.set("os_version", Json.of(`macOS ${settings.system}`))
+  // Without the last number: 27 for 27.0, and 15.8 for 15.8.1.
+  const numbers = systemValue("kern.osproductversion").split(".")
+  if (numbers.length > 1) numbers.pop()
+  mac.set("os_version", Json.of(`macOS ${numbers.join(".")}`))
   mac.set("cpu_family", Json.of(family == null ? "dunno" : `arm_${names[family]}`))
   let developer = linkTarget("/var/db/xcode_select_link") ?? ""
   if (developer == "" || developer == TOOLS || !isFolder(developer)) developer = "/Applications/Xcode.app/Contents/Developer"
   const xcode = propertiesOf(`${folderOf(developer)}/version.plist`, ["CFBundleShortVersionString"])[0]
   mac.set("xcode", xcode == "" ? Json.nothing() : Json.of(xcode))
-  const tools = entryAt(`${TOOLS}/usr/bin/clang`).kind == Kind.None ? ""
-    : propertiesOf("/var/db/receipts/com.apple.pkg.CLTools_Executables.plist", ["PackageVersion"])[0]
+  let tools = ""
+  if (entryAt(`${TOOLS}/usr/bin/clang`).kind != Kind.None) {
+    for (const folder of ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]) {
+      if (tools == "") tools = propertiesOf(`${folder}/com.apple.pkg.CLTools_Executables.plist`, ["PackageVersion"])[0]
+    }
+  }
   mac.set("clt", tools == "" ? Json.nothing() : Json.of(tools))
   mac.set("preferred_perl", Json.of(settings.system >= 14 ? "5.34" : "5.30"))
   return mac

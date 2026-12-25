@@ -177,8 +177,13 @@ def told(text):
     text = re.sub(r"Warning: Your Homebrew's prefix is not /opt/homebrew\..*?default prefix\.\n\n?", "", text, flags=re.S)
     text = re.sub(r"\nThis is a Tier 3 configuration:.*?discussions\n", "", text, flags=re.S)
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    # In the order in which the downloads end, so it is by chance.
-    return re.sub(r"(✔︎ [^\n]*\n)+", lambda lines: "".join(sorted(lines[0].splitlines(True))), text)
+    # Only said by the first of the two, as the second one finds them in the cache.
+    text = re.sub(r"==> Downloading bottle manifests\n|✔︎ Bottle Manifest [^\n]*\n", "", text)
+    # Said once in each Homebrew, and with another sign at the end after 7.0.22.
+    text = re.sub(r"Warning: linkage is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
+    text = re.sub(r"(was successfully installed)[!.]", r"\1.", text)
+    # In the order in which the downloads end, or in which the disk names the folders, so it is by chance.
+    return re.sub(r"(✔︎ [^\n]*\n)+|(Uninstalling [^\n]*\n)+", lambda lines: "".join(sorted(lines[0].splitlines(True))), text)
 
 
 if "ALONE" not in os.environ:

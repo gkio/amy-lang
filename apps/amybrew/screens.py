@@ -111,9 +111,11 @@ if __name__ == "__main__":
             few = screen.frames[:: max(1, len(screen.frames) // 4)]
             print("\n".join(f"$ amybrew {command}   (picture {i + 1} of {len(few)}, from {len(screen.frames)})\n{frame}\n" for i, frame in enumerate(few)))
         print(f"$ amybrew {command}\n{screen.text()}\n[status {status}{'' if 'done without brew' in errors else ', ' + errors.strip()}]\n", flush=True)
-        for wrong in sorted(set(screen.wrong)):
-            print(f"WRONG: {wrong}")
-        bad += bool(screen.wrong)
+        # What brew draws is not for this program to judge.
+        if "done without brew" in errors:
+            for wrong in sorted(set(screen.wrong)):
+                print(f"WRONG: {wrong}")
+            bad += bool(screen.wrong)
     if given.save:
         json.dump(saved, open(given.save, "w"), ensure_ascii=False)
     sys.exit(bad > 0)

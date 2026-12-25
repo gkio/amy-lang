@@ -227,6 +227,7 @@ function hasLanguage(path: string, folder: string): bool {
 /// The folders that brew makes before it installs anything.
 export function makeFixedFolders(settings: Settings) throws {
   for (const folder of FIXED) try makeFolders(`${settings.prefix}/${folder}`)
+  try makeFolders(settings.cellar)
 }
 
 export function link(settings: Settings, steps: Step[]) throws {
